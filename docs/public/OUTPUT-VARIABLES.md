@@ -138,6 +138,8 @@ output = { preset = "minimal" }
 A domain that speaks overrides the tree-wide table **entirely** rather
 than merging key by key: "the preset from the tree, the drop list from
 the domain" is a configuration nobody can read off the file.
+`formats` and `icechunk_store` belong to the run, so they are set in `[output]`
+only; a domain that asks for others is refused.
 
 ## What cannot be dropped
 

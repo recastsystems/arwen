@@ -26,6 +26,7 @@ working configuration is not a stricter gate, it is a broken one.
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 
 import pytest
 
@@ -76,7 +77,7 @@ def test_no_engine_at_all_refuses_before_any_fetch(monkeypatch, on_refuse):
     _blind(monkeypatch)
     with pytest.raises(HighresRefusal) as caught:
         apply_highres_statics(
-            {"HGT_M": None}, object(), config=_Config(on_refuse),
+            {"HGT_M": None}, SimpleNamespace(dx=1000.0), config=_Config(on_refuse),
             domain_id=1, case_date=date(2024, 6, 1), landuse_attrs={},
             urlopen=_exploding_urlopen)
     assert caught.value.reason == "geography-stack-missing"
@@ -130,7 +131,7 @@ def test_fallback_30s_does_not_swallow_a_broken_install(monkeypatch):
     _blind(monkeypatch)
     with pytest.raises(HighresRefusal):
         apply_highres_statics(
-            {"HGT_M": None}, object(), config=_Config("fallback-30s"),
+            {"HGT_M": None}, SimpleNamespace(dx=1000.0), config=_Config("fallback-30s"),
             domain_id=1, case_date=date(2024, 6, 1), landuse_attrs={},
             urlopen=_exploding_urlopen)
 

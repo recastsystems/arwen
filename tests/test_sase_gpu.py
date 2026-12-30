@@ -1276,6 +1276,22 @@ def test_sase_driver_d01_column_parameters_stable_50_steps():
 
 
 @requires_gpu
+def test_a_column_deeper_than_the_shipped_bound_solves_its_lower_part_the_same():
+    """Above SASE_KMAX (128) the kernels compile a depth of their own.  With no mixing from level 99 up, the levels
+    below are the solve of a 100-level column, word for word."""
+    import cupy as cp
+    from gpuwm.core.sase import launch_implicit_vertical_diffusion
+    rng = np.random.default_rng(7)
+    phi, kv = (rng.uniform(lo, hi, (200, 4, 4)).astype(np.float32) for lo, hi in ((280.0, 320.0), (0.0, 40.0)))
+    kv[99:] = 0.0
+    shallow, deep = (cp.asnumpy(launch_implicit_vertical_diffusion(cp.asarray(phi[:nz]), cp.asarray(kv[:nz]), dt=6.0, dz=50.0))
+                     for nz in (100, 200))
+    assert deep[:100].tobytes() == shallow.tobytes()
+    assert np.abs(deep[:99] - phi[:99]).max() > 1.0
+    assert deep[100:].tobytes() == phi[100:].tobytes()
+
+
+@requires_gpu
 def test_sase_step_launcher_validation():
     import cupy as cp
     from gpuwm.core.sase import (launch_implicit_vertical_diffusion,
@@ -1292,13 +1308,6 @@ def test_sase_step_launcher_validation():
     with pytest.raises(ValueError, match="shape"):
         launch_sase_step(u, u, u, u, u, dx=DX, dy=DY, dz=DZ,
                          delta=DELTA, dt=0.5, heat=small)  # heat shape
-    # The in-thread Thomas sweeps bound the column depth at SASE_KMAX.
-    deep = cp.zeros((256, 4, 4), dtype=cp.float32)
-    with pytest.raises(ValueError, match="SASE_KMAX"):
-        launch_implicit_vertical_diffusion(deep, deep, dt=1.0, dz=50.0)
-    with pytest.raises(ValueError, match="SASE_KMAX"):
-        launch_sase_step(deep, deep, deep, deep, deep, dx=DX, dy=DY,
-                         dz=DZ, delta=DELTA, dt=0.5)
     with pytest.raises(ValueError, match="dz"):
         launch_implicit_vertical_diffusion(u, u, dt=1.0)   # neither
     # The horizontal-only scalar channel takes exactly two flux buffers.
@@ -2548,8 +2557,8 @@ def test_moist_n2_device_parity_and_unsaturated_identity():
       per-column (nz, ny, nx) broadcast of the same thicknesses
       produce BITWISE identical fields (both promote the same FP32
       thicknesses to the same FP64 in-thread geometry).
-    * Launcher validation: missing dz_col, wrong-shaped qv, and the
-      SASE_KMAX column bound are rejected.
+    * Launcher validation: missing dz_col and wrong-shaped qv are
+      rejected.
     """
     import cupy as cp
     from gpuwm.core.sase import launch_moist_n2, launch_n2
@@ -2606,10 +2615,6 @@ def test_moist_n2_device_parity_and_unsaturated_identity():
     with pytest.raises(ValueError, match="qv"):
         launch_moist_n2(dev["theta"], bad, dev["qc"], dev["p"],
                         dev["theta"], dz_col=c["thick"])
-    deep = cp.zeros((256, 2, 2), dtype=cp.float32)
-    with pytest.raises(ValueError, match="SASE_KMAX"):
-        launch_moist_n2(deep, deep, deep, deep, deep,
-                        dz_col=np.full(256, 50.0))
 
 
 @requires_gpu
@@ -4567,8 +4572,8 @@ def test_m2_vent_batched_column_stack_device():
 
 @requires_gpu
 def test_m2_vent_launcher_validation():
-    """Launcher contracts (the S4-2 idiom): the required ``dz_col``, the
-    SASE_KMAX column bound, field/plane shape+dtype checks, the
+    """Launcher contracts (the S4-2 idiom): the required ``dz_col``,
+    field/plane shape+dtype checks, the
     ``f_blend`` domain (mirroring the authority ValueError), and the
     FP64 scale-plane contract of the two deposit launchers."""
     import cupy as cp
@@ -4595,12 +4600,6 @@ def test_m2_vent_launcher_validation():
         call(rho1=cp.zeros((2, 2), dtype=cp.float32))
     with pytest.raises(ValueError, match="rho1"):
         call(rho1=cp.zeros(ok["rho1"].shape, dtype=cp.float64))
-    deep = cp.zeros((256, 2, 2), dtype=cp.float32)
-    with pytest.raises(ValueError, match="SASE_KMAX"):
-        launch_plume_vent_flux(deep, deep, deep, deep, deep, deep, deep,
-                               cp.zeros((2, 2), dtype=cp.float32),
-                               f_blend=0.0,
-                               dz_col=np.full(256, 50.0))
     f_th, f_qv, f_qc = _vent_launch(dev, thick, indices=False)[:3]
     fd = [cp.asarray(a) for a in (f_th, f_qv, f_qc)]
     with pytest.raises(ValueError, match="dz_col"):

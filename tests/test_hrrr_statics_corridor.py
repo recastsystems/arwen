@@ -31,7 +31,7 @@ seams, each of which has its own suite.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -219,7 +219,6 @@ def test_a_still_nest_seals_its_own_footprint(chain, tmp_path):
     """The same tree with no [relocation]: the child can reach nothing but
     where it was declared, so its corridor is its 9x9 footprint where it
     used to be the 72x72 parent."""
-    from dataclasses import replace
 
     from gpuwm.experiment import RelocationConfig
 
@@ -628,10 +627,13 @@ def test_prepare_hrrr_hierarchy_seals_and_binds_the_corridor(
 
 def test_without_the_flag_the_receipt_carries_no_corridor_key(
         chain, tmp_path, monkeypatch):
-    """Absent, not null.  A bundle nobody asked a corridor of must be
+    """Absent, not null.  A bundle whose nests stand still must be
     what it always was, including the shape of its own document."""
 
-    inputs = _stub_sealed_root(monkeypatch, chain, tmp_path / "root")
+    from gpuwm.experiment import RelocationConfig
+
+    still = replace(chain, exp=replace(chain.exp, relocation=RelocationConfig()))
+    inputs = _stub_sealed_root(monkeypatch, still, tmp_path / "root")
     output = tmp_path / "hierarchy"
     payload = _prepare(inputs, output)
 
@@ -641,6 +643,19 @@ def test_without_the_flag_the_receipt_carries_no_corridor_key(
     assert "statics_corridor" not in document
     assert not (output / "hierarchy-artifacts"
                 / STATICS_CORRIDOR_DIRNAME).exists()
+
+
+def test_a_nest_that_moves_gets_its_ground_without_the_flag(
+        chain, tmp_path, monkeypatch, capsys):
+    """THE BREAKAGE: this preparation wrote a complete tree without the ground
+    of its moving nest, and the forecast refused it."""
+
+    inputs = _stub_sealed_root(monkeypatch, chain, tmp_path / "root")
+    asked = _prepare(inputs, tmp_path / "asked", statics_corridor="all")
+    capsys.readouterr()
+    payload = _prepare(inputs, tmp_path / "silent")
+    assert payload["statics_corridor"]["domains"] == asked["statics_corridor"]["domains"]
+    assert "every nest" in capsys.readouterr().err
 
 
 def test_a_named_child_seals_only_that_child(chain, tmp_path, monkeypatch):

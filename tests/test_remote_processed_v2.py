@@ -10,7 +10,7 @@ import pytest
 
 from gpuwm import remote_artifacts as ra, remote_cli, remote_processed as legacy, render
 from gpuwm import remote_processed_v2 as viewer, remote_processed_cache_v2 as cache
-from test_remote_artifacts import case, encoded
+from test_remote_artifacts import case, encoded, rewritten_behind_its_old_time, touched
 
 #: What this fixture node's own viewer profile resolves an empty selection to.
 #: The node owns this list; the desktop keeps no copy of it, so the fixture
@@ -255,3 +255,26 @@ def test_a_budget_smaller_than_the_frame_is_refused_by_the_frame_size(native, mo
 def test_a_budget_that_can_hold_nothing_is_refused(value):
     with pytest.raises(ValueError, match="can hold no viewer frame"):
         viewer._cache_bytes(value)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows reports the creation time as the status time")
+def test_a_hard_link_after_the_publication_keeps_the_frame_and_a_rewrite_does_not(native):
+    c = native.case
+    viewer.catalog(query(c, sequence=1), c.tmp_path); viewer._work_job(c.tmp_path, c.record["id"])
+    touched(c.frame)
+    assert not viewer.catalog(query(c, sequence=1), c.tmp_path, start=False)["waiting"]
+    rewritten_behind_its_old_time(c.frame)
+    with pytest.raises(ValueError, match="changed after the compact viewer publication"):
+        viewer.catalog(query(c, sequence=1), c.tmp_path, start=False)
+
+
+@pytest.mark.parametrize("named", ["right", "wrong"])
+def test_the_checksum_of_the_writer_binds_the_bytes_that_are_converted(native, named):
+    c = native.case
+    c.event["sha256"] = ra._file_sha(c.frame) if named == "right" else "0" * 64
+    c.events.write_bytes(encoded(c.event))
+    viewer.catalog(query(c, sequence=1), c.tmp_path); viewer._work_job(c.tmp_path, c.record["id"])
+    value = viewer.catalog(query(c, sequence=1), c.tmp_path, start=False)
+    assert value["waiting"] is (named == "wrong") and len(native.calls) == (named == "right")
+    if named == "wrong":
+        assert "not the ones its writer published" in value["error"]

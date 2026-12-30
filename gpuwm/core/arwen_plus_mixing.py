@@ -15,6 +15,13 @@ from gpuwm.core import arwen_plus
 PART = "ARWEN_PLUS_MIXING"
 
 _MOD_CACHE: dict = {}
+_SHARED_METRICS = True
+_SCALAR_DESC_V4 = np.dtype(
+    [("f_ptr", np.uint64, 32), ("t_ptr", np.uint64, 32),
+     ("full_th", np.int32, 32), ("d6_coef", np.float32, 32),
+     ("d6_dt_idx", np.int32, 32), ("count", np.int32)],
+    align=True,
+)
 
 
 def smag_enabled(cfg) -> bool:
@@ -24,6 +31,28 @@ def smag_enabled(cfg) -> bool:
 
 def diff6_enabled(cfg) -> bool:
     return int(getattr(cfg, "diff_6th_opt", 0)) > 0 and arwen_plus.on(PART, cfg)
+
+
+def fused_only(source: str, options=()) -> str:
+    """``source`` without the ordinary diffusion kernels in front of the fused ones; every other byte stays.
+
+    NVRTC builds every kernel of a text.  The base unit brings 31 that this module never hands out: a run that starts one of
+    them loads the ``smag2d`` unit itself.  They took 45 s of a first start without a ready image, the fused kernels take 2.
+    Cut from the text the compiler would get, because the steps before it may go by the kernels a text names."""
+    import re
+    from gpuwm.fp32 import source_for
+    source = source_for(source, options)
+    kept, end = [], 0
+    for head in re.finditer(r'(?m)^extern "C" __global__[^{]*\{', source):
+        if re.search(r"\bvoid\s+arwen_plus_", head[0]) is None:
+            kept.append(source[end:head.start()])
+            depth = 1
+            for brace in re.compile("[{}]").finditer(source, head.end()):    # not every kernel is indented
+                depth += 1 if brace[0] == "{" else -1
+                if depth == 0:
+                    end = brace.end() + 1
+                    break
+    return "".join(kept) + source[end:]
 
 
 def _smag_module(index32: bool):
@@ -40,6 +69,7 @@ def _smag_module(index32: bool):
     extra_src = "\n#define ARWEN_PLUS_SMAG_SECTION 1\n" + _CUDA
     src = base_src + extra_src
     opts = kmod.module_options("smag2d")
+    src = fused_only(src, opts)
     if "--ftz=false" in opts:
         mod = kmod._load_module_preserving_subnormals("arwen_plus_smag_v4", src, opts)
     else:
@@ -90,6 +120,11 @@ def _ordered_child(cfg) -> bool:
             and cfg.ra_rrtmg_variant == "rrtmg_legacy")
 
 
+def _ordered(cfg) -> bool:
+    """The runs whose mixing keeps the words of the ordinary launches."""
+    return _ordered_child(cfg) or arwen_plus.full_mixing_main(cfg)
+
+
 def _prep_phi_rho(state, cfg, *, time_t: bool):
     """Precompute phi_w = phb + php and rho3d = (1+qv)/alt ONCE into state.scratch."""
     from gpuwm.core import dycore as _dy
@@ -115,7 +150,7 @@ def compute_smag_deform_km_v4(state, cfg, km, kh, *, time_t: bool):
     from gpuwm.core import dycore as _dy
     from gpuwm.core.state import DTYPE
 
-    if _ordered_child(cfg):
+    if _ordered(cfg):
         return _dy.launch_wrf_smag2d_km(state, cfg, km, kh, time_t=time_t)
 
     nz, ny, nx = km.shape
@@ -155,6 +190,49 @@ def compute_smag_deform_km_v4(state, cfg, km, kh, *, time_t: bool):
     return (d11, d22, d12)
 
 
+def _can_share_metrics(rows, inputs, shape):
+    nz, ny, nx = shape
+    if (not _SHARED_METRICS or len(rows) < 2 or nz < 3 or nz > 0x7ffffffc
+            or nx > 31 * 65535 or ny > 7 * 65535):
+        return False
+    from gpuwm.core.preflight import live_device_local_memory_profile
+    from gpuwm.core.storm_platform import SCALAR_METRICS, checked
+    card = live_device_local_memory_profile()
+    if card is None or not checked(getattr(card, "compile_platform", None), SCALAR_METRICS):
+        return False
+
+    for arr in inputs:
+        if arr is None or not arr.flags.c_contiguous:
+            return False
+
+    # Check byte ranges across all batches, including offset views.
+    for row in rows:
+        src, dst = row[0], row[1]
+        if (src.shape != shape or dst.shape != shape or src.dtype != np.float32
+                or dst.dtype != np.float32 or not src.flags.c_contiguous or not dst.flags.c_contiguous):
+            return False
+    # No result may lie in a source, in an input or in another result.
+    results = np.sort(np.array([row[1].data.ptr for row in rows], dtype=np.int64))
+    size = rows[0][1].nbytes
+    if (np.diff(results) < size).any():
+        return False
+    others = [*(row[0] for row in rows), *inputs]
+    starts = np.array([a.data.ptr for a in others], dtype=np.int64)
+    stops = starts + np.array([a.nbytes for a in others], dtype=np.int64)
+    # The results are apart from one another, so the first that ends behind a source decides for it.
+    first = np.searchsorted(results + size, starts, side="right")
+    return not (first < len(results)).any() or not (results[np.minimum(first, len(results) - 1)] < stops)[first < len(results)].any()
+
+
+def _scalar_launch(mod, count, shape, shared):
+    nz, ny, nx = shape
+    if shared and count > 1:
+        grid = (((nz + 1) // 2) * ((count + 15) // 16), (nx + 30) // 31, (ny + 6) // 7)
+        return mod.get_function("arwen_plus_smag_s_shared_v4"), grid
+    grid = (count, (nx + 31) // 32, (ny + 7) // 8)
+    return mod.get_function("arwen_plus_smag_s_fused_all_v4"), grid
+
+
 def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
                          time_t: bool, mix2_exempt,
                          diff6_fuse_ctx: dict | None = None) -> set[str]:
@@ -166,7 +244,7 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
     from gpuwm.core import dycore as _dy
     from gpuwm.core.state import DTYPE
 
-    if _ordered_child(cfg):
+    if _ordered(cfg):
         return _ordered_hd(state, cfg, specs, deformation, time_t=time_t,
                            mix2_exempt=mix2_exempt, diff6_fuse_ctx=diff6_fuse_ctx)
 
@@ -309,18 +387,15 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
     cf1, cf2, cf3 = DTYPE(state.cf1), DTYPE(state.cf2), DTYPE(state.cf3)
     thb3d = int(state.thb.ndim == 3)
 
-    desc_dtype = np.dtype(
-        [("f_ptr", np.uint64, 32), ("t_ptr", np.uint64, 32),
-         ("full_th", np.int32, 32), ("d6_coef", np.float32, 32),
-         ("d6_dt_idx", np.int32, 32), ("count", np.int32)],
-        align=True,
-    )
-    k_fused = mod.get_function("arwen_plus_smag_s_fused_all_v4")
+    inputs = (state.msft, state.msfu, state.msfv, state.fnm, state.fnp, state.dn, state.dnw,
+              state.thb, cx, zfx, cy, zfy, czxm, czym, cquot,
+              mu_t, state.c1h, state.c2h, d6_phb_arg, dt_buf)
+    shared = _can_share_metrics(scalar_rows, inputs, km.shape)
 
     for base_idx in range(0, len(scalar_rows), 32):
         sub = scalar_rows[base_idx:base_idx + 32]
         n_sub = len(sub)
-        desc = np.zeros(1, dtype=desc_dtype)
+        desc = np.zeros(1, dtype=_SCALAR_DESC_V4)
         for m, (f_arr, t_arr, is_fth, slot, c1, c2) in enumerate(sub):
             desc["f_ptr"][0, m] = np.uint64(f_arr.data.ptr)
             desc["t_ptr"][0, m] = np.uint64(t_arr.data.ptr)
@@ -345,14 +420,10 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
         desc["count"][0] = np.int32(n_sub)
         desc_param = desc.view(np.dtype(("V", desc.nbytes)))
 
-        # Transposed grid: (n_sub, nx_blk, ny_blk) -> all scalars share same (bx,by) tile in L2
-        grid_fused = (n_sub, (nx + 31) // 32, (ny + 7) // 8)
+        k_fused, grid_fused = _scalar_launch(mod, n_sub, km.shape, shared)
         k_fused(
             grid_fused, block2d,
-            (desc_param, state.msft, state.msfu, state.msfv,
-             state.fnm, state.fnp, state.dn, state.dnw,
-             state.thb, cx, zfx, cy, zfy, czxm, czym, cquot,
-             mu_t, state.c1h, state.c2h, d6_phb_arg, dt_buf,
+            (desc_param, *inputs,
              np.int32(d6_mono), np.int32(d6_slopeopt), d6_dzthr_x, d6_dzthr_y,
              np.int32(d6_ilo), np.int32(d6_ihi), np.int32(d6_jlo), np.int32(d6_jhi),
              np.int32(d6_clamp),
@@ -365,27 +436,28 @@ def compute_smag_hd_fast(state, cfg, km, kh, specs, deformation, *,
 
 
 def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fuse_ctx):
-    """Keep the original Smagorinsky instruction order and batch the NOAA filter.
-
-    In fast numerics the same expression in a new kernel can contract differently.
-    Share the ordinary stress and flux entry points, including their theta
-    reconstruction. Cache the mass and taper per four moisture fields without
-    padding any of them. The caller filters the four dry fields as before.
-    """
+    """Use the qualified stresses when available, then batch the NOAA filter."""
     from gpuwm.core import dycore as dy
 
+    from gpuwm.core import mixing_ordered as ordered
+    fuse = time_t and not mix2_exempt and ordered.qualified(state, cfg)
     # Neither momentum output can overwrite deformation until both finish.
-    for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
-        f, _, k, _, _, _, stag = row
-        buf = state.scratch(f.shape, temp)
-        buf[...] = 0
-        dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
-                                time_t=time_t, deformation=deformation)
-        dy._zero_open_strips(buf, cfg, 1)
+    if not (fuse and ordered.launch_uv(state, cfg, specs, deformation)):
+        for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
+            f, _, k, _, _, _, stag = row
+            buf = state.scratch(f.shape, temp)
+            buf[...] = 0
+            dy.launch_wrf_smag2d_hd(state, cfg, f, k, buf, stagger=stag,
+                                    time_t=time_t, deformation=deformation)
+            dy._zero_open_strips(buf, cfg, 1)
     for row, temp in zip(specs[:2], ("diff6_x", "diff6_y")):
         state.scratch(row[0].shape, row[5])[...] = state.scratch(row[0].shape, temp)
 
+    w_done = fuse and ordered.launch_w(state, cfg, specs[2])
+    scalars_done = fuse and ordered.launch_scalars(state, cfg, specs[3:])
     for f, _, k, _, _, slot, stag in specs[2:]:
+        if (w_done and stag == "z") or (scalars_done and not stag):
+            continue
         buf = state.scratch(f.shape, slot)
         buf[...] = 0
         if slot in mix2_exempt:
@@ -396,13 +468,18 @@ def _ordered_hd(state, cfg, specs, deformation, *, time_t, mix2_exempt, diff6_fu
                                 time_t=time_t, full_theta=2 if slot == "smag_rth" else 0)
         dy._zero_open_strips(buf, cfg, 1)
 
-    if not diff6_fuse_ctx or not diff6_fuse_ctx["to_edge"] or not diff6_enabled(cfg):
+    if not diff6_fuse_ctx or not diff6_enabled(cfg):
+        return set()
+    to_edge = bool(diff6_fuse_ctx["to_edge"])
+    if not to_edge and (_ordered_child(cfg) or min(state.p.shape[1:]) < 7):
         return set()
     rows = [row for row in specs[4:] if not row[6] and row[0].shape == state.p.shape
-            and row[5] not in diff6_fuse_ctx["exempt"]]
+            and row[5] not in diff6_fuse_ctx["exempt"]
+            # Without a coefficient the ordinary launch still adds its zeros.
+            and (to_edge or dy._diff6_factor(cfg, row[5]))]
     maps = dict(phb=state.phb, msfu=state.msfu, msfv=state.msfv, msft=state.msft)
     apply_diff6_rows_batched(state, cfg, rows, diff6_fuse_ctx["mu_t"],
-                             to_edge=True, edge=None, maps=maps)
+                             to_edge=to_edge, edge=None, maps=maps)
     return {row[5] for row in rows}
 
 
@@ -459,7 +536,7 @@ def apply_diff6_rows_batched(state, cfg, diff6_rows, mu_t, *,
     msfv = maps["msfv"]
     msft = maps["msft"]
     slopeopt = int(cfg.diff_6th_slopeopt) if (int(cfg.diff_6th_slopeopt) >= 1 and phb is not None and phb.ndim == 3) else 0
-    if slopeopt >= 1 and _ordered_child(cfg):
+    if slopeopt >= 1 and _ordered(cfg):
         # Match launch_diff6, including both REAL reciprocal operations.
         scale = DTYPE(cfg.diff_6th_thresh) * DTYPE(9.81)
         dzthr_x = scale * (DTYPE(1.0) / DTYPE(1.0 / cfg.dx))
@@ -1505,6 +1582,337 @@ void arwen_plus_smag_s_fused_all_v4(
             val = (val + d6_prev_x) + d6_prev_y;
         }
         t_arr[at] = val;
+    }
+}
+
+// Shared scalar metrics for two levels. The last lane and warp supply faces.
+__device__ __forceinline__ real ap_s_word(real v)
+{
+    real out;
+    asm volatile("mov.b32 %0, %1;" : "=f"(out) : "f"(v));
+    return out;
+}
+
+// The two interpolations round opposite products before the add.
+// The old vertical loop also carried a rounded half into the next level.
+__device__ __forceinline__ real ap_s_interp(real m, real p, real upper, real lower)
+{
+    return __fmul_rn(0.5f, __fmul_rn(m, upper) + p * lower);
+}
+
+__device__ __forceinline__ real ap_s_top(real r, real l, real pr, real pl, real num, real den)
+{
+    return __fmul_rn(0.5f, r + __fdiv_rn((r - pr) * num, den)
+                         + l + __fdiv_rn((l - pl) * num, den));
+}
+
+__device__ __forceinline__ real ap_s_flux(real c, real z, real rd, real r, real l, real hi, real lo)
+{
+    real grad = rd * (r - l);
+    if (z != 0.0f) grad -= z * (hi - lo);
+    // The original exchanged both fluxes through shared memory.
+    return ap_s_word(c * grad);
+}
+
+__device__ __forceinline__ real ap_s_vertical(
+    real z, real sum_d, real sum_c, real sum_u, int k, int nz,
+    real m, real p, real mh, real ph)
+{
+    real term = 0.0f;
+    if (z != 0.0f) {
+        real mavg_lo = 0.0f;
+        if (k > 0)
+            mavg_lo = 0.5f * (m * sum_c + __fmul_rn(p, sum_d));
+        if (k + 1 < nz) {
+            real mavg_hi = 0.5f * (mh * sum_u + __fmul_rn(ph, sum_c));
+            term = z * (mavg_hi - mavg_lo);
+        } else {
+            term = z * (-mavg_lo);
+        }
+    }
+    return term;
+}
+
+__device__ __forceinline__ real ap_s_filter(
+    const real* f, int stride, real w0, real w1, real coef_map, int mono)
+{
+    real fm3 = f[-3 * stride], fm2 = f[-2 * stride], fm1 = f[-stride];
+    real f0v = f[0], fp1 = f[stride], fp2 = f[2 * stride], fp3 = f[3 * stride];
+    real df0 = __fmul_rn(10.0f, (f0v - fm1)) - __fmul_rn(5.0f, (fp1 - fm2)) + (fp2 - fm3);
+    real df1 = __fmul_rn(10.0f, (fp1 - f0v)) - __fmul_rn(5.0f, (fp2 - fm1)) + (fp3 - fm2);
+    if (mono == 2) {
+        if (df0 * (f0v - fm1) <= 0.0f) df0 = 0.0f;
+        if (df1 * (fp1 - f0v) <= 0.0f) df1 = 0.0f;
+    }
+    return __fmul_rn(coef_map, (__fmul_rn(w1, df1) - __fmul_rn(w0, df0)));
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void arwen_plus_smag_s_shared_v4(
+    ApScalarDescV4 desc,
+    const real* __restrict__ msft,
+    const real* __restrict__ msfu,  const real* __restrict__ msfv,
+    const real* __restrict__ fnm,   const real* __restrict__ fnp,
+    const real* __restrict__ dn,    const real* __restrict__ dnw,
+    const real* __restrict__ thb,
+    const real* __restrict__ cx,    const real* __restrict__ zfx,
+    const real* __restrict__ cy,    const real* __restrict__ zfy,
+    const real* __restrict__ czxm,  const real* __restrict__ czym,
+    const real* __restrict__ cquot,
+    const real* __restrict__ mut,
+    const real* __restrict__ c1h,   const real* __restrict__ c2h,
+    const real* __restrict__ phb,
+    const real* __restrict__ dt_buf,
+    int d6_mono, int d6_slopeopt,
+    real d6_dzthr_x, real d6_dzthr_y,
+    int d6_ilo, int d6_ihi, int d6_jlo, int d6_jhi,
+    int d6_clamp_edge,
+    real rdx, real rdy, real cf1, real cf2, real cf3,
+    int thb3d, int nz, int ny, int nx,
+    int bx, int by)
+{
+    __shared__ float4 halo[9 * 33];  // k-2, k-1, k+2, k+3
+    __shared__ real f[2][13 * 37];   // k, k+1
+    __shared__ float4 fy[256];
+    __shared__ float4 weights[2][7 * 31];
+    __shared__ float2 slope[2][7 * 31];
+    real quot[2] = {};
+    __shared__ real m[5], p[5], top_num, top_den;
+
+    int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 32 + tx;
+    int i0 = blockIdx.y * 31, j0 = blockIdx.z * 7;
+    int i = i0 + tx, j = j0 + ty;
+    int strip = blockIdx.x;
+    int begin = 0;
+    if (desc.count > 16) {
+        begin = 16 * (strip & 1);
+        strip >>= 1;
+    }
+    int k = 2 * strip;
+    int end = min(begin + 16, desc.count);
+    bool in_cell = tx < 31 && ty < 7 && i < nx && j < ny;
+    bool strip_zero = (bx && (i == 0 || i == nx - 1)) || (by && (j == 0 || j == ny - 1));
+    bool in_d6 = in_cell && i >= d6_ilo && i <= d6_ihi && j >= d6_jlo && j <= d6_jhi;
+    int ci = ty * 31 + tx;
+    SmagIndex plane = (SmagIndex)ny * nx;
+    SmagIndex col = (SmagIndex)j * nx + i;
+    SmagIndex at = k * plane + col;
+    real map = in_cell ? msft[col] : 0.0f;
+    real m_rdx = map * rdx, m_rdy = map * rdy;
+
+    if (tid < 5) {
+        int level = max(0, min(nz - 1, k + tid - 1));
+        m[tid] = fnm[level];
+        p[tid] = fnp[level];
+    }
+    if (tid == 0) {
+        top_num = 0.5f * dnw[nz - 1];
+        top_den = dn[nz - 1];
+    }
+    int first_filter = begin;
+    while (first_filter < end && desc.d6_dt_idx[first_filter] == -2) ++first_filter;
+
+    if (first_filter < end && in_d6) {
+        int d6_im1 = ap_ix(i - 1, nx, d6_clamp_edge);
+        int d6_ip1 = ap_ix(i + 1, nx, d6_clamp_edge);
+        int d6_jm1 = ap_iy(j - 1, ny, d6_clamp_edge);
+        int d6_jp1 = ap_iy(j + 1, ny, d6_clamp_edge);
+        real d6_mut_c  = mut[(SmagIndex)j * nx + i];
+        real d6_mut_xm = mut[(SmagIndex)j * nx + d6_im1];
+        real d6_mut_xp = mut[(SmagIndex)j * nx + d6_ip1];
+        real d6_mut_ym = mut[(SmagIndex)d6_jm1 * nx + i];
+        real d6_mut_yp = mut[(SmagIndex)d6_jp1 * nx + i];
+        real d6_msfu0 = 1.0f, d6_msfu1 = 1.0f, d6_msfv0 = 1.0f, d6_msfv1 = 1.0f;
+        if (d6_slopeopt >= 1) {
+            int ixu0 = d6_clamp_edge ? i : ap_wrap1(i, nx);
+            int ixu1 = d6_clamp_edge ? i + 1 : ap_wrap1(i + 1, nx);
+            int iyv0 = d6_clamp_edge ? j : ap_wrap1(j, ny);
+            int iyv1 = d6_clamp_edge ? j + 1 : ap_wrap1(j + 1, ny);
+            d6_msfu0 = msfu[(SmagIndex)j * (nx + 1) + ixu0];
+            d6_msfu1 = msfu[(SmagIndex)j * (nx + 1) + ixu1];
+            d6_msfv0 = msfv[(SmagIndex)iyv0 * nx + i];
+            d6_msfv1 = msfv[(SmagIndex)iyv1 * nx + i];
+        }
+        #pragma unroll 1
+        for (int a = 0; a < 2 && k + a < nz; ++a) {
+            real c1k = c1h[k + a], c2k = c2h[k + a];
+            real cm_c  = __fmul_rn(c1k, d6_mut_c)  + c2k;
+            real cm_xm = __fmul_rn(c1k, d6_mut_xm) + c2k;
+            real cm_xp = __fmul_rn(c1k, d6_mut_xp) + c2k;
+            real cm_ym = __fmul_rn(c1k, d6_mut_ym) + c2k;
+            real cm_yp = __fmul_rn(c1k, d6_mut_yp) + c2k;
+            real wx0 = 0.5f * (cm_xm + cm_c);
+            real wx1 = 0.5f * (cm_c  + cm_xp);
+            real wy0 = 0.5f * (cm_ym + cm_c);
+            real wy1 = 0.5f * (cm_c  + cm_yp);
+            if (d6_slopeopt >= 1) {
+                SmagIndex kbase = (SmagIndex)(k + a) * (SmagIndex)ny * (SmagIndex)nx;
+                real ph_c = phb[kbase + (SmagIndex)j * nx + i];
+                real dzx0 = fabsf(ph_c - phb[kbase + (SmagIndex)j * nx + d6_im1]) * d6_msfu0;
+                real dzx1 = fabsf(phb[kbase + (SmagIndex)j * nx + d6_ip1] - ph_c) * d6_msfu1;
+                real dzy0 = fabsf(ph_c - phb[kbase + (SmagIndex)d6_jm1 * nx + i]) * d6_msfv0;
+                real dzy1 = fabsf(phb[kbase + (SmagIndex)d6_jp1 * nx + i] - ph_c) * d6_msfv1;
+                wx0 = __fmul_rn(fmaxf(1.0f - __fdiv_rn(dzx0, d6_dzthr_x), 0.0f), wx0);
+                wx1 = __fmul_rn(fmaxf(1.0f - __fdiv_rn(dzx1, d6_dzthr_x), 0.0f), wx1);
+                wy0 = __fmul_rn(fmaxf(1.0f - __fdiv_rn(dzy0, d6_dzthr_y), 0.0f), wy0);
+                wy1 = __fmul_rn(fmaxf(1.0f - __fdiv_rn(dzy1, d6_dzthr_y), 0.0f), wy1);
+            }
+            weights[a][ci] = make_float4(wx0, wx1, wy0, wy1);
+        }
+    }
+    if (in_cell) {
+        #pragma unroll
+        for (int a = 0; a < 2; ++a) {
+            if (k + a < nz) {
+                slope[a][ci] = make_float2(czxm[at + a * plane], czym[at + a * plane]);
+                quot[a] = cquot[at + a * plane];
+            }
+        }
+    }
+    // The pair needs fluxes from k-1 through k+2.
+    real xc[4], xz[4], yc[4], yz[4];
+    #pragma unroll
+    for (int a = 0; a < 4; ++a) {
+        int level = max(0, min(nz - 1, k + a - 1));
+        SmagIndex u = I3S(level, min(j, ny - 1), min(i, nx), ny, nx + 1);
+        SmagIndex v = I3S(level, min(j, ny), min(i, nx - 1), ny + 1, nx);
+        xc[a] = cx[u]; xz[a] = zfx[u];
+        yc[a] = cy[v]; yz[a] = zfy[v];
+    }
+
+    // The 33 x 9 core needs all six levels. Only the filter needs the outer ring.
+    auto column = [&](int x, int y) {
+        return I3(k, ap_iy3(j0 + y, ny, by), ap_ix3(i0 + x, nx, bx), ny, nx);
+    };
+    int pos = (ty + 2) * 37 + tx + 2;
+    SmagIndex base = column(tx - 1, ty - 1);
+    int ex = tid < 32 ? tx + 2 : 34;
+    int ey = tid < 32 ? 10 : tid - 32 + 2;
+    // Fill the remaining 41 points, then four rows and four side columns.
+    if (tid >= 41) {
+        int q = tid - 41;
+        if (q < 148) {
+            ex = q % 37;
+            ey = q / 37 + (q >= 74 ? 9 : 0);
+        } else {
+            ex = q % 4 + (q % 4 >= 2 ? 33 : 0);
+            ey = (q - 148) / 4 + 2;
+        }
+    }
+    SmagIndex base2 = column(ex - 3, ey - 3);
+    int pos2 = ey * 37 + ex;
+    int core = ty * 33 + tx;
+    int core2 = (ey - 2) * 33 + ex - 2;
+    int h = (ty + 1) * 33 + tx + 1, center = (ty + 3) * 37 + tx + 3;
+
+    #pragma unroll 1
+    for (int sid = begin; sid < end; ++sid) {
+        const real* src = reinterpret_cast<const real*>(desc.f_ptr[sid]);
+        real* dst = reinterpret_cast<real*>(desc.t_ptr[sid]);
+        bool theta = desc.full_th[sid];
+        int dt_idx = desc.d6_dt_idx[sid];
+        struct Column { float4 outer; real a, b; };
+        auto load = [&](SmagIndex idx, bool all) {
+            Column col = {};
+            col.a = src[idx];
+            if (k + 1 < nz) col.b = src[idx + plane];
+            if (all) {
+                if (k > 0) {
+                    col.outer.x = src[idx - 2 * plane];
+                    col.outer.y = src[idx - plane];
+                }
+                if (k + 2 < nz) col.outer.z = src[idx + 2 * plane];
+                if (k + 3 < nz) col.outer.w = src[idx + 3 * plane];
+            }
+            return col;
+        };
+        bool extra = tid < 41 || (dt_idx != -2 && tid < 225);
+        Column main = load(base, true), side = {};
+        if (extra) side = load(base2, tid < 41);
+        if (theta) {
+            auto add = [&](Column& v, SmagIndex idx, bool all) {
+                auto value = [&](int offset) {
+                    return thb3d ? thb[idx + offset * plane] : thb[k + offset];
+                };
+                v.a += value(0);
+                if (k + 1 < nz) v.b += value(1);
+                if (all) {
+                    if (k > 0) {
+                        v.outer.x += value(-2);
+                        v.outer.y += value(-1);
+                    }
+                    if (k + 2 < nz) v.outer.z += value(2);
+                    if (k + 3 < nz) v.outer.w += value(3);
+                }
+            };
+            add(main, base, true);
+            if (extra) add(side, base2, tid < 41);
+        }
+        halo[core] = main.outer;
+        f[0][pos] = main.a;
+        f[1][pos] = main.b;
+        if (tid < 41) halo[core2] = side.outer;
+        if (extra) {
+            f[0][pos2] = side.a;
+            f[1][pos2] = side.b;
+        }
+        __syncthreads();
+
+        auto faces = [&](int dh, int df, real rd, const real* c, const real* z) {
+            float4 r = halo[h], l = halo[h - dh];
+            real r0 = f[0][center], l0 = f[0][center - df];
+            real r1 = f[1][center], l1 = f[1][center - df];
+            real s0 = l0 + r0, s1 = l1 + r1, s2 = l.z + r.z;
+            real w0 = ap_s_interp(m[0], p[0], l.y + r.y, l.x + r.x);
+            real w1 = k == 0 ? __fmul_rn(0.5f, __fmaf_rn(cf3, s2, __fmaf_rn(cf1, s0, __fmul_rn(cf2, s1))))
+                             : ap_s_interp(m[1], p[1], s0, l.y + r.y);
+            real w2 = k + 1 < nz ? ap_s_interp(m[2], p[2], s1, s0)
+                                 : ap_s_top(r0, l0, r.y, l.y, top_num, top_den);
+            real w3 = k + 2 != nz ? ap_s_interp(m[3], p[3], s2, s1)
+                                 : ap_s_top(r1, l1, r0, l0, top_num, top_den);
+            real w4 = k + 3 != nz ? ap_s_interp(m[4], p[4], l.w + r.w, s2)
+                                 : ap_s_top(r.z, l.z, r1, l1, top_num, top_den);
+            return make_float4(ap_s_flux(c[0], z[0], rd, r.y, l.y, w1, w0),
+                               ap_s_flux(c[1], z[1], rd, r0, l0, w2, w1),
+                               ap_s_flux(c[2], z[2], rd, r1, l1, w3, w2),
+                               ap_s_flux(c[3], z[3], rd, r.z, l.z, w4, w3));
+        };
+        fy[tid] = faces(33, 37, rdy, yc, yz);
+        float4 xl = faces(1, 1, rdx, xc, xz);
+        float4 xr = make_float4(__shfl_down_sync(0xffffffffu, xl.x, 1),
+                                __shfl_down_sync(0xffffffffu, xl.y, 1),
+                                __shfl_down_sync(0xffffffffu, xl.z, 1),
+                                __shfl_down_sync(0xffffffffu, xl.w, 1));
+        __syncthreads();
+
+        if (in_cell) {
+            float4 yl = fy[tid], yr = fy[tid + 32];
+            auto output = [&](int a, real fxl, real fxr, real fyl, real fyr,
+                              real xd, real xu, real yd, real yu) {
+                real val = 0.0f;
+                if (!strip_zero) {
+                    real divh = m_rdx * (fxr - fxl) + __fmul_rn(m_rdy, (fyr - fyl));
+                    real first = ap_s_vertical(slope[a][ci].x, xd, fxr + fxl, xu, k + a, nz,
+                                               m[a + 1], p[a + 1], m[a + 2], p[a + 2]);
+                    real second = ap_s_vertical(slope[a][ci].y, yd, fyr + fyl, yu, k + a, nz,
+                                                m[a + 1], p[a + 1], m[a + 2], p[a + 2]);
+                    val = quot[a] * ((divh - first) - second);
+                }
+                if (in_d6 && dt_idx != -2) {
+                    real coef = dt_idx >= 0 ? dt_buf[dt_idx] : desc.d6_coef[sid];
+                    real coef_map = __fmul_rn(coef, map);
+                    float4 w = weights[a][ci];
+                    real dx = ap_s_filter(f[a] + center, 1, w.x, w.y, coef_map, d6_mono);
+                    real dy = ap_s_filter(f[a] + center, 37, w.z, w.w, coef_map, d6_mono);
+                    val = (val + dx) + dy;
+                }
+                dst[at + a * plane] = val;
+            };
+            output(0, xl.y, xr.y, yl.y, yr.y, xr.x + xl.x, xr.z + xl.z, yr.x + yl.x, yr.z + yl.z);
+            if (k + 1 < nz)
+                output(1, xl.z, xr.z, yl.z, yr.z, xr.y + xl.y, xr.w + xl.w, yr.y + yl.y, yr.w + yl.w);
+        }
+        __syncthreads();
     }
 }
 

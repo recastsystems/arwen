@@ -85,7 +85,7 @@ def _late_nest(steps, observe, **physics):
         driver_module.PhysicsDriver.compute = watched
         walk_spawn_legs(
             model, exp, None, spawn_runner=runner, writers=None, lbc_interval_s=None,
-            coupler_factory=lambda node, feedback=0: NestCoupler(node, feedback=feedback),
+            coupler_factory=NestCoupler,
             spawned_stepper_factory=lambda *_a: None, validate_state=True,
             pool_trim_per_period=False)
         return model

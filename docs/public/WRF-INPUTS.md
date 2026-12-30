@@ -114,15 +114,13 @@ streams. It is the `[tiles]` table a TOML run reads (see
 host store, as a prepared TOML run's is, and so is a single domain started from
 WRF input files, which also takes that road by itself when the card cannot hold
 it, in strict numerics and from a WRF restart as well. A WRF-input run with
-nests, a digital filter, an analysis or nudging still restores its domain on the
+nests, an analysis or nudging still restores its domain on the
 card and streams beside it. Without the flag no
 table is written. `gpuwm check --met-em DIR --tiles MODE` prices the
 streamed run. On a card shared with other work, `--tiles-vram-gib GIB` adds the
-table's `vram_budget_bytes`, so the tile planner uses that much card memory
-instead of all the card's free memory. `--tiles on` is refused with the digital
-filter (`dfi_opt`), which runs with every domain held whole on the card, and
-with `sst_update = 1`, which reads its sea-surface temperatures for the whole
-domain at once; `auto` still runs both on a card that holds them.
+table's `vram_budget_bytes`, so the tiles use at most that much card memory
+instead of all the card's free memory; alone, without `--tiles`, it means `on`. The digital filter
+(`dfi_opt`) runs in tiles too.
 
 Both routes use ArWen's shared clocks, physics setup, output, health checks, and
 restart machinery. Input hashes, actual humidity/soil interpretation, selected
@@ -181,10 +179,40 @@ geopotential once and hand it to metgrid as a constant:
 
 The met_em then carries `SOILHGT` with `FLAG_SOILHGT = 1`.
 
-Moving nests need forcing and static coverage at their future positions. A
-directory containing only initial footprints cannot supply that coverage;
-prepare a native statics corridor for those requests. These rectangular WRF
-files do not establish compatibility with other mesh layouts.
+These rectangular WRF files do not establish compatibility with other mesh layouts.
+
+## Moving nests from WRF's files
+
+`gpuwm run --wrfinput` and `gpuwm run --met-em` move nests as the namelist says: `num_moves` with `move_id`,
+`move_interval`, `move_cd_x` and `move_cd_y`, or `vortex_interval`, `max_vortex_speed`, `corral_dist` and `track_level`.
+The files hold a nest's ground only where the nest starts. What it reaches beyond that comes from one of two places, and
+one line at the start names it for each nest:
+
+- its parent's ground, interpolated to the nest's cells with the interpolator WRF's Registry names for each field, as
+  wrf.exe does. This is the default;
+- fine ground: `geo_em.d02.nc` files beside the input whose domain reaches further than the nest (run geogrid once more
+  with a larger nest of the same spacing on the same cells), or `--nest-ground PATH` for such a file, a folder of them or
+  a `WPS_GEOG` tree, or `--nest-ground geog` for this computer's own static data. Where a file ends, the parent's ground
+  goes on. `--nest-ground parent` leaves files beside the input unread.
+
+Where the nest's own ground, fine ground and the parent's meet, the terrain is blended over `spec_bdy_width` and
+`blend_width` cells. Fine ground has to count its land-use classes by the table of the input files.
+
+Two things differ from wrf.exe. The ground belongs to the place: a nest that comes back over its start finds the ground
+of its own file there, and wrf.exe gives it the parent's. And the terrain at the nest's new edge is blended into the
+parent's after every move, which wrf.exe does only with `input_from_hires`.
+
+A nest with the vortex keys follows a low that is at least 60 m deep at `track_level` within the box it searches, and
+goes to its middle in one move; wrf.exe follows the lowest point however shallow it is, one parent cell a step.
+`relocation_receipts.json` in the run folder says of every look whether the nest moved, and why if it did not.
+
+With `--restart-from` a wrfrst of a run whose nest had moved, the nest goes on where the file says it stood, and the
+minutes of `move_interval` count from the restart, both as in wrf.exe.
+
+With `sst_update = 1` a nest that moves follows the sea temperature and ice of the outer domain, from `wrflowinp_d01` or
+its met_em files, as a moving nest of `gpuwm go` does. The nest's own series holds the sea only for the cells where it
+starts; wrf.exe goes on laying it on the cells the nest stands on later. From met_em files such a nest needs its own only
+at its start.
 
 ## `use_theta_m` on the WRF doors
 
@@ -206,7 +234,36 @@ What the files hold: WRF 4.0 through 4.7.1 `real.exe` writes `wrfinput` `T` as d
 
 ## `fine_input_stream` on the WRF doors
 
-`fine_input_stream = 2` is WRF's delayed-nest-start stream: the nest takes only its static and masked land-surface fields from its own input and interpolates the rest from the parent. `import-namelist`, `run --wrfinput` and `run --met-em` all accept it and announce it at the terminal as a declared divergence, except for a delayed nest on `run --met-em`, which is started as WRF starts it (below). The delayed child starts at its declared start time either way; what differs is where its masked surface state comes from, which in ArWen is the child's own-grid analysis rather than a `real.exe` `wrfinput`.
+`fine_input_stream = 2` is WRF's delayed-nest-start stream: the nest takes only its static and masked land-surface fields from its own input and interpolates the rest from the parent. `import-namelist`, `run --wrfinput` and `run --met-em` all accept it and announce it at the terminal as a declared divergence, except for a delayed nest on `run --met-em`, which is started as WRF starts it (below). The delayed child starts at its declared start time on all three; what differs is where its masked surface state comes from, which on the first and the last is the child's own-grid analysis rather than a `real.exe` `wrfinput`.
+
+### A nest that starts later, from WRF files
+
+Set the nest's `start_*` in `namelist.input` to its own start and run
+`real.exe`: it writes `wrfinput_d02` for that time. `gpuwm run --wrfinput DIR`
+then runs d01 alone until the nest's start and starts the nest from that file as
+`wrf.exe` does: every field from the file, the terrain blended into d01's at the
+edge, temperature and vapour moved with it. The start has to be a step of the
+parent; it need not be a time in `wrfbdy_d01`. A file made for another time than
+the nest's `start_*` is refused with both times. A late nest may move itself.
+
+A late nest inside a nest that has moved by then is the exception, from met_em files
+too: its file was made for the place where its parent began. The run says so and starts
+it from its parent where that stands then: the parent's weather and soil, and the ground
+of the cells the nest stands on, which is its own file's on the cells the file was made
+for. `wrf.exe` lays the file's fields on the new place as they are.
+
+From WRF restart files (`restart = .true.`, or `--restart-from`) a nest that
+`wrf.exe` had started later goes on from its own `wrfrst_d02`; its steps count
+from its own start, which the file's `ITIMESTEP` tells. A nest whose `start_*`
+lies at or after the restart instant has taken no step yet and starts from its
+`wrfinput_d02` in the same folder when its time comes, also where `wrf.exe`
+wrote a `wrfrst_d02` in that very instant.
+
+One difference from `wrf.exe` at a late start: `wrf.exe` starts the parent again
+at that moment (`start_domain`), which with `feedback = 1` also gives it the
+nest's terrain; ArWen leaves the running parent on its ground, as it does for
+late nests from met_em and from its own preparation. Its rain totals begin with
+the parent's so far, as in `wrf.exe`.
 
 On `gpuwm run --met-em` (and `gpuwm check --met-em`) a nest that starts later
 than d01 is started as WRF starts it. Run metgrid with that domain's
@@ -242,6 +299,9 @@ resumes with `--restart`; after the birth it continues in its own `--outdir`,
 where d01 keeps the strip of the nest's box. With `--tiles`, or on a card too
 small for the tree, d01, the nest or both stream, and the nest is born into its
 host store a slab at a time.
+
+A late nest inside a nest that has moved by then is born from its parent whatever
+`fine_input_stream` says, as described above for wrfinput files.
 
 A column that mixes the two (`fine_input_stream = 2, 2, 2`, d02 starting with
 d01 and d03 later) is recorded apart: d03 as honoured, d02 as the divergence

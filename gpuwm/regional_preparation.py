@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
+from gpuwm.config_authority import read_config_tables
 
 SCHEMA = 'gpuwm.regional-background.v1'
 
@@ -115,7 +116,6 @@ def _prepared_cycle(inputs):
     """Read cycle evidence from the actual bundle's bound authorities."""
     from gpuwm.prepared_single_domain_forecast import proof_initial_forecast_lead
     from gpuwm.fetch import parse_cycle
-    import tomllib
     initial = inputs.experiment.start_time.replace(tzinfo=timezone.utc)
     def cycle_value(text):
         value = datetime.fromisoformat(text.replace('Z', '+00:00'))
@@ -130,7 +130,7 @@ def _prepared_cycle(inputs):
     source = inputs.source_manifest.get('source')
     if isinstance(source, dict) and source.get('cycle'):
         return cycle_value(source['cycle'])
-    declared = tomllib.loads(inputs.experiment_config.read_text(encoding='utf-8')).get('fetch', {})
+    declared = read_config_tables(inputs.experiment_config).get('fetch', {})
     cycle = declared.get('cycle')
     if cycle and cycle != 'latest':
         from gpuwm.source_adapters import get_source_adapter
@@ -313,8 +313,7 @@ def _review_case(config_path, exp, *, raw, scratch, posting):
 
 
 def _prepare_case(plan, *, config_path, exp, observer, run_dir, prepare_only):
-    import tomllib
-    raw = tomllib.loads(Path(config_path).read_text())
+    raw = read_config_tables(config_path)
     return _case_preparation_owner(raw).prepare(plan, config_path=config_path, exp=exp,
         observer=observer, run_dir=run_dir, prepare_only=prepare_only)
 
@@ -365,11 +364,12 @@ def _review_hourly(config_path, exp, *, raw, scratch, posting):
 
 
 def _prepare_hourly(plan, *, config_path, exp, observer, run_dir, prepare_only):
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.hrrr_route_inputs import write_hrrr_route_inputs
     from gpuwm import runplan
     from gpuwm.prepared_documents import write_document
     namelist = config_path.with_name(config_path.stem + '.namelist.wps')
-    write_hrrr_route_inputs(config_path, exp, wps_text=namelist.read_text(encoding='utf-8'),
+    write_hrrr_route_inputs(config_path, exp, wps_text=read_namelist_text(namelist),
         writer=lambda path, text: write_document(path, text.encode('utf-8'), reused=path.exists()))
     return runplan._hrrr_chain(plan, config_path=config_path, exp=exp,
                               observer=observer, run_dir=run_dir, prepare_only=prepare_only)
@@ -385,7 +385,8 @@ def _prepare_native(plan, *, config_path, exp, observer, run_dir, prepare_only):
                                   transport=plan.run_options.get('transport'),
                                   as_posted=plan.run_options.get('as_posted'),
                                   late_after_minutes=plan.run_options.get('late_after_minutes'),
-                                  when_late=plan.run_options.get('when_late'))
+                                  when_late=plan.run_options.get('when_late'),
+                                  wait_for_cycle=bool(plan.run_options.get('wait_for_cycle')))
     bridge = go_cli.resolve_bridge()
     go_cli.claim_run_root(go)
     # Regions prepared from one shared download each bind their own manifest.
@@ -408,7 +409,6 @@ def _prepare_native(plan, *, config_path, exp, observer, run_dir, prepare_only):
     command = go_cli.prepare_command(go, bridge, manifest=manifest,
         manifest_sha256=_files([manifest])[0]['sha256'], cycle_stamp=go_cli._cycle_stamp(go['cycle']),
         geog_root=plan.run_options['geog_root'])
-    go_cli.announce_policy_backend(command)
     runplan._prepare_stage(go['prepared'], arguments=command, stated={},
                           run=lambda: go_cli._run_stage('prepare', command, explain=False))
     return runplan._prepared_chain_result(go['prepared'], go['authority'] / 'experiment.toml',
@@ -420,7 +420,6 @@ def validate_saved_background(plan, config_path):
     from gpuwm.background_contract import from_record, capability_fingerprint
     from gpuwm.source_adapters import get_source_adapter
     from gpuwm.da.background import DEFAULT_BACKGROUND_SOURCE
-    import tomllib
     background = plan['background']
     if background.get('schema') != SCHEMA:
         raise ValueError('The saved background contract has another schema; review the requested inputs again.')
@@ -440,7 +439,7 @@ def validate_saved_background(plan, config_path):
         raise ValueError('The saved source cycle contradicts the explicitly requested cycle; restore its reviewed selection.')
     if selected.source_contract_sha256 != capability_fingerprint(selected.source):
         raise ValueError('The source preparation or acquisition contract changed after review; review again against the current declared inputs.')
-    raw = tomllib.loads(Path(config_path).read_text(encoding='utf-8'))
+    raw = read_config_tables(config_path)
     if raw.get('fetch') != background['fetch_hints']:
         raise ValueError('The configuration fetch intent contradicts the saved background selection; restore the reviewed configuration.')
     expected = selected.fetch_hints()
@@ -685,7 +684,6 @@ def renew_background(plan, root, original, *, previous, end_time, directory, geo
     may wait on; a reviewed input kind that cannot be extended is refused
     by name.
     """
-    import tomllib
     from gpuwm import runplan
     from gpuwm.background_contract import from_record, plan as select
     from gpuwm.ensemble.manifest import write_json_atomically
@@ -719,7 +717,7 @@ def renew_background(plan, root, original, *, previous, end_time, directory, geo
     generation = 1 if previous is None else previous.generation + 1
     authority = directory / 'authority'
     authority.mkdir(parents=True, exist_ok=True)
-    raw = tomllib.loads((root / 'experiment.toml').read_text(encoding='utf-8'))
+    raw = read_config_tables(root / 'experiment.toml')
     raw['experiment']['run_seconds'] = duration
     raw['fetch'] = hints
     config = authority / 'experiment.toml'

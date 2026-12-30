@@ -246,6 +246,7 @@ def test_strip_accumulations_start_from_the_parent_not_zero():
     assert receipt["rule"] == STRIP_ACCUMULATION_RULE
     assert receipt["seeded"] == ["mp_rainnc"] and receipt["convective_in_rainnc"]
     reg = _mass_registration(child_dc, parent)
+    assert not receipt["shallow_in_rainnc"]
     expected = (sint(parent.state.existing_scratch("mp_rainnc"), reg)
                 + sint(parent.state.existing_scratch("cu_rainc"), reg))
     np.testing.assert_array_equal(strip["mp_rainnc"], expected)
@@ -319,16 +320,20 @@ def test_the_host_registration_is_the_nest_init_one():
         theirs.nxp, theirs.nyp, theirs.nxc, theirs.nyc)
 
 
-def test_a_spawned_nest_does_not_import_parent_precipitation():
+@pytest.mark.parametrize("nest_only", [False, True])
+def test_a_spawned_nest_starts_from_the_parents_rain(nest_only):
+    """WRF fills a nest born inside the run from its parent, rain totals included (med_nest_initial)."""
     from gpuwm.core.physics_continuation import seed_birth_accumulations
     parent = SimpleNamespace(state=_ScratchState({
         "mp_rainnc": np.full((16, 16), 8., F32),
-        "cu_rainc": np.full((16, 16), 4., F32)}))
+        "cu_rainc": np.full((16, 16), 4., F32)}),
+        cfg=SimpleNamespace(run=SimpleNamespace(nx=16, ny=16)))
     child = _ScratchState({"mp_rainnc": np.zeros((NY, NX), F32)})
-    receipt = seed_birth_accumulations(child, parent, SimpleNamespace())
+    child_dc = SimpleNamespace(i_parent_start=5, j_parent_start=5, parent_grid_ratio=RATIO,
+                               run=SimpleNamespace(nx=NX, ny=NY, nest_accumulation_archive=nest_only))
+    receipt = seed_birth_accumulations(child, parent, child_dc)
     assert receipt["event"] == "birth"
-    assert not receipt["parent_precipitation"]
-    np.testing.assert_array_equal(child.existing_scratch("mp_rainnc"), 0.)
+    np.testing.assert_array_equal(child.existing_scratch("mp_rainnc"), 0. if nest_only else 12.)
     assert "cu_rainc" not in child._scratch
 
 
@@ -393,19 +398,18 @@ def _child_dc(i0, j0):
         parent_grid_ratio=1, run=SimpleNamespace(nx=6, ny=6))
 
 
+def _statics_at(dc):
+    i0, j0 = int(dc.i_parent_start), int(dc.j_parent_start)
+    ground = np.arange(20 * 20, dtype=np.float64).reshape(20, 20)
+    return {"HGT_M": ground[j0:j0 + 6, i0:i0 + 6].copy(), "LANDMASK": np.ones((6, 6))}
+
+
 def _preparer_fixture(monkeypatch):
     from gpuwm.runtime import RealRelocationChildPreparer
 
     ny = nx = 6
     child_dc = _child_dc(4, 4)
-    ground = np.arange(20 * 20, dtype=np.float64).reshape(20, 20)
-
-    def statics_for(dc):
-        i0, j0 = int(dc.i_parent_start), int(dc.j_parent_start)
-        return {"HGT_M": ground[j0:j0 + ny, i0:i0 + nx].copy(),
-                "LANDMASK": np.ones((ny, nx))}
-
-    old_case = SimpleNamespace(static_fields=statics_for(child_dc))
+    old_case = SimpleNamespace(static_fields=_statics_at(child_dc))
     model = SimpleNamespace(_prepared_by_grid_id={2: old_case},
                             _activation_context={})
     preparer = RealRelocationChildPreparer(
@@ -435,7 +439,7 @@ def _preparer_fixture(monkeypatch):
         fields={}, call_counts={}, ysu_nan_guard_fires=0, microphysics_updates=0,
         radiation_callable=None, cumulus_callable=SimpleNamespace(
             w0avg=None, _history_state=None, _history_time=None))
-    initialized = SimpleNamespace(static_fields=statics_for(new_dc),
+    initialized = SimpleNamespace(static_fields=_statics_at(new_dc),
                                   grid="new-grid", state=new_state)
     return preparer, node, new_dc, initialized, out_state, new_state
 
@@ -459,6 +463,17 @@ def test_relocation_preserves_scalar_restart_identity_with_omission_control(monk
     assert carrier_scalars(incoming) != expected
 
 
+def test_queued_frames_leave_the_card_before_a_move_asks_for_room(monkeypatch):
+    """Two copies of the nest beside a frame that waited behind a slow file: out of memory in the middle of a move."""
+    import gpuwm.core.nest_relocation as relocation
+    preparer, node, *_ = _preparer_fixture(monkeypatch)
+    order = []
+    preparer.attach_writers(SimpleNamespace(release_card_copies=lambda: order.append("let go")))
+    monkeypatch.setattr(relocation, "choose_staging", lambda state, **asked: order.append(asked) or ("host", {}))
+    preparer.capture_outgoing(node)
+    assert order == ["let go", {"copies": 2}]
+
+
 def test_preparer_moves_physics_continuation_and_reports_it(monkeypatch):
     preparer, node, new_dc, initialized, out_state, new_state = (
         _preparer_fixture(monkeypatch))
@@ -475,6 +490,77 @@ def test_preparer_moves_physics_continuation_and_reports_it(monkeypatch):
     assert np.array_equal(new[:, :4], old[:, 2:])
     # And the accumulators are NOT reported as re-initialised any more.
     assert preparer.last_receipt["accumulators_reinitialized"] is False
+
+
+@pytest.mark.parametrize("i_parent_start", [6, 14])
+def test_a_move_forms_the_diff_opt_1_reference_from_the_new_base(monkeypatch, i_parent_start):
+    """diff_opt = 1 mixes theta minus t_init, the base state's theta - 300 K.
+
+    A move that kept ground left t_init at 0 on the cells it had just
+    reached, and a move that kept none left the nest without it, which
+    stopped the run at the next step."""
+    from gpuwm.core.dycore import initialize_coordinate_reference
+
+    preparer, node, new_dc, initialized, outgoing, incoming = _preparer_fixture(monkeypatch)
+    ground = 300.0 + 40.0 * np.arange(3)[:, None, None] + np.arange(30)[None, None, :] / 8.0
+    base = lambda dc: np.broadcast_to(  # noqa: E731
+        ground[..., dc.i_parent_start:dc.i_parent_start + 6], (3, 6, 6)).astype(F32)
+    new_dc.i_parent_start = i_parent_start
+    initialized.static_fields = _statics_at(new_dc)
+    for state, dc in ((outgoing, node.cfg), (incoming, new_dc)):
+        dc.run.diff_opt = 1
+        state.thb, state.thp = base(dc), np.zeros((3, 6, 6), F32)
+    outgoing.elapsed_seconds = 0.0
+    initialize_coordinate_reference(outgoing, node.cfg.run)
+    outgoing.elapsed_seconds = 60.0
+    monkeypatch.setattr(preparer, "_parent_land", lambda *args: {"fields": {}})
+    preparer.capture_outgoing(node)
+    preparer(initialized, new_dc, SimpleNamespace())
+    incoming.elapsed_seconds = 60.0
+    initialize_coordinate_reference(incoming, new_dc.run)   # what the next step asks for
+    np.testing.assert_array_equal(incoming.existing_scratch("diff1_theta_initial"),
+                                  incoming.thb - F32(300.0))
+
+
+def test_a_move_gives_lightning_the_new_grounds_latitude_and_longitude(monkeypatch):
+    """The rebuilt driver holds them; carried from the old footprint they were
+    0 N 0 E on new ground, where WRF's split makes every flash cloud-to-ground."""
+    preparer, node, new_dc, initialized, outgoing, incoming = _preparer_fixture(monkeypatch)
+    for state, dc in ((outgoing, node.cfg), (incoming, new_dc)):
+        for slot, first in (("ltng_lat", 35.0), ("ltng_lon", -100.0)):
+            state.scratch((6, 6), slot)[...] = first + dc.i_parent_start + np.arange(6, dtype=F32)
+        state.scratch((6, 6), "ltng_cg_flashcount")
+    outgoing.existing_scratch("ltng_cg_flashcount")[...] = 3.0
+    preparer.capture_outgoing(node)
+    preparer(initialized, new_dc, SimpleNamespace())
+    for slot, first in (("ltng_lat", 35.0), ("ltng_lon", -100.0)):
+        np.testing.assert_array_equal(incoming.existing_scratch(slot)[0], first + 6 + np.arange(6, dtype=F32))
+    np.testing.assert_array_equal(incoming.existing_scratch("ltng_cg_flashcount")[0], [3, 3, 3, 3, 0, 0])
+
+
+@pytest.mark.parametrize("i_parent_start", [6, 14])
+def test_running_extremes_on_new_ground_start_beyond_any_value(monkeypatch, i_parent_start):
+    """output_diagnostics = 1 keeps the lowest and highest T2 of its window; the
+    stock package holds them in degrees Celsius until the window closes.
+    Started at 0 on new ground, T2MIN could not rise above 273 K there."""
+    preparer, node, new_dc, initialized, outgoing, incoming = _preparer_fixture(monkeypatch)
+    new_dc.i_parent_start = i_parent_start
+    initialized.static_fields = _statics_at(new_dc)
+    held = {"clwrf_t2clmin": 12.0, "clwrf_t2clmax": -4.0, "t2min": 285.0, "t2max": 290.0}
+    for slot, value in held.items():
+        outgoing.scratch((6, 6), slot)[...] = value
+        incoming.scratch((6, 6), slot)
+    monkeypatch.setattr(preparer, "_parent_land", lambda *args: {"fields": {}})
+    preparer.capture_outgoing(node)
+    preparer(initialized, new_dc, SimpleNamespace())
+    # The next step's update, as both kernels write it: x < lo, x > hi.
+    sampled = {"clwrf_t2clmin": 15.0, "clwrf_t2clmax": -9.0, "t2min": 288.0, "t2max": 288.0}
+    for slot, value in sampled.items():
+        fold = np.minimum if slot.endswith("min") else np.maximum
+        after = fold(incoming.existing_scratch(slot), F32(value))[0]
+        kept = 4 if i_parent_start == 6 else 0
+        np.testing.assert_array_equal(after[:kept], fold(F32(held[slot]), F32(value)))
+        np.testing.assert_array_equal(after[kept:], F32(value))
 
 
 def test_preparer_copies_trigger_and_shared_pbl_forcing_once(monkeypatch):

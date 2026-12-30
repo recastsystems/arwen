@@ -311,3 +311,20 @@ def test_a_named_scheme_takes_its_phase_mode_from_its_row():
     assert kf_has_rain_for_microphysics(TEMPO.mp_id) is True
     with pytest.raises(ValueError, match="no verified phase-output contract"):
         kf_phase_mode_for_microphysics(901)
+
+
+
+@pytest.mark.parametrize("cumulus", [1, 3, 10])
+def test_madwrf_takes_ice_and_snow_of_the_convection_and_its_rain_as_cloud_water(cumulus):
+    """Red before: `gpuwm domain` writes mp 96 at 12 km with Grell-Freitas, and the run stopped while it was built."""
+    from gpuwm.core.kf import (KFPhaseMode, kf_has_rain_for_microphysics, kf_old_species_for_microphysics,
+                               kf_phase_mode_for_microphysics)
+    from gpuwm.core.physics import _cumulus_optional_tendency_components
+
+    # WRF's madwrf_mp package is qv, qc, qi and qs: the older Kain-Fritsch's row says the same.
+    old = kf_old_species_for_microphysics(96)
+    assert (old.f_qi, old.f_qs, old.f_qr) == (True, True, False)
+    assert kf_phase_mode_for_microphysics(96) == KFPhaseMode.SEPARATE_ICE_SNOW
+    assert kf_has_rain_for_microphysics(96) is False and kf_has_rain_for_microphysics(8) is True
+    held = _cumulus_optional_tendency_components(run_config_fake(cu_physics=cumulus, mp_physics=96))
+    assert {"rqi", "rqs"} <= set(held)

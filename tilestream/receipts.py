@@ -41,8 +41,8 @@ The dry-mass measure is a 2-D integral: ``sum(mu / msft**2)`` over (ny, nx).
 The largest domain the planner will build -- 5476^2 x 49 against a 44 GiB
 pinned host ceiling -- puts 30.0 M columns, 240 MB of FP64, on the GPU for
 that reduction.  2-D always fits.  A receipt that IS 3-D does not get this
-escape, which is why ``cfg.tke_budget`` is refused below rather than
-reimplemented.
+escape: ``cfg.tke_budget`` is summed in whole numbers inside the step
+instead, each window its own cells, so that no cut and no order moves a bit.
 
 WHAT THE FOLD ACTUALLY COSTS, MEASURED
 --------------------------------------
@@ -80,29 +80,11 @@ different answer at a different N.  Nothing about the transport moves.
 physically irrelevant and diagnostically fine.  It is the bit-exactness claim
 it destroys, and that claim is the only reason anyone trusts this mode.
 
-THREE RECEIPTS THIS MODULE REFUSES INSTEAD OF PRODUCING
+TWO RECEIPTS THIS MODULE REFUSES INSTEAD OF PRODUCING
 -------------------------------------------------------
 Refusal is a design choice here, and the alternative is not "produce nothing"
 -- it is "produce a plausible wrong number", which is what the code does
 today.  Each refusal names what a caller would have to build.
-
-``cfg.tke_budget`` (``gpuwm.core.tke_budget``)
-    A 3-D VOLUME integral accumulated by a device kernel INSIDE
-    ``dycore.step``, into ``state._scratch['tke_budget_acc']``.  Under
-    streaming that step runs on the TILE, so the accumulation lands on the
-    tile buffer; the slot is classified REBUILT (``gpuwm/io/restart.py``
-    ``REBUILT_SCRATCH_PREFIXES``), so it is not a carrier and is neither
-    gathered nor scattered.  MEASURED, 24 steps, 16 tiles, 2 buffers: the
-    domain state's ``drain`` returns ``None`` (it never stepped), each buffer
-    holds 192 accumulated steps rather than 24, and summing the two buffers
-    gives 0.311x the resident volume integral on every physical term --
-    because a buffer's reduction covers its GATHERED window, halo included,
-    at a redundancy of 2.5, divided by 8x the step count.  ``transport`` is
-    worse than scaled: -1.9e+06 times the resident value, sign flipped,
-    because a tile's window edges carry an advective flux divergence that
-    telescopes away only over the whole domain.  Making this right needs an
-    interior mask inside the accumulate kernel plus a domain-level
-    accumulator the tiles reduce into -- a kernel change, not a wrapper.
 
 ``mass_flux_observer`` / ``mass_flux_accumulator``
     The telescoped lateral flux, sampled per acoustic substep from the
@@ -285,33 +267,23 @@ def mass_budget_terms(streamed, cfg) -> dict[str, float]:
             "specified_zone_mass_reset": 0.0}
 
 
-def tke_budget(streamed, cfg):
-    """Refuse the km_opt=2 volume budget, with the reason and the fix.
+def tke_budget(store, cfg):
+    """The km_opt=2 budget of a domain in tiles or over cards, from its store: ``gpuwm.core.tke_budget.drain``'s answer.
 
-    Today's failure mode is worse than an exception and that is why this
-    exists: ``tke_budget.drain(state, cfg)`` on a streamed domain returns
-    ``None``, which is the same answer it gives when the budget is switched
-    off and when no step has been taken yet.  A caller cannot tell "this
-    configuration does not accumulate" from "this configuration accumulated
-    somewhere you are not looking".
-    """
+    None where the budget is off or no step was taken.  The run must be drained (``TiledRun.drain``), which adds the
+    parts of all windows up in the store.  A store that was made without the sums is refused: the windows then sum on
+    their buffers and nobody keeps the total."""
     from gpuwm.core import tke_budget as _tke
 
     if not _tke.enabled(cfg):
         return None
-    raise ReceiptRefused(
-        "cfg.tke_budget=1 is a 3-D volume integral accumulated inside "
-        "dycore.step, so under streaming it accumulates on the TILE BUFFER "
-        "and its scratch slots are classified REBUILT -- neither gathered "
-        "nor scattered, never in the store.  MEASURED at 256x192x49, 24 "
-        "steps, 16 tiles, 2 buffers: the domain state drains None, each "
-        "buffer holds 192 steps instead of 24, and summing the buffers "
-        "gives 0.311x the resident volume integral on every physical term "
-        "(gathered windows at redundancy 2.5 over 8x the step count) with "
-        "'transport' off by -1.9e+06x and sign-flipped.  Making it right "
-        "needs an interior mask inside the tke_budget_accumulate kernel and "
-        "a domain-level accumulator the tiles reduce into, in a fixed order "
-        "-- a kernel change, not a wrapper, and not attempted here.")
+    held = store_arrays(store) if store is not None else {}
+    words, steps = held.get("scratch/tke_budget_sums"), held.get("scratch/tke_budget_steps")
+    if words is None or steps is None:
+        raise ReceiptRefused(
+            "this store holds no sums of the TKE budget (scratch/tke_budget_sums): make them on the domain with "
+            "gpuwm.core.tke_budget.initialize(state, cfg) before the store is made, as every forecast does.")
+    return _tke.report(words, steps)
 
 
 def receipt_provenance(mode: str) -> dict[str, str]:

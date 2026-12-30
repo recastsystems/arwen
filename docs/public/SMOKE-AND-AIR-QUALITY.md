@@ -80,10 +80,11 @@ gpuwm fetch-geog --datasets chem-dust
 ```
 
 `gocart_lite` and `gocart_simple` add the sulfur rows (SO2 to sulfate,
-WRF-Chem's simple GOCART chemistry). They need background OH, H2O2 and NO3
-from the CAMS forecast (`chem_sources = "cams-oxidants"`, which needs the
-Atmosphere Data Store key below); without them the configuration is
-refused.
+WRF-Chem's simple GOCART chemistry). They need background OH, H2O2 and NO3,
+and gpuwm ships no species rows that hold those three yet. Both sets are
+therefore refused before anything is downloaded, with
+`chem_sources = "cams-oxidants"` too. Use `gocart_primary`, which is the
+same family without sulfur.
 
 ### City and industry emissions (EDGAR)
 
@@ -198,12 +199,23 @@ gpuwm render --products smoke_near_surface,pm25_near_surface,aod_550 OUT/wrfout_
   mass to option 4 RRTMG or RRTMGP radiation, including clear-sky fluxes.
   See [chemistry radiation feedback](../chem-radiation-feedback.md) for
   spectral assumptions, bulk-smoke composition and event qualification.
+- `aer_ra_feedback = 1` runs together with `aer_opt`, as in WRF. With
+  `aer_opt = 2` or `3` a layer in which the chemistry has aerosol takes the
+  chemistry's optics alone and any other layer keeps the other aerosol's;
+  the optical depth of a column is then limited to 6 in each band. This
+  replaces and does not add: a layer with a trace of smoke or dust loses
+  its background aerosol, so thin dust can brighten the ground (by up to
+  11 W m-2 in clear air in one 3 h run on the High Plains). With
+  `aer_opt = 1` the shortwave takes the climatology alone, and only the
+  longwave has the chemistry's aerosol. Where `aer_opt` writes `AOD5502D`,
+  the file has that column and not the chemistry's.
 - City emissions are an annual mean: no weekday, hour or season is in
   them, and EDGAR's fields here are SO2, black carbon and organic carbon
   only.
 - MYNN's own chem mixing (`mynn_chem_vertmx`) is refused; species mix
   through WRF-Chem's `vertmx` with any boundary-layer scheme.
-- Tile streaming is refused for chem runs.
+- In tiles, smoke and dust run; what does not is listed in
+  [TILES.md](TILES.md).
 
 Every refusal names what would go wrong, and the configuration is checked
 before anything is downloaded.

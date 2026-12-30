@@ -33,6 +33,7 @@ from gpuwm.core.nssl2_contract import (
     DEFAULT_RESTART_FIELDS,
     NSSL2Mode,
     pinned_zero_fields,
+    two_moment_hail_density,
     require_ported_nssl2_mode,
     resolve_nssl2_mode_for_config,
 )
@@ -117,6 +118,7 @@ class NSSL2RuntimeFields:
     # Optional per-invocation NUCOND kernel with the standard launch ABI.
     nucond_kernel: object = None
     prepared_gs: object = None
+    storm_window: object = None
 
 
 def _require_callback(name: str, value):
@@ -301,7 +303,8 @@ def _prepare_fast(state, shape, temperature, dz, prepared_gs=None):
     rho = state.scratch(shape, "mp_rho")
     pii = state.scratch(shape, "mp_pii")
     pressure_args = ()
-    if cp.cuda.Device().compute_capability == "120":
+    # The prepared ice entry always takes the inline pressure arguments.
+    if prepared_gs is not None or cp.cuda.Device().compute_capability == "120":
         pressure_args = (state.p, DTYPE(c.P0), DTYPE(c.RCP))
     else:
         cp.divide(state.p, DTYPE(c.P0), out=pii)
@@ -438,6 +441,7 @@ def apply_nssl2_production(
             f"to {mode!r}")
     if binding is not None and getattr(binding, "nssl_cccn", 0.5e9) != cfg.nssl_cccn:
         raise NSSL2ProductionConfigurationError("NSSL production binding nssl_cccn differs from RunConfig")
+    from gpuwm.core.nssl2_contract import snow_number_wrf470
     from gpuwm.core.nssl2_shape import resolved_shapes
     shapes = resolved_shapes(cfg.nssl_alphah, cfg.nssl_alphahl, cfg.nssl_icdx, cfg.nssl_icdxhl)
     if binding is not None and getattr(binding, "shapes", (0.0, 1.0)) != shapes:
@@ -460,15 +464,14 @@ def apply_nssl2_production(
         raise NSSL2ProductionConfigurationError(
             "NSSL REFL_10CM stash was not consumed before the due call")
 
-    from gpuwm.core import nssl2_fast
+    from gpuwm.core import nssl2_fast, nssl2_storm
     fast_prep = (binding is not None and not validate_values
                  and hasattr(state.p, "__cuda_array_interface__")
                  and nssl2_fast.enabled())
+    diagnostic = (fast_prep and not mode.predicted_ccn and two_moment_hail_density(mode)
+                  and 49 <= shape[0] <= 128 and cfg.nssl_cccn == 0.5e9
+                  and nssl2_fast.diagnostic_ccn_enabled())
     if fast_prep:
-        # Gather and fallout only read temperature. Radar
-        # still gets a separate, refreshed post-condensation temperature.
-        temperature = (state.scratch(shape, "refl_t") if output_due
-                       else binding.fused_gs.temperature_k)
         # The final reader of layer depth is GS. Its prepared form writes
         # the complete supersaturation snapshot after each cell is done.
         # Both kernels run in order on the step's stream. Keep the
@@ -477,16 +480,21 @@ def apply_nssl2_production(
               else state.scratch(shape, "mp_dz8w"))
         # On ordinary calls gather copies qv unchanged and fallout
         # reads t0 without writing it. Preserve the separate GS prepass
-        # for initialization, KF tendencies and radar's own t0 buffer.
+        # for initialization, KF tendencies and other radar paths.
         from gpuwm.core.nssl2_fused_gs import NSSL2FusedGS
         prepared = None
-        if (not output_due and int(driver.microphysics_updates) > 0
+        if (int(driver.microphysics_updates) > 0
                 and not cfg.cu_physics and shapes == (0.0, 1.0)
-                and dz is binding.nucond_scratch and mode.predicted_ccn
+                and dz is binding.nucond_scratch and (mode.predicted_ccn or diagnostic)
                 and hooks.nucond_qvexcess is hooks._ss_consumer
                 and type(fused_gs) is NSSL2FusedGS and fused_gs is binding.fused_gs
-                and cp.cuda.Device().compute_capability == "120"):
+                and ((not output_due and cp.cuda.Device().compute_capability == "120")
+                     or (output_due and radiation_due and nssl2_storm.eligible(state, cfg, mode)))):
             prepared = binding.fused_gs
+        # Fallout only reads temperature. The prepared path fills the GS
+        # temperature and ice target together from the original vapour.
+        temperature = (state.scratch(shape, "refl_t") if output_due and prepared is None
+                       else binding.fused_gs.temperature_k)
         fields = _prepare_fast(state, shape, temperature, dz, prepared)
     else:
         fields = _prepare_fields(state, shape)
@@ -507,7 +515,7 @@ def apply_nssl2_production(
     def wrap_stage(callback, *, publishes_temperature: bool = False):
         def wrapped(workspace):
             callback(workspace, fields)
-            if publishes_temperature:
+            if publishes_temperature and not nssl2_storm.published(scatter, reflectivity):
                 temperature[...] = fields.theta * fields.pii
         return wrapped
 
@@ -525,8 +533,19 @@ def apply_nssl2_production(
     # Radar must see the completed workspace before scatter. On ordinary
     # calls, NUCOND can publish both Registry fields and micron radii.
     scatter = nssl2_fast.scatter_microns
-    if (combine and not output_due and hooks.nucond_qvexcess is not None
-            and mode.predicted_ccn and cfg.nssl_cccn == 0.5e9
+    if (combine and output_due and fields.prepared_gs is not None
+            and nssl2_fast.distinct_buffers(
+                reflectivity, fields.rho, fields.theta, fields.pressure, fields.pii,
+                fields.w, fields.dz, bound_workspace.state, *registry.as_tuple(),
+                state.effc, state.effi, state.effs)):
+        from gpuwm.core.nssl2_window import active_columns
+        window = active_columns(state, cfg)
+        scatter = nssl2_storm.RadarScatter(
+            bound_workspace, registry.as_tuple(), (state.effc, state.effi, state.effs),
+            reflectivity, window=window)
+        fields = replace(fields, nucond_kernel=scatter.launch, storm_window=window)
+    elif (combine and not output_due and hooks.nucond_qvexcess is not None
+            and (mode.predicted_ccn or diagnostic) and cfg.nssl_cccn == 0.5e9
             and cp.cuda.Device().compute_capability == "120"):
         scatter = nssl2_fast.NucondScatter(
             bound_workspace, registry.as_tuple(), (state.effc, state.effi, state.effs))
@@ -560,7 +579,7 @@ def apply_nssl2_production(
         re_snow_m=(state.effs if radiation_due else None),
         validate_values=validate_values,
         mode=mode,
-        nssl_cccn=cfg.nssl_cccn, shapes=shapes,
+        nssl_cccn=cfg.nssl_cccn, shapes=shapes, snow_number_wrf470=snow_number_wrf470(cfg, "start"),
         **raw_rates,
     )
     if combine:

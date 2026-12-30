@@ -28,7 +28,7 @@ where WRF writes zeros. HAILCAST remains available with other
 moist schemes and reads their available hydrometeor categories. A missing
 hydrometeor category supplies zero concentration.
 
-HAILCAST has two stone models, chosen per domain with `hailcast_version`:
+HAILCAST has three stone models, chosen per domain with `hailcast_version`:
 
 - `wrf_39_noaa` (the default) is the HAILCAST in NOAA's operational HRRR v4
   (NOAA-EMC/HRRR v4.1.21, WRF 3.9 based), the field HRRR posts as surface hail.
@@ -37,9 +37,15 @@ HAILCAST has two stone models, chosen per domain with `hailcast_version`:
   updraft columns from 3 km HRRR-configuration forecasts it lands a stone in
   8% of columns and 1 inch or more in 0.8%; `wrf_39_noaa` lands a stone in
   99% and 1 inch or more in 4.9%.
+- `wrf_481` is WRF v4.8.1's: `wrf_461` with a parcel's cloud water freezing
+  evenly over the 7 K below 242 K. The two others divide by 5 there, so their
+  liquid share is negative in the last 2 K. In a two-hour 3 km storm case the
+  largest stone was larger than with `wrf_461` in 312 and smaller in 74 of the
+  713 cells with hail, by 0.3 mm in the median and 23 mm at most; nothing else
+  in the forecast changed.
 
 Each GPU stone model matches its own Fortran on real storm columns
-(tests/data/oracles/hailcast). Both contain WRF's five-embryo growth,
+(tests/data/oracles/hailcast). All contain WRF's five-embryo growth,
 fall-speed, wet/dry growth, melting and shedding integrations, and share the
 rules below. A column becomes eligible after an updraft
 of at least 10 m/s has persisted in its three-by-three neighborhood for more

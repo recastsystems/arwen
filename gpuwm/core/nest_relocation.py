@@ -90,7 +90,7 @@ import json
 import logging
 import math
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 
 import numpy as np
 
@@ -263,6 +263,12 @@ RECORD_JSON_KEYS = (
     "child_state_sha256_before", "child_state_sha256_after",
     "donor_alignment", "predecessor_sha256")
 
+#: A key a record carries only when it was written with it: how the state
+#: digests beside it were taken.  A record without it was written before the
+#: card took them, by :func:`gpuwm.ensemble.state_sha.live_state_sha256`, and
+#: must read back to the bytes (and the sha256) it had then.
+RECORD_OPTIONAL_JSON_KEYS = ("state_digest_method",)
+
 #: The keys of :meth:`RelocationSegment.to_json`.
 SEGMENT_JSON_KEYS = ("contract", "base_identity_sha256", "segment_id",
                      "generation", "records")
@@ -295,6 +301,9 @@ class RelocationRecord:
     child_state_sha256_after: str | None = None
     donor_alignment: dict | None = None
     predecessor_sha256: str | None = None
+    #: The reduction behind the three state digests; ``None`` for the one
+    #: that had no name (:data:`RECORD_OPTIONAL_JSON_KEYS`).
+    state_digest_method: str | None = None
 
     @property
     def overlap_fraction(self) -> float:
@@ -322,6 +331,8 @@ class RelocationRecord:
             "child_state_sha256_after": self.child_state_sha256_after,
             "donor_alignment": self.donor_alignment,
             "predecessor_sha256": self.predecessor_sha256,
+            **({} if self.state_digest_method is None else
+               {"state_digest_method": self.state_digest_method}),
         }
 
     @classmethod
@@ -332,7 +343,10 @@ class RelocationRecord:
         record must re-serialize to the bytes it was read from, which is
         what makes ``segment_id`` and the fingerprint chain reproducible.
         """
-        _exactly(payload, RECORD_JSON_KEYS, "a relocation record")
+        _exactly(payload, RECORD_JSON_KEYS + tuple(
+            key for key in RECORD_OPTIONAL_JSON_KEYS
+            if isinstance(payload, dict) and key in payload),
+            "a relocation record")
         contract = payload["contract"]
         if contract != RELOCATION_CONTRACT:
             raise RelocationRefusal(
@@ -358,7 +372,8 @@ class RelocationRecord:
             child_state_sha256_before=payload["child_state_sha256_before"],
             child_state_sha256_after=payload["child_state_sha256_after"],
             donor_alignment=payload["donor_alignment"],
-            predecessor_sha256=payload["predecessor_sha256"])
+            predecessor_sha256=payload["predecessor_sha256"],
+            state_digest_method=payload.get("state_digest_method"))
         if record.to_json() != dict(payload):
             raise RelocationRefusal(
                 "a relocation record does not re-serialize to the bytes it "
@@ -903,6 +918,94 @@ def transplant_overlap(*, source_state, target_state, plan: RelocationPlan,
     }
 
 
+def tracker_planes_of(node, *, echo_watchers=frozenset()) -> dict:
+    """Host copies of the planes a storm tracker nested on ``node`` reads.
+
+    The tracker's window is "the most since I last looked", and its echo
+    plane is stashed only at history times; both are named scratch, which no
+    checkpoint attribute carries, so a rebuilt grid had neither.  A nest
+    following rotation inside a moving nest then stopped the forecast at the
+    outer nest's first move: "the parent state carries no
+    'uh_follow_window.d03' plane".
+
+    The echo volume is copied only where something nested on ``node`` reads
+    it: a nest whose ``follow`` or ``retire`` table says so, one in
+    ``echo_watchers`` (the whole-run follower, whose tracker is not on its
+    domain), or a nest still to be born, which is not in the tree and whose
+    parent ``echo_watchers`` names as ``("inside", grid id)``.
+    """
+    from gpuwm.core.signal_looks import FILE_ECHO_SLOT
+    from gpuwm.core.storm_tracking import (REFLECTIVITY_SLOT,
+                                           STASH_BACKED_FIELDS)
+    from gpuwm.core.streaming import STREAMED_SCRATCH_ATTR, domain_scratch
+    from gpuwm.core.uh_diag import is_tracker_window_slot
+
+    state = node.state
+    names = set(getattr(state, "_scratch", None) or ())
+    names.update(getattr(state, STREAMED_SCRATCH_ATTR, None) or ())
+    slots = sorted(name for name in names if is_tracker_window_slot(name) or name == FILE_ECHO_SLOT)
+    watchers = frozenset(echo_watchers)
+
+    def reads_echo(child) -> bool:
+        tracker = getattr(getattr(child.cfg, "follow", None), "tracker", None)
+        retire = getattr(child.cfg, "retire", None)
+        return (int(child.cfg.grid_id) in watchers
+                or getattr(tracker, "field", None) in STASH_BACKED_FIELDS
+                or getattr(retire, "trigger", None) == "reflectivity")
+
+    if REFLECTIVITY_SLOT in names and (
+            ("inside", int(node.cfg.grid_id)) in watchers
+            or any(map(reads_echo, getattr(node, "children", None) or ()))):
+        slots.append(REFLECTIVITY_SLOT)
+    planes = {slot: domain_scratch(state, slot) for slot in slots}
+    return {slot: np.array(_host(value), copy=True)
+            for slot, value in planes.items() if value is not None}
+
+
+def carry_tracker_planes(node, planes: dict, plan) -> None:
+    """Put :func:`tracker_planes_of` on the rebuilt grid, moved with it.
+
+    The kept ground keeps its values; new ground has seen no rotation (0) and
+    no echo (the outgoing plane's own floor).  ``plan`` ``None`` -- a
+    checkpoint restore, whose file holds the values -- makes the windows only,
+    empty, so that the restore has somewhere to put them.  A store's planes
+    are fixed when it is built, so a store-held grid takes only those it has.
+    """
+    from gpuwm.core.signal_looks import FILE_ECHO_SLOT
+    from gpuwm.core.streamed_state import CanonicalStoreState
+    from gpuwm.core.streaming import live_scratch
+    from gpuwm.core.uh_diag import is_tracker_window_slot
+
+    state = node.state
+    if getattr(getattr(state, "_streamed_domain", None), "ranked", False):
+        return                  # its slabs are cut already
+    fixed = (isinstance(state, CanonicalStoreState)
+             or getattr(state, "_streamed_domain", None) is not None
+             or not hasattr(state, "scratch"))
+    for slot, value in planes.items():
+        window = is_tracker_window_slot(slot)
+        if plan is None and not window and slot != FILE_ECHO_SLOT:
+            continue
+        targets = live_scratch(state, slot)
+        if not targets:
+            if fixed:
+                continue
+            targets = (state.scratch(value.shape, slot),)
+        moved = np.full_like(value, 0.0 if window or not value.size
+                             else np.nanmin(value))
+        kept = None if plan is None else plan.window(value.shape)
+        if kept is not None:
+            (dst_j, src_j), (dst_i, src_i) = kept
+            moved[..., dst_j, dst_i] = value[..., src_j, src_i]
+        for target in targets:
+            if hasattr(target, "__cuda_array_interface__"):
+                import cupy as cp
+
+                target[...] = cp.asarray(moved)
+            else:
+                target[...] = moved
+
+
 def note_carried_rim(node, plan: RelocationPlan) -> None:
     """Record how far the cells of ``node``'s last step have been carried.
 
@@ -1044,8 +1147,11 @@ def donor_alignment_check(*, source_state, target_state,
     (:func:`gpuwm.state_serialization_contract.retain_feedback_setup`), so
     that is what is compared for those fields.
     """
+    from gpuwm.core.card_compare import comparable, window_mismatches
+
     own_base = getattr(source_state, "_setup_feedback_base", None) or {}
     fields: dict[str, object] = {}
+    on_card: list[tuple[str, tuple]] = []
     for name in _DONOR_ALIGNMENT_FIELDS:
         source = own_base.get(name)
         if source is None:
@@ -1053,8 +1159,11 @@ def donor_alignment_check(*, source_state, target_state,
         target = getattr(target_state, name, None)
         if source is None or target is None:
             continue
-        source_host = _host(source)
-        target_host = _host(target)
+        # Both children on the card: counted there, all fields in one launch
+        # below.  A host-staged child's fields are compared where they are.
+        card = comparable(source, target)
+        source_host = source if card else _host(source)
+        target_host = target if card else _host(target)
         if source_host.ndim < 2:
             # A horizontally uniform base (idealized, terrain_opt off) has
             # nothing to align; recording that is more useful than a skip.
@@ -1080,12 +1189,18 @@ def donor_alignment_check(*, source_state, target_state,
                 continue
         (dst_j, src_j), (dst_i, src_i) = window
         actual = target_host[..., dst_j, dst_i]
-        expected = source_host[..., src_j, src_i]
         fields[name] = {
             "horizontally_uniform": False,
-            "bit_mismatches": _bit_mismatches(actual, expected),
+            "bit_mismatches": (None if card else _bit_mismatches(
+                actual, source_host[..., src_j, src_i])),
             "compared_cells": int(actual.size),
         }
+        if card:
+            on_card.append((name, (source, target, (src_j, src_i),
+                                   (dst_j, dst_i))))
+    for (name, _pair), count in zip(on_card, window_mismatches(
+            pair for _name, pair in on_card)):
+        fields[name]["bit_mismatches"] = count
     compared = [item for item in fields.values()
                 if item.get("compared_cells", 0) > 0]
     return {
@@ -1198,6 +1313,8 @@ def release_state_arrays(state) -> dict[str, object]:
     owned_device_arrays = 0
     device_views = 0
     host_arrays = 0
+    from gpuwm.core import settled
+    settled.let_go(state)
     for name, value in list(vars(state).items()):
         if hasattr(value, "__cuda_array_interface__"):
             if getattr(value, "base", None) is None:
@@ -1263,13 +1380,44 @@ def release_state_arrays(state) -> dict[str, object]:
     }
 
 
-def _owned_device_bytes(obj) -> int:
-    """Device bytes ``obj``'s own attributes hold outright (views cost nothing)."""
-    total = 0
-    for value in vars(obj).values():
-        if (hasattr(value, "__cuda_array_interface__")
-                and getattr(value, "base", None) is None):
-            total += int(value.nbytes)
+def _place(array):
+    """Where a card array's bytes begin; two arrays there are one."""
+    return array.__cuda_array_interface__.get("data", (id(array),))[0]
+
+
+def _owned_device_bytes(obj, seen: set | None = None, plane: tuple | None = None) -> int:
+    """Device bytes ``obj``'s own attributes hold outright (views cost nothing).
+
+    With ``seen``, the pointers counted so far, the arrays inside its
+    dictionaries, sequences and dataclasses count too, each one once, when
+    their last two dimensions are the nest's ``plane`` (one more where
+    staggered): the lookup tables kept beside them serve every nest.
+    """
+    total, held = 0, [(value, True) for value in vars(obj).values()]
+    while held:
+        value, direct = held.pop()
+        if hasattr(value, "__cuda_array_interface__"):
+            if getattr(value, "base", None) is None:
+                if seen is not None:
+                    pointer = _place(value)
+                    if pointer in seen:
+                        continue
+                    seen.add(pointer)
+                    if not direct and not (len(value.shape) > 1 and all(
+                            0 <= int(n) - int(m) <= 1 for n, m in zip(value.shape[-2:], plane))):
+                        continue
+                total += int(value.nbytes)
+        elif seen is not None and id(value) not in seen:
+            if isinstance(value, dict):
+                more = value.values()
+            elif isinstance(value, (list, tuple)):
+                more = value
+            elif is_dataclass(value) and not isinstance(value, type) and hasattr(value, "__dict__"):
+                more = vars(value).values()
+            else:
+                continue
+            seen.add(id(value))
+            held.extend((inner, False) for inner in more)
     return total
 
 
@@ -1281,7 +1429,7 @@ SECOND_COPY_FACTOR = 1.5
 SECOND_COPY_HEADROOM_BYTES = 256 * 2**20
 
 
-def choose_staging(state, *, free_bytes: int | None = None) -> tuple[str, dict]:
+def choose_staging(state, *, free_bytes: int | None = None, copies: int = 1) -> tuple[str, dict]:
     """``"device"`` when the card holds a second copy of the child, else ``"host"``.
 
     Host staging copies the child's state to host memory and back at every
@@ -1289,20 +1437,35 @@ def choose_staging(state, *, free_bytes: int | None = None) -> tuple[str, dict]:
     for both copies paid that round trip for nothing.  The second copy is
     priced from the arrays the outgoing child holds (state, chemistry and
     physics driver), against the card's free bytes plus what the memory pool
-    already holds free.
+    already holds free.  A run held to a memory limit has what is left of
+    that limit, however much the card has free: without it a nest under an
+    8.5 GB limit on a 24 GB card took the second copy and ran out of memory.
+    ``copies`` is how many copies beside the child's own the caller holds
+    at one time.
     """
     own = _owned_device_bytes(state)
+    # The driver keeps its fields, tendencies and cumulus rates in
+    # dictionaries and dataclasses; left out, a nest with a cumulus scheme
+    # was priced at three quarters of what its second copy takes.
+    pressure = getattr(state, "p", None)
+    plane = tuple(getattr(pressure, "shape", ()))[-2:] or (0, 0)
+    seen = {_place(value) for value in vars(state).values()
+            if hasattr(value, "__cuda_array_interface__")}
     for part in ("chem", "physics"):
         holder = getattr(state, part, None)
         if holder is not None and hasattr(holder, "__dict__"):
-            own += _owned_device_bytes(holder)
-    need = int(own * SECOND_COPY_FACTOR) + SECOND_COPY_HEADROOM_BYTES
+            own += _owned_device_bytes(holder, seen, plane)
+    need = int(own * SECOND_COPY_FACTOR) * int(copies) + SECOND_COPY_HEADROOM_BYTES
     if free_bytes is None:
         try:
             import cupy as cp
 
             free, _total = cp.cuda.runtime.memGetInfo()
-            free_bytes = int(free) + int(cp.get_default_memory_pool().free_bytes())
+            pool = cp.get_default_memory_pool()
+            limit = int(pool.get_limit())
+            if limit:
+                free = max(0, min(int(free), limit - int(pool.total_bytes())))
+            free_bytes = int(free) + int(pool.free_bytes())
         except Exception as error:  # no card to ask: the road that needs none
             return "host", {"chosen": "host", "second_copy_bytes": need,
                             "why": f"free memory not readable ({type(error).__name__})"}
@@ -1480,7 +1643,8 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
                    static_provenance: str | None = None,
                    reground_descendant=None,
                    earth_fixed_descendants=frozenset(),
-                   reconstruction=None, restoring_checkpoint: bool = False
+                   reconstruction=None, restoring_checkpoint: bool = False,
+                   echo_watchers=frozenset()
                    ) -> dict[str, object]:
     """Move a live child domain to a new placement, in place on the node.
 
@@ -1594,10 +1758,9 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         initializer = parent_only_init
         if static_provenance is None:
             static_provenance = PARENT_INTERPOLATED_STATICS_FALLBACK
-    if state_digest is None:
-        from gpuwm.ensemble.state_sha import live_state_sha256
-        state_digest = (live_state_sha256 if reconstruction is None
-                        else reconstruction.state_digest)
+    # Named on the receipt and the record only where it is not the reduction
+    # every earlier receipt was written with.
+    digest_method = None
 
     if staging not in ("device", "host", "auto"):
         raise RelocationRefusal(
@@ -1683,6 +1846,13 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
             "recorded fact of every move, never a silent property "
             "(2026-08-06 statics-on-move requirement)")
 
+    if state_digest is None and reconstruction is not None:
+        state_digest = reconstruction.state_digest
+    elif state_digest is None:
+        from gpuwm.core.state_tree_digest import METHOD, digest_for
+
+        state_digest, method = digest_for(parent_node.state, child_node.state)
+        digest_method = method if method == METHOD else None
     parent_sha_before = state_digest(parent_node.state)
     child_sha_before = state_digest(child_node.state)
 
@@ -1698,6 +1868,7 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
     from gpuwm.ensemble.runtime_context import (current_member_reconstruction_owner,
                                                 bind_reconstructed_member_node)
     member_pattern_owner = current_member_reconstruction_owner(child_node.state)
+    tracker_planes = tracker_planes_of(child_node, echo_watchers=echo_watchers)
     used_steady = _device_used_bytes()
     if staging == "host":
         # The off-parent refusal, evaluated while the outgoing child is
@@ -1800,6 +1971,9 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         post_receipt = post_transplant(
             source_state=source_state, target_state=initialized.state,
             plan=plan)
+    if not restoring_checkpoint and getattr(new_dc.run, "chem_sets", ""):
+        from gpuwm.core.chem_convective import follow_moved_rain
+        follow_moved_rain(initialized.state)
     if probe is not None:
         probe["after_post_transplant"] = overlap_prognostic_mismatches(
             source_state, initialized.state, plan)
@@ -1876,6 +2050,9 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         # parent's precipitation totals (gpuwm.core.nest_rain_relocation).
         remember()
     coupler_receipt = child_node.coupler.relocate()
+    # Before the commit, which cuts a store-held grid's slabs from its store.
+    carry_tracker_planes(child_node, tracker_planes,
+                         None if restoring_checkpoint else plan)
     if reconstruction is not None:
         reconstruction.commit(child_node)
     bind_reconstructed_member_node(child_node, previous_owner=member_pattern_owner)
@@ -1954,9 +2131,13 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
             descendant_new = bool(dplan.disjoint and not restoring_checkpoint)
             reground = (getattr(reground_descendant, "restore_checkpoint", reground_descendant)
                         if restoring_checkpoint else reground_descendant)
+            tracker_planes = tracker_planes_of(node,
+                                               echo_watchers=echo_watchers)
             receipt = reground(
                 node=node, plan=dplan,
                 delta_parent_cells=(int(delta_i), int(delta_j)))
+            carry_tracker_planes(node, tracker_planes,
+                                 None if restoring_checkpoint else dplan)
             # The descendant's placement never changed, so its donor
             # tables are still valid -- but its parent's state OBJECT was
             # replaced above, so the coupler edge has to be re-seated.
@@ -1982,7 +2163,7 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         parent_state_sha256=parent_sha_before,
         child_state_sha256_before=child_sha_before,
         child_state_sha256_after=child_sha_after,
-        donor_alignment=alignment)
+        donor_alignment=alignment, state_digest_method=digest_method)
     segment = (base_segment(old_dc) if segment is None else segment)
     segment = segment.append(record)
     if auto_price is not None and staging == "device" and source_state is not None:
@@ -1991,6 +2172,9 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         # a cumulus adapter can hold each other, and only an explicit release
         # gives that workspace back.
         staging_receipt["released_after_move"] = release_state_arrays(source_state)
+    # A run from forcing files says here when the ground came out of a corridor
+    # it built itself, which it may do at this very move.
+    static_provenance = getattr(initializer, "static_provenance", None) or static_provenance
     return {
         "contract": RELOCATION_CONTRACT,
         "plan": plan.to_json(),
@@ -2028,6 +2212,8 @@ def relocate_child(child_node, *, i_parent_start: int, j_parent_start: int,
         "child_state_sha256_before": child_sha_before,
         "child_state_sha256_after": child_sha_after,
         "child_state_unchanged": child_sha_before == child_sha_after,
+        **({} if digest_method is None else
+           {"state_digest_method": digest_method}),
         "segment": segment.to_json(),
         # The live object, so a caller can chain the next move onto this
         # one; "segment" above is its JSON for the receipt.

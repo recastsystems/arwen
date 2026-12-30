@@ -684,7 +684,7 @@ class _ScriptedProcess:
             HEARTBEAT_SCHEMA, self.env["GPUWM_RUN_ID"],
             self.env["GPUWM_CONFIG_DIGEST"], heartbeat_pid,
             self.env["GPUWM_STARTED_AT_UTC"],
-            f"2026-07-16T00:00:{self._generation:02d}Z", status,
+            event.get("at", f"2026-07-16T00:00:{self._generation:02d}Z"), status,
             float(event.get("model_seconds", event.get("step", 0) * 60.0)),
             int(event.get("step", 0)), None,
             None if checkpoint is None else str(Path(checkpoint).resolve()),
@@ -1196,6 +1196,117 @@ def test_supervise_monitor_crash_resumes_in_fresh_process(monkeypatch,
     assert all("--restart" in process.command for process in processes)
 
 
+def test_recovery_takes_the_newer_checkpoint_when_the_named_one_was_retired(
+        monkeypatch, tmp_path):
+    """A worker that fails just after a checkpoint is recovered from it.
+
+    The writer keeps one set, so the set the last record names is gone by the
+    time the supervisor reads it; the newer whole one lies beside it.
+    """
+    from gpuwm.resume import retire_superseded_checkpoints
+    from gpuwm.supervisor import validate_manifest_checkpoint as read_whole
+
+    out = tmp_path / "out"
+    out.mkdir()
+
+    def written(hour):
+        path = out / f"gpuwmrst_d01_2026-07-16_{hour:02d}_00_00.npz"
+        with path.open("wb") as stream:
+            np.savez(stream, __gpuwm_restart_header__=np.frombuffer(
+                json.dumps({"grid_id": 1, "array_manifest": {}}).encode(),
+                dtype=np.uint8))
+        os.utime(path, (hour * 1000, hour * 1000))
+        return path
+
+    named, newer = written(1), written(2)
+    retire_superseded_checkpoints(out, keep=1)
+    assert not named.exists() and newer.exists()
+    config, _checkpoint, processes = _install_scripted_supervisor(
+        monkeypatch, tmp_path, [
+            [{"status": "integrating", "step": 2, "checkpoint": named},
+             {"exit": 7}],
+            [{"status": "integrating", "step": 3},
+             {"status": "complete", "step": 4, "exit": 0}],
+        ])
+    monkeypatch.setattr(supervisor, "validate_manifest_checkpoint", read_whole)
+    result = supervise_experiment(config, out, max_restarts=1, poll_seconds=0.05)
+    assert result.attempts == 2
+    command = processes[1].command
+    assert Path(command[command.index("--restart") + 1]) == newer.resolve()
+
+
+def _whole_restart(folder, hour, written):
+    folder.mkdir(exist_ok=True)
+    path = folder / f"gpuwmrst_d01_2026-07-16_{hour:02d}_00_00.npz"
+    with path.open("wb") as stream:
+        np.savez(stream, __gpuwm_restart_header__=np.frombuffer(
+            json.dumps({"grid_id": 1, "array_manifest": {}}).encode(), dtype=np.uint8))
+    os.utime(path, (written, written))
+    return path
+
+
+def test_recovery_never_goes_on_from_another_runs_checkpoint(tmp_path):
+    """Only a set this run wrote stands in for the one its record names."""
+    out, other = tmp_path / "out", tmp_path / "other"
+    out.mkdir()
+    # --restart named another run's file, and that run has retired it since.
+    _whole_restart(other, 4, 4000)
+    gone = other / "gpuwmrst_d01_2026-07-16_03_00_00.npz"
+    assert supervisor._surviving_checkpoint(gone, out) == gone
+    # An earlier run into the same folder left its 12 h set; this run's
+    # newest is torn, and its 2 h set (--keep-checkpoints 2) is whole.
+    _whole_restart(out, 12, 1000)
+    named = out / "gpuwmrst_d01_2026-07-16_01_00_00.npz"
+    torn = _whole_restart(out, 3, 3000)
+    torn.write_bytes(b"torn")
+    os.utime(torn, (3000, 3000))
+    assert supervisor._surviving_checkpoint(named, out) == named
+    second = _whole_restart(out, 2, 2000)
+    assert supervisor._surviving_checkpoint(named, out) == second
+    # An ensemble's record names a file in a member's folder below the run's.
+    member = _whole_restart(out / "m001", 2, 2000)
+    assert supervisor._surviving_checkpoint(member.with_name(named.name), out) == member
+
+
+def test_a_ctrl_c_waits_for_the_worker_to_finish_its_own_stop(monkeypatch, tmp_path):
+    """``gpuwm run`` stopped with Ctrl-C while the worker writes a checkpoint.
+
+    A real worker process: it gets the terminal's SIGINT too, and needs a
+    second for the file in flight.  It dies with this process, so leaving at
+    once lost that file.
+    """
+    written = tmp_path / "newest-checkpoint"
+    workers = []
+
+    class _Interrupted(subprocess.Popen):
+        polls = 0
+
+        def poll(self):
+            _Interrupted.polls += 1
+            if _Interrupted.polls == 1:
+                raise KeyboardInterrupt
+            return super().poll()
+
+    config, _checkpoint, _processes = _install_scripted_supervisor(
+        monkeypatch, tmp_path, [])
+
+    def popen(*_args, **_kwargs):
+        workers.append(_Interrupted([
+            sys.executable, "-c",
+            "import sys, time; time.sleep(1.0); open(sys.argv[1], 'w').close()",
+            str(written)]))
+        return workers[-1]
+
+    monkeypatch.setattr(supervisor.subprocess, "Popen", popen)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            supervise_experiment(config, tmp_path / "out", poll_seconds=0.05)
+        assert written.exists(), "gpuwm run left before its worker had stopped"
+    finally:
+        for worker in workers:
+            worker.wait()
+
+
 def test_supervise_monitor_crash_loop_hits_restart_cap(monkeypatch, tmp_path):
     config, checkpoint, processes = _install_scripted_supervisor(
         monkeypatch, tmp_path, [
@@ -1258,6 +1369,39 @@ def test_supervise_will_not_relaunch_a_restore_the_worker_refused(
 
     assert len(processes) == 1
     assert "tree restart is at 200 ticks" in str(caught.value)
+
+
+@pytest.mark.parametrize("capsule", [True, False])
+def test_supervise_does_not_fill_a_full_disk_again(monkeypatch, tmp_path, capsule):
+    """The worker's history file found no room: one attempt, and what to do.
+
+    Without a capsule (the disk has no room for that either) the supervisor's
+    own capsule write must not end the run in its place.
+    """
+    no_room = ("per-domain wrfout writer failed: [Errno 28] "
+               "No space left on device")
+    stopped = {"exit": 1}
+    if capsule:
+        stopped["capsule"] = {"type": "RuntimeError", "message": no_room,
+                              "phase": "integrating"}
+    config, checkpoint, processes = _install_scripted_supervisor(
+        monkeypatch, tmp_path,
+        [[{"status": "integrating", "step": 3}, dict(stopped)]] * 4,
+        real_capsule_reader=True)
+
+    def unwritable(path, **_kwargs):
+        raise OSError(28, "No space left on device", str(path))
+
+    monkeypatch.setattr(supervisor, "write_failure_capsule", unwritable)
+    out = tmp_path / "out"
+    with pytest.raises(SupervisorError, match="The disk is full") as caught:
+        supervise_experiment(config, out, restart=checkpoint,
+                             max_restarts=3, poll_seconds=0.05)
+    assert len(processes) == 1
+    message = str(caught.value)
+    assert "worker exited with status 1" in message
+    assert f"gpuwm resume {config} --outdir {out} --from {checkpoint}" in message
+    assert ("no failure capsule" in message) is not capsule
 
 
 def test_supervise_still_relaunches_a_crash_that_is_not_a_refused_restore(
@@ -2504,3 +2648,28 @@ def test_the_supervisor_prices_a_mynn_run_without_opening_the_card(monkeypatch):
 
     assert calls == []
     assert isinstance(priced, int) and priced > 0
+
+
+@pytest.mark.parametrize("what", ["link", "write"])
+def test_only_a_write_during_the_snapshot_of_an_input_ends_it(tmp_path, monkeypatch, what):
+    source, copy = tmp_path / "forcing.grib2", tmp_path / "copy"
+    payload = b"one exact forcing payload"
+    source.write_bytes(payload)
+    expected = hashlib.sha256(payload).hexdigest()
+    before, real = source.stat().st_ctime_ns, supervisor.os.fsync
+
+    def fsync(descriptor):
+        real(descriptor)
+        if what == "write":
+            source.write_bytes(payload + b"more")
+        while source.stat().st_ctime_ns == before:
+            os.link(source, tmp_path / "backup")
+            (tmp_path / "backup").unlink()
+    monkeypatch.setattr(supervisor.os, "fsync", fsync)
+    if what == "link":
+        supervisor._copy_verified_authority(source, copy, expected)
+        assert copy.read_bytes() == payload
+    else:
+        with pytest.raises(supervisor.SupervisorError, match="changed while it was snapshotted"):
+            supervisor._copy_verified_authority(source, copy, expected)
+        assert not copy.exists()

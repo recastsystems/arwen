@@ -1,6 +1,7 @@
 """Shape constants retain ABI, conditional signatures and generic source."""
 import pytest
-from gpuwm.core.kernel_shape import FUNCTIONS, shape_defines, specialize_source
+from gpuwm import numerics
+from gpuwm.core.kernel_shape import FUNCTIONS, GRID_AT_LAUNCH, mynn_tier, shape_defines, specialize_source
 from gpuwm.core.kernels import module_source
 
 
@@ -25,7 +26,7 @@ void advance_w_phi_msf(int nz,int ny,int nx) { return; }
 void advance_mu_th_msf(int nz,int ny,int nx) { return; }
 void advance_frame_phi_w_ring(int nz,int ny,int nx) { return; }
 '''
-    defs = shape_defines("acoustic", "advance_nested_phi_w", (44, 70, 120))
+    defs = tuple(zip(("GPUWM_SHAPE_NZ", "GPUWM_SHAPE_NY", "GPUWM_SHAPE_NX"), (44, 70, 120)))
     shaped = specialize_source("acoustic", source, defs)
     assert shaped.count("int gpuwm_runtime_nz") == 5
     assert shaped.count("constexpr int nz = 44;") == 4
@@ -57,5 +58,43 @@ def test_mynn_column_stride_past_int32_offsets_keeps_the_generic_kernel():
         assert shape_defines(name, func, (49, 1, 1232 * 1124)) == ()
     # The forecast's own MYNN launches stay specialized at the chunk width.
     assert shape_defines("mynn_pbl", "mynn_dmp_mf_columns", (49, 1, 98304)) != ()
-    # A whole-domain 3-D kernel keeps its shape at this size.
-    assert shape_defines("acoustic", "advance_w_phi_msf", (49, 1124, 1232)) != ()
+
+
+GRID = (("GPUWM_SHAPE_NZ", 49), ("GPUWM_SHAPE_NY", 466), ("GPUWM_SHAPE_NX", 584))
+
+
+def test_every_domain_size_asks_for_the_same_text(monkeypatch):
+    """A grid in the text compiles the unit again at the first start on every other domain size."""
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    for name, function in sorted(GRID_AT_LAUNCH):
+        assert function in FUNCTIONS[name]
+        assert shape_defines(name, function, (49, 466, 584)) == ()
+    launched = {mynn_tier("mynn_pbl", (("MYNN_GSD41", 1), ("MYNN_FAST_MATH", 1))
+                          + shape_defines("mynn_pbl", "mynn_dmp_mf_columns", (49, 1, columns)))
+                for columns in (34018, 136072)}
+    # The levels stay in the MYNN text; its columns come with the launch.
+    assert launched == {(("MYNN_GSD41", 1), ("MYNN_FAST_MATH", 1), ("GPUWM_SHAPE_NZ", 49),
+                         ("MYNN_RUNTIME_COLUMNS", 1))}
+
+
+def test_kernels_the_compiler_fuses_otherwise_keep_the_grid_in_the_text(monkeypatch):
+    """Without it one of two added products goes into the fused operation instead of the other (sm_89 and sm_90)."""
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    for function in ("advance_w_phi_msf", "advance_mu_th_msf", "advance_nested_phi_w"):
+        assert shape_defines("acoustic", function, (49, 466, 584)) == GRID
+    from gpuwm.core.advection import text_grid
+    grid = (49, 466, 584)
+    assert text_grid(open_x=True, spec=False, shape=grid) == grid       # the open eastern edge
+    assert text_grid(open_x=True, spec=True, shape=grid) == ()
+    assert text_grid(open_x=False, spec=False, shape=grid) == ()
+    assert shape_defines("advection", "flux_div_scalar", grid) == GRID
+
+
+def test_strict_mode_keeps_the_grid_in_the_text(monkeypatch):
+    """Strict promises the words of the texts it was proven with: 80 of 242 history arrays moved without the grid."""
+    monkeypatch.setattr(numerics, "_mode", "strict")
+    from gpuwm.core.advection import text_grid
+    assert text_grid(open_x=True, spec=True, shape=(49, 466, 584)) == (49, 466, 584)
+    for name in ("acoustic", "advection", "diagnostics", "lbc_state"):
+        for function in FUNCTIONS[name]:
+            assert shape_defines(name, function, (49, 466, 584)) == GRID

@@ -16,6 +16,7 @@ from functools import lru_cache
 import numpy as np
 
 from gpuwm.core import arwen_plus
+from gpuwm.core.settled import by_card
 
 PART = "ARWEN_PLUS_RK3_SLOW"
 
@@ -40,7 +41,7 @@ def mapped_deformation(device):
     return module.get_function("wrf_smag_deform_fast")
 
 
-def _bounded_coordinate_source():
+def _bounded_coordinate_source(unit="diff_opt1"):
     """Specialize only the four dry writes, retaining the sealed diffusion arithmetic.
 
     wrf_diff_opt1_value returns zero before touching an outer row. Its +/-1
@@ -48,8 +49,8 @@ def _bounded_coordinate_source():
     staggered field, and the V row can reach j=ny only in its staggered
     field. Neither uses this index helper for that staggered coordinate.
     """
-    from gpuwm.core import kernels
-    source = kernels.module_source("diff_opt1")
+    from gpuwm.core import wrf_later
+    source = wrf_later.source(unit)
     start = source.index('extern "C" __global__ void wrf_diff_opt1_horizontal(')
     value = source.index("__device__ __forceinline__ float wrf_diff_opt1_value(")
     end = source.index('extern "C" __global__ void wrf_diff_opt1_scalars_set(')
@@ -67,10 +68,10 @@ def _bounded_coordinate_source():
 
 
 @lru_cache(maxsize=16)
-def bounded_coordinate_kernel(device):
+def bounded_coordinate_kernel(device, unit="diff_opt1"):
     from gpuwm.core import kernels
     module = kernels.compile_diffusion_source(
-        _bounded_coordinate_source(), "bounded_coordinate", kernels.DIFFUSION_OPTIONS)
+        _bounded_coordinate_source(unit), "bounded_coordinate" + unit.removeprefix("diff_opt1"), kernels.DIFFUSION_OPTIONS)
     return module.get_function("wrf_diff_opt1_horizontal_set")
 
 
@@ -180,6 +181,7 @@ def _module():
     return mod
 
 
+@by_card()
 def get_kernel(name: str):
     return _module().get_function(name)
 

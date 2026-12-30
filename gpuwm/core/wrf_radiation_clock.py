@@ -44,8 +44,6 @@ F = np.float32
 __all__ = ["radiation_call_scalars", "wrf_calendar_scalars",
            "wrf_radiation_coszen"]
 
-_KERNEL = None
-
 
 def wrf_calendar_scalars(start_time: datetime, elapsed_seconds: float):
     """``(julian, xtime, gmt)`` as REAL(4), formed as WRF's frame forms them.
@@ -101,11 +99,9 @@ def radiation_call_scalars(start_time: datetime, elapsed_seconds: float,
 
 
 def _kernel():
-    global _KERNEL
-    if _KERNEL is None:
-        from gpuwm.core.kernels import load_module
-        _KERNEL = load_module("swint").get_function("swint_coszen_loc")
-    return _KERNEL
+    # load_module keeps the module, one for each card.
+    from gpuwm.core.kernels import load_module
+    return load_module("swint").get_function("swint_coszen_loc")
 
 
 def wrf_radiation_coszen(start_time: datetime, elapsed_seconds: float,

@@ -54,7 +54,7 @@ def test_prepared_factory_builds_matching_neutral_statics(monkeypatch, topo, gwd
     from tilestream import harness
 
     cfg = SimpleNamespace(topo_wind=topo, gwd_opt=gwd, ny=3, nx=4)
-    driver = SimpleNamespace(terrain_drag=_drag(topo, gwd))
+    driver = SimpleNamespace(terrain_drag=_drag(topo, gwd), landuse_dataset="MODIFIED_IGBP_MODIS_NOAH")
     observed = {}
 
     def build(tile_cfg, *_args, **kwargs):

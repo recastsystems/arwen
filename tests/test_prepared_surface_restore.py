@@ -78,7 +78,7 @@ def _cfg(sf_surface_physics: int = 2):
 
 
 def _static():
-    return {"SCT_DOM": SOIL_TYPE, "SOILTEMP": DEEP_SOIL}
+    return {"SCT_DOM": SOIL_TYPE, "TMN": DEEP_SOIL}
 
 
 def _solved_surface():
@@ -260,7 +260,7 @@ def test_native_projected_soil_setting_reaches_solved_surface_and_restore(declar
               for name, value in _native_met().fields.items()}
     met = SimpleNamespace(fields=fields)
     static = {"SCT_DOM": np.where((i + j) % 2, 3., 6.),
-              "SOILTEMP": 281. + ((i + j) % 3) * 2.}
+              "TMN": 281. + ((i + j) % 3) * 2.}
     baseline = resolve_prepared_noah_surface(met, _cfg(), static)
     solved = resolve_prepared_noah_surface(met, _cfg(), static, soil_mesh=mesh)
     changed = {name: not np.array_equal(solved.fields[name], baseline.fields[name])
@@ -301,3 +301,22 @@ def test_direct_native_physics_derivation_declares_the_same_mesh(monkeypatch, en
     assert seen[0].enabled is (enabled is not False)
     if mesh is not None:
         assert seen[0] is mesh
+
+
+@pytest.mark.parametrize("scheme, layers", [(2, 4), (3, 9), (4, 4)])
+def test_a_hrrr_start_holds_the_deep_temperature_at_its_own_height(scheme, layers):
+    """TMN of the start is the climate's deep temperature at the terrain, as on every other route.
+
+    The statics hold it twice: SOILTEMP at sea level, as geogrid writes it, and TMN lowered by 6.5 K a km.
+    """
+    from gpuwm.static.build import deep_soil_temperature_at_terrain
+
+    sea_level = np.full(SHAPE, 290.0)
+    terrain = np.full(SHAPE, 1600.0)
+    deep = deep_soil_temperature_at_terrain(sea_level, terrain, np.ones(SHAPE))
+    cfg = SimpleNamespace(sf_surface_physics=scheme, num_soil_layers=layers)
+    solved = resolve_prepared_noah_surface(
+        _native_met(), cfg, {"SCT_DOM": SOIL_TYPE, "SOILTEMP": sea_level, "TMN": deep})
+    land = np.asarray(solved.fields["LANDMASK"]) >= 0.5
+    assert land.any()
+    np.testing.assert_allclose(np.asarray(solved.fields["TMN"])[land], 290.0 - 10.4, atol=1e-4)

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 
@@ -197,7 +198,13 @@ def image(nz,device,exact):
                  '--fmad='+('false' if exact else 'true'),'--prec-div=true',
                  '--prec-sqrt=true','--split-compile=4']
         if exact:command+=['-DGPUWM_WRF_EXACT=1']
-        subprocess.run([*command,str(unit),'-o',str(temporary)],check=True)
+        try:
+            subprocess.run([*command,str(unit),'-o',str(temporary)],check=True)
+        except (OSError,subprocess.CalledProcessError) as error:
+            # An nvcc older than this card does not know its architecture; NVRTC comes with the package.
+            print(f'note: MYNN 4.7.1: {nvcc} does not build the kernels for {arch} ({error.__class__.__name__}); NVRTC does',
+                  file=sys.stderr,flush=True)
+            return _nvrtc_image(text,device,exact)
         temporary.replace(binary)
     # The filename binds the complete numerical source, math helpers,
     # vertical size, architecture and arithmetic mode.
@@ -209,8 +216,10 @@ def image(nz,device,exact):
             raise RuntimeError('MYNN source-bound image receipt does not match '+str(binary))
     elif binary==prebuilt:
         raise RuntimeError('MYNN prebuilt image is missing its source receipt: '+str(binary))
-    module=cp.cuda.function.Module()
-    module.load(raw)
+    from gpuwm.core.mynn_image import load_image
+    module=load_image(raw,filename,'MYNN 4.7.1','shipped' if binary==prebuilt else 'cached')
+    if module is None:
+        return _nvrtc_image(text,device,exact)
     names=['mynn471_step'] if exact else ['mynn471_phase'+str(i) for i in PHASES]
     return module,tuple(module.get_function(name) for name in names)
 
@@ -425,14 +434,15 @@ def copy_kernel(device):
     return cp.RawKernel(COPY_SOURCE, 'mynn471_copy')
 
 
-def copy_many(pairs):
+def copy_many(pairs, run=None):
     """``dst[...] = src`` for every (dst, src) pair in one launch.
 
     The generated routes hand back ~40 slab views that the PBL wrapper
     writes into the model state; one launch per assignment costs more host
     time than the copies cost the card. Equal shapes and one 4-byte dtype
     per pair (anything else, or a rank above two, uses the plain
-    assignment); the words copied are the same words.
+    assignment); the words copied are the same words. ``run`` writes the
+    launch down (gpuwm.core.settled.Launches).
     """
     import cupy as cp
     rows = []
@@ -440,6 +450,8 @@ def copy_many(pairs):
         if (dst.shape != src.shape or dst.dtype != src.dtype or dst.dtype.itemsize != 4
                 or dst.ndim > 2 or dst.size == 0):
             dst[...] = src
+            if run is not None:
+                run.whole = False
             continue
         if dst.ndim == 1:
             rows.append((dst.data.ptr, src.data.ptr, 1, dst.shape[0], 0, dst.strides[0], 0, src.strides[0]))
@@ -457,7 +469,11 @@ def copy_many(pairs):
         device = cp.asarray(table)
         _COPY_TABLES[key] = device
     width = max(r[2] * r[3] for r in rows)
-    copy_kernel(cp.cuda.Device().id)(((width + 127) // 128, len(rows)), (128,), (device,))
+    kernel, grid = copy_kernel(cp.cuda.Device().id), ((width + 127) // 128, len(rows))
+    if run is None:
+        kernel(grid, (128,), (device,))
+    else:
+        run.launch(kernel, grid, (128,), (device,), keep=(device,), named=[a for r in rows for a in r[:2]])
 
 
 # WRF 4.7.1 module_bl_mynnedmf_driver.F:878-953 and :666-673.

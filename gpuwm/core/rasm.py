@@ -47,13 +47,13 @@ def _bound_clock(cfg):
     return not WRF_EXACT and (not cfg.diurnal_diag or
                              (not getattr(cfg,"use_adaptive_time_step",False) and cfg.dt==int(cfg.dt) and 10800%cfg.dt==0))
 
-def _hold_dry_theta(state):
-    """Hold WRF's ``th_phy_m_t0`` of the lowest level: dry theta less 300 K at the start of the step.
+def _hold_dry_theta(state,out=None):
+    """Hold WRF's ``th_phy_m_t0`` of the lowest level: dry theta less 300 K, at the start of the step or at a solve's end.
 
     ``rasm_pmsl`` adds 300 K to this word.  ``thp`` is theta less the run's own base profile, which is 300 K only on
     the WRF-input doors, and it is moist theta under ``use_theta_m = 1``.
     """
-    out=state.existing_scratch('rasm_theta')
+    if out is None:out=state.existing_scratch('rasm_theta')
     theta=state.thb[0]+state.thp[0]
     if getattr(state,'use_theta_m',0):
         from gpuwm.core.constants import RVOVRD
@@ -61,8 +61,97 @@ def _hold_dry_theta(state):
     out[...]=theta-np.float32(300)
     return out
 
+#: The member of a checkpoint that holds it for a parent of nests, and its shape in tiles: the lowest level.
+HELD_THETA='state/_wrf_th_phy_m_t0'
+
+class ParentTheta:
+    """A tiled parent's lowest-level theta from the end of its solve, before its nests feed back.
+
+    WRF's th_phy_m_t0 is copied when the solve ends, and a nest's feedback then moves t_2.  A whole domain keeps the
+    copy on its state (``gpuwm.core.nest_round_trip.th_phy_m_t0_after_step``).  In tiles the feedback writes the store,
+    and the next step read the fed-back theta from it: the mean sea level pressure of ``mean_diag = 1`` was another
+    number under every nest.  Each window keeps the plane of its own cells here, on its card, until the next step.
+    """
+
+    def __init__(self,stepper,run):
+        self.run,self.planes,self.restored=run,{},None
+        #: A slab of a split domain stays on its card between steps, and so does its plane.
+        self.persistent=bool(getattr(stepper,'ranked',False))
+        self._after=run.post_step_hook
+        run.post_step_hook=self._solved
+        if not self.persistent:
+            self._before=run.pre_step_hook
+            run.pre_step_hook=self._begin
+
+    def _window(self,spec):
+        import cupy as cp
+        ny,nx=self.restored.shape[1:]
+        # A window of a periodic domain runs past its ends and reads the other side.
+        return cp.asarray(self.restored[0][np.ix_(np.arange(spec.cj0,spec.cj0+spec.cny)%ny,
+                                                  np.arange(spec.ci0,spec.ci0+spec.cnx)%nx)])
+
+    def _begin(self,tile,spec,index,stream):
+        import cupy as cp
+        if self._before is not None:self._before(tile,spec,index,stream)
+        slot=tile.existing_scratch('rasm_theta')
+        with stream:
+            held=self.planes.get(index)
+            if held is not None:
+                stream.wait_event(held[1])
+                cp.copyto(slot,held[0])
+            elif self.restored is not None:cp.copyto(slot,self._window(spec))
+            else:_hold_dry_theta(tile,slot)
+        tile._rasm_theta_held=slot
+
+    def _solved(self,tile,spec,index,stream):
+        import cupy as cp
+        if self._after is not None:self._after(tile,spec,index,stream)
+        with stream:
+            held=self.planes.get(index)
+            if held is None:
+                held=self.planes[index]=(cp.empty_like(tile.existing_scratch('rasm_theta')),
+                                         cp.cuda.Event(disable_timing=True))
+            _hold_dry_theta(tile,held[0])
+            held[1].record(stream)
+        if self.persistent:tile._rasm_theta_held=held[0]
+
+    def member(self,ny,nx):
+        """The domain's plane for a checkpoint, or nothing before the first step."""
+        import cupy as cp
+        if not self.planes:return {} if self.restored is None else {HELD_THETA:self.restored}
+        # Cards of several machines hold a part of it each; the resumed run then takes the theta of the checkpoint.
+        if getattr(self.run,'hosts',None):return {}
+        out=np.empty((1,ny,nx),np.float32)
+        for index,(plane,event) in self.planes.items():
+            spec=self.run.specs[index]
+            event.synchronize()
+            out[0,spec.j0:spec.j1,spec.i0:spec.i1]=cp.asnumpy(plane)[
+                spec.j0-spec.cj0:spec.j1-spec.cj0,spec.i0-spec.ci0:spec.i1-spec.ci0]
+        return {HELD_THETA:out}
+
+    def restore(self,plane):
+        """Go on from a checkpoint's plane; ``None`` (one written without it) from the theta it holds."""
+        import cupy as cp
+        self.planes,self.restored={},None if plane is None else np.array(plane[:1],np.float32)
+        if self.persistent:
+            for tile,spec,device in zip(self.run.tiles,self.run.specs,self.run.devices):
+                with cp.cuda.Device(device):
+                    tile._rasm_theta_held=None if self.restored is None else self._window(spec)
+
+def hold_parent_theta(stepper):
+    """Bind :class:`ParentTheta` to a tiled or split parent, before its first step."""
+    run=stepper.tiled_run
+    held=getattr(run,'_parent_theta',None)
+    if held is None:held=run._parent_theta=ParentTheta(stepper,run)
+    return held
+
 def prepare(state,cfg):
     if cfg.mean_diag:
+        if getattr(state,'_rasm_theta_held',None) is not None:
+            state._rasm_theta_bound=state._rasm_theta_held
+            if not _bound_clock(cfg) and state._rasm_theta_held is not state.existing_scratch('rasm_theta'):
+                state.existing_scratch('rasm_theta')[...]=state._rasm_theta_held
+            return
         if _bound_clock(cfg):
             # Nest feedback owns the preceding solve's pre-feedback snapshot; otherwise the
             # time-t level is held before the solve advances it.
@@ -120,6 +209,22 @@ def _months(cfg,now):
     back=timedelta(seconds=(.01 if getattr(cfg,"use_adaptive_time_step",False) else .99)*dt)
     begins=lambda at:(at+early).month!=(at-back).month
     return begins(now),begins(now+timedelta(seconds=dt))
+
+def files_due(state,cfg,before,now):
+    """(means, diurnal cycle): the files of the step that began at model second ``before``, date ``now``.
+
+    They follow the marks on which :func:`update` closes the averages.  THE BREAKAGE: the writer counted native steps
+    instead, NINT(seconds/dt) against NINT(interval/dt), so on an adaptive step the files of later intervals were
+    missing, and on a fixed step that does not divide the interval they held a mean that was still a sum.
+    """
+    means=False
+    if cfg.mean_diag:
+        if cfg.mean_freq==5:means=_months(cfg,now)[1]
+        else:
+            from gpuwm.core.output_diagnostics import domain_marks
+            marks=domain_marks(state,cfg,mean_minutes(cfg),at=before)
+            means=(alarm(before,cfg.dt,60.*mean_minutes(cfg))[1] if marks<0 else bool(marks&2))
+    return means,bool(cfg.diurnal_diag) and _months(cfg,now)[1]
 
 def update(state,cfg):
     if not active(cfg): return

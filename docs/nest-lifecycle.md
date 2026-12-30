@@ -98,7 +98,8 @@ rearm  = { max_firings = 2, cooldown_s = 300.0 }
 `retire`'s `at_s` is EPISODE AGE in seconds, not model time: the slot
 above is born 300 s in, retires 900 s later at t = 1200, re-arms after
 its cooldown at t = 1500 and retires again at t = 2400. `spawn`'s `at_s`
-is model time and must land on a whole number of parent steps.
+is model time. One that falls inside a step takes effect on the first step at
+or after it, and the run says so.
 
 Each of those times is taken where it is declared, whatever the root's
 history interval is: `at_s = 300.0` births the nest at 300 s under hourly
@@ -132,6 +133,46 @@ A retired slot re-arms only while its parent is a domain the model is
 integrating: the root or a permanent intermediate domain always is, and a
 spawned parent is during its own episode. A nest below a spawned parent that
 retired waits for that parent's next episode, even once its own cooldown is over.
+
+### Nests inside a nest that is born
+
+A nest may lie inside one that is born during the run, by `spawn` or by a late
+`start_time`, and others inside it in turn. It is never there before the nest
+around it:
+
+- One that says nothing about its own birth is born with its parent, one step of
+  the outermost grid after it, because the parent has to have made a step of its
+  own first. Three nests one inside the other are all there two such steps after
+  the outermost has opened.
+- One with a `spawn` of its own waits for its parent, then for its own trigger.
+  A time, or a `start_time`, that is over by then counts as reached, as in
+  WRF, which opens a nest at the first step at which its start is over and its
+  parent is there.
+- It ends with its parent and, where the parent has `rearm`, comes back with
+  each of the parent's episodes. A `retire` or `rearm` of its own stands: with a
+  `retire` and no `rearm` it opens once.
+  `end_time` on it is refused: its parent's end is its own.
+
+It starts from the running parent, on its own terrain and land use for the place
+its parent has reached by then, and may `follow` a storm or carry `moves` like
+any other nest. The placement keys `i_parent_start` and `j_parent_start` are
+counted in the parent, so they hold wherever the parent opens. A field trigger
+of a nest inside reads the parent's own fields: `trigger = "reflectivity"` on d03
+looks at the echoes of d02.
+
+```toml
+[[domain]]                       # opens on the first strong echo in d01
+grid_id = 2
+spawn = { trigger = "reflectivity", threshold = 35.0, earliest_s = 600.0, latest_s = 21600.0, cadence_s = 300.0 }
+follow = { field = "reflectivity", threshold = 30.0 }
+
+[[domain]]                       # opens with it, 333 m inside 1 km
+grid_id = 3
+parent_id = 2
+```
+
+(The size, ratio and placement keys are left out here.) The memory estimate and
+the preparation count every nest of the tree as if all were there at once.
 
 A re-armed slot is a new episode. History is written under `dNN/episode-NNN/`
 for a domain that DECLARES `retire` and/or `rearm`, from its first episode, so
@@ -267,20 +308,23 @@ which would evaluate the same policy at different instants.
 
 ### Nest precipitation and fixed-frame swaths
 
-`nest_accumulation_archive = true` (the default) preserves each nest's own
-integrated precipitation across placements. Relocation archives the outgoing
+Ground a nest newly covers, by a move or by a late birth, starts from the
+parent's rain and snow totals there, WRF's rule (docs/public/CONFIGURATION.md,
+"Two-way feedback and a moving nest's precipitation").
+
+`nest_accumulation_archive = true` preserves each nest's own integrated
+precipitation across placements instead. Relocation archives the outgoing
 interior on its native fixed lattice, restores revisited cells, and initializes
 unvisited strips to zero. The specified boundary ring cannot overwrite an
 archived interior total. Parent interpolation still supplies prognostic fields,
 including hydrometeors, but supplies no accumulated precipitation. A late birth
-also starts its counters at zero. Counters describe sampled nest exposure,
+also starts its counters at zero. Counters then describe sampled nest exposure,
 not an estimate of rainfall while the nest was absent.
 
 Archive arrays are checkpointed with their lattice origin. Streamed relocation
 keeps the archive on the domain template, outside the per-tile transport set.
-Old parent-seeded checkpoints cannot resume into the new counter policy. Set
-`nest_accumulation_archive = false` explicitly to reproduce the historical
-parent-seeded counters and their restart identity for a control run.
+A nest that goes on from a checkpoint keeps the rule its checkpoint was written
+under, and the run says so in one line.
 
 The committed-step cyclone products retain extrema over the union of sampled
 footprints. Strict full-duration coverage is a separate wind field used for

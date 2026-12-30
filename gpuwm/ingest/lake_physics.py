@@ -22,7 +22,7 @@ def wrfinput_lake_physics_inputs(restored, cfg):
     missing = set(_LAKE_INPUTS) - fields.keys()
     if missing:
         from gpuwm import netcdf_bridge
-        from gpuwm.ingest.wrfinput import _read_numeric
+        from gpuwm.ingest.wrfinput import _read_numeric, rows_held
         with netcdf_bridge.open_dataset(restored.path) as dataset:
             for name in _LAKE_INPUTS:
                 if name not in missing:
@@ -39,5 +39,6 @@ def wrfinput_lake_physics_inputs(restored, cfg):
                     raise ValueError(
                         f"{name} axes {dimensions} != {expected}; lake "
                         "inputs would be assigned to different columns")
-                fields[name] = _read_numeric(variable)
+                value = _read_numeric(variable)
+                fields[name] = rows_held(restored, value) if expected else value
     return lake_physics_inputs(cfg, fields)

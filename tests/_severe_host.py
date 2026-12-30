@@ -48,6 +48,7 @@ def build(folder: Path):
     """Both kernels with the call shape of a cupy kernel, by name, from the unit's own text."""
     text = SOURCE.read_text(encoding="utf-8")
     loops = {"severe_helicity_columns": "for (int x = 0; x < nx * ny; ++x) { blockIdx.x = x;",
+             "severe_helicity_maxima": "for (int x = 0; x < nx * ny; ++x) { blockIdx.x = x;",
              "severe_diagnostics_step": "for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) { blockIdx.x = x; blockIdx.y = y;"}
     found = {}
     unit = SHIM + "".join(SOURCE.with_name(name).read_text(encoding="utf-8").replace("#pragma once", "")

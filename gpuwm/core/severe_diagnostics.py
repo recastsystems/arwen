@@ -98,24 +98,21 @@ def _work(state):
 def counting(state, cfg) -> bool:
     """Whether this step counts toward the maxima, by the model time since the domain's cold start."""
     since = float(state.elapsed_seconds) - float(getattr(state, "domain_start_offset", 0.0) or 0.0)
-    return since + _ran_before >= 60.0 * float(cfg.severe_diagnostics_start_minutes)
+    return since + ran_before(cfg) >= 60.0 * float(cfg.severe_diagnostics_start_minutes)
 
 
-#: Seconds the forecast had run before this process's domain clock began.  One number for the process and
-#: not an attribute of the state: a tile, a slab and the domain itself all ask :func:`counting`.
-_ran_before = 0.0
-
-
-def ran_before(seconds: float) -> None:
-    """Say how long the forecast had run when the domain's own clock began; 0 for every ordinary run.
+def ran_before(cfg) -> float:
+    """How long the forecast of this nest had run when its own clock began (``RunConfig.ran_before``); 0 for every ordinary run.
 
     THE BREAKAGE: a segment of a following child (``gpuwm downscale --follow``) starts its clock at 0
     and carries the segment before it on.  Counted from the segment's own start, the maxima of every
     segment held nothing for its first ``severe_diagnostics_start_minutes``, and a segment no longer
     than that (15 minutes by default) wrote zeros in every frame, a quiet map over a storm.
+    It stood in this module, one number for the process, so of two following nests in one process each counted from the
+    start of the one that began last, and the first to end set it to 0 for the other.  It goes with the configuration: a
+    tile, a slab and the domain itself all ask :func:`counting` with that.
     """
-    global _ran_before
-    _ran_before = float(seconds)
+    return float(getattr(cfg, "ran_before", 0.0) or 0.0)
 
 
 #: Schemes with graupel or hail that gpuwm.core.hail.PSD_ROWS does not list: RCON and TEMPO hold
@@ -154,8 +151,34 @@ def _ptr(arr) -> np.uint64:
     return np.uint64(int(arr.data.ptr))
 
 
-def update(state, cfg) -> None:
-    """Compute this step's fields and fold the maxima: the helicity columns, then everything else."""
+def helicity_columns(state, cfg, out, low=None) -> None:
+    """The helicity of the completed step before the smoother, in the four planes ``out``; 0-1 km in ``low`` if given.
+
+    1/dx in FP32, and the state's own winds, as UP_HELI_MAX takes them."""
+    from gpuwm.core.kernels import get_kernel
+    nx, ny, nz = int(cfg.nx), int(cfg.ny), int(cfg.nz)
+    i32, f32, phb = np.int32, np.float32, state.phb
+    get_kernel("severe_diagnostics", "severe_helicity_columns")(
+        ((nx * ny + 127) // 128,), (128,), (
+            state.u, state.v, state.w, state.php, phb, i32(phb.ndim == 3), state.msfu, state.msfv, state.ht,
+            state.dn, state.dnw, state.fnm, state.fnp, f32(state.cf1), f32(state.cf2), f32(state.cf3),
+            f32(1.0) / f32(cfg.dx), f32(1.0) / f32(cfg.dy), i32(nx), i32(ny), i32(nz), out, _ptr(low)))
+
+
+def helicity_maxima(state, cfg, out, low, *targets) -> None:
+    """Fold them into ``targets``: two windows of 2-5 km, then 0-1, 0-2 and 0-3 km, each may be None."""
+    from gpuwm.core.kernels import get_kernel
+    from gpuwm.core.uh_diag import own_hemisphere
+    nx, ny = int(cfg.nx), int(cfg.ny)
+    get_kernel("severe_diagnostics", "severe_helicity_maxima")(
+        ((nx * ny + 127) // 128,), (128,), (
+            out, _ptr(low), _ptr(state.f if own_hemisphere() else None), *map(_ptr, targets), np.int32(nx), np.int32(ny)))
+
+
+def update(state, cfg, helicity=None) -> None:
+    """Compute this step's fields and fold the maxima: the helicity columns, then everything else.
+
+    ``helicity``: the columns of this step where :mod:`gpuwm.core.uh_diag` has made them already."""
     if not active(cfg):
         return
     from gpuwm.core.kernels import get_kernel
@@ -169,7 +192,7 @@ def update(state, cfg) -> None:
         held = existing(slot) if existing is not None else None
         planes[slot] = state.scratch((ny, nx), slot) if held is None else held
     work = _work(state)
-    helicity, before = work[:4], [work[4], work[5]]
+    before = [work[4], work[5]]
     for held, slot in zip(before, FILTER_SLOTS):
         held[...] = planes[slot]
 
@@ -184,12 +207,9 @@ def update(state, cfg) -> None:
     phb, thb = state.phb, state.thb
     i32, f32 = np.int32, np.float32
     category, (density, intercept, shape) = stones(state, cfg)
-    # 1/dx in FP32, and the state's own winds, as UP_HELI_MAX takes them.
-    get_kernel("severe_diagnostics", "severe_helicity_columns")(
-        ((nx * ny + 127) // 128,), (128,), (
-            state.u, state.v, state.w, state.php, phb, i32(phb.ndim == 3), state.msfu, state.msfv, state.ht,
-            state.dn, state.dnw, state.fnm, state.fnp, f32(state.cf1), f32(state.cf2), f32(state.cf3),
-            f32(1.0) / f32(cfg.dx), f32(1.0) / f32(cfg.dy), i32(nx), i32(ny), i32(nz), helicity))
+    if helicity is None:
+        helicity = work[:4]
+        helicity_columns(state, cfg, helicity)
     get_kernel("severe_diagnostics", "severe_diagnostics_step")(
         ((nx + 31) // 32, (ny + 7) // 8), (32, 8), (
             u, v, state.w, state.php, phb, i32(phb.ndim == 3), state.thp, thb, i32(thb.ndim == 3),
@@ -241,7 +261,7 @@ def _start_ground(rows, part, xp):
     return us, box(th * vf) / count, box(heat) / count
 
 
-def fill_start(frame) -> dict:
+def fill_start(frame, cfg) -> dict:
     """The gusts of a domain's first history frame, written before the first step has made any.
 
     THE BREAKAGE THIS PREVENTS (28 Dec 2026): GUST10 and MAX_GUST10 were 0 in the file at the start of every run, a
@@ -254,7 +274,7 @@ def fill_start(frame) -> dict:
     A later segment of a following child starts its clock at 0 too, but its first file is not the start of the
     forecast (:func:`ran_before`): it gets nothing here.
     """
-    if _ran_before or any(name not in frame for name in ("GUST10", "MAX_GUST10", "U10", "V10")) or bool(frame["GUST10"].any()):
+    if ran_before(cfg) or any(name not in frame for name in ("GUST10", "MAX_GUST10", "U10", "V10")) or bool(frame["GUST10"].any()):
         return frame                                   # a resumed run brings the gusts of its last step
     import cupy as cp
     from gpuwm.ensemble import gust

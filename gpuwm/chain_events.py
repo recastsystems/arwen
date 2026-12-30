@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from gpuwm import LAUNCH_MONOTONIC, LAUNCH_UNIX_MS
+from gpuwm.clocks import Began
 
 #: Where the chain's event stream lands, inside the run root.  The same
 #: filename run-plan uses, in the same grammar, on purpose.
@@ -173,6 +174,10 @@ def _forecast_breakdown(run_dir: Path) -> dict[str, Any] | None:
     }
 
 
+def _since_ms(began: Began | None) -> int | None:
+    return None if began is None else int(began.since() * 1000)
+
+
 def _earliest_picture_unix_ms(render_dir: Path) -> int | None:
     """When the first picture of this run landed, by its own mtime.
 
@@ -229,6 +234,7 @@ class GoChainEvents:
         #: preparation: the forecast starts at the prepared head while the
         #: prepare stage builds the remaining boundary intervals.
         self._open: dict[str, dict[str, Any]] = {}
+        self._plan_record: dict[str, Any] | None = None
         self._data_dir: Path | None = None
         self._run_dir: Path | None = None
         self._render_dir: Path | None = None
@@ -238,7 +244,7 @@ class GoChainEvents:
         self._relay_stop = threading.Event()
         self._relay_lock = threading.Lock()
         self._relayed: set[tuple[str, int]] = set()
-        self._relay_since_ms: int | None = None
+        self._relay_began: Began | None = None
         # The words for each preparation step (:meth:`warn`); a stage's
         # two output pipes are read on two threads.
         from gpuwm.prep_progress import PrepProgress
@@ -250,7 +256,7 @@ class GoChainEvents:
         self._posting_thread: threading.Thread | None = None
         self._posting_stop = threading.Event()
         self._posting_lock = threading.Lock()
-        self._posting_since_ms: int | None = None
+        self._posting_began: Began | None = None
         self._schedule_said: tuple | None = None
         self._leads_posted: set[tuple] = set()
         self._leads_ready: set[tuple] = set()
@@ -296,7 +302,31 @@ class GoChainEvents:
                    started_unix_ms=self._launch_unix_ms)
         self._finish(BOOT_STAGE, wall_seconds=boot, ok=True, exit_code=0,
                      started_unix_ms=self._launch_unix_ms)
+        if self._plan_record is not None:
+            self._emit("resolved_plan", **self._plan_record)
         self._start_posting_relay(int(time.time() * 1000))
+
+    def launched_with(self, *, config: Path, run_options: Mapping[str, Any]) -> None:
+        """What this run was launched with: the ``resolved_plan`` record :meth:`open` writes, as run-plan writes its own.
+
+        THE BREAKAGE THIS PREVENTS: a run on the GFS chain left no such
+        record, so ``gpuwm resume CONFIG`` went on without its ``--products``,
+        ``--section`` and web page, and ``gpuwm resume RUN_FOLDER`` found no
+        configuration.
+        """
+
+        import hashlib
+
+        from gpuwm.experiment import load_experiment
+        from gpuwm.runplan import _config_snapshot
+
+        try:
+            digest = hashlib.sha256(Path(config).read_bytes()).hexdigest()
+            configuration = _config_snapshot(load_experiment(config), None)
+        except Exception:  # noqa: BLE001 - telemetry never fails a chain
+            return
+        self._plan_record = {"configuration": configuration, "config_sha256": digest,
+                             "config_source": str(Path(config).resolve()), "run_options": dict(run_options)}
 
     def close(self) -> None:
         # A chain that ended inside its forecast stage (an interrupt, a
@@ -437,7 +467,7 @@ class GoChainEvents:
         from gpuwm.live_products import read_receipt
 
         directory = self._render_dir
-        since = self._relay_since_ms
+        since = _since_ms(self._relay_began)
         if directory is None or since is None:
             return 0
         try:
@@ -479,7 +509,7 @@ class GoChainEvents:
         self._stop_live_relay()
         if self._render_dir is None or self._events is None:
             return
-        self._relay_since_ms = int(since_unix_ms)
+        self._relay_began = Began(since_unix_ms / 1000.0)
         stop = threading.Event()
         self._relay_stop = stop
 
@@ -505,7 +535,7 @@ class GoChainEvents:
     # -- each lead as it posts, and each wait, as they happen ------------
 
     def _fresh(self, path: Path) -> bool:
-        since = self._posting_since_ms
+        since = _since_ms(self._posting_began)
         try:
             stamp = int(path.stat().st_mtime * 1000)
         except OSError:
@@ -745,7 +775,7 @@ class GoChainEvents:
             if end < 0:
                 return 0
             self._wait_offset += end + 1
-            since = self._posting_since_ms
+            since = _since_ms(self._posting_began)
             for raw in chunk[:end].splitlines():
                 try:
                     record = json.loads(raw.decode("utf-8"))
@@ -806,7 +836,7 @@ class GoChainEvents:
         if self._events is None or (self._data_dir is None
                                     and self._run_dir is None):
             return
-        self._posting_since_ms = int(since_unix_ms)
+        self._posting_began = Began(since_unix_ms / 1000.0)
         stop = threading.Event()
         self._posting_stop = stop
 
@@ -916,8 +946,8 @@ class GoChainEvents:
             "published_unix_ms": published,
         }
 
-    def finish(self, *, status: str, exit_code: int = 0) -> dict[str, Any]:
-        """Emit the terminal event: the whole chain, assembled, once.
+    def finish(self, *, status: str, exit_code: int = 0, message: str | None = None) -> dict[str, Any]:
+        """Emit the terminal event: the whole chain, assembled, once; ``message`` is why it ended early, where that is known.
 
         This is the record the audit could not find anywhere: every
         stage's wall, the forecast's own internals read back out of its
@@ -940,6 +970,7 @@ class GoChainEvents:
             except Exception:  # noqa: BLE001
                 forecast = None
         summary = {
+            **({} if message is None else {"message": message}),
             "wall_seconds": round(wall, 6),
             "stages": [dict(stage) for stage in self._stages],
             "accounted_seconds": round(accounted, 6),

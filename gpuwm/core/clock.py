@@ -174,16 +174,18 @@ share/mediation_integrate.F:1522).
 from __future__ import annotations
 
 import hashlib
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
-from math import lcm
+from math import ceil, floor, lcm
 from typing import Iterator, NamedTuple
 
 import numpy as np
 
 from gpuwm.experiment import ExperimentConfig
 from gpuwm.config import CU_SCHEMES as _CU_SCHEMES
+from gpuwm.core.frame_room import with_room
 
 #: Op kinds of the flat schedule table (section C adjudication: the
 #: transcribed recursion is the GENERATOR, the flat table the EXECUTOR).
@@ -255,10 +257,15 @@ class DomainTicks:
     stepbl: int | None
     lbc_interval_ticks: int | None = None
     start_ticks: int = 0
+    #: Where a nest stops before the run does (``DomainConfig.end_time``), rounded up to its parent's step; None runs it
+    #: to the end.
+    end_ticks: int | None = None
     #: WRF's history_begin, in ticks after ``start_ticks``, already rounded
     #: up to this domain's step lattice (the alarm rings at the first step
     #: at or after its RingTime, external/esmf_time_f90/ESMF_Clock.F90).
     #: 0 writes the start frame, which is every experiment without one.
+    #: Below 0 for a nest that opens on the parent step after its
+    #: ``start_time``: its frames keep the lattice of its ``start_time``.
     history_begin_ticks: int = 0
     #: WRF's history_end, in ticks after ``start_ticks``: no history frame
     #: after it (the alarm stops once the clock passes its StopTime).
@@ -276,10 +283,21 @@ class DomainTicks:
     history_round_ticks: int = 1
     restart_round_ticks: int = 1
     lbc_round_ticks: int = 1
+    #: Where each external boundary record of a root begins when they do not come every ``lbc_interval_ticks`` (a
+    #: downscaled child of a parent whose frames lie at uneven times), ascending; empty: they do.
+    lbc_seam_ticks: tuple[int, ...] = ()
     #: The tick the interval totals, means and extremes count from: the
     #: domain's own start, as its history frames do (None), or the run's
     #: start for a nest whose frames sit on the run's history lattice.
     interval_origin_ticks: int | None = None
+    #: The interval of the FULL frames where a quick-look stream rings the
+    #: alarm more often (``DomainConfig.full_history_interval_s``); None
+    #: where every frame is a full one.
+    history_full_ticks: int | None = None
+
+    def ended(self, ticks: int) -> bool:
+        """Whether the nest is stepped no more at ``ticks`` (WRF's domain_clockisstoptime)."""
+        return self.end_ticks is not None and ticks >= self.end_ticks
 
     @property
     def interval_origin(self) -> int:
@@ -317,7 +335,25 @@ class DomainTicks:
                     return at
                 upto = change
         at = _last_ring(upto, self.history_begin_ticks, self.history_ticks, unit)
-        return 0 if at is None else at
+        return 0 if at is None else max(0, at)
+
+    def last_window_offset(self, elapsed: int) -> int:
+        """The latest frame at or before ``elapsed`` that closed the interval maxima; 0 before the first.
+
+        A quick-look frame shows the running maxima and leaves them running
+        (``runtime.reset_history_windows_after_frame``).  THE BREAKAGE THIS
+        PREVENTS: with a 5-minute quick look between hourly frames the
+        maxima of ``nwp_diagnostics = 1`` started again every five minutes,
+        and the hourly frame's UP_HELI_MAX, WSPD10MAX and hail size held
+        the last five minutes of the hour.
+        """
+        at = self.last_history_offset(elapsed)
+        # Back over the frames that were written, by the writer's own test (io.wrfout.quicklook_selection): after a
+        # second history interval not every full interval has a frame, and one without a frame closes nothing.
+        while (self.history_full_ticks is not None and at > max(0, self.history_begin_ticks)
+               and (at - self.history_begin_ticks) % self.history_full_ticks >= self.history_round_ticks):
+            at = self.last_history_offset(at - 1)
+        return at
 
     def history_offsets(self, last: int) -> tuple[int, ...]:
         """Every history alarm from the start to ``last``, domain-relative ticks."""
@@ -352,7 +388,7 @@ class DomainTicks:
         """Ticks (absolute) of this domain's first history frame after
         its start frame -- or of its first frame at all when a begin
         offset suppresses the start frame."""
-        if self.history_begin_ticks:
+        if self.history_begin_ticks > 0:
             return self.start_ticks + _round_up(
                 self.history_begin_ticks, self.history_round_ticks)
         return self.start_ticks + self.next_history_offset(0)
@@ -529,8 +565,23 @@ class DomainClock:
         those of one hour later, then of two, until a step falls on a seam again.
         """
         self.dtbc_fp32 = np.float32(0.0)
-        if self.spec.lbc_round_ticks > 1:
+        if self._uneven_seams():
+            self.dtbc_fp32 = np.float32((self.ticks - self._latest_seam()) / self.tick_den)
+        elif self.spec.lbc_round_ticks > 1:
             self.dtbc_fp32 = np.float32(self.ticks % self.spec.lbc_interval_ticks / self.tick_den)
+
+    def _uneven_seams(self) -> tuple[int, ...]:
+        # Attribute access in a try, never reflection (the clock-module audit): a reduced spec does not name them.
+        try:
+            return self.spec.lbc_seam_ticks
+        except AttributeError:
+            return ()
+
+    def _latest_seam(self) -> int | None:
+        """The last of the uneven boundary records' beginnings at or before now; None before the first."""
+        seams = self._uneven_seams()
+        at = bisect_right(seams, self.ticks)
+        return seams[at - 1] if at else None
 
     def prepare_step(self) -> None:
         """Advance WRF's REAL boundary clock before a solve.
@@ -581,13 +632,14 @@ class DomainClock:
     def history_window(self) -> tuple[float, bool]:
         """Where the step now being solved lies between two history frames.
 
-        Seconds from the latest history alarm to its start (0 on the first
+        Seconds from the latest history alarm, of a full frame where there
+        is a quick-look stream, to its start (0 on the first
         step after a frame time, whatever this clock's steps and wherever
         this domain started), and whether an alarm rings at its end.  A
         domain that writes no history has one window, the whole run.
         """
         local = self.ticks - self.spec.start_ticks - self.dfi_start_ticks
-        since = (local - self.spec.last_history_offset(local)) / self.tick_den
+        since = (local - self.spec.last_window_offset(local)) / self.tick_den
         return since, bool(self.spec.history_ticks) and self.history_rings_within_step()
 
     def restart_due(self) -> bool:
@@ -598,6 +650,28 @@ class DomainClock:
         return (rt is not None and local > 0
                 and _rings(local, 0, rt, self.spec.restart_round_ticks))
 
+    def step_ends_quietly(self, root: DomainTicks | None = None) -> bool:
+        """Whether no history file, checkpoint or end of the run falls on the end of
+        the step now being solved, so that nobody writes the domain out before the next.
+        A nest's checkpoints ring on the ``root``'s clock."""
+        end = self.ticks + self.step_ticks
+        root = root or self.spec
+        rt = root.restart_ticks
+        return (end < self.run_ticks and not self.history_rings_within_step()
+                and not (rt is not None and _rings(end - self.dfi_start_ticks, 0, rt,
+                                                   root.restart_round_ticks)))
+
+    def restart_rings_within_step(self) -> bool:
+        """:meth:`restart_due` as it will read at the END of the step now being solved."""
+        rt = self.spec.restart_ticks
+        local = self.ticks + self.step_ticks - self.dfi_start_ticks
+        return (rt is not None and local > 0
+                and _rings(local, 0, rt, self.spec.restart_round_ticks))
+
+    def stops_within_step(self) -> bool:
+        """:meth:`at_stop_time` as it will read at the END of the step now being solved."""
+        return self.ticks + self.step_ticks >= self.run_ticks
+
     def lbc_reset_due(self) -> bool:
         """External-LBC dtbc reset predicate (root only): true at every
         boundary interval seam INCLUDING t = 0 (WRF's med_latbound_in
@@ -605,8 +679,23 @@ class DomainClock:
         the current time equals the interval start,
         share/mediation_integrate.F:1522), or at the first step after it
         when the seam falls inside a step."""
+        if self._uneven_seams():
+            seam, unit = self._latest_seam(), self.spec.lbc_round_ticks
+            return seam is not None and self.ticks % unit == 0 and self.ticks - seam < unit
         it = self.spec.lbc_interval_ticks
         return it is not None and _rings(self.ticks, 0, it, self.spec.lbc_round_ticks)
+
+
+def launch_seconds(clock) -> float:
+    """The model second a step's kernels are launched with.
+
+    WRF's REAL ``curr_secs`` image as long as REAL holds every second.  Past
+    2**24 s (194 days) that image is refused by its own bound, and a run that
+    long stopped there: from then on it is the exact second of the ticks.
+    """
+    if clock.ticks < clock.tick_den * _FP32_ALL_INTEGERS_EXACT_BOUND:
+        return float(clock.elapsed_seconds_fp32)
+    return clock.ticks / clock.tick_den
 
 
 def _round_up(ticks: int, unit: int) -> int:
@@ -647,12 +736,15 @@ def _alarm_round_ticks(interval_ticks: int, step_ticks: int, root_step: int,
     history interval its steps do not divide (hourly at 54 s) runs.  Files
     are named, and their Times written, in whole seconds, so a nest whose
     step is not one writes on its first whole-second step there, which is
-    never later than its root's next step.
+    never later than its root's next step.  An interval shorter than those
+    whole-second steps are apart (10 s at a 20/3 s step, which meets a whole
+    second every 20 s) would lose the frames between them, so it takes the
+    nest's own steps and names each frame by the second it falls in.
     """
     if interval_ticks % step_ticks == 0:
         return 1
     named = lcm(step_ticks, tick_den)
-    return named if named <= root_step else step_ticks
+    return named if named <= min(root_step, interval_ticks) else step_ticks
 
 
 def _cadence_ticks(label: str, seconds: Fraction, step_ticks: int,
@@ -762,12 +854,14 @@ def resolve_clock(exp: ExperimentConfig, *,
     for dc in exp.domains:
         run = dc.run
         dt_ex = dt_exact[dc.grid_id]
-        start_f = exp.domain_start_offset_exact(dc.grid_id) * tick_den
+        # The parent step the nest opens on; its start_time where that is one.
+        start_f = exp.domain_first_step_offset_exact(dc.grid_id) * tick_den
         if start_f.denominator != 1:
             raise ValueError(
                 f"start_time for grid_id={dc.grid_id} is not a whole "
                 f"number of ticks (tick = 1/{tick_den} s).")
         start_ticks = int(start_f)
+        end_ticks = _end_ticks(exp, dc, specs, tick_den, run_ticks)
         step_f = dt_ex * tick_den
         if step_f.denominator != 1:  # unreachable: tick_den is the LCM
             raise ValueError(
@@ -853,11 +947,18 @@ def resolve_clock(exp: ExperimentConfig, *,
             "history_interval_s", Fraction(dc.history_interval_s),
             step_ticks, tick_den, dc.grid_id, require_step_multiple=False,
             one_step_at_least=not run.use_adaptive_time_step)
+        # A whole multiple of the quick-look interval above, so whole ticks too.
+        full_s = dc.full_history_interval_s
+        history_full_ticks = None if full_s is None else int(
+            Fraction(full_s) / Fraction(dc.history_interval_s) * history_ticks)
         root_step = step_by_id.get(exp.domains[0].grid_id, step_ticks)
         history_round_ticks = 1 if run.use_adaptive_time_step else (
             _alarm_round_ticks(history_ticks, step_ticks, root_step, tick_den))
         history_begin_ticks, history_end_ticks = _history_window_ticks(
             dc, step_ticks, tick_den, adaptive=run.use_adaptive_time_step)
+        if end_ticks is not None:
+            history_end_ticks = (end_ticks - start_ticks if history_end_ticks is None
+                                 else min(history_end_ticks, end_ticks - start_ticks))
         # A spawned nest (a dormant slot whose episode began at start_ticks)
         # writes its birth frame and then frames on the ROOT clock's history
         # lattice, so its last frame is the run's end and its valid times
@@ -867,6 +968,27 @@ def resolve_clock(exp: ExperimentConfig, *,
         history_birth_frame = False
         interval_origin_ticks = (0 if dc.spawn is not None
                                  and history_begin_ticks == 0 else None)
+        # How long after its start_time the nest opens (0 on a parent step).
+        # Its history alarm counts from the start_time, as wrf.exe's does, so
+        # an hourly nest of a 54 s parent that opens at 3618 s writes there
+        # and then at 7200 s, the run's end, and not at 7218 s.
+        late_ticks = 0 if dc.spawn is not None else floor(
+            start_ticks - exp.domain_start_offset_exact(dc.grid_id) * tick_den)
+        if late_ticks > 0:
+            history_begin_ticks = ceil(
+                Fraction(str(dc.history_begin_s or 0.0)) * tick_den) - late_ticks
+            if history_end_ticks is not None:
+                history_end_ticks = history_end_ticks - late_ticks
+            if history_begin_ticks <= 0:
+                history_birth_frame = True
+                interval_origin_ticks = start_ticks - late_ticks
+            if not run.use_adaptive_time_step:
+                if history_begin_ticks > 0:
+                    history_begin_ticks = _round_up(history_begin_ticks, step_ticks)
+                elif history_round_ticks == 1 and history_begin_ticks % step_ticks:
+                    named = lcm(step_ticks, tick_den)
+                    history_round_ticks = (
+                        named if named <= min(root_step, history_ticks) else step_ticks)
         if (dc.spawn is not None and start_ticks > 0
                 and history_ticks > 0 and history_begin_ticks == 0
                 and start_ticks % history_ticks):
@@ -879,8 +1001,7 @@ def resolve_clock(exp: ExperimentConfig, *,
         if dc.parent_id == 0 and exp.restart_interval_s > 0.0:
             restart_ticks = _cadence_ticks(
                 "restart_interval_s", Fraction(exp.restart_interval_s),
-                step_ticks, tick_den, dc.grid_id,
-                require_step_multiple=run.use_adaptive_time_step)
+                step_ticks, tick_den, dc.grid_id, require_step_multiple=False)
             if not run.use_adaptive_time_step:
                 restart_round_ticks = _alarm_round_ticks(
                     restart_ticks, step_ticks, step_ticks, tick_den)
@@ -905,12 +1026,48 @@ def resolve_clock(exp: ExperimentConfig, *,
                 step_ticks, tick_den, dc.grid_id, require_step_multiple=False,
                 one_step_at_least=not run.use_adaptive_time_step)
             if not run.use_adaptive_time_step:
-                history_round_ticks = max(history_round_ticks, _alarm_round_ticks(
-                    history_interval2_ticks, step_ticks, root_step, tick_den))
+                # One lattice serves both: the nest's own steps where either
+                # interval needs them (10 s, then 30 s, at a 20/3 s step).
+                history_round_ticks = min(
+                    (unit for unit in (history_round_ticks, _alarm_round_ticks(
+                        history_interval2_ticks, step_ticks, root_step, tick_den))
+                     if unit > 1), default=1)
             change = Fraction(str(run.history_interval_change_s)) * tick_den
+            if late_ticks > 0:
+                change = Fraction(max(step_ticks, ceil(change) - late_ticks))
+                if not run.use_adaptive_time_step:
+                    change = Fraction(_round_up(int(change), step_ticks))
             if change.denominator != 1 or (not run.use_adaptive_time_step and int(change) % step_ticks):
                 raise ValueError("history_interval_change_s must lie on the model clock")
             history_interval_change_ticks = int(change)
+            if interval_origin_ticks == 0 and start_ticks > 0:
+                # The change is an instant of the run, for a nest born during
+                # it as for its parent.  THE BREAKAGE THIS PREVENTS: counted
+                # from a birth at 300 s, a change at 7200 s put every later
+                # frame 300 s off the parent's and lost the forecast's last.
+                history_interval_change_ticks = int(change) - start_ticks
+                if history_interval_change_ticks <= 0 or (
+                        history_begin_ticks > history_interval_change_ticks):
+                    # Born after it, or with no frame of the first interval
+                    # left before it: the birth frame, then the second's.
+                    history_ticks = history_interval2_ticks
+                    history_begin_ticks = (
+                        history_interval_change_ticks % history_ticks
+                        if history_interval_change_ticks <= 0 else
+                        history_interval_change_ticks + history_ticks)
+                    history_birth_frame = history_begin_ticks != 0
+                    history_interval2_ticks = None
+                    history_interval_change_ticks = 0
+
+        # One frame a second at a step under a second, from a begin that is no
+        # whole second (60 s at an 8/9 s step begins at 60.44 s): two steps of
+        # one second (64.0 and 64.89 s) would share a file name and the run
+        # stops on the second.  These frames keep the whole-second steps.
+        named = lcm(step_ticks, tick_den)
+        if (history_round_ticks == step_ticks < tick_den == history_ticks
+                and named <= root_step
+                and (start_ticks + history_begin_ticks) % tick_den):
+            history_round_ticks = named
 
         specs.append(DomainTicks(
             grid_id=dc.grid_id, parent_id=dc.parent_id,
@@ -922,6 +1079,7 @@ def resolve_clock(exp: ExperimentConfig, *,
             bldt_ticks=bldt_ticks, stepbl=stepbl,
             lbc_interval_ticks=lbc_interval_ticks,
             start_ticks=start_ticks,
+            end_ticks=end_ticks,
             history_begin_ticks=history_begin_ticks,
             history_end_ticks=history_end_ticks,
             history_interval2_ticks=history_interval2_ticks,
@@ -930,7 +1088,8 @@ def resolve_clock(exp: ExperimentConfig, *,
             history_round_ticks=history_round_ticks,
             restart_round_ticks=restart_round_ticks,
             lbc_round_ticks=lbc_round_ticks,
-            interval_origin_ticks=interval_origin_ticks))
+            interval_origin_ticks=interval_origin_ticks,
+            history_full_ticks=history_full_ticks))
         step_by_id[dc.grid_id] = step_ticks
         fp32_by_id[dc.grid_id] = dt_fp32
 
@@ -943,6 +1102,25 @@ def resolve_clock(exp: ExperimentConfig, *,
 
     return TickClock(tick_den=tick_den, run_ticks=run_ticks,
                      start_time=exp.start_time, domains=tuple(specs))
+
+
+def _end_ticks(exp, dc, specs, tick_den: int, run_ticks: int) -> int | None:
+    """Where a nest stops, on its parent's steps; None where it runs to the end of the run.
+
+    A nest catches its parent up once a parent step, so an end between two of them is the later one: WRF's nested loop
+    runs until the nest's clock is at its stop time and the parent has no further step to give it before.
+    """
+    if dc.parent_id == 0:
+        return None
+    end = exp.domain_end_offset_exact(dc.grid_id)
+    if end is None:
+        return None
+    parent = next(spec for spec in specs if spec.grid_id == dc.parent_id)
+    past = end * tick_den - parent.start_ticks
+    end_ticks = parent.start_ticks + -(-past.numerator // (past.denominator * parent.step_ticks)) * parent.step_ticks
+    if parent.end_ticks is not None:
+        end_ticks = min(end_ticks, parent.end_ticks)
+    return end_ticks if end_ticks < run_ticks else None
 
 
 def _history_window_ticks(dc, step_ticks: int,
@@ -1005,7 +1183,11 @@ def _physics_calendar(label: str, minutes: float, dt_ex: Fraction,
         return ticks, interval_steps(minutes, dt_float)
     exact = interval_steps(minutes, dt_ex)
     nint = interval_steps(minutes, dt_float)
-    if exact != nint:
+    # An exact half (1 minute is 112.5 steps of 8/15 s) falls to either side
+    # by the last bit of the REAL step.  The driver and wrf.exe divide by that
+    # step, so their count is the calendar.
+    half = (Fraction(str(minutes)) * 60 / dt_ex).denominator == 2
+    if exact != nint and not half:
         raise ValueError(
             f"{label} = {minutes} min on domain grid_id={grid_id}: WRF "
             f"nint of the exact division {exact} steps, WRF nint on the "
@@ -1121,6 +1303,7 @@ def build_schedule(exp: ExperimentConfig,
     parent_of = {dc.grid_id: dc.parent_id for dc in exp.domains}
     step_cfg = {spec.grid_id: spec.step_ticks for spec in clock.domains}
     starts = {spec.grid_id: spec.start_ticks for spec in clock.domains}
+    ended = {spec.grid_id: spec.ended for spec in clock.domains}
     head = exp.root.grid_id
     run_ticks = clock.run_ticks
 
@@ -1142,14 +1325,23 @@ def build_schedule(exp: ExperimentConfig,
         step = dict(step_cfg) if step_now is None else dict(step_now)
         ticks = {gid: start_ticks for gid in step}
         ops: list[Op] = []
-        active = {gid for gid in step if starts[gid] <= start_ticks}
+        active = {gid for gid in step if starts[gid] <= start_ticks and not ended[gid](start_ticks)}
 
         def at_stop(gid: int) -> bool:
             # domain_clockisstoptime on the tick lattice (:439-441).
-            return ticks[gid] >= run_ticks
+            return ticks[gid] >= run_ticks or ended[gid](ticks[gid])
 
         def integrate(gid: int, stop_subtime: int) -> None:
             while ticks[gid] < stop_subtime:            # :328
+                # A nest under a nest may start on a step of its parent
+                # that is not a root step (13:00 with steps of 54 and 18 s).
+                # One that has reached its own end is stepped no more.
+                for kid in kids[gid]:
+                    if ended[kid](ticks[gid]):
+                        active.discard(kid)
+                    elif kid not in active and starts[kid] <= ticks[gid]:
+                        active.add(kid)
+                        ticks[kid] = ticks[gid]
                 ops.append(Op(STEP, gid, 0))            # :393
                 ticks[gid] += step[gid]                 # :396
                 for kid in kids[gid]:                   # :411-423
@@ -1195,7 +1387,7 @@ def build_schedule(exp: ExperimentConfig,
         return tuple(ops)
 
     periods = run_ticks // step_cfg[head]
-    if any(value for value in starts.values()):
+    if any(spec.start_ticks or spec.end_ticks is not None for spec in clock.domains):
         tables = tuple(
             expand(index * step_cfg[head]) for index in range(periods))
         return Schedule(
@@ -1304,6 +1496,7 @@ class ExecutionReport:
     clocks: dict[int, DomainClock] = field(default_factory=dict)
 
 
+@with_room
 def execute_schedule(schedule: Schedule, *,
                      on_step=None, on_force=None,
                      on_feedback_prepare=None, on_feedback_commit=None,
@@ -1382,6 +1575,8 @@ def execute_schedule(schedule: Schedule, *,
       transactions, not individual phases.  ``skip_feedback_path=True``
       is the F13 CLOSING run-B bypass.
     """
+    from gpuwm import signal_report
+
     if clocks is None:
         clocks = schedule.clock.clocks()
     else:
@@ -1490,6 +1685,26 @@ def execute_schedule(schedule: Schedule, *,
             started.add(gid)
         emit_history(gid)
 
+    waiting = {gid: dom.spec.parent_id for gid, dom in clocks.items()
+               if gid not in started}
+
+    def start_children(parent_id: int) -> None:
+        # The nests that start on this step of their parent, inside a root
+        # step; the period boundaries below start the others.
+        now = clocks[parent_id].ticks
+        for gid in [kid for kid, parent in waiting.items()
+                    if parent == parent_id]:
+            dom = clocks[gid]
+            if gid in started:
+                del waiting[gid]
+            elif dom.spec.start_ticks == now:
+                dom.ticks = now
+                if on_domain_start is not None:
+                    on_domain_start(gid, dom)
+                started.add(gid)
+                del waiting[gid]
+                emit_history(gid)
+
     if on_period_steps is None:
         periods = fixed_periods(schedule, start_period, period_ticks)
     else:
@@ -1502,7 +1717,11 @@ def execute_schedule(schedule: Schedule, *,
             on_period_begin(period, clocks)
         for op in ops:
             if op.kind == STEP:
+                if signal_report.ASKED is not None:
+                    signal_report.stop_now()
                 dom = clocks[op.grid_id]
+                if waiting:
+                    start_children(op.grid_id)
                 # Non-boundary child alarms can occur within a ratio block.
                 # Equal-tick boundary alarms were emitted either before the
                 # first solve or at the preceding complete period boundary.
@@ -1553,7 +1772,7 @@ def execute_schedule(schedule: Schedule, *,
                         on_feedback_finalize(op.grid_id, op.parent_id,
                                              child, parent)
         for gid, dom in clocks.items():
-            if gid not in started:
+            if gid not in started or (dom.spec.end_ticks is not None and boundary > dom.spec.end_ticks):
                 dom.ticks = boundary
         for gid, dom in clocks.items():
             if dom.ticks != boundary:

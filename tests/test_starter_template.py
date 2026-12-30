@@ -39,6 +39,22 @@ def test_card_spellings_price_and_only_a_capacity_free_name_is_refused(monkeypat
     assert dw.card_capacity_gib("not-a-card") is None
 
 
+@pytest.mark.parametrize("card, gib", [
+    ("NVIDIA GeForce RTX 4090 Laptop GPU", 16), ("RTX 5070 Ti laptop", 12),
+    ("5090 mobile", 24), ("RTX 4090", 24), ("Tesla T4", 16), ("A100", 40),
+    # More memory than the desktop card: the file it gets today fits and stays.
+    ("RTX 3080 Ti Laptop GPU", 12),
+    # A figure after the model is no part of the model's number.
+    ("RTX 4090 24G", 24), ("RTX 5090 32G", 32), ("2 4090", 24), ("rtx-4090-laptop 16G", 16)])
+def test_a_laptop_card_is_sized_at_its_own_memory(card, gib):
+    assert dw.card_capacity_gib(card) == gib
+
+
+@pytest.mark.parametrize("card", ["NVIDIA RTX A1000", "RTX A400", "NVIDIA T400"])
+def test_a_small_card_is_not_read_as_a_large_one_with_a_similar_number(card):
+    assert dw.card_capacity_gib(card) is None
+
+
 def starter(tmp_path, *, nested=False):
     ratios = (3,) if nested else ()
     text = dw.render_config(name="custom-science", start_time=datetime(2026, 9, 5),
@@ -645,18 +661,18 @@ def test_tiles_refuses_a_device_store_and_leaves_auto_pins_to_the_streaming_door
     # Both refusals land at plan review, before the card is ever observed.
     assert tile_machine["calls"] == 0
 
-    # A pinned tiling asked to run under auto is refused by the [tiles] parser
-    # itself, which names the keys, not by a door that names a policy.
+    # A pinned tiling asked to run under auto is the tiling where the domain does not fit whole: here it is priced as
+    # written, does not fit either, and the refusal names the keys and the largest tile that does.
     pinned, _ = tile_starter_with_tiles(
         tmp_path, {"mode": "on", "tile_nx": 64, "tile_ny": 64})
     auto_out = tmp_path / "pinned-auto.toml"
     assert main(["domain-tiles", str(pinned), "--out", str(auto_out),
                  "--mode", "auto", "--write"]) == 2
     refused = capsys.readouterr().err
-    assert "while mode = " in refused
+    assert "[tiles] pins a 64x64 tiling" in refused and "The largest tile that fits" in refused
     assert "tile_nx" in refused and "tile_ny" in refused
     assert not auto_out.exists()
-    assert tile_machine["calls"] == 0
+    assert tile_machine["calls"] == 1, "the card is read once, for the price"
 
 
 @pytest.mark.parametrize("resource", ["vram", "host", "memory", "geometry", None])

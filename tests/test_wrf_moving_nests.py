@@ -5,6 +5,7 @@ key was refused with a paragraph about interpolation tables.
 """
 import tomllib
 from copy import deepcopy
+from datetime import timedelta
 
 import pytest
 
@@ -153,13 +154,58 @@ def _domain_moves_experiment(extra, *, grid=2):
           follow={"field": "uh", "cadence_seconds": 600.0}), 2, "not both"),
     (dict(moves=[{"at_seconds": 600.0, "di_parent_cells": 1}]), 1, "only a child"),
     (dict(moves=[{"at_seconds": 1200.0}, {"at_seconds": 600.0}]), 2, "strictly increasing"),
-    (dict(moves=[{"at_seconds": 650.0, "di_parent_cells": 1}]), 2, "whole number of root steps"),
     (dict(moves=[{"at_seconds": 600.0, "dk": 1}]), 2, "dk"),
     (dict(moves=[]), 2, "non-empty"),
 ])
 def test_a_nests_own_moves_are_refused_by_name_when_they_cannot_run(extra, grid, match):
     with pytest.raises(ValueError, match=match):
         _domain_moves_experiment(extra, grid=grid)
+
+
+def test_a_nests_own_move_inside_a_root_step_is_taken_at_the_end_of_it(capsys):
+    exp = _domain_moves_experiment(dict(moves=[{"at_seconds": 650.0, "di_parent_cells": 1}]))
+    assert exp.domain(2).follow.moves[0].at_seconds == 650.0
+    step = float(exp.dt_exact(1))
+    assert f"the nest moves at the next one, {-(-650.0 // step) * step:g} s" in capsys.readouterr().err
+
+
+def test_a_nest_on_its_own_moves_loads_beside_one_that_writes_its_track():
+    wps, inp = siblings()
+    text, _ = import_parsed_namelists(
+        wps, inp, wps_path="namelist.wps", input_path="namelist.input")
+    raw = tomllib.loads(text)
+    raw["domain"][0]["history_interval_s"] = 600.0
+    raw["domain"][1]["moves"] = [{"at_seconds": 650.0, "di_parent_cells": 1}]
+    raw["domain"][2]["follow"] = dict(
+        field="uh", threshold=50.0, fallback_threshold=25.0, search_margin_cells=4,
+        min_shift_cells=1, max_shift_cells=2, cooldown_seconds=600.0,
+        cadence_seconds=600.0, track={"path": "track-3.csv"})
+    exp = build_experiment(raw, source="moving")
+    assert exp.domain(2).follow.moves and exp.domain(3).follow.track.path == "track-3.csv"
+
+
+@pytest.mark.parametrize("own_list", [True, False])
+def test_a_move_before_its_nest_starts_is_refused_and_one_at_the_start_is_not(own_list):
+    """The run passed over such a row without a word, and the nest stood that
+    many cells from where the list put it for the rest of the forecast."""
+    def built(at_seconds):
+        wps, inp = siblings()
+        text, _ = import_parsed_namelists(
+            wps, inp, wps_path="namelist.wps", input_path="namelist.input")
+        raw = tomllib.loads(text)
+        nest = raw["domain"][1]
+        nest["start_time"] = raw["experiment"]["start_time"] + timedelta(seconds=1800)
+        rows = [{"at_seconds": at_seconds, "di_parent_cells": 2}]
+        if own_list:
+            nest["moves"] = rows
+        else:
+            raw["relocation"] = {"enabled": True, "grid_id": 2, "move": rows}
+        return build_experiment(raw, source="moving")
+
+    with pytest.raises(ValueError, match="at_seconds = 600.0 comes before d02 starts, 1800 s into"):
+        built(600.0)
+    exp = built(1800.0)
+    assert (exp.domains[1].follow if own_list else exp.relocation).moves[0].at_seconds == 1800.0
 
 
 FOLLOW = dict(field="reflectivity", threshold=40.0, search_margin_cells=6, min_shift_cells=1,

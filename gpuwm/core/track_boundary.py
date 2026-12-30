@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from gpuwm.core.card_plane import CardPlane
+
 
 def boundary_reason(plane, box, center, *, extremum: str,
                     radius_cells=None, signal: str | None = None) -> str | None:
@@ -28,7 +30,18 @@ def boundary_reason(plane, box, center, *, extremum: str,
             "boundary_reason needs extremum='minimum' or 'maximum'; it is "
             "which end of the tracked field is the centre, and there is no "
             "sense to assume for a field whose configuration states one")
-    values = np.asarray(plane)
+    if isinstance(plane, CardPlane):
+        seen = plane.sought(box)
+        if (extremum == "minimum" and seen is not None
+                and seen.place == (center[1], center[0])
+                and 0 < seen.place[0] < plane.shape[0] - 1
+                and 0 < seen.place[1] < plane.shape[1] - 1):
+            # The centre is the box's own least cell and lies inside the
+            # grid, so it is the interior cell the test below looks for.
+            return None
+        values = plane
+    else:
+        values = np.asarray(plane)
     if values.ndim != 2 or min(values.shape) < 3:
         return None
     ny, nx = values.shape
@@ -36,18 +49,21 @@ def boundary_reason(plane, box, center, *, extremum: str,
     window = values[js, is_]
     if window.size == 0:
         return None
-    jj, ii = np.mgrid[js.start:js.stop, is_.start:is_.stop]
-    mask = np.isfinite(window)
+    from gpuwm.ingest.field_formula import count, greatest, smallest
+
+    near, given = "isfinite(w)", {"w": window, "j": np.arange(js.start, js.stop)[:, None], "i": np.arange(is_.start, is_.stop)}
     if radius_cells is not None:
-        ci, cj = center
-        mask &= (ii - ci) ** 2 + (jj - cj) ** 2 <= float(radius_cells) ** 2
-    finite = window[mask]
-    if finite.size < 2 or float(finite.max()) == float(finite.min()):
+        near += " & ((i - ci) * (i - ci) + (j - cj) * (j - cj) <= reach)"
+        given.update(ci=float(center[0]), cj=float(center[1]), reach=float(radius_cells) ** 2)
+    if count(near, **given) < 2:
         return None
-    peak = float(finite.min()) if extremum == "minimum" else float(finite.max())
-    extrema = mask & (window == peak)
-    boundary = (ii == 0) | (ii == nx - 1) | (jj == 0) | (jj == ny - 1)
-    if np.any(extrema) and np.all(boundary[extrema]):
+    least = smallest(f"where({near}, w, lost)", **given, lost=float("inf"))
+    most = greatest(f"where({near}, w, lost)", **given, lost=float("-inf"))
+    if most == least:
+        return None
+    inside = count(f"({near}) & (w == peak) & (i > 0) & (i < last_i) & (j > 0) & (j < last_j)", **given,
+                   peak=least if extremum == "minimum" else most, last_i=nx - 1, last_j=ny - 1)
+    if not inside:
         return (f"tracked {signal or 'signal'} {extremum} reached the "
                 "parent-domain boundary; an enclosed center is no longer "
                 "resolved")

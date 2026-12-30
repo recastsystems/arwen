@@ -1342,6 +1342,24 @@ def test_the_gfs_front_door_forwards_the_export_request_only_when_declined():
             _gfs_front_door_args([]), allowed=frozenset())
 
 
+def test_the_20crv3_member_door_refuses_what_its_runner_does_not_take():
+    """A separate start or an anomaly was dropped without a word."""
+    from gpuwm import source_cli
+
+    base = ["--source", "20crv3", "--source-manifest", "manifest.json",
+            "--source-manifest-sha256", "a" * 64, "--wps-namelist", "namelist.wps",
+            "--experiment-config", "case.toml", "--output-root", "prep",
+            "--geog-root", "geog"]
+    parse = source_cli._parser().parse_args
+    assert source_cli._required_twentycr_args(parse(base)) == []
+    for flag, value in (("--initial-inputs", "start.json"),
+                        ("--member-anomaly", "anomaly.json")):
+        args = parse(base + [flag, value])
+        assert flag not in source_cli._twentycr_command(args)
+        assert source_cli._required_twentycr_args(args) == [
+            f"{flag} is not used by --source 20crv3"]
+
+
 def test_export_intent_reaches_mapped_preparation_and_stays_route_scoped(monkeypatch):
     from gpuwm import source_cli, mapped_direct
 
@@ -2000,6 +2018,32 @@ def test_a_gfs_domain_tree_too_deep_for_windows_is_refused_before_decode(
     assert not decoded
     assert not arguments["output_root"].exists()
     assert not list(parent.glob(".d-*"))
+
+
+def test_the_gfs_reader_keeps_its_threads_beside_the_geography(tmp_path, monkeypatch):
+    """It was held to one thread for the whole read, because geography is built beside it."""
+    from gpuwm import gfs_direct
+    from gpuwm.ingest import direct_start, host_decode_window
+    from test_gfs_initial_perturbation import _config, _cpu_preparation, _inputs
+
+    class Read(Exception):
+        """The reader has been started; nothing after it is of interest."""
+
+    threads = []
+
+    def bridge(_command, env=None, **_kwargs):
+        threads.append(env["GPUWM_GFS_BRIDGE_THREADS"])
+        raise Read
+
+    config = _config(tmp_path, domains=1)
+    _cpu_preparation(monkeypatch, load_experiment(config))
+    monkeypatch.setattr(host_decode_window, "threads_available", lambda: 8)
+    monkeypatch.setattr(host_decode_window, "available_host_bytes", lambda: 64 * 2 ** 30)
+    monkeypatch.setattr(direct_start, "geography_and_decode", lambda _geography, decode, **_: decode(True))
+    monkeypatch.setattr(gfs_direct.subprocess, "run", bridge)
+    with pytest.raises(Read):
+        gfs_direct.prepare_gfs_wrf(**_inputs(tmp_path, config, "inputs"), preprocess_workers=8)
+    assert threads == ["2"]    # one for each of the two files
 
 
 def test_decode_extends_old_full_file_manifest_above_top():

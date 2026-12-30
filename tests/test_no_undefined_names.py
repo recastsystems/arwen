@@ -34,6 +34,7 @@ module and proves every name in its ``__all__`` resolves and that
 
 from __future__ import annotations
 
+import ast
 import importlib
 import re
 import subprocess
@@ -127,3 +128,75 @@ def test_every_f822_suppression_resolves_at_import(module_name):
     namespace: dict = {}
     exec(f"from {module_name} import *", namespace)  # noqa: S102
     assert set(module.__all__) <= set(namespace)
+
+
+#: ``from MODULE import NAME`` that a scan of this tree cannot follow, with the reason.
+NAMES_FROM_ELSEWHERE = {
+    "gpuwm.artifact_store": "tools/global_statics runs beside the builder's own store, which this package does not carry",
+}
+
+
+def _bound_names(tree):
+    """What a module binds at its top level, its star imports, and whether it answers for names of its own accord."""
+    names, stars, answers = set(), [], False
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            answers = answers or node.name == "__getattr__"
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    stars.append(node)
+                else:
+                    names.add(alias.asname or alias.name.split(".")[0])
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        # ``globals().update(...)`` and a module put in this one's place in sys.modules
+        answers = answers or isinstance(node, ast.Name) and node.id == "globals"
+        answers = answers or isinstance(node, ast.Subscript) and ast.unparse(node) == "sys.modules[__name__]"
+        todo.extend(ast.iter_child_nodes(node))
+    for function in (n for n in ast.walk(tree) if isinstance(n, ast.Global)):
+        names.update(function.names)
+    return names, stars, answers
+
+
+def test_every_name_imported_from_a_module_of_ours_is_there():
+    """THE BREAKAGE (30 Dec 2026): two functions moved to another module, and three imports inside functions went on asking the
+    old one.  No undefined name in ruff's sense, and an ImportError on the day somebody comes that way."""
+    files = {}
+    for top in SCANNED_TREES:
+        for path in (REPO_ROOT / top).rglob("*.py"):
+            parts = path.relative_to(REPO_ROOT).with_suffix("").parts
+            files[".".join(parts[:-1] if parts[-1] == "__init__" else parts)] = path
+    trees = {name: ast.parse(path.read_text(encoding="utf-8")) for name, path in files.items()}
+    known = {}
+
+    def source(module, node):
+        if not node.level:
+            return node.module
+        inside = module.split(".")
+        inside = inside[:len(inside) - node.level + (files[module].name == "__init__.py")]
+        return ".".join(inside + ([node.module] if node.module else []))
+
+    def there(module, name, seen=()):
+        if f"{module}.{name}" in files or name.startswith("__"):
+            return True
+        if module not in known:
+            known[module] = _bound_names(trees[module])
+        names, stars, answers = known[module]
+        return (answers or name in names
+                or any(origin not in files or origin not in seen and there(origin, name, (*seen, module))
+                       for origin in (source(module, star) for star in stars)))
+
+    missing = []
+    for module, tree in trees.items():
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and (origin := source(module, node)) in files:
+                missing += [f"{files[module].relative_to(REPO_ROOT)}:{node.lineno}: {origin} has no {alias.name}"
+                            for alias in node.names if alias.name != "*" and f"{origin}.{alias.name}" not in NAMES_FROM_ELSEWHERE
+                            and not there(origin, alias.name)]
+    assert missing == [], "\n".join(missing)

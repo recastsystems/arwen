@@ -86,7 +86,7 @@ class ResidentHydroDriver:
         self.device_id = int(device_id)
         self.parent_grid_id = int(parent_grid_id)
         self.interval_seconds = float(interval_seconds)
-        if (self.parent_grid_id != 1 or not math.isfinite(self.interval_seconds)
+        if (self.parent_grid_id < 1 or not math.isfinite(self.interval_seconds)
                 or self.interval_seconds <= 0):
             raise ValueError("hydro needs the fixed parent grid and a positive LSM interval")
         self._before = tuple(before)
@@ -226,6 +226,9 @@ class ResidentHydroDriver:
                            and end <= value.data.ptr + value.nbytes for value in arrays.values()):
                     raise ValueError("channel output must be backed by checkpointed resident carriers")
             self._channel_output = MappingProxyType(dict(channel_output))
+        #: Brings the parent's fields up to its clock before a forecast's last partial interval is sampled; set where
+        #: the parent is stepped in parts (gpuwm.hydro.windows). A whole parent's fields are always there.
+        self.refresh_parent = None
         self._before_calls = tuple(stage.launch for stage in self._before)
         self._after_calls = tuple((stage.launch, stage.cadence_steps,
                                    stage.interval_seconds or self.interval_seconds)
@@ -333,6 +336,18 @@ class ResidentHydroDriver:
         self.elapsed_seconds = self.steps * self.interval_seconds
         self._pending = False
 
+    def _clock_step(self, dt):
+        """``(end, final, sample)`` of a parent interval of ``dt`` seconds from here."""
+        end = self.elapsed_seconds + dt if self.variable_interval else (self.steps + 1) * self.interval_seconds
+        tol = self._clock_tolerance(end)
+        final = end >= self._clock_duration - tol
+        boundary = (self._clock_routed + 1) * self._clock_period
+        return end, final, not self.routing_clock["accumulated_parent"] or end >= boundary - tol or final
+
+    def reads_parent(self, dt_seconds):
+        """Whether the :meth:`advance` over the next ``dt_seconds`` reads the parent's fields."""
+        return not self.routing_clock or self._clock_step(float(dt_seconds))[2]
+
     def _advance_clock(self, dt_seconds, *, stream=None):
         """Split resident runoff volumes at routing boundaries, never parent steps.
 
@@ -352,12 +367,8 @@ class ResidentHydroDriver:
         if self._clock_finalized:
             raise RuntimeError("hydro routing clock already published its forecast end")
         start = self.elapsed_seconds
-        end = start + dt if self.variable_interval else (self.steps + 1) * self.interval_seconds
-        tol = self._clock_tolerance(end)
-        final = end >= self._clock_duration - tol
-        boundary = (self._clock_routed + 1) * self._clock_period
         accumulated = self.routing_clock["accumulated_parent"]
-        sample = not accumulated or end >= boundary - tol or final
+        end, final, sample = self._clock_step(dt)
         if sample:
             span_start = self._clock_exchange_time if accumulated else start
             self._sample_clock(span_start, end, final=final, stream=stream)
@@ -417,6 +428,8 @@ class ResidentHydroDriver:
         tol = self._clock_tolerance(end)
         routed_time = self._clock_routed * self._clock_period
         if self.routing_clock['accumulated_parent'] and self._clock_exchange_time < end - tol:
+            if self.refresh_parent is not None:
+                self.refresh_parent()
             self._sample_clock(self._clock_exchange_time, end, final=True, stream=stream)
         elif end > routed_time + tol:
             self._launch_clock("routing", self._clock_period, stream=stream)

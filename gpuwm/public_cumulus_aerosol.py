@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
+
+from gpuwm import offline
 
 FILENAME = "NASA_MERRA2_GMI_2001_2010_Aerosol.dat"
 SOURCE = Path(__file__).parent / "data/cumulus_aerosol/public-source.json"
@@ -44,6 +45,7 @@ def public_asset(source_directory):
     if override and asset is None:
         raise FileNotFoundError(f"GPUWM_PUBLIC_AEROSOL names a missing public climatology: {override}")
     if asset is None:
+        offline.refuse(f"{FILENAME} (NASA's monthly aerosol climatology, looked for in {source_directory} and {root})")
         root.mkdir(parents=True, exist_ok=True)
         builder = binary("public-aerosol-build", "GPUWM_PUBLIC_AEROSOL_BUILD")
         print("Preparing NASA MERRA-2 GMI 2001–2010 monthly aerosol climatology; " + LABEL + ". The first preparation downloads public data; later runs reuse the checked file.", file=sys.stderr, flush=True)
@@ -52,7 +54,7 @@ def public_asset(source_directory):
         # a partial forcing under the final name.
         with tempfile.TemporaryDirectory(prefix="build-", dir=root) as work:
             staged = Path(work) / FILENAME
-            subprocess.run([str(builder), str(root / "source"), str(staged), str(source["source_grid_stride"])], check=True)
+            offline.run([str(builder), str(root / "source"), str(staged), str(source["source_grid_stride"])], check=True)
             _validate(staged, source)
             os.replace(staged, root / FILENAME)
         asset = root / FILENAME

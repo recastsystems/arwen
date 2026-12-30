@@ -317,3 +317,132 @@ def test_fractional_launch_time_and_physics_cadence_match_original_refresh(dt):
         clock.advance()
         batch.elapsed_seconds = clock.elapsed_seconds
         assert struct.pack("!d", ordinary.elapsed_seconds) == struct.pack("!d", batch.elapsed_seconds)
+
+
+#: What an ordinary run's product files say of their map, and a packed run's did not.
+_MAP_WORDS = {"MAP_PROJ", "MAP_PROJ_CHAR", "TRUELAT1", "TRUELAT2", "STAND_LON", "MOAD_CEN_LAT", "DX", "DY"}
+
+
+def _packed_and_ordinary(tmp_path, monkeypatch, *, renderer, render_products):
+    """The same three members through the packed executor and through the ordinary runner's calls, each with the real
+    product collector (numpy for the card, the model step left out); returns the grid and the two folders."""
+    import gpuwm.ensemble.native_forecast as module
+    from datetime import timedelta
+    from gpuwm.ensemble import batch_product_output
+    from gpuwm.ensemble.batch_products import FieldProducts
+    from gpuwm.ensemble.runtime_context import (MemberOutputCapture, current_capture, member_output_scope,
+                                                observe_initial_diagnostics)
+    from gpuwm.static.projection import projection_class
+    from test_ensemble_collector_resume_async import _Arrays
+    members, ny, nx, start = 3, 50, 60, datetime(2026, 12, 22, 21)
+    grid = projection_class("lambert")(ref_lat=35.0, ref_lon=-98.0, truelat1=30.0, truelat2=60.0, stand_lon=-97.5,
+                                       dx=3000.0, dy=3000.0, e_we=nx + 1, e_sn=ny + 1)
+    metadata = dict(zip(("XLAT", "XLONG"), (np.asarray(plane, np.float32) for plane in grid.latlon_mass())))
+    cfg = SimpleNamespace(ny=ny, nx=nx, dt=12.0, dx=3000.0, dy=3000.0, spec_bdy_width=1, mp_physics=0, cu_physics=0)
+    clock = DomainClock(DomainTicks(1, 0, 1, 12, np.float32(12), 12, None, None, None, None, None, None, None,
+                                    lbc_interval_ticks=24), 1, 24)
+    node = SimpleNamespace(clock=clock, cfg=SimpleNamespace(grid_id=1, run=cfg), grid=grid)
+    y, x = np.mgrid[0:ny, 0:nx].astype(np.float32)
+
+    def view(member, ticks):
+        warm = 280 + np.float32(0.1) * (x + member * y) + np.float32(0.01) * ticks
+        return SimpleNamespace(physics=SimpleNamespace(fields={}, output_fields=lambda: {"T2": warm}))
+    monkeypatch.setenv("GPUWM_COLUMNS", "off")
+    monkeypatch.setattr(batch_product_output, "record_module", lambda *a, **k: None)
+
+    def collector(name):
+        return batch_product_output.HeadlineDiagnosticCollector(tmp_path / name, members=members, renderer=renderer,
+            start_time=start, requests=(FieldProducts("temperature2", "K", (283.0,)),), array_module=_Arrays(),
+            gust=False, severe=False, available_bytes=10 ** 12, render_products=render_products,
+            member_pool=tmp_path / name / "pool")
+
+    ordinary = collector("ordinary")
+    for member in range(members):
+        with member_output_scope(MemberOutputCapture(ordinary.submit, member, False)):
+            observe_initial_diagnostics(SimpleNamespace(walk_parent_first=lambda: iter((node,))))
+            for ticks in (0, 12, 24):
+                current_capture().submit(state=view(member, ticks), streamed=None, metadata=metadata, refl_field=None,
+                                         valid_time=start + timedelta(seconds=ticks), grid_id=1)
+    ordinary.require_complete()
+
+    batch = SimpleNamespace(cfg=cfg, members=members, elapsed_seconds=0.0, clock={"ticks": 0, "step_count": 0},
+                            plan=SimpleNamespace(required_bytes=lambda members: 256))
+
+    def advance(**_):
+        batch.clock["ticks"] += 12
+        batch.clock["step_count"] += 1
+    owners = SimpleNamespace(batch=batch, clock=clock, tables=None, member_ids=tuple(range(members)), advance=advance,
+        physics=SimpleNamespace(state=SimpleNamespace(), driver=SimpleNamespace(output_fields=dict, rainc=None)),
+        member_seeds=tuple(range(members)), receipt=dict)
+    monkeypatch.setattr(module, "native_prepared_eligibility", lambda *a, **k: SimpleNamespace(eligible=True))
+    monkeypatch.setattr(module, "prepare_native_member_batch", lambda *a, **k: owners)
+    monkeypatch.setattr(module, "member_output_view", lambda owners, member, **_: view(member, clock.ticks))
+    monkeypatch.setitem(sys.modules, "gpuwm.core.refl", SimpleNamespace(consume_refl_10cm=None,
+        refl_10cm_stash_is_due=lambda *a, **k: False))
+    monkeypatch.setitem(sys.modules, "gpuwm.core.uh_diag", SimpleNamespace(reset_up_heli_max=lambda state: None))
+
+    class Health:
+        plan, receipt = SimpleNamespace(required_bytes=lambda members: 256), {}
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self):
+            return tuple({"nan": False, "cfl": 0.1} for _ in range(members))
+
+        def require_healthy(self, *, phase):
+            return tuple(_Health() for _ in range(members))
+    monkeypatch.setitem(sys.modules, "gpuwm.ensemble.batch_health", SimpleNamespace(
+        PreparedBatchStability=Health, PreparedBatchStateHealth=Health))
+    pool = SimpleNamespace(used_bytes=lambda: 0, total_bytes=lambda: 0)
+    xp = SimpleNamespace(get_default_memory_pool=lambda: pool,
+        cuda=SimpleNamespace(get_current_stream=lambda: SimpleNamespace(synchronize=lambda: None)))
+    packed = collector("packed")
+    report = module.run_initialized_native_ensemble(SimpleNamespace(source="prepared", execution_plan={},
+        experiment=SimpleNamespace(start_time=start, run_seconds=24)), node, members=members, collector=packed,
+        available_bytes=1 << 20, array_module=xp, output_metadata=metadata)
+    assert report["status"] == "PASS" and report["executor"]["member_steps"] == 2 * members
+    for owner in (ordinary, packed):
+        owner.finish_run()
+    return grid, ordinary.root, packed.root
+
+
+def test_packed_members_pools_name_the_map_projection_as_ordinary_members_do(tmp_path, monkeypatch):
+    import json
+    _, ordinary, packed = _packed_and_ordinary(tmp_path, monkeypatch, renderer="none", render_products=())
+    said = [{path.relative_to(root).as_posix(): json.loads(path.read_text()).get("map_attributes")
+             for path in root.rglob("pool.json")} for root in (ordinary, packed)]
+    assert len(said[0]) == 3 and all(set(row) == _MAP_WORDS for row in said[0].values())
+    assert said[1] == said[0]
+
+
+def test_a_packed_runs_product_files_and_maps_are_the_ordinary_runs(tmp_path, monkeypatch):
+    """With the Rust reducer and renderer, else skipped. The maps are drawn on the projection the file names: without it
+    the fields were equal and the maps were not."""
+    from gpuwm.io import nc_writer_bridge
+    from gpuwm.netcdf_bridge import open_dataset
+    from gpuwm.static.projection import WPS_MAP_PROJ_NAMES, projection_class
+    from test_roster_pool import _renderer
+    renderer = _renderer()
+    if renderer is None or "was not found" in (nc_writer_bridge.unavailable_reason() or ""):
+        pytest.skip("needs the Rust renderer with the ensemble diagnostic reducer and the netCDF writer")
+    grid, ordinary, packed = _packed_and_ordinary(tmp_path, monkeypatch, renderer=renderer,
+                                                  render_products=("mean", "prob"))
+    names = sorted(path.relative_to(ordinary) for path in ordinary.rglob("ensemble_*.nc"))
+    assert len(names) == 3
+    for name in names:
+        with open_dataset(ordinary / name) as one, open_dataset(packed / name) as other:
+            words, said = ({key: getattr(data, key) for key in data.ncattrs()} for data in (one, other))
+            assert _MAP_WORDS <= set(words) and set(said) == set(words)
+            assert said == words
+            # The projection read from the packed file puts its cells where the file's own coordinates say.
+            read = projection_class(WPS_MAP_PROJ_NAMES[int(said["MAP_PROJ"])])(ref_lat=float(said["MOAD_CEN_LAT"]),
+                ref_lon=grid.ref_lon, truelat1=float(said["TRUELAT1"]), truelat2=float(said["TRUELAT2"]),
+                stand_lon=float(said["STAND_LON"]), dx=float(said["DX"]), dy=float(said["DY"]), e_we=61, e_sn=51)
+            for plane, key in zip(read.latlon_mass(), ("XLAT", "XLONG")):
+                np.testing.assert_allclose(np.squeeze(other.variables[key][:]), plane, atol=2e-4)
+        assert (packed / name).read_bytes() == (ordinary / name).read_bytes()
+    drawn = [{path.relative_to(root).as_posix(): path.read_bytes() for path in (root / "maps").rglob("*.png")}
+             for root in (ordinary, packed)]
+    assert len(drawn[0]) == 6 and drawn[1].keys() == drawn[0].keys()
+    assert [name for name in drawn[0] if drawn[0][name] != drawn[1][name]] == []

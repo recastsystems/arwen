@@ -35,7 +35,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from gpuwm.config_authority import config_tables
 from gpuwm.filesystem_paths import publish_new
+from gpuwm.held_file import still_held, what_moved
 from gpuwm.supervisor import (GPUFileLock, GPUIdentity, GPU_LOCK_ROOT_ENV,
                               GPU_SLOTS_ENV, GPUSlotLock, lock_admission_reservation,
                               requested_card_slots,
@@ -656,7 +658,7 @@ def load_plan(path: str | Path, *, summary_override: str | Path | None = None,
         if plan_signature_before != plan_signature_after:
             raise ValueError(
                 f"multi-run plan changed while it was captured: {plan_path}")
-        raw = tomllib.loads(plan_bytes.decode("utf-8"))
+        raw = config_tables(plan_bytes, plan_path)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         raise ValueError(f"multi-run plan {plan_path} is invalid TOML: "
                          f"{error}") from error
@@ -1616,23 +1618,39 @@ class FileAuthorityMonitor:
             signature = None
             observed_sha256 = None
             error_text = None
+            held = record["last_signature"]
+            again = False
             try:
                 signature = self._signature(path)
-                changed = (record["last_signature"] is not None
-                           and signature != record["last_signature"])
+                changed = held is not None and signature != held
                 # Content was read exactly once during plan capture.  After
                 # that boundary, the original path is metadata-only: polling
                 # its sticky inode/size/mtime/ctime signature detects even a
                 # same-size mutate/use/restore without reopening mutable
                 # bytes.  Children consume the separate captured payload.
+                # Only a new status time by itself (a hard link, a chmod, a
+                # backup) or an equal copy in its place is held against the
+                # checksum once, here in the monitor's own thread.
+                if changed:
+                    kept = still_held(
+                        held, lambda: self._signature(path),
+                        lambda _: _file_sha256(path) == record["expected_sha256"])
+                    if kept is not None:
+                        signature, changed = kept, False
+                        again = kept != held
             except OSError as error:
                 changed = True
                 error_text = f"{type(error).__name__}: {error}"
             first = not record["observations"]
             mismatch = False
-            if first or changed or force_hash or error_text is not None:
+            if again:
+                observed_sha256 = record["expected_sha256"]
+                print(f"multi-run: {path} {what_moved(held, signature)}; its "
+                      "checksum is unchanged and the runs go on", flush=True)
+            if first or changed or force_hash or again or error_text is not None:
                 observation: dict[str, object] = {
-                    "event": event if not changed else "metadata_changed",
+                    "event": ("metadata_changed" if changed else
+                              "same_bytes" if again else event),
                     "observed_at_utc": observed_at,
                     "observed_sha256": observed_sha256,
                     "signature": (
@@ -1666,6 +1684,10 @@ class FileAuthorityMonitor:
                 self._observe("poll", force_hash=False)
             except BaseException as error:
                 self._record_failure(error)
+        try:
+            self._observe("monitor_stopped", force_hash=True)
+        except BaseException as error:
+            self._record_failure(error)
 
     def start(self) -> "FileAuthorityMonitor":
         if self._thread is not None:
@@ -1689,10 +1711,6 @@ class FileAuthorityMonitor:
             raise RuntimeError("file authority monitor was not started")
         self._stop.set()
         self._thread.join()
-        try:
-            self._observe("monitor_stopped", force_hash=True)
-        except BaseException as error:
-            self._record_failure(error)
         self._stopped_at_utc = utc_now()
         return self.result()
 

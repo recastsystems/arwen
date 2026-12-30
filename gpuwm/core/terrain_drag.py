@@ -64,7 +64,8 @@ TOPO_WIND_OPTIONS = (0, 1, 2)
 GWD_OPTIONS = (0, 1, 3)
 #: gwd_opt = 1 generations: WRF v4.8.0's revised KIM drag (the default) and
 #: the WRF v4.6.1/v4.7.1 scheme (bl_gwdo.F90 is byte-identical in the two).
-GWDO_VERSIONS = ("wrf_480", "wrf_471")
+#: ``wrf_481`` is WRF v4.8.1's change to it (:func:`gwdo481_module_source`).
+GWDO_VERSIONS = ("wrf_481", "wrf_480", "wrf_471")
 DEFAULT_GWDO_VERSION = "wrf_480"
 #: WRF v4.8.0 Registry.EM_COMMON:2902-2903 defaults.
 DEFAULT_GWD_DX_FACTOR = 2.0
@@ -80,7 +81,11 @@ _SOURCES = ("glibc_flt32.cuh", "glibc_trig_flt32.cuh", "terrain_drag.cu")
 GWDO480_MODULE_KEY = "gpuwm.core.terrain_drag:gwdo480"
 _GWDO480_SOURCES = _SOURCES + ("terrain_drag_gwdo480.cu",)
 _BLOCK = 128
+#: Levels a thread of the ordinary modules has room for (``TD_KMAX``).
 _KMAX = 128
+#: A deeper column compiles the same text with room for the smallest of these that holds it, so a column of up to 128
+#: levels keeps the kernels it always had.
+_DEEP_KMAX = (256, 512, 1024)
 #: A null device pointer for the kernels' optional diagnostic outputs.
 _NULL = np.uintp(0)
 
@@ -124,8 +129,63 @@ def gwdo480_module_source() -> str:
     return _compose(_GWDO480_SOURCES)
 
 
+#: WRF v4.8.1 phys/physics_mmm/bl_gwdo.F90 (MMM d524bc9b) against 550b5b49:
+#: the drag no longer stops where the highest sub-grid terrain lies at 50 m or
+#: lower, and the nonhydrostatic factor reads the horizontal Froude number
+#: U/(N*L) of the sub-grid mountains' half width L (:483-494) in place of the
+#: vertical one, and cannot turn the stress round.
+_GWDO481_EDITS = (
+    ("height test", "    bool ldrag = omax <= hmt_min;\n", "    bool ldrag = false;\n"),
+    ("horizontal Froude number",
+     """            tem = fr * fr;
+            real nhd_effect = -(1.125f * tem)
+                + gfk_exp(-(2.0f / fr))
+                  * ((((-(1.25f / tem) - 0.5f / fr) + 1.25f) + 2.25f * fr)
+                     + 1.125f * tem);
+            taub = taub * (1.0f + nhd_effect);
+""",
+     """            real nhe_ol = dx_eff / (2.0f * coefm);
+            nhe_ol = td_max(nhe_ol, olmin);
+            real nhe_fr = ulow / (bnv * nhe_ol);
+            nhe_fr = td_max(nhe_fr, 1.0e-5f);
+            tem = nhe_fr * nhe_fr;
+            real nhd_effect = -(1.125f * tem)
+                + gfk_exp(-(2.0f / nhe_fr))
+                  * ((((-(1.25f / tem) - 0.5f / nhe_fr) + 1.25f) + 2.25f * nhe_fr)
+                     + 1.125f * tem);
+            taub = taub * (1.0f + td_max(nhd_effect, -1.0f));
+"""),
+)
+
+
+def gwdo481_module_source() -> str:
+    """The exact source string NVRTC compiles for WRF v4.8.1 gwd_opt = 1."""
+    from gpuwm.mp_generations import _once
+    source = gwdo480_module_source()
+    for label, old, new in _GWDO481_EDITS:
+        source = _once(source, old, new, f"KIM drag {label}")
+    return source
+
+
+def _room(nz: int, option: int) -> int | None:
+    """Levels the kernels of an ``nz``-level column have room for; ``None`` for the ordinary modules."""
+    if nz <= _KMAX:
+        return None
+    for levels in _DEEP_KMAX:
+        if nz <= levels:
+            return levels
+    raise ValueError(f"gwd_opt = {option} holds a column of at most {_DEEP_KMAX[-1]} levels per thread, got {nz}")
+
+
+def _with_room(source: str, room: int | None) -> str:
+    if room is None:
+        return source
+    from gpuwm.mp_generations import _once
+    return _once(source, f"#define TD_KMAX {_KMAX}\n", f"#define TD_KMAX {room}\n", "column depth of the drag")
+
+
 @lru_cache(maxsize=None)
-def _module(device: int, dx_column: bool = False):
+def _module(device: int, dx_column: bool = False, room: int | None = None):
     """NVRTC directly, -fmad=false and --ftz=false, one module per device.
 
     Not ``cupy.RawModule``: CuPy appends ``-ftz=true`` after the caller's
@@ -146,20 +206,22 @@ def _module(device: int, dx_column: bool = False):
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
 
-    source = (_DX_COLUMN if dx_column else "") + module_source()
+    source = _with_room((_DX_COLUMN if dx_column else "") + module_source(), room)
     with cp.cuda.Device(device), observe_module_compile(MODULE_KEY):
         ptx, _ = compiler.compile_using_nvrtc(
             source, MODULE_OPTIONS, None, "terrain_drag.cu")
         module = cp.cuda.function.Module()
         module.load(ptx.encode() if isinstance(ptx, str) else ptx)
-    record_module(MODULE_KEY + (":dx_column" if dx_column else ""), source=source, options=MODULE_OPTIONS,
+    record_module(MODULE_KEY + (":dx_column" if dx_column else "") + (f":{room}-levels" if room else ""),
+                  source=source, options=MODULE_OPTIONS,
                   module=None)
     return module
 
 
 @lru_cache(maxsize=None)
-def _gwdo480_module(device: int, dx_column: bool = False):
-    """WRF v4.8.0 gwd_opt = 1, loaded exactly as :func:`_module` loads its
+def _gwdo480_module(device: int, dx_column: bool = False,
+                    version: str = "wrf_480", room: int | None = None):
+    """WRF v4.8.0 or v4.8.1 gwd_opt = 1, loaded exactly as :func:`_module` loads its
     unit (NVRTC directly, -fmad=false and --ftz=false, one per device)."""
     import cupy as cp
     from gpuwm import nvrtc_ptx_cache as compiler
@@ -167,27 +229,37 @@ def _gwdo480_module(device: int, dx_column: bool = False):
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
 
-    source = (_DX_COLUMN if dx_column else "") + gwdo480_module_source()
-    with cp.cuda.Device(device), observe_module_compile(GWDO480_MODULE_KEY):
+    text = (gwdo480_module_source() if version == "wrf_480"
+            else gwdo481_module_source())
+    source = _with_room((_DX_COLUMN if dx_column else "") + text, room)
+    key = GWDO480_MODULE_KEY + ("" if version == "wrf_480" else f":{version}")
+    with cp.cuda.Device(device), observe_module_compile(key):
         ptx, _ = compiler.compile_using_nvrtc(
             source, MODULE_OPTIONS, None, "terrain_drag_gwdo480.cu")
         module = cp.cuda.function.Module()
         module.load(ptx.encode() if isinstance(ptx, str) else ptx)
-    record_module(GWDO480_MODULE_KEY + (":dx_column" if dx_column else ""), source=source, options=MODULE_OPTIONS,
+    record_module(key + (":dx_column" if dx_column else "") + (f":{room}-levels" if room else ""),
+                  source=source, options=MODULE_OPTIONS,
                   module=None)
     return module
 
 
-def _kernel(name: str, dx_column: bool = False):
+def _kernel(name: str, dx_column: bool = False, room: int | None = None):
     import cupy as cp
 
-    return _module(cp.cuda.Device().id, dx_column).get_function(name)
+    device = cp.cuda.Device().id
+    module = _module(device, dx_column) if room is None else _module(device, dx_column, room)
+    return module.get_function(name)
 
 
-def _gwdo480_kernel(dx_column: bool = False):
+def _gwdo480_kernel(dx_column: bool = False, version: str = "wrf_480", room: int | None = None):
     import cupy as cp
 
-    return _gwdo480_module(cp.cuda.Device().id, dx_column).get_function(
+    device = cp.cuda.Device().id
+    module = (_gwdo480_module(device, dx_column, version, room) if room is not None else
+              _gwdo480_module(device, dx_column) if version == "wrf_480"
+              else _gwdo480_module(device, dx_column, version))
+    return module.get_function(
         "gwdo480_column")
 
 
@@ -216,7 +288,11 @@ def gwdo_options(*, gwdo_version=DEFAULT_GWDO_VERSION,
 
 
 def _f32(xp, array, shape, name):
-    out = xp.ascontiguousarray(xp.asarray(array, dtype=xp.float32))
+    if xp is np:
+        out = np.ascontiguousarray(np.asarray(array, dtype=np.float32))
+    else:
+        from gpuwm.ingest.host_arrays import on_card
+        out = xp.ascontiguousarray(on_card(array))
     if out.shape != tuple(shape):
         raise ValueError(f"{name} has shape {out.shape}, expected {shape}")
     return out
@@ -281,8 +357,9 @@ def pbl_top_from_height(dz, pblh):
     SASE supplies its own bulk-Richardson height instead of WRF's PBL
     scheme outputs.  The layer centers use the same FP64 cumulative depth
     as its height diagnostic; the floor is the first interior center and
-    no crossing uses the top center.  The result supplies GSL's KPBL
-    without writing SASE's surface-layer PBLH or KPBL carriers.
+    no crossing uses the top center.  The result supplies GSL's KPBL,
+    and the KPBL a Grell cumulus scheme reads under SASE; SASE's
+    surface-layer PBLH is never written.
     """
     import cupy as cp
 
@@ -344,23 +421,21 @@ def launch_gwdo(atmosphere: Mapping[str, object], du, dv, *, var, con, oa,
     """
     gwdo_version, dx_factor, if_nonhyd = gwdo_options(
         gwdo_version=gwdo_version, dx_factor=dx_factor, if_nonhyd=if_nonhyd)
-    if gwdo_version == "wrf_480":
+    if gwdo_version != "wrf_471":
         if omax is None:
             raise ValueError(
-                "gwdo_version = 'wrf_480' reads ELVMAX (omax): without it "
+                f"gwdo_version = {gwdo_version!r} reads ELVMAX (omax): without it "
                 "WRF v4.8.0 turns the drag off on every column (omax <= "
                 "50 m), so the field is required")
         _launch_gwdo480(atmosphere, du, dv, var=var, con=con, oa=oa, ol=ol,
                         omax=omax, sina=sina, cosa=cosa, dx=dx, dt=dt,
                         dx_factor=dx_factor, if_nonhyd=if_nonhyd,
-                        diagnostics=diagnostics)
+                        diagnostics=diagnostics, version=gwdo_version)
         return
     import cupy as cp
 
     nz, ny, nx = du.shape
-    if nz > _KMAX:
-        raise ValueError(f"gwd_opt = 1 holds a column of at most {_KMAX} "
-                         f"levels per thread, got {nz}")
+    room = _room(nz, 1)
     col = _column_inputs(cp, atmosphere, nz, ny, nx)
     shape2 = (ny, nx)
     oa4 = _stack4(cp, oa, shape2, "oa")
@@ -374,7 +449,7 @@ def launch_gwdo(atmosphere: Mapping[str, object], du, dv, *, var, con, oa,
 
     n = ny * nx
     dx, plane = _spacing(cp, dx, shape2)
-    _kernel("gwdo_column", plane)(
+    _kernel("gwdo_column", plane, room)(
         ((n + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
         (col["u"], col["v"], col["temperature"], col["qv"], col["pressure"],
          col["p_interface"], col["exner"], col["z"],
@@ -390,14 +465,13 @@ def launch_gwdo(atmosphere: Mapping[str, object], du, dv, *, var, con, oa,
 
 
 def _launch_gwdo480(atmosphere, du, dv, *, var, con, oa, ol, omax, sina,
-                    cosa, dx, dt, dx_factor, if_nonhyd, diagnostics):
-    """WRF v4.8.0 gwd_opt = 1 (kernels/terrain_drag_gwdo480.cu)."""
+                    cosa, dx, dt, dx_factor, if_nonhyd, diagnostics,
+                    version="wrf_480"):
+    """WRF v4.8.0 or v4.8.1 gwd_opt = 1 (kernels/terrain_drag_gwdo480.cu)."""
     import cupy as cp
 
     nz, ny, nx = du.shape
-    if nz > _KMAX:
-        raise ValueError(f"gwd_opt = 1 holds a column of at most {_KMAX} "
-                         f"levels per thread, got {nz}")
+    room = _room(nz, 1)
     if nz < 4:
         # kgwdmax = nz/2 must reach kgwdmin = 2 for the reference level.
         raise ValueError("gwd_opt = 1 (WRF v4.8.0) needs at least 4 levels, "
@@ -414,7 +488,7 @@ def _launch_gwdo480(atmosphere, du, dv, *, var, con, oa, ol, omax, sina,
         dsy = cp.zeros(shape2, dtype=cp.float32)
     n = ny * nx
     dx, plane = _spacing(cp, dx, shape2)
-    _gwdo480_kernel(plane)(
+    _gwdo480_kernel(plane, version, room)(
         ((n + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
         (col["u"], col["v"], col["temperature"], col["qv"], col["pressure"],
          col["p_interface"], col["exner"], col["z"],
@@ -454,9 +528,7 @@ def launch_gwdo_gsl(atmosphere: Mapping[str, object], du, dv, *, ls, ss,
     import cupy as cp
 
     nz, ny, nx = du.shape
-    if nz > _KMAX:
-        raise ValueError(f"gwd_opt = 3 holds a column of at most {_KMAX} "
-                         f"levels per thread, got {nz}")
+    room = _room(nz, 3)
     col = _column_inputs(cp, atmosphere, nz, ny, nx)
     shape2 = (ny, nx)
     kpbl = cp.ascontiguousarray(cp.asarray(kpbl, dtype=cp.int32))
@@ -470,7 +542,7 @@ def launch_gwdo_gsl(atmosphere: Mapping[str, object], du, dv, *, ls, ss,
         dsfc = cp.zeros((8, ny, nx), dtype=cp.float32)
     n = ny * nx
     dx, plane = _spacing(cp, dx, shape2)
-    _kernel("gwdo_gsl_column", plane)(
+    _kernel("gwdo_gsl_column", plane, room)(
         ((n + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
         (col["u"], col["v"], col["temperature"], col["qv"], col["pressure"],
          col["p_interface"], col["exner"], col["z"], col["dz"],

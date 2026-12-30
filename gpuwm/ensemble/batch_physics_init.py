@@ -126,7 +126,7 @@ def prepare_legacy_member_radiation(original, *, members, available_bytes,
     path = legacy.Path(legacy.__file__).parent / "kernels" / "rrtmg_legacy_adapter.cu"
     scalar_source = path.read_text(encoding="utf-8")
     source = legacy_member_source(scalar_source, members=members, member_columns=cells)
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     binary, _ = compiler.compile_using_nvrtc(source, ("-std=c++17", "--ftz=false"), None,
                                             "rrtmg_legacy_member_adapter.cu")
     module = array_module.cuda.function.Module()

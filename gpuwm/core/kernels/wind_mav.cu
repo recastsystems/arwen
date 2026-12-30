@@ -439,7 +439,10 @@ int nc,int nz,int nt,int arms,int models,int tkeadvect,float dt){
  // in just one block for the entire vertical column. Strict mode retains
  // WRF's left fold below for the bitwise oracle.
  int k=blockIdx.y,lane=threadIdx.x&31,warp=threadIdx.x>>5;
- __shared__ float partials[12];
+ // THE BREAKAGE THIS PREVENTS: the column's power went into partials[] while thread 0 of level 0 could still be adding up
+ // the levels' sums there. Rotors that reach the lowest layer then lost, now and then, the part of a warp, and the same
+ // forecast gave other numbers from one run to the next.
+ __shared__ float partials[12],column_powers[4];
  float a=0.f,b=0.f,d=0.f;
  int count=ptr[c+1]-ptr[c];
  for(int j=threadIdx.x;j<arms*count;j+=blockDim.x){
@@ -480,9 +483,9 @@ int nc,int nz,int nt,int arms,int models,int tkeadvect,float dt){
    for(int d=16;d;d>>=1){p+=__shfl_down_sync(0xffffffff,p,d);p2+=__shfl_down_sync(0xffffffff,p2,d);w+=__shfl_down_sync(0xffffffff,w,d);}
    if(lane==0){turbine[t]=p/float(models);hub[10*t]=w/float(models);hub[10*t+1]=p/float(models);column_power+=p2;}
   }
-  if(lane==0)partials[warp]=column_power;
+  if(lane==0)column_powers[warp]=column_power;
   __syncthreads();
-  if(threadIdx.x==0)power[c]=(partials[0]+partials[1]+partials[2]+partials[3])/float(models);
+  if(threadIdx.x==0)power[c]=(column_powers[0]+column_powers[1]+column_powers[2]+column_powers[3])/float(models);
  }
 #else
  if(k==0 && threadIdx.x==0){

@@ -83,12 +83,24 @@ def enabled(*, rrtmgp: bool = False) -> bool:
     return True
 
 
-def legacy_fused(nlayers_sw: int, nlayers_lw: int) -> tuple[bool, bool]:
+def compact_vmr_defaults() -> bool:
+    """The compact gas layout requires the fast defaults and no adjoint.
+
+    An explicit fast solver request alone does not opt into this layout.
+    The caller separately checks the exact mode and table constraints.
+    """
+    from gpuwm.core import regional_speed
+    return (regional_speed.fast_defaults_active()
+            and not regional_speed._adjoint_attached())
+
+
+def legacy_fused(nlayers_sw: int, nlayers_lw: int, limit: int = SW_DEFAULT_DYNAMIC_SMEM) -> tuple[bool, bool]:
     """Whether a legacy RRTMG call in this process runs the fused shortwave and longwave kernels, as
     the memory price asks it: from the environment and the numerics mode alone, recording nothing as
     taken and asking no card.  The shortwave counts as fused only where its two profiles fit the shared
     memory every card grants a launch without asking (:data:`SW_DEFAULT_DYNAMIC_SMEM`); a deeper
-    column is priced at the ordinary solver, which is never the lower price.  Strict numerics,
+    column is priced at the ordinary solver, which is never the lower price; a call that knows its card gives
+    that card's ``limit``.  Strict numerics,
     ``GPUWM_WRF_EXACT=1`` and an attached adjoint keep the ordinary modules, and so their price."""
     from gpuwm.core import regional_speed
     if regional_speed.requested_by(ENV) is None:
@@ -96,7 +108,7 @@ def legacy_fused(nlayers_sw: int, nlayers_lw: int) -> tuple[bool, bool]:
     if (regional_speed.wrf_exact_requested() or regional_speed._mode_now() == "strict"
             or regional_speed._adjoint_attached()):
         return False, False
-    return (sw_fused_fits(nlayers_sw, limit=SW_DEFAULT_DYNAMIC_SMEM),
+    return (sw_fused_fits(nlayers_sw, limit=limit),
             int(nlayers_lw) <= LW_FUSED_MAXLAY)
 
 

@@ -10,6 +10,7 @@ flags to the worker argv, the arming to the shared decision, and the
 finalize render to `gpuwm go`'s own stage.
 """
 import io
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -54,6 +55,7 @@ def _supervised(monkeypatch, calls):
     monkeypatch.setattr(go_cli, 'render_extra_missing', lambda: None)
     _admission(monkeypatch, calls)
     monkeypatch.setattr(wrfinput_door, 'resolve_wrfinput_run', lambda *args, **kwargs: SimpleNamespace(experiment=None))
+    monkeypatch.setattr(wrfinput_door, 'keep_checkpoint_settings', lambda run, *args, **kwargs: run)
     monkeypatch.setattr(supervisor, 'select_gpu',
                         lambda uuid=None: calls.setdefault('gpu', []).append(uuid)
                         or SimpleNamespace(uuid='GPU-0'))
@@ -104,6 +106,115 @@ def test_the_supervised_metem_worker_carries_the_product_flags(tmp_path, monkeyp
     argv = calls['argv']
     assert _pair(argv, '--products') == ['--products', 'all']
     assert _pair(argv, '--render-dir') == ['--render-dir', str((outdir / 'pics').resolve())]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX signals')
+@pytest.mark.parametrize('door', ['wrfinput', 'met_em'])
+def test_a_ctrl_c_lets_the_worker_finish_and_the_worker_ends_with_the_door(
+        door, tmp_path, monkeypatch):
+    """``gpuwm run --wrfinput`` and ``--met-em``: the worker was killed 0.25 s after a
+    Ctrl-C, with a restart file half written, and outlived a door killed by pid.
+
+    The stand-in worker is a real process: it has the door interrupted, needs a
+    second for its file, and writes into it the pid it was told to end with.
+    """
+    import signal
+    import subprocess
+    import sys
+
+    from gpuwm import metem_door, metem_forecast, supervisor
+    from gpuwm.wrfinput_forecast import run_wrf_forecast
+    from test_metem_forecast import _launcher_stub_run
+
+    # Where no card is seen, the price asks one in a Python of its own first: that was the stand-in, too early.
+    monkeypatch.setattr(supervisor, 'priced_reservation_bytes', lambda *args, **kwargs: 0)
+    monkeypatch.setenv('GPUWM_NO_LOCAL_GPU', '1')       # nor the question asked ahead, in a thread
+    real = subprocess.run
+    _supervised(monkeypatch, {})
+    monkeypatch.setattr(subprocess, 'run', real)
+    monkeypatch.setattr(metem_door, 'resolve_metem_run', lambda directory, **kwargs: _launcher_stub_run())
+    checkpoint, worker = tmp_path / 'newest-checkpoint', tmp_path / 'worker'
+    worker.write_text('#!/bin/sh\nkill -INT $PPID\nsleep 1\n'
+                      f'echo "$GPUWM_PARENT_DEATH_PID" > "{checkpoint}"\n')
+    worker.chmod(0o755)
+    monkeypatch.delenv('GPUWM_PARENT_DEATH_PID', raising=False)
+    monkeypatch.setattr(sys, 'executable', str(worker))
+    launch = run_wrf_forecast if door == 'wrfinput' else metem_forecast.run_metem_forecast
+    # A test run started in the background inherits SIGINT ignored; a door at a terminal does not.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            launch(tmp_path / 'wrf', tmp_path / 'out')
+    finally:
+        signal.signal(signal.SIGINT, before)
+    assert checkpoint.is_file(), 'the worker was killed while it wrote'
+    assert checkpoint.read_text().strip() == str(os.getpid())
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX signals')
+def test_the_leg_server_still_runs_the_doors_worker_in_its_own_process(monkeypatch):
+    """The door hands its worker the pid to end with, and holds a first Ctrl-C back.
+
+    The leg server answers that launch in its own process: with the pid in the
+    environment it took every leg for a stranger's and started a cold child, and
+    a held Ctrl-C would have reached the forecast 15 s late.
+    """
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    from gpuwm import explain, leg_server, wrfinput_forecast
+
+    server, ended = leg_server._InProcessWorker(), []
+    server.active, server.real_run = True, lambda *args, **kwargs: SimpleNamespace(returncode=99)
+    monkeypatch.setattr(subprocess, 'run', server.run)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', 'GPU-0')
+    server.pinned = ['GPU-0']
+    command = [sys.executable, '-m', 'gpuwm.wrfinput_forecast', '--_worker']
+    monkeypatch.setattr(explain, '_PRINTED_ONCE', {'renderer: selected here'})     # a door that has printed something
+
+    def leg(argv):
+        if ended:
+            return 0
+        try:
+            os.kill(os.getpid(), signal.SIGINT)
+            time.sleep(0.5)
+        except KeyboardInterrupt:
+            ended.append(True)
+            raise
+
+    monkeypatch.setattr(wrfinput_forecast, 'main', leg)
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        # A stopped leg is a failed leg (1), and the server ends after it.
+        assert wrfinput_forecast.run_forecast_worker(command, dict(os.environ)) == 1
+        assert ended == [True]
+        assert wrfinput_forecast.run_forecast_worker(command, dict(os.environ)) == 0
+        assert server.used
+    finally:
+        signal.signal(signal.SIGINT, before)
+
+
+def test_the_doors_worker_says_nothing_the_door_has_said(monkeypatch, tmp_path, capfd):
+    """Breakage (30 Dec 2026): run --wrfinput and --met-em named the renderer twice and warned twice over one setting."""
+    import sys
+
+    from gpuwm import explain, rustwx, wrfinput_forecast
+    renderer = tmp_path / 'rw_wrfbatch'
+    renderer.write_text('')
+    monkeypatch.setattr(explain, '_PRINTED_ONCE', set())
+    monkeypatch.setenv(rustwx.RENDERER_ENV, str(renderer))
+    monkeypatch.setattr(rustwx.bridges, 'accept_resolved', lambda path: path)
+    monkeypatch.setenv('PYTHONPATH', str(Path(rustwx.__file__).resolve().parents[1]))
+    monkeypatch.delenv(explain.SAID_ENV, raising=False)
+    both = ('import sys\nfrom gpuwm import explain, rustwx\nrustwx.bridges.accept_resolved = lambda path: path\n'
+            'rustwx.find_renderer()\nexplain.warn("one setting", once=True)\nexplain.warn("another", once=True)\n')
+    rustwx.find_renderer()
+    explain.warn('one setting', once=True)
+    assert wrfinput_forecast.run_forecast_worker([sys.executable, '-c', both], dict(os.environ)) == 0
+    said = capfd.readouterr().err.splitlines()
+    assert said == [f'renderer: selected {renderer.resolve()}', 'warning: one setting', 'warning: another']
 
 
 class _FakePopen:

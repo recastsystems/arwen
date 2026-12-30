@@ -150,10 +150,12 @@ def nest_field_kinds(cfg: RunConfig) -> tuple[str, ...]:
         from gpuwm.microphysics_schemes import scheme as _named_scheme
         named = _named_scheme(int(cfg.mp_physics))
         if named is not None:
+            from gpuwm.core.tempo_profile import absent_species
+            absent = absent_species(cfg) if named.name == "tempo" else ()
             kinds += [name for name in (named.ice_mass_species
                                         + named.moment_species
                                         + named.aerosol_species)
-                      if name not in kinds]
+                      if name not in kinds and name not in absent]
     # Read like chem_sets below: a caller may hand a partial configuration
     # (the offline-child inventory passes only the microphysics fields).
     if (getattr(cfg, "bl_pbl_physics", 0) == 5
@@ -163,7 +165,7 @@ def nest_field_kinds(cfg: RunConfig) -> tuple[str, ...]:
         from gpuwm.core.pbl_scalar_inventory import pbl_transported_scalars
         kinds.extend(pbl_transported_scalars(cfg))
 
-    if getattr(cfg, "bl_pbl_physics", 0) == 17:
+    if getattr(cfg, "bl_pbl_physics", 0) in (17, 901):
         from gpuwm.core.physics_inventory import pbl_advected_scalars
         kinds.extend(pbl_advected_scalars(cfg))
     # Chem species (gpuwm/core/chem_state.py), named by the chem table: WRF
@@ -179,3 +181,20 @@ def nest_field_kinds(cfg: RunConfig) -> tuple[str, ...]:
     return tuple(kinds)
 
 from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+
+
+def edge_field_kinds(cfg: RunConfig, other: RunConfig) -> tuple[str, ...]:
+    """:func:`nest_field_kinds` of ``cfg`` on its edge with the domain ``other``.
+
+    The turbulence a boundary-layer scheme has advected (MYNN's ``qke_adv``,
+    the EEPS pair, K-epsilon's three, the TKE of 901) crosses an edge where
+    both domains carry it.  Beside a domain on another scheme the nest starts
+    from the scheme's own first value and makes its turbulence itself, its
+    edge rows included: every one of these schemes writes the whole column of
+    every cell at each of its calls.
+    """
+    from gpuwm.core.physics_inventory import PBL_SCALAR_NAMES
+
+    kinds, theirs = nest_field_kinds(cfg), set(nest_field_kinds(other))
+    return tuple(kind for kind in kinds
+                 if kind in theirs or kind not in ("qke_adv", *PBL_SCALAR_NAMES))

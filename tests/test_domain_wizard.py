@@ -247,7 +247,7 @@ def test_vram_below_reserve_rejected(tmp_path, capsys):
     out = tmp_path / "area.toml"
     # Bare default: one preset ("12"), so the fit loop's own refusal
     # propagates directly, naming the preset and the reserve arithmetic.
-    rc = cli_main(["domain", "--point", "39.7,-96.6", "--vram-gib", "2.5",
+    rc = cli_main(["domain", "--point", "39.7,-96.6", "--vram-gib", "2",
                    "--cycle", "1999-05-03T12", "--out", str(out)])
     _assert_refused(capsys, "no budget for ladder 12 at all", rc)
     assert not out.exists()
@@ -695,6 +695,13 @@ def test_fit_fills_card_budget(tmp_path, monkeypatch, card):
                                      forcing_interval_seconds=21600.0)
     envelope = estimate.peak_envelope_bytes
     assert envelope <= budget
+    if vram >= 23.0:
+        # Such a card takes the boundary layer in one launch where that fits, and in the narrower pieces of a smaller
+        # card where it does not: the search counts on the pieces.
+        from gpuwm.core.mynn_pbl_scratch import MYNN_ONE_LAUNCH_CARD_BYTES, mynn_pricing_memory
+        with mynn_pricing_memory(total_bytes=MYNN_ONE_LAUNCH_CARD_BYTES - 1, free_bytes=free_bytes):
+            envelope = min(envelope, estimate_experiment(
+                exp, forcing_interval_seconds=21600.0, vram_gib=vram).peak_envelope_bytes)
     # ...and it must stop SHORT of it.  Every ladder v1.4.0 emitted landed
     # 0.01-0.19 GiB from the wall, which is a rounding error away from a
     # refusal on the machine that then runs it.
@@ -2539,6 +2546,7 @@ def test_hrrr_sizing_respects_hrrrs_own_grid_not_only_the_card(
     # The donor box, 24 cells wide, stops on the same edge.
     assert required_hrrr_source_window(target).j_end == HRRR_SOURCE_NY - 1
     assert "bounded by HRRR's own grid, not by your card" in printed
+    assert "a larger domain starts from the GFS (--source gfs)" in printed
 
 
 def _conus_polygon(tmp_path):
@@ -2916,7 +2924,7 @@ def test_no_fit_advice_names_only_profiles_the_same_source_accepts(
     # ("no budget at all", no ranking), and on a large enough card the
     # ladder simply fits, so walk up until the ranking refusal fires.
     message = vram = None
-    for candidate in ("4", "5", "6", "8"):
+    for candidate in ("2.5", "2.75", "3", "3.5", "4", "5", "6", "8"):
         rc = cli_main([*_argv(candidate),
                        "--out", str(tmp_path / "refused.toml")])
         captured = capsys.readouterr()
@@ -3564,11 +3572,12 @@ def test_the_minimum_layout_refusal_does_not_contradict_itself(
     # 5 GiB since 97e9a3ca061 (cap-hail): automatic HAILCAST's 7,392-B
     # kernel frame lifted the grid-independent floor to 2.88 GiB, over the
     # 4 GiB card's 2.75 GiB budget, so 4 GiB now answers with the
-    # no-layout-can-help arm; 5 GiB (3.75 GiB budget) sits between that
-    # floor and the minimum layout's 4.34 GiB envelope.
+    # no-layout-can-help arm.  3.5 GiB since a small size is priced on the
+    # processors its cards have (20 at 4 GiB, not 170): the floor and the
+    # minimum layout's envelope, 2.31 GiB, both came down.
     from gpuwm.physics_menu import default_profile_for
 
-    rc = cli_main(["domain", "--point=35.22,-97.44", "--vram-gib", "5",
+    rc = cli_main(["domain", "--point=35.22,-97.44", "--vram-gib", "3.5",
                    "--ladder", "12-3-1-0.5", "--source", "gfs",
                    "--physics-profile", default_profile_for("gfs"),
                    "--cumulus", "grid",

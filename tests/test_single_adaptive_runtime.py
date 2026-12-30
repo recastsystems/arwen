@@ -59,7 +59,7 @@ def test_adaptive_halo_refines_actual_fp32_geometry_with_same_cold_budget(tmp_pa
             np.array([[1.8, 2.234567891]], np.float64)]
     case = SimpleNamespace(cfg=run, grid=SimpleNamespace(
         mapfac_u=lambda: maps[0], mapfac_v=lambda: maps[1]))
-    options = streaming.StreamingOptions(mode='on', tile_nx=16, tile_ny=17)
+    options = streaming.StreamingOptions(mode='on', tile_nx=16, tile_ny=32)
     cold = streaming.decide(run, options)
     actual_decide = streaming.decide
     machine = object()
@@ -72,14 +72,14 @@ def test_adaptive_halo_refines_actual_fp32_geometry_with_same_cold_budget(tmp_pa
         case, options, cold, machine)
     assert resolved.acoustic_map_factor == float(np.float32(maps[1].max()))
     assert decision.halo > cold.halo
-    assert (decision.tile_nx, decision.tile_ny) == (16, 17)
+    assert (decision.tile_nx, decision.tile_ny) == (16, 32)
     assert options.acoustic_map_factor is None
     assert decision.detail['acoustic_envelope']['geometry_status'] == 'resolved'
 
 
 def test_fixed_step_geometry_keeps_original_decision_without_a_probe(tmp_path):
     exp, _ = _experiment(tmp_path)
-    cfg = replace(exp.root.run, use_adaptive_time_step=False)
+    cfg = replace(exp.root.run, use_adaptive_time_step=False, nx=64, ny=64)     # room for a tile and its halo
     case = SimpleNamespace(cfg=cfg)  # deliberately no grid to query
     options = streaming.StreamingOptions(mode='on', tile_nx=8, tile_ny=8)
     decision = streaming.decide(cfg, options)

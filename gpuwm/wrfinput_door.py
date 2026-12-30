@@ -57,6 +57,8 @@ class WrfinputRun:
     restart_paths: Mapping[int, Path] | None = None
     restart_clock: object | None = None
     restart_notes: tuple[str, ...] = ()
+    #: The nests that start later than the run (:class:`LateNest`).
+    delayed_nests: tuple = ()
     #: What ``--lake-state`` chose, as one sentence for plan review; None
     #: when the flag was not given (the run keeps lake_state_source=auto).
     lake_state_note: str | None = None
@@ -65,7 +67,26 @@ class WrfinputRun:
 
     @property
     def grid_ids(self) -> tuple[int, ...]:
-        return tuple(sorted(self.restart_paths or self.wrfinput_paths))
+        born_later = {nest.grid_id for nest in self.delayed_nests} & set(self.wrfinput_paths)
+        return tuple(sorted({*self.restart_paths, *born_later} if self.restart_paths else self.wrfinput_paths))
+
+
+@dataclass(frozen=True)
+class LateNest:
+    """A nest that starts later than d01, and the file it starts from."""
+
+    grid_id: int
+    parent_id: int
+    start_time: datetime
+    file: Path
+
+    def sentence(self, root_start: datetime) -> str:
+        hours = (self.start_time - root_start).total_seconds() / 3600
+        when = f"d{self.grid_id:02d} starts at {self.start_time:%Y-%m-%d %H:%M:%S} UTC, {hours:g} h after d01"
+        if self.file.name.startswith("wrfrst"):
+            return f"{when}; it goes on from {self.file.name}"
+        return (f"{when}, from {self.file.name}: that file's fields, its terrain blended into d{self.parent_id:02d}'s at "
+                "the edge as wrf.exe does")
 
 
 def discover_run_directory(directory: str | Path, *, restart: bool = False
@@ -104,9 +125,18 @@ def discover_run_directory(directory: str | Path, *, restart: bool = False
             "wrfbdy_d01 (real.exe's lateral boundary values and tendencies; "
             "it is what caps the run length)")
     if absent:
+        instead = ""
+        if not inputs and not restart and any(directory.glob("met_em.d01.*")):
+            # `gpuwm run FOLDER` on metgrid.exe's output asked for real.exe's files and did not say that it runs.
+            from gpuwm.toml_document import _typed
+            folder = _typed(directory)
+            instead = ("\nIt holds metgrid.exe's met_em files, which start a forecast without real.exe: "
+                       f"gpuwm go {folder}  (or gpuwm run --met-em {folder})")
+            if not namelist.is_file():
+                instead += ", once namelist.input is there"
         raise ConfigurationRefused(
             f"{directory} is not a complete real.exe handoff.  Missing:\n"
-            + "\n".join(f"  - {item}" for item in absent))
+            + "\n".join(f"  - {item}" for item in absent) + instead)
     if 1 not in inputs and not restart:
         raise ValueError(
             f"{directory} has {sorted(inputs)} but no wrfinput_d01; the "
@@ -146,6 +176,77 @@ def namelist_restart_request(namelist: Path):
     return restart, start, end
 
 
+def namelist_domain_count(namelist: Path) -> int | None:
+    """``&domains max_dom``, or None where the importer has to refuse it."""
+    from gpuwm.namelist_import import read_namelist_role
+
+    # The met_em door reads the namelist here first: an unreadable file keeps
+    # the importer's sentence, which names it.
+    sections = read_namelist_role(namelist, "namelist.input")
+    value = (sections.get("domains", {}).get("max_dom") or [1])[0]
+    return (value if isinstance(value, int) and not isinstance(value, bool)
+            and 1 <= value <= 21 else None)
+
+
+def files_of_running_domains(files: Mapping[int, object], namelist: Path, *,
+                             name: str) -> dict[int, object]:
+    """``files`` (one entry per domain number) cut to the domains the namelist runs.
+
+    real.exe and wrf.exe open the files of domains 1 to ``max_dom`` and never
+    look at the rest.  Named breakage: a run directory whose ``max_dom`` was
+    lowered to run the outer grid alone still holds the nests' files, and
+    both WRF doors refused it as a ``max_dom mismatch`` against a temporary
+    namelist.wps the user never wrote.  A domain that runs and has no file is
+    refused here, by the file's own name (``name``, a format of its number).
+    """
+    domains = namelist_domain_count(namelist)
+    if domains is None or 1 not in files:
+        return dict(files)       # refused by name where each is read
+    absent = [grid_id for grid_id in range(1, domains + 1) if grid_id not in files]
+    if absent:
+        names = ", ".join(name.format(grid_id) for grid_id in absent)
+        raise ConfigurationRefused(
+            f"{namelist} runs max_dom = {domains} domains, but its directory has no "
+            f"{names}; every domain starts from its own file here. Make the missing "
+            f"file(s), or set max_dom = {absent[0] - 1}")
+    return {grid_id: item for grid_id, item in files.items() if grid_id <= domains}
+
+
+def late_starts(namelist: Path) -> dict[int, datetime]:
+    """``grid id -> start`` of every nest that ``namelist`` starts after d01."""
+    from gpuwm.fortran_namelist import parse_namelist
+
+    control = parse_namelist(namelist).get("time_control", {})
+
+    def start(index):
+        columns = [control.get(f"start_{unit}") or [default] for unit, default in (
+            ("year", None), ("month", None), ("day", None),
+            ("hour", 0), ("minute", 0), ("second", 0))]
+        return datetime(*(column[min(index, len(column) - 1)] for column in columns))
+
+    try:
+        starts = [start(index) for index in range(namelist_domain_count(namelist) or 1)]
+    except (TypeError, ValueError):
+        return {}    # a missing or impossible start_* is refused by the importer
+    return {grid_id: instant for grid_id, instant in enumerate(starts, 1) if instant > starts[0]}
+
+
+def refuse_files_of_another_start(namelist: Path, late: Mapping[int, datetime], identities) -> None:
+    """Refuse a late nest's file that was not made for the nest's own start.
+
+    real.exe writes it for the ``start_*`` of the nest.  Named breakage: a
+    d02 file at d01's start was refused as a mismatch with a temporary
+    namelist.wps the user never wrote.
+    """
+    for grid_id, instant in sorted(late.items()):
+        held = identities[grid_id].start_time
+        if held != instant:
+            raise ConfigurationRefused(
+                f"{namelist} starts d{grid_id:02d} at {instant:%Y-%m-%d_%H:%M:%S}, but wrfinput_d{grid_id:02d} holds "
+                f"{held:%Y-%m-%d_%H:%M:%S}. real.exe writes it for the nest's own start: run metgrid.exe and real.exe "
+                "with the start_* of this namelist.input")
+
+
 #: &time_control keys a warm start rewrites or consumes itself: the window
 #: is the producing simulation's start to the namelist's end, and the
 #: restart switches are what this door honours by restarting.
@@ -159,7 +260,7 @@ _RESTART_WINDOW_KEYS = (
 
 
 def restart_window_namelist(text: str, *, start: datetime, end: datetime,
-                            max_dom: int) -> str:
+                            max_dom: int, starts: Mapping[int, datetime] | None = None) -> str:
     """``namelist.input`` text with WRF's restart window made explicit.
 
     wrf.exe restarts on the producing simulation's timeline: its boundary
@@ -167,26 +268,39 @@ def restart_window_namelist(text: str, *, start: datetime, end: datetime,
     run ends at the namelist's end.  The translated experiment therefore
     starts at that simulation start and runs to that end; the model clock
     opens at the restart instant (gpuwm.ingest.wrfrst.apply_warm_start_clock).
+    ``starts`` names the domains that started, or will start, later than d01.
     """
-    import re
+    from gpuwm.fortran_namelist import scan_namelist_text
 
-    pattern = re.compile(
-        r"(?im)^[ \t]*(" + "|".join(_RESTART_WINDOW_KEYS) + r")[ \t]*=[^\n]*\n")
-    text = pattern.sub("", text)
+    groups = [group for group in scan_namelist_text(text) if group.name == "time_control"]
+    if not groups:
+        raise ValueError("namelist.input has no &time_control group")
+    head = groups[0].start + len("&time_control")
+    # Each assignment by its own span, wherever it sits.  Named breakage: whole
+    # lines were removed, by their first key only, so `interval_seconds = 10800,
+    # run_hours = 6,` kept run_hours and the restart ended 6 h after the
+    # simulation's start, and `restart = .true., restart_interval = 60,` lost
+    # restart_interval and wrote no checkpoint.
+    spans = [(item.start, item.end) for group in groups for item in group.assignments
+             if item.name in _RESTART_WINDOW_KEYS]
+    for start_at, end_at in sorted(spans, reverse=True):
+        text = text[:start_at] + text[end_at:]
 
     def row(key, value):
         return f" {key} = " + ", ".join([str(value)] * max_dom) + ","
 
-    lines = [row(f"start_{part}", getattr(start, part)) for part in
+    if starts:
+        def row_of_starts(part):
+            return f" start_{part} = " + ", ".join(
+                str(getattr(starts.get(grid_id, start), part)) for grid_id in range(1, max_dom + 1)) + ","
+    else:
+        def row_of_starts(part):
+            return row(f"start_{part}", getattr(start, part))
+    lines = [row_of_starts(part) for part in
              ("year", "month", "day", "hour", "minute", "second")]
     lines += [row(f"end_{part}", getattr(end, part)) for part in
               ("year", "month", "day", "hour", "minute", "second")]
-    text, count = re.subn(r"(?im)^([ \t]*&time_control)\b",
-                          lambda m: m[0] + "\n" + "\n".join(lines), text,
-                          count=1)
-    if count != 1:
-        raise ValueError("namelist.input has no &time_control group")
-    return text
+    return text[:head] + "\n" + "\n".join(lines) + "\n" + text[head:]
 
 
 def refuse_latlon_files(metadata: Mapping[int, object]) -> None:
@@ -452,14 +566,33 @@ def producing_wrf_line_and_title(
         metadata[min(metadata)].global_attributes.get("TITLE", "")).strip()
 
 
+def written_by_this_engine(global_attributes: Mapping[str, object]) -> bool:
+    """Whether a wrfinput is this engine's own export, not real.exe's.
+
+    The exporter says so in ``GPUWM_PHYSICS_VERSIONS``; files from before
+    it did are known by the exporter's TITLE, which no WRF program writes.
+    """
+    from gpuwm.wrf_direct import (PHYSICS_VERSIONS_ATTRIBUTE,
+                                  PHYSICS_VERSIONS_ENGINE)
+
+    stated = global_attributes.get(PHYSICS_VERSIONS_ATTRIBUTE)
+    if stated is not None:
+        return str(stated).strip() == PHYSICS_VERSIONS_ENGINE
+    title = str(global_attributes.get("TITLE", ""))
+    return "GPUWM NATIVE WRF" in title and "DIRECT EXPORTER" in title
+
+
 def producing_wrf_release(metadata: Mapping[int, WrfinputMetadata]) -> str | None:
     """The V4 release ("4.6.1") every file's ``TITLE`` names, or None.
 
-    real.exe writes " OUTPUT FROM REAL_EM V4.6.1 PREPROCESSOR" and the
-    hierarchy export " ... V4.6.1-COMPAT DIRECT EXPORTER".  The door hands
-    the release to the importer, which pins the scheme generations that
-    release runs (namelist_import.wrf_release_generations), so a WRF 4.6.1
-    handoff runs WRF 4.6.1's YSU and sun rather than the engine's newest.
+    real.exe writes " OUTPUT FROM REAL_EM V4.6.1 PREPROCESSOR".  The door
+    hands the release to the importer, which pins the scheme generations
+    that release runs (namelist_import.wrf_release_generations), so a WRF
+    4.6.1 handoff runs WRF 4.6.1's YSU and sun rather than the engine's
+    newest.  This engine's own export carries V4.6.1 in its TITLE only for
+    WRF's input gate: it names no release here and keeps the engine's
+    versions, as ``gpuwm sim`` from the same preparation does
+    (``--wrf-version`` names one).
     Files that disagree, a V3 title, or no readable release give None.
     """
     import re
@@ -467,7 +600,8 @@ def producing_wrf_release(metadata: Mapping[int, WrfinputMetadata]) -> str | Non
     releases = set()
     for item in metadata.values():
         title = str(item.global_attributes.get("TITLE", ""))
-        found = re.search(r"\bV(4)\.(\d+)(?:\.(\d+))?", title)
+        found = (None if written_by_this_engine(item.global_attributes) else
+                 re.search(r"\bV(4)\.(\d+)(?:\.(\d+))?", title))
         releases.add(".".join(part for part in found.groups() if part is not None)
                      if found else None)
     if len(releases) != 1:
@@ -510,8 +644,9 @@ def require_preserved_wrf_selectors(report):
 SCHEME_SELECTORS = frozenset({
     "solar_generation", "ysu_version", "shinhong_version", "cu_gf_version",
     "bl_mynn_version", "mynn_sfclay_variant", "gwdo_version",
-    "windfarm_fitch_version", "ntu_version", "udm_version",
-    "urban_water_balance", "noahmp_snow_age", "ruc_soilprop",
+    "windfarm_fitch_version", "ntu_version", "udm_version", "wdm7_version",
+    "fogdes_version", "km5_version", "diff_opt1_version", "mu_relax_version",
+    "hailcast_version", "urban_water_balance", "noahmp_snow_age", "ruc_soilprop",
     "qv_relaxation_mass"})
 
 
@@ -522,6 +657,79 @@ def check_scheme_selectors(selectors) -> None:
         raise ConfigurationRefused(
             f"--scheme {', '.join(unknown)}: not a scheme generation selector; "
             f"the door accepts {sorted(SCHEME_SELECTORS)}")
+
+
+def surface_input_streams(experiment, namelist: Path) -> tuple[dict, dict]:
+    """``({grid id: files}, {grid id: seconds})`` of WRF's auxinput4 stream.
+
+    The stream ``sst_update = 1`` reads, found from the namelist and the
+    folder alone.  Named breakage: a folder without its wrflowinp files
+    passed the dry run, and the forecast stopped on them once it held a card.
+    """
+    from gpuwm.fortran_namelist import parse_namelist
+
+    sources, intervals = {}, {}
+    chosen = [domain for domain in experiment.domains if domain.run.sst_update]
+    control = parse_namelist(namelist).get("time_control", {}) if chosen else {}
+    for domain in chosen:
+        def value(key, default=0):
+            column = control.get(key) or [default]
+            return column[min(domain.grid_id - 1, len(column) - 1)]
+
+        name = f"d{domain.grid_id:02d}"
+        if not int(value("io_form_auxinput4")):
+            raise ConfigurationRefused(
+                f"{namelist}: sst_update = 1 for {name} needs io_form_auxinput4 = 2 and "
+                "auxinput4_interval in &time_control, as WRF does; or set sst_update = 0")
+        pattern = str(value("auxinput4_inname", "wrflowinp_d<domain>"))
+        pattern = pattern.replace("<domain>", f"{domain.grid_id:02d}").replace("<date>", "*")
+        requested = Path(namelist).parent / pattern
+        found = tuple(sorted(requested.parent.glob(requested.name)))
+        if not found or any(not path.is_file() for path in found):
+            raise ConfigurationRefused(
+                f"{namelist}: sst_update = 1 for {name} reads {requested}, which is not there. "
+                "real.exe writes it when it runs with sst_update = 1; put it there, or set "
+                "sst_update = 0 to hold the first sea-surface temperature")
+        # share/set_timekeeping_alarms.m4 reads the bare auxinput4_interval
+        # (minutes) only where auxinput4_interval_m is 0, the rule the importer
+        # keeps for the history alarm.  Named breakage: adding both held the
+        # last sea temperature twice as long as the namelist said.
+        minutes = int(value("auxinput4_interval_m")) or int(value("auxinput4_interval"))
+        seconds = minutes * 60 + sum(int(value(key)) * factor for key, factor in (
+            ("auxinput4_interval_d", 86400), ("auxinput4_interval_h", 3600),
+            ("auxinput4_interval_s", 1)))
+        if int(value("auxinput4_interval_y")) or seconds <= 0:
+            raise ConfigurationRefused(
+                f"{namelist}: sst_update = 1 for {name} needs auxinput4_interval in &time_control, "
+                "the minutes between the records of the wrflowinp file")
+        sources[domain.grid_id], intervals[domain.grid_id] = found, seconds
+    return sources, intervals
+
+
+def refuse_unread_analysis_nudging(experiment, namelist: Path, *, surface_beside: bool) -> None:
+    """``grid_fdda`` on a WRF-file door, whose runs have no analyses to nudge to.
+
+    The upper-air analyses come from a store that only a preparation from
+    source data writes (gpuwm.spectral_nudging.prepared.AnalysisWriter); a
+    wrfinput run reads ``wrffdda_d0N`` itself only beside surface nudging
+    (``surface_beside``).  Named breakage: the dry run passed, and the
+    forecast stopped with an AttributeError once its state was on the card.
+    """
+    from gpuwm.spectral_nudging.prepared import selected
+
+    if getattr(experiment, "nudging", None) is None:
+        return
+    for domain in experiment.domains:
+        controls = selected(experiment, domain.grid_id)
+        if controls is None or (surface_beside and controls.grid_sfdda) or not any(
+                controls.coefficient(name) > 0
+                for name in ("u", "v", "temperature", "geopotential", "qv")):
+            continue
+        raise ConfigurationRefused(
+            f"{namelist}: grid_fdda is on for d{domain.grid_id:02d}, and a run from WRF's own "
+            f"files does not read wrffdda_d{domain.grid_id:02d} for it, so nothing would be nudged. Set "
+            "grid_fdda = 0 in &fdda; or, for a nudged run, `gpuwm import-namelist namelist.wps namelist.input --output run.toml` "
+            "and `gpuwm go run.toml --source gfs` (or another source), which prepares the analyses")
 
 
 def edge_advection_step(coverage, minutes):
@@ -569,6 +777,7 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                          thompson_version: str | None = None,
                          cu_gf_version: str | None = None,
                          scheme_selectors=None,
+                         wrf_version: str | None = None,
                          urban_ucm_generation: str | None = None,
                          urban_controls: dict | None = None,
                          check_projection: bool = True,
@@ -611,13 +820,34 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         directory, restart=warm)
     restart_paths = restart_clock = None
     restart_notes: tuple[str, ...] = ()
+    late = late_starts(namelist)
     if warm:
-        from gpuwm.ingest.wrfrst import (discover_restart_files,
+        from gpuwm.ingest.wrfrst import (discover_restart_files, late_starts_of,
                                          read_wrfrst_clock)
 
         restart_paths = discover_restart_files(
             directory, explicit=restart_from,
             restart_time=None if restart_from is not None else namelist_start)
+        # A nest that the namelist starts after the restart instant has no
+        # restart file yet: wrf.exe reads its wrfinput when it starts it.
+        restarted_at = read_wrfrst_clock(restart_paths[min(restart_paths)]).valid_time
+        unborn = {gid: instant for gid, instant in late.items()
+                  if instant > restarted_at and gid not in restart_paths}
+        # In the instant wrf.exe starts a nest it also writes a restart file of
+        # it, with no step taken: the nest starts now, from its wrfinput, and
+        # every scheme is called on its first step, as in the run that wrote it.
+        started_now = {gid for gid, path in restart_paths.items() if gid > 1 and read_wrfrst_clock(path).not_stepped}
+        restart_paths = {gid: path for gid, path in restart_paths.items() if gid not in started_now}
+        unborn |= dict.fromkeys(started_now, restarted_at)
+        without = sorted(gid for gid in unborn if gid not in inputs)
+        if without:
+            raise ConfigurationRefused(
+                f"{namelist} starts d{without[0]:02d} at {unborn[without[0]]:%Y-%m-%d_%H:%M:%S}, at or after the restart instant "
+                f"{restarted_at:%Y-%m-%d_%H:%M:%S}, and {directory} has no wrfinput_d{without[0]:02d} to start it from. "
+                f"Put real.exe's file there, or set max_dom = {without[0] - 1}")
+        born_later = {gid: inputs[gid] for gid in unborn}
+        files = files_of_running_domains({**restart_paths, **born_later}, namelist, name="wrfrst_d{:02d}")
+        restart_paths = {gid: path for gid, path in files.items() if gid not in born_later}
         clocks = {gid: read_wrfrst_clock(path)
                   for gid, path in restart_paths.items()}
         restart_clock = clocks[min(clocks)]
@@ -638,8 +868,11 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                 f"{restart_clock.valid_time:%Y-%m-%d_%H:%M:%S}; there is "
                 "nothing to integrate.  Set the namelist's end (or run_*) "
                 "past the restart instant")
-        state_files = restart_paths
+        late = {**late_starts_of(clocks), **unborn}
+        inputs = {**inputs, **born_later}
+        state_files = files
     else:
+        inputs = files_of_running_domains(inputs, namelist, name="wrfinput_d{:02d}")
         state_files = inputs
     # Scheme support is established HERE, from each file's own
     # MP_PHYSICS/SF_SURFACE_PHYSICS, before the namelist is even parsed:
@@ -654,25 +887,40 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
                 f"for domain {grid_id}; the file and its name disagree "
                 "about which domain it initializes")
     refuse_latlon_files(metadata)
-    identities = {grid_id: read_wrfinput_identity(path, restart=warm, child=grid_id > 1)
+    identities = {grid_id: read_wrfinput_identity(path, restart=warm and grid_id in restart_paths,
+                                                  child=grid_id > 1)
                   for grid_id, path in state_files.items()}
+    refuse_files_of_another_start(namelist, {gid: instant for gid, instant in late.items()
+                                             if not (warm and gid in restart_paths)}, identities)
     landuse_identity = None
     for item in metadata.values():
         identity = {key: item.global_attributes.get(key) for key in ('MMINLU', 'NUM_LAND_CAT')}
         if landuse_identity is not None and identity != landuse_identity:
             raise ConfigurationRefused('WRF input files disagree on the producing run land-use identity')
         landuse_identity = identity
-    wps_text = synthesize_wps_namelist(metadata, record_times=(None if warm else {
-        grid_id: identity.start_time for grid_id, identity in identities.items()}))
+    wps_text = synthesize_wps_namelist(metadata, record_times=(
+        {grid_id: late.get(grid_id, restart_clock.simulation_start) for grid_id in identities} if warm and late
+        else None if warm else {
+            grid_id: identity.start_time for grid_id, identity in identities.items()}))
     line, title = producing_wrf_line_and_title(metadata)
-    if line == "4":
+    version_source = f"the files' own TITLE ({title!r})"
+    if wrf_version is not None:
+        # --wrf-version wins over the TITLE, on the line the files are from.
+        from gpuwm.namelist_import import wrf_line_of
+        if line is not None and wrf_line_of(wrf_version) != line:
+            raise ConfigurationRefused(
+                f"--wrf-version {wrf_version}: the files are WRF V{line}'s "
+                f"({title!r}); name a V{line} release")
+        line, version_source = wrf_version, f"--wrf-version {wrf_version}"
+    elif line == "4":
         line = producing_wrf_release(metadata) or line
     window = None
     if warm:
-        window = (restart_clock.simulation_start, namelist_end)
+        window = (restart_clock.simulation_start, namelist_end, late)
     toml_text, report = _import_with_synthesized_wps(
         wps_text, namelist, inherited_eta=identities[min(identities)].eta_levels,
         restart_window=window, name=name, rrtmg_variant=rrtmg_variant,
+        layout_source=f"the {'wrfrst' if warm else 'wrfinput'} files",
         urban_ucm_generation=urban_ucm_generation, urban_controls=urban_controls,
         acknowledgements=tuple(acknowledgements), landuse_identity=landuse_identity,
         wrfinput_qv_domains=tuple(
@@ -682,9 +930,10 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
             grid_id for grid_id, item in metadata.items()
             if getattr(item, "has_radar_tendency", False)),
         wrf_boundary_use_theta_m=int(metadata[min(metadata)].global_attributes['USE_THETA_M']),
+        **({'restarted_at_s': restart_clock.elapsed_seconds} if warm else {}),
         **({} if line is None else {
             "wrf_version": line,
-            "wrf_version_source": f"the files' own TITLE ({title!r})"}))
+            "wrf_version_source": version_source}))
     require_preserved_wrf_selectors(report)
     # ``import_namelists`` has already validated this text through
     # ``build_experiment``; building it again is how the door gets the
@@ -725,12 +974,14 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
     from gpuwm.ingest.lake_state import select_lake_state
     toml_text, lake_state_note = select_lake_state(toml_text, lake_state, lake_state_path)
     # --tiles: the [tiles] table, through the met_em door's one writer.
-    from gpuwm.metem_door import refuse_unstreamable, with_tiles_table
+    from gpuwm.metem_door import with_tiles_table
     toml_text = with_tiles_table(toml_text, tiles, vram_gib=tiles_vram_gib)
     experiment = build_experiment(
         tomllib.loads(toml_text), source=f"{directory}:wrfinput")
-    if tiles == "on":
-        refuse_unstreamable(experiment)
+    from gpuwm.static.wrf_ground import born_where_the_parent_stands, planned_start
+    experiment, toml_text = born_where_the_parent_stands(
+        experiment, toml_text, "wrfinput", running=restart_paths or (),
+        moved=_moved_before(experiment, namelist, restart_paths or ()))
     kind = "wrfrst" if warm else "wrfinput"
     if len(experiment.domains) != len(metadata):
         raise ConfigurationRefused(
@@ -747,20 +998,23 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         check_grid_agreement(item, domain.run, source=str(namelist))
         check_wrfinput_identity(identities[domain.grid_id], domain=domain,
                                vertical=experiment.vertical,
-                               start_time=(restart_clock.valid_time if warm else
-                                           domain.start_time or experiment.start_time),
+                               start_time=(restart_clock.valid_time if warm and domain.grid_id in restart_paths else
+                                           planned_start(experiment, domain.grid_id)),
                                soil_layers=soil_layer_count(domain.run))
-        if warm:
+        if warm and domain.grid_id in restart_paths:
             from gpuwm.ingest.wrfrst import (check_restart_physics,
                                              file_physics_selectors)
             restart_notes += tuple(check_restart_physics(
                 file_physics_selectors(item.global_attributes), domain.run,
                 path=item.path))
+    surface_input_streams(experiment, namelist)
+    refuse_unread_analysis_nudging(experiment, namelist, surface_beside=True)
     if _namelist_uses_base_params(namelist):
         check_namelist_base_state(namelist, metadata)
     if check_projection:
         check_projection_agreement(experiment, metadata)
     coverage = wrfbdy_coverage(bdy)
+    nests = late_nests_of(experiment, state_files, coverage)
     if edge_advect_minutes is not None:
         step = edge_advection_step(coverage, edge_advect_minutes)
         if (warm and restart_clock.elapsed_seconds % step != 0
@@ -791,9 +1045,80 @@ def resolve_wrfinput_run(directory: str | Path, *, name: str | None = None,
         substitution_report=report, wps_namelist_text=wps_text,
         restart_paths=(None if restart_paths is None
                        else MappingProxyType(dict(sorted(restart_paths.items())))),
-        restart_clock=restart_clock, restart_notes=restart_notes,
+        restart_clock=restart_clock, restart_notes=restart_notes, delayed_nests=nests,
         lake_state_note=lake_state_note, edge_hold=edge_hold,
         edge_advect_minutes=edge_advect_minutes)
+
+
+def _with_domain_values(text: str, key: str, values: Sequence) -> str:
+    """The configuration ``text`` with ``key`` at ``values``, one for each [[domain]] in its order."""
+    import re
+
+    from gpuwm.verify_exact.replay import set_toml_key, _toml_value
+
+    if len({repr(value) for value in values}) == 1:
+        return set_toml_key(text, key, values[0])
+    head, *tables = re.sub(rf"(?m)^{re.escape(key)}\s*=.*\n", "", text).split("[[domain]]\n")
+    if len(tables) != len(values):
+        raise ValueError(f"cannot place {key}: {len(tables)} domain table(s) for {len(values)} value(s)")
+    return head + "".join(f"[[domain]]\n{key} = {_toml_value(value)}\n{table}"
+                          for value, table in zip(values, tables))
+
+
+def keep_checkpoint_settings(run, restart, *, stated=()):
+    """``run`` (this door's, or that of ``--met-em``) at the values its checkpoint ran, for each setting the user names
+    nowhere: the rule of :func:`gpuwm.io.restart_continuation.keep_settings` for a run whose configuration is WRF's.
+
+    A WRF run directory is all its user has: ``namelist.input`` names WRF's options, and this door fills in what it
+    leaves out, among them which release of WRF each scheme is of.  THE BREAKAGE: 3.1.2 took the files gpuwm itself
+    exports for WRF 4.6.1's and ran that release's schemes, 3.1.4 runs its own on them, and every such run was refused at
+    ``--restart`` ("cu_gf_version: restart='wrf_461' run='gfl_873b414'; ...") over settings its user never wrote.  A
+    setting that ``namelist.input`` or an option (``stated``) names still binds: the restore refuses it by name.  That
+    the run keeps what it began with is said once, where the checkpoint is read.
+    """
+    import dataclasses
+    import tomllib
+
+    from gpuwm.config import MYNN_QN_MIX_KEYS
+    from gpuwm.experiment import _DOMAIN_KEYS, build_experiment
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.io.restart_continuation import add_way_out, checkpoint_settings, named_settings
+    from gpuwm.namelist_import import version_key_values
+    from gpuwm.physics_source_defaults import read_physics_selector_comment
+
+    runs = {domain.grid_id: domain.run for domain in run.experiment.domains}
+    try:
+        version, before = checkpoint_settings(restart, runs)
+    except (OSError, ValueError, KeyError, RuntimeError):
+        return run          # the restore reads the same files and names what is wrong
+    report = run.substitution_report
+    ours = {*version_key_values(), *SCHEME_SELECTORS, *MYNN_QN_MIX_KEYS,
+            *(item.key for item in (() if report is None else (*report.defaults_applied, *report.namelist_defaults)))}
+    # What the text this door wrote does not name stands at this release's default, which nobody chose either.
+    written = named_settings(tomllib.loads(run.toml_text))
+    ours |= {key for grid_id, values in before.items() for key in values if key not in written.get(grid_id, ())}
+    named = {*stated, *read_physics_selector_comment(run.namelist_input.read_text(encoding="utf-8", errors="replace")),
+             *(key for group in parse_namelist(run.namelist_input).values() for key in group)}
+    kept = {}
+    for key in sorted({key for values in before.values() for key in values} & ours - named):
+        now = [getattr(domain.run, key) for domain in run.experiment.domains]
+        if any(value is None or value == "auto" for value in now):      # the run itself settles those
+            continue
+        values = [before.get(domain.grid_id, {}).get(key, value) for domain, value in zip(run.experiment.domains, now)]
+        if key not in _DOMAIN_KEYS:         # one value for the tree: the one of the domains that read it
+            values = [next(found[key] for found in before.values() if key in found)] * len(now)
+        kept[key] = values, now
+    if not kept:
+        return run
+    text = run.toml_text
+    for key, (values, _) in kept.items():
+        text = _with_domain_values(text, key, values)
+    try:
+        experiment = build_experiment(tomllib.loads(text), source=f"{run.directory}:wrfinput")
+    except ValueError as error:
+        add_way_out(error, {"producer": {"version": version}})
+        raise
+    return dataclasses.replace(run, experiment=experiment, toml_text=text)
 
 
 #: WRF's &dynamics base-state constants and their Registry defaults
@@ -851,7 +1176,8 @@ def check_namelist_base_state(namelist: Path, metadata) -> None:
 
 
 def _import_with_synthesized_wps(wps_text: str, namelist: Path, *, inherited_eta,
-                                 restart_window=None, **kwargs):
+                                 restart_window=None,
+                                 layout_source="the wrfinput files", **kwargs):
     """Run the shared translator against the reconstituted WPS namelist.
 
     ``import_namelists`` takes PATHS and it is the one translator both
@@ -863,54 +1189,80 @@ def _import_with_synthesized_wps(wps_text: str, namelist: Path, *, inherited_eta
     carried on the result, so nothing is lost by not writing it there.
 
     ``restart_window`` (a warm start's ``(simulation start, end)``) writes
-    WRF's restart timeline into the effective namelist
+    WRF's restart timeline into the namelist text the importer reads
     (:func:`restart_window_namelist`).
     """
     import re
     import tempfile
 
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.namelist_import import import_namelists, parse_namelist
 
+    # The namelist completed from the files; its folder stays the user's own,
+    # where the station list, the trajectory points and the like lie.
+    text = read_namelist_text(namelist)
+    parsed = parse_namelist(namelist)
+    if not parsed.get("domains", {}).get("eta_levels"):
+        # real.exe has already generated this coordinate. Bind exactly
+        # those values when the producing namelist used its generator.
+        # Explicit user eta values are never replaced and are compared.
+        levels = (parsed.get("domains", {}).get("e_vert") or [None])[0]
+        if levels is not None and levels != len(inherited_eta):
+            raise ConfigurationRefused(
+                f"{namelist}: &domains e_vert = {levels}, but {layout_source} hold "
+                f"{len(inherited_eta)} levels. Set e_vert = {len(inherited_eta)}, or make "
+                f"the files again with this {namelist.name}")
+        eta = ", ".join(repr(float(value)) for value in inherited_eta)
+        text, count = re.subn(r"(?im)^([ \t]*&domains)\b", lambda m: m[0] + "\n eta_levels = " + eta + ",", text, count=1)
+        if count != 1:
+            raise ValueError(f"{namelist}: cannot locate &domains to bind file eta levels")
+    if restart_window is not None:
+        max_dom = int((parsed.get("domains", {}).get("max_dom") or [1])[0])
+        text = restart_window_namelist(
+            text, start=restart_window[0], end=restart_window[1],
+            max_dom=max_dom, starts=restart_window[2] if len(restart_window) > 2 else None)
     with tempfile.TemporaryDirectory(prefix="gpuwm-wrfinput-") as scratch:
         wps_path = Path(scratch) / "namelist.wps"
         wps_path.write_text(wps_text, encoding="utf-8")
-        effective_input = namelist
-        text = namelist.read_text(encoding="utf-8")
-        edited = False
-        parsed = parse_namelist(namelist)
-        if not parsed.get("domains", {}).get("eta_levels"):
-            # real.exe has already generated this coordinate. Bind exactly
-            # those values when the producing namelist used its generator.
-            # Explicit user eta values are never replaced and are compared.
-            eta = ", ".join(repr(float(value)) for value in inherited_eta)
-            text, count = re.subn(r"(?im)^([ \t]*&domains)\b", lambda m: m[0] + "\n eta_levels = " + eta + ",", text, count=1)
-            if count != 1:
-                raise ValueError(f"{namelist}: cannot locate &domains to bind file eta levels")
-            edited = True
-        if restart_window is not None:
-            max_dom = int((parsed.get("domains", {}).get("max_dom") or [1])[0])
-            text = restart_window_namelist(
-                text, start=restart_window[0], end=restart_window[1],
-                max_dom=max_dom)
-            edited = True
-        if edited:
-            effective_input = Path(scratch) / "namelist.input"
-            effective_input.write_text(text, encoding="utf-8")
-            # Trajectory point namelists are sibling authorities, just as
-            # wrf.exe opens them beside the original namelist.input.
-            if (parsed.get("physics", {}).get("traj_opt") or [0])[0] == 1:
-                for point_file in namelist.parent.glob("wrfinput_traj_d[0-9][0-9]"):
-                    (Path(scratch) / point_file.name).write_bytes(point_file.read_bytes())
         # Both metric mixing values are implemented for real-data input.
         # The file door checks nonzero idealized base profiles separately;
         # ordinary importer normalization must not replace an authored value.
-        return import_namelists(wps_path, effective_input,
+        return import_namelists(wps_path, namelist, input_text=text, layout_source=layout_source,
                                 tslist_path=namelist.resolve().parent / "tslist",
                                 preserve_wrf_mixing=True, wind_input_directory=namelist.resolve().parent, observation_input_root=namelist.parent, **kwargs)
 
 
+def late_nests_of(experiment, files: Mapping[int, Path], coverage) -> tuple[LateNest, ...]:
+    """Every nest that starts later than d01, held to the one timing rule this door has.
+
+    Such a nest reads no boundary record at its start, so it need not start at
+    a forcing time; its start has to be a step of its parent.
+    """
+    from gpuwm.experiment import delayed_domain_ids, validate_boundary_timing
+
+    late = delayed_domain_ids(experiment)
+    if late:
+        interval = int(coverage.forcing_interval_seconds)
+        validate_boundary_timing(experiment, interval, source="run --wrfinput", live_born_children=late)
+    return tuple(LateNest(gid, int(experiment.domain(gid).parent_id), experiment.domain_start_time(gid), Path(files[gid]))
+                 for gid in late)
+
+
+def _moved_before(experiment, namelist, running) -> tuple[int, ...]:
+    """The nests of a run from WRF's restart files that no longer stand where the namelist starts them."""
+    from gpuwm.fortran_namelist import parse_namelist
+
+    table = parse_namelist(namelist).get("domains", {}) if running else {}
+    columns = [list(table.get(name) or ()) for name in ("i_parent_start", "j_parent_start")]
+    return tuple(int(dc.grid_id) for dc in experiment.domains
+                 if dc.grid_id in running and dc.parent_id
+                 and any(len(column) >= dc.grid_id and int(column[dc.grid_id - 1]) != int(stands)
+                         for column, stands in zip(columns, (dc.i_parent_start, dc.j_parent_start))))
+
+
 def _check_start_time(experiment, metadata, coverage, *, source: str) -> None:
     """Refuse a namelist whose start instant is not the files' own."""
+    from gpuwm.static.wrf_ground import planned_start
     problems = []
     for grid_id in sorted(metadata):
         declared = metadata[grid_id].start_date
@@ -923,7 +1275,9 @@ def _check_start_time(experiment, metadata, coverage, *, source: str) -> None:
                 f"  wrfinput_d{grid_id:02d} START_DATE {declared!r} is not "
                 "a WRF timestamp")
             continue
-        if stamped != experiment.start_time:
+        # A late nest's record time is checked against its own start
+        # (check_wrfinput_identity); START_DATE is that start or the run's.
+        if stamped not in (experiment.start_time, planned_start(experiment, grid_id)):
             problems.append(
                 f"  wrfinput_d{grid_id:02d} was written for {stamped}, "
                 f"{source} starts at {experiment.start_time}")

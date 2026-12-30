@@ -241,6 +241,11 @@ class StreamedResponse:
         self.headers = self.msg = response.headers
         self._key, self._connection, self._response = key, connection, response
 
+    @property
+    def length(self):
+        """The bytes still to come, None where the host did not say: how a cut body is told from a whole one."""
+        return self._response.length
+
     def getcode(self):
         return self.status
 

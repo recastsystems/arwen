@@ -123,31 +123,41 @@ def _mynn_surface(source: str) -> str:
                  "MYNN nominal roughness writeback")
 
 
+#: The switches a deterministic unit may be compiled with that its SPP form takes too.
+_DEFINES = {
+    "mynn_surface": (("MYNN_SFCLAY_GSL_WRF39", 1), ("MYNN_SFCLAY_ANISO", 1), ("OCEAN_WAVE_ROUGHNESS", 1),
+                     ("OCEAN_SPP_SURFACE", 1)),
+    # The closed column (gf_closed_column, the default) books heat and wind; the pattern scales the closures.
+    # Without it here every default run with spp_conv = 1 stopped before its first step.
+    "gf": (("GF_CLOSED_BUDGET", 1),),
+}
+
+
 def specialized_source(name: str, *, capacity: int = 40, kernel_dir=None,
                        defines: tuple[tuple[str, int], ...] = ()) -> str:
     """Compiler input for an enabled SPP unit; deterministic sources stay frozen.
 
-    ``defines`` (MYNN surface only) prefixes the same validated integer
+    ``defines`` (:data:`_DEFINES`) prefixes the same validated integer
     switches the deterministic loader takes, so a non-default surface-layer
     variant is not silently compiled as the default under SPP.  Empty, the
     source is the one this function has always returned.
     """
     from gpuwm.core.kernels import module_source
     options = {} if kernel_dir is None else {"kernel_dir": kernel_dir}
-    if defines and name != "mynn_surface":
+    if defines and name not in _DEFINES:
         raise ValueError(f"no SPP define route for {name!r}")
     for key, value in defines:
-        if (key, value) not in (("MYNN_SFCLAY_GSL_WRF39", 1), ("MYNN_SFCLAY_ANISO", 1), ("OCEAN_WAVE_ROUGHNESS", 1), ("OCEAN_SPP_SURFACE", 1)):
-            raise ValueError(f"unknown MYNN surface SPP define {key}={value}")
+        if (key, value) not in _DEFINES[name]:
+            raise ValueError(f"unknown {'MYNN surface' if name == 'mynn_surface' else name} SPP define {key}={value}")
+    prefix = "".join(f"#define {key} {value}\n" for key, value in defines)
     if name == "gf":
         if type(capacity) is not int or capacity < 1:
             raise ValueError("GF kernel capacity must be a positive integer")
         source = _gf(module_source("gf", **options))
-        return (f"#define GF_KMAX {capacity}\n" if capacity > 40 else "") + source
+        return (f"#define GF_KMAX {capacity}\n" if capacity > 40 else "") + prefix + source
     if name == "mynn_pbl":
         return _mynn_pbl(module_source(name, **options))
     if name == "mynn_surface":
-        prefix = "".join(f"#define {key} {value}\n" for key, value in defines)
         return prefix + _mynn_surface(module_source(name, **options))
     raise ValueError(f"no SPP specialization for {name!r}")
 

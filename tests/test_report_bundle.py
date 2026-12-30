@@ -991,6 +991,66 @@ def test_the_failure_comes_from_the_receipt_when_there_is_one(tmp_path):
         "gpuwm run (supervised front door)"
 
 
+@pytest.mark.parametrize("status, run_id, pid, failed", [
+    ("integrating", "run-a", 7, True),
+    ("complete", "run-a", 8, False),     # recovered by a second worker
+    ("complete", "run-b", 9, False),     # an earlier run into the folder
+])
+def test_the_supervisors_own_capsule_says_what_failed(
+        tmp_path, status, run_id, pid, failed):
+    """The capsule ``gpuwm run`` really writes, for a worker that hung.
+
+    Its worker leaves no traceback in any log, so the report said "Nothing
+    said it failed" above a capsule that did.
+    """
+
+    from gpuwm import supervisor
+
+    run = tmp_path / "run"
+    run.mkdir()
+    config = run / "case.toml"
+    config.write_text("[experiment]\n", encoding="utf-8")
+    supervisor.write_failure_capsule(
+        run / supervisor.FAILURE_CAPSULE_NAME, run_id="run-a",
+        config_path=config, config_sha256="0" * 64, input_hashes={},
+        gpu=supervisor.GPUIdentity("GPU-x", "1", "RTX", 0),
+        last_phase="stale-integration", last_step=5,
+        exception_type="WorkerMonitorFailure",
+        exception_message="worker integrating heartbeat became stale",
+        exception_traceback="", last_durable_wrfout=None,
+        last_checkpoint=None, worker_pid=7)
+    supervisor.write_heartbeat(
+        run / supervisor.HEARTBEAT_NAME, supervisor.Heartbeat(
+            supervisor.HEARTBEAT_SCHEMA, run_id, "0" * 64, pid,
+            "2026-12-29T00:00:00Z", "2026-12-29T00:01:00Z", status,
+            300.0, 5, None, None))
+
+    failure = report_bundle.build_report(run, environ={}).manifest["failure"]
+    if not failed:
+        assert failure is None
+        return
+    assert failure["exception_type"] == "WorkerMonitorFailure"
+    assert failure["message"] == "worker integrating heartbeat became stale"
+    assert failure["found_in"] == "receipt"
+
+
+def test_a_worker_that_died_with_a_traceback_is_reported_by_it(tmp_path):
+    """Not by the supervisor's "worker exited with status 1" around it."""
+
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "failure-capsule.json").write_text(json.dumps({
+        "run_id": "run-a", "worker_pid": 7, "exception": {
+            "type": "WorkerExit", "message": "worker exited with status 1",
+            "traceback": "Traceback (most recent call last):\n"
+                         "  File \"x.py\", line 1\n"
+                         "ImportError: no module named cupy\n"},
+    }), encoding="utf-8")
+    failure = report_bundle.build_report(run, environ={}).manifest["failure"]
+    assert failure["exception_type"] == "ImportError"
+    assert failure["message"] == "no module named cupy"
+
+
 def test_a_front_door_failure_without_its_heartbeat_lists_it_missing(tmp_path):
     """A capsule and no run-progress.json: the absent heartbeat is a gap.
 

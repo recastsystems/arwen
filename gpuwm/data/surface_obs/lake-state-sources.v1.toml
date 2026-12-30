@@ -1,6 +1,23 @@
 # Regular CF NetCDF sources. Source names, fields, units and availability are rows.
 schema = "gpuwm-lake-state-sources-v1"
 
+# refusal: which answers of a server mean that it has no such day and will not have it, so the next start does not ask
+# again (lake_state._remembered). says: the words of the server's own answer (a 404 without them counts as today, and is
+# not kept). final_after_days: how old a day must be before its refusal counts as final. kept_days: after this many days
+# the server is asked again all the same. nothing_before_says: the words that settle every earlier day too.
+# The words are ERDDAP's; GLERL's server calls its dataset late after 3 days, CoastWatch's is taken to be like it. A feed
+# that stands still is filled in later (a day refused beyond the "axis maximum"): 30 days, asked again every week.
+
+# How long any of these servers may take to open a connection (TCP and TLS together), how often that is tried, and the
+# pause between. Then the server counts as down and the row's mirror or stand-in is asked; the other domains of the same
+# start do not ask it again (for down_for_s at most, so a nest born later does). It is never kept for the next start. Once
+# a connection is open, an answer keeps its 30 s and its retries (lake_state.FETCH_RETRY_DELAYS).
+[connection]
+open_within_s = 8
+tries = 2
+pause_s = 2
+down_for_s = 300
+
 [[source]]
 id = "glsea"
 automatic = true
@@ -32,6 +49,7 @@ dataset = "GLSEA_GCS"
 start = "1995-01-01"
 end = "2023-12-31"
 url = "https://apps.glerl.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({south}):1:({north})][({west}):1:({east})]"
+refusal = { says = ["axis maximum", "axis minimum"], nothing_before_says = ["axis minimum"], final_after_days = 30, kept_days = 7 }
 [[source.field]]
 name = "water_temperature"
 variable = "sst"
@@ -42,6 +60,7 @@ dataset = "GLSEA_ACSPO_GCS"
 start = "2024-01-01"
 end = "2100-01-01"
 url = "https://apps.glerl.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({south}):1:({north})][({west}):1:({east})]"
+refusal = { says = ["axis maximum", "axis minimum"], nothing_before_says = ["axis minimum"], final_after_days = 30, kept_days = 7 }
 tries_beside_copy = 2
 mirrors = [{ url = "{copy_root}/{dataset}-{ymd}.nc", max_age_hours = 72 }]
 [[source.field]]
@@ -54,6 +73,7 @@ dataset = "GL_Ice_Concentration_GCS"
 start = "1995-01-01"
 end = "2100-01-01"
 url = "https://apps.glerl.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({south}):1:({north})][({west}):1:({east})]"
+refusal = { says = ["axis maximum", "axis minimum"], nothing_before_says = ["axis minimum"], final_after_days = 30, kept_days = 7 }
 tries_beside_copy = 2
 mirrors = [{ url = "{copy_root}/{dataset}-{ymd}.nc", max_age_hours = 72 }]
 
@@ -96,6 +116,15 @@ unit_aliases = ["degree_C"]
 scale = 1.0
 offset = 273.15
 url = "https://noaa-nos-ofs-pds.s3.amazonaws.com/{dataset}/netcdf/{year}/{month}/{day}/{dataset}.t{hour}z.{ymd}.regulargrid.n006.nc"
+# The store posts a cycle 2.6 to 3.5 h after its hour (48 files of March to December 2026, none later) and answers a file
+# it does not hold with 404 NoSuchKey: final after 7 days. It still holds files of 2024, but these names begin in March 2026;
+# first_held asks its listing for the first file from the oldest wanted day on, so one answer settles a start before that.
+[source.field.refusal]
+says = ["NoSuchKey"]
+final_after_days = 7
+kept_days = 30
+head = true
+first_held = "https://noaa-nos-ofs-pds.s3.amazonaws.com/?list-type=2&max-keys=1&prefix={dataset}/netcdf/&start-after={dataset}/netcdf/{year}/{month}/{day}/"
 
 [[source]]
 id = "era5-land"
@@ -169,6 +198,7 @@ dataset = "noaacwLEOACSPOSSTL3SnrtCDaily"
 # to this server, and NOAA STAR's file server holds only the 420 MB global files. A mirror, when one exists, is one
 # line here: mirrors = ["https://.../{dataset}.nc?..."].
 url = "https://coastwatch.noaa.gov/erddap/griddap/{dataset}.nc?{variable}[({time})][({north}):1:({south})][({west}):1:({east})]"
+refusal = { says = ["axis maximum", "axis minimum"], nothing_before_says = ["axis minimum"], final_after_days = 30, kept_days = 7 }
 
 # The same ACSPO L3S product from our own daily copy: the North America cut (20 to 72 N, 170 to 50 W) of NOAA STAR's
 # global file, quality-5 pixels only, in degrees C, written once a day by the site that runs the forecasts. The copy
@@ -207,7 +237,7 @@ dataset = "acspo-l3s-na"
 url = "{copy_root}/acspo-l3s-na-{ymd}.nc"
 mirrors = [
   { url = "https://www.star.nesdis.noaa.gov/pub/socd2/coastwatch/sst/nrt/l3s/leo/daily/{year}/{doy}/{ymd}120000-STAR-L3S_GHRSST-SSTsubskin-LEO_Daily-ACSPO_V2.81-v02.0-fv01.0.nc", latitude = "lat", longitude = "lon", units = "kelvin", unit_aliases = ["K"], offset = 0.0, quality_variable = "quality_level", quality_values = [5], html_404_is_missing = true },
-  { url = "https://coastwatch.noaa.gov/erddap/griddap/noaacwLEOACSPOSSTL3SnrtCDaily.nc?{variable}[({time})][({north}):1:({south})][({west}):1:({east})]", tries = 1 },
+  { url = "https://coastwatch.noaa.gov/erddap/griddap/noaacwLEOACSPOSSTL3SnrtCDaily.nc?{variable}[({time})][({north}):1:({south})][({west}):1:({east})]", tries = 1, refusal = { says = ["axis maximum", "axis minimum"], nothing_before_says = ["axis minimum"], final_after_days = 30, kept_days = 7 } },
 ]
 
 # Lakes from observations, by region: GLSEA where it covers a lake (the Great Lakes), our satellite copy on every

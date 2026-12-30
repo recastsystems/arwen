@@ -97,6 +97,26 @@ def test_statement_and_offer_name_the_ocean(tmp_path):
     assert ocean_offer(flux_free) is None
 
 
+def test_a_sea_temperature_written_every_step_is_named_beside_the_ocean(tmp_path):
+    """surface_analysis.cu and sstskin.cu set TSK from SST before the surface
+    fluxes at every step, and the ocean model writes TSK after them."""
+    from gpuwm.surface_ocean import config_ocean_lines, ocean_lines, ocean_offer
+    from dataclasses import replace
+    path = _experiment(tmp_path, 172800, SHARED + "\nsf_ocean_physics = 2")
+    assert len(config_ocean_lines(path)) == 1
+    pwp = load_experiment(path).root.run
+    for name in ("sst_update", "sst_skin"):
+        lines = ocean_lines(replace(pwp, **{name: 1}))
+        assert len(lines) == 2 and lines[1].startswith(f"ocean: WARNING: {name} = 1")
+        assert "never reaches the surface fluxes" in lines[1]
+        assert lines[1].endswith(f"set {name} = 0")
+        # The offer of a long run says what the ocean needs to act.
+        plain = replace(pwp, sf_ocean_physics=0)
+        assert f"{name} = 0" not in ocean_offer(plain)
+        assert f"{name} = 0" in ocean_offer(replace(plain, **{name: 1}))
+        assert len(ocean_lines(replace(plain, **{name: 1}))) == 2
+
+
 def test_run_record_block_per_domain(tmp_path):
     from gpuwm.surface_ocean import domains_ocean_lines, domains_ocean_receipt
     exp = load_experiment(_experiment(tmp_path, 172800))

@@ -35,6 +35,8 @@ from gpuwm.mapped_composition import (
 )
 from gpuwm.mapped_engine_bridge import ENGINE_RUST as _ENGINE_RUST
 from gpuwm.mapped_source import (
+    MAPPING_FIELD_KEYS,
+    MAPPING_KEYS,
     MAPPING_SCHEMA,
     _grib_selectors_overlap,
     _load_json_bytes,
@@ -53,30 +55,13 @@ DESCRIPTOR_SCHEMA = "rw-wps.descriptor.v1"
 MAPPING_AUTHORING_SCHEMA = "rw-wps.mapping-authoring-receipt.v1"
 MANIFEST_AUTHORING_SCHEMA = "rw-wps.input-manifest-authoring-receipt.v1"
 _FORMATS = {"grib1", "grib2", "netcdf"}
-_MAPPING_TOP_LEVEL = {
-    "schema",
-    "name",
-    "format",
-    "coordinates",
-    "fields",
-    "derivations",
-    "target",
+_MAPPING_TOP_LEVEL = MAPPING_KEYS | {
     # Optional front-door policy consumed by ``gpuwm adapt``.  It is bound
     # by the descriptor digest in the emitted provenance, but is deliberately
     # removed before the executable rw-wps.mapping.v1 document is validated.
     "adapt",
 }
-_FIELD_KEYS = {
-    "selectors",
-    "derivation",
-    "units",
-    "source_axes",
-    "target_axes",
-    "location",
-    "staggering",
-    "missing",
-    "selector_stack_axis",
-}
+_FIELD_KEYS = MAPPING_FIELD_KEYS
 _VTABLE_REFERENCE_KEYS = {
     "metgrid_name",
     "grib1_level_type",
@@ -85,7 +70,7 @@ _VTABLE_REFERENCE_KEYS = {
     "level2",
     "selector",
 }
-_GRIB1_SELECTOR_OVERRIDES = {"table_version", "center", "level_value"}
+_GRIB1_SELECTOR_OVERRIDES = {"table_version", "center", "level_value", "scale"}
 _GRIB2_SELECTOR_OVERRIDES = {
     "center",
     "subcenter",
@@ -95,6 +80,8 @@ _GRIB2_SELECTOR_OVERRIDES = {
     "second_level_type",
     "second_level_value",
     "member",
+    "pdt",
+    "scale",
 }
 _MAX_STABLE_SNAPSHOT_BYTES = 128 * 1024 * 1024
 
@@ -592,7 +579,7 @@ def _selector_from_row(
                 f"{label} must explicitly bind the GRIB2 second fixed surface"
             )
     for key, value in overrides.items():
-        if source_format == "grib2" and key in {"center", "subcenter"}:
+        if source_format == "grib2" and key in {"center", "subcenter", "pdt"}:
             selector[key] = _u16(value, f"{label}.selector.{key}")
         elif key in {
             "table_version",

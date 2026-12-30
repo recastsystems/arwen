@@ -122,7 +122,92 @@ def test_the_served_tables_are_in_the_memory_plan(fast):
     cfg = _config()
     slots = scratch_slot_registry(cfg, n_lbc_intervals=2)
     assert slots["lbc_outflow_tables"] == (lbc_interval_values(cfg),)
-    assert slots["lbc_outflow_weight"] == (weight_values(cfg),) == (2*6*24,)
+    assert slots["lbc_outflow_weight"] == (4, weight_values(cfg)) == (4, 2*6*24)      # every side's at once
     assert slots["lbc_outflow_shape"] == (shape_values(cfg),) == (6*24,)
     plain = scratch_slot_registry(replace(cfg, lbc_outflow="forcing"), n_lbc_intervals=2)
     assert not [name for name in plain if name.startswith("lbc_outflow")]
+
+
+def test_the_columns_of_all_sides_are_the_ordinary_kernels_text():
+    """Named breakage: an edit to edge_outflow_columns that the joined launch does not follow would run on in every
+    forecast while the adjoint and the batched members take the new text."""
+    from gpuwm.core.kernels import module_source
+    from gpuwm.ingest import lateral_outflow as rule
+    text = module_source("lbc_outflow")
+    joined = rule.joined_source(text)
+    body = lambda source, name: source[source.index("    const int s = (int)(tid/width);", source.index(f"void {name}(")):]
+    ordinary = body(text, "edge_outflow_columns")
+    assert body(joined, "edge_outflow_columns_sides") == ordinary[:ordinary.index("\n}\n") + 3]
+    for old, new in (("const real* __restrict__ qv_t,", "const real* __restrict__ qx_t,"),
+                     ("if (tid >= (size_t)along*width) return;", "if (tid >= (size_t)width*along) return;"),
+                     ("int side, int donor,", "int donor, int side,")):
+        with pytest.raises(ValueError, match="outflow columns"):
+            rule.joined_source(text.replace(old, new))
+    assert rule._SIDE.itemsize == 17*8 + 4*4 and set(rule._SIDE_NUMBERS) < set(rule._COLUMN_NUMBERS)
+
+
+def _rows_read(cfg, width, domain=None):
+    """The row each side's wind profile is read on: ``evaluate`` with the launches written down in place of run."""
+    from types import SimpleNamespace as Named
+    from gpuwm.ingest import lateral_outflow as rule
+    named = {}
+
+    def launch(entry, pointers, scalars, count):
+        if entry == "edge_wind_shape":
+            named[("west", "east", "south", "north")[int(scalars[6])]] = int(scalars[8])
+
+    state = Named(**dict.fromkeys("u v qv mub2d mup thb thp php c1h c2h c1f c2f dnw msfu msfv".split()), p_top=5000.0, has_msf=True)
+    rule.evaluate(state, cfg, names=("u", "v", "theta", "phi", "mu"), table=lambda name, side: (None, None),
+                  served=lambda name, side: (None, None), weights=None, shape=None, width=width, dtbc=0.0, seams=15,
+                  thb_3d=False, launch=launch, domain=domain)
+    return named
+
+
+@pytest.mark.parametrize("width", [5, 10])
+def test_a_tile_reads_the_wind_profile_on_the_row_the_domain_reads(width):
+    """Named breakage: the depth stopped at the middle of the tile's WINDOW.  With HRRR's ten edge rows a window of 60 read
+    row 29 where the domain read row 30, so a run in tiles had another wind along its edge than the same run whole."""
+    from gpuwm.ingest.lateral_outflow import SHAPE_DEPTH
+    whole = _config().__class__(**{**_config().__dict__, "nx": 200, "ny": 180, "spec_bdy_width": width, "relax_zone": width - 1})
+    deep = SHAPE_DEPTH*width
+    assert set(_rows_read(whole, width).values()) == {deep}
+    for cells in range(33, 66):
+        for axis, sides in (("ny", ("south", "north")), ("nx", ("west", "east"))):
+            rows = _rows_read(replace(whole, **{axis: cells}), width, domain=(180, 200))
+            assert {rows[side] for side in sides} == {deep}, (axis, cells)
+    # A domain that is itself small stops at its own middle, whole and in tiles alike.
+    small = replace(whole, nx=52, ny=50)
+    rows = _rows_read(small, width)
+    assert rows == dict(west=min(deep, 25), east=min(deep, 25), south=min(deep, 24), north=min(deep, 24))
+    assert _rows_read(replace(small, nx=44, ny=44), width, domain=(50, 52)) == rows
+
+
+def test_a_window_without_that_row_is_refused_by_name():
+    """Named breakage: the kernel would read past the window's last row."""
+    from gpuwm.config import ConfigurationRefused
+    cfg = replace(_config(), nx=200, ny=40, spec_bdy_width=15, relax_zone=14)
+    assert _rows_read(replace(cfg, ny=46), 15, domain=(180, 200))["south"] == 45
+    with pytest.raises(ConfigurationRefused, match=r"\[tiles\] tile_ny: .* 40 cells .* 45 cells in .*at least 6 larger"):
+        _rows_read(cfg, 15, domain=(180, 200))
+
+
+def test_every_tile_knows_its_domain():
+    """Named breakage: a tile's tables did not say how large the domain is they were cut from."""
+    from gpuwm.core import streaming
+    from gpuwm.ingest.lateral_bc import LateralBoundaries
+    from tilestream.spec import plan_tiles
+    specs = plan_tiles(96, 64, 32, 26, 17, periodic=False)
+    whole = LateralBoundaries((), 10, 1, 9)
+    assert whole.domain_shape is None
+    tables = streaming.tile_boundary_tables(whole, specs)
+    assert {tables[i].domain_shape for i in range(len(specs))} == {(64, 96)}
+    assert {streaming.window_boundaries(whole, spec).domain_shape for spec in specs} == {(64, 96)}
+
+
+def test_tables_of_a_part_say_how_large_their_domain_is():
+    """Named breakage: a part whose tables did not say it read the wind profile on its own window's row, without a word."""
+    from types import SimpleNamespace as Named
+    from gpuwm.ingest import lateral_outflow as rule
+    state = Named(_lateral_boundary_device=Named(outflow_key=None), lateral_boundaries=Named(seam_sides=("north",)))
+    with pytest.raises(ValueError, match="domain_shape"):
+        rule.serve(state, _config(), None, 0.0, "a new step")

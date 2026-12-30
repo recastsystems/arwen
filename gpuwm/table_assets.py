@@ -151,6 +151,45 @@ def offline_table_remedy(asset: TableAsset, offline_command: str = "gpuwm fetch-
             f"{ASSET_URL_BASE_ENV} to a mirror carrying it")
 
 
+#: Set, no table comes from a network. The GFS fix files (gpuwm.core.gfs_radiation_fix) and the kernel images
+#: (gpuwm.kernel_images) read the same variable.
+OFFLINE_ENV = "GPUWM_OFFLINE"
+
+
+def _kept_offline(url: str) -> bool:
+    """Whether ``GPUWM_OFFLINE`` forbids ``url``: it lies on a network, not in a folder or an installed package."""
+    return (os.environ.get(OFFLINE_ENV, "").strip().lower() in ("1", "on", "true", "yes")
+            and "://" in url and not url.lower().startswith(("file://", "package://")))
+
+
+def scheme_command(family: str) -> str:
+    """The command that stages the set of one scheme from a folder; without its ``--from DIR`` it fetches or makes it."""
+    return f"gpuwm fetch-tables --schemes {family} --from DIR"
+
+
+def _offline_refusal(asset: TableAsset, offline_command: str) -> str:
+    """What is missing and the two commands that bring it, both for the scheme that asked.
+
+    THE BREAKAGE THIS CLOSES (29 Dec 2026): for every scheme but the forks it named plain `gpuwm fetch-tables`, which
+    brings the classic Thompson set and ends well; the next TEMPO start without a connection stopped at the same place.
+    """
+    fetch = offline_command.partition(" --from ")[0]
+    family = fetch.partition(" --schemes ")[2].strip()
+    if family:
+        from gpuwm import tables
+
+        own = [item.path.name for item in tables._files(family, {})]
+        if asset.filename not in own:   # a source the set is made from: the made files are what a folder can bring
+            return (f"{asset.filename}, which the {family} tables are made from once, is not on this computer and "
+                    f"{OFFLINE_ENV} is set, so it is not fetched. With a connection, unset {OFFLINE_ENV} and run "
+                    f"`{fetch}` once; offline: copy {', '.join(own)} from a computer that has them and run "
+                    f"`{offline_command}`")
+    size = f"{asset.bytes / 1048576:.1f} MiB" if asset.bytes >= 104858 else f"{asset.bytes / 1024:.0f} KiB"
+    return (f"{asset.filename} ({size}) is not on this computer and {OFFLINE_ENV} is set, "
+            f"so it is not fetched. With a connection, unset {OFFLINE_ENV} and run "
+            f"`{fetch}` once; {offline_table_remedy(asset, offline_command)}")
+
+
 def fetch_asset_from_sources(root: Path, asset: TableAsset, *,
                              offline_command: str = "gpuwm fetch-tables --from DIR") -> Path:
     override = os.environ.get(ASSET_URL_BASE_ENV, "").strip()
@@ -159,7 +198,7 @@ def fetch_asset_from_sources(root: Path, asset: TableAsset, *,
                                      offline_command=offline_command)
     errors = []
     bridge_source = _bridge_base_source(asset)
-    if bridge_source is not None:
+    if bridge_source is not None and not _kept_offline(bridge_source):
         try:
             print(f"gpuwm fetch-tables: {asset.filename}: trying {bridge_source} "
                   f"({BRIDGE_ASSET_URL_BASE_ENV})", file=sys.stderr)
@@ -177,7 +216,10 @@ def fetch_asset_from_sources(root: Path, asset: TableAsset, *,
     if not rows:
         raise TableAssetError(f"{asset.filename}: no source row; fetching an unspecified table version would change lookup coefficients"
                               + "".join("; " + error for error in errors))
+    kept = [row for row in rows if _kept_offline(row["url"])]
     for row in rows:
+        if row in kept:
+            continue
         try:
             print(f"gpuwm fetch-tables: {asset.filename}: trying pinned source {row['url']}",
                   file=sys.stderr)
@@ -201,6 +243,13 @@ def fetch_asset_from_sources(root: Path, asset: TableAsset, *,
             if "pin refused" in str(error) or "pinned object refused" in str(error):
                 raise
             errors.append(str(error))
+    if kept:
+        # A table that is here all the same (its folder holds it, or another process put it there) is used.
+        final = root / asset.filename
+        if final.is_file() and not _cut_short(root, asset):
+            _verify_in_place(final, asset)
+            return final
+        raise TableAssetError(_offline_refusal(asset, offline_command) + "".join("; " + error for error in errors))
     raise TableAssetError(f"{asset.filename}: no declared source delivered the pinned bytes: " + "; ".join(errors)
                           + ". " + offline_table_remedy(asset, offline_command))
 
@@ -497,7 +546,7 @@ def make_classic_tables_on_card(gaps) -> str | None:
             if packaged is not None and _packaged_copy_is_valid(packaged, asset):
                 fetch_asset_from_dir(root, asset, packaged)
             else:
-                fetch_asset_from_sources(root, asset)
+                fetch_asset_from_sources(root, asset, offline_command=scheme_command("thompson28"))
         fetch_guard.atomic_write_text(root / CARD_TABLE_MARKER, _json.dumps({
             "schema": 1, "table_set": CARD_TABLE_SET_ID,
             "made_by": "gpuwm.table_kernels on this machine's card",
@@ -631,9 +680,12 @@ def require_thompson_tables(
     automatic = (" (automatic staging failed: "
                  + " ".join(failure.split()).replace(". ", "; ") + ")"
                  if failure else "")
+    offline = os.environ.get(OFFLINE_ENV, "").strip().lower() in ("1", "on", "true", "yes")
+    family = "thompson" if tuple(assets) == CLASSIC_TABLE_ASSETS else "thompson28"
     raise MissingTableAssets(
-        f"{missing}{automatic} -- run "
-        f"`gpuwm fetch-tables` ({mib:.0f} MiB, SHA-256 verified against "
+        f"{missing}{automatic} -- "
+        + (f"{OFFLINE_ENV} is set, so nothing is fetched: with a connection, unset it and " if offline else "")
+        + f"run `gpuwm fetch-tables{f' --schemes {family}' if offline else ''}` ({mib:.0f} MiB, SHA-256 verified against "
         f"the packaged pins; `--from DIR` offline) before preparing this "
         f"forecast")
 
@@ -773,7 +825,7 @@ def _cleanup_interrupted(root: Path, asset: TableAsset) -> None:
 
     pattern = re.compile(r"^\." + re.escape(asset.filename)
                          + r"\.fetch-partial-(\d+)-[0-9a-f]{32}"
-                         + r"(?:\.encoded)?(?:\.part-(\d+)-\d+|\.rwpart(?:\.json)?)?$")
+                         + r"(?:\.encoded)?(?:\.part-(\d+)-\d+|\.rwpart(?:\.json|\.who)?)?$")
     def alive(pid):
         if pid is None:
             return False
@@ -829,11 +881,13 @@ def install_table(temp: Path, final: Path) -> None:
     os.replace(temp, final)
 
 
-def fetch_asset_from_url(root: Path, asset: TableAsset, url: str, *, compression=None) -> Path:
+def fetch_asset_from_url(root: Path, asset: TableAsset, url: str, *, compression=None,
+                         offline_command: str = "gpuwm fetch-tables --from DIR") -> Path:
+    """``offline_command`` is the command a refusal names; it has to be the one that stages this asset's own set."""
     rows = table_source_rows(asset)
     if any(row["url"] == url for row in rows):
-        return fetch_asset_from_sources(root, asset)
-    return _fetch_asset_from_url(root, asset, url, compression=compression)
+        return fetch_asset_from_sources(root, asset, offline_command=offline_command)
+    return _fetch_asset_from_url(root, asset, url, compression=compression, offline_command=offline_command)
 
 
 @contextlib.contextmanager
@@ -873,6 +927,8 @@ def _fetch_asset_from_url(root: Path, asset: TableAsset, url: str, *, compressio
             with contextlib.suppress(TableAssetError):
                 _stage(temp, final, asset)
                 return final
+        if _kept_offline(url):
+            raise TableAssetError(_offline_refusal(asset, offline_command))
         encoded = temp.with_name(temp.name + ".encoded") if compression else temp
         encoded.unlink(missing_ok=True)
         attrs = {"bytes": 0, "datasets": [asset.filename]}
@@ -922,7 +978,7 @@ def _fetch_asset_from_url(root: Path, asset: TableAsset, url: str, *, compressio
                         temp.with_name(name + ".rwpart").unlink(missing_ok=True)
         _cleanup_interrupted(root, asset)
         for name in ((temp.name, encoded.name) if final.is_file() else ()):
-            for suffix in (".rwpart", ".rwpart.json"):
+            for suffix in (".rwpart", ".rwpart.json", ".rwpart.who"):
                 temp.with_name(name + suffix).unlink(missing_ok=True)
     return final
 
@@ -945,10 +1001,11 @@ def _fetch_encoded(url: str, encoded: Path, pin, progress) -> dict:
 
 
 def fetch_asset_from_dir(root: Path, asset: TableAsset,
-                         source_dir: Path, *, replace_damaged: bool = False) -> Path:
-    """Copy a pinned asset, optionally repairing owned damaged staging."""
+                         source_dir: Path, *, replace_damaged: bool = False,
+                         source_name: str | None = None) -> Path:
+    """Copy a pinned asset, optionally repairing owned damaged staging.  ``source_name``: its name in that folder."""
 
-    source = source_dir / asset.filename
+    source = source_dir / (source_name or asset.filename)
     if not source.is_file():
         raise TableAssetError(
             f"{asset.filename}: not found in --from directory {source_dir}")
@@ -1160,21 +1217,29 @@ def stage_classic_tables(args) -> int:
     return 0
 
 
+def cam3_table_root() -> Path:
+    return Path(os.environ.get('GPUWM_CAM_TABLE_ROOT',Path.home()/'.gpuwm/tables/cam3')).expanduser()
+
+
+def ensure_cam3_tables(root, source_dir=None) -> None:
+    """The pinned public WRF CAM assets through the shared transfer path; a refusal names the set's own command."""
+    root.mkdir(parents=True,exist_ok=True)
+    for asset,row in zip(CAM3_TABLE_ASSETS,_CAM_METADATA['assets']):
+        path=root/asset.filename
+        if path.is_file():
+            _verify_in_place(path,asset)
+        elif source_dir is not None:
+            fetch_asset_from_dir(root,asset,Path(source_dir))
+        else:
+            filename=row.get('source_filename',asset.filename)
+            fetch_asset_from_url(root,asset,'https://raw.githubusercontent.com/wrf-model/WRF/v4.6.1/run/'+filename,
+                                 offline_command=scheme_command("cam3"))
+
+
 def stage_cam3_tables(source_dir=None,root=None) -> int:
-    """Stage the pinned public WRF CAM assets through the shared transfer path."""
-    root=Path(root or os.environ.get('GPUWM_CAM_TABLE_ROOT',Path.home()/'.gpuwm/tables/cam3')).expanduser().resolve()
+    root=Path(root or cam3_table_root()).expanduser().resolve()
     try:
-        root.mkdir(parents=True,exist_ok=True)
-        for asset,row in zip(CAM3_TABLE_ASSETS,_CAM_METADATA['assets']):
-            path=root/asset.filename
-            if path.is_file():
-                _verify_in_place(path,asset)
-                continue
-            if source_dir is not None:
-                fetch_asset_from_dir(root,asset,Path(source_dir))
-            else:
-                filename=row.get('source_filename',asset.filename)
-                fetch_asset_from_url(root,asset,'https://raw.githubusercontent.com/wrf-model/WRF/v4.6.1/run/'+filename)
+        ensure_cam3_tables(root, source_dir)
     except (OSError,TableAssetError) as error:
         print(f'CAM table staging refused: {error}',file=sys.stderr)
         return 1
@@ -1236,7 +1301,8 @@ def fetch_tables_main(args) -> int:
                 if source:
                     fetch_asset_from_dir(root, asset, Path(source))
                 else:
-                    fetch_asset_from_url(root, asset, TABLE_URL_BASE+"/"+asset.filename)
+                    fetch_asset_from_url(root, asset, TABLE_URL_BASE+"/"+asset.filename,
+                                         offline_command=scheme_command("ishmael"))
             print(f"gpuwm fetch-tables: verified ISHMAEL tables in {root}")
             return 0
         except (TableAssetError, OSError, ValueError) as error:
@@ -1372,10 +1438,11 @@ def stage_wif_dataset(source_dir=None, root=None) -> int:
                                  Path(source_dir))
         else:
             url, compression = wif_asset_source()
-            print(f"gpuwm fetch-tables --wif: downloading "
-                  f"{WIF_DATASET_FILE} ({mib:.1f} MiB) from {url}")
+            if not _kept_offline(url):
+                print(f"gpuwm fetch-tables --wif: downloading "
+                      f"{WIF_DATASET_FILE} ({mib:.1f} MiB) from {url}")
             fetch_asset_from_sources(wif_root, WIF_DATASET_ASSET,
-                                     offline_command="gpuwm fetch-tables --wif --from DIR")
+                                     offline_command="gpuwm fetch-tables --wif --wif-only --from DIR")
     except TableAssetError as error:
         print(f"gpuwm fetch-tables --wif: REFUSED: {error}")
         return 2
@@ -1695,10 +1762,17 @@ def kernel_parameter_source(name: str, *, data_root: Path | None = None) -> str:
 IRRIGATION_STATIC_FIELDS = ("IRRIGATION", "IRR_PH_FIELD")
 
 def irrigation_static_manifest(cfg, static):
-    """Validate the two Registry static assets without inventing missing water."""
+    """Validate the two Registry static assets without inventing missing water.
+
+    IRR_PH_FIELD is a restart field of WRF (Registry.EM_COMMON ``hrdu``): no
+    wrfinput or met_em holds it, and the irrigation routines read it only for
+    ``irr_ph = 2``.  Without it, 0 and 1 run on zeros they never read.
+    """
     if not cfg.sf_surf_irr_scheme:
         return {}, {}
     import numpy as np
+    if static.get("IRR_PH_FIELD") is None and cfg.irr_ph != 2:
+        static = {**static, "IRR_PH_FIELD": np.zeros((cfg.ny, cfg.nx), np.int32)}
     import hashlib
     fields, manifest = {}, {}
     for name in IRRIGATION_STATIC_FIELDS:

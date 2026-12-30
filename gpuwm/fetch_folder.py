@@ -298,11 +298,14 @@ class Found:
     ``usable``: ``{name: receipt entry}`` of the files that match it.
     ``refused``: ``{name: why}`` of those that have a name it needs and do not
     match.  ``other``: why the folder as a whole is not this request's.
+    ``short``: ``{name: (entry, what is missing)}`` of the refused files that
+    are this request's own and only lack records.
     """
 
     usable: dict = field(default_factory=dict)
     refused: dict = field(default_factory=dict)
     other: str | None = None
+    short: dict = field(default_factory=dict)
 
     @property
     def ours(self) -> bool:
@@ -322,6 +325,10 @@ class Settled:
     asked: Path | None = None
     refused: dict = field(default_factory=dict)
     why: str | None = None
+    #: ``{name: (path, entry, what is missing)}``: files found that are this
+    #: request's and lack records.  They stay; the fetch copies the records
+    #: they have and asks for the others only.
+    short: dict = field(default_factory=dict)
     #: Whether the folder was looked at: a run asked, not a plain fetch.
     examined: bool = False
     #: Asked again by :meth:`refresh` when another fetch of the same request
@@ -434,6 +441,7 @@ def settle(out, *, request: Mapping, examine: Callable[[Path], Found],
     asked: Found | None = None
     #: Every matching file of the folders looked at, the given one first.
     matching: dict[str, tuple[Path, dict]] = {}
+    short: dict[str, tuple[Path, dict, list]] = {}
     why = None
     attempt = 0
     while True:
@@ -464,11 +472,14 @@ def settle(out, *, request: Mapping, examine: Callable[[Path], Found],
                     folder=folder, key=key, known=known,
                     held=use(folder, key, what, reads=False),
                     asked=out, refused=dict(asked.refused), why=why,
+                    short={name: item for name, item in short.items() if name not in known},
                     examined=True, examine=examine if shared else None)
                 settled.note_files()
                 break
             for name, entry in found.usable.items():
                 matching.setdefault(name, (folder / name, entry))
+            for name, (entry, lacking) in found.short.items():
+                short.setdefault(name, (folder / name, entry, lacking))
         attempt += 1
     write_note(note, settled)
     for line in note_lines(read_note(note)):
@@ -488,6 +499,7 @@ def write_note(path, settled: Settled) -> None:
         "schema": NOTE_SCHEMA, "folder": str(settled.folder),
         "asked": str(settled.asked), "request": settled.key,
         "used": used, "left": dict(sorted(settled.refused.items())),
+        "short": sorted(settled.short),
         "why": settled.why}, indent=2, sort_keys=True) + "\n")
 
 
@@ -534,7 +546,9 @@ def note_lines(note: Mapping | None) -> list[str]:
     lines.append(f"this run's files go in {note['folder']}"
                  + (f"; {used} matching file{'s' if used != 1 else ''} found here "
                     f"{'are' if used != 1 else 'is'} used, not downloaded again"
-                    if used else ""))
+                    if used else "")
+                 + ("; the records the files here have are used, and only the missing ones are downloaded"
+                    if note.get("short") else ""))
     return lines
 
 

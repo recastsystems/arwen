@@ -53,6 +53,8 @@ from typing import Callable, Mapping
 
 import numpy as np
 
+from gpuwm.clocks import Began, Unrenewed
+
 
 #: True inside a forcing-time build that runs beside others
 #: (:meth:`PreparedTreeWriter.stream_forcing_times` with workers > 1).
@@ -91,6 +93,9 @@ WAIT_REPORT_SECONDS = 5.0
 #: grows to three times the slowest forcing-time build seen so far, so a
 #: slow machine is not mistaken for a dead one.
 SILENT_FLOOR_SECONDS = 120.0
+#: How long a reader sees no new heartbeat itself before it believes the date of the last one: three beats.  A clock set
+#: forward by more than the limit made every live producer look silent, and its forecast was stopped for it.
+SILENT_CONFIRM_SECONDS = 3.0 * HEARTBEAT_SECONDS
 
 #: Proof keys only the seal can write: they bind the complete cache, the
 #: companion WRF export and the wall times of the whole preparation.  The
@@ -1130,6 +1135,13 @@ def unfinished_tree_reason(root, *, now: float | None = None) -> str | None:
         return f"its forecast stopped it: {stop.get('reason')}"
     beat = _read_json(stream / PRODUCER_NAME)
     age = _heartbeat_age(beat, now=now)
+    if age is not None and age > _silence_limit(beat) and now is None and not _producer_gone(beat):
+        # Its process runs, or runs where it cannot be asked: silent only if no beat comes while this waits for one.
+        until = time.monotonic() + SILENT_CONFIRM_SECONDS
+        while time.monotonic() < until and _read_json(stream / PRODUCER_NAME) == beat:
+            time.sleep(0.5)
+        beat = _read_json(stream / PRODUCER_NAME)
+        age = _heartbeat_age(beat)
     if age is None or age > _silence_limit(beat):
         return ("its producer has been silent for "
                 f"{'an unknown time' if age is None else f'{age:.0f} s'}")
@@ -1585,14 +1597,14 @@ def run_chained(*, prepared_root, prepare: Callable[[], object],
 
     root = Path(prepared_root)
     box: dict[str, object] = {}
-    started_epoch = time.time()
+    began = Began()
 
     def produce():
         try:
             box["result"] = prepare()
         except BaseException as error:  # noqa: BLE001 - re-raised below
             box["error"] = error
-            _mark_failed_if_unsealed(root, error, since=started_epoch)
+            _mark_failed_if_unsealed(root, error, since=began.since())
 
     # In the caller's context, as the preparation would be on the caller's
     # own thread: a host's output redirect (gpuwm go's launch log) is a
@@ -1612,7 +1624,7 @@ def run_chained(*, prepared_root, prepare: Callable[[], object],
         head = None
         while worker.is_alive():
             if head_path.is_file():
-                head = _fresh_head(root, since=started_epoch)
+                head = _fresh_head(root, since=began.since())
                 if head is not None:
                     break
             worker.join(poll_seconds)
@@ -1771,6 +1783,14 @@ def _heartbeat_age(beat, *, now: float | None = None) -> float | None:
     except (KeyError, TypeError, ValueError):
         return None
     return max(0.0, (time.time() if now is None else now) - updated)
+
+
+def _producer_gone(beat) -> bool:
+    """Whether ``beat`` is of a process of this computer that has ended."""
+
+    from gpuwm.ownership import pid_alive
+
+    return (isinstance(beat, dict) and beat.get("host") == socket.gethostname() and not pid_alive(beat.get("pid")))
 
 
 def _same_process(beat) -> bool:
@@ -2048,6 +2068,7 @@ class PreparedTreeWriter:
                    forcing=None,
                    tree: Mapping[str, object] | None = None,
                    extra_head_payload_bytes: int = 0,
+                   overlap_peak_bytes: int | None = None,
                    seal_completes: Sequence[str] = (),
                    as_posted: Mapping[str, object] | None = None,
                    ensemble_physical: Mapping[str, object] | None = None) -> str:
@@ -2251,7 +2272,8 @@ class PreparedTreeWriter:
                     forecast["total_bytes"] += store_bytes
             host = {**host_admission(
                 forecast_bytes=forecast["total_bytes"],
-                producer_peak_bytes=self._decision.get("producer_host_peak_bytes"),
+                producer_peak_bytes=(overlap_peak_bytes if overlap_peak_bytes is not None else
+                                     self._decision.get("producer_host_peak_bytes")),
                 producer_peak_required=self._decision.get("producer_host_peak_required", False),
                 producer_decode_bytes=self._decision.get("producer_decode_host_bytes", 0)),
                     "forecast_host_parts": forecast}
@@ -2535,6 +2557,11 @@ class PreparedTreeWriter:
         self._segments_written += 1
         return marker
 
+    @property
+    def forcing_admission(self):
+        """Memory already committed to the concurrent forecast and producer."""
+        return dict(self._decision)
+
     def stream_forcing_times(self, *, count: int,
                              build_forcing_time: Callable[[int], tuple],
                              forcing, times: Sequence,
@@ -2643,12 +2670,14 @@ class PreparedTreeWriter:
                 submit_next(beside_others=False)
                 for index in range(1, count):
                     (met, initialized), seconds = pending.pop(index).result()
-                    if index > 1:
-                        fill()
                     forcing.add_state(initialized.state, index=index)
                     del met, initialized
                     if release is not None:
                         release()
+                    # Refill only once this worker's resident arrays have
+                    # gone. Otherwise workers + 1 builds can coexist.
+                    if index > 1:
+                        fill()
                     self.note_build_seconds(seconds)
                     interval = forcing.interval(index - 1, times)
                     self.write_segment(index - 1, interval)
@@ -3762,7 +3791,11 @@ class StreamedIntervals(Sequence):
         self.on_wait = on_wait
         self.poll_seconds = float(poll_seconds)
         self.validate = validate
+        #: What gives an interval of an older preparation its edge numbers
+        #: (:meth:`give_numbers`), or None.
+        self._number = None
         self._clock = clock
+        self._unrenewed = Unrenewed(SILENT_CONFIRM_SECONDS, clock)
         self._loaded: dict[int, object] = {}
         self._markers: dict[int, dict] = {}
         self._physical_seen = {}
@@ -3851,7 +3884,14 @@ class StreamedIntervals(Sequence):
 
     def __iter__(self):
         for k in range(len(self)):
+            # Loaded outside the lock, so a checkpoint writer that walks the
+            # series never holds up the step that asks for its own interval.
+            self.prefetch(k)
             yield self[k]
+
+    def prefix(self, count: int) -> tuple:
+        """The first ``count`` intervals, loaded as iteration loads them."""
+        return tuple(interval for _, interval in zip(range(int(count)), self))
 
     def release(self, index: int) -> None:
         """Let interval ``index`` go; a later ``self[index]`` loads it again.
@@ -3931,7 +3971,9 @@ class StreamedIntervals(Sequence):
                 f"the boundary producer {beat.get('state')} after building "
                 f"time {beat.get('times_built')}; interval {index} will "
                 "never arrive")
-        age = _heartbeat_age(beat)
+        dated = _heartbeat_age(beat)
+        age = None if dated is None else (
+            dated if _producer_gone(beat) else self._unrenewed.seconds(beat["updated_epoch"], float(beat["updated_epoch"])))
         if _same_process(beat):
             # A producer on a thread of this process is judged by the
             # thread itself (above), and a long call holding the
@@ -4080,10 +4122,21 @@ class StreamedIntervals(Sequence):
             marker, interval, k, lambda key: key in arrays,
             lambda key: read_manifest_array(self.cache_path, key, arrays[key]))
         if k > 0:
-            _require_same_layout(self[0], interval, k)
+            from gpuwm.state_serialization_contract import as_sealed
+            _require_same_layout(as_sealed(self[0]), interval, k)
+        if self._number is not None:
+            interval = self._number(interval)
         if self.validate is not None:
             self.validate(interval)
         return interval
+
+    def give_numbers(self, number) -> None:
+        """Pass every interval, loaded or still to come, through ``number``
+        (:func:`gpuwm.ingest.edge_numbers.number_sealed_edge`)."""
+        with self._lock:
+            self._number = number
+            for k, interval in self._loaded.items():
+                self._loaded[k] = number(interval)
 
     def consumed_markers(self) -> dict[int, dict]:
         return dict(self._markers)

@@ -76,6 +76,7 @@ import numpy as np
 
 from gpuwm.ingest.nest_init import (ChildInitResult, _adjust_and_rederive,
                                     _as_like, _blend_terrain_triple,
+                                    _blended_base_on_card,
                                     _child_grid_from_parent,
                                     _static_catalog, parent_only_init,
                                     seed_rk_time_t_copies)
@@ -90,6 +91,17 @@ class SpawnInitRefusal(ValueError):
     """A materialization this module will not perform quietly."""
 
 
+class SpawnMemoryShort(SpawnInitRefusal):
+    """The card cannot hold this nest now.  Nothing of the run was touched, so it can go on without it.
+
+    ``plain`` says it in one clause for the run's output.
+    """
+
+    def __init__(self, message, plain=None):
+        super().__init__(message)
+        self.plain = str(message) if plain is None else str(plain)
+
+
 def _host(value) -> np.ndarray:
     get = getattr(value, "get", None)
     if callable(get) and hasattr(value, "__cuda_array_interface__"):
@@ -98,7 +110,7 @@ def _host(value) -> np.ndarray:
 
 
 def prepare_spawn_statics(child_dc, parent_node, catalog, *,
-                          valid_date=None) -> dict[str, object]:
+                          valid_date=None, ground=None) -> dict[str, object]:
     """Own-grid statics for the fired footprint (the trigger-time build).
 
     ``child_dc`` already carries the FIRED placement.  Returns
@@ -108,7 +120,9 @@ def prepare_spawn_statics(child_dc, parent_node, catalog, *,
     declared-child path (:func:`gpuwm.ingest.nest_init
     ._prepare_child_input_on_grid`); ``valid_date`` selects its dated
     tiles and should be the SPAWN instant's date, since that is the date
-    the nest will integrate.
+    the nest will integrate.  A nest whose moves take their ground from a
+    corridor of ``ground`` (:class:`gpuwm.static.run_corridor.CaseGround`)
+    is born on it.
     """
     from gpuwm.static.build import (build_static_for_domain,
                                     geog_selection_from_catalog)
@@ -122,6 +136,13 @@ def prepare_spawn_statics(child_dc, parent_node, catalog, *,
         **child_static_options(child_dc.run))
     landuse_attrs = geog_selection_from_catalog(
         static_catalog, child_dc.grid_id).landuse_global_attrs()
+    if ground is not None and int(child_dc.grid_id) in ground.corridors:
+        crop = ground.crop(child_dc)
+        return {"static_fields": {name: np.array(crop[name], dtype=np.asarray(value).dtype)
+                                  for name, value in static_fields.items()},
+                "landuse_attrs": dict(landuse_attrs),
+                "receipt": {"static_source": ground.label(int(child_dc.grid_id)),
+                            "placement": [int(child_dc.i_parent_start), int(child_dc.j_parent_start)]}}
     receipt: dict[str, object] = {
         "static_source": "footprint-parametric WPS_GEOG (30s baseline)",
         "highres_overlay": False,
@@ -208,12 +229,15 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
 
     Returns ``{"fields": {name: host ndarray}, "receipt": {...}}``.
     """
-    from gpuwm.ingest.moved_ground import ICE, LAKE, LAND, ground_kind
+    from gpuwm.ingest.moved_ground import ICE, LAKE, LAND, ground_kind, threshold_sea_ice
     from gpuwm.ingest.relocation_init import surface_continuation_fields
     from gpuwm.offline_child import ice_thickness_on_child, surface_field_on_child
 
     if names is None:
         names = surface_continuation_fields(child_dc.run, interpolate=True)
+        from gpuwm.ingest import vegetation
+        if vegetation.of_the_analysis(parent_node) and "vegfra" not in names:
+            names = (*names, "vegfra")
     driver = getattr(parent_node.state, "physics", None)
     if driver is None or not getattr(driver, "fields", None):
         raise SpawnInitRefusal(
@@ -283,6 +307,27 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
                 f"accounting for {name} than for its family; the mask "
                 "decision is per column and cannot depend on the field")
 
+    frozen = threshold_sea_ice(child_dc.run, driver.fields.get("isltyp"), driver.fields.get("xland"),
+                               parent_static_fields.get("LANDMASK"))
+    if frozen is not None:
+        fields["sea_ice_cells"] = surface_field_on_child("ISLTYP", frozen, **geometry)[0]
+
+    # The parent's deep soil temperature, for the newborn's land its own map has none for.  A 0 K of the parent's among
+    # a coast's four cells would leave a mean that passes for a temperature.
+    deep = driver.fields.get("tmn")
+    if deep is not None and "tmn" not in names and driver.fields.get("tsk") is not None:
+        from gpuwm.ingest.host_arrays import compare
+        from gpuwm.ingest.soil import deep_soil_temperature_in_use
+        deep = _host(deep)
+        deep = deep_soil_temperature_in_use(deep, land=compare(deep, "finite"), skin=driver.fields["tsk"])
+        fields["deep_soil_parent"] = surface_field_on_child("TMN", deep, **geometry)[0]
+
+    # The parent's water between the floes, for the newborn's own (runtime.rebuild_child_driver_from_land_state).
+    water = driver.fields.get("tsk_sea")
+    water = driver.fields.get("sst") if water is None else water
+    if water is not None:
+        fields["water_beside_ice"] = surface_field_on_child("SST", _host(water), **geometry)[0]
+
     conflicts = sum(int(entry["counts"]["opposite_class_bilinear"])
                     for entry in by_flag.values())
     receipt: dict[str, object] = {
@@ -307,21 +352,23 @@ def spawn_land_state_from_parent(child_dc, parent_node, *, static_fields,
 
 def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
                        static_fields, *, blend_width: int,
-                       vertical=None, window=None) -> dict[str, object]:
+                       vertical=None, window=None, base_at=None) -> dict[str, object]:
     """Swap the parent-SINT ground for the own-grid statics, WRF-order.
+
+    ``base_at`` is that of a nest whose ground is from WRF's own files
+    (:func:`gpuwm.ingest.wrfinput.wrf_base_at`): its base is WRF's, from the
+    blended ground, as at each of its moves.
 
     Runs the real-path adjustment sequence on the parent_only_init
     product (module docstring: the role mapping).  Mutates
     ``initialized.state`` in place and returns the adoption receipt.
     """
-    from gpuwm.ingest.real import _make_real_base
-
     state = initialized.state
     cfg = child_dc.run
     if window is not None:
-        from dataclasses import replace
+        from gpuwm.config import piece_of
         ny, nx = state.ht.shape
-        cfg = replace(cfg, ny=ny, nx=nx)
+        cfg = piece_of(cfg, ny=ny, nx=nx)
     # The experiment's ONE shared coordinate when the route hands it over,
     # exactly the coordinate a relocation re-derives this nest's base state
     # on (gpuwm.ingest.relocation_init: _shared_vertical_coord).  The SINT
@@ -369,16 +416,60 @@ def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
     # parent-frame mub is the save_mub frame the atmosphere was built in.
     ht_capture = state.ht.copy()
     mub_capture = state.mub2d.copy()
-    phb_capture = state.phb.copy()
     save_mub = state.mub2d.copy()
+    p_top = float(state.p_top if vertical is None else vertical.p_top)
+    spec_width = int(cfg.spec_bdy_width)
+    blend_geometry = {}
+    if window is not None:
+        sy, sx = window
+        blend_geometry = dict(domain_shape=(child_dc.run.ny, child_dc.run.nx),
+                              origin=(sy.start, sx.start))
+    blend_geometry.update(spec_bdy_width=spec_width, blend_width=int(blend_width))
+    if base_at is not None:
+        from gpuwm.core.nest_interp import blend_terrain
+        ground = fine_terrain.copy()
+        blend_terrain(np.asarray(_host(ht_capture), dtype=np.float64), ground, **blend_geometry)
+        coord, base = base_at(ground.astype(np.float32), initialized.grid, window)
+        state.mub2d[...], blended = _as_like(base.mub, state.mub2d), None
+    else:
+        base, blended = _blended_base_on_card(state, cfg, coord, p_top, fine_terrain, **blend_geometry), None
+    if base is None:
+        blended = _own_base_blended(state, cfg, coord, p_top, fine_terrain, (ht_capture, mub_capture, state.phb.copy()),
+                                    **blend_geometry)
+
+    # theta/qv adjustment for the column-mass change, start_domain
+    # base/EOS re-derivation, then the real-nest press_adj MU correction
+    # -- the exact finalize_prepared_child tail.
+    _adjust_and_rederive(state, cfg, coord, save_mub, fine_terrain,
+                         blended=blended, base=base)
+    mub_shift = _host(state.mub2d).astype(np.float64) - _host(
+        save_mub).astype(np.float64)
+    ht_shift = _host(state.ht).astype(np.float64) - _host(
+        ht_capture).astype(np.float64)
+    return {
+        "static_source": "own-grid",
+        "spec_bdy_width": spec_width,
+        "blend_width": int(blend_width),
+        "terrain_max_abs_shift_m": float(np.max(np.abs(ht_shift))),
+        "mub_max_abs_shift_pa": float(np.max(np.abs(mub_shift))),
+        "adjustment": ("blend_terrain(ht,mub,phb) + adjust_tempqv + "
+                       "start_domain base/EOS re-derivation + press_adj"),
+    }
+
+
+def _own_base_blended(state, cfg, coord, p_top, fine_terrain, captures, **blend_geometry):
+    """The host route to the blended ``(ht, mub, phb)`` of a child on its own terrain; the state holds them too."""
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.real import _make_real_base
 
     # Fine-frame operands: the analytic hydrostatic real base on the
     # child's own terrain -- exactly what real.exe supplies on the
     # declared-child path.
     fine_base = _make_real_base(
-        coord, fine_terrain,
-        float(state.p_top if vertical is None else vertical.p_top),
-        float(cfg.base_temp), int(cfg.hypsometric_opt))
+        coord, fine_terrain, p_top,
+        float(cfg.base_temp), int(cfg.hypsometric_opt),
+        column_workers=host_arrays._threads(
+            None, cfg.nz * np.size(fine_terrain)))
     state.ht[...] = _as_like(fine_terrain, state.ht)
     state.mub2d[...] = _as_like(fine_base.mub, state.mub2d)
     # Through the setter, so the child's EOS reads the float64 base layer
@@ -394,35 +485,7 @@ def _adopt_own_terrain(initialized: ChildInitResult, child_dc,
     # In float64 on the fine base, as the t=0 child does
     # (_blend_terrain_triple), so the re-derived base keeps its EOS
     # correction over the rim too.
-    spec_width = int(cfg.spec_bdy_width)
-    blend_geometry = {}
-    if window is not None:
-        sy, sx = window
-        blend_geometry = dict(domain_shape=(child_dc.run.ny, child_dc.run.nx),
-                              origin=(sy.start, sx.start))
-    blended = _blend_terrain_triple(
-        state, (ht_capture, mub_capture, phb_capture), fine_base,
-        spec_bdy_width=spec_width, blend_width=int(blend_width),
-        **blend_geometry)
-
-    # theta/qv adjustment for the column-mass change, start_domain
-    # base/EOS re-derivation, then the real-nest press_adj MU correction
-    # -- the exact finalize_prepared_child tail.
-    _adjust_and_rederive(state, cfg, coord, save_mub, fine_terrain,
-                         blended=blended)
-    mub_shift = _host(state.mub2d).astype(np.float64) - _host(
-        save_mub).astype(np.float64)
-    ht_shift = _host(state.ht).astype(np.float64) - _host(
-        ht_capture).astype(np.float64)
-    return {
-        "static_source": "own-grid",
-        "spec_bdy_width": spec_width,
-        "blend_width": int(blend_width),
-        "terrain_max_abs_shift_m": float(np.max(np.abs(ht_shift))),
-        "mub_max_abs_shift_pa": float(np.max(np.abs(mub_shift))),
-        "adjustment": ("blend_terrain(ht,mub,phb) + adjust_tempqv + "
-                       "start_domain base/EOS re-derivation + press_adj"),
-    }
+    return _blend_terrain_triple(state, captures, fine_base, **blend_geometry)
 
 
 def spawned_child_device_bytes(child_dc, parent_dc, *, scratch_arena=None,
@@ -470,20 +533,56 @@ def spawned_child_device_bytes(child_dc, parent_dc, *, scratch_arena=None,
     }
 
 
+def step_work_bytes(dc, *, p_top, column_chunk=None) -> int:
+    """What one step of a domain that is whole on the card takes for its work and gives back.
+
+    Its packed columns and one radiation call, as the plan of the start
+    prices them.  The domains of a tree step one after another, so they share
+    this room: the blocks are idle between steps, and a nest may not be built
+    on them.  With ``--no-memory-gate`` it is nothing: the user has said that
+    the prices are not to decide, and the nest is tried as before.
+    """
+    from gpuwm.config import radiation_scheme_ids
+    from gpuwm.core.resident_admission import memory_gate_overridden
+    from gpuwm.core.preflight import DEFAULT_COLUMN_CHUNK, estimate_domain
+    from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+
+    if memory_gate_overridden():
+        return 0
+    run = dc.run
+    work = estimate_domain(
+        dc, spec_bdy_width=int(run.spec_bdy_width), p_top=float(p_top),
+        column_chunk=int(column_chunk or DEFAULT_COLUMN_CHUNK)).transient_bytes
+    longwave, shortwave = (scheme == 4 for scheme in radiation_scheme_ids(run))
+    if (longwave or shortwave) and rrtmg_variant(run) == RRTMG_VARIANT_LEGACY:
+        from gpuwm.core.rrtmg_legacy import legacy_radiation_vram_bytes
+        work += legacy_radiation_vram_bytes(
+            ncol=int(run.ny) * int(run.nx), nz=int(run.nz), p_top=float(p_top),
+            column_chunk=None, fast=None, longwave=longwave, shortwave=shortwave,
+            aer_opt=int(getattr(run, "aer_opt", 0)))
+    return int(work)
+
+
 def card_free_bytes() -> int:
     """Bytes a new allocation can take on this process's card right now.
 
     Free on the device (``cudaMemGetInfo`` capped by the device-wide NVML
     figure, :func:`gpuwm.core.preflight.device_free_and_total_bytes`) plus
     the blocks this process's CuPy pool holds unused, which the pool hands
-    out again before it asks the driver.
+    out again before it asks the driver.  Where the pool has a limit
+    (``CUPY_GPU_MEMORY_LIMIT``, a memory budget), no more than that leaves it.
+
+    THE BREAKAGE: a nest was let in by what the card had free, its first step
+    met the limit, and the whole run ended for want of memory.
     """
     import cupy as cp
 
     from gpuwm.core.preflight import device_free_and_total_bytes
 
-    free, _total = device_free_and_total_bytes()
-    return int(free) + int(cp.get_default_memory_pool().free_bytes())
+    pool = cp.get_default_memory_pool()
+    free = int(device_free_and_total_bytes()[0]) + int(pool.free_bytes())
+    limit = int(pool.get_limit())
+    return min(free, max(0, limit - int(pool.used_bytes()))) if limit else free
 
 
 def size_text(nbytes: int) -> str:
@@ -518,7 +617,7 @@ def spawn_urban_columns(child_dc, static_fields) -> int | None:
 
 def admit_spawned_child(child_dc, parent_node, *, free_bytes: int,
                         scratch_arena=None, dycore_state_workspace=None,
-                        urban_columns=None) -> dict[str, object]:
+                        urban_columns=None, work_bytes=0) -> dict[str, object]:
     """Refuse a spawn the card cannot hold, before any of it is allocated.
 
     THE BREAKAGE THIS PREVENTS.  A trigger fires mid-run, beside a tree
@@ -528,6 +627,11 @@ def admit_spawned_child(child_dc, parent_node, *, free_bytes: int,
     child, hours in.  The startup fit check reserves a declared spawn's
     bytes, but nothing held the card to that reservation afterwards:
     another program on the card, or growth since the start, spends it.
+
+    ``work_bytes`` is what the next step of this nest or of its parent takes
+    for its work (:func:`step_work_bytes`).  THE BREAKAGE THIS PREVENTS: a
+    nest was built on the idle blocks its parent's radiation had left, and
+    the first radiation call after the birth ended the run.
     """
     from gpuwm.core.preflight import (forecast_pool_estimate_bytes,
                                       forecast_pool_headroom,
@@ -548,25 +652,27 @@ def admit_spawned_child(child_dc, parent_node, *, free_bytes: int,
     # the startup envelope prices them.
     need = forecast_pool_estimate_bytes(
         itemized, held_exact_bytes=held, headroom=headroom)
+    work = int(headroom * int(work_bytes))
     receipt: dict[str, object] = {
-        "need_bytes": need, "itemized_bytes": itemized,
+        "need_bytes": need, "work_bytes": work, "itemized_bytes": itemized,
         "held_exact_bytes": held, "urban_columns": urban_columns,
         "pool_headroom": headroom, "parts_bytes": dict(parts),
-        "card_free_bytes": int(free_bytes), "fits": need <= int(free_bytes),
+        "card_free_bytes": int(free_bytes), "fits": need + work <= int(free_bytes),
     }
     if not receipt["fits"]:
-        raise SpawnInitRefusal(
+        raise SpawnMemoryShort(
             f"spawning d{int(child_dc.grid_id):02d} needs {size_text(need)} "
             f"on the card (state {size_text(parts['state'])}, physics "
             f"{size_text(parts['physics'])}, nest interpolation tables "
             f"{size_text(parts['interpolation'])}, x "
-            f"{headroom:.2f} measured pool margin) and the card can hand "
-            f"out {size_text(free_bytes)} now; building it beside the "
-            "live tree would end the run in a CUDA out-of-memory error "
-            "part-way through the child.  The startup fit check reserved "
+            f"{headroom:.2f} measured pool margin) "
+            f"and {size_text(work)} for the work of a step, and the card can hand "
+            f"out {size_text(free_bytes)} now.  The startup fit check reserved "
             "this nest, so something has taken that memory since: another "
             "program on the card, or allocations the run made after its "
-            "start.  Free the card, or declare a smaller spawn nest.")
+            "start",
+            plain=f"it needs {size_text(need + work)} on the card, which can give "
+                  f"{size_text(free_bytes)} now")
     return receipt
 
 
@@ -577,6 +683,7 @@ def spawn_child_from_parent(child_dc, parent_node, *,
                             state_digest=None,
                             trigger_receipt=None,
                             device_free_bytes=None,
+                            tree_work_bytes=0,
                             vertical=None) -> dict[str, object]:
     """Materialize one fired nest from the LIVE parent, and account for it.
 
@@ -601,26 +708,45 @@ def spawn_child_from_parent(child_dc, parent_node, *,
     ``device_free_bytes`` is the probe for that figure, a callable
     returning bytes; it defaults to :func:`card_free_bytes` for a card
     build and is not asked for a NumPy build, which allocates nothing on
-    a card.
+    a card.  ``tree_work_bytes`` is the work room of the other domains' steps
+    where the caller knows it (:func:`step_work_bytes`).
 
     Returns the receipt dict; the live product rides under
     ``"child_result"`` (a :class:`ChildInitResult`), the ``segment_state``
     precedent for carrying a live object beside its JSON.
     """
-    if state_digest is None:
-        from gpuwm.ensemble.state_sha import live_state_sha256
-        state_digest = live_state_sha256
-
     device_admission = None
     if device_free_bytes is None and array_module is None:
         device_free_bytes = card_free_bytes
     if device_free_bytes is not None:
+        p_top = getattr(vertical, "p_top", None) or getattr(parent_node.state, "p_top", 0.0)
+        chunk = getattr(getattr(on_child_built, "exp", None), "column_chunk", None)
+        # A parent that runs in windows holds its own work room.
+        working = ((child_dc,) if getattr(parent_node.state, "_streamed_domain", None) is not None
+                   else (child_dc, parent_node.cfg))
         device_admission = admit_spawned_child(
             child_dc, parent_node, free_bytes=int(device_free_bytes()),
             scratch_arena=scratch_arena,
             dycore_state_workspace=dycore_state_workspace,
-            urban_columns=spawn_urban_columns(child_dc, static_fields))
+            urban_columns=spawn_urban_columns(child_dc, static_fields),
+            work_bytes=max(int(tree_work_bytes), *(
+                step_work_bytes(dc, p_top=p_top, column_chunk=chunk) for dc in working)))
 
+    # A streamed parent's attachment still holds the fields from startup.
+    # Read the owner's drained store once for the atmospheric interpolation,
+    # the land callback and both hashes. A resident parent passes through.
+    from gpuwm.core.streamed_relocation import canonical_parent_node
+    parent_node = canonical_parent_node(parent_node)
+    digest_method = None
+    if state_digest is None:
+        # Taken on the card when both states are there: the host's copy of
+        # every field and one thread's hash was several hundred milliseconds
+        # a state, three times a birth (gpuwm.core.state_tree_digest).
+        from gpuwm.core.state_tree_digest import METHOD, digest_for
+        from gpuwm.ensemble.state_sha import live_state_sha256
+        state_digest, method = (digest_for(parent_node.state) if array_module is None
+                                else (live_state_sha256, None))
+        digest_method = method if method == METHOD else None
     parent_sha_before = state_digest(parent_node.state)
 
     extra = {}
@@ -633,17 +759,18 @@ def spawn_child_from_parent(child_dc, parent_node, *,
     # register_nest refuses a placement whose donors fall outside the
     # parent's +-2 SINT stencil, so an off-grid fired placement fails
     # HERE, before anything exists to clean up.
-    initialized = parent_only_init(child_dc, parent_node, **extra)
-
     fields = (static_fields.get("static_fields")
               if isinstance(static_fields, dict)
               and "static_fields" in static_fields else static_fields)
+    base_at = static_fields.get("base_at") if isinstance(static_fields, dict) else None
+    initialized = parent_only_init(child_dc, parent_node, base_follows=fields is not None, **extra)
+
     statics_receipt = (static_fields.get("receipt")
                        if isinstance(static_fields, dict) else None)
     if fields is not None:
         adoption = _adopt_own_terrain(
             initialized, child_dc, fields, blend_width=blend_width,
-            vertical=vertical)
+            vertical=vertical, base_at=base_at)
         # The RK time-t copies were seeded from the parent-frame state
         # inside parent_only_init; the adoption changed thp/mup, so the
         # seeds are taken again (WRF start_domain's post-condition, the
@@ -714,6 +841,7 @@ def spawn_child_from_parent(child_dc, parent_node, *,
         "parent_state_sha256_after": parent_sha_after,
         "parent_bitwise_unchanged": parent_sha_before == parent_sha_after,
         "child_state_sha256": child_sha,
+        **({} if digest_method is None else {"state_digest_method": digest_method}),
         "child_result": initialized,
     }
     _LOG.info("nest-spawn-init %s", {
@@ -724,7 +852,7 @@ def spawn_child_from_parent(child_dc, parent_node, *,
 
 __all__ = [
     "SEA_ICE_MASKED_FIELDS", "SPAWN_INIT_CONTRACT", "SPAWN_LAND_SOURCE",
-    "SpawnInitRefusal", "admit_spawned_child", "card_free_bytes",
+    "SpawnInitRefusal", "SpawnMemoryShort", "admit_spawned_child", "card_free_bytes",
     "prepare_spawn_statics", "spawn_child_from_parent",
     "spawn_land_state_from_parent", "spawned_child_device_bytes",
 ]

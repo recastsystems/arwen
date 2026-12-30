@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 import numpy as np
 
@@ -185,7 +186,13 @@ def image(nz,device,exact):
                  '--fmad='+('false' if exact else 'true'),'--prec-div=true',
                  '--prec-sqrt=true','--split-compile=4']
         if exact:command+=['-DGPUWM_WRF_EXACT=1']
-        subprocess.run([*command,str(unit),'-o',str(temporary)],check=True)
+        try:
+            subprocess.run([*command,str(unit),'-o',str(temporary)],check=True)
+        except (OSError,subprocess.CalledProcessError) as error:
+            # An nvcc older than this card does not know its architecture; NVRTC comes with the package.
+            print(f'note: MYNN 4.8.0: {nvcc} does not build the kernels for {arch} ({error.__class__.__name__}); NVRTC does',
+                  file=sys.stderr,flush=True)
+            return _nvrtc_image(text,device,exact)
         temporary.replace(binary)
     raw=binary.read_bytes()
     receipt=binary.with_suffix('.json')
@@ -195,8 +202,10 @@ def image(nz,device,exact):
             raise RuntimeError('MYNN 4.8.0 source-bound image receipt does not match '+str(binary))
     elif binary==prebuilt:
         raise RuntimeError('MYNN 4.8.0 prebuilt image is missing its source receipt: '+str(binary))
-    module=cp.cuda.function.Module()
-    module.load(raw)
+    from gpuwm.core.mynn_image import load_image
+    module=load_image(raw,filename,'MYNN 4.8.0','shipped' if binary==prebuilt else 'cached')
+    if module is None:
+        return _nvrtc_image(text,device,exact)
     return module,module.get_function('mynn471_step')
 
 

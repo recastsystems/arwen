@@ -97,13 +97,15 @@ from gpuwm.core.microphysics_transition import (
     resolve_microphysics_transition,
     resolve_reverse_microphysics_transition,
     transition_handles_field,
+    transition_state_fields,
     transition_source_field_shape,
 )
 from gpuwm.core.inflow_perturbation import build_inflow_perturbation
 from gpuwm.core.nest_interp import (bdy_interp1, copy_fcn,
                                     feedback_parent_bounds, register_nest,
                                     smoother)
-from gpuwm.core.preflight import (nest_field_kinds, nest_slot_dtypes,
+from gpuwm.core.nest_fields import edge_field_kinds
+from gpuwm.core.preflight import (nest_field_kinds, nest_slot_dtypes,  # noqa: F401 - the kinds are read here by dfi_initialization
                                   nest_slot_shapes)
 from gpuwm.ingest.lateral_bc import (attach_nest_boundaries,
                                      couple_nest_field)
@@ -121,6 +123,13 @@ _APPLICATION_NAME = {"t": "theta", "ph": "phi"}
 #: and gets the post-smdsm non-negativity clamp in ``feedback_commit``.
 from gpuwm.core.passive_tracer_contract import TRACER_NAMES
 _SIGNED_KINDS = frozenset({"u", "v", "w", "t", "ph", "mu", *TRACER_NAMES})
+
+#: The aerosol and CCN reservoirs. A child whose scheme predicts none has
+#: nothing to say about them, and what the reverse edge would write is the
+#: constant its target scheme takes at an inflow face, not a diagnosis.
+#: THE BREAKAGE THIS PREVENTS: under an mp=28 parent an mp=8 nest replaced the
+#: parent's aerosol by Thompson's floor (11 per cm3) at every parent step.
+_AEROSOL_RESERVOIRS = frozenset({"nwfa", "nifa", "nn", "qnn"})
 
 #: WRF's ``t0`` (share/module_model_constants.F:37, ``PARAMETER :: t0 =
 #: 300.``): the prognostic ``t_2`` is ``theta - t0``, a GLOBAL constant
@@ -389,15 +398,38 @@ class NestCoupler:
         self.feedback_count = 0
         self.last_feedback_ticks = None
         self.placement_generation = 0
+        self._lakes_brought = None
+        #: What this coupler last fed back of the nest's ground, for the
+        #: parent's Noah-MP land list (noahmp_surface_device.ground_fed_back)
+        #: and the words of its files (gpuwm.ingest.ice_snow.fed_ground):
+        #: how often nests inside this one changed its ground, and whether
+        #: one of them changes it from step to step.
+        self.ground_feeds = 0
+        self.ground_keeps_changing = False
+        self._ground_fed = None
         self.relocation_count = 0
         #: The resident FORCE as one CUDA graph (:meth:`_force_resident`):
         #: ``(operand key, graph or None)``; ``None`` until an eager FORCE has
         #: run with these operands.  ``force_graph_replays`` counts replays.
         self._force_graph = None
         self._force_cdt = None
+        #: The direct copies of the feedback under way (:mod:`gpuwm.core.nest_rows`) and its child and parent, else None.
+        self._feedback_rows = self._feedback_ends = None
         self._force_rings = None
         self.force_graph_captures = 0
         self.force_graph_replays = 0
+        self._join_sea()
+
+    def _join_sea(self, *, stepped: bool = False) -> None:
+        """A nest over the coupled ocean of a domain around it: tell it where it lies (:class:`gpuwm.ocean.windows.ParentSea`).
+
+        ``stepped``: the parent has stepped and the nest is about to; it takes the waves' roughness for its steps."""
+        from gpuwm.ocean.windows import ParentSea, ocean_under
+        sea = ocean_under(self.child_node.state)
+        if isinstance(sea, ParentSea):
+            sea.join(self.child_node, needed=stepped)
+            if stepped:
+                sea.refresh()
 
     def _build_registrations(self):
         """The three stagger registrations for the child's CURRENT placement.
@@ -437,6 +469,19 @@ class NestCoupler:
         self._rain_window_before_move = tuple(int(value) for value in feedback_parent_bounds(
             self.registrations["m"], spec_zone=self.child_node.cfg.run.spec_zone))
 
+    def let_tables_go(self) -> None:
+        """Empty the device tables of the placement this nest leaves, whoever still holds its registrations.
+
+        THE BREAKAGE: :meth:`_force_windows` holds the last registrations until the next FORCE, and with them 18 tables
+        of a few hundred bytes. A nest split over cards had them in the block it was built in at its last move, and that
+        block, 5.06 GiB for 150 x 132 x 49, stayed on the card at every move.
+        """
+        cut = [reg for windows in (getattr(self, "_force_window_cache", None) or {}).values()
+               for _side, _window, _destination, reg, _donor in windows]
+        for reg in (*self.registrations.values(), *(getattr(self, "_force_window_registrations", None) or ()), *cut):
+            reg._device.clear()
+        self._force_window_registrations, self._force_window_cache = None, {}
+
     def relocate(self) -> dict:
         """Rebuild the SINT donor tables for a new placement generation.
 
@@ -475,6 +520,7 @@ class NestCoupler:
         self._wrf_base_fed_back = None
         self.placement_generation += 1
         self.relocation_count += 1
+        self._join_sea()
         return {
             "placement_generation": int(self.placement_generation),
             "relocation_count": int(self.relocation_count),
@@ -484,6 +530,20 @@ class NestCoupler:
                 [int(i), int(j)] for i, j in previous],
             "rolling_tables": "INVALID",
         }
+
+    def rebind_state(self) -> None:
+        """The child's node holds another state than the one this coupler bound its tables in.
+
+        For a domain moved to host memory before the first force of a leg:
+        the donor tables go into the new state's slots before the next use,
+        and the boundary tables come from the next force.
+        """
+        self.registrations = self._build_registrations()
+        self._geometry_bound = False
+        self._force_graph = None
+        self._last_tables = None
+        self.invalidate()
+        self._join_sea()
 
     @property
     def valid(self) -> bool:
@@ -808,10 +868,10 @@ class NestCoupler:
     def _feedback_child_is_bounded(self) -> bool:
         """Is the child served through its store rather than off its state?
 
-        ONE function, read at both feedback doors: :meth:`feedback_prepare`
-        decides WHAT the transaction restricts with it and
-        :meth:`feedback_commit` decides HOW, so the two cannot come to
-        different conclusions about one configuration.
+        :meth:`feedback_commit` reads it to decide HOW a field is
+        restricted: a child in tiles, in windows or on several cards hands
+        over one window after the other.  WHAT is restricted does not
+        depend on it (:meth:`_reverse_diagnoses`).
         """
         return getattr(
             self.child_node.state, "_streamed_domain", None) is not None
@@ -819,19 +879,14 @@ class NestCoupler:
     def _reverse_diagnoses(self, kind: str) -> bool:
         """Does the reverse edge diagnose this PARENT species from the child?
 
-        The other half of that pair, read at the same two doors.  A bounded
-        child is excluded HERE rather than stopped later: the reverse
-        launcher reads the child's planes off a live state and a
-        canonically streamed child serves its arrays through
-        ``NestWindowSource``, so there is nothing on the state to diagnose
-        from.  What this excludes :meth:`feedback_prepare` drops and names
-        once; nothing raises over it, because a partial restriction is an
-        answer and stopping a started run is not.  Serving that child is
-        deferred work, not a missing physical possibility.
+        Read at both feedback doors, :meth:`feedback_prepare` and
+        :meth:`feedback_commit`, and the same for a child on one card and
+        for one served through its store: the edge kernel is column-local,
+        so a window of the child gives the words the whole child gives
+        (:meth:`_restrict_diagnosed`).
         """
         reverse = self.microphysics_reverse_transition
         return (reverse is not None
-                and not self._feedback_child_is_bounded()
                 and transition_handles_field(reverse, kind))
 
     def _sync_feedback_source(self) -> None:
@@ -859,9 +914,9 @@ class NestCoupler:
         immediately, so no per-field payload is introduced.
 
         The child's planes arrive through :meth:`_sync_feedback_source`,
-        called once per transaction before the loop that calls this.  Only
-        a kind :meth:`_reverse_diagnoses` accepts is passed here, so the
-        child is never bounded when this runs.
+        called once per transaction before the loop that calls this.  A
+        child served through its store has no planes on its state and takes
+        :meth:`_restrict_diagnosed` instead.
         """
         contract = self.microphysics_reverse_transition
         state = self.child_node.state
@@ -898,7 +953,9 @@ class NestCoupler:
         reg = self.registrations[_STAGGER.get(kind, "m")]
         run = self.child_node.cfg.run
         width = bdy_width(run.spec_zone, run.relax_zone, run.spec_bdy_width)
-        chunks = self._transaction_chunk_shape()
+        # A strip is as wide as the boundary and as long as holds no more cells than one tile.
+        chunks = tuple(max(side, math.prod(self._transaction_chunk_shape()) // (width + 2))
+                       for side in self._transaction_chunk_shape())
         # The cache belongs to these registration OBJECTS. It holds them, so a
         # rebuilt registration can never reuse a retired one's id(): keyed on
         # bare id()s, a relocation whose new registrations landed at the freed
@@ -959,14 +1016,20 @@ class NestCoupler:
                 parent_field = parent_source.transitioned(
                     self.microphysics_transition, kind, donor)
             child_field = child_source.coupled(kind, window)
+            # A strip as long as its side is worked out where it is kept.
+            whole = all(cut == slice(None) or (cut.start, cut.stop) == (0, extent)
+                        for cut, extent in zip(destination, out[side][0].shape))
             tables = bdy_interp1(
                 parent_field, child_field, cropped,
                 parent_dt_fp32=node.parent.clock.dt_fp32,
                 parent_interval_ticks=node.parent.clock.step_ticks,
+                allow_backward=bool(getattr(node.clock, '_dfi_backward', False)),
                 spec_zone=run.spec_zone, relax_zone=run.relax_zone,
-                spec_bdy_width=run.spec_bdy_width, sides=(side,))
-            for target, value in zip(out[side], tables[side]):
-                target[destination] = value
+                spec_bdy_width=run.spec_bdy_width, sides=(side,),
+                **({"out": {side: out[side]}} if whole else {}))
+            if not whole:
+                for target, value in zip(out[side], tables[side]):
+                    target[destination] = value
             del tables, parent_field, child_field, cropped
 
     def _restrict_windowed(self, kind, source, parent_source, mapped=None):
@@ -1003,6 +1066,53 @@ class NestCoupler:
                     thb = parent_source.device("thb", window)
                     result -= thb if thb.ndim == 3 else thb[:, None, None]
                 parent_source.write(attr, window, result if target.ndim == 3 else result[0])
+
+    def _restrict_diagnosed(self, kinds, source, parent_source):
+        """The PARENT's species from a child in windows, all of them window by window.
+
+        :meth:`_mapped_child_field` and ``copy_fcn`` of a child that is
+        served through its store.  One window's inputs of the edge kernel
+        serve every species, so the child's planes cross once per feedback
+        and not once per species; a window is cut so that they take no more
+        of the card than the fields one tile's other restrictions hold.
+        """
+        import cupy as cp
+        from gpuwm.core.microphysics_transition import edge_parent_planes
+        from gpuwm.core.nest_interp import feedback_child_window
+
+        reverse = self.microphysics_reverse_transition
+        reg = self.registrations["m"]
+        spec = self.child_node.cfg.run.spec_zone
+        ilo, ihi, jlo, jhi = feedback_parent_bounds(reg, spec_zone=spec)
+        sy, sx = self._transaction_chunk_shape()
+        py, px = max(1, sy // reg.nrj), max(1, sx // reg.nri)
+        # theta - 300 holds three volumes and its result; the edge holds the
+        # planes the child has and one species.
+        planes = 1 + sum(source.array(name) is not None
+                         for name in edge_parent_planes())
+        cells = max(1, py * px // -(-planes // 3))
+        py = max(1, min(py, cells // px))
+        px = min(px, max(1, cells // py))
+        for j in range(jlo, jhi+1, py):
+            for i in range(ilo, ihi+1, px):
+                window = (slice(j, min(j+py, jhi+1)),
+                          slice(i, min(i+px, ihi+1)))
+                donor = feedback_child_window(reg, window, spec_zone=spec)
+                if source.rows is not None:
+                    source.prepare([(name, donor) for name in edge_parent_planes() + ("thb", "c1h", "c2h")])
+                operands = source.transition_operands(donor)
+                source.forget()
+                shape = tuple(operands.qv.shape)
+                for kind in kinds:
+                    child = launch_microphysics_edge_field(
+                        reverse, operands, kind,
+                        out=cp.empty(shape, dtype=cp.float32), coupled=False)
+                    result = cp.empty(
+                        (shape[0], window[0].stop - window[0].start,
+                         window[1].stop - window[1].start), dtype=cp.float32)
+                    copy_fcn(result, child, reg, spec_zone=spec,
+                             parent_window=window, child_window=donor)
+                    parent_source.write(_state_attr(kind), window, result)
 
     # -- the resident FORCE: ring coupling and one CUDA graph ----------------
 
@@ -1236,6 +1346,7 @@ class NestCoupler:
         # table windows, regardless of the parent's storage representation.
 
         self._bind_geometry()
+        self._join_sea(stepped=True)
         from gpuwm.core.cam_ozone import transfer_parent_ozone
         # Mass-point interp/bdy registrations have identical donor geometry
         # for every ratio; reuse the existing manifest-backed device tables.
@@ -1245,10 +1356,11 @@ class NestCoupler:
         bounded_operands = (getattr(node.state, "_streamed_domain", None) is not None
                             or getattr(parent.state, "_streamed_domain", None) is not None)
         if bounded_operands:
-            from gpuwm.core.nest_operands import NestWindowSource
+            from gpuwm.core.nest_operands import NestWindowSource, open_rows
             parent_source = NestWindowSource(parent.state, read_only=True)
             child_source = NestWindowSource(node.state, read_only=True)
-        kinds = tuple(nest_field_kinds(run))
+            rows = open_rows(parent_source, child_source)
+        kinds = edge_field_kinds(run, parent.cfg.run)
         if bounded_operands:
             self._prepare_force_sources(parent_source, child_source, kinds)
         elif self._resident_force_eligible(node, kinds):
@@ -1276,6 +1388,8 @@ class NestCoupler:
         from gpuwm.wrf_exact import ENABLED as wrf_exact
         if wrf_exact and bounded_operands:
             from gpuwm.core.nest_operands import couple_round_trip_canonical
+            parent_source.at_rest()
+            child_source.at_rest()         # the round trip writes the stores
             for source, config in ((child_source, run), (parent_source, parent.cfg.run)):
                 if source.owner is None:
                     from gpuwm.core.nest_round_trip import couple_round_trip
@@ -1312,6 +1426,8 @@ class NestCoupler:
             self.force_sync_bytes += (parent_source.host_to_device_bytes
                 + parent_source.device_to_host_bytes + child_source.host_to_device_bytes
                 + child_source.device_to_host_bytes)
+            if rows is not None:
+                self.force_sync_bytes += rows.up_bytes
 
         attach_nest_boundaries(
             node.state, fields, clock=node.clock,
@@ -1363,59 +1479,43 @@ class NestCoupler:
         # value there, which is the answer a partial restriction has; the
         # dropped list travels in the payload and is warned once below so
         # the omission is stated rather than inferred.
+        from gpuwm.core.streamed_state import callable_state
         reverse = self.microphysics_reverse_transition
-        bounded_child = self._feedback_child_is_bounded()
-        kinds, dropped, unreachable = [], [], []
-        for kind in nest_field_kinds(parent.cfg.run):
-            if self._reverse_diagnoses(kind):
+        kinds, dropped = [], []
+        carried = callable_state(node.state)            # which fields there are: a read of the store would wait for them
+        for kind in edge_field_kinds(parent.cfg.run, node.cfg.run):
+            absent = kind != "mu" and getattr(
+                carried, _state_attr(kind), None) is None
+            if self._reverse_diagnoses(kind) and not (
+                    kind in _AEROSOL_RESERVOIRS and absent):
                 kinds.append(kind)
-            elif (bounded_child and reverse is not None
-                    and transition_handles_field(reverse, kind)):
-                # A species the reverse edge WOULD diagnose, off a child
-                # whose arrays are served through ``NestWindowSource``
-                # rather than held on the state the launcher reads.  It
-                # joins the dropped list rather than being copied by name:
-                # across mixed schemes the child's same-named array is not
-                # the parent's species, so a raw restriction is the finite,
-                # plausible, wrong parent this whole edge exists to avoid.
-                dropped.append(kind)
-                unreachable.append(kind)
-            elif kind == "mu" or getattr(
-                    node.state, _state_attr(kind), None) is not None:
+            elif not absent:
                 kinds.append(kind)
             else:
                 dropped.append(kind)
-        kinds = tuple(kinds)
+        # A Ferrier parent of a nest on another scheme also takes the rime
+        # factor and fractions its next call reads beside the new masses.  WRF
+        # restricts them without the smoother (Registry flags ``du``).
+        state_kinds = transition_state_fields(reverse)
+        kinds = tuple(kinds) + state_kinds
         if dropped and not self._feedback_drop_warned:
             self._feedback_drop_warned = True
-            absent = [kind for kind in dropped if kind not in unreachable]
-            reasons = []
-            if absent:
-                reasons.append(
-                    f"the child carries no {absent} and the reverse "
-                    "microphysics edge "
-                    f"{'' if reverse is None else reverse.policy_id!r} "
-                    "diagnoses none of them")
-            if unreachable:
-                reasons.append(
-                    f"{unreachable} would have to be diagnosed from the "
-                    "child's own species and this child is tile-streamed, "
-                    "so its arrays reach a reader through NestWindowSource "
-                    "rather than on the state the reverse edge reads; set "
-                    "tiles.mode = 'off' on the child, or give both domains "
-                    "the same mp_physics, to restrict those too")
             warnings.warn(
                 "two-way feedback restricts "
                 f"{len(kinds)} of {len(kinds) + len(dropped)} parent "
                 f"prognostic fields on edge d{parent.cfg.grid_id:02d} -> "
-                f"d{node.cfg.grid_id:02d}: " + "; ".join(reasons)
-                + ".  The parent keeps its own values for those species "
+                f"d{node.cfg.grid_id:02d}: the child carries no {dropped} "
+                "and the reverse microphysics edge "
+                f"{'' if reverse is None else reverse.policy_id!r} "
+                "has nothing of the child's to diagnose them from"
+                ".  The parent keeps its own values for those species "
                 "inside the child footprint.  Give both domains schemes "
                 "whose inventories meet, or read the restricted set from "
                 "the feedback receipt.",
                 RuntimeWarning, stacklevel=2)
         payload = {
             "kinds": kinds,
+            "state_kinds": state_kinds,
             "dropped_kinds": tuple(dropped),
             "ticks": int(node.clock.ticks),
             "surface": self._surface_feedback_plan(),
@@ -1425,13 +1525,19 @@ class NestCoupler:
 
     def _surface_feedback_plan(self):
         """Resolve allocated Registry carriers against their canonical owners."""
-        from gpuwm.core.nest_operands import NestWindowSource
+        from gpuwm.core.nest_operands import NestWindowSource, feedback_child, open_rows
         from gpuwm.core.nest_surface_fields import SURFACE_FEEDBACK
 
-        child = NestWindowSource(self.child_node.state)
+        child = feedback_child(self.child_node.state)
         parent = NestWindowSource(self.child_node.parent.state)
+        open_rows(child, parent)                       # names, shapes and types: nobody waits for the words
+        # A parent with the lake model takes a lake together with its water: from a nest without the model it has none.
+        keeps_its_lakes = (parent.array("fields/lake_columns") is not None
+                           and child.array("fields/lake_columns") is None)
         plan = []
         for row in SURFACE_FEEDBACK:
+            if row.name == "lakemask" and keeps_its_lakes:
+                continue
             for key in row.keys:
                 target, source = parent.array(key), child.array(key)
                 if target is None or source is None:
@@ -1452,15 +1558,32 @@ class NestCoupler:
                 plan.append((row.name, key, row.operator, row.stagger))
         return tuple(plan)
 
+    def _tell_the_parents_lakes(self):
+        """A parent stepped whole keeps the list of its lake cells: have it made anew where the nest brought others.
+
+        The mask a nest brings changes when it or its parent moves, or when a nest inside it brings it other lakes.
+        Counting the cells makes the host wait for the card, so it is not done at every feedback.  A parent in tiles
+        or slabs has no list of its own: each window lists its lakes from the store when it is gathered."""
+        node = self.child_node
+        lake = getattr(getattr(node.parent.state, "physics", None), "lake", None)
+        if lake is None or "lakemask" not in self.surface_feedback_fields:
+            return
+        above = getattr(node.parent, "coupler", None)
+        brought = (id(lake), getattr(above, "placement_generation", None), self.placement_generation,
+                   tuple(getattr(kid.coupler, "_lakes_brought", None) for kid in getattr(node, "children", ())))
+        if brought != self._lakes_brought:
+            lake.invalidate_columns()
+            self._lakes_brought = brought
+
     def _feedback_surface(self, plan):
         """Use exact masked/integer pickup, reusing the priced F16 arenas."""
         import cupy as cp
         from gpuwm.core.nest_interp import copy_fcnm, copy_fcni, feedback_pick_window
-        from gpuwm.core.nest_operands import NestWindowSource
+        from gpuwm.core.nest_operands import NestWindowSource, feedback_child
 
         node = self.child_node
-        parent = NestWindowSource(node.parent.state)
-        child = NestWindowSource(node.state)
+        child, parent = self._feedback_ends or (feedback_child(node.state), NestWindowSource(node.parent.state))
+        child, parent = child.again(), parent.again()
         bounded = parent.store is not None or child.store is not None
         spec = node.cfg.run.spec_zone
         from gpuwm.state_serialization_contract import (
@@ -1468,7 +1591,12 @@ class NestCoupler:
         if any(key in FEEDBACK_GEOGRAPHY_ATTRS for _, key, _, _ in plan):
             retain_feedback_geography(node.parent.state, {
                 name: parent.array(name) for name in FEEDBACK_GEOGRAPHY_ATTRS})
-        for name, key, operator, stagger in plan:
+        from gpuwm.ingest.ice_snow import keep_start_ground
+        keep_start_ground((node.parent,))       # once: the files tell from it which cells took a nest's ground
+        rest = plan
+        if bounded and self._feedback_rows is not None:
+            rest = self._feedback_surface_rows(plan, child, parent)
+        for name, key, operator, stagger in rest:
             reg = self.registrations[stagger]
             target, source = parent.array(key), child.array(key)
             kernel = copy_fcni if operator == "copy_fcni" else copy_fcnm
@@ -1520,6 +1648,8 @@ class NestCoupler:
                            parent_window=win, child_window=donor)
                     parent.write(key, win, result)
         self.surface_feedback_fields = tuple(row[0] for row in plan)
+        if parent.store is None:
+            self._tell_the_parents_lakes()
         self.feedback_sync_bytes += (child.host_to_device_bytes + parent.device_to_host_bytes)
         # Geometry may now be nonidentity even if initialization was identity.
         # Conservative flags avoid a per-feedback device reduction/host read.
@@ -1528,6 +1658,64 @@ class NestCoupler:
             node.parent.state.rotational = True
         elif any(key in ("f", "e", "sina", "cosa") for _, key, _, _ in plan):
             node.parent.state.rotational = True
+
+    def _feedback_surface_rows(self, plan, child, parent):
+        """The one-point rows of the surface by direct copies; returns those of ``plan`` that are left.
+
+        A map factor or a land use that already lies in the parent as the child has it is not written again: a nest
+        that stays where it is writes the same words at every step.
+        """
+        from gpuwm.core.nest_interp import feedback_pick_window
+        from gpuwm.core.nest_rows import restrict
+
+        spec = self.child_node.cfg.run.spec_zone
+        rest, alike = [], {}
+        for row in plan:
+            _, key, _, stagger = row
+            target, source = parent.array(key), child.array(key)
+            reg = self.registrations[stagger]
+            if parent.owner is None or not parent._is_setup(key):
+                alike.setdefault(stagger, []).append((row, (False, target, source, None)))
+                continue
+            ilo, ihi, jlo, jhi = feedback_parent_bounds(reg, spec_zone=spec)
+            if ihi < ilo or jhi < jlo:
+                continue
+            window = (slice(jlo, jhi+1), slice(ilo, ihi+1))
+            cy, cx = feedback_pick_window(reg, window, spec_zone=spec)
+            if not (isinstance(target, np.ndarray) and isinstance(source, np.ndarray) and child._is_setup(key)
+                    and np.array_equal(
+                    target[(...,)+window], source[..., cy.start:cy.stop:reg.nrj, cx.start:cx.stop:reg.nri])):
+                rest.append(row)
+        for stagger, rows in alike.items():
+            left = restrict(self._feedback_rows, self.registrations[stagger], [field for _, field in rows],
+                            spec_zone=spec, **self._feedback_rooms())
+            rest += [row for row, field in rows if any(field is other for other in left)]
+        return rest
+
+    def _feedback_rooms(self):
+        """The two full-field slots of this nest: the child's words come up into one, the parent's leave the other."""
+        from gpuwm.core.nest_rows import Room
+
+        return {"child_room": Room(self._scratch("nest_child_field")),
+                "parent_room": Room(self._scratch("nest_parent_field"))}
+
+    def _restrict_rows(self, kinds, source, parent_source):
+        """Restrict the prognostic ``kinds`` by direct copies; returns those that are left."""
+        from gpuwm.core.nest_rows import Theta, restrict
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+
+        rest, alike = [], {}
+        for kind in kinds:
+            attr = _state_attr(kind)
+            theta = (Theta(source.array("thb"), parent_source.array("thb"), _WRF_T0)
+                     if kind == "t" and not wrf_exact else None)
+            alike.setdefault(_STAGGER.get(kind, "m"), []).append(
+                (kind, (True, parent_source.array(attr), source.array(attr), theta)))
+        for stagger, rows in alike.items():
+            left = restrict(self._feedback_rows, self.registrations[stagger], [field for _, field in rows],
+                            spec_zone=self.child_node.cfg.run.spec_zone, **self._feedback_rooms())
+            rest += [kind for kind, field in rows if any(field is other for other in left)]
+        return rest
 
     def feedback_commit(self, node, *, start: bool = False) -> None:
         """Restrict the child into the parent.
@@ -1580,21 +1768,29 @@ class NestCoupler:
         # touched.  MU is no different from the rest; it leads only because
         # the smoother and finalize below read the updated mass.
         if bounded_operands:
-            from gpuwm.core.nest_operands import NestWindowSource
-            child_source = NestWindowSource(node.state)
+            from gpuwm.core.nest_operands import NestWindowSource, feedback_child, open_rows
+            child_source = feedback_child(self.child_node.state)
             parent_source = NestWindowSource(parent.state)
-            self._restrict_windowed("mu", child_source, parent_source)
+            rows = self._feedback_rows = open_rows(child_source, parent_source)
+            self._feedback_ends = (child_source, parent_source)
+            named = tuple(kind for kind in dict.fromkeys(("mu",) + tuple(payload["kinds"]))
+                          if kind == "mu" or not self._reverse_diagnoses(kind))
+            left = named if rows is None else self._restrict_rows(named, child_source, parent_source)
+            if "mu" in left:
+                self._restrict_windowed("mu", child_source, parent_source)
         else:
+            rows = self._feedback_rows = self._feedback_ends = None
             child_mu = self._raw_child_field("mu")
             copy_fcn(
                 parent.state.mup[None], child_mu, self.registrations["m"],
                 spec_zone=run.spec_zone)
 
-        reverse = self.microphysics_reverse_transition
         diagnosed = tuple(
             kind for kind in payload["kinds"]
             if kind != "mu" and self._reverse_diagnoses(kind))
-        if diagnosed:
+        if diagnosed and bounded_child:
+            self._restrict_diagnosed(diagnosed, child_source, parent_source)
+        elif diagnosed:
             self._sync_feedback_source()
         for kind in payload["kinds"]:
             if kind == "mu":
@@ -1602,21 +1798,18 @@ class NestCoupler:
             stagger = _STAGGER.get(kind, "m")
             reg = self.registrations[stagger]
             if bounded_operands:
-                # A streamed child's reverse-edge policy remains the one
-                # feedback_prepare declared. A resident child can diagnose
-                # its reverse species into the existing arena, then restrict
-                # windows of that mapped field into the canonical parent.
-                # Only that diagnosed arm hands over a mapped field; every
-                # other kind is restricted from the child's own array by
-                # name, so a streamed child is never offered one.
-                if bounded_child and reverse is not None and transition_handles_field(
-                        reverse, kind):
-                    continue
-                if kind in diagnosed:
+                # A resident child diagnoses its reverse species into the
+                # existing arena, then restricts windows of that mapped field
+                # into the canonical parent. A child served through its store
+                # has done all of them above, window by window. Every other
+                # kind is restricted from the child's own array by name.
+                if kind in diagnosed and bounded_child:
+                    pass
+                elif kind in diagnosed:
                     self._restrict_windowed(
                         kind, child_source, parent_source,
                         mapped=self._mapped_child_field(kind))
-                else:
+                elif kind in left:
                     self._restrict_windowed(kind, child_source, parent_source)
                 written.append(_state_attr(kind))
                 continue
@@ -1681,10 +1874,16 @@ class NestCoupler:
         # that same audited allocation and this adds no memory.  Runs
         # before the streamed push-back below so a streamed parent's store
         # receives the smoothed field, not the raw restriction.
+        if rows is not None and self.smooth_option != 0:
+            # The smoother reads the parent's store with the processor.
+            parent_source.at_rest()
+            parent_source.rows = None
         if self.smooth_option != 0:
             from gpuwm.core.nest_interp import smoother_parent_window
 
             for kind in payload["kinds"]:
+                if kind in payload.get("state_kinds", ()):
+                    continue
                 reg = self.registrations[_STAGGER.get(kind, "m")]
                 if canonical_parent:
                     from gpuwm.core.nest_operands import (
@@ -1761,12 +1960,20 @@ class NestCoupler:
                 self.feedback_sync_bytes += (
                     child_source.host_to_device_bytes + parent_source.host_to_device_bytes
                     + parent_source.device_to_host_bytes)
+                if rows is not None:
+                    self.feedback_sync_bytes += rows.up_bytes + rows.down_bytes
                 self.feedback_host_scratch_bytes = max(
                     self.feedback_host_scratch_bytes, parent_source.max_host_scratch_bytes)
 
         self._feedback_registry_surface(node, payload, start=start,
                                         after_surface=after_surface,
                                         after_physics=after_physics)
+        domain = getattr(parent.state, "_streamed_domain", None)
+        if domain is not None:
+            domain._fed_back = True
+        self._feedback_rows = self._feedback_ends = None
+        if rows is not None and canonical_parent and parent_source.rows is not None:
+            payload["parent_source"] = parent_source            # feedback_finalize goes on in the same queue
         self.feedback_count += 1
         self.last_feedback_ticks = int(node.clock.ticks)
 
@@ -1823,6 +2030,10 @@ class NestCoupler:
         if after_surface is not None:
             after_surface()
         feedback_done = set(self.surface_feedback_fields)
+        # What a mixed edge has made for a Ferrier parent stays: a nest's array
+        # of the same Registry name holds what its own scheme means by it (5, 95).
+        feedback_done.update({"f_rimef": "f_rimef_phy"}.get(kind, kind)
+                             for kind in payload.get("state_kinds", ()))
         if not start:
             # Registry u-marked surface, soil and carried physics fields
             # follow the same runtime feedback transaction at either theta.
@@ -1846,7 +2057,11 @@ class NestCoupler:
             feedback_surface(parent, node, self.registrations["m"],
                              spec_zone=run.spec_zone, skip_names=feedback_done)
         if rain_move is not None:
+            for end in self._feedback_ends or ():
+                end.at_rest()                            # it reads what the feedback has just written
             rain_move.commit()
+        from gpuwm.core.noahmp_surface_device import ground_fed_back
+        ground_fed_back(self, node)
 
     def feedback_commit_beside_packed_edge(self, node, *, start: bool = False) -> None:
         """Everything feedback_commit writes besides the packed prognostics.
@@ -1930,6 +2145,48 @@ class NestCoupler:
         self._wrf_base_fed_back = base_key
         parent.state._feedback_base_children[str(node.cfg.grid_id)] = deepcopy(base_key)
 
+    def give_ground(self, node) -> None:
+        """Leave this nest's base state in its parent, and nothing else.
+
+        What the first two-way step does at a new position, for a run that
+        is carried on and goes through its nest's moves again
+        (gpuwm.io.nest_ground.put_back).
+        """
+        if self.feedback == 0:
+            return
+        self._bind_geometry()
+        parent = node.parent
+        streamed_parent = getattr(parent.state, "_streamed_domain", None) is not None
+        if not (streamed_parent or self._feedback_child_is_bounded()):
+            self._feedback_base_resident(node, start=False)
+            return
+        from gpuwm.core.nest_operands import (
+            NestWindowSource, refresh_canonical_base, smooth_canonical_parent, streamed_chunk_shape)
+        from gpuwm.state_serialization_contract import retain_feedback_setup
+        from gpuwm.wrf_exact import ENABLED as wrf_exact
+        child, target = NestWindowSource(node.state), NestWindowSource(parent.state)
+        base_key = self._feedback_base_key()
+        if target.array("phb").ndim != 3 or getattr(self, "_wrf_base_fed_back", None) == base_key:
+            return
+        kinds = _feedback_base_kinds(wrf_exact)
+        retain_feedback_setup(parent.state, {name: target.array(name) for name in kinds})
+        for name in kinds:
+            self._restrict_windowed(name, child, target)
+        for name in kinds if self.smooth_option != 0 else ():
+            if streamed_parent:
+                smooth_canonical_parent(target, name, self.registrations["m"], smooth_option=self.smooth_option,
+                                        chunk_shape=streamed_chunk_shape(parent.state))
+            else:
+                field = getattr(parent.state, name)
+                smoother(field if field.ndim == 3 else field[None], self.registrations["m"],
+                         smooth_option=self.smooth_option, scratch=self._scratch("nest_parent_field"))
+        if streamed_parent:
+            refresh_canonical_base(target)
+        else:
+            parent.state.set_base_geopotential(parent.state.phb)
+        self._wrf_base_fed_back = base_key
+        parent.state._feedback_base_children[str(node.cfg.grid_id)] = deepcopy(base_key)
+
     def feedback_finalize(self, node, *, start: bool = False) -> None:
         if node is not self.child_node:
             raise ValueError("feedback node does not match this coupler")
@@ -1979,14 +2236,20 @@ class NestCoupler:
         window = (cj_lo, ci_lo, cj_hi - cj_lo + 1, ci_hi - ci_lo + 1)
         if getattr(parent.state, "_streamed_domain", None) is not None:
             from gpuwm.core.nest_operands import (
-                NestWindowSource, diagnose_canonical_parent, streamed_chunk_shape)
-            source = NestWindowSource(parent.state)
+                NestWindowSource, diagnose_canonical_parent, open_rows, streamed_chunk_shape)
+            source = self._prepared_feedback.pop("parent_source", None)
+            if source is None:
+                source = NestWindowSource(parent.state)
+            source.host_to_device_bytes = source.device_to_host_bytes = 0
+            rows = open_rows(source)
             diagnose_canonical_parent(
                 source, (slice(cj_lo, cj_hi+1), slice(ci_lo, ci_hi+1)),
                 hypsometric_opt=parent.cfg.run.hypsometric_opt,
                 chunk_shape=streamed_chunk_shape(parent.state))
             self.feedback_sync_bytes += (source.host_to_device_bytes
                                          + source.device_to_host_bytes)
+            if rows is not None:
+                self.feedback_sync_bytes += rows.up_bytes + rows.down_bytes
             self._prepared_feedback = None
             return
         update_diagnostics(

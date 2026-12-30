@@ -54,11 +54,26 @@ and prints one line with its estimate for each: 300 x 300 at 3 km goes on two of
 not hold keeps all of them on the ordinary kernels. An ensemble whose members can share packed launches uses those
 instead. Each member of `gpuwm ensemble --branch-from` is a run of its own.
 
-**Not taken by any domain** when the run has `use_theta_m = 1`, chemistry or smoke, a digital-filter start, a domain
-whose edges are neither specified nor nested, or the regional adjoint. A run that took ArWen+ by default prints one line
+**Moist theta** (`use_theta_m = 1`, WRF's own default). A main domain or a live nest with any microphysics scheme and
+`km_opt = 4` takes the fused steps, with `diff_opt` 1 or 2. With `diff_opt = 2` a boundary-layer scheme has to run and
+`damp_opt` is 0 or 3; such runs gave every word of the ordinary steps on compute capability 12.0: with the compiler of CUDA
+13.4.92 without a cumulus scheme and with Tiedtke, with that of CUDA 12.9.86 for `mp_physics` 8, 18 and 28 without one.
+Other cumulus schemes and compute capability 8.9 take the same steps and were not compared. The joined advection has the
+third vertical order: with `v_mom_adv_order` or `v_sca_adv_order` 5, as in the HRRR suite, advection keeps the ordinary
+kernels and the other parts are taken.
+
+**Not taken by a domain** with moist theta and other settings than these, chemistry or smoke, a digital-filter start, or
+edges that are neither specified nor nested; its line names the setting, and the other domains of the run keep their parts.
+**Not taken by a run** in which no domain takes a part of the dynamics, or with the regional adjoint. A run that took ArWen+ by default prints one line
 saying which and runs the ordinary kernels. A run that asked for it by name is refused before anything is fetched, as it
 is under strict numerics and `GPUWM_WRF_EXACT=1`, and with the switches that replace the same kernels:
 `GPUWM_RK3_GRAPH`, `GPUWM_MYNN_W30`, `GPUWM_MICRO_W30`, `GPUWM_STORM_SCALE_FAST`, `GPUWM_MULTIRATE_PHYSICS`.
+
+**Downscale nests.** `gpuwm downscale` takes the fused steps for a nest with moist theta and any scheme a main domain takes
+them with, and writes every word of its ordinary steps; with dry theta it takes them for the aerosol-aware suite of the HRRR
+recipes. Another nest, or one with observation nudging, runs the ordinary steps, writes the same forecast to rounding, and
+prints one line at its start with the settings that keep it there, for example `use_theta_m = 0`. A nest that is too big for
+the card only by the work array of the fused steps runs the ordinary ones too, and says so.
 
 ## Measured
 

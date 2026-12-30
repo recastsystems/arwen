@@ -19,7 +19,12 @@ class MemberOutputCapture:
     initialize_callback: object = field(default=None, compare=False, repr=False)
     resuming: bool = field(default=False, kw_only=True)
     restart_pending: bool = field(default=False, kw_only=True)
+    #: An observer of an ordinary run (the tropical-cyclone products), not a member: the run's own patterns still bind.
+    ordinary_run: bool = field(default=False, kw_only=True)
     provenance: dict | None = field(default=None, compare=False)
+    #: The clock of every calendar, held: a nest that is born later could else get the address of a clock that is gone,
+    #: and with it the calendar of the nest before it.
+    counter_clocks: dict = field(default_factory=dict, compare=False, repr=False)
 
     def submit_hydro(self, *, valid_time, reach_ids, discharge, stream=None,
                      channel_depth_m=None):
@@ -100,7 +105,7 @@ class MemberOutputCapture:
             calendar = self.counter_calendars.get(key)
             if calendar is None:
                 calendar = CounterDeadlineCalendar.from_node(node)
-                self.counter_calendars[key] = calendar
+                self.counter_calendars[key], self.counter_clocks[key] = calendar, node.clock
             # Metadata construction and counter transfers are confined to
             # exact deadlines. Ordinary steps only update missed-endpoint
             # accounting, and cannot be shortened by this observer.
@@ -147,41 +152,60 @@ def observe_initial_diagnostics(model):
             observe(model=model)
 
 
+def _run_patterns(runs):
+    """The patterns of a run that is no ensemble member (:mod:`gpuwm.ensemble.run_patterns`)."""
+    capture = current_capture()
+    if _SESSION.get() is not None or (capture is not None and not capture.ordinary_run):
+        return None
+    from gpuwm.ensemble.run_patterns import patterns_of
+    return patterns_of(runs)
+
+
 def bind_current_member_model(model):
     """Attach member pattern owners before original restart validation."""
     capture = current_capture()
     if capture is not None and capture.initialize_callback is not None:
         capture.initialize_callback(model=model)
+    own = _run_patterns(node.cfg.run for node in model.walk_parent_first())
+    if own is not None:
+        own.initialize(model=model)
 
 
-def bind_current_member_state(*, prepared_case, state, cfg, grid, clock=None):
+def bind_current_member_state(*, prepared_case, state, cfg, grid, clock=None, say=True):
     """Bind an actual single-domain state before restart or stepping."""
     capture = current_capture()
     if capture is not None and capture.initialize_callback is not None:
         capture.initialize_callback(prepared_case=prepared_case, state=state,
                                     cfg=cfg, grid=grid, clock=clock)
+    own = _run_patterns((cfg,))
+    if own is not None:
+        own.initialize(state=state, cfg=cfg, clock=clock, say=say)
 
 
 def current_member_reconstruction_owner(state):
     """Retain spectral continuation across an original placement rebuild."""
     capture = current_capture()
-    if capture is None or capture.initialize_callback is None:
+    if capture is not None and capture.initialize_callback is None:
         return None
     owner = getattr(state, "_ensemble_stochastic", None)
     if owner is None or not owner.enabled:
         return None
-    if owner.member_id != capture.member_id:
+    if owner.member_id != (0 if capture is None else capture.member_id):
         raise ValueError("reconstructed state carries another ensemble member's spectral owner")
     if owner.hook.pending_step is not None:
         raise ValueError("stochastic state cannot be reconstructed during an unfinished timestep")
     return owner
 
 
+def _rebinds(runs) -> bool:
+    capture = current_capture()
+    return (capture is not None and capture.initialize_callback is not None) or _run_patterns(runs) is not None
+
+
 def bind_reconstructed_member_state(*, state, cfg, grid, clock, prepared_case=None,
                                     previous_owner=None):
     """Births bind their seed; moves retain spectra and the original clock."""
-    capture = current_capture()
-    if capture is None or capture.initialize_callback is None:
+    if not _rebinds((cfg,)):
         return
     if previous_owner is not None:
         existing = getattr(state, "_ensemble_stochastic", None)
@@ -189,13 +213,12 @@ def bind_reconstructed_member_state(*, state, cfg, grid, clock, prepared_case=No
             raise ValueError("reconstruction created two spectral owners for one member domain")
         state._ensemble_stochastic = previous_owner
     bind_current_member_state(prepared_case=prepared_case, state=state, cfg=cfg,
-                              grid=grid, clock=clock)
+                              grid=grid, clock=clock, say=False)
 
 
 def bind_reconstructed_member_node(node, *, previous_owner=None, prepared_case=None):
-    """The inactive path asks nothing of an ordinary node's attributes."""
-    capture = current_capture()
-    if capture is None or capture.initialize_callback is None:
+    """An ordinary node is asked for its settings alone: whether its run has random patterns (sppt, skebs, spp)."""
+    if not _rebinds((getattr(getattr(node, "cfg", None), "run", None),)):
         return
     bind_reconstructed_member_state(state=node.state, cfg=node.cfg.run,
         grid=node.grid, clock=node.clock, prepared_case=prepared_case,

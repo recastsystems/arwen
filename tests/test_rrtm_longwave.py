@@ -847,6 +847,44 @@ def test_column_chunking_does_not_change_the_answer(monkeypatch) -> None:
                           np.asarray(split(**call).rthratenlw))
 
 
+def test_a_call_short_of_memory_takes_fewer_columns_at_once(monkeypatch) -> None:
+    """Before: a radiation call that found less room than its count needs ended the run."""
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    from gpuwm.core import rrtm_lw
+
+    atmosphere, fields, state, cfg = _atmosphere_and_state()
+    ny, nx = fields["tsk"].shape
+    call = dict(atmosphere=atmosphere, fields=fields, state=state, cfg=cfg)
+
+    def adapter():
+        return rrtm_lw.RRTMLongwaveRadiation(
+            datetime(2011, 4, 27, 18), column_chunk=4096, p_top=state.p_top,
+            latitude_deg=np.full((ny, nx), 39.0, F), longitude_deg=np.full((ny, nx), -87.0, F))
+
+    expected = adapter()(**call)
+    solve, asked = rrtm_lw.rrtm_longwave_columns, []
+
+    def short_of_memory(**words):
+        asked.append(len(words["t"]))
+        if asked[-1] > 2:
+            raise MemoryError("no room")
+        return solve(**words)
+
+    monkeypatch.setattr(rrtm_lw, "rrtm_longwave_columns", short_of_memory)
+    with pytest.raises(MemoryError):
+        adapter()(**call)               # so few columns are not tried with less
+    monkeypatch.setattr(rrtm_lw, "_LEAST_COLUMNS", 1)
+    asked.clear()
+    tight = adapter()
+    for again in (False, True):
+        got = tight(**call)
+        for name in ("glw", "olr", "rthratenlw", "cldfra"):
+            assert np.array_equal(np.asarray(getattr(got, name)), np.asarray(getattr(expected, name)))
+        # The second call starts with what the first one came to.
+        assert (max(asked) > 2) is not again
+        asked.clear()
+
+
 # ---------------------------------------------------------------------------
 # Admission: config, namelist import, registry
 # ---------------------------------------------------------------------------

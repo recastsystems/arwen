@@ -39,7 +39,9 @@ boundary_cells = 5
 This regional convention relaxes physical temperature, horizontal wind and
 geopotential above the height ramp. Moisture is unchanged unless `gq` is
 nonzero. `guv`, `gt`, and `gph`, when supplied, are separate inverse-second
-coefficients; otherwise each uses `1 / relaxation_seconds`.
+coefficients; otherwise each uses `1 / relaxation_seconds`. `boundary_cells`
+left out is the width of the lateral zone, `spec_zone + relax_zone`; a smaller
+value is refused when the configuration loads.
 
 The relaxation is an explicit update applied once per model step, as in
 WRF. Every coefficient, times the time step, times the steps a tendency is
@@ -112,11 +114,34 @@ from real initializations, with explicit NEW perturbations; it was not an
 independent observation analysis. See `qualified-proof.json` beside the
 nudging implementation and `gpuwm/data/pxlsm/soil-nudging-proof.json`.
 Native WRF leaves glacier FASDAS heat capacity undefined; that combination
-has a named refusal. Adaptive clocks and tile-streamed surface FDDA remain
-outside this resident fixed-step implementation.
+has a named refusal.
 
-Point-observation nudging (`obs_nudge_opt`) still requires its separate
-point-observation input path.
+## In tiles
+
+Grid and spectral nudging run in tiles (`[tiles]`, from 3.1.4) and give the
+forecast of the whole domain, word for word. Two analyses at a time stay in host
+memory, and every tile takes its part of them; the memory plan counts them.
+Grid nudging costs what it costs on a whole domain. Spectral nudging draws the
+model along waves of the whole domain, which every tile must have reached first:
+a step that asks for the analyses runs the dynamics twice in each tile. With
+`fgdt = N` only one step in every `N` minutes asks, and the run says so at its
+start. A domain split over several cards (`[devices]`) is nudged with the same
+result and at no such price: the cards reach the place together.
+
+Surface analyses (`grid_sfdda = 1` and `2`) and the soil nudging of Pleim-Xiu
+(`pxlsm_soil_nudge = 1`) run in tiles and over the cards of one machine too, with
+the words of the whole domain. Their records stay in host memory, and every tile
+takes its part of the one in use.
+
+Observation nudging (`obs_nudge_opt = 1`) runs in tiles and over the cards of one
+machine as well, with the words of the whole domain. It reads its own files
+(`OBS_DOMAIN101`; see [Physics](PHYSICS.md)). The error of a report moves columns
+far outside its tile, so a step that takes the errors anew runs the dynamics twice
+in the tiles that hold a report in use; `obs_ionf = N` asks for that on every `N`th
+step only. Cards reach the place together and pay nothing for it. With
+`obs_scl_neg_qv_innov = 1` and `obs_nudge_mois = 1` WRF hands the moisture error of a
+surface report on from column to column along the whole row, so that pair runs whole
+only: set `obs_scl_neg_qv_innov = 0`, or leave the domain whole.
 Nonzero alternate begin/end date components are refused because they would
 change the requested window; use `gfdda_interval_m` and `gfdda_end_h`.
 
@@ -167,9 +192,10 @@ invalidate fixed prepared analyses. Tile-local or distributed transforms are
 refused because they would change the requested horizontal wavelengths.
 Analysis times must bracket the nudging window and, on a fixed step, coincide
 with model steps; the adaptive clock ends a step on each of them.
-An end time inside the run must coincide with a source analysis. A live
-as-posted input plan must finish sealing before nudging, because its final
-source digest is not yet stable. These restrictions prevent a different
+An end time inside the run must coincide with a source analysis. A nudged
+run downloads its whole window before it prepares, because its analyses are
+bound to the finished download; it does not start on the first leads as
+other runs do. These restrictions prevent a different
 method from silently running under the requested settings.
 
 ## Measured result and cost

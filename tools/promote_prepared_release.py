@@ -896,6 +896,9 @@ def smoke(args) -> None:
         "--bundles", str(assets), "--release", plan["tag"], "--native-release", plan["native_tag"], "--source-rev", plan["commit"],
         "--repo-root", str(args.repo), "--stage", str(args.out / "native-stage"), "--receipt", str(receipt)], cwd=outside, env=env)
     checked_run([str(python), "-I", "-B", "-m", "pip", "check"], cwd=outside, env=env)
+    # The two packages must fit: an engine beside the native package of the version before it refuses every start.
+    checked_run([str(python), "-I", "-B", str(args.repo / "tools/release/package_gate.py"), "--out", str(args.out / "package-gate")],
+                cwd=outside, env=env, log=args.out / "package-gate.log")
     checked_run([str(python), "-I", "-B", "-m", "gpuwm.cli", "tui", "--snapshot", str(args.out / "terminal.html"),
                  "--snapshot-screen", "home", "--output", str(args.out / "runs")], cwd=outside, env=env)
     write_json(args.out / "SMOKE.json", {"schema": "gpuwm.prepared-platform-smoke.v1", "status": "PASS",

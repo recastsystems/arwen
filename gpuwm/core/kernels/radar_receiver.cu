@@ -191,7 +191,9 @@ __device__ __forceinline__ int rr_locate(const RrGrid& g, float pe, float pn, fl
     fi = g.fit[0] + x * g.fit[1] + y * g.fit[2] + x * x * g.fit[3] + x * y * g.fit[4] + y * y * g.fit[5];
     fj = g.fit[6] + x * g.fit[7] + y * g.fit[8] + x * x * g.fit[9] + x * y * g.fit[10] + y * y * g.fit[11];
     float step = 1.0e9f;
-    for (int it = 0; it < 6; ++it) {
+    bool flat = false;
+    // One way out, the loop's own condition: the threads of a warp then meet again after it on every compiler.
+    for (int it = 0; it < 6 && !flat && !(step < 1.0e-3f); ++it) {
         int i = (int)floorf(fi), j = (int)floorf(fj);
         i = i < 0 ? 0 : (i > g.nx - 2 ? g.nx - 2 : i);
         j = j < 0 ? 0 : (j > g.ny - 2 ? g.ny - 2 : j);
@@ -205,14 +207,15 @@ __device__ __forceinline__ int rr_locate(const RrGrid& g, float pe, float pn, fl
         const float ea = e10 - e00 + b * exx, eb = e01 - e00 + a * exx;
         const float na = n10 - n00 + b * nxx, nb = n01 - n00 + a * nxx;
         const float det = ea * nb - eb * na;
-        if (!(fabsf(det) > 0.0f)) return 0;
-        const float da = (re * nb - eb * rn) / det, db = (ea * rn - re * na) / det;
-        fi += da; fj += db;
-        step = fabsf(da) + fabsf(db);
-        if (step < 1.0e-3f) break;
+        flat = !(fabsf(det) > 0.0f);
+        if (!flat) {
+            const float da = (re * nb - eb * rn) / det, db = (ea * rn - re * na) / det;
+            fi += da; fj += db;
+            step = fabsf(da) + fabsf(db);
+        }
     }
     // A cell's edge is held to a thousandth of a cell, the last step's size.
-    if (!(step < 0.02f)) return 0;
+    if (flat || !(step < 0.02f)) return 0;
     if (!(fi >= -1.0e-3f && fj >= -1.0e-3f && fi <= g.nx - 1 + 1.0e-3f && fj <= g.ny - 1 + 1.0e-3f)) return 0;
     fi = rr_clamp(fi, 0.0f, g.nx - 1.0f);
     fj = rr_clamp(fj, 0.0f, g.ny - 1.0f);

@@ -11,7 +11,8 @@ What it does, for every file a row of ``pinned-files.v1.toml`` names:
 
 * several sources per file, tried in order: the copies named in
   ``GPUWM_STATIC_MIRRORS`` first (a folder or URL on this network), then
-  the table's sources.  Every source must serve the same bytes: a file is
+  the table's sources, those marked ``whole_first`` before the others.
+  Every source must serve the same bytes: a file is
   only used when its size and SHA-256 match the row;
 * each source is read over many ranged streams by the Rust fetch backbone
   (``rw_fetch asset``), in chunks that survive a stopped process: the
@@ -55,6 +56,9 @@ class Source:
     #: engine's default (16, under the box-wide connection cap).
     streams: int | None = None
     note: str = ""
+    #: Asked before the row's other sources when the whole file is fetched.
+    #: Reads of a few blocks keep the row's own order.
+    whole_first: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,7 +85,8 @@ def pinned_files(path: Path = TABLE_PATH) -> dict[str, PinnedFile]:
             Source(url=str(item["url"]),
                    streams=(None if item.get("streams") is None
                             else int(item["streams"])),
-                   note=str(item.get("note", "")))
+                   note=str(item.get("note", "")),
+                   whole_first=item.get("whole_first", False) is True)
             for item in entry.get("source", ()))
         row = PinnedFile(
             id=str(entry["id"]), file_name=str(entry["file_name"]),
@@ -280,7 +285,9 @@ def fetch_pinned(row: PinnedFile, dest: Path, *, progress=print,
                                how="adopted",
                                seconds=time.monotonic() - started)
         staging.unlink()
-    sources = (*mirror_sources(row.file_name, environ), *row.sources)
+    # A slow source never fails, so the order decides how long the file takes.
+    sources = (*mirror_sources(row.file_name, environ),
+               *sorted(row.sources, key=lambda source: not source.whole_first))
     binary = None
     if transport is None:
         binary = _rust_backbone()

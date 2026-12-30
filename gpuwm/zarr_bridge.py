@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 
+from gpuwm import offline
 from gpuwm.bridges import (BRIDGE_ABI_MARKERS, DecoderContractError, accept_resolved,
                            artifact_remedy, bridge_abi_matches, default_bridge_dir,
                            legacy_bridge_candidates,
@@ -74,12 +75,14 @@ def extract_regular_zarr(request: dict, *, request_path: Path,
                          output: Path, progress=print) -> dict:
     """Run native acquisition with bounded lifetime and progressive status."""
     executable = resolve_zarr_bin()
+    extract = [os.fspath(executable), "extract", os.fspath(request_path), os.fspath(output)]
+    door = {"program": "rw_zarr", "at": request.get("store", ""), "what": f"{output.name} (from {request.get('store')})"}
+    offline.hold(extract, **door)
     request_path.write_text(json.dumps(request, sort_keys=True) + "\n", encoding="utf-8")
     report_path = request_path.with_suffix(".result.json")
     with report_path.open("w", encoding="utf-8") as report:
-        process = subprocess.Popen([os.fspath(executable), "extract",
-            os.fspath(request_path), os.fspath(output)],
-            stdout=report, stderr=subprocess.PIPE, text=True)
+        process = offline.popen(extract, **door,
+            stdout=report, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
         deadline = time.monotonic() + 24 * 3600
         shown = 0
         try:
@@ -121,7 +124,7 @@ def regular_netcdf_record(path: Path, index: int, variables):
         result = subprocess.run(
             [os.fspath(resolve_zarr_bin()), "dump-record", os.fspath(path),
              str(index), os.fspath(root), *names],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
         if result.returncode:
             raise ValueError(f"Native forcing record decode failed: {result.stderr[-4000:].strip()}")

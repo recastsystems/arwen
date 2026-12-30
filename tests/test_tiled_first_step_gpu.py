@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from conftest import requires_gpu
+from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 
 cp = pytest.importorskip("cupy")
 pytestmark = [pytest.mark.gpu, requires_gpu]
@@ -80,6 +81,17 @@ def test_a_tiled_p3_run_is_the_resident_run_from_its_first_step(mp_physics, nbuf
     assert got["p3_itimestep"] == want["p3_itimestep"] == 2
 
 
+def test_the_first_radiation_call_leaves_no_count_behind():
+    """The first radiation call steps P3 once on the side to size the cloud of
+    the start.  A reused buffer holds None for "not called yet", which was not
+    put back, so its later windows skipped the adjustment after all."""
+    differ, want, got = tiled_against_resident(
+        50, nsteps=1, nbuffers=2, ra_lw_physics=4, ra_sw_physics=4, radt_minutes=0.05,
+        sf_surface_physics=2, num_soil_layers=4, bl_pbl_physics=1)
+    assert differ == []
+    assert got["p3_itimestep"] == want["p3_itimestep"] == 1
+
+
 @pytest.mark.parametrize("variant", ("rte-rrtmgp", "rrtmg_legacy"))
 @pytest.mark.parametrize("surface", (dict(sf_surface_physics=3, num_soil_layers=9),
                                      dict(sf_surface_physics=2, num_soil_layers=4)), ids=("ruc", "noah"))
@@ -130,3 +142,43 @@ def test_a_streamed_analysis_frame_diagnoses_every_p3_scheme(mp_physics):
     # A scheme field the slab list lacks fails above only when the diagnostic
     # reads it; the list has to hold every field the scheme transports.
     assert set(P3_TRANSPORT_FIELDS[mp_physics]) <= set(refl.ANALYSIS_SLAB_FIELDS)
+
+
+@pytest.mark.parametrize("version", ("wrf_480", "wrf_481"))
+def test_a_streamed_analysis_frame_diagnoses_ntu(version):
+    """The same frame for ``mp_physics = 56``: a slab had none of NTU's shapes, fall volumes and aerosol and no ``w``,
+    so every ``[tiles]`` run of the scheme stopped at its first history frame."""
+    from gpuwm.core import refl
+    from gpuwm.core.ntu import NTU_SPECIES
+    from tilestream import harness, physics_inventory
+
+    cfg = harness.make_config(
+        NX, NY, NZ, moist=True, mp_physics=56, ntu_version=version, ztop=20000.0,
+        km_opt=4, sf_sfclay_physics=91)
+    state, _ = physics_inventory.default_builder(cfg, 7)
+    rng = np.random.default_rng(56)
+    for name in NTU_SPECIES + ("qc", "qr"):
+        field = getattr(state, name)
+        field[...] = cp.asarray(rng.uniform(0.0, 1e-3 if name.startswith("q") else 1e5 if name.startswith("n") else 1e-6,
+                                            field.shape).astype(field.dtype))
+    slabs = refl.analysis_refl_10cm(state, array_module=np)
+    resident = cp.asnumpy(refl.analysis_refl_10cm(state))
+    assert slabs.tobytes() == resident.tobytes()
+    assert bool(resident.max() > 0.0) != WRF_EXACT   # WRF's own start frame has no echo
+    assert set(NTU_SPECIES) <= set(refl.ANALYSIS_SLAB_FIELDS)
+
+
+def test_udm_reports_its_echo_in_the_slot_every_reader_takes_it_from():
+    """UDM (27) kept its echo in an array of its own: every history frame of its ``[tiles]`` runs had 0 dBZ in every cell,
+    and the hourly maximum echo of its whole runs was 0 as well."""
+    from gpuwm.core import refl, udm
+    from tilestream import harness, physics_inventory
+
+    cfg = harness.make_config(NX, NY, NZ, moist=True, mp_physics=27, ztop=20000.0, km_opt=4, sf_sfclay_physics=91)
+    state, _ = physics_inventory.default_builder(cfg, 7)
+    state.qr[:12] = 2e-3
+    state.nr[:12] = 2e3
+    udm.apply(state, cfg, cfg.dt, refl_10cm_due=True)
+    reported = cp.asnumpy(refl.consume_refl_10cm(state))
+    assert reported.max() > 20.0
+    assert cp.asnumpy(state.existing_scratch("refl_10cm")).tobytes() == reported.tobytes()

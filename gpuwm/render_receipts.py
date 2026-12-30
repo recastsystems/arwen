@@ -41,13 +41,14 @@ def _drawn_family(requested: str) -> str:
 def drawn_families(root: Path, written, layout: str) -> set[str]:
     """The product folders ``written`` filled, read the way a receipt reads them."""
 
-    from gpuwm.render_layout import fs_path
+    from gpuwm.render_layout import fs_path, ordinary_product
     root = Path(fs_path(root, descend=True)).resolve()
     families = set()
     for name in written:
         path = Path(fs_path(name, descend=True)).resolve()
         if path.is_relative_to(root):
-            families.add(_family(path, root, layout))
+            # A map in another look is a map of the product that was asked for.
+            families.add(ordinary_product(_family(path, root, layout)))
     return families
 
 
@@ -441,9 +442,11 @@ def _summarize_documents(root: Path, documents, *, verify_images: bool) -> dict:
     # Every product some invocation skipped and NO invocation drew, across
     # every pass this folder has seen: the early frame, the frames drawn
     # while the forecast ran, and the end-of-run and windowed passes.
+    from gpuwm.render_layout import ordinary_product
+    drawn = {ordinary_product(name) for name in rendered}
     undrawn_rows = []
     for name, count in sorted(skipped.items()):
-        if _drawn_family(name) not in rendered:
+        if _drawn_family(name) not in drawn:
             shown, additional = _ranked_causes(causes[name])
             undrawn_rows.append({"name": name, "count": count, "reasons": shown,
                                  "additional_reasons": additional})

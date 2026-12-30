@@ -1,15 +1,15 @@
 {
   "schema": "measured-slimming-loader-source-replay-v1",
-  "base": "856ba96daaab93985731c8722d2bda32e571c97d",
-  "tip": "57d11aed915001dfce4b1a8b58ef9bc3f397affc",
+  "base": "02daa8a76008d787ed0db3ec44f74d7bbff31b06",
+  "tip": "a3646e9cdf722dacb90b3df69e3aa0d04e927141",
   "source": "gpuwm/core/kernels/__init__.py",
   "before": {
-    "bytes": 128912,
-    "sha256": "e882c874317494a0c405139ba959a0edf730f2ff0ece1353535d639185381229"
+    "bytes": 129494,
+    "sha256": "5dae92f0d1ad9117cc406f56113ad7b4aee39b84f0ec7bcf5293a4c9f0aca11e"
   },
   "after": {
-    "bytes": 128969,
-    "sha256": "222ba30ff4c00c7d7e287b3744f34792f654f71d4a8d05ed1445385841903a8a"
+    "bytes": 134507,
+    "sha256": "fbfe264c51522ec6a05fc25da927b71f1a4371ad4aa4c4be249f84ee15210751"
   },
   "generator": "tools/assembled_legacy_replay.py",
   "generator_sha256": "f53f4c541b052cdbef7ad554f8aae5b4c624e91a2b40515496b2523bea9e42fb",
@@ -40,22 +40,22 @@
     }
   },
   "artifacts": {
-    "base-coordinate/source-audit.json": "9d27c4f0244fb255a26f248050a2849364cb3d02ab4025693071f90589b2f8d8",
-    "base-coordinate/direct-native-proof.json": "aa7fe325dbe9464e1331c7fc8b9803d5ccc396644c0637ae3b465e869ded68ed",
-    "tip-coordinate/source-audit.json": "2f60accb64b538b7922807c9207f943f472a0bd2cc111d7d5776102c7b80d14f",
-    "tip-coordinate/direct-native-proof.json": "5702d28a1e06164192007bd6df4ec05b57949a68fd5c3d58865881d6616ff226",
-    "base-drivers/source-audit.json": "a5786c6d7955fe9a9f0ab39a2f053ec245e47f91022afcdd9a9ecf7cdd12c6a7",
+    "base-coordinate/source-audit.json": "9c3ec7ba5e9061b23e696cc53383946e79d8c400d04510b8907d1d206189e954",
+    "base-coordinate/direct-native-proof.json": "531364e7e62f2e42dbe5b0cd6fc3dab686af14daab88ea65e510bc77d84bf139",
+    "tip-coordinate/source-audit.json": "386d23e4197272f363e05536dc43c41e2e7b752f51025d51c9d33a05b2b83f42",
+    "tip-coordinate/direct-native-proof.json": "5385fbbf2f82fcd1c3e396949d99db35a95306dc2d61978f9eb0dff60a13b504",
+    "base-drivers/source-audit.json": "8c4de13bed0b4476f5c354b4a951d00627696782dbc96d256a6c6efbb8cef82f",
     "base-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
     "base-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
     "base-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
-    "tip-drivers/source-audit.json": "b9200807fd24cebc72e793f21679e17c6b264997e94409afa4aa8cb74372719c",
+    "tip-drivers/source-audit.json": "e61b7693e2b60870744223da4ab172a6e798b6634527da5e499b216bdc69d2ec",
     "tip-drivers/horizontal-driver.json": "50821e0b1687ac40d82f68a8899d9ba6098fe744cc5432f352014dfe98194689",
     "tip-drivers/vertical-driver.json": "dc885ef548db054fe70741b907fe880939b2e01e655b70fd56453b693d7310f1",
     "tip-drivers/km-mutations.json": "ae5ad465e9bd4262f945e04cf3d8b5563957af4a1f7d2ac7a4f7db305369d57a",
-    "base-acoustic/source-audit.json": "554923e4734229095a8365d37c09a1c62d435bb028ebe929662c496585296c2e",
-    "base-acoustic/acoustic-published-default-proof.json": "e91f04f5b210fe4e7899fb8dd1f779e35c1929e975083d7330024854e7655cb1",
-    "tip-acoustic/source-audit.json": "4ea94b3cca5471a8e54fcd0f9fe50e0595b41f0a7aa479cad649cb82a7f25c70",
-    "tip-acoustic/acoustic-published-default-proof.json": "4fe9cf54b9f3dac4c19ace5390ab0da5b359c7b86b0e67dfdc0ec03d68499fac"
+    "base-acoustic/source-audit.json": "8b5ed5527b86189e01c14efab2919f16ceaf39e98abc73b41ccff13ab1625977",
+    "base-acoustic/acoustic-published-default-proof.json": "d62e708090ac0515c2f7a093ec5629c189c5d82f94ffef881601c1eea88b2558",
+    "tip-acoustic/source-audit.json": "af8d06aa20ff208b9279cac1f6bb89b43f00e97ee039016776d77ae5e7eb67f0",
+    "tip-acoustic/acoustic-published-default-proof.json": "0a3f0042a6e019cc67e14e66963231608ab23a8b04bef825e35c1a4ba3099d37"
   },
   "ysu_comment_transition": {
     "before": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
@@ -118,14 +118,44 @@
   },
   "ysu_compiled_source_sha256": "21a4a38e2682777da75c5634f5ff94d68aa52ed9d6a416acc2dbfec03b9570ba",
   "moved_sources": {
-    "gpuwm/core/dycore.py": {
+    "gpuwm/core/acoustic.py": {
       "sealed": {
-        "bytes": 340028,
-        "sha256": "ae58d6ec01dc9e92cb24fe5583031fb49b4c0fcea851cb59192d4cd8848cd877"
+        "bytes": 51924,
+        "sha256": "1995ad66bff623b8a4b9e9c39e1b611dbe83070f34305e0a4fa2e85455b39670"
       },
       "after": {
-        "bytes": 354832,
-        "sha256": "4bdbf15d21f49184b58001e26c9865699b44c680c0d93de661f4c55cf68b1b32"
+        "bytes": 53098,
+        "sha256": "08175d252b75b902afc7347d1c4e6d9e8f2e6531d23a7f802248e9af19b04782"
+      }
+    },
+    "gpuwm/core/dycore.py": {
+      "sealed": {
+        "bytes": 356747,
+        "sha256": "815afd777241c0c088bc3d78e91114ad4158b8ea077c7dfb80a6f7904a8c49c9"
+      },
+      "after": {
+        "bytes": 368444,
+        "sha256": "e1fbfad934078249634eef362ec7805d9526a67d69ee4e85036c65e6e79dbbad"
+      }
+    },
+    "gpuwm/nvrtc_ptx_cache.py": {
+      "sealed": {
+        "bytes": 15959,
+        "sha256": "5923452bc82a276b1c81f8f16d696d5194bd84c8d7d67629f6b8a3d56f3ad844"
+      },
+      "after": {
+        "bytes": 19074,
+        "sha256": "811ccc38988eb35b8ea881895b53c614df15f9597952e4e757ec3d4cf14678a5"
+      }
+    },
+    "gpuwm/verify/smallstep_vertical_oracle.py": {
+      "sealed": {
+        "bytes": 30530,
+        "sha256": "36deb62e91a610d358cb0e283e2b4820273eaf44e1ae0d0775dc42eb0d671b83"
+      },
+      "after": {
+        "bytes": 30636,
+        "sha256": "30f0d7f058fc412aa0d674c1923d186ea6f90ea848c8b81f3ecec9dd8d927808"
       }
     }
   },

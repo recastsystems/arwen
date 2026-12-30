@@ -368,10 +368,8 @@ These are limits of the current build, not opinions about LES.
 
   | component | the bound | max `nz` at `p_top = 5,000 Pa` |
   |---|---|---|
-  | Shin-Hong / MYJ PBL, SASE | `nz <= 128` | 128 |
-  | Kessler / Morrison / NSSL-2 | `nz <= 256` | 256 |
-  | Thompson / Thompson-aerosol, UDM, RCON | `nz <= 1024` | 1,024 |
-  | RTE+RRTMGP, legacy RRTMG, YSU, MYNN, WSM6, Kain-Fritsch, Grell-Freitas | none | 1,024 (the solver's) |
+  | Kessler, Morrison, Milbrandt-Yau, TEMPO, Goddard (97), SBU-YLin, NTU, NSSL-2, Lin, CAM-MG, Thompson, Thompson-aerosol, UDM, RCON | `nz <= 1024` | 1,024 |
+  | every boundary-layer scheme, WSM and WDM, P3, Ferrier, Fast SBM, every cumulus scheme, RTE+RRTMGP, legacy RRTMG | none | 1,024 (the solver's) |
   | acoustic solve | `nz <= 1024` | 1,024 |
 
   RTE+RRTMGP's only bound is its kernels' 32-bit indices per chunk (2,683

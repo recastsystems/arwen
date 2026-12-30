@@ -112,13 +112,16 @@ def test_experiment_shared_frame_and_tree_refusal():
         build_experiment(raw, "translation")
 
 
-def test_streamed_reuse_refuses_double_subtraction_before_building():
-    from gpuwm.core.streaming import attach, make_stepper, StreamingRefused
+def test_tiles_make_the_winds_relative_once():
+    from gpuwm.core.state import DomainState
+    from gpuwm.core.streaming import cannot_run_in_tiles, prime_lazy_carriers
     cfg = config(umove=12.)
-    with pytest.raises(StreamingRefused, match="subtract translation again"):
-        make_stepper(None, cfg, decision=SimpleNamespace(stream=True))
-    with pytest.raises(StreamingRefused, match="subtract translation again"):
-        attach(None, cfg, None, tile_state_factory=None)
+    assert cannot_run_in_tiles(cfg) is None
+    state = DomainState(cfg, array_module=np)
+    state.u[...] = 20.
+    for _ in range(2):
+        prime_lazy_carriers(state, cfg)
+        assert np.all(state.u == 8.)
 
 
 def test_direct_rotation_setter_refuses_before_mutating_arrays():

@@ -58,6 +58,7 @@ On S4 (2026-10-08) all three are byte-identical to wrfobj
 | bep40 | 40 | 20 s | 10 | 24 | flag_bep: frc_urb2d 0, 0.25, 0.6, 1 x 6 regimes, nonzero implicit/explicit sources for U, V, theta, QV and TKE, building length scales (the harmonic-mean arm of length_bougeault), reduced sf/vl, DLG_BEP written back and carried |
 | calmprobe40 | 40 | 30 s | 1 | 3 | ust = 0 on a calm lowest level (WRF's 0/0, the declared divergence), ust = 0 with wind, ust = 1e-3 calm |
 | idiff40 | 40 | 30 s | 3 | 12 | idiff = 1: TKE, lengths and exchange coefficients only |
+| negative80 | 80 | 6 s | 6 | 1 | the second isentropic-pblh0 column of a rural grid of 80 levels, cut out of its record: WRF's downward length goes below zero at step 3 (:606) and the root of the product is not a number |
 
 ## The declared divergence
 

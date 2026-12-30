@@ -5,6 +5,27 @@ import json
 import time
 
 
+def own_nest_frames(members):
+    """(grid, episode) of the nests each member holds for itself, by its frames' rows (mass_launcher.own_nest_grids)."""
+    return {(frame['grid_id'], frame['episode']) for member in members for frame in member.get('frames') or ()
+            if frame.get('own_nest')}
+
+
+def set_apart(frames, order, own):
+    """({key: rows} that every member has, [the other frames of storm-born nests]); any other missing frame is an error.
+
+    THE BREAKAGE THIS PREVENTS (29 Dec 2026): one member's storm-born nest failed a finished set, its outer grid too."""
+    whole = {key: rows for key, rows in frames.items() if set(rows) == set(order)}
+    if not whole or any(key[:2] not in own for key in frames.keys() - whole.keys()):
+        raise ValueError('whole-set products need every requested member at every common valid time')
+    return whole, [_apart(key, f'{len(frames[key])} of {len(order)} members had this nest at this time')
+                   for key in sorted(frames.keys() - whole.keys())]
+
+
+def _apart(key, reason):
+    return {'grid_id': key[0], 'episode': key[1], 'valid_time': key[2], 'reason': reason}
+
+
 def reduce_set(root, receipt):
     import cupy as cp
     import numpy as np
@@ -53,8 +74,8 @@ def reduce_set(root, receipt):
     roster = family_roster(members) if has_families else None
     if roster:
         weights = cp.asarray([m['weight'] for m in roster['members']], dtype=cp.float64)
-    if not frames or any(set(rows) != set(order) for rows in frames.values()):
-        raise ValueError('whole-set products need every requested member at every common valid time')
+    own = own_nest_frames(members)
+    frames, apart = set_apart(frames, order, own)
     renderer = rustwx.find_ensemble_product_renderer()
     if renderer is None:
         raise RuntimeError('whole-set products require the public Rust ensemble renderer')
@@ -74,10 +95,13 @@ def reduce_set(root, receipt):
             started = time.perf_counter()
             arrays = list(readers.map(load, [rows[member] for member in order]))
             lat, lon = arrays[0]['latitude'], arrays[0]['longitude']
-            grids[(grid, episode)] = (lat, lon, valid)
             if any(not np.array_equal(a['latitude'], lat) or not np.array_equal(a['longitude'], lon)
                    for a in arrays):
-                raise ValueError('ensemble members have different product grids')
+                if (grid, episode) not in own:
+                    raise ValueError('ensemble members have different product grids')
+                apart.append(_apart((grid, episode, valid), 'the members hold this nest at different places'))
+                continue
+            grids[(grid, episode)] = (lat, lon, valid)
             # One field at a time bounds device memory independently of field
             # count. All N members remain in each probability denominator.
             requests, unavailable = default_product_requests(set.intersection(*(set(a) for a in arrays)), postage_stamp=False)
@@ -133,7 +157,10 @@ def reduce_set(root, receipt):
         'tracker': 'gpuwm.core.storm_tracking.locate_signal', 'members': order, 'fixes': tracks},
         indent=2, default=lambda value: value.item() if hasattr(value, 'item') else str(value))+'\n')
     plume_maps = []
+    parted = {(row['grid_id'], row['episode']) for row in apart}
     for (grid, episode), (lat, lon, valid) in grids.items():
+        if (grid, episode) in parted:  # its members' centroids are not all on this grid
+            continue
         ny, nx = lat.shape
         jj, ii = cp.ogrid[:ny, :nx]
         stack = cp.zeros((len(order), ny, nx), dtype=cp.float32)
@@ -162,6 +189,7 @@ def reduce_set(root, receipt):
             fields=('echo_centroid',), domain=f'd{grid:02d}', products=('prob', 'paintball'),
             source_label='Echo centroid, 2-cell radius')
         plume_maps.extend(str(path) for path in maps)
-    return {'frames': outputs, 'track_plume': str(track_path), 'track_plume_maps': plume_maps,
+    return {'frames': outputs, **({'unavailable': apart} if apart else {}),
+            'track_plume': str(track_path), 'track_plume_maps': plume_maps,
             'parallelism': {'reduction': 'GPU', 'diagnostic_read': f'{reader_count} host threads',
                             'render': f'Rust renderer processes, {reader_count} at once'}}

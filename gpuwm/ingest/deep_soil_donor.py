@@ -33,7 +33,6 @@ donor posts its newest cycle).  The receipt names the cycle and lead used.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import copy
@@ -54,6 +53,10 @@ DEEP_DONOR_KEY = "deep_donor"
 #: index remap knows which layers are the donor's and whose soil model they
 #: are on.  It never appears in a packaged composition.
 DONOR_LAYERS_KEY = "deep_donor_layers"
+#: The key a source's own contract carries when its donor could not be read
+#: and the two are on one soil model: its layers alone are only a part of that
+#: model's ladder, so the index remap cannot tell the model from their depths.
+SOURCE_MODEL_KEY = "source_soil_model"
 
 _DONOR_KEYS = {
     "about", "source_id", "soil_model", "licence", "layers", "transport",
@@ -175,10 +178,17 @@ def effective_soil_layer_contract(contract: Mapping[str, object]) -> dict:
 
 
 def primary_soil_layer_contract(contract: Mapping[str, object]) -> dict:
-    """The source's own contract, the donor dropped (the one-layer arm)."""
+    """The source's own contract, the donor dropped (the one-layer arm).
+
+    A source on its donor's soil model keeps that model's name, so its own
+    layers' water is still converted to the run's land model.  AIFS without
+    ECMWF's archive started RUC on HTESSEL's water as published.
+    """
 
     primary = copy.deepcopy(dict(contract))
-    primary.pop(DEEP_DONOR_KEY, None)
+    donor = primary.pop(DEEP_DONOR_KEY, None)
+    if donor is not None and donor.get("source_shares_soil_model"):
+        primary[SOURCE_MODEL_KEY] = donor["soil_model"]
     return primary
 
 
@@ -224,6 +234,9 @@ def donor_candidates(donor: Mapping[str, object], valid_time: datetime,
         lead = int((valid - cycle).total_seconds() // 3600)
         if lead <= int(donor["max_lead_hours"]):
             out.append((cycle, lead))
+    if not out:
+        raise ValueError(f"deep soil donor {donor['source_id']}: {valid:%Y-%m-%d %H}Z is {lead - step} h after its "
+                         f"newest cycle ({newest:%Y-%m-%d %H}Z), and it is read to {donor['max_lead_hours']} h")
     floor = donor["transport"].get("valid_from")
     if floor:
         start = _utc_naive(datetime.fromisoformat(str(floor).replace("Z", "+00:00")))
@@ -250,76 +263,40 @@ def _ecmwf_index(payload: bytes, size: int):
         for number, entry in enumerate(entries, 1))
 
 
-def _fetch(donor, cycle: datetime, lead: int, root: Path, *,
-           filename: str = "deep-soil.grib2") -> tuple[Path, dict]:
-    """The donor's declared records from its first archive that answers."""
-
-    urls = [donor["transport"]["url"], *donor["transport"].get("mirrors", ())]
-    errors = []
-    for url in urls:
-        try:
-            return _fetch_from(donor, str(url).format(cycle=cycle, lead=lead), cycle, lead, root,
-                               filename=filename)
-        except Exception as error:
-            if len(urls) == 1:
-                raise
-            errors.append(f"{type(error).__name__}: {error}")
-    raise RuntimeError("; ".join(errors))
-
-
-def _fetch_from(donor, url: str, cycle: datetime, lead: int, root: Path, *,
-                filename: str) -> tuple[Path, dict]:
-    """The donor's declared records at one cycle and lead, by index byte ranges.
+def _fetch(donor, cycle: datetime, lead: int, root: Path, *, filename: str = "deep-soil.grib2",
+           what: str = "deep soil", why: str = "the forcing publishes no soil that deep") -> tuple[Path, dict]:
+    """The donor's declared records at one cycle and lead, by index byte ranges, from the archives that have them.
 
     ``filename`` keeps two donors' record sets apart in one cache (the
     upper-air donor reads other records from the same GFS object)."""
 
+    from gpuwm import start_files
     from tools import download_hrrr_native_subset as transport
 
-    folder = root / str(donor["source_id"]) / f"{cycle:%Y%m%d%H}" / f"f{lead:03d}"
-    destination = folder / filename
-    if destination.is_file():
-        with destination.open("rb") as stream:
-            head = stream.read(4)
-            stream.seek(-4, os.SEEK_END)
-            tail = stream.read(4)
-        if head == b"GRIB" and tail == b"7777":
-            return destination, {"url": url, "cached": True}
-        destination.unlink()
-    folder.mkdir(parents=True, exist_ok=True)
-    headers = transport._head(url)
-    size = int(headers["content-length"])
-    suffix = str(donor["transport"]["index_suffix"])
+    spec = donor["transport"]
     # ECMWF names the index in place of the file's own .grib2; NOAA adds to it.
-    ecmwf = donor["transport"].get("index_format") == "ecmwf-json"
-    index_payload, _ = transport._request_bytes((url.removesuffix(".grib2") if ecmwf else url) + suffix)
-    parse = _ecmwf_index if ecmwf else transport._parse_index
-    rows = parse(index_payload, size)
-    wanted = {(str(variable), str(level)) for variable, level in donor["transport"]["records"]}
-    selected = tuple(i for i, row in enumerate(rows) if (row.variable, row.level) in wanted)
-    found = {(rows[i].variable, rows[i].level) for i in selected}
-    if found != wanted or len(selected) != len(wanted):
-        raise ValueError(f"deep soil donor {url}: the index lacks {sorted(wanted - found)} "
-                         f"or repeats a record ({len(selected)} rows for {len(wanted)})")
-    ranges = transport._coalesce(rows, selected, size)
-    staging = Path(tempfile.mkdtemp(prefix=".deep-soil-", dir=folder))
-    try:
-        parts = [staging / f"{i:03d}.part" for i in range(len(ranges))]
-        with ThreadPoolExecutor(max_workers=min(8, len(ranges))) as pool:
-            list(pool.map(lambda pair: transport._download_range(url, pair[0], pair[1], 5),
-                          zip(ranges, parts)))
-        assembled = staging / "assembled"
-        with assembled.open("wb") as output:
-            for part in parts:
-                output.write(part.read_bytes())
-        payload = assembled.read_bytes()
-        if payload[:4] != b"GRIB" or payload[-4:] != b"7777":
-            raise ValueError(f"deep soil donor {url}: the assembled ranges are not a GRIB2 stream")
-        os.replace(assembled, destination)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-    return destination, {"url": url, "cached": False, "records": len(selected),
-                         "bytes": destination.stat().st_size}
+    ecmwf = spec.get("index_format") == "ecmwf-json"
+    wanted = {(str(variable), str(level)) for variable, level in spec["records"]}
+
+    def select(rows):
+        selected = tuple(i for i, row in enumerate(rows) if (row.variable, row.level) in wanted)
+        found = {(rows[i].variable, rows[i].level) for i in selected}
+        if found != wanted or len(selected) != len(wanted):
+            raise ValueError(f"the index lacks {sorted(wanted - found)} "
+                             f"or repeats a record ({len(selected)} rows for {len(wanted)})")
+        return selected
+
+    file = start_files.StartFile(
+        kind=what.split()[-1], what=f"the {what} of {donor['source_id']} {cycle:%Y-%m-%d %H} UTC f{lead:03d}", why=why,
+        urls=tuple(str(url).format(cycle=cycle, lead=lead) for url in (spec["url"], *spec.get("mirrors", ()))),
+        path=root / str(donor["source_id"]) / f"{cycle:%Y%m%d%H}" / f"f{lead:03d}" / filename,
+        records=start_files.Records(
+            _ecmwf_index if ecmwf else transport._parse_index, select,
+            lambda url: (url.removesuffix(".grib2") if ecmwf else url) + str(spec["index_suffix"])))
+    if file.cached():
+        return file.path, {"url": file.urls[0], "cached": True}
+    path = start_files.fetch(file)
+    return path, {"url": file.urls[0], "cached": False, "records": len(wanted), "bytes": path.stat().st_size}
 
 
 def _selector_row(key: str, spec: Mapping[str, object]) -> dict:

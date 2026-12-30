@@ -245,11 +245,11 @@ pass the existing donor-grid, hierarchy, initialization, and export gates.
 
 ## Height-based model levels
 
-These keys are read by the mapped engine from a mapping JSON document.
-The descriptor authoring path (`rw-wps --author-mapping`) does not yet
-accept `interface_levels`, `half_level`, `height_from_interfaces`,
-`mass_fraction_rebase`, or `dependency_only`. Author these mappings directly
-as JSON and validate them with the mapped input-manifest authoring path.
+These keys are read by the mapped engine from a mapping JSON document. A
+descriptor compiled with `rw-wps --author-mapping` takes the same keys as a
+mapping. `gpuwm adapt` authors sources on a pressure coordinate only, so author
+a source on height-based model levels with `rw-wps --author-mapping`, or write
+its mapping directly.
 
 A GRIB source that publishes pressure on mass levels and heights on their
 interfaces uses `vertical.kind = "model_level"`, dimensionless `levels`, and

@@ -1,8 +1,6 @@
 """Whole-domain accounting for the native bulk smoke source on tiles."""
 from __future__ import annotations
 
-from contextlib import nullcontext
-
 from gpuwm.core.chem_context import LEDGER_BUCKETS
 from gpuwm.core.chem_state import LEDGER_TOTALS, ledger_attr
 
@@ -30,16 +28,18 @@ def accepts(cfg):
 #: adds the ranks into the domain's vectors).  Each was proved split against
 #: resident, float32 state and history word for word and the float64 ledger
 #: within 2e-12: smoke's by :mod:`tilestream.ranks_smoke_gate`, the dust set's
-#: by :mod:`tilestream.ranks_chem_gate`.  A process joins when a gate proves it.
+#: by :mod:`tilestream.ranks_chem_gate`, with a cumulus scheme too
+#: (``convection.grell``).  A process joins when a gate proves it.
 RANKED_PROCESSES = frozenset({
     "emission.fire", "plumerise.freitas", "wetdep.ls", "optics.gocart",
-    "mixing.vertmx",
+    "mixing.vertmx", "convection.grell",
     "emission.dust", "settling.gocart", "drydep.gocart", "coupling.thompson",
+    "emission.seasalt", "emission.inventory", "aging.gocart", "drydep.wesely",
 })
 
 
 def ranked_unqualified(cfg) -> tuple[str, ...]:
-    """The run's chemistry processes no rank gate has proved, sorted."""
+    """The run's chemistry processes that run neither over several cards nor in tiles, sorted."""
     from gpuwm.chem_table import load
     table = load(cfg)
     if table is None:
@@ -66,24 +66,29 @@ def configure_tile(state):
 
 
 def refresh_history(streamed):
-    """Rebuild output-only chemistry in bounded buffers after a disk restore.
+    """Rebuild output-only chemistry in bounded buffers: after a disk restore, and for a frame behind a nest's feedback.
 
     This copies authoritative operands and scatters only diagnostics. It
     integrates no atmospheric or fire step and changes no domain clock.
+    The buffers end with other windows than the last sweep left in them,
+    and the run is told so (:meth:`tilestream.driver.TiledRun.buffers_lent`).
     """
     import cupy as cp
     from tilestream import gather, driver
     from tilestream.global_inventory import global_keys
     from tilestream.sfire import configure_tile as configure_fire_tile
-    from gpuwm.core.chem_history import streaming_fields
+    from gpuwm.core.chem_history import made_at_the_frame, streaming_fields
+    from gpuwm.core.streaming import _carrier_key
     run = streamed.tiled_run
     run.drain()
     keys = global_keys(streamed.store)
-    output_keys = tuple(key for key in streamed.store if key.startswith('diag/chem/'))
+    # A row that is an array of the state is stored under the state's own key, not beside the diagnostics.
+    own = {_carrier_key(attr) for attr in made_at_the_frame(run.tiles[0])}
+    output_keys = tuple(key for key in streamed.store if key.startswith('diag/chem/') or key in own)
     ranked = bool(getattr(run, 'ranked', False))
     for rank, spec in enumerate(run.specs):
-        tile = run.tiles[rank if ranked else 0]
-        with cp.cuda.Device(run.devices[rank]) if ranked else nullcontext():
+        tile = run.tiles[rank if ranked else rank % len(run.tiles)]
+        with cp.cuda.Device(run.devices[rank]) if ranked else tile.p.device:
             configure_fire_tile(tile, spec)
             if streamed._geography is not None:
                 gather.gather_tile(streamed._geography, tile, spec, nz=run.cfg.nz,
@@ -95,6 +100,10 @@ def refresh_history(streamed):
                                 inventory_fn=streamed.inventory_fn, names=output_keys)
             cp.cuda.get_current_stream().synchronize()
     cp.cuda.get_current_stream().synchronize()
+    # The first window may have come up ahead of the next step, and a field may live on the card.
+    lent = getattr(run, "buffers_lent", None)
+    if lent is not None:
+        lent()
 
 
 class GlobalSmokeLedger:
@@ -187,6 +196,7 @@ class RankedSmokeLedger:
 
     def end(self):
         import cupy as cp
+        from tilestream.chem_windows import fold
         run = self.run
         for tile, dev, stream, buffer, event in zip(
                 run.tiles, run.devices, run.compute_streams, self.buffers, self.events):
@@ -197,19 +207,8 @@ class RankedSmokeLedger:
         with cp.cuda.Device(run.devices[0]), self.stream:
             for event in self.events:
                 self.stream.wait_event(event)
-            before = sum((view[self.names.index("initial")] for view in self.views))
-            after = sum((view[self.names.index("current")] for view in self.views))
-            # Check the persisted flag on the owner GPU each step. A checkpoint
-            # can replace these mapped vectors after this owner was constructed.
-            fresh = self.vectors["started"] == 0
-            for name in ("initial", "current"):
-                self.vectors[name][...] = cp.where(fresh, before, self.vectors[name])
-            self.vectors["started"][...] = 1
-            self.vectors["transport"][...] += before - self.vectors["current"]
-            for name in LEDGER_BUCKETS:
-                for view in self.views:
-                    self.vectors[name][...] += view[self.names.index(name)]
-            self.vectors["current"][...] = after
+            fold(self.vectors, self.views)
         # Domain vectors are mapped host storage, read by checkpoint/history.
         # This also fences reuse of the tiny per-rank delta buffers.
         self.stream.synchronize()
+

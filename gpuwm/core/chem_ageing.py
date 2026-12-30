@@ -160,8 +160,9 @@ def init(ctx):
 
 def step(ctx, dt, ktau):
     from gpuwm.core.chem_sulfur import chem_step_dt
+    from gpuwm.core.domain_step import domain_elapsed
 
-    run, dtstepc = chem_step_dt(ctx.cfg, ktau, dt)
+    run, dtstepc = chem_step_dt(ctx.cfg, ktau, dt, domain_elapsed(ctx.state))
     if not run:
         return
     chem = ctx.state.chem

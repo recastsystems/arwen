@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from gpuwm import forecast_supervisor as fs, go_cli, supervisor
+from gpuwm import clocks, forecast_supervisor as fs, go_cli, supervisor
 
 
 @pytest.fixture
@@ -199,6 +199,7 @@ def test_a_restart_s_first_step_is_preparation_not_integration(tmp_path, monkeyp
 def test_preparation_and_cold_step_have_no_default_deadline(tmp_path, monkeypatch):
     now = [0.]
     monkeypatch.setattr(fs.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(clocks, 'WATCH_GAP_SECONDS', float('inf'))     # one look stands for many here
     watch = _watch(tmp_path)
     assert watch.check(os.getpid()) is None
     now[0] = 7200.
@@ -222,7 +223,9 @@ def test_preparation_and_cold_step_have_no_default_deadline(tmp_path, monkeypatc
     assert 'integrating' in watch.check(os.getpid())
 
 
-def test_step_history_excludes_preparation(tmp_path):
+def test_step_history_excludes_preparation(tmp_path, monkeypatch):
+    now = [0.]
+    monkeypatch.setattr(fs.time, 'monotonic', lambda: now[0])
     watch = _watch(tmp_path)
     beat = supervisor.RuntimeHeartbeat(watch.path, run_id=watch.run_id,
                                       config_sha256=watch.digest, started_at_utc=watch.started_at)
@@ -234,8 +237,10 @@ def test_step_history_excludes_preparation(tmp_path):
     second = dataclasses.replace(first, status='integrating', outer_step=1,
                                  model_elapsed_seconds=60., updated_at_utc='2026-09-28T00:10:00+00:00')
     supervisor.write_heartbeat(watch.path, second)
+    now[0] += 60.
     assert watch.check(os.getpid()) is None
     assert watch.history.p99 == 0
+    now[0] += 2.
     supervisor.write_heartbeat(watch.path, dataclasses.replace(second, outer_step=2,
         model_elapsed_seconds=120., updated_at_utc='2026-09-28T00:10:02+00:00'))
     assert watch.check(os.getpid()) is None
@@ -458,9 +463,9 @@ def _attach_observations(tmp_path, monkeypatch):
     names = ("map_proj obs_truelat1 obs_truelat2 obs_stand_lon dx dy max_obs fdda_start "
              "fdda_end obs_twindo dt obs_ionf obs_parent_grid_ratio obs_levelidn").split()
     cfg = SimpleNamespace(**dict.fromkeys(names, 1), obs_nudge_opt=1, use_adaptive_time_step=False,
-                          obs_inputfile=str(tmp_path / "obs"), obs_domain_id=1)
+                          obs_inputfile=str(tmp_path / "obs"), obs_domain_id=1, nx=4, ny=4)
     field = np.zeros((4, 4), np.float32)
-    forecast.attach(SimpleNamespace(p=np.zeros((2, 4, 4))), cfg, None,
+    forecast.attach(SimpleNamespace(p=np.zeros((2, 4, 4)), elapsed_seconds=0.0), cfg, None,
                     start_time=datetime(2026, 1, 1), latitude=field, longitude=field)
 
 

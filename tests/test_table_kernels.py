@@ -6,6 +6,7 @@ Fortran and integrated a 675 MB table on the user's processor for up to three qu
 from __future__ import annotations
 
 import hashlib
+import re
 import struct
 
 import pytest
@@ -13,7 +14,7 @@ import pytest
 from gpuwm import table_kernels
 from gpuwm import thompson_density_tables as hail
 from gpuwm import thompson_fork_assets as fork
-from gpuwm.core.thompson_contract import TableAsset, TableRecord
+from gpuwm.core.thompson_contract import CARD_TABLE_ASSETS, TableAsset, TableRecord
 
 
 def _card():
@@ -26,7 +27,8 @@ def _card():
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("name, assets", [("wrf_39_noaa", fork.FORK_TABLE_ASSETS),
+@pytest.mark.parametrize("name, assets", [("wrf_461", CARD_TABLE_ASSETS),
+                                          ("wrf_39_noaa", fork.FORK_TABLE_ASSETS),
                                           ("wrf_461_hail", hail.HAIL_TABLE_ASSETS)])
 def test_the_card_writes_the_pinned_bytes(tmp_path, name, assets):
     _card()
@@ -38,6 +40,50 @@ def test_the_card_writes_the_pinned_bytes(tmp_path, name, assets):
     for asset in assets:
         with (tmp_path / asset.filename).open("rb") as stream:
             assert hashlib.file_digest(stream, "sha256").hexdigest() == asset.sha256, asset.filename
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("axis", sorted(table_kernels.SNOW_MOMENT_SETS))
+def test_the_card_makes_the_known_rain_snow_table(axis, monkeypatch):
+    """rain_snow refuses other words itself; nothing kept from an earlier start may answer for the card."""
+    _card()
+    monkeypatch.setattr(table_kernels, "_kept_rain_snow", lambda digest, shape: None)
+    monkeypatch.setattr(table_kernels, "_keep_rain_snow", lambda digest, host: None)
+    assert len(table_kernels.rain_snow(axis)) == 12
+
+
+#: A 64-bit whole-number sum with a constant, as the compiler's PTX writes it.
+_CONSTANT_SUM = re.compile(r"\b(?:add|sub)\.[su]64\s+%rd\d+, %rd\d+, (-?\d+);")
+
+
+def _sums_on_the_upper_half(ptx: str) -> list[str]:
+    """The constants added to a 64-bit number that change its upper half alone: a double's exponent, not an address."""
+    return [hex(int(value) % 2**64) for value in _CONSTANT_SUM.findall(ptx)
+            if int(value) and int(value) & 0xffffffff == 0]
+
+
+@pytest.mark.parametrize("switch", [switch for switch, _axis, _densities in table_kernels.SETS.values()])
+def test_no_double_is_taken_apart_with_a_64_bit_sum(switch):
+    """THE BREAKAGE THIS PREVENTS (CUDA 12 installs on RTX 50 cards): NVRTC 12.9.86 and 12.8.93 made two of the 64-bit
+    subtractions of gl_pow and gl_log floating-point additions of the same bits.  qr_acr_qg came out as zeros and wrong
+    signs, failed its pin, and a first forecast downloaded 315 to 330 MiB.
+
+    Which of the inlined copies the compiler gets wrong cannot be told from the text, so none may be left.  Read in the
+    PTX and not in the text: ((high - c) << 32 | low) is folded back into the 64-bit sum.  No card is needed."""
+    pytest.importorskip("cupy.cuda.compiler")
+    from cupy.cuda import nvrtc
+    from gpuwm.nvrtc_cache_key import compile_program
+    assert _sums_on_the_upper_half("\tadd.s64 \t%rd347, %rd346, -4604531861337669632;\n") == ["0xc0196aab00000000"]
+    try:
+        nvrtc.getVersion()
+    except Exception as error:  # noqa: BLE001 - a machine without NVRTC
+        pytest.skip(f"no NVRTC here: {error}")
+    for arch in ("compute_80", "compute_120"):
+        ptx = compile_program(table_kernels.source(), [*table_kernels.OPTIONS, f"-D{switch}=1", f"-arch={arch}"],
+                              name="tables.cu")
+        ptx = ptx if isinstance(ptx, str) else ptx.decode("latin1")
+        assert "tt_constants" in ptx
+        assert _sums_on_the_upper_half(ptx) == [], arch
 
 
 def test_the_kernels_compile_for_a_card():

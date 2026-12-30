@@ -169,6 +169,8 @@ def arm_from_environment(environ=None, *, poll: float = WATCHDOG_POLL_SECONDS,
             os._exit(_EXIT_ON_TERM)
         return None
     _bind_death_signal()
+    from gpuwm.signal_report import keep_stops
+    keep_stops()
     # The launcher may have died between the check above and the prctl,
     # in which case the kernel will never send the signal.
     if os.getppid() != parent:

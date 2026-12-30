@@ -78,7 +78,9 @@ def tables(root, device):
     for name in ("qr_acr_qsV2.dat", "freezeH2O.dat"):
         data.update(read_sequential_records(Path(root) / name, GENERATED_TABLE_FILES[name], byteorder="big"))
     data.update(read_sequential_records(auxiliary_path(), AUXILIARY_TABLE_RECORDS[:5]))
-    owner = {name: cp.asarray(data[name], dtype=cp.float64, order="F") for name in TABLE_ARGUMENTS}
+    from gpuwm.core.kept_on_card import for_the_run
+    with for_the_run():
+        owner = {name: cp.asarray(data[name], dtype=cp.float64, order="F") for name in TABLE_ARGUMENTS}
     cp.cuda.get_current_stream().synchronize()
     return owner
 
@@ -91,8 +93,6 @@ def apply_generated(state, cfg, dt, *, refl_10cm_due=False):
     from gpuwm.core.thompson_aerosol_state import launch_aerosol_exner
 
     nz, ny, nx = state.p.shape
-    if nz > 256:
-        raise ValueError("generated Thompson column capacity is 256 levels; a larger column would overwrite private working arrays")
     table_identity(cfg)
     root = table_root(cfg)
     owner = tables(str(root), cp.cuda.Device().id)
@@ -136,7 +136,7 @@ def apply_generated(state, cfg, dt, *, refl_10cm_due=False):
               else get_kernel_int_defines("thompson_column","thompson_column_step",
                                           column_workspace.unit_defines("thompson_column", nz)))
     if column_workspace.uses_workspace(nz):
-        # Deeper than 256 levels: the column arrays live in a device
+        # Deeper than 64 levels: the column arrays live in a device
         # workspace, launched in chunks (gpuwm.core.column_workspace).
         column_workspace.launch(kernel, "thompson_column", nz, ny*nx, args)
     else:

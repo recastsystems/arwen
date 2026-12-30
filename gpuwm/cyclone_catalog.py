@@ -26,6 +26,8 @@ import time
 from urllib.request import urlopen
 from urllib.error import HTTPError
 
+from gpuwm.fetch_guard import whole
+
 
 def _read(url, cache):
     cache.mkdir(parents=True, exist_ok=True)
@@ -33,6 +35,8 @@ def _read(url, cache):
     if not path.is_file() or time.time() - path.stat().st_mtime > 3600:
         with urlopen(url, timeout=30) as response:
             raw = response.read(8 << 20)
+            if len(raw) < 8 << 20:
+                whole(response)
         if len(raw) >= 8 << 20:
             raise ValueError(f"cyclone catalogue exceeds 8MiB: {url}")
         temporary = path.with_suffix(f'.{os.getpid()}.new')

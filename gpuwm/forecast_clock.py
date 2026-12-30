@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 import time
+from gpuwm.config_authority import read_config_tables
 
 #: The pace is read over the last few minutes, so a slow first step (a cold
 #: run compiles its kernels there) and an earlier output hour do not set it.
@@ -90,11 +91,8 @@ class ForecastClock:
 def config_run_seconds(path) -> float | None:
     """``[experiment] run_seconds`` of a config, or ``None`` when unread."""
 
-    import tomllib
-
     try:
-        with open(path, "rb") as stream:
-            value = tomllib.load(stream)["experiment"]["run_seconds"]
+        value = read_config_tables(path)["experiment"]["run_seconds"]
         return float(value)
     except (OSError, KeyError, TypeError, ValueError):
         return None

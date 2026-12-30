@@ -97,6 +97,7 @@ from gpuwm.core.mynn_pbl import (
 )
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
 # touches no card, so CuPy is needed only where the card is used.
+from gpuwm.core.settled import by_card
 from gpuwm.core.state import DTYPE, cp
 
 
@@ -1040,7 +1041,7 @@ def mynn_predict_default_cuda(
             scalars["delt"], columns["qke"], columns["qsq"],
             result.qke, result.tsq, result.qsq, result.cov,
             *vectors.values(), np.int32(nz), np.int32(ncol),
-            *((_publish.plume_top,) if _publish else ()),
+            *((_publish.plume_top, np.int32(_publish.pitch)) if _publish else ()),
         ),
     )
     return result
@@ -1224,16 +1225,18 @@ MYNN_FILL_HEAT_ONCE_FUNCS = frozenset({"mynn_tendencies_columns"})
 MYNN_FILL_HEAT_ONCE_VERSIONS = ("wrf_461", "gsd_41")
 
 
-def mynn_pbl_defines(bl_mynn_version: str) -> tuple:
+def mynn_pbl_defines(bl_mynn_version: str, fused: bool | None = None) -> tuple:
     """What every kernel of this version's ``mynn_pbl`` unit is compiled with in this run, before the corrections of
     single kernels: read by the launcher below and by the pre-warm (gpuwm.kernel_prewarm), which compiled other texts
-    than the forecast loads while it named them itself."""
+    than the forecast loads while it named them itself.
+
+    ``fused`` says which bodies the caller's work rows are for; None asks what the run settled on."""
     from gpuwm.core import regional_speed
     defines = () if bl_mynn_version == "wrf_461" else (("MYNN_GSD41", 1),)
     if regional_speed.fast_libm_enabled():
         # GPUWM_REGIONAL_FAST_LIBM (3.0.12): kernels/fast/mynn_pbl.cu.diff's binary32 forms.
         defines = defines + (("MYNN_FAST_MATH", 1),)
-        if bl_mynn_version == "gsd_41" and arwen_plus.on("ARWEN_PLUS_MYNN"):
+        if bl_mynn_version == "gsd_41" and (arwen_plus.on("ARWEN_PLUS_MYNN") if fused is None else fused):
             # gpuwm.core.arwen_plus_mynn's bodies.
             defines = defines + (("ARWEN_PLUS_MYNN", 1),)
     return defines
@@ -1244,8 +1247,12 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
                     mynn_boulac_down_sign: bool = False,
                     mynn_column_mass: bool = False,
                     mynn_fill_heat_once: bool = False,
-                    _output_pitch: int = 0):
+                    _output_pitch: int = 0, fused: bool | None = None):
     """The ``mynn_pbl.cu`` kernel ``func`` compiled for one MYNN generation.
+
+    ``fused``: the launcher that has already chosen its work rows hands its choice over, so that the kernel and the rows
+    come from one answer. The fused plumes march in registers and take one word where the ordinary ones write 80 rows a
+    column; None asks what the run settled on.
 
     ``mynn_fixes_v61`` (RunConfig.mynn_fixes_v61) loads the kernels the
     upstream MYNN v6.1 fixes edit from the ``mynn_pbl_v61`` unit
@@ -1278,13 +1285,13 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
             raise ValueError("mynn_fill_heat_once is compiled into the wrf_461 "
                              f"and gsd_41 tendency kernel only, not {bl_mynn_version!r}")
         extra = MYNN_FILL_HEAT_ONCE_DEFINE
-    # Only the warm wrapper supplies pitched destinations. Carry the
-    # pitch in the integer module key. The pitched turbulence kernel
+    # Only the warm wrapper supplies pitched destinations. The stride
+    # travels with each launch. The pitched turbulence kernel
     # also takes the flag words initialized by its warm prep kernel.
     # In this specialization DMP writes the upward-flux predicate, and
     # prediction and tendencies additionally receive the plume tops.
     if _output_pitch:
-        extra += (("MYNN_OUTPUT_PITCH", _output_pitch),)
+        extra += (("MYNN_PITCHED", 1),)
     if mynn_fixes_v61:
         if bl_mynn_version != "wrf_461":
             raise ValueError("mynn_fixes_v61 edits the wrf_461 unit; "
@@ -1296,7 +1303,7 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
             if v61:
                 return get_kernel_int_defines("mynn_pbl_v61", func, v61, shape)
             return get_kernel("mynn_pbl_v61", func, shape)
-    defines = mynn_pbl_defines(bl_mynn_version)
+    defines = mynn_pbl_defines(bl_mynn_version, fused)
     if mynn_boulac_down_sign and func in MYNN_BOULAC_DOWN_SIGN_FUNCS:
         if bl_mynn_version not in MYNN_BOULAC_DOWN_SIGN_VERSIONS:
             raise ValueError("mynn_boulac_down_sign is compiled into the "
@@ -1314,6 +1321,11 @@ def mynn_pbl_kernel(func: str, bl_mynn_version: str = "wrf_461", shape=(),
     if not defines:
         return get_kernel("mynn_pbl", func, shape)
     return get_kernel_int_defines("mynn_pbl", func, defines, shape)
+
+
+# An assignment and not a decorator: a guard of the loader's routing executes this function's text on its own.
+mynn_pbl_kernel = by_card(rests_on=lambda: (
+    get_kernel, get_kernel_int_defines, arwen_plus.on("ARWEN_PLUS_MYNN")))(mynn_pbl_kernel)
 
 
 _TENDENCIES_SOLVED = (
@@ -1425,7 +1437,7 @@ def _tendency_launch(
                 "cpw", "dpw", "sqv2", "sqc2", "sqi2", "sqs2",
             )),
             DTYPE(onoff), np.int32(nz), np.int32(ncol), *gsd41_args,
-            *((_publish.plume_top,) if _publish else ()),
+            *((_publish.plume_top, np.int32(_publish.pitch)) if _publish else ()),
         ),
     )
     return result
@@ -1899,7 +1911,8 @@ def mynn_dmp_mf_cuda(
         kernel = mynn_pbl_kernel(
             "mynn_dmp_mf_columns", bl_mynn_version, (nz, 1, ncol),
             mynn_column_mass=mynn_column_mass,
-            **({"_output_pitch": _flux_pitch} if _flux_pitch else {}))
+            **({"_output_pitch": _flux_pitch} if _flux_pitch else {}),
+            **({} if bl_mynn_version == "wrf_461" else {"fused": registers}))
         gsd41_args = () if bl_mynn_version == "wrf_461" else (
             _pair_array(values["sgm"], (ncol, nz), "sgm"),
             *(export_sink[name] for name in ("mf_at_base", "kbot_shallow", "nupdraft")),)
@@ -2620,7 +2633,7 @@ def mynn_bl_driver_cuda(
     mynn_pbl_kernel("mynn_driver_diss_heat_columns", bl_mynn_version, **pitch)(
         heat_grid, (_TPB,),
         (turbulence.el, predicted.qke, layers["p"], diss_heat,
-         np.int32(nz), np.int32(ncol)),
+         np.int32(nz), np.int32(ncol), *((np.int32(_publish.pitch),) if _publish else ())),
     )
 
     # ---- module_bl_mynn.F:1237-1275 tendencies ---------------------------
@@ -2688,7 +2701,7 @@ def mynn_bl_driver_cuda(
     mynn_pbl_kernel("mynn_driver_exchange_columns", "wrf_461", **pitch)(
         ((count + _TPB - 1) // _TPB,), (_TPB,),
         (layers["dz"], turbulence.dfm, turbulence.dfh, exch_m, exch_h,
-         np.int32(nz), np.int32(count)),
+         np.int32(nz), np.int32(count), *((np.int32(_publish.pitch),) if _publish else ())),
     )
 
     if bl_mynn_version == "gsd_41" and not w30:

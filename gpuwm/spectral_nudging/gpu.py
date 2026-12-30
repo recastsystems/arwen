@@ -6,6 +6,7 @@ word at an already-required output/forcing synchronization. This is an operator,
 not a whole-model dispatcher or a forecast-qualified scheme.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 from pathlib import Path
 
@@ -14,6 +15,20 @@ import numpy as np
 from cupyx.scipy.fft import get_fft_plan
 
 from .config import NudgingConfig
+
+
+@lru_cache(maxsize=1)
+def zero_outside():
+    """``f(keep, value)``: 0 in ``value`` where ``keep`` is 0."""
+    return cp.ElementwiseKernel("float32 keep", "float32 value", "if (keep == 0.f) value = 0.f;",
+                                "gpuwm_nudging_zero_outside")
+
+
+@lru_cache(maxsize=1)
+def beyond_reach():
+    """``f(keep, pblh)``: a boundary layer without a top where ``keep`` is 0, so that nothing is drawn there."""
+    return cp.ElementwiseKernel("float32 keep", "float32 pblh", "if (keep == 0.f) pblh = __int_as_float(0x7f800000);",
+                                "gpuwm_nudging_beyond_reach")
 
 
 @dataclass(frozen=True)
@@ -30,20 +45,25 @@ class FieldBinding:
 class SpectralNudger:
     def __init__(self, config: NudgingConfig, bindings, *, elapsed_seconds,
                  dt_seconds, interval_start, interval_end,
-                 record_before=None, record_after=None, live=False):
+                 record_before=None, record_after=None, live=False, keep=None, given=False):
         if not config.enabled:
             raise ValueError("use build_nudger for the allocation-free off path")
         if set(bindings) - {"u", "v", "temperature", "geopotential", "qv"}:
             raise ValueError("bind the requested wind, temperature, geopotential or water vapor fields")
         self.config = config
+        #: A window of a domain in tiles: ``{field: plane}``, 0 in the domain's protected strip.
+        self.keep = keep
+        #: The waves of the whole domain's difference stand in ``analysis_start`` already.
+        self.given = given
         #: The adaptive time step: the host writes every step's clock (:meth:`launch_step`).
         self.live, self._last_dt = live, None
         self.bindings = dict(bindings)
         self._validate_clock(elapsed_seconds, dt_seconds, interval_start, interval_end)
         self.device = cp.cuda.runtime.getDevice()
         for name, binding in self.bindings.items():
-            config.validate_grid(binding.values.shape)
             shape = binding.values.shape
+            if keep is None:
+                config.validate_grid(shape)
             for field in ("values", "analysis_start", "analysis_end", "height_agl_m", "pbl_height_m"):
                 array = getattr(binding, field)
                 expected = shape[-2:] if field == "pbl_height_m" else shape
@@ -100,7 +120,7 @@ class SpectralNudger:
             self.held = {name: (b.held_tendency if b.held_tendency is not None else
                                cp.zeros_like(b.values)) for name, b in self.bindings.items()}
             self.plans = ({name: get_fft_plan(work, axes=(-2, -1), value_type="C2C")
-                          for name, work in self.fft_work.items()} if config.mode == "spectral" else {})
+                          for name, work in self.fft_work.items()} if config.mode == "spectral" and not given else {})
             for name in self.plans:
                 work = self.fft_work[name]
                 with self.plans[name]:
@@ -157,26 +177,22 @@ class SpectralNudger:
             grid, block = ((n + 255) // 256,), (256,)
             ints = tuple(np.int32(v) for v in (n, nx, ny))
             work = self.fft_work[name]
-            self.kernels["difference"](grid, block, (
-                binding.values, binding.analysis_start, binding.analysis_end,
-                work, self.clock, self.error, ints[0], wrf, cadence, end, ramp,
-                np.int32(cfg.mode == "grid")))
-            if cfg.mode == "spectral":
-                with self.plans[name]:
-                    spectrum = cp.fft.fft2(work, axes=(-2, -1))
-                self.kernels["truncate_modes"](grid, block, (
-                    spectrum, *ints, np.int32(cfg.cutoff_x), np.int32(cfg.cutoff_y)))
-                with self.plans[name]:
-                    filtered = cp.fft.ifft2(spectrum, axes=(-2, -1))
-            else:
+            if self.given:
+                work[...] = binding.analysis_start
                 filtered = work
+            else:
+                filtered = drawn_to(self.kernels, cfg, binding.values, binding.analysis_start,
+                                    binding.analysis_end, work, self.clock, self.error, cadence,
+                                    self.plans.get(name))
             self.kernels["relax"](grid, block, (
                 binding.values, filtered, binding.height_agl_m, binding.pbl_height_m,
-                self.clock, *ints, np.int32(cfg.boundary_cells),
+                self.clock, *ints, np.int32(0 if self.keep is not None else cfg.boundary_cells),
                 np.float32(cfg.minimum_height_m), np.float32(cfg.ramp_depth_m),
                 np.float32(1.0 / cfg.coefficient(name)),
                 binding.vertical_weight if binding.vertical_weight is not None else binding.height_agl_m,
                 self.held[name], wrf, cadence, np.int32(cfg.fgdtzero), end, ramp))
+            if self.keep is not None and binding.held_tendency is not None:
+                zero_outside()(self.keep[name], self.held[name])
             self.kernels["stamp"]((1,), (1,), (self.stage_times_ns, self.stage_sums_ns, np.int32(2*stage+1)))
         self.kernels["tick"]((1,), (1,), (self.clock, self.error, self.stage_count))
 
@@ -223,3 +239,25 @@ class SpectralNudger:
             self.bindings[name].analysis_start[...] = a
             self.bindings[name].analysis_end[...] = b
         self.clock[:4] = cp.asarray(np.asarray([elapsed_seconds, dt_seconds, interval_start, interval_end], np.float64))
+
+
+def drawn_to(kernels, cfg, values, start, end, work, clock, error, cadence, plan):
+    """The analysis of this time less ``values``; in the spectral mode its long waves alone.
+
+    Any number of levels at once gives the words all of them together give."""
+    ny, nx = values.shape[-2:]
+    n = values.size
+    grid, block = ((n + 255) // 256,), (256,)
+    ints = tuple(np.int32(v) for v in (n, nx, ny))
+    stop = np.float64(-1 if cfg.gfdda_end_h is None else cfg.gfdda_end_h * 3600.)
+    ramp = np.float64(cfg.dtramp_min * 60. if cfg.if_ramping else 0.)
+    kernels["difference"](grid, block, (
+        values, start, end, work, clock, error, ints[0], np.int32(cfg.convention == "wrf"), cadence, stop, ramp,
+        np.int32(cfg.mode == "grid")))
+    if cfg.mode != "spectral":
+        return work
+    with plan:
+        spectrum = cp.fft.fft2(work, axes=(-2, -1))
+    kernels["truncate_modes"](grid, block, (spectrum, *ints, np.int32(cfg.cutoff_x), np.int32(cfg.cutoff_y)))
+    with plan:
+        return cp.fft.ifft2(spectrum, axes=(-2, -1))

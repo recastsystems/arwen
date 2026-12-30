@@ -37,7 +37,7 @@ def errob(p):
  rio,rjo,rko=[cp.asarray(r.a(nc)) for _ in range(3)];obs=cp.asarray(r.a(nv*nc));r.end()
  err=cp.zeros(nc*ne,dtype='f4');up=cp.zeros(xy,dtype='f4');vp=cp.zeros_like(up);gg=record(g,['<i4']*18)
  module.get_function('fddaobs_ratios')(((nx+15)//16,(ny+15)//16),(16,16),(ratios[0],ratios[1],up,vp,gg))
- module.get_function('fddaobs_errob')(((int(nc)+127)//128,),(128,),(*arrays,up,vp,ratios[2],kp,rio,rjo,rko,obs,err,np.int32(nc),np.int32(nv),np.int32(ne),wind,temp,mois,t0,rcp,gg,np.uint64(0)))
+ module.get_function('fddaobs_errob')(((int(nc)+127)//128,),(128,),(*arrays,up,vp,ratios[2],kp,rio,rjo,rko,obs,err,np.int32(nc),np.int32(nv),np.int32(ne),wind,temp,mois,t0,rcp,gg,np.uint64(0),*(np.int32(n) for n in (1,1<<30,1,1<<30))))
  o=Reader(p.with_name(p.name.replace('-in.bin','-out.bin')))
  res=[diff(p.stem+':'+name,o.a(n),a.get()) for name,n,a in [('rko',nc,rko),('varobs',nv*nc,obs),('errf',ne*nc,err)]];o.end()
  return res

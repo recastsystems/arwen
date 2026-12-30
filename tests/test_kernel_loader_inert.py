@@ -238,6 +238,7 @@ _EXPECTED_HEADERS = {
               "uwpbl_vdiff.cuh", "uwpbl_zisocl.cuh", "uwpbl_caleddy.cuh",
               "uwpbl_eddy.cuh", "uwpbl_driver.cuh"),
     "real_init_math": ("real_init_common.cuh", "portable_libm64.cuh"),
+    "nest_base": ("real_init_common.cuh", "portable_libm64.cuh"),
     # The GFS nonlocal PBL: a new module, so no existing unit moves.
     "gfs_pbl": ("glibc_flt32.cuh", "glibc_flt64.cuh",
                 "../../data/gfs_pbl/gfs_pbl_constants.cuh"),

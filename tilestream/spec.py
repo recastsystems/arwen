@@ -102,7 +102,9 @@ it.  Sliding keeps the uniform shape and keeps every gathered cell real; the
 price is that the interior is off-centre in edge tiles (``halo_left`` /
 ``halo_right`` report the actual margins, and the margin on a domain-edge side
 is smaller than ``halo`` because the domain boundary is right there).  It
-requires ``tile_nx + 2*halo <= nx`` and raises otherwise.  A caller must still
+requires ``tile_nx + 2*halo <= nx`` and raises otherwise, except that a tile as
+wide as the domain has no neighbour there and its window is the domain's own
+width (:func:`window_width`).  A caller must still
 decide what boundary condition an edge tile is stepped with; this module does
 not know and does not pretend to.
 
@@ -142,6 +144,7 @@ With ``periodic_y=True`` the same case is bit-exact at N = 1, 3 and 8.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable, Sequence
 
 #: The horizontal variants, and their staggering as ``(extra_y, extra_x)``
@@ -159,8 +162,8 @@ VARIANT_STAGGER: dict[str, tuple[int, int]] = {
 VARIANTS: tuple[str, ...] = ("mass", "u", "v", "w")
 
 #: Default per-step horizontal dependency radius, in mass cells.  Correct for
-#: ``time_step_sound=4`` ONLY; use ``tilestream.harness.halo_radius(cfg)``
-#: (``10 + 3*ns//2``) whenever a config is in hand.
+#: ``time_step_sound=4`` with an unlimited transport ONLY; use
+#: ``tilestream.harness.halo_radius(cfg)`` whenever a config is in hand.
 DEFAULT_HALO = 16
 
 
@@ -531,6 +534,16 @@ class TileSpec:
 # planning
 # ---------------------------------------------------------------------------
 
+def window_width(n: int, tile_n: int, halo: int, periodic: bool) -> int:
+    """The compute window of tiles of ``tile_n`` cells along one axis of ``n``: the tile and ``halo`` cells on each side.
+
+    A tile as wide as a domain that does not wrap around reads no neighbour's
+    cell, so its window is the domain's own width.  THE BREAKAGE: such a tile
+    was refused with "tile+2*halo = 100 exceeds ny = 64".
+    """
+    return int(n) if not periodic and int(tile_n) >= int(n) else int(tile_n) + 2 * int(halo)
+
+
 def balanced_window(n: int, tiles: int, halo: int) -> int:
     """Uniform compute span after assigning the outer margins to edge tiles."""
     return -(-(n - 2 * halo) // tiles) + 2 * halo
@@ -539,6 +552,8 @@ def balanced_window(n: int, tiles: int, halo: int) -> int:
 def _balanced_axis(n, tiles, halo, index):
     # Split only [halo,n-halo), then give each edge tile the rest of
     # its physical edge. No internal seam loses a single halo cell.
+    if tiles == 1:
+        return 0, n, 0, n
     inner = n - 2 * halo
     if inner < tiles:
         raise ValueError("insufficient interior to balance this axis")
@@ -550,12 +565,35 @@ def _balanced_axis(n, tiles, halo, index):
             min(start, n - width), width)
 
 
+def _aligned_cuts(n, tiles, halo):
+    """Round internal mass-cell cuts, preserving the count and edge halo.
+
+    The end tiles still own the physical boundary band. Never round a cut
+    across a margin or make an empty window. Tiny plans keep the old split.
+    """
+    inner = n - 2 * halo
+    if tiles <= 1 or inner < 32 * tiles:
+        return None
+    return (0, *(16 * ((halo * tiles + i * inner + 8 * tiles) // (16 * tiles))
+                 for i in range(1, tiles)), n)
+
+
+def aligned_window_x(n: int, tiles: int, halo: int) -> int:
+    """Maximum clamped compute width, including each internal halo."""
+    cuts = _aligned_cuts(n, tiles, halo)
+    if cuts is None:
+        return balanced_window(n, tiles, halo)
+    return max(b - a + (halo if a else 0) + (halo if b < n else 0)
+               for a, b in zip(cuts, cuts[1:]))
+
+
 def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
                halo: int = DEFAULT_HALO,
                periodic: bool = True, *,
                periodic_x: bool | None = None,
                periodic_y: bool | None = None,
-               balance_edges: bool = False) -> list[TileSpec]:
+               balance_edges: bool = False,
+               align_writeback: bool = False) -> list[TileSpec]:
     """Cover an ``ny x nx`` mass grid with tiles of interior ``tile_ny x tile_nx``.
 
     Returns row-major order (``ty`` outer, ``tx`` inner).  Every returned tile
@@ -592,9 +630,13 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
     if halo < 0:
         raise ValueError(f"halo must be >= 0, got {halo}")
 
-    cnx, cny = tile_nx + 2 * halo, tile_ny + 2 * halo
+    cnx, cny = window_width(nx, tile_nx, halo, px), window_width(ny, tile_ny, halo, py)
+    cuts = None
     if balance_edges:
-        cnx = balanced_window(nx, -(-nx // tile_nx), halo)
+        count = -(-nx // tile_nx)
+        if align_writeback:
+            cuts = _aligned_cuts(nx, count, halo)
+        cnx = (aligned_window_x if align_writeback else balanced_window)(nx, count, halo)
         cny = balanced_window(ny, -(-ny // tile_ny), halo)
     for axis, wide, span, flag in (("x", cnx, nx, px), ("y", cny, ny, py)):
         if not flag and wide > span:
@@ -620,7 +662,10 @@ def plan_tiles(nx: int, ny: int, tile_nx: int, tile_ny: int,
             i0 = tx * tile_nx
             i1 = min(i0 + tile_nx, nx)
             ci0 = i0 - halo if px else min(max(i0 - halo, 0), nx - cnx)
-            if balance_edges:
+            if cuts is not None:
+                i0, i1 = cuts[tx:tx + 2]
+                ci0 = min(max(i0 - halo, 0), nx - cnx)
+            elif balance_edges:
                 i0, i1, ci0, cnx = _balanced_axis(nx, n_tx, halo, tx)
             specs.append(TileSpec(
                 ty=ty, tx=tx, nx=nx, ny=ny,
@@ -653,6 +698,7 @@ def redundancy(nx: int, ny: int, tile_nx: int, tile_ny: int,
             / float(nx * ny))
 
 
+@lru_cache(maxsize=8192)
 def edge_band_unowned(n: int, tile_n: int, halo: int, band: int) -> bool:
     """Whether some tile's interior, widened by its halo, reaches within
     ``band`` cells of a domain edge that tile's compute window does not
@@ -760,3 +806,53 @@ __all__ = [
     "coverage_counts", "full_shape", "plan_efficiency",
     "plan_tiles", "stagger", "tile_shape", "validate_plan",
 ]
+
+
+def _forced(cfg) -> bool:
+    """``dycore._boundary_forced``: specified or nested forces BOTH axes."""
+    return (bool(getattr(cfg, "specified", False))
+            or bool(getattr(cfg, "nested", False)))
+
+
+def edge_band(cfg) -> int:
+    """Cells from each forced edge that only an edge-owning tile's interior
+    and halo may reach.
+
+    The relaxation frame's width (``lateral_bc._launch_state_relaxation``),
+    for a boundary-forced config; 0 otherwise.  See
+    :func:`tilestream.spec.edge_band_unowned` for what a plan that breaks
+    it would do.
+    """
+    if not _forced(cfg):
+        return 0
+    return max(int(getattr(cfg, "spec_zone", 1)),
+               int(getattr(cfg, "relax_zone", 4)))
+
+
+def is_periodic_x(cfg) -> bool:
+    """``not dycore._boundary_x(cfg)`` -- does the model wrap in x?
+
+    This is the flag ``spec.plan_tiles`` must be given for the x axis, and it
+    is a transcription of the dycore's own predicate rather than a guess: the
+    advection launchers, ``slow_pgf``, ``stage_fluxes`` and the small-step uv
+    kernels all take ``_boundary_x(cfg) = open_x or specified or nested`` and
+    clamp when it is set, wrap when it is not.
+    """
+    return not (bool(getattr(cfg, "open_x", False)) or _forced(cfg))
+
+
+def is_periodic_y(cfg) -> bool:
+    """``not dycore._boundary_y(cfg)`` -- does the model wrap in y?"""
+    return not (bool(getattr(cfg, "open_y", False)) or _forced(cfg))
+
+
+def align_host_rows(cfg, options):
+    """Only the clamped host ring can change its physical seams."""
+    from gpuwm.core import regional_speed
+    from gpuwm.wrf_exact import ENABLED
+    return (not ENABLED and options.store == "host" and options.write_mode == "ring"
+            and getattr(cfg, "specified", False) and not getattr(options, "cards", ())
+            and not is_periodic_x(cfg) and not is_periodic_y(cfg)
+            and regional_speed.fast_defaults_active()
+            and not regional_speed.wrf_exact_requested()
+            and not regional_speed._adjoint_attached())

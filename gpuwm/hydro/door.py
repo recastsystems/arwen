@@ -73,15 +73,19 @@ def _wrap180(value):
     return (value + 180.0) % 360.0 - 180.0
 
 
-def domain_geometry(config_path):
-    """Parent-grid footprint from the experiment's own projection resolver."""
+def domain_geometry(config_path, grid_id=1):
+    """Footprint of the grid that feeds the hydrology, from the experiment's own projection resolver."""
     import numpy as np
     from gpuwm.experiment import load_experiment
     from gpuwm.static.projection import grids_from_projection_config
 
     experiment = load_experiment(config_path)
-    grid = grids_from_projection_config(experiment)[0]
-    run = experiment.domains[0].run
+    from .runtime import check_grid
+    if grid_id != 1:
+        check_grid(grid_id, experiment.domains, experiment.relocation, source=str(config_path))
+    at = next((index for index, domain in enumerate(experiment.domains) if int(domain.grid_id) == grid_id), 0)
+    grid = grids_from_projection_config(experiment)[at]
+    run = experiment.domains[at].run
     nx, ny = int(run.nx), int(run.ny)
     xs = np.linspace(1.0, float(nx), LATTICE)
     ys = np.linspace(1.0, float(ny), LATTICE)
@@ -100,7 +104,8 @@ def domain_geometry(config_path):
                                 time_origin=experiment.start_time.isoformat() + "Z",
                                 duration_seconds=float(experiment.run_seconds),
                                 interval_seconds=float(run.bldt * 60.0 or run.dt),
-                                adaptive_clock=bool(getattr(run, "use_adaptive_time_step", False)))
+                                adaptive_clock=bool(getattr(run, "use_adaptive_time_step", False)),
+                                **({"grid_id": grid_id} if grid_id != 1 else {}))
 
 
 def geometry_from_points(lat, lon, *, center_lon, parent_lsm, grid_key, **extra):
@@ -312,7 +317,7 @@ def _summary(geometry):
         return None
     keys = ("south", "north", "west", "east", "crosses_dateline", "parent_lsm", "grid_key",
             "nx", "ny", "dx_m", "parent_grid_contract",
-            "time_origin", "duration_seconds", "interval_seconds", "adaptive_clock")
+            "time_origin", "duration_seconds", "interval_seconds", "adaptive_clock", "grid_id")
     return {key: geometry[key] for key in keys if key in geometry}
 
 
@@ -343,7 +348,9 @@ def decide(*, settings, requested, config_path=None, table=None, geometry=None,
     base["table_sha256"] = providers["table_sha256"]
     if geometry is None:
         try:
-            reader = geometry_reader or domain_geometry
+            grid = int(settings.get("grid_id", 1))
+            reader = geometry_reader or (domain_geometry if grid == 1 else
+                                         lambda path: domain_geometry(path, grid))
             geometry = reader(config_path) if config_path is not None else None
         except Exception as error:  # noqa: BLE001 - the gap names the exact failure
             return {**base, "enabled": False, "reason": "no_domain_geometry",
@@ -687,6 +694,8 @@ def _materialize(decision, *, config_path, runner=subprocess.run, prepare=None):
         from .provider import composition
         composed.update(composition(manifest=manifest, footprint=footprint,
                                     realization=realization))
+    if footprint.get("grid_id", 1) != 1:
+        composed["grid_id"] = footprint["grid_id"]
     out.mkdir(parents=True, exist_ok=True)
     settings_path = out / "hydro-door.toml"
     settings_path.write_text(to_toml(composed))

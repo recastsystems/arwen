@@ -8,7 +8,7 @@ preprocessor depend on the full forecast I/O implementation.
 
 from __future__ import annotations
 
-import hashlib
+import copy
 import json
 
 import numpy as np
@@ -277,9 +277,9 @@ STATE_DERIVED_SETUP_ARRAYS = (
     "dphb_resid", "dc3f", "dc4f",
     # WRF aerodm has no IO stream (Registry.EM_COMMON:1270). The monthly
     # climatology is a deterministic function of the adapter's fingerprinted
-    # grid and checked table. A fresh state rebuilds it at the first radiation
-    # call before reading it, a nest on its own columns; a nest that moves is
-    # a fresh state and builds it again where it now stands.
+    # grid and checked table. The adapter holds it beside the latitudes and
+    # longitudes it was made from and builds it again when they change
+    # (a nest that moved, the next tile of a streamed domain).
     "aerodm",
 )
 
@@ -299,6 +299,12 @@ def _host(value) -> np.ndarray:
     return np.asarray(value)
 
 
+def _sha256():
+    """A SHA-256 over fields, counted in the project's library while other threads run."""
+    from gpuwm.io.npfiles import Sha256
+    return Sha256()
+
+
 def _digest_array(digest, name: str, value) -> None:
     host = _host(value)
     digest.update(name.encode())
@@ -311,44 +317,93 @@ def _digest_array(digest, name: str, value) -> None:
         digest.update(memoryview(contiguous.reshape(-1).view(np.uint8)))
 
 
+def _setup_array(state, name: str):
+    """The setup array the preparation built, under an evolved base too."""
+    value = getattr(state, name)
+    feedback_setup = getattr(state, "_setup_feedback_base", None)
+    if feedback_setup is not None and name in feedback_setup:
+        value = feedback_setup[name]
+    geography = getattr(state, "_setup_feedback_geography", None)
+    if geography is not None and name in geography:
+        value = geography[name]
+    if name == "thb":
+        # Strict mode's theta carrier (gpuwm.core.state.
+        # adopt_wrf_theta_carrier) re-expresses a prepared base as
+        # thb = 300; the setup is still the base the preparation built.
+        setup_thb = getattr(state, "_setup_thb", None)
+        if setup_thb is not None:
+            value = setup_thb
+    return value
+
+
+def _setup_scalar(state, name: str):
+    value = getattr(state, name)
+    geography_flags = getattr(state, "_setup_feedback_geography_flags", None)
+    if geography_flags is not None and name in geography_flags:
+        value = geography_flags[name]
+    if value is not None and not isinstance(value, bool):
+        value = float(value)
+    return value
+
+
+def setup_snapshot_arrays(state) -> dict:
+    """``{name: array}`` of every array :func:`_update_setup_core` reads."""
+
+    arrays = {name: _setup_array(state, name) for name in STATE_SETUP_ARRAYS}
+    for name in STATE_OPTIONAL_SETUP_ARRAYS:
+        if getattr(state, name, None) is not None:
+            arrays[name] = getattr(state, name)
+    for name in GLOBAL_SETUP_ARRAYS:
+        if hasattr(state, name):
+            arrays[name] = getattr(state, name)
+    return arrays
+
+
+class SetupSnapshot:
+    """A state's setup fixed at one instant, to be hashed on another thread.
+
+    :func:`setup_fingerprint`, :func:`setup_core_fingerprint` and
+    :func:`lateral_boundary_prefix_identity` give of it what they give of
+    the state it was taken from, however the state goes on.  ``arrays`` is
+    the caller's own copy of :func:`setup_snapshot_arrays`; the scalars are
+    read here; the boundary tables are immutable (``SideBoundary``) and are
+    held, not copied.
+    """
+
+    def __init__(self, state, arrays):
+        self.__dict__.update(arrays)
+        for name in STATE_SETUP_SCALARS:
+            setattr(self, name, _setup_scalar(state, name))
+        for name in STATE_OPTIONAL_SETUP_SCALARS:
+            value = getattr(state, name, None)
+            setattr(self, name, None if value is None else float(value))
+        for name in STATE_OPTIONAL_SETUP_JSON:
+            setattr(self, name, copy.deepcopy(getattr(state, name, None)))
+        for name in ("_fddaobs_identity", "_fddaobs_earlier_identities",
+                     "_nest_restart_classification", "lateral_boundaries"):
+            setattr(self, name, getattr(state, name, None))
+
+
 def _update_setup_core(digest, state, *, error_type: type[Exception],
-                       setup_arrays=None) -> bool:
+                       setup_arrays=None, observation_identity=None) -> bool:
     """Hash setup that cannot grow; return whether this is a nest.
 
     The byte stream is deliberately the prefix of :func:`setup_fingerprint`'s
     long-standing stream.  Keeping that stream byte-for-byte stable preserves
     every existing exact-restart identity while also exposing the immutable
     half for the explicit sealed-forcing extension contract.
+    ``observation_identity`` stands in for the state's own.
     """
 
-    observation_identity = getattr(state, "_fddaobs_identity", None)
+    if observation_identity is None:
+        observation_identity = getattr(state, "_fddaobs_identity", None)
     if observation_identity is not None:
         digest.update(b"observation-fdda:")
         digest.update(observation_identity.encode())
     for name in STATE_SETUP_ARRAYS if setup_arrays is None else setup_arrays:
-        value = getattr(state, name)
-        feedback_setup = getattr(state, "_setup_feedback_base", None)
-        if feedback_setup is not None and name in feedback_setup:
-            value = feedback_setup[name]
-        geography = getattr(state, "_setup_feedback_geography", None)
-        if geography is not None and name in geography:
-            value = geography[name]
-        if name == "thb":
-            # Strict mode's theta carrier (gpuwm.core.state.
-            # adopt_wrf_theta_carrier) re-expresses a prepared base as
-            # thb = 300; the setup is still the base the preparation built.
-            setup_thb = getattr(state, "_setup_thb", None)
-            if setup_thb is not None:
-                value = setup_thb
-        _digest_array(digest, name, value)
+        _digest_array(digest, name, _setup_array(state, name))
     for name in STATE_SETUP_SCALARS:
-        value = getattr(state, name)
-        geography_flags = getattr(state, "_setup_feedback_geography_flags", None)
-        if geography_flags is not None and name in geography_flags:
-            value = geography_flags[name]
-        if value is not None and not isinstance(value, bool):
-            value = float(value)
-        digest.update(f"{name}={value!r};".encode())
+        digest.update(f"{name}={_setup_scalar(state, name)!r};".encode())
     for name in STATE_OPTIONAL_SETUP_ARRAYS:
         value = getattr(state, name, None)
         if value is not None:
@@ -384,6 +439,13 @@ def _lateral_fingerprint_header(digest, *, spec_bdy_width, spec_zone,
         f"intervals={count};".encode())
 
 
+def as_sealed(interval):
+    """The interval a preparation sealed, for one that was given its edge
+    numbers as it was read (:func:`gpuwm.ingest.edge_numbers.number_sealed_edge`);
+    any other interval itself.  The forcing's identity is the preparation's."""
+    return getattr(interval, "sealed_interval", interval)
+
+
 def _lateral_fingerprint_interval(digest, interval) -> None:
     """One interval's contribution to the setup digest, in stream order.
 
@@ -393,6 +455,7 @@ def _lateral_fingerprint_interval(digest, interval) -> None:
     order are exactly the ones the whole-set walk feeds.
     """
 
+    interval = as_sealed(interval)
     digest.update(
         f"[{interval.start_seconds!r},"
         f"{interval.end_seconds!r}]".encode())
@@ -428,13 +491,33 @@ def _update_lateral_fingerprint(digest, state) -> None:
         _lateral_fingerprint_interval(digest, interval)
 
 
+def boundary_interval_sha256(interval) -> str:
+    """One interval's part of the setup digest, as a digest of its own."""
+
+    digest = _sha256()
+    _lateral_fingerprint_interval(digest, interval)
+    return digest.hexdigest()
+
+
 def setup_core_fingerprint(
-        state, *, error_type: type[Exception] = ValueError) -> str:
+        state, *, error_type: type[Exception] = ValueError, observation_identity=None) -> str:
     """Hash immutable setup state without a root's growable LBC inventory."""
 
-    digest = hashlib.sha256()
-    _update_setup_core(digest, state, error_type=error_type)
+    digest = _sha256()
+    _update_setup_core(digest, state, error_type=error_type, observation_identity=observation_identity)
     return digest.hexdigest()
+
+
+def _observation_identities(state) -> tuple:
+    """None for the identity of the state's reports, then those they had in earlier versions with the same arithmetic
+    (:mod:`gpuwm.fddaobs.earlier`)."""
+    return (None, *(getattr(state, "_fddaobs_earlier_identities", None) or ()))
+
+
+def setup_core_fingerprint_matches(state, stored, *, error_type: type[Exception] = ValueError) -> bool:
+    """Is ``stored``, read from a checkpoint, the live state's setup without its boundary inventory?"""
+    return any(stored == setup_core_fingerprint(state, error_type=error_type, observation_identity=identity)
+               for identity in _observation_identities(state))
 
 
 #: The REBUILT end-frame identity, for linear forcing (v2) and forcing with
@@ -482,7 +565,7 @@ def boundary_frame_sha256(frame) -> str:
     ``start_frame_sha256`` whenever the two intervals share that frame.
     """
 
-    digest = hashlib.sha256()
+    digest = _sha256()
     for name in sorted(frame):
         sides = frame[name]
         for side_name in _SIDES:
@@ -495,7 +578,13 @@ def boundary_frame_sha256(frame) -> str:
 def built_end_frame(interval) -> str | None:
     """The end frame digest ``interval``'s builder recorded, if any."""
 
-    return getattr(interval, "end_frame_sha256", None)
+    return getattr(as_sealed(interval), "end_frame_sha256", None)
+
+
+def frame_names(interval) -> tuple[str, str] | None:
+    """The names of the frames of an interval changed after it was built."""
+
+    return getattr(interval, "frame_names", None)
 
 
 def lateral_boundary_prefix_identity(
@@ -530,7 +619,8 @@ def lateral_boundary_prefix_identity(
         return None
     intervals = list(boundaries.intervals)
     built = (not rebuilt_end_frames and bool(intervals) and all(
-        built_end_frame(interval) is not None for interval in intervals))
+        built_end_frame(interval) is not None
+        or frame_names(interval) is not None for interval in intervals))
     return lateral_boundary_prefix_document(
         spec_bdy_width=boundaries.spec_bdy_width,
         spec_zone=boundaries.spec_zone, relax_zone=boundaries.relax_zone,
@@ -553,12 +643,18 @@ def lateral_boundary_prefix_row(interval, *,
     ``end_frame_sha256`` is the end frame the interval's builder recorded
     and, when it recorded none or ``rebuilt_end_frame`` is set, the
     rebuilt one (see :data:`REBUILT_END_FRAME_PREFIX_SCHEMAS`).
+    An interval changed after it was built records the names of its two
+    frames (:attr:`gpuwm.ingest.lateral_bc.BoundaryInterval.frame_names`);
+    ``sha256`` is the digest of its own tables as always.
     """
 
-    built = None if rebuilt_end_frame else built_end_frame(interval)
-    digest = hashlib.sha256()
-    start_frame = hashlib.sha256()
-    end_frame = hashlib.sha256()
+    interval = as_sealed(interval)
+    names = None if rebuilt_end_frame else frame_names(interval)
+    built = (None if rebuilt_end_frame else built_end_frame(interval)
+             if names is None else names[1])
+    digest = _sha256()
+    start_frame = _sha256()
+    end_frame = _sha256()
     digest.update(
         f"[{interval.start_seconds!r},"
         f"{interval.end_seconds!r}]".encode())
@@ -610,7 +706,8 @@ def lateral_boundary_prefix_row(interval, *,
         "end_seconds": interval.end_seconds,
         "fields": fields,
         "sha256": digest.hexdigest(),
-        "start_frame_sha256": start_frame.hexdigest(),
+        "start_frame_sha256": (start_frame.hexdigest() if names is None
+                               else names[0]),
         "end_frame_sha256": (built if built is not None
                              else end_frame.hexdigest()),
     }
@@ -653,15 +750,15 @@ STRIP_RECORDS_FINGERPRINT = "strip-records-v1:"
 
 
 def setup_fingerprint(state, *, error_type: type[Exception] = ValueError,
-                      every_table: bool = False) -> str:
+                      every_table: bool = False, observation_identity=None) -> str:
     """Hash deterministic setup state and attached LBC forcing tables.
 
     A series made from a parent strip answers with its records.
     ``every_table`` walks its tables instead, as 3.1.1 did.
     """
 
-    digest = hashlib.sha256()
-    nested = _update_setup_core(digest, state, error_type=error_type)
+    digest = _sha256()
+    nested = _update_setup_core(digest, state, error_type=error_type, observation_identity=observation_identity)
     if not nested:
         boundaries = getattr(state, "lateral_boundaries", None)
         intervals = getattr(boundaries, "intervals", None)
@@ -698,8 +795,12 @@ def setup_fingerprint_matches(state, stored, *,
     themselves are read against them here, before the run goes on.
     """
 
+    def as_live(**form):
+        return any(stored == setup_fingerprint(state, error_type=error_type, observation_identity=identity, **form)
+                   for identity in _observation_identities(state))
+
     intervals = getattr(getattr(state, "lateral_boundaries", None), "intervals", None)
-    if stored == setup_fingerprint(state, error_type=error_type):
+    if as_live():
         every_table = False
     elif (hasattr(intervals, "setup_digest") and isinstance(stored, str)
           and ":" not in stored):
@@ -711,8 +812,7 @@ def setup_fingerprint_matches(state, stored, *,
             from gpuwm.explain import tell
             tell(f"gpuwm: this checkpoint is from 3.1.1 or older: all {len(intervals)} edge "
                  "tables are built once to compare it. The next one will not need that.")
-            return stored == setup_fingerprint(
-                state, error_type=error_type, every_table=True)
+            return as_live(every_table=True)
         if hasattr(intervals, "verify_records"):
             intervals.verify_records()
     except (OSError, ValueError) as error:
@@ -737,7 +837,7 @@ def legacy_derived_map_setup_fingerprint(state) -> str | None:
     derived = np.float32(1.0) / factor
     if not np.array_equal(inverse.view(np.uint32), derived.view(np.uint32)):
         return None
-    digest = hashlib.sha256()
+    digest = _sha256()
     nested = _update_setup_core(
         digest, state, error_type=ValueError,
         setup_arrays=tuple(name for name in STATE_SETUP_ARRAYS
@@ -765,6 +865,11 @@ def legacy_derived_map_setup_fingerprint(state) -> str | None:
 #: ``tools/build_rw_wps_release.py`` refused to stage.  A name table is
 #: data; this module is where this package's serialization data lives.
 ADVECTIVE_FORCING_STATE = ("rthften", "rqvften")
+
+#: WRF 4.8's dynamic lightning state (``dyn_lightning_option``).  Every array
+#: is zero at the start and has no boundary value, so one prepared start
+#: serves the option on and off.  A checkpoint carries it like any other.
+DYNAMIC_LIGHTNING_STATE = ("light_ne", "light_pe", "light_neu", "lpos", "lneg", "lneu", "lpi2d", "lpi3d")
 
 #: Arrays a CHECKPOINT must carry that are NOT part of the state
 #: identity.  The distinction is the whole point of this tuple.
@@ -829,7 +934,7 @@ def serialized_state_attrs(state) -> tuple[str, ...]:
 
 
 __all__ = [
-    "ADVECTIVE_FORCING_STATE",
+    "ADVECTIVE_FORCING_STATE", "DYNAMIC_LIGHTNING_STATE",
     "BUILT_END_FRAME_PREFIX_SCHEMA",
     "CHECKPOINT_ONLY_STATE",
     "CHEM_DIAG_PREFIX",
@@ -845,6 +950,7 @@ __all__ = [
     "STATE_SETUP_ARRAYS",
     "STATE_SETUP_SCALARS",
     "STRIP_RECORDS_FINGERPRINT",
+    "SetupSnapshot",
     "boundary_frame_sha256",
     "built_end_frame",
     "chem_state_attrs",
@@ -852,7 +958,8 @@ __all__ = [
     "setup_core_fingerprint",
     "serialized_state_attrs",
     "setup_fingerprint",
-    "setup_fingerprint_matches",
+    "setup_core_fingerprint_matches", "setup_fingerprint_matches",
+    "setup_snapshot_arrays",
 ]
 
 STATE_SERIALIZED_ATTRS += tuple(name for name in MORRISON_AEROSOL_RESTART_FIELDS if name not in STATE_SERIALIZED_ATTRS)

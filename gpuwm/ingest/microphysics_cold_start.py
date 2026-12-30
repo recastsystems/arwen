@@ -48,10 +48,13 @@ def source_absent_microphysics(cfg):
                 {"qh": 0.0, "nc": 0.0, "nr": 0.0,
                  "nn": float(cfg.wdm6_ccn_conc)})
     if mp == 18:
-        from gpuwm.core.microphysics_transition import NSSL2_BACKGROUND_CCN_PER_KG
+        from gpuwm.core.nssl2_contract import nssl2_background_ccn_per_kg
         values = dict.fromkeys(("qh", "qndrop", "qnr", "qni", "qns", "qng",
                                 "qnh", "qnn", "qvolg", "qvolh"), 0.0)
-        values["qnn"] = NSSL2_BACKGROUND_CCN_PER_KG
+        # The word the state itself starts from (core/state.py).  Held to the
+        # default's, an HRRR start with another nssl_cccn stopped after its
+        # download: "source-absent state qnn must initialize to exact FP32".
+        values["qnn"] = float(nssl2_background_ccn_per_kg(getattr(cfg, "nssl_cccn", 0.5e9)))
         return (("QHAIL", "QNDROP", "QNRAIN", "QNICE", "QNSNOW", "QNGRAUPEL",
                  "QNHAIL", "QNCCN", "QVGRAUPEL", "QVHAIL"), values)
     if mp == 15:
@@ -129,7 +132,10 @@ def source_absent_microphysics(cfg):
         # for mp=28.
         wrf_names = {"nc": "QNCLOUD", "nr": "QNRAIN", "ni": "QNICE",
                      "ng": "QNGRAUPEL", "ns": "QNSNOW", "volg": "QVGRAUPEL"}
-        names = tuple(n for n in named.moment_species if n in wrf_names)
+        from gpuwm.core.tempo_profile import absent_species
+        absent = absent_species(cfg) if named.name == "tempo" else ()
+        names = tuple(n for n in named.moment_species
+                      if n in wrf_names and n not in absent)
         return (tuple(wrf_names[n] for n in names), dict.fromkeys(names, 0.0))
     from gpuwm.config import MP_PHYSICS_ACCEPTED
     if mp in MP_PHYSICS_ACCEPTED:

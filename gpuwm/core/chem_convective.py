@@ -65,6 +65,47 @@ def window(seconds: float, dt: float, length: float) -> tuple[bool, bool]:
     return end - 0.02 <= length, end >= (int((seconds + 0.005) / length) + 1) * length
 
 
+def _rain_marks(state):
+    """The totals the open window and the next step count their rain from; None each where the run has no window."""
+    return tuple(getattr(state, "chemdiag_convective_rain_" + name, None) for name in ("start", "previous"))
+
+
+def follow_emptied_rain(state, taken) -> None:
+    """Take from the marks what the hourly emptying of ``bucket_mm`` took from RAINC, ``taken`` (mm).
+
+    WRF adds up RAINCV and does not see the emptying.  The marks stayed, so
+    the rain of the window that was open came out below zero and the species
+    were not lifted at all for the next ``convtrans_avglen_m`` minutes.
+    """
+    for mark in _rain_marks(state):
+        if mark is not None:
+            mark -= taken
+
+
+def follow_moved_rain(state) -> bool:
+    """Set the rain window of a moved nest to the total each cell now holds; False where the run has no such window.
+
+    A move puts the parent's RAINC on the nest's new ground and on its old
+    outer row, and puts emptied buckets back into the amounts.  None of that
+    fell in a step.  The marks a step's rain is counted from go along, as
+    WRF's RAINCV_A takes only the rain of its own steps
+    (dyn_em/module_convtrans_prep.F).  Kept ground, whose total a move
+    leaves alone, keeps its marks word for word.
+    THE BREAKAGE THIS PREVENTS: the marks stood at zero on new ground, so
+    the step after a move took the whole convective rain since the run began
+    as fallen in that one step and carried every species up a storm that was
+    not there.
+    """
+    start, previous = _rain_marks(state)
+    existing = getattr(state, "existing_scratch", None)
+    rain = existing("cu_rainc") if callable(existing) else None
+    if start is None or previous is None or rain is None:
+        return False
+    start += rain - previous
+    previous[...] = rain
+    return True
+
+
 def scavenged(active, on: bool):
     """The dissolved fraction and the Henry's law pair of each row."""
     fraction = [float(row.wetdep_ls_alpha) if on else 0.0 for row in active]

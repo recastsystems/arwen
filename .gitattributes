@@ -253,3 +253,5 @@ gpuwm/data/mynn471/erff.cuh -whitespace
 tools/diag_wrf471_oracle/upstream/** -whitespace
 # The WRF v4.7.1 Kain-Fritsch adaptive-step oracle fixtures (jacobbieker/woof pull request 278).
 tests/data/oracles/kf_adaptive/** binary
+# Two kernel images, one with a misread constant (tests/test_kernel_image_scan.py): xz streams, never text.
+tests/data/kernel_image_scan/*.xz binary

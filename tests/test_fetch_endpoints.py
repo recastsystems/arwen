@@ -627,3 +627,51 @@ def test_archives_that_lag_do_not_serve_a_cycle_younger_than_their_delay():
     assert "gdex" in old and "ncei-0p5" not in old  # NCEI's tree ran about a week behind on 2026-12-18
     older = [e.name for e in serving_ladder("gfs", cycle=datetime(2026, 10, 17, 0), now=now)]
     assert "gdex" in older and "ncei-0p5" in older
+
+
+@pytest.mark.parametrize("as_posted", (True, False))
+@pytest.mark.parametrize("source", ("gfs", "hrrr"))
+def test_latest_without_a_network_says_the_hosts_were_not_reached(
+        monkeypatch, source, as_posted):
+    """No network read as "no cycle was found ... pass an explicit --cycle",
+    after a HEAD for every cycle of the search window on every host (60 s
+    each where a firewall drops the packets)."""
+    from urllib.error import URLError
+
+    from gpuwm import fetch, nomads_governor
+
+    asked = []
+
+    def no_network(request, **_kwargs):
+        asked.append(request.full_url)
+        raise URLError("Temporary failure in name resolution")
+
+    monkeypatch.setattr(nomads_governor, "paced_urlopen", no_network)
+    with pytest.raises(RuntimeError) as refusal:
+        fetch.resolve_latest_cycle(source, 3, as_posted=as_posted)
+    text = str(refusal.value)
+    assert text.startswith("could not reach nomads.ncep.noaa.gov or ")
+    assert "check the network" in text
+    assert "was found on" not in text and "explicit --cycle" not in text
+    hosts = [url.split("/")[2] for url in asked]
+    assert max(hosts.count(host) for host in hosts) <= 12, asked
+
+
+def test_latest_keeps_a_host_that_loses_one_request(monkeypatch):
+    """One lost request does not end the walk on a host that answers."""
+    from urllib.error import HTTPError, URLError
+
+    from gpuwm import fetch, nomads_governor
+
+    asked = []
+
+    def first_one_lost(request, **_kwargs):
+        asked.append(request.full_url)
+        if len(asked) == 1:
+            raise URLError("timed out")
+        raise HTTPError(request.full_url, 404, "Not Found", None, None)
+
+    monkeypatch.setattr(nomads_governor, "paced_urlopen", first_one_lost)
+    with pytest.raises(RuntimeError, match="was found on nomads or s3 within the last"):
+        fetch.resolve_latest_cycle("gfs", 3, as_posted=True)
+    assert len(asked) > 6

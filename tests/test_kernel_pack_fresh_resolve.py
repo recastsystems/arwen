@@ -121,7 +121,9 @@ def test_the_builder_compiles_a_subnormal_unit_as_the_run_does(monkeypatch):
 
 @pytest.mark.parametrize("combination", sorted(SERVED), ids=lambda c: ",".join(c))
 def test_a_fresh_resolve_starts_from_shipped_images(combination, monkeypatch):
+    """On all four card architectures: from the wheels, or for the ones its pin names from the release's first-run file."""
     from gpuwm import kernel_aot as aot
+    from gpuwm.kernel_images import bundle_pin
     monkeypatch.delenv("GPUWM_AOT", raising=False)
     monkeypatch.delenv("GPUWM_AOT_PACK", raising=False)
     identity = SERVED[combination]
@@ -129,7 +131,9 @@ def test_a_fresh_resolve_starts_from_shipped_images(combination, monkeypatch):
     assert held.reason is None, (
         f"gpuwm[{','.join(combination[:-1])}] resolves {identity['nvrtc_package']} and no shipped pack holds images "
         f"for it ({held.reason}): build them with tools/build_firstrun_pack.py in that environment")
-    assert {row["arch"] for row in held.rows} == set(aot.ARCHITECTURES)
+    paged = ((bundle_pin(identity) or {}).get("unit_families") or {}).get("firstrun", ())
+    assert set(paged) <= {"sm_90", "sm_100"}
+    assert {row["arch"] for row in held.rows} | set(paged) == set(aot.ARCHITECTURES)
     assert aot.unit_pack_path("firstrun", identity).is_file()
 
 
@@ -157,13 +161,47 @@ def test_the_wheel_share_alone_serves_a_cold_default_door(combination, monkeypat
     assert doors["compiler"] == binding(identity) and doors["requests"] and doors["doors"]
     held = {(row["module_key"], tuple(row["options"]), row["arch"],
              json.dumps(row.get("compile_request"), sort_keys=True)) for row in aot.Pack(identity=identity).rows}
-    missing = sorted({f"{request['module_key']} {arch}" for request in doors["requests"] for arch in aot.ARCHITECTURES
+    # A request names its card architectures where only some of the cards make it (the checked platforms of
+    # gpuwm.core.storm_platform take texts of their own), and as page_architectures the cards whose images are in the
+    # release's first-run file: tools/build_kernel_image_bundles.py looks each of those up there before it writes the pin.
+    missing = sorted({f"{request['module_key']} {arch}" for request in doors["requests"]
+                      for arch in request.get("architectures", aot.ARCHITECTURES)
                       if (request["module_key"], tuple(request["options"]), arch,
                           json.dumps(request["compile_request"], sort_keys=True)) not in held})
     assert not missing, (f"gpuwm[{','.join(combination[:-1])}] with {combination[-1]}: a cold default door compiles "
                          f"{len(missing)} image(s) "
                          "without the whole first-run pack; rebuild the wheel share with tools/build_firstrun_pack.py "
                          "--first:\n" + "\n".join(missing[:20]))
+
+
+#: extras -> the CUDA header folder such an install has, as a row binds it (``include_trees``), measured in each of them.
+#: PyTorch for CUDA 13 brings the NVTX and CCCL headers into the folder of the runtime's own.
+HEADER_FOLDERS = {
+    ("gpu-cu13",): "ed9895439bb2ac53363e59651e45f774d1e8cce29b6371c556e70f1d4b06f76f",
+    ("gpu-cu13", "torch"): "232d9c5efc28c80a5064a769d73a7316f4f88e8a17201f6a23054ab50a4b0674",
+    ("gpu-cu12",): "92aea19439acc0640a395abc37d94a535e1fcc838f34949087f54cb531ff6149",
+    ("gpu-cu12", "torch-cu12"): "1811f97942943f9a85f5d675d2736379ad0cc9234c5ee5540eb77f441c138aa2",
+}
+
+
+@pytest.mark.parametrize("combination", sorted(FRESH_RESOLVES), ids=lambda c: ",".join(c))
+def test_every_shipped_row_was_built_beside_the_headers_of_that_install(combination, monkeypatch):
+    """THE BREAKAGE (3.1.3): rows of NVRTC 13.2.86 were built where the folder held the runtime's headers alone.  An install
+    with the torch extra refused them (header_tree_mismatch) and compiled those kernels at its first start, although the
+    packs held them."""
+    from gpuwm import kernel_aot as aot
+    monkeypatch.delenv("GPUWM_AOT", raising=False)
+    monkeypatch.delenv("GPUWM_AOT_PACK", raising=False)
+    folder = "nvidia/cu13/include" if combination[0] == "gpu-cu13" else "nvidia/cuda_runtime/include"
+    other = {}
+    for row in aot.Pack(identity=FRESH_RESOLVES[combination]).rows:
+        roots = [option[2:] for option in row["options"] if option.startswith("-I")]
+        for root, tree in zip(roots, row.get("include_trees") or ()):
+            if root.endswith(folder) and tree["tree_sha256"] != HEADER_FOLDERS[combination]:
+                other.setdefault(tree["tree_sha256"][:8], set()).add(row["source_sha256"])
+    # One CuPy text names a header of the CUDA libraries, so its rows bind the folder with those headers in it.
+    expected = {"1dbb7c62": 1} if combination == ("gpu-cu13",) else {}
+    assert {tree: len(sources) for tree, sources in other.items()} == expected
 
 
 def test_the_door_manifest_is_the_kernel_source_of_this_tree(monkeypatch):

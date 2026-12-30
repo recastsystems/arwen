@@ -130,3 +130,82 @@ def test_afwa_reads_the_same_frames(since, rings):
     state = SimpleNamespace(elapsed_seconds=3600.0 + since, domain_start_offset=660.0,
                             _history_window=(since, bool(rings)))
     assert output_due(state, cfg) == rings
+
+
+def test_a_quick_look_leaves_the_maxima_running_until_the_full_frame(tmp_path):
+    """``gpuwm domain --quicklook-interval 300`` between hourly frames, with ``nwp_diagnostics = 1``.
+
+    Every quick-look alarm opened a new window: the hourly UP_HELI_MAX, WSPD10MAX and
+    HAIL_MAX2D held the last five minutes of the hour, beside severe weather maxima of the
+    whole hour in the same file.
+    """
+    from gpuwm.io.wrfout import quicklook_selection
+    from test_quicklook_disk_projection import _experiment
+
+    exp = _experiment(tmp_path, "quicklook = { every_s = 300.0 }")
+    fine = next(domain for domain in exp.domains if domain.quicklook_output is not None)
+    full = int(fine.full_history_interval_s)
+    clock = clocks.resolve_clock(exp).domain_clock(fine.grid_id)
+    clock.ticks = clock.spec.start_ticks
+    node = SimpleNamespace(cfg=fine, clock=clock)
+    state = SimpleNamespace(_scratch={"nwp_rho": object()})
+    opened, windows, quick = None, [], 0
+    while clock.elapsed_seconds < 2 * full:
+        refresh_model_time(state, clock, kernel_launch=True)
+        if nwp.window_weight(clock.elapsed_seconds, float(fine.run.dt), float(fine.run.output_interval_s),
+                             since_frame=state._history_window[0]) >= 1.0:
+            opened = clock.elapsed_seconds
+        rings = state._history_window[1]
+        clock.advance()
+        if rings and quicklook_selection(node, clock.ticks) is None:
+            windows.append((opened, clock.elapsed_seconds))
+        quick += bool(rings) and quicklook_selection(node, clock.ticks) is not None
+    assert windows == [(0, full), (full, 2 * full)]
+    assert quick == 2 * (full // 300 - 1)
+
+
+def test_the_maxima_open_only_at_whole_frames_that_were_written():
+    """Every begin, rounding and second interval: the window opens at the last frame the writer calls a whole one.
+
+    With quick looks, hourly frames and ``history_interval2_s = 7200`` after two hours, a window opened at 3 h, where
+    no file is written: the frame of 4 h missed the storm of the third hour.
+    """
+    from gpuwm.io.wrfout import quicklook_selection
+
+    def whole(spec, at):
+        cfg = SimpleNamespace(full_history_interval_s=float(spec.history_full_ticks), quicklook_output=object())
+        clock = SimpleNamespace(spec=spec, tick_den=1, dfi_start_ticks=0)
+        return quicklook_selection(SimpleNamespace(cfg=cfg, clock=clock), spec.start_ticks + at) is None
+
+    late = replace(_spec(60, 300, interval2=7200, change=7200), history_full_ticks=3600)
+    assert [late.last_window_offset(at) for at in (300, 3600, 7140, 7200, 10800, 14340, 14400)] == [
+        0, 3600, 3600, 7200, 7200, 7200, 14400]
+    rng = np.random.default_rng(11)
+    for _ in range(60):
+        step = int(rng.integers(1, 60))
+        quick = int(rng.integers(step, 700))
+        begin = -(-int(rng.integers(0, 3000)) // step) * step if rng.random() < .5 else 0
+        spec = replace(_spec(step, quick, begin=begin), history_full_ticks=quick * int(rng.integers(2, 13)))
+        if rng.random() < .4:
+            spec = replace(spec, history_interval2_ticks=quick * int(rng.integers(2, 20)),
+                           history_interval_change_ticks=(begin + quick * 3) // step * step)
+        closed = [at for at in range(0, step * 200, step) if spec.history_offset_due(at) and whole(spec, at)]
+        for own in range(0, step * 200, step):
+            before = [at for at in closed if at <= own]
+            assert spec.last_window_offset(own) == (before[-1] if before else 0)
+
+
+@pytest.mark.parametrize("den,step", [(1, 60), (3, 20)])
+def test_the_model_clock_runs_on_past_194_days(den, step):
+    """A climate run stopped with an AssertionError at 2**24 s: the clock refused its own REAL image."""
+    run = 400 * 86400 * den
+    clock = clocks.DomainClock(spec=_spec(step, 3600 * den), tick_den=den, run_ticks=run)
+    state = SimpleNamespace(_scratch={})
+    clock.ticks = first = (2**24 * den) // step * step - 2 * step
+    seen = []
+    for _ in range(6):
+        refresh_model_time(state, clock, kernel_launch=True)
+        seen.append(state.elapsed_seconds)
+        clock.advance()
+    assert seen == pytest.approx([(first + k * step) / den for k in range(6)], abs=0.51)
+    assert seen[-1] == (first + 5 * step) / den

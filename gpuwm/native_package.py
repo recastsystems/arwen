@@ -238,6 +238,29 @@ def stage_command(artifact: str) -> str:
     return install_command(reinstall=answer[1])
 
 
+def program_command(artifact: str) -> str:
+    """The command after ``artifact`` was not found, or does not answer as this ``gpuwm`` asks.
+
+    THE BREAKAGE: a renderer of an older ``gpuwm-native`` stands in its place and lacks an option of this version.  The
+    refusal said ``gpuwm setup``, which leaves the package as it is.  Where pip has the programs, its line names the version
+    this ``gpuwm`` asks for; ``gpuwm setup`` stays for a source tree and for a system without prebuilt programs.
+    """
+
+    answer = _answer(None, artifact)
+    if answer is not None:
+        return install_command(reinstall=answer[1])
+    state = installed()
+    if state.required is None or _is_checkout(_ROOT) or not _pip_has_programs_for_this_system():
+        return "gpuwm setup"
+    from gpuwm import bridge_assets
+
+    if bridge_assets.host_platform() is None:
+        return "gpuwm setup"
+    if artifact not in {row.name for row in bridge_assets.wheel_artifacts()}:
+        return "gpuwm fetch-bridges"
+    return install_command(reinstall=state.found is not None)
+
+
 def stage_cause(artifact: str) -> str:
     """Why ``artifact`` is missing, as a sentence, or ``""``."""
 
@@ -252,5 +275,6 @@ def stage_cause(artifact: str) -> str:
 
 __all__ = ["CHECKOUT_RELATIVE", "NATIVE_DISTRIBUTION", "NATIVE_MANIFEST",
            "NATIVE_PACKAGE", "NATIVE_SUBDIR", "NativePackage", "bridge_dir",
-           "checkout_bridge_dir", "install_command", "installed", "remedy",
+           "checkout_bridge_dir", "install_command", "installed",
+           "program_command", "remedy",
            "stage_cause", "stage_command"]

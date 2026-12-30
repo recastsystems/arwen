@@ -298,6 +298,15 @@ class NestActs:
         act._streamed = _StreamedDoorSteps(act, clock=getattr(node, "clock", None), state=state)
         setattr(state, iau.IAU_AFTER_STEP_ATTRIBUTE, act._streamed)
 
+    def domain_moved_to_host(self, number: int, state) -> None:
+        """Nest ``number`` is in tiles and left the card: its act reads the view of its host store."""
+        act = self.acts.get(int(number))
+        if act is None:
+            return
+        act.state = act._streamed.state = state
+        if act._mass_state is not None:
+            act._mass_state = state
+
     def follow(self, *, elapsed: float) -> None:
         """After the outer domain's step and before the nests': a nest that moved, or was made again, takes the rest of
         the increment where it is now."""

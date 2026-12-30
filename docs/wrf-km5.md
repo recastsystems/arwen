@@ -7,6 +7,9 @@ closure. It evolves turbulent kinetic energy (TKE), computes horizontal
 and vertical mixing, and solves vertical transport implicitly. The closure
 and column solves run on the device. Fast numerics is the default;
 `GPUWM_WRF_EXACT=1` selects strict arithmetic for native replay proofs.
+`km5_version` picks the release: `wrf_481` by default, which is WRF 4.8.1 and
+stops the nonlocal momentum mixing where a column no longer convects, or
+`wrf_480`, the code of WRF 4.6.1 to 4.8.0.
 
 Select it in a normal experiment TOML:
 

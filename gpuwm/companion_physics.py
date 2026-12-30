@@ -10,8 +10,8 @@ import copy
 import hashlib
 import itertools
 import json
-import tomllib
 
+from gpuwm.config_authority import config_tables
 from gpuwm.explain import muted_warnings
 
 SCHEMA = "arwen.companion-physics-repairs.v1"
@@ -163,7 +163,7 @@ def repairs(request):
     authority = read_config_authority(request["config_path"])
     if authority.sha256 != request["expected_sha256"]:
         raise ValueError("The configuration changed; refresh before checking repairs")
-    raw = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    raw = config_tables(authority.payload)
     original = _build(raw, authority.source)
     action = copy.deepcopy(request["action"])
     grid_id = action["grid_id"]
@@ -354,7 +354,7 @@ def availability(request):
     authority = read_config_authority(request["config_path"])
     if authority.sha256 != request["expected_sha256"]:
         raise ValueError("The configuration changed; refresh before checking availability")
-    raw = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    raw = config_tables(authority.payload)
     original = _build(raw, authority.source)
     action = copy.deepcopy(request["action"])
     grid_id = action["grid_id"]

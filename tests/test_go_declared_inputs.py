@@ -315,3 +315,10 @@ def test_go_refuses_a_negative_checkpoint_count(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main(["go", str(case(tmp_path)), "--keep-checkpoints", "-1"])
     assert "0 keeps every set" in capsys.readouterr().err
+
+
+def test_the_downscale_page_does_not_send_an_era5_configuration_away_from_go():
+    # Route 1 quoted a refusal that gpuwm go no longer gives for [case_data].
+    page = (Path(__file__).parents[1] / "docs/public/DOWNSCALE.md").read_text(encoding="utf-8")
+    assert "Do not run `gpuwm go`" not in page and "needs no chain" not in page
+    assert "`gpuwm go demo.toml` takes this config too" in page

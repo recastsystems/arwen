@@ -41,7 +41,7 @@ def test_resident_rebinding_refuses_changed_authority(sealed, change):
     filename = path / inputs.cache_reader.arrays["state/u"]["file"]
     if change == "replace":
         other = path.parent / "replacement.npy"
-        np.save(other, inputs.cache_reader.read_array("state/u"), allow_pickle=False)
+        np.save(other, inputs.cache_reader.read_array("state/u") + 1, allow_pickle=False)
         other.replace(filename)
     elif change == "in_place":
         with filename.open("r+b") as handle:

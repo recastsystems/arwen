@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import urllib.request
 import zipfile
+from gpuwm.config_authority import config_tables
 
 
 def table_binary() -> Path:
@@ -22,8 +23,6 @@ def table_binary() -> Path:
         if path.is_file():
             return path.resolve()
     from gpuwm.bridges import fetch_on_demand, on_demand_failure
-    # On demand since 2.9.11 (PyPI per-file limit): pinned in this release's
-    # bundle, staged by the first wind-farm run that needs it.
     if not override and fetch_on_demand("rw-wind-table"):
         for path in candidates:
             if path.is_file():
@@ -108,11 +107,15 @@ def prepare_launch(args):
     selection = getattr(args, "wind_farms", None)
     if selection is None:
         return
-    import tomllib
     from gpuwm.config_authority import read_config_authority
     from gpuwm.toml_document import emit_experiment_toml
     authority = read_config_authority(args.config)
-    raw = tomllib.loads(authority.payload.decode())
+    raw = config_tables(authority.payload)
+    if selection != "off":
+        # The table replaces the file's farms and runs as Fitch: not in place of a scheme this version does not run.
+        from gpuwm.wind_table import refuse_closed_scheme
+        for table in (raw.get("shared", {}), *raw.get("domain", [])):
+            refuse_closed_scheme(table.get("wind_farm_scheme"))
     selected = selection if selection in ("off", "uswtdb") else str(Path(selection).expanduser().resolve())
     # Resolve downloads during preparation, before a forecast holds a card.
     if selected == "uswtdb":

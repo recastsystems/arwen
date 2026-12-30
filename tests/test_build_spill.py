@@ -133,6 +133,25 @@ def test_a_limit_over_the_free_card_is_lowered_for_the_build(cupy):
     assert card.get_limit() == 7 << 30
 
 
+def test_a_build_keeps_to_the_card_memory_its_plan_was_given(cupy):
+    """What an automatic plan leaves free on the card is free from the first minute, not only once the tiles run."""
+    card = cupy.get_default_memory_pool()
+    planned = (5 << 30) // 2
+    spill = BuildSpill().open(planned)
+    assert card.get_limit() == planned - build_spill.CARD_CONTEXT_BYTES
+    spill.close()
+    assert card.get_limit() == 0
+    # A plan larger than what is free does not raise the limit, and a limit somebody set is kept.
+    spill = BuildSpill().open(8 << 30)
+    assert card.get_limit() == (3 << 30) - build_spill.CARD_CONTEXT_BYTES
+    spill.close()
+    card.set_limit(size=1 << 30)
+    spill = BuildSpill().open(planned)
+    assert card.get_limit() == 1 << 30
+    spill.close()
+    assert card.get_limit() == 1 << 30
+
+
 def test_a_refused_open_changes_nothing(cupy):
     def refuse(_):
         raise ValueError("Can't change the global allocator inside `using_allocator` context manager")

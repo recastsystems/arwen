@@ -20,7 +20,7 @@ def test_exact_acoustic_restart_retains_allocated_carriers_only():
     state._scratch = {slot: words.copy() for slot in
                       restart.CHECKPOINTED_CARRIED_SCRATCH_SLOTS}
     manifest = restart._scratch_manifest(state)
-    assert set(manifest) == {"scratch/wrf_exact_muts", "scratch/wrf_exact_mu_halo"}
+    assert set(manifest) == {"scratch/wrf_exact_muts", "scratch/wrf_exact_mu_halo", "scratch/refl_of_last_file"}
     for slot in state._scratch:
         assert restart._restorable_scratch_slot(slot)
         assert manifest["scratch/" + slot].tobytes() == words.tobytes()

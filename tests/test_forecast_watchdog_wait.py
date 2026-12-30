@@ -151,17 +151,20 @@ def test_a_source_wait_past_its_late_time_is_still_stopped(tmp_path):
 
     watchdog, heartbeat, clock, outdir = _watchdog(tmp_path)
     _step_to(heartbeat, watchdog, clock, 3)
-    now = datetime.now(timezone.utc)
+    now, began = datetime.now(timezone.utc), clock.now
     waits = _seam_waits(heartbeat, outdir, clock=clock)
     cause = _source_cause(late=now - timedelta(seconds=90))
     waits({"reason": "late", "interval": 1, "waited_seconds": 0.0,
            "cause": cause})
     # 90 s past late_at: inside the 120 s grace.
     assert watchdog.check(os.getpid()) is None
-    watchdog._utc_clock = lambda: now + timedelta(seconds=31)
-    clock.now += 5.0
-    waits({"reason": "late", "interval": 1, "waited_seconds": 5.0,
-           "cause": cause})
+    # The date alone (150 s past, then 210 s) does not end it: a date may jump.
+    for waited in (60.0, 120.0, 121.0):
+        assert watchdog.check(os.getpid()) is None
+        clock.now = began + waited
+        watchdog._utc_clock = lambda: now + timedelta(seconds=waited)
+        waits({"reason": "late", "interval": 1, "waited_seconds": waited,
+               "cause": cause})
     verdict = watchdog.check(os.getpid())
     assert verdict is not None and "past its late time" in verdict
     assert "lead 3" in verdict
@@ -182,8 +185,9 @@ def test_a_waiting_record_that_stops_refreshing_is_a_hung_worker(tmp_path):
            "interval": 1, "waited_seconds": 0.0, "cause": None})
     assert watchdog.check(os.getpid()) is None
     # The limit is max(120 s, 3 x the slowest build, 50 s) = 150 s.
-    clock.now += 149.0
-    assert watchdog.check(os.getpid()) is None
+    for seconds in (75.0, 74.0):
+        clock.now += seconds
+        assert watchdog.check(os.getpid()) is None
     clock.now += 2.0
     verdict = watchdog.check(os.getpid())
     assert verdict is not None and "waiting:preparation" in verdict

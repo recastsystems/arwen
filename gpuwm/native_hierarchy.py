@@ -143,6 +143,27 @@ def _require_export_inputs(root_node, root_boundaries, input_provenance,
     return provenance
 
 
+def _attach_child_chem_statics(catalog, child_results) -> None:
+    """Each chemistry child's dust statics and latitude/longitude.
+
+    The routes write the root's (gpuwm/core/chem_statics.py); a child sealed
+    without its own stops the forecast at the nest's first chem step.
+    Nothing happens on a chem-off child.
+    """
+
+    for child in child_results:
+        if getattr(getattr(child, "state", None), "chem", None) is None:
+            continue
+        from gpuwm.core.chem_statics import attach_chem_statics
+        from gpuwm.ingest.nest_init import _static_catalog
+        from gpuwm.static.build import geog_selection_from_catalog
+        selection = geog_selection_from_catalog(
+            _static_catalog(catalog), int(child.domain.grid_id))
+        attach_chem_statics(child.state, child.grid, selection.root,
+                            selection, static_fields=child.static_fields,
+                            dust_opt=int(child.domain.run.dust_opt))
+
+
 def initialize_native_hierarchy_children(
         *, exp, root_node, catalog, root_initial_result,
         source_orography=None, workers: int = 8, preprocess_backend="cpu",
@@ -170,6 +191,7 @@ def initialize_native_hierarchy_children(
             state_backend="preprocess",
             sfcp_to_sfcp=sfcp_to_sfcp,
             soil_layer_contract=soil_layer_contract)
+        _attach_child_chem_statics(catalog, child_results)
     return tuple(child_results), time.perf_counter() - started
 
 

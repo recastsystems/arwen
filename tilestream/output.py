@@ -172,6 +172,7 @@ is one step's worth of work per frame.
 
 from __future__ import annotations
 
+import copy
 import queue
 import threading
 from contextlib import nullcontext
@@ -182,6 +183,8 @@ from typing import Any, Mapping
 import numpy as np
 
 from gpuwm.core.lake import LAKE_HISTORY as _LAKE_HISTORY
+from gpuwm.fast_sbm_radar_contract import SLOTS as FAST_SBM_RADAR_SLOTS
+from gpuwm.core.tke_budget import HISTORY as TKE_BUDGET_HISTORY, HISTORY_STEPS as TKE_BUDGET_STEPS
 from gpuwm.io.history_layout import THOMPSON_HAIL_SIZE_DIAGNOSTICS
 from gpuwm.state_serialization_contract import STATE_SETUP_ARRAYS
 
@@ -190,7 +193,9 @@ from tilestream import physics_inventory as physinv
 
 __all__ = [
     "DeferredStoreFrame",
+    "FrameBuffers",
     "FramePlan",
+    "OwnedStoreFrame",
     "SOURCE_CARRIER",
     "SOURCE_DERIVED",
     "SOURCE_DRIVER_DIAGNOSTIC",
@@ -228,6 +233,9 @@ class ShortFrameRefused(ValueError):
     refusal names it.
     """
 
+#: The rows of the TKE budget (gpuwm.core.tke_budget).
+_TKE_BUDGET_ROWS = (*TKE_BUDGET_HISTORY, TKE_BUDGET_STEPS)
+
 #: Derived rows that are the domain's setup: ``DomainSetup.output_statics``
 #: holds them once for the run.
 _SETUP_DERIVED = frozenset(("PB", "PHB", "P_TOP", "CF1", "CF2", "CF3", "CFN", "CFN1"))
@@ -243,9 +251,14 @@ _DERIVED_RULES = {
     "T": "(thb + thp) - 300",
     "THM": "(thb + thp) - 300 (USE_THETA_M=0: the T record's words)",
     "P": "p - pb",
+    # A moving domain (umove, vmove) writes the wind over the ground.
+    "U": "u + umove",
+    "V": "v + vmove",
     "PB": "broadcast(pb)",
     "PHB": "broadcast(phb)",
     "PSFC": "z-extrapolated p (physics-free states only)",
+    # With SASE alone: every other scheme's height is a carrier (PhysicsDriver._sase_output_pblh).
+    "PBLH": "gpuwm.core.sase.history_depth of the winds, theta and heights",
     **{name: "setup scalar" for name in ("P_TOP", "CF1", "CF2", "CF3", "CFN", "CFN1")},
     # The coupled ocean's history rows publish the live diagnostic masked to
     # NaN off the open ocean (gpuwm.core.surface_ocean.ocean_history_diagnostic),
@@ -265,12 +278,21 @@ _DERIVED_RULES = {
     **{name: "gpuwm.core.lake.lake_history_fields over fields/lake_columns, "
              "fields/lake_static and fields/lakemask"
        for name in _LAKE_HISTORY},
+    # The TKE budget (tke_budget = 1 with km_opt = 2): means over the domain, worked out from its whole-number sums.
+    **{name: "gpuwm.core.tke_budget.history_rows over scratch/tke_budget_sums and scratch/tke_budget_steps"
+       for name in _TKE_BUDGET_ROWS},
 }
 
 _OCEAN_DIAGNOSTIC_ROWS = {"OCEAN_SST": "fields/ocean_sst",
                           "OCEAN_SST_CHANGE": "fields/ocean_sst_change"}
 
 _LAKE_HISTORY_ROWS = tuple(_LAKE_HISTORY)
+
+#: Derived rows read from the fire's live clocks.
+_CLOCK_ROWS = ("FS_GEN_IDMAX", "FS_LAST_GEN_DT", "FS_COUNT_RESET", "FMOIST_LASTTIME", "FMOIST_NEXTTIME")
+
+#: Before a row's name in :meth:`StoreFrame.inputs`; no store member starts so.
+_ROW = "row:"
 
 #: WRF history rows gpuwm emits UNCONDITIONALLY and fills with exact zeros
 #: when the producing scheme is absent.  ``RAINSH`` is always in this set --
@@ -282,8 +304,12 @@ _LAKE_HISTORY_ROWS = tuple(_LAKE_HISTORY)
 #: ``gpuwm/core/physics.py:3510-3530``: the six are core ``misc`` Registry
 #: rows with no package gate, so omitting one reads as "this file is broken"
 #: to every wrf-python precipitation recipe.
+#: ``SR`` is the seventh: a scheme without rain at the ground (mp_physics = 96)
+#: has no slot for it, and the driver holds zeros.  Named breakage: every run
+#: in tiles with that scheme refused its first frame with
+#: ShortFrameRefused(['SR']).
 _ZERO_ROWS = frozenset({"RAINC", "RAINSH", "RAINNC", "SNOWNC",
-                        "GRAUPELNC", "HAILNC"})
+                        "GRAUPELNC", "HAILNC", "SR"})
 
 
 # --------------------------------------------------------------------------
@@ -413,6 +439,12 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
             # publication must not overwrite this checkpoint-owned slot.
             source[name], origin[name] = SOURCE_CARRIER, "diag/rthraten"
             continue
+        if f"wind/{name}" in extra:       # a wind farm's row, made from the domain's table (gpuwm.core.wind_windows)
+            source[name], origin[name] = SOURCE_CARRIER, f"wind/{name}"
+            continue
+        if f"sea/{name}" in extra:        # a row of the domain's one ocean, made beside the store (gpuwm.ocean.windows)
+            source[name], origin[name] = SOURCE_CARRIER, f"sea/{name}"
+            continue
         key = carriers.get(id(value))
         if key is not None:
             source[name], origin[name] = SOURCE_CARRIER, key
@@ -425,7 +457,7 @@ def _frame_plan_on_device(state, *, include_diagnostic_pressure,
         if name in chem_fields and chem_key in extra:
             source[name], origin[name] = SOURCE_CARRIER, chem_key
             continue
-        if name in _DERIVED_RULES:
+        if name in _DERIVED_RULES and (name != "PBLH" or getattr(state.physics, "sase_active", False)):
             source[name], origin[name] = SOURCE_DERIVED, _DERIVED_RULES[name]
             continue
         # A field this run has arranged to scatter is a carrier like any
@@ -698,6 +730,8 @@ _DIAGNOSTIC_PRODUCERS = {
     # THOMPSON_HAIL_SIZE_DIAGNOSTICS, the writer's own list).  Without them
     # every [tiles] run of mp 38 refused its first frame.
     **{name: ("scratch", slot) for name, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS},
+    # The Fast SBM radar rows (sbm_diagnostics = 1), the same way.
+    **{name: ("scratch", slot) for name, slot in FAST_SBM_RADAR_SLOTS},
 }
 
 
@@ -786,7 +820,7 @@ def diagnostic_members(obj) -> dict:
     # Hail-aware Thompson's size rows, the same way: present exactly when
     # stash_hail_size has made its slots (prime_lazy_carriers does it before
     # the store is sized, on the domain and on every tile buffer).
-    for name, _ in THOMPSON_HAIL_SIZE_DIAGNOSTICS:
+    for name, _ in (*THOMPSON_HAIL_SIZE_DIAGNOSTICS, *FAST_SBM_RADAR_SLOTS):
         producer = _producer_array(obj, name)
         if producer is not None:
             members[f"diag/{name}"] = producer
@@ -835,21 +869,18 @@ def derive_t(thb, thp, out):
     by ``- cp.float32(300.0)`` does.  Folding the 300 into the base state
     changes 44% of T's bytes; see the module docstring.
     """
+    from gpuwm.ingest import field_formula
     thb3 = thb if np.ndim(thb) == 3 else np.asarray(thb)[:, None, None]
-    np.add(thb3, thp, out=out)
-    np.subtract(out, np.float32(300.0), out=out)
-    return out
+    return field_formula.compute("float32(base + moving) - 300.0", base=thb3, moving=thp, into=out)
 
 
 def derive_dry_t(thb, thp, qv, out):
     """Dry WRF history T from the moist prognostic, in resident order."""
     from gpuwm.core.constants import RVOVRD
+    from gpuwm.ingest import field_formula
     thb3 = thb if np.ndim(thb) == 3 else np.asarray(thb)[:, None, None]
-    np.add(thb3, thp, out=out)
-    factor = np.float32(1.0) + np.float32(RVOVRD) * qv
-    np.divide(out, factor, out=out)
-    np.subtract(out, np.float32(300.0), out=out)
-    return out
+    return field_formula.compute("float32(base + moving) / (1.0 + ratio * vapour) - 300.0", base=thb3, moving=thp,
+                                 vapour=qv, ratio=float(np.float32(RVOVRD)), into=out)
 
 
 def derive_psfc(phb, php, p, work):
@@ -863,13 +894,14 @@ def derive_psfc(phb, php, p, work):
     """
     from gpuwm.core import constants as c
 
+    from gpuwm.ingest import field_formula
     phb3 = phb if np.ndim(phb) == 3 else np.asarray(phb)[:, None, None]
-    zif = np.add(phb3[:3], php[:3], out=work[:3])
-    np.divide(zif, np.float32(c.G), out=zif)
-    z_mid0 = 0.5 * (zif[0] + zif[1])
-    z_mid1 = 0.5 * (zif[1] + zif[2])
-    w1 = (zif[0] - z_mid1) / (z_mid0 - z_mid1)
-    return w1 * p[0] + (np.float32(1.0) - w1) * p[1]
+    zif = field_formula.compute("float32(base + moving) / gravity", base=phb3[:3], moving=php[:3],
+                                gravity=float(np.float32(c.G)), into=work[:3])
+    share = field_formula.compute(
+        "(ground - 0.5 * (first + second)) / (0.5 * (ground + first) - 0.5 * (first + second))",
+        ground=zif[0], first=zif[1], second=zif[2])
+    return field_formula.compute("share * lowest + (1.0 - share) * next", share=share, lowest=p[0], next=p[1])
 
 
 # --------------------------------------------------------------------------
@@ -975,18 +1007,23 @@ class StoreFrame:
     #: drift: a road that copies only a frame's members to the host
     #: (``tilestream.ranks.RankedRun.download``) copies exactly these.
     _DERIVED_INPUTS = {"T": ("state/thp", "state/qv"), "THM": ("state/thp",), "P": ("state/p",),
+                       "U": ("state/u",), "V": ("state/v",),
                        "PSFC": ("state/php", "state/p"),
+                       "PBLH": ("state/u", "state/v", "state/thp", "state/qv", "state/php"),
                        "FS_GEN_IDMAX": ("fire/spotting.control",),
                        **{row: (key, "fields/xland", "fields/lakemask")
                           for row, key in _OCEAN_DIAGNOSTIC_ROWS.items()},
                        **{row: ("fields/lake_columns", "fields/lake_static",
                                 "fields/lakemask")
-                          for row in _LAKE_HISTORY_ROWS}}
+                          for row in _LAKE_HISTORY_ROWS},
+                       **{row: ("scratch/tke_budget_sums", "scratch/tke_budget_steps") for row in _TKE_BUDGET_ROWS}}
 
-    def store_keys(self, *, temperature_snapshot=False) -> tuple[str, ...]:
-        """Every store member :meth:`fields` reads, in frame order."""
+    def store_keys(self, *, temperature_snapshot=False, names=None) -> tuple[str, ...]:
+        """Every store member :meth:`fields` reads, in frame order; ``names`` takes these rows alone."""
         keys = []
         for name in self.plan.order:
+            if names is not None and name not in names:
+                continue
             kind = self.plan.source[name]
             if name == "T" and temperature_snapshot:
                 keys.append("scratch/wrf_history_t")
@@ -1054,8 +1091,37 @@ class StoreFrame:
         """One store member as a host array (a host store's own, no copy)."""
         return self._host_members((key,))[key]
 
+    def inputs(self, names, *, temperature_snapshot=False) -> dict[str, np.ndarray]:
+        """What the rows ``names`` are made from, as views of the store: what :meth:`fields` takes as ``members``.
+
+        A carrier is its row alone, not the stack it lies in; a derived row is the members it is worked out from.
+        """
+        carriers = [name for name in self.plan.order if name in names and self.plan.source[name] == SOURCE_CARRIER
+                    and not (name == "T" and temperature_snapshot)]
+        derived = self.store_keys(names=set(names) - set(carriers), temperature_snapshot=temperature_snapshot)
+        members = self._host_members((*derived, *(self.plan.origin[name] for name in carriers)))
+        return {**{key: members[key] for key in derived},
+                **{_ROW + name: self._carrier(name, members) for name in carriers}}
+
+    def twin(self) -> StoreFrame:
+        """This frame with derived rows of its own, for a second thread to work out while this one is asked again."""
+        other = copy.copy(self)
+        other._dst = {name: np.zeros_like(value) if self.plan.source[name] == SOURCE_DERIVED else value
+                      for name, value in self._dst.items()}
+        if "PSFC" in self._dst:
+            other._psfc_work = np.zeros_like(self._psfc_work)
+        return other
+
+    @property
+    def reads_clocks(self) -> bool:
+        """Whether a row is the fire's live clock, which the next step moves."""
+        return any(self.plan.source.get(name) == SOURCE_DERIVED for name in _CLOCK_ROWS)
+
     def _carrier(self, name, store=None):
         store = self._store if store is None else store
+        taken = store.get(_ROW + name)
+        if taken is not None:
+            return taken
         array = store[self.plan.origin[name]]
         if name in self.plan.row:
             array = array[self.plan.row[name]]
@@ -1066,12 +1132,13 @@ class StoreFrame:
             array = array[4:-4, 4:-4]
         if not self.overlap:
             return array
-        dst = self._snapshot[name]
-        np.copyto(dst, array)
-        return dst
+        from gpuwm.ingest import host_arrays
+        return host_arrays.put(self._snapshot[name], array)
 
-    def fields(self, *, temperature_snapshot=False) -> dict[str, np.ndarray]:
+    def fields(self, *, temperature_snapshot=False, names=None, members=None) -> dict[str, np.ndarray]:
         """The frame, in the device frame's field order.
+
+        ``names`` makes these rows alone; ``members`` (:meth:`inputs`) is read in the store's place.
 
         MUST be called at a sweep boundary.  ``run_tiled``'s ring mode has
         ``src is dst is home`` and every tile reads and writes the store in
@@ -1079,12 +1146,15 @@ class StoreFrame:
         9 tile boundaries torn, MEASURED.  Nothing here can detect that; the
         caller owns the discipline.
         """
+        from gpuwm.ingest import field_formula
         plan = self.plan
-        store = self._host_members(
-            self.store_keys(temperature_snapshot=temperature_snapshot))
+        store = members if members is not None else self._host_members(
+            self.store_keys(temperature_snapshot=temperature_snapshot, names=names))
         out: dict[str, np.ndarray] = {}
-        lake_rows = None
+        lake_rows = budget_rows = None
         for name in plan.order:
+            if names is not None and name not in names:
+                continue
             kind = plan.source[name]
             if name == "T" and temperature_snapshot:
                 out[name] = store["scratch/wrf_history_t"]
@@ -1128,37 +1198,52 @@ class StoreFrame:
                 elif name == "P":
                     pb3 = (self._pb if self._pb.ndim == 3
                            else self._pb[:, None, None])
-                    out[name] = np.subtract(store["state/p"], pb3,
-                                            out=self._dst["P"])
+                    out[name] = field_formula.compute("total - base", total=store["state/p"], base=pb3,
+                                                      dtype=self._dst["P"].dtype, into=self._dst["P"])
+                elif name in ("U", "V"):
+                    wind, speed = ((store["state/u"], self.cfg.umove) if name == "U"
+                                   else (store["state/v"], self.cfg.vmove))
+                    out[name] = np.add(wind, np.float32(speed), out=self._dst[name])
                 elif name == "PSFC":
                     out[name] = derive_psfc(self._phb, store["state/php"],
                                             store["state/p"],
                                             self._psfc_work)
+                elif name == "PBLH":
+                    from gpuwm.core.sase import history_depth
+                    out[name] = history_depth(
+                        store["state/u"], store["state/v"], self._thb, store["state/thp"],
+                        store.get("state/qv") if getattr(self.cfg, "use_theta_m", 0) else None,
+                        self._phb, store["state/php"], into=self._dst[name],
+                        umove=getattr(self.cfg, "umove", 0.0), vmove=getattr(self.cfg, "vmove", 0.0))
                 elif name in _OCEAN_DIAGNOSTIC_ROWS:
                     # ocean_history_diagnostic's own rule, on the host copy.
-                    wet = np.asarray(store["fields/xland"]) > 1.5
-                    if "fields/lakemask" in store:
-                        wet &= np.asarray(store["fields/lakemask"]) < 0.5
-                    dst = self._dst[name]
-                    dst.fill(np.float32("nan"))
                     # Literal keys: test_store_frame_downloads_exactly_what_fields_reads
                     # holds them to _DERIVED_INPUTS.
                     source = (store["fields/ocean_sst"] if name == "OCEAN_SST"
                               else store["fields/ocean_sst_change"])
-                    np.copyto(dst, source, where=wet)
-                    out[name] = dst
+                    given = {"ground": store["fields/xland"], "source": source, "lost": float("nan")}
+                    if "fields/lakemask" in store:
+                        out[name] = field_formula.compute("where((ground > 1.5) & (lake < 0.5), source, lost)",
+                                                          lake=store["fields/lakemask"], into=self._dst[name], **given)
+                    else:
+                        out[name] = field_formula.compute("where(ground > 1.5, source, lost)", into=self._dst[name],
+                                                          **given)
                 elif name in _LAKE_HISTORY_ROWS:
                     # lake_history_fields' own rule, on the host copy, in
                     # the resident frame's order of float32 additions
                     # (gpuwm.core.lake.layer_sum), once for all seven rows.
                     if lake_rows is None:
-                        from gpuwm.core.lake import lake_history_fields
-                        lake_rows = lake_history_fields(
-                            {"lake_columns": np.asarray(store["fields/lake_columns"]),
-                             "lake_static": np.asarray(store["fields/lake_static"]),
-                             "lakemask": np.asarray(store["fields/lakemask"])},
-                            xp=np)
-                    np.copyto(self._dst[name], lake_rows[name])
+                        from gpuwm.core.lake import lake_history_on_host
+                        lake_rows = lake_history_on_host(
+                            {"lake_columns": store["fields/lake_columns"],
+                             "lake_static": store["fields/lake_static"],
+                             "lakemask": store["fields/lakemask"]}, into=self._dst)
+                    out[name] = lake_rows[name]
+                elif name in _TKE_BUDGET_ROWS:
+                    if budget_rows is None:
+                        from gpuwm.core.tke_budget import history_rows
+                        budget_rows = history_rows(store["scratch/tke_budget_sums"], store["scratch/tke_budget_steps"])
+                    self._dst[name][...] = budget_rows[name]
                     out[name] = self._dst[name]
                 else:                                  # unreachable by _DERIVED_RULES
                     raise KeyError(f"no host rule for derived field {name}")
@@ -1214,6 +1299,148 @@ class DeferredStoreFrame:
         if self._temperature_snapshot:
             return self._frame.fields(temperature_snapshot=True)
         return self._frame.fields()
+
+
+class FrameBuffers:
+    """Host memory for the frames of one writer that are not in their files yet: two at most.
+
+    ``writer.unread`` is how many frames it still has to read; ``writer.wait_unread(n)`` returns once ``n`` or fewer are.
+    Frames are written in the order they are taken, so with one left it is the last one, and the other buffer is free.
+    A writer that keeps up needs one buffer; a buffer is kept for the next frame, because touching new pages costs as
+    much as the copy.
+
+    Every frame is priced anew against the system memory free then, less what is kept for the system. A buffer the
+    computer has no room for any more is given back, and so are all of them when a store or a checkpoint is short
+    (:func:`tilestream.hoststore.release_spare`).
+    """
+
+    def __init__(self, writer):
+        from tilestream import hoststore
+
+        self._writer = writer
+        self._buffers = [None, None]
+        self._last = 1
+        hoststore.spare_memory(self)
+
+    @property
+    def nbytes(self) -> int:
+        """Host memory held now."""
+        return sum(buffer.nbytes for buffer in self._buffers if buffer is not None)
+
+    def take(self, size: int):
+        """``size`` bytes no waiting frame is read from, or None where system memory has no room for them."""
+        self._writer.wait_unread(1)
+        slot = 0
+        if self._writer.unread:
+            slot = 1 - self._last
+            if self._priced(slot, size):
+                return self._use(slot, size)
+            # No room for a second frame: this one waits for the last one's buffer.
+            self._buffers[slot] = None
+            slot = self._last
+            self._writer.wait_unread(0)
+        if not self._priced(slot, size):
+            self._buffers[1 - slot] = None
+            if not self._priced(slot, size):
+                self._buffers[slot] = None
+                return None
+        return self._use(slot, size)
+
+    def release(self) -> None:
+        """Give the memory back once every waiting frame is read; the next frame takes it anew."""
+        self._writer.wait_unread(0)
+        self._buffers = [None, None]
+
+    def _priced(self, slot, size) -> bool:
+        """Whether ``size`` bytes fit beside all the computer holds now, what ``slot`` holds aside."""
+        from tilestream import hoststore
+
+        held = self._buffers[slot]
+        return size <= hoststore.spare_room() + (0 if held is None else held.nbytes)
+
+    def _use(self, slot, size):
+        if self._buffers[slot] is None or self._buffers[slot].nbytes < size:
+            self._buffers[slot] = None
+            try:
+                self._buffers[slot] = np.empty(size, np.uint8)
+            except MemoryError:
+                return None
+        self._last = slot
+        return self._buffers[slot][:size]
+
+
+class OwnedStoreFrame:
+    """A tiled domain's history frame, copied out of the store between two steps and written while the model steps on.
+
+    THE BREAKAGE THIS PREVENTS (29 Dec 2026): the frame was views of the store, which the next step writes, so the
+    forecast stood still until the file held every byte. A tiled 700 x 630 x 49 main domain with a 0.7 s step stopped
+    for 12 to 21 s at each frame.
+
+    :meth:`take` copies what the file's rows are made from, no more; :meth:`materialize` works the derived rows out on
+    the writer thread, by the same :meth:`StoreFrame.fields`. ``owned`` says whether the copy was made: without the
+    memory for it the rows are the store's own, and the caller waits for the writer before the next step.
+
+    ``fields`` hands over a frame already made (the start's rows, a WRF-exact run's, a fire's clocks); its arrays are
+    copied as they stand, the domain's fixed rows aside.
+    """
+
+    deferred = True
+
+    def __init__(self, frame: StoreFrame, *, fields=None, temperature_snapshot=False):
+        self._frame = frame
+        self._fields = fields
+        self._temperature_snapshot = temperature_snapshot
+        self._keep = None
+        self._members = None
+        self.names = (tuple(fields) if fields is not None else
+                      tuple(n for n in frame.plan.order if frame.plan.source[n] != SOURCE_DRIVER_DIAGNOSTIC))
+        self.nbytes = (frame.nbytes() if fields is None else
+                       sum(int(getattr(value, "nbytes", 0) or 0) for value in fields.values()))
+        self.owned = False
+        self.materialized = False
+        #: No download to wait for: the words are on the host.
+        self.wait_seconds = None
+
+    def take(self, keep, writer, refl=None):
+        """Copy what the rows ``keep`` need, and ``refl``, into the frame memory of ``writer``; the reflectivity to write."""
+        from gpuwm.io.child_store_frame import copy_rows
+
+        self._keep = set(keep)
+        if "LTG3_MAX" in self._keep:
+            # The domain's ratio is made from the other two (finalize_history_fields).
+            self._keep |= {"LTG1_MAX", "LTG2_MAX"} & set(self.names)
+        if self._fields is None:
+            sources = self._frame.inputs(self._keep, temperature_snapshot=self._temperature_snapshot)
+        else:
+            fixed = {id(value) for value in self._frame._statics.values()}
+            sources = {name: value for name, value in self._fields.items()
+                       if name in self._keep and isinstance(value, np.ndarray) and id(value) not in fixed}
+        if isinstance(refl, np.ndarray):
+            sources[_ROW] = refl
+        if writer.frame_buffers is None:
+            writer.frame_buffers = FrameBuffers(writer)
+        buffer = writer.frame_buffers.take(sum((value.nbytes + 255) & ~255 for value in sources.values()))
+        members = None if buffer is None else copy_rows(sources, buffer)
+        if members is None:
+            return refl
+        self.owned = True
+        refl = members.pop(_ROW, refl)
+        if self._fields is None:
+            self._members = members
+        else:
+            self._fields = {name: members.get(name, value) for name, value in self._fields.items()
+                            if name in self._keep}
+        return refl
+
+    def materialize(self) -> dict[str, np.ndarray]:
+        if self.materialized:
+            raise RuntimeError("a frame is assembled once; this one already was")
+        self.materialized = True
+        fields, self._fields = self._fields, None
+        members, self._members = self._members, None
+        if fields is not None:
+            return fields
+        return self._frame.fields(temperature_snapshot=self._temperature_snapshot, names=self._keep, members=members)
 
 
 # --------------------------------------------------------------------------

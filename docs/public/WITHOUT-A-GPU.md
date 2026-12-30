@@ -36,8 +36,18 @@ weather.
 ### 0. Install and stage
 
 ```bash
-pip install gpuwm
+python3 -m venv .venv      # on Debian and Ubuntu, first: sudo apt install python3-venv
+. .venv/bin/activate
+python -m pip install gpuwm
 gpuwm setup
+```
+
+In PowerShell the first two lines are:
+
+```powershell
+py -m venv .venv
+Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
+.\.venv\Scripts\Activate.ps1
 ```
 
 No CuPy extra is needed for anything on this page. `setup` stages the

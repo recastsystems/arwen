@@ -395,6 +395,56 @@ def test_the_prepared_tree_door_refuses_a_resident_tree_first(
     assert refused.value.need_bytes == need
 
 
+def test_nested_domains_take_narrower_boundary_layer_pieces_where_one_launch_does_not_fit(
+        tmp_path, monkeypatch, capsys):
+    """The width of MYNN's column work is a speed choice, for a tree as for one domain.
+
+    Red before: the tree door handed the admission one price at the card's own width, so nested runs on cards from
+    23 GiB on, which take a whole domain in one launch, were refused at sizes that fit in pieces.
+    """
+    import dataclasses
+
+    from gpuwm.core import mynn_pbl_scratch as mynn
+    from gpuwm.core import streaming
+
+    base = _cyclone("off", single=False)
+    exp = dataclasses.replace(base, domains=tuple(
+        dataclasses.replace(dc, run=dataclasses.replace(dc.run, bl_pbl_physics=5, sf_sfclay_physics=5))
+        for dc in base.domains))
+    assert pf.run_narrows_mynn(exp)
+    monkeypatch.setattr(mynn, "_RESOLVED", {})
+    monkeypatch.setattr(mynn, "probe_mynn_card", lambda device=None: None)      # no card read: the widest walk
+    nz = int(exp.root.run.nz)
+    wide, own = _envelope(exp, forcing_intervals=6), int(mynn.resolve_mynn_column_chunk(nz))
+    with pf.required_mynn_pricing(exp):
+        narrow = _envelope(exp, forcing_intervals=6)
+    assert narrow < wide
+    free = (narrow + wide) // 2
+    _stand_in_card(monkeypatch, free)
+    tree, inputs = _tree_door(monkeypatch, tmp_path, exp)
+    pinned, admit = [], streaming.fit_resident_mynn_width
+    monkeypatch.setattr(streaming, "fit_resident_mynn_width",
+                        lambda *a, **kw: pinned.append(admit(*a, **kw)) or pinned[-1])
+    priced, price = [], tree._door_estimate
+    monkeypatch.setattr(tree, "_door_estimate", lambda *a, **kw: priced.append(price(*a, **kw)) or priced[-1])
+    try:
+        with pytest.raises(_ConstructorReached):
+            tree.run_prepared_tree(inputs, output_directory=tmp_path, io_mode="none")
+        width, = pinned
+        assert mynn.MYNN_PBL_COLUMN_CHUNK_MINIMUM <= width < own
+        assert int(mynn.resolve_mynn_column_chunk(nz)) == width
+        assert priced[-1].peak_envelope_bytes <= free < wide        # the run's own ledger, at the pinned width
+        assert "the widest that fits" in capsys.readouterr().out
+    finally:
+        mynn.pin_mynn_column_chunk(None)
+
+    # What the narrowest width does not hold is refused, with its need.
+    _stand_in_card(monkeypatch, narrow - 1)
+    (tmp_path / "smaller").mkdir()
+    with pytest.raises(MemoryError, match=REFUSAL):
+        tree.run_prepared_tree(inputs, output_directory=tmp_path / "smaller", io_mode="none")
+
+
 def test_the_run_door_admits_state_and_physics_before_the_fetch(
         tmp_path, monkeypatch):
     """``gpuwm run`` with no ``[tiles]``: the forecast is priced first.
@@ -461,6 +511,13 @@ def test_a_run_that_names_no_road_streams_when_its_card_cannot_hold_it(monkeypat
     assert ask(silent, machine=big, log=said.append) is silent and not said
     streamed = ask(silent, machine=_small(), log=said.append)
     assert streamed.tiles.mode == "auto" and "host memory" in said[-1]
+    # A digital filter runs its passes in tiles too.  Red before: it was refused for its size.
+    root = silent.domains[0]
+    root = replace(root, run=replace(root.run, dfi_opt=1, dfi_fwdstop_seconds=600))
+    filtered = replace(silent, domains=(root, *silent.domains[1:]))
+    assert filtered.root.run.dfi_opt == 1
+    said.clear()
+    assert ask(filtered, machine=_small(), log=said.append).tiles.mode == "auto" and "host memory" in said[-1]
     # A configuration that says mode = "off" keeps the refusal.
     assert ask(declared_off, machine=_small()) is declared_off
     monkeypatch.setenv(MEMORY_GATE_OVERRIDE_ENV, "1")
@@ -494,8 +551,12 @@ def _small():
 
 
 def _pinned_reference(**overrides):
-    """The A65 reference with ``tile 896x992, nbuffers 2`` and a 24 GiB budget."""
-    cfg = _reference(time_step_sound=4)
+    """The A65 reference with ``tile 896x992, nbuffers 2`` and a 24 GiB budget, two such tiles tall.
+
+    In its own 1024 rows a tile of 992 has no room for the 17 cells a step reads past each edge, and a smaller one
+    runs (tests/test_pinned_tiles_that_fit.py). In 1984 rows the pin holds, with the windows of the reference.
+    """
+    cfg = _reference(ny=1984, time_step_sound=4)
     values = dict(mode="on", tile_nx=896, tile_ny=992, nbuffers=2, halo=16,
                   vram_budget_bytes=24 * GIB)
     values.update(overrides)
@@ -504,7 +565,8 @@ def _pinned_reference(**overrides):
 
 
 def test_a_pinned_tiling_that_cannot_fit_is_refused_naming_one_that_does():
-    """Two 928x1024 compute windows against a declared 24 GiB budget.
+    """Two 930x1026 compute windows against a declared 24 GiB budget: 896 + 2 * 17 by 992 + 2 * 17, because the
+    table's halo of 16 lacks the cell the limited transport reads and is widened by it.
 
     Red on the head: nothing prices a pinned tiling, so the tiling is
     accepted and its buffers are built.
@@ -516,7 +578,7 @@ def test_a_pinned_tiling_that_cannot_fit_is_refused_naming_one_that_does():
         st.admit_pinned_road(cfg, pinned, decision, machine=machine)
     text = str(refused.value)
     assert "[tiles] pins a 896x992 tiling" in text
-    assert "928x1024x55 compute windows" in text
+    assert "930x1026x55 compute windows" in text
     assert "effective budget of 24.00 GiB" in text
     assert f"[tiles] vram_budget_bytes = {24 * GIB}" in text
     assert "card free 24.00 GiB" in text
@@ -544,12 +606,12 @@ def test_a_pinned_tiling_with_no_card_is_still_the_configurations_decision():
 def test_a_pinned_tiling_prices_only_the_buffers_the_driver_builds():
     """Never more buffers than tiles: an unused buffer is not charged."""
     cfg = _reference(nx=256, ny=256, nz=20, time_step_sound=4)
-    one_tile = st.StreamingOptions(mode="on", tile_nx=256, tile_ny=256,
-                                   nbuffers=3, halo=16)
+    four_tiles = st.StreamingOptions(mode="on", tile_nx=128, tile_ny=128,
+                                     nbuffers=6, halo=16)
     admitted = st.admit_pinned_road(
-        cfg, one_tile, st.decide(cfg, one_tile),
+        cfg, four_tiles, st.decide(cfg, four_tiles),
         machine=ap.Machine(64 * GIB, 256 * GIB))
-    assert admitted["nbuffers"] == 1
+    assert admitted["nbuffers"] == 4
 
 
 def _pinned_cyclone():
@@ -606,6 +668,8 @@ def test_the_downscale_door_prices_a_pinned_tiling_before_it_interpolates(
 
     _stub_cupy(monkeypatch)
     _stand_in_card(monkeypatch, 1024 ** 2)
+    # The fixture's child of 12 x 10 cells has no room for a real step's halo.
+    monkeypatch.setattr(st, "_halo_for", lambda *_, **__: 1)
     monkeypatch.setattr(child_run, "interpolate_parent_initial_state",
                         _reached)
     with pytest.raises(OfflineChildContractError, match=r"\[tiles\] pins a"):
@@ -1345,3 +1409,82 @@ def test_every_forecast_door_takes_no_memory_gate(tmp_path, monkeypatch):
     assert cli.main(["run", "case.toml"]) == 0
     assert seen == ["1", None]
     assert MEMORY_GATE_OVERRIDE_ENV not in os.environ
+
+
+def test_a_moved_nests_first_physics_leaves_the_card(tmp_path, monkeypatch):
+    """A move rebuilds the nest and drops the old state's physics (``release_state_arrays``).
+
+    Red on the head: the tree runner's own map still held the driver of the
+    first placement, so its fields stayed on the card beside the
+    replacement's for the rest of the run.
+    """
+    import weakref
+
+    from gpuwm.core import dycore, model, nest, preflight
+    from gpuwm.core import state as state_module
+    from gpuwm.core.nest_relocation import release_state_arrays
+    from gpuwm.ingest import hrrr_physics, lateral_bc, prepared_cache
+
+    class Driver:
+        """A physics driver; weak-referenceable, as PhysicsDriver is."""
+
+    class Stop(Exception):
+        """The restored tree, before its first step."""
+
+    exp = _cyclone("off", single=False)
+    _stand_in_card(monkeypatch, 64 * GIB)
+    tree, inputs = _tree_door(monkeypatch, tmp_path, exp)
+    inputs.grids = tuple(SimpleNamespace() for _ in exp.domains)
+    inputs.statics_corridor = None
+    inputs.prepared_root = tmp_path
+    for bundle in inputs.domains:
+        bundle.cache, bundle.cache_identity, bundle.static_fields = None, {}, {}
+    for name in ("build_shared_scratch_arena", "build_shared_dycore_state_workspace"):
+        monkeypatch.setattr(state_module, name, lambda *_a, **_k: SimpleNamespace(nbytes=0))
+    for name in ("shared_scratch_arena_bytes", "shared_dycore_state_workspace_bytes"):
+        monkeypatch.setattr(preflight, name, lambda *_a, **_k: 0)
+    monkeypatch.setattr(model, "uses_modern_rrtmgp_workspace", lambda _exp: False)
+    monkeypatch.setattr(tree, "kernel_cache_state", lambda **_k: SimpleNamespace(notice=None, compiling=False))
+    monkeypatch.setattr(tree, "current_compute_capability", lambda: None)
+    monkeypatch.setattr(tree, "_rebind_rebuilt_state", lambda *_a: None)
+    monkeypatch.setattr(tree, "_resident_domain_reader", lambda *_a: None)
+    monkeypatch.setattr(tree, "native_landuse_identity", lambda *_a: {})
+    monkeypatch.setattr(tree, "wrf_file_grid_history_fields", lambda *_a: {})
+    monkeypatch.setattr(tree, "tree_restart_identity_components", lambda *_a: {})
+    monkeypatch.setattr(prepared_cache, "restore_prepared_cache", lambda *_a, **_k: SimpleNamespace(
+        initial_result=SimpleNamespace(state=SimpleNamespace(physics=None)), met=None, surface={}))
+    monkeypatch.setattr(lateral_bc, "bind_lateral_boundary_clock", lambda *_a: None)
+
+    def physics(initialized, *_args, **_kwargs):
+        initialized.state.physics = Driver()
+        return initialized.state.physics
+
+    monkeypatch.setattr(hrrr_physics, "initialize_prepared_physics", physics)
+    monkeypatch.setattr("gpuwm.core.cam_ozone.cam_ozone_setup", lambda **_k: None)
+    monkeypatch.setattr("gpuwm.core.cam_ozone.configure_cam_ozone",
+                        lambda state, *_a, **_k: state.physics)
+    monkeypatch.setattr("gpuwm.surface_series.bind_prepared_series", lambda run, *_a, **_k: run)
+    monkeypatch.setattr(nest, "NestCoupler", lambda *_a, **_k: SimpleNamespace())
+
+    def restored(*, nodes, **_):
+        outgoing = weakref.ref(nodes[2].state.physics)
+        release_state_arrays(nodes[2].state)
+        assert outgoing() is None, "the first placement's physics is still held"
+        raise Stop
+
+    with pytest.raises(Stop):
+        tree.run_prepared_tree(inputs, output_directory=tmp_path, io_mode="none",
+                               restored_callback=restored)
+
+
+def test_the_report_reads_the_physics_a_nest_runs_now():
+    """A born nest and a moved one are read where they stand, a store-held one through its template."""
+    from gpuwm.prepared_domain_tree_forecast import _lake_receipts, _live_drivers
+
+    first, second, born = (SimpleNamespace(lake_initialization_receipt=row) for row in ({"a": 1}, None, {"b": 2}))
+    nodes = {1: SimpleNamespace(state=SimpleNamespace(physics=None)),
+             2: SimpleNamespace(state=SimpleNamespace(physics=second)),
+             3: SimpleNamespace(state=SimpleNamespace(physics=born))}
+    live = _live_drivers({1: first, 2: first}, nodes)
+    assert live == {1: first, 2: second, 3: born}
+    assert _lake_receipts(live) == {1: {"a": 1}, 3: {"b": 2}}

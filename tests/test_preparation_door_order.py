@@ -95,6 +95,7 @@ def card(monkeypatch):
     # the backend choice honours GPUWM_NO_LOCAL_GPU first, and the CPU
     # legs set it.
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", read)
 
     def allocates(owner, *names):

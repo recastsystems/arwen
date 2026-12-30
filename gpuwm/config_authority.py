@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping
@@ -33,6 +34,81 @@ class ConfigAuthority:
     @property
     def base_dir(self) -> Path:
         return self.source.parent
+
+
+class ConfigEncodingError(UnicodeDecodeError):
+    """A configuration that is not UTF-8 text; the message says what to do."""
+
+    def __init__(self, message: str, error: UnicodeDecodeError) -> None:
+        super().__init__(*error.args)
+        self.message = message
+
+    def __str__(self) -> str:
+        return self.message
+
+    def __reduce__(self):
+        return type(self), (self.message, UnicodeDecodeError(*self.args))
+
+
+def _utf16(payload: bytes) -> bool:
+    """Its byte order mark, or every other byte of the first letters zero."""
+
+    zeros = [byte == 0 for byte in payload[:4]]
+    return payload[:2] in (b"\xff\xfe", b"\xfe\xff") or zeros in (
+        [False, True, False, True], [True, False, True, False])
+
+
+def config_text(payload: bytes, source: str | Path | None = None) -> str:
+    """The text of a configuration's bytes, as every reader must take it.
+
+    TOML is UTF-8.  Windows editors and PowerShell put a byte order mark in
+    front, which is no part of the text and which ``tomllib`` refuses as an
+    invalid statement at line 1.  Digests stay over the bytes; only the text
+    leaves the mark out.  Other encodings are refused by name.
+    """
+
+    name = "the configuration" if source is None else str(source)
+    again = ("Next: save it again as UTF-8 (Notepad: Save as, Encoding UTF-8; "
+             "PowerShell: Set-Content -Encoding utf8).")
+    try:
+        text = payload.decode("utf-8-sig")
+        if "\0" in text:
+            at = payload.index(b"\0")
+            raise UnicodeDecodeError("utf-8", payload, at, at + 1, "NUL byte")
+    except UnicodeDecodeError as error:
+        if b"\0" in payload:
+            if not _utf16(payload):     # wrfinput_d01, a GRIB file
+                raise ConfigEncodingError(
+                    f"{name} is not a text file; a gpuwm configuration is a "
+                    "TOML file.", error) from None
+            said = ("is not UTF-8 text but looks like UTF-16, which Windows "
+                    "PowerShell writes for > and Out-File")
+        else:
+            line = payload.count(b"\n", 0, error.start) + 1
+            said = (f"is not UTF-8 text: line {line} holds the byte "
+                    f"0x{payload[error.start]:02X}, as a letter with an accent "
+                    "has in a Windows (ANSI) encoding")
+        raise ConfigEncodingError(f"{name} {said}. {again}", error) from None
+    return text
+
+
+def config_tables(payload: bytes, source: str | Path | None = None) -> dict:
+    """The parsed TOML of a configuration's bytes (see :func:`config_text`)."""
+
+    return tomllib.loads(config_text(payload, source))
+
+
+def read_config_text(path: str | Path) -> str:
+    """:func:`config_text` of a file, with its line ends as ``\\n``."""
+
+    text = config_text(Path(path).read_bytes(), path)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def read_config_tables(path: str | Path) -> dict:
+    """The parsed TOML of a configuration file (see :func:`config_text`)."""
+
+    return tomllib.loads(read_config_text(path))
 
 
 def authority_environment(*, source: str | Path, payload_path: str | Path,
@@ -90,6 +166,7 @@ def read_config_authority(
 
         source = readable_config_path(source)
         payload = source.read_bytes()
+        config_text(payload, source)  # refuses another encoding by name
         return ConfigAuthority(
             payload, source, hashlib.sha256(payload).hexdigest(), source)
 
@@ -115,5 +192,7 @@ def read_config_authority(
 
 __all__ = [
     "CONFIG_PAYLOAD_ENV", "CONFIG_SHA256_ENV", "CONFIG_SOURCE_ENV",
-    "ConfigAuthority", "authority_environment", "read_config_authority",
+    "ConfigAuthority", "ConfigEncodingError", "authority_environment",
+    "config_tables", "config_text", "read_config_authority",
+    "read_config_tables", "read_config_text",
 ]

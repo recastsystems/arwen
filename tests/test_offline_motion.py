@@ -145,8 +145,11 @@ def test_restart_identity_matches_full_walk_and_rechecks_setup():
 
 
 def test_steering_continuation_keeps_unscored_frames(monkeypatch):
+    from datetime import datetime, timedelta
+
     from gpuwm import offline_edge as edge
 
+    start = datetime(2024, 5, 1)
     plan = EdgePlan("steering", 120, 300., 300., 0., 2)
     grid = SimpleNamespace(child_ny=9, child_nx=9, parent_grid_ratio=1,
                            i_parent_start=1, j_parent_start=1)
@@ -161,7 +164,8 @@ def test_steering_continuation_keeps_unscored_frames(monkeypatch):
 
     def prepare(count, seconds):
         cfg = SimpleNamespace(run_seconds=seconds, moist=True, mp_physics=18)
-        contract = SimpleNamespace(frames=range(count))
+        frames = [SimpleNamespace(valid_time=start + timedelta(seconds=300 * i)) for i in range(count)]
+        contract = SimpleNamespace(frames=frames, start_time=start, interval_seconds=300.)
         series, _, report = edge.prepare_edge(
             snapshots, contract, grid, cfg, plan, 1, "cpu")
         return series, report["served_fraction_of_source_by_side"]

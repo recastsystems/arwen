@@ -76,9 +76,24 @@ def _stage_grid(shape, wide, rows):
     return (gx, gz, gy) if _level_strips(shape, wide) else (gx, gy, gz)
 
 
-def source(shape, wide, first):
+def _with_orders(text, orders):
+    """``text`` with the vertical orders ``(scalars and w, u and v)`` of its three momentum terms.
+
+    They are written into the text, as order 3 is.  Theta takes its order as an argument.
+    """
+    scalar, momentum = orders
+    for spacing, factor, order in (
+            ('rdnw', 'msfu', momentum), ('rdnw', 'msfv', momentum), ('rdn', 'msft', scalar)):
+        call = f'{spacing},fzm,fzp,{factor},\n        rdx,rdy,nz,ny,nx,1,1,1,1,'
+        text = edit(text, call + '3);', call + f'{int(order)});')
+    return text
+
+
+def source(shape, wide, first, orders=(3, 3)):
     from gpuwm.core import kernels, rk_increments as inc
     from gpuwm.core import dycore_fast
+
+    body = CUDA if first or tuple(orders) == (3, 3) else _with_orders(CUDA, orders)
 
     nz, ny, nx = shape
     y = kernels.module_source('dycore')
@@ -142,7 +157,7 @@ def source(shape, wide, first):
         + f'\n#define FIRST {int(first)}\n'
         + f'\n#define DIMS constexpr int nz={nz}, '
           f'ny={ny}, nx={nx};\n'
-        + edit(CUDA, '@ROTATION@', rotation)
+        + edit(body, '@ROTATION@', rotation)
     )
     if _level_strips(shape, wide):
         # Apply the permutation to the inlined transport and acoustic
@@ -717,17 +732,41 @@ def _aux_kernels():
         return _aux_images[dev]
 
 
-def prewarm(shape, wide=False):
+def holds_orders(wide, orders):
+    """Whether the stage has these vertical orders. The safe stage launches the mapped transport, which holds order 3."""
+    return set(orders) <= {3, 5} if wide else tuple(orders) == (3, 3)
+
+
+def stage_tag(shape, mode, orders=(3, 3)):
+    """The name of a domain's stage units, for the run and for what is compiled ahead."""
+    return (f'rk_stage_r3_{mode}_' + '_'.join(map(str, shape))
+            + ('' if tuple(orders) == (3, 3) else '_v{}{}'.format(*orders)))
+
+
+def load(shape, wide, first, orders=(3, 3)):
+    """Stage a or b. Its text names the size and the orders (moving_compile builds it ahead)."""
+    from gpuwm.core import kernels, dycore_fast as df
+
+    name = 'stage_a' if first else 'stage_b'
+    # The first kernel moves nothing: one text for all orders.
+    its = (3, 3) if first else orders
+    mod = kernels._load_module_preserving_subnormals(
+        stage_tag(shape, 'wide' if wide else 'safe', its) + '_' + name,
+        source(shape, wide, first, its),
+        _ORDERED if first else df.FAST_UNIT_OPTIONS)
+    return mod.get_function(name)
+
+
+def prewarm(shape, wide=False, orders=(3, 3)):
     if not _allowed():
         return None
 
     import cupy as cp
-    from gpuwm.core import (
-        kernels, dycore_fast as df, lbc_nest_units as lu)
+    from gpuwm.core import kernels, lbc_nest_units as lu
 
     key = (
         int(cp.cuda.Device().id),
-        tuple(shape), bool(wide))
+        tuple(shape), bool(wide), tuple(orders))
 
     with _lock:
         if key in _images:
@@ -741,25 +780,10 @@ def prewarm(shape, wide=False):
         if cp.cuda.Device().compute_capability != "120":
             return None
 
-        tag = (
-            'rk_stage_r3_'
-            + ('wide_' if wide else 'safe_')
-            + '_'.join(map(str, shape)))
-
-        def load(first):
-            name = 'stage_a' if first else 'stage_b'
-
-            mod = kernels._load_module_preserving_subnormals(
-                tag + '_' + name,
-                source(shape, wide, first),
-                _ORDERED if first else df.FAST_UNIT_OPTIONS)
-
-            return mod.get_function(name)
-
-        a, b = load(True), load(False)
+        a, b = load(shape, wide, True), load(shape, wide, False, orders)
 
         strip = lu.get_kernel(
-            'state_specified_relaxation_one_pass')
+            'state_specified_relaxation_one_pass', rk_stage=True)
 
         kernels.get_kernel(
             'lbc_state',
@@ -790,7 +814,7 @@ def _tail(s, cfg, stage, strip):
         ('phi',   3, s.rph_t, s.php0),
     ]
 
-    if l.specified_relaxes_w(cfg):
+    if cfg.nested or l.specified_relaxes_w(cfg):
         if 'w' not in di.fields:
             raise RuntimeError(
                 "relax_w = true needs a w boundary table, and this "
@@ -848,30 +872,18 @@ def _tail(s, cfg, stage, strip):
             (l._THREADS,),
             args)
 
-    # Preserve original mass-boundary invocation.
-    l.apply_specified_relaxation(
-        s.mup[None], s.rmu_t[None],
-        di.fields['mu'],
-        **kw,
-        apply_relax=(stage == 0),
-        state=s,
-        field_name='mu',
-        weights=weights)
+    # The mass boundary and the heat of its mass, as the unfused stage launches them.
+    l.apply_column_mass_boundary(s, cfg, stage, di, kw, weights)
 
-    # Preserve original ElementwiseKernel arithmetic.
-    if stage == 0:
-        l.carry_relaxed_mass_heat(
-            s.rth_t[-1],
-            s.rmu_t,
-            s.thb[-1],
-            s.thp[-1],
-            s.rdnw[-1:],
-            s.msft,
-            int(cfg.spec_zone))
+
+def stage_mode():
+    """The word GPUWM_RK_STAGE_FUSED chooses, for the run and for the early compile of its kernels."""
+    mode = os.environ.get('GPUWM_RK_STAGE_FUSED', '').strip().lower()
+    return 'wide' if mode in ('', '1', 'true', 'yes', 'on') else mode
 
 
 def prepare(s, cfg, phys):
-    mode = os.environ.get('GPUWM_RK_STAGE_FUSED', 'wide')
+    mode = stage_mode()
 
     if (mode not in ('safe', 'wide') or not _allowed()
             or not getattr(cfg, 'use_theta_m', False)):
@@ -897,6 +909,7 @@ def prepare(s, cfg, phys):
     from gpuwm.ingest import lateral_bc as l
 
     wide = mode == 'wide'
+    orders = advection.vertical_orders(cfg)
     z, y, x = shape = s.p.shape
 
     if (
@@ -904,13 +917,15 @@ def prepare(s, cfg, phys):
         or shape != (cfg.nz, cfg.ny, cfg.nx)
         or cfg.dt <= 0
         or cfg.open_x or cfg.open_y
-        or not cfg.specified or cfg.nested
+        or not (cfg.specified or cfg.nested)
         or not (3 <= z < 65535
                 and min(y, x) >= 7
                 and y <= 4*65535-1)
         or (z+1)*(y+1)*(x+1) >= 2**30
         or not (
-            1 <= cfg.spec_zone <= cfg.relax_zone <= 7
+            # A and B only test the distance to the interior. The tail
+            # tiles that distance or falls back to the frame walker.
+            1 <= cfg.spec_zone <= cfg.relax_zone
             and min(y, x) > 2*cfg.relax_zone)
         or not getattr(cfg, 'moist_cq', True)
         or s.qv is None
@@ -928,22 +943,20 @@ def prepare(s, cfg, phys):
         or not dycore_fast.advection_enabled()
         or (cfg.h_sca_adv_order, cfg.h_mom_adv_order)
             != (5, 5)
-        or advection.vertical_orders(cfg) != (3, 3)
+        or not holds_orders(wide, orders)
         or advection.integrating_backward()
         or getattr(cfg, 'momentum_adv_opt', 1) == 3
         or dy._theta_weno(cfg)
         or ieva.enabled(cfg)
         or rk3_graph.is_capturing()
         or rk3_graph.enabled()
-        or getattr(dy._STAGE_BOUNDARY, 'hook', None)
-            is not None
         or not l.fused_relaxation_enabled()
         or l._inflow_only_theta(s, cfg)
         or getattr(s, 'rthften', None) is not None
     ):
         return None
 
-    image = prewarm(shape, wide)
+    image = prewarm(shape, wide, orders)
 
     if image is None:
         return None
@@ -1061,7 +1074,7 @@ def prepare(s, cfg, phys):
     dx = 1.0 / cfg.dx
     dyinv = 1.0 / cfg.dy
 
-    do_w = I(l.specified_relaxes_w(cfg))
+    do_w = I(cfg.nested or l.specified_relaxes_w(cfg))
 
     first = (
         s.ru_t, s.rv_t, s.rw_t,
@@ -1189,7 +1202,7 @@ def prepare(s, cfg, phys):
                 s.qi, s.qs, s.qg, qh,
                 s.rdn,
                 I(3 if cfg.mp_physics == 18 else 2),
-                I(1), I(3), I(0),
+                I(1), I(orders[0]), I(0),
             )
 
         else:

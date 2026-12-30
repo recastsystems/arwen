@@ -33,6 +33,12 @@ SETS = {
                  chem_adv_opt=2, chem_mix6_off=True, wetscav_onoff=-1,
                  vertmix_onoff=1, aer_ra_feedback=1),
 }
+# The storms of a cumulus scheme lift the dust and rain some of it out.
+SETS["dust-cumulus"] = dict(SETS["dust"], cu_physics=1)
+# Dust, sea salt and the ageing of black and organic carbon, whose emission comes from a yearly inventory.
+SETS["gocart"] = dict(SETS["dust"], chem_sets="gocart_primary", chem_sources="edgar-v81", seas_opt=1)
+# The gases of the CAMS set, which settle on the ground by Wesely's resistances.
+SETS["cams-aq"] = dict(chem_sets="cams_aq", chem_sources="cams-global,edgar-v81", chem_adv_opt=2, vertmix_onoff=1)
 
 
 class ChemStatics(SyntheticFire):
@@ -45,12 +51,13 @@ class ChemStatics(SyntheticFire):
     def __init__(self, directory, name):
         super().__init__(directory)
         self.name = name
+        self.sea_in_the_north = bool(SETS[name].get("seas_opt"))
         self.attached = False
 
     def __call__(self, state, cfg):
         # The first call is the resident domain, before its cache is
         # sealed; the ranks' calls find their windows already in the store.
-        if self.attached:
+        if self.attached or not state.chem.table.rows_for("emission.dust"):
             return
         from gpuwm.core.chem_statics import attach_dust_static_fields
         import cupy as cp
@@ -66,22 +73,27 @@ class ChemStatics(SyntheticFire):
     def verify(self, state, streamed):
         import json
         import cupy as cp
-        from netCDF4 import Dataset
+        from gpuwm.io.ncdata import Dataset
         from gpuwm.core.chem_driver import ledger_report
         from gpuwm.io.wrfout import WrfoutWriter, streamed_carrier_provenance_attrs
         report = ledger_report(state)
-        emitted = [row["emitted_kg"] for row in report["rows"].values()]
-        assert all(value > 0 for value in emitted), report
+        table = state.chem.table
+        for process in ("emission.dust", "emission.seasalt", "emission.inventory"):
+            for row in table.rows_for(process):
+                assert report["rows"][row.name]["emitted_kg"] > 0, (row.name, report)
         nx = streamed.tiled_run.cfg.nx
-        edust = cp.asnumpy(state.chemdiag_edust)
-        seam = edust[..., nx // 2 - 1:nx // 2 + 1]
-        assert np.all(seam.sum(axis=tuple(range(seam.ndim - 1))) > 0), seam
+        seam = np.zeros((1, 2))
+        for name in ("chemdiag_edust", "chemdiag_emis_seas"):
+            if getattr(state, name, None) is not None:
+                seam = cp.asnumpy(getattr(state, name))[..., nx // 2 - 1:nx // 2 + 1]
+                assert np.all(seam.sum(axis=tuple(range(seam.ndim - 1))) > 0), (name, seam)
         attrs = streamed_carrier_provenance_attrs(streamed)
         ranked_ledger = json.loads(attrs["GPUWM_CHEM_LEDGER"])
         for name, entry in report["rows"].items():
+            # A change is the difference of two masses of the whole air: gigatonnes of a gas leave it their last digits.
+            last = 1e-7 + 1e-14 * max(abs(value) for value in entry.values())
             for bucket, value in entry.items():
-                np.testing.assert_allclose(ranked_ledger["rows"][name][bucket], value,
-                                           rtol=2e-12, atol=1e-7)
+                np.testing.assert_allclose(ranked_ledger["rows"][name][bucket], value, rtol=2e-12, atol=last)
         fields = streamed.history_fields().materialize()
         cfg = streamed.tiled_run.cfg
         path = self.directory / f"{self.name}-history.nc"
@@ -110,10 +122,12 @@ def run(name="dust", *, devices=None, grid=(1, 2), mode="threads", nsteps=20,
         out = Path(directory or temp)
         out.mkdir(parents=True, exist_ok=True)
         statics = ChemStatics(out, name)
-        result = integrate(cfg, grid=grid, mode=mode, nsteps=nsteps, devices=devices,
-                           change_live=False, prepare=statics,
-                           restart_path=out / "ranked-mid.npz",
-                           ledger_tolerance=2e-12, wind=25.)
+        from tilestream.suite_gate import _made_up_inventory
+        with _made_up_inventory():
+            result = integrate(cfg, grid=grid, mode=mode, nsteps=nsteps, devices=devices,
+                               change_live=False, prepare=statics,
+                               restart_path=out / "ranked-mid.npz",
+                               ledger_tolerance=2e-12, wind=25.)
         result["prepared_store"] = statics.prepared_store
         return result
 

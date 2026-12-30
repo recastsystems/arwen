@@ -23,9 +23,12 @@ import sys
 
 import numpy as np
 
+from gpuwm import offline
 from gpuwm.core.rcon import TABLE_BYTES, TABLE_FILENAME, TABLE_SHA256, table_root
 from gpuwm.core.thompson_contract import TableAsset, validate_table_assets
-from gpuwm.table_assets import TableAssetError, classify_assets, fetch_asset_from_url, hold_tables
+from gpuwm.table_assets import (
+    TableAssetError, classify_assets, fetch_asset_from_url, hold_tables, scheme_command,
+)
 from gpuwm.io import npfiles
 
 RCON_TABLE_ASSET = TableAsset(TABLE_FILENAME, TABLE_BYTES, TABLE_SHA256)
@@ -90,7 +93,9 @@ for pid in "${pids[@]}"; do wait "$pid"; done
 def why_not_here() -> str | None:
     """What this machine lacks to build the tables, or None."""
     from gpuwm.thompson_density_tables import linux_build_gap
-    return linux_build_gap()
+    # The source is downloaded for every build.  Breakage it closes: with a compiler here the refusal came from inside
+    # the preparation, 76 s after the start, and not before it.
+    return linux_build_gap() or (f"a connection ({offline.ENV} is set)" if offline.on() else None)
 
 
 def join_shares(files: list[Path]) -> np.ndarray:
@@ -114,7 +119,7 @@ def build_rcon_tables(work: Path, log_path: Path) -> Path:
     shares = max(1, min(os.cpu_count() or 1, MAX_SHARES))
     command = linux_build_command(script, work, shares, "The RCON table build")
     for base, asset in SOURCES:
-        fetch_asset_from_url(work / "sources", asset, base + asset.filename)
+        fetch_asset_from_url(work / "sources", asset, base + asset.filename, offline_command=scheme_command("rcon"))
     for harness in (Path(__file__).parent / "data/rcon/table-build").glob("*.F90"):
         (work / harness.name).write_bytes(harness.read_bytes().replace(b"\r\n", b"\n"))
     print(f"gpuwm: building RCON's lookup tables from WRF's source on {shares} processors; "

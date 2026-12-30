@@ -120,3 +120,32 @@ def test_a_step_adds_the_inventory_to_its_rows(monkeypatch):
     # alt * dt / dz8w * 1 ug m-2 s-1, in the lowest level only.
     np.testing.assert_allclose(soot[0], 0.8 * 60 / 40 * 1.0, rtol=1e-5)
     assert not soot[1:].any()
+
+
+@pytest.mark.gpu
+@requires_gpu
+def test_a_part_of_the_domain_emits_what_the_whole_domain_emits(monkeypatch):
+    """A slab of a split domain counted the parts of a cell from its own latitudes and map factors: a northern slab then
+    divided its cells otherwise than the whole domain, and its cities emitted other last digits."""
+    import cupy as cp
+
+    row, rng = _row(), np.random.default_rng(3)
+    flux = rng.random((row.grid["nlat"], row.grid["nlon"])).astype(np.float32)
+    monkeypatch.setattr(inventory, "fetch", lambda row, *, cache, fields: {name: None for name in fields})
+    monkeypatch.setattr(inventory, "read", lambda row, field, path: flux)
+    ny, nx = 300, 40
+    latitude, longitude = (np.array(a) for a in _grid(0.1, ny, nx, lat0=52.0, lon0=179.0))
+    factors = 1.0 + 0.002 * np.arange(ny)[:, None] + np.zeros((ny, nx))
+    table = SimpleNamespace(sources={row.name: row})
+
+    def frames(rows=slice(None), kind=inventory.InventoryFrames, **more):
+        return kind(table, latitude=latitude[rows], longitude=longitude[rows], map_factors=factors[rows], dx_m=12000.0,
+                    **more)
+
+    whole = cp.asnumpy(frames().at(row.name, "so2"))
+    host = frames(kind=inventory.HostInventoryFrames).at(row.name, "so2")
+    assert isinstance(host, np.ndarray) and host.tobytes() == whole.tobytes()
+    south = slice(0, 60)
+    alone, told = frames(south), frames(south, whole=inventory.extent(latitude, factors))
+    assert inventory.parts_per_cell(row, 12000.0, alone.extent) != inventory.parts_per_cell(row, 12000.0, told.extent)
+    assert cp.asnumpy(told.at(row.name, "so2"))[:-1].tobytes() == whole[south][:-1].tobytes()

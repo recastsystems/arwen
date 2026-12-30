@@ -503,6 +503,45 @@ def test_products_without_history_stage_name_the_gap(tmp_path):
     assert forecast_products.render_domain(750.0) == "d01-750m"
 
 
+def test_the_series_counts_from_the_begin_of_its_parents_forecast(tmp_path, monkeypatch):
+    """Red before: the rows of streamflow.csv ended at 18:25 in a forecast filtered to 18:05 that ends at 18:30."""
+    from gpuwm.hydro import output
+
+    later = SimpleNamespace(parent_begin_seconds=300.0)
+    assert output.series_origin(later, "2023-03-31T18:00:00Z") == "2023-03-31T18:05:00Z"
+    assert output.series_origin(later, "2023-03-31 23:58:00") == "2023-04-01 00:03:00"
+    assert output.series_origin(later, "2023-03-31T18:00:00+00:00") == "2023-03-31T18:05:00+00:00"
+    # Whole seconds: the writer takes no others.
+    assert output.series_origin(SimpleNamespace(parent_begin_seconds=112.5), "2023-03-31T18:00:00Z").endswith("18:01:52Z")
+    # A forecast from the start of its run: the settings' own text, whatever its form.
+    for driver in (SimpleNamespace(), SimpleNamespace(parent_begin_seconds=0.0)):
+        assert output.series_origin(driver, "as it stands") == "as it stands"
+
+    seen = []
+    monkeypatch.setattr(output, "prepare", lambda **kwargs: SimpleNamespace(
+        finish=lambda driver, receipt: seen.append(driver.parent_begin_seconds) or {"output_directory": str(tmp_path)}))
+    physics = SimpleNamespace(hydro=SimpleNamespace(components={"history": object.__new__(output.History)}))
+    forecast_products.publish(physics, {}, outdir=tmp_path, dx_m=3000.0, begin=300.0)
+    forecast_products.publish(physics, {}, outdir=tmp_path, dx_m=3000.0)
+    assert seen == [300.0, 0.0]
+
+
+def test_every_report_tells_the_rivers_where_the_forecast_began():
+    """The four places that end a forecast's rivers name the begin the domain's state keeps, also after a carry-on."""
+    import ast
+
+    found = 0
+    for name in ("runtime", "prepared_single_domain_forecast", "prepared_domain_tree_forecast"):
+        tree = ast.parse((ROOT / "gpuwm" / f"{name}.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) in ("finalize_hydro", "finalize_forecast",
+                                                                                      "_hydro_products"):
+                begin = [ast.unparse(word.value) for word in node.keywords if word.arg == "begin"]
+                assert begin and "domain_start_offset" in begin[0], (name, node.lineno)
+                found += 1
+    assert found == 4
+
+
 def test_successful_renderer_does_not_hide_missing_gauge_binding(tmp_path, monkeypatch, capsys):
     from gpuwm.hydro import output
 
@@ -752,12 +791,12 @@ def test_output_library_uses_packaged_bridge_ladder(tmp_path, monkeypatch):
     assert output._library_path() == library
     assert calls[0][0] == "GPUWM_NEXTGEN_OUTPUT_LIBRARY"
     artifact = next(a for a in bridge_assets.BUNDLED_ARTIFACTS if a.name == "rw_nextgen_output")
-    assert artifact.crate == "tools/nextgen_output" and artifact.on_demand
+    assert artifact.crate == "tools/nextgen_output" and not artifact.on_demand
     assert bridge_assets.LIBRARY_ABI[artifact.name] == ("rw_nextgen_output_abi_version", 1)
 
 
 def test_output_library_first_use_fetches_the_roster_artifact(tmp_path, monkeypatch):
-    from gpuwm import bridges
+    from gpuwm import bridge_assets, bridges
     from gpuwm.hydro import output
     monkeypatch.delenv("GPUWM_NEXTGEN_OUTPUT_LIBRARY", raising=False)
     library = tmp_path / "librw_nextgen_output.so"
@@ -765,7 +804,7 @@ def test_output_library_first_use_fetches_the_roster_artifact(tmp_path, monkeypa
     fetched = []
     def stage(artifact):
         # The public fetch API takes a roster name, not a platform filename.
-        assert bridges.fetched_on_demand(artifact)
+        assert artifact in {a.name for a in bridge_assets.BUNDLED_ARTIFACTS}
         fetched.append(artifact)
         library.write_bytes(b"downloaded library fixture")
         return True

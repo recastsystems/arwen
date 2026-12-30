@@ -26,6 +26,24 @@ def test_wrf_pbl_weights_and_potential_temperature(mode,expected):
     np.testing.assert_array_equal(state.thp.get()[:,:,0],0.)
 
 
+def test_every_array_of_the_moist_theta_step_stays_the_operators_own():
+    """The vapour kept beside moist theta went back to the pool: the next array of its size was written every step."""
+    import cupy as cp
+    from gpuwm.spectral_nudging.config import NudgingConfig
+    from gpuwm.spectral_nudging.forecast import attach
+    nz,ny,nx = 40,60,80
+    zeros = lambda *shape: cp.zeros(shape,dtype='f')
+    state = SimpleNamespace(u=zeros(nz,ny,nx+1),v=zeros(nz,ny+1,nx),thp=zeros(nz,ny,nx),thb=cp.full((nz,),300.,dtype='f'),p=cp.full((nz,ny,nx),80000.,dtype='f'),php=zeros(nz+1,ny,nx),phb=cp.arange(nz+1,dtype='f')*9810.,ht=zeros(ny,nx),qv=cp.full((nz,ny,nx),.01,dtype='f'),elapsed_seconds=0.,use_theta_m=1)
+    cfg = SimpleNamespace(use_adaptive_time_step=False,specified=True,spec_zone=1,relax_zone=0,dt=10.)
+    target = cp.full((nz,ny,nx),310.,dtype='f')
+    plan = attach(state,cfg,NudgingConfig(enabled=True,mode='grid',convention='wrf',guv=0.,gph=0.,gt=.01),{'temperature':(target,target)},interval_start=0.,interval_end=60.,pbl_height=zeros(ny,nx))
+    others = [cp.full((nz,ny,nx),7.,dtype='f') for _ in range(12)]
+    plan.graph.launch()
+    cp.cuda.get_current_stream().synchronize()
+    plan.check_at_seam()
+    assert all(bool((a == 7.).all()) for a in others)
+
+
 @pytest.mark.parametrize('zero,expected', [(0,3.6),(1,2.8)])
 def test_grid_cadence_holds_or_zeros(zero,expected):
     import cupy as cp

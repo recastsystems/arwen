@@ -351,6 +351,26 @@ def alone(row) -> dict:
             "cubin_xz_base64": base64.b64encode(lzma.compress(blob)).decode("ascii")}
 
 
+#: Groups this process has packed, by the digest of their images: a tool that writes a pack once more packs only new ones.
+_PACKED: dict = {}
+
+
+def _pack_groups(blobs) -> list:
+    """Each group compressed, side by side (one takes about half a minute and 700 MB): the bytes do not depend on that."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def pack(blob):
+        name = hashlib.sha256(blob).digest()
+        if name not in _PACKED:
+            _PACKED[name] = lzma.compress(blob, format=lzma.FORMAT_XZ, filters=[
+                {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 64 << 20}])
+        return _PACKED[name]
+
+    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    with ThreadPoolExecutor(max(1, min(8, cores))) as pool:
+        return list(pool.map(pack, blobs))
+
+
 def _grouped(rows, first):
     """``rows`` naming their images' places, and the groups: one architecture a group, the rows of ``first`` before
     the others, then by kernel name, so a run unpacks its own card's images and few others."""
@@ -367,29 +387,22 @@ def _grouped(rows, first):
             order[name] = [str(row.get("arch")), True, min(kernels, default=b""), len(images[name]), name]
         if first is not None and first(row):
             order[name][1] = False
-    groups, places, members, size = {}, {}, [], 0
-
-    def close():
-        nonlocal members, size
-        if members:
-            packed = lzma.compress(b"".join(images[name] for name in members), format=lzma.FORMAT_XZ, filters=[
-                {"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 64 << 20}])
-            key, offset = hashlib.sha256(packed).hexdigest(), 0
-            groups[key] = base64.b64encode(packed).decode("ascii")
-            for name in members:
-                places[name] = {"sha256": key, "offset": offset, "bytes": len(images[name])}
-                offset += len(images[name])
-        members, size = [], 0
-
-    last = None
+    groups, places, parts, members, size, last = {}, {}, [], [], 0, None
     for name in sorted(images, key=order.get):
         part = order[name][:2]
         if members and (part != last or size + len(images[name]) > GROUP_RAW_BYTES):
-            close()
+            members, size = [], 0
+        if not members:
+            parts.append(members)
         members.append(name)
         size += len(images[name])
         last = part
-    close()
+    for members, packed in zip(parts, _pack_groups([b"".join(images[name] for name in members) for members in parts])):
+        key, offset = hashlib.sha256(packed).hexdigest(), 0
+        groups[key] = base64.b64encode(packed).decode("ascii")
+        for name in members:
+            places[name] = {"sha256": key, "offset": offset, "bytes": len(images[name])}
+            offset += len(images[name])
     return [{**{key: value for key, value in row.items() if key not in _IMAGE_FIELDS},
              "cubin_group": places[row["cubin_sha256"]]} if holds_image(row) else row for row in rows], groups
 

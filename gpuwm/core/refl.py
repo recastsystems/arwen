@@ -861,6 +861,7 @@ def launch_refl10cm_wdm5(qv, qr, nr, qs, t, p, refl) -> None:
     REAL words for WDM5's m(D) inputs itself. The native -35 dBZ floor is
     retained and included in the strict replay.
     """
+    from gpuwm.core import column_lanes
     from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
     from gpuwm.core.wdm6_constants import WDM5_SHALLOW_KMAX, wdm5_level_tier
 
@@ -875,14 +876,13 @@ def launch_refl10cm_wdm5(qv, qr, nr, qs, t, p, refl) -> None:
               if capacity == WDM5_SHALLOW_KMAX else
               get_kernel_int_defines("wdm5", "refl10cm_wdm5_column",
                                      (("WDM5_KMAX", capacity),)))
-    blocks = (ny * nx + _COLUMN_TPB - 1) // _COLUMN_TPB
-    kernel(
-        (blocks,), (_COLUMN_TPB,),
+    column_lanes.launch(
+        kernel, "wdm5", nz, ny * nx,
         (qv, qr, nr, qs, t, p, _device_tables(),
          _wdm5_radar_word("K_w"), _wdm5_radar_word("m_w_0_re"),
          _wdm5_radar_word("m_w_0_im"), _wdm5_radar_word("m_i_0_re"),
          _wdm5_radar_word("m_i_0_im"), refl,
-         np.int32(nz), np.int32(ny), np.int32(nx)))
+         np.int32(nz), np.int32(ny), np.int32(nx)), block=_COLUMN_TPB)
 
 
 #: Pointwise classic Thompson REFL_10CM WITHOUT the melting-snow term:
@@ -1587,13 +1587,17 @@ def domain_start_ticks_of(node) -> int:
 #: not have: P3 two-category's second-category rime mass and volume (``qir2``,
 #: ``qib2``, gpuwm/core/p3_device.py CATEGORY2_FIELD_SLOTS) were missing, and
 #: every ``[tiles]`` run of ``mp_physics = 52`` stopped at its first history
-#: frame.  tests/test_tiled_first_step_gpu.py holds every P3 scheme to it.
+#: frame; NTU's shapes, fall volumes and aerosol were missing the same way
+#: (``mp_physics = 56``), and then SBU-YLin's riming intensity (``rimi``,
+#: ``mp_physics = 13``).  tests/test_analysis_slab_fields.py holds the list to
+#: what every scheme reads, without a card.
 ANALYSIS_SLAB_FIELDS: tuple[str, ...] = (
     "p", "thb", "thp", "alt", "qv", "qc", "qr", "qi", "qs", "qg", "qh",
     "nr", "ni", "ns", "ng", "nh", "nc", "qir", "qib", "qirv", "qhw", "qhl",
-    "volg", "f_rimef", "qrimef", "qzi", "qi2", "qi3", "ni2", "ni3", "qir2", "qib2",
+    "rimi", "volg", "f_rimef", "qrimef", "qzi", "qi2", "qi3", "ni2", "ni3", "qir2", "qib2",
     "qvoli", "qvoli2", "qvoli3", "qaoli", "qaoli2", "qaoli3", "qnr", "qni", "qns", "qng", "qnh",
-    "qvolg", "qvolh", "f_rimef_phy")
+    "qvolg", "qvolh", "f_rimef_phy",
+    "qdcn", "qtcn", "qccn", "qrcn", "qnin", "fi", "fs", "vi", "vs", "vg", "ai", "as_", "ag", "ah", "i3m")
 
 
 def analysis_refl_10cm(state, cfg=None, *, shape=None, array_module=None):
@@ -1717,6 +1721,8 @@ def analysis_refl_10cm(state, cfg=None, *, shape=None, array_module=None):
         if melting is not None:
             slab.refl10cm_from_melting = melting
         result[:, y0:y1, :] = cp.asnumpy(diagnose(slab, cfg))
+        # dry_theta reads the slab it stands on, a ring that would keep each slab's arrays on the card.
+        vars(slab).clear()
     return result
 
 

@@ -1,6 +1,7 @@
 """History context for pictures produced by a resumed forecast."""
 from __future__ import annotations
 
+import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -77,7 +78,9 @@ def history_before_restart(checkpoint) -> tuple[Path, ...]:
     frames = []
     for folder in folders:
         try:
-            candidates = sorted(folder.glob("wrfout_d*"))
+            # A nest with retire or rearm has its frames in dNN/episode-NNN/.
+            candidates = sorted([*folder.glob("wrfout_d*"),
+                                 *folder.glob("d[0-9][0-9]/episode-*/wrfout_d*")])
         except OSError:
             continue
         for path in candidates:
@@ -86,6 +89,43 @@ def history_before_restart(checkpoint) -> tuple[Path, ...]:
                 frames.append(path)
     frames = drop_superseded_frames(root, frames)
     return tuple(sorted(frames, key=lambda path: path.name))
+
+
+def undrawn_before_restart(plan) -> list[Path]:
+    """The frames this run saved up to its checkpoint that no map was drawn of, oldest first.
+
+    THE BREAKAGE (3.1.4 trees, 29 Dec 2026): `gpuwm go` on met_em files draws after the forecast.  A run stopped
+    half-way, or while its maps were being drawn, and carried on with --restart drew the frames after the
+    checkpoint only and said nothing of the rest; carried on from its last checkpoint it drew none, exited 69 and
+    printed a render command for the new, empty segment folder.
+
+    Drawn is a frame that a render of this run lists among its inputs (``.render-receipts``).  Only frames under
+    this run's own folder count: a checkpoint taken from another run brings no maps of that run along.
+    """
+    from gpuwm.run_stamp import is_run_folder
+    from gpuwm.stage_reuse import SEGMENT_PREFIX
+
+    run = Path(plan["run"]).resolve()
+    root = run.parent if run.name.startswith(SEGMENT_PREFIX) else run
+    saved = [frame for frame in history_before_restart(plan.get("restart")) if frame.is_relative_to(root)]
+    if not saved:
+        return []
+    shown = Path(plan["render"]).resolve()
+    shown = shown.parent if is_run_folder(shown) else shown
+    folders = [shown]
+    if shown.is_relative_to(run):
+        folders = [part / shown.relative_to(run)
+                   for part in (root, *sorted(root.glob(f"{SEGMENT_PREFIX}*")))]
+    drawn = set()
+    for folder in folders:
+        for receipt in [*folder.glob(".render-receipts/*.json"), *folder.glob("*/.render-receipts/*.json")]:
+            try:
+                row = json.loads(receipt.read_text(encoding="utf-8"))
+                if row["rendered"]:
+                    drawn.update(Path(name).name for name in row["inputs"])
+            except (KeyError, OSError, TypeError, ValueError):
+                continue    # a receipt that cannot be read proves no picture
+    return [frame for frame in saved if frame.name not in drawn]
 
 
 def hour_before(frame, history) -> list[Path]:

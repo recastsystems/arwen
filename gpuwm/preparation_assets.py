@@ -8,7 +8,8 @@ from pathlib import Path
 def analyzed_aerosol_domains(experiment) -> tuple[int, ...]:
     """Domains whose preparation reads the source's analyzed aerosol numbers.
 
-    An mp=28 domain asking for the analyzed aerosol: ``use_rap_aero_icbc``
+    An aerosol-aware Thompson domain (28, 29 or 38) asking for the analyzed
+    aerosol: ``use_rap_aero_icbc``
     or ``mp28_aerosol_source = 'analysis'``, the same selection
     gpuwm.ingest.real resolves to ``analysis``.  A fetch that selects
     records (the HRRR index subset) asks for QNWFA/QNIFA for these, and
@@ -26,7 +27,7 @@ def reads_analyzed_aerosol(run) -> bool:
 
     from gpuwm.boundary_fields import tempo_analyzed_aerosol_boundaries
 
-    return ((int(run.mp_physics) == 28
+    return ((int(run.mp_physics) in THOMPSON_AEROSOL_FAMILY
              and (bool(run.use_rap_aero_icbc) or str(run.mp28_aerosol_source) == "analysis"))
             or tempo_analyzed_aerosol_boundaries(run))
 
@@ -99,6 +100,18 @@ def experiment_aerosol_refusal(experiment, source, cycle=None) -> str | None:
     """:func:`analyzed_aerosol_refusal` where a domain of ``experiment`` asks for the source's own aerosol."""
 
     return analyzed_aerosol_refusal(source, cycle) if source and analyzed_aerosol_domains(experiment) else None
+
+
+def source_start_refusal(experiment, source, cycle=None) -> str | None:
+    """What ``experiment`` asks of a start from ``source`` that no such start has, before anything is downloaded.
+
+    The one question of ``gpuwm check``, every ``gpuwm go`` route, run-plan, a [case_data] run and an ensemble's
+    review.  ``source`` is None for [case_data] files.
+    """
+
+    from gpuwm.ingest.start_maps import source_maps_refusal
+
+    return experiment_aerosol_refusal(experiment, source, cycle) or source_maps_refusal(experiment)
 
 
 def _hrrr_native(source) -> bool:
@@ -290,7 +303,7 @@ def wif_fetch_resolution(domains: tuple[int, ...]) -> dict:
         "domains": list(domains), "bytes": asset.bytes, "sha256": asset.sha256,
         "note": "The fetch stages the monthly aerosol dataset before forcing "
                 "transfer and preparation, reusing its verified cache. Offline: "
-                "gpuwm fetch-tables --wif --from DIR.",
+                "gpuwm fetch-tables --wif --wif-only --from DIR.",
     }
 
 
@@ -376,7 +389,58 @@ def stage_wif_for_run(domains, *, say=print) -> str | None:
     return wif_staging_refusal(domains, root)
 
 
-def stage_tables_for_run(experiment, *, say=print) -> str | None:
+#: Sets that are only downloaded: they load beside the forcing.  The others are made on the card or the processor, which
+#: the preparation wants for itself, so they are made before it.
+_LOADED_BESIDE = ("tempo", "ishmael", "cam3")
+
+
+def _no_room_for(missing) -> str | None:
+    """The refusal of a set its disk cannot take, or None; asked before the weather is fetched, not after."""
+    import shutil
+
+    needed: dict = {}
+    for item in missing:
+        folder = item.path.parent
+        while not folder.exists() and folder != folder.parent:
+            folder = folder.parent
+        try:
+            disk = folder.stat().st_dev
+            here = sum(getattr(part.stat(), "st_blocks", 0) * 512
+                       for part in item.path.parent.glob(f".{item.path.name}.fetch-partial-*"))
+        except OSError:
+            continue
+        row = needed.setdefault(disk, [folder, 0, []])
+        row[1] += max(0, item.bytes - here)
+        row[2].append(item)
+    for folder, bytes_, items in needed.values():
+        try:
+            free = shutil.disk_usage(folder).free
+        except OSError:
+            continue
+        if bytes_ > free:
+            return (f"the tables this forecast reads ({', '.join(item.path.name for item in items)}) need "
+                    f"{bytes_ / 1e6:,.0f} MB in {items[0].path.parent} and its disk has {free / 1e6:,.0f} MB left; "
+                    "make room there and repeat the command")
+    return None
+
+
+def _stage_families(families) -> str | None:
+    """Fetch or make these sets; the refusal, or None."""
+    from gpuwm import tables
+    from gpuwm.geog_assets import GeogFetchError
+    from gpuwm.table_assets import TableAssetError
+
+    try:
+        tables.stage_missing(families)
+    except (OSError, ValueError, RuntimeError, TableAssetError, GeogFetchError) as error:
+        from gpuwm import offline
+        return (f"the physics tables this forecast reads could not be put in place: {str(error).rstrip('.')}."
+                + ("" if offline.on() else
+                   " A download that was cut off goes on where it stopped when the command is repeated."))
+    return None
+
+
+def stage_tables_for_run(experiment, *, say=print, beside=False) -> str | None:
     """Download the coefficient tables ``experiment``'s physics reads, before the run takes a card.
 
     The doors that call :func:`stage_wif_for_run` call this beside it.  With every table in place it
@@ -387,29 +451,89 @@ def stage_tables_for_run(experiment, *, say=print) -> str | None:
     Breakage it closes: a first 3 km run fetched freezeH2O.dat (243 MiB) from inside its kernel pre-warm.
     The terminal said "compiling GPU kernels" for over two minutes, go stopped the pre-warm at 30 s with
     the download part way, and the forecast began it again with the card held (3.0.19).
-    """
-    from gpuwm import tables
-    from gpuwm.geog_assets import GeogFetchError
-    from gpuwm.table_assets import TableAssetError
 
+    ``beside`` loads the sets that are only downloaded (TEMPO's 1 GB, ISHMAEL's) in a thread beside the forcing and the
+    preparation and comes back at once.  The forecast's own loader waits for them, or asks again for what failed.  What
+    can be known before is refused before: no connection allowed, no room on the disk.  The doors that start a forecast ask so,
+    and hear with it what else of the forecast is not here and may not be fetched (:func:`_not_here_and_not_asked_for`).
+    """
+    from gpuwm import offline, tables
+
+    others = _not_here_and_not_asked_for(experiment) if beside else None
     missing = tables.not_yet_here(experiment)
     if not missing:
+        return others
+    refusal = _no_room_for(missing)
+    if refusal is not None:
+        return refusal
+    later = tuple(dict.fromkeys(item.scheme for item in missing
+                                if beside and item.scheme in _LOADED_BESIDE and not offline.on()))
+    for families, how in ((tuple(dict.fromkeys(item.scheme for item in missing if item.scheme not in later)),
+                           "making or fetching them before the forecast"),
+                          (later, "fetching them beside the weather and the preparation")):
+        if not families:
+            continue
+        mine = [item for item in missing if item.scheme in families]
+        say(f"tables: the {', '.join(TABLE_SCHEME_NAMES.get(name, name) for name in families)} scheme reads "
+            f"{', '.join(dict.fromkeys(item.path.name for item in mine))} "
+            f"({sum(item.bytes for item in mine) / 1e6:.0f} MB on disk, once); {how}")
+        if families is later:
+            _load_beside(families, say)
+            continue
+        refusal = _stage_families(families)
+        if refusal is not None:
+            return "\n".join(filter(None, (refusal, others)))
+    return others
+
+
+def _not_here_and_not_asked_for(experiment) -> str | None:
+    """What the forecast reads beside its weather, its geography and its tables, where nothing may be fetched and it is not
+    here: the ocean's month and the files of the waves.  None without ``GPUWM_OFFLINE``, before anything is looked at.
+
+    THE BREAKAGE THIS CLOSES (30 Dec 2026): both were asked for once the weather was prepared, and the run stopped there.
+    """
+    from gpuwm import offline, start_beside
+
+    if not offline.on():
         return None
-    families = tuple(dict.fromkeys(item.scheme for item in missing))
-    say(f"tables: the {', '.join(TABLE_SCHEME_NAMES.get(name, name) for name in families)} scheme reads "
-        f"{', '.join(item.path.name for item in missing)} "
-        f"({sum(item.bytes for item in missing) / 1e6:.0f} MB on disk, once); making or fetching them before the forecast")
-    try:
-        tables._ensure_for_load(families)
-    except (OSError, ValueError, RuntimeError, TableAssetError, GeogFetchError) as error:
-        return (f"the physics tables this forecast reads could not be put in place: {error}. A download that "
-                "was cut off goes on where it stopped when the command is repeated.")
-    return None
+    from gpuwm.ocean import wave_inputs
+
+    month = start_beside._ocean_month(experiment, experiment.start_time)
+    if month is not None:
+        from gpuwm.ocean.mixed_layer import climatology
+        month = offline.words(f"{month[0]}, {climatology.cache_root() / climatology.filename(experiment.start_time.month)},",
+                              f"run `{climatology.STAGE_COMMAND}`")
+    return "\n".join(filter(None, (month, wave_inputs.before_the_start(experiment)))) or None
+
+
+#: The sets a thread of this process is loading; a second door of the same run does not start them again.
+_UNDER_WAY: set = set()
+
+
+def _load_beside(families, say):
+    import threading
+
+    families = tuple(name for name in families if name not in _UNDER_WAY)
+    if not families:
+        return None
+    _UNDER_WAY.update(families)
+
+    def load():
+        try:
+            refusal = _stage_families(families)
+            if refusal is not None:
+                say(f"tables: {refusal} The forecast asks for them again at its start.")
+        finally:
+            _UNDER_WAY.difference_update(families)
+    thread = threading.Thread(target=load, name="gpuwm-tables", daemon=True)
+    thread.start()
+    return thread
 
 
 #: How the doors name a table family to a person.
 TABLE_SCHEME_NAMES = {"thompson": "Thompson", "thompson28": "aerosol-aware Thompson",
-                      "thompson-fork": "HRRR Thompson", "thompson38": "hail-aware Thompson", "tempo": "TEMPO"}
+                      "thompson-fork": "HRRR Thompson", "thompson38": "hail-aware Thompson", "tempo": "TEMPO",
+                      "rcon": "RCON", "ishmael": "ISHMAEL", "cam3": "CAM radiation"}
 
 
 def wif_pending_note(domains) -> str | None:

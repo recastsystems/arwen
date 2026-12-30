@@ -48,6 +48,7 @@ from typing import Callable, Mapping, Sequence
 from gpuwm import earlier_cycle
 from gpuwm import fetch_endpoints
 from gpuwm import fetch_pool
+from gpuwm import offline
 from gpuwm import source_posting as rows
 from gpuwm import source_readiness as readiness
 from gpuwm.source_posting import (POSTING_DIRNAME, POSTING_FAILED_NAME,
@@ -439,6 +440,14 @@ class PostingLoop:
                         if others else
                         "no other packaged archive or source covers it")
                      + ".")
+        elif not heard and offline.on():
+            said += f"\n  what to do: {offline.REMEDY}."
+        elif not heard and isinstance(said_http, str):
+            # No status at all: this computer could not reach the host, and
+            # no posting and no longer wait changes that.
+            said += (f"\n  what to do: check that this computer can reach {host} "
+                     "(HTTPS_PROXY names a proxy), then launch the same command "
+                     "again (it resumes from the fetched prefix).")
         else:
             said += ("\n  what to do: launch the same command again once "
                      f"{'it' if lead_value is None else f'f{lead_value:03d}'} "
@@ -572,6 +581,7 @@ class PostingLoop:
         """
 
         self.check_stop()
+        offline.refuse(f"{self.label}: a file of the forcing")   # else it was waited for as not posted yet
         seconds = max(0.0, seconds)
         if (self._stop_signal is not None and self.sleep is None
                 and pause is time.sleep):

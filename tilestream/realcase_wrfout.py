@@ -83,6 +83,7 @@ class History:
     def __init__(self, prep, exp, out_dir, *, title: str,
                  slab_rows: int = 64, verbose=print):
         from gpuwm.io.wrfout import wrfout_filename
+        from gpuwm.ingest.ice_snow import with_start_ice
         from gpuwm.runtime import _global_wrf_attrs, _metadata_frame
 
         self.out_dir = Path(out_dir)
@@ -102,8 +103,9 @@ class History:
             domain=prep.cfg,
             coord=getattr(prep.initial_result, "coord", None))
         self.metadata = {k: np.ascontiguousarray(np.asarray(v))
-                         for k, v in _metadata_frame(
-                             prep.grid, prep.static_fields, prep.cfg).items()}
+                         for k, v in with_start_ice(
+                             _metadata_frame(prep.grid, prep.static_fields, prep.cfg),
+                             getattr(prep.initial_result, "state", None), prep).items()}
         self.plan = None
         self.setup = None
         self._frame = None

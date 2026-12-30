@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 from pathlib import Path
+from gpuwm.config_authority import read_config_tables
 
 TABLE = "storm_nests"
 SCHEMA = "gpuwm-storm-nests.v1"
@@ -287,6 +288,54 @@ def _placement(shape: dict, i_center: float, j_center: float) -> tuple[int, int]
     return max(lo, min(hi_i, i)), max(lo, min(hi_j, j))
 
 
+def _point_placement(shape: dict, grid, point: dict) -> tuple[tuple[int, int], dict | None]:
+    """Where a nest asked for at a point is born, and its shift when that is not the point.
+
+    A nest takes its start and its edges from the grid it is born in, so a
+    point outside that grid stops the start.  Near the grid's edge the nest
+    keeps its boundary clearance and is moved inwards; that is said, in km.
+    THE DEFECT THIS CLOSES: both were moved into the grid without a word, so
+    a nest asked for over one state could run over another.
+    """
+    lat, lon = float(point["lat"]), float(point["lon"])
+    x, y = (float(v) for v in grid.latlon_to_ij(lat, lon))
+    nx, ny = shape["root_nx"], shape["root_ny"]
+    where = f"grid {shape['parent_id']}"
+    # Cell 1 reaches from 0.5 to 1.5 (WPS counts cell centres).
+    past = {"west": 0.5 - x, "east": x - (nx + 0.5), "south": 0.5 - y, "north": y - (ny + 0.5)}
+    outside = {side: cells for side, cells in past.items() if not cells <= 0.0}
+    if outside:
+        mid_lat, mid_lon = (float(v) for v in grid.ij_to_latlon((nx + 1) / 2.0, (ny + 1) / 2.0))
+        far = " and ".join(
+            f"{cells * shape['root_dx_km']:.0f} km past its {side} edge"
+            if math.isfinite(cells) else f"past its {side} edge"
+            for side, cells in outside.items())
+        raise StormNestsRefusal(
+            f"[{TABLE}] a nest was asked for at {lat:g},{lon:g}, which is outside {where}, the "
+            f"domain it would be born in: {far}. That domain is "
+            f"{nx * shape['root_dx_km']:.0f} x {ny * shape['root_dx_km']:.0f} km around "
+            f"{mid_lat:.2f},{mid_lon:.2f}. A nest takes its start and its edges from it. Give a "
+            "point inside, or a domain that holds this one")
+    placement = _placement(shape, x, y)
+    half = shape["parent_cells"] / 2.0
+    di, dj = (got - int(round(centre - half)) for got, centre in zip(placement, (x, y)))
+    if not (di or dj):
+        return placement, None
+    sides = " and ".join(
+        f"{abs(cells) * shape['root_dx_km']:g} km {side}"
+        for cells, side in ((di, "east" if di > 0 else "west"),
+                            (dj, "north" if dj > 0 else "south")) if cells)
+    from gpuwm.explain import warn
+    warn(f"the nest asked for at {lat:g},{lon:g} is born {sides} of that point: "
+         f"{shape['parent_cells'] * shape['root_dx_km']:g} km across, it has to stay "
+         f"{shape['clear']} cells inside the edge of {where}. A smaller [{TABLE}] size_km "
+         "brings it nearer", once=True)
+    return placement, {
+        "lat": lat, "lon": lon, "east_km": di * shape["root_dx_km"],
+        "north_km": dj * shape["root_dx_km"],
+        "shift_km": math.hypot(di, dj) * shape["root_dx_km"]}
+
+
 def _follow(options: dict, shape: dict) -> dict:
     from gpuwm.core.nest_relocation import max_parent_cells_for_overlap
 
@@ -298,9 +347,12 @@ def _follow(options: dict, shape: dict) -> dict:
     return {
         "field": options["detector"],
         "threshold": float(options["follow_threshold"]),
-        "fallback_threshold": float(options["fallback_threshold"]),
+        # The echo a rotation tracker falls back on; one that follows the echo has none, and the loader refuses it there.
+        **({"fallback_threshold": float(options["fallback_threshold"])} if options["detector"] == "uh" else {}),
         "search_margin_cells": 12,
-        "min_shift_cells": 2,
+        # A nest under about 13 parent cells may move one at a time. THE BREAKAGE THIS PREVENTS: size_km = 30 in a 3 km
+        # parent was refused for "max_shift_cells = 1 is below min_shift_cells = 2", two keys nobody had written.
+        "min_shift_cells": min(2, max_move),
         "max_shift_cells": max_move,
         "cooldown_seconds": float(options["follow_cadence_s"]),
         "cadence_seconds": float(options["follow_cadence_s"]),
@@ -338,14 +390,10 @@ def _slot_domain(grid_id: int, shape: dict, placement, options: dict, *, spawn: 
         # acoustic off-centering than the parent's epssm; "auto" takes the
         # measured floor for that slope (gpuwm.acoustic_adaptation).
         "epssm": "auto",
-        # The nest rebuild at a spawn or a move does not carry the CLM lake
-        # column (water, ice, snow, sediment heat), which
-        # gpuwm.experiment._refuse_rebuilt_nest_lake refuses; storm nests run
-        # without the lake model and say so in the receipt.
-        "sf_lake_physics": 0,
-        # The terrain drag the suite runs it keeps, as a fixed nest does: each
-        # birth and move builds the sub-grid orographic statistics of the new
-        # ground (gpuwm.experiment.REBUILT_NEST_RUNS_WITHOUT).
+        # The terrain drag and the lake model the suite runs it keeps, as a
+        # fixed nest does: each birth and move builds the sub-grid orographic
+        # statistics of the new ground, and brings the lakes their columns
+        # (gpuwm.ingest.moved_lakes).
         "spawn": spawn, "follow": _follow(options, shape), "retire": _retire(options),
     }
     if rearm is not None:
@@ -353,14 +401,17 @@ def _slot_domain(grid_id: int, shape: dict, placement, options: dict, *, spawn: 
     return domain
 
 
-def author_slots(raw: dict, options: dict, *, slots: int | None = None) -> list[dict]:
-    """The dormant ``[[domain]]`` slots the table asks for, in grid order."""
+def author_slots(raw: dict, options: dict, *, slots: int | None = None,
+                 shifts: list | None = None) -> list[dict]:
+    """The dormant ``[[domain]]`` slots the table asks for, in grid order.
+
+    ``shifts`` takes one row for each point whose nest is not born at it.
+    """
     shape = slot_shape(raw, options)
     run_seconds = float(raw.get("experiment", {}).get("run_seconds", 0.0) or 0.0)
     if run_seconds <= 0:
         raise StormNestsRefusal(f"[{TABLE}] needs [experiment] run_seconds")
     count = int(options["slots"] if slots is None else slots)
-    count = min(count, int(options["max_slots"]))
     domains: list[dict] = []
     # Slots are numbered after the configuration's own grids.
     grid_id = max(_grid_id(d) for d in _domains(raw)) + 1
@@ -368,8 +419,9 @@ def author_slots(raw: dict, options: dict, *, slots: int | None = None) -> list[
         grid = _host_grid(raw, _chain(raw, options))
         start = _start_time(raw)
     for point in options["points"]:
-        x, y = grid.latlon_to_ij(float(point["lat"]), float(point["lon"]))
-        placement = _placement(shape, float(x), float(y))
+        placement, shift = _point_placement(shape, grid, point)
+        if shift is not None and shifts is not None:
+            shifts.append({"grid_id": grid_id, **shift})
         if "at_s" in point:
             at_s = float(point["at_s"])
         elif "at" in point:
@@ -380,8 +432,14 @@ def author_slots(raw: dict, options: dict, *, slots: int | None = None) -> list[
         else:
             at_s = 0.0
         # A spawn is a leg-boundary operation: at least one root step in,
-        # on the root-step lattice.
+        # on the root-step lattice.  No time given is the first step.
+        asked_s = at_s
         at_s = _on_lattice(max(at_s, shape["root_dt"] or 1.0), shape["root_dt"])
+        if asked_s > 0.0 and at_s - asked_s > 1.0e-6:
+            from gpuwm.explain import warn
+            warn(f"the nest asked for at {point['lat']:g},{point['lon']:g} at {asked_s:g} s "
+                 f"is born at {at_s:g} s, the next step of the outer domain "
+                 f"({shape['root_dt']:g} s)", once=True)
         if not 0.0 < at_s < run_seconds:
             raise StormNestsRefusal(
                 f"[{TABLE}] point {point} spawns at {at_s:g} s, outside the "
@@ -396,6 +454,11 @@ def author_slots(raw: dict, options: dict, *, slots: int | None = None) -> list[
     earliest = float(options.get("earliest_s", shape["root_dt"] or 0.0))
     latest = float(options.get("latest_s", run_seconds))
     cadence = _on_lattice(float(options["cadence_s"]), shape["root_dt"])
+    if count and cadence - float(options["cadence_s"]) > 1.0e-6:
+        from gpuwm.explain import warn
+        warn(f"[{TABLE}] cadence_s = {options['cadence_s']:g} s is no whole number of steps "
+             f"of the outer domain ({shape['root_dt']:g} s): storms are looked for every "
+             f"{cadence:g} s", once=True)
     for _ in range(count):
         domains.append(_slot_domain(
             grid_id, shape, _placement(shape, *centre), options,
@@ -423,7 +486,6 @@ def slot_bytes(raw: dict, options: dict) -> int:
     def priced(n):
         doc = copy.deepcopy(raw)
         doc.pop(TABLE, None)
-        _align_parent_history(_chain(doc, options)[-1], options)
         doc["domain"] = _domains(doc) + author_slots(doc, {**options, "points": []}, slots=n)
         text = _emit(doc, _render_table)
         return estimate_experiment(experiment_from_text(text, source="storm-nests"))
@@ -433,17 +495,6 @@ def slot_bytes(raw: dict, options: dict) -> int:
     return max(0, int(priced(2).alloc_estimate_bytes)
                - int(priced(1).alloc_estimate_bytes))
 
-
-def _align_parent_history(root: dict, options: dict):
-    """Lower the parent's history interval to the follow cadence if needed."""
-    parent_history = float(root.get("history_interval_s", 0.0) or 0.0)
-    follow_cadence = float(options["follow_cadence_s"])
-    if parent_history > 0.0:
-        ratio = follow_cadence / parent_history
-        if abs(ratio - round(ratio)) <= 1e-9 and round(ratio) >= 1:
-            return None
-    root["history_interval_s"] = follow_cadence
-    return {"from_s": parent_history, "to_s": follow_cadence}
 
 
 def _emit(doc: dict, render_table=None) -> str:
@@ -463,6 +514,69 @@ def priced_slot_count(raw: dict, options: dict, *, free_bytes: int,
     return max(0, min(int(options["max_slots"]), spare // per))
 
 
+def _terrain_beside_slots(*, own, slot_m: float, default, slot_ids) -> tuple[dict, str]:
+    """``([static.highres] of a tree with storm nests, what it says)``.
+
+    ``own`` are the spacings of the configuration's own domains, ``slot_m`` that of its storm nests, ``slot_ids``
+    their grid ids.
+    """
+    from gpuwm.static.highres_production import default_highres_cache_root
+
+    fine = default(own)
+    root = str(default_highres_cache_root() if fine is None else fine.cache_root)
+    nests = (f"storm nests ({slot_m:g} m) take the WPS 30-arc-second terrain (gmted2010_30s): one may start anywhere in "
+             "its parent, and 30 m terrain for all of that is a very large download. A [static.highres] table with "
+             f"enabled = true and cache_root = {root!r} gives it to them, wherever the source has data")
+    kept = [] if fine is None else [dx for dx in own if dx <= fine.max_dx_m]
+    if not kept:
+        return {"enabled": False, "cache_root": root}, nests
+    table = {"enabled": True, "cache_root": root, "on_refuse": fine.on_refuse,
+             "terrain_source": fine.terrain_source, "fields": fine.fields, "max_dx_m": float(fine.max_dx_m)}
+    if min(kept) > slot_m * (1 + 1e-6):
+        table["min_dx_m"] = float(min(kept))
+    else:
+        # A domain of the configuration as fine as its storm nests: only the grid ids tell the two apart.
+        table["except_domains"] = [int(gid) for gid in slot_ids]
+    return table, (f"{nests}. The configuration's own domains of {min(kept):g} m to {fine.max_dx_m:g} m keep their fine "
+                   "terrain")
+
+
+def _boundary_layer_words(doc: dict, slots: list[dict], spacing_m: float) -> list[str]:
+    """What boundary layer and closure each nest at 250 m or finer runs with, and how it gets the large-eddy form.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm domain`` and ``gpuwm downscale --point`` write the large-eddy closure on such a
+    grid, a storm nest keeps the configuration's boundary layer scheme there, and nothing said so.
+    """
+    from gpuwm.config import RunConfig
+    from gpuwm.domain_wizard import DEFAULT_LES_BELOW_M, les_closure_keys, les_surface_layer
+
+    if spacing_m > DEFAULT_LES_BELOW_M * (1 + 1e-6):
+        return []
+    shared = doc.get("shared") or {}
+
+    def runs(slot, key):
+        return int(slot.get(key, shared.get(key, getattr(RunConfig, key))) or 0)
+
+    named = {1: "YSU", 2: "MYJ", 4: "QNSE", 5: "MYNN", 7: "ACM2", 8: "BouLac", 9: "UW", 10: "TEMF", 11: "Shin-Hong", 12: "GBM"}
+    words, keep = [], []
+    for slot in slots:
+        scheme, closure = runs(slot, "bl_pbl_physics"), runs(slot, "km_opt")
+        words.append(f"d{int(slot['grid_id']):02d} at {spacing_m:g} m runs " + (
+            "without a boundary layer scheme (bl_pbl_physics = 0)" if not scheme else
+            f"with the configuration's boundary layer scheme (bl_pbl_physics = {scheme}"
+            + (f", {named[scheme]})" if scheme in named else ")")) + f" and km_opt = {closure}")
+        if scheme:
+            keep.append(slot)
+    if keep:
+        keys = [*les_closure_keys(None), *((key, 0) for key in ("topo_wind", "gwd_opt") if runs(keep[0], key))]
+        if les_surface_layer(runs(keep[0], "sf_sfclay_physics")) is not None:
+            keys.append(("sf_sfclay_physics", les_surface_layer(runs(keep[0], "sf_sfclay_physics"))))
+        words.append(f"the large-eddy form, which gpuwm domain and gpuwm downscale --point take at {DEFAULT_LES_BELOW_M:g} m and finer, "
+                     "has no option here. For it, write " + ", ".join(f"{key} = {value}" for key, value in keys)
+                     + " under the [[domain]] of each of these nests in the re-stated configuration and start that file with gpuwm go")
+    return words
+
+
 def expand(raw: dict, *, slots_override=None, points_override=None,
            free_bytes: int | None = None) -> tuple[dict, dict]:
     """``raw`` with ``[storm_nests]`` replaced by its dormant slots, plus a receipt."""
@@ -478,6 +592,11 @@ def expand(raw: dict, *, slots_override=None, points_override=None,
     doc.pop(TABLE, None)
     root = _root(doc)
     count = options["slots"]
+    if count != "auto" and "max_slots" in table:
+        # An asked number of slots runs.  max_slots limits it only where the
+        # table says so; its default (8) is for slots = "auto" alone.  THE
+        # DEFECT THIS CLOSES: 12 asked slots became 8 and the receipt said 12.
+        count = min(int(count), int(options["max_slots"]))
     pricing = None
     if count == "auto":
         budget = (int(float(options["vram_gib"]) * 2**30) if "vram_gib" in options
@@ -499,45 +618,76 @@ def expand(raw: dict, *, slots_override=None, points_override=None,
         # against a quarter of the card, and the receipt says so.
         streams = base_bytes >= int(budget)
         spare = int(budget) // 4 if streams else int(budget) - base_bytes
-        count = max(0, min(int(options["max_slots"]), spare // max(1, per)))
-        pricing = {"budget_bytes": int(budget), "parent_bytes": base_bytes,
+        fits = max(0, spare // max(1, per))
+        count = min(int(options["max_slots"]), fits)
+        pricing = {"budget_bytes": int(budget), "parent_bytes": base_bytes, "slots_that_fit": fits,
                    "slot_bytes": per, "slots": count,
                    "basis": ("parent streams: slots priced against a quarter of the card"
                              if streams else "card budget minus the resident parent")}
-    slots = (author_slots(doc, options, slots=int(count))
+    shifts: list[dict] = []
+    slots = (author_slots(doc, options, slots=int(count), shifts=shifts)
              if int(count) or options["points"] else [])
     # A configuration's own fixed nests are kept (this line was `[root] +
     # slots`, and a 3-domain tree was re-stated as 1 domain), and the slots
     # hang off the finest of them, or the grid ``parent`` names: a 12-3 km
     # configuration gets 1 km storm nests inside its 3 km grid.
     fixed = [d for d in _domains(doc) if d is not root]
-    host = _chain(doc, options)[-1] if slots else root
+    # The parent's history interval stands as asked: a nest that looks between
+    # two files has its echo computed for it (gpuwm.core.signal_looks).
     doc["domain"] = [root] + fixed + slots
-    # The follower's echo fallback reads the parent's composite reflectivity,
-    # which the microphysics stashes at the parent's HISTORY cadence
-    # (gpuwm.experiment._refuse_unservable_follow_cadence), so the parent
-    # writes history at least as often as a nest looks.
-    history_changed = _align_parent_history(host, options) if slots else None
+    notes = []
+    if slots and options["detector"] == "uh" and not (doc.get("shared") or {}).get("nwp_diagnostics", 0):
+        # THE BREAKAGE THIS PREVENTS: WRF's default is 0, a namelist rarely says otherwise, and the run ended at the first
+        # look: "the parent state carries no 'uh_spawn_window' plane".
+        doc["shared"] = {**(doc.get("shared") or {}), "nwp_diagnostics": 1}
+        notes.append("the run takes nwp_diagnostics = 1 (0 asked for): it computes the rotation the storm nests look for. The "
+                     "forecast is the same, and the files hold the maxima since the last file as well; "
+                     "detector = \"reflectivity\" does without")
+    if options["detector"] != "uh" and "fallback_threshold" in table and slots:
+        notes.append("fallback_threshold is not used with detector = \"reflectivity\": it is the echo a storm nest follows "
+                     "where the rotation is too weak, and these follow the echo itself")
     # A dormant slot can fire anywhere, so its statics corridor spans the
     # whole parent, and the 30 m terrain overlay over that span is a
     # continental 1-arc-second mosaic (~80 GB, most of an hour on one core
     # for CONUS; a rented box, 2026-10-21).  The nests take the WPS 30-arc-second
     # terrain instead, about their own 1 km spacing, unless the
-    # configuration declares its own [static.highres].
+    # configuration declares its own [static.highres].  The configuration's
+    # own domains keep the fine terrain they have without storm nests.
+    # THE BREAKAGE: it was switched off for the whole tree, so a fixed 1 km
+    # nest changed its terrain when storm nests were added inside it.
     terrain = None
     static = doc.get("static")
     if slots and (static is None or (isinstance(static, dict) and "highres" not in static)):
-        from gpuwm.static.highres_production import default_highres_cache_root
-        doc["static"] = {**(static or {}), "highres": {
-            "enabled": False, "cache_root": str(default_highres_cache_root())}}
-        terrain = "WPS 30-arc-second (gmted2010_30s); [static.highres] off for the whole-parent corridor"
+        from gpuwm.static.highres_production import default_static_highres, raw_domain_spacings
+        table, terrain = _terrain_beside_slots(
+            own=raw_domain_spacings({"domain": [root] + fixed}),
+            slot_m=1000.0 * slot_shape(raw, options)["root_dx_km"] / slot_shape(raw, options)["ratio"],
+            default=default_static_highres, slot_ids=[d["grid_id"] for d in slots])
+        doc["static"] = {**(static or {}), "highres": table}
+        notes.append(terrain)
+    if slots:
+        shape = slot_shape(raw, options)
+        notes += _boundary_layer_words(doc, slots, 1000.0 * shape["root_dx_km"] / shape["ratio"])
     receipt = {"schema": SCHEMA, "options": {k: v for k, v in options.items() if k != "points"},
                "points": options["points"], "automatic_slots": int(count),
                "slot_grid_ids": [int(d["grid_id"]) for d in slots],
                "shape": slot_shape(raw, options) if slots else None, "pricing": pricing,
-               "parent_history_interval": history_changed,
-               "nest_terrain": terrain}
+               "nest_terrain": terrain, "notes": notes, "point_shifts": shifts}
     return doc, receipt
+
+
+def slots_held_back(receipt: dict) -> str:
+    """The words for a slot count that ``max_slots`` made smaller, else ``""``."""
+    options, count = receipt["options"], int(receipt["automatic_slots"])
+    if options["slots"] == "auto":
+        fits = int((receipt.get("pricing") or {}).get("slots_that_fit", count))
+        return "" if fits <= count else (
+            f" (the card has room for {fits}; max_slots = {options['max_slots']} is the "
+            "limit of slots = \"auto\", give a number for more)")
+    asked = int(options["slots"])
+    return "" if asked <= count else (
+        f" ({asked} asked for; max_slots = {options['max_slots']} in the configuration "
+        "is the limit)")
 
 
 def parse_point(text: str) -> dict:
@@ -562,12 +712,11 @@ def expand_config_file(config: Path, out: Path, *, slots_override=None,
                        points_override=None, free_bytes=None) -> tuple[Path, dict]:
     """Write ``config`` expanded to ``out`` (the copy ``gpuwm go`` runs)."""
     import json
-    import tomllib
 
     from gpuwm.case_data import inputs_named_in_full
     from gpuwm.toml_document import emit_experiment_toml
 
-    raw = tomllib.loads(Path(config).read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     raw = inputs_named_in_full(raw, config)
     doc, receipt = expand(raw, slots_override=slots_override,
                           points_override=points_override, free_bytes=free_bytes)
@@ -583,7 +732,7 @@ def expand_config_file(config: Path, out: Path, *, slots_override=None,
 
 __all__ = ["DEFAULTS", "KEYS", "StormNestsRefusal", "author_slots", "expand",
            "expand_config_file", "parse_point", "priced_slot_count", "resolve_options",
-           "slot_bytes", "slot_shape"]
+           "slot_bytes", "slot_shape", "slots_held_back"]
 
 
 from gpuwm.nest_lives import nest_lives, write_nest_lives  # noqa: E402,F401  (re-export)

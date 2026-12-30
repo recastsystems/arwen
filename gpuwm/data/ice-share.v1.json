@@ -12,7 +12,9 @@
    "max_age_hours": 24,
    "transport": {
     "url": "https://noaa-gfs-bdp-pds.s3.amazonaws.com/gfs.{cycle:%Y%m%d}/{cycle:%H}/atmos/gfs.t{cycle:%H}z.pgrb2.0p25.f000",
-    "index_suffix": ".idx"
+    "index_suffix": ".idx",
+    "what": "the sea ice of the GFS analysis",
+    "why": "the forcing says only where the ice is, not how much of a cell it covers"
    },
    "records": {
     "share": {"variable": "ICEC", "level": "surface", "grib": [10, 2, 0]},

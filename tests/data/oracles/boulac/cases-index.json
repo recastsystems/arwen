@@ -188,5 +188,17 @@
    "floors-0",
    "deep-developed-0"
   ]
+ },
+ {
+  "grid": "negative80",
+  "nz": 80,
+  "ncol": 1,
+  "nsteps": 6,
+  "flag_bep": 0,
+  "idiff": 0,
+  "dt": 6.0,
+  "labels": [
+   "isentropic-pblh0-1"
+  ]
  }
 ]

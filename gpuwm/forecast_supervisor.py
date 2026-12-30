@@ -14,6 +14,7 @@ import time
 import uuid
 
 from gpuwm import supervisor
+from gpuwm.clocks import WatchClock
 
 
 # Two render joins (HALT_WAIT_SECONDS = 3 each) and their two-second
@@ -38,8 +39,9 @@ class ForecastWatchdog:
                 command[command.index("--prepared-root") + 1])) / PRODUCER_NAME
         # Read through the module at each call (``None``), so the clock a
         # caller patches onto ``time`` is the one the watchdog reads.
-        self._clock = clock
+        self._now = WatchClock(clock)
         self._utc_clock = utc_clock
+        self._waited_lead = supervisor.WaitedLead()
         self.run_id = str(uuid.uuid4())
         self.started_at = supervisor.utc_now()
         config = (Path(command[command.index("--experiment-config") + 1])
@@ -53,7 +55,7 @@ class ForecastWatchdog:
                     "GPUWM_FORECAST_CONFIG_DIGEST": self.digest}
         self.command = [command[0], "-m", __name__, *command[2:]]
         self.last = None
-        self.last_signal = self._now()
+        self.last_signal = self._now()      # when the newest heartbeat came, in seconds watched
         self.history = supervisor.RollingStepWall()
         self.worker_pid = None
 
@@ -65,9 +67,6 @@ class ForecastWatchdog:
         except (OSError, ValueError):
             return None
         return beat.get("slowest_build_seconds") if isinstance(beat, dict) else None
-
-    def _now(self):
-        return time.monotonic() if self._clock is None else self._clock()
 
     def check(self, pid):
         now = self._now()
@@ -90,10 +89,7 @@ class ForecastWatchdog:
                 if (self.last is not None and self.last.status == "integrating"
                         and current.status == "integrating"
                         and current.outer_step > self.last.outer_step):
-                    from datetime import datetime
-                    self.history.add(
-                        (datetime.fromisoformat(current.updated_at_utc)
-                         - datetime.fromisoformat(self.last.updated_at_utc)).total_seconds())
+                    self.history.add(now - self.last_signal)
                 self.last = current
                 self.last_signal = now
         status = "preparing:launch" if self.last is None else self.last.status
@@ -109,7 +105,7 @@ class ForecastWatchdog:
             return supervisor.waiting_stop_reason(
                 self.last, silent_seconds=now - self.last_signal,
                 slowest_build_seconds=self._slowest_build_seconds(),
-                now=None if self._utc_clock is None else self._utc_clock())
+                now=self._waited_lead.now(self.last, now, None if self._utc_clock is None else self._utc_clock()))
         # A write between two steps (``writing:``) is timed by the bytes it
         # declares, as finalization is: the step bound alone stopped a
         # finished 1132x906x55 streamed run while it wrote its last frame.
@@ -148,9 +144,11 @@ class ForecastWatchdog:
                 self.last, status="failed", work_bytes=None, wait=None,
                 updated_at_utc=supervisor.utc_now()))
 
-    def terminate(self, process):
+    def terminate(self, process) -> bool:
+        """End the forecast and wait until it is gone; ``False`` when it is still there."""
+
         if process.poll() is not None:
-            return
+            return True
         if os.name == "posix":
             import signal
 
@@ -159,9 +157,9 @@ class ForecastWatchdog:
             try:
                 process.send_signal(signal.SIGINT)
                 process.wait(timeout=STOP_GRACE_SECONDS)
-                return
+                return True
             except ProcessLookupError:
-                return
+                return True
             except subprocess.TimeoutExpired:
                 pass
         if os.name == "nt":
@@ -169,7 +167,7 @@ class ForecastWatchdog:
             # owned process tree so its pipes and CUDA context also close.
             subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
                            capture_output=True, timeout=15)
-        supervisor._terminate_fresh_worker(process, timeout=2.0)
+        return supervisor._terminate_fresh_worker(process, timeout=2.0)
 
 
 class ForecastHeartbeat(supervisor.RuntimeHeartbeat):
@@ -202,6 +200,8 @@ def main(argv=None):
         # Detached launches can inherit SIGINT ignored. The parent's direct
         # stop request must still reach the runner's KeyboardInterrupt cleanup.
         signal.signal(signal.SIGINT, signal.default_int_handler)
+    from gpuwm.signal_report import keep_stops
+    keep_stops()
     args = list(sys.argv[1:] if argv is None else argv)
     module, argv = args[0], args[1:]
     outdir = Path(argv[argv.index("--outdir") + 1])
@@ -219,7 +219,9 @@ def main(argv=None):
     # The runner claims a new output directory. Do not create it before that
     # claim or write a terminal record over an existing run after a refusal.
     try:
-        code = importlib.import_module(module).main(argv, observer=heartbeat)
+        from gpuwm.command_output import advisory_scope
+        with advisory_scope():
+            code = importlib.import_module(module).main(argv, observer=heartbeat)
     except BaseException:
         if owns_record():
             heartbeat.failed()

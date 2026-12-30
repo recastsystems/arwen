@@ -219,6 +219,73 @@ def test_a_delayed_child_survives_its_activation_epoch_frame(monkeypatch):
     assert all(refl is not None for _ticks, refl in child_frames[1:])
 
 
+def _three_level_tree(*, delay_s: int):
+    """d01 at 54 s, d02 at 18 s, d03 at 6 s; d03 starts ``delay_s`` in."""
+    exp, model = _tree(delay_s=0)
+    root, child = exp.domains
+    steps = (np.float32(54), np.float32(54) / np.float32(3),
+             np.float32(54) / np.float32(3) / np.float32(3))
+    rows = (
+        replace(root, time_step=54, time_step_fract_num=0,
+                time_step_fract_den=1),
+        replace(child, parent_time_step_ratio=3),
+        replace(child, grid_id=3, parent_id=2, parent_time_step_ratio=3,
+                start_time=exp.start_time + timedelta(seconds=delay_s)))
+    domains = tuple(
+        replace(dc, history_interval_s=72.0,
+                run=replace(dc.run, grid_id=dc.grid_id, dt=float(dt),
+                            run_seconds=216.0, output_interval_s=72.0))
+        for dc, dt in zip(rows, steps))
+    exp = replace(exp, run_seconds=216.0, domains=domains)
+    # Born from its live parent (met_em fine_input_stream = 2), so any
+    # step of the parent will do, not only a forcing time.
+    tick_clock = resolve_clock(exp, lbc_interval_s=216, live_born_children=(3,))
+    clocks = tick_clock.clocks()
+    nodes = {}
+    for dc in domains:
+        parent = nodes.get(dc.parent_id)
+        node = DomainNode(dc, model.root.grid, _HistoryState(),
+                          clocks[dc.grid_id], parent, [], None)
+        if parent is not None:
+            node.coupler = _Coupler(node)
+            parent.children.append(node)
+        node._started = clocks[dc.grid_id].spec.start_ticks == 0
+        nodes[dc.grid_id] = node
+    model.root = nodes[1]
+    model.nodes_by_grid_id = nodes
+    model.schedule = build_schedule(exp, tick_clock)
+    model._activation_context["experiment"] = exp
+    return exp, model
+
+
+@pytest.mark.parametrize("delay_s", [54, 72, 90])
+def test_a_nest_under_a_nest_starts_inside_a_root_step(monkeypatch, delay_s):
+    """A nest under a nest starts on a step of its parent, which need not
+    be a root step: 72 s is four steps of 18 s and one and a third of 54 s.
+    The nest was stepped without ever being started, and it wrote no frame."""
+    from fractions import Fraction
+
+    _activate_in_place(monkeypatch)
+    exp, model = _three_level_tree(delay_s=delay_s)
+    steps = []
+
+    def step(state, cfg, **_kwargs):
+        steps.append((cfg.grid_id, bool(model.node(cfg.grid_id)._started)))
+
+    monkeypatch.setattr("gpuwm.core.dycore.step", step)
+    frames = []
+    execute_experiment(
+        model, validate_state=False,
+        history_handler=lambda _tree, node, ticks: frames.append(
+            (node.cfg.grid_id, ticks)))
+
+    assert exp.dt_exact(3) == Fraction(6)
+    third = [started for grid_id, started in steps if grid_id == 3]
+    assert len(third) == (216 - delay_s) // 6
+    assert all(third)
+    assert next(t for gid, t in frames if gid == 3) == delay_s
+
+
 def test_the_root_keeps_its_own_frames_while_the_child_waits(monkeypatch):
     """No gate widening on the domain that starts with the experiment:
     the root's tick-0 frame still carries no stash and every later root
@@ -236,6 +303,44 @@ def test_the_root_keeps_its_own_frames_while_the_child_waits(monkeypatch):
     # consumed stash (18dbe1d5449; WRF's zeros under GPUWM_WRF_EXACT=1).
     assert np.all(np.asarray(root_frames[0][1]) == ANALYSIS_DBZ)
     assert all(refl is not None for _ticks, refl in root_frames[1:])
+
+
+def test_a_delayed_nest_keeps_the_window_of_the_follower_inside_it(monkeypatch):
+    """d02 starts late and d03 inside it follows rotation: the state d02 is
+    started with carries d03's window.  Without it d03's first look stopped
+    the forecast ("the parent state carries no 'uh_follow_window.d03' plane").
+    """
+    from gpuwm.core.nest_lifecycle import DomainFollowConfig
+    from gpuwm.core.storm_tracking import FollowConfig
+
+    class State(_HistoryState):
+        def __init__(self):
+            super().__init__()
+            self._scratch = {}
+
+        def scratch(self, shape, slot, dtype=np.float32):
+            return self._scratch.setdefault(slot, np.zeros(shape, dtype))
+
+    _activate_in_place(monkeypatch)
+    monkeypatch.setattr(
+        "gpuwm.ingest.nest_init.initialize_child",
+        lambda cfg, parent, *args, **kwargs: SimpleNamespace(
+            grid=parent.grid, state=State()))
+    exp, model = _tree(delay_s=DELAY_SECONDS)
+    outer = exp.domains[1]
+    inner = replace(outer, grid_id=3, parent_id=2, follow=DomainFollowConfig(
+        tracker=FollowConfig(
+            field="uh", threshold=25.0, fallback_threshold=40.0,
+            search_margin_cells=4, min_shift_cells=1, max_shift_cells=4,
+            cooldown_seconds=0.0), cadence_seconds=60.0))
+    model._activation_context["experiment"] = SimpleNamespace(**{
+        **vars(exp), "domains": (*exp.domains, inner)})
+
+    _run(model, monkeypatch)
+
+    window = model.node(2).state._scratch["uh_follow_window.d03"]
+    assert window.shape == (outer.run.ny, outer.run.nx)
+    assert not window.any()
 
 
 def test_the_delayed_child_is_coupled_with_the_experiments_settings(
@@ -748,13 +853,35 @@ def test_a_route_without_activation_machinery_refuses_by_name():
 
 # --- the structural refusals, untouched ---------------------------------
 
-def test_a_misaligned_delayed_start_keeps_its_structural_refusal(tmp_path):
+def test_a_delayed_start_off_the_forcing_times_keeps_its_structural_refusal(tmp_path):
     """Retiring the categorical refusal does not widen the structural
-    ones: a delayed start off the parent step boundary still refuses with
+    ones: a delayed start with no input dated at it still refuses with
     the precise message it always had."""
+    from gpuwm.experiment import load_experiment, validate_boundary_timing
+    from test_experiment import _write
+
+    exp = load_experiment(_write(tmp_path, d02="start_time = "
+                                               "1974-04-03T12:00:50"))
+    with pytest.raises(ValueError, match="boundary-forcing cadence"):
+        validate_boundary_timing(exp, 3600)
+
+
+def test_a_nest_may_stop_before_the_run(tmp_path):
     from gpuwm.experiment import load_experiment
     from test_experiment import _write
 
-    with pytest.raises(ValueError, match="parent step boundary"):
-        load_experiment(_write(tmp_path, d02="start_time = "
-                                             "1974-04-03T12:00:50"))
+    exp = load_experiment(_write(tmp_path, d02="end_time = 1974-04-03T12:30:00"))
+    assert exp.domain_end_offset_exact(2) == 1800 and exp.domain_end_offset_exact(1) is None
+
+
+@pytest.mark.parametrize("line, said", [
+    ("end_time = 1974-04-03T12:00:00", "must lie after the nest's start"),
+    ("end_time = 1984-04-03T12:00:00", "not after the run's end"),
+    ("end_time = 1974-04-03T12:30:00Z", "offset-free"),
+])
+def test_an_end_outside_the_run_is_refused_by_name(tmp_path, line, said):
+    from gpuwm.experiment import load_experiment
+    from test_experiment import _write
+
+    with pytest.raises(ValueError, match=said):
+        load_experiment(_write(tmp_path, d02=line))

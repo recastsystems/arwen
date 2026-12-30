@@ -56,8 +56,12 @@ def plan_ensemble_devices(request, identities, *, requested_uuid=None, visibilit
 
 
 @contextmanager
-def input_device_lease(request, *, gpu_uuid, reservation_bytes, allow_shared_gpu, run_id):
-    """The same physical leases at native input-directory forecast doors."""
+def input_device_lease(request, *, gpu_uuid, reservation_bytes, allow_shared_gpu, run_id, tiles_of=None):
+    """The same physical leases at native input-directory forecast doors.
+
+    ``tiles_of`` is the resolved experiment and its pricing options: the door asks what it holds in tiles when the
+    whole run does not fit the free memory (:func:`gpuwm.supervisor.tiles_question`).
+    """
     from gpuwm import supervisor
     if request is None:
         gpu = supervisor.select_gpu(gpu_uuid)
@@ -76,6 +80,8 @@ def input_device_lease(request, *, gpu_uuid, reservation_bytes, allow_shared_gpu
         for gpu in selected:
             supervisor.preflight_exclusive_gpu(gpu.uuid, approved_pids={os.getpid()},
                 allow_shared_gpu=allow_shared_gpu,
+                in_tiles=None if tiles_of is None or request is not None else supervisor.tiles_question(
+                    held.get(gpu.uuid), tiles_of[0], **tiles_of[1]),
                 reservation_bytes=supervisor.lock_admission_reservation(held.get(gpu.uuid), reservation_bytes))
         yield mask
 

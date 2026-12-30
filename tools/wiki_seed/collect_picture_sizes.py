@@ -5,6 +5,7 @@ the committed record needs no run folders, renderer, network or device.
 Examples, from the repository root::
 
     python tools/wiki_seed/collect_picture_sizes.py --audits PATH
+    python tools/wiki_seed/collect_picture_sizes.py --add-audits PATH
     python tools/wiki_seed/collect_picture_sizes.py --rebuild
 """
 from __future__ import annotations
@@ -20,6 +21,8 @@ import re
 ROOT = Path(__file__).resolve().parents[2]
 RECORD = ROOT / "tools/wiki_seed/runs/bytes-per-product/sizes.json"
 TABLE = ROOT / "gpuwm/data/picture-bytes.v1.json"
+#: A frame with at least this many maps is a whole frame; the others are samples of single maps.
+WHOLE_FRAME_MAPS = 60
 PICTURE_FIELDS = ["source_run", "product", "columns", "frame", "bytes", "date", "spacing_m"]
 BASIS = (
     "Per-picture measurements, including sampled frames of longer and wet runs, in "
@@ -30,6 +33,8 @@ BASIS = (
     "exceed the retained run-price ceilings. Unsampled catalog rows use 650/750 kB, covering the aggregate "
     "per-picture sizes in tools/wiki_seed/runs/bytes-per-cell/sizes.json. fallback_bytes "
     "is the largest single picture in the per-product record, before that same headroom. "
+    "A set (standard, all) never costs more than its own bytes: the heaviest whole frame on "
+    "record, with every map of the set it did not draw added at that map's largest size. "
     "tools/wiki_seed/runs/bytes-per-picture/sizes.json supplies the independent run "
     "coverage and price-ceiling checks. Groups are a measured wrfout catalog, not a "
     "render availability contract. Interpolate between the horizontal-grid brackets "
@@ -41,12 +46,13 @@ BASIS = (
 
 def collect(audit_root: Path, catalog: dict) -> dict:
     """Keep every audited picture, including samples that are not full inventories."""
-    runs, pictures = {}, []
+    runs, pictures, sets = {}, [], {}
     for path in sorted(audit_root.rglob("artifact-audit.json")):
         payload = path.read_bytes()
         audit = json.loads(payload)
         if not audit.get("pictures"):
             continue
+        sets.update(audit.get("sets", {}))
         digest = hashlib.sha256(payload).hexdigest()
         source_run = digest[:16]
         runs[source_run] = {
@@ -87,9 +93,27 @@ def collect(audit_root: Path, catalog: dict) -> dict:
         "columns": [1296, 19344], "headroom": 1.0,
         "unmeasured_bytes": [650000, 750000],
         "catalog": {name: row[:2] for name, row in sorted(catalog.items())},
-        "runs": runs, "picture_fields": PICTURE_FIELDS,
+        "sets": sets, "runs": runs, "picture_fields": PICTURE_FIELDS,
         "pictures": sorted(pictures),
     }
+
+
+def set_bytes(record: dict, maps: list[str]) -> int:
+    """One frame of a whole set: the heaviest on record, its undrawn maps added at their largest size.
+
+    The sum of every map's largest size is no frame's: no weather draws them all at their largest.
+    """
+    low, _high = record["columns"]
+    frames, largest = defaultdict(dict), defaultdict(int)
+    for run, product, columns, name, size, _date, _spacing in record["pictures"]:
+        if columns is None or record["catalog"].get(product, [""])[0] == "windowed":
+            continue
+        grid = math.prod(columns) > low
+        largest[product, grid] = max(largest[product, grid], size)
+        frame = re.sub(r"^(.*?_f\d+).*?((?:_valid.*)?)\.png$", r"\1\2", name)
+        frames[run, tuple(columns), frame][product] = size
+    return max(sum(drawn.get(name, largest.get((name, math.prod(columns) > low), 0)) for name in maps)
+               for (_run, columns, _frame), drawn in frames.items() if len(drawn) >= WHOLE_FRAME_MAPS)
 
 
 def build_table(record: dict) -> dict:
@@ -110,6 +134,8 @@ def build_table(record: dict) -> dict:
         "fallback_bytes": max(picture[4] for picture in record["pictures"]),
         "generic_bytes": record["unmeasured_bytes"],
         "row_fields": ["kind", "minimum_hour", "small_grid_bytes", "large_grid_bytes"],
+        "sets": {name: {"bytes": set_bytes(record, maps), "maps": maps}
+                 for name, maps in record.get("sets", {}).items()},
         "products": rows,
     }
 
@@ -132,6 +158,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--audits", type=Path)
+    action.add_argument("--add-audits", type=Path, help="add the audits under PATH to the committed record")
     action.add_argument("--rebuild", action="store_true")
     parser.add_argument("--record", type=Path, default=RECORD)
     parser.add_argument("--table", type=Path, default=TABLE)
@@ -145,6 +172,15 @@ def main() -> None:
         write_document(args.record, record, "pictures")
     else:
         record = json.loads(args.record.read_text(encoding="utf-8"))
+    if args.add_audits is not None:
+        addition = collect(args.add_audits, record["catalog"])
+        known = record["runs"].keys() & addition["runs"].keys()
+        if known:
+            raise ValueError(f"These audits are on record already: {sorted(known)}")
+        record["sets"] = {**record.get("sets", {}), **addition["sets"]}
+        record["runs"].update(addition["runs"])
+        record["pictures"] = sorted(record["pictures"] + addition["pictures"])
+        write_document(args.record, record, "pictures")
     for name, kind, first in args.add_product:
         record["catalog"][name] = [kind, float(first)]
     if args.add_product:

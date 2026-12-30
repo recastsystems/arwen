@@ -103,7 +103,8 @@ def test_calls_with_their_own_period_fall_on_the_steps_of_the_same_nest_started_
 
     period = 1800.0
     cam = SimpleNamespace(dt=DT)
-    levels = SimpleNamespace(p_lev_diags=1, z_lev_diags=0, p_lev_interval_s=3600.0, use_adaptive_time_step=False)
+    levels = SimpleNamespace(p_lev_diags=1, z_lev_diags=0, p_lev_interval_s=3600.0, use_adaptive_time_step=False, dt=DT,
+                             auxhist23_begin_s=0.0, auxhist23_interval_s=1800.0)
     flash = SimpleNamespace(lightning_option=1, lightning_dt=600.0, dt=DT)
 
     def calls(start):

@@ -30,6 +30,7 @@ from __future__ import annotations
 from datetime import datetime
 from functools import lru_cache
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -101,6 +102,15 @@ class NetcdfFileError(NetcdfInputError):
         #: already names the file quotes.
         self.reason = reason if reason is not None else message
 
+    def sentence(self) -> str:
+        """What a command prints instead of the decoder's traceback.
+
+        Named breakage: a wrfinput or met_em file whose copy stopped half
+        way, or an empty one, reached its reader as a page of Python frames.
+        """
+        return (f"{self.path} cannot be read: {self.reason}. Compare its size with the "
+                "original and copy it again, or run the program that wrote it again")
+
 
 def _crate_dir() -> Path:
     return Path(__file__).resolve().parent.parent / RUSTWX_CRATE_RELATIVE
@@ -162,7 +172,8 @@ def _probe_reader(path: Path, identity: tuple[int, int, int]) -> str | None:
     available = reply.stdout.decode("ascii", errors="replace").split()
     required = (INVENTORY_SCHEMA, DUMP_SCHEMA, "water_layer_conversion",
                 "source_soil_recovery", "stored_words_record_v1", "stored_words_v1",
-                "dump_window_v1", "dump_sample_window_v1", "dump_sample_window_masked_v1")
+                "dump_window_v1", "dump_window_layer_v1", "dump_sample_window_v1",
+                "dump_sample_window_masked_v1")
     for token in required:
         if token not in available:
             return f"lacks reader capability {token}"
@@ -185,8 +196,7 @@ def find_netcdf_bin() -> Path | None:
                 raise NetcdfDecodeError(
                     f"The NetCDF reader {NETCDF_NAME} at {resolved} {problem}. "
                     "This input route requires numeric and character records, "
-                    "including WRF Times. Replace it with this release's reader.\n"
-                    + netcdf_remedy())
+                    "including WRF Times.\n" + _replace_reader(resolved, problem))
             return resolved
         if override and candidate == Path(override):
             raise FileNotFoundError(
@@ -194,6 +204,16 @@ def find_netcdf_bin() -> Path | None:
                 f"at a built {NETCDF_NAME} binary, or unset {NETCDF_ENV} to "
                 f"use the resolution ladder.")
     return None
+
+
+def _replace_reader(path: Path, problem: str) -> str:
+    """THE BREAKAGE: ``gpuwm fetch-bridges`` was named here.  It stages below the package's reader, which is read first, so
+    the next run stopped at the same place."""
+    from gpuwm.bridges import replace_file_remedy, sources_present
+
+    if sources_present(RUSTWX_CRATE_RELATIVE):
+        return "Replace it with this release's reader.\n" + netcdf_remedy()
+    return replace_file_remedy(NETCDF_NAME, path, problem)
 
 
 def netcdf_remedy() -> str:
@@ -233,7 +253,7 @@ def _run(arguments: list[str], *, what: str,
     """Run the decoder; a refusal is ``NetcdfFileError`` when ``file`` is the input it read."""
 
     completed = subprocess.run(
-        arguments, capture_output=True, text=True, timeout=_TIMEOUT_S)
+        arguments, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_TIMEOUT_S)
     if completed.returncode:
         detail = (completed.stderr or completed.stdout).strip()
         if completed.returncode != 2:
@@ -305,6 +325,11 @@ _NUMPY_DTYPE = {
     "Char": np.dtype("S1"), "String": np.dtype(object),
     "Promoted": np.float64,
 }
+
+
+#: Attributes that make a decoded value another one than the stored word.
+_CF_VALUE_ATTRS = frozenset((
+    "_FillValue", "missing_value", "valid_min", "valid_max", "valid_range", "scale_factor", "add_offset", "_Unsigned"))
 
 
 class Variable:
@@ -451,6 +476,23 @@ class Variable:
             unit_transform=None if transform == (1.0, 0.0) else transform)
         return values
 
+    def stored_float32(self) -> np.ndarray | None:
+        """The words of a float32 variable, read in this process, where CF decoding hands on every one of them as it is;
+        ``None`` for any other variable, whose caller decodes it as before.
+
+        That is a variable without an attribute that masks or unpacks and without a value that was never written
+        (:func:`_mask_default_fill`): a word read as float64 and stored as float32 again is the word.  Not cached.
+        """
+        if (self.stored_dtype != "F32" or (self._raw, self._scale) != _DEFAULT_POLICY
+                or not set(self._attributes).isdisjoint(_CF_VALUE_ATTRS)
+                or " since " in str(self._attributes.get("units", ""))):
+            return None
+        words = self._dataset._stored_words(self.name)
+        if (words is None or words.dtype != np.float32 or words.shape != self.shape
+                or (words == np.float32(_NC_DEFAULT_FILL["F32"])).any()):
+            return None
+        return words
+
     def read_window(self, *, i0: int, ni: int, j0: int, nj: int) -> np.ndarray:
         """``ni`` columns from ``i0`` and ``nj`` rows from ``j0`` of the
         last two dimensions, cut in Rust after CF decoding; never cached.
@@ -463,6 +505,17 @@ class Variable:
             raise ValueError(f"{self.name}: invalid window {window}")
         values, _ = self._dataset._decode(
             self.name, raw=self._raw, scale=self._scale, window=window)
+        return values
+
+    def read_layer(self, layer: int) -> np.ndarray:
+        """One index of the dimension before the last two, read in Rust as
+        that slab alone; the dimension stays, with length 1.  Never cached."""
+        layer = int(layer)
+        if self.ndim < 3 or not 0 <= layer < self.shape[-3]:
+            raise ValueError(f"{self.name}: no layer {layer} in shape {self.shape}")
+        ny, nx = self.shape[-2:]
+        values, _ = self._dataset._decode(
+            self.name, raw=self._raw, scale=self._scale, window=(0, nx, 0, ny, layer))
         return values
 
     def read_sample_window(self, *, i0: float, ni: int, j0: float, nj: int,
@@ -586,6 +639,8 @@ class Dataset:
         for record in document.get("variables", []):
             variable = Variable(self, record)
             self.variables[variable.name] = variable
+        #: The same file open in this process (:meth:`_stored_words`), once a word was asked for.
+        self._words = None
 
     # -- context manager, so `with Dataset(path) as dataset:` reads the
     # -- same as the netCDF4 call it replaces.
@@ -609,6 +664,21 @@ class Dataset:
         for variable in self.variables.values():
             variable._values = None
             variable._times = None
+        words, self._words = self._words, None
+        if words is not None:
+            words.close()
+
+    def _stored_words(self, name: str) -> np.ndarray | None:
+        """One variable as :mod:`gpuwm.io.ncdata` reads it from the file; ``None`` where that library is not there or
+        refuses the file: ``rw_netcdf`` then answers, with the refusal its callers know."""
+        from gpuwm.io import ncdata
+
+        try:
+            if self._words is None:
+                self._words = ncdata.Dataset(self.path)
+            return self._words.read_many((name,))[name]
+        except (OSError, RuntimeError, LookupError):
+            return None
 
     def ncattrs(self) -> list[str]:
         return self.global_attributes.ncattrs()
@@ -659,7 +729,7 @@ class Dataset:
                 unit_transform: tuple[float, float] | None = None,
                 water_layer_thickness: str | None = None,
                 conversion_receipt: dict | None = None,
-                window: tuple[int, int, int, int] | None = None,
+                window: tuple[int, ...] | None = None,
                 sample_window: dict | None = None) -> tuple[np.ndarray, tuple[datetime, ...]]:
         """Decode one variable through the bridge.
 
@@ -680,7 +750,8 @@ class Dataset:
             if water_layer_thickness is not None:
                 command.append(f"--water-layer-thickness={water_layer_thickness}")
             if window is not None:
-                command.append("--window={}:{},{}:{}".format(*window))
+                command.append("--window={}:{},{}:{}".format(*window)
+                               + "".join(f",{layer}" for layer in window[4:]))
             if sample_window is not None:
                 if window is not None:
                     raise ValueError("exact and sampled windows cannot be combined")
@@ -851,14 +922,31 @@ class Dataset:
                 group = left
                 if not group:
                     continue
-            decoded = self._decode(group, raw=raw, scale=scale)
-            runs += 1
-            for name in group:
-                variable = self.variables[name]
-                variable._values, variable._times = decoded[name]
+            for batch in self._batches(group):
+                decoded = self._decode(batch, raw=raw, scale=scale)
+                runs += 1
+                for name in batch:
+                    variable = self.variables[name]
+                    variable._values, variable._times = decoded[name]
         return runs
 
+    def _batches(self, names) -> list[list[str]]:
+        """``names`` in order, split so that no run unpacks more than :data:`PREFETCH_BYTES` (one variable at least)."""
+        batches, held = [], 0
+        for name in names:
+            size = 8 * math.prod(int(n) for n in self.variables[name].shape)
+            if not batches or held + size > PREFETCH_BYTES:
+                batches.append([])
+                held = 0
+            batches[-1].append(name)
+            held += size
+        return batches
 
+
+#: What one run of :meth:`Dataset.prefetch` unpacks into the temporary folder at most, every value as 8 bytes.
+#: Breakage it prevents (29 Dec 2026): eight nests of one 920 x 1000 x 50 parent each unpacked a whole file at once,
+#: 8.7 GiB apiece, and 70 GiB of disk had to be free for the first minute of their runs.
+PREFETCH_BYTES = 2 * 1024 ** 3
 #: A variable's policy until a reader switches it: CF masking and scaling on (``(raw, scale)``).
 _DEFAULT_POLICY = (False, True)
 #: Whole-file decodes started beside other work (:func:`decode_beside`), by the file's state:

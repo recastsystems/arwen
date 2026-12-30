@@ -3,10 +3,10 @@ from dataclasses import field
 
 from typing import NamedTuple
 import math
-import tomllib
-from dataclasses import KW_ONLY, dataclass, fields, field as _config_field
+from dataclasses import KW_ONLY, InitVar, dataclass, fields, replace as _config_replace, field as _config_field
 from pathlib import Path
 from typing import ClassVar
+from gpuwm.config_authority import config_tables
 from gpuwm.surface_ocean import ocean_namelist_defaults
 from gpuwm.sfire_config import FireRunFields, validate_fire_config
 
@@ -25,7 +25,6 @@ from importlib import import_module as _import_module
 # The closure's two cross-layer constants.  Deliberately NOT
 # gpuwm.verify.sase_ref: that tree is developer verification and the
 # standalone CPU preprocessing distribution omits it.
-from gpuwm.core import sase_limits as _sase_limits
 from gpuwm import correct_mode as _correct_mode
 from gpuwm import numerics as _numerics
 from gpuwm.core.wdm6_constants import (WDM_HAIL_SCHEMES, WDM_SCHEMES,
@@ -77,7 +76,13 @@ def validate_surface_radiation_policy(policy: str) -> str:
 
 @dataclass(frozen=True)
 class RunConfig:
-    def __post_init__(self):
+    def __post_init__(self, whole_nest=None, settled_suite=None, ran_before=0.0):
+        own = (self.nx, self.ny)
+        # A size changed without a word about the nest belongs to no known nest: () until somebody says it.
+        object.__setattr__(self, "whole_nest", (*own, *own) if whole_nest is None else
+                           tuple(whole_nest) if tuple(whole_nest[2:]) == own else ())
+        object.__setattr__(self, "settled_suite", None if whole_nest is None else settled_suite)
+        object.__setattr__(self, "ran_before", float(ran_before))
         if self._legacy_h_sca is None:
             object.__setattr__(self, "_legacy_h_sca", self.h_sca_adv_order is None)
         if self.h_sca_adv_order is None:
@@ -110,7 +115,10 @@ class RunConfig:
                 object.__setattr__(self, "wind_farm_scheme", "off")
                 object.__setattr__(self, "wind_farm_table", "")
             else:
-                object.__setattr__(self, "wind_farm_scheme", "mav" if self.wind_farm_scheme == "mav" else "fitch")
+                # A scheme this version does not run, or a misspelt one, stays: the settings check refuses it by
+                # name.  It used to become "fitch" without a word.
+                if self.wind_farm_scheme in ("off", "auto", "fitch_legacy"):
+                    object.__setattr__(self, "wind_farm_scheme", "fitch")
                 object.__setattr__(self, "wind_farm_table", self.wind_farms)
         # The PWP reference profiles (development branch) arrive as lists
         # from TOML, the namelist importer and callers; store tuples so the
@@ -341,11 +349,27 @@ class RunConfig:
     # continental, 3 average continental, 4 urban (Whitby 1978).
     ntu_ccnty: int = _config_field(default=2, kw_only=True)
     # WRF source generations of NTU (56) and UDM (27), gpuwm.mp_generations.
-    # ``wrf_480`` (default) runs WRF 4.8.0's statement fixes; ``wrf_471``
-    # reproduces the 4.7.1 transcription.  Keyword-only, so no positional
-    # index moves; a header without the key ran wrf_471.
-    ntu_version: str = _config_field(default="wrf_480", kw_only=True)
-    udm_version: str = _config_field(default="wrf_480", kw_only=True)
+    # ``wrf_481`` (default) runs WRF 4.8.1's code, ``wrf_480`` WRF 4.8.0's;
+    # ``wrf_471`` reproduces the 4.7.1 transcription.  Keyword-only, so no
+    # positional index moves; a header without the key ran wrf_471.
+    ntu_version: str = _config_field(default="wrf_481", kw_only=True)
+    udm_version: str = _config_field(default="wrf_481", kw_only=True)
+    # The same for WDM7 (26): ``wrf_481`` runs WRF 4.8.1's wet and dry growth
+    # of graupel and hail; ``wrf_480`` is the code of WRF 4.6.1 to 4.8.0, and
+    # what a header without the key ran.  So are the next two.
+    wdm7_version: str = _config_field(default="wrf_481", kw_only=True)
+    # The later text of units whose own one is kept (gpuwm.core.wrf_later):
+    # ``wrf_481`` runs WRF 4.8.1's, ``wrf_480`` the code of WRF 4.6.1 to 4.8.0.
+    # fogdes: the settling flux of fog (grav_settling) from the layer above.
+    fogdes_version: str = _config_field(default="wrf_481", kw_only=True)
+    # km5: SMS-3DTKE (km_opt = 5), its nonlocal mixing and BouLac length.
+    km5_version: str = _config_field(default="wrf_481", kw_only=True)
+    # diff_opt1: mixing along coordinate surfaces (diff_opt = 1), the air mass
+    # in the south and north faces of the south-north wind's cells.
+    diff_opt1_version: str = _config_field(default="wrf_481", kw_only=True)
+    # mu_relax: the pull of the column mass toward the boundary data (specified
+    # and nested domains), in the first of the step's three stages or in each.
+    mu_relax_version: str = _config_field(default="wrf_481", kw_only=True)
     # WRF-native split radiation selection.  ``-1/-1`` preserves the
     # historical gpuwm ``ra_physics`` aggregate exactly; new configurations
     # set BOTH values explicitly and leave ra_physics=0, or restate the
@@ -1324,13 +1348,13 @@ class RunConfig:
     #   (gpuwm.core.swint; module_radiation_driver.F
     #   update_swinterp_parameters / interp_sw_radiation).  0 holds the
     #   last radiation call's fluxes for the whole interval.
-    #   aer_opt = 3: the legacy RRTMG shortwave sees per-band aerosol
+    #   aer_opt = 3: the RRTMG shortwave sees per-band aerosol
     #   optics built from the Thompson water- and ice-friendly aerosol
     #   numbers (gpuwm.core.rrtmg_aerosol_optics; the driver's gt_aod plus
     #   module_ra_aerosol.F's calc_aerosol_rrtmg_sw).  0 runs zero
-    #   aerosol.  1 (the ECMWF six-type climatology, iaer = 6) and 2 (the
-    #   aer_aod550/angexp/ssa/asy auxinput path) run on the legacy RRTMG
-    #   shortwave only (validate_radiation_driver_options).
+    #   aerosol.  1 is the ECMWF six-type climatology (iaer = 6) and 2 the
+    #   aer_aod550/angexp/ssa/asy auxinput path.  Both RRTMG variants take
+    #   them (gpuwm.core.shortwave_aerosol for the default one).
     swint_opt: int = 0
     aer_opt: int = 0
     #: Sun-angle land albedo (WRF radiation driver's ALBSOL/ALBBCKSOL).
@@ -2151,11 +2175,17 @@ class RunConfig:
     output_diagnostics: int = _config_field(default=0, kw_only=True)
     diag_int: int = _config_field(default=15, kw_only=True)
     wind_int: int = _config_field(default=5, kw_only=True)
-    # Archive nest-integrated precipitation in a fixed frame across moves
-    # (tc/nest); False reproduces the historical parent-seeded diagnostic
-    # counters.  Appended last, keyword-only: it sat positionally after
-    # `nested` and shifted every later positional argument.
-    nest_accumulation_archive: bool = _config_field(default=True, kw_only=True)
+    # The rain totals of ground a nest reaches after the run began, by a
+    # move, a spawn or a later start.  False: from the parent's totals
+    # there, WRF's rule (Registry rh01du / rhdu, the "d" that
+    # mediation_nest_move.F and mediation_integrate.F med_nest_initial
+    # apply with and without feedback), so every cell holds the rain since
+    # the run began.  True: only the rain the nest itself made, zero on
+    # ground it was never on, kept in a fixed frame across moves; with
+    # feedback = 1 the parent then takes the small total over its own.
+    # Keyword-only: it sat positionally after `nested` and shifted every
+    # later positional argument.
+    nest_accumulation_archive: bool = _config_field(default=False, kw_only=True)
     # WRF &physics ghg_input: 0 = fixed gases (CO2 a function of year),
     # 1 = time-varying CO2/N2O/CH4/CFC-11/CFC-12 from the CAMtr SSP245
     # table (gpuwm.core.camtr_gases), re-interpolated at every radiation
@@ -2219,7 +2249,7 @@ class RunConfig:
     # the operational HRRR v4.1.21 branch's HAILCAST (WRFV3.9), what NOAA's
     # HRRR posts as surface HAIL; "wrf_461": WRF v4.6.1's, whose 2019-2022
     # ventilation and melting changes melt most stones before they reach the
-    # ground.  Output-only (it reads the state and writes its own fields);
+    # ground; "wrf_481": that with v4.8.1's share of frozen cloud water.  Output-only (it reads the state and writes its own fields);
     # keyword-only, appended last, absent from documents and checkpoints at
     # its default (gpuwm.checkpoint_identity.HAILCAST_DEFAULT_RUN_KEYS).
     hailcast_version: str = _config_field(default="wrf_39_noaa", kw_only=True)
@@ -2459,6 +2489,9 @@ class RunConfig:
     nssl_alphahl: float = _config_field(default=1.0, kw_only=True)
     nssl_icdx: int = _config_field(default=6, kw_only=True)
     nssl_icdxhl: int = _config_field(default=6, kw_only=True)
+    # The flakes given to snow that arrives without a number: gpuwm/core/nssl2_contract.py SNOW_NUMBERS has the values.
+    # This word is the default; what a file without the key ran stays "wrf_461", whatever stands here.
+    nssl_snow_number: str = _config_field(default="edge", kw_only=True)
     # Native latitude/longitude hydrostatic topology. Keyword-only additions
     # preserve every legacy positional constructor and checkpoint identity.
     polar: bool = _config_field(default=False, kw_only=True)
@@ -2474,6 +2507,9 @@ class RunConfig:
     # UP_HELI_MAX by the nwp_diagnostics = 1 step.  Appended last,
     # keyword-only and off by default, so every earlier run is unchanged.
     uh_layers: int = _config_field(default=0, kw_only=True)
+    # WRF's polarimetric radar fields from the fast spectral bin scheme (mp_physics = 30; Registry/registry.polrad),
+    # worked out when a history frame is due (gpuwm/core/fast_sbm_radar.py).  Off by default, as in WRF.
+    sbm_diagnostics: int = _config_field(default=0, kw_only=True)
     # Rotation, gust, lightning and hail fields computed each step
     # (gpuwm/core/severe_diagnostics.py), and the minutes after a cold start
     # from which their maxima count.
@@ -2496,7 +2532,8 @@ class RunConfig:
     tofd_factor: float = _config_field(default=0.003, kw_only=True)
     # gwd_opt = 1 generation (gpuwm.core.terrain_drag): "wrf_480" is WRF
     # v4.8.0's revised KIM drag (it reads ELVMAX, gwd_dx_factor and
-    # gwd_if_nonhyd), "wrf_471" the WRF v4.6.1/v4.7.1 scheme.  Read only
+    # gwd_if_nonhyd), "wrf_481" v4.8.1's correction of it, "wrf_471" the
+    # WRF v4.6.1/v4.7.1 scheme.  Read only
     # under gwd_opt = 1.  Appended last, keyword-only.  The default stays
     # "wrf_471" until the rw-wps ELVMAX producer lands (upstream lane L2,
     # port/omax): without ELVMAX the 4.8.0 scheme turns the drag off on every
@@ -2530,12 +2567,13 @@ class RunConfig:
     #: Appended last and keyword-only.
     cu_gf_version: str = _config_field(default="gfl_873b414", kw_only=True)
     #: Shin-Hong (bl_pbl_physics = 11) generation: ``wrf_480`` is WRF
-    #: 4.8.0's physics_mmm rewrite (kernels/shinhong_480.cu); ``wrf_461``
+    #: 4.8.0's physics_mmm rewrite (kernels/shinhong_480.cu), ``wrf_481``
+    #: (default) 4.8.1's changes to it; ``wrf_461``
     #: reproduces the 4.6.1/4.7.1 module (one file in both releases).
     #: Appended last and keyword-only (WRF-480 assembly).
-    shinhong_version: str = _config_field(default="wrf_480", kw_only=True)
+    shinhong_version: str = _config_field(default="wrf_481", kw_only=True)
     #: WRF 4.8.0's three Shin-Hong namelist logicals (Registry defaults);
-    #: read only under ``shinhong_version = "wrf_480"``.
+    #: read under ``shinhong_version = "wrf_480"`` and ``"wrf_481"``.
     shinhong_nonlocal_flux: bool = _config_field(default=True, kw_only=True)
     shinhong_scu_mixing: bool = _config_field(default=False, kw_only=True)
     shinhong_ke_dissipation: bool = _config_field(default=False, kw_only=True)
@@ -2606,6 +2644,10 @@ class RunConfig:
     #: comparison against observations.  Fused RUC route only (refused with
     #: spp_lsm).  Appended last, keyword-only; echoed only when true.
     ruc_snow_closure: bool = _config_field(default=False, kw_only=True)
+    #: RUC (sf_surface_physics = 3) counts separate hail with graupel,
+    #: tracks it within SWE and charges the ground for melting hail.
+    #: Ordinary snow keeps the WRF melt limit at every time step.
+    ruc_hail_melt: bool = _config_field(default=False, kw_only=True)
     #: Three experimental physics options, each off at 0 and absent from the
     #: restart identity there; off, every byte of a run is what it was.
     #: 1 = horizontal terms of MYNN's turbulence budget and stability functions
@@ -2676,6 +2718,47 @@ class RunConfig:
     #: blows, WRF's zone, which strict numerics and a strict WRF process run
     #: whatever this says.  A nest is untouched.
     lbc_outflow: str = _config_field(default="model", kw_only=True)
+    #: The size of the nest this configuration belongs to, beside the size it was said for: (nest nx, nest ny, nx, ny).
+    #: A new configuration is a nest of its own; a window or slab is made with :func:`piece_of`, a nest of another size
+    #: with ``replace(cfg, nx=..., ny=..., whole_nest=None)``.  Read with :func:`nest_size_of`.  It is no setting: no file
+    #: holds it, and no comparison, record or checkpoint of a configuration sees it.
+    whole_nest: InitVar[tuple | None] = _config_field(default=None, kw_only=True)
+    #: What gpuwm.core.arwen_plus.settle_child settled for this nest.  It goes with the size: to every copy, window and slab,
+    #: and not to another nest (``whole_nest=None``), which is settled for itself.
+    settled_suite: InitVar[object | None] = _config_field(default=None, kw_only=True)
+    #: Seconds the forecast of this nest had run when its own clock began: 0, but in a later segment of a following nest.
+    #: Read by gpuwm.core.severe_diagnostics, in the domain, its windows and its slabs alike.
+    ran_before: InitVar[float] = _config_field(default=0.0, kw_only=True)
+
+
+class NestSizeNotSaid(ValueError):
+    """A configuration got another size, and nobody said whether it is a piece of its nest or another nest."""
+
+
+def nest_size_of(cfg) -> tuple[int, int]:
+    """``(nx, ny)`` of the whole nest that ``cfg`` describes or is a window or slab of."""
+    said = getattr(cfg, "whole_nest", None)
+    if not said or tuple(said[2:]) != (cfg.nx, cfg.ny):
+        raise NestSizeNotSaid(
+            f"this configuration of {cfg.nx} x {cfg.ny} cells does not say which nest it belongs to: make a window or "
+            "slab with gpuwm.config.piece_of(cfg, nx=..., ny=...), and a nest of another size with "
+            "replace(cfg, nx=..., ny=..., whole_nest=None)")
+    return said[:2]
+
+
+def resized(cfg, **own):
+    """The nest of ``cfg`` as it would be with ``own`` settings, for a question about it: what it was settled on stays."""
+    size = own.get("nx", cfg.nx), own.get("ny", cfg.ny)
+    return _config_replace(cfg, **own, whole_nest=(*size, *size))
+
+
+def piece_of(cfg, **own):
+    """``cfg`` for a window or slab of its nest: a size of its own (``nx``, ``ny``), and still the size of the nest."""
+    if not isinstance(cfg, RunConfig):
+        return _config_replace(cfg, **own)
+    return _config_replace(cfg, **own, whole_nest=cfg.whole_nest and (
+        *cfg.whole_nest[:2], own.get("nx", cfg.nx), own.get("ny", cfg.ny)))
+
 
 @dataclass(frozen=True)
 class _DfiBackwardRunConfig(RunConfig):
@@ -2685,6 +2768,8 @@ class _DfiBackwardRunConfig(RunConfig):
     deliberately sets diff_opt=0, km_opt=1 and negative dt in this phase.
     Ordinary configurations keep their existing diffusion admission.
     """
+
+    DFI_BACKWARD: ClassVar[bool] = True
 
 #: The ways a domain's clock meets the measured terrain rules
 #: (:attr:`RunConfig.terrain_clock`).
@@ -3155,20 +3240,44 @@ RUC_OPTION_IDENTITY: dict[str, object] = {}
 #: diagnostic, not a scalar member); wdm6scheme (16) qnn,qnc,qnr ->
 #: qnn,qnc; nssl_2mom (18, nssl2mconc + nssl_ccn_opt + nssl_hailvol)
 #: qndrop,qnr,qni,qns,qng,qnh,qnn,qvolg,qvolh -> qndrop,qni,qnn,qvolh;
-#: thompsonaero (28) -> qnc,qni,qnwfa,qnifa (the engine carries no qnbca);
+#: thompsonaero (28) and rcon_mp_scheme (29, WRF 4.7.1) -> qnc,qni,qnwfa,
+#: qnifa (the engine carries no qnbca);
 #: p3_1category (50) qni,qnr,qir,qib -> qni,qir,qib; TEMPO (900)
-#: nc,nr,ni,ng,volg,nwfa,nifa -> nc,ni,nwfa,nifa.  The packages with no
-#: scalar member, and Ferrier (5), whose one scalar QT diff4d skips, mix
-#: nothing: WRF's diff4d loop runs and changes no field.  A scheme with no
-#: row (Fast-SBM's bin scalars) is refused until it has one; a new row is
-#: table work, not a new code path.
+#: nc,nr,ni,ng,volg,nwfa,nifa -> nc,ni,nwfa,nifa;
+#: cammgmpscheme (11, :3027) qnc,qni,qnr,qns -> qnc,qni; wdm5scheme (14,
+#: :3030) and wdm7scheme (26, :3035) qnn,qnc,qnr -> qnn,qnc; udmscheme (27,
+#: not in v4.6.1: Registry.EM_COMMON:3040 of v4.7.0, the version it came
+#: with, whose diff4d skips the same seven, :2666-2667) qnn,qnc,qnr ->
+#: qnn,qnc; fer_mp_hires_advect (15, :3020) qrimef; morr_tm_aero (40, :3042)
+#: qnc,qni,qns,qnr,qng -> qnc,qni; p3_1category_nc (51, :3039)
+#: qnc,qni,qnr,qir,qib -> qnc,qni,qir,qib; p3_2category (52, :3040) the same
+#: and qni2,qir2,qib2; p3_1cat_3mom (53, :3041) the same as 51 and qzi;
+#: jensen_ishmael (55, :3043) all of its ten less qnr; ntu (56, :3044) all of
+#: its twenty-one less qnr,qns,qng,qnh.  The packages with no scalar member
+#: (nuwrf4icescheme 7, :3023; sbu_ylinscheme 13, :3029; madwrf_mp 96, :3047;
+#: gsfcgcescheme 97, :3046), and the two Ferriers (5, :3019; etampnew 95,
+#: :3045), whose one scalar QT diff4d skips, mix nothing: WRF's diff4d loop
+#: runs and changes no field.  Fast-SBM (30, Registry/registry.sbm:318) has
+#: no row and is refused: WRF mixes each of its 142 bins as a scalar of its
+#: own, with qnn, qnc, qni and the three radii its package carries as
+#: scalars (effr, ice_effr, tot_effr), 148 solves and as many rates to hold.
 SCALAR_PBLMIX_SPECIES: dict[int, tuple[str, ...]] = {
     0: (), 1: (), 2: (), 3: (), 4: (), 5: (), 6: (), 24: (), 106: (),
     8: ("ni",), 9: ("nc", "ni"), 10: ("ni",), 16: ("nn", "nc"),
     18: ("qndrop", "qni", "qnn", "qvolh"),
     28: ("nc", "ni", "nwfa", "nifa"),
+    29: ("nc", "ni", "nwfa", "nifa"),
     38: ("nc", "ni", "nwfa", "nifa"),
     50: ("ni", "qir", "qib"),
+    7: (), 13: (), 95: (), 96: (), 97: (),
+    11: ("nc", "ni"), 14: ("nn", "nc"), 15: ("qrimef",), 26: ("nn", "nc"),
+    27: ("nn", "nc"), 40: ("nc", "ni"),
+    51: ("nc", "ni", "qir", "qib"),
+    52: ("nc", "ni", "qir", "qib", "ni2", "qir2", "qib2"),
+    53: ("nc", "ni", "qir", "qib", "qzi"),
+    55: ("ni", "qvoli", "qaoli", "ni2", "qvoli2", "qaoli2", "ni3", "qvoli3", "qaoli3"),
+    56: ("nc", "ni", "qdcn", "qtcn", "qccn", "qrcn", "qnin", "fi", "fs", "vi", "vs", "vg",
+         "ai", "as_", "ag", "ah", "i3m"),
     900: ("nc", "ni", "nwfa", "nifa"),
 }
 
@@ -3217,6 +3326,11 @@ def validate_relax_theta_inflow_only(cfg) -> None:
             "relax_theta_inflow_only = true is a fast-numerics option: strict "
             "numerics and a strict WRF process relax theta on every relaxed "
             "cell, as WRF does.  Set it false, or run with fast numerics.")
+    if (getattr(cfg, "specified", False) and not getattr(cfg, "nested", False)
+            and getattr(cfg, "lbc_outflow", "model") == "model" and not getattr(cfg, "relax_timescale_s", 0.0)):
+        note_unmeasured("relax_theta_inflow_only-without-effect",
+            'relax_theta_inflow_only = true changes nothing here: lbc_outflow = "model" (the default) already '
+            'passes the model\'s own air out through every outflow edge. Set lbc_outflow = "forcing" to use it.')
 
 
 def validate_scalar_pblmix_consumer(cfg) -> None:
@@ -3459,7 +3573,10 @@ def validate_spp_config(cfg) -> None:
                 if getattr(cfg, selector) != expected:
                     raise ConfigurationRefused(
                         f"{name}=1 requires {selector}={expected}; the selected "
-                        "scheme has no consumer for this parameter pattern")
+                        "scheme has no consumer for this parameter pattern"
+                        + (". The default is WRF 4.8.0's Grell-Freitas-Li, which WRF 4.8.0 itself calls without a "
+                           'pattern; cu_gf_version = "wrf_461" is the Grell-Freitas of WRF 4.6.1, which takes one'
+                           if selector == "cu_gf_version" else ""))
 
 
 # --------------------------------------------------------------------------
@@ -3477,6 +3594,8 @@ def validate_spp_config(cfg) -> None:
 
 #: WRF sf_sfclay_physics values in gpuwm's schema.
 SURFACE_LAYER_SCHEMES = (0, 1, 2, 3, 4, 5, 7, 10, 89, 91)
+#: The Thompson generations ``thompson_version`` may name.
+THOMPSON_VERSIONS = ("wrf_461", "wrf_39_noaa", "wrf_44")
 #: WRF sf_surface_physics values in gpuwm's schema.
 LAND_SURFACE_SCHEMES = (0, 1, 2, 3, 4, 7, 8)
 
@@ -3657,6 +3776,10 @@ def consumes_advective_forcing(cfg) -> bool:
             or (cfg.cu_physics == 1 and getattr(cfg, "kfeta_trigger", 1) == 2))
 
 
+#: The transports of moisture and of the scalar array: ordinary, positive definite, monotonic, WENO, WENO positive definite.
+SCALAR_ADV_OPTIONS = (0, 1, 2, 3, 4)
+
+
 def validate_monotonic_transport(cfg) -> None:
     """moist_adv_opt and scalar_adv_opt: the values there are, and the scalar orders WRF's advect_scalar_mono has.
 
@@ -3668,7 +3791,7 @@ def validate_monotonic_transport(cfg) -> None:
     """
     for _name in ("moist_adv_opt", "scalar_adv_opt"):
         _option = getattr(cfg, _name)
-        if type(_option) is not int or _option not in (0, 1, 2, 3, 4):
+        if type(_option) is not int or _option not in SCALAR_ADV_OPTIONS:
             raise ConfigurationRefused(
                 f"{_name} = {_option!r}: 0 (ordinary), 1 (positive definite), 2 (monotonic), "
                 "3 (WENO) and 4 (WENO, positive definite) are available; another value would "
@@ -3761,6 +3884,10 @@ def validate_fog_kfeta_config(cfg) -> None:
             "grav_settling>0 with mp_physics=28/29 is disabled by native WRF "
             "4.7.1: its microphysics already settles cloud water "
             "(share/module_check_a_mundo.F:2474-2487); set grav_settling=0")
+    from gpuwm.core.wrf_later import refusal as later_refusal
+    why = later_refusal(cfg)
+    if why is not None:
+        raise ConfigurationRefused(why)
     if type(cfg.kfeta_trigger) is not int or cfg.kfeta_trigger not in (1, 2, 3):
         raise ConfigurationRefused("kfeta_trigger must be integer 1, 2 or 3")
     if cfg.kfeta_trigger != 1 and cfg.cu_physics != 1:
@@ -3787,12 +3914,6 @@ CUMULUS_QC_QI_SCHEMES = frozenset({5, 6, 16, 93})
 #: readiness authority is the registry entry and the constraints below.
 SASE_PBL_SCHEME = 900
 CCPP_TKE_EDMF_PBL_SCHEME = 901
-
-#: Deepest column the SASE vertical solve accepts, read from the closure's
-#: own authority module so the device define, the launcher's rejection and
-#: this admission check cannot drift apart.  ``sase_ref`` is NumPy-only, so
-#: importing it here costs the config layer no CuPy dependency.
-SASE_MAX_NZ = _sase_limits.MAX_COLUMN_LEVELS
 
 #: The SASE knobs that are fail-closed on their non-default value, each
 #: with the default it is judged against: :func:`validate_run_config`
@@ -4112,23 +4233,6 @@ GRELL_FREITAS_CU_PHYSICS = 3
 
 #: Grell 3D (WRF's G3SCHEME), the scheme that reads ``cugd_avedx``.
 GRELL_3D_CU_PHYSICS = 5
-
-#: Cumulus schemes whose WRITTEN band is anchored to the domain's lateral
-#: edges even on a periodic axis.  Grell 3D's conv_grell_spread3d writes only
-#: ids+4..ide-5 in both axes whatever the boundary type
-#: (module_cu_g3.F:5211-5229, gpuwm.core.g3.spread_band), so on a periodic
-#: domain the four columns beside each domain edge get no convective
-#: tendency.  A streamed tile cannot reproduce that: its window wraps across
-#: the domain edge and the band it computes is the WINDOW's, not the
-#: domain's.  Measured (RTX 5090, 96x80 periodic, 2x2 and 3x3 tiles):
-#: rthcuten/rqvcuten, the G3 ensemble carriers and everything radiation and
-#: the dycore take from them differ from the resident run, while Kain-Fritsch
-#: and New SAS stream bit-exact on the same gate.  On a non-periodic axis the
-#: tile window is clamped to the domain, so a window edge that is a domain
-#: edge carries the same band and a seam's band falls inside the halo.
-#: :func:`gpuwm.core.streaming.attach` refuses these schemes on a periodic
-#: axis by this table; a new scheme with the same property joins it here.
-CU_DOMAIN_EDGE_BAND_SCHEMES = frozenset({GRELL_3D_CU_PHYSICS})
 
 #: The Grell-family cumulus schemes: each reads some of the keys in
 #: :data:`GRELL_FAMILY_DEFAULTS`, as :data:`GRELL_FAMILY_READS` lists.
@@ -5220,13 +5324,14 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
       fit rewrites SWDOWN, SWDDIR, SWDDIF, SWDDNI and GSW on every step,
       and with ``ra_sw_physics = 0`` it would overwrite a declared or
       externally supplied SWDOWN with the fit of a flux nothing computed.
-    * ``aer_opt`` is 0, 1, 2 or 3. 1 is the six-type climatology (each nest evaluates it on its own grid in fast numerics) and 2 the user AOD path, both for legacy RRTMG shortwave.  3 is the Thompson-coupled branch, which WRF
-      gates on the water-friendly aerosol package being present
-      (``F_QNWFA``) and on RRTMG shortwave; it is transcribed for the
-      legacy RRTMG shortwave composition only.  Any other pairing would
-      run zero aerosol under a configuration whose receipt says aerosol-
-      aware radiation, which is the silent substitution this refuses.  1 is the unimplemented ECMWF six-type aerosol climatology.
-      2 reads user aerosol values through the WRF spectral producer.
+    * ``aer_opt`` is 0, 1, 2 or 3 and acts on the RRTMG shortwave
+      (``ra_sw_physics = 4``), in either variant.  1 is the six-type
+      climatology (each nest evaluates it on its own grid in fast
+      numerics), 2 the user's aerosol, 3 the Thompson-coupled branch, which
+      WRF gates on the water-friendly aerosol package being present
+      (``F_QNWFA``).  Any other pairing would run zero aerosol under a
+      configuration whose receipt says aerosol-aware radiation, which is
+      the silent substitution this refuses.
     """
     if type(cfg.ra_call_offset) is not int or cfg.ra_call_offset not in (-1, 0):
         raise ConfigurationRefused(
@@ -5278,9 +5383,22 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
             f"aer_opt={aer!r}: WRF defines 0, 1, 2 and 3 (Registry.EM_COMMON"
             ":2389); nothing else is a WRF value")
     lw, sw = radiation_scheme_ids(cfg)
+    smoke = cfg.rrtmg_smoke_manifest
+    if type(smoke) is not str:
+        raise ConfigurationRefused("rrtmg_smoke_manifest must be a file path string; empty disables the forcing")
+    if smoke and (int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY
+                  or aer != 3 or int(cfg.mp_physics) not in THOMPSON_AEROSOL_FAMILY):
+        raise ConfigurationRefused(
+            "rrtmg_smoke_manifest requires legacy RRTMG shortwave "
+            "(ra_sw_physics=4, ra_rrtmg_variant='rrtmg_legacy'), aer_opt=3 "
+            "and mp_physics=28: another path would discard the prescribed "
+            "smoke or omit its Thompson aerosol background")
+    if aer and int(sw) != 4:
+        raise ConfigurationRefused(
+            f"aer_opt={aer} acts on the RRTMG shortwave (ra_sw_physics = 4); "
+            f"ra_sw_physics = {int(sw)} would discard the aerosol. Set "
+            "ra_sw_physics = 4, or aer_opt = 0")
     if aer == 1:
-        if int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY:
-            raise ValueError("aer_opt=1 requires legacy RRTMG shortwave: RRTMGP has no checked six-type aerosol mapping and would discard or mis-map these optics")
         if cfg.nested:
             # WRF evaluates the climatology on domain 1 only and forces its
             # aerod into each nest (module_radiation_driver.F:1825,
@@ -5302,8 +5420,6 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
         validate_options(aer_type=cfg.aer_type,
                          options=tuple(getattr(cfg,k) for k in OPTION_KEYS),
                          values=tuple(getattr(cfg,k) for k in VALUE_KEYS))
-        if int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY:
-            raise ValueError("aer_opt=2 requires legacy RRTMG shortwave (ra_sw_physics=4); another SW solver would discard its aerosol optics")
         if any(getattr(cfg,k)==2 for k in OPTION_KEYS) and not cfg.aer_auxinput15:
             raise ValueError("aer_opt=2 gridded aerosol options require auxinput15_inname; missing AOD5502D/ANGEXP2D/AERSSA2D/AERASY2D would replace the requested optics")
         if cfg.aer_auxinput15_interval < 0:
@@ -5313,16 +5429,6 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
             "alb_sol=1 needs a shortwave scheme (ra_sw_physics != 0): "
             "ALBSOL/ALBBCKSOL are updated at radiation calls and otherwise "
             "would remain their allocation values")
-    smoke = cfg.rrtmg_smoke_manifest
-    if type(smoke) is not str:
-        raise ConfigurationRefused("rrtmg_smoke_manifest must be a file path string; empty disables the forcing")
-    if smoke and (int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY
-                  or aer != 3 or int(cfg.mp_physics) not in THOMPSON_AEROSOL_FAMILY):
-        raise ConfigurationRefused(
-            "rrtmg_smoke_manifest requires legacy RRTMG shortwave "
-            "(ra_sw_physics=4, ra_rrtmg_variant='rrtmg_legacy'), aer_opt=3 "
-            "and mp_physics=28: another path would discard the prescribed "
-            "smoke or omit its Thompson aerosol background")
     type_source = cfg.rrtmg_aer3_type_source
     if type_source not in ("rural", "landmask"):
         raise ValueError(
@@ -5330,14 +5436,12 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
             "HRRR fork's type 1 everywhere) or 'landmask' (the NOAA MPAS "
             "fork's type 1 over land, maritime type 3 over water)")
     if type_source != "rural":
-        if aer != 3 or int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY:
+        if aer != 3 or int(sw) != 4:
             raise ValueError(
                 "rrtmg_aer3_type_source='landmask' selects the aer_opt=3 "
-                "shortwave aerosol type and needs aer_opt=3 with legacy RRTMG "
-                "shortwave (ra_sw_physics=4, ra_rrtmg_variant="
-                f"'{RRTMG_VARIANT_LEGACY}'); got aer_opt={aer}, "
-                f"ra_sw_physics={int(sw)}, ra_rrtmg_variant="
-                f"{cfg.ra_rrtmg_variant!r}, where the selector would be "
+                "shortwave aerosol type and needs aer_opt=3 with RRTMG "
+                f"shortwave (ra_sw_physics=4); got aer_opt={aer}, "
+                f"ra_sw_physics={int(sw)}, where the selector would be "
                 "recorded and never read")
         if smoke:
             raise ValueError(
@@ -5380,13 +5484,6 @@ def validate_radiation_driver_options(cfg: RunConfig) -> None:
                 "there is no QNWFA/QNIFA and WRF's driver would run zero "
                 "aerosol under a configuration claiming aerosol-aware "
                 "radiation")
-        if int(sw) != 4 or cfg.ra_rrtmg_variant != RRTMG_VARIANT_LEGACY:
-            raise ConfigurationRefused(
-                "aer_opt=3 is transcribed for the legacy RRTMG shortwave "
-                f"composition only (ra_sw_physics=4 with ra_rrtmg_variant="
-                f"'{RRTMG_VARIANT_LEGACY}'); got ra_sw_physics={int(sw)}, "
-                f"ra_rrtmg_variant={cfg.ra_rrtmg_variant!r}, where the "
-                "aerosol optics would be silently discarded")
 
 
 def validate_aerosol_source_options(cfg: RunConfig) -> None:
@@ -5612,7 +5709,7 @@ def microphysics_lookup_table_precondition(cfg) -> str | None:
     elif mp == 38:
         from pathlib import Path
         from gpuwm.physics_compat import thompson_hail_table_root
-        from gpuwm.core.thompson_contract import HAIL_TABLE_ASSETS, HAIL_MP38_TABLE_FILE
+        from gpuwm.core.thompson_contract import HAIL_TABLE_ASSETS
         from gpuwm.table_assets import classify_assets
         root = Path(thompson_hail_table_root())
         _valid, invalid, absent = classify_assets(root, HAIL_TABLE_ASSETS)
@@ -5622,10 +5719,10 @@ def microphysics_lookup_table_precondition(cfg) -> str | None:
         if missing and getattr(cfg, "force_read_thompson", False):
             return (f"mp_physics=38 force_read_thompson=true needs verified tables in {root}: "
                     + ", ".join(sorted(missing)))
-        if HAIL_MP38_TABLE_FILE in missing and not getattr(cfg, "write_thompson_mp38table", False):
-            return (f"mp_physics=38 needs {HAIL_MP38_TABLE_FILE} in {root}; "
-                    "stage the verified native table with GPUWM_THOMPSON_HAIL_TABLE_ROOT "
-                    "or set write_thompson_mp38table=true to generate it during preparation")
+        # An absent set is no refusal: every door that builds a forecast stages it
+        # (acquire_run_preparation_assets, preparation_assets.stage_tables_for_run).
+        # Named breakage: `gpuwm go` refused mp_physics = 38 on a fresh install,
+        # where `gpuwm run` of the same file stages the table and goes on.
     return None
 
 
@@ -5664,7 +5761,7 @@ def validate_run_preparation(cfg) -> None:
         raise ConfigurationRefused(sentence)
 
 
-def acquire_run_preparation_assets(cfg) -> None:
+def acquire_run_preparation_assets(cfg, *, acquire_wif=True) -> None:
     """Download, at a door that commits to a forecast, what the floor needs.
 
     Only the doors that BUILD a forecast call this (never ``gpuwm check``,
@@ -5674,7 +5771,8 @@ def acquire_run_preparation_assets(cfg) -> None:
     ``initialize_real`` performs); if that fails the precondition's own
     sentence is the refusal.  Named breakage: an mp=28 run on a box without
     the file must not depend on someone having run `gpuwm fetch-tables
-    --wif` by hand (2026-10-23).
+    --wif` by hand (2026-10-23).  ``acquire_wif`` False (``[fetch] wif =
+    false``) stages no climatology: the precondition's sentence is the answer.
     """
 
     if int(getattr(cfg, "mp_physics", 0)) == 38:
@@ -5691,7 +5789,7 @@ def acquire_run_preparation_assets(cfg) -> None:
             force_read=getattr(cfg, "force_read_thompson", False),
             write_tables=getattr(cfg, "write_thompson_tables", True),
             write_mp38table=getattr(cfg, "write_thompson_mp38table", False))
-    if mp28_aerosol_lateral_forcing_precondition(cfg) is None:
+    if not acquire_wif or mp28_aerosol_lateral_forcing_precondition(cfg) is None:
         return
     from gpuwm.ingest.wif_climatology import (
         MissingWifClimatologyDataset, acquire_wif_climatology)
@@ -5731,10 +5829,27 @@ def experiment_preparation_refusals(experiment, *, pending_wif_domains=()) -> tu
         from gpuwm.simulated_radar_config import door_refusals
 
         said.extend(door_refusals(experiment))
+    # [radar_heating] heats one domain.  The runner refuses a nested run by
+    # name, but only at its first step, after the download, the preparation
+    # and the restore of every domain.
+    heating = getattr(experiment, "radar_heating", None)
+    if heating is not None and heating.enabled:
+        from gpuwm.da.forecast_heating import (
+            REFUSAL_LABEL, ForecastHeatingRefused, refuse_tree)
+
+        try:
+            refuse_tree(len(experiment.domains), "nested forecast")
+        except ForecastHeatingRefused as refusal:
+            said.append((REFUSAL_LABEL, str(refusal).removeprefix(REFUSAL_LABEL).strip()
+                         + ".  Next: leave out the nests or the [radar_heating] table"))
+    # The doors that build their own initial state attach no trajectories.
+    from gpuwm.core.trajectory_contract import door_refusals as trajectory_refusals
+
+    said.extend(trajectory_refusals(experiment))
     return tuple(said)
 
 
-def validate_experiment_preparation(experiment, *, pending_wif_domains=()) -> None:
+def validate_experiment_preparation(experiment, *, pending_wif_domains=(), acquire_wif=True) -> None:
     """Refuse, BEFORE THE FETCH, what this machine cannot prepare.
 
     WHY THIS EXISTS AND NOT ONLY THE RUN DOOR.  ``initialize_real`` is the
@@ -5765,12 +5880,13 @@ def validate_experiment_preparation(experiment, *, pending_wif_domains=()) -> No
     # Every other precondition remains enforced; preparation itself and
     # initialization call this without a pending acquisition allowance.
     # Every other domain acquires the dataset here, before the refusal is
-    # measured, so a missing download is fetched rather than refused.
+    # measured, so a missing download is fetched rather than refused --
+    # unless the configuration says ``[fetch] wif = false`` (acquire_wif).
     for index, domain in enumerate(getattr(experiment, "domains", ()) or ()):
         run = getattr(domain, "run", None)
         if (run is not None
                 and getattr(domain, "grid_id", index + 1) not in pending_wif_domains):
-            acquire_run_preparation_assets(run)
+            acquire_run_preparation_assets(run, acquire_wif=acquire_wif)
     for label, sentence in experiment_preparation_refusals(
             experiment, pending_wif_domains=pending_wif_domains):
         raise ConfigurationRefused(f"{label}: {sentence}")
@@ -5911,23 +6027,21 @@ def load_history_selection(path: str | Path):
     HISTORY tape carries must not.  Both readers go through the same
     config authority, so they read the same bytes of the same file.
     """
-    import io
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.io.history_selection import HistorySelection, whole_tape
 
     authority = read_config_authority(path)
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     selection = HistorySelection.from_mapping(raw.get("output"), source=str(path))
     return whole_tape(selection, raw.get("output")) if _correct_mode.STRICT else selection
 
 
 def load_device_options(path: str | Path):
     """Read execution options separately so they never bind RunConfig identity."""
-    import io
     from gpuwm.config_authority import read_config_authority
     from gpuwm.core.devices import DeviceOptions
-    raw = tomllib.load(io.BytesIO(read_config_authority(path).payload))
+    raw = config_tables(read_config_authority(path).payload)
     return DeviceOptions.from_mapping(raw.get("devices"), source=str(path))
 
 
@@ -5941,13 +6055,12 @@ def load_streaming_options(path: str | Path):
     operation the mode exists for.  Both readers go through the same config
     authority, so they read the same bytes of the same file.
     """
-    import io
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.core.streaming import StreamingOptions
 
     authority = read_config_authority(path)
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     return StreamingOptions.from_mapping(raw.get("tiles"), source=str(path))
 
 
@@ -5974,7 +6087,7 @@ CONFIG_RELATIVE_FILE_KEYS: tuple[str, ...] = (
     "wif_climatology_path", "rrtmg_smoke_manifest",
     "fire_static", "fire_fuel_namelist",
     "ocean_config", "wind_farm_table", "wind_farms", "windturbines_spec",
-    "tslist",
+    "tslist", "lake_state_path", "obs_inputfile",
 )
 
 
@@ -6005,6 +6118,20 @@ def _anchor_config_file_paths(merged: dict, config_path: str | Path,
                 break
 
 
+def anchor_experiment_file_paths(raw: dict, config_path: str | Path) -> None:
+    """:func:`_anchor_config_file_paths` for an experiment's tables, in place.
+
+    One rule for every loader of an experiment file.  Each used to carry its
+    own shorter key list (``gpuwm run``'s carried none), so ``tslist =
+    "stations.txt"`` or ``wif_climatology_path = "aerosol.nc"`` beside the
+    config was found only from the config's own folder.
+    """
+
+    for table in [raw.get("shared"), *(raw.get("domain") or ())]:
+        if isinstance(table, dict):
+            _anchor_config_file_paths(table, config_path)
+
+
 def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
                 child_static: bool = False,
                 native_fire_ideal: bool = False) -> RunConfig:
@@ -6023,12 +6150,11 @@ def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
     config (:data:`_CHILD_STATIC_TABLE`); only the offline child route,
     which builds the geography that table describes, passes it.
     """
-    import io
 
     from gpuwm.config_authority import read_config_authority
 
     authority = read_config_authority(path)
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     known_tables = (_KNOWN_TABLES + (_CHILD_STATIC_TABLE,) if child_static
                     else _KNOWN_TABLES)
     # The loader's own refusals, before any door acts on this file.
@@ -6116,7 +6242,8 @@ def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
                     f"{path}; each key belongs in exactly one table."
                 )
             key_table[key] = table
-        merged.update(entries)
+        merged.update(settled_setting_types(
+            entries, where=f"[{table}] of config file {path}"))
     _anchor_config_file_paths(merged, path)
     choice = merged.get("epssm")
     if not accept_epssm_auto and (
@@ -6151,11 +6278,88 @@ def load_config(path: str | Path, *, accept_epssm_auto: bool = False,
     settle_radiation_label(merged, str(path))
     join_chem_name_lists(merged)
     apply_chem_set_defaults(merged)
+    from gpuwm.scheme_settings import say_scalar_pblmix, settle_scalar_pblmix
+    settled = settle_scalar_pblmix(merged)
     cfg = validate_run_config(RunConfig(**merged),
                               native_fire_ideal=native_fire_ideal)
+    if settled:
+        say_scalar_pblmix({settled: ()})
     say_unused((cfg,), (written,), str(path))
     from gpuwm.radiation_phase import with_default_phase
     return with_default_phase(cfg, "ra_call_offset" in written)
+
+
+#: The number settings that also take the word "auto" (the model chooses).
+AUTO_WORD_KEYS = ("epssm", "mix_isotropic")
+
+
+#: Whole numbers in WRF's Registry that the adaptive clock runs with a
+#: fraction exactly as written: max_time_step = 22.5 is a 22.5 s ceiling.
+FRACTION_KEYS = ("starting_time_step", "max_time_step", "min_time_step",
+                 "max_step_increase_pct")
+
+
+def settled_setting_types(entries: dict, *, where: str,
+                          own_words: tuple[str, ...] = ()) -> dict:
+    """``entries`` with every run setting of the type its field declares.
+
+    A quoted ``"false"`` is true to Python, so ``moist = "false"`` ran a
+    moist forecast, and a number with a unit (``khdif = "3km"``) stopped far
+    from here in an error that named no key, or was carried on as text.  A
+    quoted number reads as the number, as on a declared key row
+    (:func:`gpuwm.config_keys._quoted_number`), and a quoted ``"true"`` as
+    true, which it always was; a quoted ``"false"`` ran as true, so it is
+    refused rather than turned round without a word.  Keys that are not
+    :class:`RunConfig` fields are the caller's to judge, and so is text on
+    the keys named in ``own_words``, whose refusal the caller words itself.
+    """
+    from gpuwm.config_keys import _quoted_number
+
+    types = {f.name: str(f.type).split(" | ")[0] for f in fields(RunConfig)}
+    settled = dict(entries)
+    for key, value in entries.items():
+        kind = types.get(key)
+        wanted = None
+        if value is None:               # an unset field of a table built in Python
+            continue
+        if kind == "bool":
+            if isinstance(value, str) and value.lower() == "true":  # ran as written before
+                settled[key] = True
+            elif not isinstance(value, (bool, int, float)):
+                wanted = "true or false, without quotes"
+        elif kind in ("int", "float"):
+            number = _quoted_number(value)
+            if number is not None:
+                value = (int(number) if kind == "int" and number.is_integer()
+                         else number)
+                settled[key] = value
+            if isinstance(value, str):
+                # mp_physics takes scheme names; two keys take "auto".
+                if (key != "mp_physics" and key not in own_words
+                        and not (key in AUTO_WORD_KEYS and value == "auto")):
+                    wanted = "a number, without quotes or a unit"
+                    if key in ("epssm", "mix_isotropic"):
+                        wanted += ', or the string "auto"'
+            elif isinstance(value, list):
+                wanted = "one number, not a list"
+            elif (kind == "int" and isinstance(value, float)
+                  and not value.is_integer()
+                  and key not in FRACTION_KEYS):
+                wanted = "a whole number"
+        elif kind == "str":
+            if key == "waves_options" and isinstance(value, dict):     # documented as a table too; carried as its text
+                import json
+                settled[key] = json.dumps(value, sort_keys=True)
+            elif not isinstance(value, str) and not (
+                    key in CHEM_NAME_LIST_KEYS and isinstance(value, list)):
+                wanted = "text in quotes"
+        elif kind == "tuple[float, ...]":
+            if not isinstance(value, (list, tuple)):
+                wanted = "a list of numbers in square brackets"
+        if wanted is not None:
+            raise ValueError(
+                f"{key} in {where} must be {wanted}, got {entries[key]!r}.")
+    return settled
 
 
 #: RunConfig's chem name lists: comma-separated strings on RunConfig, and
@@ -6851,14 +7055,6 @@ def validate_sase_config(cfg: RunConfig) -> None:
                 "frequency, which a dry run cannot supply. Set "
                 "moist=true, or select bl_pbl_physics=1, 2, 5 or 11 (YSU, "
                 "MYJ, MYNN or Shin-Hong), which run dry.")
-        if cfg.nz > SASE_MAX_NZ:
-            # A compile-time bound, not a policy: the vertical solve keeps
-            # three FP64 columns of this depth in per-thread local memory.
-            raise ConfigurationRefused(
-                f"bl_pbl_physics={SASE_PBL_SCHEME} (SASE) is limited to "
-                f"nz <= {SASE_MAX_NZ}, got nz={cfg.nz}: the closure's "
-                "implicit vertical solve carries its tridiagonal columns "
-                "in per-thread local memory at that fixed depth.")
     # The three knobs are fail-closed on their NON-default value only, so
     # every existing configuration keeps validating unchanged.
     for name, what in (
@@ -8035,9 +8231,8 @@ def _validate_adaptive_time_step(cfg: RunConfig) -> None:
     # From here on the feature is ON, so the refusals are about whether it
     # can actually be run rather than about whether the numbers cohere.
     if not cfg.step_to_output_time:
-        # gpuwm.experiment._check_cadence requires every cadence to be a
-        # whole number of steps, and with a varying dt only the
-        # step-to-time mechanism can keep that true.  WRF's own Registry
+        # Every alarm is met at an exact time, and with a varying dt only
+        # the step-to-time mechanism lands there.  WRF's own Registry
         # default is .true. for the same reason.
         raise ConfigurationRefused(
             "use_adaptive_time_step needs step_to_output_time = true.  "
@@ -8319,12 +8514,11 @@ def validate_chem_config(cfg) -> None:
                 "aer_ra_feedback=1 needs RRTMG or RRTMGP radiation "
                 "(ra_lw_physics/ra_sw_physics=4): another solver would discard "
                 "the chemistry aerosol optical properties.")
-        if cfg.aer_opt != 0 or cfg.rrtmg_smoke_manifest:
+        if cfg.rrtmg_smoke_manifest:
             raise ConfigurationRefused(
-                "aer_ra_feedback=1 owns the aerosol optical properties; "
-                "aer_opt climatology/user/Thompson optics or a prescribed smoke "
-                "manifest would overwrite or double count that same aerosol. "
-                "Use aer_opt=0 with prognostic chemistry feedback.")
+                "aer_ra_feedback=1 takes the smoke the run carries itself; "
+                "rrtmg_smoke_manifest would double count that same aerosol. "
+                "Leave rrtmg_smoke_manifest empty with aer_ra_feedback=1.")
     if cfg.simple_dir_fdb not in (0, 1):
         raise ConfigurationRefused(
             f"simple_dir_fdb={cfg.simple_dir_fdb}: the HRRR fork defines 0 (off) "
@@ -8513,7 +8707,7 @@ def validate_shinhong_generation(cfg) -> None:
             "shinhong_ke_dissipation are WRF 4.8.0 Shin-Hong options; the "
             "wrf_461 generation has none of them, so a non-default value "
             "would be silently ignored.  Select shinhong_version = "
-            "\"wrf_480\" or leave them at their defaults.")
+            "\"wrf_480\" or \"wrf_481\", or leave them at their defaults.")
 
 
 def surface_water_flux_options(sf_sfclay_physics, mynn_sfclay_variant="wrf_461") -> tuple[int, ...]:
@@ -8576,10 +8770,10 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         raise ConfigurationRefused("hailcast_opt must be -1 (automatic), 0 or 1")
     if not math.isfinite(cfg.haildt) or not 0 <= cfg.haildt <= 60:
         raise ConfigurationRefused("haildt must be between 0 (every step) and 60 seconds")
-    if cfg.hailcast_version not in ("wrf_39_noaa", "wrf_461"):
+    if cfg.hailcast_version not in ("wrf_39_noaa", "wrf_461", "wrf_481"):
         raise ConfigurationRefused(
             f"hailcast_version={cfg.hailcast_version!r} must be 'wrf_39_noaa' "
-            "(operational HRRR v4) or 'wrf_461' (WRF v4.6.1)")
+            "(operational HRRR v4), 'wrf_461' (WRF v4.6.1 to v4.8.0) or 'wrf_481' (WRF v4.8.1)")
     validate_fire_config(cfg)
     if not isinstance(cfg.ocean_config, str):
         raise ValueError("ocean_config must name a TOML ocean contract")
@@ -9546,7 +9740,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     if cfg.mp_physics == 38 and cfg.thompson_version != "wrf_461":
         raise ValueError("mp_physics=38 requires thompson_version='wrf_461': "
             "the fork has no prognostic ng/qvolg or density-binned hail tables")
-    if cfg.thompson_version not in ("wrf_461", "wrf_39_noaa", "wrf_44"):
+    if cfg.thompson_version not in THOMPSON_VERSIONS:
         raise ValueError(
             f"thompson_version={cfg.thompson_version!r} must be 'wrf_461' "
             "(WRF v4.6.1's Thompson), 'wrf_44' (classic WRF v4.4), or 'wrf_39_noaa' (the operational WRF "
@@ -9736,6 +9930,9 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             "residual) or 'wrf_461' (the WRF v4.6.1 form over total "
             "porosity): the two move different water between soil levels, "
             "so an unknown name cannot select either.")
+    if type(cfg.ruc_hail_melt) is not bool:
+        raise ConfigurationRefused(
+            f"ruc_hail_melt={cfg.ruc_hail_melt!r} must be true or false")
     if type(cfg.ruc_snow_closure) is not bool:
         raise ConfigurationRefused(
             f"ruc_snow_closure={cfg.ruc_snow_closure!r} must be true or false")
@@ -9832,8 +10029,8 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     if 3 in (ra_lw_physics, ra_sw_physics):
         if not math.isfinite(cfg.cam_abs_freq_s) or cfg.cam_abs_freq_s < 0:
             raise ConfigurationRefused("cam_abs_freq_s must be finite and non-negative")
-    if ra_sw_physics == 2 and not 2 <= cfg.nz <= 128:
-        raise ConfigurationRefused('GSFC shortwave requires 2 to 128 layers; larger columns exceed its allocated CUDA workspace')
+    if ra_sw_physics == 2 and cfg.nz < 2:
+        raise ConfigurationRefused('GSFC shortwave requires at least 2 layers')
     if cfg.icloud not in (0, 1, 2, 3):
         raise ConfigurationRefused(f"icloud={cfg.icloud}: choose 0, 1, 2 or 3.")
     if not math.isfinite(cfg.swrad_scat) or cfg.swrad_scat < 0.0:
@@ -9902,7 +10099,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
                     and optics.get("rte_rrtmgp_refusal")):
                 raise NotImplementedError(
                     f"mp_physics={int(cfg.mp_physics)} has no RTE+RRTMGP "
-                    "cloud-optics coupling, deliberately: "
+                    "cloud-optics coupling: "
                     f"{optics['rte_rrtmgp_refusal']} "
                     "For namelist import, use --rrtmg-variant "
                     f"{RRTMG_VARIANT_LEGACY}.")
@@ -10241,7 +10438,7 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
         "nssl_2moment_on": -1, "nssl_hail_on": -1, "nssl_ccn_on": -1,
         "nssl_density_on": -1, "nssl_3moment": 0, "nssl_cccn": 0.5e9,
         "nssl_alphah": 0.0, "nssl_alphahl": 1.0,
-        "nssl_icdx": 6, "nssl_icdxhl": 6,
+        "nssl_icdx": 6, "nssl_icdxhl": 6, "nssl_snow_number": RunConfig.nssl_snow_number,
     }
     if cfg.mp_physics == 18:
         # Resolve and gate the variant mode exactly once at validation, so
@@ -10255,8 +10452,10 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             resolve_nssl2_mode_for_config,
         )
         try:
-            require_ported_nssl2_mode(resolve_nssl2_mode_for_config(cfg))
-            from gpuwm.core.nssl2_contract import nssl2_cccn_concentration
+            nssl_mode = resolve_nssl2_mode_for_config(cfg)
+            require_ported_nssl2_mode(nssl_mode)
+            from gpuwm.core.nssl2_contract import check_snow_number, nssl2_cccn_concentration
+            check_snow_number(cfg.nssl_snow_number, nssl_mode, RunConfig.nssl_snow_number)
             nssl2_cccn_concentration(cfg.nssl_cccn)
             from gpuwm.core.nssl2_shape import resolved_shapes
             resolved_shapes(cfg.nssl_alphah, cfg.nssl_alphahl, cfg.nssl_icdx, cfg.nssl_icdxhl)
@@ -10264,7 +10463,9 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
             raise ConfigurationRefused(f"NSSL variant selectors: {exc}") from exc
     else:
         for _nssl_key, _nssl_default in _NSSL_SELECTOR_DEFAULTS.items():
-            if getattr(cfg, _nssl_key) != _nssl_default:
+            if getattr(cfg, _nssl_key) != _nssl_default and not (
+                    # A namelist of WRF 4.6.1 names it whatever scheme it runs, as every release's own code.
+                    _nssl_key == "nssl_snow_number" and cfg.nssl_snow_number == "wrf_461"):
                 raise ConfigurationRefused(
                     f"{_nssl_key} is an NSSL selector and requires "
                     f"mp_physics=18 (got mp_physics={cfg.mp_physics}); "
@@ -10476,6 +10677,8 @@ def validate_run_config(cfg: RunConfig, *, native_fire_ideal: bool = False) -> R
     validate_tendencies(cfg)
     from gpuwm.level_output_config import validate as validate_level_output
     validate_level_output(cfg)
+    from gpuwm.fast_sbm_radar_contract import validate as validate_fast_sbm_radar
+    validate_fast_sbm_radar(cfg, ConfigurationRefused)
     if type(cfg.uh_layers) is not int or cfg.uh_layers not in (0, 1):
         raise ValueError("uh_layers must be 0 or 1")
     if type(cfg.enable_severe_diagnostics) is not bool:

@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 
 def _shortwave_column():
@@ -109,6 +110,28 @@ def test_rdmaxalb_values_choose_geogrid_or_vegparm_snow_albedo():
     np.testing.assert_array_equal(read, np.array([[0.1, 0.2]], np.float32))
     np.testing.assert_array_equal(table, np.array([[0.8, 0.7]], np.float32))
     assert not np.array_equal(read, table)
+
+
+@pytest.mark.parametrize("dtype", (np.float64, np.int32))
+def test_the_table_snow_albedo_starts_a_domain_with_a_lake(dtype):
+    """rdmaxalb = false stopped every start whose land use holds a lake, and every one whose LU_INDEX is stored as floats."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from gpuwm.core.landuse import initialize_landuse, surface_snow_albedo
+    from gpuwm.core.noah import VEG_COLS, load_tables, pack_params
+
+    static = {"LU_INDEX": np.array([[10, 21, 17, 5]], dtype), "LANDMASK": np.array([[1.0, 0.0, 0.0, 1.0]]),
+              "SNOALB": np.full((1, 4), 60.0)}
+    landuse = initialize_landuse(
+        static["LU_INDEX"], soil_type=np.array([[6, 14, 14, 6]]), landmask=static["LANDMASK"], snow=np.zeros((1, 4)),
+        xice=np.zeros((1, 4)), valid_time=datetime(2026, 12, 31, 18), cen_lat=45.0, mminlu="MODIFIED_IGBP_MODIS_NOAH",
+        iswater=17, islake=21, isice=15)
+    params = pack_params(load_tables())
+    value = surface_snow_albedo(SimpleNamespace(sf_surface_physics=2, usemonalb=False, rdmaxalb=False), static, params,
+                                ivgtyp=landuse.ivgtyp)
+    table = params.veg[:, VEG_COLS.index("maxalb")]
+    np.testing.assert_allclose(value, np.array([[table[9], table[16], table[16], table[4]]]) / 100.0, rtol=1e-6)
 
 
 def test_legacy_adapter_o3input_identity_must_match_run_config():

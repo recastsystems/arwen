@@ -471,6 +471,45 @@ def test_a_streamed_tile_holds_the_shadow_reach_and_gathers_the_slope_geography(
     assert 'fields["topo_declin"] = cp.zeros(self.shape' in source
 
 
+def test_the_shadow_of_a_window_is_the_whole_domains_word_for_word():
+    """The scan forms ``i + (jj - j) * tan`` in single precision, so the last
+    bits of a shadow depend on the size of the column's number.  A window that
+    counted from its own corner put them elsewhere: 65 of 7,680 shadow heights
+    differed on the suite gate's hills at a low sun (up to 7e-5 m), and a column at the
+    rim of a shadow could take the other side.  It scans with its columns'
+    numbers in the whole domain now, which the geography gather brings."""
+    cp = pytest.importorskip("cupy")
+    import inspect
+
+    from gpuwm.core.topo_radiation import TopoShortwave, terrain_shadow
+    from tilestream import driver
+
+    ny, nx, dx, shadlen = 90, 130, 500.0, 5000.0
+    reach = int(shadlen / dx + 1.0) + 4
+    rng = np.random.default_rng(3)
+    ht = np.kron(900.0 * rng.random((ny // 5, nx // 5)), np.ones((5, 5))).astype(np.float32)
+    lat = np.linspace(30.0, 50.0, ny, dtype=np.float32)[:, None].repeat(nx, 1)
+    lon = np.linspace(-20.0, 20.0, nx, dtype=np.float32)[None].repeat(ny, 0)
+    flat = np.zeros((ny, nx), np.float32), np.ones((ny, nx), np.float32)
+    number = np.arange(ny * nx, dtype=np.int32).reshape(ny, nx)
+    j0, i0 = 45, 70
+    window = np.s_[j0 - reach:, i0 - reach:]
+    local = 0
+    for minutes in (420.0, 450.0, 960.0, 990.0):
+        sun = dict(xtime_minutes=minutes, gmt=0.0, radt_minutes=1.0, declin=-0.2, dx=dx, dy=dx, shadlen=shadlen)
+        whole = [cp.asnumpy(a)[j0:, i0:] for a in terrain_shadow(ht, lat, lon, *flat, **sun)]
+        cut = [np.ascontiguousarray(a[window]) for a in (ht, lat, lon, *flat)]
+        tile = [cp.asnumpy(a)[reach:, reach:] for a in terrain_shadow(
+            *cut, **sun, columns=cp.asarray(np.ascontiguousarray(number[window])))]
+        assert whole[0].any()
+        for a, b in zip(whole, tile):
+            assert a.tobytes() == b.tobytes()
+        local += int((cp.asnumpy(terrain_shadow(*cut, **sun)[1])[reach:, reach:] != whole[1]).sum())
+    assert local > 0, "the case no longer tells the two countings apart"
+    assert "column_indices" in driver._SCHEME_GEOGRAPHY_ATTRS
+    assert "self.column_indices =" in inspect.getsource(TopoShortwave.__init__)
+
+
 def test_the_checkpoint_echo_carries_the_slope_keys_only_when_on():
     """Off, a checkpoint is byte-identical to one written before the keys
     existed; on, all three bind the resume."""

@@ -110,7 +110,7 @@ import contextlib
 import functools
 
 from gpuwm import (explain, fetch_bars, fetch_endpoints, fetch_guard,
-                   fetch_pool, fetch_routes, source_adapters)
+                   fetch_pool, fetch_routes, offline, source_adapters)
 # ALIASED.  `progress` is the name of the per-route reporting callable on
 # most signatures in this module, so importing the module under its own
 # name would be shadowed by the parameter inside every one of them.
@@ -2133,13 +2133,22 @@ def cycle_publication_check(source: str, cycle: datetime, last_hour: int, *,
     if not cycle_is_probeable(source):
         return PublicationCheck("unprobeable")  # A keyed job API has no public object to HEAD.
     options = dict(cadence=cadence, start_hour=start_hour, member=member, source_parameters=source_parameters)
-    gap = fetch_endpoints.layout_refusal(source, cycle, now=now, pinned=transport)
+    gap = _ended_model_refusal(source, cycle) or fetch_endpoints.layout_refusal(source, cycle, now=now, pinned=transport)
     if gap is not None:
         return PublicationCheck("not-published", gap)
     ladder = fetch_endpoints.serving_ladder(source, cycle=cycle, now=now, pinned=transport)
     unheard: list[str] = []
+    addressed = False
+    unaddressable = None
     for endpoint in ladder:
-        urls = cycle_probe_urls(source, cycle, last_hour, transport=endpoint.name, **options)
+        try:
+            urls = cycle_probe_urls(source, cycle, last_hour, transport=endpoint.name, **options)
+        except ValueError as error:
+            # An archive that keeps every third hour cannot hold f001, as in probe_cycle_window; the other hosts can.
+            # Raised from here, it ended a fetch whose first host had only not been heard, and named the archive alone.
+            unaddressable = error
+            continue
+        addressed = True
         if not urls:
             continue
         answer, url = _rung_answer(urls, probe)
@@ -2149,6 +2158,8 @@ def cycle_publication_check(source: str, cycle: datetime, last_hour: int, *,
             host = urlsplit(url).netloc or endpoint.name
             if host not in unheard:
                 unheard.append(host)
+    if unaddressable is not None and not addressed:
+        raise unaddressable
     if transport is not None:
         # A pinned host past its declared retention does not keep the
         # cycle, whether or not it answered this time.
@@ -2179,6 +2190,24 @@ def cycle_publication_check(source: str, cycle: datetime, last_hour: int, *,
         return PublicationCheck("not-published", f"{gone}; {remedy}")
     return PublicationCheck(
         "not-published", f"{named} is not published through f{last_hour:03d} yet; {remedy}")
+
+
+def _ended_model_refusal(source: str, cycle: datetime) -> str | None:
+    """Why a cycle after the last one of a model that no longer runs will never come, or None.
+
+    Without it NAM of 20 Nov 2026 "is not published through f003 yet", and the user waits for a model that ended on
+    3 Nov 2026.
+    """
+
+    from gpuwm.source_adapters import get_source_adapter
+    from gpuwm.source_availability import parse_cycle
+    adapter = get_source_adapter(source)
+    archives = adapter.archive_windows
+    if not archives or not all(row.last_cycle and cycle > parse_cycle(row.last_cycle).replace(tzinfo=cycle.tzinfo)
+                               for row in archives):
+        return None
+    return (f"{source.upper()} cycle {cycle:%Y-%m-%dT%H}Z does not exist and will not appear by waiting: "
+            f"{archives[0].note}")
 
 
 def _passed_cycle_refusal(source: str, cycle: datetime, last_hour: int,
@@ -2390,6 +2419,50 @@ def provider_cycle_grid(source: str, provider: str | None, *,
     return grid, "the declared publication delay"
 
 
+class LatestWalk:
+    """Which hosts a walk for the newest cycle heard from.
+
+    A probe says no both when a host does not hold an object and when
+    the host cannot be reached.  Without a network the walk therefore
+    ended in "no cycle was found", and behind a firewall that drops
+    packets it waited 60 s for every cycle of the search window on
+    every host.
+    """
+
+    #: Objects one host may leave unanswered in a row before the walk goes on
+    #: to the next host.  One lost request does not give a host up.
+    SILENT_ASKS = 2
+
+    def __init__(self):
+        self.heard = False
+        self.silent: dict[str, str] = {}
+        self._row: dict[str, int] = {}
+
+    def gave_up(self, url: str | None, found) -> bool:
+        """Note one answer; True when ``url``'s host is not to be asked again."""
+
+        said = fetch_endpoints.last_answer(url)
+        host = urlsplit(url).netloc if url else ""
+        if found or not isinstance(said, str):
+            self.heard = True
+            self._row[host] = 0
+            return False
+        self.silent[host] = said
+        self._row[host] = self._row.get(host, 0) + 1
+        return self._row[host] >= self.SILENT_ASKS
+
+    def unreached(self, source: str) -> str | None:
+        """The refusal of a walk that heard from no host at all, else None."""
+
+        if self.heard or not self.silent:
+            return None
+        return layered(
+            f"could not reach {' or '.join(self.silent)} to ask for the newest {source.upper()} cycle.\n"
+            "  What to do: check the network (HTTPS_PROXY names a proxy) and run the same command again.",
+            "  The network library said: " + "; ".join(
+                f"{host}: {said}" for host, said in self.silent.items()))
+
+
 def resolve_latest_cycle(source: str, last_hour: int, *,
                          now: datetime | None = None,
                          probe=_head_ok, transport: str | None = None,
@@ -2539,13 +2612,20 @@ def resolve_latest_cycle(source: str, last_hour: int, *,
                 for donor in donors)
         return donors_published[cycle]
 
+    walk = LatestWalk()
     for endpoint in ladder:
         for cycle in candidates:
             urls = cycle_probe_urls(source, cycle, last_hour,
                                     transport=endpoint.name, cadence=cadence,
                                     start_hour=start_hour, member=member, source_parameters=source_parameters)
-            if objects_published(urls, probe) and request_complete(cycle):
+            found, asked = _rung_answer(urls, probe)
+            if found is True and request_complete(cycle):
                 return cycle
+            if walk.gave_up(asked, found):
+                break
+    unreached = walk.unreached(source)
+    if unreached is not None:
+        raise RuntimeError(unreached)
     tried = " or ".join(endpoint.name for endpoint in ladder)
     needs = "".join(
         f" (with its {'same-cycle' if donor.cycle == 'same' else 'earlier'} "
@@ -3495,6 +3575,147 @@ def lacking_variables(receipt, source: str) -> list[str]:
     return sorted({name for names, _levels in today["select"] for name in names.split("|")} - held)
 
 
+def gfs_lacking_levels(path: Path, *, source: str, top_pressure_pa: float | None = None,
+                       all_levels: bool = False, receipt=None,
+                       published: tuple[float, ...] | None = None) -> list[str]:
+    """The pressure levels this request reads that the GFS file at ``path`` does not hold for every 3-D field.
+
+    Breakage this prevents (29 Dec 2026): a plain ``gpuwm fetch`` takes 21
+    levels, up to 100 hPa.  ``gpuwm go --data-dir`` with a 50 hPa top took
+    those files for its own, wrote a receipt that claims 24 levels, and
+    stopped in the preparation: "missing required GFS field GHT at 4000 Pa".
+
+    The file's own GRIB headers answer (the Rust inventory, 0.3 s for
+    120 MB), because a receipt written that way claims levels the file does
+    not have.  Where they cannot be read the receipt's word stands.
+    ``published`` is the ladder the object is known to carry; without it the
+    levels between the file's own are not held against it, an archive of
+    another era publishes others.
+    """
+
+    from tools import download_gfs_native_subset as transport
+
+    known = published if published is not None else _recorded_published_levels(receipt)
+    held = {float(format(float(level), "g")) for level in gfs_object_levels(Path(path), source=source)}
+    if not held:
+        recorded = (receipt or {}).get("pressure_levels_hpa")
+        if not isinstance(recorded, list) or not recorded:
+            return []
+        held = {float(level) for level in recorded}
+    if known is None and _subset_takes_whole_ladder(source, top_pressure_pa, all_levels):
+        return []
+    wanted = {float(format(float(level), "g")) for level in container_subset_levels(
+        source, top_pressure_pa=top_pressure_pa, all_levels=all_levels, available=known)}
+    lowest = float(min(transport.PRESSURE_LEVELS_HPA))
+    if known is None and top_pressure_pa is not None and min(held) * 100.0 < float(top_pressure_pa):
+        wanted = {level for level in wanted if level >= lowest}
+    return [f"{level:g} hPa" for level in sorted(wanted - held, reverse=True)]
+
+
+#: Since this cycle every GFS and GDAS object has every variable of the
+#: selection (the ice thickness came last, 22 March 2021).
+_GFS_ALL_FIELDS_SINCE = datetime(2021, 3, 23, tzinfo=timezone.utc)
+
+
+def gfs_lacking_fields(path: Path, *, source: str, cycle: datetime) -> list[str]:
+    """The variables this version reads that the GFS file at ``path`` holds on no level, from its headers.
+
+    :func:`lacking_variables` asks the receipt, and a receipt that was
+    written again over older files claims what they do not hold: the start
+    then has a clear sky and nothing says so.
+    """
+
+    if (cycle if cycle.tzinfo else cycle.replace(tzinfo=timezone.utc)) < _GFS_ALL_FIELDS_SINCE:
+        return []
+    rows, today = _gfs_header_rows(path), gfs_record_selection(source, (1000.0,))
+    if not rows or today is None:
+        return []
+    held = {(int(row["discipline"]), int(row["category"]), int(row["parameter"])) for row in rows}
+    asked = {name for names, _levels in today["select"] for name in names.split("|")}
+    # A variable may have more than one code (the canopy water has).
+    return sorted((asked & set(PROFILE_IDX_NAMES.values()))
+                  - {name for code, name in PROFILE_IDX_NAMES.items() if code in held})
+
+
+def gfs_lacking(path: Path, *, source: str, cycle: datetime, **levels) -> list[str]:
+    """What this request reads and the GFS file at ``path`` does not hold: variables, then pressure levels."""
+
+    return gfs_lacking_fields(path, source=source, cycle=cycle) + gfs_lacking_levels(path, source=source, **levels)
+
+
+def _missing_words(lacking) -> str:
+    levels = [name.removesuffix(" hPa") for name in lacking if name.endswith(" hPa")]
+    fields = [name for name in lacking if not name.endswith(" hPa")]
+    return " and ".join(([_and_list(fields)] if fields else []) + (
+        [f"the {_and_list(levels)} hPa level{'s' if len(levels) != 1 else ''}"] if levels else []))
+
+
+def short_file_words(lacking) -> str:
+    """The words for a file :func:`gfs_lacking` found short."""
+
+    return f"it lacks {_missing_words(lacking)}, which this run reads"
+
+
+def _and_list(names) -> str:
+    names = [str(name) for name in names]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+@contextlib.contextmanager
+def _naming_short_files(source: str, folder, short, command: str):
+    """An error while the missing records of ``short`` are fetched says which files lack what, and what helps.
+
+    ``short`` is ``{name: what is missing}`` for files of ``folder``.
+    """
+
+    from gpuwm import offline
+
+    def refusal(cause):
+        rows = [f"  {name}: {_missing_words(lacking)}" for name, lacking in list(short.items())[:8]]
+        if len(short) > 8:
+            rows.append(f"  and {len(short) - 8} more")
+        return ValueError(
+            f"{len(short)} {source.upper()} file{'s' if len(short) != 1 else ''} in {folder} "
+            f"{'lack' if len(short) != 1 else 'lacks'} levels or fields this run reads, and they "
+            "could not be fetched. Missing:\n" + "\n".join(rows)
+            + f"\n  what stopped it: {cause}"
+            + f"\n  remedy: with a connection and a folder you may write, run\n    {command}")
+
+    if not short:
+        yield
+        return
+    if offline.on():
+        raise refusal(f"{offline.ENV} is set, so nothing is fetched")
+    if not _may_write(folder):
+        raise refusal(f"{folder} cannot be written")
+    try:
+        yield
+    except (OSError, RuntimeError, ValueError) as error:
+        raise refusal(str(error)) from error
+
+
+def _records_command(source: str, cycle: datetime, hours, area, args, folder) -> str:
+    """The ``gpuwm fetch`` that brings the missing records of this request into ``folder``."""
+
+    command = ["gpuwm", "fetch", "--source", source, "--cycle", f"{cycle:%Y-%m-%dT%H}",
+               "--hours", str(hours[-1] - hours[0]),
+               "--cadence", str(hours[1] - hours[0] if len(hours) > 1 else 3),
+               "--mode", GFS_RECORDS_MODE, *_ladder_flags(args.p_top_pa, args.all_levels)]
+    if area is not None:
+        command.append("--area=" + ",".join(format(value, "g") for value in (
+            area.lat_south, area.lon_west, area.lat_north, area.lon_east)))
+    if hours[0]:
+        command += ["--forecast-start-hour", str(hours[0])]
+    return shlex.join([*command, "--out", str(folder)])
+
+
+def _may_write(folder) -> bool:
+    folder = Path(folder)
+    while not folder.exists() and folder != folder.parent:
+        folder = folder.parent
+    return os.access(folder, os.W_OK)
+
+
 def other_crop_selection(receipt, source: str) -> bool:
     """Were the NOMADS crops of ``receipt`` cut to another variable list than this version asks for?
 
@@ -3516,7 +3737,8 @@ def cached_request_complete(out: Path, *, source: str, cycle: datetime,
                             area: Area | None, hours: tuple[int, ...],
                             mode: str | None = None,
                             progress=None,
-                            refuse_changed: bool = False) -> bool:
+                            refuse_changed: bool = False,
+                            lacks=None) -> bool:
     """Does ``out`` already hold every file this exact request needs?
 
     Answered from the local receipt alone, before any provider is asked:
@@ -3544,6 +3766,9 @@ def cached_request_complete(out: Path, *, source: str, cycle: datetime,
     the answer, and offline it was answered as "not published yet".
     With it set, a changed file raises the refusal the route itself
     gives, before any provider is asked.
+
+    ``lacks(path, receipt)`` names what a GFS file of selected records does
+    not hold of this request (:func:`gfs_lacking`).
     """
 
     prior = _load_fetch_manifest(out)
@@ -3588,6 +3813,13 @@ def cached_request_complete(out: Path, *, source: str, cycle: datetime,
         if not path.is_file() or path.stat().st_size != entry.get("bytes"):
             return False
         vouched.append((path, digest))
+    if lacks is not None and prior.get("mode") == GFS_RECORDS_MODE:
+        for path, _digest in vouched:
+            if lacking := lacks(path, prior):
+                if progress is not None:
+                    progress(f"fetch {source}: {path.name} lacks {_missing_words(lacking)}, which this "
+                             "request reads; only the missing records are fetched")
+                return False
     if progress is not None:
         progress(f"fetch {source}: every file of this request is already "
                  f"in {out}; checking them here without asking the "
@@ -3786,7 +4018,7 @@ def _prior_manifest_entries(out: Path) -> dict[str, dict]:
 def _complete_request_receipt(out: Path, *, force: bool, source: str,
                               cycle: datetime, area: Area | None,
                               hours: tuple[int, ...],
-                              mode: str) -> dict | None:
+                              mode: str, lacks=None) -> dict | None:
     """The prior receipt when ``out`` already holds this whole request.
 
     None under ``force`` or when any file is missing; a file whose bytes
@@ -3802,7 +4034,7 @@ def _complete_request_receipt(out: Path, *, force: bool, source: str,
 
     if force or not cached_request_complete(
             out, source=source, cycle=cycle, area=area, hours=hours,
-            mode=mode, refuse_changed=True):
+            mode=mode, refuse_changed=True, lacks=lacks):
         return None
     return _load_fetch_manifest(out)
 
@@ -4013,6 +4245,28 @@ _GFS_PRESSURE_PARAMETERS = {
 }
 
 
+def _gfs_header_rows(path: Path) -> tuple[dict, ...]:
+    """The GRIB headers of one file by the Rust inventory; ``()`` when it cannot be run or read."""
+
+    from gpuwm.bridges import find_bridge
+
+    executable = find_bridge("grib2_inventory")
+    if executable is None:
+        return ()
+    try:
+        stat = Path(path).stat()
+        return _read_gfs_header_rows(str(path), stat.st_size, stat.st_mtime_ns, str(executable))
+    except (ValueError, RuntimeError, OSError):
+        return ()
+
+
+@functools.lru_cache(maxsize=64)
+def _read_gfs_header_rows(path: str, _size: int, _changed: int, executable: str) -> tuple[dict, ...]:
+    from gpuwm.mapped_source import _grib2_inventory
+
+    return tuple(_grib2_inventory(Path(path), Path(executable)))
+
+
 def gfs_object_levels(path: Path, *, source: str = "gfs") -> tuple[float, ...]:
     """The isobaric levels (hPa) one downloaded GFS/GDAS object carries for
     every 3-D field, read from the object by the engine's Rust GRIB2
@@ -4026,17 +4280,9 @@ def gfs_object_levels(path: Path, *, source: str = "gfs") -> tuple[float, ...]:
     refused it ("missing required GFS field RH at 4000 Pa").
     """
 
-    from gpuwm.bridges import find_bridge
-    from gpuwm.mapped_source import _grib2_inventory
     from tools import download_gfs_native_subset as transport
 
-    executable = find_bridge("grib2_inventory")
-    if executable is None:
-        return ()
-    try:
-        rows = _grib2_inventory(Path(path), executable)
-    except (ValueError, RuntimeError, OSError):
-        return ()
+    rows = _gfs_header_rows(path)
     names = tuple("SPFH" if source == "gdas" and name == "RH" else name
                   for name in transport.PRESSURE_FIELDS)
     per_field: dict[str, set[float]] = {name: set() for name in names}
@@ -4859,9 +5105,13 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
     # manifest, and handed to the bridge by the front door.  A folder
     # that already holds this whole request resolves it against the
     # published ladder its receipt recorded, and reads no index.
+    def lacks(path, recorded, published=None) -> list[str]:
+        return gfs_lacking(path, source=source, cycle=cycle, top_pressure_pa=top_pressure_pa,
+                           all_levels=all_levels, receipt=recorded, published=published)
+
     receipt = _complete_request_receipt(
         out, force=force, source=source, cycle=cycle, area=area,
-        hours=hours, mode=mode)
+        hours=hours, mode=mode, lacks=lacks)
     available = _recorded_published_levels(receipt)
     # True while the ladder is the certified stand-in (no live index): the
     # first downloaded object then names what it really carries.
@@ -4925,6 +5175,39 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
     # reads: each is taken again, and stays until its successor has landed.
     outgrown = (set() if selection is None or not lacking_variables(_load_fetch_manifest(out) or {}, source)
                 else {name for name, entry in prior_entries.items() if entry.get("role") == records_role})
+    if records and receipt is None:
+        # Cut for a lower model top: the name is the same, the levels are not.
+        here = _load_fetch_manifest(out)
+        for hour in hours:
+            name = f"{prefix}.t{cycle:%H}z.pgrb2.0p25.f{hour:03d}"
+            if (name not in outgrown and (out / name).is_file()
+                    and prior_entries.get(name, {}).get("role", records_role) == records_role
+                    and lacks(out / name, here, None if ladder_from_object else available)):
+                outgrown.add(name)
+
+    def records_here(name: str):
+        """The file that already has some of ``name``'s records, or ``None``."""
+        if name in outgrown and (out / name).is_file():
+            path, entry = out / name, prior_entries.get(name) or {}
+        elif settled is not None and name in settled.short:
+            path, entry, _lacking = settled.short[name]
+        else:
+            return None
+        from gpuwm.record_index import HeldRecords
+
+        selects = []
+        with contextlib.suppress(KeyError, TypeError):
+            selects.append((_load_fetch_manifest(path.parent) or {})["record_selection"]["select"])
+        held = gfs_object_levels(path, source=source)
+        cut = gfs_record_selection(source, held) if held else None
+        if cut is not None:
+            lost = {alias for name in gfs_lacking_fields(path, source=source, cycle=cycle)
+                    for alias in _idx_name_pattern(name).split("|")}
+            clauses = [["|".join(name for name in names.split("|") if name not in lost), at]
+                       for names, at in cut["select"]]
+            selects.append([clause for clause in clauses if clause[0]])
+        return HeldRecords(path=path, selects=tuple(selects), index_sha256=entry.get("index_sha256"),
+                           url=entry.get("url"), object_etag=entry.get("object_etag"))
     if settled is not None:
         # Whole objects a run found beside this folder; each is held to its
         # host's index below, as any file here no receipt claims is.
@@ -5192,6 +5475,7 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                             taken.update(download_records(
                                 endpoint.url(key), endpoint.url(key) + ".idx",
                                 path, declaration=selection,
+                                held=records_here(name),
                                 streams=max(1, int(streams or 1)),
                                 progress=lambda line: progress(
                                     f"fetch {source} f{hour:03d}: {line}")))
@@ -5236,7 +5520,10 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
                 extra = {field: taken[field] for field in _RECORD_FILE_KEYS
                          if field in taken}
                 progress(f"fetch {source} f{hour:03d}: {name} "
-                         f"{idx_records} records, {path.stat().st_size:,} of "
+                         f"{idx_records} records"
+                         + (f" ({taken['records_already_here']} were here)"
+                            if taken.get("records_already_here") else "")
+                         + f", {path.stat().st_size:,} of "
                          f"{int(taken.get('object_bytes') or 0):,} B in "
                          f"{time.perf_counter() - started:.1f} s "
                          f"({endpoint_name}, {GFS_RECORDS_MODE})")
@@ -5327,7 +5614,7 @@ def _fetch_gfs_fullfile_locked(*, cycle: datetime, hours: tuple[int, ...],
         # never reaches the manifest.
         for hour, name, key in planned[len(files):]:
             path = out / name
-            if not path.is_file():
+            if not path.is_file() or (name in outgrown and name not in file_roles):
                 break
             # The role the transfer recorded; a file whose transfer never
             # said how it moved could be either, so the prefix ends there.
@@ -6640,6 +6927,7 @@ def _wait_for_hrrr_product(*, cycle: datetime, hour: int, product: str,
             if announced:
                 progress(f"fetch hrrr {label}: published on {chosen}")
             return chosen
+        offline.refuse(f"HRRR {label}")
         remaining = deadline - clock()
         if remaining <= 0:
             return None
@@ -8378,7 +8666,7 @@ def _stream_capable(binary, identity):
     import subprocess
     try:
         result = subprocess.run([str(binary), "--help"], capture_output=True,
-                                text=True, timeout=5)
+                                text=True, encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0 and "rw_fetch object --url URL --output FILE" in result.stdout
@@ -8910,8 +9198,16 @@ def fetch_main(args) -> int:
     """``gpuwm fetch``; exit 75 when an as-posted source fell behind its budget."""
 
     if getattr(args, "prefetch", None) is not None:
-        from gpuwm.prefetch import prefetch_main
-        return prefetch_main(args.prefetch)
+        from gpuwm.prefetch import parse_only, prefetch_main
+        if getattr(args, "only", None) is None:
+            return prefetch_main(args.prefetch)
+        try:
+            only = parse_only(args.only)
+        except ValueError as error:
+            raise SystemExit(f"gpuwm fetch: {error}") from error
+        return prefetch_main(args.prefetch, only=only)
+    if getattr(args, "only", None) is not None:
+        raise SystemExit("gpuwm fetch: --only goes with --prefetch CONFIG")
     if args.source is None:
         raise SystemExit("gpuwm fetch: --source is required (or --prefetch "
                          "CONFIG to download everything a configuration's "
@@ -9097,7 +9393,7 @@ def _fetch_main(args) -> int:
 
             print("fetch: " + MP28_AEROSOL_LATERAL_FORCING_PRECONDITION
                   + " Automatic acquisition failed before forcing transfer. "
-                    "Offline: gpuwm fetch-tables --wif --from DIR.", file=sys.stderr)
+                    "Offline: gpuwm fetch-tables --wif --wif-only --from DIR.", file=sys.stderr)
             return 2
     if (getattr(args, "retrieve", False)
             and not source_adapters.get_source_adapter(source).fetch_requires_retrieve):
@@ -9437,6 +9733,12 @@ def _fetch_main(args) -> int:
                 said.add(line)
                 print(line)
 
+        def lacks(path, receipt) -> list[str]:
+            """What this request reads that a file of selected records does not hold."""
+
+            return gfs_lacking(path, source=source, cycle=cycle, top_pressure_pa=args.p_top_pa,
+                               all_levels=args.all_levels, receipt=receipt)
+
         def crops_here(folder, say) -> bool:
             return (
                 not gfs_fullfile and gfs_named_mode is None
@@ -9485,7 +9787,7 @@ def _fetch_main(args) -> int:
                    "p_top_pa": args.p_top_pa, "all_levels": bool(args.all_levels)},
             functools.partial(
                 examine_gfs, source=source, cycle=cycle, area=area, hours=hours,
-                mode_of=mode_in, levels_of=crops_fit,
+                mode_of=mode_in, levels_of=crops_fit, lacks=lacks,
                 hosts=[endpoint.name for endpoint in fetch_endpoints.serving_ladder(
                     source, cycle=cycle, pinned=pinned_host(args.transport))
                     if endpoint.idx_available]))
@@ -9536,7 +9838,17 @@ def _fetch_main(args) -> int:
         requested_gfs_mode = (
             (GFS_RECORDS_MODE if gfs_records else "full-file") if gfs_fullfile
             else "nomads-cgi-subset")
-        with _fetch_out(args.out):
+        short = {name: settled.short[name][2] for name in sorted(settled.short)}
+        if gfs_records and not settled.examined and not args.force_refetch:
+            here = _load_fetch_manifest(args.out)
+            for name in gfs_names(source, cycle, hours, whole=True).values():
+                if here is not None and here.get("mode") == GFS_RECORDS_MODE and (args.out / name).is_file():
+                    if lacking := lacks(args.out / name, here):
+                        short[name] = lacking
+        with _naming_short_files(
+                source, settled.asked or args.out, short,
+                _records_command(source, cycle, hours, area, args, settled.asked or args.out)
+                if short else ""), _fetch_out(args.out):
             settled.refresh()
             if not args.force_refetch:
                 require_matching_request(args.out, source=source,
@@ -9547,7 +9859,7 @@ def _fetch_main(args) -> int:
                     args.force_refetch or not cached_request_complete(
                         args.out, source=source, cycle=cycle, area=area,
                         hours=hours, mode=requested_gfs_mode,
-                        progress=say_once, refuse_changed=True)):
+                        progress=say_once, refuse_changed=True, lacks=lacks)):
                 loop = _posting_loop(source, cycle, args, leads=hours,
                                      transport=pinned_host(args.transport))
                 if loop is not None:
@@ -9561,7 +9873,7 @@ def _fetch_main(args) -> int:
                 if args.force_refetch or not cached_request_complete(
                         args.out, source=source, cycle=cycle, area=area,
                         hours=hours, mode=requested_gfs_mode,
-                        progress=say_once, refuse_changed=True):
+                        progress=say_once, refuse_changed=True, lacks=lacks):
                     require_published_cycle(
                         source, cycle, hours[-1],
                         transport=pinned_host(args.transport))
@@ -9598,7 +9910,7 @@ def _fetch_main(args) -> int:
                         file_workers=args.fetch_workers,
                         records=gfs_records,
                         **({"settled": settled}
-                           if settled is not None and settled.known else {}))
+                           if settled is not None and (settled.known or settled.short) else {}))
             else:
                 def transfer(window, force, *, cycle=cycle, out=args.out,
                              host=None, settled=settled):
@@ -10554,10 +10866,20 @@ def register_cli(subparsers) -> None:
         help="source table object selectors, such as STORM=14l,DOMAIN=storm")
     parser.add_argument("--prefetch", default=None, type=Path, metavar="CONFIG",
         help="download, side by side, every large first-use file CONFIG's "
-             "preparation reads (geography, lookup tables, and each domain's "
-             "high-resolution terrain tiles, land cover and soil), then print "
+             "preparation reads (geography, lookup tables, each domain's "
+             "high-resolution terrain tiles, land cover and soil, and the "
+             "observed soil, snow and ice files the start reads where [fetch] "
+             "names its source), then print "
              "what was fetched and how fast; run it on a new machine before "
-             "the card is needed.  Takes no other option; forcing is not part of it")
+             "the card is needed.  The land-cover file comes whole (2.28 GB) and "
+             "serves every region after that, also without a connection.  "
+             "Takes no other option than --only; forcing is not part of it")
+    parser.add_argument("--only", default=None, metavar="KIND,KIND",
+        help="with --prefetch: load only these kinds, one after the other in the "
+             "order named: geography, tables, aerosol, terrain, landcover, soil, start "
+             "(a first fine nest needs terrain,landcover,soil).  landcover named "
+             "here loads only the part of the land-cover file under the domains, "
+             "a few MB, as a run does")
     parser.add_argument("--reuse-fetch", default=None, metavar="DIR",
         help="reuse a verified completed generated fetch covering this request before loading its model")
     parser.add_argument("--model", default=None, metavar="MODEL",

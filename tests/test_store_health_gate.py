@@ -224,6 +224,32 @@ def test_a_slab_height_store_is_refused_rather_than_reported_as_the_domain():
         _validate(store=store)
 
 
+def _with_a_table(name, rows, values):
+    """The slab, its carriers and the domain's store, all with a table that has no place on the map."""
+    slab, carriers = _state(ROWS)
+    slab.physics.fields[name] = _plane((rows, values), 1.0)
+    return dict(template=slab, carriers={**carriers, "fields/" + name: slab.physics.fields[name]},
+                store=_store(**{"fields/" + name: _plane((rows, values), 1.0)}))
+
+
+def test_a_row_for_every_turbine_is_no_field_on_the_map():
+    """The breakage this prevents: a real start with a farm of 120 turbines in tiles stopped before its first step."""
+    case = _with_a_table("wind_mav_hub", 12, 10)
+    report, coverage = _validate(**case)
+    assert report.ok is True and any("wind_mav_hub" in name for name in coverage["covered"])
+    case["store"]["fields/wind_mav_hub"][7, 2] = np.nan
+    report, _ = _validate(**case)
+    assert report.ok is False and "wind_mav_hub" in str(report)
+    case["store"]["fields/wind_mav_hub"] = _plane((11, 10), 1.0)
+    with pytest.raises(ValueError, match="a table of the domain"):
+        _validate(**case)
+
+
+def test_a_table_that_nobody_named_is_still_refused():
+    with pytest.raises(ValueError, match="horizontal extent"):
+        _validate(**_with_a_table("tsk_by_station", 12, 10))
+
+
 def test_a_missing_domain_auxiliary_is_refused_by_name():
     with pytest.raises(ValueError, match="domain-shaped substitute"):
         _validate(auxiliaries={"mup": _plane((NY, NX), 9.0e4)})
@@ -304,3 +330,59 @@ def test_the_documented_integer_exclusions_are_excluded_here_too():
     assert report.ok is True
     assert "surface.ivgtyp" in coverage["excluded_integer_fields"]
     assert "surface.ivgtyp" not in coverage["not_in_store"]
+
+
+# ---------------------------------------------------------------------------
+# a domain in tiles: the arrays its steps write, not the ones it was prepared with
+# ---------------------------------------------------------------------------
+
+def _in_tiles(monkeypatch):
+    """A stepper that keeps the domain in a store, and the prepared state no step writes."""
+    from types import SimpleNamespace
+
+    from gpuwm.core import streaming
+
+    prepared, _ = _state(NY)
+    template, carriers = _state(ROWS)
+    monkeypatch.setattr(streaming, "streamed_store_inventory", lambda: lambda state, names: carriers)
+    run = SimpleNamespace(window_health=None, ranked=False, closed=False)
+    return SimpleNamespace(store=_store(), template=template, tiled_run=run, steps=0), prepared
+
+
+def test_health_debug_names_a_bad_cell_of_an_inner_window_with_the_domains_numbers(monkeypatch):
+    """The check reads the arrays the steps write, and a program that brings its own stepper is not refused."""
+    import inspect
+
+    from gpuwm import runtime
+    from gpuwm.core.health import HealthCheckError, attached_health_validator
+
+    stepper, prepared = _in_tiles(monkeypatch)
+    check = attached_health_validator(stepper, prepared, type("Cfg", (), {"ny": NY, "nx": NX}))
+    check.require_healthy(phase="outer-1.substep-1.post-step")
+    stepper.store["state/qv"][1, 2 * ROWS + 1, 2] = -1.0
+    with pytest.raises(HealthCheckError, match=r"outer-2.substep-1.post-step") as refused:
+        check.require_healthy(phase="outer-2.substep-1.post-step")
+    assert refused.value.report.first_bad_field == "qv"
+    assert refused.value.report.first_bad_index == (1, 2 * ROWS + 1, 2)
+    # The road of `gpuwm run` takes this check for a domain in a store and refuses nothing.
+    road = inspect.getsource(runtime.integrate_prepared_case)
+    assert "attached_health_validator(stepper, state, cfg)" in road and "health_debug asks for" not in road
+
+
+def test_the_windows_verdict_counts_for_the_step_it_was_made_in(monkeypatch):
+    """A nest makes several steps between two checks: the pass of an earlier step says nothing about the last one."""
+    from types import SimpleNamespace
+
+    from gpuwm.core.health import attached_health_validator
+
+    stepper, prepared = _in_tiles(monkeypatch)
+    check = attached_health_validator(stepper, prepared, type("Cfg", (), {"ny": NY, "nx": NX}))
+    stepper.tiled_run.window_health = SimpleNamespace(arm=lambda: None, verdict=lambda: 0)
+    check.expect_in_step()
+    stepper.steps += 1
+    assert check.validate(phase="step 1").ok and "window" in check.coverage["road"]
+    check.expect_in_step()
+    stepper.steps += 2
+    stepper.store["state/w"][0, 5, 1] = np.nan
+    report = check.validate(phase="step 3")
+    assert not report.ok and report.first_bad_index == (0, 5, 1)

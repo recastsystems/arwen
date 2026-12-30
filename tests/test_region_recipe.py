@@ -97,6 +97,34 @@ def test_ordinary_cli_recipe_with_new_row(tmp_path):
     assert out.with_suffix(".recipe.json").is_file()
 
 
+def test_a_recipe_file_holds_the_geography_and_download_folders_it_was_given(tmp_path):
+    """--geog-root and --data-dir were accepted beside --recipe and left out of the file."""
+    from gpuwm.cli import main
+    emit(tmp_path)
+    out = tmp_path / "door.toml"
+    assert main(["domain", "--recipe", "hrrr_v4_gsd41", "--region", "invented-row",
+        "--region-table", str(tmp_path / "regions.json"), "--spacing-km", "3", "--source", "gfs",
+        "--cycle", "2025-11-03T00", "--geog-root", str(tmp_path / "geog"), "--data-dir", str(tmp_path / "files"),
+        "--out", str(out)]) == 0
+    written = tomllib.loads(out.read_text(encoding="utf-8"))
+    assert Path(written["static"]["geog_root"]) == (tmp_path / "geog").resolve()
+    assert Path(written["fetch"]["out"]) == (tmp_path / "files").resolve()
+
+
+@pytest.mark.parametrize("flags", [("--two-way",), ("--lake-model", "clm"), ("--isftcflx", "1"), ("--tiles", "on"),
+                                   ("--sst-update", "on"), ("--nest-history-interval", "600")])
+def test_a_setting_a_recipe_file_would_not_hold_is_refused_by_name(tmp_path, capsys, flags):
+    """The wizard's own settings were accepted beside --recipe and left out of the file without a word."""
+    from gpuwm.cli import main
+    emit(tmp_path)
+    out = tmp_path / "door.toml"
+    assert main(["domain", "--recipe", "hrrr_v4_gsd41", "--region", "invented-row",
+        "--region-table", str(tmp_path / "regions.json"), "--spacing-km", "3", "--source", "gfs",
+        "--cycle", "2025-11-03T00", *flags, "--out", str(out)]) == 2
+    assert f"--recipe does not take {flags[0]}" in capsys.readouterr().err
+    assert not out.exists()
+
+
 def test_every_registry_alias_is_the_row_at_every_door(tmp_path):
     """`gpuwm domain --recipe hrrr` refused the alias the registry lists."""
     from gpuwm import race
@@ -157,7 +185,8 @@ def test_go_geography_checks_declared_container_children(tmp_path, monkeypatch):
     row = assets.GeogArchive("invented-container", "unused", 1, "0" * 64, 1,
                               index_subdirs=("invented-child",))
     monkeypatch.setattr(assets, "GEOG_ARCHIVES", (row,))
-    monkeypatch.setattr(assets, "geography_for_run", lambda path, **_: {"datasets": [row.dataset]})
+    monkeypatch.setattr(assets, "geography_for_run", lambda path, **_: {
+        "datasets": [row.dataset], "paths": [f"{row.dataset}/invented-child"]})
     root = tmp_path / "geog"
     assert "invented-container/invented-child/index" in geography_refusal(root, config="unused.toml")
     child = root / row.dataset / "invented-child"

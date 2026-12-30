@@ -1,0 +1,9 @@
+# Findings and stores that are sound for a reason the record cannot show.  One row each:
+#   FINDING PATH:FUNCTION SECOND-USE -- why it is sound
+#   store NAME -- why its order holds
+# PATH:FUNCTION made the block.  A row that no suite needs any more is reported, and goes.
+A gpuwm/core/ruc_fused.py:__init__ H2D -- the side stream writes the rows scale and inverse only; the kernels that read those two rows wait for power_ready
+F gpuwm/core/ruc_fused.py:__init__ H2D -- the side stream writes the rows scale and inverse only; the kernels that read those two rows wait for power_ready
+store gpuwm.core.ruc_fused._WORKSPACES -- the side stream writes the rows scale and inverse only; the kernels that read those two rows wait for power_ready
+H gpuwm/core/rrtmgp.py:_above_model_rows rrtmgp_append_profile_fp32 -- both kernels read the row; the kernel that made it is waited for by an event (cached_ready)
+H gpuwm/core/nssl2_driver_support.py:_cached_velocity_gamma_table nssl2_sediment_all_parallel_64 -- both kernels read the table; the kernel that made it is waited for by an event (ready)

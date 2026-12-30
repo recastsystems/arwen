@@ -287,6 +287,7 @@ def test_the_explain_pointer_names_the_frames_not_the_frame_file(tmp_path):
     """The stage removes its frame file, so a pointer at it is a dead end."""
 
     from gpuwm import explain
+    from gpuwm.prep_output import shell_word
 
     folder = _long_folder(tmp_path)
     frames = _series(folder)[:2]
@@ -305,9 +306,9 @@ def test_the_explain_pointer_names_the_frames_not_the_frame_file(tmp_path):
     assert line.startswith("gpuwm render ")
     assert "--inputs-from" not in line and str(listing) not in line
     assert all(str(frame) in line for frame in frames)
-    assert f"--context-wrfout \"{context[0]}\"" in line
-    assert line.endswith("--series --out png --context-wrfout "
-                         f"\"{context[0]}\"")
+    quoted = shell_word(context[0])
+    assert quoted != str(context[0])  # the folder's name holds a space
+    assert line.endswith(f"--series --out png --context-wrfout {quoted}")
 
 
 def test_a_refusal_before_render_starts_names_the_frames_too(
@@ -617,3 +618,30 @@ def test_a_long_renderer_command_starts_in_the_frames_folder(tmp_path):
     assert Path(moved["RUSTWX_BASEMAP_DIR"]) == basemaps
     assert moved["OTHER"] == "x"
     assert fitted[fitted.index("--products") + 1] == "t2"
+
+
+def _windows_code_page(monkeypatch):
+    """Text of a pipe is read as Windows reads it by default: in the system's code page, not in UTF-8."""
+    monkeypatch.setattr(subprocess, "_text_encoding", lambda: "cp1252", raising=False)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in program is a shell script")
+@pytest.mark.parametrize("named", ["Caf\u00e9", "\u0141\u00f3d\u017a"])
+def test_a_folder_named_with_an_accent_keeps_its_pictures_and_its_file_facts(tmp_path, monkeypatch, named):
+    """The Rust programs write UTF-8.  Read in the code page, a folder named Caf\u00e9 became another folder and every
+    picture was lost; a byte the code page lacks (the second name) stopped the NetCDF reader."""
+    from gpuwm import netcdf_bridge
+
+    folder = tmp_path / named
+    folder.mkdir()
+    picture, frame = folder / "t2.png", folder / "wrfout_d01"
+    picture.write_bytes(b"png")
+    frame.write_bytes(b"")
+    program = tmp_path / "rw_wrfbatch"
+    program.write_text(f"#!/bin/sh\necho 'RENDERED t2 {picture}'\n", encoding="utf-8")
+    program.chmod(0o755)
+    _windows_code_page(monkeypatch)
+    written, failures, _ = rustwx.run_renderer(
+        program, frame, store_root=tmp_path / "store", out_dir=folder, products="t2", frames="all")
+    assert (written, failures) == ([picture], [])
+    assert str(picture) in netcdf_bridge._run([str(program)], what="facts").stdout

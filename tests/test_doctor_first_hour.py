@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import platform
 
 import pytest
 
@@ -15,6 +16,7 @@ from gpuwm import cards, doctor
 @pytest.fixture(autouse=True)
 def _own_card_allowed(monkeypatch):
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
 
 def _row(name, status="verified", **kwargs):
@@ -37,6 +39,19 @@ def test_a_good_install_opens_with_ready_and_folds_what_nobody_needs():
     assert "40 programs that download themselves" in brief
     assert "optional, not installed" in brief and "[render]" in brief and "ocean climatology" in brief
     assert doctor.blocking_gaps(checks) == []
+
+
+def test_the_long_report_calls_an_optional_piece_optional_and_a_named_empty_place_missing():
+    # ``--explain`` listed 62 optional programs as MISSING under a report that said READY; and a path the reader had
+    # set himself, with nothing there, was counted among the optional pieces in the short one.
+    piece = _row("rw_ocean", "missing", blocking=False, severity=doctor.SEVERITY_UNREACHABLE, remedy="gpuwm fetch-bridges",
+                 action="gpuwm fetch-bridges")
+    full = doctor.format_report([piece])
+    assert "  optional rw_ocean: detail" in full and "remedy: gpuwm fetch-bridges" in full and "MISSING" not in full
+    named = _row("rw_asos", "missing", blocking=False, severity=doctor.SEVERITY_UNREACHABLE,
+                 action="unset GPUWM_RW_ASOS, or point it at a real build", brief="GPUWM_RW_ASOS names a missing file")
+    assert "  MISSING rw_asos" in doctor.format_report([named]) and "  MISSING rw_asos" in doctor.format_brief([named])
+    assert doctor.blocking_gaps([piece, named]) == []
 
 
 def test_not_ready_opens_with_the_first_repair_and_prints_the_problem_first():
@@ -66,6 +81,67 @@ def test_no_usable_card_fails_unless_the_machine_is_declared_without_one(monkeyp
     monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
     assert doctor.blocking_gaps([doctor._cupy_check()]) == []
     assert doctor.verdict([doctor._cupy_check()])[0].startswith("gpuwm doctor: READY to prepare")
+
+
+def test_a_driver_too_old_for_the_wheel_is_not_a_missing_card(monkeypatch):
+    # 3.1.3: cupy-cuda13x on a CUDA 12 driver read "no NVIDIA card", and the next step was to install the driver.
+    refused = "CUDARuntimeError: cudaErrorInsufficientDriver: CUDA driver version is insufficient for CUDA runtime version"
+    _cupy_answers(monkeypatch, wheel_runtime=13050, driver=12080, devices=0, device_error=refused)
+    check = doctor._cupy_check()
+    assert doctor.blocking_gaps([check]) == [check]
+    assert check.action == "pip uninstall -y cupy-cuda13x  # then: pip install 'gpuwm[gpu-cu12]'"
+    assert "CUDA 12.8" in check.brief and "no NVIDIA card" not in check.detail + check.brief
+    _cupy_answers(monkeypatch, wheel_runtime=13050, driver=11040, devices=0, device_error=refused)
+    check = doctor._cupy_check()
+    assert check.action.startswith("update the NVIDIA driver to 525") and "pip install" not in check.remedy
+    # The same driver with no CuPy yet: neither extra runs on it.
+    assert doctor._gpu_extra_hint(11)[1] == check.action
+
+
+def test_a_card_hidden_by_the_environment_is_not_a_missing_driver(monkeypatch):
+    # 3.1.3: CUDA_VISIBLE_DEVICES=1 on a one-card machine was answered with "install the NVIDIA driver".
+    monkeypatch.setattr(doctor.bridges, "WINDOWS_SHELL", False)
+    monkeypatch.setattr(cards, "installed_cards", lambda: (cards.Card("RTX 4090", "sm_89", 24 << 30),))
+    _cupy_answers(monkeypatch, driver=13000, devices=0, device_error="cudaErrorNoDevice: no CUDA-capable device")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    check = doctor._cupy_check()
+    assert doctor.blocking_gaps([check]) == [check] and check.action == "unset CUDA_VISIBLE_DEVICES"
+    assert "'1'" in check.brief and "RTX 4090" in check.detail
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    assert doctor._cupy_check().action.startswith("nvidia-smi")
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert doctor._cupy_check().action.startswith("nvidia-smi")
+
+
+def test_a_card_older_than_turing_is_sent_to_cuda_12(monkeypatch):
+    # 3.1.3: a V100 with driver 580 (CUDA 13) was told to install gpu-cu13, whose compiler builds nothing for it.
+    v100, ada = cards.Card("Tesla V100-SXM2-16GB", "sm_70", 16 << 30), cards.Card("RTX 4090", "sm_89", 24 << 30)
+    monkeypatch.setattr(cards, "installed_cards", lambda: (v100,))
+    monkeypatch.setattr(doctor, "_driver_cuda_major", lambda: 13)
+    remedy, action = doctor._gpu_extra_hint(13)
+    assert action == "pip install 'gpuwm[gpu-cu12]'" and "V100" in remedy and "gpu-cu13" not in remedy
+    _cupy_answers(monkeypatch, wheel_runtime=13050, driver=13000, devices=1, cublas="ok")
+    check = doctor._cupy_check()
+    assert doctor.blocking_gaps([check]) == [check]
+    assert check.action == "pip uninstall -y cupy-cuda13x  # then: pip install 'gpuwm[gpu-cu12]'"
+    assert "gpu-cu12" in doctor._driver_fit(13, 13)
+    # One newer card beside it runs on CUDA 13.
+    monkeypatch.setattr(cards, "installed_cards", lambda: (v100, ada))
+    assert doctor._gpu_extra_hint(13)[1] == "pip install 'gpuwm[gpu-cu13]'"
+    assert doctor._cupy_check().status == "verified"
+
+
+def test_a_missing_card_in_wsl_asks_for_the_driver_in_windows(monkeypatch):
+    # In WSL the driver is Windows' own; one installed in the Linux inside it hides the card.
+    _cupy_answers(monkeypatch, devices=0, device_error="cudaErrorNoDevice: no CUDA-capable device is detected")
+    monkeypatch.setattr(doctor.sys, "platform", "linux")
+    monkeypatch.setattr(platform, "release", lambda: "5.15.167.4-microsoft-standard-WSL2")
+    check = doctor._cupy_check()
+    assert "install the NVIDIA driver in Windows, not in this Linux" in check.action
+    assert "wsl --shutdown" in check.remedy
+    monkeypatch.setattr(platform, "release", lambda: "6.8.0-45-generic")
+    check = doctor._cupy_check()
+    assert "Windows" not in check.action + check.remedy
 
 
 def test_a_card_check_that_did_not_finish_is_not_a_missing_card(monkeypatch):
@@ -147,7 +223,7 @@ def test_a_package_outside_its_declared_range_fails_with_one_command(monkeypatch
 def test_an_optional_package_never_fails_the_check(monkeypatch):
     # 3.0.19: the smaller GPU extra ended in a failed health check for want of the drawing package.
     monkeypatch.setattr(doctor, "_package_evidence", lambda requirement, probe: ("absent", requirement.specifier, "no"))
-    check = doctor._extra_check("render", _need("wrf-rust<0.3,>=0.2.39; extra == 'render'"), {})
+    check = doctor._extra_check("render", _need("wrf-rust<0.3,>=0.2.52; extra == 'render'"), {})
     assert check.status == "missing" and not check.blocking and doctor.blocking_gaps([check]) == []
     assert "gates on the wrf package" not in check.detail
 
@@ -181,7 +257,13 @@ def test_a_tree_of_index_files_without_tiles_is_named(monkeypatch, tmp_path):
         (tmp_path / name / "index").write_text("type=continuous\n")
     row = next(check for check in doctor._geog_tree_checks(tmp_path) if check.name == "WPS_GEOG")
     assert row.status == "missing" and doctor.blocking_gaps([row]) == [row]
-    assert "topo_gmted2010_30s (0 of 1,885 MB)" in row.brief and row.action == "gpuwm fetch-geog"
+    assert "topo_gmted2010_30s (0 of 1,885 MB)" in row.brief
+    # A person's own folders are never touched, so the way round them is named; a tree of ours is loaded again.
+    assert row.action == "gpuwm fetch-geog --root NEW_FOLDER" and "--tiles" in row.remedy
+    with monkeypatch.context() as ours:
+        ours.setattr(geog_assets, "is_users_own", lambda root, name: False)
+        row = next(check for check in doctor._geog_tree_checks(tmp_path) if check.name == "WPS_GEOG")
+        assert row.status == "missing" and row.action == "gpuwm fetch-geog"
     monkeypatch.setattr(geog_assets, "dataset_corpus", lambda root, name: (9, geog_assets.archive_for(name).extracted_bytes))
     row = next(check for check in doctor._geog_tree_checks(tmp_path) if check.name == "WPS_GEOG")
     assert row.status == "verified"
@@ -203,6 +285,32 @@ def test_the_downloads_ahead_are_one_total_and_the_disk_is_judged_by_it(monkeypa
     rows = {check.name: check for check in doctor._first_run_downloads_checks()}
     assert rows["free disk"].status == "missing" and "0 GB free" in rows["free disk"].brief
     assert doctor.blocking_gaps([rows["free disk"]])
+
+
+def test_a_folder_the_first_run_downloads_into_and_cannot_write_is_a_problem(monkeypatch, tmp_path):
+    # 3.1.3: with a read-only home every line said the data comes at the first run, which then stopped there.
+    import os
+    from gpuwm.ingest import wif_dataset
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    for name in ("GPUWM_CASE_DATA_ROOT", "GPUWM_WPS_GEOG", "XDG_DATA_HOME", "GPUWM_WIF_DATA_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(wif_dataset, "wif_dataset_is_staged", lambda *a, **k: False)
+    assert not [check for check in doctor._first_run_downloads_checks() if check.name.startswith("folder for")]
+    home.chmod(0o555)
+    if os.name == "nt" or os.access(home, os.W_OK):
+        pytest.skip("this account writes every folder")
+    rows = {check.name: check for check in doctor._first_run_downloads_checks()}
+    land = rows["folder for the land and terrain data"]
+    assert land.status == "missing" and doctor.blocking_gaps([land])
+    assert "GPUWM_WPS_GEOG=DIR" in land.action and f"cannot write in {home}" in land.brief
+    aerosol = rows["folder for the aerosol climatology"]
+    assert aerosol.status == "info" and "HOME=DIR" in aerosol.action and not doctor.blocking_gaps([aerosol])
+    # A folder the user named is moved by the setting that named it, not by the home.
+    monkeypatch.setenv("GPUWM_WIF_DATA_ROOT", str(home / "shared"))
+    rows = {check.name: check for check in doctor._first_run_downloads_checks()}
+    assert "GPUWM_WIF_DATA_ROOT=DIR" in rows["folder for the aerosol climatology"].action
 
 
 def test_programs_that_download_themselves_are_not_gaps(monkeypatch):

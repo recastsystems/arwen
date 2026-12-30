@@ -656,6 +656,25 @@ def test_install_script_quotes_paths_with_spaces(tmp_path, monkeypatch):
     assert _shlex.quote(str(workspace / "install" / "install-steps.sh")) in driver
 
 
+@pytest.mark.parametrize("state, starts", [("installed", True), ("failed", True), ("installing", False)])
+def test_an_install_right_after_one_that_just_ended_starts(tmp_path, monkeypatch, state, starts):
+    """The first install's process lives a moment after it wrote its end: the next one was answered with that end and
+    never started, so a venv kept the other CUDA major's CuPy (seen on a loaded machine, 29 Dec 2026)."""
+    import io
+    import os
+
+    workspace, wheel = tmp_path / "work", tmp_path / "gpuwm-9.9-cp312-linux_x86_64.whl"
+    wheel.write_bytes(b"w")
+    (workspace / "install").mkdir(parents=True)
+    agent.write_json(workspace / "install" / "install.json",
+                     {"state": state, "pid": os.getpid(), "pid_start": agent.process_start(os.getpid())})
+    spawned = []
+    monkeypatch.setattr(agent, "spawn", lambda *a, **k: spawned.append(a) or 0)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"wheels": [str(wheel)], "extra": "gpu-cu12"})))
+    answer = agent.cmd_install(type("A", (), {"workspace": str(workspace)})())
+    assert answer["ok"] and bool(spawned) is starts and ("already" in answer) is not starts
+
+
 def test_this_computer_draws_with_the_python_this_page_runs_on():
     import sys
 
@@ -1015,6 +1034,41 @@ def test_the_interpreter_probe_names_the_requirements_gpuwm_declares_and_lacks(t
     assert document["missing"] == ["arwen-absent-requirement"]
     # gpuwm_version carries the list through from the interpreter it asks.
     assert isinstance(agent.gpuwm_version(sys.executable)["missing"], list)
+
+
+@pytest.mark.parametrize("cards, extra", [
+    ([("Tesla V100-SXM2-16GB", "7.0")], "gpu-cu12"),
+    ([("NVIDIA GeForce GTX 1080 Ti", "6.1"), ("Tesla P100-PCIE-16GB", "6.0")], "gpu-cu12"),
+    ([("Tesla V100-SXM2-16GB", "7.0"), ("NVIDIA GeForce RTX 4090", "8.9")], "gpu-cu13"),
+    ([("Tesla T4", "7.5")], "gpu-cu13"), ([("NVIDIA GeForce RTX 5090", "12.0")], "gpu-cu13"),
+    ([("a card whose driver does not know the field", None)], "gpu-cu13")])
+def test_a_machine_gets_the_cupy_its_cards_can_use(monkeypatch, cards, extra):
+    """A V100 or GTX 10 machine with driver 580 was sent gpu-cu13, whose compiler builds nothing for it."""
+    from types import SimpleNamespace
+
+    from gpuwm import gpu_smi
+    from gpuwm.gui import machines as machines_module
+
+    def smi(argv, **kwargs):
+        text = "| NVIDIA-SMI 580.95.05   Driver Version: 580.95.05   CUDA Version: 13.0 |"
+        if any("compute_cap" in word for word in argv):
+            text = "\n".join(f"{i}, {cap}" for i, (_, cap) in enumerate(cards) if cap) \
+                or 'Field "compute_cap" is not a valid field to query.'
+        elif any("memory.total" in word for word in argv):
+            text = "\n".join(f"{i}, {name}, 16384, 1, 580.95.05" for i, (name, _) in enumerate(cards))
+        elif len(argv) > 1:
+            text = ""
+        return SimpleNamespace(stdout=text, returncode=0)
+
+    monkeypatch.setattr(gpu_smi, "executable", lambda: "nvidia-smi")
+    monkeypatch.setattr(gpu_smi, "command", lambda: ["nvidia-smi"])
+    monkeypatch.setattr(agent, "subprocess", SimpleNamespace(run=smi, SubprocessError=OSError))
+    seen = agent.cards()
+    assert seen["cuda_major"] == 13 and len(seen["devices"]) == len(cards)
+    machine = ProbedMachine({"name": "box", "host": "me@box", "workspace": "/w"})
+    monkeypatch.setattr(machine, "call", lambda *a, **k: {"ok": True, "state": "idle", "cards": seen,
+                                                          "gpuwm": dict(machine.interpreter), "install": None})
+    assert machines_module.check(machine)["install_extra"] == extra
 
 
 @pytest.mark.parametrize("case", ["installing", "missing", "other-python", "installed"])

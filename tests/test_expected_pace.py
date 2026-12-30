@@ -441,3 +441,45 @@ def test_an_unnamed_rung_is_priced_conservatively_not_refused(
     assert priced.seconds_per_step_high == pytest.approx(
         slowest.seconds_per_step(priced.columns,
                                  exp.domains[0].run.nz)[1])
+
+
+def _wizard_run(**kw):
+    from types import SimpleNamespace
+    run = dict(mp_physics=28, cu_physics=0, dx=3000.0, dy=3000.0, nz=49, nx=450, ny=360, bl_pbl_physics=5, sf_surface_physics=3,
+               ra_rrtmg_variant="rrtmg_legacy", use_adaptive_time_step=True)
+    return SimpleNamespace(domains=(SimpleNamespace(run=SimpleNamespace(**{**run, **kw})),))
+
+
+@pytest.fixture
+def one_reading(monkeypatch):
+    """A table of round numbers: 30 s at 100,000 columns and 44 s at 240,000."""
+    from gpuwm.core import pace
+    monkeypatch.setattr(pace, "MEASURED_FORECAST_HOUR", {(28, 0, 3000.0, 49): ("TEST CARD", ((100_000, 30.0), (240_000, 44.0)))})
+
+
+def test_the_wizard_says_a_measured_time_and_the_way_to_a_smaller_domain(one_reading):
+    from gpuwm import domain_wizard
+    from gpuwm.core.pace import measured_forecast_hour
+
+    exp = _wizard_run()
+    seconds, named = measured_forecast_hour(exp)
+    assert named == "TEST CARD" and seconds == pytest.approx(36.2)
+    line = domain_wizard.pace_line(exp, chosen=True)
+    assert "about 35 s on an TEST CARD (measured" in line or "about 35.0 s on an TEST CARD (measured" in line
+    # 450 cells of 3 km are 1,350 km; half the points are 1/sqrt(2) of it.
+    assert "--point-extent-km 950" in line
+    assert "--point-extent-km" not in domain_wizard.pace_line(exp, chosen=False)
+
+
+@pytest.mark.parametrize("change", [
+    {"mp_physics": 8}, {"dx": 12000.0}, {"nz": 64}, {"cu_physics": 3}, {"nx": 90, "ny": 80}, {"nx": 1500, "ny": 1200},
+    {"use_adaptive_time_step": False}, {"ra_rrtmg_variant": "rte-rrtmgp"}])
+def test_no_time_is_said_for_what_was_not_measured(one_reading, change):
+    from gpuwm import domain_wizard
+    from gpuwm.core.pace import measured_forecast_hour
+
+    exp = _wizard_run(**change)
+    assert measured_forecast_hour(exp) is None
+    assert domain_wizard.pace_line(exp, chosen=False) is None
+    assert "forecast hour" not in domain_wizard.pace_line(exp, chosen=True)
+

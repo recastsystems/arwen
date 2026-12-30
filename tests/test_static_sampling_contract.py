@@ -29,7 +29,7 @@ def test_old_bridge_is_refused_even_when_abi_number_matches(monkeypatch):
 
 
 @pytest.mark.parametrize("recorded", [None, "platform-libm-v0", "python-platform-sampling"])
-def test_incompatible_receipt_refuses_at_native_preflight(tmp_path, monkeypatch, recorded):
+def test_a_receipt_of_other_arithmetic_stays_readable(tmp_path, monkeypatch, recorded):
     from gpuwm.native_wrf_contract import (verify_native_static_receipt,
         write_native_geometry_receipt, write_native_static_cache)
     from gpuwm.static import sampling_contract as contract
@@ -47,9 +47,8 @@ def test_incompatible_receipt_refuses_at_native_preflight(tmp_path, monkeypatch,
     else:
         doc["static_sampling_contract"] = recorded
     receipt.write_text(json.dumps(doc))
-    with pytest.raises(ValueError, match="first move.*overlap-statics"):
-        verify_native_static_receipt(receipt, cache, grid, cfg, relocating=True)
-    # A fixed domain never rebuilds a moved footprint and remains readable.
+    # Readable for a fixed domain and for a mover alike: a mover's corridor
+    # gives this very ground back (gpuwm.static.corridor.HeldGround).
     verify_native_static_receipt(receipt, cache, grid, cfg)
 
 
@@ -109,76 +108,6 @@ def test_python_fallback_in_memory_run_builds_its_runner(tmp_path, monkeypatch, 
     assert isinstance(runner, RelocationRunner)
     assert isinstance(runner.on_child_built, RealRelocationChildPreparer)
     assert callable(runner.initializer)
-
-
-def test_preflight_checks_the_sampling_contract_of_a_movers_descendant(tmp_path, monkeypatch):
-    from gpuwm.experiment import load_experiment
-    from gpuwm.native_wrf_contract import (
-        verify_native_static_receipt, write_native_geometry_receipt)
-    from gpuwm.static import corridor, sampling_contract as contract
-    import test_prepared_domain_tree_forecast as tree
-
-    write_config = tree._write_two_domain_config
-
-    def three_domain_config(directory):
-        path = write_config(directory)
-        path.write_text(path.read_text(encoding="utf-8") + """
-[[domain]]
-grid_id = 3
-parent_id = 2
-i_parent_start = 21
-j_parent_start = 21
-parent_grid_ratio = 3
-parent_time_step_ratio = 3
-nx = 60
-ny = 60
-history_interval_s = 600.0
-""", encoding="utf-8")
-        return path
-
-    monkeypatch.setattr(tree, "_write_two_domain_config", three_domain_config)
-    prepared, receipt, config = tree._synthetic_prepared_tree(tmp_path, monkeypatch)
-    tree._with_relocation(config, tree._RELOCATION_FOLLOW_TOML)
-    exp = load_experiment(config)
-    from gpuwm.native_wrf_contract import grids_from_projection_config
-    grids = grids_from_projection_config(exp)
-    monkeypatch.setattr(tree.runner, "grids_from_projection_config", lambda _exp: grids)
-    monkeypatch.setattr(contract, "current_sampling_contract", lambda: contract.PORTABLE_SAMPLING_CONTRACT)
-    preparation = json.loads(receipt.read_text(encoding="utf-8"))
-    preparation["domain_count"] = 3
-    artifact_receipt = preparation["artifact_receipt"]
-    artifact_receipt["domain_count"] = 3
-    artifact_receipt["boundary_inventory"]["nested_parent_forced"] = [2, 3]
-    hierarchy = prepared / "hierarchy-artifacts"
-    for domain, grid, domain_receipt in zip(exp.domains, grids, artifact_receipt["domains"]):
-        bundle = hierarchy / "domains" / f"d{domain.grid_id:02d}"
-        geometry_path = bundle / "geometry-receipt.json"
-        geometry = write_native_geometry_receipt(
-            bundle / "contract-geometry.json", grid, domain.run,
-            bundle / "native-static.npz")
-        if domain.grid_id == 3:
-            geometry.pop("static_sampling_contract")
-        geometry_path.write_text(json.dumps(geometry), encoding="utf-8")
-        domain_receipt["artifacts"]["geometry_receipt"].update(
-            sha256=tree._sha(geometry_path), geometry=geometry["geometry"])
-        (bundle / "receipt.json").write_text(json.dumps(domain_receipt), encoding="utf-8")
-    (hierarchy / "receipt.json").write_text(json.dumps(artifact_receipt), encoding="utf-8")
-    receipt.write_text(json.dumps(preparation), encoding="utf-8")
-
-    # Isolate receipt verification from the earlier source-availability gate.
-    # Geometry, cache hashes, subtree traversal and contract checks stay real.
-    monkeypatch.setattr(corridor, "config_declares_follow_source", lambda _exp: False)
-    checked = []
-
-    def verify(geometry_path, static_path, grid, cfg, *, relocating=False):
-        checked.append((cfg.nx, relocating))
-        return verify_native_static_receipt(
-            geometry_path, static_path, grid, cfg, relocating=relocating)
-
-    monkeypatch.setattr(tree.runner, "verify_native_static_receipt", verify)
-    with pytest.raises(ValueError, match="first move.*overlap-statics"):
-        tree._preflight(prepared, receipt, config)
-    assert checked == [(100, False), (90, True), (60, True)]
 
 
 def test_old_tree_is_refused_before_the_relocation_runner_is_built(monkeypatch, tmp_path):

@@ -78,6 +78,7 @@ def test_streamed_feedback_checkpoint_preserves_original_identity_and_evolved_se
     from gpuwm.state_serialization_contract import (
         FEEDBACK_BASE_ATTRS, FEEDBACK_GEOGRAPHY_ATTRS,
         retain_feedback_setup, retain_feedback_geography)
+    from gpuwm.core.nest_rain_relocation import header_rows
     monkeypatch.setattr(wrf_exact, 'ENABLED', strict)
     cfg = _cfg(moist=True, terrain_opt=1)
     state, _ = _shim_driver_state(cfg, monkeypatch)
@@ -93,6 +94,10 @@ def test_streamed_feedback_checkpoint_preserves_original_identity_and_evolved_se
         getattr(state, name)[...] += np.float32(index+1)
     state._feedback_base_children = {'2': [4, 4]}
     state.set_base_geopotential(state.phb)
+    # A move of the nest that replaced rain of two of this parent's cells.
+    state._rain_relocation_steps = [{'serial': 'd02-g1-t1800000000', 'child_grid_id': 2, 'fields': ['RAINNC'],
+                                     'j': np.array([3, 4], np.int32), 'i': np.array([5, 5], np.int32),
+                                     'replaced_mm': np.array([1.25, -0.5], np.float32)}]
     info = restart_stream.write_streamed_restart(tmp_path/'feedback-stream.npz', store, cfg,
         scalars=physics_inventory.carrier_scalars(state), setup=setup,
         template_state=state, feedback_state=state, check_pinned=False)
@@ -111,6 +116,7 @@ def test_streamed_feedback_checkpoint_preserves_original_identity_and_evolved_se
             restart.restore_restart(info.path, target, cfg)
         assert restart.setup_fingerprint(target) == original
         assert target._feedback_base_children == {'2': [4, 4]}
+        assert header_rows(target) == header_rows(state) and len(header_rows(target)) == 1
         for name in FEEDBACK_BASE_ATTRS + FEEDBACK_GEOGRAPHY_ATTRS:
             np.testing.assert_array_equal(getattr(target, name), getattr(state, name))
     bad = _rewrite_restart_archive(info.path, tmp_path/'partial.npz',
@@ -132,6 +138,7 @@ def test_actual_tree_door_uses_both_stores_and_reseeds_after_validation(tmp_path
         apply_restart = StreamedDomain.apply_restart
         impose_clock = StreamedDomain.impose_clock
         _nest_archive_state = StreamedDomain._nest_archive_state
+        hold_theta_for_nests = StreamedDomain.hold_theta_for_nests
         _template = None
 
     def attach(node, *, clear):
@@ -147,6 +154,7 @@ def test_actual_tree_door_uses_both_stores_and_reseeds_after_validation(tmp_path
         endpoint.scalars = physics_inventory.carrier_scalars(node.state)
         endpoint.host_store = False  # CPU storage witness; no pinning or GPU.
         endpoint.reseeds = []
+        endpoint.tiled_run = SimpleNamespace(store=endpoint.store, ranked=False)
         endpoint._run = SimpleNamespace(reseed_clock=lambda value:
                                         endpoint.reseeds.append(dict(value)))
         node.state._streamed_domain = endpoint

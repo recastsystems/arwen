@@ -40,11 +40,13 @@ def test_invalid_streaming_never_claims_output(tmp_path, capsys, tiles):
     assert "tiles" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("option", [{"tiles":'{"mode":"auto"}'}, {"stream_init":"store"}])
-def test_tree_does_not_silently_swallow_single_runner_overrides(tmp_path, option):
+def test_tree_does_not_silently_swallow_single_runner_overrides(tmp_path):
     bundle, kw = operands(tmp_path, "tree")
-    with pytest.raises(stage_cli.StageRefusal, match="tree"):
-        stage_cli.sim_command(bundle, **kw, **option)
+    with pytest.raises(stage_cli.StageRefusal, match="--stream-init .* nested run"):
+        stage_cli.sim_command(bundle, **kw, stream_init="store")
+    command = stage_cli.sim_command(bundle, **kw, tiles='{"mode":"auto"}')
+    from gpuwm.prepared_domain_tree_forecast import build_parser as tree_parser
+    assert json.loads(tree_parser().parse_args(command[3:]).tiles) == {"mode": "auto"}
 
 
 def test_sim_parser_exposes_runner_streaming_flags(tmp_path):

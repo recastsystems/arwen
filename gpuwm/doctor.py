@@ -68,11 +68,13 @@ from importlib.util import find_spec
 from gpuwm.local_gpu import no_local_gpu
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
+import time
 
 from gpuwm import bridges
 from gpuwm import rustwx
@@ -323,9 +325,9 @@ class Check:
     group: str | None = None
     #: Does this gap justify a nonzero exit?  The rule is stated once,
     #: in :func:`blocking_gaps`, and ``severity`` below is the word for
-    #: WHY.  The report text is identical either way -- MISSING stays
-    #: MISSING and the remedy still prints; only the exit code and the
-    #: summary line read these two.
+    #: WHY.  The evidence and the remedy print either way; the exit code,
+    #: the summary line and the word in front of an optional piece
+    #: (:func:`_optional`) read these two.
     blocking: bool = True
     #: Which of the four severities this finding carries:
     #: ``"broken"`` (something present and wrong), ``"unreachable"``
@@ -370,12 +372,32 @@ _GROUP_BRIDGES = "bridges"
 _GROUP_ENGINES = "rust engines"
 #: Programs this release publishes and the first command that needs one downloads (3.0.19 printed each as MISSING).
 _GROUP_ON_DEMAND = "programs that download themselves"
+#: Things that are absent and come by themselves (:func:`_comes_by_itself`), and the words their rows say it with.
+_GROUP_LATER = "not here yet"
+_FETCHED_LATER = "not here yet, fetched at the first run that needs it"
+_BUILT_LATER = "not here yet, built at the first run that needs it"
 
 #: The two ``gpuwm setup`` steps, by the command each one runs.  Doctor
 #: names ``gpuwm setup`` in its summary exactly when it would otherwise
 #: print more than one of these, which is the definition of a fresh
 #: install: the wrapper is a shorter true answer than the list.
 SETUP_ACTIONS = ("gpuwm fetch-bridges", "gpuwm fetch-tables")
+
+
+def _comes_by_itself(gap: Check, brief: str, *chosen: str) -> Check:
+    """``gap`` as information: the thing is absent, and the first run that needs it fetches or builds it.
+
+    ``chosen`` are the variables that name its place.  One that is set is the reader's own choice, and a choice that
+    leads nowhere stays MISSING with its repair.  Only the word changes: no gap that comes here blocks, so the exit
+    code is the same either way.
+
+    THE BREAKAGE (3.1.2): the first report on a good new install said READY, exited 0 and printed ``MISSING WPS_GEOG``
+    for land data the first forecast fetches.
+    """
+
+    if any((os.environ.get(name) or "").strip() for name in chosen):
+        return gap
+    return replace(gap, status="info", brief=brief, severity=None, group=_GROUP_LATER)
 
 
 def _short(text: str, limit: int = 64) -> str:
@@ -413,6 +435,13 @@ def _build_action(crate_relative: str = bridges.CRATE_RELATIVE) -> str:
 # Python packages: actual imports, in a subprocess
 # ---------------------------------------------------------------------------
 
+#: What the import probe answers with, where a reader below tells the answers apart: one name each for the writer
+#: and the readers, so that rewording an answer cannot leave a reader looking for the old one.
+_NOT_INSTALLED = "not installed"
+_PROBE_TIMED_OUT = "import probe timed out"
+_PROBE_INTERRUPTED = "import probe interrupted"
+
+
 def _import_probe(module: str,
                   distribution: str | None = None) -> tuple[bool, str]:
     """Actually import ``module`` in a subprocess; (ok, evidence).
@@ -433,7 +462,7 @@ def _import_probe(module: str,
     """
 
     if find_spec(module) is None:
-        return False, "not installed"
+        return False, _NOT_INSTALLED
     code = (
         "import sys, importlib.metadata as md\n"
         f"import {module} as m\n"
@@ -447,7 +476,7 @@ def _import_probe(module: str,
             [sys.executable, "-c", code], capture_output=True, text=True,
             errors="replace", timeout=_PROBE_TIMEOUT_S * 10)
     except subprocess.TimeoutExpired as error:
-        return False, (f"installed; import probe timed out after {error.timeout:g} s "
+        return False, (f"installed; {_PROBE_TIMED_OUT} after {error.timeout:g} s "
                        "without an answer (box load can delay a probe); retry doctor "
                        "when the load falls. No import failure was established.")
     except OSError as error:
@@ -458,15 +487,14 @@ def _import_probe(module: str,
             if line.strip()]
     reason = tail[-1] if tail else f"exit {probe.returncode}"
     if probe.returncode == -2 or reason == "KeyboardInterrupt":
-        return False, ("installed; import probe interrupted before an answer "
+        return False, (f"installed; {_PROBE_INTERRUPTED} before an answer "
                        "(SIGINT/KeyboardInterrupt, including an external probe timeout); "
                        "retry doctor when the load falls. No import failure was established.")
     return False, f"installed but failed to import: {reason}"
 
 
 def _import_probe_incomplete(evidence: str) -> bool:
-    return ("import probe timed out" in evidence
-            or "import probe interrupted" in evidence)
+    return _PROBE_TIMED_OUT in evidence or _PROBE_INTERRUPTED in evidence
 
 
 #: CuPy ships one wheel per CUDA major (``cupy-cuda12x``, ``cupy-cuda13x``)
@@ -572,6 +600,58 @@ def _driver_cuda_major() -> int | None:
     return None
 
 
+#: The oldest card family (``sm_`` number) the CUDA 13 compiler still builds for (docs/public/HARDWARE.md).
+_CUDA13_OLDEST_CARD = 75
+#: The NVIDIA driver the CUDA 12 extra needs at least.
+_OLDEST_DRIVER = "525 or newer"
+
+
+def _cards_too_old_for_cuda13() -> str | None:
+    """The cards' names when every card here is older than Turing, else None."""
+
+    from gpuwm import cards
+
+    if no_local_gpu():
+        return None
+    found = cards.installed_cards()
+    numbers = [int(match.group(1)) for card in found if (match := re.match(r"sm_(\d+)", card.architecture))]
+    if not numbers or len(numbers) != len(found) or max(numbers) >= _CUDA13_OLDEST_CARD:
+        return None
+    return ", ".join(sorted({f"{card.name} ({card.architecture})" for card in found}))
+
+
+def _cuda_major_to_install(box_major: int | None) -> int | None:
+    """The CUDA major whose CuPy wheel to install on a box whose driver serves ``box_major``.
+
+    THE BREAKAGE (3.1.3): a V100, P100 or GTX 10 card with driver 580 serves CUDA 13, so the report said to install
+    ``gpuwm[gpu-cu13]``, whose compiler builds nothing for a card older than Turing.  CUDA 12 runs on that driver too.
+    """
+
+    if box_major is not None and box_major > 12 and _cards_too_old_for_cuda13():
+        return 12
+    return box_major
+
+
+def _toolkit_major() -> int | None:
+    """The CUDA major of the libraries the installed CuPy needs beside it.
+
+    THE BREAKAGE (3.1.3): a cupy-cuda12x without its headers on a CUDA 13 driver was told to
+    ``pip install 'cupy-cuda13x[ctk]'``, which puts a second CuPy over the first.  The libraries follow the wheel.
+    """
+
+    majors = [major for _name, major in _installed_cupy_wheels() if major is not None]
+    return majors[0] if len(majors) == 1 else _driver_cuda_major()
+
+
+def _old_driver_remedy(box_major: int) -> tuple[str, str]:
+    """``(remedy, action)`` for a driver older than CUDA 12, on which neither extra runs."""
+
+    action = f"update the NVIDIA driver to {_OLDEST_DRIVER}, then run gpuwm doctor again"
+    return ("nvidia-smi\n"
+            f"  # this driver serves CUDA {box_major} at most, and both CuPy wheels need a newer one:\n"
+            f"  # {action}"), action
+
+
 def _gpu_extra_hint(box_major: int | None) -> tuple[str, str]:
     """``(remedy, action)`` for a box with no working CuPy.
 
@@ -582,10 +662,16 @@ def _gpu_extra_hint(box_major: int | None) -> tuple[str, str]:
     running cupy-cuda12x.
     """
 
-    extra = _GPU_EXTRA_BY_MAJOR.get(box_major) if box_major else None
+    if box_major is not None and box_major < 12:
+        return _old_driver_remedy(box_major)
+    major = _cuda_major_to_install(box_major)
+    extra = _GPU_EXTRA_BY_MAJOR.get(major) if major else None
     if extra is None:
         return GPU_EXTRA_HINT, GPU_EXTRA_UNKNOWN_ACTION
     install = f"pip install 'gpuwm[{extra}]'"
+    if major != box_major:
+        return (f"# this box's driver serves CUDA {box_major} and older, but CUDA 13 builds nothing for\n"
+                f"# {_cards_too_old_for_cuda13()}; the CUDA {major} extra runs on both\n{install}"), install
     remedy = (f"# this box's driver serves CUDA {box_major}, and CuPy ships\n"
               f"# one wheel per CUDA major; this extra is the matching one\n"
               f"{install}")
@@ -653,15 +739,18 @@ def _json_probe(script: str) -> dict:
 
 
 def _wrong_wheel_remedy(wheels: list[tuple[str, int | None]],
-                        box_major: int) -> tuple[str, str]:
+                        box_major: int, why: str = "the installed CuPy cannot load cuBLAS on it"
+                        ) -> tuple[str, str]:
     """(remedy, action) that moves the install onto ``box_major``.
+
+    The one command is the uninstall when the wheel changes.  THE BREAKAGE (3.1.3): it was the install alone, and
+    whoever ran it had both CuPy builds in one environment.
 
     Every line is a command as printed or a ``#`` comment, identical in
     both shells: ``pip`` spells the same everywhere.
     """
 
-    lines = [f"# this box serves CUDA {box_major}; the installed CuPy "
-             "cannot load cuBLAS on it"]
+    lines = [f"# this box serves CUDA {box_major}; {why}"]
     for name, _ in wheels:
         lines.append(f"pip uninstall -y {name}")
     extra = _GPU_EXTRA_BY_MAJOR.get(box_major)
@@ -670,7 +759,9 @@ def _wrong_wheel_remedy(wheels: list[tuple[str, int | None]],
     else:
         install = f"pip install cupy-cuda{box_major}x"
     lines.append(install)
-    return "\n".join(lines), install
+    others = [name for name, _ in wheels if name != f"cupy-cuda{box_major}x"]
+    action = f"pip uninstall -y {' '.join(others)}  # then: {install}" if others else install
+    return "\n".join(lines), action
 
 
 def _overlapping_cupy_check(wheels: list[tuple[str, int | None]]) -> Check:
@@ -687,11 +778,12 @@ def _overlapping_cupy_check(wheels: list[tuple[str, int | None]]) -> Check:
 
     names = [name for name, _ in wheels]
     box_major = _driver_cuda_major()
+    major = _cuda_major_to_install(box_major)
     lines = ["# more than one CuPy build is installed over the same files;",
              "# remove every one, then install the build for this box"]
     uninstall = "pip uninstall -y " + " ".join(names)
     lines.append(uninstall)
-    extra = _GPU_EXTRA_BY_MAJOR.get(box_major) if box_major else None
+    extra = _GPU_EXTRA_BY_MAJOR.get(major) if major else None
     if extra is not None:
         lines.append(f"pip install 'gpuwm[{extra}]'")
     else:
@@ -773,6 +865,32 @@ def _host_threads_check() -> Check:
         brief="GIL on: --devices N>1 slow", blocking=False)
 
 
+def _hidden_cards_check(reason: str) -> Check | None:
+    """``CUDA_VISIBLE_DEVICES`` leaves none of this machine's cards; None when that is not why CUDA sees none.
+
+    THE BREAKAGE (3.1.3): ``CUDA_VISIBLE_DEVICES=1`` on a machine with one card read "no NVIDIA card" and named the
+    driver as the repair, while nvidia-smi and the report's own card line showed the card.
+    """
+
+    from gpuwm import cards
+
+    mask = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if mask is None or "NoDevice" not in reason or not (found := cards.installed_cards()):
+        return None
+    first = mask.split(",")[0].strip()
+    if first.isdigit() and int(first) < len(found):
+        return None                                     # it names a card that is there
+    clear = ("Remove-Item Env:CUDA_VISIBLE_DEVICES" if bridges.WINDOWS_SHELL else "unset CUDA_VISIBLE_DEVICES")
+    names = ", ".join(f"{index}: {card.name}" for index, card in enumerate(found))
+    return Check(
+        "cupy (GPU runtime)", "missing",
+        f"CUDA_VISIBLE_DEVICES={mask!r} names none of this machine's cards ({names}), so CUDA sees no card",
+        f"{clear}\n"
+        "  # or set it to a number or GPU-uuid that `nvidia-smi -L` lists.\n"
+        "  # A machine meant to use no card: set GPUWM_NO_LOCAL_GPU=1 instead.",
+        action=clear, brief=f"CUDA_VISIBLE_DEVICES={mask!r} hides every card", severity=SEVERITY_UNREACHABLE)
+
+
 def _cupy_check() -> Check:
     wheels = _installed_cupy_wheels()
     if len(wheels) > 1:
@@ -802,6 +920,15 @@ def _cupy_check() -> Check:
                                if major is not None})
         if not wheel_majors and wheel_runtime:
             wheel_majors = [wheel_runtime // 1000]
+        old_cards = _cards_too_old_for_cuda13() if wheel_majors == [13] and result.get("devices", 0) else None
+        if old_cards:
+            remedy, action = _wrong_wheel_remedy(
+                wheels, 12, f"CUDA 13 builds nothing for {old_cards}, and CUDA 12 does")
+            return Check(
+                "cupy (GPU runtime)", "missing",
+                f"cupy {evidence} ({named}) imports, but the CUDA 13 compiler builds no kernel for {old_cards}: it "
+                "starts at Turing (sm_75)",
+                remedy, action=action, brief=f"CUDA 13 does not support {old_cards}", severity=SEVERITY_BROKEN)
         if cublas == "ok":
             return Check(
                 "cupy (GPU runtime)", "verified",
@@ -820,17 +947,46 @@ def _cupy_check() -> Check:
             # `gpuwm go` downloaded the forcing and then stopped for want of a card.
             reason = str(result.get("device_error") or result.get(
                 "cupy") or result.get("probe") or "no CUDA device visible")
+            if "InsufficientDriver" in reason and driver:
+                # THE BREAKAGE (3.1.3): cupy-cuda13x on a CUDA 12 driver read "no NVIDIA card", and the next step
+                # was to install the driver that was already there.
+                served = f"CUDA {driver // 1000}.{driver % 1000 // 10}"
+                if driver < 12000:
+                    remedy, action = _old_driver_remedy(driver // 1000)
+                else:
+                    remedy, action = _wrong_wheel_remedy(
+                        wheels, driver // 1000, "the installed CuPy needs a newer driver.  Updating the driver "
+                        "also repairs it")
+                return Check(
+                    "cupy (GPU runtime)", "missing",
+                    f"cupy {evidence} ({named}) imports, but the NVIDIA driver is too old for it: the driver serves "
+                    f"{served} at most, the wheel is built for CUDA {wheel_runtime // 1000}",
+                    remedy, action=action,
+                    brief=f"the driver serves {served}, too old for {named}", severity=SEVERITY_BROKEN)
+            hidden = _hidden_cards_check(reason)
+            if hidden is not None:
+                return hidden
+            driver_lines, where = (
+                "  # it must list the card; if it does not, install or update the NVIDIA driver, then run gpuwm doctor again.\n"
+                "  # In a container the card has to be passed through to it.\n"), ""
+            if _is_wsl():
+                # A Linux driver installed inside WSL covers the one Windows shares with it, and the card stays away.
+                where = " in Windows, not in this Linux"
+                driver_lines = (
+                    "  # it must list the card.  This Linux runs inside Windows (WSL) and uses the driver of Windows:\n"
+                    "  # if no card is listed, install or update the NVIDIA driver in Windows and none in this Linux\n"
+                    "  # (one installed here hides the card; remove it), type wsl --shutdown in a Windows terminal,\n"
+                    "  # open this one again and run gpuwm doctor again.\n"
+                    "  # In a container the card has to be passed through to it as well.\n")
             return Check(
                 "cupy (GPU runtime)", "missing",
                 f"imported in a subprocess (cupy {evidence}, {named}), but it sees no NVIDIA card it can use: "
                 f"{_short(reason, 160)}.  Without one this machine cannot run {', '.join(_GPU_DOORS)}.  "
                 f"It can still run {_GPU_STILL_WORKS}",
-                "nvidia-smi\n"
-                "  # it must list the card; if it does not, install or update the NVIDIA driver, then run gpuwm doctor again.\n"
-                "  # In a container or a WSL system the card has to be passed through to it.\n"
+                "nvidia-smi\n" + driver_lines +
                 "  # A machine meant to have no card (it prepares, renders or orders runs elsewhere): set\n"
                 "  # GPUWM_NO_LOCAL_GPU=1 and this report no longer asks for one.",
-                action="nvidia-smi  # no card listed: install the NVIDIA driver.  No card on purpose: "
+                action=f"nvidia-smi  # no card listed: install the NVIDIA driver{where}.  No card on purpose: "
                        "GPUWM_NO_LOCAL_GPU=1",
                 brief="no NVIDIA card that CuPy can use", severity=SEVERITY_UNREACHABLE)
         if _names_full_device(cublas):
@@ -844,8 +1000,8 @@ def _cupy_check() -> Check:
         detail = (f"cupy {evidence} ({named}) imports, but cuBLAS failed "
                   f"its first load on this box: {_short(str(cublas), 120)}.")
         if (_names_missing_cuda_headers(cublas)
-                and (not wheel_majors or box_major in wheel_majors
-                     or not box_major)):
+                and (not wheel_majors or not box_major
+                     or min(wheel_majors) <= box_major)):
             # THE CIRCULAR REMEDY, closed.  CuPy 14 raises its
             # headers error from the first device call of any kind, so
             # the right wheel on the right box reaches HERE -- and this
@@ -854,13 +1010,14 @@ def _cupy_check() -> Check:
             # gpuwm[gpu-cu13]", which removes the correct wheel and
             # installs the same correct wheel, forever.  The wheel is
             # fine; what is missing is a CUDA toolkit.  The
-            # majors-disagree case is deliberately NOT folded in: there
-            # the wheel really is wrong, and its own remedy replaces it
-            # with one whose gpuwm extra carries the toolkit too.
-            detail += ("  The wheel matches this box; what is absent is the "
+            # wheel newer than the driver is deliberately NOT folded in:
+            # there the wheel really is wrong, and its own remedy replaces
+            # it with one whose gpuwm extra carries the toolkit too.  A
+            # wheel OLDER than the driver runs here once it has its headers.
+            detail += ("  The wheel can run on this box; what is absent is the "
                        "CUDA toolkit HEADER tree, which no cupy wheel ships "
                        "and no wheel reinstall supplies")
-            remedy, action = _cuda_headers_remedy(box_major or None)
+            remedy, action = _cuda_headers_remedy(wheel_majors[0] if wheel_majors else box_major or None)
             return Check("cupy (GPU runtime)", "missing", detail, remedy,
                          action=action, brief=_short(str(cublas)),
                          severity=SEVERITY_BROKEN)
@@ -873,7 +1030,7 @@ def _cupy_check() -> Check:
                        "loads cuBLAS lazily, so everything short of a "
                        "real matmul passes")
         if box_major:
-            remedy, action = _wrong_wheel_remedy(wheels, box_major)
+            remedy, action = _wrong_wheel_remedy(wheels, _cuda_major_to_install(box_major))
         else:
             remedy, action = _gpu_extra_hint(_driver_cuda_major())
         return Check("cupy (GPU runtime)", "missing", detail, remedy,
@@ -886,7 +1043,7 @@ def _cupy_check() -> Check:
     box_major = _driver_cuda_major()
     remedy, action = _gpu_extra_hint(box_major)
     served = "" if box_major is None else f"; this box serves CUDA {box_major}"
-    if evidence == "not installed":
+    if evidence == _NOT_INSTALLED:
         # BLOCKING, and it was not until 2026-08-14.  This line used to
         # be an "absent optional" beside `0 of them blocking (exit 0)`,
         # on a box where `gpuwm run` -- the product's headline command,
@@ -950,6 +1107,14 @@ try:
 except Exception as error:
     sys.stdout.write(json.dumps({"devices": 0, "device_error": repr(error)}))
     raise SystemExit(0)
+try:
+    # the headers a run takes, which are not always the ones CuPy finds by itself
+    from cupy.cuda import compiler
+    from gpuwm import kernel_aot
+    kernel_aot._install_runtime_headers(compiler)
+    out["other_headers"] = kernel_aot.other_headers()
+except Exception:
+    pass
 stage = "compile"
 out["self_contained_compiled"] = False
 try:
@@ -974,6 +1139,9 @@ except Exception as error:
     out["self_contained_stage"] = stage
 try:
     total = int(cupy.arange(64, dtype=cupy.int64).sum())
+    if out.get("other_headers"):
+        # a sum reads few of the headers; any() of more than a few numbers reads them all, and a run asks for it
+        cupy.any(cupy.zeros(4096, dtype=cupy.bool_))
     out["toolkit_headers"] = "ok" if total == 2016 else f"wrong sum {total}"
     if total != 2016:
         out["toolkit_headers_stage"] = "validation"
@@ -986,18 +1154,79 @@ sys.stdout.write(json.dumps(out))
 """
 
 
+class _ProbeAhead:
+    """The bound readiness probe of a launch, started before the launch reads its configuration.
+
+    THE COST THIS REMOVES: 1.6 of the 12 seconds from the door to the first step of a small nest were the parent
+    waiting for this child.  The child, its program, its environment and its verdict are the ones of
+    :func:`_nvrtc_header_probe`; only its start is earlier.  Its answer is taken once, and only by a caller whose
+    environment is still the one it was started in (a card chosen or hidden since asks anew)."""
+
+    def __init__(self):
+        import atexit
+        self.environment = _probe_environment()
+        self.cache = tempfile.TemporaryDirectory(prefix="gpuwm-nvrtc-probe-")
+        self.began = time.monotonic()
+        self.child = subprocess.Popen(
+            [sys.executable, "-c", _BOUND_PROBE], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, errors="replace", env=dict(self.environment, CUPY_CACHE_DIR=self.cache.name))
+        # A launch refused before it asks leaves no child behind.
+        atexit.register(self.end)
+
+    def end(self):
+        import atexit
+        atexit.unregister(self.end)
+        if self.child.poll() is None:
+            self.child.kill()
+        self.child.communicate()
+        self.cache.cleanup()
+
+    def answer(self, timeout):
+        """The finished child as ``subprocess.run`` gives it."""
+        try:
+            left = max(0.0, timeout - (time.monotonic() - self.began))
+            stdout, stderr = self.child.communicate(timeout=left)
+            return subprocess.CompletedProcess(self.child.args, self.child.returncode, stdout, stderr)
+        finally:
+            self.end()
+
+
+#: The program of the bound probe; the unbound one is _NVRTC_HEADER_PROBE itself.
+_BOUND_PROBE = "from gpuwm.forecast_readiness import main; main()"
+_probe_ahead: _ProbeAhead | None = None
+
+
+def start_header_probe() -> None:
+    """Start the probe :func:`_cuda_headers_check` with ``reuse_bound=True`` will ask for.  Never raises."""
+    global _probe_ahead
+    if _probe_ahead is not None or no_local_gpu() or find_spec("cupy") is None:
+        return
+    try:
+        _probe_ahead = _ProbeAhead()
+    except OSError:
+        pass    # the check starts its own, and says what is wrong
+
+
+def _take_probe_ahead() -> _ProbeAhead | None:
+    global _probe_ahead
+    ahead, _probe_ahead = _probe_ahead, None
+    if ahead is not None and ahead.environment != _probe_environment():
+        ahead.end()
+        return None
+    return ahead
+
+
 def _nvrtc_header_probe(*, reuse_bound=False) -> dict:
     """Run :data:`_NVRTC_HEADER_PROBE` cold, out of process; ``{}`` if not."""
 
     if find_spec("cupy") is None:
         return {"cupy": "not installed"}
+    ahead = _take_probe_ahead() if reuse_bound else None
     with tempfile.TemporaryDirectory(prefix="gpuwm-nvrtc-probe-") as cache:
         environment = _probe_environment(CUPY_CACHE_DIR=cache)
         try:
-            probe = subprocess.run(
-                [sys.executable, "-c", (
-                    "from gpuwm.forecast_readiness import main; main()"
-                    if reuse_bound else _NVRTC_HEADER_PROBE)],
+            probe = ahead.answer(_PROBE_TIMEOUT_S * 6) if ahead is not None else subprocess.run(
+                [sys.executable, "-c", _BOUND_PROBE if reuse_bound else _NVRTC_HEADER_PROBE],
                 capture_output=True, text=True, errors="replace",
                 env=environment, timeout=_PROBE_TIMEOUT_S * 6)
         except subprocess.TimeoutExpired:
@@ -1106,7 +1335,7 @@ def _cuda_headers_remedy(box_major: int | None) -> tuple[str, str]:
                   "'cupy-cuda12x[ctk]' or 'cupy-cuda13x[ctk]' to match")
     else:
         lines += [
-            f"# this box's driver serves CUDA {box_major}, so it is this one",
+            f"# the CuPy wheel for this box is the CUDA {major} one, so it is this line",
             _cupy_ctk_install(major),
         ]
         action = _cupy_ctk_install(major)
@@ -1231,10 +1460,10 @@ def _cupy_import_failure_remedy(evidence: str,
 
     lowered = evidence.lower()
     if _names_missing_cuda_headers(evidence):
-        return _cuda_headers_remedy(box_major)
+        return _cuda_headers_remedy(_toolkit_major())
     if any(marker in lowered for marker in _WHEEL_IMPORT_MARKERS):
         return _gpu_extra_hint(box_major)
-    headers_remedy, headers_action = _cuda_headers_remedy(box_major)
+    headers_remedy, headers_action = _cuda_headers_remedy(_toolkit_major())
     wheel_remedy, _ = _gpu_extra_hint(box_major)
     return "\n".join([
         "# This import failed for one of two reasons and its message names",
@@ -1336,6 +1565,11 @@ def _kernel_compiler_check(result: dict | None = None) -> Check:
         action="pip install --upgrade gpuwm", brief=_short(str(error), 64), severity=SEVERITY_BROKEN)
 
 
+#: The two answers of the kernel check that judged nothing.  ``gpuwm go`` starts on them, so it takes them from here.
+COMPILE_TIMED_OUT = "compile timed out"
+CUDA_PROBE_UNAVAILABLE = "CUDA probe unavailable"
+
+
 def _cuda_headers_check(*, reuse_bound=False) -> Check:
     """Can CuPy compile and run here, and which measured stage failed?
 
@@ -1376,14 +1610,14 @@ def _cuda_headers_check(*, reuse_bound=False) -> Check:
             name, "info",
             f"not judged -- the cold compile did not finish "
             f"({result['slow']}); a first compile on a busy box is slow",
-            brief="compile timed out", blocking=False)
+            brief=COMPILE_TIMED_OUT, blocking=False)
     if "probe" in result:
         return Check(
             name, "missing",
             f"the compile probe could not be run: {result['probe']}",
             "gpuwm doctor --explain\n# Read the probe process error above before choosing a repair.",
             action="gpuwm doctor --explain",
-            brief="CUDA probe unavailable", blocking=True)
+            brief=CUDA_PROBE_UNAVAILABLE, blocking=True)
 
     self_contained = result.get("self_contained", "did not report")
     headers = result.get("toolkit_headers", "did not report")
@@ -1403,6 +1637,12 @@ def _cuda_headers_check(*, reuse_bound=False) -> Check:
         return Check(
             name, "verified", f"{detail} (CUDA_PATH {cuda_path})",
             brief="kernels compile and run", blocking=False)
+    other = result.get("other_headers")
+    if other and "CompileException" in f"{self_contained} {headers}":
+        # Two CUDA versions in one install: the compiler's own headers mend it, a toolkit or a CuPy wheel does not.
+        action = other[other.index("pip install"):]
+        return Check(name, "missing", f"kernels do not compile: {other}", action, action=action,
+                     brief="CUDA headers of another version", blocking=True)
     stage = result.get("self_contained_stage")
     if stage in {"allocation", "launch", "synchronize", "readback", "validation"}:
         return _cuda_probe_failure(name, str(stage), self_contained, compiled=True)
@@ -1414,8 +1654,7 @@ def _cuda_headers_check(*, reuse_bound=False) -> Check:
         # told "NVRTC ships inside the cupy wheel, so this is the wheel"
         # and sent to reinstall the wheel that is present and correct.
         # The message names the class; the class picks the remedy.
-        box_major = _driver_cuda_major()
-        remedy, action = _cuda_headers_remedy(box_major)
+        remedy, action = _cuda_headers_remedy(_toolkit_major())
         return Check(
             name, "missing",
             f"no kernel compiles on this box, including one with no "
@@ -1428,8 +1667,7 @@ def _cuda_headers_check(*, reuse_bound=False) -> Check:
         # THE DISTINCTION THIS CHECK EXISTS FOR.  NVRTC works, so the
         # wheel is fine and reinstalling it is wasted advice; what is
         # missing is the header tree NVRTC was asked to read.
-        box_major = _driver_cuda_major()
-        remedy, action = _cuda_headers_remedy(box_major)
+        remedy, action = _cuda_headers_remedy(_toolkit_major())
         return Check(
             name, "missing",
             f"NVRTC works -- a self-contained kernel compiled -- but a cupy "
@@ -1534,7 +1772,7 @@ def _cusolver_hint(box_major: int | None) -> tuple[str, str]:
     install = _cuda_wheel_install(_CUSOLVER_PACKAGES, box_major)
     return ("\n".join([
         preamble,
-        f"  # this box's driver serves CUDA {box_major}, so:",
+        f"  # the CuPy wheel for this box is the CUDA {box_major} one, so:",
         f"  {install}",
     ]), install)
 
@@ -1620,7 +1858,7 @@ def _matrix_eigensolver_check() -> Check:
     name = "matrix eigensolver"
     # The install spelling is the BOX's property, not a constant: see
     # _cusolver_hint.  Read once, so all four branches agree.
-    cusolver_remedy, cusolver_action = _cusolver_hint(_driver_cuda_major())
+    cusolver_remedy, cusolver_action = _cusolver_hint(_toolkit_major())
     result = _eigensolver_probe()
     if "cupy" in result:
         return Check(
@@ -2256,6 +2494,43 @@ def _existing_folder(path: Path) -> Path:
     return path
 
 
+def _storage_checks(geography: Path, *, tables: bool, aerosol: bool) -> list[Check]:
+    """A row for each folder the first forecast downloads into and this account cannot write.
+
+    THE BREAKAGE (3.1.3): with a read-only home (a container, a job on a cluster) every line said the data comes at the
+    first run, the report had nothing to correct, and that run then stopped at its first download.
+    """
+
+    from gpuwm.cli_paths import unwritable_folder
+    from gpuwm.geog_area import FOLDER
+    from gpuwm.ingest.wif_dataset import WIF_DATASET_ROOT_ENV, resolve_wif_data_root
+    from gpuwm.physics_compat import THOMPSON_TABLE_ROOT_ENV
+    from gpuwm.table_assets import staging_root
+
+    wanted = []                 # tiles already there may be all that this machine's area needs
+    if geography_gaps(geography):
+        wanted.append(("land and terrain data", geography, not (geography / FOLDER).is_dir(), None))
+    if tables:
+        wanted.append(("cloud physics tables", staging_root(), True, THOMPSON_TABLE_ROOT_ENV))
+    if aerosol:
+        wanted.append(("aerosol climatology", resolve_wif_data_root(), False, WIF_DATASET_ROOT_ENV))
+    checks = []
+    setter = "set" if bridges.WINDOWS_SHELL else "export"
+    for what, folder, always, setting in wanted:
+        # A folder the user named is moved by its own setting, one under the home by the home.
+        refusal = unwritable_folder(folder, remedy=f"{setter} {setting}=DIR, a folder this account can write"
+                                    if setting and os.environ.get(setting) else None)
+        if refusal is None:
+            continue
+        said, _, remedy = refusal.partition("\n  remedy: ")
+        checks.append(Check(
+            f"folder for the {what}", "missing" if always else "info", f"{folder}: {said}",
+            "\n".join(f"# {line.strip()}" for line in remedy.splitlines()),
+            action=remedy.splitlines()[0].strip(), brief=f"{folder}: {said}", blocking=always,
+            severity=SEVERITY_UNREACHABLE))
+    return checks
+
+
 def _first_run_downloads_checks() -> list[Check]:
     """What a first forecast still has to download here, in one total, and whether the disk holds it.
 
@@ -2297,6 +2572,7 @@ def _first_run_downloads_checks() -> list[Check]:
                             f"{total / 1e9:.1f} GB in all, once: {listed}; and for each forecast its weather data"
                             + ("" if root.is_dir() else " and the land and terrain data under its domains"),
                             brief=f"{total / 1e9:.1f} GB in all, once ({', '.join(what for what, _ in parts)})"))
+    checks.extend(_storage_checks(root, tables=bool(tables), aerosol=not aerosol))
     place = _existing_folder(root)
     try:
         free = shutil.disk_usage(place).free
@@ -2413,6 +2689,8 @@ def _driver_fit(major: int | None, box_major: int | None) -> str:
         return (f"this box's driver serves CUDA {box_major} at most, "
                 f"older than this extra's CUDA {major} wheel needs; the "
                 f"extra that can run here is [{other}]")
+    if major == 13 and (old := _cards_too_old_for_cuda13()):
+        return (f"this extra's CUDA 13 compiler builds nothing for {old}; the extra that can run here is [gpu-cu12]")
     if major == box_major:
         return (f"this box's driver serves CUDA {box_major}, so this "
                 f"extra's CUDA {major} wheel can run here")
@@ -2808,7 +3086,7 @@ def _exec_probe(path: Path) -> tuple[bool, str]:
             # it broken (2.9.2 cut, 2026-10-17).  At EOF it prints its
             # diagnostic and exits 1, which the verdict below accepts.
             probe = subprocess.run(
-                [str(path), "--version"], capture_output=True, text=True,
+                [str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S,
                 stdin=subprocess.DEVNULL)
     except OSError as error:
@@ -3940,6 +4218,18 @@ _MPAS_ACTION = ("build the MPAS binaries from a clone "
                 f"({bridges.RUSTWX_CRATE_RELATIVE})")
 
 
+def _mpas_action(name: str) -> str:
+    """The one line that repairs an absent or old MPAS binary on this install.
+
+    The breakage (3.1.0): with old programs left by an earlier ``gpuwm fetch-bridges`` the report ended NOT READY and
+    its next line said to build from a clone, where fetching this release's own programs is the repair.
+    """
+
+    if not bridges.sources_present(bridges.RUSTWX_CRATE_RELATIVE) and bridges._offer_for(name) is not None:
+        return "gpuwm fetch-bridges"
+    return _MPAS_ACTION
+
+
 def _mpas_bridge_checks() -> list[Check]:
     """The five MPAS binaries, reported by name.
 
@@ -4004,7 +4294,7 @@ def _mpas_bridge_checks() -> list[Check]:
             checks.append(Check(
                 label, "missing",
                 f"not built and not staged -- {door} cannot run",
-                bridge.remedy(), action=_MPAS_ACTION,
+                bridge.remedy(), action=_mpas_action(name),
                 brief=f"not staged; {door} cannot run",
                 group=_GROUP_ENGINES, blocking=False,
                 severity=SEVERITY_UNREACHABLE))
@@ -4018,7 +4308,7 @@ def _mpas_bridge_checks() -> list[Check]:
                 "it:\n" + bridges.install_aware_build_hint(
                     mpas_mesh.CARGO_BUILD_HINT,
                     bridges.RUSTWX_CRATE_RELATIVE, name),
-                action=_MPAS_ACTION, brief="stale build; rebuild it",
+                action=_mpas_action(name), brief="an older build than this release's",
                 group=_GROUP_ENGINES, severity=SEVERITY_BROKEN))
             continue
         checks.append(Check(label, "verified", f"{found} -- {evidence}"))
@@ -4087,11 +4377,6 @@ def _ml_export_check() -> Check:
     from gpuwm import ml_export
 
     binary = ml_export.BINARY
-    # On demand since 2.9.11 (PyPI per-file limit): the first export stages it.
-    row = _absent_on_demand_row(f"ML dataset exporter ({binary.name})", binary.name,
-                                binary.env_var, binary.find, "gpuwm ml-export")
-    if row is not None:
-        return row
     return _byte_contract_door_check(
         label=f"ML dataset exporter ({binary.name})", name=binary.name,
         env_var=binary.env_var, find=binary.find, remedy=binary.remedy,
@@ -4319,11 +4604,6 @@ def _history_grib2_check() -> Check:
         except (OSError, subprocess.SubprocessError) as error:
             return False, str(error)
     label = "history GRIB2 exporter (rw_history_grib2)"
-    # On demand since 2.9.12 (PyPI per-file limit, SIZE-01): a fresh install stages it on first use. Breakage
-    # (2.9.12 R12, Windows wheel smoke): the row still read "not staged; its doors cannot run".
-    row = _absent_on_demand_row(label, binary.name, binary.env_var, binary.find, "raw history export")
-    if row is not None:
-        return row
     return _rustwx_door_check(label=label,
         env_var=binary.env_var, find=binary.find, remedy=binary.remedy(),
         doors=(("raw history export", probe),))
@@ -4597,6 +4877,10 @@ def _earth2_runtime_checks() -> list[Check]:
     from gpuwm import earth2_env
 
     absent = SEVERITY_OPT_IN if earth2_env.fetch_allowed() else SEVERITY_DEGRADED
+    try:
+        built_later = earth2_env.fetch_allowed() and earth2_env.provision_supported()
+    except Exception:  # a broken table must still print a line
+        built_later = False
     checks = []
     label = "Earth2Studio interpreter (tc-tracks wuduan/vitart, earth2-diagnose)"
     try:
@@ -4607,11 +4891,14 @@ def _earth2_runtime_checks() -> list[Check]:
         checks.append(Check(label, "verified", f"{found} -- earth2studio with the [cyclone] extra"))
     else:
         detail = "not found -- " + ("; ".join(notes) or "no candidate")
-        checks.append(Check(
+        row = Check(
             label, "missing", detail, "# " + earth2_env.remedy(("cyclone",)),
             action=earth2_env.SETUP_COMMAND,
             brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
-            blocking=False, severity=absent))
+            blocking=False, severity=absent)
+        # A managed environment that is there and does not run is broken, not absent.
+        checks.append(_comes_by_itself(row, _BUILT_LATER, earth2_env.PYTHON_ENV, earth2_env.ROOT_ENV)
+                      if built_later and not earth2_env.managed_python().exists() else row)
     label = "TempestExtremes DetectNodes/StitchNodes (tc-tracks --backend tempestextremes)"
     try:
         tools = [earth2_env.find_tool(name) for name in earth2_env.TEMPEST_TOOLS]
@@ -4622,12 +4909,15 @@ def _earth2_runtime_checks() -> list[Check]:
         checks.append(Check(label, "present", " ".join(tools)))
     else:
         missing = [n for n, t in zip(earth2_env.TEMPEST_TOOLS, tools) if not t]
-        checks.append(Check(
+        row = Check(
             label, "missing", problem or f"{', '.join(missing)} not found (GPUWM_DETECTNODES/"
             f"GPUWM_STITCHNODES, PATH, {earth2_env.managed_tool_dir()})",
             "# " + earth2_env.tempest_remedy(), action=earth2_env.SETUP_COMMAND,
             brief="missing; built on first use or by " + earth2_env.SETUP_COMMAND,
-            blocking=False, severity=absent))
+            blocking=False, severity=absent)
+        checks.append(_comes_by_itself(row, _BUILT_LATER, earth2_env.ROOT_ENV,
+                                       *("GPUWM_" + name.upper() for name in earth2_env.TEMPEST_TOOLS))
+                      if built_later and not earth2_env.managed_tool_dir().exists() else row)
     return checks
 
 
@@ -5272,14 +5562,10 @@ def _globe_pack_check() -> Check:
                      group=_GROUP_ENGINES, blocking=False,
                      severity=SEVERITY_DEGRADED)
     marker = bridges.BRIDGE_ABI_MARKERS["rw_globe_pack"]
-    try:
-        carries = marker in path.read_bytes()
-    except OSError as error:
-        carries, reason = False, f"unreadable ({error})"
+    carries, reason = bridges.bridge_abi_matches("rw_globe_pack", path)
     if not carries:
         return Check(name, "missing",
-                     f"{path} -- {reason or 'does not carry the ' + marker.decode() + ' contract'} "
-                     f"-- {degrades}", remedy,
+                     f"{path} -- {reason} -- {degrades}", remedy,
                      action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
                      brief="stale build; global statics build natively",
                      group=_GROUP_ENGINES, blocking=False,
@@ -5325,13 +5611,13 @@ def _probgrid_check() -> Check:
     if path is None:
         if bridges.on_demand_fetch_offered("rw_probgrid"):
             return Check(
-                name, "missing",
+                name, "info",
                 "not staged yet -- it is fetched on demand: gpuwm-native does not carry it; "
                 "`gpuwm fetch-bridges --partial --artifact rw_probgrid` stages it from this release's bundle",
                 "gpuwm fetch-bridges --partial --artifact rw_probgrid",
                 action="gpuwm fetch-bridges --partial --artifact rw_probgrid",
                 brief="on demand; staged by gpuwm fetch-bridges",
-                group=_GROUP_ENGINES, blocking=False, severity=SEVERITY_OPT_IN)
+                group=_GROUP_ON_DEMAND, blocking=False)
         return Check(name, "missing",
                      f"{reason} -- {degrades}", remedy,
                      action=_build_action(bridges.RUSTWX_CRATE_RELATIVE),
@@ -5754,7 +6040,7 @@ def _hydro_door_tool_checks() -> list[Check]:
             continue
         marker = f"usage: {artifact.name}"
         try:
-            answer = subprocess.run([str(path)], capture_output=True, text=True, timeout=10)
+            answer = subprocess.run([str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10)
             text = answer.stdout + answer.stderr
         except (OSError, subprocess.SubprocessError) as error:
             text = f"did not answer: {error}"
@@ -5813,7 +6099,7 @@ def _hydro_proj_checks() -> list[Check]:
                 if probe() != 0:
                     raise ValueError("the loaded library's EPSG:4326 -> EPSG:5070 transform failed")
             else:
-                answer = subprocess.run([str(path), "--proj-probe"], capture_output=True, text=True, timeout=30)
+                answer = subprocess.run([str(path), "--proj-probe"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
                 if answer.returncode:
                     raise ValueError((answer.stderr or answer.stdout).strip()[-1000:])
                 result = json.loads(answer.stdout)
@@ -6054,12 +6340,17 @@ def _rust_renderer_check() -> Check:
         # is the one place before a run that says so.  Non-blocking:
         # the fields still draw.
         remedy = rustwx.basemap_remedy()
+        folder, lacks = rustwx.basemap_shortfall(found)
         return Check(
             name, "missing",
-            f"{found} -- {evidence}; NO basemap assets resolve, so every "
-            "picture is drawn with no coastlines, borders or state lines",
+            f"{found} -- {evidence}; " + (
+                "NO basemap assets resolve, so every "
+                "picture is drawn with no coastlines, borders or state lines"
+                if folder is None
+                else rustwx.basemap_shortfall_text(folder, lacks)),
             f"{remedy}\n  # the gpuwm-data package carries the map assets",
-            action=remedy, brief="built; no basemap assets",
+            action=remedy, brief="built; no basemap assets" if folder is None
+            else "built; map files missing",
             group=_GROUP_ENGINES, blocking=False,
             severity=SEVERITY_DEGRADED)
     if os.environ.get("RUSTWX_BASEMAP_DIR") or os.environ.get(
@@ -6762,7 +7053,7 @@ def _ocean_climatology_check() -> Check:
         parts.append(f"month(s) {', '.join(f'{m:02d}' for m in damaged)} "
                      "do not match their pins (moved aside and refetched "
                      "on use)")
-    return Check(
+    row = Check(
         "ocean climatology", "missing",
         f"{'; '.join(parts)} at {root}; a forecast that sets "
         "sf_ocean_physics = 1 or 2 then fetches its month from NCEI at its "
@@ -6773,6 +7064,8 @@ def _ocean_climatology_check() -> Check:
         action="gpuwm fetch-tables --ocean",
         brief=f"{12 - len(valid)} of 12 WOA18 months not staged",
         blocking=False, severity="degraded")
+    # A damaged file is something present and wrong; an absent month is fetched by the forecast that needs it.
+    return row if damaged else _comes_by_itself(row, _FETCHED_LATER, climatology.CACHE_ENV)
 
 
 def _noah_tables_check() -> Check:
@@ -6899,10 +7192,15 @@ def _geog_tree_checks(geog: Path, *,
                 brief=f"{len(absent) + len(unindexed)} of "
                       f"{len(GEOG_DATASETS)} dataset(s) absent or unindexed"))
         elif consumers is None and (short := _short_geog_datasets(geog)):
+            from gpuwm.geog_assets import is_users_own, own_folder_commands
+            # gpuwm fetch-geog changes nothing in a folder it did not download, so for one the way round it is named.
+            own = [name for name in (item.partition(" ")[0] for item in short) if is_users_own(geog, name)]
             checks.append(Check(
                 "WPS_GEOG", "missing",
                 f"{geog}: tiles are missing in {', '.join(short)}; a forecast stops where it reads them",
-                _geog_hint(), action="gpuwm fetch-geog", brief=f"tiles missing in {', '.join(short)}"))
+                own_folder_commands(geog, own).strip() if own
+                else _geog_hint(),
+                action="gpuwm fetch-geog" + (" --root NEW_FOLDER" if own else ""), brief=f"tiles missing in {', '.join(short)}"))
         else:
             checks.append(Check(
                 "WPS_GEOG", "verified",
@@ -6991,10 +7289,13 @@ def _short_geog_datasets(geog: Path) -> list[str]:
 
 
 def unfetched_geography(check: Check) -> bool:
-    """True for the finding of a geography tree that was never fetched (not a partial one)."""
+    """True for the finding of a geography tree that was never fetched (not a partial one).
 
-    return (check.name == "WPS_GEOG" and check.status == "missing"
-            and (check.brief or "").endswith(" does not exist"))
+    Read off the row's status and whether it blocks, never off its words: :func:`_geog_tree_checks` gives a tree that
+    is partly there a row that blocks and an absent one a row that does not, and a whole one is ``verified``.
+    """
+
+    return check.name == "WPS_GEOG" and check.status in ("missing", "info") and not check.blocking
 
 
 def _mesh_geog_checks(geog: Path) -> list[Check]:
@@ -7057,6 +7358,25 @@ def _mesh_geog_checks(geog: Path) -> list[Check]:
         severity=SEVERITY_UNREACHABLE if requested else SEVERITY_OPT_IN)]
 
 
+def _default_geography_checks() -> list[Check]:
+    """The rows of the geography tree at the place nobody has chosen.
+
+    A tree that was never fetched, or holds only what forecasts here have fetched, is no gap there: ``gpuwm go`` gets
+    what a run lacks.  A tree that is partly there is a download that stopped and stays a gap, and so does any tree
+    ``GPUWM_WPS_GEOG`` names.  :func:`geography_gaps`, which ``gpuwm go`` asks before it fetches, reads
+    :func:`_geog_tree_checks` itself and is not changed by this.
+    """
+
+    from gpuwm.geog_assets import WPS_GEOG_ENV, default_geog_root
+
+    root = default_geog_root()
+    brief = _FETCHED_LATER if not root.is_dir() else "the tiles of forecasts made here; a run fetches what it lacks"
+    # Of the tree's own rows only the never-fetched one is opt-in; a partial tree is "broken" and blocks.
+    return [_comes_by_itself(check, brief, WPS_GEOG_ENV)
+            if check.name == "WPS_GEOG" and check.status == "missing" and check.severity == SEVERITY_OPT_IN else check
+            for check in _geog_tree_checks(root)]
+
+
 def _case_data_root_check() -> list[Check]:
     """The case-data root AND the static geography under it.
 
@@ -7085,7 +7405,7 @@ def _case_data_root_check() -> list[Check]:
                 "defaults to ${GPUWM_CASE_DATA_ROOT}/WPS_GEOG",
                 brief=f"not set; geog_root defaults to "
                       f"{default_geog_root()}"),
-            *_geog_tree_checks(default_geog_root()),
+            *_default_geography_checks(),
         ]
     root = Path(raw)
     if not root.is_dir():
@@ -7841,6 +8161,11 @@ def _longest_kernel_source_path() -> "Path | None":
     return max(sources, key=lambda path: len(str(path)))
 
 
+def _is_wsl() -> bool:
+    """Whether this Linux runs inside Windows: its kernel release then names Microsoft."""
+    return sys.platform.startswith("linux") and "microsoft" in platform.release().lower()
+
+
 def _is_windows() -> bool:
     """The platform test the long-path row consults, as its own seam.
 
@@ -8166,6 +8491,18 @@ _LABELS = {"verified": "ok     ", "present": "present",
            "untested": "UNTESTED", "missing": "MISSING", "info": "info   "}
 
 
+def _label(check: Check) -> str:
+    """The word in front of one row.
+
+    THE BREAKAGE: ``--explain`` on a good install that said READY listed 62 optional programs as MISSING, which the
+    short report calls "optional, not installed, no forecast needs them".  The rows that the short report always prints
+    keep their word: land data is missing only where the reader has named its place.
+    """
+
+    return ("optional" if _optional(check) and not check.name.startswith(_SHORT_REPORT_ROWS)
+            else _LABELS[check.status])
+
+
 def _remedy_block(remedy: str) -> list[str]:
     """The remedy, every physical line aligned under ``remedy:``.
 
@@ -8215,7 +8552,7 @@ def format_report(checks: list[Check]) -> str:
 
     lines = ["gpuwm doctor: runtime estate"]
     for check in checks:
-        lines.append(f"  {_LABELS[check.status]} {check.name}: "
+        lines.append(f"  {_label(check)} {check.name}: "
                      f"{check.detail}")
         if check.remedy:
             lines.extend(_remedy_block(check.remedy))
@@ -8361,9 +8698,12 @@ _SHORT_REPORT_ROWS = (
 
 
 def _optional(check: Check) -> bool:
-    """A gap that stops no forecast: a piece this install does not have and may never need."""
+    """A gap that stops no forecast: a piece this install does not have and may never need.
 
-    return (check.status == "missing" and not check.blocking
+    A place the reader has named himself, with nothing there, is not one: it stays MISSING with its repair.
+    """
+
+    return (check.status == "missing" and not check.blocking and not (check.action or "").startswith("unset ")
             and check.severity in (SEVERITY_DEGRADED, SEVERITY_OPT_IN, SEVERITY_UNREACHABLE))
 
 
@@ -8416,10 +8756,15 @@ def format_brief(checks: list[Check], identity: str | None = None) -> str:
     lines = verdict(checks) + ([f"  {_LABELS['info']} {identity}"] if identity else [])
     following = next((check.action for check in blocking_gaps(checks) + next_steps(checks)), None)
     shown, quiet, optional, on_demand = [], 0, {}, 0
+    # Each by its name, so read before folding, which keeps one name of several.
+    later = [check.name.partition(" (")[0] for check in checks
+             if check.group == _GROUP_LATER and not check.name.startswith(_SHORT_REPORT_ROWS)]
     for check, count in _fold(checks):
         named = check.name.startswith(_SHORT_REPORT_ROWS)
         if check.group == _GROUP_ON_DEMAND and check.status == "info":
             on_demand += count
+        elif check.group == _GROUP_LATER and not named:
+            continue
         elif _optional(check) and not named:
             kind = check.name.partition(" (")[0] if check.group not in (_GROUP_ENGINES, _GROUP_BRIDGES) else "programs"
             optional[kind] = optional.get(kind, 0) + count
@@ -8430,7 +8775,7 @@ def format_brief(checks: list[Check], identity: str | None = None) -> str:
     # What stops a forecast first, then the machine, in the order the checks ran.
     for check, count in sorted(shown, key=lambda row: not (row[0].status == "missing" and row[0].blocking)):
         name = check.name if count == 1 else f"{check.group} ({count})"
-        line = f"  {_LABELS[check.status]} {name}"
+        line = f"  {_label(check)} {name}"
         if count == 1 and check.brief:
             line += f": {check.brief}"
         if check.action and check.action != following:
@@ -8443,6 +8788,8 @@ def format_brief(checks: list[Check], identity: str | None = None) -> str:
         lines.append(f"  {_LABELS['verified']} {quiet} other check{'s' if quiet != 1 else ''}")
     if on_demand:
         lines.append(f"  {_LABELS['info']} {on_demand} {_GROUP_ON_DEMAND}, each at the first command that needs it")
+    if later:
+        lines.append(f"  {_LABELS['info']} {_GROUP_LATER}, each comes at the first run that needs it: {', '.join(later)}")
     if optional:
         named = ", ".join(kind if count == 1 else f"{count} {kind}" for kind, count in optional.items())
         lines.append(f"  {_LABELS['info']} optional, not installed, no forecast needs them: {named}")

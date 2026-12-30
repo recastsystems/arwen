@@ -2,6 +2,8 @@
 from pathlib import Path
 from types import SimpleNamespace
 import datetime
+import sys
+
 import pytest
 from gpuwm.cli import build_parser
 from gpuwm.go_cli import GoRefusal, go_main
@@ -38,7 +40,7 @@ def test_public_go_wrfinput_preserves_product_controls(monkeypatch, tmp_path):
     assert args.allow_shared_gpu
 
 
-@pytest.mark.parametrize('mode', ['flag', 'directory'])
+@pytest.mark.parametrize('mode', ['flag', 'directory', 'namelist.input'])
 def test_public_native_go_applies_explain_and_history_controls(mode, monkeypatch, tmp_path, capsys):
     import os
     from gpuwm import cli, capabilities, provenance_gate, wrfinput_door, wrfinput_forecast
@@ -57,10 +59,66 @@ def test_public_native_go_applies_explain_and_history_controls(mode, monkeypatch
                      os.environ['GPUWM_HISTORY_COMPRESSION']))
         return 0
     monkeypatch.setattr(wrfinput_forecast, 'run_wrf_forecast', run)
-    source = ['--wrfinput', str(tmp_path)] if mode == 'flag' else [str(tmp_path)]
+    source = {'flag': ['--wrfinput', str(tmp_path)], 'directory': [str(tmp_path)],
+              'namelist.input': [str(tmp_path / 'namelist.input')]}[mode]
     assert cli.main(['go', *source, '--run-stamp', 'off', '--no-verify-visuals',
                      '--products', 'none', '--explain', '--history-compression', 'none']) == 0
     assert seen == [(True, 'none')]
+
+
+@pytest.mark.parametrize("words", [["."], ["--wrfinput", "."]], ids=["go .", "go --wrfinput ."])
+def test_native_go_started_inside_the_wrf_folder_writes_beside_it(words, monkeypatch, tmp_path):
+    """``gpuwm go .`` was refused ("PosixPath('.') has an empty name"); ``--wrfinput .`` wrote into ``./-go``."""
+    from gpuwm import capabilities, cli, provenance_gate, wrfinput_door, wrfinput_forecast
+    source = tmp_path / "em_real.case1"
+    source.mkdir()
+    (source / "namelist.input").write_text("&time_control /\n")
+    (source / "wrfinput_d01").write_bytes(b"")
+    monkeypatch.setattr(provenance_gate, "announce", lambda *args: None)
+    monkeypatch.setattr(capabilities, "require_for_command", lambda *args: None)
+    monkeypatch.setattr(wrfinput_door, "resolve_wrfinput_run", lambda _: SimpleNamespace(
+        experiment=SimpleNamespace(start_time=datetime.datetime(2023, 3, 31))))
+    roots = []
+    monkeypatch.setattr(wrfinput_forecast, "run_wrf_forecast",
+                        lambda directory, outdir, **kwargs: roots.append(Path(outdir).resolve().parent) or 0)
+    monkeypatch.chdir(source)
+    assert cli.main(["go", *words, "--products", "none"]) == 0
+    assert roots == [tmp_path / "em_real.case1-go"]
+
+
+@pytest.mark.parametrize("mode", ["--wrfinput", "directory", "namelist.input", "met_em"])
+def test_native_go_without_outdir_writes_the_store_it_was_asked_for(mode, monkeypatch, tmp_path):
+    """The store's watcher looked in another folder than the run's: the forecast finished and the command failed."""
+    from gpuwm import (capabilities, cli, metem_forecast, output_formats, provenance_gate, wrfinput_door,
+                       wrfinput_forecast)
+    from gpuwm.io.wrfout import record_history_written
+    source = tmp_path / "em_real.case1"
+    source.mkdir()
+    (source / "namelist.input").write_text("&time_control /\n")
+    if mode != "met_em":
+        (source / "wrfinput_d01").write_bytes(b"")
+    monkeypatch.setattr(provenance_gate, "announce", lambda *args: None)
+    monkeypatch.setattr(capabilities, "require_for_command", lambda *args: None)
+    monkeypatch.setattr(wrfinput_door, "resolve_wrfinput_run", lambda _: SimpleNamespace(
+        experiment=SimpleNamespace(start_time=datetime.datetime(2023, 3, 31))))
+    monkeypatch.setattr(output_formats, "require_binary", lambda row: Path("rw_icechunk"))
+    written, frames = [], []
+    monkeypatch.setattr(output_formats.HistoryOutputs, "_invoke",
+                        lambda self, row, binary, store, inputs, mode: written.extend(inputs))
+
+    def run(directory, outdir, **kwargs):
+        frame = Path(outdir) / "wrfout" / "wrfout_d01_2023-03-31_00_00_00"
+        frame.parent.mkdir(parents=True)
+        frame.write_bytes(b"history")
+        record_history_written(frame)
+        frames.append(frame)
+        return 0
+    monkeypatch.setattr(wrfinput_forecast, "run_wrf_forecast", run)
+    monkeypatch.setattr(metem_forecast, "run_metem_forecast", run)
+    words = {"--wrfinput": ["--wrfinput", str(source)], "directory": [str(source)], "met_em": [str(source)],
+             "namelist.input": [str(source / "namelist.input")]}[mode]
+    assert cli.main(["go", *words, "--output-format", "netcdf,icechunk", "--products", "none"]) == 0
+    assert written and written == frames
 
 
 @pytest.mark.parametrize("extra", [["--prepared-root", "wrong"],
@@ -91,13 +149,29 @@ def test_native_route_preserves_restart_products_and_output_owner(tmp_path, monk
                   benchmark=False))]
 
 
-@pytest.mark.parametrize("flags",[("--prepare-only",),("--cycle","latest"),
-                                 ("--tiles","off"),])
+def test_a_wrf_folder_takes_tiles_off(tmp_path):
+    """Red before: "WRF inputs do not consume --tiles", for the option that asks for what the run does anyway."""
+    from gpuwm.wrfinput_go import _tiles, validate_controls
+    args = arguments(tmp_path, "--tiles", "off")
+    validate_controls(args)
+    assert _tiles(args) == {}
+
+
+@pytest.mark.parametrize("flags",[("--prepare-only",),("--cycle","latest")])
 def test_native_route_refuses_settings_it_cannot_consume(tmp_path, monkeypatch, flags):
     from gpuwm import wrfinput_forecast
     monkeypatch.setattr(wrfinput_forecast,"run_wrf_forecast",lambda *a,**kw:pytest.fail("must refuse before launch"))
     with pytest.raises(GoRefusal,match="would ignore the requested setting"):
         go_main(arguments(tmp_path,*flags))
+
+
+@pytest.mark.parametrize("flags",[("--units","us"),("--scale","temperature_2m=-30:40"),
+                                 ("--child-strip","2,2,30,30,3","--strip-child-dt","4/3")])
+@pytest.mark.parametrize("metem",[False,True])
+def test_native_route_takes_what_the_command_line_has_applied(tmp_path, flags, metem):
+    """Map units, colour scales and strips are set for every door before dispatch; go DIR refused them as ignored."""
+    from gpuwm.wrfinput_go import validate_controls
+    validate_controls(arguments(tmp_path,*flags),metem=metem)
 
 
 def test_config_route_does_not_accept_native_only_worker_control(tmp_path):
@@ -119,6 +193,99 @@ def test_metem_go_keeps_duration_members_and_shared_supervision(tmp_path, monkey
     assert forwarded.run_seconds == 120
     assert forwarded.members == 2 and forwarded.keep_member_files
     assert forwarded.allow_shared_gpu and not forwarded.no_supervise
+
+
+@pytest.mark.parametrize("metem", [False, True])
+@pytest.mark.parametrize("flags", [("--units", "metric"), ("--scale", "2m_temperature=25:55"),
+                                   ("--strip-point", "40,-95,60,60,3", "--strip-child-dt", "4")])
+def test_go_takes_the_process_wide_options_of_run_on_a_wrf_folder(tmp_path, flags, metem):
+    """They were refused as ignored, though the command line installs them before this door is reached."""
+    from gpuwm.wrfinput_go import validate_controls
+    validate_controls(arguments(tmp_path, *flags), metem=metem)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no such file name there")
+def test_a_folder_of_met_em_files_names_the_commands_that_run_it(tmp_path):
+    """`gpuwm run FOLDER` said "not a complete real.exe handoff" and nothing of what runs these files."""
+    from gpuwm.wrfinput_door import discover_run_directory
+    folder = tmp_path / "met run"
+    folder.mkdir()
+    (folder / "namelist.input").write_text("&time_control /\n")
+    with pytest.raises(ValueError) as refused:
+        discover_run_directory(folder)
+    assert "metgrid.exe" not in str(refused.value)
+    (folder / "met_em.d01.2024-05-21_18:00:00.nc").write_bytes(b"CDF")
+    with pytest.raises(ValueError) as refused:
+        discover_run_directory(folder)
+    assert f"gpuwm go '{folder}'" in str(refused.value)
+    assert f"gpuwm run --met-em '{folder}'" in str(refused.value)
+
+
+@pytest.mark.parametrize("card", [("--card", "16gb"), ("--vram-gib", "16")])
+def test_go_takes_the_declared_card_on_a_wrf_folder_run_in_tiles(tmp_path, card):
+    """The tiles are cut to it, as for gpuwm run --wrfinput; a run without tiles would drop it."""
+    from gpuwm.wrfinput_go import validate_controls
+    validate_controls(arguments(tmp_path, "--tiles", "auto", *card))
+    with pytest.raises(GoRefusal, match="would ignore the requested setting"):
+        validate_controls(arguments(tmp_path, *card))
+    with pytest.raises(GoRefusal, match="would ignore the requested setting"):
+        validate_controls(arguments(tmp_path, *card), metem=True)
+
+
+@pytest.mark.parametrize("off", [True, False])
+def test_metem_go_told_to_write_no_child_strip_writes_none(tmp_path, monkeypatch, off):
+    """`gpuwm go METEM_DIR --child-strip off` still wrote a strip for every direct nest."""
+    import os
+    from gpuwm import cli, parent_strip as ps
+    (tmp_path / "namelist.input").write_text(
+        "&time_control\n start_year=2023,2023, start_month=3,3, start_day=31,31, start_hour=19,21,\n/\n"
+        "&domains\n max_dom=2, parent_id=0,1, e_we=113,241, e_sn=113,241, i_parent_start=1,25,"
+        " j_parent_start=1,25, parent_grid_ratio=1,3,\n/\n")
+    monkeypatch.delenv(ps._ENV, raising=False)
+    declared = []
+
+    def run(argv):
+        with ps.strip_scope(cli.build_parser().parse_args(argv)):
+            declared.append(ps._ENV in os.environ)
+        return 0
+
+    monkeypatch.setattr(cli, "main", run)
+    asked = arguments(tmp_path, *(("--child-strip", "off") if off else ()))
+    with ps.strip_scope(asked):
+        assert go_main(asked) == 0
+    assert declared == [not off]
+
+
+@pytest.mark.parametrize("named", ["folder", "namelist"])
+@pytest.mark.parametrize("flags,key,value", [
+    (("--strip-steps", "4"), "steps", 4), (("--strip-child-dt", "4/3"), "child_dt", "4/3")])
+def test_metem_go_paces_the_strips_of_its_nests(tmp_path, monkeypatch, flags, key, value, named):
+    """`gpuwm go METEM_DIR --strip-steps 4` was refused ("declare --child-strip"), though
+    `gpuwm run --met-em METEM_DIR --strip-steps 4` takes the namelist's direct nests."""
+    import json
+    import os
+    from gpuwm import cli, parent_strip as ps
+    (tmp_path / "namelist.input").write_text(
+        "&time_control\n start_year=2023,2023, start_month=3,3, start_day=31,31, start_hour=19,21,\n/\n"
+        "&domains\n max_dom=2, parent_id=0,1, e_we=113,241, e_sn=113,241, i_parent_start=1,25,"
+        " j_parent_start=1,25, parent_grid_ratio=1,3,\n/\n")
+    monkeypatch.delenv(ps._ENV, raising=False)
+    declared = []
+
+    def run(argv):
+        with ps.strip_scope(cli.build_parser().parse_args(argv)):
+            declared.append(json.loads(os.environ[ps._ENV]))
+        return 0
+
+    monkeypatch.setattr(cli, "main", run)
+    asked = arguments(tmp_path if named == "folder" else tmp_path / "namelist.input", *flags)
+    with ps.strip_scope(asked):
+        assert go_main(asked) == 0
+    with ps.strip_scope(cli.build_parser().parse_args(
+            ["run", "--met-em", str(tmp_path), "--outdir", str(tmp_path / "out"), *flags])):
+        by_run = json.loads(os.environ[ps._ENV])
+    assert declared == [by_run]
+    assert by_run[key] == value and by_run["boxes"] == [[[25, 25, 240, 240, 3], 7200]]
 
 
 @pytest.mark.parametrize("flags", [("--benchmark",), ("--dry-run",),
@@ -275,3 +442,19 @@ def test_the_dry_run_refuses_a_start_file_the_forecast_refuses(monkeypatch):
         refuse_incomplete_wrfinput(run)
     monkeypatch.setattr(netcdf_bridge, "open_dataset", lambda path: File(held))
     refuse_incomplete_wrfinput(run)
+
+
+def test_metem_go_hands_the_forecast_the_options_it_takes(tmp_path, monkeypatch):
+    """`gpuwm go METEM_DIR --tiles on` was refused although `gpuwm run --met-em` runs in tiles."""
+    from gpuwm import cli
+    (tmp_path / "namelist.input").write_text("&time_control /\n")
+    started = []
+    monkeypatch.setattr(cli, "main", lambda argv: started.append(argv) or 0)
+    asked = ("--tiles", "auto", "--tiles-vram-gib", "9.5", "--rrtmg-variant", "rte-rrtmgp",
+             "--gpu-uuid", "GPU-1", "--keep-checkpoints", "3")
+    assert go_main(arguments(tmp_path, "--health-debug", *asked)) == 0
+    [argv] = started
+    assert argv[:3] == ["run", "--met-em", str(tmp_path)] and "--health-debug" in argv
+    for flag, value in zip(asked[::2], asked[1::2]):
+        assert argv[argv.index(flag) + 1] == value
+    assert build_parser().parse_args(argv).tiles_vram_gib == 9.5    # run takes the line as it stands

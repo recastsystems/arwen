@@ -112,11 +112,12 @@ def test_the_prepared_cache_loader_prices_and_checks_before_allocating():
     # delegates each build to ``_store_from_prepared_cache_once``; every
     # pinned allocation of the road is in that one body, so the ordering is
     # asserted there, and the wrapper is held to allocating nothing itself.
-    wrapper = prepared_store.store_from_prepared_cache
-    assert not _call_lines(wrapper, "alloc_pinned_array"), (
+    # Since 3.1.4 a second wrapper around it lays a fire's grid over the rows.
+    outer, wrapper = prepared_store.store_from_prepared_cache, prepared_store._store_with_domain_ice
+    assert not _call_lines(outer, "alloc_pinned_array") and not _call_lines(wrapper, "alloc_pinned_array"), (
         "store_from_prepared_cache allocates pinned memory outside the "
         "guarded single build")
-    assert _call_lines(wrapper, "_store_from_prepared_cache_once"), (
+    assert _call_lines(outer, "_store_with_domain_ice") and _call_lines(wrapper, "_store_from_prepared_cache_once"), (
         "store_from_prepared_cache no longer builds through the guarded "
         "single build; move this check to wherever it allocates")
     # Since f1e71252f4 the prepared-cache loader and the WRF-input loader fill

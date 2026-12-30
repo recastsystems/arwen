@@ -652,8 +652,10 @@ def ucm_canopy_heights(use_wudapt_lcz: int, *, generation: str = "wrf_471",
     class needs is known before any cell is read.  Summed in float32 in
     WRF's order.  Keys are urban types (``utype``, 1-based).
     """
+    # A directory the user names holds the user's table, not the pinned one.
     params = load_urban_params(1, int(use_wudapt_lcz),
-                               generation=generation, tbl_dir=tbl_dir)
+                               generation=generation, tbl_dir=tbl_dir,
+                               verify_sha256=not tbl_dir)
     zdc, z0c = params.values["ZDC_TBL"], params.values["Z0C_TBL"]
     return {utype + 1: float(f32(f32(zdc[utype] + z0c[utype]) + f32(2.0)))
             for utype in range(params.icate)}

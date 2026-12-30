@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import types
+from fractions import Fraction
 
 import numpy as np
 import pytest
@@ -692,7 +693,8 @@ def _patch_member_runtime(monkeypatch, integrate, state):
     dc = types.SimpleNamespace(run=run, history_interval_s=60.0, grid_id=1)
     exp = types.SimpleNamespace(domains=[dc], run_seconds=120.0,
                                 start_time=None, restart_interval_s=60.0,
-                                domain=lambda gid: dc, auto_epssm=())
+                                domain=lambda gid: dc, auto_epssm=(),
+                                dt_exact=lambda gid: Fraction(15))
     data = types.SimpleNamespace(output_title="t", output_domain=1)
     prepared = types.SimpleNamespace(
         initial_result=types.SimpleNamespace(state=state))

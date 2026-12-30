@@ -1,11 +1,32 @@
 # Static-fields platform qualification
 
-The lane-1 bit/byte contract is not qualified on Linux. The committed
-fixtures were produced with NumPy 2.2.6 on Windows x86-64/UCRT; passing
-them on Windows does not establish equality with native Linux NumPy.
-The exact comparisons remain required. Native fixtures identify which
-differences come from the reference platform and expose the remaining
-implementation differences; they do not turn a failed platform green.
+The Rust grid library equals the Python one at the bit on Windows and on
+Linux. The Linux comparison was measured on 30 December 2026 at
+`27c2d83e97` on Ubuntu, x86-64, glibc 2.43, Rust 1.94.0, NumPy 2.2.6 with a
+reference made on that machine: 16 of 16 Rust comparisons, the sweep of
+400,000 inputs for each of sin, cos, exp and log included, and 3 of 3
+Python comparisons.
+
+Two C libraries round the last bit of a sine, a logarithm or a power
+differently, so one stored reference cannot serve two systems. The tree
+holds two, both written by the Python extractor with NumPy 2.2.6, and
+`cargo test -p static-fields` takes the one of the system it runs on:
+
+| Directory | Made on | Used on |
+|---|---|---|
+| `tests/goldens/lane1` | Windows x86-64, UCRT | Windows |
+| `tests/goldens/lane1-linux` | Linux x86-64, glibc 2.43 (the same bytes with 2.41) | Linux x86-64, glibc 2.41 and newer |
+
+`lane1-linux` holds the 135 arrays and the NPZ file that differ from the
+Windows ones; the rest is read from `lane1` and checked by its digest. The
+two differ by at most 6e-14 degrees in a latitude or longitude; computed
+with 50 digits, both lie within 7e-14 degrees of the exact value. With an
+older glibc (2.28 and 2.36 were tried) other last bits differ. There the
+tests hold f64 values to one part in 1e12 and say so, and the
+qualification, which makes the machine its own reference, compares at the
+bit.
+
+What follows is the history of the comparison up to that state.
 
 ## Baseline and Rows attribution
 
@@ -132,9 +153,8 @@ $env:GPUWM_NPMATH_SWEEP = (Resolve-Path work/static-platform-authority/windows-s
 cargo +1.94.0 test --manifest-path tools/rustwx/Cargo.toml -p static-fields --offline --test lane1_goldens -- --nocapture
 ```
 
-Those native runs currently fail as documented above. To run the
-historical Windows authority, unset `GPUWM_STATIC_LANE1_GOLDENS` on
-Windows. Retain `GPUWM_NPMATH_SWEEP` to actually execute the large sweep;
+The Linux run failed when this page was first written, as documented
+above; on 30 December 2026 it passes. To run a stored reference, unset `GPUWM_STATIC_LANE1_GOLDENS`. Retain `GPUWM_NPMATH_SWEEP` to actually execute the large sweep;
 without that variable, the optional test returns without checking data.
 
 The native loader refuses a non-Python backend, mismatched OS or
@@ -170,7 +190,8 @@ schema mismatch alone does not demonstrate a production receipt defect.
 The finite disposition is:
 
 1. Preserve the exact assertions, retain the measured Windows numerical
-   qualification, and record native Linux Python parity as open. Do not
+   qualification, and record native Linux Python parity as open (closed on
+   30 December 2026, see the top of this page). Do not
    use the inherited ten failures to reject the Rows change or to claim
    invalid forecasts.
 2. Resolve the current Python/Rust geometry schema as separate bounded

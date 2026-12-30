@@ -42,6 +42,8 @@ import os
 import re
 from pathlib import Path
 
+from gpuwm.filesystem_paths import publish_new
+
 #: The renderer's environment name for user scales
 #: (``rustwx_products::plot_design::SCALES_ENV``).
 SCALES_ENV = "RUSTWX_SCALES"
@@ -50,13 +52,18 @@ SCALES_ENV = "RUSTWX_SCALES"
 #: (``rustwx_products::plot_design::SCALE_HOLD_ENV``).
 SCALE_HOLD_ENV = "RUSTWX_SCALE_HOLD"
 
+#: Set to 1, the folder holds the bars of stored fields (``var:`` maps drawn
+#: on their own lowest to highest value) as well
+#: (``rustwx_products::plot_design::SCALE_HOLD_FIELDS_ENV``).
+SCALE_HOLD_FIELDS_ENV = "RUSTWX_SCALE_HOLD_FIELDS"
+
 #: The held scales' folder inside a run folder.
 HOLD_FOLDER = "colour-scales"
 
 #: The most bands a user range may be cut in (the renderer's own limit).
 MAX_BANDS = 1000
 
-_PRODUCT = re.compile(r"[A-Za-z0-9_.:/-]+")
+_PRODUCT = re.compile(r"[A-Za-z0-9_.:/@-]+")
 
 HELP = ("draw PRODUCT on a fixed colour scale, in the units its colour bar "
         "shows: PRODUCT=MIN:MAX (about 20 bands), PRODUCT=MIN:MAX:STEP, or "
@@ -238,7 +245,7 @@ def seed_from_parent(parent_frame, child_render_dir) -> list[Path]:
         partial = target / f".{held.name}.{os.getpid()}.seed"
         partial.write_bytes(held.read_bytes())
         try:
-            os.link(partial, destination)
+            publish_new(partial, destination)
         except FileExistsError:
             pass
         else:
@@ -356,7 +363,7 @@ def seed_from_restart(checkpoint, hold) -> list[Path]:
             partial = target / f".{held.name}.{os.getpid()}.seed"
             partial.write_bytes(held.read_bytes())
             try:
-                os.link(partial, destination)
+                publish_new(partial, destination)
             except FileExistsError:
                 pass
             else:
@@ -467,12 +474,14 @@ def unused_notice(scales, written) -> str | None:
     part of the file name.
     """
 
+    from gpuwm.render_layout import ordinary_product
+
     names = products(scales)
     if not names:
         return None
     pictures = [Path(path) for path in written]
     unused = [name for name in names
-              if not any(name in path.parts or f"_{name}" in path.name
+              if not any(name in map(ordinary_product, path.parts) or f"_{name}" in path.name
                          for path in pictures)]
     if not unused:
         return None

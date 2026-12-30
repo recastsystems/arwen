@@ -34,7 +34,7 @@ evidence.
 | Pole-containing or pole-touching domains | Refused; lat-lon source interpolation and static-tile windowing are not pole-capable |
 | Latitude/longitude (cylindrical), rotated grids | Unsupported; fail closed |
 | Static one-way nests | Implemented; strongest live gate d06 HRRR |
-| Delayed child starts | Implemented in namelist import, native hierarchy artifacts, ArWen tree execution, wrfout provenance, and restart/resume. Each start must be an exact parent-step boundary and an external-forcing seam; synthetic end-to-end gated, not a new stock-WRF certification claim |
+| Delayed child starts | Implemented in namelist import, native hierarchy artifacts, ArWen tree execution, wrfout provenance, and restart/resume. Each start must be an external-forcing seam; one inside a parent step opens on the next parent step, and the run says so; synthetic end-to-end gated, not a new stock-WRF certification claim |
 | Boundary forcing cadence | Generic mapped hierarchies accept positive uniform whole-second cadence, including 5 minutes, when the cadence is an exact integer number of d01 steps. Named-source routes retain their genuine source-product cadence limits |
 | Moving nests | Implemented: WRF's specified moves (`num_moves`, `move_id`, `move_interval`, `move_cd_x`, `move_cd_y`) import and run, and `[[domains]] follow` moves a nest with a storm |
 | Two-way feedback | Implemented, experimental (`feedback = 1`, `smooth_option` 0, 1 or 2); a two-way pair needs the same number of levels in parent and child, and mixed parent/child microphysics feeds back through the reverse transition |
@@ -42,7 +42,7 @@ evidence.
 | Domain count | Common parser/export 1..21; explicit regression at 6; route/mapping/live-evidence ceilings still apply |
 | Horizontal dimensions/placement | Dynamic, with WPS/WRF equality, ratio divisibility, parent containment, and positive-spacing checks |
 | Native static geography | Complete global WPS 5-minute category handling implemented; optional provenance-bound high-resolution raster prototype implemented but not improvement/stock-WRF certified |
-| Vertical coordinate | Shared explicit eta, `hybrid_opt=2`; structural 35/49/80-level gates; source-top coverage required |
+| Vertical coordinate | Shared explicit eta, `hybrid_opt` 0, 1 or 2 for a gpuwm start, 2 only for the unchanged-WRF export; structural 35/49/80-level gates; source-top coverage required |
 | CUDA preprocessing | Implemented and numerically compared |
 | Rust/NumPy CPU preprocessing and setup/export | Implemented for ERA5/GFS/20CRv3/mapped; clean-machine real-data matrix incomplete |
 | `auto` backend | CUDA 12.x or 13.x device when available, otherwise CPU; also CPU at measured GPU utilization >=50%, when the preparation's priced device memory exceeds the card's free memory, or when CUDA cannot open the card, with measurements, the price and the reason in the receipt |

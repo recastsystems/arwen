@@ -57,6 +57,7 @@ a moved checkpoint promises, which is no longer nothing.
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import warnings
@@ -108,9 +109,14 @@ class ManualMoveProvider:
     on-boundary, inside the run), so a row left unconsumed at run end is
     a runner defect, and :meth:`unconsumed` lets the receipts say so.
 
+    ``window_seconds`` is how far the clock moves between two
+    opportunities, set by the runner: a row whose time lies inside a root
+    step fires on the step that reaches it, as wrf.exe moves a nest, and
+    rows one step reaches together are one move of their sum.
+
     A RESUME STARTS PAST ROWS THAT ALREADY FIRED, and the queue is
-    strictly ordered: the head is matched EXACTLY, so a row whose
-    opportunity is behind the clock can never match again -- and while it
+    strictly ordered: the head is matched to its own opportunity, so a row
+    behind the clock can never match again -- and while it
     sits at the head it blocks every later row with it.  MEASURED: a
     resume from 1800 s of a run whose itinerary moved at 1200 s and
     2400 s executed NEITHER move; the nest stayed at its 1200 s
@@ -127,25 +133,29 @@ class ManualMoveProvider:
     def __init__(self, moves):
         self._pending = list(moves)
         self._behind: list = []
+        self.window_seconds = 0.0
 
     def __call__(self, parent_state, nest_footprint, t, refinement=None):
         # the itinerary is time-driven, and a scripted move has nothing
         # to refine: the placement IS the input.
         del parent_state, nest_footprint, refinement
-        now = float(t)
+        now, window = float(t), float(self.window_seconds)
         while self._pending:
             at = float(self._pending[0].at_seconds)
-            if at >= now - 1.0e-6 * max(1.0, abs(at)):
+            slack = 1.0e-6 * max(1.0, abs(at))
+            if at >= now - slack or at > now - window + slack:
                 break
             self._behind.append(self._pending.pop(0))
-        if not self._pending:
+        due = []
+        while self._pending:
+            at = float(self._pending[0].at_seconds)
+            if at > now + 1.0e-6 * max(1.0, abs(at)):
+                break
+            due.append(self._pending.pop(0))
+        if not due:
             return None
-        head = self._pending[0]
-        if abs(float(head.at_seconds) - now) > (
-                1.0e-6 * max(1.0, abs(float(head.at_seconds)))):
-            return None
-        self._pending.pop(0)
-        return (int(head.di_parent_cells), int(head.dj_parent_cells))
+        return (sum(int(move.di_parent_cells) for move in due),
+                sum(int(move.dj_parent_cells) for move in due))
 
     desired_shift = __call__
 
@@ -191,28 +201,119 @@ def _atomic_json(path: Path, payload) -> None:
             "the next move rewrites both", stacklevel=2)
 
 
-def _cadence_periods(cadence_seconds, schedule) -> int:
-    """The cadence as whole periods; ``None`` means every period."""
+def _rows_before(path: Path, elapsed) -> list:
+    """The moves of an earlier part of this run that are older than ``elapsed``; none of a file that is not there."""
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))["receipts"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [row for row in rows if row.get("elapsed_seconds") is not None
+            and (elapsed is None or float(row["elapsed_seconds"]) < float(elapsed))]
+
+
+class _GrowingReceipts:
+    """The receipts document, with each look's rows written at its end.
+
+    THE BREAKAGE THIS PREVENTS: a tracker without ``cadence_seconds`` looks at
+    every step, and every look encoded and wrote all the rows before it, so a
+    run's file work grew with the square of its length.  ``receipts`` is the
+    document's last key, so a new row belongs where the closing brackets stand:
+    the brackets are written over by the rows and the brackets again, in one
+    write, and the file is byte for byte what writing all of it gives.
+
+    The whole document is written, by :func:`_atomic_json`, at the first look,
+    when an earlier row or the head is not the one that was written, when the
+    file on disk is not the one this left there, and at the run's end
+    (``whole``).
+    """
+
+    _CLOSE = f"{os.linesep}  ]{os.linesep}}}".encode()
+
+    def __init__(self):
+        self._head = None
+        self._rows: list = []
+        self._size = self._inode = None
+
+    @staticmethod
+    def _head_of(document) -> str:
+        return json.dumps({**document, "receipts": []}, sort_keys=True)
+
+    @staticmethod
+    def _row(row) -> bytes:
+        text = "\n" + json.dumps(row, indent=2, sort_keys=True)
+        return text.replace("\n", f"{os.linesep}    ").encode("utf-8")
+
+    def write(self, path: Path, document, *, whole: bool = False) -> None:
+        rows, head = document["receipts"], self._head_of(document)
+        kept = len(self._rows)
+        if (not whole and kept and len(rows) >= kept and head == self._head
+                and all(a is b for a, b in zip(rows, self._rows))
+                and self._append(path, rows[kept:])):
+            self._rows = list(rows)
+            return
+        self._rows = []
+        _atomic_json(path, document)
+        try:
+            with open(path, "rb") as stream:
+                stat = os.fstat(stream.fileno())
+                stream.seek(-min(len(self._CLOSE), stat.st_size), os.SEEK_END)
+                closes = stream.read() == self._CLOSE
+        except OSError:
+            return
+        # A reader that held the file open left the new rows in the .tmp.
+        if closes and rows and not path.with_name(path.name + ".tmp").exists():
+            self._head, self._rows = head, list(rows)
+            self._size, self._inode = stat.st_size, stat.st_ino
+
+    def _append(self, path: Path, rows) -> bool:
+        if not rows:
+            return True
+        added = b"".join(b"," + self._row(row) for row in rows) + self._CLOSE
+        try:
+            with open(path, "r+b", buffering=0) as stream:
+                stat = os.fstat(stream.fileno())
+                if (stat.st_size, stat.st_ino) != (self._size, self._inode):
+                    return False
+                end = self._size - len(self._CLOSE)
+                stream.seek(end)
+                try:
+                    done = stream.write(added)
+                except OSError:
+                    done = None
+                if done != len(added):
+                    # A full disk: the document this left there stands again.
+                    stream.seek(end)
+                    stream.write(self._CLOSE)
+                    stream.truncate(self._size)
+                    return False
+        except OSError:
+            return False
+        self._size += len(added) - len(self._CLOSE)
+        return True
+
+
+def _cadence_periods(cadence_seconds, schedule):
+    """The cadence in periods; ``None`` means every period.
+
+    A whole number where the root's step divides the cadence, else a
+    Fraction, which :meth:`RelocationRunner._on_cadence` rings on the first
+    period at or after each multiple.
+    """
     if cadence_seconds is None:
         return 1
-    tick_den = int(schedule.clock.tick_den)
-    period_ticks = int(schedule.period_ticks)
-    cadence_ticks = Fraction(float(cadence_seconds)) * tick_den
-    if (cadence_ticks.denominator != 1
-            or int(cadence_ticks) % period_ticks != 0):
+    if not float(cadence_seconds) > 0.0:
         raise RelocationRefusal(
-            f"cadence_seconds = {cadence_seconds} does not resolve to a "
-            f"whole number of complete cycle boundaries (period = "
-            f"{period_ticks / tick_den} s); the config-time root-step "
-            "check and this schedule disagree, which is a defect, not an "
-            "input error")
-    periods = int(cadence_ticks) // period_ticks
-    if periods < 1:
-        raise RelocationRefusal(
-            f"cadence_seconds = {cadence_seconds} is shorter than one "
-            "complete cycle; there is no boundary inside a period to "
-            "relocate at")
-    return periods
+            f"cadence_seconds = {cadence_seconds} is no interval: a cadence is "
+            "longer than 0 s, or left out for every step of the outer domain")
+    periods = (Fraction(str(float(cadence_seconds))) * int(schedule.clock.tick_den)
+               / int(schedule.period_ticks))
+    return int(periods) if periods.denominator == 1 else periods
+
+
+def _clock_adapts(model) -> bool:
+    """Whether the root's steps vary, so that they end on every deadline."""
+    run = getattr(getattr(model.root, "cfg", None), "run", None)
+    return bool(getattr(run, "use_adaptive_time_step", False))
 
 
 class RelocationRunner:
@@ -280,9 +381,12 @@ class RelocationRunner:
         self.cadence_periods = _cadence_periods(
             getattr(config, "cadence_seconds", None), schedule)
         if hasattr(provider, "move_interval_seconds"):
-            provider.move_interval_seconds = (
+            provider.move_interval_seconds = float(
                 self.cadence_periods * int(schedule.period_ticks)
                 / int(schedule.clock.tick_den))
+        if (hasattr(provider, "uneven_cadence_seconds")
+                and isinstance(self.cadence_periods, Fraction)):
+            provider.uneven_cadence_seconds = float(config.cadence_seconds)
         #: The [relocation.containment] leg: the mover's parent slides to
         #: keep the mover contained, with the mover EARTH-FIXED under the
         #: slide.  The route wires the parent's own initializer/preparer
@@ -317,18 +421,31 @@ class RelocationRunner:
         self.track_cadence_periods = (
             None if track_writer is None
             else self._track_periods(track_writer, config, schedule))
+        if track_writer is not None:
+            interval = track_writer.stream.config.interval_seconds
+            if (interval is not None and hasattr(track_writer.stream, "uneven_interval")
+                    and any(isinstance(_cadence_periods(seconds, schedule), Fraction)
+                            for seconds in (interval, getattr(
+                                config, "cadence_seconds", None)))):
+                track_writer.stream.uneven_interval = True
         #: The ``reach_speed_m_s`` bound on the tracked mover
         #: (:class:`gpuwm.core.nest_reach.ReachClamp`), or None for a
         #: scripted itinerary.  The statics corridor is sized to it, so
         #: it is enforced here on every route, like max_move_parent_cells.
         self.reach_clamp = reach_clamp
         self.receipts: list[dict] = []
+        self._receipts_file = _GrowingReceipts()
         self.moves_executed = 0
         self.track_records = 0
         self._segment = None
+        #: Whether this runner's second stage read the refine grid's own
+        #: rotation window at this boundary, and whether other followers may
+        #: read it at the same one (the collection resets it after them all).
+        self._refine_window_read = False
+        self.shares_refine_grid = False
 
     @staticmethod
-    def _track_periods(track_writer, config, schedule) -> int:
+    def _track_periods(track_writer, config, schedule):
         """The opportunity rhythm the track file needs.
 
         The writer then decides for itself whether it wants this
@@ -539,12 +656,15 @@ class RelocationRunner:
         if self.receipts_path is not None:
             # A re-armed slot's runner is a fresh one on the same path: the
             # earlier lives' rows (prior_receipts, handed on by the
-            # collection) stay in the file ahead of this life's.
-            _atomic_json(self.receipts_path, {
+            # collection) stay in the file ahead of this life's.  So do the
+            # rows of this run's earlier part when it goes on in its folder.
+            if not hasattr(self, "prior_receipts"):
+                self.prior_receipts = _rows_before(self.receipts_path, entry.get("elapsed_seconds"))
+            self._receipts_file.write(self.receipts_path, {
                 "contract": RELOCATION_RUNNER_CONTRACT,
                 "config": self.config.receipt(),
                 "receipts": [*getattr(self, "prior_receipts", ()), *self.receipts],
-            })
+            }, whole=unique)
         return entry
 
     # -- the shift policy -------------------------------------------------
@@ -616,9 +736,17 @@ class RelocationRunner:
                 return False
             return True
 
-        edge_clamped = False
+        edge_clamped = (di, dj) != (0, 0) and not admissible(di, dj)
+        if edge_clamped:
+            # Each axis stops at its own edge.  Shrunk in turn, a nest held
+            # at the eastern edge lost its move to the north as well: (5, 4)
+            # with no room to the east became (0, 1), and the nest fell
+            # behind a storm that ran along the edge.
+            while di and not admissible(di, 0):
+                di -= 1 if di > 0 else -1
+            while dj and not admissible(0, dj):
+                dj -= 1 if dj > 0 else -1
         while (di, dj) != (0, 0) and not admissible(di, dj):
-            edge_clamped = True
             if abs(di) >= abs(dj) and di != 0:
                 di -= 1 if di > 0 else -1
             elif dj != 0:
@@ -636,6 +764,8 @@ class RelocationRunner:
         adaptive run to its nominal step. Scripted moves still name exact
         instants, independent of whether a cadence was supplied.
         """
+        if self._nest_ended(clocks):
+            return None
         now = next(iter(clocks.values())).ticks
         tick_den = self.tick_den
         cadence = getattr(self.config, "cadence_seconds", None)
@@ -647,13 +777,50 @@ class RelocationRunner:
         due = []
         for seconds in intervals:
             if seconds is not None:
-                interval = int(Fraction(str(seconds)) * tick_den)
+                interval = math.ceil(Fraction(str(seconds)) * tick_den)
                 due.append((now // interval + 1) * interval)
         for move in getattr(self.config, "moves", ()):
-            instant = int(Fraction(str(move.at_seconds)) * tick_den)
+            instant = math.ceil(Fraction(str(move.at_seconds)) * tick_den)
             if instant > now:
                 due.append(instant)
         return min(due) if due else None
+
+    def _cadences(self):
+        """``(periods, seconds)`` of the mover, the containment leg and the track; ``seconds`` None where absent."""
+        cadence = getattr(self.config, "cadence_seconds", None)
+        yield self.cadence_periods, cadence
+        if self.containment_cadence_periods is not None:
+            yield self.containment_cadence_periods, self.containment.cadence_seconds or cadence
+        if self.track_cadence_periods is not None:
+            yield self.track_cadence_periods, self._track_seconds(cadence)
+
+    def _track_seconds(self, cadence):
+        return getattr(self.track_writer.stream.config, "interval_seconds", None) or cadence
+
+    @staticmethod
+    def _on_cadence(ticks, period_ticks, periods, seconds, adaptive=False) -> bool:
+        """An absent cadence is every boundary, however long the adaptive clock made the period before it.
+
+        A cadence that is not a whole number of periods (300 s at an 18 s step) rings on the first
+        period at or after each multiple, as the history alarm does (gpuwm.core.clock).  An adaptive
+        clock ends a step on the multiple itself (:meth:`next_deadline_ticks`).
+
+        THE BREAKAGE THIS PREVENTS (use_adaptive_time_step, no cadence_seconds): the boundary was compared with the
+        configured step, which a growing step meets only by chance, so the storm was looked for at output times alone.
+        """
+        if seconds is None and periods == 1:
+            return True
+        interval = period_ticks * periods
+        if not isinstance(periods, Fraction):
+            return ticks % interval == 0
+        if adaptive:
+            return ticks % math.ceil(interval) == 0
+        return ticks % interval < period_ticks
+
+    def _nest_ended(self, clocks) -> bool:
+        """A nest past its ``end_time`` is stepped no more, and is not moved either."""
+        clock = clocks.get(int(self.config.grid_id))
+        return clock is not None and clock.spec.ended(clock.ticks)
 
     def is_due(self, model, clocks) -> bool:
         """Whether THIS boundary is a cadence opportunity.
@@ -669,15 +836,10 @@ class RelocationRunner:
         root_clock = clocks[model.root.cfg.grid_id]
         ticks = int(root_clock.ticks)
         period_ticks = int(model.schedule.period_ticks)
-        due = ticks != 0 and ticks % (
-            period_ticks * self.cadence_periods) == 0
-        if self.containment_cadence_periods is not None:
-            due = due or (ticks != 0 and ticks % (
-                period_ticks * self.containment_cadence_periods) == 0)
-        if self.track_cadence_periods is not None:
-            due = due or (ticks != 0 and ticks % (
-                period_ticks * self.track_cadence_periods) == 0)
-        return due
+        adaptive = _clock_adapts(model)
+        return ticks != 0 and not self._nest_ended(clocks) and any(
+            self._on_cadence(ticks, period_ticks, periods, seconds, adaptive)
+            for periods, seconds in self._cadences())
 
     # -- the containment leg ----------------------------------------------
 
@@ -721,6 +883,18 @@ class RelocationRunner:
         self.containment_initializer = initializer
         self.containment_preparer = on_child_built
         self.containment_static_provenance = static_provenance
+
+    def attach_writers(self, writers) -> None:
+        """Hand the run's writers to every preparer this runner rebuilds with.
+
+        Named breakage: a preparer without them leaves its domain's files on
+        the latitudes and longitudes of the ground it has left.
+        """
+        for preparer in (self.on_child_built, self.reground_descendant,
+                         self.containment_preparer):
+            attach = getattr(preparer, "attach_writers", None)
+            if callable(attach):
+                attach(writers)
 
     def _reground_releasing(self, before_rebuild):
         """Drop executor references before the route rebuilds a descendant."""
@@ -934,6 +1108,7 @@ class RelocationRunner:
             reground_descendant=self._reground_releasing(before_rebuild),
             earth_fixed_descendants=frozenset(
                 {int(self.config.grid_id)}),
+            echo_watchers=self._echo_watchers(model),
             on_before_release=(
                 None if before_rebuild is None
                 else (lambda: before_rebuild(int(cont.grid_id)))),
@@ -1037,6 +1212,16 @@ class RelocationRunner:
         try:
             node = model.node(int(self.config.grid_id))
             if not bool(getattr(node, "_started", True)):
+                return None
+            parked = getattr(self.provider, "_parked", None)
+            if (parked and float(parked["t"]) < float(elapsed)
+                    and getattr(writer, "termination", True) is None):
+                # Resumed after the storm's track ended: the checkpoint
+                # carries the end, and this leg's file must not go on with
+                # whatever low is in the box now.
+                writer.termination = {"status": "ended",
+                                      "reason": str(parked["reason"]),
+                                      "t": float(parked["t"])}
                 return None
             fix = getattr(self.provider, "last_fix", None)
             stale = fix is None or float(
@@ -1160,6 +1345,39 @@ class RelocationRunner:
                 "provider carries no cooldown anchor")
         return applied
 
+    def _echo_watchers(self, model) -> frozenset:
+        """The live followers that read their parent's rotation or echo plane,
+        and, as ``("inside", grid id)``, the grids on which a nest still to be
+        born looks for its echo."""
+        from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
+
+        owner = getattr(model, "_relocation_runner", None)
+        runners = (self, *(owner.runners.values() if isinstance(
+            owner, RelocationRunnerCollection) else ()))
+        declared = getattr(model, "_declared_experiment", None)
+        return frozenset(
+            int(runner.config.grid_id) for runner in runners
+            if getattr(getattr(runner.config, "follow", None), "field", None)
+            in STASH_BACKED_FIELDS) | frozenset(
+            ("inside", int(dc.parent_id))
+            for dc in getattr(declared, "domains", ())
+            if getattr(getattr(dc, "spawn", None), "trigger", None)
+            == "reflectivity")
+
+    def reset_refine_window(self, model) -> None:
+        """Empty the refine grid's rotation window once it has been read.
+
+        The second stage reads ``uh_follow_window`` on ``refine_grid_id``,
+        and only the parent's window was reset: the refine grid's held the
+        most since the start of the run, so the nest was centred on the whole
+        swath the storm had left behind and stayed back from the storm.
+        """
+        if not self._refine_window_read:
+            return
+        self._refine_window_read = False
+        gid = int(self.config.follow.refine_grid_id)
+        reset_tracker_window(model.node(gid).state, UH_FOLLOW_WINDOW_SLOT)
+
     def _reconstruction_args(self, node, initializer, preparer):
         factory = getattr(self, "streamed_reconstruction_factory", None)
         if callable(factory) and getattr(node.state, "_streamed_domain", None) is not None:
@@ -1195,6 +1413,7 @@ class RelocationRunner:
 
         from gpuwm.core.nest_relocation import relocate_child
         from gpuwm.core.state import refresh_model_time
+        from gpuwm.static.run_corridor import put_back
 
         grid_id = int(node.cfg.grid_id)
         was = (int(node.cfg.i_parent_start), int(node.cfg.j_parent_start))
@@ -1253,20 +1472,21 @@ class RelocationRunner:
                 and self.containment_initializer is not None):
             initializer = self.containment_initializer
         reconstruction_args = self._reconstruction_args(node, initializer, preparer)
-        receipt = relocate_child(
-            node,
-            i_parent_start=want[0], j_parent_start=want[1],
-            segment=self._segment, bounds=bounds,
-            initializer=initializer,
-            static_provenance=self.static_provenance,
-            on_child_built=preparer,
-            scratch_arena=getattr(model, "_scratch_arena", None),
-            dycore_state_workspace=getattr(
-                model, "_dycore_state_workspace", None),
-            staging=self.staging,
-            reground_descendant=self.reground_descendant,
-            restoring_checkpoint=True,
-            **reconstruction_args)
+        with put_back(model):
+            receipt = relocate_child(
+                node,
+                i_parent_start=want[0], j_parent_start=want[1],
+                segment=self._segment, bounds=bounds,
+                initializer=initializer,
+                static_provenance=self.static_provenance,
+                on_child_built=preparer,
+                scratch_arena=getattr(model, "_scratch_arena", None),
+                dycore_state_workspace=getattr(
+                    model, "_dycore_state_workspace", None),
+                staging=self.staging,
+                reground_descendant=self.reground_descendant,
+                restoring_checkpoint=True,
+                **reconstruction_args)
         self._segment = receipt["segment_state"]
         refresh_model_time(node.state, node.clock)
         after_move = getattr(preparer, "after_move", None)
@@ -1296,11 +1516,19 @@ class RelocationRunner:
         to the complete move timer, while the remap timer ends before
         the moved child's check.
         """
+        if self._nest_ended(clocks):
+            return None
         root_clock = clocks[model.root.cfg.grid_id]
         ticks = int(root_clock.ticks)
         period_ticks = int(model.schedule.period_ticks)
-        mover_due = ticks != 0 and ticks % (
-            period_ticks * self.cadence_periods) == 0
+        cadence = getattr(self.config, "cadence_seconds", None)
+        adaptive = _clock_adapts(model)
+        if hasattr(self.provider, "window_seconds"):
+            # One tick with an adaptive clock: a step ends on the row's time.
+            self.provider.window_seconds = (
+                1 if adaptive else period_ticks) / self.tick_den
+        mover_due = ticks != 0 and self._on_cadence(
+            ticks, period_ticks, self.cadence_periods, cadence, adaptive)
         if mover_due:
             # A nest SPAWNED at this boundary was just centred on its storm
             # by its trigger and has not stepped: it waits for its next
@@ -1314,8 +1542,9 @@ class RelocationRunner:
         containment_due = (
             self.containment_cadence_periods is not None
             and ticks != 0
-            and ticks % (period_ticks
-                         * self.containment_cadence_periods) == 0)
+            and self._on_cadence(
+                ticks, period_ticks, self.containment_cadence_periods,
+                self.containment.cadence_seconds or cadence, adaptive))
         # THE TRACK EMITS AT t = 0, and the mover and the containment leg
         # do not.  A track's first row is the run's own initial
         # position, and a track that starts one cadence in has silently
@@ -1331,7 +1560,9 @@ class RelocationRunner:
         track_due = (
             self.track_cadence_periods is not None
             and (ticks == 0
-                 or ticks % (period_ticks * self.track_cadence_periods) == 0))
+                 or self._on_cadence(
+                     ticks, period_ticks, self.track_cadence_periods,
+                     self._track_seconds(cadence), adaptive)))
         if not mover_due and not containment_due and not track_due:
             return None
         opportunity_started = time.perf_counter()
@@ -1394,6 +1625,11 @@ class RelocationRunner:
         # scripted move list) and of a state with no window allocated.
         follow_slot = getattr(self.provider, "uh_slot", UH_FOLLOW_WINDOW_SLOT)
         reset_tracker_window(node.parent.state, follow_slot)
+        if (refinement is not None
+                and getattr(self.config.follow, "field", None) == "uh"):
+            self._refine_window_read = True
+            if not self.shares_refine_grid:
+                self.reset_refine_window(model)
         if track_due:
             # The FREE case: the provider just located the storm, so the
             # writer renders the fix that consultation produced rather
@@ -1453,6 +1689,7 @@ class RelocationRunner:
                 model, "_dycore_state_workspace", None),
             staging=self.staging,
             reground_descendant=self._reground_releasing(before_rebuild),
+            echo_watchers=self._echo_watchers(model),
             on_before_release=(
                 None if before_rebuild is None
                 else (lambda: before_rebuild(grid_id))),
@@ -1582,6 +1819,8 @@ class RelocationRunner:
             "segment_id": receipt["segment"]["segment_id"],
             "generation": receipt["segment"]["generation"],
             "record_sha256": record_sha,
+            # How the state digests in that record were taken, when not as in 3.1.4.
+            **{key: receipt[key] for key in ("state_digest_method",) if key in receipt},
             "experiment_fingerprint": {
                 "before": fingerprint_before,
                 "after": model.experiment_fingerprint,
@@ -1606,7 +1845,15 @@ class RelocationRunner:
             # The bound every move was held to, as numbers, so a ledger
             # whose clamped_by names reach_speed_m_s says what it was.
             summary["reach"] = self.reach_clamp.receipt()
-        if self.track_writer is not None:
+        if (self.track_writer is not None
+                and getattr(model, "_leg_before_run_end", False)):
+            # THE BREAKAGE THIS PREVENTS: a run with a nest to be born is
+            # walked in legs (gpuwm.runtime.walk_spawn_legs), and the track
+            # file was closed at the end of the first; every later row was
+            # counted as a fault.  Only the run's last leg closes it.
+            summary["track"] = self.track_writer.receipt()
+            summary["track_records"] = int(self.track_records)
+        elif self.track_writer is not None:
             # Consultations happen before integration. Without this final
             # diagnostic, a completed forecast's ATCF/CSV ends one cadence
             # early even though its final history frame exists.
@@ -1690,11 +1937,15 @@ class RelocationRunnerCollection:
             if gid not in model.nodes_by_grid_id:
                 continue
             runner = self.runners[gid]
+            runner.shares_refine_grid = True
             row = runner.on_period_begin(
                 model, clocks, period=period, before_rebuild=before_rebuild,
                 after_rebuild=after_rebuild)
             if row is not None:
                 outcomes.append(row)
+        for gid in self.target_grid_ids:
+            if gid in model.nodes_by_grid_id:
+                self.runners[gid].reset_refine_window(model)
         return None if not outcomes else {"event": "batch", "outcomes": outcomes}
 
     def close_receipt(self, model):
@@ -1720,6 +1971,8 @@ class RelocationRunnerCollection:
         for gid in list(self.runners):
             if gid not in model.nodes_by_grid_id:
                 runner = self.runners.pop(gid, None)
+                if getattr(runner, "track_writer", None) is not None:
+                    runner.track_writer.close()
                 self.retired_receipts[gid] = [
                     *getattr(runner, "prior_receipts", ()), *runner.receipts]
 

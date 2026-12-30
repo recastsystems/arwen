@@ -163,7 +163,7 @@ def test_offline_a_cached_older_day_or_4km_file_is_still_used(tmp_path):
     observation, _ = lake_ice.acquire_observed_lake_ice(
         datetime(2025, 2, 20, 12), cache_root=tmp_path, opener=opener)
     assert observation is not None and observation.source.id == rows[1].id
-    assert len(calls) == 1
+    assert calls == []      # what the archive said a moment ago counts for an hour (gpuwm.start_files.REFUSAL_KEPT)
 
 
 def test_a_failed_acquisition_falls_back_loudly(monkeypatch, capsys):
@@ -435,3 +435,22 @@ def test_every_file_made_from_hrrr_or_rrfs_carries_the_lakes_own_skin():
     row, = (b for b in contract["bindings"] if b["wps"] == "LAKESKIN")
     assert (row["field"], row["units"], row["axis"], row["nearest"]) == ("skin_temperature", "K", "surface", True)
     assert set(row["compositions"]) == {name for name, source in contract["map_sources"].items() if source == "NCEP HRRR Model"}
+
+
+def test_the_files_own_lake_ice_is_known_on_a_grid_without_lakes():
+    """The nests of a lake-free outer grid keep ERA5's lake ice, as the in-process start and a grid with a lake do."""
+    from types import SimpleNamespace
+
+    files = SimpleNamespace(fields={"LAKE_ICE_DEPTH": np.zeros((2, 2)), "SKINTEMP": np.zeros((2, 2))})
+    land = np.array([[True, True], [False, True]])
+
+    def own(lake, *, policy="era5_class_coherent", source=files, receipt=None):
+        statics = SimpleNamespace(lake=np.array(lake), land=land, policy=policy)
+        return lake_ice.has_lake_model_ice(SimpleNamespace(water_temperature_receipt=receipt or {"policy": policy}),
+                                           statics=statics, source=lambda: source)
+
+    none, one = [[False, False], [False, False]], [[False, False], [True, False]]
+    assert own(none) and lake_ice.start_choice("auto", own=own(none)) == "wps"
+    assert own(one, receipt={"lake_ice_mapping": {}})
+    assert not own(one) and not own(none, policy="wrf_compat")
+    assert not own(none, source=SimpleNamespace(fields={"SKINTEMP": 0}))

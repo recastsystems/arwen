@@ -12,6 +12,7 @@ import json
 import numpy as np
 
 from gpuwm.io import npfiles
+from gpuwm.core.device_cache import cuda_cache
 
 #: ``gpuwm/data``-relative directory of the WRF-Chem Mie tables.  It ships in
 #: the gpuwm-data companion since 2.8.7 (gpuwm.data_assets.COMPANION_TREES):
@@ -53,7 +54,7 @@ def _read_tables():
         out[name]=raw.reshape(shape,order='F').astype(native) if shape else raw.astype(native)[0]
     return out
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _device_tables(device):
     import cupy as cp
     t=_read_tables()
@@ -248,12 +249,15 @@ def opt_out(tauaer,dz8w,*,ext=None,aod=None):
         (tauaer,dz8w,ext,aod,np.int32(nz),np.int32(ncol)))
     return {'EXTCOF55':ext,'AOD5502D':aod}
 
-def rrtmg_sw_bands(tauaer,waer,gaer,*,check_negative=True):
+def rrtmg_sw_bands(tauaer,waer,gaer,*,check_negative=True,over=None):
     """All levels; return tau/ssa/asm (nz,14,ny,nx). Defaults match WRF.
 
     Negative column tau is fatal in WRF. The default reads its device band
     mask and raises ValueError. An asynchronous adapter may use
     check_negative=False and check the returned negative_tau mask itself.
+
+    ``over``: the tau/ssa/asm of another aerosol, shaped as the result. It stays in the layers where the
+    chemistry has none, and the limit on the column's depth takes both, as in WRF.
     """
     from gpuwm.core.kernels import get_kernel
     import cupy as cp
@@ -262,10 +266,12 @@ def rrtmg_sw_bands(tauaer,waer,gaer,*,check_negative=True):
         if f.shape!=tauaer.shape or f.dtype!=cp.float32 or not f.flags.c_contiguous:
             raise ValueError('band fields must be contiguous float32 with equal shapes')
     _,nz,ny,nx=tauaer.shape;ncol=ny*nx;t=_device_tables(cp.cuda.Device().id)
-    out={name:cp.empty((nz,14,ny,nx),cp.float32) for name in ['tau','ssa','asm']}
+    out={name:cp.empty((nz,14,ny,nx),cp.float32) if over is None else cp.array(over[name],cp.float32,order='C')
+         for name in ['tau','ssa','asm']}
+    if any(value.shape!=(nz,14,ny,nx) for value in out.values()):raise ValueError('the other aerosol has another shape')
     out['negative_tau']=cp.empty((ny,nx),cp.int32)
     get_kernel('chem_optics','chem_optics_rrtmg_sw')(((ncol+31)//32,),(32,),
-        (tauaer,waer,gaer,t['bounds'],out['tau'],out['ssa'],out['asm'],out['negative_tau'],np.int32(nz),np.int32(ncol)))
+        (tauaer,waer,gaer,t['bounds'],out['tau'],out['ssa'],out['asm'],out['negative_tau'],np.int32(nz),np.int32(ncol),np.int32(over is not None)))
     if check_negative and np.any(out['negative_tau'].get()):
         raise ValueError('negative total optical depth in RRTMG SW conversion')
     return out

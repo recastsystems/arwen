@@ -66,3 +66,13 @@ def test_the_fractional_arm_still_writes_the_ice_column(ice):
     state = preprocess_ruc_soil(dict(fields), fractional_seaice=True, **kwargs)
     assert (state.soil_moisture[:, cells] == 1.0).all()
     assert float(state.soil_moisture.max()) <= 1.0
+
+
+def test_the_limit_of_one_has_the_words_of_the_numpy_statement():
+    from gpuwm.ingest import field_formula
+    for dtype in (np.float32, np.float64):
+        moisture = np.random.default_rng(5).uniform(-0.2, 1.4, (9, 40, 50)).astype(dtype)
+        moisture[0, 0, :6] = np.nan, np.inf, -np.inf, -0.0, 1.0, np.nextafter(dtype(1), dtype(2))
+        ours = field_formula.compute("minimum(moisture, 1.0)", moisture=moisture)
+        theirs = np.minimum(moisture, np.float32(1.0))
+        assert ours.dtype == theirs.dtype == dtype and ours.tobytes() == theirs.tobytes()

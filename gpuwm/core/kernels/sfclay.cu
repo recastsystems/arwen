@@ -305,10 +305,37 @@ __device__ __forceinline__ real sf_rev_table(real z, int which)
     return f0 + r * (f1 - f0);
 }
 
+// Real calls, for the reason sf_log is one: written into every call site,
+// each with its whole function three times, they made NVRTC take 37 to 57 s
+// for this unit (sm_120, NVRTC 12.9.86 and 13.4.92); as calls 4 to 7 s.
+// No word moves on sm_120, though a fast run joins multiply-adds: one
+// function to a call, so that each keeps the sums it had, and past the table
+// the stable pair, which ends in a product the caller's sum takes in, stays
+// in place.  On sm_89 the assembler joins other sums in the copies than in
+// the calls and last digits moved (RTX 4090, both compilers), so every chip
+// but the one the words were compared on keeps the copies.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+__device__ __noinline__ real sf_psim_stable_read(real z) { return sf_rev_table(z, 0); }
+__device__ __noinline__ real sf_psih_stable_read(real z) { return sf_rev_table(z, 1); }
+__device__ __noinline__ real sf_psim_unstable(real z) { return sf_rev_table(z, 2); }
+__device__ __noinline__ real sf_psih_unstable(real z) { return sf_rev_table(z, 3); }
+__device__ __forceinline__ bool sf_past_table(real z) { return (int)(z * 100.0f) + 1 >= 1000; }
+__device__ __forceinline__ real sf_psim_stable(real z)
+{
+    real y = fmaxf(z, 0.0f);
+    return sf_past_table(y) ? sf_psim_stable_full(y) : sf_psim_stable_read(z);
+}
+__device__ __forceinline__ real sf_psih_stable(real z)
+{
+    real y = fmaxf(z, 0.0f);
+    return sf_past_table(y) ? sf_psih_stable_full(y) : sf_psih_stable_read(z);
+}
+#else
 __device__ __forceinline__ real sf_psim_stable(real z) { return sf_rev_table(z, 0); }
 __device__ __forceinline__ real sf_psih_stable(real z) { return sf_rev_table(z, 1); }
 __device__ __forceinline__ real sf_psim_unstable(real z) { return sf_rev_table(z, 2); }
 __device__ __forceinline__ real sf_psih_unstable(real z) { return sf_rev_table(z, 3); }
+#endif
 
 __device__ __forceinline__ real sf_zolri_residual(real &zeta, real ri,
                                                    real z, real z0)

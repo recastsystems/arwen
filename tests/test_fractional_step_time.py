@@ -10,6 +10,7 @@ are the engine's own.
 from datetime import datetime
 from fractions import Fraction
 import inspect
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -62,7 +63,7 @@ def _admit(monkeypatch, tmp_path, elapsed):
     path.write_bytes(b"checkpoint")
     monkeypatch.setattr(restart, "read_restart_header",
                         lambda p: {"config": {}, "elapsed_seconds": elapsed})
-    monkeypatch.setattr(restart, "_require_config_match", lambda *a: None)
+    monkeypatch.setattr(restart, "_require_config_match", lambda *a, **_: None)
     return admit_child_checkpoint(path, SimpleNamespace(dt=1.2, grid_id=2),
                                   steps=1500, requested="latest")
 
@@ -90,7 +91,8 @@ def test_a_day_of_1_2_second_steps_goes_on_from_its_checkpoint():
 # -- the time a new checkpoint carries ---------------------------------------
 
 def _integrate(monkeypatch, tmp_path, *, dt, steps, tiled=False, start=0.0,
-               restart_interval_s=0.0, restart_path=None):
+               restart_interval_s=0.0, restart_path=None, exact_step=None,
+               **window):
     """The model times at which ``integrate_prepared_case`` enters its steps,
     over a stub step that adds ``dt`` as ``dycore.step`` does."""
     from test_restart import _fill_setup, _shim_driver_state
@@ -99,7 +101,8 @@ def _integrate(monkeypatch, tmp_path, *, dt, steps, tiled=False, start=0.0,
     cfg = RunConfig(
         nx=12, ny=12, nz=4, dx=3000.0, dy=3000.0, dt=dt, ztop=9000.0,
         run_seconds=float(Fraction(dt).limit_denominator(1000) * steps),
-        output_interval_s=float(Fraction(dt).limit_denominator(1000) * steps),
+        output_interval_s=window.pop("history_s", None) or float(
+            Fraction(dt).limit_denominator(1000) * steps),
         mp_physics=0, moist=True)
     state, driver = _shim_driver_state(cfg, monkeypatch)
     _fill_setup(state)
@@ -124,6 +127,8 @@ def _integrate(monkeypatch, tmp_path, *, dt, steps, tiled=False, start=0.0,
                 self.scalars["elapsed_seconds"] = float(seconds)
         stepper = Stepper()
 
+    # This stand-in has no card, stream or event, so nothing is staged.
+    monkeypatch.setenv("GPUWM_CHECKPOINT_PINNED", "0")
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
         ndarray=np.ndarray, asnumpy=np.asarray, asarray=np.asarray, max=np.max,
         cuda=SimpleNamespace(runtime=SimpleNamespace(
@@ -149,7 +154,7 @@ def _integrate(monkeypatch, tmp_path, *, dt, steps, tiled=False, start=0.0,
             state=state, initial_perturbation=None)),
         start_time=datetime(2011, 5, 24, 21), output_title="fixture", domain_id=1,
         restart_interval_s=restart_interval_s, restart_path=restart_path,
-        stepper=stepper)
+        stepper=stepper, exact_step=exact_step, **window)
     return entered
 
 
@@ -182,12 +187,64 @@ def test_the_one_domain_loop_writes_the_exact_time_and_goes_on_from_it(
     assert entered == [float(n * Fraction(6, 5)) for n in range(45, 60)]
 
 
+@pytest.mark.parametrize("tiled", [False, True])
+@pytest.mark.parametrize("exact", [
+    Fraction(1, 3), Fraction(6, 5), Fraction(5, 3), Fraction(20, 3),
+    Fraction(15, 2), Fraction(12)])
+def test_the_loaders_single_precision_step_runs_and_goes_on(
+        monkeypatch, tmp_path, exact, tiled):
+    """The loader's step is WRF's REAL, 6.6666665 s for ``time_step = 6`` and
+    2/3: the one-domain loop refused every such run after its preparation, and
+    its history window began one step off.  WRF adds the whole seconds and the
+    fraction in single precision, which leaves 5/3 s one last place off."""
+    rest = exact - int(exact)
+    step = float(np.float32(int(exact)) + np.float32(rest.numerator)
+                 / np.float32(rest.denominator))
+    steps = int(240 / exact)
+    whole, again = tmp_path / "whole", tmp_path / "again"
+    whole.mkdir()
+    again.mkdir()
+    entered = _integrate(
+        monkeypatch, whole, dt=step, steps=steps, exact_step=exact, tiled=tiled,
+        history_s=60.0, history_begin_s=60.0, history_end_s=180.0,
+        restart_interval_s=0.0 if tiled else 120.0)
+    assert entered == [float(n * exact) for n in range(steps)]
+    assert sorted(p.name[-8:] for p in whole.glob("wrfout_d01_*")) == [
+        "21_01_00", "21_02_00", "21_03_00"]
+    if tiled:
+        return
+    checkpoint, = whole.glob("gpuwmrst_d01_*_21_02_00.npz")
+    entered = _integrate(
+        monkeypatch, again, dt=step, steps=steps, exact_step=exact,
+        history_s=60.0, history_begin_s=60.0, history_end_s=180.0,
+        restart_path=checkpoint)
+    assert entered == [float(n * exact) for n in range(steps // 2, steps)]
+    assert [p.name[-8:] for p in again.glob("wrfout_d01_*")] == ["21_03_00"]
+
+
+def test_a_step_the_terrain_clock_divides_by_three_has_a_schedule():
+    """Steep ground cuts a one-domain run's step to a third, 20 s to 20/3 s:
+    the run then stopped with 'must be an integer multiple of dt'."""
+    from gpuwm.experiment import load_experiment
+    from gpuwm.terrain_clock import retime_experiment
+
+    exp = load_experiment(Path(__file__).parents[1] / "configs/era5_demo.toml")
+    for division, exact in ((9, Fraction(20, 3)), (25, Fraction(12, 5))):
+        cut, _plan = retime_experiment(exp, {1: division}, {})
+        run = cut.root.run
+        assert cut.dt_exact(1) == exact and Fraction(run.dt) != exact
+        assert runtime.configured_run_schedule(
+            run, run_seconds=cut.run_seconds,
+            output_interval_s=cut.root.history_interval_s,
+            exact_step=cut.dt_exact(1)) == (7200 / exact, 3600 / exact)
+
+
 def test_the_child_loop_takes_its_time_from_its_clock():
     """The child's loop needs a card, so its wiring is read, as in
     test_child_nonfinite_capsule: the exact time follows the clock's step and
     comes before anything that writes it."""
     source = inspect.getsource(offline_child_run._run)
-    loop = source[source.index("for step_index in range(first_step, steps + 1):"):]
+    loop = source[source.index("for step_index in range(first_step, steps + 1) if live is None"):]
     exact = loop.index("set_model_seconds(child, clock.elapsed_seconds, stepper)")
     assert loop.index("clock.advance()") < exact
     assert exact < loop.index("strips.capture(step_index")

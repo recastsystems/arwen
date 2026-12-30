@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import zipfile
 
@@ -189,3 +190,57 @@ def test_a_pickle_of_arrays_is_the_same_file_and_comes_back(tmp_path):
         stream.write(plain[:-1000])
     with npfiles.Slabs(tmp_path / "cut.pkl") as stream, pytest.raises((EOFError, pickle.UnpicklingError)):
         pickle.load(stream)
+
+
+def test_the_running_sha256_is_hashlibs_whatever_the_pieces(monkeypatch):
+    import hashlib
+    words = np.random.default_rng(3).normal(size=(70, 211, 53)).astype(np.float32)
+    pieces = [b"name", words, b"", np.arange(9), words[3], np.empty(0, np.float32), words[:, 0].copy(), b"x" * 70000, b"end"]
+    for gather in (64 << 20, 1):                # held until the end; counted as they come
+        monkeypatch.setattr(npfiles.Sha256, "GATHER", gather)
+        ours, theirs = npfiles.Sha256(), hashlib.sha256()
+        for piece in pieces:
+            data = piece if isinstance(piece, bytes) else memoryview(piece.reshape(-1).view(np.uint8))
+            ours.update(data)
+            theirs.update(data)
+            assert ours.digest() == theirs.digest()         # as it stands, and it is counted on
+        assert ours.hexdigest() == theirs.hexdigest()
+    assert npfiles.Sha256().hexdigest() == hashlib.sha256().hexdigest()
+
+
+@pytest.mark.parametrize("array", [
+    np.arange(90000, dtype=np.float32).reshape(300, 300), np.arange(90000, dtype=">f4").reshape(300, 300),
+    np.arange(90000.).reshape(300, 300)[:, ::2], np.asfortranarray(np.arange(90000.).reshape(300, 300)),
+    np.arange(200000) % 3 == 0, np.float64(3.5), np.arange(5, dtype=np.int16), np.empty((0, 4)), np.array(["a", "bcd"]),
+], ids=lambda array: f"{array.dtype}{array.shape}")
+def test_an_array_is_counted_as_its_words_in_c_order(array):
+    import hashlib
+    ours = npfiles.Sha256()
+    ours.update(b"head;")
+    ours.update(np.asarray(array))
+    assert ours.hexdigest() == hashlib.sha256(b"head;" + np.asarray(array).tobytes(order="C")).hexdigest()
+
+
+def test_an_open_file_is_hashed_from_where_it_stands_to_its_end(tmp_path, monkeypatch):
+    data = np.random.default_rng(4).bytes(9_000_001)
+    path = tmp_path / "file"
+    path.write_bytes(data)
+    calls = []
+    for stretch in (128 << 20, 1 << 20, 3_000_000, len(data)):
+        monkeypatch.setattr(npfiles, "_STRETCH", stretch)
+        with path.open("rb") as stream:
+            assert stream.read(5) == data[:5]
+            got = npfiles.sha256_stream(stream, lambda: calls.append(stream.closed))
+            assert got == (len(data) - 5, hashlib.sha256(data[5:]).hexdigest())
+            assert stream.read() == b"" and stream.tell() == len(data)
+            stream.seek(0)
+            assert npfiles.sha256_stream(stream) == (len(data), hashlib.sha256(data).hexdigest())
+    assert len(calls) == 2 + 10 + 4 + 2 and not any(calls)      # before, after, and between the stretches
+
+    def stop():
+        raise InterruptedError("cancelled")
+    with path.open("rb") as stream, pytest.raises(InterruptedError):
+        npfiles.sha256_stream(stream, stop)
+    (tmp_path / "empty").touch()
+    with (tmp_path / "empty").open("rb") as stream:
+        assert npfiles.sha256_stream(stream) == (0, hashlib.sha256(b"").hexdigest())

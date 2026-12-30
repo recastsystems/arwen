@@ -120,8 +120,27 @@ def _free_pools() -> int:
             cp.fft.config.get_plan_cache().clear()
             pool.free_all_blocks()
             freed += held - int(pool.total_bytes())
-    cp.get_default_pinned_memory_pool().free_all_blocks()
+    from gpuwm.core.optional_pinned import free_idle
+    free_idle(cp)
     return freed
+
+
+def free_between_runs() -> int:
+    """Free the card for the next forecast of the same command; the bytes that went.
+
+    THE BREAKAGE THIS PREVENTS: a following child is priced anew for every
+    segment, and the pool of the segment before still held its 7.7 GB of a
+    16 GB card: the plan said tiles where the child fits whole, and a child
+    whose tiles need more than the rest was refused at its first move.
+    Arrays still in use stay where they are: only unused pool memory goes.
+    """
+    try:
+        gc.collect()
+        return _free_pools()
+    except Exception as problem:  # noqa: BLE001 - the next forecast measures what there is
+        print(f"warning: the last segment's card memory was not freed ({type(problem).__name__}: {problem})",
+              file=sys.stderr, flush=True)
+        return 0
 
 
 def _tell_queue() -> bool:
@@ -192,4 +211,4 @@ def give_back(*, error: BaseException | None = None, declare: bool = True) -> di
     return result
 
 
-__all__ = ["ACK_SECONDS", "CPU_ONLY", "PREFIX", "PREFIX_ENV", "drop_arrays", "give_back"]
+__all__ = ["ACK_SECONDS", "CPU_ONLY", "PREFIX", "PREFIX_ENV", "drop_arrays", "free_between_runs", "give_back"]

@@ -130,7 +130,7 @@ def wrfinput_ruc_mosaic_inputs(restored, cfg):
     missing = set(selected) - fields.keys()
     if missing:
         from gpuwm import netcdf_bridge
-        from gpuwm.ingest.wrfinput import _read_numeric
+        from gpuwm.ingest.wrfinput import _read_numeric, rows_held
         with netcdf_bridge.open_dataset(restored.path) as dataset:
             for name in selected:
                 if name not in missing:
@@ -147,5 +147,5 @@ def wrfinput_ruc_mosaic_inputs(restored, cfg):
                     raise ValueError(
                         f"{name} axes {dimensions} != {expected[0]}; RUC "
                         "fractions would be assigned to different columns")
-                fields[name] = _read_numeric(variable)
+                fields[name] = rows_held(restored, _read_numeric(variable))
     return ruc_mosaic_physics_inputs(cfg, fields, processed=True)

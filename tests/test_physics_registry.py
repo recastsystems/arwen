@@ -1408,29 +1408,39 @@ def test_registry_advertises_every_mixed_edge_accurately():
     }
     # WSM5 (mp 4) and WSM6R (mp 106) joined in 3.0.10 as mass-only edges,
     # Thompson graupel-hail (38) and TEMPO in 3.1.2 with their graupel
-    # closure: 16 ported schemes give 240 ordered rows.
-    assert len(rules) == len(pairs) == 240
+    # closure: 16 ported schemes gave 240 ordered rows.
+    # With wsm3-mp3, wdm5-mp14, wdm7-mp26, udm-mp27, ferrier-aligo-mp5,
+    # ferrier-aligo-advect-mp15, etanew-mp95, p3-mp51, p3-mp52, p3-mp53: 650.
+    # ferrier-aligo-advect-mp15, etanew-mp95: 506.
+    assert len(rules) == len(pairs) == 650
     others = ("kessler-mp1", "wsm6-mp6", "thompson-mp8", "morrison-mp10",
               "nssl2-mp18", "milbrandt2mom-mp9", "wdm6-mp16",
               "thompson-aerosol-mp28", "lin-mp2", "wsm7-mp24", "sbu-ylin-mp13",
-              "wsm5-mp4", "wsm6r-mp106", "thompson-graupel-hail-mp38", "tempo")
+              "wsm5-mp4", "wsm6r-mp106", "thompson-graupel-hail-mp38", "tempo",
+              "wsm3-mp3", "wdm5-mp14", "wdm7-mp26", "udm-mp27",
+              "ferrier-aligo-mp5", "ferrier-aligo-advect-mp15", "etanew-mp95",
+              "p3-mp51", "p3-mp52", "p3-mp53")
     p3_pairs = {pair for pair in pairs if "p3-mp50" in pair}
     assert p3_pairs == {
         *((other, "p3-mp50") for other in others),
         *(("p3-mp50", other) for other in others),
     }
     my2_pairs = {pair for pair in pairs if "milbrandt2mom-mp9" in pair}
-    assert len(my2_pairs) == 30
-    for option_id in ("wdm6-mp16", "thompson-aerosol-mp28", "lin-mp2", "wsm7-mp24", "sbu-ylin-mp13",
-                      "wsm5-mp4", "wsm6r-mp106", "thompson-graupel-hail-mp38", "tempo"):
-        assert len({pair for pair in pairs if option_id in pair}) == 30
+    assert len(my2_pairs) == 50
+    for option_id in ("wdm6-mp16", "thompson-aerosol-mp28", "lin-mp2",
+                      "wsm7-mp24", "sbu-ylin-mp13", "wsm5-mp4", "wsm6r-mp106",
+                      "thompson-graupel-hail-mp38", "tempo", "wsm3-mp3",
+                      "wdm5-mp14", "wdm7-mp26", "udm-mp27",
+                      "ferrier-aligo-mp5", "ferrier-aligo-advect-mp15",
+                      "etanew-mp95", "p3-mp51", "p3-mp52", "p3-mp53"):
+        assert len({pair for pair in pairs if option_id in pair}) == 50
     ratified = [rule for rule in rules if rule["status"] == "ratified"]
     assert [(rule["parent_option_id"], rule["child_option_id"])
             for rule in ratified] == [("thompson-mp8", "nssl2-mp18")]
     experimental = [
         rule for rule in rules if rule["status"] == "experimental"
     ]
-    assert len(experimental) == 239
+    assert len(experimental) == 649
     assert {
         rule["maturity"] for rule in experimental
     } == {"experimental-runtime"}

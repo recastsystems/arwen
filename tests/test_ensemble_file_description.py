@@ -7,6 +7,7 @@ a line upside down on a map; limits that were gone from one hour to the next wit
 from __future__ import annotations
 
 import json
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -87,7 +88,7 @@ def test_the_projection_is_the_members_own():
     assert output.domain_map_attributes(None, None) == {}
     # Every domain's own, for the files that are open and those still to come; a model without domains names none.
     spool = SimpleNamespace(map_attributes={})
-    collector = SimpleNamespace(spools={("d01", 0): spool})
+    collector = SimpleNamespace(spools={("d01", 0): spool}, _lock=threading.RLock())
     node = SimpleNamespace(cfg=SimpleNamespace(grid_id=1, run=run), grid=grid)
     take = output.HeadlineDiagnosticCollector._take_map_attributes
     take(collector, SimpleNamespace(walk_parent_first=lambda: [node]))
@@ -119,3 +120,87 @@ def test_the_file_opens_with_its_coordinates_in_xarray(tmp_path):
     with xarray.open_dataset(path, engine="netcdf4") as data:
         assert {"XLAT", "XLONG"} <= set(data["qpf_3h_mean"].coords)
         assert data["qpf_3h_mean"].attrs["long_name"].startswith("ensemble mean: 3 h precipitation")
+
+
+def _lambert(nx, ny):
+    from gpuwm.static.projection import projection_class
+    return projection_class("lambert")(ref_lat=35.0, ref_lon=-98.0, truelat1=30.0, truelat2=60.0, stand_lon=-97.5,
+                                       dx=3000.0, dy=3000.0, e_we=nx + 1, e_sn=ny + 1)
+
+
+def _model():
+    grid = SimpleNamespace(wrf_map_proj=1, map_proj_char="Lambert Conformal", truelat1=30.0, truelat2=60.0, stand_lon=-97.5,
+                           ref_lat=34.0, moad_cen_lat=35.0)
+    node = SimpleNamespace(cfg=SimpleNamespace(grid_id=1, run=SimpleNamespace(dx=3000.0, dy=3000.0)), grid=grid)
+    return SimpleNamespace(walk_parent_first=lambda: iter((node,)))
+
+
+def test_the_projection_reads_as_in_the_members_wrfout():
+    from datetime import datetime
+    from gpuwm.io.wrfout import wrf_global_attrs
+    grid = _lambert(12, 10)
+    said = output.domain_map_attributes(grid, SimpleNamespace(dx=3000.0, dy=3000.0))
+    assert said == LAMBERT
+    wrfout = wrf_global_attrs(grid, datetime(2026, 12, 22, 21))
+    assert {name: wrfout[name] for name in said if name not in ("DX", "DY")} == {
+        name: value for name, value in said.items() if name not in ("DX", "DY")}
+
+
+@needs_writer
+def test_the_file_gives_its_forecast_hour(tmp_path):
+    assert float(written(tmp_path / "a.nc", frame(), totals_since="2026-12-22_21:00:00")[None]["forecast_hour"]) == 3.0
+    assert float(written(tmp_path / "b.nc", frame(), totals_since="2026-12-22_23:45:00")[None]["forecast_hour"]) == 0.25
+    # No start named, no hour; nor one before the start.
+    assert "forecast_hour" not in written(tmp_path / "c.nc", frame())[None]
+    assert "forecast_hour" not in written(tmp_path / "d.nc", frame(), totals_since="2026-12-24_00:00:00")[None]
+
+
+def test_a_run_and_its_restart_give_every_combined_file_the_projection(tmp_path, monkeypatch):
+    from test_ensemble_collector_resume_async import _ensemble, _hours
+    owner = _ensemble(tmp_path, monkeypatch)
+    owner.observe_initial_state(model=_model())
+    _hours(owner, range(2))
+    assert [made.map_attributes for made in owner.spools.values()] == [LAMBERT]
+    owner.save_resume()
+    # The hours filed before the stop are drawn at the restart, before a member's model is seen again.
+    resumed = _ensemble(tmp_path, monkeypatch, resume=True)
+    assert [made.map_attributes for made in resumed.spools.values()] == [LAMBERT]
+    # A record made before this change names none: the first member's model does.
+    record = tmp_path / ".ensemble-resume" / "collector.json"
+    document = json.loads(record.read_text())
+    for row in document["spools"]:
+        del row["map_attributes"]
+    record.write_text(json.dumps(document))
+    older = _ensemble(tmp_path, monkeypatch, resume=True)
+    assert [made.map_attributes for made in older.spools.values()] == [{}]
+    older.observe_initial_state(model=_model())
+    assert [made.map_attributes for made in older.spools.values()] == [LAMBERT]
+
+
+@needs_writer
+@pytest.mark.parametrize("isolated", [False, True], ids=["in the run", "in the product process"])
+def test_the_file_and_its_maps_are_made_with_the_projection(tmp_path, isolated):
+    """With the renderer of this source, else skipped: the maps are drawn on the projection the file names."""
+    from gpuwm.ensemble.batch_product_output import NativeDiagnosticSpool
+    from gpuwm.ensemble.product_consumer import DiagnosticProductConsumer
+    from gpuwm.netcdf_bridge import open_dataset
+    from test_roster_pool import _renderer
+    renderer = _renderer()
+    if renderer is None:
+        pytest.skip("needs the Rust renderer with the ensemble diagnostic reducer")
+    latitude, longitude = (np.asarray(plane, np.float32) for plane in _lambert(60, 50).latlon_mass())
+    y, x = np.mgrid[0:50, 0:60]
+    stack = np.stack([280 + 0.1 * (x + member * y) for member in range(3)]).astype(np.float32)
+    spool = NativeDiagnosticSpool(tmp_path, members=3, requests=(bp.FieldProducts("temperature2", "K", (283.0,)),),
+                                  latitude=latitude, longitude=longitude, renderer=renderer,
+                                  totals_since="2026-12-22_21:00:00", map_attributes=LAMBERT, export_coordinates=True)
+    spool.submit({"temperature2": stack}, member_ids=(0, 1, 2), valid_time=VALID, array_module=np)
+    if isolated:
+        row = spool.finish_in_subprocess(VALID, available_bytes=0, consumer=DiagnosticProductConsumer(np),
+                                         render_products=("mean",))
+    else:
+        row = spool.finish(VALID, available_bytes=0, render_products=("mean",))
+    with open_dataset(tmp_path / row["products"][0]) as data:
+        said = {name: getattr(data, name) for name in (*LAMBERT, "forecast_hour")}
+    assert said.pop("forecast_hour") == 3.0 and said == LAMBERT
+    assert row["maps"]

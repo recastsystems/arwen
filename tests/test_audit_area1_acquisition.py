@@ -1085,12 +1085,12 @@ def _no_transport(monkeypatch):
 
     import socket
 
-    from gpuwm import fetch_pool
+    from gpuwm import cf_archive_fetch, fetch_pool
 
     def contact(*_args, **_kwargs):
         raise _Contacted("transport reached")
 
-    for module in (fetch, fetch_routes, fetch_pool):
+    for module in (fetch, fetch_routes, fetch_pool, cf_archive_fetch):
         for name in ("urlopen", "paced_urlopen"):
             if hasattr(module, name):
                 monkeypatch.setattr(module, name, contact)

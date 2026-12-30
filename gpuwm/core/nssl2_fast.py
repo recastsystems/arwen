@@ -17,6 +17,95 @@ def enabled():
             and not numerics.is_strict() and not regional_speed._adjoint_attached())
 
 
+def diagnostic_ccn_enabled():
+    """Allow the diagnostic form only under the usual fast arithmetic contract."""
+    import os
+    from gpuwm.core import regional_speed
+    return (os.environ.get("GPUWM_NSSL2_DIAGNOSTIC_CCN", "1") == "1"
+            and enabled() and regional_speed._mode_now() == "fast"
+            and not regional_speed.wrf_exact_requested())
+
+
+def fall_height(nz):
+    """Keep prebuilt heights, then round to the eight-column warp boundary.
+
+    A four-column launch rounds this up to eight levels per warp.
+    """
+    if nz > 128:
+        return None
+    if nz > 80:
+        return 4 * ((nz + 3) // 4)
+    return 80 if nz > 64 else 52 if nz == 49 else 64
+
+
+def _fall_layout(height, width):
+    """Choose the physical block for a direct Registry launch."""
+    if height in (52, 64, 80):
+        if width not in (None, 8):
+            raise ValueError("Prebuilt Registry fallout requires eight columns")
+        return 8, height
+    if not 80 < height <= 128 or width not in (None, 4, 8):
+        raise ValueError("Deep fallout requires 4 or 8 columns and 81 to 128 levels")
+    # SM 12.0 has 48 warps. Above 96 levels only one eight-column
+    # block fits, while three four-column blocks fit through 128.
+    if width is None:
+        width = 8 if height <= 96 else 4
+    levels = 32 // width
+    return width, levels * ((height + levels - 1) // levels)
+
+
+def direct_fall(nz):
+    """The block height that may run on this device, or None.
+
+    All forms above 64 levels use the deep fallout compiler gate.
+    """
+    height = fall_height(nz)
+    if height is not None and height > 64:
+        from gpuwm.core.preflight import live_device_local_memory_profile
+        from gpuwm.core.storm_platform import audited_device
+        if not audited_device(live_device_local_memory_profile(), "LES_NSSL_80"):
+            return None
+    return height
+
+
+def first_fall(nz, arch=None):
+    """The block height of the fallout behind the ordinary gather (a first step, cumulus rates, another background CCN)
+    of a column above 64 levels, or None where the entries for 256 levels run.
+
+    Those keep whole columns on the stack, and the card sets it aside for every thread it can hold: 3.5 GB on an
+    RTX 5090 and 1.4 GB on an RTX 5070 Ti, from the first step to the end of the run. ``arch`` is the card's, where the
+    caller knows it.
+    """
+    if nz <= 64 or not enabled():
+        return None
+    if arch is None:
+        import cupy as cp
+        arch = cp.cuda.Device().compute_capability
+    if arch != "120":
+        return None
+    return direct_fall(nz)
+
+
+def falls_in_registers(nz, profile):
+    """Whether a column of ``nz`` levels never launches the entries for 256 levels on this card (see `first_fall`)."""
+    from gpuwm.core.storm_platform import checked
+    if nz <= 64 or fall_height(nz) is None or not enabled() or getattr(profile, "backend", None) != "cuda":
+        return False
+    platform = profile.compile_platform
+    return checked(platform, "LES_NSSL_80") and platform[0] == "120"
+
+
+def _without_serial_falls(source):
+    """The driver's unit without the serial solvers, which a deep block does not launch, for a shorter compile."""
+    import re
+    source, removed = re.subn(
+        r'extern "C" __global__ void nssl2_\w+_sediment_(?:cached_)?(?:64|256)\(.*?\n}',
+        "", source, flags=re.S)
+    if removed != 14:
+        raise RuntimeError("NSSL serial fallout entry points changed")
+    return source
+
+
 def _fall_tables(source):
     """Place the nine-point fall-speed tables in read-only device memory.
 
@@ -55,8 +144,26 @@ def _coalesced(source, reduction, width, height):
     """
     import re
 
+    if (width not in (4, 8) or height * width % 32
+            or (height not in (52, 64) and not 80 <= height <= 128)):
+        raise ValueError("NSSL fallout requires whole warps in one block")
     levels = 32 // width
     warps = height // levels
+    # Five fluxes have a zero top face at index nz. Place the warp
+    # maxima after the last face, with one independent slab per column.
+    stride = 384 + levels
+    if height >= 80:
+        if height == 80 and width != 8:
+            raise ValueError("80-level fallout requires eight columns")
+        faces = height + 1
+        for rank, multiplicity in enumerate((5, 5, 4, 2, 1, 5)):
+            before = f"shared_sediment + {rank * 65};"
+            if source.count(before) != multiplicity:
+                raise RuntimeError("NSSL shared flux layout changed")
+            source = source.replace(before, f"shared_sediment + {rank * faces};")
+        # An odd multiple keeps the columns in distinct shared banks.
+        groups = (5 * faces + warps + levels - 1) // levels
+        stride = (groups | 1) * levels
     group = sum(1 << bit for bit in range(0, 32, width))
     old = """    const int column = blockIdx.x;
     const int k = threadIdx.x;
@@ -75,19 +182,21 @@ def _coalesced(source, reduction, width, height):
         source = source.replace(before, after)
 
     replace_once("    __shared__ float storage[389];\n    return storage;",
-                 f"""    __shared__ float storage[{width}][{384 + levels}];
+                 f"""    __shared__ float storage[{width}][{stride}];
     return storage[threadIdx.x];""")
     replace_once("    const int col = blockIdx.x;\n    const int level = threadIdx.x;",
                  f"""    const int col = blockIdx.x * {width} + threadIdx.x;
     const int level = threadIdx.y;""")
     replace_once("__syncthreads_or(level < nz", "__syncthreads_or(col < ncol && level < nz")
     replace_once("if (!level) receipt[col]", "if (!level && col < ncol) receipt[col]")
+    # Limit live partial maxima in the deeper reductions.
+    unroll = " 4" if height > 80 else ""
     source = source.replace(reduction, f"""    const unsigned group = {hex(group)}u << threadIdx.x;
     const unsigned mx = __reduce_max_sync(group, __float_as_uint(maximum_courant_rate));
     if (threadIdx.y % {levels} == 0) rates[threadIdx.y / {levels}] = __uint_as_float(mx);
     __syncthreads();
     maximum_courant_rate = 0.0f;
-    #pragma unroll
+    #pragma unroll{unroll}
     for (int j = 0; j < {warps}; ++j)
         maximum_courant_rate = fmaxf(maximum_courant_rate, rates[j]);""")
 
@@ -131,8 +240,8 @@ def _coalesced(source, reduction, width, height):
     return source
 
 
-def _registry_fall(source, width, height):
-    """Supply each shallow fallout solver with its gathered input words.
+def _registry_fall(source, width, height, *, diagnostic=False):
+    """Supply each parallel fallout solver with its gathered input words.
 
     On a regular step with predicted CCN and no KF, gather consists solely
     of these copies and density products. Keep the seven Registry mass
@@ -190,12 +299,22 @@ def _registry_fall(source, width, height):
     # The unused row of levels in the last group checks the same bounds
     # as the original four-column dispatch. A seventh grid row handles
     # vapor and CCN linearly since those two fields have no fallout.
+    # The Registry supplies number per kg. Reuse the ordinary fixed-coefficient
+    # branch, including the subtraction before the density multiplication.
+    ccn = "nn[idx] * air_density[idx]"
+    if diagnostic:
+        begin = source.index("float ccn_number = predicted_ccn")
+        begin = source.index("#else", begin)
+        expression = source[begin + len("#else"):source.index("#endif", begin)].strip()
+        if not expression.startswith(": (") or not expression.endswith(" - qndrop[idx]) * rho;"):
+            raise RuntimeError("NSSL diagnostic CCN gather changed")
+        ccn = expression[1:-1].strip().replace("qndrop[idx]", "nc[idx]").replace("rho", "air_density[idx]")
     gather = f"""
     if (category == 6) {{
         const int idx = (blockIdx.x * {height} + threadIdx.y) * {width} + threadIdx.x;
         if (idx < n) {{
             state[idx] = qv[idx];
-            state[NSSL2_NN*n + idx] = nn[idx] * air_density[idx];
+            state[NSSL2_NN*n + idx] = {ccn};
         }}
         return;
     }}
@@ -228,7 +347,8 @@ def _registry_fall(source, width, height):
     }}
 
 """
-    return source[:start] + header + gather + dispatch + source[end:]
+    source = source[:start] + header + gather + dispatch + source[end:]
+    return _without_serial_falls(source) if height > 80 else source
 
 
 def _active_rates(source):
@@ -335,11 +455,15 @@ def _supersaturation_after_gs(gs, nucond):
         s.theta, pressure_pa[idx], exner[idx], fmaxf(s.qv, 0.0f));""")
 
 
-def _source(unit, width=1, height=64):
+def _source(unit, width=1, height=64, *, diagnostic=False):
     from gpuwm.core.kernels import module_source
 
+    if unit == "nssl2_storm":
+        from gpuwm.core import nssl2_storm
+        return nssl2_storm.source(diagnostic=diagnostic)
     if unit == "nssl2_registry_fall":
-        return _registry_fall(_source("nssl2_driver_support", width, height), width, height)
+        return _registry_fall(_source("nssl2_driver_support", width, height),
+                              width, height, diagnostic=diagnostic)
     if unit == "nssl2_gs_supersaturation":
         return _supersaturation_after_gs(
             _source("nssl2_fused_gs"), module_source("nssl2_nucond"))
@@ -348,7 +472,7 @@ def _source(unit, width=1, height=64):
     if unit == "nssl2_nucond_scatter":
         from gpuwm.core.kernels import module_source_int_defines
         source = module_source_int_defines("nssl2_nucond", (("NSSL2_GRAUPEL_INTERCEPT", 1),))
-        return _nucond_scatter_source(source, _source("nssl2_scatter_radii"))
+        return _nucond_scatter_source(source, _source("nssl2_scatter_radii"), diagnostic=diagnostic)
     if unit == "nssl2_scatter_radii":
         return _scatter_source(module_source("nssl2_driver_support"),
                                module_source("nssl2_diagnostics"))
@@ -400,35 +524,53 @@ def _source(unit, width=1, height=64):
 
 
 @cuda_cache(maxsize=None)
-def kernel(unit, function, height=64):
+def kernel(unit, function, height=64, *, windowed=False, fall_width=None):
+    """For Registry fallout above 80 levels, fall_width selects 4 or 8 columns."""
     import cupy as cp
 
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.core.kernels import MODULE_KEY_ROOT, _compile_observed, module_options
 
+    # The module key, CuPy cache and compilation receipt must distinguish
+    # diagnostic Registry access from the predicted form.
+    compiled_unit = unit
+    unit = unit.removesuffix("_diagnostic_ccn")
+    diagnostic = compiled_unit != unit
     width = 1
-    if (function == "nssl2_sediment_all_parallel_64"
-            and cp.cuda.Device().compute_capability == "120"):
+    first = unit == "nssl2_driver_support" and height > 64
+    if unit == "nssl2_registry_fall" or first:
+        width, height = _fall_layout(height, fall_width)
+    elif fall_width is not None:
+        raise ValueError("fall_width applies only to Registry fallout")
+    elif (function == "nssl2_sediment_all_parallel_64"
+          and cp.cuda.Device().compute_capability == "120"):
         width = 4
-    if unit == "nssl2_registry_fall":
-        width = 8
-    source = _source(unit, width, height)
+    source = _source(unit, width, height, diagnostic=diagnostic)
+    if first:
+        source = _without_serial_falls(source)
     base = {"nssl2_prepare_ice": "nssl2_prepare",
             "nssl2_gs_supersaturation": "nssl2_fused_gs",
             "nssl2_registry_fall": "nssl2_driver_support",
+            "nssl2_storm": "nssl2_nucond",
             "nssl2_nucond_scatter": "nssl2_nucond"}.get(unit, unit)
+    if windowed:
+        from gpuwm.core import nssl2_window
+        source = nssl2_window.source(source, function)
+        compiled_unit += "_window"
     options = module_options(base)
-    if unit == "nssl2_registry_fall":
-        # Three blocks at either height fit the SM 12.0 register file.
+    if unit == "nssl2_registry_fall" or first:
+        # Retain the register cap for both shallow and deep launches.
         options += ("--maxrregcount=40",)
     if base == "nssl2_fused_gs" and cp.cuda.Device().compute_capability == "120":
         # More resident warps outweigh a 264-byte frame on SM 12.0.
         # Do not limit the other kernels or change arithmetic options.
         options += ("--maxrregcount=96",)
     module = cp.RawModule(code=source, options=options)
-    key = f"{MODULE_KEY_ROOT}:{unit}_sparse"
+    key = f"{MODULE_KEY_ROOT}:{compiled_unit}_sparse"
     if height != 64:
         key += f"_k{height}"
+    if height > 80:
+        key += f"_w{width}"
     _compile_observed(module, key)
     record_module(key, source=source, options=options, module=module)
     launch = module.get_function(function)
@@ -470,7 +612,7 @@ def _scatter_source(driver, diagnostics):
             + scatter + "\n" + body + "\n}\n")
 
 
-def _nucond_scatter_source(nucond, scatter):
+def _nucond_scatter_source(nucond, scatter, *, diagnostic=False):
     """Append the same six-moment radius calculation to both NUCOND exits."""
     fields = ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qndrop", "qnr",
               "qni", "qns", "qng", "qnh", "qnn", "qvolg", "qvolh")
@@ -497,7 +639,7 @@ def _nucond_scatter_source(nucond, scatter):
     # Inactive dry cells return without writing warm workspace fields,
     # but still owe all sixteen exports and the three radii.
     stores = [f"    out_{name}[idx] = {name}[idx]" + (" / rho;" if i >= 7 else ";")
-              for i, name in enumerate(fields)]
+              for i, name in enumerate(fields) if not (diagnostic and name == "qnn")]
     emit = "    {\n" + radii + "\n    }\n" + "\n".join(stores)
     early = "        return;"
     if body.count(early) != 1 or body.count("return;") != 2:
@@ -520,7 +662,9 @@ class NucondScatter:
         self.done = False
 
     def launch(self, grid, block, args):
-        kernel("nssl2_nucond_scatter", "nssl2_nucond_default")(
+        # launch_nucond supplies predicted_ccn last for this fixed-coefficient ABI.
+        unit = "nssl2_nucond_scatter" if args[-1] else "nssl2_nucond_scatter_diagnostic_ccn"
+        kernel(unit, "nssl2_nucond_default")(
             grid, block, (*self.outputs, *args))
         self.done = True
 

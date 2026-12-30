@@ -42,11 +42,58 @@ FORTRAN_GFS_RECORDS = {
 }
 
 
+#: What tempo_init leaves in the records the GFS constants are worked out from (TEMPO v3.2.5, hail-aware off).
+#: The gamma functions are given as words; the places are those of the record, counted from 0.
+TEMPO_INPUTS = {
+    'rho_i': {0: 890.0}, 'xm0i': {0: 1e-12}, 'bm_i': {0: 3.0}, 'bm_g': {0: 3.0}, 'd0g': {0: 0.00035}, 'nrhg': {0: 9.0},
+    'rho_g': dict(enumerate((50.0, 100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 800.0))),
+    'av_r': {0: 4854.0}, 'av_s': {0: 40.0},
+    'crg': {7: float.fromhex('0x1.6800000000000p+9'), 8: float.fromhex('0x1.8000000000000p+2')},
+    'c_sqrd': {0: float.fromhex('0x1.3333333333333p-3')}, 'c_cube': {0: 0.5},
+    'sc3': {0: float.fromhex('0x1.b761ceaa92a93p-1')}, 'cgg': {9: 1.0},
+}
+
+
+def test_gfs_host_constants_give_the_fortran_words_without_a_table():
+    """The arithmetic of mp_tempo_init alone, on the records it reads: this part needs no table file."""
+    import numpy as np
+    from gpuwm.core import tempo_runtime as tr
+    whole = tr.blob_layout((tr.kernel_dir("v3.2.5") / "tempo_common.cuh").read_text())
+    layout = [(name, n) for name, n in whole if n < 1000]          # the parameters; the tables are far longer
+    offset, o = {}, 0
+    for name, n in layout:
+        offset[name] = (o, n)
+        o += n
+    given = np.zeros(o)
+    for name, words in TEMPO_INPUTS.items():
+        for place, value in words.items():
+            given[offset[name][0] + place] = value
+    gfs = tr.with_gfs_host_constants(given, layout)
+    for name, words in FORTRAN_GFS_RECORDS.items():
+        o, n = offset[name]
+        assert [float(x).hex() for x in gfs[o:o + n]] == words, name
+    written = {name for name, (o, n) in offset.items() if (gfs[o:o + n] != given[o:o + n]).any()}
+    same_in_both = {'lvap0', 'rv', 't0', 'rho_w', 'orv'}            # GFS and TEMPO agree on these
+    assert written == set(FORTRAN_GFS_RECORDS) | same_in_both
+
+
+def _tables_on_this_computer():
+    """TEMPO's table folder; a run fetches the 973 MB at its first use, a test asks no other computer."""
+    from gpuwm import tempo_assets
+    from gpuwm.table_assets import classify_assets
+    root = tempo_assets.tempo_table_root()
+    _valid, invalid, absent = classify_assets(root, tempo_assets.TEMPO_TABLE_ASSETS)
+    if absent:
+        pytest.skip("TEMPO's lookup tables are not on this computer (gpuwm fetch-tables --schemes tempo): "
+                    + ", ".join(asset.filename for asset in absent))
+    assert not invalid, invalid
+    return root
+
+
 def test_gfs_host_constant_records_match_the_fortran_dump():
     from gpuwm.core import tempo_runtime as tr
-    from gpuwm.tempo_assets import ensure_tempo_tables
     layout = tr.blob_layout((tr.kernel_dir("v3.2.5") / "tempo_common.cuh").read_text())
-    root = ensure_tempo_tables()
+    root = _tables_on_this_computer()
     plain = tr.build_blob(root, hailaware=False, version="v3.2.5")
     gfs = tr.build_blob(root, hailaware=False, version="v3.2.5", host_constants="gfs")
     offset, o = {}, 0

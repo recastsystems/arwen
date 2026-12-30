@@ -38,6 +38,8 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+from gpuwm.clocks import Began
+from gpuwm.config_authority import config_tables, read_config_tables
 from gpuwm.stage_timing import ledger_main
 
 
@@ -431,7 +433,7 @@ def configured(config) -> bool:
         return False
     try:
         payload = read_config_authority(path).payload
-        table = tomllib.loads(payload.decode("utf-8-sig")).get("ensemble")
+        table = config_tables(payload).get("ensemble")
     except (OSError, ValueError, tomllib.TOMLDecodeError):
         return False
     return isinstance(table, dict) and (table.get("recipe") is not None
@@ -758,12 +760,11 @@ def member_configuration(raw, config, wps, recipe, member, directory, *, origina
         raise RecipeRefusal("track-selected trajectory needs its own cyclone-setup configuration; "
                             "using the shared config would seed every moving nest on the same track")
     if selected.get("configuration"):
-        import tomllib
         chosen = Path(selected["configuration"])
         if not chosen.is_file() or hashlib.sha256(chosen.read_bytes()).hexdigest() != selected.get("configuration_sha256"):
             raise RecipeRefusal("member configuration differs from the selected cyclone-setup bytes")
         config = chosen
-        raw = tomllib.loads(chosen.read_text(encoding="utf-8"))
+        raw = read_config_tables(chosen)
         original = None
     if original is None:
         original = load_experiment(config)
@@ -882,7 +883,7 @@ class MemberPlan:
 def _posting(options) -> dict:
     """The host pin and posting rule a door carries into every member's fetch."""
     return {key: options[key] for key in ("transport", "as_posted", "late_after_minutes",
-                                               "when_late")
+                                               "when_late", "wait_for_cycle")
             if options.get(key) is not None}
 
 
@@ -901,6 +902,7 @@ def review_members(raw, config, wps, recipe, *, scratch, options=None, original=
 
     from gpuwm import regional_preparation, runplan
     from gpuwm.go_cli import pinned_transport
+    from gpuwm.preparation_assets import source_start_refusal
     from gpuwm.source_coverage import config_source_coverage_refusal
 
     options = options or {}
@@ -934,7 +936,8 @@ def review_members(raw, config, wps, recipe, *, scratch, options=None, original=
             pinned_transport(table, posting.get("transport"))
             seen = (chain, source, text, Path(namelist).read_bytes()) if shared else None
             if seen is None or seen not in reviewed:
-                uncovered = config_source_coverage_refusal(experiment, source)
+                uncovered = (config_source_coverage_refusal(experiment, source)
+                             or source_start_refusal(experiment, source, table.get("cycle")))
                 if uncovered is not None:
                     raise RecipeRefusal(uncovered)
                 # The chain's own review of the config, read from its row: for
@@ -1037,12 +1040,11 @@ def member_download_request(config, experiment, options=None):
     Keyed on the request the chain's fetch stage makes: the model top this
     config's ladder needs and the host the door pins.
     """
-    import tomllib
 
     from gpuwm.go_cli import fetch_request, managed_download_key, pin_request, pinned_transport
 
     posting = _posting(options or {})
-    hints = tomllib.loads(Path(config).read_text(encoding="utf-8"))["fetch"]
+    hints = read_config_tables(config)["fetch"]
     pinned, _basis = pinned_transport(hints, posting.get("transport"))
     request = pin_request(fetch_request(hints, p_top=experiment.vertical.p_top), pinned)
     return request, managed_download_key(request)
@@ -1108,7 +1110,7 @@ class _HeadWatch:
 
     def __init__(self, folder, on_head, *, since):
         import threading
-        self.folder, self.on_head, self.since = Path(folder), on_head, float(since)
+        self.folder, self.on_head, self.began = Path(folder), on_head, Began(since)
         self.found = None
         self._lock = threading.Lock()
 
@@ -1124,7 +1126,7 @@ class _HeadWatch:
                 return
             for path in self._head_documents():
                 root = path.parent.parent
-                head = fresh_chained_head(root, since=self.since)
+                head = fresh_chained_head(root, since=self.began.since())
                 if head is not None:
                     self.found = (root, str(head["head_sha256"]))
                     break
@@ -1690,19 +1692,25 @@ def _preparation_context_sha256(wps, geog_root, options):
     return digest.hexdigest()
 
 
-def _relaunch_preparations(case_root, root, recipe, context):
+def _relaunch_preparations(case_root, root, recipe, context, named=None):
     """Read ready members from this case's failed forecast, without mutating it.
+
+    ``named`` is what the preparations read beside their arguments now
+    (:mod:`gpuwm.preparation_inputs`): the context names the geography by its
+    path alone, so members prepared from another geography there are not taken.
 
     The ordinary forecast preflight still checks each reused bundle's full
     authority and content hashes. This receipt never bypasses those checks.
     """
     from gpuwm import stage_cli
+    from gpuwm.preparation_inputs import changed_inputs
     candidates = [Path(root)] + sorted(Path(case_root).glob("run-*"), reverse=True)
     for directory in dict.fromkeys(candidates):
         try:
             prior = json.loads((directory / RECEIPT_NAME).read_text(encoding="utf-8"))
             if (prior.get("schema") != RECEIPT_SCHEMA or prior.get("recipe_sha256") != recipe.sha256
                     or prior.get("preparation_context_sha256") != context
+                    or changed_inputs(prior.get("preparation_named_inputs"), named or {})
                     or prior.get("preparation_status") != "ready"
                     or not (prior.get("status") == "prepared" or
                             prior.get("failure", {}).get("stage") == "forecast")):
@@ -1737,7 +1745,6 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
     import sys
     import tempfile
     import time
-    import tomllib
 
     from gpuwm import run_stamp, stage_cli
     from gpuwm.ensemble.door import production_run_scope
@@ -1759,7 +1766,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
     config = Path(args.config).resolve()
     if not config.is_file():
         raise RecipeRefusal(f"{config} does not exist. Next: gpuwm domain --help")
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     experiment = load_experiment(config)
     recipe = plan_recipe(request, raw, experiment, max_lag_hours=max_lag_hours_flag(args))
     # A selected trajectory roster requests the existing cyclone product path.
@@ -1812,6 +1819,9 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                     _say(f"  forcing: {plan.fetch['hours']} h; verified reuse candidate {plan.fetch['reuse_fetch']}")
         if getattr(args, "dry_run", False):
             _say("dry run: nothing was fetched, prepared or run")
+            if getattr(args, "stages", False):
+                from gpuwm.go_cli import _print_registered_stages
+                _print_registered_stages(["fetch", "prepare", "forecast", "render"])
             return 0
         admit(plans, config=config, geog_root=geog_root, case_root=case_root,
               request=request, options=options, command=command)
@@ -1835,11 +1845,16 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                               relay_forecast=False)
     wps = companion_wps(root / "route-inputs")
     context = _preparation_context_sha256(wps, geog_root, options)
-    reusable = _relaunch_preparations(case_root, root, recipe, context)
+    from gpuwm.preparation_inputs import named_inputs
+    named = named_inputs(["--geog-root", geog_root], runs={
+        f"member {plan.member.index} d{domain.grid_id:02d}": domain.run
+        for plan in plans for domain in plan.experiment.domains})
+    reusable = _relaunch_preparations(case_root, root, recipe, context, named)
     # EXPERIMENTAL --prepared-store: members prepared ahead (prepared_store.py).
     store = prepared_store.open_store(args, context, log=_say)
     receipt = {"schema": RECEIPT_SCHEMA, "status": "preparing", "config": str(config),
                "preparation_status": "preparing", "preparation_context_sha256": context,
+               "preparation_named_inputs": named,
                "recipe": recipe.describe(), "recipe_sha256": recipe.sha256,
                "request": request.receipt(), "members": []}
 
@@ -1977,7 +1992,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
             workers = min(workers, turns)
             companion_turns = CompanionTurns(turns, root, sharing=_companion_sharers(plans))
         preparation_started = time.monotonic()
-        preparation_started_unix = time.time()
+        preparation_began = Began()
         admission = _PreparationAdmission(workers)
         # Split the box budget over the members that can download (an upper
         # bound: members sharing a request, or a ready preparation, fetch nothing).
@@ -2167,7 +2182,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                     raw, config, wps, recipe, member, directory / "source", original=experiment)
                 kernel_warm.offer(member.index, member_config, member_experiment)
                 from gpuwm.ensemble.member_variants import preparation_binding_parts
-                member_document = tomllib.loads(Path(member_config).read_text(encoding="utf-8"))
+                member_document = read_config_tables(member_config)
                 lineage_fetches[member.index] = member_document["fetch"]
                 binding = preparation_binding_parts(member.trajectory.identity, member_document,
                                                      experiment=member_experiment,
@@ -2292,7 +2307,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                     [root / "members" / f"member-{plan.member.index:03d}"
                      for plan, binding, original_member, future in jobs
                      if original_member is None and future.result()[1] is None],
-                    preparation_started_unix, time.time())
+                    preparation_began.since(), max(time.time(), preparation_began.counted_on()))
                 # The door's stage clocks, handed to the session so
                 # ensemble-run.json names where the whole run's wall went
                 # (fetch, prepare, forecast, products).  The session reads
@@ -2515,6 +2530,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                     code = int(code)
                     forecast_record = _forecast_record(forecast_dir)
                     rows = list(forecast_record.get("failed_members") or ())
+                    from gpuwm.ensemble.restart_roster import resume_line
                     failed(None, code, stopped=forecast_record.get("status") == "interrupted",
                            error_class=forecast_record.get("error_type"),
                            message=forecast_record.get("error") or f"the forecast stage exited {code}",
@@ -2522,7 +2538,7 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
                     print(f"ensemble: stopped during {subject(forecast_members(rows))} "
                           f"(exit {code}). No later member or stage ran; "
                           f"{root / RECEIPT_NAME} records it."
-                          + (f" Its finished work is kept: gpuwm resume {config} --outdir {root} continues every member."
+                          + (f" Its finished work is kept: {resume_line(config, root)} continues every member."
                              if (forecast_dir / "ensemble-restart.json").is_file() else ""),
                           file=sys.stderr, flush=True)
                     return code
@@ -2622,9 +2638,10 @@ def run_recipe_ensemble(args, request, *, observer=None, options=None) -> int:
     receipt.update(without)
     publish()
     from gpuwm.ensemble.execution import member_label as members_label
+    from gpuwm.ensemble.restart_roster import resume_line
     gone = without.get("members_not_completed", ())
     held = f"{len(recipe.members) - len(gone)} of {len(recipe.members)}" if gone else len(recipe.members)
-    again = (f"; gpuwm resume {config} --outdir {root} runs {members_label(gone)} again"
+    again = (f"; {resume_line(config, root)} runs {members_label(gone)} again"
              if gone and (forecast_dir / "ensemble-restart.json").is_file() else "")
     _say(f"complete: {held} members, products under {forecast_dir}; "
          f"member plan in {root / RECEIPT_NAME}{again}")

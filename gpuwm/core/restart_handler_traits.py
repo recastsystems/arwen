@@ -5,7 +5,9 @@ of the restart handler it is given: whether the handler orders its
 checkpoint after the history frames itself (the prepared single-domain
 door's background checkpoint writer sets ``orders_history_itself``), and
 the callable that blocks until a requested checkpoint is durable
-(``wait_durable``).  A plain function handler carries neither.
+(``wait_durable``).  A plain function handler carries neither.  A third,
+``reserve_memory``, is called once with the tree after its first step, when
+every array a checkpoint copies exists.
 
 They are read here and not in the executor because
 ``tests/test_clock.py``'s audit bans reflection identifiers (getattr,
@@ -29,4 +31,12 @@ def durable_waiter(handler):
     return getattr(handler, "wait_durable", None)
 
 
-__all__ = ["durable_waiter", "orders_history_itself"]
+def reserve_memory(handler, model) -> None:
+    """Let a handler that declares it lock its checkpoint memory early."""
+
+    reserve = getattr(handler, "reserve_memory", None)
+    if reserve is not None:
+        reserve(model)
+
+
+__all__ = ["durable_waiter", "orders_history_itself", "reserve_memory"]

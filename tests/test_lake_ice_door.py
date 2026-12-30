@@ -272,9 +272,11 @@ def test_go_prints_the_note_and_the_dry_run_lake_ice_line(tmp_path, monkeypatch)
     import inspect
     from gpuwm import go_cli
 
-    source = inspect.getsource(go_cli)
-    flag = source.index("config, payload = _at_flag_lake_ice(args, config, payload)")
-    assert "unread_gfs_ingest_note(payload" in source[flag:flag + 300]
+    # Both launch routes: one run, and an ensemble's members.
+    for route in (go_cli._go_launch, go_cli._go_recipe):
+        source = inspect.getsource(route)
+        flag = source.index("config, payload = _at_flag_lake_ice(args, config, payload)")
+        assert "_say_unread_ingest(payload" in source[flag:flag + 300], route.__name__
     from gpuwm import numerics
     monkeypatch.setattr(numerics, "peek", lambda: "fast")
     config = _quickstart(tmp_path)
@@ -283,6 +285,23 @@ def test_go_prints_the_note_and_the_dry_run_lake_ice_line(tmp_path, monkeypatch)
     for own in ("hrrr", "hrrr-ak", "rrfs"):
         said = go_cli.lake_ice_sentence(config, own)
         assert "the source's own, and for lakes it holds below freezing without ice" in said, own
+
+
+def test_an_ensemble_is_told_of_an_ingest_key_no_member_reads(capsys):
+    """An ensemble of HRRR members ran with gfs_lake_skin and snow_depth in [ingest] and no word that they change nothing."""
+    from gpuwm import go_cli
+
+    payload = {"fetch": {"source": "hrrr"}, "ingest": {"gfs_lake_skin": "wps", "snow_depth": "wrf"}}
+    go_cli._say_unread_ingest(payload, sources=["hrrr"])
+    said = capsys.readouterr().err
+    assert "gfs_lake_skin = 'wps'" in said and "snow_depth = 'wrf'" in said
+    go_cli._say_unread_ingest(payload, sources=["hrrr", "gfs"])      # the GFS member reads both
+    assert capsys.readouterr().err == ""
+    # An AIFS member reads the snow convention and not the lake skin: only the lake skin is named.
+    payload["ingest"] = {"gfs_lake_skin": "wps", "gfs_snow_convention": "raw"}
+    go_cli._say_unread_ingest(payload, sources=["hrrr", "aifs"])
+    said = capsys.readouterr().err
+    assert "gfs_lake_skin = 'wps'" in said and "gfs_snow_convention" not in said
 
 
 def test_go_lake_state_writes_the_source_into_every_domain_of_a_restated_copy(tmp_path, capsys):

@@ -32,6 +32,7 @@ from typing import Callable, Mapping
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
+from gpuwm.config_authority import config_tables, read_config_tables, read_config_text
 from gpuwm import fetch_guard
 from gpuwm.physics_registry import canonical_template_id
 from gpuwm.experiment import (
@@ -55,7 +56,8 @@ from gpuwm.hrrr_forecast import hrrr_cycle_horizon
 from gpuwm.ingest.hrrr_target import load_hrrr_target_domain
 from gpuwm.io.restart import read_restart_header
 from gpuwm.fortran_namelist import (
-    parse_namelist_text, scan_namelist_text, value_end_through_blanks)
+    parse_namelist_text, read_namelist_text, scan_namelist_text,
+    value_end_through_blanks)
 from gpuwm.namelist_import import parse_namelist
 from gpuwm.nomads_governor import paced_urlopen
 from gpuwm.toml_document import iter_toml_statements
@@ -145,12 +147,11 @@ class StreamPlan:
 
 def _declared_runtime_surface(plan) -> str | None:
     """The ``[fetch] runtime_surface`` the stream's experiment declares."""
-    import tomllib
     config = getattr(plan, "experiment_config", None)
     if config is None:
         return None
     try:
-        raw = tomllib.loads(Path(config).read_text(encoding="utf-8-sig"))
+        raw = read_config_tables(config)
     except (OSError, TypeError, ValueError):
         return None
     fetch = raw.get("fetch")
@@ -217,7 +218,7 @@ def load_stream_plan(path: str | Path) -> StreamPlan:
             "plan load")
     plan_path = Path(path).expanduser().resolve()
     payload = plan_path.read_bytes()
-    raw = tomllib.loads(payload.decode("utf-8"))
+    raw = config_tables(payload)
     if not isinstance(raw, dict):
         raise ValueError("stream plan must contain one TOML document")
     unknown = sorted(set(raw) - _PLAN_TOP_KEYS)
@@ -558,7 +559,7 @@ def _materialize_input_namelist(
     }
     _publish_exact(
         destination,
-        _rewrite_namelist(template.read_text(encoding="utf-8"), updates)
+        _rewrite_namelist(read_namelist_text(template), updates)
         .encode("utf-8"))
 
 
@@ -572,7 +573,7 @@ def _toml_datetime(value: datetime) -> str:
 
 def _materialize_experiment(plan: StreamPlan, destination: Path, *,
                             cycle: datetime, lead: int) -> None:
-    text = plan.experiment_config.read_text(encoding="utf-8")
+    text = read_config_text(plan.experiment_config)
     delta = cycle - plan.experiment.start_time
     domain_starts = [
         plan.experiment.domain_start_time(domain.grid_id) + delta
@@ -1053,7 +1054,7 @@ class ProductionBackend:
         """Use the supervisor's UUID lock namespace and explicit CUDA mask."""
         from gpuwm.supervisor import (
             card_lock, default_lock_path, lock_admission_reservation, preflight_exclusive_gpu,
-            priced_reservation_bytes, select_gpu,
+            priced_reservation_bytes, select_gpu, tiles_question,
         )
 
         gpu = select_gpu(plan.gpu_uuid)
@@ -1075,6 +1076,7 @@ class ProductionBackend:
             preflight_exclusive_gpu(
                 gpu.uuid, approved_pids={os.getpid()},
                 allow_shared_gpu=plan.allow_shared_gpu,
+                in_tiles=tiles_question(held, plan.experiment, source=_STREAM_SOURCE),
                 reservation_bytes=lock_admission_reservation(held, reservation_bytes))
             env = os.environ.copy()
             env.update({

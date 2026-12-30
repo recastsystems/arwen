@@ -108,8 +108,8 @@ def test_the_state_carries_wsm3s_registry_package_and_no_ice_classes():
         "snownc": "mp_snownc", "snowncv": "mp_snowncv"}
 
 
-def test_a_mixed_nest_edge_with_wsm3_is_refused_by_name():
-    """Same-scheme WSM3 nests resolve; a mixed edge names WSM3's reason."""
+def test_a_mixed_nest_edge_with_wsm3_resolves_both_ways():
+    """Same-scheme WSM3 nests take no edge rule; a mixed edge has one."""
     from types import SimpleNamespace
 
     from gpuwm.core.microphysics_transition import (
@@ -122,8 +122,8 @@ def test_a_mixed_nest_edge_with_wsm3_is_refused_by_name():
     contract = resolve_microphysics_transition(cfg(3), cfg(3))
     assert contract.mixed is False
     for parent, child in ((3, 6), (6, 3)):
-        with pytest.raises(ValueError, match="WSM3.*phase|phase.*WSM3"):
-            resolve_microphysics_transition(cfg(parent), cfg(child))
+        contract = resolve_microphysics_transition(cfg(parent), cfg(child))
+        assert contract.mixed is True
 
 
 def test_wrfinput_restores_wsm3_instead_of_refusing_it():
@@ -165,10 +165,10 @@ def test_the_registry_publishes_wsm3_as_an_implemented_option():
     rows = option["consumers"]
     assert rows["ring_guard"]["state_fields"] == [
         "thp", "qv", "qc", "qr", "effc", "effi", "effs"]
-    assert rows["nest_transition"]["mixed_edge_ported"] is False
+    assert rows["nest_transition"]["mixed_edge_ported"] is True
     assert rows["cloud_optics"]["rte_rrtmgp_coupling"] == "wsm3"
     assert rows["cloud_optics"]["legacy_declares_radii"] is True
-    assert rows["vertical_level_bounds"]["maximum"] == 80
+    assert rows["vertical_level_bounds"]["maximum"] is None
 
 
 def test_wsm3_workspace_is_rebuilt_and_precipitation_is_serialized():

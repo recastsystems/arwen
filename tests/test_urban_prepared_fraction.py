@@ -73,6 +73,16 @@ def test_prepared_fraction_is_the_same_driver_path_as_explicit_input(monkeypatch
 
 
 @requires_gpu
+@pytest.mark.parametrize("option", (2, 3))
+def test_the_building_schemes_take_the_prepared_fraction(monkeypatch, option):
+    """BEP and BEP+BEM took the table's fraction where SLUCM and a wrfinput
+    start took the file's."""
+    fraction = _source_fraction()
+    _, _, driver = _driver(monkeypatch, option, static={"FRC_URB2D": fraction})
+    _assert_fraction(driver, fraction)
+
+
+@requires_gpu
 def test_explicit_fraction_wins_without_reading_prepared_fraction(monkeypatch):
     fraction = _source_fraction()
     _, _, driver = _driver(monkeypatch, 1, static=_UnreadStatic(), explicit=fraction)

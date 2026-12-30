@@ -675,8 +675,11 @@ def _midpoint_cm(name: str, prefix: str) -> int:
     return (int(digits[:3]) + int(digits[3:])) // 2
 
 
-def _source_soil_profiles(fields, soil_layer_contract, *, land=None):
+def _source_soil_profiles(fields, soil_layer_contract, *, land=None, minimum_layers=2):
     """Return ``(temperature, moisture, levels, geometry, depth_scale)``.
+
+    ``minimum_layers`` is the scheme's own need: two for RUC, one for the slab
+    and Pleim-Xiu, whose lower boundary is the level nearest 30 cm.
 
     The four source modes are exactly the four
     :func:`gpuwm.ingest.soil.preprocess_noah_soil` dispatches on, and the
@@ -705,7 +708,7 @@ def _source_soil_profiles(fields, soil_layer_contract, *, land=None):
         if soil_layer_contract is None:
             raise ValueError(
                 "mapped soil arrays require an explicit soil_layer_contract")
-        policy = ruc_soil_remap_policy(soil_layer_contract)
+        policy = ruc_soil_remap_policy(soil_layer_contract, minimum_layers=minimum_layers)
         contract = policy["contract"]
         if (MAPPED_SOIL_TEMPERATURE not in fields
                 or MAPPED_SOIL_MOISTURE not in fields):
@@ -790,6 +793,7 @@ def preprocess_ruc_soil(
     soil_mesh=None,
     route=None,
     fractional_seaice: bool = False,
+    ice_fraction_floor: float = 0.0,
     seaice_threshold: float = 100.0,
     moisture_adjustment: bool = False,
 ) -> RucSoilState:
@@ -1014,6 +1018,11 @@ def preprocess_ruc_soil(
 
     soil_moisture, moisture_floor = account_for_zero_ruc_soil_moisture(
         columns.soil_moisture, geometry)
+    if geometry == _LAYER_SOURCE and host_arrays.outside(soil_moisture, -np.inf, 1.0):
+        # The line through the top two layers passes 1 at the surface where a
+        # top layer of 1 (land ice) lies over drier soil: Canada's own layer
+        # over GFS's gave 1.19, and the start stopped at its bound of 1.
+        soil_moisture = field_formula.compute("minimum(moisture, 1.0)", moisture=soil_moisture)
     surface_receipt: Mapping[str, object] = {}
     if geometry == _LAYER_SOURCE and not WRF_EXACT and not moisture_adjustment:
         soil_moisture, surface_receipt = surface_moisture(
@@ -1025,6 +1034,12 @@ def preprocess_ruc_soil(
     # as it was, and TSK keeps its own dtype off the ice cells.
     ice_cells = (field_formula.compute("ice > 0.0", ice=surface.xice) if surface.sea_ice_cells is None
                  else field_formula.flags(surface.sea_ice_cells))
+    ice_fraction = surface.xice
+    if fractional_seaice and ice_fraction_floor:
+        # real.exe's RUC arm raises it before it blends the skin, so skin and ice column follow.
+        ice_fraction = field_formula.compute("where(ice, maximum(fraction, least), fraction)", ice=ice_cells,
+                                             fraction=ice_fraction, least=float(ice_fraction_floor),
+                                             dtype=np.asarray(ice_fraction).dtype)
     if fractional_seaice or host_arrays.flagged(ice_cells):
         sea_water = None
         if water_temperature is not None:
@@ -1033,7 +1048,7 @@ def preprocess_ruc_soil(
             sea_water = fields["SST"]
         blended, soil_temperature, soil_moisture, liquid_moisture = (
             fractional_sea_ice_post(
-                xice=surface.xice, tsk=tsk, sst=sea_water,
+                xice=ice_fraction, tsk=tsk, sst=sea_water,
                 ice=surface.sea_ice_cells,
                 deep_soil_temperature=surface.deep_soil_temperature,
                 soil_temperature=soil_temperature,
@@ -1050,7 +1065,7 @@ def preprocess_ruc_soil(
         tsk=tsk,
         landmask=surface.landmask,
         xland=surface.xland,
-        xice=surface.xice,
+        xice=ice_fraction,
         snow_water=surface.snow_water,
         snow_depth=surface.snow_depth,
         level_depths=columns.level_depths,
@@ -1174,6 +1189,37 @@ def fractional_sea_ice_post(*, xice, tsk, sst, deep_soil_temperature,
     return (skin, *soil)
 
 
+def least_ice_of_a_sealed_start(surface, *, met_fields, static_landmask, least):
+    """The surface of a start prepared before 3.1.4 with WRF's least ice fraction: what a new preparation holds.
+
+    The start kept the fraction ``f`` of the analysis and the skin blended with it, ``f*min(271.4, skin) + (1 - f)*water``.
+    The source's skin lies beside it, so the water's temperature follows, and the cell is blended again with ``least``;
+    skin and ice column agree with a new preparation to 1e-4 K. Column by column: a slab of rows reads the words of the
+    whole domain.
+    """
+    from gpuwm.core.landuse import prepared_sea_ice_cells
+
+    if not least or not {"SEAICE", "LANDMASK", "TSK", "TMN", "TSLB", "SMOIS", "SH2O"} <= set(surface):
+        return surface
+    fraction, skin = surface["SEAICE"], met_fields["SKINTEMP"]
+    low = field_formula.compute(
+        "(ice | (fraction > 0.0)) & (float32(fraction) < least)", fraction=fraction, least=np.float32(least),
+        ice=prepared_sea_ice_cells(surface, met_fields, static_landmask))
+    if not host_arrays.flagged(low):
+        return surface
+    water = field_formula.compute("(blended - ice*minimum(skin, 271.4)) / (1.0 - ice)", blended=np.float64(surface["TSK"]),
+                                  ice=field_formula.compute("where(low, fraction, 0.0)", low=low, fraction=fraction),
+                                  skin=skin, dtype=np.float32)
+    raised = field_formula.compute("where(low, least, fraction)", low=low, least=float(least), fraction=fraction,
+                                   dtype=np.asarray(fraction).dtype)
+    blended, *column = fractional_sea_ice_post(
+        xice=raised, tsk=skin, sst=water, ice=low, deep_soil_temperature=surface["TMN"],
+        soil_temperature=surface["TSLB"], soil_moisture=surface["SMOIS"], liquid_moisture=surface["SH2O"])
+    tsk = field_formula.compute("where(low, blended, tsk)", low=low, blended=blended, tsk=surface["TSK"],
+                                dtype=np.asarray(surface["TSK"]).dtype)
+    return {**surface, "SEAICE": raised, "TSK": tsk, **dict(zip(("TSLB", "SMOIS", "SH2O"), column))}
+
+
 #: WRF's SLABSCHEME selector value.
 SLABSCHEME = 1
 #: WRF's PXLSMSCHEME selector value.
@@ -1268,7 +1314,7 @@ def preprocess_slab_soil(
     fields["XICE"] = xice
 
     temperature, _moisture, levels, _geometry, scale = \
-        _source_soil_profiles(fields, soil_layer_contract, land=terrestrial)
+        _source_soil_profiles(fields, soil_layer_contract, land=terrestrial, minimum_layers=1)
     surface = preprocess_noah_soil(
         fields,
         soil_type=soil_type,
@@ -1353,7 +1399,7 @@ def preprocess_px_soil(
     if lake_mask is not None:
         terrestrial = terrestrial & ~_host(lake_mask).astype(bool)
     temperature, _moisture, levels, _geometry, scale = \
-        _source_soil_profiles(fields, soil_layer_contract, land=terrestrial)
+        _source_soil_profiles(fields, soil_layer_contract, land=terrestrial, minimum_layers=1)
     surface = preprocess_noah_soil(
         fields, soil_type=soil_type, soil_layer_contract=soil_layer_contract,
         landmask=landmask, lake_mask=lake_mask, terrain=terrain,
@@ -1415,6 +1461,7 @@ def preprocess_land_surface_soil(
     soil_mesh=None,
     route=None,
     fractional_seaice: bool = False,
+    ice_fraction_floor: float = 0.0,
     soil_no_source_land=None,
     seaice_threshold: float = 100.0,
     land_state=None,
@@ -1557,7 +1604,7 @@ def preprocess_land_surface_soil(
         water_temperature=water_temperature,
         water_temperature_policy=water_temperature_policy,
         soil_mesh=soil_mesh, route=route,
-        fractional_seaice=fractional_seaice,
+        fractional_seaice=fractional_seaice, ice_fraction_floor=ice_fraction_floor,
         seaice_threshold=seaice_threshold,
         **({"moisture_adjustment": True} if adjust else {}))
     from gpuwm.ingest.ice_snow import with_column
@@ -1650,7 +1697,7 @@ def _route_land_surface_soil(
     lake_skin_temperature, soil_layer_contract, num_soil_layers, landmask,
     terrain, source_orography, water_temperature, water_temperature_policy,
     soil_mesh, route, fractional_seaice, seaice_threshold,
-    moisture_adjustment=False,
+    ice_fraction_floor=0.0, moisture_adjustment=False,
 ):
     """The dispatch on the land-surface selector (see the caller)."""
     if scheme == 0:
@@ -1682,6 +1729,7 @@ def _route_land_surface_soil(
             fields,
             **({"fractional_seaice": True} if fractional_seaice else {}),
             **_threshold_keyword(seaice_threshold),
+            **({"ice_fraction_floor": float(ice_fraction_floor)} if ice_fraction_floor else {}),
             soil_type=soil_type,
             deep_soil_temperature=deep_soil_temperature,
             lake_mask=lake_mask, lake_skin_temperature=lake_skin_temperature,

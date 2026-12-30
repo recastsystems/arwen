@@ -26,6 +26,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from gpuwm.core.device_cache import cached_ready
 from gpuwm.core.kernels import get_kernel
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
 # touches no card, so CuPy is needed only where the card is used.
@@ -87,11 +88,7 @@ _DX_PLANES: dict = {}
 
 def _dx_plane(shape, dx):
     key = (cp.cuda.Device().id, tuple(shape), float(DTYPE(dx)))
-    plane = _DX_PLANES.get(key)
-    if plane is None:
-        plane = cp.full(shape, DTYPE(dx), dtype=DTYPE)
-        _DX_PLANES[key] = plane
-    return plane
+    return cached_ready(cp, _DX_PLANES, key, lambda: cp.full(shape, DTYPE(dx), dtype=DTYPE))
 
 
 def _validate_options(option: int, isftcflx: int, iz0tlnd: int) -> None:

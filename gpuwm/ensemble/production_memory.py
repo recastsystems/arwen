@@ -155,6 +155,7 @@ def ordinary_stochastic_streamed_inputs(inputs, *, batch, external_components,
     """
     from gpuwm.core import streaming
     from gpuwm.ensemble.prepared_execution import ordinary_member_execution_inputs
+    from tilestream import autoplan
     products = tuple(component for component in external_components if component.category != "stochastic")
     globals_only = products + stochastic_provider.memory_components(inputs.experiment,
         fft_workspace_bytes=fft_workspace_bytes, include_rates=False)
@@ -180,13 +181,24 @@ def ordinary_stochastic_streamed_inputs(inputs, *, batch, external_components,
             devices = getattr(exp, "devices", None)
             ranked = (int(getattr(devices, "count", 1)) > 1 and
                       (getattr(devices, "domains", None) is None or domain.grid_id in devices.domains))
-            decision = (streaming.ranked_decision(domain.run, devices) if ranked else
-                        streaming.decide(domain.run, options, machine=machine, allow_resident=False))
-            if not decision.stream or decision.tile_nx is None or decision.tile_ny is None:
+            try:
+                decision = (streaming.ranked_decision(domain.run, devices) if ranked else
+                            streaming.decide(domain.run, options, machine=machine, allow_resident=False))
+            except autoplan.CannotPlan as refused:
+                # A nest too small to tile at any budget stays whole on the card beside its tiled parent, in the run's
+                # own walk too, so its window is the whole domain. THE BREAKAGE THIS PREVENTS (29 Dec 2026): a member
+                # too large for the card, with a small nest, stopped here with SPPT or SKEBS on and ran without them.
+                if refused.resource != "geometry" or len(exp.domains) == 1:
+                    raise
+                decision = streaming.decide(domain.run, options, machine=machine, allow_resident=True)
+            if decision.stream and (decision.tile_nx is None or decision.tile_ny is None):
                 raise RuntimeError("original streamed planner did not supply its stochastic compute windows")
-            specs = (streaming.ranked_specs(domain.run, devices, halo=decision.halo) if ranked else
-                     streaming.tile_specs(domain.run, decision))
-            shapes = tuple(sorted({(int(spec.cny), int(spec.cnx)) for spec in specs}))
+            if decision.stream:
+                specs = (streaming.ranked_specs(domain.run, devices, halo=decision.halo) if ranked else
+                         streaming.tile_specs(domain.run, decision))
+                shapes = tuple(sorted({(int(spec.cny), int(spec.cnx)) for spec in specs}))
+            else:
+                shapes = ((int(domain.run.ny), int(domain.run.nx)),)
             windows[int(domain.grid_id)] = (shapes, int(decision.nbuffers or 1))
             decisions.append({"grid_id": int(domain.grid_id), "tile_nx": decision.tile_nx,
                 "tile_ny": decision.tile_ny, "halo": decision.halo,

@@ -2326,6 +2326,62 @@ void ruc_sea_ice_step(
 #define GPUWM_RUC_SNOW_V461 false
 #endif
 
+#ifdef GPUWM_RUC_HAIL_MELT
+// As in the driver prologue and ruc_soil_canopy_setup, soilmois
+// excludes residual water. Ice only saturates its own fraction.
+__device__ __forceinline__ real ruc_hail_availability(real soil, real qmin, real ref)
+{
+    return fminf(1.f, fmaxf(1.e-5f, soil / (ref - qmin)));
+}
+
+__device__ __forceinline__ real ruc_hail_soilres(real soil, real qmin, real ref, real qa, real qvg)
+{
+    real fc = fmaxf(qmin, .5f * ref);
+    if (soil + qmin > fc || qa > qvg) return 1.f;
+    real f = fminf(1.f, fmaxf(.01f, (soil+qmin) / fc));
+    real r = 1.f - glibc_cosf(3.141592653589793f * f);
+    return .25f * (r*r);
+}
+
+__device__ __forceinline__ real ruc_hail_fourth(real t)
+{
+    real square = t*t;
+    return square*square;
+}
+
+__device__ __forceinline__ real ruc_hail_saturation(real offset, real pressure, const real* tbq)
+{
+    real index = (offset + 100.f) * 20.f;
+    int j = index < 5000.f ? int(index) : 4999;
+    real entry = tbq[j] + (index - j) * (tbq[j+1] - tbq[j]);
+#ifdef GPUWM_RUC_GROUND_VAPOUR
+    entry = ruc_vapour_entry(entry, 1000.f * pressure);
+#endif /* GPUWM_RUC_GROUND_VAPOUR */
+    return entry / (1000.f * pressure);
+}
+
+// Only a positive hail tag permits these density and temperature
+// tests. Unlabelled compact snow and graupel stay on the snow path.
+__device__ __forceinline__ bool ruc_has_hail(const real* hail_columns, int c)
+{
+    return hail_columns && hail_columns[c] > 0.f;
+}
+
+// The optional coupled heat solver already pays for fusion itself.
+__device__ __forceinline__ bool ruc_dense_ice(real density, real fresh, real new_density, real skin, real air)
+{
+#ifdef GPUWM_RUC_HEAT_BOOKS
+    return false;
+#else /* GPUWM_RUC_HEAT_BOOKS */
+    return fresh > 0.f ? new_density >= 450.f
+                       : (density >= 350.f || (skin >= 283.f && air >= 283.f));
+#endif /* GPUWM_RUC_HEAT_BOOKS */
+}
+
+__device__ __forceinline__
+real ruc_snow_thermal_diffusivity(real, real, real, real, real);
+
+#endif /* GPUWM_RUC_HAIL_MELT */
 __device__ static const real ruc_sncovfac[30] = {
     0.030f, 0.030f, 0.030f, 0.030f, 0.030f,
     0.016f, 0.016f, 0.020f, 0.020f, 0.020f,
@@ -2600,6 +2656,9 @@ void ruc_snow_preparation(
     real* __restrict__ emiss_out,
     real* __restrict__ znt_out,
     int* __restrict__ iland_out,
+#ifdef GPUWM_RUC_HAIL_MELT
+    const real* __restrict__ hail_columns,
+#endif /* GPUWM_RUC_HAIL_MELT */
     int ncolumn)
 {
     int column = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2797,6 +2856,10 @@ void ruc_snow_preparation(
         intersn = __fmul_rn(
             __fmul_rn(__fmul_rn(0.25f, newsn), canopy_gap), vegfrac);
         infwater = __fsub_rn(prcpms, __fdiv_rn(interw, delt));
+#ifdef GPUWM_RUC_HAIL_MELT
+        // Dense ice reaches the pack, not the liquid canopy store.
+        if (seaice < 0.5f && ruc_has_hail(hail_columns, column) && ruc_dense_ice(rhosn, newsn, rhonewsn, soilt, tabs)) intersn = zero;
+#endif /* GPUWM_RUC_HAIL_MELT */
         real intercepted = __fadd_rn(interw, intersn);
         if (intercepted > zero) intwratio = __fdiv_rn(interw, intercepted);
         dd1 = __fadd_rn(__fadd_rn(cst, interw), intersn);
@@ -2859,6 +2922,13 @@ void ruc_snow_preparation(
     if (snowfrac < 0.75f) snow_mosaic = one;
 #endif
 
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (seaice < 0.5f && (newsn > zero || snhei > zero)
+            && ruc_has_hail(hail_columns, column) && ruc_dense_ice(rhosn, newsn, rhonewsn, soilt, tabs) && drip > zero) {
+        infwater += drip / delt;
+        drip = zero;
+    }
+#endif /* GPUWM_RUC_HAIL_MELT */
     // :1580-1598 fresh snow onto the ground.
     if (newsn > zero) {
 #ifndef GPUWM_RUC_SNOW_CLOSURE
@@ -2907,6 +2977,26 @@ void ruc_snow_preparation(
     }
 #endif /* GPUWM_RUC_CANOPY_DRIP */
 
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    // Vanishing ice must recover the bare surface. For cover options
+    // 1 and 2 the depth term alone gives f >= h/(4*hcrit) for thin ice.
+    // If even this contact flux melts it all in the step, send the
+    // liquid to soilmoist and charge fusion in the bare skin solve.
+    if (seaice < 0.5f && snhei > zero && snhei < snhei_crit && isncovr_opt <= 2
+            && soilt > freeze && ts1d[column] > freeze && tabs >= freeze
+            && ruc_has_hail(hail_columns, column) && ruc_dense_ice(rhosn, newsn, rhonewsn, soilt, tabs)) {
+        real capacity = 2090.f * rhosn;
+        real k = ruc_snow_thermal_diffusivity(rhosn, capacity, rhonewsn, newsn, snhei) * capacity;
+        real contact = k * (fminf(soilt, ts1d[column])-freeze) / (4.f * snhei_crit);
+        if (3.35e8f * snwe <= contact * delt) {
+            smelt = snwe / delt;
+            infwater += smelt;
+            snwe = snhei = snowfrac = snow_mosaic = zero;
+        }
+    }
+#endif /* ! GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
     // WRF leaves both undefined when the snhei>0. branch does not run.
     real keep_snow_albedo = zero;
     real snowfrac2 = zero;
@@ -2999,6 +3089,13 @@ void ruc_snow_preparation(
 #endif /* GPUWM_RUC_HEAT_BOOKS */
         if (seaice < 0.5f) {
 #ifndef GPUWM_RUC_SNOW_CLOSURE
+#ifdef GPUWM_RUC_HAIL_MELT
+            // One grid heat budget with fractional optics.
+            if (ruc_has_hail(hail_columns, column) && ruc_dense_ice(rhosn, newsn, rhonewsn, soilt, tabs)) {
+                snow_mosaic = zero;
+                iland = ivgtyp;  // transpiration is from the exposed vegetation
+            }
+#endif /* GPUWM_RUC_HAIL_MELT */
             // :1682-1737 snow on soil.
 #else /* GPUWM_RUC_SNOW_CLOSURE */
         snow_mosaic = zero; // One thermodynamic skin, fractional optics.
@@ -4111,6 +4208,11 @@ void ruc_snow_temperature_step(
     real* __restrict__ storage_out,
     int* __restrict__ ilnb_out,
 #ifndef GPUWM_RUC_SNOW_CLOSURE
+#ifdef GPUWM_RUC_HAIL_MELT
+    const real* __restrict__ soil_water, const real* __restrict__ residual_water,
+    const real* __restrict__ field_capacity,
+    const real* __restrict__ hail_columns,
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_SNOW_BOOKS
     const real* __restrict__ cover_a, const bool* __restrict__ mosaic_a, int ncolumn)
 #else /* GPUWM_RUC_SNOW_BOOKS */
@@ -4220,6 +4322,122 @@ void ruc_snow_temperature_step(
 #endif /* ! GPUWM_RUC_SNOW_CLOSURE */
 
 #ifndef GPUWM_RUC_SNOW_CLOSURE
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (snhei > zero && ruc_has_hail(hail_columns, column)
+            && ruc_dense_ice(rhosn, newsnow, rhonewsn, soilt, tabs)) {
+        // The dense layer has one grid heat budget. As in the snow
+        // closure, eliminate the finite-volume soil rows from below.
+        // Solve the common soil under ice and bare ground. The flux
+        // layer stores the grid means. Work relative to freezing.
+        const int last = RUC_NZS_M1;
+        real p[RUC_NZS], b[RUC_NZS];
+        p[last] = zero;
+        b[last] = tso[last] - freeze;
+        real below = cap[(last-1)*ncolumn+column] * (zsmain[last]-zsmain[last-1]) * half / delt;
+        real down = cap[(last-1)*ncolumn+column] * thdif[(last-1)*ncolumn+column] / (zsmain[last]-zsmain[last-1]);
+        for (int j = last-1; j > 0; --j) {
+            int a = (j-1)*ncolumn + column;
+            real dz = zsmain[j] - zsmain[j-1];
+            real above = cap[a] * dz * half / delt;
+            real up = cap[a] * thdif[a] / dz;
+            real c = above + below;
+            real d = c + up + down * (one - p[j+1]);
+            p[j] = up / d;
+            b[j] = (c * (tso[j]-freeze) + down * b[j+1]) / d;
+            below = above;
+            down = up;
+        }
+        const real gas = half * conflx[column] * rho / delt;
+        const real mass = thousand * snwepr / delt;
+        const real fresh = fminf(mass, newsnow * rhonewsn / delt);
+        const real cold = 2090.f * ((mass-fresh)*fminf(zero, soilt-freeze)
+                                   + fresh*fminf(zero, tabs-freeze));
+        const real rain = rainf * cvw * prcpms;
+        const real contact = thdifsn * rhocsn / snhei;
+        const real leaves = vegfrac * (wetcan + drycan * transum / zshalf[root_count]);
+        // A standalone temperature call without soil inputs represents wet ground.
+        const real avail = soil_water ? ruc_hail_availability(
+            soil_water[column], residual_water[column], field_capacity[column]) : one;
+        const real soilres = soil_water ? ruc_hail_soilres(
+            soil_water[column], residual_water[column], field_capacity[column], qvatm, qvg) : one;
+        const real hc = tkms * cp_air * rho;
+        const real fk = qkms * rho;
+        const real air = tabs - freeze;
+        const real old_ground = tso[0] - freeze;
+        const real old_cover = old_ground > zero
+            ? fminf(one, fmaxf(zero, (tso[0]-soilt) / old_ground)) : zero;
+        const real qf = ruc_hail_saturation(zero, patm, tbq);
+        const real emitted = soilt1 == freeze && old_cover > zero
+            ? (one-old_cover)*ruc_hail_fourth(tso[0]) + old_cover*ruc_hail_fourth(freeze)
+            : ruc_hail_fourth(soilt);
+        const real ice_rnet = rnet + emiss * stbolt * (emitted - ruc_hail_fourth(freeze));
+        real lo = -100.f, hi = 150.f, t = zero;
+        real q, bare_q, potential, supply, ground, held, melt, mean;
+        for (int it = 0; it < 36; ++it) {
+            const real ti = fminf(zero, t);
+            const real qb = ruc_hail_saturation(t, patm, tbq);
+            const real qi = t > zero ? qf : qb;
+            const real ice_flux = fk * (qi-qvatm);
+            // Exposed soil and ice share the grid's flux-layer store.
+            // Credit its cooling on newly covered ground to the ice.
+            const real h = qb > qvatm ? avail : one;
+            real exposed = qvatm + h*(qb-qvatm);
+            real gain = fmaxf(zero, snowfrac-old_cover) * gas * (cp_air*(t-ti) + xlvm*(exposed-qi));
+            real offer = t >= zero ? fmaxf(zero, gain + snowfrac *
+                (ice_rnet + hc*air - xlvm*ice_flux + rain*fmaxf(zero,air) + contact*t)) : zero;
+            // Stop integrating ice fluxes when the supply runs out.
+            real used = snowfrac * ice_flux + __fdiv_rn(offer, xlmelt);
+            real f = used > mass ? snowfrac * mass / used : snowfrac;
+            mean = t - f * (t-ti);
+            real vapor = fminf(mass, f * ice_flux);
+            supply = mass - vapor;
+            // Leaves use the potential gradient over exposed vegetation.
+            // Limit the soil gradient and the humidity stored in the flux
+            // layer separately, just as on snow-free ground. Dew is unrestricted.
+            bare_q = qvatm + (one-f) * (qb-qvatm);
+            q = qvatm + h*(bare_q-qvatm) + f*(qi-qvatm);
+            potential = fk * (bare_q-qvatm);
+            beta = potential > zero ? avail * soilres : one;
+            real water = potential * (potential < zero ? one : (one-vegfrac)*beta+leaves);
+            ground = below * (t-old_ground) + down * (t - (p[1]*t + b[1]));
+            held = gas * (cp_air * (mean - (soilt-freeze)) + xlvm * (q-qvg))
+                 + 2090.f * supply * ti - cold - rain * (fmaxf(zero,air)-mean);
+            real heat = rnet + hc * (air-mean) - xlvm * vapor - (xlvm-xlmelt)*water - held - ground;
+            melt = fminf(xlmelt * supply, offer);
+            if (t == zero) melt = fminf(melt, fmaxf(zero,heat));
+            real residual = heat - melt;
+            if (fabsf(residual) < 1.e-5f) break;
+            if (residual > zero) lo = t; else hi = t;
+            real next = half * (lo+hi);
+            if (next == t || it == 35) break;
+            t = next;
+        }
+        tso_out[column] = freeze + t;
+        real node = t;
+        for (int j = 1; j <= last; ++j) {
+            node = p[j] * node + b[j];
+            tso_out[j*ncolumn+column] = freeze + node;
+        }
+        real left = melt >= xlmelt*supply ? zero : fmaxf(zero, supply - __fdiv_rn(melt, xlmelt)) * delt;
+        soilt_out[column] = freeze + mean;
+        soilt1_out[column] = freeze + fminf(zero,t);
+        tsnav_out[column] = left > zero ? fminf(zero,t) : mean;
+        qvg_out[column] = q;
+        qsg_out[column] = bare_q;
+        qcg_out[column] = rsm_out[column] = zero;
+        dew_out[column] = fmaxf(zero, -potential/rho);
+        snwe_out[column] = snweprint_out[column] = __fdiv_rn(left, thousand);
+        snhei_out[column] = snheiprint_out[column] = left / rhosn;
+        rhosn_out[column] = rhosn;
+        beta_out[column] = beta;
+        smelt_out[column] = __fdiv_rn(melt, thousand * xlmelt);
+        snoh_out[column] = melt;
+        snflx_out[column] = s_out[column] = ground;
+        storage_out[column] = held;
+        ilnb_out[column] = 1;
+        return;
+    }
+#endif /* GPUWM_RUC_HAIL_MELT */
     // :5103-5115 upward tridiagonal sweep through the soil.
     real cotso[RUC_NZS];
     real rhtso[RUC_NZS];
@@ -4831,8 +5049,14 @@ void ruc_snow_temperature_step(
                 if ((rhosn < 350.0f
                      || (newsnow > zero && rhonewsn < 450.0f))
                     && soilt < 283.0f) {
+#ifndef GPUWM_RUC_HAIL_MELT
                     real limit = __fdiv_rn(delt, 60.0f);
                     limit = __fmul_rn(limit, 5.6e-8f);
+#else /* GPUWM_RUC_HAIL_MELT */
+                    // Retain the original WRF rate on every untagged column.
+                    real limit = ruc_has_hail(hail_columns, column) ? 5.6e-8f
+                        : __fmul_rn(__fdiv_rn(delt, 60.0f), 5.6e-8f);
+#endif /* GPUWM_RUC_HAIL_MELT */
                     limit = __fmul_rn(limit, meltfactor);
                     limit = __fmul_rn(
                         limit, fmaxf(one, __fsub_rn(soilt, freeze)));

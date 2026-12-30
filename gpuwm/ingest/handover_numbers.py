@@ -120,6 +120,14 @@ _SPECIES_KIND = {"qc": "cloud", "qr": "rain", "qi": "ice", "qs": "snow", "qg": "
 #: The number moment that sizes each hydrometeor mass, where a scheme
 #: carries one (the ring forces a number back together with its mass).
 PAIRED_NUMBER_OF_MASS = {"qc": "nc", "qr": "nr", "qi": "ni", "qs": "ns", "qg": "ng"}
+#: The same under NSSL's own names.
+NSSL_NUMBER_OF_MASS = {"qc": "qndrop", "qr": "qnr", "qi": "qni", "qs": "qns", "qg": "qng"}
+
+
+def ring_number_pairs(names) -> tuple[tuple[str, str], ...]:
+    """The (mass, number) pairs of a boundary inventory ``names``."""
+    return tuple((mass, number) for table in (PAIRED_NUMBER_OF_MASS, NSSL_NUMBER_OF_MASS)
+                 for mass, number in table.items() if mass in names and number in names)
 
 
 #: The RunConfig key of correct-mode finding HN1 (gpuwm/correct_mode.py).
@@ -549,6 +557,45 @@ def close_numbers(mp_physics: int, masses: Mapping[str, object],
     return receipt
 
 
+def close_numbers_on_card(mp_physics: int, masses, numbers, *, air: CellAir, cells: int = 1 << 20, **options) -> dict | None:
+    """:func:`close_numbers` of host fields by the card, some levels at a time: the store of a domain in tiles.
+
+    A cell's number is its own, so the cut changes no word, and a domain in tiles starts from the numbers the same
+    domain has when its state lies on the card.
+    """
+    from dataclasses import fields as members, replace
+    import cupy as cp
+    shape = next(iter(masses.values())).shape
+    levels = max(1, int(cells) // max(1, shape[1] * shape[2]))
+    whole = None
+    for first in range(0, shape[0], levels):
+        part = slice(first, min(shape[0], first + levels))
+        up = {name: cp.asarray(value[part]) for name, value in numbers.items()}
+        receipt = close_numbers(
+            mp_physics, {name: cp.asarray(value[part]) for name, value in masses.items()}, up,
+            air=replace(air, **{f.name: value[part] for f in members(air)
+                                if getattr(value := getattr(air, f.name), "shape", None) == shape}), **options)
+        if receipt is None:
+            return None
+        for name, value in up.items():
+            numbers[name][part] = value.get()
+        whole = receipt if whole is None else _added(whole, receipt)
+    return whole
+
+
+def _added(first: dict, second: dict) -> dict:
+    """Two parts' receipts as one: the counts of cells added, everything else as both say it."""
+    out = dict(first)
+    for key, value in second.items():
+        if isinstance(value, dict):
+            out[key] = _added(first.get(key, {}), value)
+        elif isinstance(value, int) and key != "mp_physics":
+            out[key] = first.get(key, 0) + value
+        else:
+            out[key] = value
+    return out
+
+
 def _broken_moment(number_name, count) -> str:
     return (f"the {number_name} closure produced a non-finite or non-positive "
             f"number in {count} seeded cell(s); refusing rather than handing "
@@ -617,6 +664,9 @@ def _thompson_least_number(species: str) -> float:
 #: Rain, ice and droplet numbers of an analysis, and the schemes whose rain and ice are Thompson's own species.
 _ANALYSED_NUMBERS = (("qr", "nr", "rain"), ("qc", "nc", "cloud"), ("qi", "ni", "ice"))
 _THOMPSON_ICE = frozenset({8, 28, 29, 38, 900})
+#: The schemes that size a mass whose number is zero themselves, at their first call, and not at their largest particle
+#: (Milbrandt-Yau, NSSL, UDM and NTU; :mod:`gpuwm.ingest.edge_numbers`).
+_SIZE_THEIR_START = frozenset({9, 18, 27, 56})
 
 
 def drop_lost_numbers(mp_physics: int, state) -> dict:
@@ -631,13 +681,20 @@ def drop_lost_numbers(mp_physics: int, state) -> dict:
     A number under half of what the scheme's largest particle needs for the mass is such a leftover (half, so that
     a cell the source model itself held at the limit is kept).  At zero the cold start sizes it from its mass, as it
     does the neighbours whose number was packed to nothing.  A scheme whose start seeds no number gets the number of
-    the largest particle instead.  Ice is read for the schemes whose cloud ice is Thompson's.
+    the largest particle instead, unless it sizes a mass without a number itself (:data:`_SIZE_THEIR_START`): NSSL kept
+    the leftover and drew it at its largest drop, 2.7 mm, and Milbrandt-Yau, UDM and NTU were handed the largest drop
+    where they would have sized the mass.  Ice is read for the schemes whose cloud ice is Thompson's, and for NSSL.
     """
-    seeded = {number for _, number in _closure_pairs(int(mp_physics))}
+    mp = int(mp_physics)
+    seeded = {number for _, number in _closure_pairs(mp)}
     counts = {}
     for mass_name, number_name, species in _ANALYSED_NUMBERS:
+        if mp == 18:
+            number_name = NSSL_NUMBER_OF_MASS[mass_name]
+        if mp in _SIZE_THEIR_START and species != "cloud":
+            seeded.add(number_name)
         mass, number = getattr(state, mass_name, None), getattr(state, number_name, None)
-        if mass is None or number is None or (species == "ice" and int(mp_physics) not in _THOMPSON_ICE) or (
+        if mass is None or number is None or (species == "ice" and mp not in (*_THOMPSON_ICE, 18)) or (
                 species == "cloud" and number_name not in seeded):
             continue
         xp = _xp(number)
@@ -676,9 +733,9 @@ def density_from_state(pressure, temperature, qv):
 
 
 __all__ = [
-    "HANDOVER_NUMBERS_KEY", "MORRISON_HANDOVER_NUMBERS", "close_numbers",
+    "HANDOVER_NUMBERS_KEY", "MORRISON_HANDOVER_NUMBERS", "close_numbers", "close_numbers_on_card",
     "closure_active", "drop_lost_numbers",
-    "density_from_state", "handover_number_pairs", "morrison_droplet_number",
+    "density_from_state", "handover_number_pairs", "ring_number_pairs", "morrison_droplet_number",
     "morrison_number_per_kg", "graupel_moments",
     "temperature_from_theta",
 ]

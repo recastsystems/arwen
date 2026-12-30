@@ -69,18 +69,20 @@ WDM6_NUMBER_SPECIES = ("nn", "nc", "nr")
 WDM6_SHALLOW_KMAX = 64
 WDM6_DEEP_KMAX = 80
 WDM6_KERNEL_LEVEL_TIERS = (WDM6_SHALLOW_KMAX, WDM6_DEEP_KMAX)
-#: ``(minimum, maximum)`` levels WDM6 admits: 2 (the scheme needs a layer
-#: above and below to sediment between) up to the deepest compiled tier.
-WDM6_VERTICAL_LEVEL_BOUNDS = (2, WDM6_DEEP_KMAX)
+#: ``(minimum, maximum)`` levels WDM6 (and WDM7) admits: 2 (the scheme needs
+#: a layer above and below to sediment between) and no maximum: a column
+#: above the deepest tier runs from a workspace (gpuwm.core.column_lanes).
+WDM6_VERTICAL_LEVEL_BOUNDS = (2, None)
 
 
 def wdm6_level_tier(nz: int) -> int:
     """Return the ``WDM6_KMAX`` tier ``wdm6.cu`` compiles for ``nz``."""
     nz = int(nz)
-    minimum, maximum = WDM6_VERTICAL_LEVEL_BOUNDS
-    if not minimum <= nz <= maximum:
-        raise ValueError(
-            f"WDM6 requires {minimum} <= nz <= {maximum}, got {nz}")
+    if nz < WDM6_VERTICAL_LEVEL_BOUNDS[0]:
+        raise ValueError(f"WDM6 requires nz >= {WDM6_VERTICAL_LEVEL_BOUNDS[0]}, got {nz}")
+    if nz > WDM6_KERNEL_LEVEL_TIERS[-1]:
+        from gpuwm.core.column_lanes import capacity
+        return capacity("wdm6", nz)
     return next(tier for tier in WDM6_KERNEL_LEVEL_TIERS if nz <= tier)
 
 
@@ -92,17 +94,18 @@ WDM5_SHALLOW_KMAX = 64
 WDM5_DEEP_KMAX = 80
 WDM5_KERNEL_LEVEL_TIERS = (WDM5_SHALLOW_KMAX, WDM5_DEEP_KMAX)
 #: ``(minimum, maximum)`` levels WDM5 admits: 2 (a layer above and below to
-#: sediment between) up to the deepest compiled tier.
-WDM5_VERTICAL_LEVEL_BOUNDS = (2, WDM5_DEEP_KMAX)
+#: sediment between) and no maximum, as WDM6.
+WDM5_VERTICAL_LEVEL_BOUNDS = (2, None)
 
 
 def wdm5_level_tier(nz: int) -> int:
     """Return the ``WDM5_KMAX`` tier ``wdm5.cu`` compiles for ``nz``."""
     nz = int(nz)
-    minimum, maximum = WDM5_VERTICAL_LEVEL_BOUNDS
-    if not minimum <= nz <= maximum:
-        raise ValueError(
-            f"WDM5 requires {minimum} <= nz <= {maximum}, got {nz}")
+    if nz < WDM5_VERTICAL_LEVEL_BOUNDS[0]:
+        raise ValueError(f"WDM5 requires nz >= {WDM5_VERTICAL_LEVEL_BOUNDS[0]}, got {nz}")
+    if nz > WDM5_KERNEL_LEVEL_TIERS[-1]:
+        from gpuwm.core.column_lanes import capacity
+        return capacity("wdm5", nz)
     return next(tier for tier in WDM5_KERNEL_LEVEL_TIERS if nz <= tier)
 
 

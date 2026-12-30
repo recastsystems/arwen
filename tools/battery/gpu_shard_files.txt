@@ -130,6 +130,7 @@
 # Both read GPUWM_TEST_WRF_REAL_DIRECTORY (SHARD 1w names a test host's copy)
 # and skip without it, so the leg must export it.
 tests/test_diffusive_damping_layer.py
+tests/test_edge_copy_gpu.py
 tests/test_ensemble_native_decline_gpu.py
 tests/test_ensemble_member_release_gpu.py
 # `gpuwm go CONFIG --members N` without the network: the 400 kB GFS window it
@@ -278,6 +279,7 @@ tests/test_terrain_dynamics.py
 tests/test_small_step_lateral_wrap.py
 tests/test_mapped_mass_closure.py
 tests/test_tiles_over_cards_gpu.py
+tests/test_ranked_shadow_gpu.py
 tests/test_tke_budget.py
 tests/test_tke_km2.py
 tests/test_periodic_face_identity.py
@@ -414,6 +416,7 @@ tests/test_streaming_clock_arming.py
 # The all-47-names bitwise round trip (device + pinned-host), staggered
 # placement, wrapped-edge references, plan reuse -- the transport's own
 # correctness gate.  Whole module gpu by conftest's detector.
+tilestream/test_aerosol_tiles.py
 tilestream/test_gather.py
 # CUDA-graph capture ledger semantics: deferred reads, drains, masked
 # clears, bit-exact replay.  Whole module gpu.
@@ -781,6 +784,7 @@ tests/test_radiation_composition.py
 tests/test_trace_gas_overrides_gpu.py
 tests/test_acoustic_carrier_lifetime.py
 tests/test_attached_store_health_gpu.py
+tests/test_card_home_gpu.py
 tests/test_streamed_lifecycle_restart.py
 tests/test_rrtmg_legacy_selection.py
 
@@ -806,6 +810,11 @@ tests/test_streamed_restart_only_refusal_gpu.py
 # (3.0.12).  Breakage: checkpoints did not carry the reflectivity held from
 # the last frame, so the first frame after a resume at a frame lost it.
 tests/test_resume_window_fields_gpu.py
+tests/test_one_domain_loop_over_a_stop_gpu.py
+
+# Station, level and mean files of one domain, by both loops of gpuwm run (3.1.4).  Breakage: the fixed-step loop took
+# every one of these settings and wrote none of the files.
+tests/test_side_files_gpu.py
 
 # Actual driver attributes for every boundary-time entry point.
 tests/test_lbc_relax_held_slots_gpu.py
@@ -819,7 +828,9 @@ tests/test_analyzed_scalar_boundaries.py
 tests/test_atmospheric_window_gpu.py
 tests/test_mapped_atmospheric_writer_gpu.py
 tests/test_nest_bounded_operands.py
+tests/test_nest_rows.py
 tests/test_nest_window_gpu.py
+tests/test_birth_in_windows.py
 tests/test_streamed_relocation_rebuild_gpu.py
 tests/test_qnn_specified_inflow.py
 tests/test_wrfinput_physics_fields.py
@@ -941,6 +952,7 @@ tests/test_rrtmg_sw_layout_identity.py
 # each stream waits on the upload event before its first kernel (K=2 packing).
 tests/test_rrtmg_sw_stream_order.py
 tests/test_dfi_capture_upload_waits.py
+tests/test_device_cache_recording_gpu.py
 # The advection unit's backward tier damps a two-grid wave integrated with dt < 0;
 # its forward tier grows it (the digital filter's backward pass went to not-a-number).
 tests/test_dfi_backward_advection_gpu.py
@@ -1110,6 +1122,8 @@ tests/test_mynn_radiation_preserve.py
 # 3.0.16: correct-mode MY2, the MYNN column budget; and the two experimental forms, MYNN transport
 # and plumes (GPUWM_MYNN_W30) and the GFS v17 RRTMGP cloud (GPUWM_GFS_RRTMGP_W30).
 tests/test_mynn_column_mass_gpu.py
+# 3.1.4: a window takes the boundary layer of the rows the window before it has solved.
+tests/test_mynn_window_strips_gpu.py
 # 3.0.18: correct-mode MY3 (prevents MYNN's moisture repair heating a layer twice for every cloud-water or ice fill).
 tests/test_mynn_fill_heat_once.py
 tests/test_mynn_w30.py
@@ -1251,6 +1265,9 @@ tests/test_real_device_gpu.py
 tests/test_real_nextafter_gpu.py
 tests/test_real_device_math_gpu.py
 tests/test_thompson_cold_start_gpu.py
+tests/test_start_same_in_tiles_gpu.py
+# The every-step cyclone products of a domain in tiles, or split, are those of the whole domain, word for word.
+tests/test_cyclone_products_tiles_gpu.py
 # Bounded CUDA batches must match full-array arithmetic at chunk seams.
 # Prevents changed interpolation, stagger halos and cold-start moments.
 tests/test_bounded_cuda_preparation.py
@@ -1539,6 +1556,7 @@ tests/test_tiedtke_cu6_stock_capture_gpu.py
 tests/test_fast_sbm_bulk_start.py
 tests/test_fast_sbm_device.py
 tests/test_fast_sbm_production_cuda.py
+tests/test_fast_sbm_radar.py
 
 # Stochastic admission, device half (2.9.0, r290/defects): the six random arms
 # step, replay and stay finite, and all-off words match the bare forecast.
@@ -1669,6 +1687,19 @@ tests/test_sas.py
 # 3.0.8: Morrison (mp 10, 40) REFL_10CM without the melting term: device dry path, default dispatch, exact mode.  Per cut: appended below
 # the shard-2 marker it failed the weekly-family rule, and it is no frozen cumulus oracle.
 tests/test_refl_morrison_melting_switch.py
+# Deep columns, the feedback of a nest in windows, tables that are waited for: per cut, on both kinds of card.
+tests/test_column_lanes_gpu.py
+tests/test_deep_microphysics_gpu.py
+tests/test_fast_sbm_bulk_start_slabs.py
+tests/test_fast_sbm_cells.py
+tests/test_fast_sbm_joined_scalars.py
+tests/test_gsfcsw_deep_columns.py
+tests/test_mixed_schemes_two_way_gpu.py
+tests/test_nest_feedback_reverse_edge_gpu.py
+tests/test_shinhong_deep_columns.py
+tests/test_table_upload_is_waited_for_gpu.py
+tests/test_wind_farm_doors.py
+
 # 3.0.9: the GFS v17 card tests (fast PBL, convection and drag; the indexed start; the radiation adjoint step)
 # were appended below the shard-2 marker, which put them on the weekly cumulus-oracle shard; per cut, here.
 tests/test_gfs_v17_pbl_conv_gwd_fast_gpu.py
@@ -1764,6 +1795,8 @@ tests/test_ad_tempo_twin_build_arch.py
 tests/test_ad_tempo325_twin_compile_target.py
 # The binary32 TEMPO twin's reverse is the transpose of its tangent on real 240 km columns.
 tests/test_ad_tempo_fast_witness_gpu.py
+# The binary32 twins of sea ice, Noah-MP and the radiation: transpose, and the default twins' tangent.
+tests/test_ad_gfsv17_fast_twins_gpu.py
 # The compiler the fast GFS v17 derivative finds and starts; its last case opens CuPy.
 tests/test_samf_nvcc.py
 
@@ -1908,6 +1941,7 @@ tests/test_nest_relocation.py
 tests/test_nest_relocation_staging.py
 tests/test_nest_spawn_soil.py
 tests/test_nest_strict_cold_frame.py
+tests/test_strict_frame_every_road.py
 tests/test_noaa_wrf39_fork_forms_oracle.py
 tests/test_noah.py
 tests/test_noah_seaice_wrf461_parity.py
@@ -1987,6 +2021,7 @@ tests/test_pxsfclay_wrf461_parity.py
 tests/test_qnse_fast_numerics.py
 tests/test_qnse_native_detr_health.py
 tests/test_qnse_nests_gpu.py
+tests/test_tke_edmf_nest_gpu.py
 tests/test_qnse_runtime.py
 tests/test_qnse_wrf461_parity.py
 tests/test_qnsesfc_runtime.py
@@ -2001,6 +2036,10 @@ tests/test_refl.py
 tests/test_moment_refl.py
 tests/test_relaxation_runtime_gpu.py
 tests/test_relocation_gpu_carry.py
+tests/test_nest_move_card_checks.py
+tests/test_tracker_look_on_card.py
+tests/test_moving_nest_new_ground.py
+tests/test_moving_nest_same_in_tiles_gpu.py
 tests/test_restart.py
 tests/test_rrtmg_legacy_column_oracle.py
 tests/test_rrtmgp.py
@@ -2174,6 +2213,19 @@ tests/test_gfdleta_math_cuda.py
 tests/test_gfdleta_runtime_cuda.py
 tests/test_gfdleta_tables_cuda.py
 tests/test_gfl_873b414_gpu.py
+tests/test_shared_tables_two_streams_gpu.py
+tests/test_history_deflate_gpu.py
+tests/test_les_head_gpu.py
+tests/test_les_march_gpu.py
+tests/test_les_wind_gpu.py
+tests/test_radiation_pool_release.py
+tests/test_scalar_activity.py
+tests/test_settled_step_gpu.py
+# Two forecasts with different physics in one Python process (prevents a kernel of the first with the rows of the second).
+tests/test_two_forecasts_one_process_gpu.py
+tests/test_tiles_hold_windows_gpu.py
+tests/test_nest_base_card.py
+tests/test_wind_check_beside_step_gpu.py
 tests/test_gfs_group.py
 tests/test_gfs_pbl_wrf461_gpu.py
 tests/test_gfs_surface_f32_generic_post_gpu.py
@@ -2414,6 +2466,9 @@ tests/test_solar_diagnostics_kessler_gpu.py
 # 3.0.18: a kernel a test built in fast numerics is not handed to the next strict test (prevents a strict comparison
 # off by one unit in the last place because of the file that ran before it).
 tests/test_numerics_mode_isolation_gpu.py
+# 3.1.4: a kernel compiled in one numerics mode is not found by the other mode's process (prevents a run's numbers
+# hanging on what the program before it left in a cache).
+tests/test_numerics_default.py
 
 # SHARD 1 (3.0.20): the fast default: binary32 kernels, and Thompson's CUDA graphs across nested domains and step lengths.
 tests/test_binary32_default.py
@@ -2421,6 +2476,7 @@ tests/test_ad_regional_warm_gpu.py
 tests/test_joined_planes_gpu.py
 tests/test_cam_ozone_on_card_gpu.py
 tests/test_ad_regional_kernel_check_substeps_gpu.py
+tests/test_ad_regional_kernel_check_cloud_optics_gpu.py
 tests/test_chem_ageing_coproduct_floor.py
 tests/test_chem_convective_wrf471_parity.py
 tests/test_chem_inventory_frames.py
@@ -2480,17 +2536,21 @@ tests/test_late_nest_step_count_gpu.py
 tests/test_micro_budget_fast.py
 tests/test_microphysics_fast_columns_gpu.py
 tests/test_nest_edge_vertical_wind_gpu.py
+tests/test_noahmp_start_leaf_area.py
 tests/test_ocean_heat_budget_gpu.py
 tests/test_one_sun_options_gpu.py
 tests/test_precipitation_buckets_gpu.py
 tests/test_qnse_tiles_equal_one_card_gpu.py
 tests/test_radiation_total_ice.py
 tests/test_relative_humidity_curve.py
+tests/test_rrtmg_aer1_tiles_gpu.py
 tests/test_rrtmg_fast_columns_gpu.py
 tests/test_rrtmg_two_stream_resonance_gpu.py
 tests/test_rrtmgp_fast_columns_gpu.py
 tests/test_rrtmgp_fused_clear_sky_gpu.py
 tests/test_ruc_snow_books.py
+# RUC hail melt must match the processor on a short step.
+tests/test_ruc_hail_melt.py
 tests/test_satmedmf_pointer_tables_gpu.py
 tests/test_sfire_budget_gpu.py
 tests/test_shared_card_scratch_gpu.py
@@ -2510,6 +2570,8 @@ tests/test_thompson_closed_numbers_gpu.py
 tests/test_thompson_snow_moment_table.py
 tests/test_thompson_words_shared_card_gpu.py
 tests/test_tmn_year_end_gpu.py
+tests/test_urban_tiles_equal_one_card_gpu.py
+tests/test_uwpbl_radiation_cloud.py
 
 # Tests of the 3.0.20 repairs (faults found by the physics and dynamics checks of 21 and 22 Dec 2026).
 tests/test_thompson_fall_mass.py
@@ -2546,8 +2608,138 @@ tests/test_first_forecast_of_a_process_gpu.py
 tests/test_acoustic_stage_means.py
 tests/test_child_buffer_gpu.py
 tests/test_rrtmgp_preflight_gpu.py
+tests/test_early_physics.py
+tests/test_les_column_depth_gpu.py
+tests/test_les_diff6_gpu.py
+tests/test_les_nssl_depth.py
+tests/test_les_subnormal_gpu.py
+tests/test_nssl2_storm_gpu.py
+tests/test_shin_surface_flags.py
+tests/test_shinhong_storm_gpu.py
+tests/test_start_vertical_velocity.py
 tilestream/test_deferred_flags_join4.py
+# Faster children, tiles and starts (3.1.3).
+tests/test_boundary_real.py
+tests/test_bounded_receipt_batches.py
+tests/test_host_transfer_budget_gpu.py
+tests/test_hrrr_bounded.py
+tests/test_les_momentum_gpu.py
+tests/test_les_scalar_stress_gpu.py
+tests/test_les_thermal_gpu.py
+tests/test_les_transport_gpu.py
+tests/test_mixing_ordered_gpu.py
+tests/test_nest_spawn_store.py
+tests/test_nssl_initial_sizes.py
+tests/test_offline_child_batches.py
+tests/test_parent_window.py
+tests/test_vertical_preparation_exact.py
 
+# One domain in tiles against the same domain whole, setting by setting, with more windows than buffers (3.1.4).
+tilestream/test_same_words.py
+tilestream/test_nudging_tiles.py
+tilestream/test_surface_nudging_tiles.py
+tilestream/test_observation_nudging_tiles.py
+tilestream/test_increments_tiles.py
+tilestream/test_radar_heating_tiles.py
+tilestream/test_sea_tiles.py
+tilestream/test_domain_defaults.py
+# A window's turn without a stop of the processor; whole-domain physics split between cards.
+tests/test_tile_host_stops.py
+tests/test_split_whole_domain_physics.py
+tests/test_recorded_transfers_gpu.py
+tests/test_recorded_transfers.py
+tests/test_step_record_files_gpu.py
+tests/test_radiation_deep_columns_gpu.py
+tests/test_scalar_joined_sweep_gpu.py
+tests/test_mix_scalars_shared_gpu.py
+tests/test_scalar_pblmix_batch_gpu.py
+tests/test_packed_moisture_rate.py
+tests/test_uh_layers_windows.py
+tests/test_ad_regional_edge_species_gpu.py
+tests/test_ad_regional_trace_cut_gpu.py
+tests/test_first_window_ahead.py
+tests/test_ntu_wrf481.py
+tests/test_shinhong481.py
+tests/test_udm_wrf481.py
+tests/test_upload_before_it_is_shared_gpu.py
+tests/test_streaming_scheme_matrix.py
+# 3.1.4: files whose device cases ran nowhere or stood below the shard-2 marker.
+tests/test_whole_values_windows.py
+tests/test_sase_in_parts.py
+tests/test_mu_relax_wrf481.py
+tests/test_mynn_level_count_on_the_card.py
+tests/test_two_nests_settle_apart_gpu.py
+tests/test_trajectories_windows.py
+tests/test_ruc_flags_behind_the_step.py
+tests/test_suite_gate_door.py
+tests/test_kernel_stack.py
+tests/test_tree_starts_in_rows.py
+# The snow-ratio check gives one word whichever compiler built it (prevents a forecast ended by a subnormal ratio).
+tests/test_microphysics_validation_subnormal_gpu.py
+# A recorded call belongs to one ledger and one domain (prevents a stop, or wrong fields, after a nest was born or moved).
+tests/test_recorded_call_knows_its_ledger_gpu.py
+# The line that names the fast parts of a run (prevents a part that runs and is not named, or the other way round).
+tests/test_arwen_plus_line_gpu.py
+# Ground and rain of two-way nests that move or start late, Noah-MP's snow layers among them.
+tests/test_ground_fed_back_to_a_noahmp_parent.py
+tests/test_noahmp_feedback_default_options.py
+tests/test_nest_new_ground_rain.py
+# Rotors that share a column add their power one after another.
+tests/test_wind_mav_column_gpu.py
+# A main domain's start built in row slabs, against the start in one piece; needs GPUWM_TEST_RUNTIME_CASE_CONFIG.
+tests/test_slabbed_start_gpu.py
+# Each microphysics scheme on a column of 300 and more levels, against the same column at a depth it always took.
+tests/test_microphysics_depth_gpu.py
+# Whole-domain work in parts on a card: station tables over several cards, a nest's lakes at a move, the ocean and its waves
+# under tiles and under nests (prevents files and fields that differ from the whole run's).
+tests/test_tslist_cards_gpu.py
+tests/test_moved_lakes_gpu.py
+tests/test_ocean_in_windows_gpu.py
+tests/test_ocean_under_nests_gpu.py
+# The joined Runge-Kutta stage with dry theta and in live nests against the single kernels (prevents a joined stage with other words).
+tests/test_rk_stage_fused_dry_gpu.py
+tests/test_a_field_a_step_takes_gpu.py
+# the checkpoint's records read back on a card, and implicit vertical transport up to 1,024 levels (prevents a carried-on run with other
+# words and a deep column that stops or stands still)
+tests/test_checkpoint_records.py
+tests/test_ieva_deep_levels.py
+# fields kept on the card give way when memory runs short (prevents a tiled run that stops with room in system memory)
+tests/test_card_room_gpu.py
+# the snow number of WRF 4.7.0 and later on a card (prevents a kernel form that differs from its host rule)
+tests/test_nssl2_snow_number_gpu.py
+# a nest in tiles that moves leaves nothing on the card (prevents a pause at each move and memory that grows)
+tests/test_a_move_leaves_nothing_gpu.py
+# the tables of a recorded list at a move (prevents 12 KiB that keep the whole old nest on the card)
+tests/test_a_move_lets_the_lists_go_gpu.py
+# species of a moving nest are lifted by the rain since its move, on a card (prevents a lift by the whole rain of the ground)
+tests/test_chem_convective_after_a_move.py
+# aer_opt 1, 2 and 3 in the default radiation, on a card (prevents aerosol a run asked for and never saw)
+tests/test_shortwave_aerosol.py
+# every door that compiles with NVRTC names what it built in the record (prevents kernels missing from the packs)
+tests/test_kernel_record_doors.py
+# pinned tiles as wide or as high as the domain give the words of one grid (prevents a window wider than the domain)
+tests/test_pinned_tiles_that_fit_gpu.py
+# the analysis slab names exactly the fields a scheme's own reflectivity reads (prevents an echo from missing or idle planes)
+tests/test_analysis_slab_fields.py
+# WSM3, WDM5, WDM7 and UDM nests under every other scheme keep the water of the edge (prevents loss of water at a nest's edge)
+tests/test_wsm3_and_wdm_family_nest_edges.py
+# Ferrier-Aligo and Eta Ferrier nests under every other scheme keep the water of the edge (prevents loss of water at a nest's edge)
+tests/test_ferrier_nest_edges.py
+# P3 nests with predicted droplets, two categories or three moments under every other scheme (prevents ice without number or rime)
+tests/test_p3_family_nest_edges.py
+# Lakes on the outermost row of a moved nest (prevents a skin of the outer grid there).
+tests/test_lake_on_a_nests_old_edge.py
+# Chemistry and an aerosol climatology in one run (prevents aerosol counted twice).
+tests/test_chem_over_aer_opt.py
+# The echo in tiles (prevents another reflectivity at a tile's rim).
+tests/test_echo_in_tiles.py
+# The kernels of the deformation closure (prevents a build nobody launches).
+tests/test_arwen_plus_mixing_text.py
+# Dry blocks (prevents other numbers where no cloud stands).
+tests/test_scalar_dry_blocks_les.py
+# Thompson's dry blocks (prevents other numbers where no cloud stands).
+tests/test_scalar_dry_blocks_thompson.py
+tests/test_legacy_radiation_width_price.py
 # SHARD-2-BEGIN
 tests/test_gf_deep_cuda.py
 tests/test_gf_shallow_cuda.py

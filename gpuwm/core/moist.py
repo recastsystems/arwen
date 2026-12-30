@@ -779,6 +779,12 @@ def _update_scalar_kernel(has_msf: bool, has_physics: bool, has_fixed: bool,
         options=("-fmad=false",)))
 
 
+@_ad_seam('moist._scale_by_map_factor')
+def _scale_by_map_factor(tend, msft) -> None:
+    """WRF rk_update_scalar: ``tendency = advect_tend*msfty``, for a species whose lateral tendency joins it next."""
+    tend *= msft[None]
+
+
 @_ad_seam('moist._update_scalar_in_place')
 def _update_scalar_in_place(q, q0, tend, c1h, c2h, mu0, mu, dt_eff: float,
                             *, msft=None, physics=None, fixed=None,
@@ -1244,13 +1250,29 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                   and cfg.spec_zone == 1 and cfg.diff_opt == 2 and cfg.km_opt == 4
                   and cfg.bl_pbl_physics == 5 and cfg.bl_mynn_version == "gsd_41"
                   and cfg.sf_surface_physics == 3 and cfg.ra_rrtmg_variant == "rrtmg_legacy")
-    ordered = (packed and (ordered_v5 or (arwen_plus.moist_part(scalar_pack.PART, cfg)
+    # The large-eddy nest from an HRRR region has the same orders and solve.
+    ordered_v5 = ordered_v5 or (packed and getattr(cfg, "zadvect_implicit", 0) == 1
+                                and vertical_orders(cfg) == (5, 5)
+                                and (arwen_plus.les_child(cfg) or arwen_plus.ordinary_words(cfg)))
+    # The 142 bins of mp_physics = 30: 157 species whose ordinary route is ten launches each and stage.
+    spectral = packed and cfg.mp_physics == 30
+    ordered_v5 = ordered_v5 or (spectral and vertical_orders(cfg) == (5, 5))
+    ordered = (packed and (ordered_v5 or ((spectral or arwen_plus.moist_part(scalar_pack.PART, cfg))
                                          and vertical_orders(cfg)[0] == 3
                                          and not getattr(cfg, "zadvect_implicit", 0)))
                and state.has_msf and cfg.spec_zone >= 1
                and (nz + 1) * (ny + 1) * (nx + 1) < 2**30
                and all(opt == 1 for _, _, opt in scalar_pack._species(state, cfg))
                and dycore_fast.advection_enabled())
+    # The packed form without the ordinary order of terms gives other last bits.
+    if packed and not ordered and (spectral or arwen_plus.ordinary_words(cfg)):
+        from gpuwm.core.regional_speed import note_slow_path
+        packed = False
+        note_slow_path(scalar_pack.PART, ("mp_physics = 30 with " if spectral else "moist theta with ") + (
+            f"v_sca_adv_order = {vertical_orders(cfg)[0]} and zadvect_implicit = {getattr(cfg, 'zadvect_implicit', 0)} "
+            f"(the joined transport keeps the ordinary words with 3 and 0, or 5{'' if spectral else ' and 1'})"
+            if all(opt == 1 for _, _, opt in scalar_pack._species(state, cfg)) else
+            "another limiter than the positive-definite one (moist_adv_opt and scalar_adv_opt 1)"))
     if packed and (not compact or ordered):
         forced = scalar_pack.advance(
             state, cfg, ru, rv, ww, mu0, mu, dt_eff, final=final, first=apply_relax,
@@ -1529,8 +1551,8 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
             lbc_after_msf = (held is not None
                              or ((cfg.nested or recompute)
                                  and apply_scalar_lbc is not None))
-            if state.has_msf and lbc_after_msf:  # WRF rk_update_scalar:
-                tend *= state.msft[None]         # tendency=advect_tend*msfty
+            if state.has_msf and lbc_after_msf:
+                _scale_by_map_factor(tend, state.msft)
             if (cfg.nested or recompute) and apply_scalar_lbc is not None:
                 # Relax rows add; spec rows REPLACE the advective tendency
                 # (the kernel's spec_bdy_scalar), as the held path does.
@@ -1679,7 +1701,7 @@ def advance_scalars_stage(state: DomainState, cfg: RunConfig,
                     or ((cfg.nested or recompute)
                         and apply_scalar_lbc is not None))
                 if state.has_msf and lbc_after_msf:
-                    tend *= state.msft[None]
+                    _scale_by_map_factor(tend, state.msft)
                 if (cfg.nested or recompute) and apply_scalar_lbc is not None:
                     apply_scalar_lbc(state, cfg, name, tend,
                                      apply_relax=True, source_field=q0)
@@ -1732,6 +1754,10 @@ def _apply_specified_scalar_flow_boundaries(state, cfg, ru, rv, held_lbc):
                    if name not in ("qv", qnn_name) and name not in held_lbc)
     # The CUDA ABI carries nine independent fields per launch. NSSL's
     # full scalar package is larger; retain adjacent Registry-order batches.
+    # A spectral package has 150: one list of them all.
+    from gpuwm.ingest.lateral_bc import apply_flow_dependent_list
+    if len(fields) > 9 and apply_flow_dependent_list(fields, ru, rv, cfg.spec_zone):
+        return
     for start in range(0, len(fields), 9):
         apply_flow_dependent_boundaries(
             fields[start:start + 9], ru, rv, cfg.spec_zone)
@@ -1833,7 +1859,7 @@ def init_moist_balanced(cfg: RunConfig, coord: VerticalCoord,
 @_ad_seam('moist.advance_tke_stage')
 def advance_tke_stage(state: DomainState, cfg: RunConfig,
                       ru, rv, ww, dt_eff: float, final: bool,
-                      fixed_tendency=None, implicit=None) -> None:
+                      fixed_tendency=None, implicit=None, *, packed=False) -> None:
     """Advance km_opt=2/5 prognostic TKE one RK stage from ``tke0``.
 
     WRF advects tke through ``rk_scalar_tend``/``rk_update_scalar[_pd]``
@@ -1870,6 +1896,12 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
     ``implicit`` is the substep's IEVA split, as in
     :func:`advance_scalars_stage` (WRF's tke call of ``rk_scalar_tend``).
     """
+    # The rolling H5/V3 child packs the first two updates. As with
+    # moisture, the time-t copy then holds the RK2 estimate and the held
+    # rate contains the already folded RK3 donor. A budget or observer
+    # excludes this route before either slot can be recycled.
+    if packed and not final:
+        return _finish_tke_stage(state, cfg, ru, rv, final)
     if implicit is not None:
         ww = implicit[0]
     nz, ny, nx = state.p.shape
@@ -1877,8 +1909,9 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
     c2h = state.c2h[:, None, None]
     mu0 = state.mub2d + state.mup0
     mu = state.mub2d + state.mup
-    chm0 = c1h * mu0[None] + c2h
-    chm = c1h * mu[None] + c2h
+    if not packed:
+        chm0 = c1h * mu0[None] + c2h
+        chm = c1h * mu[None] + c2h
     tend = state.scratch((nz, ny, nx), "moist_rq_t")
     boundary_x = cfg.open_x or cfg.specified or cfg.nested
     boundary_y = cfg.open_y or cfg.specified or cfg.nested
@@ -1900,7 +1933,9 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
                 state.scratch((nz + 1, ny, nx), "pd_fzc"))
         # solve_em.F:2100 folds TKE sources before PD transport only for
         # km_opt=2. SMS-3DTKE keeps its source in rk_update_scalar instead.
-        if cfg.km_opt == 5:
+        if packed:
+            q0_eff = fixed_tendency
+        elif cfg.km_opt == 5:
             q0_eff = q0
         elif WRF_EXACT:
             # rk_update_scalar_pd retains the coupled multiply and divide.
@@ -1920,7 +1955,7 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
             muts = state.existing_scratch(WRF_MUTS_SLOT)
             if muts is not None:
                 pd_mu = muts
-        launch_pd_fluxes(q, q0_eff, ru, rv, ww, pd_mu, state,
+        launch_pd_fluxes(q0 if packed else q, q0_eff, ru, rv, ww, pd_mu, state,
                          cfg.dx, cfg.dy, dt_eff, *bufs,
                          msft=state.msft, has_msf=state.has_msf,
                          open_x=boundary_x, open_y=boundary_y,
@@ -1931,6 +1966,10 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
                                dx=cfg.dx, dy=cfg.dy, dt=dt_eff,
                                msft=state.msft, has_msf=state.has_msf,
                                open_x=boundary_x, open_y=boundary_y)
+        if packed:
+            _update_scalar_in_place(q, q0_eff, tend, state.c1h, state.c2h, mu0, mu,
+                                    dt_eff, msft=state.msft, clamp=False)
+            return _finish_tke_stage(state, cfg, ru, rv, final)
         if _open_pd_edges(cfg):
             add_open_pd_boundary_terms(q, q0_eff, ru, rv, tend, cfg.dx, cfg.dy,
                                        open_x=cfg.open_x, open_y=cfg.open_y)
@@ -1961,6 +2000,11 @@ def advance_tke_stage(state: DomainState, cfg: RunConfig,
             tend += fixed_tendency
         q[...] = (chm0 * q0 + dt_eff * tend) / chm
 
+    _finish_tke_stage(state, cfg, ru, rv, final)
+
+
+def _finish_tke_stage(state, cfg, ru, rv, final):
+    q = state.tke
     # WRF bound_tke (module_em.F:2490-2520), called after EVERY
     # rk_update_scalar pass on EVERY domain (solve_em.F:2434-2440) over the
     # whole mass grid -- kts..kte-1 with kte = kpe = kde, i.e. every mass

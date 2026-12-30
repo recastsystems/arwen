@@ -71,7 +71,9 @@ from gpuwm.physics_registry import canonical_template_id
 import argparse
 import json
 import hashlib
+import functools
 import math
+import contextlib
 import os
 import re
 import shlex
@@ -101,6 +103,7 @@ from gpuwm.core.preflight import (CUDA_CONTEXT_BYTES,
                                   profile_from_device_probe,
                                   unknown_platform_note)
 from gpuwm.cli_numbers import positive_float, positive_float_list, positive_int
+from gpuwm.core.child_price_terms import one_question
 from gpuwm.experiment import ExperimentConfig, build_experiment
 from gpuwm.explain import (each_warning_once, explain_enabled,
                            muted_warnings, warn)
@@ -172,10 +175,39 @@ KNOWN_CARD_VRAM_GIB = {
     # card reports 97,887 MiB, 95.6 GiB (measured on a 4-card host,
     # 3 Dec 2026), under the 96 GB on the box.
     "pro6000": 95.6,
+    # Laptop boards that carry a desktop card's number with less memory.  The
+    # 3080 Ti laptop has more (16 GB); it keeps the desktop row's 12, which fits.
+    # The 3080 laptop was sold with 8 and with 16 GB; it keeps the desktop
+    # row's 10, so that the 16 GB one gets the domain it got (say "8" for the other).
+    "3060laptop": 6.0, "3070laptop": 8.0, "3070tilaptop": 8.0,
+    "4060laptop": 8.0, "4070laptop": 8.0, "4080laptop": 12.0,
+    "4090laptop": 16.0,
+    "5060laptop": 8.0, "5070laptop": 8.0, "5070tilaptop": 12.0,
+    "5080laptop": 16.0, "5090laptop": 24.0,
 }
 
 _CARD_SIZE_IN_NAME = re.compile(r"(\d+(?:\.\d+)?)\s*gi?b\b")
 _CARD_VENDOR_WORDS = ("nvidia", "geforce", "quadro", "tesla", "rtx", "gtx")
+
+
+def card_model(card: str) -> str | None:
+    """The row of :data:`KNOWN_CARD_VRAM_GIB` a ``--card`` spelling names, or ``None``."""
+    token = _CARD_SIZE_IN_NAME.sub(" ", str(card).strip().lower())
+    for word in _CARD_VENDOR_WORDS:
+        token = token.replace(word, " ")
+    token = token.replace("mobile", "laptop")
+    for model in sorted(KNOWN_CARD_VRAM_GIB, key=len, reverse=True):
+        # The whole number has to match: an RTX A1000 is no A100.  It is read
+        # with its separators in place, so the 24 of "RTX 4090 24G" is no part of it.
+        if re.search(r"(?<!\d)" + r"[\s_\-]*".join(model) + r"(?!\d)", token):
+            return model
+    return None
+
+
+def named_card_profile(card: str | None):
+    """The price profile of the model ``card`` names; ``None`` for a memory size, or a model without a count."""
+    from gpuwm.core.device_inventory import NAMED_CARD_PROFILES
+    return None if card is None else NAMED_CARD_PROFILES.get(card_model(card))
 
 
 def card_capacity_gib(card: str) -> float | None:
@@ -194,13 +226,9 @@ def card_capacity_gib(card: str) -> float | None:
     sized = _CARD_SIZE_IN_NAME.search(text)
     if sized:
         return float(sized.group(1))
-    token = text
-    for word in _CARD_VENDOR_WORDS:
-        token = token.replace(word, " ")
-    token = re.sub(r"[\s_\-]+", "", token)
-    for model in sorted(KNOWN_CARD_VRAM_GIB, key=len, reverse=True):
-        if model in token:
-            return KNOWN_CARD_VRAM_GIB[model]
+    model = card_model(text)
+    if model is not None:
+        return KNOWN_CARD_VRAM_GIB[model]
     # A bare number is a GiB figure only where it can be one; "3080" with
     # no vendor word is a model number with no row, not 3 TiB.
     try:
@@ -664,6 +692,8 @@ POINT_FIT_EXTENT_SCOPE = "REQUESTED EXTENT"
 POINT_FIT_PROJECTION_SCOPE = "PROJECTION"
 POINT_FIT_BAND_SCOPE = "LONGITUDE BAND"
 POINT_FIT_FLOOR_SCOPE = "SMALLEST LAYOUT"
+#: The bound of a fit that this computer's main memory stopped, where the card would have been asked further.
+HOST_MEMORY_SCOPE = "MAIN MEMORY"
 POINT_FIT_SCOPES = (POINT_FIT_EXTENT_SCOPE, POINT_FIT_PROJECTION_SCOPE,
                     POINT_FIT_BAND_SCOPE, POINT_FIT_FLOOR_SCOPE)
 
@@ -4481,8 +4511,11 @@ def render_config(*, name: str, start_time: datetime, hours: int,
     # states it keeps its value.
     for key, value in authored_ruc_defaults(shared.get("sf_surface_physics")).items():
         shared.setdefault(key, value)
-    if tiles is not None and tiles not in {"off", "auto", "on"}:
-        raise ValueError("--tiles must be off, auto, or on")
+    if tiles is not None:   # a mode, or the table --tiles-vram-gib makes
+        from gpuwm.tiles_flags import stated_table
+        tiles = stated_table(tiles)
+        if tiles.get("mode") not in {"off", "auto", "on"}:
+            raise ValueError("--tiles must be off, auto, or on")
     # The vertical default is bounded by the source's certified column:
     # the ladder is eta-normalized, so only p_top moves (see
     # DEFAULT_MODEL_TOP_PA / emitted_model_top_pa).
@@ -4823,7 +4856,7 @@ def render_config(*, name: str, start_time: datetime, hours: int,
         _render_table("shared", shared),
     ]
     if tiles is not None:
-        parts.append(_render_table("tiles", {"mode": tiles}))
+        parts.append(_render_table("tiles", tiles))
     for table in domain_tables:
         parts.append(_render_table("domain", table, array_of_tables=True))
     if fetch_hints:
@@ -5152,6 +5185,19 @@ LES_CLOSURE_WORDS = {"smagorinsky": "3-D Smagorinsky (km_opt 3)",
                      "tke": "1.5-order prognostic TKE (km_opt 2)"}
 
 
+#: Surface layers that run only with the PBL scheme whose turbulence they
+#: read (Eta with MYJ, QNSE with QNSE, TEMF with TEMF): an LES grid has none.
+PBL_BOUND_SURFACE_LAYERS = {2: "Eta similarity", 4: "QNSE", 10: "TEMF"}
+#: What such a grid runs in their place: the revised MM5 layer, the first one
+#: the refusal of those pairs names.
+LES_SURFACE_LAYER = 1
+
+
+def les_surface_layer(surface_layer) -> int | None:
+    """The surface layer an LES grid runs in place of ``surface_layer``, or None to keep it."""
+    return LES_SURFACE_LAYER if int(surface_layer or 0) in PBL_BOUND_SURFACE_LAYERS else None
+
+
 def les_closure_keys(closure: str | None) -> tuple:
     """The (key, value) pairs ``closure`` writes, or a refusal naming the choices."""
     name = DEFAULT_LES_CLOSURE if closure is None else str(closure)
@@ -5255,6 +5301,7 @@ def with_les_closure(text: str, below_m: float | None,
     raw = tomllib.loads(text)
     domains = raw.get("domain", [])
     shared_pbl = int(raw.get("shared", {}).get("bl_pbl_physics", 0) or 0)
+    shared_layer = int(raw.get("shared", {}).get("sf_sfclay_physics", 0) or 0)
     # Seeding is measured on resident state only (the pilot and its
     # proofs); a streamed tree ([tiles] on/auto) keeps it off until a
     # streamed LES nest has run with it.
@@ -5274,6 +5321,13 @@ def with_les_closure(text: str, below_m: float | None,
                    if "=" in line and not line.lstrip().startswith("#")}
         keep = [f"{key} = {_toml_value(value)}\n" for key, value in keys
                 if key not in present]
+        # The suite's surface layer goes with its PBL where it reads that
+        # PBL's turbulence: a MYJ tree with an LES nest was refused.
+        layer = (None if "sf_sfclay_physics" in present
+                 or int(domains[index].get("bl_pbl_physics", 0) or 0)
+                 else les_surface_layer(shared_layer))
+        if layer is not None:
+            keep.append(f"sf_sfclay_physics = {layer}\n")
         parent = (index_of.get(int(domains[index].get("parent_id", 0) or 0))
                   if index < len(domains) else None)
         parent_pbl = None
@@ -5291,6 +5345,10 @@ def with_les_closure(text: str, below_m: float | None,
         note = (f"# LES closure: {spacings[index]:g} m is at or below "
                 f"{float(below_m):g} m, so this {what} resolves its boundary "
                 f"layer (PBL off, {LES_CLOSURE_WORDS[name]}).\n")
+        if layer is not None:
+            note += (f"# Surface layer: revised MM5; the "
+                     f"{PBL_BOUND_SURFACE_LAYERS[shared_layer]} layer of the "
+                     "coarser domains runs only with their PBL scheme.\n")
         if seed:
             note += ("# Inflow seeding on: the parent runs a 1-D PBL, so "
                      "cell perturbations on the inflow faces start the "
@@ -5609,22 +5667,95 @@ def _ladder_request_flags(ratios: tuple[int, ...], root_dx_m: float) -> str:
     return flags
 
 
-def _sizing_phases(exp, *, free_bytes: int, machine=None, **kwargs):
-    """Price the emitted route against the declared card, including refusals."""
+def _governing_tiles(exp) -> list:
+    """The ``[tiles]`` table each domain of ``exp`` runs under: its own, or the one of the tree."""
+    from gpuwm.core import streaming
+
+    tree_options = getattr(exp, "tiles", None) or streaming.OFF
+    return [streaming.options_for_domain(dc, tree_options) for dc in exp.domains]
+
+
+def _sizing_phases(exp, *, free_bytes: int, machine=None,
+                   tiles_room: bool = False, **kwargs):
+    """Price the emitted route against the declared card, including refusals.
+
+    ``tiles_room`` plans tiles in the memory the size search may fill, a
+    headroom short of the budget.  A plan takes what it is given: it keeps
+    fields on the card and widens its windows up to the last byte.  Planned
+    on the whole budget it came out above the search's bound at sizes that
+    fit with a gigabyte to spare, and a 12 GB card was offered 1060 x 848 at
+    3 km where a 10 GB card got 1226 x 980.
+    """
+    from gpuwm.core import streaming
+    if tiles_room and streaming._margin_asked.get():
+        # A search over sizes plans with the share it may fill, not with all of the card.  THE BREAKAGE: the plan of a
+        # size took the card's margin for larger tiles, came out above the bound, and 2000 x 1600 with NSSL, which runs
+        # in tiles on 8 and 9 GB, was not offered there.
+        token = streaming._margin_asked.set(False)
+        try:
+            return _sizing_phases(exp, free_bytes=free_bytes, machine=machine, tiles_room=True, **kwargs)
+        finally:
+            streaming._margin_asked.reset(token)
     from gpuwm.core.mynn_pbl_scratch import (
-        mynn_pricing_memory, mynn_pricing_total_bytes)
+        MYNN_ONE_LAUNCH_CARD_BYTES, mynn_pricing_memory, mynn_pricing_total_bytes)
+    from gpuwm.core.child_price_terms import card_not_asked
+    from gpuwm.core.preflight import run_narrows_mynn
+
+    # The run walks in pieces only where one launch is above its budget; a size that is searched keeps a headroom of it.
+    # THE BREAKAGE: a stated price took the pieces a headroom early, 256 MB below what the run then held in one launch.
+    room = int(free_bytes) - EXTERNAL_MARGIN_BYTES
+    if tiles_room or kwargs.get("leave_headroom"):
+        room -= fit_headroom_bytes(room)
+    if tiles_room and any(entry.enabled for entry in _governing_tiles(exp)):
+        # The planner itself leaves the external margin of what it is given.
+        free_bytes = int(free_bytes) - fit_headroom_bytes(
+            int(free_bytes) - EXTERNAL_MARGIN_BYTES)
+        if machine is not None:
+            machine = replace(machine, vram_bytes=min(
+                int(machine.vram_bytes), free_bytes))
 
     capacity = kwargs.get("vram_gib")
     if capacity is None:
         return _sizing_phases_for_card(
             exp, free_bytes=free_bytes, machine=machine, **kwargs)
-    with mynn_pricing_memory(total_bytes=mynn_pricing_total_bytes(
-            capacity, measured=kwargs.get("profile") is not None),
-                             free_bytes=free_bytes):
-        return _sizing_phases_for_card(
-            exp, free_bytes=free_bytes, machine=machine, **kwargs)
+    if kwargs.get("profile") is None and getattr(machine, "device_profile", None) is None:
+        # One card for the estimate and for the plan of the tiles.  Without it the plan took the 170 processors of
+        # the reference, and an area that fits whole was refused as one that needs tiles.
+        kwargs["profile"] = card_local_memory_profile(capacity)
+    total = mynn_pricing_total_bytes(
+        capacity, measured=not card_not_asked(kwargs.get("profile")))
+    refused = phases = None
+    try:
+        with mynn_pricing_memory(total_bytes=total, free_bytes=free_bytes):
+            phases = _sizing_phases_for_card(
+                exp, free_bytes=free_bytes, machine=machine, **kwargs)
+    except DomainFitError as error:
+        refused = error
+    if (total >= MYNN_ONE_LAUNCH_CARD_BYTES and run_narrows_mynn(exp)
+            and (refused is not None or phases.streamed_forecast
+                 or phases.peak_envelope_bytes > room)):
+        # From 23 GiB on a card takes the boundary layer of a whole domain in
+        # one launch, whose work memory grows with the levels: at 80 levels a
+        # 24 GB card was offered fewer cells than a 20 GB one.  The run takes
+        # narrower pieces where one launch does not fit (the same numbers, a
+        # little slower), so a size that needs them is priced with them.
+        try:
+            with mynn_pricing_memory(total_bytes=MYNN_ONE_LAUNCH_CARD_BYTES - 1,
+                                     free_bytes=free_bytes):
+                pieces = _sizing_phases_for_card(
+                    exp, free_bytes=free_bytes, machine=machine, **kwargs)
+            if (phases is None or pieces.peak_envelope_bytes < phases.peak_envelope_bytes
+                    or phases.streamed_forecast and not pieces.streamed_forecast):
+                return pieces
+        except DomainFitError:
+            if phases is None:
+                raise refused from None
+    if refused is not None:
+        raise refused
+    return phases
 
 
+@one_question()
 def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
                             leave_headroom: bool = False, **kwargs):
     # The card holds one forcing interval on every route
@@ -5635,7 +5766,7 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
     if kwargs.get("forcing_interval_seconds") is not None:
         kwargs["ingest_forcing_interval_seconds"] = kwargs["forcing_interval_seconds"]
     from gpuwm.core import streaming
-    from tilestream.autoplan import CannotPlan
+    from tilestream.autoplan import _ANY_WINDOWS, CannotPlan
 
     # THE TABLES THAT GOVERN THIS TREE'S DOMAINS, not the tree-wide one
     # read raw.  A domain carrying its own ``tiles = {...}`` under a
@@ -5647,8 +5778,7 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
     # tree-wide table where that is enabled, and otherwise the first
     # domain table that is.
     tree_options = getattr(exp, "tiles", None) or streaming.OFF
-    governing = [streaming.options_for_domain(dc, tree_options)
-                 for dc in exp.domains]
+    governing = _governing_tiles(exp)
     if not any(entry.enabled for entry in governing):
         # The resident road prices the legacy RRTMG width the run takes on
         # the card it is sized for: the fit's own free figure, as the check
@@ -5700,21 +5830,28 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
     # gate before asking whether auto can stay resident. Falling back inside
     # decide() discards this caller's measured card and prices a 68-SM 3080
     # against the 170-SM reference before the correct phase estimate can run.
-    phases = estimate_phases(exp, machine=machine, **kwargs)
-    decision = None
-    if len(exp.domains) == 1:
+    phases = decision = None
+
+    def decided():
         try:
             # The SHARED admission, not this report's own forecast term:
             # the run door asks the same function of the same
             # configuration, and a review that admitted a domain the door
             # then refused is the defect
             # gpuwm.core.streaming.cold_single_domain_decision documents.
-            decision = streaming.cold_single_domain_decision(
-                exp, machine=machine, source=kwargs.get("source"))
+            with streaming.refusals_in_a_search(leave_headroom):
+                return streaming.cold_single_domain_decision(
+                    exp, machine=machine, source=kwargs.get("source"))
         except (streaming.StreamingRefused, CannotPlan) as error:
             raise DomainFitError(f"--tiles {options.mode}: {error}",
                                  resource=getattr(error, "resource", None),
                                  phases=phases) from error
+
+    if len(exp.domains) == 1 and _ANY_WINDOWS.get():
+        decision = decided()        # the search asks a refused size for no phases
+    phases = estimate_phases(exp, machine=machine, **kwargs)
+    if len(exp.domains) == 1 and decision is None:
+        decision = decided()
     if len(exp.domains) > 1:
         road = phases.tree_road
         if road is None or not road.priced or road.refusal:
@@ -5725,8 +5862,15 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
                 f"{reason or 'the shared planner could not price this tree'}",
                 resource=getattr(road, "refusal_resource", None), phases=phases)
     elif decision.stream and phases.streamed is None:
-        raise DomainFitError(
-            f"--tiles {options.mode}: the shared planner could not price this domain")
+        # The report has no price where the planner refuses for this source: ask it for its reason.
+        reason, resource = "the shared planner could not price this domain", None
+        try:
+            streaming.streamed_envelope(
+                exp.root.run, options, machine=machine, resident_estimate=phases.forecast,
+                source=kwargs.get("source"))
+        except (streaming.StreamingRefused, CannotPlan) as error:
+            reason, resource = str(error), getattr(error, "resource", None)
+        raise DomainFitError(f"--tiles {options.mode}: {reason}", resource=resource)
     # THE STREAMED FORECAST'S HOST RAM, on the admission ``gpuwm go``
     # refuses with.  The planner above weighs the pinned store and arena
     # alone; the run also holds the lateral-boundary series beside them, so
@@ -5737,10 +5881,10 @@ def _sizing_phases_for_card(exp, *, free_bytes: int, machine=None,
     if refusal is not None:
         raise DomainFitError(f"--tiles {options.mode}: {refusal}",
                              resource="host", phases=phases)
-    # THE INGEST TERM ON THE CPU ROAD.  A [tiles] declaration prepares a
-    # CPU-prepared source on the host, so ``ingest_envelope_bytes`` is zero
-    # and the device comparison above never sees the preparation at all.
-    # Its working set is host RAM instead, and it is weighed here against
+    # THE INGEST TERM IN HOST MEMORY.  A [tiles] domain is prepared in batches
+    # on the card (or on the CPU, where that is asked for), so the device
+    # comparison above sees one batch at most.  Its working set is host RAM
+    # instead, and it is weighed here against
     # the same machine the planner was handed.  Unweighed, a card larger
     # than the host's RAM sizes a domain whose preparation cannot be held,
     # and the preparation dies after the download.  The wall is the
@@ -5814,7 +5958,7 @@ def _host_preparation_over_fit_target(phases) -> str | None:
     target = host - fit_headroom_bytes(host)
     if need <= target:
         return None
-    return (f"CPU preparation holds {need} bytes of host RAM, over the "
+    return (f"the preparation holds {need} bytes of host RAM, over the "
             f"{target} byte host fit target (including headroom)")
 
 
@@ -5870,10 +6014,10 @@ def _warn_source_stop(root, reason) -> None:
 
 
 #: How far above the size the bisection settled on :func:`fit_ladder` still
-#: prices layouts, in steps of this fraction of the scale: 3 % at a time, 60 %
-#: in all.  The scale is a side length, so that is 2.6 times the columns.
+#: prices layouts: at so many powers of 1.03, 60 % in all.  The scale is a side
+#: length, so that is 2.6 times the columns.
 _RESCAN_STEP = 0.03
-_RESCAN_STEPS = 20
+_RESCAN_STEPS = 17
 
 
 def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
@@ -6004,10 +6148,25 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
                 or any(a <= b for a, b in zip(candidate_scales, candidate_scales[1:]))):
             raise ValueError("candidate_scales must be a tuple of 1..64 decreasing positive finite scales")
 
-    def candidate(scale: float):
-        check_fit_cancelled(cancelled)
-        dims = (_dims_for_scale(scale, ratios, clearance_rows=clearance_rows)
+    def dimensions(scale: float):
+        return (_dims_for_scale(scale, ratios, clearance_rows=clearance_rows)
                 if dimensions_builder is None else dimensions_builder(scale))
+
+    @functools.cache
+    def this_computer():
+        """One reading of this computer's memory for the whole search.
+
+        Other programs move it while the search runs, and one layout was
+        both taken and refused in a single search.
+        """
+        from gpuwm.core import streaming
+        return streaming.planner_machine(
+            vram_bytes=free_bytes, name="gpuwm domain budget",
+            device_profile=device_profile)
+
+    def candidate(scale: float, *, smallest: bool = False):
+        check_fit_cancelled(cancelled)
+        dims = dimensions(scale)
         if candidate_builder is not None:
             exp = candidate_builder(dims)
         else:
@@ -6044,9 +6203,14 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
         # fit their card, take a multi-gigabyte download, and then OOM in
         # preprocessing -- the phase it had never priced.
         phases = _sizing_phases(
-            exp, machine=target_machine, forcing_intervals=forcing_intervals,
+            exp, machine=(this_computer() if target_machine is None and any(
+                entry.enabled for entry in _governing_tiles(exp))
+                else target_machine),
+            forcing_intervals=forcing_intervals,
             free_bytes=free_bytes, source=source,
             forcing_interval_seconds=interval, leave_headroom=True,
+            # The smallest layout is held to the whole budget below.
+            tiles_room=not smallest,
             vram_gib=vram_gib, profile=device_profile)
         budget = sizing_budget_bytes(
             exp, free_bytes=free_bytes, vram_gib=vram_gib,
@@ -6208,7 +6372,7 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     min_scale = _min_hosting_scale(ratios, clearance_rows=clearance_rows,
                                    minimum_axis=minimum_axis,
                                    dimensions_builder=dimensions_builder)
-    dims, exp, envelope, budget, _phases = candidate(min_scale)
+    dims, exp, envelope, budget, _phases = candidate(min_scale, smallest=True)
     #: The part of the envelope no grid can move: this suite's CUDA
     #: context, the local-memory backing store of its kernel set, and the
     #: measured residue.  When THAT alone is the whole card there is
@@ -6459,7 +6623,7 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
                 f"larger than the {float(point_extent_km):g} km the "
                 "request asked for")
         return dims, exp
-    lo, hi = min_scale, _MAX_SCALE
+    hi = _MAX_SCALE
     best = (dims, exp)
     # WHY the search stopped where it did, kept as it happens.  A memory
     # bound needs no explanation -- the sizing line prints the envelope
@@ -6475,34 +6639,51 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     # PROJECTION's polar envelope.
     binding_scope = "SOURCE"
 
+    judged: dict = {}
+    short_of_host: set = set()
+
     def judge(scale):
         """``(layout or None, bound or None)`` of one scale.
 
         A layout means it fits.  No layout and no bound means the card, the
         host or the experiment loader refused it; a bound is
-        ``(scope, reason)`` of the request or the source.
+        ``(scope, reason)`` of the request or the source.  Neighbouring
+        scales round to one layout, which is priced once.
         """
         try:
-            dims, exp, envelope, budget, phases = candidate(scale)
+            key = tuple(dimensions(scale))
         except DomainFitError:
+            return None, None
+        if key not in judged:
+            # The REQUEST's own bounds first: they cost nothing to ask, and a
+            # layout past them is not a question about the card or the source.
+            bounded = over_extent(key)
+            judged[key] = (None, bounded) if bounded else priced(scale)
+        return judged[key]
+
+    def priced(scale):
+        try:
+            dims, exp, envelope, budget, phases = candidate(scale)
+        except DomainFitError as error:
             # A layout the experiment loader itself refuses -- neither
             # the card nor the source, so the sentence below would name
             # the wrong thing.  Claim nothing.
+            if error.resource == "host":
+                short_of_host.add(tuple(dimensions(scale)))
             return None, None
         target = budget - fit_headroom_bytes(budget)
-        if (envelope > target
-                or _host_preparation_over_fit_target(phases) is not None):
+        if envelope > target:
             return None, None
-        # The REQUEST's own bounds first: a layout past them is not a
-        # question about the source at all, and a pole-wrapped
-        # footprint would otherwise reach `uncovered` -- which hands
-        # that case straight back with no bound (see its closing
-        # paragraph) and lets the search keep growing.
-        bounded = over_extent(dims)
-        scope, reason = bounded if bounded else ("SOURCE",
-                                                 uncovered(exp, dims))
+        if _host_preparation_over_fit_target(phases) is not None:
+            short_of_host.add(tuple(dims))
+            return None, None
+        # `judge` has asked the request's bounds: a pole-wrapped footprint
+        # would otherwise reach `uncovered`, which hands that case straight
+        # back with no bound (see its closing paragraph) and lets the search
+        # keep growing.
+        reason = uncovered(exp, dims)
         if reason is not None:
-            return None, (scope, reason)
+            return None, ("SOURCE", reason)
         return (dims, exp), None
 
     def bisect(lo, hi, best, bound, rounds):
@@ -6515,7 +6696,7 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
                 hi, bound = mid, stopped
         return lo, best, bound
 
-    lo, best, bound = bisect(lo, hi, best, None, 36)
+    smallest = best
     # THE PRICE IS NOT MONOTONE IN SIZE.  A larger grid can cost less: the
     # radiation and boundary-layer workspaces are cut to what the card has
     # left, so past some size they are narrower and the whole layout drops
@@ -6523,23 +6704,38 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     # refused at, so on a 24 GB card a nested request got a grid when one
     # 43 % larger priced lower.  Where memory stopped it, sizes above the
     # answer are priced too, and the search goes on from the largest that
-    # fits.
-    while bound is None and lo < _MAX_SCALE * (1.0 - 1e-6):
-        above = None
-        for step in range(1, _RESCAN_STEPS + 1):
-            scale = lo * (1.0 + step * _RESCAN_STEP)
-            if scale > _MAX_SCALE:
+    # fits.  The sizes tried are the same for every card, not steps from this
+    # card's own answer: what a smaller card found on them, a larger one finds
+    # too, so more memory never ends at a smaller domain.
+    def largest():
+        lo, best, bound = bisect(min_scale, hi, smallest, None, 36)
+        while bound is None and lo < _MAX_SCALE * (1.0 - 1e-6):
+            above = None
+            first = math.floor(math.log(lo, 1.0 + _RESCAN_STEP) + 1e-9)
+            for step in range(1, _RESCAN_STEPS + 1):
+                scale = (1.0 + _RESCAN_STEP) ** (first + step)
+                if scale > _MAX_SCALE:
+                    break
+                layout, stopped = judge(scale)
+                if layout is not None:
+                    above = (scale, layout)
+                elif stopped is not None:
+                    break
+            if above is None:
                 break
-            layout, stopped = judge(scale)
-            if layout is not None:
-                above = (scale, layout)
-            elif stopped is not None:
-                break
-        if above is None:
-            break
-        lo, best, bound = bisect(
-            above[0], min(_MAX_SCALE, above[0] * (1.0 + _RESCAN_STEP)),
-            above[1], None, 12)
+            lo, best, bound = bisect(
+                above[0], min(_MAX_SCALE, above[0] * (1.0 + _RESCAN_STEP)),
+                above[1], None, 12)
+        return lo, best, bound
+
+    # Of a size in windows the search asks only whether some windows fit; the fastest are ranked once, for the answer.
+    from tilestream.autoplan import any_fitting_windows
+    with any_fitting_windows():
+        lo, best, bound = largest()
+    if best is not smallest and any(entry.enabled for entry in _governing_tiles(best[1])) and priced(lo)[0] is None:
+        judged.clear()
+        short_of_host.clear()
+        lo, best, bound = largest()
     if bound is not None:
         binding_scope, binding_reason = bound
     # A search that converges on its own upper bracket did not find the grid
@@ -6583,6 +6779,18 @@ def fit_ladder(*, ladder: str | None = None, free_bytes: int, hours: int,
     if stop_out is not None and binding_reason is not None:
         stop_out["scope"] = binding_scope
         stop_out["reason"] = binding_reason
+    elif stop_out is not None:
+        # The sizing line shows the card's room and says nothing of main
+        # memory: with 32 GB of it a 6 GB card got 1184 x 946 where 128 GB
+        # gave 2000 x 1600, and nothing named the reason.
+        size = best[0][0][0] * best[0][0][1]
+        refused = [key for key, (layout, _) in judged.items()
+                   if layout is None and key[0][0] * key[0][1] > size]
+        nearest = min(refused, key=lambda key: key[0][0] * key[0][1], default=None)
+        if nearest in short_of_host:
+            stop_out["scope"] = HOST_MEMORY_SCOPE
+            stop_out["reason"] = (f"a {nearest[0][0]} x {nearest[0][1]} root needs more main memory than this "
+                                  "computer has for it")
     return best
 
 
@@ -6997,9 +7205,16 @@ def fit_polygon_ladder(*, footprint: PolygonFootprint,
 def _write_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
-    with open(temporary, "w", newline="\n", encoding="utf-8") as stream:
-        stream.write(text)
-    os.replace(temporary, path)
+    try:
+        with open(temporary, "w", newline="\n", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temporary, path)
+    except OSError as error:
+        if error.filename is None:              # a full disk names no file
+            error.filename = os.fspath(temporary)
+        with contextlib.suppress(OSError):
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def render_wps_namelist(projection: dict, dims: list[tuple[int, int]],
@@ -7083,6 +7298,61 @@ def _default_name(lat: float, lon: float) -> str:
             .replace(".", "p"))
 
 
+def storage_line(exp: ExperimentConfig, *, free_bytes: int, machine, vram_gib, profile, source,
+                 remote: bool = False) -> str | None:
+    """Which storage the run will take on this card, in the words the run itself says at its start.
+
+    Asked of the function the run asks (gpuwm.core.resident_main.said) on
+    the card this wizard sized for, with that card's MYNN width.
+    """
+    from contextlib import nullcontext
+    from gpuwm.core.mynn_pbl_scratch import (
+        mynn_pricing_memory, mynn_pricing_total_bytes)
+    from gpuwm.core.child_price_terms import card_not_asked
+    from gpuwm.core.preflight import card_local_memory_profile
+    from gpuwm.core.resident_main import said
+    from gpuwm.core.streaming import planner_machine
+    if not free_bytes:
+        return None
+    measured = not card_not_asked(profile)
+    if profile is None:
+        profile = card_local_memory_profile(vram_gib)
+    if machine is None and remote:
+        return None                                        # its main memory was not given, and this one's is not asked
+    if machine is None:
+        machine = planner_machine(vram_bytes=int(free_bytes), name="gpuwm domain budget", device_profile=profile)
+    elif getattr(machine, "device_profile", None) is None:
+        machine = replace(machine, device_profile=profile)
+    with (nullcontext() if vram_gib is None else mynn_pricing_memory(
+            total_bytes=mynn_pricing_total_bytes(vram_gib, measured=measured), free_bytes=int(free_bytes))):
+        return said(exp, machine, source)
+
+
+def pace_line(exp: ExperimentConfig, *, chosen: bool) -> str | None:
+    """How long one forecast hour of this domain takes, and how to ask for a smaller one.
+
+    The time is a measured one, with its card, or it is not there. The
+    way to a smaller domain is said only where the wizard chose the size
+    (``chosen``): half the points is an extent of 1/sqrt(2).
+    """
+    from gpuwm.core.pace import _duration, measured_forecast_hour
+    if len(exp.domains) != 1:
+        return None
+    said = []
+    hour = measured_forecast_hour(exp)
+    if hour is not None:
+        seconds, card = hour
+        said.append(f"one forecast hour takes about {_duration(5.0 * max(1, round(seconds / 5.0)))} on an {card} "
+                    f"(measured on one storm day with mp {exp.domains[0].run.mp_physics} at {exp.domains[0].run.dx / 1000:g} km, "
+                    "radiation and files counted, the start of the run not); a slower card takes longer")
+    if chosen:
+        run = exp.domains[0].run
+        extent = max(run.nx * run.dx, run.ny * run.dy) / 1000.0
+        said.append(f"for a smaller, faster run add --point-extent-km {int(extent / math.sqrt(2.0) / 10.0) * 10} "
+                    "(about half the points)")
+    return "pace: " + "; ".join(said) if said else None
+
+
 def sizing_summary(exp: ExperimentConfig, estimate, budget_bytes: int,
                    vram_gib: float, phases=None, *, measured_free_bytes=None) -> str:
     """The whole sizing verdict on one line: what fits, in what.
@@ -7106,7 +7376,8 @@ def sizing_summary(exp: ExperimentConfig, estimate, budget_bytes: int,
         host_need = getattr(phases, "host_preparation_bytes", 0)
         host_ram = getattr(phases, "host_ram_bytes", None)
         if host_need:
-            phase += (f"; preparation on the CPU holds about "
+            where = ("in batches on the card" if getattr(phases.ingest, "in_batches", False) else "on the CPU")
+            phase += (f"; preparation {where} holds about "
                       f"{host_need / GIB:.2f} GiB of "
                       + ("host RAM" if host_ram is None else
                          f"the host's {host_ram / GIB:.2f} GiB of RAM"))
@@ -7182,6 +7453,12 @@ def _print_sizing_table(exp: ExperimentConfig, estimate,
         host = getattr(phases.ingest, "host_preprocess_bytes", None)
         if host is not None:
             print(f"    CPU preprocessing working-set estimate: {host / GIB:.2f} GiB of system RAM")
+    elif phases is not None and (getattr(phases.ingest, "door_host_bytes", 0)
+                                 or getattr(phases.ingest, "in_batches", False)):
+        ingest = phases.ingest
+        print(f"  ingest (preprocessing): {ingest.n_forcing_times} forcing times "
+              f"in CUDA batches, peak envelope {ingest.peak_envelope_bytes / GIB:.2f} GiB "
+              f"on the card and {(ingest.door_host_bytes or ingest.host_preprocess_bytes) / GIB:.2f} GiB of system RAM")
     elif phases is not None:
         ingest = phases.ingest
         nest_ingest = (
@@ -7554,6 +7831,85 @@ def _keyless_default_source(args) -> None:
         "once the store publishes the window.")
 
 
+class _Given:
+    """An option's own action, which also leaves its name in the namespace: a value equal to the default was typed too."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, values, option_string)
+        namespace.options_given = (*getattr(namespace, "options_given", ()), self.option_strings[0])
+
+
+def _note_given(parser) -> None:
+    for action in parser._actions:
+        if action.option_strings and action.dest != "help":
+            kind = type(action)
+            action.__class__ = type(kind.__name__, (_Given, kind), {})
+
+
+def given_options(args) -> list:
+    """The ``gpuwm domain`` options this request names, as the parser's own actions.
+
+    From the command line every option typed; from a caller that builds ``args`` itself, every one it moved off the
+    default."""
+    typed = getattr(args, "options_given", ())
+    return [action for action in register_cli(argparse.ArgumentParser().add_subparsers())._actions
+            if action.option_strings and action.dest != "help"
+            and (action.option_strings[0] in typed
+                 or getattr(args, action.dest, action.default) not in (action.default, None))]
+
+
+#: What a point or polygon request reads of ``gpuwm domain``'s options, or refuses in words of its own.  An option in
+#: neither this set nor :data:`_PLAIN_READS_WHEN` nor the source's registry row is refused by name.
+_PLAIN_READS = frozenset({
+    "region", "recipe", "smoke", "spacing_km", "point", "polygon", "point_extent_km", "grid", "buffer_km", "projection",
+    "name", "card", "vram_gib", "hardware_json", "target_host_memory_json", "nz", "tiles", "tiles_vram_gib", "ladder",
+    "physics_profile", "cumulus", "physics_choices", "ack", "root_dx", "chain", "history_interval",
+    "nest_history_interval", "quicklook_interval", "les_below_m", "les_closure", "les_inflow_seeding",
+    "sf_surface_mosaic", "mosaic_cat", "mosaic_urban_canopy", "isftcflx", "lake_model", "sst_update", "clock", "two_way",
+    "hours", "source", "cycle", "era5_product", "era5_provider", "cadence_minutes", "cadence", "member",
+    "source_parameters", "forecast_start_hour", "initial_source", "boundary_cycle", "out", "data_dir", "forcing",
+    "terrain_smoothing", "terrain_smoothing_precision", "geog_root", "explain", "accept_licence"})
+#: Options read beside something else: the test of the request, and the sentence that says what is missing.
+_PLAIN_READS_WHEN = {
+    "region_table": (lambda args: False, "is read with --recipe and --region"),
+    "recipe_table": (lambda args: False, "is read with --recipe"),
+    "vtable": (lambda args: args.source == "era5", "is read with --source era5"),
+    "quicklook_vars": (lambda args: getattr(args, "quicklook_interval", None) is not None,
+                       "is read with --quicklook-interval"),
+}
+
+
+def _refuse_unread_options(args) -> None:
+    """Refuse by name each option a point or polygon request does not read.
+
+    THE BREAKAGE THIS PREVENTS (29 Dec 2026): ``--quicklook-vars`` without its interval, ``--vtable`` beside a source
+    that has none, ``--recipe-table`` without a recipe and another source's ``--model`` were taken without a word,
+    and the written file held nothing of them."""
+    hints = {hint[0] for hint in get_source_adapter(args.source).acquisition_hints}
+    said = []
+    for action in given_options(args):
+        flag, dest = action.option_strings[0], action.dest
+        if dest in _PLAIN_READS or dest in hints:
+            continue
+        reads, words = _PLAIN_READS_WHEN.get(dest, (lambda _: False, f"is not read with --source {args.source}"))
+        if not reads(args):
+            said.append(f"{flag} {words}")
+    if said:
+        raise ValueError(f"{'; '.join(said)}. The written file would hold nothing of "
+                         f"{'it' if len(said) == 1 else 'them'}. Next: run the command without "
+                         f"{'it' if len(said) == 1 else 'them'}, or add what {'it needs' if len(said) == 1 else 'they need'}.")
+
+
+def _options_without_effect(args, exp) -> list[str]:
+    """A sentence for each named option that is about nests or large-eddy grids, where the written file has none."""
+    eddies = any(not d.run.bl_pbl_physics and d.run.diff_opt == 2 for d in exp.domains)
+    about = {"nest_history_interval": (len(exp.domains) > 1, "the file has no nest"),
+             **dict.fromkeys(("les_below_m", "les_closure", "les_inflow_seeding"),
+                             (eddies, "no grid of the file runs the large-eddy closure"))}
+    return [f"{action.option_strings[0]} changes nothing here: {about[action.dest][1]}"
+            for action in given_options(args) if action.dest in about and not about[action.dest][0]]
+
+
 class _DeclaredSourceAction(argparse.Action):
     """Keep the ordinary default and distinguish an explicit forcing choice."""
 
@@ -7742,7 +8098,18 @@ def resolve_sizing_budget(card: str | None, vram_gib: float | None, *,
         if lease is not None:
             free = min(free, lease)
             note = f"domain: sizing against the pool lease budget {lease / 2**20:g} MiB"
-        return SizingBudget(capacity, free, None, note)
+        priced_on = named_card_profile(card)
+        if priced_on is None:
+            # Everything asked of this budget is asked of one card, the plan of the tiles too: that one took the
+            # RTX 5090's 170 processors for every size and planned smaller windows than the run takes.
+            from gpuwm.core.device_inventory import largest_card_profile
+            priced_on = largest_card_profile(capacity)
+            if note is None:
+                note = (f"domain: sized for the largest card of {capacity:g} GiB, {priced_on.multiprocessor_count} "
+                        "processors: the memory a run takes grows with them" + (
+                            ". --card with the card's name (\"RTX 4070\") sizes for that card"
+                            if "--card" in declare else ""))
+        return SizingBudget(capacity, free, priced_on, note)
     words = _capacity_words(tuple(declare))
     probe = device_memory_probe_subprocess()
     total = probe.get("total_bytes") if isinstance(probe, dict) else None
@@ -7954,6 +8321,7 @@ def _domain_target_hardware(args, sizing_budget=None):
     return sizing, target_machine, identity is not None
 
 
+@one_question()
 def domain_main(args, *, sizing_budget: SizingBudget | None = None,
                 memory: dict | None = None) -> int:
     """``gpuwm domain``: :func:`_domain_main`, each warning sentence printed once.
@@ -7962,6 +8330,9 @@ def domain_main(args, *, sizing_budget: SizingBudget | None = None,
     ``gpuwm check``; both loads raise the same loader warnings.
     """
 
+    if getattr(args, "tiles_vram_gib", None) is not None:
+        from gpuwm.tiles_flags import effective_mode
+        args.tiles = effective_mode(getattr(args, "tiles", None), args.tiles_vram_gib)
     asked = dict(vars(args))
     with each_warning_once():
         try:
@@ -8092,7 +8463,8 @@ def _paired_blend_check(args, exp, projection, dims, root_dx_m):
     paired = getattr(args, "_paired", None)
     if not paired:
         return None
-    from gpuwm.initial_blend import check_initial_source_domain
+    from gpuwm.initial_blend import check_initial_source_domain, check_one_domain
+    check_one_domain(paired["initial_source"], len(exp.domains))
     run = getattr(exp.root, "run", None)
     width = int(getattr(run, "spec_bdy_width", None) or _SPEC_BDY_WIDTH)
     grid = _root_grid(projection, dims[0][0], dims[0][1], root_dx_m)
@@ -8158,9 +8530,13 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
             "whose spacing is the files it is handed (hex-global)")
     _current_weather_default_source(args)
     _keyless_default_source(args)
+    _refuse_unread_options(args)
     _paired_start(args)
     nz = getattr(args, "nz", None)
     tiles = getattr(args, "tiles", None)
+    if getattr(args, "tiles_vram_gib", None) is not None:
+        from gpuwm.tiles_flags import stated_table
+        tiles = stated_table(None, tiles, args.tiles_vram_gib)
     if nz is not None and nz < 4:
         raise ValueError("--nz must be at least 4 (the vertical stencil width)")
     polygon = None
@@ -8195,7 +8571,12 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
         args, sizing_budget)
     vram_gib, device_profile, budget_sentence = (
         sizing.vram_gib, sizing.device_profile, sizing.note)
-    if budget_sentence is not None:
+    card_words = f"card {vram_gib:g} GiB"
+    if budget_sentence is not None and "largest card" in budget_sentence:
+        # On the header line: a line of its own pushes the default output past one screen.
+        card_words += (f" (the largest of that size, {device_profile.multiprocessor_count} processors; "
+                       "--card \"RTX 4070\" sizes for that model)")
+    elif budget_sentence is not None:
         print(budget_sentence)
     # The floor is the reserve NOTHING can be sized below: one CUDA
     # context plus the external margin.  Deliberately not the flat
@@ -9025,7 +9406,7 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
               f"({'-'.join(f'{v:g}' for v in _ladder_dx_km(ratios, root_dx_m))} km"
               + (", the default for this source; --ladder 12 for 12 km" if source_grid else "")
               + "), "
-              f"card {vram_gib:g} GiB, root extent "
+              f"{card_words}, root extent "
               f"{max(dims[0]) * root_dx_m / 1000.0:.0f} km "
               + (f"({dims[0][0]} x {dims[0][1]} cells, --grid)"
                  if root_grid is not None
@@ -9038,12 +9419,14 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
         if request_bound is not None:
             print("domain: " + point_fit_cap_note(
                 request_bound, dims, root_dx_m, point_extent_km))
+        elif fit_stop.get("scope") == HOST_MEMORY_SCOPE:
+            print("domain: main memory sets this size, not the card: " + fit_stop["reason"])
     else:
         buffers = ",".join(f"{value:g}" for value in level_buffers)
         print(f"gpuwm domain: {name!r}, polygon center ({lat:g}, {lon:g}), "
               f"ladder {ladder} "
               f"({'-'.join(f'{v:g}' for v in _ladder_dx_km(ratios, root_dx_m))} km), "
-              f"buffers {buffers} km, card {vram_gib:g} GiB{clock_words}")
+              f"buffers {buffers} km, {card_words}{clock_words}")
         grid_extents = ", ".join(
             f"d{domain.grid_id:02d} {domain.run.nx}x{domain.run.ny} cells "
             f"({domain.run.nx * domain.run.dx / 1000:g}x"
@@ -9087,6 +9470,16 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
         print(sizing_summary(exp, estimate, budget, vram_gib,
                              phases=phases, measured_free_bytes=(
                                  free_bytes if sizing.measured else None)))
+    try:
+        shared = storage_line(exp, free_bytes=free_bytes, machine=target_machine, vram_gib=vram_gib,
+                              profile=device_profile, source=args.source, remote=remote_hardware)
+    except (ValueError, RuntimeError) as error:            # the file is right without this line
+        shared = f"main domain: its storage could not be asked ({error})"
+    if shared is not None:
+        print(shared)
+    pace = pace_line(exp, chosen=polygon is None and root_grid is None and request_bound is None)
+    if pace is not None:
+        print(pace)
     print(f"wrote {out}"
           + (f" (+ {', '.join(p.name for p in written[1:])})"
              if len(written) > 1 else ""))
@@ -9280,6 +9673,8 @@ def _domain_main(args, *, sizing_budget: SizingBudget | None = None,
     # user's next command went unfound under a 20-line wall), and
     # --explain gets the full one-line advisory with the mechanism and
     # the override path.
+    for note in _options_without_effect(args, exp):
+        print(f"note: {note}")
     chain_km = _ladder_dx_km(ratios, root_dx_m)
     shared = shared_physics(profile)
     cu_by_domain = cumulus_by_domain(
@@ -9638,6 +10033,8 @@ def register_cli(subparsers) -> None:
                              "target's GPU and RAM when supplied, otherwise "
                              "local hardware or an explicit card budget; "
                              "on forces streaming")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(parser)
     parser.add_argument("--ladder", default=None,
                         choices=(*LADDER_RATIOS, "auto"),
                         help="preset nest dx chain in km (default: one "
@@ -9943,6 +10340,7 @@ def register_cli(subparsers) -> None:
                         help="staged WPS_GEOG tree, saved for every source (default "
                              "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG)")
     parser.set_defaults(func=domain_main)
+    _note_given(parser)
     return parser
 
 

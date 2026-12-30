@@ -763,6 +763,29 @@ def test_pair_compose_matches_products_across_the_nested_layout(tmp_path):
     assert sheets[0].name == "d02-3km_composite_reflectivity-pair.png"
 
 
+@pytest.mark.parametrize("nested", [True, False])
+def test_pair_compose_matches_two_cycles_past_hour_999(tmp_path, nested):
+    """``render --pair`` found nothing in common between two long runs: ``f1000`` was not read as a lead."""
+
+    pytest.importorskip("PIL", reason="--pair needs Pillow")
+    from PIL import Image
+
+    from gpuwm.pair_compose import compose_pairs
+
+    for run, day in (("a", "20260401"), ("b", "20260402")):
+        for lead in ("f999", "f1000"):
+            target = tmp_path / lead / run
+            if nested:
+                target = target / "d02-3km" / "composite_reflectivity" / "2026-05-12"
+            target.mkdir(parents=True)
+            Image.new("RGB", (64, 48), "#123456").save(
+                target / f"arwen_wrf_{day}_00z_{lead}_d02-3km_composite_reflectivity.png")
+    for lead in ("f999", "f1000"):
+        sheets = compose_pairs(tmp_path / lead / "a", tmp_path / lead / "b",
+                               tmp_path / lead / "pairs", title="t")
+        assert [sheet.name for sheet in sheets] == ["d02-3km_composite_reflectivity-pair.png"]
+
+
 def test_the_early_render_publishes_the_layout_it_drew(tmp_path):
     """first_products moves the scratch tree over, structure intact.
 

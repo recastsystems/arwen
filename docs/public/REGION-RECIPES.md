@@ -11,6 +11,13 @@ forcing and the declared aerosol choice change. Spacing does not rescale the
 recipe clock. At very fine spacing the recipe clock may require a different
 recipe row, which is data work.
 
+`--initial-source hrrr-native` starts the run from another analysis than the
+source at the edges, and `--boundary-cycle` takes the edges from an earlier run
+of that source, as in `gpuwm domain` without a recipe. Without `--cadence` the
+edges come as often as the recipe asks, or as often as the source gives them
+where that is less often; the command prints which. An option a recipe does not
+read is refused by name.
+
 Regions live in `gpuwm/data/nwpsuite/regions.v1.json`. A row's `polygon` can
 be inline GeoJSON or a reference to `registries.polygons` in the adjacent
 `references.v1.json`. A coverage-envelope reference declares `[west, south,

@@ -221,6 +221,7 @@ def test_backend_selector_is_explicit_and_rejects_cpu_options_on_cuda(
 def test_auto_backend_uses_only_the_certified_cuda_runtime_family(
     monkeypatch, cupy_version, runtime_version, device_count, expected,
 ):
+    monkeypatch.setattr("gpuwm.core.device_probe._card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr("gpuwm.core.device_probe.device_memory_probe_subprocess",
                         lambda **_: None)
     class Runtime:

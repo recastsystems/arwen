@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 import importlib.util
 import numpy as np
+import pytest
 from gpuwm.level_output_config import DEFAULTS, drop_inert, validate
 from gpuwm.io import restart
 from test_restart import _cfg, _shim_state, _fill_setup
@@ -125,3 +126,21 @@ def test_reference_constants_fall_back_to_the_run_base_state():
     assert reference_constants(cfg, {}) == [np.float32(1.0e5), np.float32(290.0), np.float32(50.0)]
     frame = {'P00': np.float32(1.0e5), 'T00': np.float32(300.0), 'TLP': np.float32(42.0)}
     assert reference_constants(cfg, frame) == [np.float32(1.0e5), np.float32(300.0), np.float32(42.0)]
+
+
+@pytest.mark.parametrize('dt,interval,begin', [(18., 600., 0.), (7., 600., 0.), (15., 60., 90.), (20., 300., 0.),
+                                               (4.5, 61., 7.)])
+def test_every_level_file_holds_the_levels_of_its_own_step(dt, interval, begin):
+    """A 600 s stream on an 18 s step is written at 612 s and was computed at 1800 s: its first two files held the
+    levels of the start under the names of 612 s and 1206 s."""
+    from gpuwm.core import level_output
+    cfg = _cfg(dt=dt, p_lev_diags=1, press_levels=(85000.,), auxhist23_interval_s=interval,
+               auxhist23_begin_s=begin, p_lev_interval_s=interval)
+    validate(cfg)
+    steps = [(k*dt, (k+1)*dt) for k in range(1000)]
+    # The stream's own rule (gpuwm.io.level_output): the first step at or after each alarm.
+    written = [end for start, end in steps if end >= begin
+               and (end-begin)//interval > (start-begin)//interval]
+    computed = {end for _, end in steps if 'p' in level_output._due(cfg, end)}
+    assert len(written) > 10 and set(written) <= computed
+    assert len(computed) <= 3*len(written)+2

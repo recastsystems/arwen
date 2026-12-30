@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.storm_merge import preparation_source
 
 
@@ -24,7 +25,6 @@ def prepare_launch(args, config, payload):
     selected = preparation_source(source)
     if source == selected:
         return config, payload
-    import tomllib
     from gpuwm.companion_setups import retime_to_cycle
     from gpuwm.fetch import parse_cycle, fetch_accepts_area
     from gpuwm.toml_document import emit_experiment_toml
@@ -32,7 +32,7 @@ def prepare_launch(args, config, payload):
     args.outdir = root
     output = root / "canonical-source" / Path(config).name
     retime_to_cycle(config, parse_cycle(str(fetch["cycle"]), source), output)
-    raw = tomllib.loads(output.read_text())
+    raw = read_config_tables(output)
     raw["fetch"]["source"] = selected
     if not fetch_accepts_area(selected):
         raw["fetch"].pop("area", None)

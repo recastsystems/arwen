@@ -102,7 +102,7 @@ Off unless `GPUWM_START_AIR=on`. With it on, a run started from GFS or from ECMW
 vapour of its lowest 150 hPa from HRRR's analysis at the start time, wherever HRRR's grid reaches the domain,
 tapered to none at 300 hPa above the ground and over 150 km inside HRRR's edge and the domain's relaxation rows.
 The column is kept in balance at the same pressure, so a drier column is thinner. Temperature and wind stay the
-source's. The run's log says it in one line (`note: start air: hrrr-f00-air ...`) with the 2 m mixing ratio
+source's. Only the outermost domain is corrected: nests start with the source's own vapour, and the run says so. The run's log says it in one line (`note: start air: hrrr-f00-air ...`) with the 2 m mixing ratio
 before and after. What it addresses: the global starts' 2 m dew point was a few degrees off at the stations under them. The evidence is two starts, and one of them is worse after its first hours, so it stays opt-in. On the Pensacola GFS start of 19 December 2026 06Z (3 km, 300 x 240) the start's 2 m dew point error
 against ASOS went from 3.19 F to 1.61 F, and stayed lower for the next seven hours; on the Iowa ECMWF start of
 28 July 2026 06Z it went from 1.63 F to 1.50 F, and in each of the next 15 hours it was 0.03 to 0.24 F larger, with the afternoon dry bias of 1 to 3 F that both runs have. The table is `gpuwm/data/start-air.v1.json`. A domain outside HRRR's grid, a start from HRRR, RRFS, RAP or REFS, and strict numerics (`GPUWM_WRF_EXACT=1`) leave
@@ -121,5 +121,6 @@ initial source whose grid does not hold the domain, are refused before any downl
 
 ```sh
 gpuwm domain --point 35.5,-97.5 --root-dx 3 --grid 518x380 --hours 3 --cycle 2026-11-18T06 \
-  --source gfs-pressure --initial-source hrrr-gfs --boundary-cycle 2026-11-18T00
+  --source gfs-pressure --initial-source hrrr-gfs --boundary-cycle 2026-11-18T00 \
+  --out blended.toml
 ```

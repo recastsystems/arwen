@@ -297,3 +297,16 @@ def test_a_changed_output_names_a_remedy_that_is_not_a_retry(tmp_path):
     for text in (str(error.value), error.value.remedy):
         assert "retry" not in text.lower()
     assert "start the forecast again" in error.value.remedy
+
+
+def test_a_finished_file_is_hashed_by_the_library(tmp_path, monkeypatch):
+    """Not a MiB at a time in Python, which takes the interpreter's lock twice a block beside the steps."""
+    from gpuwm.io import npfiles
+
+    path = tmp_path / "frame"
+    path.write_bytes(b"frame" * 700_000)
+    calls, stream = [], npfiles.sha256_stream
+    monkeypatch.setattr(npfiles, "sha256_stream", lambda *a: calls.append(a) or stream(*a))
+    proof = output_identity.completed_file_record(path)
+    assert len(calls) == 1
+    assert proof.sha256 == hashlib.sha256(path.read_bytes()).hexdigest()

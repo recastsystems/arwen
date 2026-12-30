@@ -7,6 +7,7 @@ or a host readback between tiles. Field arithmetic stays in kf_old.cu.
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 from pathlib import Path
 
@@ -36,6 +37,11 @@ def plan_step(*, elapsed, epoch=0.0, dt, clock_dt=0.0, cudt_minutes,
     No device value, completion or field arithmetic enters this seam.
     """
     lib = load()
+    if due_override is None and not clock_dt and dt > 0 and 0 < cudt_minutes < math.inf:
+        # Rust divides in double precision: 5 minutes at 8/3 s, 112.5 steps,
+        # were 112 there and 113 in the run's clock and in wrf.exe.
+        from gpuwm.ingest.wrfrst import wrf_interval_steps
+        cudt_minutes = wrf_interval_steps(cudt_minutes, dt) * dt / 60.0
     result = StepPlan()
     status = lib.gpuwm_cu99_plan_step(float(elapsed), float(epoch), float(dt),
         float(clock_dt or 0.0), float(cudt_minutes),

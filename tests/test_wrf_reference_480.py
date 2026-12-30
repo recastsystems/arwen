@@ -55,7 +55,18 @@ WRF_471_GENERATIONS = {"solar_generation": "wrf_461",
                        "udm_version": "wrf_471",
                        "cu_gf_version": "wrf_461",
                        "gwdo_version": "wrf_471",
-                       "windfarm_fitch_version": "wrf_471"}
+                       "windfarm_fitch_version": "wrf_471",
+                       "wdm7_version": "wrf_480",
+                       "fogdes_version": "wrf_480",
+                       "km5_version": "wrf_480",
+                       "diff_opt1_version": "wrf_480",
+                       "mu_relax_version": "wrf_480"}
+
+#: What 4.8.0 pins: its own sun, and the schemes WRF 4.8.1 mended after it.
+WRF_480_GENERATIONS = dict.fromkeys(
+    ("solar_generation", "ntu_version", "udm_version", "wdm7_version",
+     "shinhong_version", "fogdes_version", "km5_version", "diff_opt1_version",
+     "mu_relax_version"), "wrf_480")
 
 
 def _import(wps, inp, version):
@@ -246,7 +257,7 @@ def test_resolve_writes_the_releases_keys_and_an_explicit_key_wins():
     assert table["ysu_version"] == "wrf_480"
     table = {"wrf_reference": "4.8.0"}
     resolve_wrf_reference(table, where="t")
-    assert table == {**REFERENCE_STOCK_SELECTORS, "solar_generation": "wrf_480"}
+    assert table == {**REFERENCE_STOCK_SELECTORS, **WRF_480_GENERATIONS}
     untouched = {"ysu_version": "wrf_461"}
     assert resolve_wrf_reference(untouched, where="t") is None
     assert untouched == {"ysu_version": "wrf_461"}
@@ -270,17 +281,16 @@ def test_the_experiment_door_pins_exactly_the_per_scheme_keys():
     assert [d.run for d in pinned.domains] == [d.run for d in explicit.domains]
     assert wrf_reference_receipt(pinned.domains[0].run)["wrf_reference"] == "4.7.1"
     default = _experiment({})
-    # 4.8.0 is every engine generation default plus the stock-WRF RUC
-    # SOILPROP form (REFERENCE_STOCK_SELECTORS) and WRF 4.8's sun, which the
-    # engine default deliberately is not.
+    # 4.8.0 is every engine generation default but the stock-WRF RUC
+    # SOILPROP form (REFERENCE_STOCK_SELECTORS), WRF 4.8's sun, which the
+    # engine default deliberately is not, and the schemes 4.8.1 mended.
     assert [d.run for d in _experiment({"wrf_reference": "4.8.0"}).domains] \
         == [d.run for d in _experiment(
-            {**REFERENCE_STOCK_SELECTORS, "solar_generation": "wrf_480"}).domains]
-    # The default sun is the almanac's, no WRF release's (a strict process
-    # keeps WRF 4.8's).
-    almanac = default.domains[0].run.solar_generation == "almanac"
-    assert wrf_reference_receipt(default.domains[0].run)["wrf_reference"] == (
-        "custom" if almanac else "4.8.0")
+            {**REFERENCE_STOCK_SELECTORS, **WRF_480_GENERATIONS}).domains]
+    pinned = _experiment({"wrf_reference": "4.8.0"})
+    assert wrf_reference_receipt(pinned.domains[0].run)["wrf_reference"] == "4.8.0"
+    # The default runs WRF 4.8.1's mends, which neither reference has.
+    assert wrf_reference_receipt(default.domains[0].run)["wrf_reference"] == "custom"
 
 
 def test_the_legacy_door_pins_exactly_the_per_scheme_keys(tmp_path):

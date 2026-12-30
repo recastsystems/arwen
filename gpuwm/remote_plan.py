@@ -15,8 +15,8 @@ import re
 import secrets
 import stat
 import time
-import tomllib
 
+from gpuwm.config_authority import config_tables, read_config_tables
 from gpuwm.remote_artifacts import _encoded, _sha
 
 BUNDLE_SCHEMA = "gpuwm.remote.plan-bundle.v1"
@@ -143,9 +143,10 @@ def _read_selected(path, role, *, rewritten=False):
 
 
 def _wps_bytes(payload, geog, stage_file, rewrites, *, source):
+    from gpuwm.fortran_namelist import namelist_text
     from gpuwm.namelist_import import parse_namelist_text
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text, with_domain_ids
-    original_text = payload.decode("utf-8-sig")
+    original_text = namelist_text(payload)
     tables = parse_namelist_text(original_text)
     maximum = tables.get("share", {}).get("max_dom", [1])
     if len(maximum) != 1:
@@ -216,7 +217,7 @@ def build_bundle(plan_path, *, workspace, outdir, geog_root=None, prepared_root=
     if _sha(config_bytes) != expected_config_sha256:
         raise ValueError("The saved local configuration changed after review")
     plan = json.loads(plan_bytes)
-    raw = tomllib.loads(config_bytes.decode("utf-8-sig"))
+    raw = config_tables(config_bytes)
     build_experiment_from_config_tables(raw, source=str(config), base_dir=config.parent)
     if plan.get("fetch") is not None:
         raise ValueError("This plan has a separate explicit fetch argv. Remote map staging currently "
@@ -302,14 +303,11 @@ def build_bundle(plan_path, *, workspace, outdir, geog_root=None, prepared_root=
         if not entries:
             raise ValueError("Remote staging requires at least one selected forcing entry")
         if any(forcing_has_glob(path) for path in entries):
-            import glob
+            from gpuwm.filesystem_paths import matching_paths
             expanded = []
             for pattern in entries:
                 if forcing_has_glob(pattern):
-                    matches = []
-                    for match in glob.iglob(pattern):
-                        matches.append(match)
-                    matches.sort()
+                    matches = matching_paths(pattern)
                     if not matches:
                         raise ValueError(f"Declared forcing pattern '{Path(pattern).name}' has no selected local files or registered acquisition binding")
                     expanded.extend(matches)
@@ -671,7 +669,7 @@ def memory_review(config, *, experiment=None, cadence=None):
     options = getattr(experiment, "tiles", None)
     if options is None:
         from gpuwm.core.streaming import StreamingOptions
-        options = StreamingOptions.from_mapping(tomllib.loads(Path(config).read_text()).get("tiles"), source=str(config))
+        options = StreamingOptions.from_mapping(read_config_tables(config).get("tiles"), source=str(config))
     # Read the already-priced gate result. A second probe or a separate
     # estimate could describe a different device or auto-tiling decision.
     breakdown = {
@@ -858,7 +856,7 @@ def review(request, workspace):
         raise ValueError("The selected node geography folder is unavailable; correct its node profile")
     plan_path, config = directory / "plan.json", directory / "case.toml"
     resolution, experiment, _data = resolve_plan(load_plan(plan_path), require_inputs=False)
-    raw = tomllib.loads(config.read_text())
+    raw = read_config_tables(config)
     acquisition_readiness = _node_acquisition_readiness(bundle["expected_downloads"])
     # One probe, read once, and one advice function: this door hands the probe
     # it reports to the same decision the node-configuration door takes.

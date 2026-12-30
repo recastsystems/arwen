@@ -599,7 +599,7 @@ def _install(plan_dir: str | Path | None, tag_text: str | None) -> bool:
                 # NVRTC compiled this request ahead (the static plan or a recorded plan's pool) for this load:
                 # the loader's own count sees it (gpuwm.kernel_compile_notice), as an inline compile is seen.
                 from gpuwm.kernel_aot import count_compile
-                count_compile()
+                count_compile(source, filename)
             return _copy(result)
         started = time.perf_counter()
         process_compile = (_state.get("compiler_pool") is not None
@@ -638,7 +638,7 @@ def _install(plan_dir: str | Path | None, tag_text: str | None) -> bool:
                     result = call()
                 else:
                     from gpuwm.kernel_aot import count_compile
-                    count_compile()  # NVRTC ran in a compile worker, for this thread's request
+                    count_compile(source, filename)  # NVRTC ran in a compile worker, for this thread's request
             else:
                 result = call()
         except BaseException as error:
@@ -971,15 +971,30 @@ def start(device_id: int | None = None) -> dict[str, Any] | None:
     _state["pool"] = pool
     identity = _process_compiler_identity(arch)
     if identity is not None:
-        cpu_pool = compiler_pool(workers)
+        # The preflight compiler uses this exact worker protocol. Claim
+        # its pool only on the same compiler build and device architecture.
+        import sys
+        preview = sys.modules.get("gpuwm.early_compile")
+        cpu_pool = None
+        if preview is not None:
+            record.update(pool_cpu_seconds=0.0, pool_processes=[])
+            if os.environ.get("GPUWM_KERNEL_PLAN_TRACE") == "1":
+                record["compile_intervals"] = []
+            cpu_pool = preview.claim(arch, identity, record)
+        if cpu_pool is None:
+            cpu_pool = compiler_pool(workers)
+        else:
+            record["workers"] = record["early_compile"]["workers"]
         _state["compiler_pool"] = cpu_pool
         gate = getattr(cpu_pool, "compile_gate", None)
         if gate is not None:
             record["pool_memory_mib"] = gate.budget
         _state["worker_identity"] = identity
-        record.update(compiler_executor="process", pool_cpu_seconds=0.0, pool_processes=[])
+        record["compiler_executor"] = "process"
+        record.setdefault("pool_cpu_seconds", 0.0)
+        record.setdefault("pool_processes", [])
         if os.environ.get("GPUWM_KERNEL_PLAN_TRACE") == "1":
-            record["compile_intervals"] = []
+            record.setdefault("compile_intervals", [])
             record["compile_intervals_scope"] = (
                 "Successful process compiler calls only; same-host monotonic_ns; "
                 "excludes imports/identity checks, queue wait, failures, inline and "
@@ -1248,7 +1263,10 @@ def _drop_at_exit(cpu_pool, processes=None, result_queue=None) -> None:
     products, then sat in multiprocessing's exit join on one idle spawn compile worker of
     this pool until the worker was killed (twice, 16 min the first time). Unrequested
     compiles are pure waste at exit; a worker returns its image and writes nothing itself.
-    Each step runs on its own so a shutdown that raises still terminates the workers.
+    Each step runs on its own so a shutdown that raises still ends the workers.
+
+    SIGKILL, not SIGTERM: NVRTC catches SIGTERM while it compiles. THE BREAKAGE (3 km tree, 2026-12-28): a run refused
+    while its kernels were compiling sat 23 min at exit, its card held, on one worker inside that handler.
     """
     try:
         cpu_pool.shutdown(wait=False, cancel_futures=True)
@@ -1257,7 +1275,7 @@ def _drop_at_exit(cpu_pool, processes=None, result_queue=None) -> None:
     try:
         for process in list((processes or {}).values()):
             if process.is_alive():
-                process.terminate()
+                process.kill()
     except Exception:
         pass
     # A worker stopped above while it was sending its compiled image leaves the pool's manager thread

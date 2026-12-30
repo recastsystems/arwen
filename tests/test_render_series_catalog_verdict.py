@@ -157,6 +157,34 @@ def test_a_section_term_passes_through_when_a_line_was_composed(
     assert available == "2m_temperature,xsec:QICE"
 
 
+def test_a_section_is_kept_out_of_the_question_the_listing_answers(
+        tmp_path, monkeypatch, capsys):
+    """The listing takes no line and refuses a section, and with it the
+    whole question: the maps of the same request then reached the renderer
+    unchecked, under a note that nothing could be read from the file."""
+
+    asked = []
+
+    class Result:
+        returncode, stdout, stderr = 0, _EVERY_OUTCOME, ""
+
+    def run(command, *_args, **_kwargs):
+        asked.append([str(word) for word in command])
+        return Result()
+
+    monkeypatch.setattr(subprocess, "run", run)
+    line = "42.0,-96.0,42.0,-95.0"
+    kept, skipped = _ask(tmp_path, "xsec:Total_zdr,2m_temperature,qpf_1h",
+                         section=line)
+    assert kept == "2m_temperature,xsec:Total_zdr"
+    assert [slug for slug, _why in skipped] == ["qpf_1h"]
+    assert asked and not any("xsec:" in word for call in asked for word in call)
+
+    asked.clear()
+    assert _ask(tmp_path, "xsec:Total_zdr", section=line) == ("xsec:Total_zdr", [])
+    assert not asked and "could not be read" not in capsys.readouterr().err
+
+
 def test_a_section_term_with_no_line_is_dropped_not_forwarded(
         tmp_path, monkeypatch):
     """The reading that retired the guard above.
@@ -331,3 +359,42 @@ def test_the_other_generic_families_are_not_decided_by_the_listing(
     assert available == "2m_temperature"
     assert [slug for slug, _reason in skipped] == [token]
     assert "--mesh-grid" in skipped[0][1]
+
+
+@pytest.mark.parametrize("products", ["2m_temperature,qpf_1h", "all"])
+def test_a_file_is_drawn_in_one_launch_that_says_what_it_left_out(
+        tmp_path, monkeypatch, products):
+    """The breakage: a listing launch opened, hashed and read the frame
+    before the launch that drew it read it again.  One launch now answers
+    both, its store in memory; a request of group keywords promises no
+    name, so it asks for no verdict."""
+
+    named = products != "all"
+    launches = []
+
+    class Result:
+        returncode, stderr = 0, ""
+        stdout = ("UNAVAILABLE\tqpf_1h\twindowed accumulations need more than one stored "
+                  "whole-hour frame\twindowed-needs-whole-hour-frames\n" if named else "")
+
+    monkeypatch.setattr(subprocess, "run",
+                        lambda command, **_k: launches.append(command) or Result())
+    monkeypatch.setattr(render, "require_renderer", lambda: tmp_path / "rw_wrfbatch")
+    monkeypatch.setattr(render, "_domain_tag", lambda path: "d03")
+    monkeypatch.setattr(render, "_grid_spacing_m", lambda path: 333.0)
+    monkeypatch.setattr(render, "source_label_for", lambda path: "ArWen")
+    monkeypatch.setattr("gpuwm.map_units.environment", lambda env, _inputs: env)
+    frames = [tmp_path / f"wrfout_d03_2026-02-01_0{hour}_00_00" for hour in (3, 4)]
+    for frame in frames:
+        frame.write_bytes(b"")
+    _written, failures, skipped = render.render_wrfouts_rust(
+        frames, products=products, timeidx=None, outdir=tmp_path / "run", size=None)
+    assert failures == [] and len(launches) == len(frames)
+    for launch in launches:
+        assert "--scratch-store" in launch and "--list-products" not in launch
+        assert ("--leave-out-unavailable" in launch) is named
+        assert launch[launch.index("--products") + 1] == products
+    if named:
+        assert [slug for slug, _reason in skipped] == ["qpf_1h", "qpf_1h"]
+        assert skipped[0][1].startswith(f"{frames[0]}: windowed accumulations")
+        assert "--series" in skipped[0][1]

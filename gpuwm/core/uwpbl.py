@@ -215,7 +215,8 @@ def uwpbl_ice_number_name(cfg) -> str | None:
     return UW_PBL_ICE_NUMBER_SPECIES.get(int(cfg.mp_physics))
 
 
-def uwpbl_radiation_cloud_fraction(atmosphere, cfg, out, *, state=None) -> None:
+def uwpbl_radiation_cloud_fraction(atmosphere, cfg, out, *, state=None,
+                                   fraction=None) -> None:
     """Write the radiation step's CLDFRA into ``out`` (nz, ny, nx), in place.
 
     WRF's radiation driver zeroes CLDFRA, then with ``icloud == 1`` and
@@ -229,7 +230,16 @@ def uwpbl_radiation_cloud_fraction(atmosphere, cfg, out, *, state=None) -> None:
     engine's radiation adapters call (gpuwm.core.rrtmgp.cal_cldfra1,
     gpuwm.core.rrtmg_legacy.legacy_cloud_fraction_flags), so the PBL sees
     the fraction the radiation used.
+
+    ``fraction`` is the one the radiation step already worked out (icloud = 3
+    and Kain-Fritsch's cloud feedback).  The other cloud feedbacks only add
+    condensate to ``atmosphere``, and their fraction is worked out here from
+    that sum: copying their absent one (None) filled ``out`` with NaN in a UW
+    run with Grell-Freitas or Grell 3D and ``cu_rad_feedback = .true.``.
     """
+    if fraction is not None:
+        out[...] = fraction
+        return
     out[...] = 0.0
     if int(getattr(cfg, "icloud", 1)) != 1 or not cfg.moist:
         return

@@ -250,7 +250,7 @@ def test_driver_support_validation_and_empty_noop():
     too_shallow = [cp.zeros((1, 2, 3), dtype=cp.float32)
                    for _ in range(18)]
     too_shallow[0].fill(1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         launch_nssl2_driver_support(
             *too_shallow, *surfaces, 1.0,
             temperature_k=too_shallow[0])

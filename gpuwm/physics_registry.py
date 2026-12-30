@@ -1616,9 +1616,31 @@ def consumer_rows_by_selector(component_id: str, key: str) -> dict[int, object]:
     registry carries and :func:`consumer_row_gaps` reports the rest.
     """
 
+    return dict(_of_this_registry((component_id, key), lambda: _rows_by_selector(component_id, key)))
+
+
+#: What a step asks the registry, by the registry it was asked of: the whole option table was gone through for each
+#: question, dozens of times a step.
+_ASKED: tuple = ((), {})
+
+
+def _of_this_registry(question, work):
+    """``work()``, kept by ``question`` for as long as the registry and the readers of it are the ones they were."""
+    global _ASKED
+    asked = (_REGISTRY, component_options, implemented_selector_values)
+    if len(_ASKED[0]) != len(asked) or any(a is not b for a, b in zip(_ASKED[0], asked)):
+        _ASKED = (asked, {})
+    kept = _ASKED[1]
+    if question not in kept:
+        kept[question] = work()
+    return kept[question]
+
+
+def _rows_by_selector(component_id: str, key: str) -> dict[int, object]:
     result: dict[int, object] = {}
+    options = component_options(component_id)
     for value, option_id in implemented_selector_values(component_id).items():
-        option = component_options(component_id)[option_id]
+        option = options[option_id]
         rows = option.get(CONSUMER_ROWS_KEY)
         if isinstance(rows, dict) and key in rows:
             result[value] = rows[key]
@@ -3717,8 +3739,11 @@ def validate_physics_plan(
         # Use the run door's coupling law after parameter values resolve.
         from types import SimpleNamespace
         from gpuwm.config import validate_fog_kfeta_config
+        from gpuwm.core.wrf_later import VERSIONS as later_units
         try:
             validate_fog_kfeta_config(SimpleNamespace(
+                **{key: settings.get(key, values[0])
+                   for key, values in later_units.items()},
                 grav_settling=settings.get("grav_settling", 0),
                 kfeta_trigger=settings.get("kfeta_trigger", 1),
                 mp_physics=settings.get("mp_physics", 0),
@@ -4154,6 +4179,14 @@ def validate_physics_plan(
         for name in shared_only:
             observed: dict[str, object] = {}
             for resolved in resolved_domains:
+                # A knob its unselected consumer requires at the default is
+                # no second value: under a Kain-Fritsch root with trigger 2
+                # the loader runs a nest without cumulus at trigger 1.
+                if (parameter_specs.get(name, {}).get("inactive_value_policy")
+                        == "require-default"
+                        and not registry_knob_is_read(
+                            name, resolved["settings"], selected_registry)):
+                    continue
                 if name in resolved["settings"]:
                     observed.setdefault(
                         canonical_json(resolved["settings"][name]),

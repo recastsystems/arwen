@@ -451,7 +451,7 @@ class ResidentNestedEdgeFactory:
 
     def memory_plans(self, bindings, descriptors):
         from gpuwm.core.nest import NestCoupler
-        from gpuwm.core.preflight import nest_field_kinds
+        from gpuwm.core.nest_fields import edge_field_kinds
         from gpuwm.ensemble.batch_nesting import member_nest_memory_plan
         self.bindings = tuple(bindings)
         self.member_ids = tuple(binding.member_id for binding in bindings)
@@ -461,12 +461,12 @@ class ResidentNestedEdgeFactory:
                 continue
             gid, parent_id = int(node.cfg.grid_id), int(node.parent.cfg.grid_id)
             nodes = tuple(binding.model.node(gid) for binding in bindings)
-            fields = tuple(nest_field_kinds(node.cfg.run))
+            fields = edge_field_kinds(node.cfg.run, node.parent.cfg.run)
             for candidate in nodes:
                 coupler = candidate.coupler
                 if not isinstance(coupler, NestCoupler):
                     raise BatchStateUnsupported("resident packed edge needs the actual ordinary NestCoupler metadata owner")
-                if tuple(nest_field_kinds(candidate.parent.cfg.run)) != fields:
+                if edge_field_kinds(candidate.parent.cfg.run, candidate.cfg.run) != fields:
                     raise BatchStateUnsupported("mixed microphysics FORCE/feedback requires its original diagnosed-species transition")
                 _require_identity_transition(coupler.microphysics_transition,
                     candidate.parent.cfg.run, candidate.cfg.run, fields)

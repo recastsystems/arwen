@@ -77,23 +77,23 @@ def prune(root, policy, *, now=None, ledger=None):
     cap = bytes_limit(policy.get("receipt_cap", "500MB"))
     deleted = []
     while True:
-        removed, retained = _prune_pass(root, policy, cap, now=time.time() if now is None else now)
+        removed, retained, in_use = _prune_pass(root, policy, cap, now=time.time() if now is None else now)
         deleted.extend(removed)
         if ledger and removed:
             ledger.append("retained", deleted=removed)
         # The inventory and deletion record themselves occupy receipt space.
         receipt_total = receipt_bytes(Path(root).resolve(), retained)
         if receipt_total <= cap or not any(item["kind"] == "receipts" and not item.get("protected")
-                                           for item in retained):
+                                           and item["path"] not in in_use for item in retained):
             return {"deleted": deleted, "receipt_bytes": receipt_total, "receipt_cap_bytes": cap,
                     "cap_unmet": receipt_total > cap}
 
 
 def _prune_pass(root, policy, cap, *, now):
-    """One pass under the artifacts lock: (what it deleted, what the inventory still holds)."""
+    """One pass under the artifacts lock: (what it deleted, what the inventory still holds, what of it is in use)."""
     import json
     root = Path(root).resolve()
-    deleted = []
+    deleted, in_use = [], set()
     with _os_lock(root / "artifacts.mutex"):
         manifest = root / "artifacts.json"
         items = json.loads(manifest.read_text()) if manifest.exists() else []
@@ -116,11 +116,18 @@ def _prune_pass(root, policy, cap, *, now):
             over = item["kind"] == "receipts" and receipt_total > cap
             if (expired or over) and not item.get("protected"):
                 size = path.lstat().st_size
-                path.unlink()
+                try:
+                    path.unlink()
+                except PermissionError as error:
+                    if getattr(error, "winerror", None) != 32:
+                        raise
+                    retained.append(item)   # Windows: another program has it open; the next pruning takes it
+                    in_use.add(item["path"])
+                    continue
                 deleted.append(dict(path=str(path), bytes=size, reason="cap" if over else "age"))
                 if item["kind"] == "receipts":
                     receipt_total -= size
             else:
                 retained.append(item)
         write_receipt_atomically(manifest, retained)
-    return deleted, retained
+    return deleted, retained, in_use

@@ -326,7 +326,7 @@ class SweepChecks:
 
     def has_pending(self) -> bool:
         """Whether any compute stream has an unvalidated snapshot in flight."""
-        return any(ledger._pending is not None for ledger in self.ledgers)
+        return any(ledger._pending for ledger in self.ledgers)
 
     def finish_pending(self):
         """Wait for and check already-queued snapshots from the previous sweep.
@@ -336,15 +336,15 @@ class SweepChecks:
         ledger's pending snapshot is drained in deterministic stream order so
         no snapshot is leaked even when an earlier stream raised.
         """
-        failure = None
+        from gpuwm.core.health_ledger import _raise_oldest
+
+        failures = []
         for ledger in self.ledgers:
             try:
                 ledger._finish_pending(wait=True)
             except BaseException as error:  # noqa: BLE001 - re-raised below
-                if failure is None:
-                    failure = error
-        if failure is not None:
-            raise failure
+                failures.append(error)
+        _raise_oldest(failures)
 
     def finish(self):
         """Queue the pinned snapshots before waiting on any of them."""
@@ -369,6 +369,79 @@ def try_sweep_checks(streams):
         return None
 
 
+class TablesArrive:
+    """One wait for the card after each window of a run's first step.
+
+    A scheme fills the tables it keeps on the card in its first call, on the
+    stream of the window that calls first; the window beside it reads them on a
+    stream of its own.  The schemes' own waits for the card used to stand in
+    between.  They are gone from the step, so the first step waits here instead,
+    and again after a checkpoint is loaded.  Every later step has its tables.
+    """
+
+    def __init__(self):
+        self.done = False
+
+    def after_window(self, stream, *, last: bool) -> None:
+        if not self.done:
+            stream.synchronize()
+            self.done = bool(last)
+
+    def again(self) -> None:
+        self.done = False
+
+
+def ledgers_under(domain, streams, held=None):
+    """``(domain, one ledger per stream)`` for windows that step under a domain's ledger.
+
+    Two windows step at once on two streams.  Recording a failure reads a word,
+    ORs into it and writes it back, so two streams on one word can lose a flag.
+    The domain's ledger drains and polls these with its own words.
+    """
+    if held is not None and held[0] is domain:
+        return held
+    from gpuwm.core.health_ledger import HealthLedger
+
+    own = []
+    for stream in streams:
+        with stream:
+            own.append(HealthLedger(stream=stream))
+        domain.attach(own[-1])
+    return domain, own
+
+
+def halo_cloud_is_unread(cfg) -> bool:
+    """Whether a window's border may go through the microphysics without its cloud.
+
+    Not where something after the scheme looks at a neighbour's cloud
+    (lightning), where an increment is taken over the whole window (radar
+    heating), nor under strict numerics.  ``GPUWM_TILE_HALO_CLOUD=1`` leaves the
+    border as it is.
+    """
+    import os
+
+    from gpuwm.core import regional_speed
+
+    return (os.environ.get("GPUWM_TILE_HALO_CLOUD") != "1"
+            and regional_speed.fast_defaults_active()
+            and not regional_speed._adjoint_attached()
+            and not any(getattr(cfg, name, 0) for name in (
+                "lightning_option", "dyn_lightning_option", "radar_tten_forcing", "madwrf_opt",
+                "traj_opt")))
+
+
+def halo_cloud_kept(cfg) -> int:
+    """Cells of the border next to the inside that keep their cloud.
+
+    The severe-weather diagnostics run after the scheme and look at neighbours
+    (the gust at the ground of a 5 by 5 square, as the scheme left it); the halo
+    is wider by their reach."""
+    from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
+
+    return UH_DIAGNOSTIC_HALO_CELLS if any(getattr(cfg, name, 0) for name in (
+        "enable_severe_diagnostics", "nwp_diagnostics", "gsd_diagnostics")) else 0
+
+
 def use_sweep_checks(cfg, *, device_window=False, tile_scoped=False):
     """Use the forecast executor's health policy for standalone fast tiles.
 
@@ -377,34 +450,12 @@ def use_sweep_checks(cfg, *, device_window=False, tile_scoped=False):
     """
     from gpuwm.core import arwen_plus, health_ledger, regional_speed
 
-    # The ARWEN_PLUS land latch caches its census by TSK pointer. In a
-    # rotating buffer the same pointer represents several footprints.
-    return (getattr(cfg, "bl_pbl_physics", None) == 5
-            and getattr(cfg, "sf_surface_physics", None) == 3
-            and health_ledger.active() is None
+    # In a rotating buffer one TSK pointer represents several footprints:
+    # the land step keeps a census for each window the run names.
+    return (health_ledger.active() is None
             and regional_speed.fast_defaults_active()
             and regional_speed.fast_libm_enabled()
             and (device_window or tile_scoped or not arwen_plus.on("ARWEN_PLUS_LAND")))
-
-
-def invalidate_land_census(tile, stream):
-    """RUC must read its own census every time a footprint changes.
-
-    A reused buffer has the same TSK address for every tile. Keep the
-    immediate RUC status read even when other schemes defer their flags.
-    """
-    from gpuwm.core import arwen_plus, ruc_fused
-
-    if not arwen_plus.on("ARWEN_PLUS_LAND"):
-        return
-    fields = tile.physics.fields
-    tsk = fields["tsk"]
-    key = (tsk.device.id, tuple(tsk.shape), fields["tslb"].shape[0], stream.ptr)
-    workspace = ruc_fused._WORKSPACES.get(key)
-    if workspace is not None:
-        row = workspace.deferred.get(int(tsk.data.ptr))
-        if row is not None:
-            row["census"] = None
 
 
 def duplex_resources(home, specs, event, n=16, *, tile_inv=None, skip_weight=None):
@@ -439,6 +490,7 @@ def host_groups(home, n=16, tile_inv=None, skip_weight=None):
                 parent[ra] = rb
 
     def _union_spans(mapping):
+        import numpy as np
         if not mapping:
             return
         spans = []
@@ -448,6 +500,10 @@ def host_groups(home, n=16, tile_inv=None, skip_weight=None):
             data = getattr(arr, "data", None)
             ptr = int(data.ptr) if hasattr(data, "ptr") else int(arr.ctypes.data)
             nb = int(arr.nbytes)
+            if isinstance(arr, np.ndarray) and not arr.flags.c_contiguous:
+                from tilestream.host_rows import pitched
+                if pitched(arr):
+                    nb = int(arr.base.base.nbytes)
             if nb > 0:
                 spans.append((ptr, ptr + nb, k))
         end, owner = -1, None
@@ -490,12 +546,13 @@ def host_groups(home, n=16, tile_inv=None, skip_weight=None):
 
 
 def host_parts(plan, group, n=16):
+    from tilestream.card_rows import Parts
     from tilestream.gather import TilePlan
     bins = [[] for _ in range(n + 1)]
     for c in plan.copies:
         g = group.get(c.name, n)
         bins[g].append(c)
-    return tuple(
+    return Parts(
         TilePlan(
             plan.direction, plan.spec, cs,
             (plan.signature, q),
@@ -505,14 +562,37 @@ def host_parts(plan, group, n=16):
     )
 
 
-def issue_parts(parts, src, dst, stream, *, wait=None, signal=None):
+def issue_parts(parts, src, dst, stream, *, wait=None, also=None, signal=None):
+    """Each group's copies behind its event, or its event behind its copies: one prepared call where it can be.
+
+    ``also`` is a second list of events, of another window whose rows this one reads; its groups go one by one.
+    """
+    from tilestream.card_rows import issue
+    if also is None and issue(parts, src, dst, stream, wait, signal):
+        return
     for q, part in enumerate(parts):
         if part is not None:
             if wait is not None:
                 stream.wait_event(wait[q])
+            if also is not None:
+                stream.wait_event(also[q])
             part.execute(src, dst, stream)
         if signal is not None:
             signal[q].record(stream)
+
+
+def left_behind(take):
+    """What the list in force leaves out on the way up: whole fields, and the halos of others."""
+    return (frozenset(getattr(take, "inputs", None) or ()), frozenset(getattr(take, "interior_only", None) or ()))
+
+
+def still_enough(left, take):
+    """Whether a window that came up under ``left``, the list of the step before, holds all this step may read.
+
+    Breakage: a radiation step ran its first window on the boundary-layer clouds of another window, which the
+    ordinary step before it had rightly left behind for itself.
+    """
+    return all(then <= now for then, now in zip(left, left_behind(take)))
 
 
 def spans_compatible(spans):

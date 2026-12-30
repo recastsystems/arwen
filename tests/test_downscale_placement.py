@@ -135,7 +135,7 @@ def test_nested_route_refusal_names_the_placement_with_both_values(tmp_path, cap
             "strip i,j start 4,6, request 4,4") in err
     for agreed in ("parent grid differs", "child size differs", "ratio differs",
                    "vertical levels differ", "microphysics differs",
-                   "width does not fit", "moisture differs"):
+                   "width does not fit"):
         assert agreed not in err
     assert "width or physics mismatch" not in err
 
@@ -168,9 +168,9 @@ def test_every_difference_is_named_with_both_values(tmp_path):
         "vertical levels differ: strip 3, parent history 2",
         "microphysics differs: strip mp_physics 28, parent history 8",
         "width does not fit: strip 12 columns, child needs 5 to 10",
-        "moisture differs: strip carries no moist theta (THM), child runs use_theta_m",
     ]
-    same = dict(header, placement=asdict(placement), nz=2, mp=8, width=5, moist=1)
+    # A strip without the moist temperature serves a child that carries it: the child forms it from T and QVAPOR.
+    same = dict(header, placement=asdict(placement), nz=2, mp=8, width=5)
     assert ps.strip_differences(same, placement, contract, cfg) == []
 
 

@@ -242,7 +242,7 @@ def _frame(seed: int) -> dict:
 
 
 def _write_wrfout(path, stamps, *, grid_id=2, dx=1000.0, seed_offset=0,
-                  model_label=None, t2_offset=0.0):
+                  model_label=None, t2_offset=0.0, more=None):
     grid = SimpleNamespace(truelat1=38.5, truelat2=39.5, stand_lon=-96.5,
                            ref_lat=39.0, ref_lon=-96.5)
     attrs = wrf_global_attrs(
@@ -256,6 +256,7 @@ def _write_wrfout(path, stamps, *, grid_id=2, dx=1000.0, seed_offset=0,
         for index, stamp in enumerate(stamps):
             fields = _frame(seed=7 + index + seed_offset)
             fields["T2"] = (fields["T2"] + np.float32(t2_offset)).astype(np.float32)
+            fields.update(more or {})
             writer.write_frame(stamp, fields)
     return path
 
@@ -409,6 +410,31 @@ def test_rust_engine_renders_every_frame_including_half_hourly(
         # the map into padding; an explicit --size pins the canvas a whole
         # header is laid out on (test_a_fixed_canvas_grows_only_by_...).
         assert (width, height) == (954, 806), png.name
+
+
+@needs_renderer
+def test_no_map_moves_where_a_file_calls_the_frozen_sea_land(tmp_path):
+    """WRF's files, and ours since 3.1.4, have LANDMASK 1 and the ice category on sea ice; files before had water there.
+
+    Breakage this prevents: a coast line or a mask drawn from LANDMASK would run along the edge of the ice.
+    """
+    sea = np.zeros((_NY, _NX), np.float32)
+    sea[:, :8] = 1
+    ice = np.zeros_like(sea)
+    ice[:6, :5] = 0.8
+    pictures = []
+    for name, frozen in (("map", ice < 0), ("wrf", ice > 0)):
+        (tmp_path / name).mkdir()
+        path = _write_wrfout(
+            tmp_path / name / "wrfout_d02_1974-04-03_18-00-00.nc", _STAMPS[:1],
+            more={"LANDMASK": np.where(frozen, 1, 1 - sea).astype(np.float32), "SEAICE": ice,
+                  "LU_INDEX": np.where(frozen, 15, np.where(sea > 0, 17, 7)).astype(np.float32),
+                  "TMN": np.where(ice > 0, 271.4, 284).astype(np.float32)})
+        out = tmp_path / name / "png"
+        assert cli.main(["render", str(path), "--engine", "rust", "--out", str(out)]) == 0
+        # Below the run's own folder, whose name is the time of the drawing.
+        pictures.append({png.split("/", 1)[1]: (out / png).read_bytes() for png in _delivered(out)})
+    assert pictures[0] and pictures[0] == pictures[1]
 
 
 @needs_renderer
@@ -1325,6 +1351,21 @@ def test_parse_size():
             parse_size(bad)
 
 
+def test_a_width_alone_asks_for_the_domain_shaped_canvas_that_wide():
+    from gpuwm.rustwx import _canvas_arguments
+
+    assert parse_size("1600", width_alone=True) == (1600, None)
+    assert parse_size("auto", width_alone=True) is None
+    assert parse_size("1600x900", width_alone=True) == (1600, 900)
+    with pytest.raises(ValueError):
+        parse_size("100", width_alone=True)
+    assert _canvas_arguments(None, None) == []
+    assert _canvas_arguments(1600, None) == ["--layout", "auto", "--width", "1600"]
+    assert _canvas_arguments(1600, 900) == ["--layout", "fixed", "--width", "1600", "--height", "900"]
+    with pytest.raises(ValueError):
+        _canvas_arguments(None, 900)
+
+
 # ---------------------------------------------------------------------------
 # --list-products: the catalog with per-file availability
 # ---------------------------------------------------------------------------
@@ -1696,17 +1737,17 @@ def test_a_wrfout_that_stores_wspd10max_draws_the_wind_maximum(tmp_path):
 
 
 @needs_renderer
-def test_the_render_after_the_availability_listing_imports_nothing(
+def test_a_render_decides_what_it_can_draw_and_draws_it_in_one_launch(
         wrfout_hourly, tmp_path, monkeypatch):
-    """One import per render, through the door.
+    """One import per render, through the door, in one launch.
 
-    ``gpuwm render`` asks the catalog what the frames can draw and then
-    draws them: two launches into one scratch store.  Each imported every
+    ``gpuwm render`` asked the catalog what the frames can draw and then
+    drew them: two launches into one scratch store.  Each imported every
     frame, and the listing imported in full: nine long windows over four
     750 m frames cost 219 CPU-s through the door against 11 CPU-s in the
     renderer alone, and the listing was about 26 of the 34.7 CPU-s of
-    every live frame.  The listing of named products imports them as their
-    render does, and the render finds that run in the store.
+    every live frame.  The one launch opens the frame once, names what it
+    cannot draw and draws the rest.
     """
 
     transcripts: list[str] = []
@@ -1721,17 +1762,49 @@ def test_the_render_after_the_availability_listing_imports_nothing(
     monkeypatch.setattr(rustwx.subprocess, "run", record)
     out = tmp_path / "door"
     rc = cli.main(["render", str(wrfout_hourly), "--engine", "rust",
-                   "--products", "qpf_1h,10m_wind_1h_max,2m_temperature",
+                   "--products", "qpf_1h,qpf_6h,10m_wind_1h_max,2m_temperature",
                    "--out", str(out), "--run-stamp", "off"])
     assert rc == 0 and _delivered(out)
-    assert len(transcripts) == 2, "one availability listing, one render"
-    listing, draw = transcripts
-    assert "PROCESS Opening WRF " in listing
-    # The listing drops the unavailable wind window, changing the scoped
-    # field set. Its saved import still supplies all surviving products.
-    assert "IMPORTED from " in draw and "(no frame reopened)" in draw, draw
-    assert "PROCESS Opening WRF " not in draw, draw
-    assert "PROCESS Computing WRF " not in draw, draw
+    assert len(transcripts) == 1, "availability and pictures in one launch"
+    said = transcripts[0].splitlines()
+    computed = [line for line in said
+                if line.startswith("PROCESS Computing WRF ")]
+    assert len(computed) == len(set(computed)) == 2, "each hour once"
+    left_out = [line.split("\t")[1] for line in said
+                if line.startswith("UNAVAILABLE\t")]
+    assert left_out == ["qpf_6h"], said
+    drawn = {line.split()[1] for line in said if line.startswith("RENDERED ")}
+    assert drawn == {"qpf_1h", "10m_wind_1h_max", "2m_temperature"}, said
+
+
+@needs_renderer
+def test_a_section_beside_a_product_the_frame_cannot_draw_is_delivered(
+        tmp_path, capsys):
+    """``xsec:tc`` and a rain window on one frame: the section is drawn, the
+    window is named as skipped and the command succeeds.  The one launch
+    went on to its batch render with no product left, which failed the whole
+    request and drew nothing (29 Dec 2026)."""
+
+    def column(values):
+        return np.broadcast_to(np.asarray(values, np.float32)[:, None, None],
+                               (len(values), _NY, _NX)).copy()
+
+    frame = _write_wrfout(
+        tmp_path / "wrfout_d02_1974-04-03_18-00-00.nc", _STAMPS[:1],
+        more={"PH": column([0.0] * (_NZ + 1)),
+              "PHB": column([9.81 * 1500.0 * k for k in range(_NZ + 1)]),
+              "P": column([0.0] * _NZ),
+              "PB": column([92000.0, 77000.0, 64000.0, 53000.0])})
+    out = tmp_path / "door"
+    rc = cli.main(["render", str(frame), "--engine", "rust",
+                   "--products", "xsec:tc,qpf_1h",
+                   "--section", "38.6,-97.2,39.4,-95.8",
+                   "--out", str(out), "--run-stamp", "off"])
+    said = capsys.readouterr()
+    assert rc == 0, said.err
+    drawn = _delivered(out)
+    assert drawn and {path.split("/")[1] for path in drawn} == {"xsec_tc"}
+    assert "qpf_1h" in said.out + said.err
 
 
 @needs_renderer

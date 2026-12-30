@@ -42,6 +42,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io.stored_field import StoredField
+
 #: The container name for a lossless, compressed NetCDF-4 frame written
 #: through the same schema (see :meth:`ClassicTape._freeze`).
 NETCDF4_DEFLATE = "netcdf4-deflate"
@@ -326,8 +328,21 @@ class ClassicTape:
                 raise nc_writer_bridge.NcWriteError(reason)
         # The NetCDF-4 frame takes the same schema; CDF-5 is only the
         # schema's (most permissive) classic validation, never written.
-        schema = nc_writer_bridge.ClassicSchema(
-            "cdf5" if netcdf4 else self._container)
+        schema = self.define("cdf5" if netcdf4 else self._container)
+        if netcdf4:
+            self._writer = schema.create_netcdf4(self._path,
+                                                 **self._netcdf4_options)
+        else:
+            self._writer = schema.create(self._path)
+
+    def define(self, container: str, extra_attrs=None):
+        """This tape's header as a schema of ``container``; ``extra_attrs`` are global attributes only that one gets.
+
+        Each variable's id is left on it (``_varid``): the order of :attr:`variables`, whichever container.
+        """
+        from gpuwm.io import nc_writer_bridge
+
+        schema = nc_writer_bridge.ClassicSchema(container)
         dimids: dict[str, int] = {}
         for name, dim in self.dimensions.items():
             dimids[name] = schema.def_dim(
@@ -335,6 +350,8 @@ class ClassicTape:
         for name, value in self._attrs.items():
             if name == self._completion_attr:
                 continue                # written once, below, always last
+            schema.put_global_attr(name, classic_attr_value(value))
+        for name, value in (extra_attrs or {}).items():
             schema.put_global_attr(name, classic_attr_value(value))
         if self._completion_attr is not None:
             # Last, exactly where the netCDF4 path's close() puts it.
@@ -348,11 +365,7 @@ class ClassicTape:
                 schema.put_var_attr(varid, attr_name,
                                     classic_attr_value(attr_value))
             object.__setattr__(variable, "_varid", varid)
-        if netcdf4:
-            self._writer = schema.create_netcdf4(self._path,
-                                                 **self._netcdf4_options)
-        else:
-            self._writer = schema.create(self._path)
+        return schema
 
     def _write_record(self, recno: int, variable: ClassicVariable,
                       values) -> None:
@@ -361,6 +374,11 @@ class ClassicTape:
         if self._writer is None:
             self._freeze()
         declared = variable._dtype
+        if isinstance(values, StoredField):
+            append = getattr(self._writer, "write_stored", None)
+            if values.dtype == declared and append is not None and append(recno, variable._varid, values):
+                self._numrecs = max(self._numrecs, recno + 1)
+                return
         if declared.kind == "S":
             payload = values
         else:

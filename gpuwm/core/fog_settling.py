@@ -40,6 +40,9 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.core import wrf_later
+from gpuwm.core.device_cache import cuda_cache
+
 #: WRF ``&physics grav_settling`` values (Registry.EM_COMMON:2654 and the
 #: fogsettling0/1/2 packages at :3237-3239), all ported.
 GRAV_SETTLING_VALUES = (0, 1, 2)
@@ -246,10 +249,9 @@ def _unmapped(what: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def module_source() -> str:
+def module_source(version: str = "wrf_480") -> str:
     """The exact source string NVRTC compiles."""
-    from gpuwm.core.kernels import module_source as source_for
-    return source_for("fogdes")
+    return wrf_later.source(wrf_later.unit("fogdes", version))
 
 
 def compile_module(source: str):
@@ -262,23 +264,22 @@ def compile_module(source: str):
 
 
 @lru_cache(maxsize=None)
-def _module(device: int):
+def _module(device: int, version: str = "wrf_480"):
     import cupy as cp
 
     with cp.cuda.Device(device):
-        from gpuwm.core.kernels import load_module
-        return load_module("fogdes")
+        return wrf_later.module(wrf_later.unit("fogdes", version))
 
 
-def _kernel(name: str, module=None):
+def _kernel(name: str, module=None, version: str = "wrf_480"):
     import cupy as cp
 
     if module is None:
-        module = _module(cp.cuda.Device().id)
+        module = _module(cp.cuda.Device().id, version)
     return module.get_function(name)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _device_table(dataset: str, sha256: str, device: int):
     import cupy as cp
 
@@ -354,8 +355,10 @@ def surface_deposition(*, grav_settling: int, qc1, rho1, dz1, ivgtyp, lai,
 
 
 def settling_tendency(*, grav_settling: int, qc, dz, vdfg, dqc,
-                      module=None) -> None:
+                      module=None, version: str = "wrf_480") -> None:
     """WRF's bl_fogdes: add the settling flux divergence to ``dqc`` in place.
+
+    ``version`` is RunConfig.fogdes_version (gpuwm.core.wrf_later).
 
     ``qc``, ``dz`` and ``dqc`` are (nz, ...) on the mass levels, ``kts`` at
     index 0 and ``kte`` last; ``vdfg`` is this step's deposition velocity.
@@ -379,7 +382,7 @@ def settling_tendency(*, grav_settling: int, qc, dz, vdfg, dqc,
         raise ValueError("qc, dz, dqc and vdfg disagree on the column count")
     if ncol == 0:
         return
-    _kernel("fogdes_column", module)(
+    _kernel("fogdes_column", module, version)(
         ((ncol + _BLOCK - 1) // _BLOCK,), (_BLOCK,),
         (qc_, dz_, vdfg_, out, np.int32(nz), np.int64(ncol)))
 
@@ -398,19 +401,20 @@ class FogSettling:
     """
 
     def __init__(self, grav_settling: int,
-                 categories: FogdesCategories | None) -> None:
+                 categories: FogdesCategories | None, version: str = "wrf_480") -> None:
         if int(grav_settling) not in (1, 2):
             raise ValueError(
                 f"FogSettling is the carrier for grav_settling 1 and 2, not "
                 f"{grav_settling}")
         self.grav_settling = int(grav_settling)
         self.categories = categories
+        self.version = version
 
     def setup_identity(self) -> dict:
         """Bind source, arithmetic and active coefficient bytes to restarts."""
         return {
-            "algorithm": "wrf-4.7.1-fogdes-v1",
-            "source_sha256": hashlib.sha256(module_source().encode()).hexdigest(),
+            "algorithm": "wrf-4.8.1-fogdes-v1" if self.version == "wrf_481" else "wrf-4.7.1-fogdes-v1",
+            "source_sha256": hashlib.sha256(module_source(self.version).encode()).hexdigest(),
             "compile_options": list(MODULE_OPTIONS),
             "grav_settling": self.grav_settling,
             "landuse": None if self.categories is None else self.categories.dataset,
@@ -441,7 +445,7 @@ class FogSettling:
                else cp.array(source, dtype=cp.float32, order="C", copy=True))
         settling_tendency(grav_settling=self.grav_settling,
                           qc=atmosphere["qc"], dz=atmosphere["dz"],
-                          vdfg=vdfg, dqc=dqc)
+                          vdfg=vdfg, dqc=dqc, version=self.version)
         return {**rates, "dqc": dqc}
 
 
@@ -466,7 +470,7 @@ def build_fog_settling(cfg, landuse_dataset: str | None) -> FogSettling | None:
     # bl_fogdes still runs and never reads the land-use categories.
     categories = (categories_for_landuse(landuse_dataset)
                   if cfg.sf_sfclay_physics else None)
-    return FogSettling(gs, categories)
+    return FogSettling(gs, categories, str(getattr(cfg, "fogdes_version", "wrf_480")))
 
 
 __all__ = [

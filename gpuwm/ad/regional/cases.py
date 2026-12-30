@@ -77,6 +77,9 @@ CASES = {
                     "64x64x35, 3 km, 15 s, radiation every 5 min, window after 40 engine steps"),
     "storm32-msf": Case("storm32-msf", 32, 32, 35, 3000.0, 15.0, 40, 5.0,
                         "storm32 on a map projection (map factors 1.01 to 1.05)", (), 0.04),
+    "storm32-relax480": Case("storm32-relax480", 32, 32, 35, 3000.0, 15.0, 40, 5.0,
+                             "storm32 on a map projection with the column mass relaxed as WRF 4.6.1 to 4.8.0 have it",
+                             (("mu_relax_version", "wrf_480"),), 0.04),
     "storm48-real": Case("storm48-real", 48, 48, 49, 3000.0, 15.0, 240, 5.0,
                          "real: 48x48x49 Lambert 3 km box cut from the HRRR 18Z 21 May 2024 Iowa storm case "
                          "(centre 42.19 N 94.96 W), through the WRF-input door, window after 1 h of the engine's "

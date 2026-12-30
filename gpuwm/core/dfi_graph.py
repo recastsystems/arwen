@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from gpuwm import signal_report
+
 
 class DfiBoundaryClock:
     """Setup-time signed WRF clock for captured boundary kernel arguments.
@@ -184,6 +186,8 @@ def capture_model_pass(state, cfg, interval, *, stream, pool=None,
     checks = []
     def run_pass():
         for i, elapsed in enumerate(interval.times()):
+            if signal_report.ASKED is not None:
+                signal_report.stop_now()
             state.elapsed_seconds = elapsed
             if before_step is not None:
                 before_step(i)
@@ -214,8 +218,14 @@ def capture_model_pass(state, cfg, interval, *, stream, pool=None,
 
 
 def capture_tree_pass(model, configurations, bindings, coefficients, interval,
-                      *, stream, reset, backward, history=None, timing=None):
+                      *, stream, reset, backward, history=None, timing=None, legs=None):
     """Capture WRF's recursive solve/FORCE walk, including repeated endpoints.
+
+    ``legs`` is ``{grid id: gpuwm.core.dfi_tiles.StreamedFilter}`` of the
+    domains in main memory: they take their steps window by window, with the
+    sample of the filter in the window, and their nests and parents read and
+    force them through their stores as in the forecast.  Such a pass runs as
+    it goes.
 
     All siblings are forced from the same advanced parent before recursion.
     Feedback is disabled during DFI by native dfi_*_init. Each recursive
@@ -232,43 +242,68 @@ def capture_tree_pass(model, configurations, bindings, coefficients, interval,
     from gpuwm.core.deferred_device_checks import collecting
     checks = []
 
-    def integrate(node, stop):
+    legs = legs or {}
+    # A nest that starts later takes no part, and neither does anything nested in it.
+    children = {node.cfg.grid_id:[child for child in node.children
+                                  if child.cfg.grid_id in bindings or child.cfg.grid_id in legs]
+                for node in model.walk_parent_first()}
+
+    def on_the_card(node, stop):
         clock = node.clock
         gid = node.cfg.grid_id
         binding, cfg = bindings[gid], configurations[gid]
+        if timing is not None:
+            timing.step(node,0)
+        binding.accumulate(coefficients[gid])
+        if timing is not None:
+            timing.step(node,1)
+        state = node.state
+        state.elapsed_seconds = float(clock.elapsed_seconds_fp32)
+        if node.parent is None:
+            _prepare_external_clock(state, clock)
+        clock.prepare_step()
+        step(state,cfg)
+        if timing is not None:
+            timing.step(node,2)
+        binding.native.advance()
+
+    def integrate(node, stop):
+        clock = node.clock
+        gid = node.cfg.grid_id
+        leg = legs.get(gid)
         while clock.ticks != stop:
+            if signal_report.ASKED is not None:
+                signal_report.stop_now()
             if history is not None:
                 history(node)
-            if timing is not None:
-                timing.step(node,0)
-            binding.accumulate(coefficients[gid])
-            if timing is not None:
-                timing.step(node,1)
-            state = node.state
-            state.elapsed_seconds = float(clock.elapsed_seconds_fp32)
-            if node.parent is None:
-                _prepare_external_clock(state, clock)
-            clock.prepare_step()
-            step(state,cfg)
-            if timing is not None:
-                timing.step(node,2)
-            binding.native.advance()
+            if leg is None:
+                on_the_card(node, stop)
+            else:
+                if node.parent is None:
+                    _prepare_external_clock(node.state, clock)
+                clock.prepare_step()
+                leg.step()
             clock.advance()
-            for child in node.children:
+            for child in children[gid]:
                 child.coupler.force(child)
-            for child in node.children:
+            for child in children[gid]:
                 integrate(child,clock.ticks)
         if history is not None:
             history(node)
+        if leg is not None:
+            leg.sample_again()
+            return
         if timing is not None:
             timing.endpoint(node,0)
-        binding.accumulate(coefficients[gid])
+        bindings[gid].accumulate(coefficients[gid])
         if timing is not None:
             timing.endpoint(node,1)
 
     def run_pass():
         integrate(model.root,interval.stop_ticks)
         for node in model.walk_parent_first():
+            if node.cfg.grid_id not in bindings:
+                continue
             if timing is not None:
                 timing.reset(node,0)
             if reset:
@@ -280,7 +315,7 @@ def capture_tree_pass(model, configurations, bindings, coefficients, interval,
 
     stream.synchronize()
     with cp.cuda.using_allocator(pool.malloc), stream, deferring(ledger), collecting(checks):
-        if not capture_enabled():
+        if legs or not capture_enabled():
             run_pass()
             return CompiledModelPass(model,None,stream,pool,ledger,interval,checks,
                                      executed=True)

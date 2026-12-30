@@ -17,6 +17,10 @@ def _launch(name,n,args):
     if n:get_kernel('trajectory',name)(((n+127)//128,),(128,),args)
 
 
+def whole_fields(nx,ny):
+    """``trajectory_advance``'s last arguments when its fields are the whole domain's: every point is moved here."""
+    return tuple(np.int32(v) for v in (nx,ny,0,nx,0,ny,1))+(np.uintp(0),)
+
 def feedback(parent,child):
     if not hasattr(parent,'traj_coordinates') or not hasattr(child,'traj_coordinates'):return
     if parent.traj_coordinates.shape!=child.traj_coordinates.shape:
@@ -29,6 +33,11 @@ class Trajectories:
     def __init__(self,state,cfg,restored,*,start_time,end_time,domain_id,output_directory):
         import cupy as cp
         self.cp,self.state,self.cfg=cp,state,cfg
+        # A domain built straight into host memory: the points alone stand on the card, beside its windows.
+        self._store=vars(state).get('_canonical_store')
+        self._own={}
+        if self._store is not None:
+            for name in ('traj_coordinates','traj_status'):setattr(state,name,cp.asarray(self._store['state/'+name]))
         self.start_time=start_time.replace(tzinfo=None)
         self.end_time=end_time.replace(tzinfo=None)
         self.capacity=cfg.num_traj
@@ -53,10 +62,19 @@ class Trajectories:
     def _array(self,name,shape,dtype):
         dtype=np.dtype(dtype);size=int(np.prod(shape))
         slot='trajectory_'+name
-        full=self.state.scratch(self._shapes[slot],slot)
+        if self._store is None:full=self.state.scratch(self._shapes[slot],slot)
+        else:
+            full=self._own.get(slot)
+            if full is None:full=self._own[slot]=self.cp.zeros(self._shapes[slot],self.cp.float32)
         return full.view(dtype)[:size].reshape(shape)
 
     def cold_start(self,*,roster_only=False):
+        self._cold_start(roster_only=roster_only)
+        if self._store is not None and not roster_only:
+            for name in ('traj_coordinates','traj_status'):
+                self._store['state/'+name][...]=self.cp.asnumpy(getattr(self.state,name))
+
+    def _cold_start(self,*,roster_only):
         cp=self.cp;s=self.state;c=self.cfg;n=len(self.points)
         # Native restart re-scans the original point locations to rebuild
         # its compact roster, while preserving the stored moving positions.
@@ -69,9 +87,11 @@ class Trajectories:
         source.set(np.asarray([[p['lon'],p['lat'],p['lev']] for p in self.points],np.float32).reshape(n,3))
         agl=self._array('agl',(n,),cp.int32)
         agl.set(np.asarray([p['z_is_agl'] for p in self.points],np.int32))
+        # The heights of a domain in host memory are on the card for this one search.
+        php,phb=(cp.asarray(np.ascontiguousarray(a)) if isinstance(a,np.ndarray) else a for a in (s.php,s.phb))
         _launch('trajectory_initialize',self.capacity,
             (coordinates,np.int32(self.capacity),np.int32(n),source,agl,np.int32(self.code),self.proj,
-             s.php,s.phb,np.int32(s.phb.ndim==1),np.int32(c.nx),np.int32(c.ny),np.int32(c.nz)))
+             php,phb,np.int32(phb.ndim==1),np.int32(c.nx),np.int32(c.ny),np.int32(c.nz)))
         valid=cp.asnumpy(coordinates[0,:n])!=-9999
         count=int(np.count_nonzero(valid))
         if count!=n:
@@ -90,6 +110,14 @@ class Trajectories:
 
     def attach_output(self,*,checkpoint=None,warm=False):
         cp=self.cp;s=self.state;c=self.cfg
+        stream=getattr(s,'_streamed_domain',None)
+        if stream is not None:
+            # A checkpoint was laid over the store; the points move on the card.
+            held=stream.store
+            # A domain built straight into host memory had no state yet when its windows were made.
+            stream.tiled_run.domain_state=s
+            checkpoint=checkpoint or getattr(stream,'trajectory_checkpoint',None)
+            for name in ('traj_coordinates','traj_status'):getattr(s,name)[...]=cp.asarray(held['state/'+name])
         if checkpoint:
             self.points=checkpoint['points']
         elif warm:
@@ -140,7 +168,7 @@ class Trajectories:
         self.pinned=[cp.cuda.alloc_pinned_memory(int(np.prod(shape))*4) for _ in range(2)]
         self.host=[np.ndarray(shape,np.float32,buffer=b) for b in self.pinned]
         self.events=[cp.cuda.Event(),cp.cuda.Event()]
-        self._refresh_bindings()
+        if stream is None:self._refresh_bindings()
         self.path.parent.mkdir(parents=True,exist_ok=True)
         if checkpoint:
             if self.path.exists():raise FileExistsError(self.path)
@@ -154,8 +182,18 @@ class Trajectories:
         # WRF calls trajectory_driver after solve_em. Its first point
         # record is at the end of the first step, never at initialization.
 
+    def _reads(self):
+        """The state whose fields are sampled and its configuration: a window's, where the domain runs in windows."""
+        stream=getattr(self.state,'_streamed_domain',None)
+        if stream is not None:return stream.tiled_run.tiles[0],stream.tiled_run.tile_cfg
+        if self._store is None:return self.state,self.cfg
+        # Before the windows stand: the row slab the domain was built from has every field by name.
+        from gpuwm.config import piece_of
+        slab=self.state._template_metadata
+        return slab,piece_of(self.cfg,ny=int(slab.p.shape[1]))
+
     def _binding(self,package,name):
-        s=self.state
+        s,cfg=self._reads()
         if package=='dyn':
             if name in ('rainprod','evapprod'):
                 raise ValueError(f'native non-Chem module_trajectory does not initialize dyn_var={name}; no invented values are substituted')
@@ -166,7 +204,7 @@ class Trajectories:
                  'u':('u',None,None,1),'v':('v',None,None,2),'w':('w',None,None,3)}.get(name)
             return key
         from gpuwm.ingest.wrfinput import active_moisture_map
-        moisture=active_moisture_map(self.cfg)
+        moisture=active_moisture_map(cfg)
         if package=='hyd':
             attr=moisture.get(name)
             return (attr,None,None,0) if attr and getattr(s,attr,None) is not None else None
@@ -199,19 +237,20 @@ class Trajectories:
                 if a is not None and a.ndim==3:
                     for key,value in driver.fields.items():
                         if value is a:
-                            if a.shape[0] not in (self.cfg.nz,self.cfg.nz+1):return None
-                            kind=1 if a.shape[2]==self.cfg.nx+1 else 2 if a.shape[1]==self.cfg.ny+1 else 3 if a.shape[0]==self.cfg.nz+1 else 0
+                            if a.shape[0] not in (cfg.nz,cfg.nz+1):return None
+                            kind=1 if a.shape[2]==cfg.nx+1 else 2 if a.shape[1]==cfg.ny+1 else 3 if a.shape[0]==cfg.nz+1 else 0
                             return ('physics.fields:'+key,None,None,kind)
         if a is None or a.ndim!=3:return None
         # Bind a field by its live state attribute; metadata never owns a copy.
         for attr,value in vars(s).items():
             if value is a:
-                kind=1 if a.shape[2]==self.cfg.nx+1 else 2 if a.shape[1]==self.cfg.ny+1 else 3 if a.shape[0]==self.cfg.nz+1 else 0
+                kind=1 if a.shape[2]==cfg.nx+1 else 2 if a.shape[1]==cfg.ny+1 else 3 if a.shape[0]==cfg.nz+1 else 0
                 return (attr,None,None,kind)
         raise ValueError(f'trajectory Registry field {name} has no stable producer binding')
 
-    def _carrier(self,name):
-        return self.state.physics.fields[name.split(':',1)[1]] if name.startswith('physics.fields:') else getattr(self.state,name)
+    def _carrier(self,name,state=None):
+        state=self.state if state is None else state
+        return state.physics.fields[name.split(':',1)[1]] if name.startswith('physics.fields:') else getattr(state,name)
 
     def _refresh_bindings(self):
         ptr=[];desc=[];s=self.state
@@ -252,7 +291,7 @@ class Trajectories:
         _launch('trajectory_advance',self.count,
             (s.traj_coordinates,np.int32(self.capacity),np.int32(self.count),self.moving,np.int32(self.code),self.proj,
              np.float32(dt),np.float32(1/c.dx),np.float32(1/c.dy),ru,rv,ww,mut,muu,muv,s.msft,s.msfu,s.msfv,
-             s.c1h,s.c2h,s.c1f,s.c2f,s.znw,np.int32(c.nx),np.int32(c.ny),np.int32(c.nz)))
+             s.c1h,s.c2h,s.c1f,s.c2f,s.znw,np.int32(c.nx),np.int32(c.ny),np.int32(c.nz),*whole_fields(c.nx,c.ny)))
 
     def sample(self,seconds,*,initial=False):
         if not self._prepared or not self.count:return
@@ -263,6 +302,10 @@ class Trajectories:
         _launch('trajectory_sample',self.count*(5+len(self.variables)),
             (s.traj_coordinates,np.int32(self.capacity),np.int32(self.count),self.ptrs,self.desc,self.requested,self.enabled,
              self.buffers[self._bank],np.int32(self._slot),np.int32(len(self.variables)),np.int32(c.nx),np.int32(c.ny),np.int32(c.nz)))
+        self._recorded(seconds)
+
+    def _recorded(self,seconds):
+        s=self.state
         self._times[self._bank].append((self.start_time+timedelta(seconds=float(seconds))).strftime('%Y-%m-%d_%H:%M:%S'))
         self._slot+=1
         s.traj_status[1]+=np.float32(1)
@@ -304,3 +347,130 @@ class Trajectories:
             self.flush()
             if self.writer is not None:self.writer.finish();self.writer=None
         finally:self._executor.shutdown(wait=True)
+
+
+class PointWindows:
+    """The points of a domain that runs in windows (:mod:`tilestream.whole_values`).
+
+    Every window starts from the points of time t, moves those whose cell is its own, and reads its fields at their new
+    places. After the last window the domain's coordinates and the output record are put together, each point from the
+    one window that moved it. A point may leave its window by a cell or two in a step: the rim is wider by
+    ``REACH`` for it. ``first``: which window of the plan the first one here is, where several cards share the windows;
+    a card beside the points' own (``beside``) has a copy of what the kernels read (:meth:`bring`)."""
+
+    #: A step's way (WRF's horizontal Courant number stays under two), the cell beyond it and a face.
+    REACH=4
+
+    def __init__(self,trajectory,specs,*,first=0,beside=False):
+        import cupy as cp
+        t=self.trajectory=trajectory
+        self.first,self.beside=int(first),beside
+        self.intervals,self.proj,self.requested=(self._here(a) for a in (t.intervals,t.proj,t.requested))
+        self.coordinates=t.state.traj_coordinates
+        self.cp,self.specs,n=cp,specs,len(specs)
+        self.at=cp.empty((n,5,t.capacity),cp.float32)
+        self.mine=cp.zeros((n,t.count),cp.int32)
+        self.rows=cp.empty((n,5+len(t.variables),t.count),cp.float32)
+        self.landed=None
+        self.parts={}
+
+    @staticmethod
+    def card_bytes(cfg,nwindows):
+        n=len(parse_points(cfg.trajectory_input)) if active(cfg) else 0
+        if not n:return 0
+        shapes=scratch_shapes(cfg)
+        return 4*(nwindows*(5*cfg.num_traj+n+shapes['trajectory_output0'][0]//1000)+sum(int(np.prod(v)) for v in shapes.values()))
+
+    def _here(self,array):
+        if not self.beside:return array
+        import cupy as cp
+        with array.device:host=array.get()
+        return cp.asarray(host)
+
+    def bring(self):
+        """Ahead of a step: where the points stand."""
+        self.coordinates=self._here(self.trajectory.state.traj_coordinates)
+        if self.beside:self.cp.cuda.get_current_stream().synchronize()
+
+    def part(self,index,tile):
+        """What stands on a window's state while it is stepped."""
+        held=self.parts.get(index)
+        if held is None or held.tile is not tile:held=self.parts[index]=PointWindow(self,index,tile)
+        return held
+
+    def finish(self,others=()):
+        """``others``: the windows of the other cards, whose queues are empty."""
+        cp,t=self.cp,self.trajectory
+        own=[self.parts[k] for k in sorted(self.parts)]
+        parts=[*own,*(w.parts[k] for w in others for k in sorted(w.parts))]
+        if any(p.seconds is None for p in parts) or len(parts)!=len(self.specs)+sum(len(w.specs) for w in others):
+            raise ValueError('a window ended its step without moving the points of the domain')
+        stream=cp.cuda.get_current_stream()
+        for p in own:stream.wait_event(p.event)
+        all_at,all_mine,all_rows=self.at,self.mine,self.rows
+        if others:
+            from tilestream.meeting import to_host
+            all_at,all_mine,all_rows=(cp.concatenate([getattr(self,name),*(cp.asarray(to_host(getattr(w,name))) for w in others)])
+                                      for name in ('at','mine','rows'))
+        n=t.count;coordinates=t.state.traj_coordinates;each=cp.arange(n)
+        have=all_mine.any(axis=0);owner=all_mine.argmax(axis=0)
+        moved=cp.where(have,all_at[owner,:,each].T,coordinates[:,:n])
+        # A point that is gone belongs to no window: its place stays, and it has no values.
+        gone=cp.full(self.rows.shape[1:],-9999.,cp.float32);gone[:5]=coordinates[:,:n]
+        t.buffers[t._bank][t._slot]=cp.where(have,all_rows[owner,:,each].T,gone)
+        coordinates[:,:n]=moved
+        seconds=parts[0].seconds
+        for p in parts:p.seconds=None
+        t._recorded(seconds)
+        self.landed=stream.record()
+
+
+class PointWindow:
+    def __init__(self,whole,index,tile):
+        cp=whole.cp;t=whole.trajectory
+        self.whole,self.index,self.tile,self.spec=whole,index,tile,whole.specs[index]
+        self.count=t.count
+        self.moving,self.enabled=(cp.empty((t.count,),cp.int32) for _ in range(2))
+        self.ptrs=cp.empty((3*len(t.variables),),cp.uint64);self.desc=cp.empty((len(t.variables),4),cp.int32)
+        self.event=cp.cuda.Event();self.seconds=None;self._identity=None
+
+    def _shifted(self,array):
+        """Where column (0, 0) of the domain would lie: the kernels index a window's field by the domain's columns."""
+        if array.ndim==1:return array.data.ptr
+        return (array.data.ptr-4*(self.spec.cj0*array.shape[-1]+self.spec.ci0))%2**64
+
+    def _clock(self,seconds):
+        _launch('trajectory_clock',self.count,(self.whole.intervals,np.float64(seconds),self.moving,self.enabled,np.int32(self.count)))
+
+    def advance(self,ru,rv,ww,mut,muu,muv,dt):
+        w=self.whole;t=w.trajectory;s=self.tile;c=t.cfg;k=self.index;p=self.spec
+        if w.landed is not None:w.cp.cuda.get_current_stream().wait_event(w.landed)
+        w.at[k]=w.coordinates
+        self._clock(float(s.elapsed_seconds)+int(dt))
+        fields=[np.uintp(self._shifted(a)) for a in (ru,rv,ww,mut,muu,muv,s.msft,s.msfu,s.msfv)]
+        _launch('trajectory_advance',self.count,
+            (w.at[k],np.int32(t.capacity),np.int32(self.count),self.moving,np.int32(t.code),w.proj,
+             np.float32(dt),np.float32(1/c.dx),np.float32(1/c.dy),*fields,
+             s.c1h,s.c2h,s.c1f,s.c2f,s.znw,np.int32(c.nx),np.int32(c.ny),np.int32(c.nz),
+             *(np.int32(v) for v in (p.cnx,p.cny,p.i0,p.i1,p.j0,p.j1,w.first+k==0)),w.mine[k]))
+
+    def sample(self,seconds):
+        w=self.whole;t=w.trajectory;c=t.cfg;k=self.index;cp=w.cp;n=self.count
+        self._clock(float(seconds))
+        ptr=[];desc=[]
+        for a,b,p,kind in t._bindings:
+            first=t._carrier(a,self.tile);second=t._carrier(b,self.tile) if b else first
+            pressure=t._carrier(p,self.tile) if p else first
+            ptr.extend(self._shifted(x) for x in (first,second,pressure))
+            desc.append((kind,first.shape[2],first.shape[1],int(second.ndim==1)))
+        if ptr!=self._identity:
+            self.ptrs[...]=cp.asarray(np.asarray(ptr,np.uint64));self.desc[...]=cp.asarray(np.asarray(desc,np.int32).reshape(-1,4));self._identity=ptr
+        at=w.at[k][:,:n]
+        # Only the window's own points: another's would be read outside its fields.
+        here=cp.ascontiguousarray(cp.where((w.mine[k]!=0)&cp.isfinite(at[0]),at,cp.float32(-9999.)))
+        _launch('trajectory_sample',n*(5+len(t.variables)),
+            (here,np.int32(n),np.int32(n),self.ptrs,self.desc,w.requested,self.enabled,
+             w.rows[k],np.int32(0),np.int32(len(t.variables)),np.int32(c.nx),np.int32(c.ny),np.int32(c.nz)))
+        w.rows[k][:5]=at
+        self.seconds=float(seconds)
+        cp.cuda.get_current_stream().record(self.event)

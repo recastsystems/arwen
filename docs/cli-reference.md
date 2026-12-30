@@ -1026,8 +1026,9 @@ See `public/REPORTING-A-PROBLEM.md` for the user-facing page.
 
 ## Native tools and partial fetch
 
-Platform wheels carry every declared native tool, including simulated radar,
-ML export and globe packing. `gpuwm fetch-bridges` also serves fallback installs
+`gpuwm-native` carries the native tools but for those named in
+[install.md](install.md), which gpuwm fetches when one is first needed.
+`gpuwm fetch-bridges` also serves fallback installs
 and repairs a user's bridge directory. `gpuwm fetch-bridges --partial` fetches
 only missing or stale binaries through HTTP byte ranges. Add repeatable
 `--artifact NAME` arguments to select tools. A renderer launcher also selects

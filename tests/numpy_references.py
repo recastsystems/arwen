@@ -14,7 +14,9 @@ from gpuwm.core.noahmp_libm import log1pf_array, powf_array
 from gpuwm.core.state import DomainState
 from gpuwm.ingest.hrrr import DEFAULT_SOIL_TARGET_NAME
 from collections import deque
+from collections.abc import Mapping
 from functools import partial
+from pathlib import Path
 
 from gpuwm.core.landuse import (WATER_ALBEDO, LanduseInitialization, _host_input, _LAND_SOIL_FOR_WATER, _surface_field,
                                 _top_soil_level, load_landuse_table)
@@ -29,6 +31,7 @@ from gpuwm.ingest.soil_downscale import (DEEP_SOIL_BOUNDARY_DEPTH_M, NOAH_DEFAUL
 from gpuwm.ingest.soil import _wrf_source_depths, _wrf_target_depths
 from gpuwm.terrain_clock import _G
 from gpuwm.core.grid import compute_hybrid_coeffs
+from gpuwm.offline_child_geography import RebalancedColumns
 from gpuwm.vertical_remap import (VerticalRemapReceipt, VerticalRemapRefusal, _column_shape, column_integral,
                                   layer_masses)
 from gpuwm.core import portable_math as pm
@@ -2658,6 +2661,438 @@ def plane_longitude(x, y):
     return np.rad2deg(np.arctan2(y.astype(np.float64), x.astype(np.float64))).astype(np.float32)
 
 
+# ------------------------------------------------- where a target lies in a source's grid (gpuwm/ingest/horiz.py)
+
+def regular_coordinates(latitude, longitude, lat, lon):
+    middle = 0.5 * (longitude[0] + longitude[-1])
+    unwrapped = lon + 360.0 * np.round((middle - lon) / 360.0)
+    y, x = (lat - latitude[0]) / np.diff(latitude)[0], (unwrapped - longitude[0]) / np.diff(longitude)[0]
+    eps = 2.0e-10
+    if np.any((x < -eps) | (x > longitude.size - 1 + eps) | (y < -eps) | (y > latitude.size - 1 + eps)):
+        return None
+    return np.clip(y, 0.0, latitude.size - 1.0), np.clip(x, 0.0, longitude.size - 1.0)
+
+
+def regular_source_support(source_shape, y, x):
+    ny, nx = source_shape
+    y, x = np.asarray(y, dtype=np.float32), np.asarray(x, dtype=np.float32)
+    if (not np.isfinite(y).all() or not np.isfinite(x).all() or np.any(y < 0) or np.any(y > ny - 1) or np.any(x < 0)
+            or np.any(x > nx - 1)):
+        return None
+    y0, y1 = max(0, int(np.floor(y.min())) - 1), min(ny, int(np.floor(y.max())) + 3)
+    x0, x1 = max(0, int(np.floor(x.min())) - 1), min(nx, int(np.floor(x.max())) + 3)
+    if (y0, y1, x0, x1) == (0, ny, 0, nx):
+        return None
+    local = []
+    for values, origin in ((y, y0), (x, x0)):
+        shifted = (values.astype(np.float64) - origin).astype(np.float32)
+        if not np.array_equal(shifted.astype(np.float64) + origin, values.astype(np.float64)):
+            return None
+        local.append(shifted)
+    return slice(y0, y1), slice(x0, x1), *local
+
+
+# --------------------------------------------- an analysis on cells of many sizes (gpuwm/ingest/snow_analysis.py)
+
+def sample_by_size(sample, lat, lon, spacing):
+    mean, found = np.full(lat.shape, np.nan), np.zeros(lat.shape, bool)
+    size = np.rint(np.log(np.maximum(spacing, 1.0)) / np.log(1.1)).astype(np.int64)
+    for one in np.unique(size):
+        like = size == one
+        mean[like], found[like] = sample(lat[like], lon[like], float(np.median(spacing[like])))
+    return mean, found
+
+
+# -- the GFS v17 physics' set-up (tests/test_gfs_setup_in_rust.py)
+def ladder_index(dx_m):
+    from gpuwm.core.ugwpv1_gsldrag import GFS_RESOLUTION_LADDER, cube_sphere_dx
+    dx = np.asarray(dx_m, dtype=np.float64).reshape(-1)
+    ref = np.array([cube_sphere_dx(row[0]) for row in GFS_RESOLUTION_LADDER], dtype=np.float64)
+    return np.argmin(np.abs(np.log(ref[None, :] / dx[:, None])), axis=1)
+
+
+def column_rows(local_area_m2, whole_area_m2, overrides=None):
+    from gpuwm.core.ugwpv1_gsldrag import GFS_RESOLUTION_LADDER, VARIABLE_MESH_SPACING_RATIO, ColumnRows
+    whole = np.sqrt(np.asarray(whole_area_m2, dtype=np.float64).reshape(-1))
+    ratio = float(whole.max() / whole.min())
+    overrides = dict(overrides or {})
+    if ratio < VARIABLE_MESH_SPACING_RATIO or "knob_ugwp_tauamp" in overrides:
+        return None
+    mesh_index = np.unique(ladder_index(whole))
+    index = ladder_index(np.sqrt(np.asarray(local_area_m2, dtype=np.float64).reshape(-1)))
+    tauamp = np.array([GFS_RESOLUTION_LADDER[i][1] for i in index], dtype=np.float64)
+    factors = {GFS_RESOLUTION_LADDER[i][2] for i in mesh_index}
+    per_factor = len(factors) > 1 and "psl_gwd_dx_factor" not in overrides
+    if per_factor:
+        dx_factor = np.array([GFS_RESOLUTION_LADDER[i][2] for i in index], dtype=np.float64)
+    else:
+        dx_factor = np.full(index.shape, float(overrides.get("psl_gwd_dx_factor", next(iter(factors)))), dtype=np.float64)
+    return ColumnRows(index=index, tauamp=tauamp, dx_factor=dx_factor, spacing_ratio=ratio,
+                      mesh_rows=tuple(GFS_RESOLUTION_LADDER[i][0] for i in mesh_index), per_column_dx_factor=per_factor)
+
+
+def rows_of(rows):
+    from gpuwm.core.ugwpv1_gsldrag import GFS_RESOLUTION_LADDER
+    counts = np.bincount(rows.index, minlength=len(GFS_RESOLUTION_LADDER))
+    return {GFS_RESOLUTION_LADDER[i][0]: int(count) for i, count in enumerate(counts) if count}
+
+
+def land_state_soils():
+    """The soil hydraulics of gpuwm/ingest/land_state.py as they were, beside the module's names of now."""
+    from types import SimpleNamespace
+    from gpuwm.ingest import land_state
+    held = dict(vars(land_state))
+    exec(compile(_LAND_STATE_SOILS, "numpy_references/land_state", "exec"), held)
+    return SimpleNamespace(**held)
+
+
+_LAND_STATE_SOILS = '''def _hydraulics(rules, model: str, soil_class: np.ndarray):
+    spec = rules['soil_models'][model]['hydraulics']
+    nan = np.full(soil_class.shape, np.nan)
+    if spec.startswith('SOILPARM:'):
+        from gpuwm.core.noah import load_tables
+        table = load_tables(mminsl=spec.split(':', 1)[1])
+        count = len(table.wltsmc)
+        valid = (soil_class >= 1) & (soil_class <= count) & (soil_class != _STAS_WATER)
+        index = np.clip(soil_class - 1, 0, count - 1)
+        out = []
+        for name in ('wltsmc', 'refsmc', 'drysmc', 'maxsmc'):
+            values = np.asarray(getattr(table, name), dtype=np.float64)
+            out.append(np.where(valid, values[index], np.nan))
+        return tuple(out)
+    block = rules['hydraulics'][spec]
+    mapping = block['class_from_stas']
+    wp, fc = (nan.copy(), nan.copy())
+    for stas, cls in mapping.items():
+        if stas == 'comment':
+            continue
+        row = block['classes'][str(cls)]
+        cells = soil_class == int(stas)
+        wp[cells] = row['wilting_point']
+        fc[cells] = row['field_capacity']
+    return (wp, fc, nan, nan)
+
+def _mapped_hydraulics(row, values, latitude, longitude, spacing_deg):
+    classes = _class_map(row)
+    step = float(row['spacing_deg'])
+    rows, columns = classes.shape
+    dlat, dlon = (step, step) if spacing_deg is None else (abs(float(v)) for v in spacing_deg)
+    y = (90.0 - np.asarray(latitude, dtype=np.float64)) / dlat
+    x = np.mod(np.asarray(longitude, dtype=np.float64), 360.0) / dlon
+    j0, i0 = (np.floor(y), np.floor(x))
+    fy, fx = (y - j0, x - i0)
+
+    def at(j, i):
+        return classes[np.clip(np.rint(j).astype(np.int64), 0, rows - 1), np.mod(np.rint(i).astype(np.int64), columns)]
+    usable = np.isfinite(values).all(axis=1)
+    table = np.where(usable[:, None], values, 0.0)
+    between = bool(y.size) and _between_points(row, spacing_deg)
+    if between:
+        first_j, first_i = (int(j0.min()), int(i0.min()))
+
+        def soils_of(first, last, spacing):
+            """The map points round each source point along one axis, with their weights."""
+            centre = np.arange(first, last + 2) * spacing / step
+            near = np.floor(centre)
+            for offset in range(-int(np.ceil(spacing / step)), int(np.ceil(spacing / step)) + 2):
+                weight = np.round(np.clip(1.0 - np.abs(near + offset - centre) * step / spacing, 0.0, 1.0), 9)
+                if weight.any():
+                    yield (near + offset, weight)
+        means = np.zeros((int(j0.max()) + 2 - first_j, int(i0.max()) + 2 - first_i, 3))
+        soils = np.zeros(means.shape[:2])
+        across = list(soils_of(first_i, int(i0.max()), dlon))
+        for j, along in soils_of(first_j, int(j0.max()), dlat):
+            for i, cross in across:
+                found = at(j[:, None], i[None])
+                share = along[:, None] * cross[None] * usable[found]
+                means += table[found] * share[..., None]
+                soils += share
+        means /= np.where(soils > 0, soils, 1.0)[..., None]
+    total, weight = (np.zeros((3,) + y.shape), np.zeros(y.shape))
+    for dj, di, w in ((0, 0, (1 - fy) * (1 - fx)), (0, 1, (1 - fy) * fx), (1, 0, fy * (1 - fx)), (1, 1, fy * fx)):
+        if between:
+            point = ((j0 + dj - first_j).astype(np.int64), (i0 + di - first_i).astype(np.int64))
+            mean, soil = (means[point], soils[point] > 0)
+        else:
+            found = at((j0 + dj) * dlat / step, (i0 + di) * dlon / step)
+            mean, soil = (table[found], usable[found])
+        share = np.where(soil, w, 0.0)
+        total += np.moveaxis(mean, -1, 0) * share
+        weight += share
+    known = weight > 1e-09
+    out = np.where(known, total / np.where(known, weight, 1.0), np.nan)
+    reach = int(round(float(row['search_radius_deg']) / step))
+    centre_j, centre_i = (y * dlat / step, x * dlon / step)
+    for dj, di in _offsets(reach):
+        need = ~known
+        if not need.any():
+            break
+        found = at(centre_j[need] + dj, centre_i[need] + di)
+        hit = usable[found]
+        index = tuple((axis[hit] for axis in np.nonzero(need)))
+        out[(slice(None),) + index] = values[found[hit]].T
+        known[index] = True
+    return (out, known)
+
+def _source_hydraulics(rules, model: str, soil_class, peak, *, latitude=None, longitude=None, spacing_deg=None, moisture_fields='mapped', soil_source=None):
+    wp, fc, _, _ = _hydraulics(rules, model, soil_class)
+    spec = rules['soil_models'][model]
+    maps = spec.get('soil_class_maps', ())
+    if not maps:
+        return (wp, fc, None, {})
+    block = rules['hydraulics'][spec['hydraulics']]
+    values = _class_values(block)
+    sat = np.full(soil_class.shape, np.nan)
+    for stas, cls in block['class_from_stas'].items():
+        if stas != 'comment':
+            sat[soil_class == int(stas)] = values[int(cls), 2]
+    out = np.stack([wp, fc, sat])
+    row = class_map_row(maps, moisture_fields, soil_source)
+    known = np.zeros(soil_class.shape, dtype=bool)
+    if latitude is not None and longitude is not None:
+        mapped, known = _mapped_hydraulics(row, values, latitude, longitude, spacing_deg)
+        known &= np.isfinite(wp)
+        out = np.where(known, mapped, out)
+    tolerance = float(block['porosity_tolerance'])
+    peak = np.where(np.isfinite(peak), peak, -np.inf)
+    impossible = np.isfinite(out[2]) & (peak > out[2] + tolerance)
+    order = [c for c in np.argsort(np.where(np.isfinite(values[:, 2]), values[:, 2], np.inf), kind='stable') if np.isfinite(values[c, 2])]
+    replaced = np.zeros(soil_class.shape, dtype=bool)
+    for cls in order:
+        take = impossible & ~replaced & ((values[cls, 2] + tolerance >= peak) | (cls == order[-1]))
+        out[:, take] = values[cls][:, None]
+        replaced |= take
+    near = f', mean of the soils within {max((abs(float(v)) for v in spacing_deg)):g} degrees' if _between_points(row, spacing_deg) else ''
+    receipt = {'source_soil_class': f"map {row['id']}{near}" if known.any() else 'target texture: this route passed no position', '_known': known, '_replaced': replaced}
+    return (out[0], out[1], out[2], receipt)
+
+def _class_receipt(receipt, cells) -> dict:
+    if not receipt:
+        return {}
+    known, replaced = (receipt['_known'], receipt['_replaced'])
+    return {'source_soil_class': receipt['source_soil_class'], 'cells_with_mapped_class': int(np.count_nonzero(cells & known)), 'cells_with_texture_class': int(np.count_nonzero(cells & ~known)), 'cells_class_could_not_hold_the_water': int(np.count_nonzero(cells & replaced))}
+
+def soil_moisture_index_remap(theta, soil_class, *, source_model: str, target_model: str, land=None, latitude=None, longitude=None, source_spacing_deg=None, soil_source=None):
+    rules = load_rules()
+    theta = np.asarray(theta, dtype=np.float64)
+    soil_class = np.rint(np.asarray(soil_class, dtype=np.float64)).astype(np.int64)
+    if source_model == target_model:
+        return (theta.copy(), {'moisture': 'copied: source and target share a soil model', 'source_soil_model': source_model, 'target_soil_model': target_model})
+    wp_s, fc_s, sat_s, class_receipt = _source_hydraulics(rules, source_model, soil_class, theta.max(axis=0), latitude=latitude, longitude=longitude, spacing_deg=source_spacing_deg, soil_source=soil_source)
+    wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, target_model, soil_class)
+    usable = np.isfinite(wp_s) & np.isfinite(fc_s) & (fc_s > wp_s) & np.isfinite(wp_t) & np.isfinite(fc_t)
+    if land is not None:
+        usable &= np.asarray(land, dtype=bool)
+    cells = usable & np.isfinite(theta).all(axis=0)
+    converted, bounded = _index_remap(theta, cells, (wp_s, fc_s, sat_s), (wp_t, fc_t, dry_t, sat_t))
+    return (converted, {'moisture': 'soil-moisture index remap', 'source_soil_model': source_model, 'target_soil_model': target_model, 'table': _TABLE.name, 'formula': _FORMULA if sat_s is None else _FORMULA_WET, **_class_receipt(class_receipt, cells), 'cells_converted': int(np.count_nonzero(cells)), 'level_mean_before': [round(float(theta[k][cells].mean()), 4) for k in range(theta.shape[0])] if cells.any() else [], 'level_mean_after': [round(float(converted[k][cells].mean()), 4) for k in range(theta.shape[0])] if cells.any() else [], 'values_bounded': bounded})
+
+def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type, landmask=None, lake_mask=None, soil_layer_contract=None, context=None, source_spacing_deg=None, source_footprint_cells=None, soil_source=None):
+    from gpuwm.ingest import host_arrays
+    rules = load_rules()
+    target = target_soil_model(sf_surface_physics)
+    source, ladder, keys = identify_source_soil(fields, soil_layer_contract)
+    receipt: dict[str, object] = {'schema': 'gpuwm-land-state-receipt-v1', 'table': _TABLE.name, 'source_soil_model': source, 'source_ladder': ladder, 'target_soil_model': target}
+    if _disabled():
+        receipt['moisture'] = f"copied ({rules['opt_out_env']}=off)"
+        return (fields, receipt)
+    _own_layers_above_donor(rules, soil_layer_contract, target, receipt)
+    if target is None or source is None:
+        receipt['moisture'] = 'copied: no soil model row for ' + ('the target land surface' if target is None else 'this source ladder')
+        if source is None and keys == () and (target is not None):
+            receipt['moisture'] = 'copied: no soil moisture ladder in the source fields'
+        elif source is None and keys:
+            _note_unknown_soil(ladder)
+        return (fields, receipt)
+    if source == target:
+        receipt['moisture'] = 'copied: source and target share a soil model'
+        return (fields, receipt)
+    if any((pair['source'] == source and pair['target'] == target for pair in rules.get('copy_pairs', ()))):
+        receipt['moisture'] = f"copied: the table's copy pair {source} -> {target}"
+        return (fields, receipt)
+    soil_class = np.rint(np.asarray(_host(soil_type), dtype=np.float64)).astype(np.int64)
+    donor_layers = (soil_layer_contract or {}).get('deep_donor_layers')
+    first = 0 if donor_layers is None else int(donor_layers['first_index'])
+    latitude = longitude = peak = None
+    if rules['soil_models'][source].get('soil_class_maps'):
+        from gpuwm.ingest.soil_contract import MAPPED_SOIL_MOISTURE
+        columns = [np.asarray(_host(fields[name]), dtype=np.float64) for name, _ in keys]
+        peak = np.max([c if c.ndim == 2 else c[first:].max(axis=0) for c in columns], axis=0)
+        if context is not None:
+            latitude, longitude = (context.latitude, context.longitude)
+            if latitude.shape != soil_class.shape:
+                raise ValueError(f'land-state context {latitude.shape} is not the soil grid {soil_class.shape}')
+        kind = getattr(context, 'moisture_fields', None) or ('mapped' if keys[0][0] == MAPPED_SOIL_MOISTURE else 'native')
+    else:
+        kind = 'mapped'
+    wp_s, fc_s, sat_s, class_receipt = _source_hydraulics(rules, source, soil_class, peak, latitude=latitude, longitude=longitude, spacing_deg=source_spacing_deg, moisture_fields=kind, soil_source=soil_source)
+    wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, target, soil_class)
+    land = np.ones(soil_class.shape, dtype=bool)
+    if landmask is not None:
+        land &= _host(landmask) >= 0.5
+    if lake_mask is not None:
+        land &= ~_host(lake_mask).astype(bool)
+    usable = land & np.isfinite(wp_s) & np.isfinite(fc_s) & (fc_s > wp_s) & np.isfinite(wp_t) & np.isfinite(fc_t)
+    if not usable.any():
+        receipt['moisture'] = 'copied: no land cell in the domain' if not land.any() else "copied: no land cell carries both soil models' hydraulics"
+        receipt['land_cells_converted'] = 0
+        receipt['land_cells_without_hydraulics'] = int(np.count_nonzero(land))
+        return (fields, receipt)
+    if np.isnan(dry_t[usable]).any() or np.isnan(sat_t[usable]).any():
+        raise ValueError(f'target soil model {target!r} must carry air-dry/saturation values')
+    source_cell = None
+    if not class_receipt and source_footprint_cells is not None:
+        width_x, width_y = (float(value) for value in source_footprint_cells)
+        if width_x > 1.0 or width_y > 1.0:
+            from gpuwm.ingest.soil_downscale import _frac_box_mean
+
+            def cell_mean(values):
+                return np.where(usable, _frac_box_mean(values, usable, width_x, width_y), values)
+            wp_s, fc_s = (cell_mean(wp_s), cell_mean(fc_s))
+            wp_t, fc_t, dry_t, sat_t = (cell_mean(v) for v in (wp_t, fc_t, dry_t, sat_t))
+            source_cell = [round(width_x, 3), round(width_y, 3)]
+    out = dict(fields)
+    before, after, clipped = ([], [], 0)
+    for name, _count in keys:
+        values = _host(fields[name])
+        if first:
+            kept = values[:first]
+            values = values[first:]
+        dtype = values.dtype if values.dtype.kind == 'f' else np.float32
+        theta = np.asarray(values, dtype=dtype if dtype in (np.float32, np.float64) else np.float64)
+        stacked = theta if theta.ndim == 3 else theta[None]
+        converted, cells, bounded_count = host_arrays.soil_water_remap(stacked, usable, (wp_s, fc_s, sat_s), (wp_t, fc_t, dry_t, sat_t), whole=True)
+        clipped += bounded_count
+        converted = converted.reshape(theta.shape).astype(dtype, copy=False)
+        theta = theta.astype(np.float64, copy=False)
+        if theta.ndim == 3:
+            before += [float(theta[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
+            after += [float(converted[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
+        elif cells.any():
+            before.append(float(theta[cells].mean()))
+            after.append(float(converted[cells].mean()))
+        if first:
+            converted = np.concatenate([np.asarray(kept, dtype=converted.dtype), converted], axis=0)
+        out[name] = converted
+    if first:
+        receipt['layers_kept_as_published'] = first
+    receipt.update({'moisture': 'soil-moisture index remap', 'formula': _FORMULA if sat_s is None else _FORMULA_WET, 'land_cells_converted': int(np.count_nonzero(usable)), 'land_cells_without_hydraulics': int(np.count_nonzero(land & ~usable)), 'layer_mean_before': [round(value, 4) for value in before], 'layer_mean_after': [round(value, 4) for value in after], 'values_bounded': clipped})
+    if class_receipt:
+        receipt.update(_class_receipt(class_receipt, usable), target_texture=True)
+    elif source_cell is not None:
+        receipt['texture'] = f"converted on the source cell's mean texture ({source_cell[0]} x {source_cell[1]} cells); the texture step places it"
+    if before:
+        classes = ''
+        if class_receipt:
+            classes = f"; source soil class from {receipt['source_soil_class']} on {receipt['cells_with_mapped_class']} cell(s), changed on {receipt['cells_class_could_not_hold_the_water']} that hold more water than it can"
+        _note(f"soil moisture: {source} -> {target} soil-moisture index remap on {receipt['land_cells_converted']} land cell(s); top layer mean {before[0]:.3f} -> {after[0]:.3f} (gpuwm/data/soil/land-state.v1.json){classes}")
+    return (out, receipt)
+
+def _donor_soil(rules, donor, model: str, shape, start):
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+    row = donor.get('soil_class')
+    if row is None or wrf_exact or start < _utc(datetime.fromisoformat(row['valid_from'].replace('Z', '+00:00'))):
+        return None
+    with npfiles.load(_TABLE.parent / row['file']) as stored:
+        soil_class = stored['soil_class'].astype(np.int64)
+    if soil_class.shape != tuple(shape):
+        raise ValueError(f"{row['file']} is {soil_class.shape}, the donor analysis {tuple(shape)}")
+    wp, fc, _, sat = _hydraulics(rules, model, soil_class)
+    return np.stack([wp, fc, sat])
+
+def _donor_on_target_soil(rules, model: str, theta, own_soil, cells, soil_type):
+    if soil_type is None:
+        return (theta, 0)
+    soil_class = np.rint(np.asarray(_host(soil_type), dtype=np.float64)).astype(np.int64)
+    wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, model, soil_class)
+    source = tuple((np.asarray(v, dtype=np.float64) for v in own_soil))
+    other = cells & np.isfinite(wp_t) & np.isfinite(own_soil).all(axis=0) & (np.abs(np.stack(source) - np.stack([wp_t, fc_t, sat_t])) > 1e-06).any(axis=0)
+    if not other.any():
+        return (theta, 0)
+    moved, _ = _index_remap(np.asarray(theta, dtype=np.float64), other, source, (wp_t, fc_t, dry_t, sat_t))
+    return (moved.astype(theta.dtype), int(np.count_nonzero(other)))
+
+def _donor_reason(donor, context, start) -> str | None:
+    if start < datetime.fromisoformat(donor['valid_from'].replace('Z', '+00:00')):
+        return f"start {start:%Y-%m-%d %H}Z is before the donor archive ({donor['valid_from']})"
+    if start.minute or start.second or start.microsecond:
+        return f'start {start:%H:%M:%S}Z is not on an analysis hour'
+    box = donor.get('coverage_box')
+    if box is not None:
+        lat = np.asarray(context.latitude)
+        lon = (np.asarray(context.longitude) + 180.0) % 360.0 - 180.0
+        inside = (lat >= box['lat'][0]) & (lat <= box['lat'][1]) & (lon >= box['lon'][0]) & (lon <= box['lon'][1])
+        if not inside.any():
+            return "the domain lies outside the donor's coverage"
+    return None
+
+def apply_land_state_donor(state, *, sf_surface_physics, context, receipt, landmask=None, lake_mask=None, soil_type=None):
+    import dataclasses
+    rules = load_rules()
+    target = target_soil_model(sf_surface_physics)
+    receipt = dict(receipt)
+    donors = [row for row in rules['donors'] if row['soil_model'] == target]
+    if not donors or _disabled() or receipt.get('source_soil_model') == target:
+        return (state, receipt)
+    if context is None:
+        receipt['donor'] = 'none: this route passed no domain context'
+        return (state, receipt)
+    start = _utc(context.valid_time)
+    level_depths = getattr(state, 'level_depths', None)
+    land = _host(landmask if landmask is not None else state.landmask) >= 0.5
+    if lake_mask is not None:
+        land &= ~_host(lake_mask).astype(bool)
+    reasons = []
+    for donor in donors:
+        reason = _donor_reason(donor, context, start)
+        if reason is not None:
+            reasons.append(f"{donor['id']}: {reason}")
+            continue
+        try:
+            path = _fetch_donor_file(donor, start.replace(tzinfo=None), _cache_root(context))
+            values, depths, projection = _decode_donor(donor, path)
+            if level_depths is None or values.shape[0] != len(level_depths) or (not np.allclose(depths, np.asarray(level_depths, dtype=np.float64), atol=0.0001)):
+                raise ValueError(f'donor nodes {depths.tolist()} m are not the target levels {(None if level_depths is None else np.asarray(level_depths).tolist())}')
+            grid = _donor_grid(projection, donor['grib2']['earth_radius_m'])
+            x, y = grid.latlon_to_ij(context.latitude, context.longitude)
+            x = np.asarray(x) - 1.0
+            y = np.asarray(y) - 1.0
+            water = float(donor['water_value'])
+            donor_land = np.isfinite(values).all(axis=0) & (values > 0.0).all(axis=0) & (values < water - 1e-06).all(axis=0)
+            own_soil = _donor_soil(rules, donor, target, donor_land.shape, start)
+            if own_soil is not None:
+                donor_land &= np.isfinite(own_soil).all(axis=0)
+                values = np.concatenate([values, own_soil.astype(values.dtype)])
+            sampled, found = _sample_land(values, donor_land, x, y, int(donor['search_radius_cells']))
+            on_target_soil = 0
+            if own_soil is not None:
+                sampled, on_target_soil = _donor_on_target_soil(rules, target, sampled[:-3], sampled[-3:], land & found, soil_type)
+        except Exception as error:
+            reasons.append(f"{donor['id']}: {type(error).__name__}: {error}")
+            _note(f"soil moisture: same-model donor {donor['id']} unavailable for this run ({type(error).__name__}: {error}); the index-remapped source moisture stays", warning=True)
+            continue
+        covered = land & found
+        if not covered.any():
+            reasons.append(f"{donor['id']}: covers none of this domain's land")
+            continue
+        moisture = np.array(state.soil_moisture, copy=True)
+        before_top = float(moisture[0][covered].mean())
+        moisture[:, covered] = sampled[:, covered].astype(moisture.dtype)
+        liquid = np.array(state.liquid_moisture, copy=True)
+        liquid[:, covered] = moisture[:, covered]
+        receipt['donor'] = {'id': donor['id'], 'cycle': f'{start:%Y-%m-%dT%H}Z', 'grib': str(path), 'land_cells_covered': int(np.count_nonzero(covered)), 'land_cells_not_covered': int(np.count_nonzero(land & ~found)), 'top_level_mean_before': round(before_top, 4), 'top_level_mean_after': round(float(moisture[0][covered].mean()), 4), 'column_mean_after': round(float(moisture[:, covered].mean()), 4), 'cells_of_another_soil': on_target_soil}
+        _note(f"soil moisture: {donor['id']} {start:%Y-%m-%d %H}Z (the target land model's own analysis) on {receipt['donor']['land_cells_covered']} of {int(np.count_nonzero(land))} land cell(s); top level mean {before_top:.3f} -> {receipt['donor']['top_level_mean_after']:.3f}" + (f"; {on_target_soil} of another soil than the donor's keep its wetness, not its volume" if on_target_soil else ''))
+        updates = {'soil_moisture': moisture, 'liquid_moisture': liquid}
+        return (dataclasses.replace(state, **updates), receipt)
+    receipt['donor'] = 'none: ' + '; '.join(reasons)
+    return (state, receipt)
+
+def _offsets(reach: int):
+    """Neighbour offsets within ``reach``, nearest first, the point itself first of all."""
+    return sorted(((dj, di) for dj in range(-reach, reach + 1) for di in range(-reach, reach + 1)), key=lambda offset: offset[0] ** 2 + offset[1] ** 2)
+'''
+
+
 def ring_band_wind(u, v, msft, columns, dx, side):    # gpuwm/ingest/lateral_bc.py, _band_rates
     b = int(columns)
     sign = -1.0 if side in ("east", "north") else 1.0
@@ -2703,3 +3138,431 @@ def ring_knots(a, b, winds, side, duration, width, pieces):
         value = np.where(upwind & downwind, (1.0 - s) * before + s * after, np.where(upwind, before, after))
         out[k - 1] = np.maximum(value, 0.0)
     return out if side in ("west", "east") else np.ascontiguousarray(np.swapaxes(out, -1, -2))
+
+
+def partition_soil_water(stc, smc, slc, vtype, stype, is_land, table, frz=1):    # gpuwm/gfs_v17_start.py
+    from gpuwm import gfs_v17_start as start
+    stc = np.asarray(stc, dtype=np.float64)
+    smc = np.asarray(smc, dtype=np.float64)
+    slc = np.array(slc, dtype=np.float64, copy=True)
+    vtype = np.asarray(vtype).astype(np.int64)
+    stype = np.asarray(stype).astype(np.int64)
+    bexp_t = np.asarray(table["bexp"], dtype=np.float64)
+    soil = np.asarray(is_land, dtype=bool) & (vtype != start.glacier_vtype(table)) & (stype >= 1) & (stype <= bexp_t.size)
+    pick = np.clip(stype, 1, bexp_t.size) - 1
+    bexp = bexp_t[pick]
+    psisat = np.asarray(table["psisat"], dtype=np.float64)[pick]
+    smcmax = np.where(vtype == int(table["isurban"]), 0.45, np.asarray(table["smcmax"], dtype=np.float64)[pick])
+    usable = soil & (bexp > 0) & (psisat > 0) & (smcmax > 0)
+    cold = usable[None, :] & (stc < start.NOAHMP_TFRZ)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        smp = start.NOAHMP_HFUS * (start.NOAHMP_TFRZ - stc) / (start.NOAHMP_GRAV * stc)
+        limit = smcmax[None, :] * (smp / psisat[None, :]) ** (-1.0 / bexp[None, :])
+    freeze = cold & (slc > limit) & (int(frz) == 1)
+    thaw = usable[None, :] & (stc >= start.NOAHMP_TFRZ) & (slc < smc)
+    slc = np.where(freeze, limit, np.where(thaw, smc, slc))
+    return slc, {"frozen_cells": int(freeze.any(axis=0).sum()), "thawed_cells": int(thaw.any(axis=0).sum()),
+                 "layers_changed": int((freeze | thaw).sum())}
+
+
+def donor_fill_plan(overlap_mask, landmask):
+    """``(donor_flat, counts)`` of gpuwm.ingest.relocation_init.donor_fill_plan: every pair of columns measured."""
+    overlap_mask, land = np.asarray(overlap_mask, dtype=bool), np.asarray(landmask) >= 0.5
+    ny, nx = overlap_mask.shape
+    donor_flat = np.arange(ny * nx, dtype=np.int64).reshape(ny, nx)
+    counts = {"strip_cells": int(np.count_nonzero(~overlap_mask)), "overlap_cells": int(np.count_nonzero(overlap_mask)),
+              "land_donor_filled": 0, "water_donor_filled": 0, "class_fallback_filled": 0}
+    yy, xx = np.mgrid[0:ny, 0:nx]
+    coords = np.stack([yy.ravel(), xx.ravel()], axis=1).astype(np.float64)
+    inside, land = overlap_mask.ravel(), land.ravel()
+    for is_land, label in ((True, "land_donor_filled"), (False, "water_donor_filled")):
+        targets = np.flatnonzero(~inside & (land == is_land))
+        donors = np.flatnonzero(inside & (land == is_land))
+        if not donors.size:
+            donors, label = np.flatnonzero(inside), "class_fallback_filled"
+        for at in targets:
+            apart = ((coords[at] - coords[donors]) ** 2).sum(axis=1)
+            donor_flat.ravel()[at] = donors[np.argmin(apart)]
+        counts[label] += int(targets.size)
+    return donor_flat, counts
+
+
+def strip_mask(plan, shape, ring=0):
+    """gpuwm.offline_child_warm._strip_mask."""
+    ny, nx = shape
+    mask = np.ones(shape, dtype=bool)
+    window = plan.window(shape)
+    if window is not None:
+        (dst_j, _), (dst_i, _) = window
+        mask[dst_j, dst_i] = False
+    if ring > 0:
+        jj, ii = np.meshgrid(np.arange(ny) + plan.shift_j, np.arange(nx) + plan.shift_i, indexing="ij")
+        inside = (jj >= 0) & (jj < ny) & (ii >= 0) & (ii < nx)
+        mask |= inside & ((jj < ring) | (jj >= ny - ring) | (ii < ring) | (ii >= nx - ring))
+    return mask
+
+
+def regular_longitude_index(longitude, target_lon):
+    """gpuwm.ingest.horiz._regular_longitude_index."""
+    lon_mid = 0.5 * (longitude[0] + longitude[-1])
+    unwrapped = target_lon + 360.0 * np.round((lon_mid - target_lon) / 360.0)
+    return (unwrapped - longitude[0]) / (longitude[1] - longitude[0])
+
+
+def water_overlay(fields, values, covered, ice_cell):
+    """The replaced fields of gpuwm.ingest.water_overlay.apply_water_temperature_overlay and its count of ice cells."""
+    rows, cols = np.nonzero(np.asarray(fields["LANDSEA"], dtype=np.float64) < 0.5)
+    ice = np.asarray(fields["SEAICE"], dtype=np.float64)[rows, cols]
+    iced = (ice >= ice_cell) & (ice <= 1.01)
+    replaced = {}
+    for name in ("SST", "SKINTEMP"):
+        replaced[name] = np.array(fields[name], dtype=np.float64)
+        take = covered & ~iced if name == "SKINTEMP" else covered
+        replaced[name][rows[take], cols[take]] = values[take]
+    return replaced, rows, cols, int(np.count_nonzero(covered & iced))
+
+
+def nearest_of_kind(kinds, value, window, y, x):
+    """The search of gpuwm.ingest.moved_ground.ParentGround._reach: every cell of the kind measured from every target."""
+    j0, j1, i0, i1 = window
+    donors = np.argwhere(kinds[j0:j1, i0:i1] == value) + (j0, i0)
+    if not len(donors):
+        return None
+    picked = donors[[np.argmin(((donors - at) ** 2).sum(axis=1)) for at in np.stack((y, x), 1)]]
+    return picked[:, 0], picked[:, 1]
+
+
+def texture_bounds(soil_type, params, columns):
+    """gpuwm.ingest.soil_downscale.soil_texture_bounds."""
+    categories = np.asarray(soil_type)
+    in_table = (np.isfinite(categories) & (categories == np.floor(categories)) & (categories >= 1)
+                & (categories <= params.slcats))
+    rows = np.where(in_table, categories, 1).astype(np.int64) - 1
+    smcdry, smcmax = (params.soil[rows, columns.index(name)] for name in ("smcdry", "smcmax"))
+    return smcdry, smcmax, in_table & (smcdry > 0.0) & (smcmax > smcdry)
+
+
+def weighted_centroid(plane: np.ndarray, threshold: float,
+                      box: tuple[slice, slice],
+                      radius_cells: float | None = None) -> dict | None:
+    """``gpuwm.core.storm_tracking.weighted_centroid`` in NumPy, one statement at a time."""
+    from gpuwm.core.storm_tracking import CENTROID_MAX_ITERATIONS, CENTROID_TOLERANCE_CELLS, COMPETING_CENTRE_FRACTION
+    j_slice, i_slice = box
+    window = plane[j_slice, i_slice]
+    with np.errstate(invalid="ignore"):
+        qualifies = np.isfinite(window) & (window >= threshold)
+    cells = int(qualifies.sum())
+    if cells == 0:
+        return None
+
+    def centroid_of(mask):
+        weights = np.where(mask, window - threshold, 0.0)
+        total = float(weights.sum())
+        if total <= 0.0:
+            weights = mask.astype(np.float64)
+            total = float(mask.sum())
+        jj, ii = np.nonzero(mask)
+        w = weights[jj, ii]
+        return (float((jj * w).sum() / total),
+                float((ii * w).sum() / total))
+
+    if radius_cells is None or cells == 1:
+        cj, ci = centroid_of(qualifies)
+        return {"ci": ci + i_slice.start, "cj": cj + j_slice.start,
+                "cells": cells,
+                "max_value": float(window[qualifies].max())}
+
+    ny_w, nx_w = window.shape
+    jj, ii = np.ogrid[0:ny_w, 0:nx_w]
+    radius2 = float(radius_cells) ** 2
+    radius_int = int(math.ceil(float(radius_cells)))
+    # Loop-invariant, and MEASURED the single largest cost when it was
+    # not: recomputing (window - threshold) inside the iteration was
+    # 0.451 ms of a 1.073 ms step.  Hoisting it is bitwise -- the array
+    # np.where() sees is the same array either way.
+    deficit = window - threshold
+    # One full-window scratch buffer, reused.  It exists so `total` is
+    # ALWAYS a reduction over shape (ny, nx): numpy's pairwise summation
+    # groups by element count, so summing a cropped array rounds
+    # differently and a crop there would silently move the answer (it
+    # did -- 1 ULP on 5 of 21 real frames, which is why the obvious
+    # version of this optimisation was reverted).  Everything else is
+    # cropped to the disc's bounding box, which is exact because the
+    # disc lies wholly inside it.
+    buffer = np.zeros_like(deficit)
+    dirty: list[tuple[int, int, int, int]] = []
+
+    def settle(seed):
+        """Iterate the bounded centroid from ``seed`` to a fixed point.
+
+        Bitwise identical to the whole-window form, and ~4x cheaper.
+        Two facts make the crop exact:
+
+        * ``np.nonzero`` over a contiguous crop that contains every mask
+          cell yields those cells in the SAME row-major order as over
+          the whole window, so adding the crop origin back (exact
+          integer arithmetic) reproduces the same index array, hence the
+          same 1-D products and the same 1-D reductions;
+        * the only shape-locked reduction, ``buffer.sum()``, is left on
+          the full window.
+        """
+        cj, ci = seed
+        found_box = None
+        converged = False
+        iterations = 0
+        for iterations in range(1, CENTROID_MAX_ITERATIONS + 1):
+            j0 = max(0, int(math.floor(cj)) - radius_int)
+            j1 = min(ny_w, int(math.ceil(cj)) + radius_int + 1)
+            i0 = max(0, int(math.floor(ci)) - radius_int)
+            i1 = min(nx_w, int(math.ceil(ci)) + radius_int + 1)
+            step = qualifies[j0:j1, i0:i1] & (
+                ((jj[j0:j1] - cj) ** 2 + (ii[:, i0:i1] - ci) ** 2)
+                <= radius2)
+            if not step.any():
+                break
+            for pj0, pj1, pi0, pi1 in dirty:
+                buffer[pj0:pj1, pi0:pi1] = 0.0
+            dirty.clear()
+            np.copyto(buffer[j0:j1, i0:i1], deficit[j0:j1, i0:i1],
+                      where=step)
+            dirty.append((j0, j1, i0, i1))
+            # The EXCEEDANCE total, which is also the basin's weight.
+            # Kept separate from the normaliser below: when the field is
+            # degenerate the normaliser becomes a cell count, and
+            # returning that as the weight would let a bigger-but-flatter
+            # basin outrank a deeper one on a tie.
+            exceedance = float(buffer.sum())
+            wj, wi = np.nonzero(step)
+            if exceedance <= 0.0:
+                w = np.ones(wj.size, dtype=np.float64)
+                norm = float(wj.size)
+            else:
+                w = buffer[j0:j1, i0:i1][wj, wi]
+                norm = exceedance
+            new_cj = float(((wj + j0) * w).sum() / norm)
+            new_ci = float(((wi + i0) * w).sum() / norm)
+            found_box = (step, j0, i0, exceedance)
+            moved = math.hypot(new_cj - cj, new_ci - ci)
+            cj, ci = new_cj, new_ci
+            if moved < CENTROID_TOLERANCE_CELLS:
+                converged = True
+                break
+        if found_box is None:                           # pragma: no cover
+            return (cj, ci), None, False, iterations, -math.inf
+        step, j0, i0, exceedance = found_box
+        # The basin's WEIGHT is what makes it a centre rather than a
+        # coincidence: the summed exceedance it is supported by.  It is
+        # the same full-window reduction the loop already made.
+        return (cj, ci), (step, j0, i0), converged, iterations, exceedance
+
+    # TWO SEEDS, AND THE HEAVIER BASIN WINS.  A fixed point supported by
+    # almost nothing is still a fixed point -- seed the iteration on one
+    # isolated deep cell and the disc around it can contain only that
+    # cell, which is self-consistent and is not a storm.  Seeding also
+    # from the region's own unbounded centroid gives a second basin that
+    # is multi-cell by construction, and taking the heavier of the two
+    # makes the rule explicit rather than lucky.  On a clean field both
+    # seeds converge to the same point and the choice is a formality
+    # (MEASURED: ten scattered starts, one basin, spread 12-88 m).
+    extremum = np.unravel_index(
+        int(np.nanargmax(np.where(qualifies, window, -np.inf))),
+        window.shape)
+    seeds = [(float(extremum[0]), float(extremum[1])), centroid_of(qualifies)]
+    best = None
+    for seed in seeds:
+        candidate = settle(seed)
+        if best is None or candidate[4] > best[4]:
+            best = candidate
+    (cj, ci), mask_box, converged, iterations, _ = best
+    if mask_box is None:                                # pragma: no cover
+        return None
+    step, j0, i0 = mask_box
+    # Back to a full-window mask ONCE, outside the iteration, for the
+    # reported cell count, the extremum and the competing-centre pass.
+    mask = np.zeros_like(qualifies)
+    mask[j0:j0 + step.shape[0], i0:i0 + step.shape[1]] = step
+    if not mask.any():                                  # pragma: no cover
+        return None
+
+    found = {
+        "ci": ci + i_slice.start, "cj": cj + j_slice.start,
+        "cells": int(mask.sum()),
+        "max_value": float(window[mask].max()),
+        "iterations": int(iterations),
+        "converged": bool(converged),
+    }
+    # A competing centre: the best qualifying cell OUTSIDE the located
+    # core, when it is comparably deep.  One extra pass, and it is the
+    # difference between "the storm is here" and "the storm is here, and
+    # there is another one that may take over".
+    outside = qualifies & ~mask
+    if outside.any():
+        rival = float(window[outside].max())
+        core = float(window[mask].max())
+        if core > threshold and (rival - threshold) >= (
+                COMPETING_CENTRE_FRACTION * (core - threshold)):
+            rj, ri = np.unravel_index(
+                int(np.nanargmax(np.where(outside, window, -np.inf))),
+                window.shape)
+            found["competing_centre"] = {
+                "cell_ij": [float(ri) + i_slice.start,
+                            float(rj) + j_slice.start],
+                "distance_cells": round(math.hypot(float(rj) - cj,
+                                                   float(ri) - ci), 3),
+                "depth_ratio": round((rival - threshold)
+                                     / (core - threshold), 3),
+            }
+    return found
+
+
+def signal_closure(plane: np.ndarray, box: tuple[slice, slice],
+                   threshold: float, *, centre=None,
+                   radius_cells: float | None = None) -> dict:
+    """The NumPy form."""
+    ny, nx = int(plane.shape[-2]), int(plane.shape[-1])
+    j_slice, i_slice = box
+    window = plane[j_slice, i_slice]
+    finite = np.isfinite(window)
+    # ONE SHAPE on every return, including this one: the function is
+    # public, and a caller reading a key off the blank verdict that
+    # every other path carries would raise KeyError on exactly the
+    # empty-or-all-NaN box it exists to report.
+    blank = {"closed": False, "qualifying_cells": 0,
+             "boundary_qualifying_cells": 0, "boundary_cells_in_box": 0,
+             "box_cells": int(window.size),
+             "open_sides": 0, "centre_margin_cells": None,
+             "radius_cells": (None if radius_cells is None
+                              else round(float(radius_cells), 3))}
+    if window.size == 0 or not bool(finite.any()):
+        return blank
+    floor_value = float(window[finite].min())
+    with np.errstate(invalid="ignore"):
+        qualifies = finite & (window <= floor_value + float(threshold))
+    ring = np.zeros(window.shape, dtype=bool)
+    margins = []
+    sides = 0
+    jj, ii = np.mgrid[j_slice.start:j_slice.stop, i_slice.start:i_slice.stop]
+    if int(j_slice.start) > 0:
+        ring[0, :] = True
+        sides += 1
+        if centre is not None:
+            margins.append(float(centre[1]) - int(j_slice.start))
+    if int(j_slice.stop) < ny:
+        ring[-1, :] = True
+        sides += 1
+        if centre is not None:
+            margins.append(int(j_slice.stop) - 1 - float(centre[1]))
+    if int(i_slice.start) > 0:
+        ring[:, 0] = True
+        sides += 1
+        if centre is not None:
+            margins.append(float(centre[0]) - int(i_slice.start))
+    if int(i_slice.stop) < nx:
+        ring[:, -1] = True
+        sides += 1
+        if centre is not None:
+            margins.append(int(i_slice.stop) - 1 - float(centre[0]))
+    contact = qualifies & ring
+    if centre is not None and radius_cells is not None:
+        # Only the cells the answer was actually drawn from.  A trailing
+        # trough that reaches the box edge far from the centre did not
+        # move the centroid a millimetre, and holding a nest on it would
+        # be refusing a storm that is plainly there.
+        reach = ((ii - float(centre[0])) ** 2
+                 + (jj - float(centre[1])) ** 2) <= float(radius_cells) ** 2
+        contact = contact & reach
+    on_edge = int(np.count_nonzero(contact))
+    return {"closed": on_edge == 0,
+            "qualifying_cells": int(np.count_nonzero(qualifies)),
+            "boundary_qualifying_cells": on_edge,
+            "boundary_cells_in_box": int(np.count_nonzero(qualifies & ring)),
+            "box_cells": int(window.size),
+            "open_sides": sides,
+            "centre_margin_cells": (None if not margins
+                                    else round(min(margins), 3)),
+            "radius_cells": (None if radius_cells is None
+                             else round(float(radius_cells), 3))}
+
+
+def boundary_reason(plane, box, center, *, extremum: str,
+                    radius_cells=None, signal: str | None = None) -> str | None:
+    """The NumPy form."""
+    if extremum not in ("minimum", "maximum"):
+        raise ValueError(
+            "boundary_reason needs extremum='minimum' or 'maximum'; it is "
+            "which end of the tracked field is the centre, and there is no "
+            "sense to assume for a field whose configuration states one")
+    values = np.asarray(plane)
+    if values.ndim != 2 or min(values.shape) < 3:
+        return None
+    ny, nx = values.shape
+    js, is_ = box
+    window = values[js, is_]
+    if window.size == 0:
+        return None
+    jj, ii = np.mgrid[js.start:js.stop, is_.start:is_.stop]
+    mask = np.isfinite(window)
+    if radius_cells is not None:
+        ci, cj = center
+        mask &= (ii - ci) ** 2 + (jj - cj) ** 2 <= float(radius_cells) ** 2
+    finite = window[mask]
+    if finite.size < 2 or float(finite.max()) == float(finite.min()):
+        return None
+    peak = float(finite.min()) if extremum == "minimum" else float(finite.max())
+    extrema = mask & (window == peak)
+    boundary = (ii == 0) | (ii == nx - 1) | (jj == 0) | (jj == ny - 1)
+    if np.any(extrema) and np.all(boundary[extrema]):
+        return (f"tracked {signal or 'signal'} {extremum} reached the "
+                "parent-domain boundary; an enclosed center is no longer "
+                "resolved")
+    return None
+
+
+# ------------------------------------------------- a child made from an archived parent (gpuwm/offline_child.py)
+
+def parent_alt(phi_total, mu, coeffs, znw, *, p_top, hypsometric_opt):
+    f32 = np.float32
+    phi = np.asarray(phi_total, dtype=np.float32)
+    dphi = np.asarray(phi[1:] - phi[:-1], dtype=np.float32)
+    mu = np.asarray(mu, dtype=np.float32)[None]
+    if int(hypsometric_opt) == 2:
+        c3f, c4f, c3h, c4h = (np.asarray(coeffs[name], dtype=np.float32)[:, None, None]
+                              for name in ("c3f", "c4f", "c3h", "c4h"))
+        top = f32(p_top)
+        pfu = np.asarray(c3f[1:] * mu + c4f[1:] + top, dtype=np.float32)
+        dpf = np.asarray((c3f[:-1] - c3f[1:]) * mu + (c4f[:-1] - c4f[1:]), dtype=np.float32)
+        phm = np.asarray(c3h * mu + c4h + top, dtype=np.float32)
+        return np.asarray(dphi / phm / log1pf_array(np.asarray(dpf / pfu, dtype=np.float32)), dtype=np.float32)
+    znw = np.asarray(znw, dtype=np.float32).reshape(-1)
+    rdnw = np.asarray(f32(1.0) / (znw[1:] - znw[:-1]), dtype=np.float32)[:, None, None]
+    c1h, c2h = (np.asarray(coeffs[name], dtype=np.float32)[:, None, None] for name in ("c1h", "c2h"))
+    return np.asarray(-dphi * rdnw / (c1h * mu + c2h), dtype=np.float32)
+
+
+def tiles_as_landusef(weights, index, nlcat):
+    out = np.zeros((nlcat,) + weights.shape[1:], dtype=np.float32)
+    jj, ii = np.indices(weights.shape[1:])
+    for tile in range(weights.shape[0]):
+        out[index[tile] - 1, jj, ii] += weights[tile]
+    return out
+
+
+def ice_thickness_on_child(thickness, ice, interpolate):
+    thickness, ice = (np.asarray(value, dtype=np.float32) for value in (thickness, ice))
+    has = (thickness > 0) & (ice > 0)
+    metres = np.asarray(interpolate(np.where(has, thickness, np.float32(0))), dtype=np.float32)
+    share = np.asarray(interpolate(has.astype(np.float32)), dtype=np.float32)
+    return np.where(share > 0, metres / np.where(share > 0, share, np.float32(1)), np.float32(0)).astype(np.float32)
+
+
+def couple_parent(raw, scalars, coeffs, mux, muy):
+    total_mu = raw["MUB"] + raw["MU"]
+    c1h, c2h, c1f, c2f = (np.asarray(coeffs[name], dtype=np.float32)[:, None, None] for name in ("c1h", "c2h", "c1f", "c2f"))
+    chm = c1h * total_mu[None] + c2h
+    chf = c1f * total_mu[None] + c2f
+    result = {"u": (c1h * mux[None] + c2h) * raw["U"] / raw["MAPFAC_U"][None],
+              "v": (c1h * muy[None] + c2h) * raw["V"] / raw["MAPFAC_V"][None],
+              "w": chf * raw["W"] / raw["MAPFAC_M"][None], "theta": chm * raw["T"], "phi": chf * raw["PH"],
+              "mu": raw["MU"][None]}
+    result.update({name: chm * value for name, value in scalars.items()})
+    return result, chm

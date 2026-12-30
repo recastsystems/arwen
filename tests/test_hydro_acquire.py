@@ -131,3 +131,31 @@ def test_sevenzip_unpack_is_reusable_and_preserves_archive_layout(tmp_path):
     before = out.stat().st_mtime_ns
     a._extract(archive, destination)
     assert out.read_bytes() == b'layout-proof' and out.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize("processors, helpers", [(224, 3), (2, 2)])
+def test_unpacking_starts_no_more_helpers_than_archives_or_processors(tmp_path, monkeypatch, processors, helpers):
+    """Breakage this prevents (3.1.0): three archives started a helper for each of the machine's 224 processors."""
+    from gpuwm.hydro import acquire
+    from gpuwm.ingest import cpu_backend
+    started = []
+
+    class Pool:
+        def __init__(self, max_workers):
+            started.append(max_workers)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def map(self, operation, jobs):
+            return [0.0 for _ in jobs]
+
+    monkeypatch.setattr(acquire.os, "cpu_count", lambda: 224)
+    monkeypatch.setattr(cpu_backend, "available_cpu_count", lambda: processors)
+    monkeypatch.setattr(acquire, "ProcessPoolExecutor", Pool)
+    (tmp_path / "there").write_text("x")
+    acquire._unpack_archives(tmp_path, [{"archive": f"{n}.zip", "extracted": f"out{n}", "local": "there"} for n in range(3)])
+    assert started == [helpers]

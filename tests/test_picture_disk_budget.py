@@ -65,7 +65,8 @@ def test_projection_covers_complete_measured_runs_without_old_inflation(tmp_path
         assert sum(p[4] for p in pictures) == row["bytes"]
         products = ",".join(sorted({p[1] for p in pictures}))
         predicted = projection(tmp_path, products, row["nx"], row["ny"])["picture_bytes"]
-        assert row["bytes"] <= predicted <= 1.6 * row["bytes"], row
+        # 1.66 measured on a two-frame 36 x 36 run: each map is priced at its largest, a storm's cloud and shear maps since 3.1.4.
+        assert row["bytes"] <= predicted <= 1.7 * row["bytes"], row
 
 
 @pytest.mark.parametrize('spec', [
@@ -185,3 +186,50 @@ def test_renderer_catalog_drives_both_selection_and_prices(monkeypatch):
     price = disk_budget.projected_picture_bytes
     assert price(36, 36, 3600, 3600, "all,t2") == price(
         36, 36, 3600, 3600, "t2,future_product")
+
+
+def storm_and_ice():
+    """The kept audit of a storm and an ice frame: its pictures with their grid, and the maps of each set."""
+    folder = Path(__file__).parents[1] / "tools/wiki_seed/runs/bytes-per-product"
+    audit = json.loads((folder / "storm-and-ice-audit.json").read_text())
+    grids = {frame["attributes"]["GRID_ID"]: frame["dimensions"] for frame in audit["frames"]}
+    for picture in audit["pictures"]:
+        picture["domain"] = int(picture["path"].split("/")[1][1:3])
+        grid = grids[picture["domain"]]
+        picture["grid"] = (grid["west_east"], grid["south_north"])
+    return audit["pictures"], audit["sets"]
+
+
+def test_every_map_of_a_storm_fits_its_price():
+    """A run that draws one map had a part of the disk it needed: cloud cover by level was priced at 247 kB and took 1,293 kB."""
+    pictures, _sets = storm_and_ice()
+    table = disk_budget._picture_table()
+    largest = {p["product"]: p["bytes"] for p in sorted(pictures, key=lambda p: p["bytes"])}
+    assert largest["cloud_cover_levels"] == 1_292_563 and largest["simulated_ir_satellite"] == 1_002_113
+    for picture in pictures:
+        row = table["products"].get(picture["product"], ["explicit", 0] + [table["fallback_bytes"]] * 2)
+        nx, ny = picture["grid"]
+        assert picture["bytes"] <= row[2 if nx * ny <= table["columns"][0] else 3], picture
+
+
+@pytest.mark.parametrize("word, drawn, sum_before", [
+    # The storm frame's own bytes, and what the sum of the maps' prices charged for a frame before.
+    pytest.param("standard", 20_681_762, (24_995_292, 29_126_586), id="standard"),
+    pytest.param("all", 113_673_345, (180_426_530, 189_602_584), id="all")])
+def test_a_whole_set_costs_its_measured_frame(monkeypatch, word, drawn, sum_before):
+    pictures, sets = storm_and_ice()
+    monkeypatch.setattr(runplan, "render_catalog", lambda: {
+        "group_keywords": ["all", "standard"], "local_run": {"products": [
+            {"name": name, "kind": "direct", "minimum_hour": 0} for name in sets["all"]]}})
+    price = disk_budget.projected_picture_bytes
+    assert drawn <= price(274, 218, 0, 3600, word) <= 1.06 * drawn
+    for (nx, ny), before in zip(((36, 36), (274, 218)), sum_before):
+        frames = {}
+        for picture in pictures:
+            if picture["grid"] == (nx, ny) and picture["product"] in sets[word]:
+                frames[picture["domain"]] = frames.get(picture["domain"], 0) + picture["bytes"]
+        # No frame is above the price, and no run is refused that the sum let through.
+        assert max(frames.values()) <= price(nx, ny, 0, 3600, word) < before
+    # A map outside the set is charged besides, and a few maps cost their own sum.
+    assert price(274, 218, 0, 3600, word + ",future_product") > price(274, 218, 0, 3600, word)
+    assert price(274, 218, 0, 3600, "cloud_cover_levels") == 1_292_563

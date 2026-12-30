@@ -322,9 +322,10 @@ def apply_to_bundle(bundle, doc, *, valid_time, scratch):
     """Transform the initial frame once, before every root/child initialization interpolates (as storm merge)."""
     import tempfile
     from gpuwm.mapped_engine_bridge import FrameSet
-    from gpuwm.storm_merge import _MergedBundle
-    if not isinstance(bundle.frames, FrameSet):
-        raise ValueError("vortex initialization requires the native canonical frame writer")
+    from gpuwm.storm_merge import _MergedBundle, start_frames, with_start
+    start = start_frames(bundle.frames, valid_time)
+    if start is None:
+        raise ValueError(f"vortex initialization requires the native canonical frame writer's frame at {valid_time}")
     if hashlib.sha256(Path(doc["vitals"]).read_bytes()).hexdigest() != doc["vitals_sha256"]:
         raise ValueError("vortex vitals changed after the run was declared")
     work = tempfile.TemporaryDirectory(prefix="gpuwm-vortex-init-", dir=scratch)
@@ -332,17 +333,17 @@ def apply_to_bundle(bundle, doc, *, valid_time, scratch):
         root = Path(work.name)
         library = library_path()
         manifest, receipt, member, record = relocate(
-            library=library, input_directory=bundle.frames.directory, output_directory=root / "relocated",
+            library=library, input_directory=start.directory, output_directory=root / "relocated",
             valid_time=valid_time, vitals_path=doc["vitals"], size_change_limit=doc.get("size_change_limit", .15))
-        frames = FrameSet(root / "relocated")
-        if frames.valid_times != bundle.frames.valid_times:
+        frames = with_start(bundle.frames, start, FrameSet(root / "relocated"))
+        if frames is None:
             raise ValueError("vortex initialization changed the forcing clock")
         evidence = {
             "declaration.json": (json.dumps(doc, sort_keys=True) + "\n").encode(),
             "vitals.json": Path(doc["vitals"]).read_bytes(),
             "member-diagnosis.json": (json.dumps(member, sort_keys=True, allow_nan=False) + "\n").encode(),
             "tc-transform.json": (root / "relocated/tc-transform.json").read_bytes(),
-            "background-frames.json": (bundle.frames.directory / "frames.json").read_bytes(),
+            "background-frames.json": (start.directory / "frames.json").read_bytes(),
             "relocated-frames.json": manifest.read_bytes(),
             "library.sha256": (hashlib.sha256(library.read_bytes()).hexdigest() + "\n").encode()}
         binding = {"schema": SCHEMA, "valid_time": valid_time, "mode": "relocate",

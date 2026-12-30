@@ -23,6 +23,7 @@ from gpuwm.ensemble.batch_products import (FieldProducts, prepare_product_frame,
                                            LONG_RAIN_WINDOWS, LONG_WINDOW_EVERY_HOURS,
                                            PreparedCompoundField, compound_memory_plan)
 from gpuwm.ensemble.physical_fields import sha256_of_file as _sha
+from gpuwm.ingest import field_formula, host_arrays
 
 #: Capability: ``HeadlineDiagnosticCollector(..., masked_rain_counters=True)`` takes a static off-domain mask of
 #: nonfinite rain counters (a limited-area mesh remapped onto a product lattice is NaN off the mesh) and keeps every
@@ -44,6 +45,30 @@ def totals_stamp(value):
     if hasattr(value, "strftime"):
         return value.strftime("%Y-%m-%d_%H:%M:%S")
     return str(value).replace("T", "_").replace(" ", "_")[:19]
+
+
+def _coordinates(latitude, longitude):
+    """A grid's coordinates as float32 planes."""
+    latitude, longitude = (host_arrays.contiguous(value, np.float32) for value in (latitude, longitude))
+    if latitude.ndim == 3 and latitude.shape[0] == 1:
+        latitude, longitude = latitude[0], longitude[0]
+    return latitude, longitude
+
+
+def _geometry(latitude, longitude) -> str:
+    """The digest that names a grid: of its latitudes, then its longitudes."""
+    from gpuwm.io.npfiles import Sha256
+    digest = Sha256()
+    digest.update(latitude)
+    digest.update(longitude)
+    return digest.hexdigest()
+
+
+def _same_words(one, other) -> bool:
+    """Whether two host planes hold the same bytes."""
+    if one.shape != other.shape or one.dtype != other.dtype:
+        return False
+    return host_arrays.same_bytes(*(host_arrays.contiguous(value, value.dtype) for value in (one, other)))
 
 
 def _member_order(members, values):
@@ -1526,9 +1551,11 @@ class HeadlineDiagnosticCollector:
                  retain_member_diagnostics=False, defer_replay=False, gpu_replay=False, resume=False,
                  member_pool=None,
                  columns_end_time=None, masked_rain_counters=False, source_label=None, experimental=False,
-                 percentile=None, gust=None, severe=None, starts=(), members_planned=None):
+                 percentile=None, gust=None, severe=None, starts=(), members_planned=None,
+                 storm_born=()):
         if array_module is None:
             import cupy as array_module
+        self.storm_born = frozenset(map(index, storm_born))
         self.xp, self.root, self.members = array_module, Path(root), index(members)
         self.member_order = _member_order(self.members, member_order)
         self.member_metadata = tuple(member_metadata)
@@ -1936,9 +1963,11 @@ class HeadlineDiagnosticCollector:
         if tick % _HOUR_US == 0 and held is None:
             return plane
         # On the host, where the earlier frames' plane is kept: a card kernel for one maximum would be compiled at first use.
-        largest = np.array(plane.get() if hasattr(plane, "get") else plane, np.float32)
+        largest = (host_arrays.contiguous(plane, np.float32) if hasattr(plane, "get")
+                   else host_arrays.owned(np.asarray(plane), np.float32))
         if held is not None:
-            largest = np.maximum(largest, held[1] if held[0] == geometry else self._moved_plane(held, latitude, longitude))
+            largest = field_formula.compute("maximum(now, kept)", now=largest, kept=(
+                held[1] if held[0] == geometry else self._moved_plane(held, latitude, longitude)))
         if tick % _HOUR_US == 0:
             return self.xp.asarray(largest)
         kept[base] = (geometry, largest, latitude, longitude)
@@ -2008,24 +2037,24 @@ class HeadlineDiagnosticCollector:
                           np.asarray(entry["replaced_mm"], np.float32))
         raw = cumulative
         if carry is not None:
-            cumulative = (cumulative + carry).astype(raw.dtype, copy=False)
+            cumulative = field_formula.compute("rain + carry", rain=cumulative, carry=carry, dtype=raw.dtype)
         if tick <= self._resume_rain_ticks.get(key, -1):
-            if tick in history and cumulative.tobytes() != history[tick].tobytes():
+            if tick in history and not _same_words(cumulative, history[tick]):
                 raise ValueError("resumed member precipitation differs at a retained clock")
             return history
         if self.masked_rain_counters:
             # Cells off a limited-area mesh are nonfinite in every frame of the member and stay NaN in every rain
             # product.  THE BREAKAGE THIS STILL PREVENTS: a counter that turns nonfinite during the run (a member
             # blowing up), or an off-domain mask that moves, would put invalid QPF on the maps.
-            off = ~np.isfinite(cumulative)
+            off = field_formula.compute("~isfinite(rain)", rain=cumulative)
             mask = self.rain_masks.setdefault(key, off)
-            if mask.shape != off.shape or not np.array_equal(mask, off):
+            if not _same_words(mask, off):
                 raise ValueError("member cumulative precipitation is nonfinite outside its static off-domain mask; "
                                  "QPF would be invalid")
-        elif not np.isfinite(cumulative).all():
+        elif not host_arrays.all_finite(cumulative):
             raise ValueError("member cumulative precipitation is nonfinite; QPF would be invalid")
         if tick in history:
-            if cumulative.tobytes() != history[tick].tobytes():
+            if not _same_words(cumulative, history[tick]):
                 raise ValueError("member precipitation changed at the same captured clock; QPF endpoints would disagree")
             return history
         numeric_ticks = [item for item in history if isinstance(item, int)]
@@ -2036,16 +2065,17 @@ class HeadlineDiagnosticCollector:
             # A reset is a decrease on the order of the accumulated rain. Float
             # rounding residue (one cell at -2^-32 mm after 0.0 refused a real
             # member on 2026-10-19) sits far below this floor.
-            delta = cumulative - history[latest]
-            floor = 1e-6 + 4 * np.spacing(np.maximum(np.abs(cumulative), np.abs(history[latest])))
-            if np.any(delta < -floor):
-                point = np.unravel_index(int(np.argmin(delta)), delta.shape)
+            rain = {"now": cumulative, "before": history[latest]}
+            fell = field_formula.count(
+                "now - before < -(0.000001 + 4.0 * spacing(maximum(abs(now), abs(before))))", **rain)
+            if fell:
+                least, point = field_formula.first_smallest("now - before", **rain)
                 moved = ("" if carry is None else
                     f", after adding back what two-way nest moves replaced ({len(fresh)} new move(s) here; "
                     f"{float(carry[point])} mm at this cell)")
                 raise ValueError("member cumulative precipitation reset; QPF would be invalid: "
                     f"member/grid={key[:3]}, ticks={latest}->{tick}, "
-                    f"cells={int(np.count_nonzero(delta < -floor))}, min_change_mm={float(delta[point])}, "
+                    f"cells={fell}, min_change_mm={least}, "
                     f"at={point}, previous_mm={float(history[latest][point])}, "
                     f"current_mm={float(cumulative[point])}{moved}")
         if fresh:
@@ -2078,7 +2108,7 @@ class HeadlineDiagnosticCollector:
                                largest_decrease_mm=float(-raw_change.min()) if j.size and raw_change.min() < 0 else 0.0)
                 self.rain_relocations.append(row)
         if "initial" not in history:
-            history["initial"] = cumulative.copy()
+            history["initial"] = host_arrays.duplicate(cumulative)
             self.rain_initial_ticks[key] = tick
             if len(key) > 4:
                 previous = next((old for old in reversed(self.rain_history)
@@ -2091,7 +2121,7 @@ class HeadlineDiagnosticCollector:
                 origin = next((old for old in self.rain_history
                     if old != key and old[:3] == key[:3]
                     and self.rain_initial_ticks.get(old) == 0
-                    and np.all(self.rain_history[old]["initial"] == 0)), None)
+                    and not field_formula.count("rain != 0", rain=self.rain_history[old]["initial"])), None)
                 if origin is not None:
                     history["initial"] = np.zeros_like(cumulative)
                     self.rain_initial_ticks[key] = 0
@@ -2127,9 +2157,7 @@ class HeadlineDiagnosticCollector:
                 raise ValueError("zero-counter declarations must name original precipitation providers")
             if fields.get("RAINNC") is None and "RAINNC" not in absent_zero_fields:
                 return False
-            latitude, longitude = np.asarray(latitude, np.float32), np.asarray(longitude, np.float32)
-            if latitude.ndim == 3 and latitude.shape[0] == 1:
-                latitude, longitude = latitude[0], longitude[0]
+            latitude, longitude = _coordinates(latitude, longitude)
             if latitude.ndim != 2 or longitude.shape != latitude.shape:
                 raise ValueError("rain counter coordinates need matching two-dimensional grids")
             device = int(xp.cuda.runtime.getDevice())
@@ -2153,7 +2181,7 @@ class HeadlineDiagnosticCollector:
                  get("initial"), get("wind10"), get("cumulative"), get("rain_total"), get("dewpoint2"), get("humidity2"),
                  np.uint64(cells), np.int32(0), np.int32(0), np.int32("RAINC" in resident),
                  np.int32("RAINSH" in resident), np.int32(0)))
-            geometry = hashlib.sha256(latitude.tobytes() + longitude.tobytes()).hexdigest()
+            geometry = _geometry(latitude, longitude)
             tick = self._tick(valid_time)
             key = self._placement_key(index(grid_id), index(episode), index(member_id), geometry, advance=True, tick=tick)
             self._record_rain(key, tick, xp.asnumpy(get("cumulative")), relocations=relocations)
@@ -2162,12 +2190,10 @@ class HeadlineDiagnosticCollector:
     def has_rain_counter(self, valid_time, grid_id, episode, member_id, latitude, longitude):
         """Report an exact cached endpoint without opening a CUDA device."""
         with self._lock:
-            latitude, longitude = np.asarray(latitude, np.float32), np.asarray(longitude, np.float32)
-            if latitude.ndim == 3 and latitude.shape[0] == 1:
-                latitude, longitude = latitude[0], longitude[0]
+            latitude, longitude = _coordinates(latitude, longitude)
             if latitude.ndim != 2 or longitude.shape != latitude.shape:
                 raise ValueError("rain counter coordinates need matching two-dimensional grids")
-            geometry = hashlib.sha256(latitude.tobytes() + longitude.tobytes()).hexdigest()
+            geometry = _geometry(latitude, longitude)
             tick = self._tick(valid_time)
             key = self._placement_key(index(grid_id), index(episode), index(member_id), geometry, advance=False, tick=tick)
             return tick in self.rain_history.get(key, {})
@@ -2315,14 +2341,14 @@ class HeadlineDiagnosticCollector:
     def _take_map_attributes(self, model):
         """Each domain's map projection, off the first member's model, for every combined file of that domain (the spools
         a restart had already rebuilt take it too). A model without a tree of domains names no projection."""
-        held = self.__dict__.setdefault("map_attributes", {})
-        for node in getattr(model, "walk_parent_first", tuple)():
-            grid = int(node.cfg.grid_id)
-            rows = domain_map_attributes(getattr(node, "grid", None), getattr(node.cfg, "run", None))
-            if rows and grid not in held:
-                held[grid] = rows
-                for (domain, _), spool in self.spools.items():
-                    if domain.split("-", 1)[0] == f"d{grid:02d}":
+        with self._lock:                    # members start on threads of their own, and one may be opening its files
+            held = self.__dict__.setdefault("map_attributes", {})
+            for node in getattr(model, "walk_parent_first", tuple)():
+                grid = int(node.cfg.grid_id)
+                rows = domain_map_attributes(getattr(node, "grid", None), getattr(node.cfg, "run", None))
+                if rows and grid not in held:
+                    held[grid] = rows
+                    for spool in (s for (name, _), s in self.spools.items() if name.split("-", 1)[0] == f"d{grid:02d}"):
                         spool.map_attributes = dict(rows)
 
     def committed_step(self, *, node, model):
@@ -2376,12 +2402,14 @@ class HeadlineDiagnosticCollector:
                     self.cyclone_swaths[member] = str((capture.root/'receipt.json').relative_to(self.root))
             if self.member_archive is not None:
                 self.member_archive.finish()
-            for (_, episode, valid), entries in self.cohorts.items():
+            for (grid, episode, valid), entries in self.cohorts.items():
                 union = set().union(*(entry["members"] for entry in entries.values()))
                 geometry_mismatch = len(entries) > 1 and union >= set(finished or self.member_order)
                 # A nest born on a storm (episode 1 and on) is each member's own: at an hour some of them have none.
                 # THE BREAKAGE THIS PREVENTS (23 Dec 2026): that hour failed the whole finished ensemble.
-                born = bool(episode) and not geometry_mismatch and not union >= set(finished or self.member_order)
+                # A nest that is born once and stays keeps episode 0 (core.nest_lifecycle.output_episode), so the run
+                # names those grids (``storm_born``).
+                born = (bool(episode) or grid in self.storm_born) and not geometry_mismatch and not union >= set(finished or self.member_order)
                 for entry in entries.values():
                     spool = entry["spool"]
                     frame = spool.frames[valid]
@@ -2508,12 +2536,10 @@ class HeadlineDiagnosticCollector:
             fields["UH"] = fields["UP_HELI_MAX"]
         if refl_field is not None:
             fields["REFL_10CM"] = refl_field
-        latitude, longitude = np.asarray(metadata["XLAT"], np.float32), np.asarray(metadata["XLONG"], np.float32)
-        if latitude.ndim == 3 and latitude.shape[0] == 1:
-            latitude, longitude = latitude[0], longitude[0]
+        latitude, longitude = _coordinates(metadata["XLAT"], metadata["XLONG"])
         domain = f"d{index(grid_id):02d}" + (f"-episode-{index(episode):03d}" if episode else "")
         valid = valid_time.strftime("%Y-%m-%d_%H:%M:%S") if hasattr(valid_time, "strftime") else str(valid_time)
-        geometry = hashlib.sha256(latitude.tobytes() + longitude.tobytes()).hexdigest()
+        geometry = _geometry(latitude, longitude)
         key = (domain, geometry)
         if any(old_domain == domain and old_geometry != geometry for old_domain, old_geometry in self.spools):
             # Each moving footprint has its own native coordinate truth. It
@@ -2551,7 +2577,7 @@ class HeadlineDiagnosticCollector:
         if spool.terrain is None:
             ground = metadata["HGT"] if "HGT" in metadata else getattr(state, "ht", None)
             if ground is not None and np.size(ground) == latitude.size:
-                spool.terrain = np.asarray(ground.get() if hasattr(ground, "get") else ground, np.float32).reshape(latitude.shape)
+                spool.terrain = host_arrays.contiguous(ground, np.float32).reshape(latitude.shape)
         device = int(xp.cuda.runtime.getDevice())
         diagnose, difference, composite = self._device_kernels(device)
         buffers = self._workspace(latitude.shape, device)

@@ -139,7 +139,8 @@ def _prepared_component_route_plan(member_inputs, *, card, collector, array_modu
                                    device_profile=None, stochastic_provider=None):
     """Price a genuine parent/nest component wave before any runner starts."""
     from fractions import Fraction
-    from gpuwm.core.preflight import estimate_experiment, FORECAST_POOL_HEADROOM
+    from gpuwm.core.preflight import FORECAST_POOL_HEADROOM
+    from gpuwm.core.resident_main import ordinary_storage_estimate
     from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory
     from gpuwm.ensemble.admission import ordinary_memory_model_from_estimate
     from gpuwm.ensemble.prepared_component_reservation import plan_prepared_component_reservation
@@ -158,7 +159,7 @@ def _prepared_component_route_plan(member_inputs, *, card, collector, array_modu
             _, total = array_module.cuda.runtime.memGetInfo()
         with mynn_pricing_memory(total_bytes=int(total), free_bytes=card.available_bytes):
             for member, prepared in member_inputs.items():
-                estimate = estimate_experiment(prepared.experiment,
+                estimate = ordinary_storage_estimate(prepared.experiment,
                     forcing_interval_seconds=prepared.boundary_interval_seconds,
                     profile=device_profile, vram_gib=int(total) / (1024 ** 3),
                     card_free_bytes=_member_card_free_bytes(card))
@@ -259,6 +260,16 @@ def ensemble_maps_off(render_products=None):
     import os
     return any(str(value or "").strip().lower() == "none"
                for value in (render_products, os.environ.get("GPUWM_ENSEMBLE_MAPS")))
+
+
+def storm_born_grids(experiments):
+    """Grid ids of the nests a storm gives birth to: each member has its own, at its own hour, or none.
+
+    THE BREAKAGE THIS PREVENTS (28 Dec 2026): a nest with ``spawn`` and no ``retire`` is written as episode 0, like a
+    nest every member holds, so a finished ensemble whose members' storms came at different hours ended as failed
+    ("ensemble output roster incomplete for d02").  A nest born at a set time is every member's."""
+    return frozenset(int(domain.grid_id) for experiment in experiments for domain in getattr(experiment, "domains", ())
+                     if getattr(getattr(domain, "spawn", None), "trigger", "time") != "time")
 
 
 class PreparedEnsembleSession:
@@ -587,6 +598,7 @@ class PreparedEnsembleSession:
                 # member every hour.
                 **({"render_products": ()} if ensemble_maps_off(getattr(self, "render_products", None)) else {}),
                 **({"percentile": True} if products_percentile(getattr(self, "render_products", None)) else {}),
+                storm_born=storm_born_grids(prepared.experiment for prepared in member_inputs_by_id.values()),
                 columns_end_time=exp.start_time + timedelta(seconds=float(exp.run_seconds)),
                 **({"resume": True} if resumed is not None else {}))
         if self.request.cyclone_products and 'common_grid' in self.request.cyclone_products:
@@ -646,7 +658,8 @@ class PreparedEnsembleSession:
         if cards is None or model is None or scope is None:
             if cp is None:
                 import cupy as cp
-            from gpuwm.core.preflight import estimate_experiment, local_memory_profile_from_device
+            from gpuwm.core.preflight import local_memory_profile_from_device
+            from gpuwm.core.resident_main import ordinary_storage_estimate
             from gpuwm.ensemble.prepared_execution import member_device_ids_for_request
             from gpuwm.ensemble.production_memory import ordinary_ensemble_memory_model
             scope = scope or (lambda device: cp.cuda.Device(device))
@@ -690,7 +703,7 @@ class PreparedEnsembleSession:
                             estimates = []
                             for member, prepared in variant_members:
                                 with member_settings_scope(prepared, inherited_settings=hydro_settings[member]):
-                                    estimates.append((estimate_experiment(prepared.experiment,
+                                    estimates.append((ordinary_storage_estimate(prepared.experiment,
                                         forcing_interval_seconds=prepared.boundary_interval_seconds,
                                         profile=profile, vram_gib=card.total_bytes / (1024 ** 3),
                                         card_free_bytes=_member_card_free_bytes(card)), prepared.experiment))

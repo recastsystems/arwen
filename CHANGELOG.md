@@ -1,5 +1,234 @@
 # Changelog
 
+## 3.1.4 (2026-12-30)
+
+docs/public/RELEASE-3.1.4.md holds every change since 3.1.2, the main ones stand here.
+
+Install or upgrade with `python -m pip install --upgrade "gpuwm[all-cu13]==3.1.4"`, or
+`all-cu12` on Windows (docs/install.md). gpuwm-native, gpuwm-kernels and gpuwm-kernels-startup are new with this version.
+
+Speed:
+
+- **A 300 m nest runs whole on a 16 GB card.** Under a 3 km HRRR run, 700 x 630 x 49 points with NSSL microphysics, MYNN, RUC and
+  the severe weather fields run whole on a 16 GB card of compute capability 12.0, where 3.1.2 ran the nest in tiles. The fast parts
+  give the fields of the ordinary steps.
+- **Storm nests without a boundary-layer scheme take their fast parts by themselves**, whole and in tiles, with NSSL or Thompson
+  microphysics, `km_opt = 2`, RUC, dry or moist potential temperature, 49 to 320 levels, 10 to 400 m and 48 cells a side or more:
+  up to 2,880 x 640 with NSSL and 500 x 500 with Thompson. The nests `gpuwm domain` writes from HRRR are among them. The start line
+  names the settings that keep a nest on the ordinary steps. `GPUWM_LES_FAST=0` turns the parts off (docs/public/LES-FAST.md).
+- **`gpuwm domain` fits larger domains on the same card** on Linux: at 3 km 438 x 350 points on 8 GB, 512 x 408 on 10 GB, 584 x 466 on 12 GB,
+  694 x 556 on 16 GB, 868 x 694 on 24 GB and 1012 x 810 on 32 GB; at 12 km from the GFS 374 x 298 on 8 GB, 444 x 354 on 10 GB and
+  500 x 400 on 12 GB. Arrays of a step that are never needed at the same time share their memory, with the same numbers in the
+  files. A larger domain takes longer by as much, and the command names the option that gives a smaller, faster one.
+- **Main domains of ordinary size stay whole on a 16 GB card.** The card memory a whole main domain needs is counted from what such
+  runs hold, so 598 x 480 x 49 points with Thompson microphysics run in one piece.
+- **Fast SBM (`mp_physics = 30`) takes much less time a step and less card memory**, with the same results to the last bit.
+- Every microphysics scheme takes up to 1,024 levels, whole and in tiles. The partly implicit vertical advection runs with up to
+  512, and radiation with more than 191 layers.
+- **A run in tiles picks its layout by itself.** A run in tiles reads the speed of the card's connection
+  at its start and takes the layout with the shortest estimated time: large windows with the busiest fields kept on the card, or
+  two windows of which one is copied while the other is computed. The nest above gives the same
+  fields in tiles (docs/public/TILES.md).
+- **Larger main domains fit in tiles:** 776 x 696 x 49 points with Thompson microphysics run on a 16 GB card of compute capability
+  12.0 at 303 and 306 ms a step. 3.1.2 ran out of memory there.
+- `--tiles-vram-gib 10` runs a forecast in tiles in at most 10 GiB of card memory, on every command that has `--tiles`. The start
+  line of a run in tiles names their number and size and the card and system memory they use.
+- **`gpuwm sim` and `gpuwm-prepared-forecast` take `--tiles off`, `auto` and `on`** and `--tiles-vram-gib`, also for a nested
+  preparation and with `gpuwm go --prepared-root`.
+- **Nests and main domains with more than 128 levels run in tiles.** The plan holds the memory their kernels use for it. With the older
+  radiation, 200 and 300 levels run in tiles within 8,000 MiB of card memory (measured with 200 x 160 points).
+- **Wind farms, three-dimensional cloud shadows (`cloud_shadow_3d = 1`), storm-cell lightning (`lightning_option` 1 and 2) and
+  trajectories (`traj_opt = 1`) run in tiles** and give the numbers of the whole domain.
+- **HRRR-Smoke and dust run in tiles**, with fires and with a nest that feeds back to its parent, and give the numbers of the whole
+  domain.
+- The monthly aerosol of the Kain-Fritsch scheme (`cu_physics = 11` with `mp_physics = 40`, `aercu_opt` 1 and 2) runs in tiles and
+  over several cards with the numbers of the whole domain: each tile takes the aerosol of its own place. The
+  numbers of such runs in tiles change. It starts with RTE-RRTMGP radiation too.
+- A two-way nest with Eta Ferrier (`mp_physics = 95`) gives its ice, rain and rime fractions back to its parent together with the
+  masses, as WRF does, whole and in tiles. The numbers of such runs change.
+- **The Tiedtke cumulus scheme (`cu_physics = 6`) runs in any tile layout.** Each column decides by itself, so the last digits of
+  columns without convection can change. Strict numerics keeps WRF's rule for whole rows and takes windows of whole rows.
+- **A nest that follows a storm gives the same numbers in tiles as whole:** the ground it newly reaches takes its temperature at
+  the nest's own height. A forecast with a moving nest fits into windows from 12 GB of free card memory on.
+- **Several cards share the tiles of one domain** with wind farms, lightning counts (`lightning_option = 1` and `2`), cloud shadows
+  (`cloud_shadow_3d = 1`), trajectories (`traj_opt = 1`), the fire model and one chemistry set (`smoke`, `dust`, `gocart_primary` or
+  `cams_aq`) too.
+- **Chemistry with dust, sea salt and carbon** (`chem_sets = "gocart_primary"`) and the CAMS gases (`"cams_aq"`) run in tiles and on a
+  domain split over several cards, also with a cumulus scheme.
+- A digital filter start (`dfi_opt`) runs in tiles, with and without nests, and on a domain split over several cards, with a wind farm, a
+  coupled ocean and rivers too.
+- The wheel carries ready kernels for the default runs on cards of compute capability 8.9 and 12.0, so a first run does not wait for
+  the compiler.
+- Preparing a GFS start takes about a quarter less time than with 3.1.2.
+- **A nest from `gpuwm downscale` reads from its parent only the columns under it**, and each file once: a nest of 360 x 360 cells in
+  a 1 km parent of 920 x 1000 cells was ready to step after 15 to 26 seconds. `gpuwm nests` does the same. A nest that follows a storm (`--follow`) reads as before.
+
+Nests (docs/public/DOWNSCALE.md):
+
+- **`gpuwm nests run PARENT --out DIR --storms 8`** runs many fine nests from one finished run at the same time, one on each card, on
+  the strongest storms or at the places you name. Each nest is an ordinary `gpuwm downscale` with the same numbers. With more nests
+  than cards the others wait their turn, a nest that fails does not stop the rest, and the same command again runs only what is not
+  finished (experimental, docs/public/MANY-NESTS.md).
+- **A following nest carries on through its moves.** `gpuwm downscale --follow` keeps the clock, the schedules of radiation,
+  boundary layer and output, the turbulence, the rain totals and the interval maxima on the ground it keeps. All places share
+  one map point, so the terrain of a place stays the same from move to move; this changes the numbers of `--follow` runs a little.
+- **A nest that follows a storm goes on sooner after it moves.** `gpuwm downscale --follow` prepares the next place while the nest
+  still runs at the last one. On a 16 GB card of compute capability 12.0, nests of 252 x 252 x 64 cells at 333 m and 180 x 180 x 64
+  cells at 167 m that looked for their storm every 5 minutes took 2 to 3.5 seconds from the last step at one place to the first at
+  the next; 3.1.2 took 10 to 14. The start at the next place is made only for the cells the move newly covers and those near the
+  edges, which leaves more of the processor to other work, such as drawing maps; the numbers in the files are those of a whole
+  start.
+- The lake model (`sf_lake_physics = 1`) runs on nests that move, follow a storm or start during the run, and on a downscaled
+  child that follows a storm. The numbers of such runs change over and near lakes, with feedback in the parent too; a run carried
+  on from an older checkpoint goes on without it.
+- **Moving, spawned and late-starting nests follow the forcing's sea temperature and sea ice** (`sst_update = 1`, which
+  `gpuwm domain` writes for runs over 24 hours). A nest that moves in a run from WRF's own files follows the outer domain's
+  `wrflowinp` or met_em series.
+- Storm nests that look for rotation run with `nwp_diagnostics = 0`: the run takes 1 and says so. With `diff_opt = 1` a storm nest is
+  born whole on the card as well.
+- **Storm trackers, births and retirements look when they are asked to**, with or without a history file of the parent: the
+  `cadence_seconds` of a `follow` table needs to be no multiple of `history_interval_s`, `history_begin_s` and `history_end_s` may stand
+  on a watched parent, and a birth by reflectivity reads the echo of its own time. `[storm_nests]` leaves the parent's
+  `history_interval_s` as it is written.
+- **A nest may lie inside one that starts during the run**, by `spawn` or by a late `start_time`, and others inside it in turn. It
+  starts with its parent or by its own trigger, ends with it, and may follow a storm or carry `moves`
+  ([Nest lifecycle](docs/nest-lifecycle.md)).
+
+Ground maps (docs/public/HIGHRES-TERRAIN.md):
+
+- **The first fine nest of a new region loads only the land cover and soil under it.** For a 45 km nest that is 0.24 MB of land
+  cover in place of the 2.28 GB world file, and 0.9 MB of soil. The values are the same.
+- **Annual NLCD land cover comes by window.** With `landcover_source = "annual-nlcd"` a domain loads only its own part of the map of
+  the United States, 15 MB for a 100 km nest instead of 1.4 GB, with the same land cover. Cases from 2025 on take the map of 2025;
+  `landcover_year` names another, and `GPUWM_LANDCOVER_WHOLE=1` loads the whole map. The default land cover is unchanged.
+
+Starts:
+
+- **A `wrfinput` file that gpuwm wrote runs gpuwm's own scheme versions**, as `gpuwm go` does; files from WRF's own real.exe keep the
+  versions of the release that wrote them. With `cu_physics = 3` it is the Grell-Freitas of WRF 4.8, which rains more (after three
+  hours at 12 km 0.12 mm in the mean instead of 0.07 over the Midwest), and with the RUC land model the soil form of the HRRR, 0.2 K
+  warmer there. `--scheme cu_gf_version=wrf_461`, `--scheme ruc_soilprop=wrf_461` or `--wrf-version 4.6.1` choose the former ones.
+- **A download is kept only when it is whole.** For daily solar and tower observations, radar archives, the deposition for the snow,
+  archive subsets, the storm catalogue and GRIB files fetched by their index, a connection that ends early makes the download fail or
+  be asked again. A file that an earlier version cut short stays as it is: delete it and fetch it once more.
+
+Starts, edges and nests that take more from their source (the numbers of these runs change):
+
+- **Long GFS and ERA5 runs in tiles or over several cards follow the sea temperature and sea ice of the forcing**
+  (`sst_update = 1`), with the numbers of a run on one card. A run from met_em files takes the setting with `--tiles on` too, and a
+  child of `gpuwm downscale` in tiles or over several cards follows its parent's sea.
+- **`gpuwm run --met-em` runs with `sst_update = 1`**, and such a run also goes on from a checkpoint in another output folder.
+- **Rain, snow and graupel come over the edge with their number** with NSSL microphysics (`mp_physics = 18`; 17 and 22 in a WRF
+  namelist), Milbrandt-Yau (9) and NTU (56), in starts from HRRR, RRFS and met_em files. Where precipitation crosses the edge
+  the forecast near it changes: less heavy rain and strong echo. A preparation made with an earlier version gets these numbers as
+  it is read, and a run begun with an earlier version and carried on takes the new edges from there on. With RCON (29) the edges
+  carry the aerosol of the start.
+- **A nest with `mp_physics` 4, 13 or 50 under a parent with another scheme starts with all the cloud water and ice its parent starts
+  with**: snow, graupel and hail go into the class the scheme has. A start prepared earlier, and a run carried on from its checkpoint,
+  goes on unchanged.
+- **Land beside a frozen lake stays land when a two-way nest moves; cold-season runs of this kind change.** A checkpoint of 3.1.2 or
+  3.1.3 that holds sea ice there is carried on with it until the nest moves again, and one line says on how many cells.
+- History files write cells with sea ice as WRF does: `LANDMASK` is 1 and `LU_INDEX` is the ice category there, and `SEAICE` shows
+  which cells they are. A script that takes `LANDMASK` for land finds this ice in it. `gpuwm ml-export`, `export-grib2`,
+  `fire-danger` and `downscale` read these cells as water.
+- MAV wind farms with a rotor reaching into the lowest model layer give the same forecast every time.
+- Rain and snow totals on ground a moving nest has just reached come from the outer grid, as in WRF, and the outer grid keeps its
+  own totals at each move. `nest_accumulation_archive = true` gives the earlier totals. The totals of radiation, melted snow and
+  runoff of a nest that starts during the run come from the outer grid as well.
+- With the CUDA 12 packages the deformation of the horizontal mixing (`km_opt = 4`) rounds as with CUDA 13; the last digits differ
+  from 3.1.2 there.
+- Lakes that only a nest resolves are lakes in the outer grid too, as in WRF (`feedback = 1`). With `sf_lake_physics = 1` their water
+  columns go along, and the forecast near them changes.
+- With the MYJ surface layer and fractional sea ice `roughness_feedback = false` leaves the roughness of the sea alone, which
+  changes the numbers of such runs.
+- With the digital filter (`dfi_opt` above 0) and a two-way nest over terrain, the outer domain takes the nest's base state together
+  with the nest's terrain height. Its pressure and its height above the ground under the nest are the nest's for the whole forecast,
+  and such a run carries on word for word. The numbers of these runs change.
+- With a nest, the older RRTMG (`ra_rrtmg_variant = "rrtmg_legacy"`) and a digital filter whose forward pass is not longer than `radt`,
+  the nest computes its first `radt` with ozone; the numbers of such runs change.
+- **Aerosol-aware Thompson runs mix their droplet, ice and aerosol numbers in the boundary layer as WRF does** when the aerosol comes
+  from the input (`scalar_pblmix`, docs/public/PHYSICS.md). `scalar_pblmix = 1` works with every microphysics scheme but Fast SBM, and
+  a child of `gpuwm downscale` keeps its parent's 1.
+- The column mass is drawn to the boundary data in every stage of a step, as in WRF 4.8.1, in every forecast with boundary data and in
+  nests; a step takes as long as before (`mu_relax_version = "wrf_480"` gives the former). The other WRF 4.8.1 versions below change
+  the HiResW configurations and imported namelists with `diff_opt = 1`, not the three default setups of `gpuwm domain`.
+
+Runs, stops and restarts:
+
+- **A forecast that becomes unstable goes on with shorter steps.** `gpuwm go`, `gpuwm run` and the prepared runners return to the
+  newest checkpoint before the instability, or to the start, go on with half the step, and take their own step again once the
+  weather allows, also with nests that move, are born, end or start late. This holds for the default fast mode and for single
+  forecasts; the members of an ensemble run as before. `report.json` records it; `GPUWM_STABILITY_RECOVERY=off` turns it off
+  (docs/PRODUCTION-STABILITY-RECOVERY.md).
+- Ctrl-C and `kill -TERM` end a forecast on every door, also inside a digital filter: it finishes the checkpoint it is writing and
+  leaves no worker on the card.
+- One Python process runs one numerics mode. To change between fast, strict and WRF-exact, start a new process.
+- **A run begun with 3.1.2 or 3.1.3 goes on with 3.1.4 and keeps the settings it began with**, the versions of its schemes among
+  them, unless its configuration names another; one line says so. This holds for `go`, `resume`, `run`, nests, runs in tiles,
+  `downscale --restart` and `downscale --follow --carry-on`. Corrections apply from where it goes on; a new start takes the new code.
+- **A stopped run goes on in another layout:** begun whole and carried on in tiles, or the other way round, with another number of
+  windows or on another number of cards. It says so in one line, and a storm-following chain does the same.
+- A run whose nest has moved can be stopped and carried on, however often it moved, one-way and two-way, whole and in tiles, also from
+  checkpoints of 3.1.2 and 3.1.3. In a two-way run one line says that the moves are gone through again.
+- **`merge_overlap` acts between nests that start at set times.** The younger of two that overlap ends when the run next looks at its
+  nests, as a rule at the next history time of the outer domain, with or without a stop in between. Runs with `[storm_nests]`,
+  `--storm-nests` or `--nest-at` keep their numbers.
+- A start from met_em files reads the files with the program's own reader, 0.13 s for one of 300 MB, and prepares from the later ones
+  only the columns near the edges: with 25 files it is ready in 24 seconds on a 16 GB card of compute capability 12.0. The values are
+  the same.
+- **Nests move in a run from WRF's own files:** `gpuwm run --wrfinput` and `gpuwm run --met-em` take a namelist with `num_moves` or
+  `vortex_interval`. New ground is the parent's, interpolated as WRF does, or fine ground from larger `geo_em` files or static data
+  (`--nest-ground`). See [Moving nests from WRF's files](docs/public/WRF-INPUTS.md#moving-nests-from-wrfs-files).
+- Starts prepared with 3.1.2 go on in this version; one line names the settings that now run in the form of WRF 4.8.1.
+- `GPUWM_OFFLINE=1` holds at every door: forecast data, terrain, land cover, ocean analyses, physics tables, radar, observations, storm
+  tracks, rivers, waves, lightning and hail reports. A command that needs what is not here stops at once and names what brings it.
+
+Physics:
+
+- Lin microphysics (`mp_physics = 2`) runs at any depth, and above 128 levels it needs about half the card memory (5.6 instead of
+  10.2 GiB at its peak for a 64x64x200 nest on a 16 GB card of compute capability 12.0); a run with more than 128 levels differs
+  from 3.1.2 in the last digits.
+- **WRF 4.8.1.** NTU, UDM and WDM7 microphysics, the Shin-Hong boundary layer, fog settling, `km_opt = 5`, mixing along coordinate
+  surfaces (`diff_opt = 1`) and the pull of the column mass at the edges run as WRF 4.8.1 has them. `ntu_version`, `udm_version`,
+  `wdm7_version`, `shinhong_version`, `fogdes_version`, `km5_version`, `diff_opt1_version` or `mu_relax_version = "wrf_480"` gives
+  them as before. `gwdo_version` and `hailcast_version` take `"wrf_481"` as an option.
+- **A namelist can name the version of a scheme**, also for a run from met_em files: `shinhong_version = 'wrf_480'` in `&physics`,
+  and the same for the other version keys. A namelist imported as an older WRF keeps that version's code, and `--wrf-version` works
+  with `--met-em` as with `--wrfinput`.
+- **Fast SBM (`mp_physics = 30`) writes WRF's polarimetric radar rows** with `sbm_diagnostics = 1`: reflectivity in both
+  polarisations, ZDR, LDR, KDP and correlation coefficient of drops, snow, hail and all particles together, and `gpuwm render`
+  maps them (`var:Total_zdr@1km`). Off by default, as in WRF. See [the radar rows of Fast SBM](docs/public/FAST-SBM-RADAR.md).
+- The hourly maximum echo (`REFD_MAX`) is written with UDM and Jensen-ISHMAEL microphysics (`mp_physics = 55`) too. With ISHMAEL
+  `REFL_10CM` is 0 on the outermost row of the domain, and tiles give the echo of the whole run.
+- **Snow in the boundary data of a domain with NSSL microphysics (`mp_physics = 18`) has the number of flakes of WRF 4.7.0 and
+  later**, 31.6 times as many for the same mass: `nssl_snow_number = "edge"`, the default. `"wrf_461"` gives the number of WRF 4.6.1,
+  as `--wrf-version 4.6.1` does, and `"wrf_470"` (experimental) the later one at the start and in nests too. A run that is carried on
+  keeps its number. A start prepared earlier gets the later one as it is read; prepare it again for the former. A nest made
+  from the finished files of a forecast takes the later one at its edge too. See [Configuration](docs/public/CONFIGURATION.md).
+- MAD-WRF microphysics (`mp_physics = 96`) runs with a cumulus scheme on a coarse grid.
+
+Several cards and ensembles:
+
+- A two-way moving nest may be cut over several cards; its card memory stays level from move to move.
+
+Derivatives (docs/adjoint.md):
+
+- `gpuwm sensitivity` runs through storms, and counts what enters at the edges for every species.
+
+Maps:
+
+- **Maps are drawn in about half the time of 3.1.2**: the 28 standard pictures of a 3 km frame of 438 x 350 points in 2.3 to 3.7 s where
+  3.1.2 took 5.1 to 7.2 s, and all 172 pictures in 8 to 10 s where it took 14 to 15 s, in turn on the same processor.
+- On Windows the page with the maps of a run (`www/index.html`) opens from an ordinary user folder too: its files lie in short folders.
+- **`--look next`** on `gpuwm render`, `go`, `run` and `downscale` draws the maps on lit ground with roads and towns, plain titles,
+  local time and inches, feet, °F and mph. Experimental, off by default. See [Map looks](docs/public/MAP-LOOKS.md).
+
+Setup:
+
+- Nested runs start on an install with the CUDA 12.8 compiler, the one PyTorch brings.
+- `gpuwm doctor` names what the first run fetches by itself, the version of NVIDIA's compiler package it found and the command that
+  installs the right one. `gpuwm setup --with-geog` prints the command that repeats a missing download.
+
 ## 3.1.2 (2026-12-28)
 
 Install or upgrade with `python -m pip install --upgrade "gpuwm[all-cu13]==3.1.2"`, or `all-cu12` on Windows (docs/install.md).

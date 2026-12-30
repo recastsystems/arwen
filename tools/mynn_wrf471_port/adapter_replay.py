@@ -2,10 +2,12 @@
 """Grade the shipped Python pack/unpack against kept native outputs."""
 import argparse
 import json
+import os
 from pathlib import Path
 import numpy as np
 import cupy as cp
 from gpuwm.core.mynn471_gpu import driver, schema
+from source import shipped_text
 
 p=argparse.ArgumentParser()
 p.add_argument('captures',type=Path)
@@ -51,7 +53,8 @@ mapping.update(exch_h='kh1',exch_m='km1')
 for n,k in [('du','rublten'),('dv','rvblten'),('dth','rthblten'),('dqv','rqvblten'),('dqc','rqcblten'),('dqi','rqiblten'),('dqs','rqsblten'),('dqnc','rqncblten'),('dqni','rqniblten'),('dqnwfa','rqnwfablten'),('dqnifa','rqnifablten'),('dqnbca','rqnbcablten'),('dozone','dozone')]:mapping[k]=n+'1'
 for name in ('pblh','kpbl','maxwidth','maxmf','ztop_plume'):mapping[name]=name
 for name in ('qshear','qbuoy','qdiss','qwt','dqke','edmf_a','edmf_w','edmf_thl','edmf_qt','edmf_ent','edmf_qc','sub_thl3d','sub_sqv3d','det_thl3d','det_sqv3d'):mapping[name]=name.replace('3d','')+'1'
-report=dict(columns=len(paths),compared=0,differing=0,fields={})
+report=dict(columns=len(paths),compared=0,differing=0,runtime_source_sha256=shipped_text(49)[1],
+            strict=os.environ.get('GPUWM_WRF_EXACT')=='1',phases=os.environ.get('MYNN471_PHASE_PROOF')=='1',fields={})
 for name,native in mapping.items():
  got=cp.asnumpy(out[name]).reshape(len(paths),-1)
  expected=np.stack([r[native] for r in refs])

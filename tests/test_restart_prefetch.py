@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 
+import time
 import numpy as np
 import pytest
 
@@ -45,6 +46,7 @@ def test_replaced_parent_cannot_silently_change_ensemble(tmp_path):
     path = tmp_path/'parent.npz'
     checkpoint(path)
     payload = prefetch_restart(path)
+    time.sleep(0.02)            # a second file of the same size inside one tick of the file system's clock is not told apart
     checkpoint(path)
     with restart_payload_scope((payload,)):
         with pytest.raises(RestartMismatchError, match='changed after prefetch'):

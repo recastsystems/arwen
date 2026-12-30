@@ -270,6 +270,18 @@ def cards() -> dict:
                 used = None
             processes.append({"pid": int(parts[0]), "used_mib": used})
     found = re.search(r"CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)", header)
+    if found and int(found.group(1)) > 12:
+        # Which CuPy a CUDA 13 driver's cards can use depends on their family. Asked by itself: a driver that does
+        # not know the field answers the whole query with an error.
+        try:
+            said = subprocess.run(
+                [*__import__('gpuwm.gpu_smi', fromlist=['command']).command(), "--query-gpu=index,compute_cap",
+                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=20).stdout
+        except (OSError, subprocess.SubprocessError):
+            said = ""
+        caps = dict(re.findall(r"(?m)^\s*(\d+)\s*,\s*(\d+\.\d+)\s*$", said))
+        for device in devices:
+            device["compute_cap"] = caps.get(str(device["index"]))
     return {"devices": devices, "processes": processes,
             "cuda": None if not found else f"{found.group(1)}.{found.group(2)}",
             "cuda_major": None if not found else int(found.group(1)), "error": None}
@@ -1474,7 +1486,11 @@ def cmd_install(args) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
     request = json.loads(sys.stdin.read() or "{}")
     current = read_json(folder / "install.json", default=None)
-    if isinstance(current, dict) and process_alive(current.get("pid"), current.get("pid_start")):
+    # An install that has written its end is over, though its process may live a
+    # moment longer; taken as running, the next install was answered with the old
+    # "installed" and never started.
+    if (isinstance(current, dict) and current.get("state") == "installing"
+            and process_alive(current.get("pid"), current.get("pid_start"))):
         return {"ok": True, "install": current, "already": True}
     wheels = [os.path.expanduser(str(item)) for item in request.get("wheels") or []]
     for wheel in wheels:

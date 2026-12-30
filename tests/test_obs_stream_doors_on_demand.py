@@ -54,36 +54,6 @@ def test_the_six_doors_are_bundled_on_demand_and_not_in_the_wheel():
         assert name not in wheel, name
         # The bundle's env var is the one the door resolves.
         assert by_name[name].env_var == frontdoor.door_by_binary(name).env_var, name
-    # Nothing a forecast reaches is on demand: the six stream doors and the
-    # radar feed listings (2.9.2), which only list URLs for rw_odim.
-    assert {a.name for a in bridge_assets.on_demand_artifacts()} == (
-        set(STREAM_DOORS) | {"rw_radar_feeds"}
-        # 2.9.3 (PyPI per-file limit): five front doors, the sounding renderer, the gauge verifier.
-        | {"rw_mrms", "rw_stage4", "rw_asos", "rw_goes", "rw_opera", "rw_soundings", "rw_nextgen_verify"}
-        # 2.9.3 improve-1: the hydro door's provider tools, staged by its first preparation.
-        | {"rw_hydro_world", "rw_hydro_params", "rw_hydrofabric", "nextgen-reservoir-prepare", "rw_hydro_init"}
-        # 2.9.4 capability lanes: ocean preparation, ocean SST verification, ice observation binding.
-        | {"rw_ocean", "rw_ocean_verify", "rw_ice_verify", "rw_bathy"}
-        # 2.9.4 (PyPI per-file limit): verification and post-run doors no forecast reaches.
-        | {"rw_hail", "rw_airnow", "rw_scoreboard", "rw_tc_fields", "rw_fire_indices"}
-        # Post-2.9.4: native Rust coupled hydro output.
-        | {"rw_nextgen_output"}
-        # 2.9.9 (PyPI per-file limit): the fixed-ladder probability renderer.
-        | {"rw_probgrid"}
-        # 2.9.10 (PyPI per-file limit): the opt-in Icechunk writer and the gpuwm-hex RRFS init binaries.
-        | {"rw_icechunk", "rw_mpas_init_v831", "rw_mpas_gsl_oro"}
-        # 2.9.11 (PyPI per-file limit): opt-in simulated radar, ML export, the wind-farm
-        # table decoder and the opt-in hydro door's payload library.
-        | {"rw_simradar", "rw_mlexport", "rw-wind-table", "nextgen_hydrofabric"}
-        # 3.0: opt-in FDDA, waves and TC verification doors; SIZE-01 (PyPI per-file limit):
-        # opt-in history GRIB2, ODIM, TC and aerosol tools and the gpuwm-hex-side MPAS tools.
-        | {"rw_fddaobs", "rw_waves_data", "rw_waves_coupled_prepare", "rw_tc_rmw_score", "tc-verify",
-                "rw_history_grib2", "rw_odim", "rw_mpas_static", "rw_mpas_lbc",
-                "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh",
-                "rw_storm_merge", "rw_tc_vitals", "public-aerosol-build",
-                "aerosol-grid"}
-        # 3.0.10: the opt-in NCEP suite doors (HiresW, HREF/SREF products, the field-set writer).
-        | {"rw_rrfs_upp", "rw_ncep_products", "rw_href"})
 
 
 def test_every_stream_with_a_door_names_a_bundled_artifact():

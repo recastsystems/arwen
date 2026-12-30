@@ -38,6 +38,7 @@ import shutil
 import threading
 from dataclasses import replace
 from datetime import timezone
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -83,49 +84,33 @@ def wanted(cfg) -> bool:
     return bool(getattr(cfg, "sst_update", 0)) and not getattr(cfg, "surface_analysis", "")
 
 
-def refuse_unfollowable_nests(exp, *, route: str, only=None) -> None:
-    """A nest the series cannot follow, refused before the preparation.
+def goes_on_from_its_state(exp, domain) -> bool:
+    """Whether a nest follows the outer domain from the sea it holds, record by record, not from its start input.
 
-    A nest takes the outer domain's change on its own fixed grid from the
-    run's start.  One that moves, is spawned, or starts later would read
-    changes for a grid or a start it does not have.
+    A nest that moves, or is born from its parent during the run, has no start values of its own on the grid it
+    stands on; nor has a nest below one.
     """
-    relocation = getattr(exp, "relocation", None)
-    moving = relocation is not None and getattr(relocation, "enabled", False)
-    for domain in (exp.domains[1:] if only is None else (only,)):
-        if not wanted(domain.run):
-            continue
-        where = f"d{int(domain.grid_id):02d}"
-        if (getattr(domain, "spawn", None) is not None or getattr(domain, "follow", None) is not None
-                or moving):
-            raise ValueError(
-                f"sst_update = 1 with the moving or spawned nest {where} ({route}): a nest takes the outer "
-                "domain's sea temperature and ice change on its own fixed grid, and this one moves.  "
-                f"{SET_IT_OFF}, or keep the nest fixed")
-        if domain.start_time is not None and domain.start_time != exp.start_time:
-            raise ValueError(
-                f"sst_update = 1 with nest {where} starting at {domain.start_time:%Y-%m-%d %H:%M}, after "
-                f"the run's start ({route}): a nest takes the outer domain's change since its own start, "
-                f"which this series does not hold yet.  {SET_IT_OFF}, or start the nest with the run")
+    movers = {int(d.grid_id) for d in exp.domains
+              if getattr(d, "spawn", None) is not None or getattr(d, "follow", None) is not None}
+    table = getattr(exp, "relocation", None)
+    if getattr(table, "enabled", False):
+        if getattr(table, "follow", None) is not None or getattr(table, "moves", None):
+            movers.add(int(table.grid_id))
+        if getattr(table, "containment", None) is not None:      # a nest above slides to keep the mover inside
+            movers.update(int(d.grid_id) for d in exp.domains)
+    by_id = {int(d.grid_id): d for d in exp.domains}
+    while domain is not None and int(domain.parent_id) != 0:
+        if int(domain.grid_id) in movers:
+            return True
+        domain = by_id.get(int(domain.parent_id))
+    return False
 
 
-def held_where_divided(exp, grids, *, log=print):
-    """``exp`` with the start's sea temperature and ice held all run, when one of ``grids`` runs in tiles or over cards.
-
-    THE BREAKAGE THIS PREVENTS: ``gpuwm domain`` writes ``sst_update = 1`` for a long GFS or ERA5 run before it is
-    known whether a card holds the domain.  The series' planes are the whole domain's, and a tile or a card's share
-    of the domain binds them at its own shape, so such a run stopped at its start.  It goes on as it did before the
-    series existed, and says so.  A ``surface_analysis`` of the user's own is left as it is.
-    """
-    grids = sorted({int(grid) for grid in grids})
-    if not grids or not any(wanted(domain.run) for domain in exp.domains):
-        return exp
-    names = ", ".join(f"d{grid:02d}" for grid in grids)
-    log(f"WARNING sea temperature and ice: held as at the start for the whole run (sst_update = 1 is not followed), because "
-        f"{names} runs in tiles or over several cards and a part of a domain does not read the series yet")
-    return replace(exp, domains=tuple(
-        replace(domain, run=replace(domain.run, sst_update=0)) if wanted(domain.run) else domain
-        for domain in exp.domains))
+def later_start(exp, domain):
+    """The start of a nest that starts after the run, or None."""
+    given = getattr(exp, "domain_start_time", None)
+    start = getattr(domain, "start_time", None) if given is None else given(domain.grid_id)
+    return None if start is None or start == exp.start_time else start
 
 
 def _host(value):
@@ -162,7 +147,7 @@ def ice_threshold(fractional: bool) -> float:
 
 
 def snapped_ice(fraction, land, *, fractional: bool, skin=None, water_temperature=None,
-                seaice_threshold: float = 100.0):
+                seaice_threshold: float = 100.0, floor: float = 0.0):
     """real.exe's sea-ice fraction on water, as gpuwm/ingest/soil.py makes the start's.
 
     GRIB flag values above 200 are no ice (module_soil_pre.F:95-100);
@@ -170,7 +155,8 @@ def snapped_ice(fraction, land, *, fractional: bool, skin=None, water_temperatur
     float32, as the surface driver classifies it) and zeroes the rest; the
     binary arm snaps at 0.5 to 0 or 1.  Open water whose skin is below
     ``seaice_threshold`` becomes ice (1, or its fraction under fractional
-    sea ice), as at the start.  Land is NaN, so the load leaves it alone.
+    sea ice), as at the start.  ``floor`` is the least fraction of an ice cell
+    (``ice_fraction_floor_of``).  Land is NaN, so the load leaves it alone.
     """
     from gpuwm.ingest.field_formula import compute
     raw = _host(fraction)
@@ -182,7 +168,21 @@ def snapped_ice(fraction, land, *, fractional: bool, skin=None, water_temperatur
                                       fallback=water_temperature)
         frozen = compute("frozen | cold", frozen=frozen, cold=cold)
     return compute("where(land, missing, where(frozen, ice, 0.0))", land=land, frozen=frozen, missing=float("nan"),
-                   ice=analysed if fractional else 1.0)
+                   ice=compute("maximum(ice, least)", ice=analysed, least=floor) if fractional and floor else
+                   analysed if fractional else 1.0)
+
+
+def least_ice(plane, document, cfg):
+    """A record's ice of a series this package wrote, no fraction below the run's least (``ice_fraction_floor_of``).
+
+    A series written before 3.1.4 holds the fractions of the analysis; one written since is left as it is.
+    """
+    from gpuwm.core.landuse import ice_fraction_floor_of
+    from gpuwm.ingest.field_formula import compute
+    least = ice_fraction_floor_of(cfg)
+    if not least or (document.get("producer") or {}).get("kind") != KIND:
+        return plane
+    return compute("where(ice > 0.0, maximum(ice, least), ice)", ice=plane, least=least, dtype=np.float32)
 
 
 def _categories(landuse_attrs):
@@ -246,7 +246,6 @@ def series_writer(root, exp, times, *, static, landuse_attrs, grid, route: str,
     """The writer for the outer domain, or None when the run does not ask for one."""
     if not any(wanted(domain.run) for domain in exp.domains):
         return None
-    refuse_unfollowable_nests(exp, route=route)
     if not wanted(exp.root.run):
         raise ValueError(
             f"sst_update = 1 on a nest and not on the outer domain d{int(exp.root.grid_id):02d} ({route}): "
@@ -266,7 +265,7 @@ class SurfaceSeriesWriter:
     """Write the outer domain's sea temperature and ice planes as its forcing times are built."""
 
     def __init__(self, root, cfg, times, *, grid_id, run_seconds, static, landuse_attrs, grid, route):
-        from gpuwm.core.landuse import ruc_fractional_seaice, seaice_threshold_of
+        from gpuwm.core.landuse import ice_fraction_floor_of, ruc_fractional_seaice, seaice_threshold_of
 
         self.route = route
         self.grid_id = int(grid_id)
@@ -285,6 +284,7 @@ class SurfaceSeriesWriter:
         tail = max(int(round(end - offsets[-1])), 0)
         self.intervals = spans + [tail + (spans[-1] if spans else 3600)]
         self.fractional = bool(ruc_fractional_seaice(cfg))
+        self.floor = ice_fraction_floor_of(cfg)
         self.threshold = float(seaice_threshold_of(cfg))
         self.dir = series_path(root, self.grid_id)
         if self.dir.parent.exists():
@@ -299,6 +299,7 @@ class SurfaceSeriesWriter:
         self.coordinates_sha256 = _coordinates_sha256(grid)
         self.water = _write_plane(self.dir, "water.f32", compute("~land", land=self.land))
         self.lake = _write_plane(self.dir, "lake.f32", lake)
+        self.lake_cells = lake
         self.schedule = [dict(valid_time=self._stamp(t), interval_seconds=int(s))
                          for t, s in zip(self.times, self.intervals)]
         self.records: dict[int, list[dict]] = {}
@@ -328,14 +329,16 @@ class SurfaceSeriesWriter:
         sst = _host(fused_water_temperature(fields) if water_temperature is None else water_temperature)
         if sst.shape != self.shape:
             raise ValueError(f"forcing time {index}: water temperature {sst.shape} is not the domain's {self.shape}")
-        if xice is not None:
+        # Forcing without a sea-ice record holds the start's ice, so the start loads none either.  Breakage: an ERA5
+        # file without ice stopped every sst_update = 1 run at its start (29 Dec 2026).
+        if xice is not None and not (self.with_ice is False and source_ice(fields) is None):
             ice = compute("where(land, missing, ice)", land=self.land, ice=_host(xice), missing=float("nan"))
         else:
             raw = source_ice(fields)
             ice = None if raw is None else snapped_ice(
                 raw, self.land, fractional=self.fractional,
                 skin=_host(fields["SKINTEMP"]) if "SKINTEMP" in fields else None,
-                water_temperature=sst, seaice_threshold=self.threshold)
+                water_temperature=sst, seaice_threshold=self.threshold, floor=self.floor)
         # Land and a value no water has are held, not loaded.
         sst = compute(f"where(~land & {_WATER}, sst, missing)", land=self.land, sst=sst, missing=float("nan"))
         rows = [dict(target="SST", mask="ocean", valid_time=stamp, interval_seconds=interval,
@@ -353,6 +356,18 @@ class SurfaceSeriesWriter:
             self.records[index] = rows
             self._publish()
         self.seconds += time.perf_counter() - started
+
+    def start_sst(self, sst, *, skin, xice):
+        """The start's SST carrier, with the start's own water temperature on every open lake cell.
+
+        The series holds no lake value, and the update sets the skin of all open water from the SST carrier each step
+        (gpuwm/core/kernels/surface_analysis.cu).  ERA5 has an SST on the large lakes beside its lake model's water,
+        from which the start's lakes are made; left in the carrier, it replaced them at the first step.
+        """
+        from gpuwm.ingest.field_formula import compute
+        dtype, sst = sst.dtype, _host(sst)
+        return compute("where(lake & (ice <= 0.0), skin, sst)", lake=self.lake_cells, ice=_host(xice), skin=_host(skin),
+                       sst=sst, dtype=dtype)
 
     def _publish(self):
         records = [row for index in sorted(self.records) for row in self.records[index]]
@@ -383,9 +398,43 @@ def _nest_chain(exp, domain):
     return chain
 
 
-def write_nest_link(prepared_root, exp, domain, *, grid, static, landuse_attrs) -> Path:
-    """A nest's link to the outer domain's series: its masks, grid and place in the outer grid."""
-    refuse_unfollowable_nests(exp, route="forecast", only=domain)
+def make_followable(manifest, *, fractional) -> None:
+    """The outer domain's records of WRF's own files (wrflowinp, met_em), in place, with what a nest that moves
+    follows them by: the times they are for and whether their ice is a fraction.  The folder their files lie in is no
+    part of what they are, so a run carried on from a copy elsewhere is the same run."""
+    path = Path(manifest)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if "schedule" in document:
+        return
+    times = {row["valid_time"]: int(row["interval_seconds"]) for row in document["records"]}
+    document["schedule"] = [dict(valid_time=at, interval_seconds=times[at]) for at in sorted(times)]
+    document["inputs"] = [{**row, "path": Path(row["path"]).name} for row in document.get("inputs", ())]
+    document["producer"] = {**document.get("producer", {}), "fractional_seaice": int(bool(fractional))}
+    _write_json(path, document)
+
+
+def bind_to_the_run(manifest, latitude, longitude) -> None:
+    """Records made from met_em files, in place, as the run's own.
+
+    metgrid's files hold geogrid's coordinates, computed in single precision and up to some metres from the run's.  The
+    records are bound to the file's, byte for byte, so every run from such files was refused as standing on another
+    grid.  The met_em door calls this once it has held the file's coordinates against the run's.  The folder the records
+    were made in goes too: it is part of their identity, and a run carried on in another folder was refused.
+    """
+    path = Path(manifest)
+    document = json.loads(path.read_text(encoding="utf-8"))
+    own = {**document, "coordinates_sha256": _coordinate_digest(latitude, longitude),
+           "inputs": [{**row, "path": Path(row["path"]).name} for row in document["inputs"]]}
+    if own != document:
+        _write_json(path, own)
+
+
+def write_nest_link(prepared_root, exp, domain, *, grid, static, landuse_attrs, outer=None, coordinates=None) -> Path:
+    """A nest's link to the outer domain's series: its masks, grid and place in the outer grid.
+
+    ``outer`` names a manifest that does not lie beside the bundle; ``coordinates`` are the latitudes and longitudes
+    the nest's own file holds, where they are not made from ``grid``.
+    """
     cfg = domain.run
     shape = (int(cfg.ny), int(cfg.nx))
     folder = series_path(prepared_root, domain.grid_id)
@@ -393,10 +442,16 @@ def write_nest_link(prepared_root, exp, domain, *, grid, static, landuse_attrs) 
     from gpuwm.ingest.field_formula import compute
     land, lake = _masks(static, landuse_attrs, shape)
     link = folder / "manifest.json"
+    start = later_start(exp, domain)
     _write_json(link, dict(
+        **({"follows": "from-its-state"} if goes_on_from_its_state(exp, domain) else {}),
+        **({} if start is None else {"starts": SurfaceSeriesWriter._stamp(start)}),
+
         schema=NEST_SCHEMA, time_policy=TIME_POLICY, shape=list(shape),
-        outer=f"../d{int(exp.root.grid_id):02d}/manifest.json",
-        chain=_nest_chain(exp, domain), coordinates_sha256=_coordinates_sha256(grid),
+        outer=(f"../d{int(exp.root.grid_id):02d}/manifest.json" if outer is None
+               else Path(os.path.relpath(Path(outer).resolve(), folder.resolve())).as_posix()),
+        chain=_nest_chain(exp, domain),
+        coordinates_sha256=_coordinates_sha256(grid) if coordinates is None else _coordinate_digest(*coordinates),
         water=_write_plane(folder, "water.f32", compute("~land", land=land)),
         lake=_write_plane(folder, "lake.f32", lake)))
     return link
@@ -466,11 +521,6 @@ def bind_runtime_series(cfg, start_time, *, grid_id, outer_cfg=None, exp=None, g
             f"sst_update = 1 on {where}: this preparation wrote no sea temperature series in this process "
             f"(the {' and '.join(SERIES_SOURCES).upper()} preparations write one as they build the forcing "
             f"times).  Name a manifest in surface_analysis, or {SET_IT_OFF}")
-    if outer_cfg is None and int(cfg.ny) != int(json.loads(
-            manifest_path(root, grid_id).read_text(encoding="utf-8"))["shape"][0]):
-        raise ValueError(
-            f"sst_update = 1 on {where} prepared in row windows: the sea temperature series holds "
-            f"whole-domain planes and a window does not read part of one yet.  {SET_IT_OFF}")
     if exp is None:
         return replace(cfg, surface_analysis=str(manifest_path(root, grid_id).resolve()))
     return bind_prepared_series(cfg, root, grid_id, exp=exp, grid=grid, static=static,
@@ -478,14 +528,15 @@ def bind_runtime_series(cfg, start_time, *, grid_id, outer_cfg=None, exp=None, g
 
 
 def bind_prepared_series(cfg, prepared_root, grid_id: int, *, exp, grid=None, static=None,
-                         landuse_attrs=None, sliced=False):
+                         landuse_attrs=None):
     """``cfg`` with ``surface_analysis`` naming its bundle's series, when it asks for one.
 
     A domain with ``sst_update = 1`` and no manifest of its own reads the
     series its preparation wrote (:class:`SurfaceSeriesWriter`); a nest
     reads the outer domain's through its link (:func:`write_nest_link`).
-    Refused by name: a bundle prepared without the series, and a domain
-    split into row slabs over cards, whose planes are the whole domain's.
+    ``grid`` and ``static`` are the whole domain's, also where its physics is
+    initialized a slab of rows at a time.  Refused by name: a bundle prepared
+    without the series.
     """
     if not wanted(cfg):
         return cfg
@@ -497,10 +548,6 @@ def bind_prepared_series(cfg, prepared_root, grid_id: int, *, exp, grid=None, st
             f"bundle ({outer}), and there is none: the bundle was prepared by a route that does not write "
             f"one (the {' and '.join(SERIES_SOURCES).upper()} preparations do), or the folder did not travel "
             f"with it.  Prepare it again, name a manifest in surface_analysis, or {SET_IT_OFF}")
-    if sliced:
-        raise ValueError(
-            f"sst_update = 1 on {where} with the domain split over cards: the sea temperature series holds "
-            f"whole-domain planes and a slab does not read part of one yet.  Run it on one card, or {SET_IT_OFF}")
     if int(grid_id) == int(exp.root.grid_id):
         return replace(cfg, surface_analysis=str(outer.resolve()))
     if grid is None or static is None:
@@ -551,97 +598,130 @@ class _OuterToNest:
         return out
 
 
-def nested_series(link, *, shape, start_time, cfg, latitude, longitude, start_sst, start_xice):
+def nested_series(link, *, shape, start_time, cfg, latitude, longitude, start_sst, start_xice, whole=True):
     """The nest's :class:`gpuwm.surface_analysis.SurfaceAnalysis`, made from the outer domain's series."""
+    path = Path(link).resolve()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("schema") != NEST_SCHEMA:
+        raise ValueError("a nested sea temperature series needs its gpuwm-surface-nest-v1 link")
+    if list(shape) != document["shape"]:
+        raise ValueError("nested surface series shape differs from the nest")
+    if _coordinate_digest(latitude, longitude) != document["coordinates_sha256"]:
+        raise ValueError("nested surface series coordinates differ from the nest")
+    from gpuwm.surface_analysis import _read_plane
+    masks = {name: _read_plane(path.parent, document[name], tuple(shape)) for name in ("water", "lake")}
+    given = dict(outer=(path.parent / document["outer"]).resolve(), start_time=start_time, cfg=cfg, whole=whole, **masks)
+    if document.get("follows"):
+        return _nest_classes().FollowedSeries(document, **given)
+    return _nest_classes().NestedSeries(document, start_sst=_host(start_sst), start_xice=_host(start_xice), **given)
+
+
+def followed_series(exp, model, child, parent_node, *, static, landuse_attrs, whole=True):
+    """The updates of a nest that is being rebuilt where it now stands: it moved, or is born, or goes on from a
+    checkpoint at another place than its start's.  None where it asks for none, or reads a manifest of its own.
+
+    ``child`` and ``static`` are the whole nest's, also when it is rebuilt in parts (gpuwm/core/sea_windows.py).
+    """
+    cfg = child.run
+    if not wanted(cfg):
+        return None
+    from gpuwm.core.streamed_state import callable_state
     from gpuwm.ingest.field_formula import compute
     from gpuwm.ingest.host_arrays import contiguous
-    from gpuwm.surface_analysis import SurfaceAnalysis, _instant, _read_plane, _series_identity
+    root = parent_node
+    chain = [child]
+    while root.parent is not None:
+        chain.append(root.cfg)
+        root = root.parent
+    outer = getattr(getattr(callable_state(root.state), "physics", None), "surface_analysis", None)
+    if outer is None:
+        raise ValueError(f"sst_update = 1 on nest d{int(child.grid_id):02d} and not on the outer domain: a nest follows "
+                         f"the outer domain's sea temperature and ice change.  Set it in [shared], or {SET_IT_OFF}")
+    shape = (int(cfg.ny), int(cfg.nx))
+    land, lake = _masks(static, landuse_attrs, shape)
+    masks = {name: contiguous(compute("float32(where(flag, 1.0, 0.0))", flag=flag), np.float32)
+             for name, flag in (("water", ~land), ("lake", lake))}
+    link = dict(schema=NEST_SCHEMA, shape=list(shape), follows="from-its-state",
+                chain=[[int(d.i_parent_start), int(d.j_parent_start), int(d.parent_grid_ratio)] for d in chain],
+                **{name: {"sha256": hashlib.sha256(plane).hexdigest()} for name, plane in masks.items()})
+    start = later_start(exp, child) if getattr(child, "spawn", None) is None else None
+    if start is not None:
+        link["starts"] = SurfaceSeriesWriter._stamp(start)
+    series = _nest_classes().FollowedSeries(link, outer=Path(outer.path), start_time=exp.start_time, cfg=cfg,
+                                            whole=whole, **masks)
+    series.carry_member_offset(outer.member_offset)
+    return series
 
-    class NestedSeries(SurfaceAnalysis):
-        """Each outer record's change since the start, interpolated and added to the nest's own start.
 
-        Open water at the start takes its start temperature plus the outer
-        domain's change; water that starts under ice takes the outer
-        domain's temperature itself (its start value is the ice's skin).
-        The ice fraction is the nest's start fraction plus the outer change,
-        snapped as the start's.  Record 0 is therefore the nest's start.
-        """
+def followed_in_parts(exp, model, child, parent_node, *, static, landuse_attrs):
+    """:func:`followed_series` for a nest that is rebuilt a slab at a time, or None."""
+    from gpuwm.core.sea_windows import DomainSea
+    series = followed_series(exp, model, child, parent_node, static=static, landuse_attrs=landuse_attrs, whole=False)
+    return None if series is None else DomainSea(series)
 
-        def __init__(self):
-            import cupy as cp
 
-            self.path = Path(link).resolve()
-            self.link = json.loads(self.path.read_text(encoding="utf-8"))
-            if self.link.get("schema") != NEST_SCHEMA:
-                raise ValueError("a nested sea temperature series needs its gpuwm-surface-nest-v1 link")
-            if list(shape) != self.link["shape"]:
-                raise ValueError("nested surface series shape differs from the nest")
-            if _coordinate_digest(latitude, longitude) != self.link["coordinates_sha256"]:
-                raise ValueError("nested surface series coordinates differ from the nest")
-            self.outer = (self.path.parent / self.link["outer"]).resolve()
+@lru_cache(maxsize=1)
+def _nest_classes():
+    """The two ways a nest follows the outer domain's records."""
+    from types import SimpleNamespace
+
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import contiguous
+    from gpuwm.surface_analysis import (
+        SurfaceAnalysis, _instant, _read_plane, _series_identity, load_record, follow_records, selected_records)
+
+    class OuterRecords(SurfaceAnalysis):
+        """What both share: the outer domain's records, and where the nest stands in its grid."""
+
+        def __init__(self, link, *, outer, start_time, cfg, water, lake, whole):
+            self.link, self.outer = link, outer
             raw = self.outer.read_bytes()
             self.raw_sha256 = hashlib.sha256(raw).hexdigest()
             self.document = json.loads(raw.decode("utf-8"))
             if "schedule" not in self.document:
                 raise ValueError("a nest follows a series written by its preparation, which declares a schedule")
             self.growing = True
-            self.shape = tuple(shape)
+            self.shape = tuple(link["shape"])
             self.outer_shape = tuple(self.document["shape"])
-            self.sha256 = hashlib.sha256(
-                (_series_identity(self.document) + json.dumps(self.link, sort_keys=True)).encode()).hexdigest()
+            self.sha256 = self._identify(self.document)
             self.start = _instant(start_time)
             self.cfg = cfg
             self.categories = self.document["surface_categories"]
-            self.water = _read_plane(self.path.parent, self.link["water"], self.shape)
-            self.lake = _read_plane(self.path.parent, self.link["lake"], self.shape)
+            self.water, self.lake = water, lake
             self.fractional = bool(int(self.document["producer"].get("fractional_seaice", 0)))
-            self.start_sst = _host(start_sst)
-            self.start_xice = _host(start_xice)
-            self.open_start = compute("(water > 0.5) & (float32(ice) < least)", water=self.water,
-                                      ice=self.start_xice, least=ice_threshold(self.fractional))
-            self.interpolate = _OuterToNest(self.link["chain"], self.shape, self.outer_shape)
-            self.base = {}
+            # WRF's own files hold a value over land too; a nest's sea follows the outer domain's water alone.
+            self.outer_water = (_read_plane(self.outer.parent, self.document["water"], self.outer_shape)
+                                if "water" in self.document else None)
+            self.interpolate = _OuterToNest(link["chain"], self.shape, self.outer_shape)
+            # The nest's own start, and the time whose record its start values are.
+            self.starts = _instant(link["starts"]) if "starts" in link else self.start
+            self.first = max(at for at in self._times() if at <= max(self.starts, self._times()[0]))
             self.records = []
-            self.planes = {}
-            self.held = {}
-            self.events = []
-            self.device = (cp.asarray(self.water), cp.asarray(self.lake))
-            self.uploaded = cp.empty(self.shape, dtype=cp.float32)
+            self._begin(whole)
+
+        def _times(self):
+            return [_instant(row["valid_time"]) for row in self.document["schedule"]]
+
+        def _take_all(self):
             for row in self.document["records"]:
                 self._take(row)
-            from gpuwm.surface_analysis import selected_records
-            selected_records(self.records, self.start)
-            self.next_update = self.start
+            if self.first <= self.start:
+                selected_records(self.records, self.start)
 
         def _take(self, row):
             self._check_row(row)
-            outer = _host(_read_plane(self.outer.parent, row, self.outer_shape))
-            target = row["target"]
-            if target not in self.base:
-                if _instant(row["valid_time"]) != _instant(self.document["schedule"][0]["valid_time"]):
-                    raise ValueError("the outer series' first record of each field is its start")
-                self.base[target] = outer
-            change = self.interpolate(compute("now - start", now=outer, start=self.base[target]))
-            change = compute("where(isfinite(change), change, 0.0)", change=change)
-            if target == "SST":
-                plane = compute("where(open, start + change, now)", open=self.open_start, start=self.start_sst,
-                                change=change, now=self.interpolate(outer))
-                plane = compute(f"where((water >= 0.5) & {_WATER}, sst, missing)", water=self.water, sst=plane,
-                                missing=float("nan"))
-            elif target == "SEAICE":
-                plane = compute("clip(start + change, 0.0, 1.0)", start=self.start_xice, change=change)
-                plane = compute("where(water < 0.5, missing, where(float32(ice) >= least, kept, 0.0))",
-                                water=self.water, ice=plane, least=ice_threshold(self.fractional),
-                                kept=plane if self.fractional else 1.0, missing=float("nan"))
-            else:
-                raise ValueError(f"a nest does not follow the outer series' {target}")
-            import cupy as cp
-            data = contiguous(plane, np.float32)
-            memory = cp.cuda.alloc_pinned_memory(data.nbytes)
-            host = np.frombuffer(memory, dtype="<f4", count=data.size).reshape(self.shape)
-            np.copyto(host, data)
-            self.planes[row["filename"]] = (memory, host)
+            if row["target"] not in ("SST", "SEAICE"):
+                if self.link.get("follows"):
+                    return                      # wrflowinp's plants and albedo: the ground a nest reaches has its own
+                raise ValueError(f"a nest does not follow the outer series' {row['target']}")
             self.records.append(row)
+
+        def _outer(self, row):
+            plane = _host(_read_plane(self.outer.parent, row, self.outer_shape))
+            if self.outer_water is not None:
+                plane = contiguous(compute("float32(where(water > 0.5, plane, missing))", water=self.outer_water,
+                                           plane=plane, missing=float("nan")), np.float32)
+            return least_ice(plane, self.document, self.cfg) if row["target"] == "SEAICE" else plane
 
         def refresh(self):
             raw = self.outer.read_bytes()
@@ -653,6 +733,8 @@ def nested_series(link, *, shape, start_time, cfg, latitude, longitude, start_ss
                 raise ValueError("the outer domain's sea temperature series changed its grid, masks or schedule")
             known = {row["filename"]: row for row in self.records}
             for row in document["records"]:
+                if _instant(row["valid_time"]) < self.first:
+                    continue
                 if row["filename"] in known:
                     if known[row["filename"]] != row:
                         raise ValueError("the outer domain's series rewrote a record it had published")
@@ -661,4 +743,172 @@ def nested_series(link, *, shape, start_time, cfg, latitude, longitude, start_ss
             self.document = document
             self.raw_sha256 = digest
 
-    return NestedSeries()
+    class NestedSeries(OuterRecords):
+        """Each outer record's change since the nest's start, interpolated and added to the nest's own start.
+
+        Open water at the start takes its start temperature plus the outer
+        domain's change; water that starts under ice takes the outer
+        domain's temperature itself (its start value is the ice's skin).
+        The ice fraction is the nest's start fraction plus the outer change,
+        snapped as the start's.  The first record is therefore the nest's start.
+        """
+
+        def __init__(self, link, *, start_sst, start_xice, **given):
+            super().__init__(link, **given)
+            self.start_sst, self.start_xice = start_sst, start_xice
+            self.open_start = compute("(water > 0.5) & (float32(ice) < least)", water=self.water,
+                                      ice=self.start_xice, least=ice_threshold(self.fractional))
+            self.base = {}
+            self._take_all()
+
+        def _identify(self, document):
+            return hashlib.sha256(
+                (_series_identity(document) + json.dumps(self.link, sort_keys=True)).encode()).hexdigest()
+
+        def _take(self, row):
+            when, target = _instant(row["valid_time"]), row["target"]
+            if when < self.first:
+                return                          # before the nest's start
+            if target not in self.base:
+                self._check_row(row)
+                if when != self.first:
+                    raise ValueError("the outer series' first record of each field is the nest's start")
+                self.base[target] = self._outer(row)
+            super()._take(row)
+            self._pin(row)
+
+        def _made(self, row):
+            outer, target = self._outer(row), row["target"]
+            change = self.interpolate(compute("now - start", now=outer, start=self.base[target]))
+            change = compute("where(isfinite(change), change, 0.0)", change=change)
+            if target == "SST":
+                plane = compute("where(open, start + change, now)", open=self.open_start, start=self.start_sst,
+                                change=change, now=self.interpolate(outer))
+                plane = compute(f"where((water >= 0.5) & {_WATER}, sst, missing)", water=self.water, sst=plane,
+                                missing=float("nan"))
+            else:
+                plane = compute("clip(start + change, 0.0, 1.0)", start=self.start_xice, change=change)
+                plane = compute("where(water < 0.5, missing, where(float32(ice) >= least, kept, 0.0))",
+                                water=self.water, ice=plane, least=ice_threshold(self.fractional),
+                                kept=plane if self.fractional else 1.0, missing=float("nan"))
+            return contiguous(plane, np.float32)
+
+    class FollowedSeries(OuterRecords):
+        """A nest that moves, or is born during the run, goes on from the sea it holds.
+
+        Its fields already hold the record that stood at its last step: they came from its start input, from its
+        parent at its birth, from the ground it left at a move, or from a checkpoint.  Each new record adds the outer
+        domain's change from that one, interpolated to where the nest stands now.  Water under ice takes the outer
+        temperature itself.  The ice fraction keeps its difference from the outer domain's as the nest would have
+        taken it, so a cell without one stays without one.
+        """
+
+        def __init__(self, link, **given):
+            super().__init__(link, **given)
+            self.holds = self.opened_offset = None
+            self.next_planes = {}
+            self._take_all()
+
+        def _identify(self, document):
+            # The same for a nest at its first place and one that came back to it.
+            place = dict(chain=self.link["chain"], shape=self.link["shape"], starts=self.link.get("starts"),
+                         masks=[self.link[name]["sha256"] for name in ("water", "lake")])
+            return hashlib.sha256((_series_identity(document) + json.dumps(place, sort_keys=True)).encode()).hexdigest()
+
+        def _pin(self, row):
+            pass
+
+        def _held_at(self, instant):
+            """The time of the record the nest's fields hold before their step at ``instant``.
+
+            Every forcing time is a step's start, and the step that starts there loads its record: before it the
+            fields hold the one before.  A nest's own start input holds the record of its start.
+            """
+            earlier = [at for at in self._times() if at < instant]
+            return max([self.first, *earlier])
+
+        def _row(self, target, when):
+            for row in self.records:
+                if row["target"] == target and _instant(row["valid_time"]) == when:
+                    return row
+            return None
+
+        def due(self, elapsed_seconds):
+            instant = self.start + float(elapsed_seconds)
+            if self.asked is None or instant < self.asked:
+                self.holds = self._held_at(instant)
+            self.asked = instant
+            now = max([self._times()[0], *(at for at in self._times() if at <= instant)])
+            if now == self.holds:
+                return []
+            self.refresh()
+            loads = []
+            for target in ("SST", "SEAICE"):
+                new, old = self._row(target, now), self._row(target, self.holds)
+                if new is None and (target == "SST" or old is not None):
+                    raise ValueError(f"the sea temperature series in {self.outer.parent} holds no record for this time; "
+                                     "its preparation stopped before writing it")
+                if new is None:
+                    continue                    # a forcing without sea ice
+                self.next_planes[target] = self._change(target, self._outer(new), self._outer(old))
+                loads.append(new)
+                self.events.append({"elapsed_seconds": float(elapsed_seconds), "manifest_sha256": self.sha256, **new})
+            self.holds = now
+            return loads
+
+        def _change(self, target, now, held):
+            """What :meth:`on_card` needs of one new record, on the nest's grid."""
+            there = self.interpolate(now)
+            if target == "SST":
+                change = self.interpolate(compute("now - held", now=now, held=held))
+                planes = compute("where(isfinite(change), change, 0.0)", change=change), there
+            else:
+                planes = there, self._snapped(self.interpolate(held))
+            return tuple(contiguous(plane, np.float32) for plane in planes)
+
+        def _snapped(self, ice):
+            return compute("where(float32(ice) >= least, kept, 0.0)", ice=ice, least=ice_threshold(self.fractional),
+                           kept=ice if self.fractional else 1.0)
+
+        def host_planes(self, row):
+            return self.next_planes[row["target"]]
+
+        def carry_member_offset(self, offset):
+            # The nest's water already holds it; only water that comes out from under ice has to take it.
+            self.opened_offset = offset
+
+        def on_card(self, row, planes, fields, masks):
+            """The record on the nest's own water.  Land keeps what it holds, whatever mask the outer files' rows name:
+            ice laid on a land cell made water of it when the ice went.
+            """
+            import cupy as cp
+            return cp.where(masks[0] > .5, self._on_water(row, planes, fields, masks), cp.float32(cp.nan))
+
+        def _on_water(self, row, planes, fields, masks):
+            import cupy as cp
+            least = cp.float32(ice_threshold(self.fractional))
+            if row["target"] == "SST":
+                change, there = planes
+                return cp.where(fields["xice"] < least, fields["sst"] + change, there)
+            there, held = planes
+            mine = fields["xice"]
+            if not self.fractional:
+                # A nest born over an ice edge holds the fractions its parent's cells gave it, and ``held`` is whole ice
+                # or open water: 0.67 lost its ice at the next record and 0.33 froze.
+                mine = cp.where(mine >= least, cp.float32(1.0), cp.float32(0.0))
+            ice = cp.clip(there + (mine - held), cp.float32(0.0), cp.float32(1.0))
+            ice = cp.where(ice >= least, ice if self.fractional else cp.float32(1.0), cp.float32(0.0))
+            if self.opened_offset is not None:
+                offset = cp.float32(cp.asnumpy(self.opened_offset).reshape(-1)[0])
+                opened = (masks[0] > .5) & (masks[1] < .5) & cp.isfinite(there) & (fields["xice"] >= least) & (ice < least)
+                fields["sst"][...] = cp.where(opened, fields["sst"] + offset, fields["sst"])
+            return cp.where(cp.isfinite(there), ice, there)
+
+        def advance(self, fields, elapsed_seconds):
+            import cupy as cp
+            for row in self.due(elapsed_seconds):
+                values = self.on_card(row, [cp.asarray(whole) for whole in self.host_planes(row)], fields, self.device)
+                load_record(row, values, self.device, fields, self.cfg)
+            follow_records(fields, self.cfg, self.categories)
+
+    return SimpleNamespace(NestedSeries=NestedSeries, FollowedSeries=FollowedSeries)

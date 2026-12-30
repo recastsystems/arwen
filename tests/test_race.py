@@ -172,7 +172,7 @@ def test_real_door_command_uses_available_flags(tmp_path):
     door.register_cli(parser.add_subparsers())
     parsed = parser.parse_args(command[3:])
     assert parsed.devices == 1
-    assert parsed.tiles == "auto"
+    assert parsed.tiles == "auto" and parsed.tiles_vram_gib is None
     assert parsed.hydro == ("auto" if standby else None)
 
 

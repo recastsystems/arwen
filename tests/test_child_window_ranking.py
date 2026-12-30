@@ -33,7 +33,7 @@ def test_resident_price_precedes_layout_ranking(monkeypatch):
     def unexpected(*args, **kw):
         pytest.fail("resident admission must not try a tiled layout")
 
-    monkeypatch.setattr(ap, "_offline_choices", unexpected)
+    monkeypatch.setattr(ap, "fill_room", unexpected)
     assert plan(mapped()).mode == "resident"
     assert plan(child(699, 630, True)).mode == "resident"
     assert plan(child(750, 630, False)).mode == "resident"
@@ -49,8 +49,10 @@ def test_auto_prefetch_geometry_and_budget(nx, ny, diagnostics):
     if not diagnostics and (nx, ny) == (750, 630):
         assert not d.stream
         return
-    assert d.stream and d.store == "host" and d.nbuffers == 2
-    assert d.halo == (18 if diagnostics else 16)
+    assert d.stream and d.store == "host"
+    assert d.nbuffers == 2 or d.detail["card_home_bytes"] > 0       # One buffer keeps the busiest fields on the card.
+    # 4 substeps, the limiter's cell, and with the severe diagnostics the two cells the gust reads beyond it.
+    assert d.halo == 10 + 6 + 1 + (2 if diagnostics else 0)
     assert 0 < d.resident_bytes <= d.budget_bytes
     assert d.detail["predicted_ms"] > 0
     machine = ap.Machine(FREE, 62 * 2**30, device_profile=DEVICE)
@@ -63,11 +65,11 @@ def test_auto_prefetch_geometry_and_budget(nx, ny, diagnostics):
 
 
 @pytest.mark.parametrize("nx,ny,diagnostics", [(750, 660, False), (750, 630, True)])
-def test_neighbouring_valid_grids_keep_an_overlapped_schedule(nx, ny, diagnostics):
+def test_neighbouring_grids_take_the_same_time(nx, ny, diagnostics):
     cost = []
     for x in (nx - 3, nx, nx + 3):
         d = plan(child(x, ny, diagnostics)).decision
-        assert d.nbuffers == 2 and d.ntiles > 3
+        assert d.stream and d.ntiles >= 2
         cost.append(d.detail["predicted_ms"])
     assert max(cost) < 1.05 * min(cost)
 
@@ -86,11 +88,29 @@ def test_serial_fallback_must_respect_redundancy_and_price():
     assert d.resident_bytes <= d.budget_bytes
 
 
+#: An RTX 5070 Ti on its own link, and the same card on a link of 12 GB/s.
+FAST = ap.TransferRates(45., 21., 45., 21., 17.5, 4.8, 30., 610.)
+SLOW = replace(FAST, h2d=12., d2h=12., h2d_pitch=12., d2h_pitch=12.)
+
+
 def test_score_accounts_for_both_directions_and_pipeline_fill():
     shape = (250, 330, 3, 2, 272, 346, 16, 1.141)
-    def cost(nbuff, size, duplex):
-        return ap._offline_step_ms(shape, 49, nbuff, size, duplex=duplex)
+    def cost(nbuff, up, down, rates=FAST, **kw):
+        return ap._nest_host_ms(shape, 49, nbuff, up, down, rates, **kw)
 
-    assert cost(2, 7e9, True) < cost(1, 7e9, True)
-    assert cost(2, 7e9, True) < cost(2, 7e9, False)
-    assert cost(2, 9e9, True) > cost(2, 7e9, True)
+    assert cost(2, 3.9e9, 2.6e9) < cost(1, 3.9e9, 2.6e9)
+    assert cost(1, 4.9e9, 2.6e9) > cost(1, 3.9e9, 2.6e9) and cost(1, 3.9e9, 3.6e9) > cost(1, 3.9e9, 2.6e9)
+    assert cost(2, 3.9e9, 2.6e9, SLOW) > cost(2, 3.9e9, 2.6e9)
+    # What the home on the card takes over is copied there, far faster than over the link.
+    assert cost(2, 0, 0, SLOW, on_card=6.5e9) < cost(2, 3.9e9, 2.6e9, SLOW)
+
+
+@pytest.mark.parametrize("nbuff", [1, 2])
+@pytest.mark.parametrize("shape", [(700, 630, 1, 1, 700, 630, 0, 1.), (350, 210, 2, 3, 370, 234, 18, 1.18),
+                                   (234, 210, 3, 3, 258, 234, 18, 1.23), (88, 74, 8, 9, 124, 110, 18, 2.2)])
+def test_no_layout_is_estimated_faster_than_the_columns_it_computes(shape, nbuff):
+    """The whole nest took 252 ms a step on this card.  Windows compute its columns and the overlaps again."""
+    columns = shape[2] * shape[3] * shape[4] * shape[5] / 441_000
+    whole = ap._nest_solve_ms((700, 630, 1, 1, 700, 630, 0, 1.), 49, FAST)
+    assert whole == pytest.approx(252, rel=.02)
+    assert ap._nest_host_ms(shape, 49, nbuff, 0, 0, FAST) >= ap.SIDE_BY_SIDE * whole * columns

@@ -28,7 +28,7 @@ def test_stage_dispatch(monkeypatch, mp, pbl, theta, vertical, implicit, child, 
     if moist.WRF_EXACT:
         pytest.skip("Strict mode excludes all packed transport")
     monkeypatch.setattr(numerics, "_mode", "fast")
-    monkeypatch.setattr(arwen_plus, "_RUN_OFF", set())
+    monkeypatch.setattr(arwen_plus, "_RUN_OFF", frozenset())
     monkeypatch.setattr(arwen_plus, "_CHILD_PARTS", arwen_plus._CHILD_SETS[0][0] if child else None)
     monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
     monkeypatch.setenv("GPUWM_DYCORE_FAST_ADVECTION", "1")

@@ -81,10 +81,11 @@ class _LatLonBox:
 
     def __init__(self, south, west, dlat, dlon, nx, ny):
         import numpy as np
-        latitudes = south + dlat * np.arange(ny, dtype=np.float64)
-        longitudes = west + dlon * np.arange(nx, dtype=np.float64)
-        self._mesh = (np.repeat(latitudes[:, None], nx, axis=1),
-                      np.repeat(longitudes[None, :], ny, axis=0))
+        from gpuwm.ingest.field_formula import compute
+
+        rows, columns = np.arange(ny)[:, None], np.arange(nx)[None, :]
+        self._mesh = (compute("where(column >= 0, south + dlat * row, 0.0)", row=rows, column=columns, south=south, dlat=dlat),
+                      compute("where(row >= 0, west + dlon * column, 0.0)", row=rows, column=columns, west=west, dlon=dlon))
 
     def latlon_mass(self):
         return self._mesh
@@ -260,7 +261,8 @@ def _tc_transform(args, valid_time, work_dir=None):
     frame_dir = work_dir / "composed"
     merge_receipt = None
     if merge:
-        donor, donor_execution, donor_evidence = compose_donor(merge, work_dir / "donor", args.workers)
+        donor, donor_execution, donor_evidence = compose_donor(
+            merge, work_dir / "donor", args.workers, valid_time=valid_time)
         merge_receipt, merge_request = run_merge(frame_dir, donor, work_dir / "merged",
             valid_time=valid_time, declaration=merge, workers=args.workers)
         merge_receipt["donor_compose"] = donor_execution["receipt"]
@@ -503,7 +505,7 @@ def _compose_and_export(args, context, inputs, supplements, valid_times, work_di
             command += ["--target-latlon", ",".join(repr(value) for value in box)]
         if support:
             command += ["--target-support", str(support), "--target-support-sha256", support_sha256]
-        result = subprocess.run(command, check=False, text=True, capture_output=True,
+        result = subprocess.run(command, check=False, text=True, encoding="utf-8", errors="replace", capture_output=True,
                                 env=worker_environment(args.workers))
         if result.returncode:
             try:

@@ -20,10 +20,7 @@ file after twelve hours:
 Both of the last two are refusals about a COLUMN, so both are scoped to
 the rows that have it.  A rotation or echo tracker writes POSITION ONLY
 -- the mover's own centre off the mover's own grid -- so it reads no
-plane and carries no wind, and neither refusal applies to it.  The
-TRACKER-side guard (``_refuse_unservable_follow_cadence``) is untouched
-by that and still applies in full: the nest is steered by the stashed
-plane whatever the file says.
+plane and carries no wind, and neither refusal applies to it.
 
 And the property that matters most: **no track table means no track file
 and no behaviour change at all.**
@@ -141,9 +138,11 @@ def test_a_track_with_only_a_scripted_itinerary_refuses():
 # The interval
 # ---------------------------------------------------------------------------
 
-def test_an_interval_that_is_not_whole_root_steps_refuses():
-    with pytest.raises(ValueError, match="whole number of root steps"):
-        _build(_raw(track={"path": "t.csv", "interval_seconds": 90.0}))
+def test_an_interval_that_is_not_whole_root_steps_says_the_times_of_its_rows(capsys):
+    cfg = _build(_raw(track={"path": "t.csv", "interval_seconds": 90.0}))
+    assert cfg.track.interval_seconds == 90.0
+    assert ("a row of the track is written on the first step at or after each interval, "
+            "at 120 s, 180 s, 300 s") in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("interval", [60.0, 120.0, 360.0, 720.0])
@@ -250,9 +249,6 @@ def test_a_position_only_track_needs_no_surface_layer(field, extra):
     follow = dict(field=field, threshold=25.0, search_margin_cells=12,
                   min_shift_cells=1, max_shift_cells=2,
                   cooldown_seconds=360.0, **extra)
-    # cadence == history_interval_s, because the TRACKER-side guard
-    # (_refuse_unservable_follow_cadence) is untouched by any of this:
-    # the nest is steered by the stashed plane whatever the file says.
     cfg = _build(_raw(track={"path": "t.csv"}, follow=follow, cadence=900.0),
                  domains=_domains(sfclay=0, history_interval_s=900.0))
     assert cfg.track.path == "t.csv"

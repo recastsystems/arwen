@@ -30,6 +30,23 @@ def test_a_place_is_taken_under_either_name(name):
     assert parse("fetch", "--source", "gfs", name, "-33.87,151.21").point == "-33.87,151.21"
 
 
+@pytest.mark.parametrize("tokens,name", [
+    (("go", "a.toml", "--nest-at", "-33.9,151.2@2026-01-01T06"), "nest_at"),
+    (("go", "a.toml", "--section", "-33,150,-34,151"), "render_section"),
+    (("go", "a.toml", "--storm-center", "-15.2,130"), "storm_center"),
+    (("go", "a.toml", "--storm-merge-grid", "-25,140,0.25,80,80"), "storm_merge_grid"),
+    (("downscale", "run", "--out", "o", "--follow-segment", "-33,150,-34,151"), "follow_segment"),
+    (("downscale", "run", "--out", "o", "--warm-shift", "-6,3"), "warm_shift"),
+    (("render", "run", "--section", "-33,150,-34,151"), "section"),
+    (("mesh", "--refine", "-33,150,500,3,200"), "refine"),
+    (("sensitivity", "run", "--measure", "T2", "--at", "-33,150"), "at"),
+    (("soundings", "run", "--station", "-33,150"), "point"),
+])
+def test_a_place_south_or_west_of_zero_is_a_value_of_every_option(tokens, name):
+    value = getattr(parse(*tokens), name)
+    assert (value[-1] if isinstance(value, list) else value) == tokens[-1]
+
+
 @pytest.mark.parametrize("name", ["--outdir", "--out", "--output", "--output-dir"])
 def test_an_output_folder_is_taken_under_either_name(name):
     assert str(parse("go", "a.toml", name, "here").outdir) == "here"

@@ -21,6 +21,8 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
+from gpuwm.ingest.field_formula import count, flags
+from gpuwm.ingest.host_arrays import duplicate
 from gpuwm.ingest.soil_contract import (
     MAPPED_SOIL_MOISTURE,
     MAPPED_SOIL_TEMPERATURE,
@@ -331,9 +333,9 @@ class Era5Snapshot:
                 raise TypeError(f"{name} must have dtype float64")
             if value.ndim != 1 or value.size == 0:
                 raise ValueError(f"{name} must be a non-empty 1-D array")
-            if not np.isfinite(value).all():
+            if count("~isfinite(value)", value=value):
                 raise ValueError(f"{name} contains non-finite values")
-            copied = value.copy()
+            copied = duplicate(value)
             copied.setflags(write=False)
             axes[name] = copied
 
@@ -606,7 +608,7 @@ def build_rust_bridge(*, release: bool = True) -> Path:
             command.append("--release")
         try:
             result = subprocess.run(
-                command, cwd=crate, text=True, capture_output=True,
+                command, cwd=crate, text=True, encoding="utf-8", errors="replace", capture_output=True,
                 check=False
             )
         except OSError:
@@ -731,19 +733,19 @@ class Era5DecodeResult:
                 raise ValueError(
                     f"bitmap provenance names absent field {name} at {valid_time}"
                 )
-            mask = np.asarray(raw, dtype=bool)
+            mask = flags(raw)
             value = snapshot.fields[name]
             if mask.shape != value.shape:
                 raise ValueError(
                     f"bitmap provenance for {name} at {valid_time} has shape "
                     f"{mask.shape}; expected {value.shape}"
                 )
-            if not np.array_equal(mask, ~np.isfinite(value)):
+            if count("missing == isfinite(value)", missing=mask, value=value):
                 raise ValueError(
                     f"bitmap provenance for {name} at {valid_time} does not "
                     "match its decoded missing values"
                 )
-            mask = mask.copy()
+            mask = duplicate(mask)
             mask.setflags(write=False)
             copied[key] = mask
         object.__setattr__(self, "bitmap_missing", MappingProxyType(copied))
@@ -1140,7 +1142,7 @@ def inspect_era5_forcing_times(
         envelopes = inspect_grib1_envelopes(path)
         result = subprocess.run(
             [os.fspath(executable), "--inventory", os.fspath(path)],
-            text=True, capture_output=True, check=False)
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False)
         if result.returncode:
             raise RuntimeError(
                 f"Rust GRIB1 metadata inventory failed for {path}: "
@@ -1173,7 +1175,7 @@ def _decode_bridge_partials(
         dump = Path(temporary) / "dump"
         result = subprocess.run(
             [os.fspath(executable), os.fspath(grib_path), os.fspath(dump)],
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             capture_output=True,
             check=False,
         )
@@ -1380,6 +1382,9 @@ def clear_forcing_caches() -> None:
     _decode_era5_forcing_partials_resolved.cache_clear()
     _decode_era5_gribs_resolved.cache_clear()
     _decode_regular_netcdf_resolved.cache_clear()
+    # The daily-mean air temperatures hold the series they were made from.
+    from gpuwm.ingest.horiz import _INLAND_AIR_PROVIDERS
+    _INLAND_AIR_PROVIDERS.clear()
 
 
 __all__ = [

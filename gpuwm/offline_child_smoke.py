@@ -186,7 +186,7 @@ def _parent_config(*, duration_seconds: float,
 
     return validate_run_config(replace(
         wk82.default_config(),
-        nx=32, ny=32, nz=16, dx=3000.0, dy=3000.0,
+        nx=32, ny=32, whole_nest=None, nz=16, dx=3000.0, dy=3000.0,
         ztop=12000.0, dt=3.0, clock_dt=3.0,
         run_seconds=duration_seconds,
         output_interval_s=boundary_interval_seconds,
@@ -207,7 +207,7 @@ def _child_config(parent_cfg, *, duration_seconds: float,
     return validate_run_config(replace(
         parent_cfg,
         lbc_hydrometeor_envelope_km=child_envelope_km(1000., parent_cfg.output_interval_s),
-        nx=24, ny=24, dx=1000.0, dy=1000.0,
+        nx=24, ny=24, whole_nest=None, dx=1000.0, dy=1000.0,
         dt=1.0, clock_dt=1.0, run_seconds=duration_seconds,
         output_interval_s=output_interval_seconds,
         specified=True, nested=False,

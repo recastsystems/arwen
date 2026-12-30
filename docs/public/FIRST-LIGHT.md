@@ -35,7 +35,7 @@ the shape of the path will not.
 | step | measured wall |
 |---|---|
 | `git clone` (local) | 3.0 s |
-| `python -m venv` + `pip install -e gpuwm-data` + `pip install -e '.[gpu-cu12,render]'` | ~25 s cached; a fresh machine downloads the dependencies, NVIDIA's CUDA libraries the largest of them (for comparison, `gpuwm[all-cu13]==3.0.19` from PyPI with its four companion wheels is 1.75 GB on Linux and 3.1 GB installed, and `gpuwm[all-cu12]` 2.24 GB for Windows, measured 21 Dec 2026; [install](../install.md#install-from-pypi)) |
+| `python3 -m venv` + `pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native` + `pip install -e '.[gpu-cu12,render]'` | ~25 s cached; a fresh machine downloads the dependencies, NVIDIA's CUDA libraries the largest of them (for comparison, `gpuwm[all-cu13]==3.0.19` from PyPI with its four companion wheels is 1.75 GB on Linux and 3.1 GB installed, and `gpuwm[all-cu12]` 2.24 GB for Windows, measured 21 Dec 2026; [install](../install.md#install-from-pypi)) |
 | Optional `gpuwm fetch-tables forecast.toml` (stages the physics tables and aerosol data that forecast reads ahead of its first run, SHA-256 verified; a no-op once staged). For the default suite finer than 4 km that is HRRR's Thompson tables and WRF's monthly aerosol climatology (`QNWFA_QNIFA_SIGMA_MONTHLY.dat`, 225 MB); without it the first such run makes or fetches them itself before its forecast, or stops by name when it cannot. Plain `gpuwm fetch-tables` stages the classic Thompson set (~315 MiB) that the default suite below 1 km and strict runs read | connection-speed bound; instant when already present |
 | `cargo build --release --locked --offline` in `tools/grib1_bridge` | ~8 s (vendored workspace, no network) |
 | `cargo build --release --locked --offline` in `tools/rustwx` (the production render engine; `--no-render` skips it) | 67 s from clean (measured 2026-07-29, same box; vendored workspace, no network) |
@@ -59,15 +59,15 @@ locked dependencies first; `--no-render` /
 `-NoRender` skips the renderer, the long pole of install), and a closing
 `gpuwm doctor`; it offers rustup if `cargo` is missing and is safe to
 re-run. The equivalent manual steps install the checkout's own
-`gpuwm-data` first, because the engine requires the companion of its own
-version:
+`gpuwm-data`, `gpuwm-kernels`, `gpuwm-kernels-startup` and `gpuwm-native`
+first, because the engine requires the companions of its own version:
 
 POSIX:
 
 ```bash
 git clone https://github.com/recastsystems/arwen gpuwm && cd gpuwm
-python -m venv .venv && source .venv/bin/activate
-python -m pip install -e gpuwm-data
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
 gpuwm fetch-geog       # optional, the whole world: ~2.2 GB down, ~32 GB unpacked; a forecast fetches its own part
@@ -83,7 +83,7 @@ Windows (PowerShell):
 git clone https://github.com/recastsystems/arwen gpuwm; cd gpuwm
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 python -m venv .venv; .\.venv\Scripts\Activate.ps1
-python -m pip install -e gpuwm-data
+python -m pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables --wif   # optional: the first run stages missing tables and the aerosol climatology
 gpuwm fetch-geog       # optional, the whole world: ~2.2 GB down, ~32 GB unpacked; a forecast fetches its own part
@@ -136,12 +136,12 @@ projected machine peak fits your card's budget. Output on the 24 GB tier
 
 ```
   domain    dx        mass grid      dt         resident
-  d01     12.000 km   162 x 128        60 s     1.90 GiB
-  d02      3.000 km   320 x 256        15 s     6.69 GiB
-  d03      1.000 km   348 x 276         5 s     7.78 GiB
-  d04      0.500 km   280 x 220       5/2 s     5.14 GiB
-  BINDING PHASE: the forecast is the memory-binding phase at 20.95 GiB peak envelope (forecast 20.95 GiB, ingest 4.46 GiB); it fits the 22.06 GiB budget with 1.11 GiB to spare
-  budget 22.06 GiB (24 GiB card presents about 22.56 GiB free, minus this suite's 0.50 GiB reserve); headroom 1.11 GiB
+  d01     12.000 km   196 x 156        60 s     2.49 GiB
+  d02      3.000 km   392 x 312        15 s     6.19 GiB
+  d03      1.000 km   426 x 336         5 s     7.06 GiB
+  d04      0.500 km   340 x 268       5/2 s     4.94 GiB
+  BINDING PHASE: the forecast is the memory-binding phase at 20.94 GiB peak envelope (forecast 20.94 GiB, ingest 6.08 GiB); it fits the 22.06 GiB budget with 1.12 GiB to spare
+  budget 22.06 GiB (24 GiB card presents about 22.56 GiB free, minus this suite's 0.50 GiB reserve); headroom 1.12 GiB
 ```
 
 `--explain` prints the table; without it one `sizing:` line gives the same
@@ -328,6 +328,14 @@ output on the terminal. Inventory and `--dry-run` commands do not create logs.
 Companion WRF export progress explicitly says whether files were written,
 not requested, or not produced; optional export refusal does not discard a
 successful native preparation.
+
+An experimental option on Linux, off by default: with `GPUWM_LIVE_MAPS=memory` these maps are drawn from the frame in
+shared memory (`/dev/shm`) while its file is still being written, by a program that stays ready between the frames. It
+takes as much memory as the frame's arrays, for two frames at most. The history writer makes the copy before it writes
+the file; how much that costs the model's step has not been measured yet. A frame is drawn from its file, and the log
+says so, where memory is short (the memory limit of a container or a batch job counts) and where the model waits until
+its frame is copied out, as a forecast in tiles on one computer does. `GPUWM_LIVE_MAPS=worker` draws from the files
+with the program kept ready. The default, `GPUWM_LIVE_MAPS=file`, starts a new program for every frame.
 
 **The order matters**: the runner binds the experiment config into the
 prepared cache, so materializing the physics *after* preprocessing

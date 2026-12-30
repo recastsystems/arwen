@@ -123,7 +123,8 @@ import numpy as np
 from gpuwm.io.history_layout import VERTICAL_GRID_ARRAYS, VERTICAL_GRID_SCALARS
 from gpuwm.io import restart as _restart
 from gpuwm.state_serialization_contract import (
-    STATE_SETUP_ARRAYS, STATE_SETUP_SCALARS,
+    STATE_OPTIONAL_SETUP_ARRAYS, STATE_OPTIONAL_SETUP_JSON, STATE_OPTIONAL_SETUP_SCALARS, STATE_SETUP_ARRAYS,
+    STATE_SETUP_SCALARS,
 )
 from tilestream.physics_inventory import carrier_row
 
@@ -153,11 +154,14 @@ class CheckpointError(RuntimeError):
 #: tail and the ``interval_at`` admissibility check;
 #: ``_lateral_boundary_device`` decides ``root_external_lbc_clock_identity``;
 #: ``_nest_restart_classification`` switches the setup digest to the nest
-#: form.  A :class:`DomainSetup` that omitted any of them would compute a
+#: form; the monthly aerosol of the cumulus scheme and its receipt are in the
+#: digest of a domain that has them.  A :class:`DomainSetup` that omitted any of them would compute a
 #: DIFFERENT fingerprint from the state it was captured from, which is the
 #: one thing it must never do.
 _SETUP_PASSTHROUGH = ("lateral_boundaries", "_lateral_boundary_device",
-                      "_nest_restart_classification")
+                      "_nest_restart_classification", "_fddaobs_identity", "_fddaobs_earlier_identities",
+                      *STATE_OPTIONAL_SETUP_ARRAYS,
+                      *STATE_OPTIONAL_SETUP_SCALARS, *STATE_OPTIONAL_SETUP_JSON)
 
 
 class DomainSetup:
@@ -214,6 +218,9 @@ class DomainSetup:
         scalars = {name: getattr(state, name) for name in STATE_SETUP_SCALARS}
         passthrough = {name: getattr(state, name, None)
                        for name in _SETUP_PASSTHROUGH}
+        for name in STATE_OPTIONAL_SETUP_ARRAYS:
+            if passthrough[name] is not None:
+                passthrough[name] = _restart._host(passthrough[name])
         if physics_setup is None:
             physics_setup = domain_physics_setup(
                 state, cfg, latitude=latitude, longitude=longitude)
@@ -404,12 +411,19 @@ def restart_scalars(header: Mapping[str, Any]) -> dict:
             scalars['radiation_owned']=driver['radiation_owned']
         if "wrf_rthraten_coupled" in driver:
             scalars["wrf_rthraten_coupled"] = bool(driver["wrf_rthraten_coupled"])
+        if "dfi_physics_epoch" in driver:
+            scalars["_dfi_physics_epoch"] = scalars["domain_start_offset"] = float(driver["dfi_physics_epoch"])
         scalars["call_counts"] = {str(key): int(value)
                                   for key, value in
                                   driver["call_counts"].items()}
         scalars["ysu_nan_guard_fires"] = int(driver["ysu_nan_guard_fires"])
         scalars["microphysics_updates"] = int(driver["microphysics_updates"])
         scalars["swdd_from_scheme"] = bool(driver.get("swdd_from_scheme", False))
+        if driver.get("surface_analysis_held"):
+            scalars["surface_analysis_held"] = driver["surface_analysis_held"]
+        cadence = (driver.get("longstep") or {}).get("mr_pbl")
+        if cadence:
+            scalars["multirate_pbl"] = dict(cadence)
         if "fire" in driver:
             from tilestream.sfire import GRID_CLOCKS
             scalars["fire_clocks"] = {key: driver["fire"]["grid"][key] for key in GRID_CLOCKS}
@@ -446,10 +460,15 @@ def driver_restart_header(scalars: Mapping[str, Any]) -> dict | None:
             "microphysics_updates": int(scalars["microphysics_updates"]),
             "swdd_from_scheme": bool(scalars.get("swdd_from_scheme", False)),
         }
+        if scalars.get("surface_analysis_held"):
+            driver_header["surface_analysis_held"] = scalars["surface_analysis_held"]
         if 'radiation_owned' in scalars:
             driver_header['radiation_owned']=scalars['radiation_owned']
         if "wrf_rthraten_coupled" in scalars:
             driver_header["wrf_rthraten_coupled"] = bool(scalars["wrf_rthraten_coupled"])
+        if "_dfi_physics_epoch" in scalars:
+            # The time the digital filter's forecast starts at, which its physics steps are numbered from.
+            driver_header["dfi_physics_epoch"] = float(scalars["_dfi_physics_epoch"])
         # Key-for-key what restart.write_restart's driver header carries
         # (gpuwm/io/restart.py, "carriers"/"surface_radiation_policy"):
         # the carrier contract is the provenance a checkpoint's arrays
@@ -460,6 +479,9 @@ def driver_restart_header(scalars: Mapping[str, Any]) -> dict | None:
         if "surface_radiation_policy" in scalars:
             driver_header["surface_radiation_policy"] = str(
                 scalars["surface_radiation_policy"])
+        if "multirate_pbl" in scalars:
+            # gpuwm.core.longstep_checkpoint's own record, for either reader.
+            driver_header["longstep"] = {"mr_pbl": dict(scalars["multirate_pbl"])}
     if driver_header is not None and "fire_header" in scalars:
         driver_header.update(scalars["fire_header"])
     return driver_header
@@ -486,14 +508,18 @@ def store_restart_header(arrays: Mapping[str, np.ndarray],
             "with domain_physics_setup(tile_state, domain_cfg, "
             "latitude=..., longitude=...) so the header binds the DOMAIN's "
             "radiation grid rather than a tile's")
+    config_echo = _restart.configuration_echo(cfg)
     header = {
         "format_version": _restart.RESTART_FORMAT_VERSION,
         "case": cfg.case,
         "created": datetime.now(timezone.utc).isoformat(),
         "producer": _restart.producer_identity(),
+        _restart.WRITTEN_MODE_HEADER_KEY: _restart.written_mode_note(
+            _restart.STREAMED_WRITTEN_MODE, cfg),
         "elapsed_seconds": _restart._admissible_elapsed_seconds(
             scalars["elapsed_seconds"], "streamed restart write"),
-        "config": _restart.configuration_echo(cfg),
+        "config": config_echo,
+        **_restart.restart_continuation.header_defaults(cfg, config_echo),
         "setup_fingerprint": setup.setup_fingerprint,
         "physics_setup": physics_setup,
         "physics_setup_fingerprint": _restart._json_sha256(physics_setup),
@@ -620,7 +646,7 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
     version = header.get("format_version")
     _restart.require_readable_format_version(version, path)
     _restart._require_current_algorithm_identities(header, cfg, path)
-    _restart._require_config_match(header["config"], cfg, path)
+    _restart._require_config_match(header["config"], cfg, path, header=header)
 
     live_lbc_clock = setup.lbc_clock_identity(cfg)
     if live_lbc_clock is not None:
@@ -667,7 +693,10 @@ def read_store_restart(path, store, setup: DomainSetup, cfg, *,
             f"(missing {sorted(set(manifest) - set(stored))}, extra "
             f"{sorted(set(stored) - set(manifest))})")
 
+    from gpuwm.fddaobs.earlier import laid_as_now
     from tilestream import physics_inventory as _physinv
+
+    laid_as_now(stored, (cfg.nz, cfg.ny, cfg.nx))
 
     whole_store = _store_arrays(store)
     # Compared against the CHECKPOINTED subset for the same reason the

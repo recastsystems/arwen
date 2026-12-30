@@ -49,8 +49,8 @@ def era5_cloud(snapshot, choice):
         if not held:
             _say(("era5-none",),
                  "this ERA5 file holds no cloud water, cloud ice, rain or snow: the run starts with a clear sky and its "
-                 "edges carry water vapour only. A file fetched again has them (`gpuwm fetch --source era5`, with "
-                 "--force where the file is there already)")
+                 "edges carry water vapour only. A file fetched again has them (`gpuwm fetch --source era5`, into "
+                 "a new folder)")
         elif len(held) < len(ERA5_CLOUD):
             lacks = " and ".join(_WORDS[name] for name in ERA5_CLOUD if name not in held)
             _say(("era5-some", held), f"this ERA5 file holds no {lacks}: they start at zero"
@@ -292,12 +292,12 @@ def merged_column_cloud(parts):
             "mean_vapour_added_g_m2": mean(lambda part: part["mean_vapour_added_g_m2"])}
 
 
-def place_column_cloud(fields, *, temperature, pressure, qv, dry_mass, coord, xp=np, halo=0):
+def place_column_cloud(fields, *, temperature, pressure, qv, dry_mass, coord, xp=np, halo=0, at_once=None):
     """The column amounts in ``fields`` as masses by layer; (masses, vapour, receipt) or None when there is nothing.
 
     ``temperature``, ``pressure`` and ``qv`` are a start's or an edge frame's own columns.  ``xp`` is the array library
-    the work runs in; what is returned is where ``qv`` is.  The first ``halo`` rows belong to the row block before this
-    one: they are placed and left out of the receipt's sums.
+    the work runs in, ``at_once`` how many cells it takes; what is returned is where ``qv`` is.  The first ``halo`` rows
+    belong to the row block before this one: they are placed and left out of the receipt's sums.
     """
 
     apart, together = ("TQC", "TQI"), ("TQW", "TQV")
@@ -317,7 +317,7 @@ def place_column_cloud(fields, *, temperature, pressure, qv, dry_mass, coord, xp
     vapour, totals = qv.copy(), dict.fromkeys(("cells", "source", "start", "vapour"), 0.0)
     line = lambda values: xp.asarray(np.asarray(values, dtype=np.float64))[:, None, None]
     c1h, c2h, thick = line(coord.c1h), line(coord.c2h), -line(coord.dnw)
-    step = max(1, _CELLS_AT_ONCE // max(1, nz * nx))
+    step = max(1, (at_once or _CELLS_AT_ONCE) // max(1, nz * nx))
     for low in range(0, ny, step):
         rows = slice(low, min(low + step, ny))
         up = lambda values: xp.asarray(values[..., rows, :], dtype=xp.float64)

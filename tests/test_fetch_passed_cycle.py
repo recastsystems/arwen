@@ -239,3 +239,14 @@ def test_a_gem_cycle_past_the_door_is_refused_as_gone():
                               "dd.weather.gc.ca keeps only about the newest 696 h of "
                               "GEM-GDPS cycles and this one is 756 h old, with no archive "
                               "behind it, so it will not appear by waiting")
+
+
+def test_a_model_that_ended_is_not_waited_for():
+    """Breakage this prevents (3.1.0): NAM of after its last cycle "is not published through f003 yet"."""
+    source, asked = "nam", []
+    refusal = fetch.cycle_publication_refusal(source, datetime(2026, 11, 20, 0), 3, now=datetime(2026, 11, 20, 6),
+                                              probe=lambda url: asked.append(url))
+    assert refusal.startswith(f"{source.upper()} cycle 2026-11-20T00Z does not exist and will not appear by waiting: ")
+    assert refusal.endswith("NAM is retired, so nothing newer exists.") and "yet" not in refusal and not asked
+    last = datetime(2026, 11, 3, 6)
+    assert fetch.cycle_publication_refusal(source, last, 3, now=datetime(2026, 11, 20, 6), probe=lambda url: True) is None

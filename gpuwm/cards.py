@@ -64,6 +64,126 @@ def installed_cards() -> tuple[Card, ...]:
     return tuple(cards)
 
 
+class _Rates(ctypes.Structure):
+    _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
+
+
+def in_use(bus_id: str) -> tuple[int, int | None] | None:
+    """Bytes every program together holds on the card at this PCI address, and how busy it is in per cent.
+
+    A matter of milliseconds and without a CUDA context.  None where the driver's library does not answer, and for a
+    card split into instances (MIG): there these numbers count the neighbours' instances too.
+    """
+    try:
+        nvml = _library()
+        if nvml.nvmlInit_v2():
+            return None
+    except (OSError, AttributeError):
+        return None
+    try:
+        device, memory, rates = ctypes.c_void_p(), _Memory(), _Rates()
+        split, pending = ctypes.c_uint(), ctypes.c_uint()
+        if (nvml.nvmlDeviceGetHandleByPciBusId_v2(str(bus_id).encode("ascii"), ctypes.byref(device))
+                or nvml.nvmlDeviceGetMemoryInfo(device, ctypes.byref(memory))):
+            return None
+        if not nvml.nvmlDeviceGetMigMode(device, ctypes.byref(split), ctypes.byref(pending)) and split.value:
+            return None
+        busy = None if nvml.nvmlDeviceGetUtilizationRates(device, ctypes.byref(rates)) else int(rates.gpu)
+        return int(memory.used), busy
+    except (AttributeError, UnicodeEncodeError):
+        return None
+    finally:
+        nvml.nvmlShutdown()
+
+
+class _MemoryNow(ctypes.Structure):
+    _fields_ = [("version", ctypes.c_uint)] + [
+        (name, ctypes.c_ulonglong) for name in ("total", "reserved", "free", "used")]
+
+
+class _Pci(ctypes.Structure):
+    _fields_ = [("old_bus_id", ctypes.c_char * 16), ("domain", ctypes.c_uint), ("bus", ctypes.c_uint),
+                ("device", ctypes.c_uint), ("device_id", ctypes.c_uint), ("subsystem", ctypes.c_uint),
+                ("bus_id", ctypes.c_char * 32)]
+
+
+class Reading(NamedTuple):
+    bus_id: str
+    uuid: str
+    used_mib: int
+    total_mib: int
+    #: How busy the card is in per cent, or None where the driver does not say.
+    busy: int | None
+
+
+@functools.lru_cache(maxsize=1)
+def _held_open():
+    """The library, opened once and left open until the process ends, or None where no driver answers.
+
+    Opening it wakes every card of the machine: 0.13 to 1.2 s with eight cards, against 4 ms for the readings.
+    """
+    try:
+        nvml = _library()
+        return None if nvml.nvmlInit_v2() else nvml
+    except (OSError, AttributeError):
+        return None
+
+
+def readings() -> tuple[Reading, ...] | None:
+    """nvidia-smi's own numbers for every card, from the library it reads them in.
+
+    THE COST THIS REMOVES: each move of a following nest asked nvidia-smi four times what the card holds, a program
+    start each time, 20 to 130 ms on a quiet machine and up to 2.5 s beside programs that open and close cards.
+
+    nvidia-smi rounds up to whole MiB, and so does this.  None where the library cannot give the same number for every
+    card (a driver without the second memory call, a card split into instances, ROCm): then nvidia-smi is asked.
+    """
+    from gpuwm.gpu_smi import is_amd
+
+    if is_amd():
+        return None
+    nvml = _held_open()
+    if nvml is None:
+        return None
+    found = []
+    try:
+        count = ctypes.c_uint()
+        if nvml.nvmlDeviceGetCount_v2(ctypes.byref(count)):
+            return None
+        for index in range(count.value):
+            device, memory, pci, rates = ctypes.c_void_p(), _MemoryNow(), _Pci(), _Rates()
+            uuid, split, pending = ctypes.create_string_buffer(96), ctypes.c_uint(), ctypes.c_uint()
+            memory.version = ctypes.sizeof(_MemoryNow) | 2 << 24
+            if (nvml.nvmlDeviceGetHandleByIndex_v2(ctypes.c_uint(index), ctypes.byref(device))
+                    or nvml.nvmlDeviceGetMemoryInfo_v2(device, ctypes.byref(memory))
+                    or nvml.nvmlDeviceGetPciInfo_v3(device, ctypes.byref(pci))
+                    or nvml.nvmlDeviceGetUUID(device, uuid, ctypes.c_uint(len(uuid)))
+                    or memory.total % (1 << 20)
+                    or not nvml.nvmlDeviceGetMigMode(device, ctypes.byref(split), ctypes.byref(pending)) and split.value):
+                return None
+            silent = nvml.nvmlDeviceGetUtilizationRates(device, ctypes.byref(rates))
+            found.append(Reading(pci.bus_id.decode("ascii"), uuid.value.decode("ascii"), -(-memory.used // (1 << 20)),
+                                 memory.total >> 20, None if silent else int(rates.gpu)))
+    except (AttributeError, UnicodeDecodeError):
+        return None
+    return tuple(found) or None
+
+
+def _short(bus_id) -> str:
+    return str(bus_id).strip().lower().lstrip("0")
+
+
+def reading_of(card: str | None) -> Reading | None:
+    """:func:`readings` of the card with this uuid or PCI address; with None of the first card, as nvidia-smi lists them."""
+    listed = readings()
+    if not listed:
+        return None
+    if card is None:
+        return listed[0]
+    named = [one for one in listed if card == one.uuid or _short(card) == _short(one.bus_id)]
+    return named[0] if len(named) == 1 else None
+
+
 def driver_version() -> str | None:
     """The NVIDIA driver's version (``580.95.05``), or None when no driver answers."""
     try:

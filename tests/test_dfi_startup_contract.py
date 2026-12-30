@@ -83,7 +83,7 @@ def test_phase_phy_init_retains_surface_diagnostics_but_resets_held_tendencies(m
         return fresh
     monkeypatch.setattr('gpuwm.core.physics.initialize_physics',initialize)
     factory=DfiPhysicsInitialization.__new__(DfiPhysicsInitialization)
-    factory.state=state;factory.driver=state.physics
+    factory.state=state;factory.driver=state.physics;factory.sea=None
     factory.inputs={};factory.radii={};factory.restore_base=lambda cfg:None
     assert factory.reinitialize(object(),epoch=0) is fresh
     for name in names:
@@ -131,6 +131,27 @@ def test_dfi_memory_is_absent_off_and_scales_with_actual_fields():
     assert history['history_snapshots_bound'][0]>0
 
 
+def test_the_suns_positions_of_a_pass_are_staged_and_priced_for_a_captured_pass_only(monkeypatch):
+    """THE BREAKAGE: a pass that runs as it goes reads none of them, and they were staged and priced for each step: a
+    filter over two hours with a nest was refused on a card of 16 GB."""
+    from types import SimpleNamespace
+    from gpuwm.core import dfi_graph,dfi_initialization,dfi_memory
+    from gpuwm.experiment import experiment_from_run_config
+    cfg=RunConfig(nx=12,ny=12,nz=8,dx=3000,dy=3000,ztop=15000,dt=15,run_seconds=3600)
+    active=experiment_from_run_config(cfg,datetime(2026,10,16,9)).root
+    active=SimpleNamespace(run=replace(cfg,dfi_opt=1,dfi_fwdstop_seconds=600,ra_lw_physics=4,ra_sw_physics=4),
+                           history_interval_s=active.history_interval_s)
+    staged=[]
+    scheme=SimpleNamespace(prepare_graph_times=lambda cfg,times,**more:staged.append((times,more)))
+    state=SimpleNamespace(physics=SimpleNamespace(radiation_callable=scheme),p_top=5000.)
+    interval=SimpleNamespace(times=lambda:(0.,15.))
+    for wanted in ('','1'):
+        monkeypatch.setenv(dfi_graph.CAPTURE_ENV,wanted)
+        dfi_initialization._stage_radiation_times(state,active.run,interval,model_levels=8)
+        assert ('calendar_bound' in dfi_memory.startup_shapes(active))==bool(wanted)==bool(staged)
+    assert staged==[((0.,15.),{'model_levels':8,'p_top':5000.})]
+
+
 def test_dfl_initial_reflectivity_uses_filtered_forecast_start():
     from types import SimpleNamespace
     from gpuwm.core.refl import domain_start_ticks_of,refl_10cm_stash_is_due
@@ -164,3 +185,35 @@ def test_prepared_start_uploads_noah_constants_without_a_model_step(monkeypatch)
     _prepare_model_graph(SimpleNamespace(physics=None),
                          SimpleNamespace(mp_physics=0, sf_surface_physics=0))
     assert calls == [('microphysics', 0)]
+
+
+def _short_run(**settings):
+    return RunConfig(**{**dict(nx=8, ny=8, nz=8, dx=4000., dy=4000., ztop=20000., run_seconds=3600.), **settings})
+
+
+@pytest.mark.parametrize("dt, lengths, named", [
+    (24., dict(dfi_opt=1, dfi_fwdstop_seconds=600), ("begin at 300 s", "= 576, or dfi_fwdstop_seconds = 624")),
+    (24., dict(dfi_opt=1, dfi_fwdstop_seconds=605), ("take 605 s", "= 576, or dfi_fwdstop_seconds = 624")),
+    (24., dict(dfi_opt=2, dfi_bckstop_seconds=-600, dfi_fwdstop_seconds=610),
+     ("take 1210 s", "dfi_bckstop_seconds = -600 with dfi_fwdstop_seconds = 600, or", "= -600 with dfi_fwdstop_seconds = 624")),
+    (24., dict(dfi_opt=3, dfi_bckstop_seconds=-610, dfi_fwdstop_seconds=600),
+     ("dfi_bckstop_seconds = -600 with dfi_fwdstop_seconds = 588", "dfi_bckstop_seconds = -624 with dfi_fwdstop_seconds = 600"))])
+def test_lengths_of_the_filter_that_do_not_fit_are_refused_with_the_nearest_that_do(dt, lengths, named):
+    """Red before for dfi_opt = 1: prepared, filtered, and then "model does not start at a PERIOD_BEGIN tick"."""
+    import re
+    cfg = _short_run(dt=dt, **lengths)
+    with pytest.raises(ValueError) as refused:
+        validate_dfi_controls(cfg)
+    said = str(refused.value)
+    assert all(part in said for part in named), said
+    for back, ahead in re.findall(r"(?:dfi_bckstop_seconds = (-\d+) with )?dfi_fwdstop_seconds = (\d+)", said):
+        validate_dfi_controls(replace(cfg, dfi_fwdstop_seconds=int(ahead), dfi_bckstop_seconds=int(back or 0)))
+
+
+@pytest.mark.parametrize("run", [dict(dt=24., dfi_opt=1, dfi_fwdstop_seconds=720), dict(dt=15., dfi_opt=1, dfi_fwdstop_seconds=450),
+    dict(dt=24., dfi_opt=3, dfi_bckstop_seconds=-744, dfi_fwdstop_seconds=372),
+    dict(dt=24., dfi_opt=1, dfi_fwdstop_seconds=600, use_adaptive_time_step=True),
+    dict(dt=120 / 7, time_step_dfi=15, dfi_opt=1, dfi_fwdstop_seconds=720),
+    dict(dt=24., dfi_opt=1, dfi_fwdstop_seconds=600, nested=True)])
+def test_lengths_of_the_filter_that_run_are_taken(run):
+    validate_dfi_controls(_short_run(**run))

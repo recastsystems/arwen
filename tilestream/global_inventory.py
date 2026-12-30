@@ -12,10 +12,9 @@ def global_keys(keys):
     found.update(key for key in keys if key == 'fire/lfn_time')
     # The SCM surface forcing controls (HFX_FORCE and its siblings,
     # gpuwm.core.physics_inventory.SCM_SURFACE_FORCING_FIELDS) are 0-d
-    # domain scalars with no admitted producer, held at their initialized
-    # or restored words: no horizontal window to sweep
-    # (tilestream.gather.classify refuses shape ()), so the domain owns
-    # them as it owns LFN_TIME.
+    # domain scalars that every surface call moves on: no horizontal window
+    # to sweep (tilestream.gather.classify refuses shape ()), so the domain
+    # owns them, and tilestream.domain_words starts every window with them.
     from gpuwm.core.physics_inventory import SCM_SURFACE_FORCING_FIELDS
     scm = {'fields/' + name for name in SCM_SURFACE_FORCING_FIELDS}
     found.update(key for key in keys if key in scm)
@@ -33,6 +32,17 @@ def global_keys(keys):
     # (2,) as a spatial tile carrier refuses the streamed forecast before
     # its first step (it has no horizontal extent).
     found.update(key for key in keys if key in ('scratch/prec_acc_epoch','scratch/bucket_epoch','scratch/tendency_epoch','scratch/noahmp_output_epoch'))
+    # Clocks and error marks of one domain (tilestream.domain_words): every
+    # window starts with the domain's word.
+    from tilestream.domain_words import KEYS
+    found.update(key for key in keys if key in KEYS)
+    # What each turbine makes: one row a turbine for the domain, kept by the farm (gpuwm.core.wind_windows).
+    found.update(key for key in keys if key in ('fields/wind_mav_hub', 'fields/wind_mav_turbine_power'))
+    # The points of traj_opt = 1 and how many there are (gpuwm.core.trajectory.PointWindows).
+    found.update(key for key in keys if key in ('state/traj_coordinates', 'state/traj_status'))
+    # The reports of observation nudging and its clock (tilestream.observation_windows).
+    from gpuwm.fddaobs.forecast import KEYS as REPORTS
+    found.update(key for key in keys if key in REPORTS)
     ledger = {key for key in keys if key.startswith('state/chemdiag_ledger_')}
     if ledger - set(GLOBAL_KEYS):
         raise ValueError('unknown chemistry ledger carrier would bypass tile transport')

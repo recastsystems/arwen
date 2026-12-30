@@ -32,7 +32,7 @@ for n in [12,24,42,60]:
    name=f'n{n}-a{arm}'
    table=GFDLTables(cp.asarray(iz['sigma_full'][:n+1]),cp.asarray(iz['sigma_half'][:n]),1000.,co2tf=arm,transmission=iz['transmission'],start_time=datetime(2001,3,21,12))
    f=cp.asarray(z['floats']);ints=cp.asarray(z['integers']);work=cp.empty((8,_LAYOUT['scratch_bytes']),cp.uint8)
-   get_kernel('gfdleta_column','gd_radiation_columns')((1,),(32,),(table.words,f,ints,work,np.int32(8)))
+   get_kernel('gfdleta_column','gd_radiation_columns_pooled')((1,),(32,),(table.words,f,ints,work,np.int32(8),np.int32(8),np.int32(1),np.int32(1)))
    actual=cp.asnumpy(f).view(np.uint32)
    for folder,values in [(got,actual[z['columns'],z['indices']]),(ref,z['reference'])]:
     with (folder/f'{name}-fields.csv').open('w',newline='') as stream:

@@ -56,6 +56,10 @@ def rain_snow(axis: int):
         module.get_function(kernel)(((threads + 63) // 64,), (64,), args)
         cp.cuda.get_current_stream().synchronize()
 
+    cells, at_once = 9 * axis, 128
+    kept = _kept_rain_snow(digest, (12, 1369, cells))
+    if kept is not None:
+        return _rain_snow_records(cp.asarray(kept), axis)
     size = cp.zeros(1, cp.int64)
     run("tt_constant_bytes", 1, size)
     constants = cp.zeros(int(size[0]), cp.uint8)
@@ -63,18 +67,66 @@ def rain_snow(axis: int):
     rain, snow = cp.empty(100 * 1369, cp.float64), cp.empty(100 * 9 * axis, cp.float64)
     run("tt_rain_bins", 1369, constants, rain)
     run("tt_snow_bins", 9 * axis, constants, snow)
-    cells, at_once = 9 * axis, 128
     table = cp.empty((12, 1369, cells), cp.float64)
     out = cp.empty(12 * cells * at_once, cp.float64)
     for first in range(0, 1369, at_once):
         count = min(at_once, 1369 - first)
         run("tt_rain_snow", cells * count, constants, snow, rain, np.int64(first), np.int64(count), out)
         table[:, first:first + count] = out[:12 * cells * count].reshape(12, count, cells)
-    import hashlib
-    made = hashlib.sha256(table.get()).hexdigest()
+    from gpuwm.io import npfiles
+    host = table.get()
+    made = npfiles.sha256(host)
     if made != digest:
         raise RuntimeError(f"the rain-snow table this card made is not the known one ({made}, expected {digest})")
+    _keep_rain_snow(digest, host)
+    return _rain_snow_records(table, axis)
+
+
+def _rain_snow_records(table, axis: int):
     return tuple(record.ravel().reshape((axis, 9, 37, 37), order="F") for record in table)
+
+
+def _rain_snow_file(digest: str) -> Path:
+    """In the kernel store and not in a table folder: gpuwm makes it on any card and nobody has to bring it."""
+    from gpuwm.kernel_warm_pack import cache_root
+    return cache_root() / "tables" / f"rain-snow-{digest}.f64"
+
+
+#: Digest -> the reading of its file under way (gpuwm.io.files_ahead).
+_KEPT_AHEAD: dict = {}
+
+
+def begin_kept_rain_snow(axis: int) -> None:
+    """Start reading the kept table of this snow axis beside the caller, for the first :func:`rain_snow`."""
+    digest = SNOW_MOMENT_SETS[axis][1]
+    path = _rain_snow_file(digest)
+    if digest not in _KEPT_AHEAD and path.is_file():
+        from gpuwm.io import files_ahead
+        _KEPT_AHEAD[digest] = files_ahead.begin([path], keep=True, threads=1)
+
+
+def _kept_rain_snow(digest: str, shape):
+    """The table an earlier start made, or None.
+
+    The card took 0.35 s at every start to make the same 33 to 44 MB again.  They are taken from the store only when
+    their SHA-256 is the pinned one; anything else is made anew."""
+    from gpuwm.io import files_ahead
+    begun = _KEPT_AHEAD.pop(digest, None)
+    try:
+        held = (files_ahead.begin([_rain_snow_file(digest)], keep=True) if begun is None else begun)[0]
+    except OSError:
+        return None
+    if held.size != 8 * shape[0] * shape[1] * shape[2] or held.sha256 != digest:
+        return None
+    return np.frombuffer(held.data, dtype="<f8").reshape(shape)
+
+
+def _keep_rain_snow(digest: str, host) -> None:
+    from gpuwm.compiler_metadata import _atomic
+    try:
+        _atomic(_rain_snow_file(digest), memoryview(np.ascontiguousarray(host)).cast("B"))
+    except OSError:
+        pass  # a store that cannot be written costs the next start 0.35 s
 
 
 def source() -> str:

@@ -137,7 +137,7 @@ def test_compatible_shared_reader_is_announced(folders, monkeypatch, capsys):
     reader.write_bytes(bridges.BRIDGE_ABI_MARKERS[READER])
     abi = (netcdf_bridge.INVENTORY_SCHEMA + " " + netcdf_bridge.DUMP_SCHEMA).encode()
     reply = Mock(stdout=abi + b" " + reader.read_bytes() + b" stored_words_record_v1 "
-                 b"stored_words_v1 dump_window_v1 dump_sample_window_v1 dump_sample_window_masked_v1")
+                 b"stored_words_v1 dump_window_v1 dump_window_layer_v1 dump_sample_window_v1 dump_sample_window_masked_v1")
     monkeypatch.setattr(netcdf_bridge.subprocess, "run", Mock(return_value=reply))
     assert _start() == 17
     assert str(reader) in capsys.readouterr().err

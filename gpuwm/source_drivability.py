@@ -11,6 +11,77 @@ def local_input_requested(hints) -> bool:
                 (hints.get("source_root") and fetch_routes.source_root_layout(str(source)) is not None))
 
 
+def _recorded_source_forcing_interval(raw: dict) -> float | None:
+    """The boundary cadence a config with no staged case still states.
+
+    An emitted ``[fetch]`` table carries ``cadence`` only for the
+    producers whose fetch takes the flag.  Every other one -- the ones
+    retrieved as a whole window in a single call -- gets a table that
+    names the producer and no cadence at all, and this read answered
+    ``None`` for it.  The callers then priced the file at
+    :data:`gpuwm.core.preflight.DEFAULT_FORCING_INTERVAL_SECONDS`, 21,600 s, while the
+    ``namelist.wps`` emitted BESIDE that very file says
+    ``interval_seconds = 3600``.
+
+    MEASURED, at a declared 16 GiB card on the 12/3 km ladder: the
+    wizard sized the ladder at the producer's own 3,600 s and printed
+    ``peak envelope 13.74 GiB``, and the memory check it then ran on its
+    own output priced the same file at 21,600 s and printed ``forecast
+    needs 13.69 GiB``.  One command, one file, two prices, and the lower
+    of the two was the one that described a run that is not going to
+    happen: the boundaries this file will be prepared with are hourly,
+    which is the number its own namelist carries.
+
+    The cadence is the PRODUCER's published fact, so it is read from the
+    registry row rather than from a second table here, and a newly
+    registered producer reaches this answer without an edit.  A row that
+    declares no cadence, and a table naming nothing registered, still
+    answer ``None``: a guessed cadence would ask the preparation for
+    valid times the producer never published, which is the breakage
+    :func:`gpuwm.source_adapters.source_forcing_interval_seconds`
+    refuses outright.
+    """
+    from gpuwm.source_adapters import (default_edge_interval_seconds,
+                                       source_forcing_interval_seconds)
+
+    fetch = raw.get("fetch")
+    if not isinstance(fetch, dict):
+        return None
+    recorded = fetch.get("source")
+    if not isinstance(recorded, str):
+        return None
+    try:
+        source_forcing_interval_seconds(recorded)
+        # The spacing this table's own fetch takes when it names none.
+        return default_edge_interval_seconds(
+            recorded, start_hour=fetch.get("forecast_start_hour") or 0,
+            hours=fetch.get("hours"), product=fetch.get("era5_product"),
+            cycle=fetch.get("cycle"), transport=fetch.get("transport"))
+    except (TypeError, ValueError):
+        return None
+
+
+def recorded_forcing_interval_seconds(raw: dict) -> float | None:
+    """The boundary cadence a configuration with no staged case states,
+    for every surface that prices one: a declared ``[fetch] cadence`` in
+    hours, else the recorded producer's published cadence
+    (:func:`_recorded_source_forcing_interval`), else ``None``.
+
+    ONE read for ``gpuwm check``, ``gpuwm go`` and ``run-plan
+    --estimate``.  The plan review used to read only the declared
+    cadence and price a producer with none at
+    :data:`gpuwm.core.preflight.DEFAULT_FORCING_INTERVAL_SECONDS`, while the check priced the
+    same file at the producer's own cadence -- the same one-file-two-prices
+    defect :func:`_recorded_source_forcing_interval` closed on the check,
+    left open on the document a front end renders.
+    """
+
+    cadence = (raw.get("fetch") or {}).get("cadence")
+    if cadence is not None:
+        return float(cadence) * 3600.0
+    return _recorded_source_forcing_interval(raw)
+
+
 def drivability_for(source: object) -> dict[str, Any]:
     """The drivability verdict for a configuration's own spelling.
 

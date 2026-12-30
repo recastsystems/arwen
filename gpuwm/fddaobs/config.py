@@ -62,3 +62,11 @@ def validate(c):
     validate_settings(c)
     if c.obs_nudge_opt and c.map_proj not in (1, 2, 3):
         raise ValueError("observation FDDA requires a regional WRF Lambert, polar or Mercator grid")
+
+
+def whole_row_reason(cfg):
+    """Why the observation nudging of ``cfg`` cannot be cut into parts, or None."""
+    if getattr(cfg,'obs_nudge_opt',0) and cfg.obs_scl_neg_qv_innov and cfg.obs_nudge_mois:
+        return ('sets obs_scl_neg_qv_innov = 1 with obs_nudge_mois = 1, where WRF hands the moisture error of a '
+                'surface report on from column to column along the whole row')
+    return None

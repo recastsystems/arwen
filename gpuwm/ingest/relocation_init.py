@@ -70,7 +70,7 @@ the resume path as well as the live one.  See
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -117,11 +117,13 @@ def surface_continuation_fields(cfg, *, interpolate=False):
     Domain counters NDAY/NYEAR travel separately, without interpolation.
     """
     names = list(LAND_SURFACE_CONTINUATION_FIELDS)
+    if getattr(cfg, "ruc_hail_melt", False) and int(cfg.sf_surface_physics) == 3:
+        names.append("ruc_hail_pack")
     if getattr(cfg, "sst_update", 0):
-        names += ["sst", "xicem", "tmn", "xland", "ivgtyp", "isltyp",
-                  "vegfra", "albedo", "albbck", "emiss", "embck"] if not interpolate else ["xicem", "tmn", "vegfra"]
+        # A newborn nest has its own grid's soil temperature and vegetation, and its ice class from its ice; what ice
+        # changed of the ground a nest keeps goes with the columns (gpuwm.ingest.moved_ground.SEA_ICE_GROUND).
         if not interpolate:
-            names += ["xice_save", "tsk_save"]
+            names += ["sst", "xicem", "xice_save", "tsk_save"]
     if getattr(cfg, "sst_skin", 0):
         names += ["sstsk"]
         if not interpolate:
@@ -192,9 +194,12 @@ def overlap_statics_mismatches(old_fields, new_fields, plan,
     (``within_one_ulp``), never silent, mirroring the sixteen_pt
     clamp's bounded-margin-with-counted-advisory posture.
     """
+    from gpuwm.ingest.host_arrays import windows_differ
+
     fields: dict[str, int] = {}
     within: dict[str, int] = {}
     compared_cells = 0
+    pairs, compared = [], []
     for name in names:
         old = old_fields.get(name)
         new = new_fields.get(name)
@@ -209,23 +214,17 @@ def overlap_statics_mismatches(old_fields, new_fields, plan,
         if window is None:
             continue
         (dst_j, src_j), (dst_i, src_i) = window
-        actual = np.ascontiguousarray(new[..., dst_j, dst_i])
-        expected = np.ascontiguousarray(old[..., src_j, src_i])
-        if actual.dtype.kind == "f":
-            unequal = actual != expected
-            # One-ULP adjacency, exactly: stepping the smaller value
-            # toward the larger reaches it.  NaN fails every compare and
-            # therefore lands in the refusing count, deliberately.
-            adjacent = unequal & (np.nextafter(actual, expected)
-                                  == expected)
-            beyond = int(np.count_nonzero(unequal & ~adjacent))
-            fields[name] = beyond
-            ulp_count = int(np.count_nonzero(adjacent))
-            if ulp_count:
-                within[name] = ulp_count
-        else:
-            fields[name] = int(np.count_nonzero(actual != expected))
-        compared_cells += int(actual.size)
+        fields[name] = 0
+        compared.append(name)
+        pairs.append((new, old, (dst_j, dst_i), (src_j, src_i)))
+        compared_cells += (int(np.prod(old.shape[:-2], dtype=np.int64))
+                           * (dst_j.stop - dst_j.start) * (dst_i.stop - dst_i.start))
+    # One call of the library for the whole set.  A NaN is no neighbour of
+    # anything and lands in the refusing count, deliberately.
+    for name, (beyond, adjacent) in zip(compared, windows_differ(pairs)):
+        fields[name] = beyond
+        if adjacent:
+            within[name] = adjacent
     return {
         "fields": fields,
         "compared_cells": int(compared_cells),
@@ -257,6 +256,8 @@ class DonorFillPlan:
 
     donor_flat: np.ndarray
     counts: dict[str, int]
+    #: ``donor_flat`` on each card that has filled a field from it.
+    _uploaded: dict = field(default_factory=dict, compare=False, repr=False)
 
     def apply(self, values: np.ndarray) -> np.ndarray:
         """Fill one field's strip cells from their donors (trailing y, x)."""
@@ -270,82 +271,41 @@ class DonorFillPlan:
                 f"donor fill built for (ny, nx) = {(ny, nx)}, got a field "
                 f"with trailing shape {values.shape[-2:]}")
         flat = values.reshape(values.shape[:-2] + (ny * nx,))
-        donors = xp.asarray(self.donor_flat.ravel())
-        return flat[..., donors].reshape(values.shape)
-
-
-def _nearest_donor(target_yx: np.ndarray, donor_yx: np.ndarray, *,
-                   device: bool = False) -> np.ndarray:
-    """Exact nearest donor per target (first index breaks ties)."""
-    if device and len(target_yx):
-        import cupy as cp
-        from gpuwm.core.kernels import get_kernel
-
-        kernel = get_kernel("nest", "relocation_nearest_donor")
-        picked = cp.empty(len(target_yx), dtype=cp.int64)
-        kernel((len(target_yx),), (128,), (
-            cp.asarray(target_yx, dtype=cp.int64),
-            cp.asarray(donor_yx, dtype=cp.int64), picked,
-            np.int32(len(donor_yx))))
-        return picked.get()
-    out = np.empty(target_yx.shape[0], dtype=np.int64)
-    chunk = max(1, int(4e6) // max(1, donor_yx.shape[0]))
-    for start in range(0, target_yx.shape[0], chunk):
-        stop = min(start + chunk, target_yx.shape[0])
-        block = target_yx[start:stop]
-        d2 = ((block[:, None, 0] - donor_yx[None, :, 0]) ** 2
-              + (block[:, None, 1] - donor_yx[None, :, 1]) ** 2)
-        out[start:stop] = np.argmin(d2, axis=1)
-    return out
+        if xp is np:
+            from gpuwm.ingest.host_arrays import take_columns
+            return take_columns(flat, self.donor_flat.reshape(-1)).reshape(values.shape)
+        card = xp.cuda.runtime.getDevice()
+        if card not in self._uploaded:
+            self._uploaded[card] = xp.asarray(self.donor_flat.reshape(-1))
+        return flat[..., self._uploaded[card]].reshape(values.shape)
 
 
 def donor_fill_plan(*, overlap_mask: np.ndarray,
-                    landmask: np.ndarray, device: bool = False) -> DonorFillPlan:
+                    landmask: np.ndarray) -> DonorFillPlan:
     """Build the strip's donor assignment from the overlap and landmask."""
-    overlap_mask = np.asarray(overlap_mask, dtype=bool)
-    land = np.asarray(landmask) >= 0.5
-    if overlap_mask.shape != land.shape:
-        raise ValueError(
-            f"overlap mask {overlap_mask.shape} and landmask "
-            f"{land.shape} disagree")
-    ny, nx = overlap_mask.shape
-    if not overlap_mask.any():
+    from gpuwm.ingest.field_formula import compute, count, flags
+    from gpuwm.ingest.host_arrays import carry_donors, flagged
+
+    overlap_mask, land = flags(overlap_mask), compute("land >= 0.5", land=np.asarray(landmask))
+    donor_flat = carry_donors(overlap_mask, land)
+    if donor_flat is None:
         raise RelocationRefusal(
             "donor fill requires a non-empty overlap: with no overlap "
             "there is no donor column to fill from.  A move that shares no "
             "cell is a new placement and takes its land state from the "
             "parent (gpuwm.ingest.relocation_continuation), so a caller "
             "that reaches here with an empty mask skipped that branch")
-    donor_flat = np.arange(ny * nx, dtype=np.int64).reshape(ny, nx)
     counts = {
-        "strip_cells": int(np.count_nonzero(~overlap_mask)),
-        "overlap_cells": int(np.count_nonzero(overlap_mask)),
+        "strip_cells": count("~overlap", overlap=overlap_mask),
+        "overlap_cells": flagged(overlap_mask),
         "land_donor_filled": 0,
         "water_donor_filled": 0,
         "class_fallback_filled": 0,
     }
-    yy, xx = np.mgrid[0:ny, 0:nx]
-    coords = np.stack([yy.ravel(), xx.ravel()], axis=1).astype(np.float64)
-    flat_overlap = overlap_mask.ravel()
-    flat_land = land.ravel()
-    unresolved = np.zeros(ny * nx, dtype=bool)
-    for is_land, label in ((True, "land_donor_filled"),
-                           (False, "water_donor_filled")):
-        targets = ~flat_overlap & (flat_land == is_land)
-        if not targets.any():
-            continue
-        donors = np.flatnonzero(flat_overlap & (flat_land == is_land))
-        if donors.size == 0:
-            unresolved |= targets
-            continue
-        picked = donors[_nearest_donor(coords[targets], coords[donors], device=device)]
-        donor_flat.ravel()[np.flatnonzero(targets)] = picked
-        counts[label] = int(np.count_nonzero(targets))
-    if unresolved.any():
-        donors = np.flatnonzero(flat_overlap)
-        picked = donors[_nearest_donor(coords[unresolved], coords[donors], device=device)]
-        donor_flat.ravel()[np.flatnonzero(unresolved)] = picked
-        counts["class_fallback_filled"] = int(np.count_nonzero(unresolved))
+    for surface, label in (("land", "land_donor_filled"), ("~land", "water_donor_filled")):
+        given = dict(overlap=overlap_mask, land=land)
+        filled = count(f"~overlap & {surface}", **given)
+        counts[label if count(f"overlap & {surface}", **given) else "class_fallback_filled"] += filled
     return DonorFillPlan(donor_flat=donor_flat, counts=counts)
 
 
@@ -365,7 +325,10 @@ def overlap_mask_for_plan(plan, shape) -> np.ndarray:
 
 def relocation_base_changed_cells(source_state, target_state, plan):
     """Count changed base bytes independently of the diagnostic backend."""
+    from gpuwm.core.card_compare import comparable, window_mismatches
+
     base_changed: dict[str, int] = {}
+    on_card: list[tuple[str, tuple]] = []
     for pert_name, base_name in _SPLIT_PAIRS:
         pert_target = getattr(target_state, pert_name, None)
         base_target = getattr(target_state, base_name, None)
@@ -377,10 +340,18 @@ def relocation_base_changed_cells(source_state, target_state, plan):
         if window is None:
             continue
         (dst_j, src_j), (dst_i, src_i) = window
+        if comparable(base_source, base_target):
+            base_changed[pert_name] = 0
+            on_card.append((pert_name, (base_source, base_target,
+                                        (src_j, src_i), (dst_j, dst_i))))
+            continue
         base_out = _host(base_source, np.float32)[..., src_j, src_i]
         base_in = _host(base_target, np.float32)[..., dst_j, dst_i]
         differs = base_out.view(np.uint32) != base_in.view(np.uint32)
         base_changed[pert_name] = int(np.count_nonzero(differs))
+    for (name, _pair), count in zip(on_card, window_mismatches(
+            pair for _name, pair in on_card)):
+        base_changed[name] = count
     return base_changed
 
 
@@ -479,8 +450,11 @@ def clamp_interpolation_undershoot(state) -> dict[str, int]:
 # The initializer factory
 # ---------------------------------------------------------------------------
 
-def _build_footprint_statics(grid, catalog, child_dc):
-    """The t=0 static build, verbatim inputs, on the supplied grid."""
+def _build_footprint_statics(grid, catalog, child_dc, *, run=None, case_date=None):
+    """The t=0 static build, verbatim inputs, on the supplied grid.
+
+    ``run`` and ``case_date`` as the start of a nest and a birth give them.
+    """
     from gpuwm.ingest.nest_init import _static_catalog
     from gpuwm.static.build import (build_static_for_domain,
                                     geog_selection_from_catalog)
@@ -502,8 +476,8 @@ def _build_footprint_statics(grid, catalog, child_dc):
         # would break the overlap equality against the t=0 footprint.
         fields, overlay_receipt = apply_highres_statics(
             fields, grid, config=highres, domain_id=child_dc.grid_id,
-            case_date=child_dc.start_time.date(),
-            landuse_attrs=landuse_attrs)
+            case_date=child_dc.start_time.date() if case_date is None else case_date,
+            landuse_attrs=landuse_attrs, run=run)
         # A block scoped by grid spacing leaves a coarser domain alone.
         highres_applied = overlay_receipt is not None
     return fields, selection, landuse_attrs, highres_applied
@@ -513,7 +487,7 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
                                 reference_grid, reference_i_parent_start,
                                 reference_j_parent_start,
                                 drift_tolerance_deg: float = 1.0e-8,
-                                statics_builder=None,
+                                statics_builder=None, ground=None,
                                 root_frame_shift=None):
     """Build the per-footprint rebuild seam for one real-data child.
 
@@ -536,7 +510,9 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
     instead -- a callable ``(grid, new_dc) -> fields`` (the sealed
     statics-corridor crop, :func:`gpuwm.static.corridor
     .corridor_footprint_statics_builder`) carrying ``static_provenance``
-    and ``source_label`` attributes for the receipt.  Everything after
+    and ``source_label`` attributes for the receipt.  With the catalog,
+    ``ground`` (:class:`gpuwm.static.run_corridor.CaseGround`) has the
+    ground of a nest over steep terrain.  Everything after
     the statics -- the SINT fill, the t=0 terrain adjustment, the
     re-derivation hook -- is one implementation, never forked per route.
     """
@@ -601,11 +577,23 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
                 f"{new_dc.j_parent_start}); the initializer's reference "
                 "grid does not belong to this tree")
 
+        # Everything the statics, the state and the history frames ask of
+        # this placement's grid, in one call; the writer lets it go.
+        grid.hold_arrays()
         started = time.perf_counter()
         if statics_builder is None:
-            static_fields, selection, landuse_attrs, highres_applied = \
-                _build_footprint_statics(grid, catalog, new_dc)
-            static_source = str(selection.root)
+            def build():
+                return _build_footprint_statics(grid, catalog, new_dc)
+
+            built = build() if ground is None else ground.footprint(new_dc, build)
+            if built is None:
+                from gpuwm.static.run_corridor import CASE_GROUND_STATICS
+                static_fields, highres_applied = ground.crop(new_dc), False
+                static_source = ground.label(int(new_dc.grid_id))
+                initialize.static_provenance = CASE_GROUND_STATICS
+            else:
+                static_fields, selection, landuse_attrs, highres_applied = built
+                static_source = str(selection.root)
         else:
             static_fields = statics_builder(grid, new_dc)
             static_source = str(getattr(
@@ -614,7 +602,17 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
                 statics_builder, "highres_applied", False))
         statics_seconds = time.perf_counter() - started
 
-        return SimpleNamespace(domain=new_dc, grid=grid, static_fields=static_fields,
+        def terrain():
+            """The ground the nest stands on there, blended into its parent's at the rim, before any of it is built."""
+            from gpuwm.core.nest_interp import blend_terrain
+            from gpuwm.ingest.nest_init import _host, _mass_registration, _reconstruction_sint
+            own = np.array(static_fields["HGT_M"], dtype=np.float64)
+            theirs = _reconstruction_sint(parent_node.state.ht, _mass_registration(new_dc, parent_node))
+            blend_terrain(np.asarray(_host(theirs), dtype=np.float64), own, spec_bdy_width=spec_width,
+                          blend_width=blend_width)
+            return own.astype(np.float32)
+
+        return SimpleNamespace(domain=new_dc, grid=grid, static_fields=static_fields, terrain=terrain, blended_terrain=None,
             static_source=static_source, highres_applied=highres_applied,
             statics_seconds=statics_seconds, shift_i=shift_i, shift_j=shift_j, drift=drift)
 
@@ -623,11 +621,13 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
                    column_mass_correction=False):
         from gpuwm.ingest.nest_init import (_adjust_and_rederive, _as_like,
                                             _blend_terrain_triple,
+                                            _blended_base_on_card,
                                             _capture_parent_blend_fields,
                                             _child_grid,
                                             _shared_vertical_coord,
                                             parent_only_init,
                                             seed_rk_time_t_copies)
+        from gpuwm.ingest import host_arrays
         from gpuwm.ingest.real import _make_real_base
 
         footprint = prepare_footprint(new_dc, parent_node) if footprint is None else footprint
@@ -666,6 +666,7 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
         initialized = parent_only_init(new_dc, parent_node, grid=grid,
                                        window=window,
                                        clamp_undershoot=window is None,
+                                       base_follows=True,
                                        **extra)
         sint_seconds = time.perf_counter() - sint_started
 
@@ -675,35 +676,57 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
         # the same ordering finalize_prepared_child establishes at t=0.
         adjust_started = time.perf_counter()
         state = initialized.state
+        # WRF counts a moved nest's steps on, so WDM's first-step CCN fill
+        # does not run again and the new strip keeps the parent's CCN
+        # (gpuwm.core.ccn_start).
+        state._ccn_from_parent = not column_mass_correction
         coord = _shared_vertical_coord(vertical, cfg.nz)
         save_mub = state.mub2d.copy()
-        fine = _make_real_base(
-            coord, np.asarray(static_fields["HGT_M"], dtype=np.float64),
-            float(vertical.p_top), float(cfg.base_temp),
-            int(cfg.hypsometric_opt))
-        state.ht[...] = _as_like(fine.terrain_z, state.ht)
-        state.mub2d[...] = _as_like(fine.mub, state.mub2d)
-        # Setter, not assignment: same reason as nest_spawn_init's
-        # own-grid arm -- the relocated child's EOS must read the float64
-        # base thickness of the geopotential it just moved onto.
-        state.set_base_geopotential(fine.phb)
-        ht_int, mub_int, phb_int = _capture_parent_blend_fields(
-            new_dc, parent_node, window=window,
-            device_windows=not isinstance(state.thp, np.ndarray))
-        ht_int = _as_like(ht_int, state.ht)
-        mub_int = _as_like(mub_int, state.mub2d)
-        phb_int = _as_like(phb_int, state.phb)
+        terrain = np.asarray(static_fields["HGT_M"], dtype=np.float64)
         blend_args = dict(spec_bdy_width=spec_width, blend_width=blend_width)
         if window is not None:
             blend_args.update(domain_shape=(cfg.ny, cfg.nx),
                               origin=(window[0].start, window[1].start))
-        # In float64 on the analytic fine base (_blend_terrain_triple), so
-        # the relocated child keeps the EOS correction its FP32 store drops
-        # exactly as the t=0 child does; outside both blend frames the
-        # triple is that fine base, the placement invariant the
-        # donor-alignment instrument reads.
-        blended = _blend_terrain_triple(
-            state, (ht_int, mub_int, phb_int), fine, **blend_args)
+        # On the card that holds the state in one launch, the same words; the
+        # host route below is that of a state in host memory (a tiled run),
+        # and of a column that is refused.
+        blended = None
+        base_at = getattr(statics_builder, "base_at", None)
+        if base_at is not None:
+            # The nest came with a wrfinput: its base is WRF's from the blended ground, as at its start.
+            if footprint.blended_terrain is None:
+                footprint.blended_terrain = footprint.terrain()
+            cut = (slice(None), slice(None)) if window is None else window
+            coord, base = base_at(footprint.blended_terrain[cut], grid, window)
+            state.mub2d[...] = _as_like(base.mub, state.mub2d)
+        else:
+            base = _blended_base_on_card(state, cfg, coord, float(vertical.p_top), terrain, **blend_args)
+        if base is None:
+            # Columns are independent, so every core gives one core's words.
+            # The default is one: 78 ms of a 210 x 165 x 49 nest's move and
+            # 344 ms of a 408 x 324 one's, with the card idle.
+            fine = _make_real_base(
+                coord, terrain, float(vertical.p_top), float(cfg.base_temp),
+                int(cfg.hypsometric_opt),
+                column_workers=host_arrays._threads(None, cfg.nz * terrain.size))
+            captures = tuple(_as_like(value, like) for value, like in zip(
+                _capture_parent_blend_fields(
+                    new_dc, parent_node, window=window,
+                    device_windows=not isinstance(state.thp, np.ndarray)),
+                (state.ht, state.mub2d, state.phb)))
+            state.ht[...] = _as_like(fine.terrain_z, state.ht)
+            state.mub2d[...] = _as_like(fine.mub, state.mub2d)
+            # Setter, not assignment: same reason as nest_spawn_init's
+            # own-grid arm -- the relocated child's EOS must read the float64
+            # base thickness of the geopotential it just moved onto.
+            state.set_base_geopotential(fine.phb)
+            # In float64 on the analytic fine base (_blend_terrain_triple), so
+            # the relocated child keeps the EOS correction its FP32 store drops
+            # exactly as the t=0 child does; outside both blend frames the
+            # triple is that fine base, the placement invariant the
+            # donor-alignment instrument reads.
+            blended = _blend_terrain_triple(state, captures, fine, **blend_args)
+            del captures, fine
         # A MOVE IS NOT AN INITIALIZATION.  WRF blends the same terrain
         # triple here that `med_nest_initial` does, and then stops:
         # `adjust_tempqv` is absent from `share/mediation_nest_move.F`
@@ -726,12 +749,12 @@ def real_relocation_initializer(*, catalog=None, vertical, child_config,
         # `initialize.new_placement` below, the nest-birth lineage
         # (adjust_tempqv + press_adj), as a spawned nest gets.
         _adjust_and_rederive(state, cfg, coord, save_mub,
-                             static_fields["HGT_M"], blended=blended,
+                             static_fields["HGT_M"], blended=blended, base=base,
                              column_mass_correction=bool(
                                  column_mass_correction))
         undershoot = clamp_interpolation_undershoot(state)
         seed_rk_time_t_copies(state, preserve_thermal=True)
-        del ht_int, mub_int, phb_int, save_mub, blended
+        del save_mub, blended, base
         adjust_seconds = time.perf_counter() - adjust_started
 
         receipt = {

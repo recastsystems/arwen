@@ -10,6 +10,8 @@ import re
 import sys
 import threading
 import urllib.request
+from gpuwm.config_authority import read_config_tables
+from gpuwm.fetch_guard import whole
 
 _DATA = Path(__file__).with_name('data')
 
@@ -37,8 +39,7 @@ def configuration(path):
     if path.suffix.lower() == '.json':
         data = json.loads(path.read_text(encoding='utf-8-sig'))
     else:
-        import tomllib
-        data = tomllib.loads(path.read_text(encoding='utf-8-sig')).get('hubwind', {})
+        data = read_config_tables(path).get('hubwind', {})
     if not isinstance(data, dict):
         raise ValueError('hubwind configuration must be an object/table')
     return data
@@ -133,6 +134,15 @@ def render(args):
         all_requested = bool(configuration(getattr(args, 'hubwind_config', None)))
     if not named and not all_requested:
         return None
+    # The light frames between the hours ([output] full_history_interval_s)
+    # leave the winds on levels out.  Handed over beside the whole frames,
+    # one of them ended the whole render, every other map included, with
+    # "missing native field"; hub-height maps are drawn from the others.
+    # A file that cannot be read stays in, so that it is refused by name.
+    held = [rendering._file_variables(Path(p)) for p in args.wrfout]
+    whole = [variables is not None and _HUB_FIELDS <= variables for variables in held]
+    carrying = [p for p, variables, own in zip(args.wrfout, held, whole)
+                if own or variables is None] if any(whole) else []
     if not named:
         # An implicit `all` takes hub-height maps only where they can be drawn:
         # on the Rust renderer, from inputs carrying the geopotential, terrain
@@ -147,8 +157,7 @@ def render(args):
         # law, with its --explain pointer.  They used to fall through to
         # "unreadable hubwind input", a refusal about a product the user
         # never asked for.
-        variables = rendering._file_variables(Path(args.wrfout[0]))
-        if variables is None or not _HUB_FIELDS <= variables:
+        if any(variables is None for variables in held) or not carrying:
             return None
     known = product_names()
     unknown = sorted(set(named) - known)
@@ -166,7 +175,11 @@ def render(args):
     rendering._claim_run_dir(args, args.wrfout)
     try:
         groups = {}
-        for path in args.wrfout:
+        inputs = carrying or args.wrfout
+        if len(inputs) < len(args.wrfout):
+            print(f"render: note: hub-height maps are drawn from {len(inputs)} of "
+                  f"{len(args.wrfout)} frames; the others hold no winds on levels")
+        for path in inputs:
             match = re.search(r'wrfout_(d\d+)', Path(path).name)
             groups.setdefault(match.group(1) if match else 'd01', []).append(path)
         # Hub-height statistics accumulate on one stationary grid (the Rust
@@ -233,6 +246,7 @@ def _fetch(args):
     with urllib.request.urlopen(url, timeout=60) as response, temporary.open('wb') as stream:
         while block := response.read(65536):
             stream.write(block)
+        whole(response)
     temporary.replace(target)
     target.with_suffix('.acquisition.json').write_text(json.dumps({
         'schema': 'gpuwm.hubwind-acquisition.v1', 'network': row,

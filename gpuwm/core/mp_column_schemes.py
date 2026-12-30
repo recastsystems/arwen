@@ -71,8 +71,9 @@ class ColumnScheme:
     #: The algorithm identity a restart binds (checkpoint_identity).
     restart_identity: str
     #: ``(minimum, maximum)`` levels: the kernel reads the second level's
-    #: density, and the reflectivity unit's REFL_KMAX ceiling is 256.
-    vertical_level_bounds: tuple[int, int] = (2, 256)
+    #: density. The reflectivity unit compiles REFL_KMAX for the column, so
+    #: the maximum is the deepest column the acoustic core admits.
+    vertical_level_bounds: tuple[int, int] = (2, 1024)
 
 
 MP_COLUMN_SCHEMES: dict[int, ColumnScheme] = {
@@ -90,7 +91,7 @@ MP_COLUMN_SCHEMES: dict[int, ColumnScheme] = {
         refl_entry="gsfcgce_refl_column",
         refl_species="gpuwm.core.gsfcgce_constants:refl_species",
         restart_identity="gsfcgce-three-ice-wrf-v4.6.1-v1",
-        vertical_level_bounds=(2, 256),
+        vertical_level_bounds=(2, 1024),
     ),
 }
 

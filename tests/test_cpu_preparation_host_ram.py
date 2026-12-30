@@ -1,8 +1,8 @@
-"""A CPU preparation is admitted against host RAM at every door.
+"""A preparation whose arrays are host memory is admitted against host RAM at every door.
 
-A ``[tiles]`` declaration prepares a GFS forcing on the CPU, so the ingest
-phase holds nothing on the card (its device envelope is zero) and its whole
-working set is host RAM.  Two figures describe it: the arrays it certainly
+A ``[tiles]`` configuration is prepared in batches on the card, so the ingest
+phase holds one batch there and its whole working set is host RAM, as on the
+CPU road the figures were measured on.  Two figures describe it: the arrays it certainly
 holds at once (the floor), which ``gpuwm go`` and ``gpuwm check`` refuse
 on, and its estimated peak, which the wizard sizes against
 (``tests/test_domain_wizard_resolution.py``) and a verdict reports.  A
@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import textwrap
+from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -92,12 +93,12 @@ def card(monkeypatch):
 
 
 def _preparation(config) -> tuple[int, int]:
-    """(floor, estimated peak) of this config's CPU preparation."""
+    """(floor, estimated peak) of this config's preparation in batches."""
     exp = preflight._load_experiment_any(config)
     phases = preflight.estimate_phases(exp, source="gfs",
                                        forcing_interval_seconds=10800.0)
-    assert phases.preprocess_backend == "cpu"
-    assert phases.ingest_envelope_bytes == 0
+    assert phases.preprocess_backend == "auto" and phases.ingest.in_batches
+    assert 0 < phases.ingest_envelope_bytes < 3 * GIB
     floor = phases.host_preparation_floor_bytes
     need = phases.host_preparation_bytes
     assert floor == phases.ingest.host_preprocess_floor_bytes
@@ -121,10 +122,11 @@ def test_go_refuses_only_a_preparation_whose_floor_exceeds_host_ram(
     assert admitted["phases"].streamed is None
     assert admitted["refuse"] is False, admitted["verdict"]
     assert admitted["preparation_warning"] is None
-    assert "preparing this configuration on the CPU" not in admitted["verdict"]
+    assert "preparing this configuration in batches on the card" not in admitted["verdict"]
     # Admitted, the verdict still says where the preparation's memory is.
-    assert (f"ingest 0.00 GiB of card and about {need / GIB:.2f} GiB of host "
-            "RAM on the CPU") in admitted["verdict"]
+    batch = admitted["phases"].ingest_envelope_bytes
+    assert (f"ingest {batch / GIB:.2f} GiB of card and about {need / GIB:.2f} GiB of host "
+            "RAM for CUDA batches") in admitted["verdict"]
 
     # Between the floor and the estimate: admitted, and told.
     _host(monkeypatch, floor + STEP)
@@ -139,7 +141,7 @@ def test_go_refuses_only_a_preparation_whose_floor_exceeds_host_ram(
     assert refused["refuse"] is True, refused["verdict"]
     assert refused["card_refuse"] is False
     assert refused["preparation_warning"] is None
-    assert "preparing this configuration on the CPU" in refused["verdict"]
+    assert "preparing this configuration in batches on the card" in refused["verdict"]
     assert f"at least {floor / GIB:.2f} GiB of host RAM" in refused["verdict"]
     text = go_cli.memory_refusal_text(refused)
     assert "does not move host RAM" in text
@@ -175,19 +177,19 @@ def test_check_refuses_only_a_preparation_whose_floor_exceeds_host_ram(
     _host(monkeypatch, need + STEP)
     code, admitted = _check(capsys, resident_tiled_gfs)
     assert code == 0, admitted.err
-    assert "preparing this configuration on the CPU" not in admitted.err
+    assert "preparing this configuration in batches on the card" not in admitted.err
 
     _host(monkeypatch, floor + STEP)
     code, warned = _check(capsys, resident_tiled_gfs)
     assert code == 0, warned.err
-    assert "WARNING: preparing this configuration on the CPU" in warned.err
+    assert "WARNING: preparing this configuration in batches on the card" in warned.err
     assert "REFUSED" not in warned.err
 
     _host(monkeypatch, floor - STEP)
     code, refused = _check(capsys, resident_tiled_gfs)
     assert code == 5, refused.err
     assert "REFUSED (exit 5)" in refused.err
-    assert "preparing this configuration on the CPU" in refused.err
+    assert "preparing this configuration in batches on the card" in refused.err
 
     code, skipped = _check(capsys, resident_tiled_gfs, "--no-host-memory-gate")
     assert code == 0, skipped.err
@@ -228,8 +230,7 @@ def test_check_reports_nested_cpu_measurement_ranges(
     exp = preflight._load_experiment_any(nested_tiled_gfs)
     assert len(exp.domains) == 2
     assert preflight.estimate_phases(
-        exp, source="gfs",
-        forcing_interval_seconds=10800.0).preprocess_backend == "cpu"
+        exp, source="gfs", forcing_interval_seconds=10800.0).ingest.in_batches
     _host(monkeypatch, 64 * GIB)
     code, reported = _check(capsys, nested_tiled_gfs, "--explain")
     assert code == 0, reported.err
@@ -269,6 +270,7 @@ def test_a_visible_forcing_decode_is_weighed_with_the_working_set(
 
 def test_the_card_road_holds_no_host_preparation(resident_tiled_gfs):
     exp = preflight._load_experiment_any(resident_tiled_gfs)
+    exp = replace(exp, tiles=replace(exp.tiles, mode="off"))
     phases = preflight.estimate_phases(
         exp, source="gfs", preprocess_backend="cuda",
         forcing_interval_seconds=10800.0)
@@ -362,7 +364,7 @@ def test_the_floor_stays_under_and_the_estimate_at_the_measured_peak(
     phases = preflight.estimate_phases(exp, source="gfs",
                                        forcing_interval_seconds=10800.0)
     assert current.host_preparation_bytes >= phases.host_preparation_bytes
-    assert phases.preprocess_backend == "cpu"
+    assert phases.ingest.held_on_host
     # A refusal on the floor can never fire on a preparation that ran.
     assert phases.host_preparation_floor_bytes < peak
     # Sizing on the estimate never lands under the real peak, and gives

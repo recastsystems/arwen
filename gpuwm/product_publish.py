@@ -19,6 +19,10 @@ import subprocess
 import threading
 import uuid
 
+from gpuwm import filesystem_paths
+from gpuwm.filesystem_paths import links_unavailable, replace_file_with_retry
+from gpuwm.render_layout import ordinary_product
+
 PRIORITY_PRODUCTS = (
     "composite_reflectivity", "2m_temperature",
     "10m_wind_speed_and_direction", "qpf_1h", "mslp_10m_winds",
@@ -42,11 +46,21 @@ def add_arguments(parser):
                         help="optional delivery command; manifest JSON on stdin, no shell (default: off)")
 
 
+def _command_words(text: str) -> list[str]:
+    """The words of ``--publish-cmd``: quotes group, and on Windows a backslash is a folder mark, not an escape."""
+    words = shlex.shlex(text, posix=True, punctuation_chars=False)
+    words.whitespace_split, words.commenters = True, ""
+    if os.name == "nt":
+        words.escape = ""
+    return list(words)
+
+
 def _atomic_text(path: Path, text: str):
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}")
     try:
         temporary.write_text(text, encoding="utf-8")
-        os.replace(temporary, path)
+        # A browser or a file server may be reading the old one, which Windows answers with "Access is denied".
+        replace_file_with_retry(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -80,7 +94,7 @@ class LocalPublisher:
         self.hydro = hydro
         self.root = Path(root).absolute()
         self.cycle = None if cycle is None else instant(cycle)
-        self.command = shlex.split(command) if command else None
+        self.command = _command_words(command) if command else None
         self._lock = threading.Lock()
         self._hours = {}
 
@@ -93,8 +107,10 @@ class LocalPublisher:
         product set may be browsed, but never gets an ``online_at`` claim.
         """
         valid = instant(valid_time)
-        with self._lock, _manifest_lock(self.root):
-            manifest_path = self.root / "manifest.json"
+        # Windows ends an ordinary path at 259 characters; this spelling of the folder has no such end.
+        disk = filesystem_paths.io_path(self.root)
+        with self._lock, _manifest_lock(disk):
+            manifest_path = disk / "manifest.json"
             if manifest_path.exists():
                 existing = json.loads(manifest_path.read_text(encoding="utf-8"))
                 if existing.get("schema") != SCHEMA:
@@ -106,15 +122,21 @@ class LocalPublisher:
             cycle = self.cycle.strftime("%Y%m%dT%H%M%SZ")
             lead = (valid - self.cycle).total_seconds() / 3600
             hour = f"f{int(lead):02d}" if lead.is_integer() else f"f{lead:.3f}"
-            generation = self.root / cycle / hour / f"d{domain:02d}" / uuid.uuid4().hex
-            staging = generation.with_name("." + generation.name)
+            # Short on purpose.  A browser and Explorer open no file past 259 characters whatever this
+            # program can write, and the page of a run in an ordinary user folder (C:\Users\...) was empty.
+            while True:
+                place = f"{cycle}/{hour}/d{domain:02d}/{uuid.uuid4().hex[:8]}"
+                generation = disk / place
+                staging = generation.with_name("." + generation.name)
+                if not generation.exists() and not staging.exists():
+                    break
             staging.mkdir(parents=True)
-            products = []
+            products, files = [], set()
             try:
                 for picture in pictures:
                     relative = Path(picture).relative_to(source)
-                    target = staging / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
+                    file = _published_name(relative, hour, files)
+                    picture, target = filesystem_paths.io_path(picture), staging / file
                     try:
                         # A priority pass's scratch may be reused by the full
                         # render. Its public bytes must not share that inode.
@@ -123,27 +145,28 @@ class LocalPublisher:
                         else:
                             shutil.copyfile(picture, target)
                     except OSError as error:
-                        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.ENOTSUP):
+                        # links_unavailable knows Windows' answers too: exFAT there says "Incorrect function".
+                        if error.errno not in (errno.EPERM, errno.EACCES) and not links_unavailable(error):
                             raise
                         shutil.copyfile(picture, target)
                     products.append({"name": relative.as_posix(),
-                                     "url": (generation.relative_to(self.root) / relative).as_posix(),
+                                     "url": f"{place}/{file}",
                                      "size_bytes": target.stat().st_size})
                 _atomic_text(staging / "index.html", "<!doctype html><meta charset=utf-8>" +
                              "<title>Forecast products</title>" + "".join(
-                                 f'<p><a href="{html.escape(p["name"], quote=True)}">{html.escape(p["name"])}</a></p>'
+                                 f'<p><a href="{html.escape(Path(p["url"]).name, quote=True)}">{html.escape(p["name"])}</a></p>'
                                  for p in products))
-                os.replace(staging, generation)
+                replace_file_with_retry(staging, generation)
             finally:
                 shutil.rmtree(staging, ignore_errors=True)
             present = [slug for slug in PRIORITY_PRODUCTS if any(
-                slug in Path(p["name"]).parts for p in products)]
+                slug in map(ordinary_product, Path(p["name"]).parts) for p in products)]
             key = (cycle, int(domain), lead)
             previous = self._hours.get(key, {})
             # f00 has no preceding hour, hence no 1 h precipitation claim.
             required = [slug for slug in PRIORITY_PRODUCTS if lead > 0 or slug != "qpf_1h"]
             ready = all(slug in present for slug in required)
-            _atomic_text(self.root / "index.html", _INDEX)
+            _atomic_text(disk / "index.html", _INDEX)
             now = utc_now()
             online = previous.get("online_at")
             row = dict(cycle=cycle, domain=int(domain), forecast_hour=lead,
@@ -158,14 +181,14 @@ class LocalPublisher:
                        products_count=len(products), priority_products=list(PRIORITY_PRODUCTS),
                        priority_present=present, priority_required=required,
                        complete=complete, products=products,
-                       index=(generation.relative_to(self.root) / "index.html").as_posix())
+                       index=f"{place}/index.html")
             self._hours[key] = row
             manifest = dict(schema=SCHEMA, updated_at=now,
                             online_at_definition="UTC observed immediately after the atomic manifest replacement naming the products; a second atomic replacement records that observation",
                             hours=[self._hours[k] for k in sorted(self._hours)])
             # The page's own list (maps.js) is written after the manifest, so
             # the page cannot reveal an hour ahead of its manifest.
-            _atomic_text(self.root / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+            _atomic_text(disk / "manifest.json", json.dumps(manifest, indent=2) + "\n")
             # Observe visibility AFTER replacement, never charge a timestamp
             # sampled before a potentially slow filesystem write as online.
             # The first manifest already names every readable product; this
@@ -178,8 +201,8 @@ class LocalPublisher:
             if row["online_at"] is not None and hour_closed_at is not None:
                 row["online_lag_seconds"] = (instant(row["online_at"]) - instant(hour_closed_at)).total_seconds()
             manifest["updated_at"] = committed
-            _atomic_text(self.root / "manifest.json", json.dumps(manifest, indent=2) + "\n")
-            _atomic_text(self.root / "maps.js", _page_data(manifest["hours"]))
+            _atomic_text(disk / "manifest.json", json.dumps(manifest, indent=2) + "\n")
+            _atomic_text(disk / "maps.js", _page_data(manifest["hours"]))
         if self.command:
             result = subprocess.run(self.command, input=json.dumps(row), encoding="utf-8",  # text-pipe-ok: a one-shot JSON value, no line protocol
                                     capture_output=True, timeout=120, check=False,
@@ -219,11 +242,26 @@ def _product_key(name: str) -> str:
     return "/".join(kept) or Path(name).stem
 
 
+def _published_name(relative: Path, hour: str, taken: set) -> str:
+    """The file a picture gets beside the page: its map and forecast hour, ``2m_temperature_f03.png``.
+
+    The manifest keeps the picture's full name; this one is only where it lies.
+    """
+
+    stem = f"{_product_key(relative.as_posix()).replace('/', '-')}_{hour}"
+    file, again = stem + relative.suffix, 1
+    while file.lower() in taken:
+        again += 1
+        file = f"{stem}-{again}{relative.suffix}"
+    taken.add(file.lower())
+    return file
+
+
 def results_page(*roots) -> Path | None:
     """The results page of the first of ``roots`` that holds one."""
 
     for root in roots:
-        if root is not None and (Path(root) / "index.html").is_file():
+        if root is not None and (filesystem_paths.io_path(root) / "index.html").is_file():
             return Path(root) / "index.html"
     return None
 
@@ -261,7 +299,8 @@ let hours = [];
 const at = id => document.getElementById(id);
 const chosen = Object.fromEntries(new URLSearchParams(location.hash.slice(1)));
 const unique = list => [...new Set(list)];
-const words = name => name.split('/').map(part => part.replace(/_/g, ' ')).join(', ');
+const words = name => name.split('/').map(part =>
+  part.replace(/_look-(.+)$/, ' ($1 look)').replace(/_/g, ' ')).join(', ');
 const clock = stamp => stamp.slice(0, 16).replace('T', ' ') + ' UTC';
 function fill(select, values, text, wanted) {
   const value = values.includes(wanted) ? wanted : values[0];
@@ -282,7 +321,8 @@ function show() {
   at('domains').hidden = domains.length < 2;
   const rows = inRun.filter(h => String(h.domain) === domain).sort((a, b) => a.hour - b.hour);
   const maps = unique(rows.flatMap(h => h.maps.map(m => m[0]))).sort();
-  const map = fill(at('map'), maps, words, maps.includes(chosen.map) ? chosen.map : 'composite_reflectivity');
+  const map = fill(at('map'), maps, words, maps.includes(chosen.map) ? chosen.map
+    : maps.find(m => m.replace(/_look-.*/, '') === 'composite_reflectivity'));
   let place = rows.findIndex(h => String(h.hour) === chosen.hour);
   if (place < 0) place = rows.length - 1;
   at('hour').max = rows.length - 1; at('hour').value = place;

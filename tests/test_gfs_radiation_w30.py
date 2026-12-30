@@ -137,3 +137,15 @@ def test_cloudy_subcolumns_carry_the_grid_cells_water_and_layers_lose_no_light()
     module.get_function("layer")(((tau.size + 127) // 128,), (128,),
                                  (np.int32(tau.size), cp.asarray(tau), cp.asarray(g), cp.asarray(mu), lost))
     assert np.abs(cp.asnumpy(lost)).max() < 1e-6
+
+
+def test_the_page_gives_the_scores_that_keep_it_off():
+    """The page kept the switch off on one forecast's sunlight against ERA5. Scored against NOAA's daily outgoing
+    longwave record on five days of 60 km globes it lowers the outgoing longwave where the default is already under the
+    record and raises the RMSE on every day; the page names that observation and its scope."""
+    from pathlib import Path
+    page = " ".join((Path(__file__).resolve().parents[1] / "docs" / "gfs-v17.md").read_text(encoding="utf-8").split())
+    assert "against NOAA's daily outgoing longwave record (HIRS, 1 degree)" in page
+    assert "with a higher RMSE on all six whole days scored" in page
+    assert "against radiosondes it moves the RMSE by 0.7% or less at every level" in page
+    assert "So it stays off by default." in page

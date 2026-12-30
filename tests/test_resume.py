@@ -108,6 +108,62 @@ def test_latest_takes_the_newest_valid_set(tmp_path):
     assert resolution.skipped == ()
 
 
+def _last_run(outdir, *, started: str, checkpoint):
+    from gpuwm.supervisor import (HEARTBEAT_NAME, HEARTBEAT_SCHEMA, Heartbeat,
+                                  write_heartbeat)
+    write_heartbeat(outdir / HEARTBEAT_NAME, Heartbeat(
+        HEARTBEAT_SCHEMA, "second", "0" * 64, 1, started, started,
+        "integrating", 60.0, 1, None,
+        None if checkpoint is None else str(checkpoint)))
+
+
+@pytest.mark.parametrize("case", ["written", "named", "in flight"])
+def test_latest_continues_the_last_run_not_an_earlier_longer_one(tmp_path, case):
+    """``gpuwm run`` twice into one folder, the second stopped halfway.
+
+    Breakage: the first run's hour 15 was taken, and with a changed
+    configuration the resume was refused beside the second run's own set.
+    """
+    first = _single(tmp_path, "1974-04-03_15_00_00")
+    os.utime(first, (1_000_000, 1_000_000))
+    mine = _single(tmp_path, "1974-04-03_13_00_00")
+    # A resumed attempt that has written nothing yet names what it read.
+    os.utime(mine, (1_000_000, 1_000_000) if case == "named"
+             else (3_000_000, 3_000_000))
+    _last_run(tmp_path, started="1970-01-24T03:33:20Z",      # second 2,000,000
+              checkpoint=None if case == "in flight" else mine)
+    resolution = resolve_resume_checkpoint(tmp_path, LATEST)
+    assert resolution.checkpoint == mine
+    assert any(str(first) in note and "--from" in note
+               for note in resolution.notes)
+
+
+def test_latest_counts_a_recovered_runs_first_worker_as_the_same_run(tmp_path):
+    """The second worker started from hour 13; the first had written hour 15."""
+    restored = _single(tmp_path, "1974-04-03_13_00_00")
+    latest = _single(tmp_path, "1974-04-03_15_00_00")
+    captured = tmp_path / "captured-config-second.toml"
+    captured.write_text("", encoding="utf-8")
+    for path, written in ((captured, 500_000), (restored, 900_000),
+                          (latest, 1_000_000)):
+        os.utime(path, (written, written))
+    _last_run(tmp_path, started="1970-01-24T03:33:20Z", checkpoint=restored)
+    resolution = resolve_resume_checkpoint(tmp_path, LATEST)
+    assert resolution.checkpoint == latest and resolution.notes == ()
+
+
+@pytest.mark.parametrize("written", [1_000_000, 3_000_000])
+def test_latest_stays_the_newest_hour_of_one_run(tmp_path, written):
+    """One run's sets, and a copied folder whose files are all newer."""
+    earlier = _single(tmp_path, "1974-04-03_13_00_00")
+    latest = _single(tmp_path, "1974-04-03_15_00_00")
+    os.utime(latest, (written, written))
+    os.utime(earlier, (3_000_000, 3_000_000))
+    _last_run(tmp_path, started="1970-01-24T03:33:20Z", checkpoint=latest)
+    resolution = resolve_resume_checkpoint(tmp_path, LATEST)
+    assert resolution.checkpoint == latest and resolution.notes == ()
+
+
 def test_latest_skips_an_invalid_newer_set_with_a_reason(tmp_path):
     _single(tmp_path, "1974-04-03_13_00_00")
     # Newest set: one member fails manifest validation (mid-write crash).
@@ -229,9 +285,9 @@ def test_cli_resume_resolves_then_dispatches_as_run(tmp_path, monkeypatch,
         # dispatching as a run, not about the loader's options.
         from types import SimpleNamespace
         seen["config"] = path
-        return SimpleNamespace(name="stub-exp"), object()
+        return SimpleNamespace(name="stub-exp", domains=()), object()
 
-    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None):
+    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None, named=None):
         seen["restart"] = restart
         from types import SimpleNamespace
         return SimpleNamespace(wrfout_paths=[], completed_seconds=0.0,
@@ -323,9 +379,9 @@ def test_the_restart_writer_stamps_the_road_it_wrote_on():
 
     assert restart.header_written_mode({"written_mode": resident}) == "resident"
     assert restart.header_written_mode({"written_mode": streamed}) == "streamed"
-    # A file that names no road, written before the stamp existed or by
-    # the streamed writer, which does not stamp yet, says nothing, and
-    # saying nothing is never a refusal.
+    # A file that names no road, written before the stamp existed or in
+    # tiles by a release up to 3.1.3, says nothing, and saying nothing is
+    # never a refusal.
     assert restart.header_written_mode({"producer": {}}) is None
     assert restart.header_written_mode({"written_mode": "resident"}) is None
     assert restart.header_written_mode("not a header") is None
@@ -429,7 +485,12 @@ def test_the_resume_states_the_road_the_checkpoint_was_written_on(tmp_path):
     # No config: the file's own half still gets said.
     alone = resume_written_mode_note(
         tmp_path / "ckpt.npz", read_header=lambda path: streamed_header)
-    assert "WRITTEN streamed" in alone
+    assert "WRITTEN streamed;" in alone
+
+    # Since the header records it, the cut is said too.
+    streamed_header["written_mode"].update(parts="tiles", count=4, tile=[20, 21], cards=2)
+    assert "WRITTEN streamed (in 4 tiles of 21x20 cells on 2 cards);" in resume_written_mode_note(
+        tmp_path / "ckpt.npz", read_header=lambda path: streamed_header)
 
     # A file with no stamp, and a file that cannot be read at all, each
     # cost the note and never the resume.
@@ -968,9 +1029,9 @@ def test_cli_resume_loads_the_config_the_run_recorded(tmp_path, monkeypatch,
 
     def fake_load(path, **kwargs):
         seen["config"] = path
-        return SimpleNamespace(name="stub-exp"), object()
+        return SimpleNamespace(name="stub-exp", domains=()), object()
 
-    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None):
+    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None, named=None):
         seen["restart"] = restart
         return SimpleNamespace(wrfout_paths=[], completed_seconds=0.0,
                                nan_free=True)

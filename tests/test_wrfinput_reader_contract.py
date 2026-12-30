@@ -81,7 +81,7 @@ def test_current_reader_is_accepted_by_resolution_and_staging(tmp_path, monkeypa
     def answer(command, **kwargs):
         calls.append(command)
         output = (b"gpuwm-rw-netcdf-inventory-v1 " + current.read_bytes() +
-                  b" stored_words_v1 stored_words_record_v1 dump_window_v1 "
+                  b" stored_words_v1 stored_words_record_v1 dump_window_v1 dump_window_layer_v1 "
                   b"dump_sample_window_v1 dump_sample_window_masked_v1")
         return netcdf_bridge.subprocess.CompletedProcess(command, 0, stdout=output)
 

@@ -249,3 +249,109 @@ def test_a_nest_inside_a_nest_reaches_the_outer_grids_base(monkeypatch, exact):
     inner.relocate()
     feed(inner, d03)
     np.testing.assert_allclose(cp.asnumpy(d02.state.mub2d), restricted(d03, 'mub2d'), rtol=2e-7)
+
+
+# --- lakes -----------------------------------------------------------------------------------------------------------
+
+def _coupler_over(parent_fields, child_fields, *, model=None, nests=None):
+    from gpuwm.core.nest import NestCoupler
+
+    def state(fields, lake):
+        return SimpleNamespace(physics=SimpleNamespace(fields=fields, lake=lake))
+    coupler = object.__new__(NestCoupler)
+    coupler.child_node = SimpleNamespace(
+        state=state(child_fields, nests), parent=SimpleNamespace(state=state(parent_fields, model)))
+    coupler.registrations = {"m": register_nest(nri=3, nrj=3, i_parent_start=4, j_parent_start=4, child_nx=18, child_ny=18,
+                                                parent_nx=16, parent_ny=16)}
+    coupler.placement_generation, coupler._lakes_brought = 0, None
+    return coupler
+
+
+def _lakes(ny, nx, *, columns):
+    fields = {name: np.zeros((ny, nx), np.float32) for name in ("lakemask", "landmask", "xland")}
+    if columns:
+        fields |= {"lake_columns": np.zeros((7, ny, nx), np.float32), "lake_static": np.zeros((3, ny, nx), np.float32)}
+    return fields
+
+
+@pytest.mark.parametrize("parents, nests, fed", [
+    (False, False, {"lakemask", "landmask", "xland"}),
+    (True, True, {"lakemask", "landmask", "xland", "lake_columns", "lake_static"}),
+    (False, True, {"lakemask", "landmask", "xland"}),
+    (True, False, {"landmask", "xland"})])
+def test_the_masks_go_up_with_the_ground_and_a_lake_with_its_water(parents, nests, fed):
+    """THE BREAKAGE THIS PREVENTS: XLAND of the nest came up and LAKEMASK did not (WRF: Registry.EM:8-9, registry.lake).
+
+    A parent with the lake model keeps its own lakes under a nest without one: that nest has no water to give them."""
+    coupler = _coupler_over(_lakes(16, 16, columns=parents), _lakes(18, 18, columns=nests))
+    plan = coupler._surface_feedback_plan()
+    assert {name for name, *_ in plan} == fed
+    assert {operator for _name, _key, operator, _stagger in plan} == {"copy_fcnm"}
+
+
+def test_the_parents_lake_model_lists_its_cells_anew_where_a_nest_brought_lakes():
+    told = []
+    model = SimpleNamespace(invalidate_columns=lambda: told.append(True))
+    coupler = _coupler_over({}, {}, model=model, nests=object())
+    coupler.surface_feedback_fields = ("xland",)
+    coupler._tell_the_parents_lakes()
+    assert told == []
+    coupler.surface_feedback_fields = ("lakemask", "xland")
+    for _feedback in range(3):
+        coupler._tell_the_parents_lakes()
+    assert len(told) == 1                         # counting cells holds the host up: not at every feedback
+    coupler.placement_generation += 1
+    coupler._tell_the_parents_lakes()
+    inner = SimpleNamespace(coupler=SimpleNamespace(_lakes_brought=None))
+    coupler.child_node.children = [inner]
+    coupler._tell_the_parents_lakes()
+    inner.coupler._lakes_brought = (1,)           # a nest inside the nest brought it other lakes
+    for _feedback in range(2):
+        coupler._tell_the_parents_lakes()
+    assert len(told) == 4
+
+
+@pytest.mark.gpu
+def test_a_lake_of_the_nest_becomes_a_lake_of_the_parent_with_its_column():
+    """THE BREAKAGE: the cell became water in XLAND, but neither the land model nor the lake model stepped it, and its
+    fluxes stood still at the values of its last step on land.  Its file went on calling it land in LANDMASK and LU_INDEX."""
+    import cupy as cp
+    from test_nest_coupler import _DeviceState, _nodes
+    from gpuwm.core.lake import LAKE_STATE_WORDS, LAKE_STATIC_WORDS, LakeModel
+    from gpuwm.core.model import FeedbackScratch
+    from gpuwm.core.nest import NestCoupler
+    from gpuwm.io.wrfout import PerDomainWrfoutWriters
+
+    parent, child = _nodes()
+    for node, lake in ((parent, 0.0), (child, 1.0)):
+        ny, nx = node.state.mup.shape
+        node.state = _DeviceState(node.state, cp)
+        fields = {"lakemask": cp.full((ny, nx), lake, cp.float32), "landmask": cp.full((ny, nx), 1 - lake, cp.float32),
+                  "xland": cp.full((ny, nx), 1 + lake, cp.float32), "lake_latitude": cp.zeros((ny, nx), cp.float32),
+                  "ivgtyp": cp.full((ny, nx), 5 + 12*lake, cp.int32),
+                  "lake_columns": cp.full((LAKE_STATE_WORDS, ny, nx), 270 + 5*lake, cp.float32),
+                  "lake_static": cp.full((LAKE_STATIC_WORDS, ny, nx), lake, cp.float32)}
+        model = LakeModel(*[None]*7)
+        model.refresh_columns(fields)
+        node.state.physics = SimpleNamespace(fields=fields, lake=model)
+    fields, model = parent.state.physics.fields, parent.state.physics.lake
+    assert model.column_count == 0
+    writers = object.__new__(PerDomainWrfoutWriters)
+    writers._metadata_by_grid_id = {parent.cfg.grid_id: {"LANDMASK": np.ones(fields["xland"].shape, np.float32),
+                                                         "LU_INDEX": np.full(fields["xland"].shape, 5, np.float32)}}
+    parent.children = [child]
+    child.clock.ticks = parent.clock.ticks
+    coupler = child.coupler = NestCoupler(child, feedback=1, smooth_option=0)
+    coupler.feedback_prepare(child, FeedbackScratch())
+    coupler.feedback_commit(child)
+    ilo, ihi, jlo, jhi = feedback_parent_bounds(coupler.registrations["m"])
+    want = np.zeros(fields["lakemask"].shape, bool)
+    want[jlo:jhi+1, ilo:ihi+1] = True
+    for name, there in (("lakemask", 1), ("landmask", 0), ("xland", 2), ("ivgtyp", 17)):
+        np.testing.assert_array_equal(cp.asnumpy(fields[name]) == there, want)
+    words = writers._fixed_words(parent)
+    np.testing.assert_array_equal(words["LANDMASK"], np.where(want, 0, 1))
+    np.testing.assert_array_equal(words["LU_INDEX"], np.where(want, 21, 5))
+    model.refresh_columns(fields)
+    np.testing.assert_array_equal(cp.asnumpy(model.indices), np.flatnonzero(want))
+    assert float(model.columns.min()) == 275 and float(model.static.min()) == 1

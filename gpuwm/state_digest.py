@@ -233,8 +233,8 @@ def _canonical_host(name: str, value) -> np.ndarray:
     ``restart._host`` is a device-to-host ``.get()`` for a CuPy array and a
     bare ``np.asarray`` for anything already on the host, so a resident
     domain's device carriers and a store-direct domain's pinned host carriers
-    arrive here as the same numbers in the same dtype;
-    ``np.ascontiguousarray`` then puts them in the same order.
+    arrive here as the same numbers in the same dtype; the digest then reads
+    both in C order, a store's padded rows where they lie.
 
     ONE difference survives that funnel and only on the host side: BYTE ORDER.
     A ``.get()`` always lands native-endian, while a host array may carry a
@@ -247,7 +247,9 @@ def _canonical_host(name: str, value) -> np.ndarray:
     """
     from gpuwm.io import restart as restart_io
 
-    host = np.ascontiguousarray(restart_io._host(value))
+    host = np.asarray(restart_io._host(value))
+    if host.ndim == 0:
+        host = host.reshape(1)
     # isnative, not byteorder in ("=", "|"): an explicitly little-endian dtype ("<f4", as a NetCDF read or
     # np.frombuffer gives) is this machine order on x86 and was refused at the end of every hex global
     # forecast ("atmosphere/saved/vertical_velocity has dtype <f4", WOOF 1.1.0 dry bake, 2026-10-19).
@@ -285,8 +287,11 @@ def _canonical_digest_document(manifest: Mapping[str, object],
     if before_hash is not None:
         before_hash(sum(int(getattr(value, "nbytes", 0) or 0)
                         for value in manifest.values()))
+    from gpuwm.io.npfiles import Sha256
+
     scalar_bytes = _canonical_scalar_bytes(scalars)
-    digest = hashlib.sha256(
+    digest = Sha256()
+    digest.update(
         b"gpuwm-canonical-state-v2:" + scope.encode("ascii") + b"\0"
         + scalar_bytes
     )
@@ -302,9 +307,9 @@ def _canonical_digest_document(manifest: Mapping[str, object],
         digest.update(len(descriptor).to_bytes(8, "little"))
         digest.update(descriptor)
         # The array's C-order bytes, hashed in place (the bytes tobytes()
-        # returns, without its copy of every member).
-        digest.update(memoryview(
-            np.ascontiguousarray(host).reshape(-1).view(np.uint8)))
+        # returns, without its copy of every member), row by row where a
+        # tiled run's store pads them.
+        digest.update(host)
         members.append(member)
     inventory = {
         "schema": CANONICAL_INVENTORY_SCHEMA,
@@ -488,6 +493,7 @@ def canonical_store_digest(store, scalars, clock, *,
         "elapsed_seconds": float(scalars["elapsed_seconds"]),
         "dtbc_fp32_bits": _dtbc_fp32_bits(clock),
         "driver": driver,
+        **({"dfi_physics_epoch": float(scalars["_dfi_physics_epoch"])} if "_dfi_physics_epoch" in scalars else {}),
     }, scope, before_hash=before_hash)
 
 

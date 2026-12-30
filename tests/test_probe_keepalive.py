@@ -121,8 +121,9 @@ def test_a_host_that_closes_between_probes_is_asked_on_a_new_connection(host):
     assert server.connections == 3
 
 
-def test_downloads_are_not_kept_alive():
+def test_downloads_are_not_kept_alive(monkeypatch):
     from urllib.request import Request
+    monkeypatch.setattr(probe_connections, "getproxies", dict)       # a machine behind a proxy keeps no connection
     assert not probe_connections.kept_alive(Request("https://h.example/a.grib2"))
     assert not probe_connections.kept_alive(
         Request("https://h.example/a.grib2", headers={"Range": "bytes=0-99"}))

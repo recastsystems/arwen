@@ -12,6 +12,7 @@ import sys
 import types
 
 import numpy as np
+import pytest
 
 from gpuwm.ocean import seaice
 
@@ -38,3 +39,21 @@ def test_a_domain_without_ice_primes_nothing(monkeypatch):
     tile = {"tsk": np.zeros((2, 3), np.float32)}
     assert seaice.prime_like(tile, {"tsk": np.zeros((4, 5), np.float32)}) == ()
     assert set(tile) == {"tsk"}
+
+
+@pytest.mark.parametrize("held, ocean_ice, on", [(None, True, True), (None, False, False), (True, False, True),
+                                                 (True, True, True), (False, True, False), (False, False, False)])
+def test_a_nest_built_for_a_checkpoint_has_the_carriers_the_checkpoint_has(monkeypatch, held, ocean_ice, on):
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    monkeypatch.setattr(seaice, "validate", lambda _cfg: None)
+    monkeypatch.setattr("gpuwm.core.noah_fractional_seaice.prescribed", lambda _cfg: False)
+    monkeypatch.setattr(seaice, "_launch", lambda *_a, **_k: None)
+    fields = {name: np.zeros((3, 4), np.float32) for name in ("tsk", "xice", "lakemask")}
+    fields["xice"][1, 1] = float(ocean_ice)
+    cfg = types.SimpleNamespace(seaice_prognostic=True, sf_surface_physics=2, seaice_initial_thickness=1.0)
+    token = seaice.CHECKPOINT_ICE.set(held)
+    try:
+        seaice.initialize(fields, cfg)
+    finally:
+        seaice.CHECKPOINT_ICE.reset(token)
+    assert (seaice.COLD_SEEDED <= set(fields)) is on and ("ice_volume" in fields) is on

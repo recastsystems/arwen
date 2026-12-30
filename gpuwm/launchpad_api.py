@@ -18,7 +18,7 @@ import tomllib
 
 
 def inspect_text(text, path=None):
-    raw = tomllib.loads(text)
+    raw = tomllib.loads(text.removeprefix("\ufeff"))   # a Windows editor's mark
     result = {"document": raw, "name": raw.get("experiment", {}).get("name", "Imported forecast"),
               "domains": len(raw.get("domain", []))}
     if path is not None:
@@ -114,7 +114,10 @@ def create_draft(data):
             "--data-dir", str(folder / "forcing"),
             "--history-interval", str(history),
             "--nest-history-interval", str(history),
-            "--tiles", str(data.get("tiles", "off"))]
+            *([] if data.get("tiles_vram") and not data.get("tiles")
+              else ["--tiles", str(data.get("tiles", "off"))])]
+    if data.get("tiles_vram"):
+        argv += ["--tiles-vram-gib", str(number(data, "tiles_vram", positive=True))]
     if str(data.get("chain", "")).strip():
         argv += ["--chain", str(data["chain"])]
     if data.get("profile"):

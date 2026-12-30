@@ -43,6 +43,59 @@ def test_a_field_list_and_a_fast_stream_become_output_and_quicklook(tmp_path):
     assert "iofields_filename" in fixed
 
 
+def test_a_field_list_for_stream_3_is_written_as_for_any_other(tmp_path):
+    """auxhist3_interval also belongs to the climate diagnostics: with those
+    off, the user's own list for stream 3 was lost without a word."""
+    experiment, report, _ = imported(
+        tmp_path, "+:h:3:T2,U10\n", history_interval=[60],
+        auxhist3_interval=[15, 15], io_form_auxhist3=2)
+    root = experiment.root
+    assert (root.history_interval_s, root.full_history_interval_s) == (900.0, 3600.0)
+    assert set(root.quicklook_output.history_vars) == {"T2", "U10"}
+    assert not [w for w in report.warnings if "auxhist3" in w]
+    _, report, _ = imported(tmp_path, auxhist3_interval=[15], io_form_auxhist3=2)
+    assert any("auxhist3 is not written on d01" in w for w in report.warnings)
+
+
+@pytest.mark.parametrize("stream, asked", [
+    (3, dict(output_diagnostics=1, auxhist3_interval=[1440, 1440])),
+    (5, dict(mean_diag=1, mean_diag_interval_h=[6, 6],
+             auxhist5_interval=[360, 360])),
+    (6, dict(diurnal_diag=1)),
+])
+def test_the_report_says_where_a_diagnostics_stream_is_written(
+        tmp_path, stream, asked):
+    """The report said "this stream writes nothing here" of files the run
+    writes, and nothing said that their name is not the one asked for."""
+    _, report, _ = imported(tmp_path, **asked, **{
+        f"io_form_auxhist{stream}": 2, f"frames_per_auxhist{stream}": [1000],
+        f"auxhist{stream}_outname": "wrfxtrm_d<domain>_<date>"})
+    written = f"auxhist{stream}_d<domain>_<date>"
+    rows = {row.key: row.reason for row in report.dropped
+            if f"auxhist{stream}" in row.key}
+    assert rows and all(written in reason for reason in rows.values())
+    said = [w for w in report.warnings if "auxhist" in w]
+    assert len(said) == 1 and "wrfxtrm" in said[0] and written in said[0]
+
+
+@pytest.mark.parametrize("stream, asked", [
+    (3, dict(output_diagnostics=1)),
+    (5, dict(mean_diag=1, mean_diag_interval_h=[6, 6]))])
+def test_a_field_list_beside_a_diagnostics_stream_is_kept(
+        tmp_path, stream, asked):
+    """The run writes the package's fields as auxhist3 or 5 and the user's own
+    list of the same stream as quick-look files."""
+    name = f"auxhist{stream}"
+    experiment, report, _ = imported(
+        tmp_path, f"+:h:{stream}:T2,U10\n", history_interval=[60], **asked, **{
+            f"{name}_interval": [15, 15], f"io_form_{name}": 2,
+            f"{name}_outname": f"{name}_d<domain>_<date>"})
+    assert set(experiment.root.quicklook_output.history_vars) == {"T2", "U10"}
+    reason = {row.key: row.reason for row in report.dropped}[f"io_form_{name}"]
+    assert f"{name}_d<domain>_<date>" in reason and "quicklook/" in reason
+    assert not [w for w in report.warnings if name in w]
+
+
 def test_two_streams_share_one_cadence(tmp_path):
     experiment, _, _ = imported(
         tmp_path, "+:h:7:T2\n+:h:8:PSFC\n", history_interval=[60],

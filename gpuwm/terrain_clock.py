@@ -2259,8 +2259,14 @@ def crest_heights(terrain_by_grid_id: Mapping[int, object]
                   ) -> dict[int, float]:
     """Each domain's crest height: the highest ground it can touch."""
 
-    return {int(gid): float(np.nanmax(np.asarray(terrain, dtype=np.float64)))
-            for gid, terrain in terrain_by_grid_id.items()}
+    return {int(gid): _highest(terrain) for gid, terrain in terrain_by_grid_id.items()}
+
+
+def _highest(terrain) -> float:
+    """The highest ground of a field; cells without a height do not count."""
+    from gpuwm.ingest.field_formula import greatest
+    top = greatest("where(height == height, height, none)", height=np.asarray(terrain), none=-math.inf)
+    return top if top > -math.inf else math.nan
 
 
 def tree_crest_winds(exp, crests: Mapping[int, float],
@@ -2336,7 +2342,7 @@ def clock_for_domains(exp, acoustic, *, statics: Mapping[int, object],
     for gid, reach in (corridors or {}).items():
         if reach is None:
             continue
-        top = float(np.nanmax(np.asarray(reach, dtype=np.float64)))
+        top = _highest(reach)
         crests[int(gid)] = max(crests.get(int(gid), top), top)
     sources = {int(gid): [start] for gid, start in starts.items()
                if start is not None}

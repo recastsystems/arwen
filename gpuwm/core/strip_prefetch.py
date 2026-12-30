@@ -34,6 +34,8 @@ def _clone(source):
                 break
         else:
             return None
+    if source.forms_moist:                      # Formed from each record, so it lies in no record of its own.
+        other.raw["THM"] = source.raw["THM"].copy()
     return other
 
 
@@ -233,16 +235,19 @@ class _Upload:
     def __init__(self, series, slot, layout, host):
         self.series, self.slot = series, slot
         self.layout, self.host = layout, host
-        self.future = self.job = None
+        self.future = self.job = self.sent = None
         self.schedule()
 
     def schedule(self):
-        """Only after step completion, when the previous DMA has finished."""
+        """After a step's launches; the buffer is filled again only when its last copy to the card has ended."""
         if self.host is None:
             return
         pending = self.series.pending
         if pending is not None and self.job is not pending[1]:
             self.index, self.job = pending
+            if self.sent is not None:
+                self.sent.synchronize()
+                self.sent = None
             try:
                 self.future = self.series.pool.submit(_pack, self.job, self.layout, self.host)
             except MemoryError:
@@ -269,11 +274,13 @@ class _Upload:
             # Keep its normal on-demand upload and abandon this optional copy.
             self._disable()
             return
-        if packed is not interval or self.slot.active_host_interval_id == id(interval):
+        from gpuwm.ingest.lateral_bc import holds_tables_of, note_tables_of
+        if packed is not interval or holds_tables_of(self.slot, interval):
             return
         import cupy as cp
         self.slot.packed_forcing.set(self.host, stream=cp.cuda.get_current_stream())
-        self.slot.active_host_interval_id = id(interval)
+        self.sent = cp.cuda.get_current_stream().record()
+        note_tables_of(self.slot, interval)
         self.slot.external_reload_count += 1
 
 

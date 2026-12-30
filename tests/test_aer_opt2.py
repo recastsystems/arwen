@@ -58,7 +58,7 @@ def test_gridded_aerosol_requires_the_auxiliary_source():
 def test_aerosol_cannot_be_discarded_by_another_shortwave_solver():
     from gpuwm.config import RunConfig,validate_radiation_driver_options
     with pytest.raises(ValueError,match='discard'):
-        validate_radiation_driver_options(RunConfig(nx=8,ny=8,nz=8,dx=1000,dy=1000,ztop=10000,dt=6,run_seconds=60,aer_opt=2,ra_physics=4))
+        validate_radiation_driver_options(RunConfig(nx=8,ny=8,nz=8,dx=1000,dy=1000,ztop=10000,dt=6,run_seconds=60,aer_opt=2,ra_lw_physics=1,ra_sw_physics=1))
 
 
 def test_auxinput15_uses_the_rust_reader_and_updates_the_time_record():
@@ -185,3 +185,14 @@ def test_held_aerosol_diagnostics_survive_a_real_restart_file(tmp_path):
 def test_aerosol_shared_loader_preserves_subnormal_operands():
     from gpuwm.core.kernels import module_options
     assert module_options("aer_opt2") == ("-std=c++17", "--fmad=false", "--ftz=false")
+
+
+@pytest.mark.parametrize("aer", [1, 2, 3])
+def test_both_rrtmg_variants_take_the_aerosol_and_another_shortwave_is_told_which_does(aer):
+    from gpuwm.config import RunConfig, validate_radiation_driver_options
+    run = dict(nx=8, ny=8, nz=8, dx=1000, dy=1000, ztop=10000, dt=6, run_seconds=60, moist=True, mp_physics=28, aer_opt=aer)
+    for variant in ("rte-rrtmgp", "rrtmg_legacy"):
+        validate_radiation_driver_options(RunConfig(ra_physics=4, ra_rrtmg_variant=variant, **run))
+    with pytest.raises(ValueError, match="aer_opt") as said:
+        validate_radiation_driver_options(RunConfig(ra_lw_physics=1, ra_sw_physics=1, **run))
+    assert "ra_sw_physics = 4" in str(said.value) and "aer_opt = 0" in str(said.value)

@@ -18,6 +18,7 @@ from gpuwm.ingest.nest_spawn_init import (
     SPAWN_INIT_CONTRACT, SpawnInitRefusal, _adopt_own_terrain, card_free_bytes,
     size_text,
 )
+from gpuwm.ocean.seaice import built_in_parts, same_in_every_part
 from tilestream import gather, hoststore
 from tilestream.driver import geography_inventory
 from tilestream.global_inventory import global_keys
@@ -81,6 +82,7 @@ def _allocate_stores(inventories, cfg, spec, host_budget):
 
 
 def _scatter_birth(inventory, destination, cfg, spec, rank):
+    same_in_every_part(destination, inventory, f"part {rank}")
     if inventory.keys() != destination.keys():
         raise SpawnInitRefusal(
             f"spawn rank {rank} inventory differs from the birth store: "
@@ -147,6 +149,7 @@ def fit_birth_cut(cfg, gid, options, admission, reprice):
     return fitted, row
 
 
+@built_in_parts
 def materialize_ranked_spawn(child_dc, parent_node, *, static_fields,
                              options, preparer, blend_width, trigger_receipt,
                              vertical, admission, reprice=None):
@@ -205,6 +208,11 @@ def materialize_ranked_spawn(child_dc, parent_node, *, static_fields,
             times.append(time.perf_counter() - started)
     clamped = _clamp_moments(slabs, specs)
 
+    # One coupled ocean for the nest, its own or its parent's, and not one for each card.
+    from gpuwm.core.wind_windows import Place
+    from gpuwm.ocean import windows as ocean_windows
+    with cp.cuda.Device(devices[0]):
+        ocean = ocean_windows.awaited(cfg, grid.latlon_mass)
     take_inventory = streaming.streamed_store_inventory()
     land_rows, terrain_rows = [], []
     mirror = reference = None
@@ -216,10 +224,11 @@ def materialize_ranked_spawn(child_dc, parent_node, *, static_fields,
             slab_dc = replace(child_dc, run=tile_config(cfg, spec.cnx, spec.cny))
             terrain_rows.append(_adopt_own_terrain(
                 slab, child_dc, slab.static_fields, blend_width=blend_width,
-                vertical=vertical, window=window))
-            land_rows.append(preparer.prepare(
-                slab, slab_dc, parent_node, full_domain=child_dc,
-                full_statics=fields, window=window, center_lat=grid.cen_lat))
+                vertical=vertical, window=window, base_at=static_fields.get("base_at")))
+            with ocean_windows.within(ocean, Place.window(spec)):
+                land_rows.append(preparer.prepare(
+                    slab, slab_dc, parent_node, full_domain=child_dc,
+                    full_statics=fields, window=window, center_lat=grid.cen_lat))
             seeded = seed_rk_time_t_copies(slab.state)
             streaming.prime_lazy_carriers(slab.state, slab_dc.run)
             if getattr(slab.state, "_wrf_mass_carriers_cold", False):
@@ -238,6 +247,11 @@ def materialize_ranked_spawn(child_dc, parent_node, *, static_fields,
 
     template, scalars, (inventory, geography_inventory_at_birth) = reference
     store, geography = mirror
+    if ocean is not None:
+        latitude, longitude = grid.latlon_mass()
+        with cp.cuda.Device(devices[0]):
+            ocean_windows.made_from_store(ocean, cfg, grid, store, geography, latitude=latitude, longitude=longitude,
+                                          start_time=None)
 
     def scratch(shape, slot, dtype=None):
         with cp.cuda.Device(devices[0]):

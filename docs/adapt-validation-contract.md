@@ -93,7 +93,7 @@ declarations.
 | Validated for you | Trusted from your declaration |
 |---|---|
 | The declared level list is a non-empty list of unique finite numbers. | That the numbers are in the unit the mapping implies. `vertical.units` must be a non-empty string; its content is not validated, and 500 declared as Pa when the file means hPa passes. |
-| At every accepted valid time, the set of realized levels equals the declared set: no missing level, no extra selected level, no duplicate record. Checked at authoring and again during runtime assembly. | That the declared set is *scientifically sufficient*. There is no canonical expected level list, no minimum count, and no maximum interpolation-gap rule. Deliberately omitting an available intermediate level passes, and the model interpolates across the gap. |
+| At every accepted valid time, every declared level has exactly one record. A level the files carry beside the declared ones is not read; authoring a GRIB2 adapter names it. Checked at authoring and again during runtime assembly. | That the declared set is *scientifically sufficient*. There is no canonical expected level list, no minimum count, and no maximum interpolation-gap rule. Deliberately omitting an available intermediate level passes, and the model interpolates across the gap. |
 | The lowest-pressure declared level is at or above `adapt.model_top_pa`. Equality is accepted deliberately: it is exact coverage, not an error. | — |
 | List order does **not** need manual correction. The WRF initialization path sorts the source column by pressure and applies that order to temperature, humidity, winds, and hydrometeors, so a reversed descriptor list is normalized, not mismapped. | — |
 
@@ -282,7 +282,7 @@ labelled, not that they match.
    location/staggering, and exact target unit string; complete required
    field membership.
 3. Exact record selection — one scalar/surface record per valid time,
-   one record per declared level, no extras, no duplicates.
+   one record per declared level, no duplicates.
 4. Supported GRIB structure and one shared grid across all selected
    records.
 5. Decoded array structure — finite, regular, strictly monotonic

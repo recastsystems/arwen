@@ -233,5 +233,52 @@ def test_every_setting_the_tables_are_made_with_is_named(tmp_path, monkeypatch, 
     oc._offline_transition_contract(6 if mp != 6 else 10, mp, morr_rimed_ice=1 if mp == 6 else None,
                                     hail_opt=None, child_cfg=Noted())
     assert {"hypsometric_opt", "mp_physics", "wdm6_ccn_conc"} <= read
-    # The closure's own key counts as its answer, which an exact run changes too.
-    assert read - set(ps._TABLE_SETTINGS) <= {"hydrometeor_handover_numbers"}
+    # The closure's own key counts as its answer, which an exact run changes too; so does the child's vertical
+    # coordinate, which is named only where it is not the parent's.
+    assert read - set(ps._TABLE_SETTINGS) <= {"hydrometeor_handover_numbers", "hybrid_opt", "etac"}
+
+
+def test_a_childs_own_vertical_coordinate_is_named(tmp_path, monkeypatch):
+    parts = _parts(tmp_path / "parent")
+    path = _write(tmp_path / "state.npz", _state(parts, monkeypatch), parts[0])
+    other = replace(parts[0], etac=0.3)
+    with pytest.raises(restart.RestartMismatchError):
+        restart.restore_restart(path, _state(parts, monkeypatch, other), other)
+    # The tables' own name for it, apart from the checkpoint's list of settings.
+    donors = [_state(parts, monkeypatch, cfg).lateral_boundaries.intervals.donors for cfg in (parts[0], other)]
+    assert donors[0].identity != donors[1].identity
+
+
+@pytest.mark.parametrize("mp", [5, 95])
+def test_a_rimed_start_goes_on_whether_or_not_its_first_frame_was_held(tmp_path, monkeypatch, mp):
+    """The rime factor belongs to the start. In the tables' identity it stood only where the frame was held (over 2 s old)."""
+    from gpuwm import child_inputs
+
+    monkeypatch.setattr(child_inputs, "_settled", lambda info: True)
+
+    def rimed(data):
+        for name, value in {"F_RIMEF_PHY": 1.5, **({"CWM": 1e-3} if mp == 95 else {})}.items():
+            if name not in data.variables:
+                data.createVariable(name, "f4", data["T"].dimensions)
+            data[name][:] = value
+
+    parts = _parts(tmp_path / "parent", mp=mp, frame=rimed)
+    cfg, placement, contract, _ = parts
+    ground = SimpleNamespace(terrain=np.zeros((cfg.ny, cfg.nx)), receipt={})
+    options = dict(backend="cpu", child_cfg=cfg, geography=ground, target_mp_physics=mp)
+    held = oc.InitialDonors(contract.frames[0].path)
+    oc.interpolate_parent_initial_state(contract.frames[0].path, placement, physics_binding=contract.physics_binding,
+                                        _initial_donors=held, **options)
+    assert oc._RIME in held.state[0]
+
+    def state(donors):
+        live = _state(parts, monkeypatch, cfg, ground)
+        live.lateral_boundaries = ps.strip_boundaries(
+            ps.select_strip("auto", contract, placement, cfg), contract, placement, initial_donors=donors,
+            **options)[0].boundaries
+        return live
+
+    path = _write(tmp_path / "state.npz", state(None), cfg)
+    again = state(held)
+    restart.restore_restart(path, again, cfg)
+    assert (again.thp == 3.).all()

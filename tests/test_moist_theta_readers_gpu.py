@@ -6,7 +6,6 @@ vapour change of the same step; observation and surface analysis nudging compare
 at 10 g/kg); trajectories took ``thp + 300`` for theta, off by the base profile on met_em and GRIB starts.
 Each test builds one atmosphere twice, dry and moist carried, and asks both for the same numbers.
 """
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -85,8 +84,7 @@ def test_observation_nudging_packs_dry_theta_and_converts_its_tendency():
     import cupy as cp
     import gpuwm.fddaobs.forecast as forecast
     from gpuwm.core.theta_m_physics import _kernel
-    here = Path(forecast.__file__)
-    source = "\n".join(here.with_name(n).read_text() for n in ("kernels.cu", "forecast.cu", "theta_m.cu"))
+    source = forecast._source() + "\n" + forecast._text("theta_m.cu")
     module = cp.RawModule(code=source, options=("--std=c++17",))
     nz, ny, nx = 5, 4, 6
     rng = np.random.default_rng(4)
@@ -111,17 +109,19 @@ def test_observation_nudging_packs_dry_theta_and_converts_its_tendency():
         vol = {n: cp.zeros(volume, cp.float32) for n in ("ub", "vb", "tb", "qv", "pb", "pp", "z", "au", "av", "at", "aq")}
         flat = {n: cp.zeros(nxy, cp.float32) for n in ("ur", "vr", "tr", "mu", "muu", "muv", "mx", "my", "mux", "muy",
                                                        "vx", "vy", "ht", "rg", "pbl")}
+        held = {n: cp.zeros((ny, nx), cp.float32) for n in ("uratx", "vratx", "tratx")}
         kp = cp.zeros(nxy, cp.int32)
         module.get_function("fddaobs_pack")(grid, (128,), (
             u, v, thp, thb, qv, p, pb, p, ph, phb, plane["ht"], plane["mub"], plane["mup"], plane["msft"], msfu, msfv,
             plane["u10"], plane["v10"], plane["th2"], plane["regime"], plane["pblh"], kpbl,
             *(vol[n] for n in ("ub", "vb", "tb", "qv", "pb", "pp", "z")), flat["ur"], flat["vr"], flat["tr"],
+            *(held[n] for n in ("uratx", "vratx", "tratx")),
             *(flat[n] for n in ("mu", "muu", "muv", "mx", "my", "mux", "muy", "vx", "vy", "ht", "rg", "pbl")), kp,
             *(vol[n] for n in ("au", "av", "at", "aq")),
             *(np.int32(n) for n in (nx, ny, nz, 0, 0, 0, 0, 1, 1, 5)), frame))
         if moist:
             module.get_function("fddaobs_dry_theta")(grid, (128,), (
-                vol["tb"], vol["qv"], flat["tr"], np.int32(nx), np.int32(ny), np.int32(nz), np.int32(5), frame))
+                vol["tb"], vol["qv"], flat["tr"], held["tratx"], np.int32(nx), np.int32(ny), np.int32(nz), np.int32(5), frame))
         return vol, flat
 
     base = thb[:, None, None]

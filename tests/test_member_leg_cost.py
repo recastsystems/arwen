@@ -347,7 +347,6 @@ def test_the_recorder_keeps_each_distinct_compile_once_and_passes_it_through(
 
     monkeypatch.setattr(compiler, "_compile_with_cache_cuda", fake_cached)
     monkeypatch.setattr(nvrtc_ptx_cache, "compile_using_nvrtc", fake_direct)
-    monkeypatch.setattr(kernel_prebuild, "_INSTALLED", False)
     monkeypatch.setattr(kernel_prebuild, "_SEEN", set())
     record = tmp_path / "kernels.jsonl"
     assert kernel_prebuild.install_recorder(record)

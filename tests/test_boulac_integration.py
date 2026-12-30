@@ -139,7 +139,7 @@ def test_the_launcher_bound_is_the_contract_bound():
     kernel = (ROOT / "gpuwm/core/kernels/boulac.cu").read_text(
         encoding="utf-8")
     from gpuwm.physics_vertical_contract import BOULAC_VERTICAL_LEVEL_BOUNDS
-    assert BOULAC_VERTICAL_LEVEL_BOUNDS == (3, 128)
+    assert BOULAC_VERTICAL_LEVEL_BOUNDS == (3, None)
     assert "#define BOULAC_KMAX 128" in kernel
     assert "nz > BOULAC_KMAX || nz < 3" in kernel
 
@@ -215,7 +215,7 @@ def test_work_buffers_rebuild_and_carried_fields_are_checkpointed():
 def test_the_packaged_fixtures_are_the_bytes_their_sums_name():
     sums = (FIXTURES / "SHA256SUMS").read_text(encoding="ascii")
     rows = [line.split() for line in sums.splitlines() if line.strip()]
-    assert len(rows) == 11      # five grids x (in, rec) + the index
+    assert len(rows) == 13      # six grids x (in, rec) + the index
     for digest, name in rows:
         data = (FIXTURES / name).read_bytes()
         assert hashlib.sha256(data).hexdigest() == digest, name

@@ -754,8 +754,9 @@ def test_doctor_reports_absent_geography_even_with_the_root_unset(
     by_name = {c.name: c for c in checks}
     assert by_name["GPUWM_CASE_DATA_ROOT"].status == "info"
     geog = by_name["WPS_GEOG"]
-    assert geog.status == "missing", (
-        "an absent WPS_GEOG tree is a gap, not silence")
+    # Said, not silence; and not MISSING at a place nobody chose, because
+    # the first forecast fetches it (tests/test_doctor_not_here_yet.py).
+    assert geog.status == "info" and "not here yet" in geog.brief
     assert "gpuwm fetch-geog" in (geog.remedy or "")
     # A forecast fetches its own part; what still reads the whole world is named.
     assert "gpuwm go fetches" in geog.detail and "gpuwm mesh" in geog.detail
@@ -935,10 +936,12 @@ def test_a_bridge_that_predates_the_contract_is_missing_not_ok(
     # The isobaric-height reader resolves through its own ladder
     # (gpuwm.isobaric_bridge, the obs-regrid one) for the MPAS binaries'
     # reason: it builds in `tools/rustwx`, not the grib1_bridge crate.
-    # The DFI and CU99 libraries and the observation FDDA reader carry no
-    # byte marker: their contract is the loader ABI version and entry set,
-    # checked by test_physics_startup_doctor_checks_the_loader_contract.
-    assert extra == {"gpuwm_tslist", "rw_waves_data", "rw_waves_coupled_prepare",
+    # The DFI, CU99 and cyclone frame libraries name an entry that their
+    # last release did not have, so an older package is told from this one;
+    # the observation FDDA reader has no byte marker. Their loader ABI and
+    # entry set are checked by
+    # test_physics_startup_doctor_checks_the_loader_contract.
+    assert extra == {"arwen_dfi", "rw_cu99_launch", "tc_frames_io", "gpuwm_tslist", "rw_waves_data", "rw_waves_coupled_prepare",
                      "region_global_dealias", "netcdf_writer",
                      "gpuwm_preprocess_cpu",
                      "gpuwm_mapped_engine", "static_fields", "obs_regrid", "obs_score",
@@ -1206,6 +1209,8 @@ _REMEDY_COMMANDS = frozenset({
     # and installs none of them left a test host 8 validation run at six
     # MISSING while every line it pasted was, technically, accurate.
     "mkdir", "cp", "New-Item", "Copy-Item",
+    # The remedy of a card hidden by CUDA_VISIBLE_DEVICES.
+    "unset", "Remove-Item",
     # The CuPy remedy's first step when the box's CUDA major could not
     # be read: the reader has to look it up before choosing an extra,
     # and the lookup is a command, so it is printed as one.  Ships with
@@ -1229,7 +1234,7 @@ _PLACEHOLDER_WORD = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
 #: only ever executed on Windows, where a POSIX remedy carrying
 #: `New-Item` would have been produced by a branch the host never took.
 #: On a Linux runner that branch is the one under test.
-_POWERSHELL_ONLY = ("New-Item", "Copy-Item", "-ItemType", "$env:")
+_POWERSHELL_ONLY = ("New-Item", "Copy-Item", "Remove-Item", "-ItemType", "$env:")
 
 def _package_modules():
     """Every importable module of the package, found by walking it.
@@ -1396,7 +1401,7 @@ def _assert_remedy_lines_are_commands_or_comments(remedy, *, windows):
         assert first in _REMEDY_COMMANDS, (
             f"remedy line {index} is neither a command nor a '#' comment "
             f"(first token {first!r}): {line!r}")
-        for token in stripped.split():
+        for token in stripped.split()[2 if first == "unset" else 0:]:       # `unset NAME` takes the name itself
             assert not _PLACEHOLDER_WORD.match(token.rstrip(",.")), (
                 f"unexpanded placeholder {token!r} in: {line!r}")
         if windows:
@@ -2221,6 +2226,7 @@ def test_doctor_finds_basemaps_the_way_the_renderer_does(tmp_path,
     beside it.
     """
 
+    from basemap_stubs import stage_map_files
     from gpuwm import rustwx
 
     monkeypatch.delenv("RUSTWX_BASEMAP_DIR", raising=False)
@@ -2236,7 +2242,7 @@ def test_doctor_finds_basemaps_the_way_the_renderer_does(tmp_path,
     renderer.parent.mkdir(parents=True)
     renderer.write_bytes(b"")
     assets = clone / "assets" / "basemap"
-    assets.mkdir(parents=True)
+    stage_map_files(assets)
 
     # The renderer walks up from its own directory: target/release ->
     # target -> tools/rustwx, where the assets are.
@@ -2250,11 +2256,11 @@ def test_doctor_finds_basemaps_the_way_the_renderer_does(tmp_path,
 
 def test_the_basemap_environment_overrides_win_in_the_renderers_order(
         tmp_path, monkeypatch):
+    from basemap_stubs import stage_map_files
     from gpuwm import rustwx
 
     monkeypatch.delenv("RUSTWX_ASSETS_DIR", raising=False)
-    override = tmp_path / "override"
-    override.mkdir()
+    override = stage_map_files(tmp_path / "override")
     clone = tmp_path / "clone" / "tools" / "rustwx"
     renderer = clone / "target" / "release" / "rw_wrfbatch"
     renderer.parent.mkdir(parents=True)
@@ -2933,7 +2939,7 @@ def test_cu12_wheel_on_a_cuda13_only_box_refuses_and_names_gpu_cu13(
     assert check.blocking, "a run on this box dies at its first matmul"
     assert "pip uninstall -y cupy-cuda12x" in check.remedy
     assert "gpuwm[gpu-cu13]" in check.remedy
-    assert check.action == "pip install 'gpuwm[gpu-cu13]'"
+    assert check.action == "pip uninstall -y cupy-cuda12x  # then: pip install 'gpuwm[gpu-cu13]'"
     # The diagnosis states both majors and why import probes missed it.
     assert "CUDA 12" in check.detail and "CUDA 13" in check.detail
     for windows in (False, True):
@@ -2951,7 +2957,7 @@ def test_cu13_wheel_on_a_cuda12_box_names_the_gpu_extra(monkeypatch):
     assert "pip uninstall -y cupy-cuda13x" in check.remedy
     # gpu-cu12, not the bare `gpu` alias: a remedy printed because the
     # majors disagree has to say WHICH major it chose.
-    assert check.action == "pip install 'gpuwm[gpu-cu12]'"
+    assert check.action == "pip uninstall -y cupy-cuda13x  # then: pip install 'gpuwm[gpu-cu12]'"
     for windows in (False, True):
         _assert_remedy_lines_are_commands_or_comments(
             check.remedy, windows=windows)
@@ -2975,6 +2981,7 @@ def test_a_working_cublas_load_is_verified_even_across_majors(monkeypatch):
 
 def test_cupy_without_a_device_is_a_gap_that_blocks(monkeypatch):
     """3.0.19 passed such a machine, and its first forecast downloaded the weather data and then stopped."""
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)     # the suite's own mask hides this machine's card
     check = _pairing(
         monkeypatch, [("cupy-cuda12x", 12)],
         {"wheel_runtime": 12090, "driver": 0, "devices": 0,

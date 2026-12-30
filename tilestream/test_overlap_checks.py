@@ -69,32 +69,62 @@ def test_delayed_tile_status_survives_buffer_reuse():
         checks.finish()
 
 
-def test_window_census_invalidation_is_local_to_the_reused_tsk(monkeypatch):
-    """Reusing a footprint can't invalidate another stream's refusal latch."""
+def test_two_streams_under_one_domain_ledger_lose_no_flag():
+    import cupy as cp
+
+    from gpuwm.core.health_ledger import HealthLedger
+    from tilestream.overlap import ledgers_under
+
+    domain = HealthLedger(label="test")
+    streams = [cp.cuda.Stream(non_blocking=True) for _ in range(2)]
+    held = ledgers_under(domain, streams)
+    assert ledgers_under(domain, streams, held) is held
+    seen = []
+
+    def describe(flags):
+        seen.append(flags)
+        raise FloatingPointError(f"flags {flags}")
+
+    for bit, stream, own in zip((1, 2), streams, held[1]):
+        with stream:
+            own.record("site", cp.full(1, bit, dtype=cp.uint32), describe)
+    with pytest.raises(FloatingPointError):
+        domain.drain()
+    assert sorted(seen) == [1, 2]
+    domain.drain()
+
+
+@pytest.mark.parametrize("bad, says", [(0, None), (1, "non-finite state"), (32, "Courant")])
+def test_a_streamed_sweep_gives_its_stability_word_to_the_ledger(bad, says):
     from types import SimpleNamespace as NS
-    from gpuwm import core
-    from gpuwm.core import arwen_plus, regional_speed
-    from tilestream.overlap import invalidate_land_census, use_sweep_checks
 
-    monkeypatch.setattr(arwen_plus, "on", lambda p: p == "ARWEN_PLUS_LAND")
-    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda: True)
-    monkeypatch.setattr(regional_speed, "fast_libm_enabled", lambda: True)
-    cfg = NS(bl_pbl_physics=5, sf_surface_physics=3)
-    assert not use_sweep_checks(cfg)
-    assert use_sweep_checks(cfg, device_window=True)
+    import cupy as cp
 
-    tsk = NS(shape=(5, 6), device=NS(id=1), data=NS(ptr=123))
-    tile = NS(physics=NS(fields={"tsk": tsk, "tslb": NS(shape=(9, 5, 6))}))
-    latch = object()
-    def workspace():
-        return NS(deferred={k: {"census": {"land": 12}, "latch": latch}
-                            for k in (123, 234)})
+    from gpuwm.core.health_ledger import HealthLedger
+    from gpuwm.core.streaming import StreamedStability
 
-    current, other = workspace(), workspace()
-    banks = {(1, tsk.shape, 9, 7): current, (1, tsk.shape, 9, 8): other}
-    monkeypatch.setattr(core, "ruc_fused", NS(_WORKSPACES=banks), raising=False)
-    invalidate_land_census(tile, NS(ptr=7))
-    assert current.deferred[123]["census"] is None
-    assert current.deferred[123]["latch"] is latch
-    assert current.deferred[234]["census"] == {"land": 12}
-    assert other.deferred[123]["census"] == {"land": 12}
+    domain = HealthLedger(label="test")
+    fold = StreamedStability.__new__(StreamedStability)
+    fold.__dict__.update(
+        _run=NS(_streams=[cp.cuda.Stream(non_blocking=True) for _ in range(2)]), _hosts=False,
+        _rank_partial=None, ntiles=2, blocks_per_tile=1, sweeps_begun=0, _seen=set(),
+        _partial=cp.zeros((2, 9), cp.float32))
+
+    def refuse(bits):
+        raise FloatingPointError("non-finite state" if bits & 1 else "Courant")
+
+    first = fold._partial
+    assert not fold.defer(domain, "d01", refuse)      # no window has reported
+    for step in range(3):
+        fold.begin_sweep()
+        assert (fold._partial is first) == (step != 1)     # the rows being folded are left alone
+        fold._partial[:] = 0
+        fold._partial.view(cp.uint32)[1, 8] = bad if step == 1 else 0
+        cp.cuda.get_current_stream().synchronize()
+        fold._seen.update((0, 1))
+        assert fold.defer(domain, "d01", refuse)
+    if says is None:
+        domain.drain()
+    else:
+        with pytest.raises(FloatingPointError, match=says):
+            domain.drain()

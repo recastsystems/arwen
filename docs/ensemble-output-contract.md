@@ -43,10 +43,12 @@ Every variable has a `long_name` and, where its values belong to a time, a
 `valid_period` ("from 2026-12-22_21:00:00 to 2026-12-23_00:00:00"); planes
 name `XLAT XLONG` as their `coordinates`. `forecast_start`, `forecast_hour` and
 `grid_spacing_m` are file attributes, with the wrfout's projection attributes
-(`MAP_PROJ`, `TRUELAT1`, `TRUELAT2`, `STAND_LON`, `MOAD_CEN_LAT`, `DX`, `DY`) for a
-Lambert, polar or Mercator domain. What an hour leaves out is listed with its reason in the
-file attribute `ensemble_left_out`, and limits left out of a field also in
-`not_reached` of its `*_thresholds`.
+(`MAP_PROJ`, `MAP_PROJ_CHAR`, `TRUELAT1`, `TRUELAT2`, `STAND_LON`, `MOAD_CEN_LAT`, `DX`, `DY`)
+for a Lambert, polar or Mercator domain. A member pool's `pool.json` keeps them as
+`map_attributes`, so pooled files have them too, unless two members name different ones.
+What an hour leaves out is listed with its reason in the file attribute
+`ensemble_left_out`, and limits left out of a field also in `not_reached` of its
+`*_thresholds`.
 
 Threshold fields have `*_thresholds` and `*_probability`, with an explicit
 comparison (`ge`, `gt`, `le`, or `lt`). Paintball is `uint64` membership words:

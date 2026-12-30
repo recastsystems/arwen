@@ -103,6 +103,8 @@ DEFAULT_COLUMN_CHUNK = 512
 #: Fraction of the currently reusable device memory (runtime free plus
 #: the CuPy pool's free blocks) the auto-sized transfer may claim.
 _TRANSIENT_MEMORY_FRACTION = 0.5
+#: Fewer columns at once than this are not tried where the card is short of memory.
+_LEAST_COLUMNS = 64
 #: Allocation shapes, shared with admission; no fitted per-layer constant.
 from gpuwm.core.rrtm_inventory import auto_column_chunk, effective_column_chunk
 
@@ -871,8 +873,13 @@ def rrtmlwrad_columns(*, t3d, p3d, pi3d, dz8w, qv, qc, qr, qi, qs, qg,
     measured, not assumed.  RRTMLWRAD's F_QI-absent branch (F:1929-1943)
     is not reproduced; see :meth:`RRTMLongwaveRadiation.
     longwave_with_cloud_fraction` for why it is unreachable here.
+
+    ``chunk`` is how many columns are solved at once.  Where the card has no
+    room for them, half as many are taken from there on; every column comes
+    out the same.  ``columns_at_once`` in the result says what it came to.
     """
     from gpuwm.core import constants as c
+    from gpuwm.core.radiation_width import in_a_width_that_fits
 
     r = c.RD if r is None else r
     g = c.G if g is None else g
@@ -914,9 +921,10 @@ def rrtmlwrad_columns(*, t3d, p3d, pi3d, dz8w, qv, qc, qr, qi, qs, qg,
     step = ncol if chunk is None else max(int(chunk), 1)
     if stages and step < ncol:
         raise ValueError("stages=True needs the block in one chunk")
-    for start in range(0, ncol, step):
-        block = slice(start, min(start + step, ncol))
-        result = rrtm_longwave_columns(
+
+    def solve(columns, start):
+        block = slice(start, start + columns)
+        return rrtm_longwave_columns(
             t=t_td[block], p_mb=p_mb[block], dz=dz_td[block],
             qv=qv_td[block], qc=qc_td[block], qr=qr_td[block],
             qi=qi_td[block], qs=qs_td[block], qg=qg_td[block],
@@ -924,14 +932,27 @@ def rrtmlwrad_columns(*, t3d, p3d, pi3d, dz8w, qv, qc, qr, qi, qs, qg,
             tsfc=tsk[block], emiss=emiss[block], r=r, g=g,
             co2vmr=co2vmr, n2ovmr=n2ovmr, ch4vmr=ch4vmr, nlayers=nlayers,
             tables=tables, stages=stages)
+
+    # THE BREAKAGE THIS PREVENTS: the count was chosen by half of what was free, once. A child of 200 x 200 x 129 let in
+    # with 7,128 MiB found that half in pieces, and a storm nest of 450 x 450 x 49 found less at a later call. One
+    # radiation call without memory ended the run.
+    start = 0
+    while start < ncol:
+        most = min(step, ncol - start)
+        result, columns = in_a_width_that_fits(
+            lambda n: solve(n, start), most, cp=xp, least=most if stages else _LEAST_COLUMNS)
+        if columns < most:
+            step = columns
+        block = slice(start, start + columns)
         tten[block] = result["tten"]
         ttenc[block] = result["ttenc"]
         glw[block] = result["glw"]
         olr[block] = result["olr"]
+        start = block.stop
 
     #  RRTMLWRAD F:2010-2013: rthraten += tten/pi3d, bottom-up.
     out = {"rthraten": tten / pi3d, "rthratenc": ttenc / pi3d,
-           "glw": glw, "olr": olr}
+           "glw": glw, "olr": olr, "columns_at_once": step}
     if stages:
         out["stages"] = {**result["stages"], "tten": tten, "ttenc": ttenc,
                          "totdflux": result["totdflux"],
@@ -974,6 +995,8 @@ class RRTMLongwaveRadiation:
     #: ``(ncol, nlayers) -> resolved chunk``, filled by eager solves only.
     #: Plain ints, so it never enters the restart classifier's array walk.
     _auto_chunk: dict = field(default_factory=dict, init=False, repr=False)
+    #: What a call came to that had no room for its count, by the same key: the calls after it take no more.
+    _fitted: dict = field(default_factory=dict, init=False, repr=False)
 
     publishes_olr = True
     #: The driver CLDFRA RRTMLWRAD radiated through (zeros under icloud=0).
@@ -1081,7 +1104,8 @@ class RRTMLongwaveRadiation:
         from gpuwm.core.mynn_radiation import (merge_mynn_bl_clouds,
                                                mynn_bl_cloud_active,
                                                resolved_cloud_kept, wrf_itimestep, phase_elapsed)
-        from gpuwm.core.rrtmg_legacy import legacy_cloud_fraction_flags
+        from gpuwm.core.radiation_width import leave_card_room
+        from gpuwm.core.rrtmg_legacy import deep_column, legacy_cloud_fraction_flags
         from gpuwm.core.rrtmgp import cal_cldfra1, cal_cldfra2
 
         temperature = atmosphere["temperature"]
@@ -1219,13 +1243,19 @@ class RRTMLongwaveRadiation:
             gases = {**gases, **{name: camtr[name] for name in ("co2", "n2o", "ch4")},
                      **(self.trace_gas_overrides or {})}
 
+        key = (int(ncol), int(nlayers))
+        chunk = self._column_chunk_for(ncol, nlayers, cp)
+        chunk = min(chunk, self._fitted.get(key, chunk))
         result = rrtmlwrad_columns(
             t3d=t_cols, p3d=p_cols, pi3d=pi3d, dz8w=dz_cols, qv=qv, qc=qc,
             qr=qr, qi=qi, qs=qs, qg=qg, cldfra=cldfra, p8w=p8w, t8w=t8w,
             tsk=tsk, emiss=emiss, nlayers=nlayers, co2vmr=gases["co2"],
             n2ovmr=gases["n2o"], ch4vmr=gases["ch4"], icloud=self.icloud,
-            r=c.RD, g=c.G, chunk=self._column_chunk_for(ncol, nlayers, cp),
-            tables=self._tables)
+            r=c.RD, g=c.G, chunk=chunk, tables=self._tables)
+        if result["columns_at_once"] < chunk:
+            self._fitted[key] = result["columns_at_once"]
+        if deep_column(nz):
+            leave_card_room(cp)
 
         rthratenlw = cp.ascontiguousarray(
             result["rthraten"].reshape(ny, nx, nz).transpose(2, 0, 1))

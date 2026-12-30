@@ -208,3 +208,36 @@ def test_the_background_review_falls_back_to_declared_timing_for_a_silent_host()
     window = fetch.probe_cycle_window("gfs", when.replace(tzinfo=None), (0, 1),
                                       now=when.replace(tzinfo=None), probe=lambda url: None)
     assert window["available"] is None
+
+
+@pytest.mark.parametrize("first, state", [(None, "unchecked"), (False, "not-published"), (True, "published")])
+def test_an_archive_without_the_hour_does_not_end_the_fetch(first, state):
+    """GFS f001 of May 2024: the bucket, then NCAR's archive, which keeps every third hour.
+
+    The bucket was not heard, and the fetch ended on "gdex: lead 1 is outside the archive's declared forecast ladder"."""
+    cycle = datetime(2024, 5, 21, 18)
+    check = functools.partial(fetch.cycle_publication_check, "gfs", cycle, 1, now=NOW)
+    found = check(probe=lambda url: first)
+    assert found.state == state
+    if first is None:
+        assert "could not reach noaa-gfs-bdp-pds.s3.amazonaws.com" in found.why and "gdex" not in found.why
+    # Named alone, the archive is still refused for what it is.
+    with pytest.raises(ValueError, match="gdex: lead 1 is outside the archive's declared forecast ladder"):
+        check(probe=lambda url: None, transport="gdex")
+
+
+def test_the_retry_asks_the_first_host_again_when_the_archive_keeps_no_such_hour():
+    ladder = fetch_endpoints.serving_ladder("gfs", cycle=datetime(2024, 5, 21, 18), now=NOW)
+    asked, said = [], []
+
+    def transfer(endpoint):
+        asked.append(endpoint.name)
+        endpoint.url(fetch.gfs_object_key(datetime(2024, 5, 21, 18), 1))
+        if len(asked) == 1:
+            raise URLError(ConnectionResetError("reset"))
+        return "moved"
+
+    endpoint, moved = fetch_endpoints.ask_along_ladder(
+        ladder, transfer, label="fetch gfs f001", name="f001", progress=said.append, pause=lambda seconds: None)
+    assert (endpoint.name, moved, asked) == ("s3", "moved", ["s3", "gdex", "s3"])
+    assert any("this archive keeps no file for that cycle and forecast hour" in line for line in said)

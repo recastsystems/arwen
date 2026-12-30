@@ -258,6 +258,9 @@ def _keeps_th_phy_m_t0(node) -> bool:
 def th_phy_m_t0_after_step(node) -> None:
     """update_phys_fields: snapshot dry theta - 300 at the end of the solve."""
     if not _keeps_th_phy_m_t0(node):
+        # Its last nest is gone: the held copy would stand for the rest of the run.
+        if getattr(node.state, "_wrf_th_phy_m_t0", None) is not None:
+            node.state._wrf_th_phy_m_t0 = None
         return
     import cupy as cp
 
@@ -265,7 +268,10 @@ def th_phy_m_t0_after_step(node) -> None:
     out = getattr(state, "_wrf_th_phy_m_t0", None)
     if out is None or out.shape != state.thp.shape:
         out = state._wrf_th_phy_m_t0 = cp.empty_like(state.thp)
-    if int(getattr(state, "use_theta_m", 0)) == 1:
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
+
+    # Off WRF's own inputs the base under thp is the run's profile, not 300 K.
+    if int(getattr(state, "use_theta_m", 0)) == 1 or not wrf_exact:
         out[...] = state.total_theta() - cp.float32(300.0)
     else:
         out[...] = state.thp

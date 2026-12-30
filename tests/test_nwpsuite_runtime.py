@@ -285,6 +285,46 @@ def test_retention_cap_latest_and_protection(tmp_path):
     assert disk_victim([dict(id="one", priority=1), dict(id="low", priority=3)]) == "low"
 
 
+def test_a_file_another_program_has_open_waits_for_the_next_pass(tmp_path, monkeypatch):
+    """Breakage this prevents (3.1.0 on Windows): the suite stopped with WinError 32 on a file that was still open."""
+    for name, cycle in (("c1", "2026-10-03T06:00:00Z"), ("c2", CYCLE)):
+        (tmp_path / name).write_bytes(b"x" * 100)
+        register(tmp_path, tmp_path / name, "checkpoints", row="row", cycle=cycle)
+    plain, errors = Path.unlink, [32]
+
+    def unlink(path, *args, **kwargs):
+        if path.name == "c1" and errors:
+            error = PermissionError(13, "The process cannot access the file")
+            error.winerror = errors[0]
+            raise error
+        return plain(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    assert prune(tmp_path, {"checkpoints": "latest"})["deleted"] == [] and (tmp_path / "c1").exists()
+    errors[:] = [5]   # not allowed at all: said, as before
+    with pytest.raises(PermissionError):
+        prune(tmp_path, {"checkpoints": "latest"})
+    errors.clear()
+    assert [Path(row["path"]).name for row in prune(tmp_path, {"checkpoints": "latest"})["deleted"]] == ["c1"]
+
+
+@pytest.mark.timeout(60)
+def test_an_open_receipt_over_the_cap_ends_the_pruning(tmp_path, monkeypatch):
+    """The pruning goes on while a completed receipt is left to delete; one that is open is not left for this one."""
+    receipt = tmp_path / "old.json"
+    receipt.write_bytes(b"x" * 20000)
+    register(tmp_path, receipt, "receipts", row="old", cycle=CYCLE)
+
+    def unlink(path, *args, **kwargs):
+        error = PermissionError(13, "The process cannot access the file")
+        error.winerror = 32
+        raise error
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    result = prune(tmp_path, {"receipt_cap": "1KB"})
+    assert result["deleted"] == [] and result["cap_unmet"] and receipt.exists()
+
+
 def test_retention_counts_control_and_preserves_active_anchors(tmp_path):
     old = tmp_path / "old.json"
     old.write_bytes(b"x" * 20000)

@@ -91,3 +91,30 @@ def test_gfs_moisture_reaching_ruc_keeps_its_place_between_wilting_and_field():
     np.testing.assert_allclose(moved, expected, atol=2e-3)
     # usable water above RUC's wilting point in a silty clay loam: 3 -> 37 mm per metre
     assert 1000 * (0.173 - 0.170) < 4 and 1000 * (moved[0] - 0.170) > 35
+
+
+def test_six_ruc_levels_do_not_ask_for_the_nine_level_analysis(monkeypatch, capsys):
+    """HRRR's soil was downloaded first and only then found to be on other levels."""
+
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from gpuwm.ingest import land_state
+    from gpuwm.ingest.ruc_soil import ruc_soil_depths
+
+    def fetch(*_args, **_kwargs):
+        raise AssertionError("the archive was asked for water this run cannot take")
+
+    monkeypatch.setattr(land_state, "_fetch_donor_file", fetch)
+    shape = (1, 2)
+    water = np.full((6,) + shape, 0.2, np.float32)
+    state = SimpleNamespace(soil_moisture=water, level_depths=ruc_soil_depths(6)[0])
+    context = land_state.LandStateContext(
+        SimpleNamespace(latlon_mass=lambda: (np.full(shape, 36.0), np.full(shape, -97.0))),
+        datetime(2024, 5, 6, 18, tzinfo=timezone.utc))
+    out, receipt = land_state.apply_land_state_donor(
+        state, sf_surface_physics=3, context=context, receipt={"source_soil_model": "noah"},
+        landmask=np.ones(shape), soil_type=np.full(shape, 6))
+    assert out is state and "6 soil levels" in receipt["donor"]
+    said = capsys.readouterr().err
+    assert "num_soil_layers" in said and "AssertionError" not in said

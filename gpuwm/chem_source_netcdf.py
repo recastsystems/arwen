@@ -12,10 +12,11 @@ from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
+from urllib.error import URLError
 from urllib.parse import urljoin, urlparse
-from urllib.error import HTTPError
 
 from gpuwm import netcdf_bridge, obs_regrid_bridge as remap
 
@@ -70,8 +71,26 @@ def _hour(hour):
     return hour
 
 
+class SourceFileNotHere(URLError):
+    """A file that is neither in the cache nor to be had.  The breakage: a smoke run on a computer without a network ended
+    with "Temporary failure in name resolution" and no word of which file it wanted."""
+
+    def __str__(self):
+        return str(self.reason)
+
+
+def _not_here(what, url, cache, error):
+    return SourceFileNotHere(f"{what} could not be read from {url} ({error}), and it is not in {cache}. On a computer without a network, "
+                   "fetch it on another one and copy that folder.")
+
+
 def listing(row, hour, cache, *, refresh=False):
-    """Cache publisher indexes for the table's TTL, using the engine transport."""
+    """Cache publisher indexes for the table's TTL, using the engine transport.
+
+    THE BREAKAGE: a forecast on a computer without a network stopped at its first fire step, although every file it
+    needed lay in the cache: the kept index was older than the TTL and was asked for again.  A run goes on with the
+    copy it has and says so.  ``refresh`` asks for the newest hour there is, which an old copy cannot answer.
+    """
     from gpuwm.fetch_routes import _download_object
     description = row.grid["listing"]
     url = _hour(hour).strftime(description["url"])
@@ -85,12 +104,17 @@ def listing(row, hour, cache, *, refresh=False):
             staged = Path(scratch) / "index.html"
             try:
                 _download_object(url, staged, magic="")
-            except HTTPError as error:
-                if error.code == 404:
+            except OSError as error:        # HTTPError and URLError are among them
+                if getattr(error, "code", None) == 404:
                     return url, {}
-                raise
-            parse_listing(staged.read_text(encoding="utf-8"), description)
-            staged.replace(path)
+                if refresh or not path.exists():
+                    raise _not_here(f"{row.name}: the list of its hourly files", url, cache, error) from error
+                kept = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+                print(f"note: {row.name}: its list of files could not be read again ({error}); the copy of "
+                      f"{kept:%Y-%m-%d %H:%M} UTC is used", file=sys.stderr)
+            else:
+                parse_listing(staged.read_text(encoding="utf-8"), description)
+                staged.replace(path)
     return url, parse_listing(path.read_text(encoding="utf-8"), description)
 
 
@@ -130,7 +154,10 @@ def fetch_hour(row, hour, cache):
         return path, receipt
     with tempfile.TemporaryDirectory(dir=cache) as scratch:
         staged = Path(scratch) / name
-        receipt = _download_object(urljoin(base, name), staged, magic="")
+        try:
+            receipt = _download_object(urljoin(base, name), staged, magic="")
+        except OSError as error:
+            raise _not_here(f"{row.name}: the file of {hour:%Y-%m-%d %H} UTC, {name},", urljoin(base, name), cache, error) from error
         with netcdf_bridge.open_dataset(staged) as dataset:
             _check_hour(dataset, row, hour)
         staged.replace(path)

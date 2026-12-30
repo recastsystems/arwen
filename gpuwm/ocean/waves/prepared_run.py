@@ -11,10 +11,10 @@ from pathlib import Path
 import subprocess
 import signal
 import time
-import tomllib
 from types import SimpleNamespace
 import numpy as np
 from .action import ActionSolver,PACKAGE,PRODUCTS
+from gpuwm.config_authority import read_config_tables
 
 
 class NativeIO:
@@ -50,7 +50,7 @@ class NativeIO:
 def run(config_path):
     import cupy as cp
     path=Path(config_path).resolve()
-    config=tomllib.loads(path.read_text()) if path.suffix.lower()==".toml" else json.loads(path.read_text())
+    config=read_config_tables(path) if path.suffix.lower()==".toml" else json.loads(path.read_text())
     cfg=config.get("waves",config)
     prepared=(path.parent/cfg["prepared"]).resolve()
     manifest_path=prepared/"manifest.json";manifest=json.loads(manifest_path.read_text())

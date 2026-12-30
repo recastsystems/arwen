@@ -566,16 +566,13 @@ def test_real_planner_declared_hardware_no_gpu_probe(monkeypatch):
     from tilestream.autoplan import Machine
     monkeypatch.setattr(Machine, "detect", lambda *a, **kw: pytest.fail("no GPU probe permitted"))
     found_reduction = False
-    # 5 GiB is the band where the layout GENUINELY reduces: the requested
-    # tree does not fit the card resident there.  MEASURED across these
-    # rungs, the tile planner's tree road charging its streamed fixed floor
-    # against a card that holds the tree resident cost the whole middle of
-    # this sweep: 5 and 6 GiB were REFUSED outright, 7.25 and 7.5 GiB were
-    # REDUCED (to 130x104 and 160x128), and only 8 and 12 GiB admitted the
-    # requested ground.  5 GiB now proposes a real smaller layout and every
-    # rung above it admits the request, which `unreduced` below pins.
+    # From 3.25 to 4.1 GiB free the requested tree does not fit the card whole and
+    # a smaller one does (140 x 112 cells at 3.25, 170 x 136 at 4); from 4.2 on the
+    # requested one fits.  THE BREAKAGE: the tile planner once charged a card that
+    # holds the tree whole with its own fixed floor, refused 5 and 6 GiB outright
+    # and reduced 7.25 and 7.5.  `unreduced` below pins the admitted sizes.
     unreduced = set()
-    for free_gib in (3., 5., 6., 7.25, 7.5, 8., 12.):
+    for free_gib in (3., 3.5, 4., 5., 6., 7.25, 7.5, 8., 12.):
         free = int(free_gib * GIB)
         sizing = dw.SizingBudget(free_gib + .75, free, None, "CPU declaration", measured=False)
         machine = Machine(vram_bytes=free, host_bytes=128 * GIB, name="CPU declaration")
@@ -604,11 +601,7 @@ def test_real_planner_declared_hardware_no_gpu_probe(monkeypatch):
             reason = result["fitting"]["reason"]
             assert ("needs" in reason and "bytes resident" in reason) or "GiB peak envelope" in reason
     assert found_reduction, "declared hardware sweep must exercise an actual reduced plan"
-    # 6 GiB reduces since the resident estimate of the requested tree
-    # passed its admission budget there (6,037,078,783 B against
-    # 5,611,845,284 B at ceeb813561; 5.66 GiB against 5.50 since GFS edges
-    # are hourly); every rung from 7.25 GiB admits it.
-    assert {7.25, 7.5, 8., 12.} <= unreduced
+    assert {5., 6., 7.25, 7.5, 8., 12.} == unreduced
 
 
 def test_real_fixed_floor_excludes_grid_sized_column_workspaces():
@@ -651,7 +644,7 @@ def test_local_host_is_snapshotted_once_and_keeps_the_selected_device(monkeypatc
 
 
 @pytest.mark.parametrize("tiles,free_gib,host_gib,reason", [
-    ("off", 2., 128., "fixed-floor"),
+    ("off", 1.5, 128., "fixed-floor"),
     ("on", 6., 128., "fixed-floor"),
     ("on", 10., .1, "bounded-search"),
 ])

@@ -110,6 +110,38 @@ def test_a_nest_inside_its_parent_adds_no_second_terrain_job(monkeypatch, tmp_pa
     assert labels == ["d03 terrain (usgs-3dep-13as)"]
 
 
+def test_a_nest_that_may_start_anywhere_loads_the_tiles_of_its_whole_reach(monkeypatch, tmp_path):
+    """THE BREAKAGE: only the tiles under its declared place were named, so a machine that had prefetched everything
+    lacked the rest when the preparation built the ground of the nest's whole reach."""
+    from types import SimpleNamespace
+
+    from gpuwm import storm_nests
+    from gpuwm.static import highres_fetch as hf
+    from gpuwm.static import highres_production as hp
+    from test_storm_nests import _recipe
+
+    raw = _recipe('[storm_nests]\nslots = 1\ndx_km = 1.0\nsize_km = 48.0\n[static.highres]\nenabled = true\n'
+                  'cache_root = "tiles"\nterrain_source = "copernicus-dem-glo30"\nfields = "terrain"\n')
+    doc, _receipt = storm_nests.expand(raw)
+    from gpuwm.toml_document import emit_experiment_toml
+    config = tmp_path / "c.toml"
+    config.write_text(emit_experiment_toml(doc), encoding="utf-8")
+    seen = {}
+    footprint = hf.domain_footprint
+
+    def note(grid, halo):
+        seen[len(seen) + 1] = (int(grid.e_we) - 1, int(grid.e_sn) - 1, float(grid.dx))
+        return footprint(grid, halo)
+
+    monkeypatch.setattr(hf, "domain_footprint", note)
+    monkeypatch.setattr(hp, "_resolve_plan", lambda cfg, bbox: ("terrain", SimpleNamespace(source_id="copernicus-dem-glo30")))
+    prefetch._highres_jobs(config)
+    root, nest = doc["domain"][0], doc["domain"][1]
+    assert int(nest["nx"]) == 48
+    across, along = (int(root[key]) if key in root else int(root[edge]) - 1 for key, edge in (("nx", "e_we"), ("ny", "e_sn")))
+    assert seen[2] == (3 * across, 3 * along, 1000.0)
+
+
 def test_a_door_run_as_a_command_reports_what_it_put_on_disk(tmp_path):
     """The geography, tables and aerosol doors were reported as 0.0 MB, and the prefetch as 0.00 GB."""
     import sys
@@ -130,3 +162,19 @@ def test_a_door_run_as_a_command_reports_what_it_put_on_disk(tmp_path):
     assert done.error is None
     assert done.bytes == 1_500_000 + 300            # the new file and what the other grew by
     assert "1.5 MB downloaded" in done.line() and "2 file(s) new or grown" in done.detail
+
+
+def test_a_configuration_with_storm_nests_is_loaded_as_go_runs_it(tmp_path, monkeypatch):
+    """The [storm_nests] table is no experiment table: every configuration that has one was refused."""
+    from gpuwm.experiment import load_experiment
+    text = (Path(__file__).resolve().parents[1] / "configs" / "moving_nest_20110427_static_2km.toml").read_text(encoding="utf-8")
+    text = text[:text.index("[case_data]")]
+    second = text.index("[[domain]]", text.index("[[domain]]") + 1)
+    text = text[:second] + text[text.index("[fetch]"):] if "[fetch]" in text[second:] else text[:second]
+    config = tmp_path / "storms.toml"
+    config.write_text(text + "\n[storm_nests]\nslots = \"auto\"\nparent = 1\ndx_km = 1.0\nsize_km = 60.0\n", encoding="utf-8")
+    seen = []
+    monkeypatch.setattr(prefetch, "plan", lambda path, only=None: seen.append(
+        [int(domain.grid_id) for domain in load_experiment(path).domains if domain.spawn is not None]) or [])
+    assert prefetch.prefetch_main(config, progress=lambda _line: None, only="terrain") == 0
+    assert seen == [[2]] and sorted(path.name for path in tmp_path.iterdir()) == ["storms.toml"]

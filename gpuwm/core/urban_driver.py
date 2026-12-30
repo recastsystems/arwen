@@ -143,6 +143,8 @@ class UrbanCoupler:
         self.start_time = start_time
         self.latitude_deg = np.asarray(latitude_deg, dtype=np.float32)
         self.longitude_deg = np.asarray(longitude_deg, dtype=np.float32)
+        #: The latitude and longitude the held sun was computed on.
+        self._solar_footprint = None
 
     # -- solar ------------------------------------------------------------
     def update_solar(self, elapsed_seconds: float, radt_seconds: float) -> None:
@@ -164,6 +166,46 @@ class UrbanCoupler:
         solar.julyr = host.julyr
         solar.solcon = host.solcon
         solar.model_time = host.model_time
+        self._solar_footprint = (self.latitude_deg.copy(),
+                                 self.longitude_deg.copy())
+
+    def follow_tile(self, radt_seconds: float) -> None:
+        """Bind what this object derived once to the tile a buffer now holds.
+
+        A streamed or split domain builds its buffers on neutral geography
+        and gathers each tile's fields, latitude and longitude into them, so
+        the city mask, the BEP+BEM column list and the held sun taken at
+        construction (or from the tile before) belong to other ground.  The
+        sun is rebuilt for the radiation call the buffer last ran, whose time
+        is the whole domain's: every tile of a sweep takes the same call.
+        """
+        import cupy as cp
+
+        s = self.state
+        mask = s.urban_mask
+        if mask is None or mask.dtype != cp.int32:
+            s.urban_mask = mask = cp.empty(s.fields["utype_urb2d"].shape,
+                                           dtype=cp.int32)
+        mask[...] = s.fields["utype_urb2d"] > 0
+        terms = getattr(s, "pbl_terms", None)
+        if terms is not None:
+            # BEP and BEP+BEM write city columns only, and BouLac takes any
+            # length above zero, city or not (boulac.cu, dl_u_bep): country
+            # ground kept the building length of the tile before.
+            terms["dl_u_bep"][...] = 0.0
+        if s.option == 3:
+            frc, held = s.fields["frc_urb2d"], getattr(s, "bem_plan_frc", None)
+            if held is None:
+                s.bem_plan, s.bem_plan_frc = None, frc.copy()
+            elif not bool(cp.array_equal(held, frc)):
+                s.bem_plan = None
+                held[...] = frc
+        if (s.solar.model_time is not None and self._solar_footprint is not None
+                and not (np.array_equal(self._solar_footprint[0],
+                                        self.latitude_deg)
+                         and np.array_equal(self._solar_footprint[1],
+                                            self.longitude_deg))):
+            self.update_solar(s.solar.model_time, radt_seconds)
 
     def split_shortwave(self, fields: dict, *, ht) -> None:
         """The radiation driver's direct/diffuse split for a shortwave

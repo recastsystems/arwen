@@ -44,12 +44,23 @@ NOTICE = ("generated from gpuwm's transcription of WRF v4.6.1 module_mp_thompson
           "licenses/LICENSE-WRF-public-domain.txt) and carries that notice")
 
 
+def vapour_fill_source() -> str:
+    """The one text of microphysics.py the derivative is made from."""
+    found = re.search(r'_THOMPSON_VAPOUR_FILL_SOURCE\s*=\s*r"""(.*?)"""', MICROPHYSICS_PY.read_text(encoding="utf-8"), flags=re.S)
+    if not found:
+        raise RuntimeError("Could not find _THOMPSON_VAPOUR_FILL_SOURCE in microphysics.py")
+    return found.group(1)
+
+
 def forward_sha256(form: str = "wrf") -> str:
-    """sha256 of thompson.cu followed by microphysics.py (the two files read), and for the closed form
-    the closed limiter's diff after them."""
+    """sha256 of thompson.cu followed by the vapour fill of microphysics.py, and for the closed form the closed
+    limiter's diff after them: what the derivative is made from and nothing beside it.
+
+    THE BREAKAGE: the sum held all of microphysics.py, so each change to another scheme there (three on 29 Dec 2026) wrote
+    a new sum into the generated files and took the family's card proof with it, though no line of the derivative moved."""
     h = hashlib.sha256()
     h.update(THOMPSON_CU.read_bytes())
-    h.update(MICROPHYSICS_PY.read_bytes())
+    h.update(vapour_fill_source().encode("utf-8"))
     if form == "closed":
         h.update(CLOSED_DIFF.read_bytes())
     return h.hexdigest()
@@ -1034,11 +1045,7 @@ extern "C" __global__ void {fname}_ad(
 
 def main(form: str = "wrf") -> None:
     thompson_src = forward_source(form)
-    mp_py = MICROPHYSICS_PY.read_text(encoding="utf-8")
-    vm = re.search(r'_THOMPSON_VAPOUR_FILL_SOURCE\s*=\s*r"""(.*?)"""', mp_py, flags=re.S)
-    if not vm:
-        raise RuntimeError("Could not find _THOMPSON_VAPOUR_FILL_SOURCE in microphysics.py")
-    vapour_fill_src = vm.group(1)
+    vapour_fill_src = vapour_fill_source()
 
     parts: list[str] = []
     sha = forward_sha256(form)

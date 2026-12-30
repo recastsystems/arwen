@@ -45,12 +45,14 @@ class WrfinputRadarTendency:
     def __init__(self, tendencies: Mapping[int, RadarTendency]):
         self.tendencies = dict(tendencies)
         self._attached: list = []
+        self._windows: list = []
         self._receipts: list = []
         self.roads: dict[int, str] = {}
 
     def attach(self, nodes: Mapping[int, object], steppers) -> None:
         from gpuwm.core import dycore
         from gpuwm.da import radar_tten
+        from tilestream import radar_windows
 
         forcing_class = _clocked_forcing_class()
         for gid, tendency in sorted(self.tendencies.items()):
@@ -78,13 +80,19 @@ class WrfinputRadarTendency:
             elif getattr(stepper, "ranked", False):
                 self._attach_ranked(gid, node, stepper, tendency,
                                     forcing_class, clock, provenance)
+            elif (run := radar_windows.tiled_run(stepper)) is not None:
+                def make(kind_of, slots, tendency=tendency, clock=clock, provenance=provenance):
+                    return kind_of(forcing_class)(slots, tendency.slot_minutes, provenance=provenance,
+                                                  mp_tend_lim=None, clock=clock)
+
+                self._windows.append((gid, radar_windows.attach(
+                    run, [radar_windows.pinned(slot) for slot in tendency.slots], make)))
+                self.roads[gid] = "tiles"
             else:
                 raise WrfinputRadarTendencyRefused(
-                    f"d{gid:02d} is tile-streamed ([tiles]); a tile buffer "
-                    "serves a different tile every sweep and carries no "
-                    "forcing, so mp_tend_radar = 1 would be skipped or read "
-                    "at the wrong columns.  Run it resident or on [devices] "
-                    "ranks")
+                    f"d{gid:02d} is stepped by {type(stepper).__name__}, which "
+                    "has no place for a forcing, so mp_tend_radar = 1 would be "
+                    "skipped while the record says forced")
 
     def _attach_ranked(self, gid, node, stepper, tendency, forcing_class,
                        clock, provenance) -> None:
@@ -132,12 +140,15 @@ class WrfinputRadarTendency:
             radar_tten.detach(state)
             if radar_tten.SLAB_ATTRIBUTE in vars(state):
                 delattr(state, radar_tten.SLAB_ATTRIBUTE)
-        self._attached = []
+        for gid, windows in self._windows:
+            self._receipts.append((gid, None, windows.receipt()))
+            windows.detach()
+        self._attached, self._windows = [], []
 
     def _rows(self):
         return self._receipts or [
-            (gid, rank, forcing.receipt())
-            for gid, _, forcing, rank in self._attached]
+            *((gid, rank, forcing.receipt()) for gid, _, forcing, rank in self._attached),
+            *((gid, None, windows.receipt()) for gid, windows in self._windows)]
 
     def require_applied(self) -> None:
         """A forced domain whose forcing no microphysics step read is an

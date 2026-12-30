@@ -12,10 +12,9 @@ def _native(name: str, variable: str) -> Path:
     """The bundled ``rw_bathy`` through the artifact ladder every door uses.
 
     The override, the packaged and user bridge directories, then the
-    tools/rw-bathy build; staged from this release's bundle on first use
-    when absent (it is on demand).  Before 2.9.4 this searched only PATH,
-    the checkout build and the packaged directory, so an installed surge
-    door never found the binary ``gpuwm fetch-bridges`` stages.
+    tools/rw-bathy build.  Before 2.9.4 this searched only PATH, the
+    checkout build and the packaged directory, so an installed surge door
+    never found the binary ``gpuwm fetch-bridges`` stages.
     """
     from gpuwm import bridges
     filename = bridges.executable_name(name)

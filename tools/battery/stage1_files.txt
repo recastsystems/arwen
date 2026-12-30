@@ -44,10 +44,29 @@
 #   exists, rejects duplicates, and pins the two entries whose absence
 #   caused a real miss.
 
+tests/test_held_state.py
+tests/test_beside.py
+tests/test_history_second_stage.py
+tests/test_land_start_of_a_window.py
+tests/test_packed_records.py
+tests/test_run_patterns.py
+tests/test_step_record_key.py
+tests/test_step_record_files.py
+tests/test_storm_centre_in_rust.py
+tests/test_files_ahead.py
+tests/test_start_ahead.py
+tests/test_kept_digests.py
+tests/test_card_memory.py
+tests/test_card_readings.py
+tests/test_strip_finished_beside.py
 tests/test_rrtmg_fast_sw_own_kernels.py
 tests/test_fast_defaults_scope.py
 tests/test_runplan.py
 tests/test_nest_spawn_soil.py
+# A nest born into tiles comes up a few rows at a time (prevents a stop at its birth hours into the run).
+tests/test_birth_in_windows.py
+# Card memory that is gone when a storm nest is born (prevents a run that ends hours in, with its parents in good order).
+tests/test_birth_short_of_memory.py
 tests/test_nocturnal_radiation_guard.py
 tests/test_domain_wizard.py
 tests/test_go_chain.py
@@ -866,6 +885,8 @@ tests/test_dual_run_screen.py
 #
 # The tile/window geometry contract and its validate_plan checker (2.3 s).
 tilestream/test_spec.py
+# What one window hands the next: every column computed once, over nine plans (5 s).
+tilestream/test_window_bands.py
 # The ring-arena dependency model: saved bands, WAR deps, patch sources (1.8 s).
 tilestream/test_rings.py
 # The planner: rungs, budgets, refusal attribution (geometry vs vram, the
@@ -1504,6 +1525,19 @@ tests/test_wrfout.py
 tests/test_vertical_remap.py
 tests/test_offline_child_vertical.py
 tests/test_downscale_child_levels.py
+tests/test_downscale_child_line.py
+tests/test_child_eta_levels.py
+tests/test_runtime_headers.py
+tests/test_packed_tile_forcing.py
+tests/test_child_store_choice.py
+tests/test_edge_frame_price.py
+tests/test_edge_store.py
+tests/test_fill_room.py
+tests/test_link_rates.py
+tests/test_child_duplex_schedule.py
+tests/test_rrtmgp_minor_layout.py
+tests/test_rrtmgp_compact_vmr.py
+tests/test_rrtmgp_auto_chunk.py
 tests/test_inline_vertical_refusals_name_the_door.py
 tests/test_inflow_perturbation.py
 tests/test_shipped_configs_inflow_applicability.py
@@ -1613,6 +1647,7 @@ tests/test_mapped_atmospheric_writer.py
 
 # Moving-store ownership, dated child activation and analyzed scalar consumers.
 tests/test_nest_bounded_operands.py
+tests/test_nest_rows.py
 tests/test_nest_window.py
 tests/test_prepared_delayed_activation.py
 tests/test_streamed_relocation_capture.py
@@ -2211,7 +2246,9 @@ tests/test_host_memory_limit.py
 tests/test_host_setup_arrays.py
 # Native receipt hashing must preserve source bytes and field correspondence.
 # Prevents changed preparation identities, reordered receipts or unbounded copies.
+# Prevents a preparation reused after its geography or aerosol file changed under the same name.
 tests/test_preparation_fingerprints.py
+tests/test_preparation_named_inputs.py
 
 # RUC mosaic input and WRF column controls prevent silently falling back to
 # dominant categories, losing irrigation, or misindexing rank fractions.
@@ -2409,6 +2446,8 @@ tests/test_mapped_posted_engine.py
 tests/test_mapped_posted_physical.py
 tests/test_mapped_posted_reuse.py
 tests/test_mapped_posted_tree.py
+tests/test_moving_source_grids.py
+tests/test_moving_grid_storm_merge.py
 tests/test_posted_prep_handoff.py
 tests/test_prep_handoff_directory.py
 tests/test_source_cli_physical_stores.py
@@ -2535,6 +2574,7 @@ tests/test_grib2_live.py
 # gpu_shard_files.txt.
 tests/test_radiation_driver_options.py
 tests/test_swint_interpolation.py
+tests/test_switched_off_includes.py
 tests/test_rrtmg_aerosol_optics.py
 
 # Named source radiation generation, recipe planning and scalar/batch cloud
@@ -2924,6 +2964,7 @@ tests/test_mpas_init_thread_identity.py
 # [static] source, and the analysed-aerosol row wrote a config the HRRR
 # namelist route refused at go --dry-run. Neither file was on any list.
 tests/test_region_recipe.py
+tests/test_domain_options_read.py
 
 # Front-page receipts (2026-10-12, 2.9.0 integration): both were red on the
 # line unseen after the docs merges moved README lines and added pages, and the
@@ -3216,6 +3257,8 @@ tests/test_tempo_mixed_precision.py
 tests/test_live_columns.py
 # 3.0.8: a downscaled child draws every frame as it lands and a stop stops it; on no list since 2.8, its stopped-render
 # warning went missing unseen when the priority maps became a first pass (3.0.7 assembly, "Out").
+tests/test_offline_child_keeps.py
+tests/test_side_files.py
 tests/test_offline_child_live_products.py
 # 3.0.8: gpuwm go --prepare-only then gpuwm go into one --outdir resumes the preparation, every route names the next command (usability round).
 tests/test_go_prepare_only_resume.py
@@ -3229,6 +3272,8 @@ tests/test_kernel_pack_fresh_resolve.py
 # 3.0.19: 522 shipped kernel rows matched no source of the tree in 3.0.17 and 3.0.18, so their schemes compiled at every
 # first run unseen; every shipped row now has a call in the tree that composes its source.
 tests/test_kernel_pack_sources.py
+# 3.1.4: a storm nest's first start built 25 to 32 kernels that no wheel held; the step that puts them in, and its ledger.
+tests/test_storm_nest_rows.py
 # 3.0.8: the whole first-run kernel pack of each fresh-resolve compiler is a pinned release asset fetched on first use
 # beside the bridges bundle (GPUWM_BRIDGE_ASSET_URL_BASE, or a local folder); missing, the shipped images serve.
 tests/test_kernel_images.py
@@ -3389,6 +3434,7 @@ tests/test_relocation_static_identity.py
 tests/test_relocation_track_runner.py
 tests/test_remote_entry_doors.py
 tests/test_route_round_trip_fields.py
+tests/test_every_warning_is_shown_once.py
 tests/test_run_disk_budget.py
 tests/test_runplan_estimate_readings.py
 tests/test_runplan_mapped_corridor.py
@@ -3559,6 +3605,8 @@ tests/test_regional_fast_physics.py
 tests/test_thompson_f32_aerosol.py
 tests/test_thompson_f32_closed.py
 tests/test_rrtmgp_fast_form.py
+# In tiles a radiation column is computed once: three ways to give a scheme part of a window (2 s).
+tests/test_radiation_window.py
 tests/test_dudhia_in_place_gpu.py
 tests/test_rrtmgp_fwd_v2.py
 
@@ -3739,6 +3787,15 @@ tests/test_streamed_analysis_refl_melting.py
 tests/test_fetch_hrrr_box_store.py
 tests/test_hrrr_start_state.py
 tests/test_downscale_memory_answer.py
+tests/test_plans_of_main_suites.py
+tests/test_nest_window_price.py
+tests/test_shallow_nssl_stack.py
+tests/test_unasked_card_price.py
+tests/test_unread_card_never_refuses.py
+tests/test_named_card_profile.py
+tests/test_unread_card_main_check.py
+tests/test_check_answers_by_size.py
+tests/test_card_order_check.py
 tests/test_downscale_placement.py
 tests/test_moving_nest_rain_relocation.py
 tests/test_output_identity_hardlink.py
@@ -3974,6 +4031,7 @@ tests/test_dead_cumulus_cadence_door.py
 tests/test_deep_soil_donor.py
 tests/test_default_output_proof.py
 tests/test_device_cache_parameters.py
+tests/test_first_window_wait.py
 tests/test_device_exchange.py
 tests/test_devices_gate_admission_json.py
 tests/test_devices_lake_columns.py
@@ -4080,6 +4138,7 @@ tests/test_ensemble_wofs_ladder.py
 tests/test_era5_direct.py
 tests/test_era5_grib.py
 tests/test_era5_model_level_route.py
+tests/test_era5_netcdf_units.py
 tests/test_eta_ladder_time_step.py
 tests/test_etanew_mp95.py
 tests/test_exact_cumulus_history.py
@@ -4124,6 +4183,61 @@ tests/test_first_products_prepared.py
 tests/test_first_products_without_history.py
 tests/test_fixed_clock_source_doors.py
 tests/test_flg_columns.py
+tests/test_downscale_carry_on.py
+tests/test_downscale_child_settings.py
+tests/test_early_compile.py
+tests/test_early_dynamics.py
+tests/test_early_hint.py
+tests/test_early_physics.py
+tests/test_follow_dry_run.py
+tests/test_follow_own_configuration.py
+tests/test_general_child_price.py
+tests/test_history_pacing.py
+tests/test_ice_prescan_payload.py
+tests/test_landcover_blocks.py
+tests/test_landcover_service.py
+tests/test_path_ground_ahead.py
+tests/test_les_defaults.py
+tests/test_les_diff6.py
+tests/test_les_diff6_diagnostic.py
+tests/test_les_diagnostic_ccn.py
+tests/test_les_storm_price.py
+tests/test_les_tiny.py
+tests/test_nssl2_ccn_layout.py
+tests/test_les_domain_line.py
+tests/test_ccn_codes.py
+tests/test_cold_les_edges.py
+tests/test_les_storm_extra.py
+tests/test_les_storm_log.py
+tests/test_moving_carry_words.py
+tests/test_moving_column_handoff.py
+tests/test_resident_workspace.py
+tests/test_store_compile_order.py
+tests/test_storm_platform.py
+tests/test_les_fine45_scope.py
+tests/test_les_km2_scope.py
+tests/test_les_nssl_depth.py
+tests/test_moving_analysis.py
+tests/test_moving_start.py
+tests/test_moving_compile.py
+tests/test_moving_inputs.py
+tests/test_moving_restart.py
+tests/test_moving_terrain_boundaries.py
+tests/test_moving_window.py
+tests/test_nssl2_storm.py
+tests/test_prefetch_choice.py
+tests/test_preflight_static_scan.py
+tests/test_setup_not_arrived.py
+tests/test_shin_air_loans.py
+tests/test_shin_nssl_loans.py
+tests/test_shin_scalar_loans.py
+tests/test_shin_surface_flags.py
+tests/test_shinhong_storm.py
+tests/test_soilgrids_service.py
+tests/test_soilgrids_tiles.py
+tests/test_start_vertical_velocity.py
+tests/test_window_pack.py
+tilestream/test_root_transfers.py
 tests/test_fog_kfeta_admission.py
 tests/test_followed_nest_ground.py
 tests/test_forcing_member.py
@@ -4133,6 +4247,8 @@ tests/test_forecast_heating.py
 tests/test_forecast_offset_init.py
 tests/test_forecast_readiness.py
 tests/test_forecast_watchdog_wait.py
+tests/test_watch_clock.py
+tests/test_stopped_forecast.py
 tests/test_forecast_worker_reporting.py
 tests/test_fork_boundary_cadence.py
 tests/test_fork_speed_levers.py
@@ -4236,6 +4352,7 @@ tests/test_gui_sections.py
 tests/test_gui_server.py
 tests/test_handover_numbers.py
 tests/test_health_ledger_lifetime.py
+tests/test_first_cause.py
 tests/test_health_theta_lid.py
 tests/test_heartbeat_restart.py
 tests/test_heat_eval_arms.py
@@ -4338,6 +4455,8 @@ tests/test_kernel_local_size.py
 tests/test_kernel_pack_decoded.py
 tests/test_kernel_plan.py
 tests/test_kernel_shape.py
+# A kernel that takes its grid at the launch is fused like the text with the grid in it, for every card and compiler (prevents other words on a domain size without a ready kernel).
+tests/test_grid_at_launch.py
 tests/test_kernel_warm_pack.py
 tests/test_kf_family_rain_flux_floor.py
 tests/test_kf_held_mass.py
@@ -4354,6 +4473,11 @@ tests/test_lake_state_provenance.py
 tests/test_lambert.py
 tests/test_land_state.py
 tests/test_land_state_all_sea.py
+tests/test_land_state_in_rust.py
+tests/test_gfs_setup_in_rust.py
+tests/test_start_fields_in_rust.py
+tests/test_start_finds_in_rust.py
+tests/test_tempo_tables_in_place.py
 tests/test_land_state_soil_class.py
 tests/test_land_terrain_shoreline.py
 tests/test_landuse_vegetation_follows_land_use.py
@@ -4362,6 +4486,7 @@ tests/test_latest_hybrid_donor.py
 tests/test_les_depth_to_card.py
 tests/test_les_draw_spread.py
 tests/test_les_mixing_autoswitch.py
+tests/test_les_inner_nest.py
 tests/test_les_moist_instrument.py
 tests/test_les_moist_n2_mutation.py
 tests/test_les_receipt_fields.py
@@ -4430,6 +4555,18 @@ tests/test_morrison_restart.py
 tests/test_morrison_serialization_inventory.py
 tests/test_morrison_work_chunking.py
 tests/test_moving_downscale.py
+# A followed nest near the edge of a parent that moves stands on the parent's ground (prevents a stop on HGT).
+tests/test_moving_ground.py
+# What a moving nest holds on the card before, in and after a move (prevents a run that stops at a later move for memory).
+tests/test_moving_nest_buffers.py
+# The stack CAM5's kernels ask for on RTX 30 and 40 cards (prevents a price below what the run takes there).
+tests/test_cam_frames_on_older_cards.py
+# Moves, births and cadences between two steps of the outer domain, and a nest that starts between two forcing times (prevents a
+# start refused, or stopped later, for a time that is no whole step).
+tests/test_events_between_steps.py
+tests/test_nest_start_between_forcing_times.py
+# A radiation call without room halves its columns (prevents a forecast that ends for memory another program took).
+tests/test_radiation_call_without_room.py
 tests/test_moving_frame.py
 tests/test_mp28_matched_trajectory_doc.py
 tests/test_mp28_shortwindow_gate_doc.py
@@ -4813,6 +4950,8 @@ tests/test_scratch_refusal_reads_plain.py
 tests/test_sdist_excludes_staged_bridges.py
 tests/test_seaice_threshold_prep.py
 tests/test_seaice_tile_priming.py
+# A nest rebuilt on sea ice, by a birth, a move or a restart, has the ground and the ice model of a start (prevents 0 K under its ice).
+tests/test_seaice_rebuilt_nest.py
 tests/test_seal_wrf_direct_proof.py
 tests/test_settings_identity.py
 tests/test_setup_digest_bytes.py
@@ -4971,6 +5110,8 @@ tests/test_timeline_report.py
 tests/test_tmn_surface_forecast_receipt.py
 tests/test_tmn_update.py
 tests/test_trajectories.py
+tests/test_suite_transfers.py
+tests/test_card_home.py
 tests/test_transfer_watch.py
 tests/test_transient_block.py
 tests/test_tree_resident_payload.py
@@ -5093,6 +5234,12 @@ tests/test_metem_delayed_nest_and_tiles.py
 # A nest born late stands on the ground a resumed run rebuilds, and born a slab at a time it is the same nest
 # (prevents a run refused at its first restart after the birth, and a streamed nest that differs from a resident one).
 tests/test_metem_late_nest_birth.py
+# Irrigation and the Noah-MP soil, crop and groundwater options start from the maps of met_em files
+# (prevents a run that stopped at its physics start, after the whole preparation, for maps its files held).
+tests/test_start_maps.py
+# The land options no model's files have maps for are named by go, check, domain and run before the download
+# (prevents a run downloaded and prepared whole, then stopped at its physics start for the crop, soil or groundwater maps).
+tests/test_source_start_land_maps.py
 # gpuwm downscale --restart: admission, location and clock of a stopped child's own checkpoint
 # (prevents a child continued from another child's checkpoint, or hours run again after a stop).
 tests/test_offline_child_resume.py
@@ -5297,6 +5444,8 @@ tests/test_earth2_greenwich_area.py
 tests/test_geog_wrf_soil_folders.py
 tests/test_ground_under_snow.py
 tests/test_moving_nest_new_ground.py
+tests/test_moving_nest_start_surface.py
+tests/test_nest_start_sst.py
 tests/test_own_folders.py
 tests/test_px_tavgsfc.py
 tests/test_soil_texture_once.py
@@ -5304,6 +5453,8 @@ tests/test_twentycrv3_member_snow.py
 tests/test_canada_soil_ice.py
 tests/test_source_cloud_rows.py
 tests/test_eeps_wizard_price.py
+# 3.1.4: rain, snow and graupel come over the edge with their number in the schemes that size their own start.
+tests/test_edge_numbers.py
 tests/test_rrtmg_speed_printed.py
 tests/test_seaice_import_and_notice.py
 tests/test_progress_frame_pause.py
@@ -5351,6 +5502,7 @@ tests/test_readme_news_names_this_release.py
 tests/test_ruc_column_solver_label.py
 tests/test_scale_aware_cumulus_advice.py
 tests/test_smoke_cost_is_scoped.py
+tests/test_smoke_frame_behind_feedback.py
 tests/test_ad_regional_reference_record.py
 tests/test_ice_verify_run_folder.py
 tests/test_quicklook_window.py
@@ -5426,6 +5578,9 @@ tests/test_receipt_tools_run_as_their_tests.py
 # 3.1.0: the processor halves of this release's repairs (24 Dec 2026).
 tests/test_boundary_seam_inside_a_step.py
 tests/test_cam_longwave_fast.py
+# A WRF namelist column written in an experiment file is refused with where each value goes
+# (prevents a refusal that leaves the reader to guess where a value for each domain is written).
+tests/test_experiment_value_lists.py
 tests/test_ensemble_file_description.py
 tests/test_ensemble_maxima_since.py
 tests/test_ensemble_point_echo.py
@@ -5433,12 +5588,14 @@ tests/test_ensemble_reducer_repairs.py
 tests/test_ground_excess.py
 tests/test_ice_share.py
 tests/test_config_source.py
+tests/test_config_encoding.py
 tests/test_kf_table_edge.py
 tests/test_milbrandt_melting_balance.py
 tests/test_mynn480_plume_and_sea.py
 tests/test_mynn_plume_buoyancy.py
 tests/test_mynnsfc_part_ice_open_water.py
 tests/test_offline_child_ice_thickness.py
+tests/test_offline_child_fields_in_rust.py
 tests/test_ruc_surface_moisture.py
 tests/test_sstskin_rain.py
 tests/test_tempo_fusion_heat.py
@@ -5475,6 +5632,7 @@ tests/test_mynn_member_callback.py
 tests/test_resident_scratch.py
 tests/test_rk_stage_fused.py
 tests/test_snapshot_refusal.py
+tests/test_exact_locks.py
 tests/test_thompson_shared_entry.py
 tests/test_tile_allocation_refusal.py
 tests/test_whole_nssl_pricing.py
@@ -5513,6 +5671,9 @@ tests/test_land_start_native.py
 tests/test_nest_fields_native.py
 tests/test_real_init_native.py
 tests/test_ring_hold_native.py
+tests/test_go_flags_reach_every_route.py
+tests/test_icloud_every_solver.py
+tests/test_noahmp_start_leaf_area.py
 # The hydrometeor ring moved with the wind, against its NumPy statements.
 tests/test_ring_motion.py
 tests/test_soil_fields_native.py
@@ -5522,6 +5683,7 @@ tests/test_state_fields_native.py
 tests/test_surface_rules_native.py
 tests/test_surface_series.py
 tests/test_surface_start_native.py
+tests/test_stability_retry.py
 tests/test_shin_resident_storage.py
 tests/test_shin_noah_child_price.py
 tests/test_aerosol_child_price.py
@@ -5534,3 +5696,364 @@ tests/test_arwen_ordered_v5_scalars.py
 tests/test_arwen_plus_mixing_order.py
 tests/test_history_between_minutes.py
 tests/test_point_child_parts.py
+tests/test_lake_state_refusals.py
+tests/test_lake_state_cut_off.py
+tests/test_lake_state_unopened.py
+tests/test_lake_state_ahead.py
+tests/test_card_parts.py
+tests/test_doctor_not_here_yet.py
+tests/test_setup_geog_failure.py
+tests/test_urban_moving_nest.py
+tests/test_urban_table_dir.py
+tests/test_urban_tile_binding.py
+tests/test_uwpbl_radiation_cloud.py
+tests/test_warm_restart_totals.py
+tests/test_aerosol_resident.py
+tests/test_archive_compatibility.py
+tests/test_balanced_root_plan.py
+tests/test_boundary_real.py
+tests/test_bounded_receipt_batches.py
+tests/test_cards_declared_host.py
+tests/test_direct_aerosol_times.py
+tests/test_direct_forcing_workers.py
+tests/test_direct_head_overlap.py
+tests/test_direct_pinned_restore.py
+tests/test_direct_start.py
+tests/test_direct_static_cache.py
+tests/test_direct_static_digest.py
+tests/test_forcing_publication.py
+tests/test_gfs_coverage_reuse.py
+tests/test_host_transfer_budget.py
+tests/test_hrrr_bounded.py
+tests/test_hrrr_host_perimeter.py
+tests/test_hrrr_moved_perimeter.py
+tests/test_hrrr_moved_price.py
+tests/test_kernel_image_download.py
+tests/test_les_child_memory.py
+tests/test_les_fast_parts.py
+tests/test_les_stress_gate.py
+tests/test_mixing_ordered.py
+tests/test_mixing_ordered_slots.py
+tests/test_nest_spawn_store.py
+tests/test_offline_child_batches.py
+tests/test_parent_window.py
+tests/test_shin_release_gate.py
+tests/test_shin_severe_tiles.py
+tests/test_shin_step_loans.py
+tests/test_sim_child_strip.py
+tests/test_store_retry_lifetime.py
+tests/test_store_working_set.py
+tests/test_thompson_tile_price.py
+tests/test_vertical_preparation_exact.py
+tests/test_wall_closing.py
+tests/test_wall_columns.py
+tests/test_wall_hash.py
+tests/test_wall_history.py
+tests/test_wall_prefetch.py
+tests/test_wall_stop.py
+tests/test_wall_terrain.py
+tests/test_wall_threads.py
+tests/test_wps_water.py
+tests/test_wrfinput_delayed_nest.py
+tilestream/test_fixed_inputs.py
+tilestream/test_thompson_radii.py
+tilestream/test_thompson_windows.py
+# RUC hail in short steps must conserve water and pay for melting.
+tests/test_ruc_hail_config.py
+tests/test_ruc_hail_forcing.py
+tests/test_ruc_hail_melt.py
+tests/test_ruc_hail_radiation.py
+tests/test_dense_scalar_bands.py
+tests/test_early_rk_preview.py
+tests/test_follow_balanced_default.py
+tests/test_main_memory_notice.py
+tests/test_moving_initial_read.py
+tests/test_moving_publication.py
+tests/test_moving_remap_work.py
+tests/test_resident_main.py
+tests/test_resident_output_storage.py
+tests/test_rk_relaxation_strips.py
+tests/test_windowed_build.py
+tests/test_windowed_kernel_pack.py
+tests/test_storm_audits.py
+tests/test_nested_column_balance.py
+tests/test_mixing_w_faces.py
+tests/test_tiled_frame_own_memory.py
+tests/test_les_gate_reason.py
+tests/test_les_windows.py
+tests/test_windows_ask_alike.py
+tests/test_release_proof.py
+tests/test_window_failure_words.py
+tests/test_windows_take_a_changed_base.py
+tests/test_tree_starts_in_rows.py
+tests/test_recorded_transfers.py
+tests/test_tiles_every_suite.py
+tests/test_nest_move_card_checks.py
+tests/test_tracker_look_on_card.py
+tests/test_tiles_hold_windows.py
+tests/test_wrfout_moved_nest.py
+tests/test_les_head.py
+tests/test_les_march.py
+tests/test_les_wind.py
+tests/test_nest_base_card.py
+tests/test_nest_move_sets.py
+tests/test_nssl2_window.py
+tests/test_offline_child_fields_native.py
+tests/test_radiation_table_copy.py
+tests/test_resident_main_history.py
+tests/test_run_end_beside.py
+tests/test_scalar_activity_blocks.py
+tests/test_settled_step.py
+tests/test_severe_window_radar.py
+tests/test_stored_field.py
+tests/test_whole_root_price.py
+tests/test_split_block_price.py
+tests/test_split_card_choice.py
+tests/test_segment_progress_fields.py
+tests/test_radiation_deep_columns.py
+tests/test_nssl_deep_price.py
+tests/test_ieva_deep_levels.py
+tests/test_uh_layers_windows.py
+tests/test_packed_moisture_rate.py
+tests/test_full_mixing_main.py
+tests/test_card_in_every_key.py
+tests/test_checkpoint_beside_steps.py
+tests/test_checkpoint_lets_go.py
+tests/test_child_forcing_host.py
+tests/test_compiler_library_reuse.py
+tests/test_cumulus_in_the_block.py
+tests/test_domain_moves_to_host.py
+tests/test_first_frame_memory.py
+tests/test_first_window_ahead.py
+tests/test_forcing_host_bank.py
+tests/test_kernel_read_ahead.py
+tests/test_moist_tile_price.py
+tests/test_moving_close.py
+tests/test_moving_reads.py
+tests/test_moving_resident.py
+tests/test_mynn_walk_of_a_window.py
+tests/test_offline_asks_nobody.py
+tests/test_suite_stays_off_the_network.py
+tests/test_one_storage_answer.py
+tests/test_radiation_width_check.py
+tests/test_restart_shares_zero_rates.py
+tests/test_root_tile_price.py
+tests/test_ruc_short_walk.py
+tests/test_rw_fetch_ends_with_its_starter.py
+tests/test_shinhong481.py
+tests/test_shortwave_price.py
+tests/test_split_early_late.py
+tests/test_split_joined_stages.py
+tests/test_split_seam_bytes.py
+tests/test_start_beside.py
+tests/test_start_files.py
+tests/test_snow_archive_down.py
+tests/test_static_numbers_exact.py
+tests/test_streaming_compile_platform.py
+tests/test_tile_edge_forcing.py
+tests/test_tiles_vram_gib.py
+tests/test_upload_before_it_is_shared.py
+tests/test_whole_lines.py
+tests/test_writeback_pricing.py
+tests/test_every_door.py
+tests/test_run_words.py
+tests/test_metem_door_arwen_plus.py
+tests/test_metem_door_price.py
+tests/test_shared_storage_asks_alike.py
+tests/test_a_nest_is_asked_once.py
+tests/test_tmn_update_in_tiles.py
+tests/test_whole_values_windows.py
+tests/test_sase_in_parts.py
+tests/test_mynn_no_unset_local.py
+tests/test_points_checkpoint_windows.py
+tests/test_two_nests_settle_apart.py
+tests/test_mynn_image_has_a_way_out.py
+tests/test_frontend_commands.py
+tests/test_fast_sbm_kept_program.py
+tests/test_tempo_first_call_of_a_domain.py
+tests/test_once_only.py
+tests/test_one_road_for_every_door.py
+tests/test_carry_on_doors.py
+tests/test_recording_beside_preparation.py
+tests/test_domain_size_search.py
+tests/test_package_gate.py
+tests/test_frame_box.py
+tests/test_map_look.py
+tests/test_render_quick.py
+tests/test_column_lanes.py
+# Whole-domain work beside tiles and cards, each in the parts a window or slab holds: the digital filter, the station
+# tables, the rivers, the ocean and its waves (prevents a run in tiles that differs from the whole one, or refuses).
+tests/test_dfi_in_tiles.py
+tests/test_tslist_cards.py
+tests/test_hydro_in_parts.py
+tests/test_hydro_grid.py
+tests/test_ocean_in_windows.py
+tests/test_ocean_under_nests.py
+# The land and class words of frozen water, as WRF writes them and as they are read back (prevents frozen sea taken for land).
+tests/test_ice_in_land_fields.py
+tests/test_shinhong_deep_columns.py
+tests/test_every_scheme_at_150_levels.py
+# The number of levels a microphysics scheme takes, in the contract, the registry and the kernel's own workspace (prevents a depth
+# that the check lets through and the kernel cannot hold).
+tests/test_microphysics_depth.py
+# Units with options of their own go through the engine's cache (prevents a start that compiles them every time).
+tests/test_own_units_go_through_the_cache.py
+# The joined scalars of a downscaled child keep their frame (prevents a child whose edge takes another stage's water).
+tests/test_scalar_frame_of_a_child.py
+# The counter of the fast forms' branches reads its own kernel store (prevents counts from another tree's programs).
+tests/test_branch_counter_store.py
+# Fast SBM beside dry blocks (prevents wrong numbers without a message).
+tests/test_fast_sbm_beside_dry_blocks.py
+# A parent whose nest moved (prevents a refusal, and another ground than the parent's).
+tests/test_parent_whose_nest_moved.py
+# The coordinates of a moved nest (prevents a map at the old place).
+tests/test_moved_nest_file_words.py
+# The kernels of the deformation closure (prevents a build nobody launches).
+tests/test_arwen_plus_mixing_text.py
+# The heap under a lease (prevents a forecast that is let in and does not fit its lease).
+tests/test_a_lease_bounds_the_context_too.py
+# The card's own context once (prevents a domain priced with it twice, or not at all).
+tests/test_own_context_once.py
+# The echo in tiles (prevents another reflectivity at a tile's rim).
+tests/test_echo_in_tiles.py
+# The adaptive step of a downscaled child (prevents a fixed step where the file asks for another).
+tests/test_offline_child_live_clock.py
+# A child of a filtered parent (prevents a filter that was asked for and silently not run).
+tests/test_child_of_a_filtered_run.py
+# The largest workspace first (prevents a card filled by pieces).
+tests/test_mskf_workspace_order.py
+# Ctrl-C at any place (prevents a run that goes on after it was told to stop).
+tests/test_stop_is_kept.py
+# No door reaches out when told not to (prevents a wait on a network that is not there).
+tests/test_every_door_asks.py
+# The surface layer's program by card (prevents other last digits on RTX 20 to 40).
+tests/test_sfclay_chip_form.py
+# Downloads that a server cuts off (prevents a short file under the final name).
+tests/test_cut_downloads_are_not_kept.py
+# Trackers, births and retirements that look between two files (prevents a decision on the echo of the last file).
+tests/test_signal_looks.py
+# Nests born inside a moving born nest (prevents a stop at the birth).
+tests/test_spawn_cascade.py
+# Nests born inside a moving born nest (prevents a stop at the birth).
+tests/test_reach_ground.py
+# A nest that gpuwm run moves onto steep ground (prevents a stop at the move).
+tests/test_case_ground.py
+# Frames taken in parts hold what whole ones do (prevents a history file with another step's field).
+tests/test_frame_room.py
+# Noah's entries built alone hold the text of the whole unit (prevents a kernel that differs from the packed one).
+tests/test_noah_started_entry.py
+# What a refusal advises is itself accepted (prevents advice that the next start refuses).
+tests/test_the_program_advises_what_it_takes.py
+# SBU-YLin's rime intercept on the slabs (prevents a stop at the file of the start).
+tests/test_analysis_slab_fields.py
+# Nests between the WSM3, WDM and UDM classes and other schemes (prevents a nest edge that drops or invents a class).
+tests/test_start_classes.py
+# a downscaled child of a parent whose files are not evenly spaced (prevents an edge taken at the wrong hour)
+tests/test_offline_child_uneven_times.py
+# a downscaled child of every microphysics scheme takes each water field of its parent (prevents a child that starts dry)
+tests/test_offline_child_schemes.py
+# a moving nest from WRF's own files takes its ground from them (prevents a nest that moves onto ground of another data set)
+tests/test_wrf_ground.py
+# a nest that begins later inside a moving nest (prevents a nest placed on the ground its parent has left)
+tests/test_late_nest_inside_a_moving_one.py
+# a GFS start that keeps the levels around its domains only (prevents a missing level at a domain edge and an older bridge taken for a new one)
+tests/test_gfs_pressure_window.py
+# a frame in tiles of a scheme without frozen parts (prevents a stop at the first frame)
+tests/test_frame_rows_of_zeros.py
+# a step record made by hand is one a run takes (prevents a list that no run can use)
+tests/test_a_recording_by_hand.py
+# species of a moving nest are lifted by the rain since the move (prevents one lift by the whole rain of the ground)
+tests/test_chem_convective_after_a_move.py
+# every table a physics module keeps for a tile stream goes at a move (prevents card memory that grows with each move)
+tests/test_kept_on_card.py
+# aer_opt 1, 2 and 3 in the default radiation, whole and per window (prevents aerosol a run asked for and never saw)
+tests/test_shortwave_aerosol.py
+# nssl_snow_number at the start, over the edge and in nests (prevents a run that names one rule and takes another)
+tests/test_nssl2_snow_number.py
+# a run short of card memory, under a memory lease, and the price of a nested run (prevents a run that ends in the middle, or takes what is another's)
+tests/test_card_room.py
+tests/test_card_lease.py
+tests/test_nested_run_price.py
+# The recorder leaves a field behind only when no step takes it (prevents tiles that go on with an old field).
+tests/test_a_field_a_step_takes.py
+# The card's free memory asked once in full and then of the driver (prevents a start planned on an old answer).
+tests/test_kept_card_answer.py
+# Fire, reports and nests in the passes of the digital filter (prevents a start that stops in its backward pass).
+tests/test_dfi_passes.py
+# What a checkpoint notes of the rain a nest's moves replaced, whole and in tiles (prevents wrong hourly rain after a stop).
+tests/test_checkpoint_records.py
+# The ground of a two-way nest that moved more than once (prevents its checkpoint being refused).
+tests/test_nest_ground.py
+# The fine ground of nests that move or start later is made at the start of the run (prevents a prepared start refused, or a nest on coarse ground).
+tests/test_run_statics_corridor.py
+# The block a split nest's last move was built in is let go (prevents a run on several cards stopping for memory after a few moves).
+tests/test_block_of_a_split_nests_move.py
+# A run begun with an earlier release goes on with the settings it began with (prevents a merge that takes the mend out unseen).
+tests/test_an_upgrade_carries_old_runs_on.py
+# A carried-on run keeps its settings at every door (prevents a moved default changing a run in its middle).
+tests/test_a_run_keeps_its_settings.py
+# A nest born inside a moving nest (prevents the next move stopping, and ground of another place).
+tests/test_nest_born_in_a_moved_nest.py
+# Pages the program names (prevents a help text that sends the reader to a page a release does not hold).
+tests/test_pages_the_program_names_go_out.py
+# The host one step ahead of the card in a downscaled storm nest (prevents a step that reads what the card has not written).
+tests/test_offline_child_step_lead.py
+# What the next step may do while a written checkpoint is read back (prevents a pause of the whole read).
+tests/test_checkpoint_release.py
+# Several storm nests at once from one finished run: which storms, which card, stop and carry on (prevents two nests on one card, and
+# a folder for temporary files that eight unpacked parents fill).
+tests/test_nests.py
+tests/test_prefetch_batches.py
+# A main domain whose tiles need the safety margin (prevents a refusal where the forecast fits, and a traceback from gpuwm sim).
+tests/test_tiles_in_the_margin.py
+# The stack a scheme takes on RTX 30 and RTX 40 cards, as the compilers report it (prevents a domain priced too low there).
+tests/test_frames_on_older_cards.py
+# A start larger than the free card memory (prevents a preparation that waits without an end, or a start that is refused).
+tests/test_preparation_batches.py
+# What a storm nest that has the joined steps opened to it is charged for them (prevents a nest refused for a work array it can do without).
+tests/test_opened_nest_memory.py
+# Pinned tiles without room for the cells a step reads past their edges (prevents a run that stops after its first file).
+tests/test_pinned_tiles_that_fit.py
+# A GFS folder fetched for a lower model top gets only the missing levels when a higher one needs them
+# (prevents a preparation stopped at missing required GFS field GHT at 4000 Pa).
+tests/test_fetch_missing_levels.py
+# A map folder without its border files is passed over for a whole one (prevents maps with coarse borders beside a full folder).
+tests/test_border_files.py
+tests/test_start_same_in_tiles.py
+# No shipped kernel image adds a whole number as a double (prevents wrong lookup tables on an RTX 50 with CUDA 12).
+tests/test_kernel_image_scan.py
+# The kernels' stack lies on the card before the first step (prevents a deep run without room for its second kernel).
+tests/test_kernel_stack.py
+# The maxima since the last history file go on over a stop (prevents a first frame after a stop with the maxima of part of its hour).
+tests/test_maxima_over_a_stop.py
+tests/test_clean_install_gate.py
+# The upgrade a user types brings the whole release, and every start of the old one goes on (prevents an engine beside an old native package).
+tests/test_upgrade_gate.py
+# The suite check steps what a forecast steps (prevents a check of ordinary kernels that no forecast takes).
+tests/test_suite_gate_door.py
+# A moved, a newborn and a downscaled nest stand on a deep soil temperature a land model can run on (prevents 0 K under ice).
+tests/test_deep_soil_of_nests.py
+# A nest in tiles that moves over sea ice builds all its slabs alike (prevents a stop at the move).
+tests/test_moved_nest_sea_ice_in_slabs.py
+# scalar_pblmix is settled as WRF settles it for the aerosol-aware schemes (prevents number mixing that is off where WRF turns it on).
+tests/test_wrf_scalar_pblmix.py
+# The width of a radiation call with aerosols is picked by the plan and named in it (prevents a call that holds more than was planned).
+tests/test_chem_radiation_width.py
+# The boundary layer's kernel and its work rows come from one answer (prevents a write past the end of a work array in the second forecast of a process).
+tests/test_mynn_rows_and_kernel.py
+# A run from wrfinput files goes on at its checkpoint with what it ran where the namelist names nothing (prevents a refusal over settings nobody wrote).
+tests/test_wrfinput_restart_keeps_settings.py
+# A kept call or table knows its owner by more than an address (prevents a recording run for a domain that only got the old one's place).
+tests/test_known_by_more_than_an_address.py
+# A nest in tiles is divided into the fewest windows the card holds, and never into more work than before (prevents four windows where two fit).
+tests/test_fewest_windows.py
+# A checkpoint of a run with observation nudging goes on, one of 3.1.2 included (prevents a refusal over the nudging's own keys).
+tests/test_restart_observation_nudging.py
+# The rain totals of ground a nest newly covers (prevents a zero put over the outer grid's own total).
+tests/test_nest_new_ground_rain.py
+# A two-way nest with Noah-MP: its snow layers go to the outer grid with its snow, the outer grid keeps running on them, and
+# ground a moved nest newly covers takes whole snow layers (prevents a stop over snow, and snow that is not the sum of its layers).
+tests/test_moved_nest_noahmp_snow.py
+tests/test_ground_fed_back_to_a_noahmp_parent.py
+tests/test_noahmp_feedback_default_options.py
+tests/test_new_ground_beside_a_lake_fed_back.py

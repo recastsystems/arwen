@@ -213,3 +213,16 @@ def test_water_kernel_wetland_opt_run3_tile_split():
     dt = cp.asnumpy(fields["dt"])
     inflow_mm = cp.asnumpy(wet["wetland_inflow"]) * dt
     assert (cp.asnumpy(wet["runsrf"])[soil] >= inflow_mm[soil] * (1 - 1e-5) - 1e-7).all()
+
+
+def test_the_maps_over_the_date_line_ask_for_the_domain_and_not_the_whole_circle(monkeypatch, tmp_path):
+    from gpuwm.static import wetland
+    boxes = []
+    monkeypatch.setattr(wetland, "cache_root", lambda: tmp_path)
+    monkeypatch.setattr(wetland, "glo90_tiles", lambda *box: boxes.append(box) or [])
+    monkeypatch.setattr(wetland, "glwd_area_pct_window", lambda *box: (None, {"glwd_source": "none"}))
+    lon = np.array([[178.0, 179.0, 180.0, -179.0], [178.0, 179.0, 179.999, -178.0]])
+    fsatmx, wcap, receipt = wetland.build(np.full(lon.shape, -17.5), lon, 3000.0)
+    assert fsatmx.shape == wcap.shape == lon.shape and receipt["dem_tiles"] == 0
+    assert sum(east - west for _s, _n, west, east in boxes) < 4.0
+    assert all(-180.0 <= west < east <= 180.0 for _s, _n, west, east in boxes)

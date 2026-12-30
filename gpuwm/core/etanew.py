@@ -31,6 +31,7 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.core.device_cache import cached_ready
 from gpuwm.core.etanew_tables import TABLE_WORDS, load_tables
 
 MODULE_KEY = "gpuwm.core.etanew:etanew"
@@ -226,11 +227,7 @@ def _device_setup(state, dt: float) -> EtanewSetup:
     import cupy as cp
 
     device = int(cp.cuda.Device().id)
-    setup = _SETUPS.get(device)
-    if setup is None:
-        setup = etanew_init(dt)
-        _SETUPS[device] = setup
-    return setup
+    return cached_ready(cp, _SETUPS, device, lambda: etanew_init(dt))
 
 
 def initialize_state(state, cfg) -> dict:

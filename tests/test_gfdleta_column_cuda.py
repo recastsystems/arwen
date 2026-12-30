@@ -22,7 +22,7 @@ def _full_column_core_words(n):
         layout=json.loads((Path(__file__).parents[1]/'gpuwm/core/gfdleta_column_layout.json').read_text())
         work=cp.empty((8,layout['scratch_bytes']),cp.uint8)
         refs=fixture['reference'];indices=fixture['indices'];columns=fixture['columns'];fields=fixture['fields']
-        get_kernel('gfdleta_column','gd_radiation_columns')((1,),(32,),(table,f,i,work,np.int32(8)))
+        get_kernel('gfdleta_column','gd_radiation_columns_pooled')((1,),(32,),(table,f,i,work,np.int32(8),np.int32(8),np.int32(1),np.int32(1)))
         words=cp.asnumpy(f).view(np.uint32)
         got=words[columns,indices]
         bad=np.flatnonzero(got!=refs)

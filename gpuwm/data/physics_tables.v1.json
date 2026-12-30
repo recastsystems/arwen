@@ -233,6 +233,20 @@
       "canonical_lf": false
     },
     {
+      "family": "fast-sbm-radar",
+      "relative": "fast_sbm/radar-tables.npz",
+      "bytes": 221836,
+      "sha256": "1f29460da4c834f59e4cfcee2ceca42835278931ac3ad0b82cfe33c0c2268214",
+      "canonical_lf": false
+    },
+    {
+      "family": "fast-sbm-radar",
+      "relative": "fast_sbm/radar-manifest.json",
+      "bytes": 22023,
+      "sha256": "dc80b4ac312a8ba8d4ef05dba85b0d81cb6abd0c0ce4c87291a54711eb40f421",
+      "canonical_lf": false
+    },
+    {
       "family": "kf",
       "relative": "kf_lutab/kf_lutab.npz",
       "bytes": 376993,

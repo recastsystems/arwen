@@ -137,7 +137,7 @@ def require_binary() -> Path:
     from gpuwm.prep_output import why_it_stopped
 
     binary = rustwx.require_simulated_radar_binary()
-    probe = subprocess.run([str(binary), "--awips-abi"], capture_output=True, text=True, timeout=60,
+    probe = subprocess.run([str(binary), "--awips-abi"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                            env=rustwx.renderer_env())
     if probe.returncode or probe.stdout.strip() != ABI:
         raise rustwx.SimulatedRadarRefusal(
@@ -156,7 +156,7 @@ def invoke(binary: Path, request: dict, *, as_json=False, stream=None) -> int:
         # stderr goes to a file, so a full pipe cannot stall the writer.
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors:
             process = subprocess.Popen([str(binary), "--awips-request", str(path)], stdout=subprocess.PIPE,
-                                       stderr=errors, text=True, errors="replace", env=renderer_env())
+                                       stderr=errors, text=True, encoding="utf-8", errors="replace", env=renderer_env())
             reported = False
             said: set[tuple[str, str]] = set()
             try:
@@ -213,7 +213,7 @@ def _report(event: dict, stream, said: set) -> bool:
 def _print_list(binary: Path, as_json: bool) -> int:
     from gpuwm.rustwx import renderer_env
 
-    result = subprocess.run([str(binary), "--awips-list"], capture_output=True, text=True, timeout=60,
+    result = subprocess.run([str(binary), "--awips-list"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                             env=renderer_env())
     if result.returncode:
         print(f"{LABEL}: {result.stderr.strip()}", file=sys.stderr)

@@ -130,6 +130,7 @@ def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, re
     if not cells:
         return met
     from gpuwm.ingest.start_air import _cache_root
+    from gpuwm.start_files import told
     found, failures, offline, root = None, [], False, _cache_root(cache_dir)
     for when in analysis_times(row, met.valid_time):
         if offline and not in_cache(row, when, root):
@@ -138,7 +139,7 @@ def given(met, grid, cfg, *, source, lake, land, policy=None, cache_dir=None, re
             found = when, *read(row, when, root)
             break
         except Exception as error:  # the analysis before it, then the source's own ice, with a word
-            failures.append(f"{when:%Y-%m-%d %H}Z {type(error).__name__}: {error}")
+            failures.append(f"{when:%Y-%m-%d %H}Z {told(error)}")
             # Without a network each further analysis takes the download's 30 s of retries: only kept files from here on.
             offline = offline or (isinstance(error, (URLError, TimeoutError, ConnectionError))
                                   and not isinstance(error, HTTPError))

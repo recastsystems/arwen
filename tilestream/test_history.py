@@ -241,11 +241,12 @@ def compare_frames(ref_paths, got_paths) -> dict:
             "file_equal": file_digest(a) == file_digest(b),
             "sha256": file_digest(b)[:16],
         })
+    same_count = len(ref_paths) == len(got_paths)       # a frame that only one run wrote counts
     return {
         "frames": len(rows),
         "rows": rows,
-        "all_variables_equal": all(not r["differing"] for r in rows),
-        "all_files_equal": all(r["file_equal"] for r in rows),
+        "all_variables_equal": same_count and all(not r["differing"] for r in rows),
+        "all_files_equal": same_count and all(r["file_equal"] for r in rows),
     }
 
 

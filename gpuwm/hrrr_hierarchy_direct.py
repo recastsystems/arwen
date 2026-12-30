@@ -20,13 +20,16 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from gpuwm.clocks import Unrenewed
+from gpuwm.config_authority import config_tables
 from gpuwm import runtime_manifest
 from gpuwm.aerosol_source_receipt import (
     AEROSOL_SOURCE_KEY,
     aerosol_source_report_entry,
 )
 from gpuwm.config import radiation_scheme_ids
-from gpuwm.experiment import build_experiment, deferred_perturbation_config
+from gpuwm.experiment import (
+    _DOMAIN_RUN_OVERRIDES, build_experiment, deferred_perturbation_config)
 from gpuwm.hrrr_forecast import hrrr_forcing_end_hour
 from gpuwm.hrrr_native_static import (
     sha256_file,
@@ -34,6 +37,7 @@ from gpuwm.hrrr_native_static import (
     verified_static_catalog,
     verify_hrrr_native_static,
 )
+from gpuwm.core.landuse import ice_fraction_floor_of
 from gpuwm.ingest.cpu_backend import resolve_cpu_bridge
 from gpuwm.ingest.preprocess_backend import preprocess_math_call
 from gpuwm.ingest.hrrr import load_hrrr_native_series
@@ -60,9 +64,11 @@ from gpuwm.native_domain_artifacts import (
 )
 from gpuwm.native_hierarchy import initialize_and_export_native_hierarchy
 from gpuwm.native_wrf_contract import validate_native_lambert_contracts
+from gpuwm.scheme_settings import scheme_settings
 from gpuwm.static.corridor import (
     STATICS_CORRIDOR_DIRNAME,
     catalog_with_corridor_births,
+    completed_corridor_selection,
     corridor_birth_statics,
     emit_statics_corridor_set,
     move_statics_corridor_set,
@@ -136,11 +142,9 @@ _DOMAIN_PREPARATION_OVERRIDES = frozenset({
     # gpuwm.ingest.prepared_cache already keeps it out of the trajectory
     # identity.  A storm slot keeps its own 15-minute cadence.
     "history_interval2_s", "history_interval_change_s",
-    # A storm slot (gpuwm.storm_nests) runs without the lake model: a
-    # rebuilt nest does not move the lake column
-    # (experiment._refuse_rebuilt_nest_lake).  The child is prepared from its
-    # OWN namelist column, so preparation builds exactly the child the
-    # forecast runs, its drag statistics included.
+    # A nest's own table can turn the lake model or the drag off.  The child
+    # is prepared from its OWN namelist column, so preparation builds exactly
+    # the child the forecast runs, its drag statistics included.
     "gwd_opt", "sf_lake_physics",
     # The per-domain turbulence row (gpuwm/experiment.py
     # _DOMAIN_RUN_OVERRIDES, "a PBL parent may carry a PBL-off
@@ -186,7 +190,17 @@ _DOMAIN_PREPARATION_OVERRIDES = frozenset({
     # 51) were the same again, so a two-level adaptive tree was refused
     # by this stage after its root had been prepared.
     path.partition(".")[2] for path in PREPARATION_INERT_RUN_FIELDS
-    if path.startswith("run."))
+    if path.startswith("run.")) | (
+    # Every other setting a [[domain]] may state for itself.  The loader
+    # validates each grid, a child is prepared from its own column, and no
+    # other source's tree has this check: a nest with its own diff_opt,
+    # dampcoef or do_avgflx_em, and any nest under a root with topo_wind,
+    # was refused here once the root had been prepared.
+    frozenset(_DOMAIN_RUN_OVERRIDES)) | (
+    # A [shared] setting one scheme reads (bl_mynn_mixscalars, kfeta_trigger,
+    # ...): the loader leaves it off the domains that run another scheme, so
+    # a tree of two schemes differs here without a choice of its author's.
+    frozenset(scheme_settings()))
 _MAX_PUBLIC_DOMAINS = 21
 
 
@@ -251,29 +265,56 @@ def _sealed_root_rrtmg_compatibility(identity: dict[str, object]) -> str | None:
 
 
 def with_config_lifecycle(native_exp, config: Path):
-    """``native_exp`` with each domain's spawn/follow/retire/rearm from ``config``.
+    """``native_exp`` with each domain's spawn/follow/retire/rearm and later start from ``config``.
 
     The namelists this stage reads have no spelling for a nest's lifecycle,
     so a storm slot came through as a fixed t = 0 child: its statics
     corridor covered only its placeholder footprint and the forecast could
-    not crop ground where its trigger fired.  The tables are copied by grid
-    id from the config the chain runs (gpuwm go's re-stated copy); geometry
+    not crop ground where its trigger fired.  A nest with a later
+    ``start_time`` was prepared from the analysis of the run's start, and the
+    forecast refused it after the whole preparation ("these identity fields
+    differ: start_time").  They are copied by grid id from the config the chain runs (gpuwm go's re-stated copy); geometry
     and physics stay the namelists'.
     """
     from dataclasses import fields, replace
+
+    from gpuwm.experiment import late_starts
 
     declared = _declared_experiment(config)
     by_id = {int(dc.grid_id): dc for dc in declared.domains}
     names = [name for name in ("spawn", "follow", "retire", "rearm")
              if name in {f.name for f in fields(native_exp.domains[0])}]
+    late = late_starts(declared)
     domains = []
     for dc in native_exp.domains:
         source = by_id.get(int(dc.grid_id))
         if source is None:
             domains.append(dc)
             continue
-        domains.append(replace(dc, **{name: getattr(source, name) for name in names}))
+        domains.append(replace(dc, start_time=late.get(int(dc.grid_id), dc.start_time),
+                               **{name: getattr(source, name) for name in names}))
     return replace(native_exp, domains=tuple(domains))
+
+
+def with_config_nudging(native_exp, native_resolved: str, config: Path):
+    """``(native_exp, its TOML text)`` with the config's ``[nudging]`` controls.
+
+    The pair's ``&fdda`` cannot spell the regional convention, so the controls
+    come from the config the chain runs.
+    """
+    from dataclasses import replace
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.toml_document import emit_experiment_toml
+
+    nudging = load_experiment(config).nudging
+    if nudging is None:
+        return native_exp, native_resolved
+    tables = tomllib.loads(native_resolved)
+    tables["nudging"] = {"domain": {
+        str(gid): {key: value for key, value in control.to_dict().items() if value is not None}
+        for gid, control in nudging.domains}}
+    return replace(native_exp, nudging=nudging), emit_experiment_toml(tables)
 
 
 def _declared_experiment(config: Path):
@@ -282,7 +323,7 @@ def _declared_experiment(config: Path):
 
     authority = read_config_authority(config)
     return build_experiment_from_config_tables(
-        tomllib.loads(authority.payload.decode("utf-8")),
+        config_tables(authority.payload),
         source=str(authority.source), base_dir=authority.base_dir)
 
 
@@ -380,6 +421,12 @@ def _require_raw_stock_delta(
     native = parse_namelist(native_namelist)
     stock = parse_namelist(stock_namelist)
     from gpuwm.hrrr_route_inputs import STOCK_ALB_SOL_REASON
+    from gpuwm.wrf_namelist_registry import keep_running_domain_columns
+
+    # wrf.exe reads the first max_dom entries of a per-domain key; columns
+    # kept for nests that do not run take no part in this comparison.
+    for sections in (native, stock):
+        keep_running_domain_columns(sections)
 
     native_alb_sol = native.get("physics", {}).get("alb_sol")
     if "alb_sol" in stock.get("physics", {}):
@@ -434,7 +481,7 @@ def _require_raw_stock_delta(
             "RUC), and a tree that mixes or omits it has no single soil "
             "column to pin, so its prepared soil would not match the "
             "scheme some domain runs")
-    from gpuwm.config import validated_soil_layer_count
+    from gpuwm.config import LAND_SURFACE_SOIL_LAYERS, validated_soil_layer_count
 
     try:
         soil_layers = validated_soil_layer_count(surface[0])
@@ -444,6 +491,14 @@ def _require_raw_stock_delta(
             "geometry gpuwm prepares, so num_soil_layers has no count to "
             "pin and the prepared soil column could not match the land "
             "surface the tree runs") from None
+    # RUC defines a second geometry, WRF's six levels, which the root
+    # preparation builds and the forecast runs; it was refused here after
+    # both.
+    stated_layers = native["physics"].get("num_soil_layers")
+    if (isinstance(stated_layers, list) and len(stated_layers) == 1
+            and type(stated_layers[0]) is int
+            and stated_layers[0] in LAND_SURFACE_SOIL_LAYERS[surface[0]]):
+        soil_layers = stated_layers[0]
 
     certified_pins = {
         ("time_control", "interval_seconds"): [3600],
@@ -455,12 +510,9 @@ def _require_raw_stock_delta(
         ("time_control", "io_form_boundary"): [2],
         ("domains", "num_metgrid_levels"): [51],
         ("domains", "num_metgrid_soil_levels"): [9],
-        ("physics", "isfflx"): [1],
         ("physics", "ifsnow"): [1],
-        ("physics", "icloud"): [1],
         ("physics", "surface_input_source"): [1],
         ("physics", "num_soil_layers"): [soil_layers],
-        ("physics", "sf_urban_physics"): [0] * max_dom,
         ("physics", "sst_update"): [0],
     }
     surface_pressure = native.get("domains", {}).get("sfcp_to_sfcp")
@@ -478,6 +530,21 @@ def _require_raw_stock_delta(
                 "native hierarchy namelist is outside the certified raw "
                 f"runtime contract: &{section}/{key} expected {expected}, "
                 f"got {observed}")
+    # The run's own choices: any value the importer below admits, stated
+    # with the type and the length WRF reads.  They were pinned to the first
+    # accepted run's (no city model, icloud 1, isfflx 1), so a nested HRRR
+    # run with the city suite or MYNN's cloud option was refused here once
+    # its root had been downloaded and prepared.
+    for key, count in (("isfflx", 1), ("icloud", 1),
+                       ("sf_urban_physics", max_dom)):
+        observed = native["physics"].get(key)
+        observed_pins[f"physics.{key}"] = observed
+        if (not isinstance(observed, list) or len(observed) != count
+                or any(type(value) is not int for value in observed)):
+            raise ValueError(
+                "native hierarchy namelist is outside the certified raw "
+                f"runtime contract: &physics/{key} must state {count} "
+                f"integer value(s), got {observed}")
     for section, key in (
             ("time_control", "nwp_diagnostics"),
             ("physics", "do_radar_ref")):
@@ -488,11 +555,11 @@ def _require_raw_stock_delta(
 
     if (not isinstance(native_lw, list) or len(native_lw) != max_dom
             or any(isinstance(value, bool) or not isinstance(value, int)
-                   or value not in (0, 4) for value in native_lw)):
+                   or value < 0 for value in native_lw)):
         raise ValueError(
             "native hierarchy namelist must declare one explicit "
-            "ra_lw_physics entry per domain, each 0 (longwave off) or 4 "
-            f"(RRTMG); got {native_lw}")
+            "ra_lw_physics scheme number per domain, 0 for longwave off; "
+            f"got {native_lw}")
     if (not isinstance(native_theta, list) or len(native_theta) != 1
             or type(native_theta[0]) is not int or native_theta[0] not in (0, 1)
             or not _same_typed_values(stock_theta, native_theta)):
@@ -747,6 +814,48 @@ def sealed_source_leads(identity: Mapping[str, object],
             "root preparation absolute forecast leads must be contiguous "
             f"and ordered; got {list(absolute)}")
     return absolute
+
+
+def start_leads(exp, source_leads) -> tuple[int, ...]:
+    """The leads whose analyses the domains of ``exp`` start from: the run's own, and that of each later nest."""
+
+    from gpuwm.experiment import late_starts
+
+    later = {exp.domain_start_offset_exact(grid_id) / 3600 for grid_id in late_starts(exp)}
+    missing = sorted(float(hour) for hour in later if hour.denominator != 1 or not 0 < hour < len(source_leads))
+    if missing:
+        raise ValueError(
+            f"a nest starts {', '.join(f'{hour:g} h' for hour in missing)} into the run, and the prepared HRRR times "
+            f"are every hour up to {len(source_leads) - 1} h. Next: give it a start_time on one of them")
+    return tuple(source_leads[hour] for hour in sorted({0, *map(int, later)}))
+
+
+def copy_stock_namelist(source: Path, target: Path, exp) -> None:
+    """The unchanged-WRF namelist of the tree, with the start of each later nest in its column.
+
+    It came with the run's start in every column, so WRF would have started such a nest at once from a wrfinput of a
+    later hour.
+    """
+    import re
+
+    from gpuwm.experiment import late_starts
+
+    late = {at: exp.domain_start_time(domain.grid_id) for at, domain in enumerate(exp.domains)
+            if domain.grid_id in late_starts(exp)}
+    if not late:
+        shutil.copyfile(source, target)
+        return
+    text = Path(source).read_text(encoding="utf-8")
+    for unit in ("year", "month", "day", "hour", "minute", "second"):
+        def columns(found, unit=unit):
+            values = [value.strip() for value in found[2].rstrip().rstrip(",").split(",")]
+            for at, start in late.items():
+                values[at] = f"{getattr(start, unit):02d}"
+            return f"{found[1]}{', '.join(values)},"
+        text, count = re.subn(rf"(?mi)^(\s*start_{unit}\s*=\s*)(.*)$", columns, text)
+        if count != 1:
+            raise ValueError(f"{Path(source).name} has {count} lines start_{unit}, and a nest that starts later needs one")
+    Path(target).write_text(text, encoding="utf-8")
 
 
 def sealed_forcing_horizon_seconds(forcing_hours) -> float:
@@ -1101,7 +1210,7 @@ def _source_identity(cpu_bridge: Path) -> dict[str, object]:
     """
 
     root = Path(__file__).resolve().parent.parent
-    identity = dict(runtime_manifest.provenance(root))
+    identity = runtime_manifest.settled_provenance(root)
     identity["cpu_preprocess_bridge"] = {
         "path": str(cpu_bridge),
         "bytes": cpu_bridge.stat().st_size,
@@ -1119,12 +1228,13 @@ def _source_identity(cpu_bridge: Path) -> dict[str, object]:
 
 
 def _surface_state(restored, static_fields, *, sf_surface_physics, num_soil_layers=None,
-                   fractional_seaice=False, seaice_threshold=100.0):
+                   fractional_seaice=False, seaice_threshold=100.0, ice_fraction_floor=0.0):
     if restored.surface is None:
         return preprocess_land_surface_soil(
             restored.met.fields,
             # real.exe's seaice_threshold rule (module_soil_pre.F:341-342).
             seaice_threshold=float(seaice_threshold),
+            ice_fraction_floor=ice_fraction_floor,
             sf_surface_physics=int(sf_surface_physics),
             # real.exe keeps the sea-ice fraction under fractional_seaice = 1
             # (module_soil_pre.F:216-219, :337-343 of the HRRR v4.1.21 fork).
@@ -1439,6 +1549,34 @@ def _relay_root_wait(writer, report):
         writer.source_arrived()
 
 
+#: How long after its seal a root preparation may still be writing its report.
+ROOT_REPORT_GRACE_S = 60.0
+
+
+def _await_root_preparation_report(root_preparation: Path, report: Path) -> None:
+    """Wait for the report of a root preparation that sealed moments ago.
+
+    The root writes ``proof.json`` from inside its run and ``report.json``
+    when that run returns.  THE BREAKAGE THIS PREVENTS: a nested HRRR run
+    whose tree stage looked between the two (18 ms in one run) ended with
+    "FileNotFoundError: .../preparation-report/report.json".  An older seal
+    without a report is a damaged tree and is not waited for.  This wait's
+    own clock bounds it too: a seal dated ahead of this machine's clock (a
+    clock set back, a copied tree) was waited for until that date.  Nor is
+    a seal old at first sight: a clock set forward makes a new one look so.
+    """
+    proof = Path(root_preparation) / "proof.json"
+    unrenewed = Unrenewed(confirm=2.0)
+    while not Path(report).exists():
+        try:
+            sealed = proof.stat().st_mtime
+        except OSError:
+            return
+        if unrenewed.seconds(sealed, sealed) > ROOT_REPORT_GRACE_S:
+            return
+        time.sleep(0.05)
+
+
 def _require_root_preparation_report(path: Path, *, identity,
                                      content_sha256) -> None:
     """The root preparation's report passed and binds its sealed cache."""
@@ -1607,7 +1745,7 @@ def _chained_hierarchy_tail(c) -> dict[str, object]:
             valid_time=exp.start_time,
             root_metadata=_root_preparation_metadata(None))
         stock_copy = staging / "namelist.input"
-        shutil.copyfile(c.stock_wrf_namelist_input, stock_copy)
+        copy_stock_namelist(c.stock_wrf_namelist_input, stock_copy, c.lifecycle_exp)
         proof_head = {
             "schema": SCHEMA,
             "status": "PASS",
@@ -1717,6 +1855,7 @@ def _chained_hierarchy_tail(c) -> dict[str, object]:
                 or root_header.get("status") != "READY"
                 or root_header.get("content_sha256") != root_content):
             raise ValueError("root preparation cache is not READY")
+        _await_root_preparation_report(c.root_preparation, c.paths["preparation_report"])
         _require_root_preparation_report(
             c.paths["preparation_report"], identity=root_header["identity"],
             content_sha256=root_content)
@@ -1782,7 +1921,8 @@ def _chained_hierarchy_tail(c) -> dict[str, object]:
             sf_surface_physics=c.native_exp.root.run.sf_surface_physics,
             num_soil_layers=c.native_exp.root.run.num_soil_layers,
             fractional_seaice=int(getattr(c.native_exp.root.run, "fractional_seaice", 0)) == 1,
-            seaice_threshold=float(getattr(c.native_exp.root.run, "seaice_threshold", 100.0)))
+            seaice_threshold=float(getattr(c.native_exp.root.run, "seaice_threshold", 100.0)),
+            ice_fraction_floor=ice_fraction_floor_of(c.native_exp.root.run))
         children = start_states.reread_children(writer.root, exp=exp)
         result = export_native_hierarchy(
             exp=exp,
@@ -1901,6 +2041,7 @@ def prepare_hrrr_hierarchy(
     root_head = chained_root_head(Path(root_preparation))
     posted = (root_head or {}).get("basis", {}).get("as_posted")
     if root_head is None:
+        _await_root_preparation_report(root_preparation, paths["preparation_report"])
         source_manifest_sha256 = _settled_source_manifest_sha(
             root_preparation, source_manifest, source_manifest_sha256)
     required = (
@@ -1955,15 +2096,8 @@ def prepare_hrrr_hierarchy(
         rrtmg_compatibility=_sealed_root_rrtmg_compatibility(identity),
         acknowledgements=tuple(acknowledgements))
     if lifecycle_config is not None:
-        from gpuwm.experiment import load_experiment
-        requested_nudging=load_experiment(lifecycle_config).nudging
-        if requested_nudging is not None:
-            from gpuwm.toml_document import emit_experiment_toml
-            native_exp=replace(native_exp,nudging=requested_nudging)
-            native_tables=tomllib.loads(native_resolved)
-            native_tables['nudging']={'domain':{str(gid):{k:v for k,v in control.to_dict().items() if v is not None}
-                for gid,control in requested_nudging.domains}}
-            native_resolved=emit_experiment_toml(native_tables)
+        native_exp, native_resolved = with_config_nudging(
+            native_exp, native_resolved, lifecycle_config)
     if getattr(native_exp, "nudging", None) is not None and root_head is not None:
         raise ValueError('NUDGING_TREE_ANALYSIS_SEAL: a start-only root head does not contain all selected nests\' analysis times; finish native source preparation before the tree forecast')
     # The lifecycle tables reach ONLY the statics corridor (a dormant slot's
@@ -2002,6 +2136,7 @@ def prepare_hrrr_hierarchy(
             "--statics-corridor seals child-resolution statics over a "
             "parent extent, and this namelist has no child domain; "
             "remove the flag or prepare a domain tree")
+    statics_corridor = completed_corridor_selection(corridor_exp, statics_corridor)
     validated_corridor_selection(native_exp, statics_corridor)
     wps_runtime_contract = _require_raw_wps_contract(
         Path(wps_namelist), len(native_exp.domains))
@@ -2109,17 +2244,22 @@ def prepare_hrrr_hierarchy(
             sf_surface_physics=native_exp.root.run.sf_surface_physics,
             num_soil_layers=native_exp.root.run.num_soil_layers,
             fractional_seaice=int(getattr(native_exp.root.run, "fractional_seaice", 0)) == 1,
-            seaice_threshold=float(getattr(native_exp.root.run, "seaice_threshold", 100.0)))
+            seaice_threshold=float(getattr(native_exp.root.run, "seaice_threshold", 100.0)),
+            ice_fraction_floor=ice_fraction_floor_of(native_exp.root.run))
         restore_seconds = time.perf_counter() - restore_started
 
         snapshots_started = time.perf_counter()
         source_leads = sealed_source_leads(identity, forcing_hours)
         nudged_children=(getattr(native_exp, "nudging", None) is not None and any(
             native_exp.nudging.for_domain(d.grid_id) is not None for d in native_exp.domains[1:]))
+        read_leads = start_leads(lifecycle_exp, source_leads)
+        if posted is not None and len(read_leads) > 1:
+            raise ValueError("a nest that starts later needs the analysis of its own hour, and this preparation "
+                             "builds the nests before the later hours are here. Next: prepare the whole window first")
         snapshots = (_posted_start_snapshots(
             Path(root_preparation), paths["bridge"], root_head, source_leads[0])
             if posted is not None else load_hrrr_native_series(
-                paths["bridge"], source_leads if nudged_children else source_leads[:1],
+                paths["bridge"], source_leads if nudged_children else read_leads,
                 expected_manifest_sha256=bridge_sha))
         from gpuwm.ingest.water_overlay import (
             load_bound_water_overlay, overlay_snapshot_sequence, verify_overlay_sequence)
@@ -2314,7 +2454,7 @@ def prepare_hrrr_hierarchy(
                 pending_corridor,
                 staging / "hierarchy-artifacts" / STATICS_CORRIDOR_DIRNAME)
         stock_copy = staging / "namelist.input"
-        shutil.copyfile(stock_wrf_namelist_input, stock_copy)
+        copy_stock_namelist(stock_wrf_namelist_input, stock_copy, lifecycle_exp)
         payload = {
             "schema": SCHEMA,
             "status": "PASS",
@@ -2434,9 +2574,8 @@ def _parser() -> argparse.ArgumentParser:
         help="also seal child-resolution statics over the ground each "
              "child can reach (the moving-nest corridor); bare flag covers "
              "every child domain, or pass comma-separated child grid ids "
-             "(e.g. 2,3).  Required before the prepared tree runner will "
-             "honor a [relocation] follow source; omitted, the bundle is "
-             "byte-for-byte unchanged")
+             "(e.g. 2,3).  Added by itself where the experiment moves a "
+             "nest or starts one during the run")
     parser.add_argument(
         "--no-stock-wrf-export", dest="stock_wrf_export",
         action="store_const", const="off", default="optional",

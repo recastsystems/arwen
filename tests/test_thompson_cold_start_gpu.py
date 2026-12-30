@@ -101,6 +101,9 @@ def test_cold_start_extreme_seed_bits(species, monkeypatch):
         want, _, _ = _cold_start_rain_ice_number("rain", mass, zero, alt, temp)
         np.testing.assert_allclose(got[:-1], want[:-1], rtol=1e-5)
         assert np.isfinite(got).all()
+        # 1.4e-45 kg/kg in thin air is zero per volume: no drops, where the quotient gave no number and refused the start.
+        trace = gathered_numbers("rain", np.full(7, 1.4e-45, np.float32), zero, zero + 20, temp, zero, zero + 1)[0].get()
+        assert not trace.any()
 
 
 @pytest.mark.parametrize("alt", [0.0, np.nan])

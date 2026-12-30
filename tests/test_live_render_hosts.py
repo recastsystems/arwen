@@ -95,7 +95,7 @@ def test_host_concurrency_matches_each_render_resource_budget(tmp_path, monkeypa
         root, valid = _frame(tmp_path, 1, 0)
         assert early.frame_committed(domain=1, valid_time=valid, path=root)
         assert early.wait(30) is not None
-        assert early_budgets == [{"RUSTWX_LIVE_RENDER_SLOTS": "1", "RUSTWX_LIVE_RENDER_DRAWING": "1",
+        assert early_budgets == [{"RUSTWX_LIVE_RENDER_SLOTS": "1", "RUSTWX_RASTER_DEVICE": "cpu", "RUSTWX_LIVE_RENDER_DRAWING": "1",
                                   "RAYON_NUM_THREADS": "7"}]
         for hour in range(3):
             frame, valid = _frame(tmp_path, 2, hour)
@@ -130,7 +130,7 @@ def test_external_lock_gets_one_slot_and_the_matching_native_budget(tmp_path, mo
     live = live_products.LiveProducts(_plan(tmp_path), report=lambda _: None,
                                      warn=lambda *a, **k: None, slot=threading.Lock())
     live._run_render(["render"])
-    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": "1", "RUSTWX_LIVE_RENDER_DRAWING": "1", "RAYON_NUM_THREADS": "7"}]
+    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": "1", "RUSTWX_RASTER_DEVICE": "cpu", "RUSTWX_LIVE_RENDER_DRAWING": "1", "RAYON_NUM_THREADS": "7"}]
 
 
 def test_a_lone_live_frame_draws_on_every_processor_but_the_forecasts(tmp_path, monkeypatch, eight_cpus):
@@ -156,8 +156,8 @@ def test_a_lone_live_frame_draws_on_every_processor_but_the_forecasts(tmp_path, 
     # The renderer's product loop is told the same share
     # (RUSTWX_LIVE_RENDER_DRAWING): divided by the three slots it drew a lone
     # frame's products two at a time (2026-10-24).
-    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": "3", "RUSTWX_LIVE_RENDER_DRAWING": "1", "RAYON_NUM_THREADS": "7"},
-                     {"RUSTWX_LIVE_RENDER_SLOTS": "3", "RUSTWX_LIVE_RENDER_DRAWING": "2", "RAYON_NUM_THREADS": "3"}]
+    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": "3", "RUSTWX_RASTER_DEVICE": "cpu", "RUSTWX_LIVE_RENDER_DRAWING": "1", "RAYON_NUM_THREADS": "7"},
+                     {"RUSTWX_LIVE_RENDER_SLOTS": "3", "RUSTWX_RASTER_DEVICE": "cpu", "RUSTWX_LIVE_RENDER_DRAWING": "2", "RAYON_NUM_THREADS": "3"}]
 
 
 def test_request_catalog_is_initialized_once_without_blocking_the_queue(tmp_path, monkeypatch, eight_cpus):
@@ -263,7 +263,7 @@ def test_a_container_cpu_quota_bounds_the_processors_frames_are_budgeted_on(
     assert live_products._available_cpus() == processors
     assert live_products._render_concurrency() == frames
     live_products._run_render(["render"])
-    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": str(frames), "RUSTWX_LIVE_RENDER_DRAWING": str(frames),
+    assert calls == [{"RUSTWX_LIVE_RENDER_SLOTS": str(frames), "RUSTWX_RASTER_DEVICE": "cpu", "RUSTWX_LIVE_RENDER_DRAWING": str(frames),
                       "RAYON_NUM_THREADS": native}]
 
 

@@ -118,12 +118,14 @@ def interval_marks(cfg, seconds, minutes, *, first=False, clock=None):
         return (at + early) % period < width
     return int(first or begins(float(seconds))) | int(begins(float(seconds) + dt)) << 1
 
-def domain_marks(state, cfg, minutes):
-    """:func:`interval_marks` of the step being taken, on the domain's own intervals."""
-    from gpuwm.core.domain_step import domain_elapsed, interval_seconds
-    return interval_marks(cfg, interval_seconds(state), minutes,
-                          first=domain_elapsed(state) < .5*float(cfg.dt),
-                          clock=state.elapsed_seconds)
+def domain_marks(state, cfg, minutes, at=None):
+    """:func:`interval_marks` of the step being taken, on the domain's own intervals.
+
+    ``at``: the model second another step began, for one that asks after it."""
+    from gpuwm.core.domain_step import domain_epoch, interval_origin
+    at = float(state.elapsed_seconds if at is None else at)
+    return interval_marks(cfg, at - interval_origin(state), minutes,
+                          first=at - domain_epoch(state) < .5*float(cfg.dt), clock=at)
 
 def update_precipitation(state, cfg):
     update_tendencies(state, cfg)

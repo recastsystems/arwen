@@ -557,21 +557,17 @@ def test_a_nested_plan_honors_both_streamed_endpoints(tmp_path):
     assert "Parent and child can both stream" in entry["note"]
 
 
-def test_the_moving_domain_names_the_required_host_store(
-        tmp_path):
-    """A moving streamed child requires its canonical host store."""
+def test_a_moving_domain_takes_its_store_into_host_memory(tmp_path, capsys):
+    """`store = "device"` on a nest that moves was refused, and the only cure was to write "host" by hand."""
 
-    plan = _plan(tmp_path, _config(tmp_path, tiles=_ON, nested=True,
-                                   follow=True))
-    with pytest.raises(PlanError) as refusal:
-        resolve_plan(plan, require_inputs=False)
-    text = str(refusal.value)
+    plan = _plan(tmp_path, _config(tmp_path, tiles=_ON, nested=True, follow=True))
+    resolution, exp, _data = resolve_plan(plan, require_inputs=False)
 
-    assert "[relocation] follow domain" in text
-    assert "d02" in text and "device store" in text
-    assert "requires the canonical host store" in text
-    assert "reconstruction reservation" in text
-    assert "tiles.store = 'host' on [[domain]] grid_id = 2" in text
+    assert "refusal" not in resolution["tiles"]
+    outer, moving = exp.domains
+    assert outer.tiles is None and exp.tiles.store == "device"          # the domain that stands still keeps its choice
+    assert (moving.tiles.mode, moving.tiles.store) == ("on", "host")
+    assert "d02 moves, so its tiles keep their store in the computer's memory" in capsys.readouterr().err
 
 
 def test_a_moving_domain_with_a_host_store_remains_streamable(tmp_path):
@@ -590,14 +586,8 @@ def test_a_moving_domain_with_a_host_store_remains_streamable(tmp_path):
 
 
 def test_auto_on_a_tree_prices_either_endpoint(tmp_path):
-    """The asymmetry is streaming.refuse_unrouted_streaming's, not a new one.
-
-    ``on`` is decidable from the config; ``auto`` asks
-    ``tilestream.autoplan`` about a specific card and legitimately
-    answers "resident" for a nest that fits.  Asking that here would
-    stand a CUDA context up in a front door that has not decided to use
-    the device.  What auto does to a nest that does NOT fit is the same
-    unfixed gap that function names -- so it is named, not papered over.
+    """``on`` is decidable from the config; ``auto`` asks ``tilestream.autoplan`` about a specific card, and a plan
+    review does not stand a CUDA context up for it.
     """
 
     plan = _plan(tmp_path, _config(

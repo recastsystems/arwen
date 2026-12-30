@@ -58,7 +58,7 @@ def replay(pin: Path, expected: Path, generated: Path, receipt: Path, *, debug=F
     if meta != outmeta:
         raise ValueError('native input/output capture metadata differ')
     kmax = ntu.kmax_for(meta['nz'])
-    version = {'4.7.1': 'wrf_471', '4.8.0': 'wrf_480'}[wrf]
+    version = {'4.7.1': 'wrf_471', '4.8.0': 'wrf_480', '4.8.1': 'wrf_481'}[wrf]
     # The shipping composition is replayed as compiled.  A146 spells its
     # literal divisions __fdiv_rn, so the block is no longer byte-equal to
     # f2cu's output; tests/test_mp_generations.py holds the v4.7.1 -> v4.8.0
@@ -90,9 +90,10 @@ def replay(pin: Path, expected: Path, generated: Path, receipt: Path, *, debug=F
     start, end = cp.cuda.Event(), cp.cuda.Event()
     ncol = meta['nx']*meta['ny']
     kernel = module.get_function('ntu_level_pre_kernel')
-    workspace=cp.empty((ntu.WORK_VOLUMES,*device_fields['theta'].shape),dtype=cp.float32)
+    workspace=cp.empty((ntu.work_volumes(version),*device_fields['theta'].shape),dtype=cp.float32)
+    outputs=(None,)*4 if version=='wrf_481' else None
     def call():
-        ntu.launch_stages(module,constants,f3,f2,workspace,ncol,meta['nz'],meta['dt'])
+        ntu.launch_stages(module,constants,f3,f2,workspace,ncol,meta['nz'],meta['dt'],outputs)
     attrs={name:int(cp.cuda.driver.funcGetAttribute(getattr(cp.cuda.driver,name),kernel.ptr)) for name in ('CU_FUNC_ATTRIBUTE_NUM_REGS','CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES','CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES')}
     receipt.with_suffix('.compile.json').write_text(json.dumps(dict(compile_seconds=compile_seconds,attributes=attrs,device_memory=cp.cuda.runtime.memGetInfo(),options=options),indent=2)+'\n')
     start.record()

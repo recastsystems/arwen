@@ -64,23 +64,80 @@ def test_the_key_adds_no_kernel_text():
         lateral_bc.apply_state_lateral_boundaries)
 
 
-def test_whole_domains_and_ungraphed_runs_only(monkeypatch):
-    """Named breakage: a tile seam or a captured RK3 graph would run WRF's zone under the key's name."""
+def _sides(*seams):
+    return SimpleNamespace(lateral_boundaries=SimpleNamespace(seam_sides=seams))
+
+
+def test_every_window_but_no_captured_graph(monkeypatch):
+    """Named breakage: a tile without an edge would start work for nothing; a captured RK3 graph would run
+    WRF's zone under the key's name."""
     from gpuwm.ingest import lateral_bc
     monkeypatch.delenv("GPUWM_RK3_GRAPH", raising=False)
     on = SimpleNamespace(specified=True, nested=False, lbc_outflow="forcing", relax_theta_inflow_only=True)
-    whole = SimpleNamespace(lateral_boundaries=SimpleNamespace(seam_sides=()))
-    tile = SimpleNamespace(lateral_boundaries=SimpleNamespace(seam_sides=("east",)))
-    assert lateral_bc._inflow_only_theta(whole, on) is True
-    assert lateral_bc._inflow_only_theta(whole, SimpleNamespace(
+    assert lateral_bc._inflow_only_theta(_sides(), on) is True
+    assert lateral_bc._inflow_only_theta(_sides("east"), on) is True
+    assert lateral_bc._inflow_only_theta(_sides("south", "north", "west", "east"), on) is False
+    assert lateral_bc._inflow_only_theta(_sides(), SimpleNamespace(
         specified=True, nested=False, lbc_outflow="forcing", relax_theta_inflow_only=False)) is False
-    assert lateral_bc._inflow_only_theta(whole, SimpleNamespace(
+    assert lateral_bc._inflow_only_theta(_sides(), SimpleNamespace(
         specified=False, nested=True, relax_theta_inflow_only=True)) is False
-    with pytest.raises(RuntimeError, match="whole domains"):
-        lateral_bc._inflow_only_theta(tile, on)
     monkeypatch.setenv("GPUWM_RK3_GRAPH", "1")
     with pytest.raises(RuntimeError, match="RK3 CUDA graph"):
-        lateral_bc._inflow_only_theta(whole, on)
+        lateral_bc._inflow_only_theta(_sides(), on)
+
+
+@pytest.mark.parametrize("cut", [(12, 24), (24, 10), (9, 7), (24, 20)])
+def test_a_window_gives_the_whole_domains_words(monkeypatch, cut):
+    """Named breakage: a seam taken for an edge of the domain leaves theta unrelaxed in the middle of it,
+    or drops cells next to a corner.  Every window's tendency is the whole domain's, cell for cell, and so are the
+    cells it borrows from its neighbours, which the step's later parts read."""
+    import sys
+    import numpy as np
+    from gpuwm.ingest import lateral_bc
+    monkeypatch.setitem(sys.modules, "cupy", np)       # array operations only, so numpy stands in
+    nx, ny, nz, halo = 24, 20, 3, 5
+    tnx, tny = cut
+    cfg = SimpleNamespace(spec_zone=1, relax_zone=4)
+    some = np.random.default_rng(7)
+    make = lambda *shape: some.standard_normal(shape).astype(np.float32)
+    u, v = make(nz, ny, nx + 1), make(nz, ny + 1, nx)
+    before, relaxed = make(nz, ny, nx), make(nz, ny, nx)
+
+    def rule(tendency, before, u, v, seams):
+        out = tendency.copy()
+        lateral_bc.keep_outflow_theta_unrelaxed(
+            SimpleNamespace(u=u, v=v, lateral_boundaries=SimpleNamespace(seam_sides=seams)), cfg, out, before)
+        return out
+
+    whole = rule(relaxed, before, u, v, ())
+    changed = whole != relaxed
+    assert changed.any() and not changed[:, 4:-4, 4:-4].any() and not changed[:, 0].any()
+    for j0 in range(0, ny, tny):
+        for i0 in range(0, nx, tnx):
+            j1, i1 = min(j0 + tny, ny), min(i0 + tnx, nx)
+            y0, y1, x0, x1 = max(j0 - halo, 0), min(j1 + halo, ny), max(i0 - halo, 0), min(i1 + halo, nx)
+            seams = tuple(side for side, seam in (
+                ("south", y0 > 0), ("north", y1 < ny), ("west", x0 > 0), ("east", x1 < nx)) if seam)
+            part = rule(relaxed[:, y0:y1, x0:x1], before[:, y0:y1, x0:x1], u[:, y0:y1, x0:x1 + 1],
+                        v[:, y0:y1 + 1, x0:x1], seams)
+            # A window that ends inside the relaxed rows of an edge it does not reach has nothing to relax there.
+            a0, a1 = max(y0, 4) if y0 else 0, min(y1, ny - 4) if y1 < ny else ny
+            b0, b1 = max(x0, 4) if x0 else 0, min(x1, nx - 4) if x1 < nx else nx
+            np.testing.assert_array_equal(part[:, a0 - y0:a1 - y0, b0 - x0:b1 - x0], whole[:, a0:a1, b0:b1])
+            np.testing.assert_array_equal(part[:, j0 - y0:j1 - y0, i0 - x0:i1 - x0], whole[:, j0:j1, i0:i1])
+
+
+def test_a_key_without_effect_says_so(monkeypatch, capsys):
+    """Named breakage: with the default outflow edge the key changed nothing, and nothing said so."""
+    from gpuwm import config, numerics
+    monkeypatch.setattr(numerics, "is_strict", lambda: False)
+    monkeypatch.setattr(config, "_UNMEASURED_NOTED", set())
+    on = replace(_config(), relax_theta_inflow_only=True)
+    config.validate_relax_theta_inflow_only(replace(on, lbc_outflow="forcing"))
+    config.validate_relax_theta_inflow_only(replace(on, specified=False, nested=True))
+    assert capsys.readouterr().err == ""
+    config.validate_relax_theta_inflow_only(on)
+    assert 'relax_theta_inflow_only = true changes nothing here: lbc_outflow = "model"' in capsys.readouterr().err
 
 
 def test_lateral_bc_imports_no_executor_module():

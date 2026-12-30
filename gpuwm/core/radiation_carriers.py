@@ -87,6 +87,7 @@ a statement that radiation is available.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from gpuwm.config import (  # noqa: F401  (re-exported)
@@ -209,6 +210,9 @@ _CARRIER_NAMES = {
     "gsw": "GSW (net shortwave at the surface, W m-2)",
     "coszen": "COSZEN (cosine of the solar zenith angle)",
 }
+
+
+_surface_ticket = ContextVar("surface_ticket", default=None)
 
 
 class CarrierContractError(ValueError):
@@ -422,7 +426,25 @@ class CarrierContract:
         if not required:
             return
         deferred = health_ledger.active() is not None
-        if not deferred and not _consumer_cells_exist(fields):
+        ticket = _surface_ticket.get()
+        queued = False
+        if (ticket is not None and not deferred and scheme == 2
+                and required == ("glw", "swdown")
+                and self.policy == SURFACE_RADIATION_POLICY_REQUIRED):
+            # An absent source or stale record can refuse before a later
+            # finite check. Keep that whole case on the original path, as
+            # well as the all-water exemption and policy side effects.
+            for key in required:
+                row = self.record(key)
+                age = row.age_seconds(model_time)
+                limit = float(radiation_interval_seconds) + max(
+                    float(timestep_seconds), row.step_seconds or 0.0)
+                if (row.source not in _PRODUCED_SOURCES
+                        or (age is not None and not 0.0 <= age <= limit)):
+                    break
+            else:
+                queued = ticket.submit(fields)
+        if not queued and not deferred and not _consumer_cells_exist(fields):
             # CONSUMER-CELL AWARENESS (module docstring): the selected LSM
             # dispatches on the same land/ice predicate read here, so a
             # domain with zero land or ice cells consumes zero carriers
@@ -509,7 +531,10 @@ class CarrierContract:
                     + ".  A non-finite flux entering a surface energy "
                     "budget produces NaN skin temperature and NaN 2 m "
                     "diagnostics, which propagate into every later step.")
-                _check_carrier_finite(array, name=name, message=message)
+                if queued:
+                    ticket.messages.append(message)
+                else:
+                    _check_carrier_finite(array, name=name, message=message)
             age = record.age_seconds(model_time)
             if age is None:
                 continue

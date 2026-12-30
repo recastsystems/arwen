@@ -26,8 +26,12 @@ class RadiationAerosols:
         fields = [self.selected(self.ctx.field(r), columns) for r in rs]
         return metadata, fields
 
-    def legacy(self, columns, nlay, kind):
-        """RRTMG tau/asy/ssa (ncol,14,nlay), or LW tau (ncol,nlay,16)."""
+    def legacy(self, columns, nlay, kind, other=None):
+        """RRTMG tau/asy/ssa (ncol,14,nlay), or LW tau (ncol,nlay,16).
+
+        ``other``: the shortwave optics of ``aer_opt`` for the same columns, in the same order; they stay in the
+        layers where the chemistry has no aerosol.
+        """
         import cupy as cp
         from gpuwm.core.chem_optics import rrtmg_sw_bands
         result = self.legacy_optics
@@ -44,7 +48,10 @@ class RadiationAerosols:
             nb = value.shape[0]
             return cp.ascontiguousarray(value.reshape(nb, nz, -1)[:, :, columns]).reshape(nb, nz, 1, nc)
         if sw:
-            bands = rrtmg_sw_bands(selected("tauaer"), selected("waer"), selected("gaer"))
+            over = None if other is None else {
+                key: cp.ascontiguousarray(value[:, :, :nz].transpose(2, 1, 0)).reshape(nz, 14, 1, nc)
+                for key, value in zip(("tau", "asm", "ssa"), other)}
+            bands = rrtmg_sw_bands(selected("tauaer"), selected("waer"), selected("gaer"), over=over)
             arrays = []
             for key, neutral in (("tau", 0.), ("asm", 0.), ("ssa", 1.)):
                 out = cp.full((nc, 14, nlay), neutral, cp.float32)
@@ -76,6 +83,37 @@ class RadiationAerosols:
             out[:, :nz, :] = value
             outputs.append(out)
         return tuple(outputs)
+
+
+@dataclass
+class OverOther:
+    """The chemistry's shortwave aerosol over that of ``aer_opt``, as WRF joins them (module_ra_rrtmg_sw.F:11343-11406):
+    a layer in which the chemistry has aerosol takes the chemistry's optics alone, any other keeps the other's; the
+    limit on a column's depth comes after that."""
+    chemistry: RadiationAerosols
+    other: object
+
+    def modern(self, columns, nlay, kind):
+        from gpuwm.core.kernels import get_kernel
+        under = self.other.modern(columns, nlay, kind)
+        mine = self.chemistry.modern(columns, nlay, kind)
+        depth = self.chemistry.ctx.state.chem.gocart_optics_tauaer
+        first, last = (self.chemistry.selected(depth[i], columns) for i in (0, 3))
+        nc, _, nb = mine[0].shape
+        get_kernel("chem_radiation", "chem_radiation_over")(
+            ((nc * nb + 255) // 256,), (256,),
+            (*mine, *under, first, last, np.int32(nc), np.int32(nlay), np.int32(first.shape[0]), np.int32(nb)))
+        return mine
+
+
+def shortwave(chemistry, other):
+    """What of the chemistry's aerosol the shortwave takes beside the aerosol of ``aer_opt``.
+
+    None with the climatology of ``aer_opt = 1``: WRF's shortwave then reads the climatology alone
+    (module_ra_rrtmg_sw.F:9326-9330, :9438) and only the longwave has the chemistry's."""
+    if chemistry is None or other is None:
+        return chemistry
+    return None if other.option == 1 else OverOther(chemistry, other)
 
 
 def _legacy_optics(ctx):
@@ -204,6 +242,37 @@ def memory_shapes(cfg, p_top, column_chunk):
         "chem_optics/finalized_gpoints": (3, nc, nlay, 256),
     })
     return held, transient
+
+
+def piece_bytes(cfg, p_top, columns):
+    """What the pool holds for one piece of ``columns`` columns of the RTE radiation with the chemistry's aerosols.
+
+    That is the shortwave's share, two cubes over its g-points beside three of the longwave, which the pool keeps, and what
+    else a layer takes. Read on the card: 0.307 MiB a column with 49 levels, 0.601 with 107
+    (tests/test_chem_radiation_width.py); ``PIECE_MARGIN`` lies on top.
+    """
+    from gpuwm.core.rrtmgp import gas_table_shape, rrtmgp_above_model_layer_counts
+    longwave, shortwave = (int(cfg.nz) + above for above in rrtmgp_above_model_layer_counts(p_top))
+    cubes = 4 * (3 * gas_table_shape("lw").ngpt * longwave + 2 * gas_table_shape("sw").ngpt * shortwave)
+    masses_and_weather = 4 * (feedback_row_count(cfg) + 5) * int(cfg.nz)
+    column = cubes + _REST_OF_A_LAYER * shortwave + masses_and_weather
+    return min(int(cfg.nx) * int(cfg.ny), int(columns)) * int(column * (1 + PIECE_MARGIN))
+
+
+#: Bytes of a column and layer beside the cubes: profiles, gases, bands, clouds. 762 were read with 49 levels, 550 with 107.
+_REST_OF_A_LAYER = 764
+#: What the price of a piece lies above the pieces that were read.
+PIECE_MARGIN = 0.05
+
+
+#: The rows of :func:`memory_shapes` that :func:`piece_bytes` holds too.
+PIECE_ROWS = ("chem_optics/selected_mass_and_met", "chem_optics/native_band_outputs", "chem_optics/finalized_gpoints")
+
+
+def wider_piece_bytes(cfg, p_top, columns):
+    """What a piece of ``columns`` columns holds beyond one of the default width, which the estimate's rows count."""
+    from gpuwm.core.rrtmgp import DEFAULT_COLUMN_CHUNK
+    return max(0, piece_bytes(cfg, p_top, columns) - piece_bytes(cfg, p_top, DEFAULT_COLUMN_CHUNK))
 
 
 def feedback_row_count(cfg):

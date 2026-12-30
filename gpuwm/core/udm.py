@@ -1,10 +1,10 @@
 """WRF UDM (MP27), with its retained initialized table words.
 
-The kernel is generated from WRF 4.7.1; ``udm_version = "wrf_480"`` (the
-default) composes WRF 4.8.0's two statement changes into it
-(gpuwm.mp_generations), and ``"wrf_471"`` compiles the generated source as is.
+The kernel is generated from WRF 4.7.1; ``udm_version = "wrf_480"``
+composes WRF 4.8.0's two statement changes into it
+(gpuwm.mp_generations), ``"wrf_481"`` (the default) WRF 4.8.1's on top of
+them, and ``"wrf_471"`` compiles the generated source as is.
 """
-from functools import lru_cache
 import json
 from pathlib import Path
 
@@ -13,7 +13,7 @@ import numpy as np
 from gpuwm.core.device_cache import cuda_cache
 
 #: WRF source generation (gpuwm.mp_generations); RunConfig.udm_version.
-DEFAULT_GENERATION = "wrf_480"
+DEFAULT_GENERATION = "wrf_481"
 
 DATA = Path(__file__).resolve().parents[1] / "data/udm"
 VOLUME = "th q qc qr qi qs qg qh nn nc nr den pii p delz re_cloud re_ice re_snow".split()
@@ -25,13 +25,13 @@ OPTIONAL = "refl_10cm snow snowncv graupel graupelncv hail hailncv".split()
 #: (tests/test_preflight.py) checks the generated names against the registry.
 PRECIPITATION_CLASSES = ("rain", "snow", "graupel", "hail")
 PRECIPITATION_SUFFIXES = ("nc", "ncv")
-SCRATCH_DIAGNOSTICS = ("re_cloud", "re_ice", "re_snow", "refl_10cm")
+SCRATCH_DIAGNOSTICS = ("re_cloud", "re_ice", "re_snow")
 RADIUS_REASON = ("WRF 4.7.1 module_mp_udm.F:411 passes den1d to its radius "
                  "calculation without assigning it (declaration :289). "
                  "UDM scheme-radius radiation coupling has no defined native reference.")
 
 
-@lru_cache(None)
+@cuda_cache(maxsize=None, ready=True)
 def tables(device):
     import cupy as cp
     from gpuwm.file_digest import sha256_file
@@ -65,18 +65,18 @@ def module_source(capacity: int, version: str = DEFAULT_GENERATION) -> str:
 
 
 def _defines(capacity: int) -> tuple[tuple[str, int], ...]:
-    """The tier's integer defines: above 256 levels the column arrays move
+    """The tier's integer defines: above 64 levels the column arrays move
     to a device workspace (gpuwm.core.column_workspace)."""
     from gpuwm.core import column_workspace
     return column_workspace.unit_defines("udm", capacity)
 
 
 @cuda_cache(maxsize=None)
-def _module_480(capacity: int, version: str):
+def _module_later(capacity: int, version: str):
     from gpuwm.core.kernels import compile_noftz_module
     return compile_noftz_module(
         "udm", module_source(capacity, version),
-        f"gpuwm.core.kernels:udm[UDM_COLUMN_KMAX={capacity},UDM_WRF=480]")
+        f"gpuwm.core.kernels:udm[UDM_COLUMN_KMAX={capacity},UDM_WRF={version.removeprefix('wrf_')}]")
 
 
 def module(capacity: int, version: str = DEFAULT_GENERATION):
@@ -87,7 +87,7 @@ def module(capacity: int, version: str = DEFAULT_GENERATION):
     if version == "wrf_471":
         return (load_module("udm") if capacity == 64 else
                 load_module_int_defines("udm", _defines(capacity)))
-    return _module_480(capacity, version)
+    return _module_later(capacity, version)
 
 
 def launch_driver(fields, scalars, *, first=False, radar=False,
@@ -153,6 +153,8 @@ def apply(state, cfg, dt, *, refl_10cm_due=False):
         fields[name] = physical[name]
     for name in SCRATCH_DIAGNOSTICS:
         fields[name] = state.scratch(shape, "udm_" + name)
+    # The slot every scheme reports its echo in: the hourly maximum echo and a tiled run's sweep read it there.
+    fields["refl_10cm"] = state.scratch(shape, "refl_10cm")
     save_pre_mp_theta(state)
     from gpuwm.mp_generations import selected
     launch_driver(fields, scalar_arguments(dt, cfg.wdm6_ccn_conc), radar=refl_10cm_due,

@@ -228,14 +228,21 @@ that configured ``host_budget_bytes`` precisely to say what the budget was.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 import os
 import sys
 from typing import Any, NamedTuple, Sequence
 
+from gpuwm.core import edge_store
+from tilestream import card_home
 from tilestream import harness as _harness
 from tilestream import spec as _spec
+# Read without the planner by a pinned tiling, so they stand with the tile geometry.
+from tilestream.spec import (  # noqa: F401
+    _forced, align_host_rows, edge_band, is_periodic_x, is_periodic_y)
 from tilestream.host_limit import HALF_WALL_FRACTION
 
 GIB = 1 << 30
@@ -403,6 +410,30 @@ class Footprint:
     # The offline NSSL host route has its own measured high-water
     # reserve on the allocation that grows with the buffer count.
     host_window_high_water: bool = False
+    host_padding_bytes: int = 0
+    align_writeback: bool = False
+    #: The packed frame of the lateral tendencies in each buffer: its depth in rows, the bytes of one of its columns and
+    #: the levels.  It follows the sides of the window, so a small window holds more of it a cell than the domain does.
+    band: tuple[int, int, int] = (0, 0, 1)
+    #: ``(nz, ny, nx)`` of a domain whose SASE constants are solved between the windows, in the workspace of one of them.
+    closure: tuple[int, int, int] | None = None
+
+    def domain_bytes(self, window_cells: int) -> int:
+        """What the domain holds on the card beside the buffers, whichever way they are cut."""
+        if self.closure is None:
+            return self.domain_fixed_bytes
+        from tilestream.closure_sums import work_bytes
+        return self.domain_fixed_bytes + work_bytes(self.closure, window_cells)
+
+    def band_bytes(self, window_cells: int, shape=None) -> int:
+        """What that frame takes in a window; without its ``shape``, in one twice as long as wide."""
+        depth, column, nz = self.band
+        if not depth:
+            return 0
+        if shape is None:
+            wide = (window_cells / nz / 2) ** .5
+            shape = 2 * wide, wide
+        return int(column * max(0, 2 * depth * (shape[0] + shape[1]) - 4 * depth * depth))
 
     @property
     def released_child(self):
@@ -425,15 +456,15 @@ class Footprint:
         """VRAM one tile buffer of ``window_cells`` costs.
 
         ``shape`` is the compute window ``(window_nx, window_ny)`` when the
-        caller knows it.  The measured rungs price by the cell alone and
-        ignore it; the itemized prepared model prices the rectangle it is
+        caller knows it.  The measured rungs price by the cell, and by the
+        shape only the frame along the window's sides; the itemized prepared model prices the rectangle it is
         given, and without one prices a bound over every legal rectangle
         of that area (:meth:`gpuwm.core.prepared_tile_memory.
         PreparedTileMemory.sizing_shape`).
         """
         if self.prepared_memory is not None:
             return self.prepared_memory.buffer_bytes(window_cells, shape)
-        return self.buffer_fixed_bytes + self.bytes_per_cell * window_cells
+        return self.buffer_fixed_bytes + self.bytes_per_cell * window_cells + self.band_bytes(window_cells, shape)
 
     def vram_bytes(self, window_cells: int, nbuffers: int, shape=None) -> float:
         """VRAM a process holding ``nbuffers`` such buffers costs, with safety.
@@ -446,7 +477,8 @@ class Footprint:
         if self.prepared_memory is not None:
             model = self.prepared_memory
             price = model.vram_bytes(window_cells, nbuffers, shape)
-            if self.host_window_high_water:
+            # A nest priced from the ledger of the main domains has the highest reading in its price already.
+            if self.host_window_high_water and not getattr(model, "nest_route", False):
                 # 300m-storms, two 366x331 buffers: 14,633 MiB peak vs
                 # 13,462 priced. Of this, 12,412 MiB was buffer storage.
                 # Round the 9.44% miss up and take max with the build.
@@ -455,13 +487,13 @@ class Footprint:
                            if _bufs_fn is not None
                            else nbuffers * self.buffer_bytes(window_cells, shape))
                 high = model.process_overhead_bytes + (11 * buffers + 9) // 10
-                if getattr(model, "offline_non_pool_bytes", 0):
+                if getattr(model, "offline_non_pool_bytes", 0) or getattr(model, "offline_tiles", None):
                     high += model.forcing_bank_bytes(
                         *model._shape_for(window_cells, shape), nbuffers)
                 price = max(price, high)
             return price
-        raw = (CUDA_CONTEXT_BYTES + self.process_fixed_bytes + self.domain_fixed_bytes
-               + nbuffers * self.buffer_bytes(window_cells))
+        raw = (CUDA_CONTEXT_BYTES + self.process_fixed_bytes + self.domain_bytes(window_cells)
+               + nbuffers * self.buffer_bytes(window_cells, shape))
         # The empirical rung already reserves a radiation call separately
         # in budget_for. Charge only the excess of this actual window/cap;
         # adding the entire classic call would charge that reserve twice.
@@ -511,8 +543,8 @@ class Footprint:
             return terms
         nbuffers = int(nbuffers)
         window_cells = int(window_cells)
-        per_buffer = self.buffer_bytes(window_cells)
-        raw = (CUDA_CONTEXT_BYTES + self.process_fixed_bytes + self.domain_fixed_bytes
+        per_buffer = self.buffer_bytes(window_cells, shape)
+        raw = (CUDA_CONTEXT_BYTES + self.process_fixed_bytes + self.domain_bytes(window_cells)
                + nbuffers * per_buffer)
         classic = self.classic_call_bytes(window_cells) * VRAM_SAFETY
         excess = max(0, classic - self.radiation_transient_bytes)
@@ -522,16 +554,17 @@ class Footprint:
                        if shape is not None else f"{window_cells:,} cells"),
             "buffer/per_cell": f"{self.bytes_per_cell:.1f} B/cell x {window_cells:,} cells",
             "buffer/fixed_bytes": int(self.buffer_fixed_bytes),
+            **({"buffer/edge_frame_bytes": self.band_bytes(window_cells, shape)} if self.band[0] else {}),
             "buffer/total_bytes": int(per_buffer),
             "buffers": f"{nbuffers} x {per_buffer / GIB:.3f} GiB",
             "buffers_bytes": int(nbuffers * per_buffer),
             "fixed/cuda_context_bytes": int(CUDA_CONTEXT_BYTES),
             "fixed/process_bytes": int(self.process_fixed_bytes),
-            "fixed/domain_bytes": int(self.domain_fixed_bytes),
+            "fixed/domain_bytes": int(self.domain_bytes(window_cells)),
             "safety": f"x {VRAM_SAFETY:.2f}",
             "classic_lw_excess_bytes": int(excess),
             "radiation_transient_bytes": int(self.radiation_transient_bytes),
-            "vram_bytes": int(self.vram_bytes(window_cells, nbuffers)),
+            "vram_bytes": int(self.vram_bytes(window_cells, nbuffers, shape)),
         }
 
     def resident_bytes(self, cells: int) -> float:
@@ -567,7 +600,7 @@ class Footprint:
 
     def store_bytes(self, cells: int) -> float:
         """Pinned host bytes one full-domain carrier store costs."""
-        return self.store_bytes_per_cell * cells * STORE_SAFETY
+        return (self.store_bytes_per_cell * cells + self.host_padding_bytes) * STORE_SAFETY
 
 
 #: MEASURED on an RTX 4090 (rented, headless) and an RTX 5090 (local, sharing
@@ -626,10 +659,10 @@ def budget_for(machine: "Machine", fp: Footprint) -> int:
     budget stays the base; only the part of the measured transient that the
     percentage has NOT already withheld comes off it.
     """
-    if fp.host_window_high_water and machine.vram_headroom == VRAM_HEADROOM:
+    if fp.host_window_high_water and machine.vram_headroom in (VRAM_HEADROOM, 0.0):
         # This route measures the peak, including first-use allocations,
-        # directly. Replace the generic 8% guess exactly once. Explicit
-        # limits and non-default headroom continue to bind unchanged.
+        # directly. Replace the generic 8% guess exactly once. An explicit
+        # limit is spent whole, any other headroom binds unchanged.
         return int(machine.vram_bytes)
     headroom = int(machine.vram_bytes * machine.vram_headroom)
     excess = max(0, fp.radiation_transient_bytes - headroom)
@@ -727,25 +760,65 @@ def output_carrier_bytes_per_cell(cfg) -> float:
 
 
 @lru_cache(maxsize=64)
-def _itemized_store_bytes(cfg) -> int:
-    from math import prod
+def _store_shapes(cfg, *, geography=True):
     from gpuwm.core.device_inventory import state_array_shapes
     from gpuwm.core.devices_memory import inventory_shapes
     from gpuwm.core.output_diagnostics import PERSISTENT
     from gpuwm.core.physics_inventory import terrain_drag_array_shapes
     from gpuwm.state_serialization_contract import (
-        STATE_DERIVED_SETUP_ARRAYS, STATE_SETUP_ARRAYS)
+        STATE_DERIVED_SETUP_ARRAYS, STATE_OPTIONAL_SETUP_ARRAYS, STATE_SETUP_ARRAYS)
     state = state_array_shapes(cfg)
     output = {f"scratch/{slot}" for slot in PERSISTENT}
     shapes = {key: shape for key, shape in inventory_shapes(cfg).items()
               if key not in output}
     # The acoustic omega a tile hands to the next one, and the geography the
     # store keeps beside its carriers.
-    for name in ("ww_pp", *STATE_SETUP_ARRAYS, *STATE_DERIVED_SETUP_ARRAYS):
-        if len(state.get(name, ())) >= 2:
-            shapes[f"state/{name}"] = state[name]
-    shapes.update(terrain_drag_array_shapes(cfg))
-    return 4 * sum(prod(shape) for shape in shapes.values())
+    if len(state.get("ww_pp", ())) >= 2:
+        shapes["state/ww_pp"] = state["ww_pp"]
+    if geography:
+        for name in (*STATE_SETUP_ARRAYS, *STATE_DERIVED_SETUP_ARRAYS, *STATE_OPTIONAL_SETUP_ARRAYS):
+            if len(state.get(name, ())) >= 2:
+                shapes[f"state/{name}"] = state[name]
+        shapes.update(terrain_drag_array_shapes(cfg))
+    return tuple(shapes.values())
+
+
+@lru_cache(maxsize=64)
+def _itemized_store_bytes(cfg) -> int:
+    from math import prod
+    return 4 * sum(prod(shape) for shape in _store_shapes(cfg))
+
+
+def host_row_padding_bytes(cfg, follower_slots=()):
+    """Upper bound from FP32 carrier rows. Static geography stays dense."""
+    from math import prod
+    from gpuwm.core.output_diagnostics import PERSISTENT, scratch_shapes
+    from tilestream.host_rows import PITCH
+    output = scratch_shapes(cfg)
+    shapes = _store_shapes(cfg, geography=False) + tuple(
+        output[k] for k in PERSISTENT if k in output)
+    padding = sum(prod(shape[:-1]) * (-4 * shape[-1] % PITCH) for shape in shapes
+                  if len(shape) >= 2 and shape[-1] in (cfg.nx, cfg.nx + 1))
+    return padding + len(set(follower_slots)) * cfg.ny * (-4 * cfg.nx % PITCH)
+
+
+def with_aligned_rows(fp, cfg, options=None):
+    """Price the padded store and each buffer's right-edge transfer slab.
+
+    Charge the slab to the step before taking the maximum with the
+    detached build. A saturated build must still be able to spill.
+    """
+    from dataclasses import replace
+    if fp.align_writeback:
+        return fp
+    slots = getattr(getattr(options, "follower_context", None), "slots", ())
+    slab = 16 * MIB
+    model = fp.prepared_memory
+    if model is not None:
+        from gpuwm.core.child_price_terms import with_known_prices
+        model = with_known_prices(replace(model, writeback_bytes=slab, _cache={}))
+    return replace(fp, align_writeback=True, host_padding_bytes=host_row_padding_bytes(cfg, slots),
+                   buffer_fixed_bytes=fp.buffer_fixed_bytes + slab, prepared_memory=model)
 
 
 def itemized_store_bytes(cfg) -> int:
@@ -797,6 +870,9 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
         # ArWen+'s work planes live in each tile buffer and never in the store.  No measured rung carries them.
         fp = replace(fp, bytes_per_cell=fp.bytes_per_cell + fused_cell,
                      source=fp.source + "; ArWen+ work planes")
+    depth, column = arwen_plus.tile_band(cfg)
+    if depth:
+        fp = replace(fp, band=(depth, column, int(cfg.nz)))
     output_cell = output_carrier_bytes_per_cell(cfg)
     if output_cell:
         # The operational output controls' carriers (interval precipitation
@@ -811,6 +887,17 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
                      source=fp.source + "; operational output carriers")
     if wrf_cfl_recording_requested(cfg):
         fp = replace(fp, domain_fixed_bytes=fp.domain_fixed_bytes + WRF_CFL_BYTES)
+    from tilestream import whole_values
+    together = whole_values.card_bytes(cfg)
+    if together:
+        # What the windows put together for the whole domain stands beside them; no measured rung carries it.
+        fp = replace(fp, domain_fixed_bytes=fp.domain_fixed_bytes + together)
+    from tilestream import closure_sums
+    if closure_sums.wanted(cfg):
+        # The windows give what its sums are made of by way of the host (tilestream.closure_sums.Domain).
+        fp = replace(fp, closure=(int(cfg.nz), int(cfg.ny), int(cfg.nx)),
+                     store_bytes_per_cell=fp.store_bytes_per_cell + closure_sums.HOST_BYTES_PER_CELL,
+                     source=fp.source + "; SASE's constants over the domain")
     if radiation_context is not None and radiation_context.cam_ozone:
         from gpuwm.core.cam_ozone import memory_increment_per_cell
         device, carried = memory_increment_per_cell(cfg)
@@ -829,44 +916,6 @@ def footprint_for(cfg, *, rung: str | None = None, radiation_context=None,
             return replace(fp, source=fp.source + "; classic LW pressure top unresolved until initialization")
         fp = replace(fp, classic_lw_context=(int(cfg.nz), float(top), int(cap)))
     return fp
-
-
-def _forced(cfg) -> bool:
-    """``dycore._boundary_forced``: specified or nested forces BOTH axes."""
-    return (bool(getattr(cfg, "specified", False))
-            or bool(getattr(cfg, "nested", False)))
-
-
-def edge_band(cfg) -> int:
-    """Cells from each forced edge that only an edge-owning tile's interior
-    and halo may reach.
-
-    The relaxation frame's width (``lateral_bc._launch_state_relaxation``),
-    for a boundary-forced config; 0 otherwise.  See
-    :func:`tilestream.spec.edge_band_unowned` for what a plan that breaks
-    it would do.
-    """
-    if not _forced(cfg):
-        return 0
-    return max(int(getattr(cfg, "spec_zone", 1)),
-               int(getattr(cfg, "relax_zone", 4)))
-
-
-def is_periodic_x(cfg) -> bool:
-    """``not dycore._boundary_x(cfg)`` -- does the model wrap in x?
-
-    This is the flag ``spec.plan_tiles`` must be given for the x axis, and it
-    is a transcription of the dycore's own predicate rather than a guess: the
-    advection launchers, ``slow_pgf``, ``stage_fluxes`` and the small-step uv
-    kernels all take ``_boundary_x(cfg) = open_x or specified or nested`` and
-    clamp when it is set, wrap when it is not.
-    """
-    return not (bool(getattr(cfg, "open_x", False)) or _forced(cfg))
-
-
-def is_periodic_y(cfg) -> bool:
-    """``not dycore._boundary_y(cfg)`` -- does the model wrap in y?"""
-    return not (bool(getattr(cfg, "open_y", False)) or _forced(cfg))
 
 
 def is_periodic(cfg) -> bool:
@@ -1100,7 +1149,9 @@ class Machine:
     ``vram_bytes`` is what the card will actually give this process now, not
     what the box has -- :meth:`detect` reads FREE VRAM so another tenant's
     allocation is already deducted.  ``host_bytes`` is the machine's RAM;
-    ``host_budget_bytes`` applies the page-locking limit to it.
+    ``host_available_bytes`` is the OS/cgroup headroom. With no reading,
+    retain the conservative all-pinned contract of a total-only declaration.
+    A measured mixed store may fill the physical budget with pageable data.
     """
 
     vram_bytes: int
@@ -1114,14 +1165,81 @@ class Machine:
     device_profile: object | None = None
     transfer_rates: TransferRates | None = None
     probe_device: int | None = None
+    #: The free memory as it was read, or a configured limit under it, where ``vram_bytes`` is already less the margin
+    #: for other programs (streaming.decide). For a price that is measured whole.
+    vram_free_bytes: int | None = None
+    host_available_bytes: int | None = None
+    host_limit_bytes: int | None = None
+    pin_ceiling_bytes: int | None = None
+    pageable_store: bool = True
+    # A declaration made by replacing a probed machine's host capacity
+    # describes another computer. Its available bytes are not this one's.
+    host_probe: tuple[int, str] | None = None
+    #: The card's whole memory where :meth:`detect` read it: a run that misses a little is told against it.
+    vram_total_bytes: int | None = None
+    #: The free memory beside this program's own CUDA context, where ``vram_bytes`` is a reading of a card.
+    #: ``vram_bytes`` is what was free before that context, because every price holds it.
+    vram_beside_context_bytes: int | None = None
+
+    def with_vram(self, vram_bytes: int) -> "Machine":
+        """This card with more or less free memory: both figures of a reading move by the same amount.
+
+        A budget someone sets is no other reading; it replaces ``vram_bytes`` alone and may lie between the two.
+
+        THE BREAKAGE: a nest that moves adds the 3 GiB it gives back itself. Added to one figure only, a nest of 8,424 MiB
+        with 8,624 left went on in tiles.
+        """
+        from dataclasses import replace
+        beside = self.vram_beside_context_bytes
+        return replace(self, vram_bytes=int(vram_bytes), vram_beside_context_bytes=None if beside is None else max(
+            0, beside + int(vram_bytes) - int(self.vram_bytes)))
 
     @property
     def vram_budget_bytes(self) -> int:
         return int(self.vram_bytes * (1.0 - self.vram_headroom))
 
+    def __post_init__(self):
+        # A replacement with another target must not reuse a measured
+        # fraction or its explanatory text from this host.
+        if (self.host_room is not None and self.host_probe is not None
+                and self.host_probe != (self.host_bytes, self.host_source)):
+            if self.pinned_fraction == self.host_room[0]:
+                object.__setattr__(self, "pinned_fraction", PINNED_FRACTION)
+            object.__setattr__(self, "host_room", None)
+
+    @property
+    def phase_room(self):
+        if (self.host_available_bytes is None or
+                self.host_probe not in (None, (self.host_bytes, self.host_source))):
+            return None
+        from .hostroom import host_room
+        return host_room(total_bytes=self.host_bytes,
+                         available_bytes=self.host_available_bytes,
+                         budget_bytes=self.host_limit_bytes,
+                         pin_ceiling_bytes=self.pin_ceiling_bytes,
+                         pinned_fraction=self.pinned_fraction)
+
+    @property
+    def pinned_budget_bytes(self) -> int:
+        room = self.phase_room
+        if room is None:
+            return int(self.host_bytes * self.pinned_fraction)
+        return room.pin_budget_bytes
+
     @property
     def host_budget_bytes(self) -> int:
-        return int(self.host_bytes * self.pinned_fraction)
+        room = self.phase_room
+        if room is None or not self.pageable_store:
+            return self.pinned_budget_bytes
+        return room.budget_bytes
+
+    def host_refusal(self, nbytes: float) -> str | None:
+        """Name the binding physical budget on a measured target."""
+        room = self.phase_room
+        if room is None or not self.pageable_store:
+            return None
+        from math import ceil
+        return room.refusal(forecast_bytes=ceil(nbytes))
 
     @property
     def host_words(self) -> str:
@@ -1173,13 +1291,25 @@ class Machine:
             else str(props["name"])
         profile = None
         if "multiProcessorCount" in props and "maxThreadsPerMultiProcessor" in props:
-            from gpuwm.core.preflight import DeviceLocalMemoryProfile
+            from gpuwm.core.preflight import (
+                DeviceLocalMemoryProfile, read_compile_platform)
             with selected_device:
                 stack_limit = int(cp.cuda.runtime.deviceGetLimit(0))
+                # Use the same architecture and compiler identity as the
+                # resident preflight. An unresolved build retains the
+                # cross-platform bound, including the deep NSSL frame.
+                platform = (None if getattr(cp.cuda.runtime, "is_hip", False)
+                            else read_compile_platform())
             profile = DeviceLocalMemoryProfile(
                 name, int(props["multiProcessorCount"]),
                 int(props["maxThreadsPerMultiProcessor"]),
-                stack_limit)
+                stack_limit, compile_platform=platform)
+
+        beside = None
+        if use_free_vram:
+            beside = int(free)
+            if profile is not None:
+                free = profile.free_before_own_context(beside, total)
 
         source = "explicit"
         read_here = host_bytes is None
@@ -1213,21 +1343,40 @@ class Machine:
                     "published -- pass host_bytes= explicitly rather than "
                     "letting a pinned store be sized from a guess",
                     "host")
-        fraction, room = (this_host_share(int(host_bytes)) if read_here
-                          else (PINNED_FRACTION, None))
-        return cls(vram_bytes=int(free if use_free_vram else total),
+        available = pin_limit = None
+        if source != "explicit":
+            from . import hoststore
+            available = _host_memavailable()
+            headroom = _cgroup_memory_headroom()
+            if available is not None and headroom is not None:
+                available = min(available, headroom)
+            if hoststore.pinned_ceiling_source() == "measured":
+                pin_limit = hoststore.pinned_ceiling_bytes()
+        fraction, room = (measured_host_share(int(host_bytes), available)
+                          if read_here else (PINNED_FRACTION, None))
+        from gpuwm.core.preflight import leased_on_card
+        return cls(vram_bytes=leased_on_card(free, device) if use_free_vram else int(total),
                    host_bytes=int(host_bytes), name=name, host_source=source,
+                   host_available_bytes=available, pin_ceiling_bytes=pin_limit,
+                   host_probe=(int(host_bytes), source) if available is not None else None,
                    device_profile=profile, probe_device=device,
-                   pinned_fraction=fraction, host_room=room)
+                   pinned_fraction=fraction, host_room=room,
+                   vram_total_bytes=int(total), vram_beside_context_bytes=beside)
 
 
 def this_host_share(total_bytes: int) -> tuple[float, tuple[float, str] | None]:
     """``Machine``'s ``pinned_fraction`` and ``host_room`` for THIS computer:
     ``host_limit``'s answer, the one the store asks before it allocates."""
+    return measured_host_share(total_bytes, None)
+
+
+def measured_host_share(total_bytes, available_bytes):
+    """Use one physical memory reading for both admission and the pin budget."""
     from tilestream.host_limit import host_limit
 
+    memory = None if available_bytes is None else dict(total=total_bytes, available=available_bytes)
     try:
-        limit = host_limit()
+        limit = host_limit(memory=memory)
     except Exception:                       # noqa: BLE001 - nothing readable
         return PINNED_FRACTION, None
     if total_bytes <= 0 or limit.half_wall:
@@ -1337,7 +1486,7 @@ def _balanced_axes(n, halo, band, limit):
             yield tile, count, _spec.balanced_window(n, count, halo)
 
 
-def _window_shapes(cfg, halo, max_redundancy):
+def _window_shapes(cfg, halo, max_redundancy, align_writeback=False):
     """Clamped edges only. Keep the entire dependency cone at every seam.
 
     On a balanced axis the first internal window begins at
@@ -1351,6 +1500,12 @@ def _window_shapes(cfg, halo, max_redundancy):
     # in tile count. The general host-store planner remains available
     # when this many windows cannot hold a device or host candidate.
     for tx, ax, wx in _balanced_axes(nx, halo, band, 32):
+        if align_writeback:
+            # Rounding an interior cut can move it eight cells toward
+            # either forced margin. Keep those margins entirely owned.
+            if ax > 1 and (nx - 2 * halo) // ax < max(32, band + 8):
+                continue
+            wx = _spec.aligned_window_x(nx, ax, halo)
         for ty, ay, wy in _balanced_axes(ny, halo, band, 32 // ax):
             count = ax * ay
             if count < 2:
@@ -1358,6 +1513,28 @@ def _window_shapes(cfg, halo, max_redundancy):
             red = count * wx * wy / (nx * ny)
             if max_redundancy is False or red <= max_redundancy:
                 yield tx, ty, ax, ay, wx, wy, halo, red
+
+
+def smallest_legal_window(cfg, halo, *, balanced, aligned=False, limit=False):
+    """(x, y) cells and (columns, rows) of the smallest compute window the searches offer.
+
+    For every sentence that names one. ``balanced``: the balanced searches (:func:`_window_shapes`) are asked for this
+    footprint as well. They give the edge windows the outer margins, so their windows can be narrower than those of
+    equal tiles, whose counts come back as None.
+    """
+    band = edge_band(cfg)
+    px, py = is_periodic_x(cfg), is_periodic_y(cfg)
+    equal = (_smallest_legal_tile(int(cfg.nx), halo, px, band, 16 if aligned else 1) + 2 * halo,
+             _smallest_legal_tile(int(cfg.ny), halo, py, band) + 2 * halo)
+    offered = [(equal, None)]
+    if balanced and not (px or py):
+        offered += [((wx, wy), (ax, ay)) for _, _, ax, ay, wx, wy, _, _ in _window_shapes(cfg, halo, limit, aligned)]
+    return min(offered, key=lambda row: (row[0][0] * row[0][1], row[0]))
+
+
+def _host_tile_specs(cfg, tx, ty, halo, aligned):
+    return _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, halo, False,
+                            balance_edges=True, align_writeback=aligned)
 
 
 def _nssl_compute_ms(wx, wy, nz, count, device_copy=673.):
@@ -1379,14 +1556,19 @@ def _nssl_compute_ms(wx, wy, nz, count, device_copy=673.):
 
 def _nssl_device_ms(shape, cfg, store_bytes, device_copy=673.):
     """Work plus device gathers, scatters and old-state ring copies."""
-    tx, ty, ax, ay, wx, wy, halo, red = shape
+    _, _, ax, ay, wx, wy, _, _ = shape
+    return _nssl_compute_ms(wx, wy, cfg.nz, ax * ay, device_copy) + _device_copies_ms(shape, cfg, store_bytes, device_copy)
+
+
+def _device_copies_ms(shape, cfg, store_bytes, device_copy=673.):
+    """One step's copies between the windows and a store on the card."""
+    _, _, ax, ay, _, _, halo, red = shape
     # On the 3.35 GB synthetic inventory, 3x2 achieved 341 GB/s in
     # and 252 GB/s out. Ring copies (including issue time) cost 9.55
     # ms for 7% of that store. The two directions run on one buffer.
     ring = (ax - 1) * halo / cfg.nx + (ay - 1) * halo / cfg.ny
     transport = store_bytes / 1e6 * (red / 341. + 1 / 252. + ring / 25.)
-    return (_nssl_compute_ms(wx, wy, cfg.nz, ax * ay, device_copy)
-            + transport * (673. / device_copy))
+    return transport * (673. / device_copy)
 
 
 def device_window_price(fp, windows):
@@ -1426,7 +1608,7 @@ def balanced_device_plan(cfg, options, machine, fp, halo):
 
     store_bytes = fp.store_bytes(cfg.nx * cfg.ny * cfg.nz)
 
-    rates = _transfer_rates(machine, cfg.nx, halo)
+    rates = _transfer_rates(machine, cfg.nx, halo, fp.align_writeback)
 
     def score(shape):
         return _nssl_device_ms(shape, cfg, store_bytes, rates.device_copy)
@@ -1462,16 +1644,32 @@ class TransferRates:
             raise ValueError("transfer rates must be finite and positive")
 
 
+#: The probe keeps the card and the link at work until no copy has become faster for the first time span, at most the
+#: second. Where the last round then reads less than PROBE_AGREES of the best, somebody else holds the link: once more.
+PROBE_SETTLED_SECONDS, PROBE_WARM_SECONDS, PROBE_AGREES = 0.3, 1.5, 0.8
+
+#: The solve times below were fitted beside a copy rate of 673 GB/s on an RTX 5070 Ti, which reads 889 once its clocks have settled.
+SETTLED_COPY = 673. / 889.
+
+
 @lru_cache(maxsize=8)
-def _probe_rates(device: int, nx: int, halo: int) -> TransferRates:
-    """Calibrate once per row pitch and device, with no CuPy pool growth.
+def _probe_rates(device: int, nx: int, halo: int, padded: bool = False) -> TransferRates:
+    """The best rates read so far on this card in its slot, this start's reading among them (tilestream.link_rates)."""
+    from tilestream import link_rates
+
+    reading = vars(_read_rates(device, nx, halo, padded))    # First: a refused reading asks nothing more of the card.
+    return TransferRates(**link_rates.best(link_rates.name_of(device, nx, halo, padded), reading))
+
+
+def _read_rates(device: int, nx: int, halo: int, padded: bool = False) -> TransferRates:
+    """Calibrate once per row pitch and device, with no CuPy pool growth: the best of five copies each way, so that other
+    programs on the bus change a plan as little as they can. ``padded`` is a store whose rows end on 128 bytes.
 
     Use two independent pinned stores for the duplex trial. A read and a
     write of the same host allocation would race. No probe runs for a
     declared machine or a resident/strict/legacy decision.
     """
     import ctypes
-    import statistics
     import time
     import cupy as cp
 
@@ -1494,51 +1692,97 @@ def _probe_rates(device: int, nx: int, halo: int) -> TransferRates:
         rt.memsetAsync(inp.ptr, 0, size, t.ptr)
         t.synchronize()
 
+        def on_card(copies):
+            begun = time.perf_counter_ns()
+            for _ in range(copies):
+                rt.memcpyAsync(out.ptr, inp.ptr, size, rt.memcpyDeviceToDevice, s.ptr)
+            s.synchronize()
+            return time.perf_counter_ns() - begun
+
+        # An idle card answers at its resting clocks: the same copy read 50 GB/s there and 740 at work, and a plan
+        # weighed with that took other windows. Its memory clock rises in steps, so watch the copy itself.
+        start = settled = time.perf_counter()
+        best = on_card(1)
+        while (now := time.perf_counter()) - settled < PROBE_SETTLED_SECONDS and now - start < PROBE_WARM_SECONDS:
+            on_card(64)
+            took = min(on_card(1) for _ in range(3))
+            if took < .97 * best:
+                settled = time.perf_counter()
+            best = min(best, took)
+
         def measure(width, upload, download):
-            height = size // pitch
-            samples = []
-            for _ in range(5):
-                start = time.perf_counter_ns()
-                if upload:
-                    rt.memcpy2DAsync(out.ptr, width, src.ptr, pitch, width,
-                                     height, rt.memcpyHostToDevice, s.ptr)
-                if download:
-                    rt.memcpy2DAsync(dst.ptr, pitch, inp.ptr, width, width,
-                                     height, rt.memcpyDeviceToHost, t.ptr)
-                s.synchronize()
-                t.synchronize()
-                samples.append(time.perf_counter_ns() - start)
-            return width * height * (upload + download) / statistics.median(samples)
+            height = size // row
+            start = time.perf_counter_ns()
+            if upload:
+                rt.memcpy2DAsync(out.ptr, width, src.ptr, row, width,
+                                 height, rt.memcpyHostToDevice, s.ptr)
+            if download:
+                rt.memcpy2DAsync(dst.ptr, row, inp.ptr, width, width,
+                                 height, rt.memcpyDeviceToHost, t.ptr)
+            s.synchronize()
+            t.synchronize()
+            return width * height * (upload + download) / (time.perf_counter_ns() - start)
 
         # The actual row pitch matters even at full width: an odd
         # 699-float row measured 12.6 GB/s against 38.6 GB/s at 512.
-        pitch = min(size, nx * 4)
-        rates = [measure(w, up, not up) for w in
+        # Whole rows of 434 floats in padded rows go up at 48 GB/s, end to end at 6.4 (RTX 5070 Ti).
+        pitch = min(size - 128, nx * 4)
+        row = -(-pitch // 128) * 128 if padded else pitch
+        cases = [(w, up, not up) for w in
                  (pitch, pitch // 2 // 4 * 4, min(pitch, halo * 4))
-                 for up in (True, False)]
-        times = []
-        for _ in range(5):
-            start = time.perf_counter_ns()
-            rt.memcpyAsync(out.ptr, inp.ptr, size, rt.memcpyDeviceToDevice, s.ptr)
-            s.synchronize()
-            times.append(time.perf_counter_ns() - start)
-        return TransferRates(*rates, measure(pitch, True, True),
-                             size / statistics.median(times))
+                 for up in (True, False)] + [(pitch, True, True)]
+        rates, readings = settled_rates(lambda: [measure(*case) for case in cases], time.perf_counter)
+        if len(readings) > 1:
+            _PROBE_NOTES[device] = "copy rates read again, GB/s: " + "; ".join(
+                " ".join(f"{v:.1f}" for v in reading) for reading in readings)
+        return TransferRates(*rates, SETTLED_COPY * size / min(best, *(on_card(1) for _ in range(5))))
 
 
-def _transfer_rates(machine, nx, halo):
+#: What the start line says of a probe that had to read twice, by device.
+_PROBE_NOTES: dict = {}
+
+
+def settled_rates(measure, clock):
+    """``(rates, readings)``: the highest of many short rounds of ``measure``, and that of each reading.
+
+    A link does not get faster than it is, so the best of its rounds is its rate. An idle PCIe link rests at an older
+    generation and climbs while it works: the same copy read 2.3, 11, 30 and 48 GB/s within minutes on one RTX 5070 Ti.
+    """
+    rates, readings = None, []
+    for _ in range(2):
+        start = settled = clock()
+        best = measure()
+        last = best
+        while (now := clock()) - settled < PROBE_SETTLED_SECONDS and now - start < PROBE_WARM_SECONDS:
+            rounds = [measure() for _ in range(5)]
+            last = [max(values) for values in zip(*rounds)]
+            if any(new > 1.03 * old for new, old in zip(last, best)):
+                settled = clock()
+            best = [max(pair) for pair in zip(best, last)]
+        readings.append(best)
+        rates = best if rates is None else [max(pair) for pair in zip(rates, best)]
+        # The five that weigh the windows. The seams' narrow copies scatter by themselves.
+        if all(last[n] >= PROBE_AGREES * rates[n] for n in (0, 1, 2, 3, 6)):
+            break
+    return rates, readings
+
+
+def _transfer_rates(machine, nx, halo, padded=False):
     if getattr(machine, "transfer_rates", None) is not None:
         return machine.transfer_rates
     if getattr(machine, "probe_device", None) is not None:
         try:
-            return _probe_rates(machine.probe_device, nx, halo)
+            return _probe_rates(machine.probe_device, nx, halo, padded)
         except (RuntimeError, MemoryError, OSError):
             # Unavailable pinned memory must never make a plan optimistic.
             pass
     # CPU-only review. Match the 8 MiB calibration medians for whole
     # 699-float rows and 512-float rows respectively. The live decision
-    # always uses its own pitch, independent of these estimates.
-    if nx % 4:
+    # always uses its own pitch, independent of these estimates. Whole
+    # rows leave at full speed only where they end on 128 bytes.
+    if nx % 32 and padded:
+        return TransferRates(50.3, 26., 49., 22., 20., 4.5, 44.)
+    if nx % 32:
         return TransferRates(11.95, 37.23, 36.81, 32.47, 5.96, 4.93, 18.01)
     return TransferRates(38.61, 40.01, 36.58, 35.75, 7.09, 6.44, 41.37)
 
@@ -1570,6 +1814,484 @@ def _nssl_host_ms(shape, nz, nbuffers, store_bytes, rates):
     return compute + load + unload
 
 
+def root_host_eligible(cfg, options):
+    """A prepared root with a fixed halo and independent prefetch buffers."""
+    if (options.resident_snapshot_bytes or options.store != "host"
+            or options.write_mode != "ring" or options.pipeline != "prefetch"
+            or options.nbuffers is not None or options.halo is not None
+            or options.tile_nx is not None):
+        return False
+    exp = getattr(getattr(options, "resident_context", None), "experiment", None)
+    if (exp is None or len(exp.domains) != 1 or not cfg.specified or cfg.nested
+            or cfg.ifire or cfg.chem_sets
+            or is_periodic_x(cfg) or is_periodic_y(cfg)):
+        return False
+    # The ranking needs only the ratio of solving to copying, so it serves every suite: the calibration is
+    # Thompson's, and a heavier suite moves the choice further towards few windows. No change to the
+    # child-specific compact device store or to strict/linearized runs.
+    from gpuwm.core import regional_speed
+    return (regional_speed.fast_defaults_active()
+            and not regional_speed.wrf_exact_requested()
+            and not regional_speed._adjoint_attached())
+
+
+def fixed_edges_eligible(cfg, options):
+    """A nest, or a main domain beside nests, whose windows may lie closer at the outer edges (:func:`fewest_windows`)."""
+    if (options.store != "host" or options.write_mode != "ring" or options.pipeline != "prefetch"
+            or options.halo is not None or options.tile_nx is not None or options.resident_snapshot_bytes
+            or not (cfg.specified or cfg.nested) or cfg.ifire or cfg.chem_sets
+            or is_periodic_x(cfg) or is_periodic_y(cfg)):
+        return False
+    from gpuwm.core import regional_speed
+    return (regional_speed.fast_defaults_active()
+            and not regional_speed.wrf_exact_requested()
+            and not regional_speed._adjoint_attached())
+
+
+def fewest_windows(cfg, options, machine, fp, halo, host_need=None):
+    """The fewest equal windows of a domain with fixed edges that this card and main memory hold, or None.
+
+    :func:`plan` gives every window a halo on both sides, and none may be wider than the domain: a nest of 180 x 180 cells
+    ran in four of 126 x 126 on any card, however large. A window needs no halo at an outer edge, so two of 180 x 108 hold
+    the same nest. Price, budget and halo are those of :func:`plan`. Of layouts with as many windows the one that computes
+    the fewest cells is taken, and a second buffer where it fits beside the first.
+    """
+    from math import ceil
+    from tilestream.rings import build_ring_plan
+
+    budget = budget_for(machine, fp)
+    fp = with_build_budget(fp, budget)
+    if align_host_rows(cfg, options):
+        fp = with_aligned_rows(fp, cfg)
+    store = ceil(fp.store_bytes(int(cfg.nx) * int(cfg.ny) * int(cfg.nz)))
+    if budget <= 0 or store > machine.host_budget_bytes:
+        return None
+    limit = MAX_REDUNDANCY if options.max_redundancy is None else options.max_redundancy
+    asked = options.nbuffers
+    shapes = sorted(_window_shapes(cfg, halo, limit, fp.align_writeback), key=lambda s: (s[2] * s[3], s[7], s[2]))
+    for tx, ty, ax, ay, wx, wy, h, red in shapes:
+        for nb in ((2, 1) if asked is None else (min(int(asked), ax * ay),)):
+            priced = root_window_footprint(fp) if nb == 2 else fp       # as streamed_envelope prices the same windows
+            held = ceil(priced.vram_bytes(wx * wy * int(cfg.nz), nb, (wx, wy)))
+            if held > budget:
+                continue
+            arena = build_ring_plan(_host_tile_specs(cfg, tx, ty, h, fp.align_writeback), prefetch_depth=nb - 1)
+            ring = ceil(store * 1.05 * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
+            if (store + ring if host_need is None else host_need(store, ring)) > machine.host_budget_bytes:
+                continue
+            return dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=ax * ay, nbuffers=nb, redundancy=red,
+                        resident_bytes=held, budget_bytes=budget, detail=dict(
+                            balanced_window=(wx, wy), host_ring_bytes=ring, align_writeback=fp.align_writeback,
+                            host_claim_bytes=store + ring))
+    return None
+
+
+def _root_solve_ms(shape, nz, rates):
+    """Estimate the solving of one ordinary root sweep, MYNN's walk (:data:`MYNN_PIECE_MS`) left out.
+
+    Read on an RTX 5070 Ti whose copies on the card run at 610 GB/s by :func:`_probe_rates`, 3 km HRRR suite, eleven
+    layouts of 2 to 15 windows: 0.00085 to 0.00089 ms a column of 49 levels with one buffer and .00082 to .00084 with
+    two, whatever the size of the window; the whole domain takes .00084.
+    """
+    tx, ty, ax, ay, wx, wy, halo, red = shape
+    return ax * ay * wx * wy * (nz / 49) * .00087 * (610. / rates.device_copy)
+
+
+#: What each window adds to a step whatever its size, ms: kernels that walk single columns take as long as their deepest
+#: column, in a window as on the whole domain. Every suite has a few of them (fallout, reflectivity); Grell-Freitas and
+#: the lake model are nothing else. Read on an RTX 5070 Ti at 610 GB/s: 12 km suite with both, 2 to 15 windows, 10.5 ms
+#: a window beside the columns it solves; 3 km suite without them, 2 to 18 windows, about 2.
+WINDOW_MS, GRELL_FREITAS_WINDOW_MS, LAKE_WINDOW_MS = 2., 7.5, 1.
+
+
+def _root_window_ms(cfg, rates):
+    """:data:`WINDOW_MS` of ``cfg``'s suite, for the card ``rates`` were read on."""
+    return (WINDOW_MS + GRELL_FREITAS_WINDOW_MS * (int(cfg.cu_physics) == 3)
+            + LAKE_WINDOW_MS * bool(cfg.sf_lake_physics)) * (610. / rates.device_copy)
+
+
+#: What two windows solved side by side take of the time they take one after the other (the readings above).
+SIDE_BY_SIDE = .98
+#: The part of a step's copies that no kernel hides with two buffers: at least this share, 20 to 27 ms of 470 to 510 with
+#: 6, 8 and 15 windows, and more where few windows leave nothing to hide them behind, 15 of 100 with two.
+OPEN_COPIES, OPEN_COPIES_OF_ONE = .045, .3
+
+
+def _root_host_ms(shape, nz, buffers, up, down, rates, on_card=0, lost=0., window=0.):
+    """Estimate one ordinary root sweep, with copy/solve overlap.
+
+    ``up`` and ``down`` are the bytes a step sends each way, ``on_card`` those
+    it copies between the windows and a home on the card, ``lost`` what
+    MYNN's walk leaves empty in a window (:func:`mynn_walks`), ``window``
+    what each window adds (:func:`_root_window_ms`).
+    """
+    tx, ty, ax, ay, wx, wy, halo, red = shape
+    solve = on_card / 1e6 / rates.device_copy + ax * ay * window + _root_solve_ms(shape, nz, rates)
+    read = up / 1e6 / (rates.h2d if ax == 1 else rates.h2d_pitch)
+    write = down / 1e6 / (rates.d2h if ax == 1 else rates.d2h_pitch)
+    empty = ax * ay * lost * MYNN_PIECE_MS[min(buffers, 2)]
+    if buffers == 1:
+        return solve + empty + read + write
+    solve = SIDE_BY_SIDE * solve + empty
+    # The two directions run beside each other as far as the link carries both.
+    traffic = max(read, write, (up + down) / 1e6 / rates.duplex)
+    return max(solve, traffic) + max(OPEN_COPIES, OPEN_COPIES_OF_ONE / (ax * ay)) * min(solve, traffic)
+
+
+#: Card memory a home of the busiest carriers leaves free beside a price that is no measured peak. One that is lies
+#: above the peak by itself: 12 km default at 10 GiB, 9,728 MiB with the home against 9,048 held.  A main domain's
+#: price is a read peak where the blocks of its suite were read by name (:func:`gpuwm.core.root_tile_price.listed`).
+#: Two others ended in their first radiation call, 175 and 484 MiB short (450 x 369 x 49 at 9 GiB, cumulus 3 and mp 28).
+CARD_HOME_MARGIN = 512 * MIB
+
+
+def busy_fields(cfg):
+    """What :func:`fill_room` keeps on the card of a domain, counted once: carriers, which never move, geography."""
+    from math import prod
+    geography = 4 * (sum(map(prod, _store_shapes(cfg))) - sum(map(prod, _store_shapes(cfg, geography=False))))
+    return dict(shapes=card_home.carrier_shapes(cfg), never=card_home.moves(cfg), geography_bytes=geography)
+
+
+def root_window_footprint(fp):
+    """Spend the whole budget where the price is a measured peak."""
+    from dataclasses import replace
+
+    model = fp.prepared_memory
+    if getattr(model, "root_route", False):
+        # Priced at the highest reading of whole forecasts (gpuwm.core.root_tile_price).
+        return replace(fp, host_window_high_water=True)
+    return fp
+
+
+def with_edge_way(fp, way):
+    """``fp`` with the windows' edge data kept the given way (gpuwm.core.edge_store)."""
+    from dataclasses import replace
+
+    model = getattr(fp, "prepared_memory", None)
+    if model is None or model.edge_way == way:
+        return fp
+    return replace(fp, prepared_memory=replace(model, edge_way=way))
+
+
+#: What a piece of MYNN's walk that leaves processors of the card empty loses, one buffer and two side by side, ms at no
+#: columns at all; nothing is lost from :data:`MYNN_FILL_COLUMNS` a processor on, half of that with two buffers. Read on
+#: an RTX 5070 Ti (70 processors), 3 km HRRR suite, 480 x 416 in two windows, ordinary steps at 7,750, 15,500, 27,100 and
+#: 54,200 columns a piece: 220.3, 200.5, 191.9 and 190.7 ms with one buffer. With two 193.0 and 183.3 at the first two and
+#: 192.5 at 36,160: a piece that fills the whole card holds the other window's kernels up.
+MYNN_PIECE_MS = {1: 1.43, 2: .72}
+MYNN_FILL_COLUMNS = 430
+
+
+def _processors(fp) -> int:
+    profile = getattr(getattr(fp, "prepared_memory", None), "profile", None)
+    return int(getattr(profile, "multiprocessor_count", 0) or 70)
+
+
+def mynn_walks(cfg, columns, processors=70, buffers=1):
+    """``((columns at a time, loss), ...)`` for a window of ``columns``, narrowest first; the loss in :data:`MYNN_PIECE_MS`.
+
+    Equal pieces, a whole number of warps wide, up to the one that fills the card, or its half of it beside a
+    second window. ``None`` is the narrowest walk
+    (resolve_mynn_tile_column_chunk). A window without MYNN, or a width somebody asked for, has that entry only.
+    """
+    from gpuwm.core import mynn_pbl_scratch as mynn
+    if int(cfg.bl_pbl_physics) != 5:
+        return ((None, 0.),)
+    fill = MYNN_FILL_COLUMNS * processors / min(buffers, 2)
+
+    def lost(pieces):
+        return pieces * max(0., 1 - columns / pieces / fill) * int(cfg.nz) / 49
+
+    least = mynn.resolve_mynn_tile_column_chunk(int(cfg.nz))
+    walks = [(None, lost(-(-columns // least)))]
+    if least != mynn.MYNN_PBL_COLUMN_CHUNK_MINIMUM or mynn.mynn_column_chunk_override() is not None:
+        return tuple(walks)
+    for pieces in (12, 10, 8, 7, 6, 5, 4, 3, 2, 1):
+        width = -(-(-(-columns // pieces)) // 32) * 32
+        if least < width <= mynn.MYNN_PBL_COLUMN_CHUNK_DEFAULT:
+            walks.append((width, lost(pieces)))
+            if width >= fill:
+                break
+    return tuple(walks)
+
+
+def with_mynn_width(fp, width):
+    """``fp`` whose buffers walk MYNN in pieces of ``width`` columns."""
+    from dataclasses import replace
+
+    model = getattr(fp, "prepared_memory", None)
+    if width is None or not hasattr(model, "with_mynn_width"):
+        return fp
+    return replace(fp, prepared_memory=model.with_mynn_width(int(width)))
+
+
+def fill_room(cfg, specs, nbuffers, price_of, budget, step_ms, edges_of, *, carriers, walks=((None, 0.),),
+              margin=CARD_HOME_MARGIN, limit=float("inf")):
+    """What the card memory beside a layout's windows is spent on, or None where the windows alone do not fit.
+
+    A step is at least what it takes when nothing is moved, so the ways are asked for their price from the shortest on
+    until none that is left can be taken. ``()`` where the windows fit and every way takes longer than ``limit`` ms.
+
+    A wider walk of MYNN, the edge data and the busiest fields want the same room.  What each of them is worth depends
+    on the others: where solving takes longest no copy saved makes a step shorter, and where the link does no wider walk
+    does.  So every width with every way of the edge data is scored whole, with a home of busy fields in the room the
+    two leave, by the caller's own ``step_ms(up, down, on_card, lost)``.  ``price_of(way, width)`` is what the running
+    windows hold, ``edges_of`` the ways (:func:`gpuwm.core.edge_store.choices`), ``walks`` the widths with what each
+    loses (:func:`mynn_walks`; a main domain's carry the blocks of Grell-Freitas too, :func:`gf_walks`) and ``margin``
+    what a home leaves free.  The fastest is taken, and of those within one percent of it the one with the least memory:
+    ``(ms, bytes with the home, edges, home, width)``.
+    """
+    ways = [(edges, width, lost) for width, lost in walks for edges in edges_of]
+    left = sorted((step_ms(0, 0, 0, lost) + edges.step_ms, n) for n, (edges, width, lost) in enumerate(ways))
+    scored, found, moved = {}, None, None
+    while left and left[0][0] <= (1 + edge_store.NEAR) * min([limit, *(row[0] for row in scored.values())]):
+        _, n = left.pop(0)
+        edges, width, lost = ways[n]
+        price = price_of(edges.way, width)
+        if price > budget:
+            continue
+        if found is None:
+            found = card_home.ledger(cfg, specs, nbuffers, **carriers)
+            moved = card_home.fit(found)
+        kept = card_home.fit(found, max(0, int(budget - price - margin)))
+        ms = step_ms(moved.up_bytes - kept.up_bytes, moved.down_bytes - kept.down_bytes,
+                     kept.up_bytes + kept.down_bytes, lost) + edges.step_ms
+        scored[n] = ms, price + kept.vram_bytes, edges, kept, width
+    if scored:
+        return edge_store.pick(scored[n] for n in sorted(scored))
+    return () if any(price_of(ways[n][0].way, ways[n][1]) <= budget for n in sorted(n for _, n in left)) else None
+
+
+#: Layouts whose times are within this factor of the fastest count as equally fast.  The fewest windows are taken then,
+#: and of those the least memory: a slightly different reading of the link seldom changes a plan.
+TIED = 1.03
+
+
+#: How much less time two buffers must be estimated at before the plan takes them over one with more fields kept on the
+#: card: with equal estimates the one buffer was the faster in every pair read (700 x 630 and 434 x 348, 29 Dec 2026).
+TWO_BUFFER_LEAD = 1.08
+
+#: What a launch of Grell-Freitas takes longer with 1 and 2 blocks a processor instead of all three, ms for 1,000
+#: columns on the 70 processors of an RTX 5070 Ti: 151,032 columns took 37.5 and 25.7 ms instead of 23.5, windows of
+#: 67,545 columns 13.1 and 9.8 instead of 9.3 (29 Dec 2026).
+GF_BLOCK_MS = {1: .08, 2: .013}
+
+
+def gf_walks(cfg, model, columns, processors=70):
+    """``((blocks a processor, ms a window), ...)`` for Grell-Freitas' columns, all of them first.
+
+    Its launch keeps the workspace of every column in flight, 1.7 GB on an RTX 5070 Ti whatever the window's size. A
+    window has it in its physics block, idle at that point of the step (gpuwm.core.gfl_lanes.work_in_block); fewer in
+    flight take longer and leave memory to larger windows or to more fields on the card.
+    """
+    if (int(cfg.cu_physics) != 3 or getattr(cfg, "cu_gf_version", "wrf_461") != "gfl_873b414"
+            or not getattr(model, "root_route", False)):
+        return ((None, 0.),)
+    each = columns / 1000. * 70. / processors * int(cfg.nz) / 49.
+    return ((3, 0.), *((n, ms * each) for n, ms in sorted(GF_BLOCK_MS.items(), reverse=True)))
+
+
+def with_gf_blocks(fp, blocks):
+    """``fp`` whose buffers run ``blocks`` blocks a processor for Grell-Freitas inside their physics block."""
+    from dataclasses import replace
+
+    model = getattr(fp, "prepared_memory", None)
+    if blocks is None or not hasattr(model, "with_gf_blocks"):
+        return fp
+    return replace(fp, prepared_memory=model.with_gf_blocks(int(blocks)))
+
+
+_ANY_WINDOWS: ContextVar[bool] = ContextVar("any_fitting_windows", default=False)
+
+
+@contextmanager
+def any_fitting_windows():
+    """Inside, :func:`balanced_root_plan` answers with the first windows that fit and not with the fastest.
+
+    A search over domain sizes asks of each size only whether it can run.  Ranking a thousand windows for each of a
+    dozen sizes took it a minute and more.  Some windows fit exactly where the fastest that fit exist.
+    """
+    token = _ANY_WINDOWS.set(True)
+    try:
+        yield
+    finally:
+        _ANY_WINDOWS.reset(token)
+
+
+def balanced_root_plan(cfg, options, machine, fp, halo, host_need=None):
+    """Rank clamped roots by time and price the winners at their real shapes.
+
+    ``host_need(store, arena)`` is the main memory the run holds with them (gpuwm.core.streaming.root_host_need).
+    """
+    from itertools import product
+    from math import ceil
+
+    model = fp.prepared_memory
+    if not model or model.snapshot_road:
+        return None
+    if align_host_rows(cfg, options):
+        fp = with_aligned_rows(fp, cfg, options)
+    double = root_window_footprint(fp)
+    store = ceil(fp.store_bytes(cfg.nx * cfg.ny * cfg.nz))
+    # No ring makes it less.
+    if (store if host_need is None else host_need(store, 0)) > machine.host_budget_bytes:
+        return None
+    limit = options.max_redundancy
+    rates = _transfer_rates(machine, cfg.nx, halo, fp.align_writeback)
+    shapes = _window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit,
+                            fp.align_writeback)
+    # Every fitting layout is scored with what the room beside it holds: few large windows, or smaller ones and a home
+    # of the busiest carriers on the card. Solving alone bounds a score from below, so the search ends early.
+    window = _root_window_ms(cfg, rates)
+    candidates = sorted(((_root_solve_ms(shape, cfg.nz, rates) + shape[2] * shape[3] * window)
+                         * (SIDE_BY_SIDE if nb == 2 else 1), nb, shape) for shape in shapes for nb in (1, 2))
+    carriers = busy_fields(cfg)
+    from gpuwm.core.root_tile_price import listed
+    margin = 0 if getattr(model, "root_route", False) and listed(model) else CARD_HOME_MARGIN
+    fitting, too_large = [], []
+
+    def rank(plan):
+        """What a plan is compared by: two buffers have to win clearly, their time is estimated less closely."""
+        return plan["detail"]["predicted_ms"] * (TWO_BUFFER_LEAD if plan["nbuffers"] == 2 else 1.)
+
+    def planned(nb, shape, bound=None):
+        """The plan of one layout, ``None`` where it does not fit, ranks at ``bound`` ms or more, or, without one, clearly
+        behind a layout that was found."""
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        if any(nb >= b and wx >= x and wy >= y for b, x, y in too_large):
+            return None
+        priced = double if nb == 2 or getattr(model, "root_route", False) else fp
+        budget = budget_for(machine, priced)
+
+        def price_of(way, walk):
+            width, blocks = walk
+            sized = with_gf_blocks(with_mynn_width(with_edge_way(priced, way), width), blocks)
+            return ceil(sized.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
+
+        def step_ms(up, down, on_card, takes):
+            lost, longer = takes
+            return _root_host_ms(shape, cfg.nz, nb, up, down, rates, on_card, lost, window + longer)
+
+        # Every width of MYNN's walk with every number of blocks for Grell-Freitas.
+        walks = [((width, blocks), (lost, longer)) for (width, lost), (blocks, longer) in product(
+            mynn_walks(cfg, wx * wy, _processors(fp), nb), gf_walks(cfg, model, wx * wy, _processors(fp)))]
+        # The narrowest walk with the fewest blocks and no edge data on the card holds least: where it does not fit no
+        # way does.
+        narrowest = min(walks, key=lambda walk: (walk[0][0] or 0, walk[0][1] or 0))
+        if price_of(edge_store.SENT, narrowest[0]) > budget:
+            too_large.append((nb, wx, wy))
+            return None
+        specs = _host_tile_specs(cfg, tx, ty, h, fp.align_writeback)
+        ring = ceil(store * 1.05 * max(card_home.ring_cells(tuple(specs), nb - 1).values()) / (cfg.nx * cfg.ny))
+        if (store + ring if host_need is None else host_need(store, ring)) > machine.host_budget_bytes:
+            return None
+        if _ANY_WINDOWS.get():
+            walks = [narrowest]
+        lead = TWO_BUFFER_LEAD if nb == 2 else 1.
+        behind = TIED * min(map(rank, fitting)) if fitting and bound is None else float("inf")
+        found = fill_room(cfg, specs, nb, price_of, budget, step_ms, edge_store.choices(cfg, shape, nb, rates),
+                          carriers=carriers, walks=walks, margin=margin, limit=behind / lead * (1 + 1e-9))
+        if not found or found[0] * lead > behind:
+            return None
+        ms, held, edges, kept, (width, blocks) = found
+        if bound is not None and ms * lead >= bound:
+            return None
+        return dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=ax * ay,
+                    nbuffers=nb, redundancy=red, resident_bytes=held,
+                    budget_bytes=budget, detail=dict(
+                        balanced_window=(wx, wy), host_ring_bytes=ring,
+                        align_writeback=fp.align_writeback,
+                        host_claim_bytes=store + ring,
+                        transfer_rates=dict(vars(rates)), predicted_ms=ms,
+                        **({"mynn_columns": width} if width else {}),
+                        **({"gf_blocks": blocks} if blocks else {}),
+                        **card_home.detail_of(kept),
+                        **({"card_margin_bytes": margin} if margin and kept.names else {}),
+                        edge_data=edges.way, forcing_bank_bytes=edges.card_bytes))
+
+    if _ANY_WINDOWS.get():
+        smallest_first = sorted(((nb, shape) for _, nb, shape in candidates), key=lambda row: (row[0], row[1][4] * row[1][5]))
+        return next(filter(None, (planned(nb, shape) for nb, shape in smallest_first)), None)
+    for least, nb, shape in candidates:
+        if fitting and least > TIED * min(map(rank, fitting)):
+            break
+        plan = planned(nb, shape)
+        if plan:
+            fitting.append(plan)
+    near = TIED * min(map(rank, fitting), default=0.)
+    best = min((plan for plan in fitting if rank(plan) <= near),
+               key=lambda plan: (plan["ntiles"], plan["resident_bytes"]), default=None)
+    # The windows of this domain's last start stay while they are as good: their kernels are there.
+    from tilestream import last_layout
+    if best and getattr(machine, "probe_device", None) is not None:
+        low = last_layout.poor_rates(machine, fp.align_writeback, (
+            rates.h2d, rates.d2h, rates.h2d_pitch, rates.d2h_pitch, rates.duplex))
+        said = [_PROBE_NOTES.get(machine.probe_device), low and (
+            f"copies run at {low[0]:.0f} GB/s now, {low[1]:.0f} seen on this card before, so these windows are not kept")]
+        if any(said):
+            best["detail"]["copy_rates_note"] = "; ".join(filter(None, said))
+    name = best and not (best["detail"].get("copy_rates_note") and low) and last_layout.key(cfg, options, machine, halo)
+    if name:
+        here = {(nb, shape[0], shape[1]): (nb, shape) for _, nb, shape in candidates}
+        for layout in last_layout.last(name, machine.vram_bytes):
+            again = layout in here and planned(*here[layout], last_layout.KEEP * rank(best))
+            if again:
+                again["detail"].update({k: v for k, v in best["detail"].items() if k == "copy_rates_note"},
+                                       windows_of_last_start=True)
+                best = again
+                break
+        last_layout.keep(name, machine.vram_bytes, (best["nbuffers"], best["tile_nx"], best["tile_ny"]))
+    return best
+
+
+def least_root_memory(cfg, options, machine, fp, halo, host_need=None):
+    """The least card memory :func:`balanced_root_plan` finds windows for, or None where main memory holds none.
+
+    For the words of a refusal. They named what the domain is short of whole: 154 x 156 x 49 under 1.8 GiB was told to
+    raise its limit by 0.81 GiB, and runs in tiles from 1.9. Judged as a layout is there (:func:`fill_room`): one
+    buffer, its narrowest walks and the edge data where they take least, with no field kept on the card.
+    """
+    from dataclasses import replace
+    from itertools import product
+    from math import ceil
+    from tilestream.rings import build_ring_plan
+
+    model = fp.prepared_memory
+    if not model or model.snapshot_road:
+        return None
+    if align_host_rows(cfg, options):
+        fp = with_aligned_rows(fp, cfg, options)
+    store = ceil(fp.store_bytes(cfg.nx * cfg.ny * cfg.nz))
+    priced = root_window_footprint(fp) if getattr(model, "root_route", False) else fp
+    limit = options.max_redundancy
+    rates = _transfer_rates(machine, cfg.nx, halo, fp.align_writeback)
+
+    def price(shape):
+        wx, wy = shape[4:6]
+        return min(ceil(with_gf_blocks(with_mynn_width(with_edge_way(priced, edges.way), width), blocks).vram_bytes(
+            wx * wy * cfg.nz, 1, (wx, wy))) for (width, _), (blocks, _), edges in product(
+                mynn_walks(cfg, wx * wy, _processors(fp), 1), gf_walks(cfg, model, wx * wy, _processors(fp)),
+                edge_store.choices(cfg, shape, 1, rates)))
+
+    def in_main_memory(shape):
+        arena = build_ring_plan(_host_tile_specs(cfg, shape[0], shape[1], halo, fp.align_writeback), prefetch_depth=0)
+        ring = ceil(store * 1.05 * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
+        return (store + ring if host_need is None else host_need(store, ring)) <= machine.host_budget_bytes
+
+    shapes = sorted(_window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit, fp.align_writeback),
+                    key=lambda shape: shape[4] * shape[5])
+    # A wider window of fewer cells can hold a little more than a square one: the smallest few are priced.
+    fitting = [shape for shape in shapes[:12] if in_main_memory(shape)]
+    if not fitting:
+        return None
+    need = min(map(price, fitting))
+    # What the plan may spend of a card is not always all of it.
+    whole = need
+    while budget_for(replace(machine, vram_bytes=whole), priced) < need:
+        whole += max(1 << 20, need - budget_for(replace(machine, vram_bytes=whole), priced))
+    return whole
+
+
 def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
     """Score the ring pipeline, then price only candidates that can win."""
     from math import ceil
@@ -1579,29 +2301,34 @@ def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
     if not model or not model.snapshot_released or options.store != "host":
         return None
     fp = host_snapshot_reserve(fp)
+    if align_host_rows(cfg, options):
+        fp = with_aligned_rows(fp, cfg, options)
     budget = budget_for(machine, fp)
     # A spillable build must still fit alongside its pinned store.
     fp = with_build_budget(fp, budget)
     store = fp.store_bytes(cfg.nx * cfg.ny * cfg.nz)
-    if store + fp.released_child.build_host_bytes() > machine.host_budget_bytes:
+    spill = fp.released_child.build_host_bytes()
+    if (store + spill > machine.host_budget_bytes
+            or spill > machine.pinned_budget_bytes):
         return None
     limit = options.max_redundancy
     if limit is None:
         limit = MAX_REDUNDANCY
-    rates = _transfer_rates(machine, cfg.nx, halo)
+    rates = _transfer_rates(machine, cfg.nx, halo, fp.align_writeback)
     choices = []
-    for shape in _window_shapes(cfg, halo, limit):
+    for shape in _window_shapes(cfg, halo, limit, fp.align_writeback):
         tx, ty, ax, ay, wx, wy, h, red = shape
         for nb in range(1, min(ax * ay, 3) + 1):
             ms = _nssl_host_ms(shape, cfg.nz, nb, store, rates)
-            if device_ms is None or ms < device_ms:
-                choices.append((ms, nb, shape))
-    for ms, nb, (tx, ty, ax, ay, wx, wy, h, red) in sorted(choices):
-        price = ceil(fp.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
+            for edges in edge_store.choices(cfg, shape, nb, rates):
+                if device_ms is None or ms + edges.step_ms < device_ms:
+                    choices.append((ms + edges.step_ms, nb, shape, edges.card_bytes, edges.way))
+    for ms, nb, (tx, ty, ax, ay, wx, wy, h, red), _, way in sorted(choices):
+        actual = with_child_window_count(fp, ax * ay, way=way, edges=(2 * ay, 2 * ax))
+        price = ceil(actual.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
         if price > budget:
             continue
-        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h, False,
-                                 balance_edges=True)
+        specs = _host_tile_specs(cfg, tx, ty, h, fp.align_writeback)
         arena = build_ring_plan(specs, prefetch_depth=nb - 1)
         ring = ceil(store * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
         if store + ring <= machine.host_budget_bytes:
@@ -1609,6 +2336,9 @@ def balanced_host_plan(cfg, options, machine, fp, halo, device_ms=None):
                         nbuffers=nb, redundancy=red, resident_bytes=price,
                         budget_bytes=budget, detail=dict(
                             balanced_window=(wx, wy), host_ring_bytes=ring,
+                            align_writeback=fp.align_writeback,
+                            edge_data=way,
+                            forcing_bank_bytes=actual.prepared_memory.forcing_bank_bytes(wx, wy, nb),
                             host_claim_bytes=int(store) + max(
                                 ring, fp.released_child.build_host_bytes()),
                             transfer_rates=dict(vars(rates)), predicted_ms=ms))
@@ -1620,73 +2350,89 @@ def _count_and_halo(shape):
     return ax * ay, redundancy
 
 
-def with_child_window_count(fp, count):
-    """Use the same forcing cache size for planning, pins and receipts."""
+def compact_forcing():
+    from gpuwm.core import regional_speed
+    from gpuwm.wrf_exact import ENABLED
+    return (not ENABLED and regional_speed.fast_defaults_active()
+            and not regional_speed._adjoint_attached())
+
+
+def with_child_window_count(fp, count, *, way=None, edges=None):
+    """Use the same size of the edge data for planning, pins and receipts."""
     from dataclasses import replace
 
     model = getattr(fp, "prepared_memory", None)
-    if count is None or not getattr(model, "offline_non_pool_bytes", 0):
+    if count is None or not getattr(model, "snapshot_released", False):
         return fp
-    return replace(fp, prepared_memory=replace(model, offline_tiles=int(count)))
+    return replace(fp, prepared_memory=replace(
+        model, offline_tiles=int(count), edge_way=way or edge_store.DEFAULT,
+        forcing_edges=edges if compact_forcing() else None))
 
 
-def _offline_step_ms(shape, nz, nbuffers, store_bytes, *, duplex):
-    """Expected cost of a pipelined offline step, including exposed copies.
+#: A severe nest in windows, ms: one column of 49 levels beside a copy rate of 610 GB/s on the card, a window whatever its
+#: size, and the windows' worth of the shorter of solving and copying that two buffers cannot hide.  The whole nest is
+#: among the readings, so one window over all of it takes the time of the whole nest: no layout is estimated faster than
+#: the columns it computes.  Read over 57 steps of a 700 x 630 x 49 nest (NSSL, MYNN, RUC, RRTMGP), in ms a step:
+#:
+#: ======================================  ========  =====  =======
+#: card and link (up, down)                 windows   read  formula
+#: ======================================  ========  =====  =======
+#: RTX 5070 Ti, 45 and 21 GB/s                whole    252      252
+#: the same, 260 x 220                        whole     36       33
+#: the same, 260 x 220                        9 x 2     87       89
+#: the same                                   9 x 2    361      397
+#: the same                                  15 x 2    408      407
+#: RTX 4090, 24 and 17 GB/s                   6 x 1    585      598
+#: the same                                   9 x 2    376      370
+#: the same                                   9 x 2    393      370
+#: the same                                  15 x 2    390      353
+#: ======================================  ========  =====  =======
+NEST_COLUMN_MS, NEST_WINDOW_MS, NEST_OPEN_WINDOWS = 5.7e-4, .5, 2.7
 
-    Score every shape with the same link assumptions at review and launch.
-    The cache and free-memory state of an unrelated job must not affect
-    this ranking. The allocation checks below use the actual card budget.
+
+def _nest_solve_ms(shape, nz, rates):
+    """Estimate the solving of one ordinary step of a nest in windows, one after the other, MYNN's walk left out."""
+    _, _, ax, ay, wx, wy, _, _ = shape
+    return ax * ay * (NEST_WINDOW_MS + wx * wy * (nz / 49) * NEST_COLUMN_MS * (610. / rates.device_copy))
+
+
+def _device_shape(cfg, halo, device):
+    """The windows of :func:`balanced_device_plan`'s answer as the time estimates read them."""
+    tx, ty, count, red = device[:4]
+    ax, ay = -(-cfg.nx // tx), -(-cfg.ny // ty)
+    return tx, ty, ax, ay, _spec.balanced_window(cfg.nx, ax, halo), _spec.balanced_window(cfg.ny, ay, halo), halo, red
+
+
+#: How far a large-eddy nest runs over the estimates of the severe nests above, out of main memory and on the card. One
+#: nest was read, 340 x 340 x 64 with 6 GiB free on an RTX 5080, twice each way, the median of 60 steps: 10 windows of
+#: 170 x 68 in two buffers took 242 and 236 ms for 155 estimated, 6 windows of 114 x 170 with the fields on the card 160
+#: and 158 for 138. They only weigh one home of the fields against the other.
+LES_HOST_OVER, LES_CARD_OVER = 1.55, 1.15
+
+
+def _nest_device_ms(shape, cfg, store_bytes, rates):
+    """One ordinary step of a large-eddy nest in windows whose fields stay on the card."""
+    return LES_CARD_OVER * (_nest_solve_ms(shape, cfg.nz, rates)
+                            + _device_copies_ms(shape, cfg, store_bytes, rates.device_copy))
+
+
+def _nest_host_ms(shape, nz, nbuffers, up, down, rates, on_card=0, lost=0.):
+    """Estimate one ordinary step of a nest in windows from the bytes it sends and the rates of this computer's link.
+
+    ``up`` and ``down`` are the bytes a step sends each way, ``on_card`` those it copies between the windows and a home
+    on the card, ``lost`` what MYNN's walk leaves empty in a window (:func:`mynn_walks`).
     """
-    _, _, ax, ay, wx, wy, halo, red = shape
+    _, _, ax, ay, _, _, _, _ = shape
     count = ax * ay
-    # Include halo columns in every solve. As in _nssl_compute_ms, charge
-    # partially occupied 32x8 blocks for the lane-sensitive kernels.
-    blocks = -(-wx // 32) * -(-wy // 8)
-    columns = count * (0.8 * wx * wy + 0.2 * blocks * 256)
-    # RTX 5070 Ti calibration for the mapped path. 424 ns per
-    # 49-level column and 3.25 ms per window include the step launch.
-    compute = 0.000424 * columns * (nz / 49)
-    issue = 3.25 * count
-    # Ordinary standalone MYNN skips stale or reconstructed carriers
-    # (StepInventory.sweep). The diagnostic route transfers the full
-    # inventory. Read the halos, but only commit the owned interiors.
-    # Effective fractions at 36 GB/s, calibrated on the 3x1 plain
-    # (469 ms) and 2x1 NWP (646 ms) serial sweeps. These fractions
-    # never discount the storage charged for either buffer.
-    mb = store_bytes / 1e6
-    load = mb * red * (0.53 if duplex else 1.) / 36.
-    save = mb * (0.48 if duplex else 1.) / 36.
+    solve = _nest_solve_ms(shape, nz, rates) + on_card / 1e6 / rates.device_copy
+    empty = count * lost * MYNN_PIECE_MS[min(nbuffers, 2)]
+    # A buffer gives its results back before it takes the next window, so its two copies follow each other.
+    copies = (up / 1e6 / (rates.h2d if ax == 1 else rates.h2d_pitch)
+              + down / 1e6 / (rates.d2h if ax == 1 else rates.d2h_pitch))
     if nbuffers == 1:
-        return issue + compute + load + save
-    # An exposed first gather and last scatter surround count-1 steady
-    # intervals. Only the specialized two-buffer schedule exchanges
-    # different bands in opposite directions concurrently.
-    copies = max(load, save) if duplex else load + save
-    ideal = issue + ((load + compute + save)
-                     + (count - 1) * max(compute, copies)) / count
-    # The ideal duplex pipeline hides all simultaneous traffic.
-    # Account for contention with an aggregate elapsed / ideal ratio
-    # on 699x630, 750x660 and 924x840 (1098 / 1016 ms). A separate
-    # 750x630 NWP sweep took 490 ms against 494 with serialized copies.
-    return ideal * 1.08 if duplex else ideal
-
-
-def _offline_choices(shapes, cfg, store, *, automatic):
-    """Rank automatic host windows. Preserve forced minimum-window plans."""
-    if not automatic:
-        for shape in sorted(shapes, key=_count_and_halo):
-            for nb in (2, 1):
-                yield shape, nb, None
-        return
-    from tilestream.physics_inventory import _standalone_mynn
-    duplex = cfg.mp_physics == 18 and _standalone_mynn(cfg)
-    # A second buffer permits prefetch even without duplex. Exhaust
-    # that class before the serial fallback. Full shape breaks ties.
-    for nb in (2, 1):
-        ranked = ((_offline_step_ms(shape, cfg.nz, nb, store, duplex=duplex), shape)
-                  for shape in shapes)
-        for ms, shape in sorted(ranked):
-            yield shape, nb, ms
+        return solve + empty + copies
+    solve = SIDE_BY_SIDE * solve + empty
+    return max(solve, copies) + min(1., NEST_OPEN_WINDOWS / count) * min(solve, copies)
 
 
 def offline_child_windows(cfg, options, machine, fp, halo, *, compact):
@@ -1697,42 +2443,133 @@ def offline_child_windows(cfg, options, machine, fp, halo, *, compact):
     the actual rectangle at each candidate, never a one-row proxy.
     """
     from math import ceil
+    from gpuwm.core import arwen_plus, streaming
     from tilestream.rings import build_ring_plan
 
     limit = options.max_redundancy
-    shapes = tuple(_window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit))
     host = host_snapshot_reserve(fp)
+    if align_host_rows(cfg, options):
+        host = with_aligned_rows(host, cfg, options)
+    shapes = tuple(_window_shapes(cfg, halo, MAX_REDUNDANCY if limit is None else limit,
+                                  host.align_writeback))
     host_budget = budget_for(machine, host)
     host = with_build_budget(host, host_budget)
+    # The build ends before the first window is made, so what the running windows leave free is counted without it.
+    running = with_build_budget(host, 0)
     cells = cfg.nx * cfg.ny * cfg.nz
     store = ceil(host.store_bytes(cells))
     spill = host.released_child.build_host_bytes()
     can_host = (store + spill <= machine.host_budget_bytes
                 and host.released_child.build_card_floor_bytes() <= host_budget)
-    automatic = options.mode == "auto"
-    choices = _offline_choices(shapes, cfg, store, automatic=automatic) if can_host else ()
-    for shape, nb, ms in choices:
-        tx, ty, ax, ay, wx, wy, h, red = shape
-        count = ax * ay
-        actual = with_child_window_count(host, count)
-        price = ceil(actual.vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
-        if price > host_budget:
-            continue
-        specs = _spec.plan_tiles(cfg.nx, cfg.ny, tx, ty, h, False, balance_edges=True)
+    automatic = options.mode == "auto" or arwen_plus._automatic_child(cfg)
+    duplex = streaming.host_duplex_enabled(
+        cfg, streaming.StreamingDecision(True, "host ring", nbuffers=2, ntiles=2))
+    on_card_too = (compact and options.mode == "auto" and options.nbuffers is None
+                   and (not cfg.bl_pbl_physics or int(cfg.nz) > 128))
+
+    def price_of(shape, nb, way, width=None, footprint=running):
+        _, _, ax, ay, wx, wy, _, _ = shape
+        actual = with_child_window_count(footprint, ax * ay, way=way, edges=(2 * ay, 2 * ax))
+        return ceil(with_mynn_width(actual, width).vram_bytes(wx * wy * cfg.nz, nb, (wx, wy)))
+
+    def host_ring(shape, nb):
+        tx, ty, _, _, _, _, h, _ = shape
+        specs = _host_tile_specs(cfg, tx, ty, h, host.align_writeback)
         arena = build_ring_plan(specs, prefetch_depth=nb - 1)
-        ring = ceil(store * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny))
-        claim = store + max(ring, spill)
-        if claim <= machine.host_budget_bytes:
-            return None, dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=count,
-                              nbuffers=nb, redundancy=red, resident_bytes=price,
-                              budget_bytes=host_budget, detail=dict(
-                                  balanced_window=(wx, wy), host_ring_bytes=ring,
-                                  host_claim_bytes=claim,
-                                  **({"predicted_ms": ms} if ms is not None else {})))
-    if compact and automatic:
+        # With two buffers the bands a window finds changed come from the card and not from the store: 0.06 of the domain
+        # with 6 or 9 windows, 0.11 with 15 (3.16, 3.30 and 3.48 GB read where whole windows would send 3.33, 3.51, 3.87).
+        kept = arena.cells_by_kind()["mass"] / sum(s.cnx * s.cny for s in specs) if nb > 1 and duplex else 0.
+        return specs, ceil(store * max(arena.plane_cells.values()) / (cfg.nx * cfg.ny)), kept
+
+    def shortfall():
+        """What two buffers lack, in the smallest layout; nothing where one fits and only takes longer."""
+        if store + spill > machine.host_budget_bytes:
+            return dict(host_shortfall_bytes=store + spill - machine.host_budget_bytes,
+                        host_limit_bytes=machine.host_budget_bytes)
+        cards, hosts = [], []
+        for shape in shapes:
+            price = price_of(shape, 2, edge_store.SENT)
+            claim = store + max(host_ring(shape, 2)[1], spill) if price <= host_budget else 0
+            if price > host_budget:
+                cards.append(price)
+            elif claim > machine.host_budget_bytes:
+                hosts.append(claim)
+            else:
+                return {}
+        if hosts:
+            return dict(host_shortfall_bytes=min(hosts) - machine.host_budget_bytes,
+                        host_limit_bytes=machine.host_budget_bytes)
+        return dict(buffer_shortfall_bytes=min(cards) - host_budget) if cards else {}
+
+    buffers = (2, 1) if options.nbuffers is None else (options.nbuffers,)
+    rates = _transfer_rates(machine, cfg.nx, halo, host.align_writeback)
+    # A nest with dry theta, or nudged to observations, whose tiles are forced takes the fewest windows, two buffers first.
+    # Every other nest has each fitting layout scored with what the room beside it holds. Solving alone bounds a score from
+    # below, so the search ends early.
+    if not can_host:
+        candidates = []
+    elif automatic:
+        candidates = sorted((_nest_solve_ms(shape, cfg.nz, rates) * (SIDE_BY_SIDE if nb == 2 else 1), nb, shape)
+                            for shape in shapes for nb in buffers)
+    else:
+        candidates = [(0., nb, shape) for shape in sorted(shapes, key=_count_and_halo) for nb in buffers]
+    carriers = busy_fields(cfg) if candidates else None
+    found, too_large = [], []
+    for least, nb, shape in candidates:
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        if found and (not automatic or least > TIED * min(row[0] for row in found)):
+            break
+        if any(nb >= n and wx >= x and wy >= y for n, x, y in too_large):
+            continue
+        specs, ring, reused = host_ring(shape, nb)
+        if store + max(ring, spill) > machine.host_budget_bytes:
+            continue
+        filled = fill_room(
+            cfg, specs, nb, lambda way, width: price_of(shape, nb, way, width), host_budget,
+            lambda up, down, on_card, lost: _nest_host_ms(shape, cfg.nz, nb, up * (1 - reused), down, rates, on_card, lost),
+            edge_store.choices(cfg, shape, nb, rates), carriers=carriers, walks=mynn_walks(cfg, wx * wy, _processors(host), nb))
+        if filled is None:
+            too_large.append((nb, wx, wy))
+            continue
+        found.append((filled[0], nb, shape, ring, filled))
+    if found:
+        # Treat close forecasts as tied. Prefer the smaller workspace
+        # class first, then fewer windows and a smaller per-buffer area.
+        near = TIED * min(row[0] for row in found)
+        ms, nb, shape, ring, (_, held, edges, kept, width) = min(
+            (row for row in found if row[0] <= near),
+            key=lambda row: (row[2][4] * row[2][5] > streaming.SHARED_TILE_WORKSPACE_MIN_COLS,
+                             row[2][2] * row[2][3], row[2][4] * row[2][5], row[0]))
+        tx, ty, ax, ay, wx, wy, h, red = shape
+        detail = dict(balanced_window=(wx, wy), host_ring_bytes=ring,
+                      align_writeback=host.align_writeback,
+                      edge_data=edges.way, forcing_bank_bytes=edges.card_bytes,
+                      host_claim_bytes=store + max(ring, spill),
+                      **({"mynn_columns": width} if width else {}),
+                      **card_home.detail_of(kept))
+        if automatic:
+            detail.update(predicted_ms=ms, transfer_rates=dict(vars(rates)))
+            if nb == 1:
+                detail.update(shortfall())
+        if on_card_too:
+            # A large-eddy nest's windows may also keep their fields on the card, one at a time. Whichever is estimated
+            # to be faster runs: 340 x 340 x 64 on 6 GiB went from 6 windows on the card to 10 out of main memory.
+            detail["predicted_ms"] = ms = LES_HOST_OVER * ms
+            device = balanced_device_plan(cfg, options, machine, fp, halo)
+            if device:
+                device[-1]["predicted_ms"] = _nest_device_ms(_device_shape(cfg, halo, device), cfg, store, rates)
+                if device[-1]["predicted_ms"] <= ms:
+                    return device, None
+        return None, dict(tile_nx=tx, tile_ny=ty, halo=h, ntiles=ax * ay, nbuffers=nb, redundancy=red,
+                          resident_bytes=max(held, price_of(shape, nb, edges.way, width, host)),
+                          budget_bytes=host_budget, detail=detail)
+    if on_card_too or compact and options.nbuffers is None and (automatic or store + spill > machine.host_budget_bytes):
         # The device can still hold a window when the host store or its
         # ring will not fit. It has no host prefetch or second buffer.
-        return balanced_device_plan(cfg, options, machine, fp, halo), None
+        device = balanced_device_plan(cfg, options, machine, fp, halo)
+        if device:
+            device[-1].update(shortfall())
+        return device, None
     return None, None
 
 
@@ -1742,8 +2579,8 @@ def host_snapshot_reserve(fp):
     from tilestream import device_window
 
     model = fp.prepared_memory
-    if not (model and model.snapshot_released and _nssl_window_profile(model.cfg)
-            and device_window.eligible(model.cfg, model.options)):
+    if not (model and model.snapshot_released and (getattr(model, "nest_route", False) or
+            _nssl_window_profile(model.cfg) and device_window.eligible(model.cfg, model.options))):
         return fp
     # Real 300 m child launch high water, 11,706,575,872 B against a
     # 11,169,365,025 B snapshot. Retain the extra 5% for the build only.
@@ -1761,11 +2598,13 @@ def tile_candidates(n: int, *, max_tiles: int = 4096) -> list[int]:
     the subset where the division is exact.  Deduplicated and sorted
     descending, because the search wants the largest first.
     """
-    n = int(n)
-    out = {n}
-    for k in range(1, min(n, max_tiles) + 1):
-        out.add(-(-n // k))
-    return sorted(out, reverse=True)
+    return list(_tile_extents(int(n), int(max_tiles)))
+
+
+@lru_cache(maxsize=256)
+def _tile_extents(n: int, max_tiles: int) -> tuple[int, ...]:
+    """:func:`tile_candidates`, worked out once: one plan of a nested run asks thousands of times for the same axis."""
+    return tuple(sorted({n, *(-(-n // k) for k in range(1, min(n, max_tiles) + 1))}, reverse=True))
 
 
 def ring_arena_fraction(nx: int, ny: int, tile_nx: int, tile_ny: int,
@@ -1957,7 +2796,7 @@ class Plan:
             f" {g(self.machine.vram_bytes)} VRAM"
             f" (budget {g(self.vram_budget_bytes)}),"
             f" {g(self.machine.host_bytes)} host RAM"
-            f" (pinnable {g(self.host_budget_bytes)},"
+            f" (pinnable {g(self.machine.pinned_budget_bytes)},"
             f" from {self.machine.host_source})",
             "",
             f"DECISION: {self.mode.upper()}",
@@ -1974,7 +2813,7 @@ class Plan:
                 f"   ({self.ntiles_x} x {self.ntiles_y} = {self.ntiles} tiles,"
                 f" {'RAGGED' if self.ragged else 'exact: no ragged tile'})",
                 f"  halo          {self.halo}"
-                f"   = harness.halo_radius(cfg) = 10 + 3*ns//2"
+                f"   = harness.halo_radius(cfg): 10 + 3*ns//2 and what reads beyond"
                 f"   (never measured, never tuned)",
                 f"  window        {self.window_nx} x {self.window_ny} x"
                 f" {self.nz} = {self.window_cells / 1e6:.1f} Mcell"
@@ -1989,7 +2828,7 @@ class Plan:
                 f" of the store)",
                 f"  VRAM          {g(self.vram_bytes)} of"
                 f" {g(self.vram_budget_bytes)}",
-                f"  pinned host   store {g(self.store_bytes)}"
+                f"  host RAM      store {g(self.store_bytes)}"
                 f" + arena {g(self.arena_bytes)}"
                 f" = {g(self.store_bytes + self.arena_bytes)}"
                 f" of {g(self.host_budget_bytes)}",
@@ -2063,7 +2902,8 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
          prefer_resident: bool = True, max_nbuffers: int = 3,
          allow_ragged: bool = True, prefer_exact: bool = True,
          max_redundancy: float | None = MAX_REDUNDANCY,
-         minimum_halo: int | None = None) -> Plan:
+         minimum_halo: int | None = None, align_writeback: bool = False,
+         host_need=None) -> Plan:
     """Decide how to run ``cfg`` on ``machine``, or refuse and say why.
 
     ``write_mode="ring"`` keeps one store plus a few per cent; ``"shadow"``
@@ -2098,6 +2938,9 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     prevents.  The refusal's ``detail`` carries the tiling it refused
     (``tile``, ``ntiles``, ``window``, ``halo``, ``redundancy``, ``limit``)
     so a caller can quote it without parsing the sentence.
+
+    ``host_need(store, arena)`` is the main memory a run holds with them,
+    where the caller knows what stands beside the two.
 
     The boundary condition is read off ``cfg`` and constrains the search: on
     a non-periodic domain ``plan_tiles`` clamps the window inside the domain
@@ -2144,14 +2987,15 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     if vram_budget <= 0:
         headroom = int(machine.vram_bytes * machine.vram_headroom)
         excess = max(0, fp.radiation_transient_bytes - headroom)
-        floor = fp.vram_bytes((2 * halo + 1) ** 2 * nz, 1)
+        (wnx, wny), _ = smallest_legal_window(cfg, halo, balanced=bool(fp.prepared_memory))
+        floor = fp.vram_bytes(wnx * wny * nz, 1)
         if fp.prepared_memory is not None:
             raise CannotPlan(
                 f"the VRAM allowance is spent before any tile is priced: "
                 f"the planner was handed {machine.vram_bytes / GIB:.2f} GiB "
                 f"and {machine.vram_headroom:.0%} first-use headroom withholds "
                 f"{headroom / GIB:.2f} GiB. The smallest legal compute window "
-                f"at halo {halo} is {2 * halo + 1}^2 x {nz}; its complete "
+                f"at halo {halo} is {wnx} x {wny} x {nz}; its complete "
                 f"one-buffer envelope is {floor / GIB:.2f} GiB. "
                 f"{_prepared_memory_basis(fp)} Free VRAM or raise the allowance "
                 f"before choosing a tile.",
@@ -2214,10 +3058,14 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         f"resident would need {resident / GIB:.2f} GiB of VRAM against a "
         f"{vram_budget / GIB:.2f} GiB budget, so the domain is tiled")
 
+    # The resident question above pays no tiled scratch or host padding.
+    if align_writeback:
+        fp = with_aligned_rows(fp, cfg)
     # ------------------------------------------------------- host store?
     store = fp.store_bytes(cells)
     if write_mode == "shadow" and 2.0 * store > host_budget:
         raise CannotPlan(
+            machine.host_refusal(2.0 * store) or
             f"shadow mode needs two full stores, {2 * store / GIB:.2f} GiB of "
             f"pinned host RAM, and only {host_budget / GIB:.2f} GiB may be "
             f"pinned ({machine.host_words})."
@@ -2231,6 +3079,7 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
     if store > host_budget:
         biggest = _largest_square_store(fp, host_budget, nz)
         raise CannotPlan(
+            machine.host_refusal(store) or
             f"the domain store alone is {store / GIB:.2f} GiB of pinned host "
             f"RAM and only {host_budget / GIB:.2f} GiB may be pinned "
             f"({machine.host_words}).  The largest square domain this "
@@ -2239,24 +3088,51 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                          largest_square=biggest))
 
     # ------------------------------------------------------ the tile search
-    best: dict | None = None
-    ragged_only = False
-    for nbuffers in range(1, max(1, int(max_nbuffers)) + 1):
-        window_cells = _max_window_cells(fp, nbuffers, vram_budget)
-        if window_cells <= 0:
-            continue
-        cand = _fitting_tile(fp, nx, ny, nz, halo, window_cells, nbuffers,
-                             vram_budget, periodic_x, periodic_y,
-                             allow_ragged, prefer_exact, band=band)
-        if cand is None:
-            continue
-        if cand.get("ragged_only"):
-            ragged_only = True
-            continue
-        score = cand["redundancy"] / (OVERLAP_GAIN if nbuffers >= 2 else 1.0)
-        cand.update(nbuffers=nbuffers, score=score)
-        if best is None or score < best["score"] - 1e-12:
-            best = cand
+    @cache
+    def widest(nbuffers):
+        return _max_window_cells(fp, nbuffers, vram_budget)
+
+    def search(arena_fits=None):
+        best, ragged_only = None, False
+        for nbuffers in range(1, max(1, int(max_nbuffers)) + 1):
+            window_cells = widest(nbuffers)
+            if window_cells <= 0:
+                continue
+            cand = _fitting_tile(fp, nx, ny, nz, halo, window_cells, nbuffers,
+                                 vram_budget, periodic_x, periodic_y,
+                                 allow_ragged, prefer_exact, band=band,
+                                 arena_fits=arena_fits)
+            if cand is None:
+                continue
+            if cand.get("ragged_only"):
+                ragged_only = True
+                continue
+            score = cand["redundancy"] / (OVERLAP_GAIN if nbuffers >= 2 else 1.0)
+            cand.update(nbuffers=nbuffers, score=score)
+            if best is None or score < best["score"] - 1e-12:
+                best = cand
+        return best, ragged_only
+
+    best, ragged_only = search()
+    if best is not None and write_mode == "ring":
+        # The best tile for the card may leave a ragged row that main memory
+        # has no room for, where a slightly smaller tile leaves none: 1760 x
+        # 1408 x 49 beside 64 GB ran on an 8 GB card and was refused on 10 GB.
+        # Where nothing leaves room for all that stands beside the arena, a tiling
+        # is still named, and the whole need refuses it.
+        def pins(store, arena):
+            return store + arena
+
+        for need in (host_need or pins, pins):
+            def arena_fits(fraction, need=need):
+                return need(store, store * fraction * 1.05) <= host_budget
+
+            if arena_fits(best["arena_fraction"]):
+                break
+            other = search(arena_fits)[0]
+            if other is not None and (max_redundancy is None or other["redundancy"] <= max_redundancy):
+                best = other
+                break
 
     if best is None and ragged_only:
         want = _max_window_cells(fp, 1, vram_budget) // nz
@@ -2296,9 +3172,17 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         # so with a zone sized in parent cells that window is far wider
         # than a one-cell tile's, and pricing the one-cell window would
         # tell the user the card holds a tile it cannot run.
-        wnx = _smallest_legal_tile(nx, halo, periodic_x, band) + 2 * halo
-        wny = _smallest_legal_tile(ny, halo, periodic_y, band) + 2 * halo
-        floor = fp.vram_bytes(wnx * wny * nz, 1)
+        # What the build can leave to main memory is no floor on the card: held to the budget, it was named as the limit
+        # with the budget's own figure.
+        least = with_build_budget(fp, 0)
+        limit = MAX_REDUNDANCY if max_redundancy is None else max_redundancy
+        for balanced in ((True, False) if fp.prepared_memory else (False,)):
+            (wnx, wny), counts = smallest_legal_window(cfg, halo, balanced=balanced, aligned=align_writeback, limit=limit)
+            held = least if counts is None else with_child_window_count(
+                least, counts[0] * counts[1], way=edge_store.SENT, edges=(2 * counts[1], 2 * counts[0]))
+            floor = held.vram_bytes(wnx * wny * nz, 1, (wnx, wny))
+            if floor > vram_budget:
+                break               # else another limit stopped that search, and this one asked for equal tiles
         cost_basis = (
             f". {_prepared_memory_basis(fp)}" if fp.prepared_memory is not None
             else f" ({fp.process_fixed_bytes / GIB:.2f} GiB of that is the "
@@ -2310,11 +3194,10 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
                 f"from a forced edge or no more than the halo's {halo} "
                 f"cells from it, for the {band}-cell relaxation zone)"
                 if band > 0 else "")
-        child = fp.released_child
-        build = None if child is None else child.build_card_bytes()
+        build = None if least.released_child is None else least.released_child.build_card_bytes()
         costs = (f"one buffer of it already costs {floor / GIB:.2f} GiB"
                  if build is None or build < floor else
-                 f"building the child, before any tile and with all it can "
+                 f"no smaller window would help: building the child, before any tile and with all it can "
                  f"spare in host memory, already costs {build / GIB:.2f} GiB")
         raise CannotPlan(
             f"no tile fits in {vram_budget / GIB:.2f} GiB of VRAM: the "
@@ -2359,6 +3242,7 @@ def plan(cfg, machine: Machine, *, footprint: Footprint | None = None,
         arena = store
     if store + arena > host_budget:
         raise CannotPlan(
+            machine.host_refusal(store + arena) or
             f"store {store / GIB:.2f} GiB + {write_mode} arena "
             f"{arena / GIB:.2f} GiB = {(store + arena) / GIB:.2f} GiB of "
             f"pinned host RAM against a {host_budget / GIB:.2f} GiB budget "
@@ -2509,9 +3393,20 @@ def check_build_host(fp: Footprint, store: float, host_budget: int,
     if memory is None:
         return 0
     spilled = int(memory.build_host_bytes())
+    # Kernels dereference the mapped build directly. The transfer store
+    # can overflow to ordinary RAM, but every live build block must lock.
+    if spilled and machine.phase_room is not None and spilled > machine.pinned_budget_bytes:
+        raise CannotPlan(
+            f"Building this child needs {spilled / GIB:.2f} GiB of mapped "
+            f"host RAM, above the {machine.pinned_budget_bytes / GIB:.2f} "
+            "GiB page-locking budget.",
+            "host", dict(store_bytes=store, build_host_bytes=spilled,
+                         host_need_bytes=int(store + spilled), host_budget=host_budget,
+                         pinned_budget_bytes=machine.pinned_budget_bytes))
     if spilled and store + spilled > host_budget:
         need = store + spilled
         raise CannotPlan(
+            machine.host_refusal(need) or
             f"building this child needs {need / GIB:.2f} GiB of pinned host "
             f"RAM at once, {store / GIB:.2f} GiB for its store and "
             f"{spilled / GIB:.2f} GiB for the part of its "
@@ -2546,6 +3441,19 @@ def _max_window_cells(fp: Footprint, nbuffers: int, budget: int) -> int:
             - fp.process_fixed_bytes - fp.domain_fixed_bytes)
     room = room / nbuffers - fp.buffer_fixed_bytes
     cells = int(room / fp.bytes_per_cell) if room > 0 else 0
+    if fp.band[0]:
+        # The frame along the window's sides comes off the room.  Each round starts from the other side of the answer,
+        # so an odd number of them ends below it.
+        for _ in range(3):
+            cells = int(max(0., room - fp.band_bytes(cells)) / fp.bytes_per_cell)
+    if fp.closure is not None and cells and fp.vram_bytes(cells, nbuffers) > budget:
+        # The smaller the window, the more of the solve stands beside it.
+        nz = fp.closure[0]
+        low, high = 0, cells // nz
+        while low < high:
+            middle = (low + high + 1) // 2
+            low, high = (middle, high) if fp.vram_bytes(middle * nz, nbuffers) <= budget else (low, middle - 1)
+        cells = low * nz
     if fp.released_build is None or fp.classic_lw_context is None or not cells:
         return cells
     # The classic longwave call is priced by the window too and is not in the
@@ -2555,7 +3463,7 @@ def _max_window_cells(fp: Footprint, nbuffers: int, budget: int) -> int:
     # child gets a smaller window than when it was charged whole beside them.
     nz = fp.classic_lw_context[0]
     kept = room - fp.released_build.fixed_terms()["resident_snapshot_bytes"] / nbuffers
-    low = max(0, int(kept / fp.bytes_per_cell) // nz)
+    low = max(0, int((kept - fp.band_bytes(cells)) / fp.bytes_per_cell) // nz)
     high = max(low, cells // nz)
     while low < high:
         middle = (low + high + 1) // 2
@@ -2594,7 +3502,7 @@ def _geometry_admits_no_tile(nx: int, ny: int, nz: int, halo: int,
 
 
 def _smallest_legal_tile(n: int, halo: int, periodic: bool,
-                         band: int) -> int:
+                         band: int, step: int = 1) -> int:
     """The narrowest interior extent the tile search admits along one axis.
 
     1 without a relaxation band, which keeps the one-cell window the VRAM
@@ -2602,11 +3510,12 @@ def _smallest_legal_tile(n: int, halo: int, periodic: bool,
     window fits the axis and whose tiles' interiors, widened by the halo,
     reach no zone of an edge their windows do not reach
     (:func:`tilestream.spec.edge_band_unowned`); ``n`` when no candidate
-    does, a case the geometry refusal reports first.
+    does, a case the geometry refusal reports first.  ``step``: the cells a
+    tile's width is rounded up to, as the search rounds it.
     """
     if periodic or band <= 0:
         return 1
-    for tile in sorted(tile_candidates(n)):
+    for tile in sorted({-(-tile // step) * step for tile in tile_candidates(n)}):
         if tile + 2 * halo <= n and not _spec.edge_band_unowned(
                 n, tile, halo, band):
             return tile
@@ -2667,7 +3576,8 @@ _FIT_PASSES = 64
 def _fitting_tile(fp: Footprint, nx: int, ny: int, nz: int, halo: int,
                   window_cells: int, nbuffers: int, vram_budget: int,
                   periodic_x: bool, periodic_y: bool, allow_ragged: bool,
-                  prefer_exact: bool = True, *, band: int = 0) -> dict | None:
+                  prefer_exact: bool = True, *, band: int = 0,
+                  arena_fits=None) -> dict | None:
     """:func:`_best_tile`, held to the budget at the window it chose.
 
     ``window_cells`` comes from a shape-free bound priced at an area at least
@@ -2683,7 +3593,8 @@ def _fitting_tile(fp: Footprint, nx: int, ny: int, nz: int, halo: int,
     """
     for _ in range(_FIT_PASSES):
         cand = _best_tile(nx, ny, nz, halo, window_cells, periodic_x,
-                          periodic_y, allow_ragged, prefer_exact, band=band)
+                          periodic_y, allow_ragged, prefer_exact, band=band,
+                          align_writeback=fp.align_writeback, arena_fits=arena_fits)
         if cand is None or cand.get("ragged_only") or fp.prepared_memory is None:
             return cand
         cells = cand["window_nx"] * cand["window_ny"] * nz
@@ -2698,7 +3609,8 @@ def _fitting_tile(fp: Footprint, nx: int, ny: int, nz: int, halo: int,
 
 def _best_tile(nx: int, ny: int, nz: int, halo: int, window_cells: int,
                periodic_x: bool, periodic_y: bool, allow_ragged: bool,
-               prefer_exact: bool = True, *, band: int = 0) -> dict | None:
+               prefer_exact: bool = True, *, band: int = 0,
+               align_writeback: bool = False, arena_fits=None) -> dict | None:
     """The best tile whose compute window fits ``window_cells``.
 
     Lowest redundancy wins; everything within :data:`ARENA_TIE_BAND` of it is
@@ -2711,13 +3623,21 @@ def _best_tile(nx: int, ny: int, nz: int, halo: int, window_cells: int,
     ``ragged_only`` in the result says the search found candidates and
     rejected all of them for raggedness, which is a geometry refusal and not
     a VRAM one -- the caller needs to tell the user which.
+
+    ``arena_fits(fraction)`` leaves out a tiling whose ring arena, that
+    fraction of the store, main memory has no room for.
     """
     cap = window_cells // nz
     if cap <= 0:
         return None
     saw_ragged = False
     feasible: list[tuple[int, int, bool, float]] = []
-    for tile_nx in tile_candidates(nx):
+    widths = tile_candidates(nx)
+    if align_writeback:
+        # The ordinary search has fixed interiors and a ragged last
+        # tile. Align before checking its true cost and forced margins.
+        widths = sorted({(w + 15) // 16 * 16 for w in widths}, reverse=True)
+    for tile_nx in widths:
         wnx = tile_nx + 2 * halo
         if not periodic_x and wnx > nx:
             continue
@@ -2741,6 +3661,9 @@ def _best_tile(nx: int, ny: int, nz: int, halo: int, window_cells: int,
             ragged = (nx % tile_nx != 0) or (ny % tile_ny != 0)
             if ragged and not allow_ragged:
                 saw_ragged = True
+                continue
+            if arena_fits is not None and not arena_fits(
+                    ring_arena_fraction(nx, ny, tile_nx, tile_ny, halo)):
                 continue
             feasible.append((tile_nx, tile_ny, ragged,
                              redundancy(nx, ny, tile_nx, tile_ny, halo)))

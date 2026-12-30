@@ -310,12 +310,55 @@ def test_run_route_reads_each_domains_own_terrain(monkeypatch):
     monkeypatch.setattr(build, "build_terrain",
                         lambda grid, root, selection=None: steep)
     data = SimpleNamespace(geog_root=Path("geog"), static_highres=None)
-    with pytest.raises(ValueError, match="before GPU time"):
-        runtime._terrain_acoustics_for_case(exp, data)
+    # The nest runs its ground smoothed inside the measured slopes
+    # (nest_init), so that is the ground read here: one pass halves this
+    # edge, and four substeps hold it.
+    derived = runtime._terrain_acoustics_for_case(exp, data)
+    assert [dc.run.time_step_sound for dc in derived.domains] == [4, 4]
+    # Ground the run accepts is read as it is, the nest's own.
+    steep[:, 15:] = 400.0                     # 0.8 at the 500 m nest
+    derived = runtime._terrain_acoustics_for_case(exp, data)
+    assert [dc.run.time_step_sound for dc in derived.domains] == [4, 6]
     # The same experiment, flat everywhere, is handed back untouched.
     monkeypatch.setattr(build, "build_terrain",
                         lambda grid, root, selection=None: np.zeros((30, 30)))
     assert runtime._terrain_acoustics_for_case(exp, data) is exp
+
+
+def test_run_route_smooths_an_outer_domain_the_forecast_would_refuse(monkeypatch):
+    """`gpuwm run` on ERA5 files: ground past every measured slope is
+    smoothed as on the prepared doors; ground the run accepts is untouched."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gpuwm import runtime
+
+    exp = _wizard_experiment([(40, 40)], (), 1500.0)
+    selection = SimpleNamespace(root=Path("geog"))
+    monkeypatch.setattr(runtime.GeogSelection, "from_case_data",
+                        classmethod(lambda cls, data, domain_id=1: selection))
+    built = {}
+
+    def ground(step):
+        h = np.zeros((40, 40))
+        h[:, 20:] = step
+        built.clear()
+        built.update(HGT_M=h, LANDMASK=np.ones_like(h), SOILTEMP=np.full_like(h, 285.0),
+                     TMN=285.0 - 0.0065 * h)
+        return built
+
+    monkeypatch.setattr(runtime, "_cached_static_build", lambda *_a, **_k: built)
+    data = SimpleNamespace(geog_root=Path("geog"), static_highres=None)
+    grid = runtime.grids_from_projection_config(exp)[0]
+    for step, smoothed in ((1500.0, True), (1200.0, False)):      # slopes 1.0 and 0.8
+        fields = ground(step)
+        runtime._terrain_acoustics_for_case(exp, data)
+        static = runtime.case_static_fields(grid, "geog", selection=selection,
+                                            run=exp.root.run)
+        assert (static is not fields) == smoothed
+        if smoothed:
+            assert steepest_slope(static["HGT_M"], grid.dx, grid.dy, msfu=grid.mapfac_u(),
+                                  msfv=grid.mapfac_v()).slope < 0.85
 
 
 @pytest.mark.parametrize("highres", [False, True])

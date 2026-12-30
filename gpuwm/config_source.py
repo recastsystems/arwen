@@ -14,6 +14,9 @@ from __future__ import annotations
 import math
 from datetime import timedelta
 from pathlib import Path
+from gpuwm.config_authority import read_config_text
+
+from gpuwm.prep_output import shell_word
 
 
 class SourceRefusal(ValueError):
@@ -169,38 +172,47 @@ def go_config_with_source(args, config: Path) -> Path:
 
     source = str(args.source)
     out = config.with_name(f"{config.stem}-{source}{config.suffix}")
-    text = with_source(config.read_text(encoding="utf-8-sig"), source, label=str(config))
+    text = with_source(read_config_text(config), source, label=str(config))
     if out.is_file():
         if out.read_text(encoding="utf-8") != text:
             raise SourceRefusal(
                 f"{out} is there already and holds something else. Next: run it as it is "
-                f"(gpuwm go {out}), or move it away.")
+                f"(gpuwm go {shell_word(out)}), or move it away.")
     else:
         out.write_text(text, encoding="utf-8", newline="\n")
     companion = config.with_name(f"{config.stem}.namelist.wps")
     copied = out.with_name(f"{out.stem}.namelist.wps")
+    from gpuwm.companion_domains import (
+        imported_geog_data_res, imported_wps_text, is_imported_wps)
+
+    if copied.is_file() and is_imported_wps(copied):
+        copied.unlink()     # of an earlier import: the pair may name other geography now
     if companion.is_file() and not copied.exists():
-        copied.write_bytes(companion.read_bytes())
+        if is_imported_wps(companion):
+            # The importer's own: written again with the spacing in time of
+            # this source's files, which the import could not know.
+            copied.write_text(imported_wps_text(text, out, out, imported_geog_data_res(companion)),
+                              encoding="utf-8", newline="\n")
+        else:
+            copied.write_bytes(companion.read_bytes())
     return out
 
 
 def next_step(text: str, output: Path | None, *, source: str | None = None) -> str:
     """The last lines of ``gpuwm import-namelist``: the command that runs what it made."""
 
-    from shlex import quote
-
     from gpuwm.domain_wizard import experiment_from_text
 
     if output is None:
         return "Next: the same command with --output FILE.toml writes the configuration."
-    output = quote(str(output))
+    typed = shell_word(output)
     if source is not None:
-        return f"Next: gpuwm go {output}"
+        return f"Next: gpuwm go {typed}"
     try:
-        name = suggested_source(experiment_from_text(text, source=output))
+        name = suggested_source(experiment_from_text(text, source=str(output)))
     except (ValueError, NotImplementedError):
         name = "gfs"
-    return (f"Next: gpuwm go {output} --source {name}\n"
+    return (f"Next: gpuwm go {typed} --source {name}\n"
             "  A namelist does not say which model's files start the run; --source does "
             "(hrrr, rrfs, gfs; gpuwm sources lists them all).\n"
-            f"  With met_em files from WPS instead: gpuwm run {output} --met-em DIR")
+            f"  With met_em files from WPS instead: gpuwm run {typed} --met-em DIR")

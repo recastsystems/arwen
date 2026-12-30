@@ -50,10 +50,13 @@ import numpy as np
 import cupy as cp
 
 from gpuwm.config import RunConfig
+from gpuwm.core import column_lanes
+from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.state import DTYPE, DomainState
 from gpuwm.core.wsm_family import (check_surface, check_volume, finish_fields,
                                     precipitation_surface)
+from gpuwm.mp_generations import selected
 from gpuwm.core.wdm6_constants import (WDM6_DEEP_KMAX, WDM6_NUMBER_SPECIES,
                                        WDM6_SHALLOW_KMAX,
                                        WDM6_VERTICAL_LEVEL_BOUNDS,
@@ -112,8 +115,6 @@ def launch_wdm6(theta, qv, qc, qr, qi, qs, qg, nn, nc, nr,
             "snownc": snownc, "snowncv": snowncv,
             "graupelnc": graupelnc, "graupelncv": graupelncv,
             "sr": sr}, (ny, nx))
-    ncol = ny * nx
-    blocks = (ncol + _COLUMN_TPB - 1) // _COLUMN_TPB
     if count_status is None:
         count_status = cp.empty((1,), dtype=cp.uint32)
     if count_status.shape != (1,) or count_status.dtype != np.dtype('uint32'):
@@ -129,13 +130,13 @@ def launch_wdm6(theta, qv, qc, qr, qi, qs, qg, nn, nc, nr,
                   if capacity == _SHALLOW_KMAX else
                   get_kernel_int_defines(
                       "wdm6", "wdm6_column", (("WDM6_KMAX", capacity),)))
-    kernel(
-        (blocks,), (_COLUMN_TPB,),
+    column_lanes.launch(
+        kernel, "wdm6", nz, ny * nx,
         (theta, qv, qc, qi, qr, qs, qg, nn, nc, nr,
          rho, pressure, pii, dz, xland,
          rainnc, rainncv, snownc, snowncv, graupelnc, graupelncv, sr,
          effc, effi, effs, device_dt, np.int32(hail_opt),
-         np.int32(nz), np.int32(ny), np.int32(nx), count_status))
+         np.int32(nz), np.int32(ny), np.int32(nx), count_status), block=_COLUMN_TPB)
     from gpuwm.core import health_ledger
     def describe(flags):
         if flags & 1:
@@ -213,13 +214,42 @@ def launch_wdm7(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr,
                 rho, pii, pressure, dz, xland,
                 rainnc, rainncv, snownc, snowncv,
                 graupelnc, graupelncv, hailnc, hailncv, sr, dt: float, *,
-                effc, effi, effs, count_status=None, positive_rain_transport=False) -> None:
-    """Launch the separate stock WRF WDM7 unit, including its hail category."""
+                effc, effi, effs, count_status=None, positive_rain_transport=False,
+                version: str = "wrf_480") -> None:
+    """Launch the separate stock WRF WDM7 unit, including its hail category.
+
+    ``version`` is RunConfig.wdm7_version (gpuwm.mp_generations).
+    """
     _launch(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr, rho, pii,
             pressure, dz, xland, rainnc, rainncv, snownc, snowncv,
             graupelnc, graupelncv, hailnc, hailncv, sr, dt, effc=effc,
             effi=effi, effs=effs, hail_opt=0, count_status=count_status,
-            positive_rain_transport=positive_rain_transport)
+            positive_rain_transport=positive_rain_transport, version=version)
+
+
+def _wdm7_module_source(defines, version: str) -> str:
+    """The exact source of one WDM7 tier under a later generation."""
+    from gpuwm.core.kernels import module_source_int_defines
+    from gpuwm.mp_generations import wdm7_source
+    return wdm7_source(module_source_int_defines("wdm7", defines), version)
+
+
+@cuda_cache(maxsize=None)
+def _wdm7_later(defines, version: str):
+    from gpuwm.core.kernels import compile_noftz_module
+    tier = ",".join(f"{key}={value}" for key, value in defines)
+    return compile_noftz_module(
+        "wdm7", _wdm7_module_source(defines, version),
+        f"gpuwm.core.kernels:wdm7[{tier},WDM7_WRF={version.removeprefix('wrf_')}]")
+
+
+def _wdm7_kernel(defines, version: str):
+    """``wdm7_column`` of one tier; ``wrf_480`` is the loader's own unit."""
+    from gpuwm.mp_generations import generation
+    generation("wdm7_version", version)
+    if version == "wrf_480":
+        return get_kernel_int_defines("wdm7", "wdm7_column", defines)
+    return _wdm7_later(defines, version).get_function("wdm7_column")
 
 
 def _launch(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr,
@@ -227,7 +257,7 @@ def _launch(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr,
             rainnc, rainncv, snownc, snowncv,
             graupelnc, graupelncv, hailnc, hailncv, sr, dt: float, *,
             effc, effi, effs, hail_opt: int, count_status,
-            positive_rain_transport=False) -> None:
+            positive_rain_transport=False, version="wrf_480") -> None:
     hail = qh is not None
     scheme = "WDM7" if hail else "WDM6"
     if hail and (hailnc is None or hailncv is None):
@@ -274,8 +304,6 @@ def _launch(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr,
                              f"{value.dtype} {value.shape}")
         if not value.flags.c_contiguous:
             raise ValueError(f"{name} must be C-contiguous")
-    ncol = ny * nx
-    blocks = (ncol + _COLUMN_TPB - 1) // _COLUMN_TPB
     if count_status is None:
         count_status = cp.empty((1,), dtype=cp.uint32)
     if count_status.shape != (1,) or count_status.dtype != np.dtype('uint32'):
@@ -283,29 +311,29 @@ def _launch(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr,
     count_status.fill(cp.uint32(0))
     if hail:
         # Independent WDM7 unit at the requested column tier.
-        kernel = get_kernel_int_defines(
-            "wdm7", "wdm7_column",
+        kernel = _wdm7_kernel(
             (("WDM6_KMAX", capacity), ("WDM_HAIL", 1))
-            + ((("WDM7_POSITIVE_RAIN_TRANSPORT", 1),) if positive_rain_transport else ()))
-        kernel(
-            (blocks,), (_COLUMN_TPB,),
+            + ((("WDM7_POSITIVE_RAIN_TRANSPORT", 1),) if positive_rain_transport else ()),
+            version)
+        column_lanes.launch(
+            kernel, "wdm7", nz, ny * nx,
             (theta, qv, qc, qi, qr, qs, qg, qh, nn, nc, nr,
              rho, pressure, pii, dz, xland,
              rainnc, rainncv, snownc, snowncv, graupelnc, graupelncv,
              hailnc, hailncv, sr, effc, effi, effs, device_dt,
-             np.int32(nz), np.int32(ny), np.int32(nx), count_status))
+             np.int32(nz), np.int32(ny), np.int32(nx), count_status), block=_COLUMN_TPB)
     else:
         kernel = (get_kernel("wdm6", "wdm6_column")
                   if capacity == _SHALLOW_KMAX else
                   get_kernel_int_defines(
                       "wdm6", "wdm6_column", (("WDM6_KMAX", capacity),)))
-        kernel(
-            (blocks,), (_COLUMN_TPB,),
+        column_lanes.launch(
+            kernel, "wdm6", nz, ny * nx,
             (theta, qv, qc, qi, qr, qs, qg, nn, nc, nr,
              rho, pressure, pii, dz, xland,
              rainnc, rainncv, snownc, snowncv, graupelnc, graupelncv, sr,
              effc, effi, effs, device_dt, np.int32(hail_opt),
-             np.int32(nz), np.int32(ny), np.int32(nx), count_status))
+             np.int32(nz), np.int32(ny), np.int32(nx), count_status), block=_COLUMN_TPB)
     from gpuwm.core import health_ledger
     def describe(flags):
         if flags & 1:
@@ -359,8 +387,6 @@ def launch_wdm5(theta, qv, qc, qr, qi, qs, nn, nc, nr,
                              f"{value.dtype} {value.shape}")
         if not value.flags.c_contiguous:
             raise ValueError(f"{name} must be C-contiguous")
-    ncol = ny * nx
-    blocks = (ncol + _COLUMN_TPB - 1) // _COLUMN_TPB
     if count_status is None:
         count_status = cp.empty((1,), dtype=cp.uint32)
     if count_status.shape != (1,) or count_status.dtype != np.dtype('uint32'):
@@ -370,13 +396,13 @@ def launch_wdm5(theta, qv, qc, qr, qi, qs, nn, nc, nr,
               if capacity == WDM5_SHALLOW_KMAX else
               get_kernel_int_defines(
                   "wdm5", "wdm5_column", (("WDM5_KMAX", capacity),)))
-    kernel(
-        (blocks,), (_COLUMN_TPB,),
+    column_lanes.launch(
+        kernel, "wdm5", nz, ny * nx,
         (theta, qv, qc, qi, qr, qs, nn, nc, nr,
          rho, pressure, pii, dz,
          rainnc, rainncv, snownc, snowncv, sr,
          effc, effi, effs, device_dt,
-         np.int32(nz), np.int32(ny), np.int32(nx), count_status))
+         np.int32(nz), np.int32(ny), np.int32(nx), count_status), block=_COLUMN_TPB)
     from gpuwm.core import health_ledger
 
     def describe(flags):
@@ -445,7 +471,7 @@ def _apply_family(state: DomainState, cfg: RunConfig, dt: float, *,
             graupelnc, graupelncv, hailnc, hailncv, sr, dt,
             effc=state.effc, effi=state.effi, effs=state.effs,
             count_status=state.scratch((1,), 'wdm6_count_status', dtype=cp.uint32),
-            positive_rain_transport=True)
+            positive_rain_transport=True, version=selected(cfg, "wdm7_version"))
     elif scheme.graupel:
         launch_wdm6(
             theta, state.qv, state.qc, state.qr, state.qi, state.qs, state.qg,

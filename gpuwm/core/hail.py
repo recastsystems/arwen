@@ -25,7 +25,7 @@ PERSISTENT = (*HISTORY, "hailcast_wup_mask", "hailcast_wdur")
 # closed translations of the stone integration (tools/hail_wrf461/translate.py);
 # the eligibility mask, cadence and window accumulation are shared.
 HAILCAST_KERNELS = {"wrf_39_noaa": "hailcast_columns_wrf39",
-                    "wrf_461": "hailcast_columns"}
+                    "wrf_461": "hailcast_columns", "wrf_481": "hailcast_columns"}
 # The generation follows the RUN, not the resume: a restored state carries the
 # one its checkpoint integrated (gpuwm.io.restart.resume_hailcast_version), so
 # one forecast never splices two stone models into HAILCAST_RUNMAX.
@@ -48,6 +48,12 @@ HAILCAST_WORKSPACE_ARRAYS = 7
 #: floats: 43.75 MiB at 50 levels) independently of the domain.
 HAILCAST_WORKSPACE_THREADS = 32768
 HAILCAST_BLOCK = 32
+
+
+def _unit(version):
+    """The unit that holds a generation's kernels: WRF v4.8.1's is WRF v4.6.1's with one statement mended."""
+    from gpuwm.core.wrf_later import unit
+    return unit("hail", version)
 
 
 def generation(state, cfg):
@@ -178,7 +184,7 @@ def launch_hailcast(version, profiles, ht, dur, outputs, nx, ny, nz, workspace, 
             hail_fast.launch(version, profiles, ht, dur, outputs, listing, int(nx) * int(ny), int(nz), threads,
                              HAILCAST_BLOCK, workspace)
             return
-    _kernel(HAILCAST_KERNELS[version])(
+    _kernel(HAILCAST_KERNELS[version], _unit(version))(
         (threads // HAILCAST_BLOCK,), (HAILCAST_BLOCK,),
         (*profiles, ht, dur, *outputs,
          np.int32(nx), np.int32(ny), np.int32(nz), workspace))
@@ -207,14 +213,38 @@ def initialize(state, cfg):
     for slot, shape in scratch_shapes(cfg).items():
         state.scratch(shape, slot)
 
-def _kernel(name):
+def _kernel(name, unit="hail"):
     """A kernel of hail.cu; under ``ARWEN_PLUS`` (experimental, opt-in) its binary32 form."""
     from gpuwm.core import arwen_plus
     if arwen_plus.on("ARWEN_PLUS_RADIATION"):
         from gpuwm.core.arwen_plus_acoustic import get_hail_f32_kernel
-        return get_hail_f32_kernel(name)
-    from gpuwm.core.kernels import get_kernel
-    return get_kernel("hail", name)
+        return get_hail_f32_kernel(name, unit)
+    from gpuwm.core.wrf_later import get_kernel
+    return get_kernel(unit, name)
+
+
+def model_due(state, cfg):
+    """Whether this step runs the stone model.
+
+    A step that takes the domain past a HAILDT mark runs it.  Strict numerics
+    counts steps as WRF does, MOD(itimestep-1, NINT(haildt/dt)) == 0
+    (module_diag_hailcast.F:227-278): the step that begins on the mark, not
+    the one that ends on it.  An adaptive step keeps the mark in both.
+    """
+    from gpuwm.core.domain_step import domain_elapsed, domain_itimestep
+    interval=cfg.haildt
+    start=domain_elapsed(state);end=start+cfg.dt # WRF's curr_secs2
+    if interval<=0 or start==0:
+        return True
+    if not cfg.use_adaptive_time_step:
+        from gpuwm.core.nwp_diagnostics import native_window
+        if native_window():
+            every=max(int(np.floor(float(np.float32(interval)/np.float32(cfg.dt))+.5)),1)
+            return (domain_itimestep(state,cfg.dt)-1)%every==0
+    # The clock and the step are REAL(4): 3593.3333 + 6.6666665 ends short of
+    # the mark that the next step starts on, and neither crossed it.
+    early=.01*cfg.dt+float(np.spacing(np.float32(abs(state.elapsed_seconds)+cfg.dt)))
+    return int((end+early)/interval)>int((start+early)/interval)
 
 
 def update(state, cfg):
@@ -235,10 +265,7 @@ def update(state, cfg):
     rho=state.scratch(shape,"hail_density")
     mask=state.scratch(plane,"hail_new_mask")
     # WRF haildt is seconds. Cadence uses the clock, no GPU-host scalar copy.
-    interval=cfg.haildt
-    from gpuwm.core.domain_step import domain_elapsed
-    start=domain_elapsed(state);end=start+cfg.dt # WRF's curr_secs2
-    due = integrates(cfg) and (interval<=0 or start==0 or int(end/interval)>int(start/interval))
+    due = integrates(cfg) and model_due(state,cfg)
     from gpuwm import fp32
     from gpuwm.core import arwen_plus, regional_speed
     row=psd_parameters(cfg)
@@ -335,4 +362,7 @@ def registry_rows(registry):
     registry["parameters"].update({
         "hailcast_opt": {"type": "integer", "default": -1, "enum": [-1, 0, 1], "per_domain": True, "consuming_read": "gpuwm/core/hail.py"},
         "haildt": {"type": "number", "default": 60.0, "minimum": 0.0, "maximum": 60.0, "per_domain": True, "consuming_read": "gpuwm/core/hail.py"},
-        "hailcast_version": {"type": "string", "default": "wrf_39_noaa", "enum": list(HAILCAST_KERNELS), "per_domain": True, "consuming_read": "gpuwm/core/hail.py"}})
+        "hailcast_version": {"type": "string", "default": "wrf_39_noaa", "enum": list(HAILCAST_KERNELS),
+                             # a preparation of 3.1.3 or older, made before wrf_481, is still taken
+                             "compatible_previous_enums": [["wrf_39_noaa", "wrf_461"]],
+                             "per_domain": True, "consuming_read": "gpuwm/core/hail.py"}})

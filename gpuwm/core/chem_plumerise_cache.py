@@ -29,7 +29,7 @@ PLUME_COMPILE_OPTIONS = ("-std=c++17", "--ftz=false")
 @lru_cache(maxsize=None)
 def _plume_module(device: int):
     import cupy as cp
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.core.kernels import MODULE_KEY_ROOT, module_source
 
     source = module_source("chem_plumerise")

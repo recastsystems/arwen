@@ -921,16 +921,26 @@ def devices_flags(layout: str, *, options=None):
     return ["--devices-table", json.dumps(options.to_mapping(), sort_keys=True)]
 
 
-def streaming_flags(layout: str, *, tiles=None,
+def streaming_flags(layout: str, *, tiles=None, tiles_vram_gib: float | None = None,
                     stream_init: str | None = None) -> list[str]:
     """Validate and encode the owning runner's execution-only overrides."""
+    from gpuwm.tiles_flags import arguments, asked_table
+
+    limit = arguments(None, tiles_vram_gib)
     if tiles is None and stream_init is None:
-        return []
+        return limit
     if layout != "single":
-        raise StageRefusal(
-            "prepared tree streaming uses the experiment's [tiles] table; "
-            "--tiles and --stream-init overrides belong to the single-domain "
-            "runner and cannot be silently applied to a tree")
+        if stream_init is not None:
+            raise StageRefusal(
+                "--stream-init chooses how a single domain is built for its tiles; each "
+                "domain of a nested run is built the one way its nest needs. Leave it out")
+        try:
+            text = tiles if isinstance(tiles, str) else json.dumps(
+                tiles if isinstance(tiles, dict) else tiles.to_mapping(), sort_keys=True)
+            asked_table(text, tiles_vram_gib)
+        except ValueError as error:
+            raise StageRefusal(str(error)) from error
+        return ["--tiles", text, *limit]
     from gpuwm import prepared_single_domain_forecast as single
     from gpuwm.core.streaming import StreamingOptions
     try:
@@ -938,6 +948,8 @@ def streaming_flags(layout: str, *, tiles=None,
             tiles = tiles.to_mapping()
         raw = tiles if isinstance(tiles, str) else (
             None if tiles is None else json.dumps(tiles, sort_keys=True))
+        if raw is not None:
+            asked_table(raw, tiles_vram_gib)    # --tiles off beside a limit is refused here
         options = single._streaming_options_argument(raw)
         if stream_init is not None and stream_init not in single.STREAM_INIT_CHOICES:
             raise ValueError(f"--stream-init must be one of {single.STREAM_INIT_CHOICES}")
@@ -945,7 +957,7 @@ def streaming_flags(layout: str, *, tiles=None,
         raise StageRefusal(f"streaming --tiles/--stream-init: {error}") from error
     return ([] if options is None else
             ["--tiles", json.dumps(options.to_mapping(), sort_keys=True)]) + (
-        [] if stream_init is None else ["--stream-init", stream_init])
+        [] if stream_init is None else ["--stream-init", stream_init]) + limit
 
 
 def sim_command(bundle: dict, *, experiment_config: Path,
@@ -959,7 +971,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
                 health_debug: bool = False,
                 render_products: str | None = None,
                 render_dir: Path | None = None,
-                tiles=None, stream_init: str | None = None, devices: int | None = None, devices_options=None,
+                tiles=None, tiles_vram_gib: float | None = None, stream_init: str | None = None,
+                devices: int | None = None, devices_options=None,
                 simulated_radar=None, edge_hold=None,
                 branch_config: Path | None = None,
                 memory_gate: bool = True,
@@ -990,7 +1003,7 @@ def sim_command(bundle: dict, *, experiment_config: Path,
     layout = bundle["layout"] if runner == "auto" else runner
     if layout not in {"single", "tree"}:
         raise StageRefusal(f"unknown runner arm {layout!r}")
-    stream_flags = streaming_flags(layout, tiles=tiles, stream_init=stream_init)
+    stream_flags = streaming_flags(layout, tiles=tiles, tiles_vram_gib=tiles_vram_gib, stream_init=stream_init)
     stream_flags += devices_flags(layout, options=devices_options)
     if edge_hold is not None:
         stream_flags += ["--edge-hold", str(edge_hold)]
@@ -1030,9 +1043,8 @@ def sim_command(bundle: dict, *, experiment_config: Path,
                 *binding,
                 "--experiment-config", str(config),
                 "--experiment-config-sha256", digests["experiment_config"],
-                # The split travels to the tree runner exactly as to the
-                # single-domain one (streaming_flags refuses tree [tiles]
-                # overrides above, so this is the devices table alone).
+                # The split and the tiles travel to the tree runner as to the
+                # single-domain one.
                 *profile_flags, *stream_flags,
                 *restart_flags, *health_flags, *render_flags,
                 *gate_flags, *_progress_flags(progress_format),
@@ -1291,6 +1303,7 @@ def sim_main(args) -> int:
             render_dir=getattr(args, "render_dir", None),
             **({"edge_hold": args.edge_hold} if getattr(args, "edge_hold", None) is not None else {}),
             tiles=getattr(args, "tiles", None),
+            tiles_vram_gib=getattr(args, "tiles_vram_gib", None),
             devices=getattr(args, "devices", None),
             devices_options=_devices_table_argument(
                 getattr(args, "devices_table", None)),
@@ -1393,6 +1406,30 @@ def _finish_sim_pictures(outdir: Path, products: str, render_dir, *, explain: bo
 # Registration
 # ---------------------------------------------------------------------------
 
+def add_strip_arguments(parser):
+    """The options of a parent's strip output: here, because the standalone wheel carries this module and not
+    :mod:`gpuwm.parent_strip`, which writes the strips."""
+    from gpuwm.cli_numbers import positive_int
+
+    parser.add_argument("--child-strip", action="append", metavar="I,J,NX,NY,RATIO[,WIDTH]",
+                        help="save a perimeter strip for an offline child. --met-em "
+                        "writes for active direct nests by default. Use off to disable. "
+                        "Use one-based parent starts and child mass-cell counts, 'namelist' "
+                        "for direct children of d01, or a separate namelist.input path. "
+                        "Repeat for siblings.")
+    parser.add_argument("--strip-point", action="append", metavar="LAT,LON,NX,NY,RATIO",
+                        help="save a strip centred like downscale --point with a fixed --child-size")
+    parser.add_argument("--strip-steps", type=positive_int,
+                        help="write every N parent steps (default fits the remaining "
+                        "forecast in intervals up to 60 s, minimum one step; on a variable "
+                        "clock N counts the configured step)")
+    parser.add_argument("--strip-child-dt", metavar="SECONDS",
+                        help="align the strip to an independent child step "
+                        "(decimal or fraction, e.g. 4/3)")
+    parser.add_argument("--strip-start-seconds", type=int,
+                        help="start strip output this many seconds after the parent starts")
+
+
 def register_cli(subparsers) -> None:
     """Register ``prep`` and ``sim`` on the gpuwm command surface."""
 
@@ -1432,6 +1469,7 @@ def register_cli(subparsers) -> None:
     add_arguments(sim)
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(sim)
+    add_strip_arguments(sim)
     sim.add_argument("prepared_root", type=Path, metavar="PREPARED_ROOT",
                      help="a prepared tree written by `gpuwm prep "
                           "--output-root`, by the rw-wps console script, "
@@ -1490,10 +1528,13 @@ def register_cli(subparsers) -> None:
     sim.add_argument("--edge-hold", type=nonnegative_float, metavar="KM",
                      help="Override the prepared root's hydrometeor envelope in km. "
                           "Zero preserves the linear boundary tables.")
-    sim.add_argument("--tiles", default=None, metavar="JSON",
-                     help="single-domain streaming override as a JSON [tiles] "
-                          "mapping; validated by the runner, without modifying "
+    from gpuwm.tiles_flags import TABLE_METAVAR, add_argument as add_tiles_limit, table_argument
+    sim.add_argument("--tiles", type=table_argument, default=None, metavar=TABLE_METAVAR,
+                     help="run each domain in tiles, one after another: off, auto or on in place of "
+                          "the mode of the prepared configuration, or the [tiles] table as a JSON "
+                          "object; validated by the runner, without modifying "
                           "the prepared configuration or its digests")
+    add_tiles_limit(sim)
     sim.add_argument("--stream-init", choices=STREAM_INIT_CHOICES, default=None,
                      help="single-domain streamed initialization: auto prices "
                           "both roads; resident or store forces that road")
@@ -1525,9 +1566,8 @@ def register_cli(subparsers) -> None:
     sim.add_argument("--io-mode", default="history", choices=("history",),
                      dest="io_mode",
                      help="history output (the only mode this seam "
-                          "offers; `--io-mode none` is a runner-level "
-                          "diagnostic, reachable through "
-                          "--print-command)")
+                          "offers; the nested runner that --print-command "
+                          "names also takes none, which writes no files)")
     sim.add_argument("--runner", default="auto",
                      choices=("auto", "single", "tree"),
                      help="which runner arm to use.  'auto' (default) "

@@ -7,6 +7,8 @@ from pathlib import Path
 import json
 import subprocess
 
+import numpy as np
+
 
 class CommonWind:
     def __init__(self, request):
@@ -65,7 +67,11 @@ class CommonWind:
         residual_lat = self.lat-self.sample(lat)
         residual_lon = (self.lon-self.sample(lon)+180)%360-180
         self.inside &= (cp.abs(residual_lat) < 1e-4)&(cp.abs(residual_lon) < 1e-4)
-        self.rotation = tuple(cp.asarray(meta[k]) for k in ('SINALPHA', 'COSALPHA'))
+        sine, cosine = np.asarray(meta['SINALPHA']), meta['COSALPHA']
+        south = getattr(node.grid, 'turns_from_the_south', None)
+        if south is not None and south():     # strict numerics store WPS's northern sign there
+            sine = np.asarray(node.grid.wind_rotation()[0], sine.dtype).reshape(sine.shape)
+        self.rotation = cp.asarray(sine), cp.asarray(cosine)
         self.land = self.sample(cp.asarray(meta['LANDMASK']))
         smooth = cp.nan_to_num(self.land)
         for _ in range(3):
@@ -87,7 +93,7 @@ class CommonWind:
         i, j, a, b = self.i, self.j, self.a, self.b
         return (1-a)*(1-b)*plane[j,i]+a*(1-b)*plane[j,i+1]+(1-a)*b*plane[j+1,i]+a*b*plane[j+1,i+1]
 
-    def observe(self, *, node, model):
+    def observe(self, *, node, model, ground=None):
         if node.cfg.grid_id != self.request.get('grid_id', 2):
             return
         cp = self.cp
@@ -95,7 +101,10 @@ class CommonWind:
         if self.last_seconds == seconds:
             return
         self.bind(node, model)
-        fields = node.state.physics.fields
+        if ground is None:
+            from gpuwm.core.ground_planes import ground_of
+            ground = ground_of(node.state)
+        fields = ground.physics.fields
         u, v = fields['u10'], fields['v10']
         sine, cosine = self.rotation
         east, north = self.sample(u*cosine-v*sine), self.sample(v*cosine+u*sine)
@@ -106,12 +115,12 @@ class CommonWind:
         self.visited |= finite
         self.sample_count += finite
         if self.rain is not None:
-            nc = node.state.existing_scratch('mp_rainnc')
-            cu = node.state.existing_scratch('cu_rainc')
+            nc = ground.existing_scratch('mp_rainnc')
+            cu = ground.existing_scratch('cu_rainc')
             if nc is None:
                 raise ValueError('nest rain swath requires a prognostic precipitation counter')
             from gpuwm.core.bucket_totals import whole_of
-            nc, cu = whole_of(node.state, 'rainnc', nc), whole_of(node.state, 'rainc', cu)
+            nc, cu = whole_of(ground, 'rainnc', nc), whole_of(ground, 'rainc', cu)
             total = self.sample(nc if cu is None else nc + cu)
             from gpuwm.core.physics_continuation import accumulation_ring
             ring = accumulation_ring(node.cfg.run)

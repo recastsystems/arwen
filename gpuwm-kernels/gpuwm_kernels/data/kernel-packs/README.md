@@ -32,7 +32,8 @@ pinned native referees the ra99 paper packets were captured on. The generation
 changes the `gfdleta_column` and `gfdleta_co2_init` sources only; the other
 units are held once. This opt-in does not change fast arithmetic.
 
-Targets are sm_89, sm_90, sm_100 and sm_120: 48 verified images per compiler.
+Targets are sm_89 and sm_120 here, and sm_90 and sm_100 in the release's first-run file of the same compiler (the pins
+name them, `unit_families`): 48 verified images per compiler.
 Every image is bound to the exact unit source, including the shared headers,
 so any edit to a GFDL unit or a header it includes (comments too) needs the
 packs rebuilt in the same change. `tests/test_kernel_aot.py` fails on a stale
@@ -100,7 +101,8 @@ SA-TKE-EDMF with GFS SAS), and `gpuwm go` on 3 km domains with the
 `gpuwm domain` default suite, TEMPO and the HRRR suite. It
 rides the unit-family route above, with the same checks. The 13.4.92 and 12.9.86 files, the 13.4.92 compiler pack and
 the GFDL and MSKF packs are in this folder; the 13.2.86 and 12.8.93 files are in gpuwm-kernels-startup (the loader looks
-for each compiler-bound file in both companions), so each wheel stays under PyPI's 100,000,000 byte file limit. Since 3.0.18 each file is bound to its NVRTC build, not the CuPy release, and
+for each compiler-bound file in both companions), so each wheel stays under
+104,000,000 bytes (PyPI takes files up to 104,857,600). Since 3.0.18 each file is bound to its NVRTC build, not the CuPy release, and
 holds the requests of a CuPy 14.2 and a CuPy 14.3 install of it: 14.3 adds its header folders after its cached route, so
 its requests are rows of their own at the final NVRTC request, and an image both releases compile alike is stored once
 (or, where a shipped pack loaded beside it holds it, named by digest). These files, the whole packs and the 13.4.92
@@ -113,10 +115,16 @@ release's assets, holds them all:
 
 | NVRTC | bytes | default doors held whole |
 |---|---|---|
-| 13.4.92 | 33,889,860 | gpuwm go: 12 and 9 km from GFS, 4, 3 and 1 km from HRRR, a 3-1 km nest, a restart, the README quickstart |
-| 13.2.86 | 45,189,376 | gpuwm go: 12 km from GFS, 3 km from HRRR |
-| 12.9.86 | 34,820,540 | gpuwm go: 12 and 9 km from GFS, 4, 3 and 1 km from HRRR, a 3-1 km nest, a restart, the README quickstart |
-| 12.8.93 | 46,995,728 | gpuwm go: 12 km from GFS, 3 km from HRRR |
+| 13.4.92 | 42,017,628 | gpuwm go: 12 and 9 km from GFS, 4, 3 and 1 km from HRRR, a 3-1 km nest, a restart, the README quickstart |
+| 13.2.86 | 28,567,676 | gpuwm go: 12 km from GFS, 3 km from HRRR |
+| 12.9.86 | 44,570,528 | gpuwm go: 12 and 9 km from GFS, 4, 3 and 1 km from HRRR, a 3-1 km nest, a restart, the README quickstart |
+| 12.8.93 | 57,096,704 | gpuwm go: 12 km from GFS, 3 km from HRRR |
+
+Since 3.1.4 every file also holds the default starts of 3.1.4 (3 and 12 km, `mp_physics` 8, a severe nest, a start from a
+WRF input file) and the storm nests of 333, 167 and 111 m. What the wheel files have no room for is in the whole packs:
+`tools/storm_nest_rows.json` lists it as `page_file_only`. For 13.2.86 that includes `mp_physics` 900 and 30, which the
+other three wheel files hold. Two texts of the Thompson adjoint on sm_120 are held for the header folder of the CUDA 13 packages
+only: an install that pairs NVRTC 13.4.92 with the CUDA 12 header folder compiles them, about 27 s each.
 
 `gpuwm go` runs what `gpuwm domain` writes for that spacing and source, nothing else set; from HRRR it starts with
 HRRR's own vertical motion and particle numbers. `gpuwm run --wrfinput` is a real 3 km case. The gpuwm recordings were

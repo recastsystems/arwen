@@ -41,3 +41,13 @@ def test_the_support_table_agrees_with_the_loader():
     assert NEST_GUARDS["vert_refine_method"][0] == 0
     assert not any("Unsupported" in value and ("Moving" in key or "feedback" in key)
                    for key, value in rows.items())
+
+
+def test_the_vertical_coordinate_pages_say_what_preparation_and_export_take():
+    """Preparation takes the sigma coordinate (hybrid_opt 0 or 1); only the unchanged-WRF export does not."""
+    row = _rows()["Vertical coordinate"]
+    assert "`hybrid_opt` 0, 1 or 2 for a gpuwm start" in row
+    assert "2 only for the unchanged-WRF export" in row
+    page = " ".join((REPO / "docs/native-wrf-distribution.md").read_text(encoding="utf-8").split())
+    assert "`hybrid_opt=2` remains required" not in page
+    assert "Preparation takes `hybrid_opt` 0, 1 and 2" in page

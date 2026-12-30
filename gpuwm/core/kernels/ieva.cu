@@ -963,3 +963,53 @@ void ieva_solve_w(float* __restrict__ tend,
         tend[(size_t)k * st + c] = out;
     }
 }
+
+#ifdef IEVA_LIST
+// ieva_solve_s with flux, update and no base state, for a list of scalars, in a unit of its own.
+struct IevaList { float* q[IEVA_LIST]; };
+#if __CUDA_ARCH__ >= 700
+#define IEVA_LIST_PARAM const __grid_constant__ IevaList
+#else
+#define IEVA_LIST_PARAM const IevaList
+#endif
+extern "C" __global__
+void ieva_update_list(IEVA_LIST_PARAM list, int count,
+                      const float* __restrict__ rom,
+                      const float* __restrict__ c1h, const float* __restrict__ c2h,
+                      const float* __restrict__ mut_new, const float* __restrict__ rdnw,
+                      float dt, const float* __restrict__ msft, int has_msf,
+                      int nz, int ny, int nx, int ring)
+{
+    const size_t c = (size_t)blockIdx.x * blockDim.x + threadIdx.x, st = (size_t)ny * nx;
+    if (c >= st || !implicit_flux(rom, st, c, nz)) return;
+    const int j = (int)(c / nx), i = (int)(c - (size_t)j * nx);
+    if (i < ring || j < ring || i >= nx - ring || j >= ny - ring) return;
+    double gam[IEVA_KMAX], bb[IEVA_KMAX];
+    const float mn = mut_new[c], msf = has_msf ? msft[c] : 1.0f;
+    for (int n = 0; n < count; ++n) {
+        float* q = list.q[n];
+        double bet = 0.0, ct_prev = 0.0;
+        for (int k = 0; k < nz; ++k) {
+            const size_t p = (size_t)k * st + c;
+            const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
+            double at, bt, ct;
+            flux_row(rom[p], rom[p + st], rdnw[k], msf, dt, mass, at, bt, ct);
+            thomas_forward(k, 0, at, bt, ct_prev, (double)mass * (double)q[p], bet, gam, bb);
+            ct_prev = ct;
+        }
+        thomas_backward(0, nz - 1, gam, bb);
+        for (int k = 0; k < nz; ++k) {
+            const size_t p = (size_t)k * st + c;
+            const double rb = rom[p], rt = rom[p + st], rd = rdnw[k];
+            const double xb = rb * rd > 0.0 ? (k > 0 ? bb[k - 1] : bb[k]) : bb[k];
+            const double xt = rt * rd > 0.0 ? bb[k] : (k + 1 < nz ? bb[k + 1] : bb[k]);
+            // the net flux as the compiler fuses it in ieva_solve_s: in binary32 (gpuwm.fp32) another way moves last bits
+            const double net = __fma_rn(rt, xt, -__dmul_rn(rb, xb));
+            const float mass = f_add(f_mul(c1h[k], mn), c2h[k]);
+            const float x = __double2float_rn((double)q[p]
+                - (double)dt * (double)msf * rd * net / (double)mass);
+            q[p] = x < 0.0f ? 0.0f : x;
+        }
+    }
+}
+#endif

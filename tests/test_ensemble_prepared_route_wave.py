@@ -336,7 +336,7 @@ def test_a_dispatched_member_leg_is_never_re_entered_by_health_recovery():
                 recovery.run(leg)
     assert legs == [experiment]
     assert recovery.receipt["status"] == "REFUSED"
-    assert "ensemble capture" in recovery.receipt["refusal"]
+    assert "the ensemble holds of this member" in recovery.receipt["refusal"]
     assert recovery.receipt["attempts"] == []
 
 
@@ -347,8 +347,12 @@ def test_prepared_session_recursion_preserves_the_explicit_dispatch_only_when_ac
     calls = []
     session = SimpleNamespace(run_prepared=lambda *args, **kwargs: calls.append((args, kwargs)) or "handled")
     monkeypatch.setattr(context, "current_session", lambda: session)
+    settled = []
+    monkeypatch.setattr("gpuwm.core.arwen_plus.validate_experiment", settled.append)
     dispatch = (lambda **unused: None) if enabled else None
-    assert run_prepared_tree(SimpleNamespace(), output_directory="unused", io_mode="none", schedule_dispatch=dispatch) == "handled"
+    inputs = SimpleNamespace(experiment=SimpleNamespace(domains=()))
+    assert run_prepared_tree(inputs, output_directory="unused", io_mode="none", schedule_dispatch=dispatch) == "handled"
+    assert settled == [inputs.experiment]
     assert ("schedule_dispatch" in calls[0][1]) is enabled
     if enabled:
         assert calls[0][1]["schedule_dispatch"] is dispatch

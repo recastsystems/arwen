@@ -4,15 +4,15 @@ from pathlib import Path
 import json, os, math, importlib, subprocess, mmap
 from functools import lru_cache
 from .interface import OceanGrid, Bathymetry, validate_fields
+from gpuwm.config_authority import read_config_tables
 
 @lru_cache(maxsize=1)
 def rows():
     return json.loads(Path(__file__).with_name('rows.json').read_text())
 
 def read_config(path):
-    import tomllib
     path=Path(path).resolve()
-    doc=tomllib.loads(path.read_text())
+    doc=read_config_tables(path)
     cfg=doc.get('ocean',doc)
     unknown=set(cfg)-{'solvers','prepared','interval_seconds','factories','options','roughness_feedback','coarsening'}
     if unknown:raise ValueError(f"unknown ocean config keys: {sorted(unknown)}")
@@ -65,9 +65,23 @@ def load_prepared(path):
     grid.validate();validate_fields(bathy,grid)
     return grid,bathy,m
 
-def prepare_coupler(cfg):
+def block_mean(plane,factor):
+    """Mean of each clipped block of ``factor`` cells a side: one value per wave cell."""
+    import cupy as cp
+    if factor==1:return cp.ascontiguousarray(plane,dtype=cp.float32)
+    ny,nx=plane.shape;wy,wx=((n+factor-1)//factor for n in (ny,nx))
+    def total(value):
+        padded=cp.pad(value.astype(cp.float64),((0,wy*factor-ny),(0,wx*factor-nx)))
+        return padded.reshape(wy,factor,wx,factor).sum(axis=(1,3))
+    return cp.ascontiguousarray(total(plane)/total(cp.ones_like(plane)),dtype=cp.float32)
+
+def prepare_coupler(cfg,*,map_factor=None):
+    """``map_factor``: the atmosphere's map factors on its mass cells, for waves on a projected (curvilinear) grid."""
     from .coupling import DeviceCoupler
     grid,bathy,manifest=load_prepared(cfg['prepared'])
+    options={name:dict(cfg.get('options',{}).get(name,{})) for name in cfg['solvers']}
+    if 'waves' in options and options['waves'].get('backend')=='curvilinear' and map_factor is not None:
+        options['waves'].setdefault('map_factor',block_mean(map_factor,cfg.get('coarsening',1)))
     selected={}
     for name in cfg['solvers']:
         spec=cfg.get('factories',{}).get(name,rows()['solvers'][name]['factory'])
@@ -77,20 +91,54 @@ def prepare_coupler(cfg):
         try:fn=getattr(importlib.import_module(module),factory)
         except (ModuleNotFoundError,AttributeError) as exc:
             raise RuntimeError(f"real {name} solver factory {spec} is unavailable; deliver {rows()['solvers'][name]['report_lane']} before this coupled run") from exc
-        selected[name]=fn(grid,bathy,config=cfg.get('options',{}).get(name,{}))
+        selected[name]=fn(grid,bathy,config=options[name])
         validate_fields(selected[name].outputs,grid)
     return DeviceCoupler(grid,bathy,**selected,interval=cfg['interval_seconds'],
                          roughness_feedback=cfg.get('roughness_feedback',False))
 
+def has_own_ocean(cfg,shape,where=None):
+    """Whether a domain runs over an ocean of its own: the outer domain, and a nest whose ocean_config is prepared for its grid.
+
+    ``where``: gives the latitudes and longitudes of the domain's columns; without it the size alone is looked at."""
+    if int(getattr(cfg,'grid_id',1))==1:return True
+    # A nest carries the ocean_config of [shared] too, which is prepared for the outer grid.
+    if not getattr(cfg,'ocean_config',''):return False
+    import numpy as np
+    config=read_config(cfg.ocean_config);folder=Path(config['prepared']);factor=config.get('coarsening',1)
+    m=json.loads((folder/'manifest.json').read_text())
+    size=tuple((n+factor-1)//factor for n in shape)
+    if (m['ny'],m['nx'])!=size:return False
+    if where is None:return True
+    import cupy as cp
+    theirs=[cp.asnumpy(upload(folder/m['arrays'][name]['path'],size)) for name in ('latitude','longitude')]
+    mine=[cp.asnumpy(block_mean(cp.ascontiguousarray(cp.broadcast_to(cp.asarray(a,dtype=cp.float32),shape)),factor)) for a in where()]
+    metres=[111195.*np.abs(theirs[0]-mine[0]),
+            111195.*np.abs((theirs[1]-mine[1]+180.)%360.-180.)*np.cos(np.radians(mine[0]))]
+    return bool(max(a.max() for a in metres)<.25*min(m['dx'],m['dy']))
+
 def attach_atmosphere(driver,cfg,*,latitude=None,longitude=None,state=None,start_time=None):
     from .settings import resolve
+    from .windows import OceanPart,ParentSea,bound
+    held=bound()
+    if held is not None:
+        # A tile, a row slab or a card's slab: the ocean is the domain's, and this part takes and gives its own columns.
+        domain,place=held
+        if domain is not None:driver.ocean=OceanPart(domain,driver.fields,place)
+        return
     enabled,options=resolve(cfg)
     legacy=getattr(cfg,"ocean_config","")
     if not enabled and not legacy:return
-    # A stationary parent owns the waves. Moving children retain their normal
-    # surface physics; inheriting a parent's prepared indices would relocate
-    # water and spectral action to the wrong coast after every child move.
-    if int(getattr(cfg,'grid_id',1))!=1:return
+    if int(getattr(cfg,'grid_id',1))!=1:
+        shape=driver.fields['psfc'].shape
+        if latitude is None or longitude is None or not has_own_ocean(cfg,shape,lambda:(latitude,longitude)):
+            # Waves and water prepared for the outer grid stay with the domain they lie under; the nest reads them there.
+            from gpuwm.core.wind_windows import Place
+            driver.ocean=OceanPart(ParentSea(cfg,shape),driver.fields,Place.rows(0,*shape))
+            return
+        enabled=False       # waves = "on" makes the outer domain's
+        import sys
+        print(f"note: ocean: d{int(cfg.grid_id):02d} runs over an ocean of its own, moved by its own wind: {legacy}",
+              file=sys.stderr,flush=True)
     import cupy as cp
     if latitude is None or longitude is None:raise ValueError("ocean coupling needs atmosphere latitude and longitude")
     geometry=getattr(driver,'hydro_parent_geometry',None)
@@ -110,7 +158,7 @@ def attach_atmosphere(driver,cfg,*,latitude=None,longitude=None,state=None,start
         driver.ocean.roughness_feedback=options['roughness_feedback']
     else:
         config=read_config(legacy)
-        driver.ocean=prepare_coupler(config)
+        driver.ocean=prepare_coupler(config,map_factor=None if state is None else cp.asarray(state.msft,dtype=cp.float32))
         factor=config.get('coarsening',1)
     ocean=driver.ocean
     if geometry is not None:

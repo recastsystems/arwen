@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from gpuwm import offline_child_resume as resume_child
+from gpuwm import offline_child_resume as resume_child, offline_child_run
 from gpuwm.offline_child import CHILD_REPORT_PIPELINE, OfflineChildContractError
 
 START = datetime(2026, 3, 2, 12, 0, 0)
@@ -226,7 +226,7 @@ def _admit(monkeypatch, tmp_path, header, *, mismatch=None, steps=240):
     path = _checkpoint(_stopped_child(tmp_path), 30)
     monkeypatch.setattr(restart, "read_restart_header", lambda p: header)
 
-    def config_match(stored, cfg, where):
+    def config_match(stored, cfg, where, *, header):
         if mismatch is not None:
             raise restart.RestartMismatchError(mismatch)
 
@@ -274,10 +274,59 @@ def test_downscale_refuses_restart_with_a_flag_that_moves_the_child(tmp_path):
     recorded.write_text("nx = 60\nny = 60\n", encoding="utf-8")
     _require_same_derived_child(recorded, "nx = 60\nny = 60\n")
     with pytest.raises(OfflineChildContractError,
-                       match="line 2: 'ny = 60' there, 'ny = 90' now"):
+                       match="ny = 60 there, 90 now"):
         _require_same_derived_child(recorded, "nx = 60\nny = 90\n")
     with pytest.raises(OfflineChildContractError, match="is missing"):
         _require_same_derived_child(tmp_path / "absent.toml", "nx = 60\n")
+
+
+CHILD = ('# derived by `gpuwm downscale` centred on a point:\n#   --point 41.5,-94 --child-size 60,60 --ratio 3\n'
+         '# parent start ({start}, 15). child physics: {suite}; every other setting from the\n# parent.\n\n'
+         '[grid]\nnx = {nx}\n\n[run]\nrun_seconds = {seconds}\ntime_step_sound = {sound}\nmoist_adv_opt = {moist}\n\n'
+         '[static]\nterrain = "{terrain}"\ngeog_root = "{root}"\n')
+WAS = dict(start=21, suite="inherited from the parent", nx=60, seconds=3600.0, sound=6, moist=1, terrain="own", root="/a")
+
+
+@pytest.mark.parametrize("now, named, changed", [
+    (dict(sound=4), (), {}),                                                    # a derived value that moved since
+    (dict(sound=4, root="/b"), ("moist_adv_opt",), {}),                         # an option that says the same again
+    (dict(sound=4, moist=4), ("moist_adv_opt",), {"moist_adv_opt": 4}),         # an option that says something else
+    (dict(sound=4, moist=4), (), {}),                                           # what no option names stays
+    (dict(seconds=7200.0), ("run_seconds",), {"run_seconds": 7200.0})])
+def test_a_stopped_child_goes_on_with_its_own_file(tmp_path, capsys, now, named, changed):
+    """THE BREAKAGE: "'time_step_sound = 6' there, 'time_step_sound = 4' now" refused the very command that had begun it."""
+    from gpuwm.downscale import _require_same_derived_child
+    recorded = tmp_path / "child.toml"
+    recorded.write_text(CHILD.format(**WAS), encoding="utf-8")
+    assert _require_same_derived_child(recorded, CHILD.format(**{**WAS, **now}), named=named) == changed
+    said = capsys.readouterr().out.splitlines()
+    assert len(said) == len(changed) and all("from here on " + key in line for key, line in zip(changed, said))
+    assert recorded.read_text("utf-8") == CHILD.format(**WAS)
+
+
+@pytest.mark.parametrize("before, now", [(False, True), (True, False), (True, True)])
+def test_a_child_stopped_whole_goes_on_in_tiles_and_the_reverse(tmp_path, before, now):
+    from gpuwm.downscale import _require_same_derived_child
+
+    def text(tiles, budget, **other):
+        return CHILD.format(**{**WAS, **other}) + (f'\n[tiles]\nmode = "on"\nvram_budget_bytes = {budget}\n' if tiles else "")
+    recorded = tmp_path / "child.toml"
+    recorded.write_text(text(before, 4), encoding="utf-8")
+    assert _require_same_derived_child(recorded, text(now, 5)) == {}
+    assert recorded.read_text(encoding="utf-8") == text(before, 4)
+    with pytest.raises(OfflineChildContractError, match="nx = 60 there, 90 now"):
+        _require_same_derived_child(recorded, text(now, 5, nx=90))
+
+
+@pytest.mark.parametrize("now, words", [
+    (dict(nx=90), r"\[grid\] nx = 60 there, 90 now"), (dict(start=22), "parent start"),
+    (dict(terrain="parent"), "terrain = 'own' there, 'parent' now"), (dict(suite="hrrr", sound=4), "child physics 'inherited")])
+def test_another_grid_place_terrain_or_suite_is_another_child(tmp_path, now, words):
+    from gpuwm.downscale import _require_same_derived_child
+    recorded = tmp_path / "child.toml"
+    recorded.write_text(CHILD.format(**WAS), encoding="utf-8")
+    with pytest.raises(OfflineChildContractError, match=words):
+        _require_same_derived_child(recorded, CHILD.format(**{**WAS, **now}), physics_named=True)
 
 
 def _downscale_args(argv):
@@ -343,3 +392,90 @@ def test_gpuwm_resume_sends_a_stopped_child_to_downscale_restart(tmp_path):
     with_checkpoint = offline_child_resume_refusal(offline_child_run_at(tmp_path))
     assert "--restart latest" in with_checkpoint
     assert "gpuwmrst_d02_2026-03-02_12_15_00.npz" in with_checkpoint
+
+
+def test_a_carried_on_nest_in_tiles_writes_the_ozone_grid_it_was_given(monkeypatch):
+    """No window carries the radiation's ozone grid, so the run takes it from the restored nest.
+
+    Without this a 1 km nest carried on in tiles wrote checkpoints without
+    ``radiation/o33d_grid`` until its next radiation call; in one piece it wrote them with it.
+    """
+    from types import SimpleNamespace
+
+    from gpuwm.core.streaming import StreamedDomain
+    from tilestream import driver
+
+    monkeypatch.setattr(driver._gather, "pinned_empty", lambda shape, dtype: np.empty(shape, dtype))
+    key, grid = "radiation/o33d_grid", np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+
+    def nest(ozone):
+        run = SimpleNamespace(_retained_ozone=ozone, drain=lambda: None)
+        for name in ("restart_only_slots", "restart_only_members", "install_restart_only_members"):
+            setattr(run, name, getattr(driver.TiledRun, name).__get__(run))
+        stepper = object.__new__(StreamedDomain)
+        stepper._run = run
+        return stepper
+
+    held = nest(driver._RetainedOzone(grid.shape, nwindows=3))
+    held.keep_restart_only({})                           # a nest that starts anew
+    assert held._restart_only_members() == {}
+    held.keep_restart_only({key: grid})
+    np.testing.assert_array_equal(held._restart_only_members()[key], grid)
+
+    without = nest(None)                                 # its radiation keeps no such grid
+    without.keep_restart_only({key: grid})
+    assert without._restart_only_members() == {}
+
+
+def test_the_nest_hands_what_no_window_carries_to_every_kind_of_tiles():
+    """Both places that cut a nest into windows or slabs hand it on."""
+    source = Path(offline_child_run.__file__).read_text(encoding="utf-8")
+    assert source.count("stepper = streaming.make_stepper(") == source.count("stepper.keep_restart_only(beside_the_store)") == 2
+
+
+def test_a_moved_nest_hands_it_on_like_a_restored_one():
+    """It is read off the driver after EVERY way a nest gets its state, not only after ``--restart``.
+
+    A moved 111 m nest in tiles wrote checkpoints without ``radiation/o33d_grid`` until its next radiation call;
+    in one piece it wrote them with it: the grid was taken over only from ``--restart``.
+    """
+    import ast
+
+    tree = ast.parse(Path(offline_child_run.__file__).read_text(encoding="utf-8"))
+    run = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_run")
+
+    def line(name):
+        return [n.lineno for n in ast.walk(run) if isinstance(n, ast.Call)
+                and name == getattr(n.func, "attr", getattr(n.func, "id", None))]
+
+    read, = line("restart_only_members")
+    assert max(line("apply") + line("apply_warm_start") + line("restore_restart")) < read < min(line("make_stepper"))
+    holder, = [n for n in ast.walk(run) if isinstance(n, ast.If) and n.lineno <= read <= n.end_lineno]
+    asked = {n.id for n in ast.walk(holder.test) if isinstance(n, ast.Name)}
+    assert not asked & {"child_restart", "carry", "warm", "continuing"}, "it must not depend on how the nest got its state"
+
+
+def test_what_a_driver_holds_beside_the_store_follows_the_one_list(monkeypatch):
+    """A field added to RESTART_ONLY_DRIVER_SLOTS is handed over without another line."""
+    from gpuwm.io import restart
+
+    grid, other = np.ones((2, 3, 4), np.float32), np.zeros(5, np.float32)
+    monkeypatch.setattr(restart, "_driver_manifest", lambda driver: {
+        "radiation/o33d_grid": grid, "driver/held": other, "fields/ust": other})
+    assert list(restart.restart_only_members(object())) == ["radiation/o33d_grid"]
+    monkeypatch.setattr(restart, "RESTART_ONLY_DRIVER_SLOTS", frozenset({"radiation/o33d_grid", "driver/held"}))
+    assert sorted(restart.restart_only_members(object())) == ["driver/held", "radiation/o33d_grid"]
+    assert restart.restart_only_members(None) == {}
+
+
+def test_every_field_of_the_list_has_its_place_in_tiles_and_slabs():
+    """One added to the list needs a holder in tilestream.driver (tiles) and tilestream.ranks (slabs) as well."""
+    import inspect
+
+    from gpuwm.io.restart import RESTART_ONLY_DRIVER_SLOTS
+    from tilestream import driver, ranks
+
+    assert RESTART_ONLY_DRIVER_SLOTS == {driver._RetainedOzone.KEY}
+    for method in ("restart_only_members", "restart_only_slots", "install_restart_only_members"):
+        source = inspect.getsource(getattr(ranks.RankedRun, method))
+        assert all(f'"{key}"' in source for key in RESTART_ONLY_DRIVER_SLOTS), method

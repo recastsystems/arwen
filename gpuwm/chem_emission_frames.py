@@ -27,6 +27,7 @@ not posted, naming it -- a substituted hour would invent emissions.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
@@ -41,6 +42,9 @@ CACHE_ENV = "GPUWM_CHEM_SOURCE_CACHE"
 #: Frames kept in memory per source: the current hour, the next one and the
 #: previous day's matching hour are all a run needs at once.
 _KEEP = 6
+
+#: Source hours read at the same time where a caller goes through a whole day of them (:meth:`EmissionFrames.together`).
+_TOGETHER = 4
 
 
 class EmissionFrameError(ValueError):
@@ -101,6 +105,11 @@ class EmissionFrames:
         #: fetch and ingest the request would, so a frame's values do not
         #: depend on which thread read them.
         self._prefetch = bool(prefetch)
+        #: Source hours held at once.
+        self.keep = _KEEP
+        #: Whether the run has been told that a source has no hours for it.
+        self.absence_said = False
+        self._ahead = 1
         self._pending: dict = {}
 
     def _row(self, source: str):
@@ -169,10 +178,24 @@ class EmissionFrames:
                     if key != "valid"}
             cache[hour] = frame
             cache.move_to_end(hour)
-            while len(cache) > _KEEP:
+            while len(cache) > self.keep:
                 cache.popitem(last=False)
-            self._schedule(row, source, hour + timedelta(hours=1), wanted)
+            for later in range(1, self._ahead + 1):
+                self._schedule(row, source, hour + timedelta(hours=later), wanted)
         return {name: frame[name] for name in fields}
+
+    @contextlib.contextmanager
+    def together(self):
+        """Inside this block the next few hours are read at the same time, not one after the other.
+
+        A run's first fire step goes through the 24 hours before its start, file by file: 83 seconds for a 3 km domain
+        and the same again for its nest. The words of an hour do not depend on who reads it.
+        """
+        self._ahead = _TOGETHER
+        try:
+            yield
+        finally:
+            self._ahead = 1
 
     def _read(self, row, source: str, hour: datetime, wanted) -> tuple:
         """Fetch and ingest one source hour: ``(values, receipts, wanted)``."""
@@ -249,6 +272,19 @@ class EmissionFrames:
         return self.hour(source, valid_time, (field,))[field]
 
 
+def domain_frames(table, cfg, chem, *, latitude, longitude, map_factors) -> "EmissionFrames":
+    """The frames of a domain with these mass-point arrays, on the run's own clock."""
+    start = getattr(cfg, "start_time", None) or getattr(chem, "start_time", None)
+    if not isinstance(start, datetime):
+        raise EmissionFrameError(
+            "emission frames need the run's start_time; without it a "
+            "fire hour cannot be told from any other")
+    run_seconds = float(getattr(cfg, "run_seconds", 0.0) or 0.0)
+    return EmissionFrames(table, latitude=latitude, longitude=longitude, map_factors=map_factors,
+                          dx_m=float(cfg.dx), reference_time=start,
+                          end_time=start + timedelta(seconds=run_seconds))
+
+
 def frames_for_context(ctx) -> "EmissionFrames":
     """The domain's :class:`EmissionFrames`, built once and kept on its chem state.
 
@@ -263,21 +299,11 @@ def frames_for_context(ctx) -> "EmissionFrames":
         if frames is None:
             import cupy as cp
 
-            start = (getattr(ctx.cfg, "start_time", None)
-                     or getattr(chem, "start_time", None))
-            if not isinstance(start, datetime):
-                raise EmissionFrameError(
-                    "emission frames need the run's start_time; without it a "
-                    "fire hour cannot be told from any other")
-            run_seconds = float(getattr(ctx.cfg, "run_seconds", 0.0) or 0.0)
-            frames = EmissionFrames(
-                ctx.table,
+            frames = chem.emission_frames = domain_frames(
+                ctx.table, ctx.cfg, chem,
                 latitude=cp.asnumpy(cp.asarray(ctx.met("xlat"))),
                 longitude=cp.asnumpy(cp.asarray(ctx.met("xlong"))),
-                map_factors=cp.asnumpy(cp.asarray(ctx.state.msft)),
-                dx_m=float(ctx.cfg.dx), reference_time=start,
-                end_time=start + timedelta(seconds=run_seconds))
-            chem.emission_frames = frames
+                map_factors=cp.asnumpy(cp.asarray(ctx.state.msft)))
         return frames
 
     return frames_for(ctx, build)

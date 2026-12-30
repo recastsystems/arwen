@@ -70,7 +70,7 @@ class WaveCost:
 
 def receipt(physics, *, forecast_seconds, atmosphere_steps):
     ocean = getattr(physics, "ocean", None)
-    if ocean is None:
+    if getattr(ocean, "buffers", None) is None:     # none, or a nest over the sea of the domain around it
         return {"schema": "gpuwm.waves.cost/v1", "status": "not-run"}
     stages = {} if ocean.cost is None else {key: meter.report() for key, meter in ocean.cost.stages.items()}
     complete = bool(stages) and all(row["measured_calls"] == row["calls"] for row in stages.values())

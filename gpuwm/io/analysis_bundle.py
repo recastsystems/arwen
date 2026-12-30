@@ -310,11 +310,13 @@ def _float_digest_values(pairs) -> str:
     """SHA-256 over (name, values) pairs as little-endian float64: the one rule a file's fields
     and the same words held in memory are fingerprinted by."""
 
-    digest = hashlib.sha256()
+    from gpuwm.io.npfiles import Sha256
+
+    digest = Sha256()
     for name, values in pairs:
         values = np.ascontiguousarray(np.asarray(values, dtype=np.float64), dtype="<f8")
         digest.update(name.encode("ascii") + b"\0" + repr(values.shape).encode("ascii") + b"\0")
-        digest.update(values.tobytes())
+        digest.update(values)
     return digest.hexdigest()
 
 

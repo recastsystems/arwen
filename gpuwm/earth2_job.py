@@ -16,8 +16,8 @@ import shlex
 import subprocess
 import sys
 import time
-import tomllib
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.earth2_door import canonical_json, diagnostic_rows
 from gpuwm.earth2_run import model_table
 
@@ -273,7 +273,7 @@ def run_job(spec, out, *, earth2_input=None, geog_root=None):
             _command("setup", [*cli, "domain", "--source", source, "--cycle", cycle_token,
                 "--hours", str(spec["hours"]), "--polygon", polygon, "--root-dx", "3", "--nz", "49",
                 "--history-interval", history_interval, *hardware_args, *geog_args, "--out", config], root, receipt)
-            planned = tomllib.loads(config.read_text())
+            planned = read_config_tables(config)
             area = planned.get("fetch", {}).get("area")
             if area:
                 area = [float(v) for v in area.split(",")] if isinstance(area, str) else area

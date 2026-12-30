@@ -16,15 +16,22 @@ share the reduction block size through this same import-free module.
 
 from __future__ import annotations
 
-#: Deepest column the closure's implicit vertical solve accepts.
+#: Deepest column of the shipped kernels: the device ``SASE_KMAX`` define.
 #:
-#: An IMPLEMENTATION bound, not a physical one: the tridiagonal sweeps
-#: keep three FP64 columns of this depth in per-thread local memory, so
-#: the device ``SASE_KMAX`` define, the launcher's rejection and
-#: ``gpuwm.config.SASE_MAX_NZ`` must be one number.  Must stay a power of
-#: two -- it is emitted as a compile-time define alongside the block size
-#: that sizes shared-memory tree reductions.
+#: The tridiagonal sweeps, the BL89 lengths and the plume keep FP64 columns
+#: of this depth in per-thread local memory.  A deeper column compiles its
+#: own number (:func:`level_tier`).
 MAX_COLUMN_LEVELS = 128
+
+
+def level_tier(levels: int) -> int:
+    """The ``SASE_KMAX`` a column of ``levels`` compiles.
+
+    128 for every column it holds, so those runs keep their kernels; a deeper
+    column compiles the next multiple of 32, which sizes storage alone.
+    """
+    return max(MAX_COLUMN_LEVELS, -(-int(levels) // 32) * 32)
+
 
 #: Threads in each SASE reduction block. The CUDA launch tier and the CPU
 #: workspace estimator share this value so accounting never imports CuPy.

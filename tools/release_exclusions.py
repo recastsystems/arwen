@@ -114,7 +114,7 @@ WHEEL_DATA_PATTERNS = ("tools/release/*.json",
                        "tools/hydro_world/data/sources.v1.json",
                        "tools/hydro_world/data/recipes.v1.json",
                        "tools/hydro_world_params/data/params.v1.json",
-                       "tilestream/output-scaling.json", "docs/mpas-seam.md")
+                       "tilestream/output-scaling.json", "tilestream/step_records/*.json", "docs/mpas-seam.md")
 
 #: Tree subtrees whose code a wheel carries: the packages the root
 #: pyproject's ``packages.find`` includes recursively (``gpuwm.*``,

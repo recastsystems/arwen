@@ -292,7 +292,11 @@ def test_following_a_run_scans_each_history_once_until_interrupted(tmp_path, mon
         scanned.extend(path.name for path in paths)
         events.append({"event": "volume_committed", "site": "KDMX"})
 
+    real_sleep = radar.time.sleep
+
     def sleep(seconds):
+        if seconds <= 0.05:             # subprocess.wait polls through the same function on a busy computer
+            return real_sleep(seconds)
         waits.append(seconds)
         if len(waits) == len(names):
             raise KeyboardInterrupt

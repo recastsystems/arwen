@@ -91,9 +91,15 @@ VARIABLE_MESH_SPACING_RATIO = 2.0
 def ladder_index(dx_m) -> np.ndarray:
     """:func:`gfs_resolution_row` for each spacing (m): the index of its row in :data:`GFS_RESOLUTION_LADDER` (the
     nearest in log distance; a tie takes the first row, as ``min`` does)."""
-    dx = np.asarray(dx_m, dtype=np.float64).reshape(-1)
-    ref = np.array([cube_sphere_dx(row[0]) for row in GFS_RESOLUTION_LADDER], dtype=np.float64)
-    return np.argmin(np.abs(np.log(ref[None, :] / dx[:, None])), axis=1)
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import contiguous
+    dx = contiguous(dx_m).reshape(-1)
+    index, nearest = np.zeros(dx.shape, np.int64), np.full(dx.shape, np.inf)
+    for place, row in enumerate(GFS_RESOLUTION_LADDER):
+        away = compute("abs(logarithm(row / dx))", row=float(cube_sphere_dx(row[0])), dx=dx)
+        index = compute("where(away < nearest, place, index)", away=away, nearest=nearest, place=place, index=index)
+        nearest = compute("where(away < nearest, away, nearest)", away=away, nearest=nearest)
+    return index
 
 
 @dataclass(frozen=True)
@@ -109,7 +115,8 @@ class ColumnRows:
 
     def receipt(self) -> dict:
         names = [GFS_RESOLUTION_LADDER[i][0] for i in range(len(GFS_RESOLUTION_LADDER))]
-        counts = np.bincount(self.index, minlength=len(names))
+        from gpuwm.ingest.field_formula import count
+        counts = [count("index == row", index=self.index, row=row) for row in range(len(names))]
         return {"rule": "GFS ladder row per cell from the cell's own spacing (sqrt of its area); variable-resolution "
                         f"mesh (widest / narrowest spacing {self.spacing_ratio:.3f} >= {VARIABLE_MESH_SPACING_RATIO})",
                 "mesh_rows": list(self.mesh_rows),
@@ -122,22 +129,29 @@ def column_rows(local_area_m2, whole_area_m2, overrides: Mapping | None = None) 
     ``whole_area_m2``; None where one row holds for the whole mesh (a quasi-uniform mesh, or both knobs named in
     ``overrides``), and the caller keeps :meth:`GfsV17DragSettings.for_mesh` of the mean, byte for byte as before.
     Decided on the whole mesh, so every rank and every local-time-step class of one mesh decides alike."""
-    whole = np.sqrt(np.asarray(whole_area_m2, dtype=np.float64).reshape(-1))
-    if whole.size == 0 or not np.all(whole > 0):
+    from gpuwm.ingest.field_formula import compute, greatest, smallest
+    from gpuwm.ingest.host_arrays import categories, contiguous
+    whole = compute("sqrt(area)", area=contiguous(whole_area_m2).reshape(-1))
+    if whole.size == 0 or not smallest("spacing", spacing=whole) > 0:
         return None
-    ratio = float(whole.max() / whole.min())
+    ratio = greatest("spacing", spacing=whole) / smallest("spacing", spacing=whole)
     overrides = dict(overrides or {})
     if ratio < VARIABLE_MESH_SPACING_RATIO or "knob_ugwp_tauamp" in overrides:
         return None
-    mesh_index = np.unique(ladder_index(whole))
-    if mesh_index.size < 2:
+    mesh_index = categories(ladder_index(whole))
+    if len(mesh_index) < 2:
         return None
-    index = ladder_index(np.sqrt(np.asarray(local_area_m2, dtype=np.float64).reshape(-1)))
-    tauamp = np.array([GFS_RESOLUTION_LADDER[i][1] for i in index], dtype=np.float64)
+    index = ladder_index(compute("sqrt(area)", area=contiguous(local_area_m2).reshape(-1)))
+
+    def of_row(place):
+        table = np.array([row[place] for row in GFS_RESOLUTION_LADDER], dtype=np.float64)
+        return compute("take(table, index)", table=table, index=index)
+
+    tauamp = of_row(1)
     factors = {GFS_RESOLUTION_LADDER[i][2] for i in mesh_index}
     per_factor = len(factors) > 1 and "psl_gwd_dx_factor" not in overrides
     if per_factor:
-        dx_factor = np.array([GFS_RESOLUTION_LADDER[i][2] for i in index], dtype=np.float64)
+        dx_factor = of_row(2)
     else:
         one = float(overrides.get("psl_gwd_dx_factor", next(iter(factors))))
         dx_factor = np.full(index.shape, one, dtype=np.float64)

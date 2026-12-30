@@ -13,13 +13,13 @@ from collections.abc import Mapping
 import cupy as cp
 import numpy as np
 
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core import column_lanes
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.state import DTYPE
 from gpuwm.physics_vertical_contract import (
     outside_vertical_bounds, refuse_vertical_levels)
 
 _TPB = 128
-MYJURB_MAX_COLUMN_LEVELS = 128
 MYJURB_MIN_COLUMN_LEVELS = 4
 _COLUMN_INPUTS = ("dz", "u", "v", "t", "th", "exner", "qv", "qc", "p")
 _SURFACE_INPUTS = ("psfc", "ust", "tsk", "chklowq", "xland", "sice", "snow",
@@ -45,7 +45,7 @@ def launch_myjurb(columns, surface, state, tke, *, dtturbl: float,
     (kernels/myjpbl.cu header), which differs from WRF only in float32
     rounding -- the oracle test passes the fixture's HT to grade WRF's
     arithmetic exactly. ``flag_bep=False`` uses the Fortran's rural arm.
-    Four to 128 full levels are supported, with WRF LOWLYR=1.
+    Four or more full levels are supported, with WRF LOWLYR=1.
 
     Optional ``outputs`` supplies carried EXCH_H/M: Fortran writes only their
     levels 1..nz-1 and leaves level 0 unchanged (:453-463). Fresh allocations
@@ -55,14 +55,11 @@ def launch_myjurb(columns, surface, state, tke, *, dtturbl: float,
     """
     shape = surface["psfc"].shape
     nz = int(columns["dz"].shape[0])
-    bounds = (MYJURB_MIN_COLUMN_LEVELS, MYJURB_MAX_COLUMN_LEVELS)
+    bounds = (MYJURB_MIN_COLUMN_LEVELS, None)
     if outside_vertical_bounds(nz, bounds):
         raise refuse_vertical_levels(
             "MYJURB PBL", bounds, nz,
-            breakage=(
-                "the kernel holds at most 128 levels per column (MYJ_KMAX "
-                "in kernels/myjurb.cu); below four levels the TKE "
-                "tridiagonal solve has no interior rows."))
+            breakage="below four levels the TKE tridiagonal solve has no interior rows.")
     if len(shape) != 2:
         raise ValueError("launch_myjurb requires (ny, nx) surface arrays")
     if set(bep) != set(BEP_INPUTS):
@@ -98,9 +95,10 @@ def launch_myjurb(columns, surface, state, tke, *, dtturbl: float,
     for name in MYJURB_SURFACE_OUTPUTS:
         check(outputs[name], shape, cp.int32 if name == "kpbl" else DTYPE)
     n = int(np.prod(shape))
-    blocks = (n + _TPB - 1) // _TPB
-    kernel = get_kernel("myjurb", "myjurb_column")
-    kernel((blocks,), (_TPB,),
+    deeper = column_lanes.defines("myjurb", nz)
+    kernel = (get_kernel_int_defines("myjurb", "myjurb_column", deeper) if deeper
+              else get_kernel("myjurb", "myjurb_column"))
+    column_lanes.launch(kernel, "myjurb", nz, n,
            tuple(column_arrays) + (tke,)
            + tuple(surface[name] for name in _SURFACE_INPUTS)
            + tuple(state[name] for name in MYJURB_INOUT)
@@ -108,7 +106,7 @@ def launch_myjurb(columns, surface, state, tke, *, dtturbl: float,
            + tuple(outputs[name] for name in MYJURB_SURFACE_OUTPUTS)
            + tuple(bep[name] for name in BEP_INPUTS) + (frc_urb2d, ht)
            + (DTYPE(dtturbl), np.int32(bool(flag_bep)), np.int32(idiff),
-              np.int32(nz), np.int32(n)))
+              np.int32(nz), np.int32(n)), block=_TPB)
     # MYJURB has no ice arm (module_bl_myjurb.F diffuses QV and CWM only),
     # so RQIBLTEN is a published zero -- present because the MYJ slot's
     # validation reads it -- and no ``dqi`` alias is returned, so nothing

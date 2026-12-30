@@ -243,6 +243,10 @@ def attach_cam_ozone(state, cfg, owner):
         driver.cam_ozone = owner
     if getattr(driver, "o3rad", None) is None:
         driver.o3rad = cp.zeros(state.p.shape, dtype=cp.float32)
+        # The field is new and empty, the owner may be the one of the driver before: a digital filter gives a domain
+        # another driver. With its note of the last transfer kept, the next FORCE passed by, because the parent's
+        # calls are counted from one again as well, and the nest ran its radiation without ozone.
+        owner._transferred = None
     driver.call_counts.setdefault("cam_ozone", 0)
     if owner.mode == ROUTING_PARENT_INTERPOLATED:
         from gpuwm.core.radiation_composition import legacy_radiation_adapter
@@ -324,8 +328,6 @@ def transfer_parent_ozone(node, registration):
     if owner is None or owner.mode != ROUTING_PARENT_INTERPOLATED:
         return 0
     parent = node.parent.state
-    parent_driver = getattr(parent, "physics", None)
-    source = getattr(parent_driver, "o3rad", None)
     streamed_child = getattr(node.state, "_streamed_domain", None)
     streamed_parent = getattr(parent, "_streamed_domain", None)
     streamed = streamed_child is not None or streamed_parent is not None
@@ -340,6 +342,7 @@ def transfer_parent_ozone(node, registration):
         if streamed_child is not None:
             streamed_child.scalars["call_counts"]["cam_ozone"] = calls
         return 0
+    source = getattr(getattr(parent, "physics", None), "o3rad", None)
     if streamed:
         from gpuwm.core.nest_operands import NestWindowSource, streamed_chunk_shape
         from gpuwm.core.nest_interp import window_registration
@@ -399,10 +402,10 @@ def memory_increment_per_cell(cfg):
     needs the existing atmosphere work arrays if local physics never called
     that producer before. These are derived bytes, not another measured rung.
     """
-    from dataclasses import replace
     from math import prod
+    from gpuwm.config import piece_of
     from gpuwm.core.preflight import physics_array_shapes, atmosphere_transient_shapes
-    unit = replace(cfg, nx=1, ny=1)
+    unit = piece_of(cfg, nx=1, ny=1)
     old = physics_array_shapes(unit)
     new = physics_array_shapes(unit, cam_ozone=True)
     persistent = sum(prod(shape) * 4 for name, shape in new.items() if name not in old)

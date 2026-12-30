@@ -63,6 +63,7 @@ import re
 from pathlib import Path
 
 from gpuwm.core import arwen_plus
+from gpuwm.core.settled import by_switches
 
 MASTER_ENV = "GPUWM_FWD_SPEED"
 
@@ -224,6 +225,7 @@ def arwen_door_scope() -> None:
         os.environ[FAST_DEFAULTS_ENV] = "1"
 
 
+@by_switches
 def fast_defaults_active(environ=None) -> bool:
     """Whether the fast defaults are on in this process's environment: ``GPUWM_FAST_DEFAULTS=1``
     (set by :func:`arwen_door_scope` at ArWen's doors, or by the caller) and no strict numerics asked
@@ -256,6 +258,7 @@ def fast_default_holds(env: str) -> bool:
     return True
 
 
+@by_switches
 def requested_by(env: str) -> str | None:
     """The variable that asks for the experimental switch ``env``, or None.
 
@@ -361,6 +364,7 @@ _NOT_READ: dict[str, str] = {}
 _ANNOUNCED: set[str] = set()
 
 
+@by_switches
 def strict_requested(environ=None) -> bool:
     """Strict numerics asked for (``GPUWM_WRF_EXACT=1``, ``GPUWM_NUMERICS=strict``, or a process
     mode already fixed strict), read without fixing the process's mode."""
@@ -465,6 +469,10 @@ def fast_defaults_record(environ=None) -> dict:
     if _SLOW_PATHS:
         out["ordinary_kernel"] = [{"part": part, "why": why} for part, why in _SLOW_PATHS]
     out["arwen_plus"] = arwen_plus.default_record(environ)
+    import sys
+    main = sys.modules.get("gpuwm.core.resident_main")
+    if main is not None and main.record():
+        out["whole_domain_storage"] = main.record()
     from gpuwm import fp32
     out["binary32"] = fp32.record()
     return out
@@ -556,6 +564,7 @@ def announce(environ=None) -> None:
           file=sys.stderr, flush=True)
 
 
+@by_switches
 def _switch_enabled(sub_env: str, numerics_mode: str | None = None) -> bool:
     """Resolve ``sub_env`` with ``GPUWM_FWD_SPEED`` fallback; refuse under strict.
 
@@ -605,6 +614,7 @@ def fast_libm_enabled(numerics_mode: str | None = None) -> bool:
     return _switch_enabled(FAST_LIBM_ENV, numerics_mode)
 
 
+@by_switches
 def les_fast_libm_enabled(numerics_mode: str | None = None) -> bool:
     """``GPUWM_REGIONAL_LES_FAST_LIBM=1`` (or the umbrella) turns it on; refused under strict numerics."""
     by = requested_by(LES_FAST_LIBM_ENV)
@@ -638,6 +648,7 @@ def mynn_scratch_enabled(numerics_mode: str | None = None) -> bool:
     return _switch_enabled(MYNN_SCRATCH_ENV, numerics_mode)
 
 
+@by_switches
 def _legacy_or_dycore_fast(legacy_env: str, numerics_mode: str | None = None) -> bool:
     """Resolve an existing opt-in dycore switch while preserving legacy ``_env_flag`` semantics.
 

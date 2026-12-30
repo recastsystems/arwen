@@ -77,6 +77,9 @@ def test_go_dry_run_refuses_missing_archive_boundary_before_planning(tmp_path, m
       "start_needs": [{"lead": 0, "answer": "posted"}, {"lead": 3, "answer": "not_posted"}]},
      "not every input of this forecast is posted yet (gfs 2024-05-21T00, f000 to f003; missing f003); "
      "expected by 2024-05-21T03:31:22Z"),
+    ({"state": "waiting", "start_needs": [{"lead": 0, "answer": "posted"}, {"lead": 3, "answer": "not_heard"}]},
+     "whether the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003) is not known: no host that "
+     "carries them answered. Check the network; the plan below needs none"),
     ({"state": "unprobeable"}, "whether the inputs of this forecast are posted (gfs 2024-05-21T00, f000 to f003) "
                                "is not known before the download"),
 ])
@@ -86,6 +89,20 @@ def test_a_dry_run_says_the_answer_in_one_line(document, words):
 
     assert go_cli._archive_dry_line({"source": "gfs", "cycle": "2024-05-21T00",
                                      "window": {"start_lead": 0, "final_lead": 3}, **document}) == words
+
+
+@pytest.mark.parametrize("answers, code", [
+    (("not_heard", "not_heard"), None), (("posted", "not_heard"), None), (("not_heard", "not_posted"), 75)])
+def test_a_dry_run_without_a_network_goes_on_to_its_plan(monkeypatch, capsys, answers, code):
+    from types import SimpleNamespace
+    from gpuwm import go_cli
+
+    document = {"source": "gfs", "cycle": "2024-05-21T00", "window": {"start_lead": 0, "final_lead": 3},
+                "state": "waiting", "start_needs": [{"lead": 3 * n, "answer": a} for n, a in enumerate(answers)]}
+    monkeypatch.setattr(go_cli, "_readiness_answer", lambda *a, **k: (document, readiness.NOT_YET_EXIT))
+    payload = {"fetch": {"source": "gfs", "cycle": "2024-05-21T00", "hours": 3}}
+    assert go_cli._archive_dry_readiness(SimpleNamespace(dry_run=True), payload, None) == code
+    assert ("is not known" in capsys.readouterr().err) == (code is None)
 
 
 @pytest.mark.parametrize("route", ["case_data", "prepared_root", "restart", "wps_namelist"])
@@ -199,3 +216,45 @@ def test_a_start_in_ncei_s_gap_is_not_offered_ncei_as_another_door():
     assert not any("ncei" in text for text in gap)
     held = endpoints.alternatives_for("gfs", datetime(2019, 9, 18, 12))
     assert "--source gfs --transport ncei-0p5" in held and "--source gfs --transport ncei-1p0" in held
+
+
+def test_a_dry_run_without_a_network_asks_each_host_once(monkeypatch):
+    """It asked every hour three times with 10 s of pauses a host: minutes without a word before the plan."""
+    from gpuwm import go_cli, nomads_governor
+    from types import SimpleNamespace
+    from urllib.error import URLError
+    import time
+
+    asked, slept = [], []
+
+    def no_network(request, **kwargs):
+        asked.append(request.full_url)
+        raise URLError("Temporary failure in name resolution")
+
+    monkeypatch.setattr(nomads_governor, "paced_urlopen", no_network)
+    monkeypatch.setattr(time, "sleep", slept.append)
+    payload = {"fetch": {"source": "gfs", "cycle": "2024-05-21T00", "hours": 48, "cadence": 3,
+                         "area": "30,-110,50,-80", "out": "data"}}
+    assert go_cli._archive_dry_readiness(SimpleNamespace(dry_run=True), payload, None) is None
+    hosts = endpoints.serving_ladder("gfs", cycle=datetime(2024, 5, 21))
+    assert len(asked) == len(hosts) and not slept
+
+
+def test_one_host_heard_keeps_every_hour_asked(monkeypatch):
+    from urllib.error import HTTPError, URLError
+    from gpuwm import nomads_governor
+
+    asked = []
+
+    def answers(request, **kwargs):
+        asked.append(request.full_url)
+        if "amazonaws" in request.full_url:
+            raise HTTPError(request.full_url, 404, "Not Found", {}, None)
+        raise URLError("timed out")
+
+    monkeypatch.setattr(nomads_governor, "paced_urlopen", answers)
+    monkeypatch.setattr(endpoints, "SETTLE_BACKOFF_S", ())
+    document, _code = readiness.readiness("gfs", datetime(2024, 5, 21), 6, cadence=3, as_posted=False)
+    assert document["start_needs"]
+    for lead in (0, 3, 6):
+        assert any("amazonaws" in url and url.endswith(f".f{lead:03d}") for url in asked), asked

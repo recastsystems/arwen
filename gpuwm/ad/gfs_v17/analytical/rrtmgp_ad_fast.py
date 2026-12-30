@@ -331,7 +331,7 @@ def build_lw_sw_rev_source() -> str:
         + "struct SwPrecip { float a0r, a0s, a1s; const float* b0r; const float* b0s; "
         + "const float* b1s; const float* c0r; const float* c0s; };\n\n"
         + "\n".join(ns_blocks)
-        + "\n" + _shortwave_face_seeds((_RAD_DIR / "gfs_rad_rev_kernels_f32.cuh").read_text())
+        + "\n" + _shortwave_face_seeds((_RAD_DIR / "gfs_rad_rev_kernels_f32.cuh").read_text(encoding="utf-8"))
     )
 
 

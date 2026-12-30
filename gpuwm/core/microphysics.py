@@ -90,8 +90,9 @@ import numpy as np
 
 from gpuwm.microphysics_schemes import scheme as _named_scheme
 from gpuwm.config import P3_MP_PHYSICS, RunConfig, is_p3
-from gpuwm.core import constants as c
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core import constants as c, settled
+from gpuwm.core.device_cache import cached_ready, cuda_cache
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.mp_column_schemes import (SIX_MASS_TABLE_SCHEMES,
                                          TABLE_SCHEMES)
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
@@ -102,7 +103,8 @@ from gpuwm.physics_compat import thompson_table_root as _thompson_table_root
 
 _TPB = 64          # threads per block (one thread per column)
 _VALIDATION_TPB = 256
-_KMAX = 256        # matches KESS_KMAX in kernels/kessler.cu
+# KESS_KMAX is 256 in kernels/kessler.cu; a deeper column compiles more (gpuwm.core.thompson_deep).
+from gpuwm.core.thompson_deep import MAX_LEVELS as _KMAX, capacity_defines
 KESSLER_VERTICAL_LEVEL_BOUNDS = (None, _KMAX)
 
 # ---------------------------------------------------------------------------
@@ -213,6 +215,10 @@ _RING_TABLES: "weakref.WeakKeyDictionary[DomainState, dict[tuple, cp.ndarray]]" 
     weakref.WeakKeyDictionary()
 
 
+#: P3's per-call diagnostics whose specified strip is zeroed after each call (:func:`_restore_spec_zone_ring`).
+_RING_P3_SLOTS = ("p3_vmi", "p3_di", "p3_rhopo", "p3_vmi2", "p3_di2", "p3_rhopo2")
+
+
 def _ring_row(arr, slc, buf):
     """The ``mp_ring_copy`` descriptor of one ring section, or ``None``
     where the section keeps the plain slice copy (not float32, not
@@ -264,6 +270,31 @@ def _launch_ring_rows(rows, *, direction: int, owner) -> bool:
     return True
 
 
+#: Where a domain's settled table (gpuwm.core.settled) keeps what the last capture and the last restore of its ring
+#: worked out: the arrays asked about, and the descriptor rows and sections that came of them.  Used again while every
+#: array is the very object it was (a state array or a slot that is replaced, added or gone starts afresh), the slices
+#: are equal and the field lists the same.
+_RING_SETTLED = "spec zone ring"
+
+
+def _ring_arrays(state) -> list:
+    """The arrays a capture asks about, in its order; None where the state has none."""
+    slot = state.existing_scratch
+    return ([getattr(state, name, None) for name in _RING_STATE_FIELDS]
+            + [slot(name) for name in _RING_SURFACE_SLOTS] + [slot(name) for name in _RING_VOLUME_SLOTS])
+
+
+def _ring_settled(state, way: str, slices, arrays: list):
+    held = settled.domain(state).get((_RING_SETTLED, way))
+    if held is None:
+        return None
+    lists, held_slices, held_arrays, result = held
+    if (lists is not _RING_STATE_FIELDS or held_slices != slices or len(held_arrays) != len(arrays)
+            or any(a is not b for a, b in zip(arrays, held_arrays))):
+        return None
+    return result
+
+
 def _capture_spec_zone_ring(state: DomainState, slices):
     """Snapshot every ring section the microphysics call could touch.
 
@@ -274,6 +305,10 @@ def _capture_spec_zone_ring(state: DomainState, slices):
     clipped tiles for whole-field kernel launches
     (tests/test_mp_spec_zone_ring.py pins both halves).
     """
+    arrays = _ring_arrays(state)
+    held = _ring_settled(state, "capture", slices, arrays)
+    if held is not None and _launch_ring_rows(held[2], direction=0, owner=state):
+        return held[0], held[1]
     saved = []
     captured_slots = set()
     fused = []
@@ -302,9 +337,13 @@ def _capture_spec_zone_ring(state: DomainState, slices):
         if arr is not None:
             snap(arr, slot)
             captured_slots.add(slot)
+    fused, captured_slots = tuple(fused), frozenset(captured_slots)
     if not _launch_ring_rows(fused, direction=0, owner=state):
         for buf, part in deferred:
             buf[...] = part
+    elif len(deferred) == len(saved):           # every section is in the one launch
+        settled.domain(state)[_RING_SETTLED, "capture"] = (
+            _RING_STATE_FIELDS, slices, arrays, (saved, captured_slots, fused))
     return saved, captured_slots
 
 
@@ -322,12 +361,18 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
     restored stale rate -- is what the next step's rk_addtend_dry slot
     must see.
     """
+    arrays = _ring_arrays(state) + [state.existing_scratch(slot) for slot in _RING_P3_SLOTS]
+    arrays += [state.h_diabatic, saved, captured_slots]
+    held = _ring_settled(state, "restore", slices, arrays)
+    if held is not None and _launch_ring_rows(held, direction=1, owner=state):
+        return
     # Every write below targets a ring section; the three families (the
     # captured sections, the ring of a slot created during the call, and
     # h_diabatic) are disjoint arrays, so one launch doing all of them
     # writes exactly what the sequence of slice assignments wrote.
     fused = []
     deferred = []
+    alone = []                                  # sections the one launch does not take
 
     def plain(arr, slc, buf):
         if buf is None:
@@ -341,6 +386,7 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
             fused.append(row)
             deferred.append((arr, slc, buf))
         else:
+            alone.append(arr)
             plain(arr, slc, buf)
 
     for arr, slc, buf in saved:
@@ -356,8 +402,7 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
     # P3 writes these diagnostics afresh on each call. WRF clips the
     # microphysics tile (solve_em.F:3618-3639), so their specified strip
     # stays at its allocated zero. No previous value needs a snapshot.
-    for slot in ("p3_vmi", "p3_di", "p3_rhopo",
-                 "p3_vmi2", "p3_di2", "p3_rhopo2"):
+    for slot in _RING_P3_SLOTS:
         arr = state.existing_scratch(slot)
         if arr is not None:
             for slc in slices:
@@ -365,9 +410,12 @@ def _restore_spec_zone_ring(state: DomainState, slices, saved,
     if state.h_diabatic is not None:
         for slc in slices:
             put(state.h_diabatic, slc, None)
+    fused = tuple(fused)
     if not _launch_ring_rows(fused, direction=1, owner=state):
         for arr, slc, buf in deferred:
             plain(arr, slc, buf)
+    elif not alone:
+        settled.domain(state)[_RING_SETTLED, "restore"] = (_RING_STATE_FIELDS, slices, arrays, fused)
 
 
 @dataclass(frozen=True)
@@ -622,7 +670,8 @@ def launch_kessler(t, qv, qc, qr, rho, pii, z, dz8w, rainnc, rainncv,
         raise ValueError(f"nz={nz} exceeds the Kessler kernel's per-thread "
                          "column storage KESS_KMAX="
                          f"{KESSLER_VERTICAL_LEVEL_BOUNDS[1]}")
-    kern = get_kernel("kessler", "kessler_column")
+    deep = capacity_defines("KESS_KMAX", nz)
+    kern = get_kernel_int_defines("kessler", "kessler_column", deep) if deep else get_kernel("kessler", "kessler_column")
     blocks = (ny * nx + _TPB - 1) // _TPB
     whole_call = kessler_closed_fall()
     before = rainnc.copy() if whole_call else None
@@ -830,11 +879,17 @@ def _apply_thompson_default(
     # as WRF writes.
     micro_columns = state.scratch(surface_shape, "mp_thompson_micro_columns")
     moist_theta = bool(getattr(state, "use_theta_m", 0))
+    # The warm list borrows th before its next write and one word
+    # beyond the last layer of the interface slab. Keep the original
+    # warm kernel for tiny domains and invalid time steps.
+    warm_list = (fused_entry and ny * nx >= 1 and nz * ny * nx <= 2**31 - 256
+                 and np.isfinite(dt) and dt > 0)
     if fused_entry:
         thompson_f32.launch_moist_entry(
             state, th, pii, temperature, dz, frozen_reference_temperature,
             graupel_melt_marker, graupelncv, micro_columns,
-            graupel_number_shadow, interface_scratch)
+            graupel_number_shadow, interface_scratch,
+            snow_marker=snow_melt_marker if warm_list else None)
     else:
         if moist_theta:
             from gpuwm.core.theta_m_physics import save_vapour
@@ -864,59 +919,70 @@ def _apply_thompson_default(
         temperature, state.p, state.qv, table_owner, dt, qc=state.qc,
         graupel_number_shadow=graupel_number_shadow,
         snow_velocity_boost=snow_velocity_boost)
-    launch_warm_frozen_source_network_from_owner(
-        state.qc, state.qr, state.nr, state.qs, state.qg,
-        graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
-        temperature, state.p, state.qv,
-        table_owner, dt)
-    # WRF's rain velocity pass refreshes RHOF for every level only when the
-    # post-source column contains rain.  RAINNCV is not populated until the
-    # later ice fallout launch, so it safely carries this held column mask.
-    # SR is refreshed only after all fallout, so its 2-D buffer safely carries
-    # the graupel fallout's zero/one column guard until the graupel launch
-    # consumes it.  Both masks come from one launch.
-    launch_adapter_masks(
-        state.qr, state.qg, frozen_reference_temperature, rainncv, sr)
-    # The adjustment writes WRF's L_qc(k) into ``cloud_presence``: set from
-    # the post-source cloud (:3215-3223) and cleared where the adjustment
-    # leaves rc(k) at R1 (:3485), never set by it.  The buffer is the rain
-    # evaporation's density output, which that kernel writes at every
-    # element before anything reads it; the column mask below is the
-    # presence's only reader.
-    cloud_presence = rain_reference_density
-    launch_cloud_saturation_adjust(
-        temperature, state.p, state.qv, state.qc,
-        reference_density=frozen_reference_density,
-        reference_temperature=frozen_reference_temperature,
-        # Full theta was saved before the source call. This scratch is not
-        # read again until the final temperature-to-theta conversion.
-        condensation_marker=th,
-        cloud_presence=cloud_presence)
-    # :3645 ``if (ANY(L_qc .eqv. .true.))`` reads L_qc as the sources set it
-    # and the adjustment cleared it.  A column whose only cloud condensed
-    # this step keeps that cloud where it formed, and a column whose cloud
-    # the adjustment emptied does not sediment; the post-source mask the
-    # adapter took before did both, which moved cloud water that WRF v4.6.1
-    # leaves in place on saved real-data columns
-    # (tools/thompson_real_column_parity --mp 8).  SNOWNCV is overwritten by
-    # ice fallout before it becomes a public current-call diagnostic.
-    launch_hydrometeor_column_mask(cloud_presence, snowncv)
-    # The rain evaporation writes WRF's L_qr (:3236, zero where it failed)
-    # and the :3568 rewrite (negative) into the rain fallout's density, which
-    # the rain and snow fallout read below as mp=28's do: the mixing-ratio
-    # stand-in for L_qr they read before fired where WRF's rr(k) sits at or
-    # below R1 and missed levels whose rain the evaporation had just taken.
-    launch_rain_evaporation(
-        state.qr, state.nr, temperature, state.p, state.qv, dt,
-        reference_density=rain_reference_density,
-        graupel_melt_marker=graupel_melt_marker,
-        source_density=frozen_reference_density, condensation_marker=th,
-        density_carries_rain_presence=True)
-    # Closed: what falls works on the layers' own mass, so the ground gets
-    # exactly what they lose; WRF's form keeps the newest density.
-    fall_pressure = state.p if not closed_fall else launch_fall_air(
-        temperature, state.qv, interface_scratch, frozen_reference_density,
-        rain_reference_density)
+    if warm_list:
+        thompson_f32.launch_warm_list(
+            state, graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
+            temperature, table_owner, dt, th, interface_scratch)
+    else:
+        launch_warm_frozen_source_network_from_owner(
+            state.qc, state.qr, state.nr, state.qs, state.qg,
+            graupel_number_shadow, graupel_melt_marker, snow_melt_marker,
+            temperature, state.p, state.qv,
+            table_owner, dt)
+    if warm_list:
+        fall_pressure = thompson_f32.launch_adjust_and_fall(
+            state, temperature, frozen_reference_temperature, frozen_reference_density,
+            rain_reference_density, interface_scratch, graupel_melt_marker,
+            rainncv, sr, snowncv, dt)
+    else:
+        # WRF's rain velocity pass refreshes RHOF for every level only when the
+        # post-source column contains rain.  RAINNCV is not populated until the
+        # later ice fallout launch, so it safely carries this held column mask.
+        # SR is refreshed only after all fallout, so its 2-D buffer safely carries
+        # the graupel fallout's zero/one column guard until the graupel launch
+        # consumes it.  Both masks come from one launch.
+        launch_adapter_masks(
+            state.qr, state.qg, frozen_reference_temperature, rainncv, sr)
+        # The adjustment writes WRF's L_qc(k) into ``cloud_presence``: set from
+        # the post-source cloud (:3215-3223) and cleared where the adjustment
+        # leaves rc(k) at R1 (:3485), never set by it.  The buffer is the rain
+        # evaporation's density output, which that kernel writes at every
+        # element before anything reads it; the column mask below is the
+        # presence's only reader.
+        cloud_presence = rain_reference_density
+        launch_cloud_saturation_adjust(
+            temperature, state.p, state.qv, state.qc,
+            reference_density=frozen_reference_density,
+            reference_temperature=frozen_reference_temperature,
+            # Full theta was saved before the source call. This scratch is not
+            # read again until the final temperature-to-theta conversion.
+            condensation_marker=th,
+            cloud_presence=cloud_presence)
+        # :3645 ``if (ANY(L_qc .eqv. .true.))`` reads L_qc as the sources set it
+        # and the adjustment cleared it.  A column whose only cloud condensed
+        # this step keeps that cloud where it formed, and a column whose cloud
+        # the adjustment emptied does not sediment; the post-source mask the
+        # adapter took before did both, which moved cloud water that WRF v4.6.1
+        # leaves in place on saved real-data columns
+        # (tools/thompson_real_column_parity --mp 8).  SNOWNCV is overwritten by
+        # ice fallout before it becomes a public current-call diagnostic.
+        launch_hydrometeor_column_mask(cloud_presence, snowncv)
+        # The rain evaporation writes WRF's L_qr (:3236, zero where it failed)
+        # and the :3568 rewrite (negative) into the rain fallout's density, which
+        # the rain and snow fallout read below as mp=28's do: the mixing-ratio
+        # stand-in for L_qr they read before fired where WRF's rr(k) sits at or
+        # below R1 and missed levels whose rain the evaporation had just taken.
+        launch_rain_evaporation(
+            state.qr, state.nr, temperature, state.p, state.qv, dt,
+            reference_density=rain_reference_density,
+            graupel_melt_marker=graupel_melt_marker,
+            source_density=frozen_reference_density, condensation_marker=th,
+            density_carries_rain_presence=True)
+        # Closed: what falls works on the layers' own mass, so the ground gets
+        # exactly what they lose; WRF's form keeps the newest density.
+        fall_pressure = state.p if not closed_fall else launch_fall_air(
+            temperature, state.qv, interface_scratch, frozen_reference_density,
+            rain_reference_density)
     # WRF solve_em passes the physical, full-level grid%w_2 field unchanged
     # through microphysics_driver; Thompson copies w(i,k,j) directly into
     # w1d(k).  gpuwm's matching kts:kte view is the lower full-level slice,
@@ -1135,15 +1201,12 @@ _COLUMN_WORDS: dict = {}
 def _column_words(row: ColumnSchemeRow, which: str):
     """A row's init or radar words, uploaded once per device."""
     key = (row.mp_physics, which, cp.cuda.runtime.getDevice())
-    words = _COLUMN_WORDS.get(key)
-    if words is None:
+
+    def upload():
         if which == "init":
-            words = cp.asarray(row.init_words())
-        else:
-            f32, f64 = row.radar_words()
-            words = (cp.asarray(f32), cp.asarray(f64))
-        _COLUMN_WORDS[key] = words
-    return words
+            return cp.asarray(row.init_words())
+        return tuple(cp.asarray(words) for words in row.radar_words())
+    return cached_ready(cp, _COLUMN_WORDS, key, upload)
 
 
 def column_scheme_kernel(row: ColumnSchemeRow, func: str, nz: int,
@@ -1202,13 +1265,13 @@ def launch_column_scheme(row: ColumnSchemeRow, theta, species, den, p, pii,
         "p": p, "pii": pii, "dz": dz, "effc": effc, "effi": effi,
         "effs": effs}, shape)
     _check_column_fields(row.label, dict(zip(row.surface, surface)), (ny, nx))
-    ncol = ny * nx
+    from gpuwm.core import column_lanes
     kernel = column_scheme_kernel(row, row.column_entry, nz,
                                   conservative_surface)
-    kernel(((ncol + _TPB - 1) // _TPB,), (_TPB,),
+    column_lanes.launch(kernel, row.unit, nz, ny * nx,
            (theta, *species, den, p, pii, dz, *surface, effc, effi, effs,
             _column_words(row, "init"), DTYPE(dt),
-            np.int32(nz), np.int32(ny), np.int32(nx)))
+            np.int32(nz), np.int32(ny), np.int32(nx)), block=_TPB)
 
 
 def launch_column_refl(row: ColumnSchemeRow, refl_species, t, p, refl) -> None:
@@ -1219,11 +1282,11 @@ def launch_column_refl(row: ColumnSchemeRow, refl_species, t, p, refl) -> None:
         **dict(zip(row.refl_species, refl_species)), "t": t, "p": p,
         "refl": refl}, shape)
     f32, f64 = _column_words(row, "radar")
-    ncol = ny * nx
+    from gpuwm.core import column_lanes
     kernel = column_scheme_kernel(row, row.refl_entry, nz)
-    kernel(((ncol + _TPB - 1) // _TPB,), (_TPB,),
+    column_lanes.launch(kernel, row.unit, nz, ny * nx,
            (*refl_species, t, p, f32, f64, refl,
-            np.int32(nz), np.int32(ny), np.int32(nx)))
+            np.int32(nz), np.int32(ny), np.int32(nx)), block=_TPB)
 
 
 def _apply_column_scheme(state: DomainState, cfg: RunConfig, dt: float,
@@ -1688,6 +1751,11 @@ def _scheme_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
         # a restored checkpoint already carries them.
         from gpuwm.core.etanew import initialize_state
         return initialize_state(state, cfg)
+    if cfg.mp_physics == 30:
+        # sbm_diagnostics = 1: the radar rows of the first frame; nothing otherwise.
+        from gpuwm.core.fast_sbm_radar import prepare
+        prepare(state, cfg)
+        return {}
     named = _named_scheme(cfg.mp_physics)
     if named is not None and named.aerosol_species:
         # A named aerosol-aware scheme takes the same once-per-domain
@@ -1712,6 +1780,30 @@ def _scheme_init(state: DomainState, cfg: RunConfig) -> dict[str, object]:
             from gpuwm.core.thompson_aerosol_state import stash_hail_size
             stash_hail_size(state)
     return receipt
+
+
+#: The water classes :func:`clear_halo_cloud` empties, with their numbers.
+_HALO_CLOUD = ("qc", "qr", "qi", "qs", "qg", "qh", "nc", "nr", "ni", "ns", "ng", "nh",
+               "qndrop", "qnr", "qni", "qns", "qng", "qnh")
+
+
+def clear_halo_cloud(state: DomainState, box) -> None:
+    """Empty the cloud of a tile window's border just before the scheme runs.
+
+    The scheme is the last thing of a step and works column by column.  The
+    next step takes the border from the store, so what the scheme makes of it
+    is never read, but it took as long as the inside did.  Clear columns leave
+    every scheme early.  ``box``: the rows and columns ``(j0, j1, i0, i1)`` of
+    the window that go back to the store.
+    """
+    j0, j1, i0, i1 = box
+    for name in _HALO_CLOUD:
+        a = getattr(state, name, None)
+        if a is None:
+            continue
+        for strip in (a[:, :j0], a[:, j1:], a[:, j0:j1, :i0], a[:, j0:j1, i1:]):
+            if strip.size:
+                strip.fill(0)
 
 
 @_ad_seam('microphysics.apply')
@@ -1758,6 +1850,9 @@ def apply(state: DomainState, cfg: RunConfig, dt: float, *,
     parm/conus/hrrr_wrfpre.nl:108-109), which WRF applies to the
     microphysics increment before the radar select (:5968-5969).
     """
+    box = getattr(state, "_halo_box", None)
+    if box is not None:
+        clear_halo_cloud(state, box)
     if cfg.sf_surf_irr_scheme == 3:
         if state.physics is None:
             raise ValueError('sprinkler irrigation requires its static-field physics driver')
@@ -1944,6 +2039,13 @@ def _transported_ice_number_kernel():
     return kernel
 
 
+@cuda_cache(ready=True)
+def _ice_number_table():
+    """``make_IceNumber``'s table over temperature, on the card that asks."""
+    from gpuwm.core.thompson_entry import ICE_RETAB
+    return cp.asarray(ICE_RETAB, dtype=cp.float32)
+
+
 def renumber_transported_ice(state: DomainState, cfg: RunConfig) -> bool:
     """Give cloud ice whose number the transport cut to zero the number of its mass and temperature.
 
@@ -1979,12 +2081,8 @@ def renumber_transported_ice(state: DomainState, cfg: RunConfig) -> bool:
     from gpuwm.ingest.handover_numbers import closure_active
     if not default_fix_holds() or not closure_active(cfg):
         return False
-    table = _MP_ZERO_OUT_KERNELS.get("ice_retab")
-    if table is None:
-        from gpuwm.core.thompson_entry import ICE_RETAB
-        table = _MP_ZERO_OUT_KERNELS["ice_retab"] = cp.asarray(ICE_RETAB, dtype=cp.float32)
     thb = state.thb if state.thb.ndim == 3 else state.thb[:, None, None]
-    _transported_ice_number_kernel()(state.qi, ni, state.p, state.thp, thb, state.qv, table,
+    _transported_ice_number_kernel()(state.qi, ni, state.p, state.thp, thb, state.qv, _ice_number_table(),
                                      bool(getattr(state, "use_theta_m", 0)), DTYPE(c.RVOVRD), DTYPE(c.P0),
                                      DTYPE(c.RCP), DTYPE(c.RD), ni)
     return True

@@ -318,7 +318,8 @@ def emit_smoothing(text: str, settings) -> str:
 
 
 def refuse_moving_reach(domain_tables, experiment, *, source) -> None:
-    """Refuse a smoother that reaches past the halo on a moving domain.
+    """Refuse a smoother that reaches past the halo on a moving domain of a
+    ``[case_data]`` run.
 
     WPS leaves the extended array's outer ring untouched, so once a
     setting's :attr:`TerrainSmoothing.reach` passes the ``STATIC_HALO``
@@ -328,6 +329,11 @@ def refuse_moving_reach(domain_tables, experiment, *, source) -> None:
     moved domain rebuilds its statics per footprint, and
     :func:`gpuwm.ingest.relocation_init.overlap_statics_mismatches`
     refuses the first move whose shared ground differs.
+
+    A run from a prepared tree (``gpuwm go``) takes every footprint of a
+    moving domain from its statics corridor (:mod:`gpuwm.static.corridor`),
+    smoothed once over everything the domain can reach, so any setting
+    stands there and only the two ``[case_data]`` loaders ask this.
     """
     from gpuwm.static.corridor import relocating_subtree_grid_ids
 
@@ -347,9 +353,10 @@ def refuse_moving_reach(domain_tables, experiment, *, source) -> None:
                 "halo the static build smooths over: the edge rows then "
                 "depend on where the footprint sits, the rebuilt terrain "
                 "differs from the outgoing footprint's on shared ground, and "
-                "the first relocation is refused. On a moving domain use "
-                "none, 1-2-1 with at most 3 passes, or smth-desmth(_special) "
-                "with 1 pass.")
+                "the first relocation is refused. On a moving domain of a "
+                "[case_data] run use none, 1-2-1 with at most 3 passes, or "
+                "smth-desmth(_special) with 1 pass; a run that gpuwm go "
+                "prepares takes any setting.")
 
 
 def resolve_domain_smoothing(raw, config, *, source):

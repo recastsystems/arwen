@@ -7,6 +7,9 @@ should check.
 """
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+
 
 def test_optics_cadence_is_wrf_photstep_on_the_radiation_interval():
     """do_photstep (chem_driver.F:349-365) with stepphot =
@@ -33,6 +36,32 @@ def test_chem_step_is_wrf_stepchem_with_fortran_nint():
     assert dict((k, d) for k, (run, d) in got if run) == {1: 30.0, 3: 60.0, 6: 90.0}
     cfg = SimpleNamespace(chemdt=0.0, dt=30.0)
     assert all(chem_step_dt(cfg, k, 30.0) == (True, 30.0) for k in range(1, 4))
+
+
+@pytest.mark.parametrize("chemdt", [2.0, 10.0, 60.0])
+def test_chemistry_keeps_its_interval_on_an_adaptive_step(monkeypatch, chemdt):
+    """chem_driver.F:397-402: due on the step that reaches a multiple of chemdt, whatever the steps were.  Counted in
+    steps of the moment, chemistry every 2 minutes paused for 9 and hourly chemistry for 2 hours."""
+    from gpuwm.core import chem_ageing
+
+    calls, clock = [], SimpleNamespace(seconds=0.0)
+    monkeypatch.setattr(chem_ageing, "launch_ageing",
+                        lambda fields, params, dtstepc, workspace=None: calls.append((clock.end, dtstepc)))
+    ctx = SimpleNamespace(state=SimpleNamespace(chem=SimpleNamespace(gocart_ageing_cache=((None,), None, ()))),
+                          field=lambda row: None)
+    steps, period = [60.0, 63.0, 66.15, 72.0, 45.5, 58.35, 19.25, 71.75], 60.0 * chemdt
+    while clock.seconds < 21600.0:
+        dt = min(steps[len(calls) % 3 + int(clock.seconds) % 6], 3600.0 - clock.seconds % 3600.0)  # lands on the hours
+        ctx.cfg = SimpleNamespace(chemdt=chemdt, dt=dt, use_adaptive_time_step=True)
+        ctx.state.elapsed_seconds = float(np.float32(clock.seconds))
+        clock.end = clock.seconds + dt
+        chem_ageing.step(ctx, dt, int(np.floor(clock.seconds / dt + 0.5)) + 1)
+        clock.seconds = clock.end
+    ends = [end for end, _ in calls]
+    assert ends[0] == 60.0 and len(ends) == 1 + 21600 / period
+    assert all(n * period <= end + 0.02 and end < n * period + 72.0 for n, end in enumerate(ends[1:], start=1))
+    assert sum(dtstepc for _, dtstepc in calls) == pytest.approx(21600.0, abs=15.0)
+    assert all(dtstepc == period for _, dtstepc in calls[2:])
 
 
 def test_ageing_refuses_a_target_row_that_does_not_name_it():

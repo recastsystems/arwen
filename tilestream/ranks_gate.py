@@ -36,12 +36,12 @@ def config(nx=128, ny=104, nz=20, rung="lean"):
     return replace(multigpu.forced_config(nx, ny, nz), **values)
 
 
-def fixture(cfg, *, wind=0.0, prepare=None):
+def fixture(cfg, *, wind=0.0, prepare=None, start_time=None):
     import cupy as cp
     from gpuwm.ingest.lateral_bc import build_state_lateral_boundaries, attach_lateral_boundaries
     geo = harness.make_geography(cfg, terrain=True, periodic_faces=False)
-    state, _ = harness.make_physics_state(cfg, 4242, geography=geo)
-    other, _ = harness.make_physics_state(cfg, 4243, geography=geo)
+    state, _ = harness.make_physics_state(cfg, 4242, geography=geo, start_time=start_time)
+    other, _ = harness.make_physics_state(cfg, 4243, geography=geo, start_time=start_time)
     if prepare is not None and hasattr(prepare, "boundary"):
         prepare.boundary(state, other, cfg)
     if wind:
@@ -116,7 +116,8 @@ def make_ranked(bundle, cfg, decision, options, clock, mode, *, short=False):
 
 def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
               control=None, timing=False, wind=None, change_live=True,
-              prepare=None, restart_path=None, ledger_tolerance=None, shares=None):
+              prepare=None, restart_path=None, ledger_tolerance=None, shares=None,
+              start_time=None):
     import cupy as cp
     from gpuwm.core import dycore
     from gpuwm.state_digest import canonical_state_digest, canonical_store_digest
@@ -127,7 +128,8 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
     # Build the resident reference and prepared template on the first
     # requested card, so a gate confined to another card never uses card 0.
     cp.cuda.Device(cards[0]).use()
-    state, bundle = fixture(cfg, wind=(25.0 if control is not None else 0.0) if wind is None else wind, prepare=prepare)
+    state, bundle = fixture(cfg, wind=(25.0 if control is not None else 0.0) if wind is None else wind, prepare=prepare,
+                            start_time=start_time)
     from gpuwm.ingest.lateral_bc import bind_lateral_boundary_clock
     resident_clock = _clock(cfg)
     ranked_clock = _clock(cfg)
@@ -162,6 +164,11 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
     elif control == "mup":
         run.exchange_names.remove("state/mup")
         run._build_channels()
+    elif control == "window_shadow":
+        # cloud_shadow_3d on each rank's own window alone: the split before
+        # the ranks met (tilestream.cloud_shadow_gather).
+        for side in run._cloud_shadow.ranks:
+            side.owns = lambda shadow: False
     restore_kernels = None
     seam_hits = None
     if control == "wrong_card":
@@ -219,7 +226,8 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
         cp.cuda.runtime.deviceSynchronize()
         got = run.store
         ref = {k: cp.asnumpy(a) for k, a in streaming.streamed_store_inventory()(state).items()}
-        differing = [key for key in ref if ref[key].tobytes() != got[key].tobytes()]
+        differing = sorted(key for key in ref.keys() | set(got) if key not in ref or key not in got
+                           or ref[key].tobytes() != got[key].tobytes())      # a name of one side only counts
         ledger_errors = {}
         ledger_atol = 1e-12
         state_differing = list(differing)
@@ -240,8 +248,9 @@ def integrate(cfg, grid=(1, 2), mode="sequential", nsteps=12, devices=None,
             from gpuwm.io.wrfout import _device_state_frame
             native = _device_state_frame(state)
             joined = streamed.history_fields().materialize()
-            history_differing = [key for key in native
-                if cp.asnumpy(native[key]).tobytes() != np.asarray(joined[key]).tobytes()]
+            history_differing = sorted(key for key in native.keys() | joined.keys()
+                if key not in native or key not in joined
+                or cp.asnumpy(native[key]).tobytes() != np.asarray(joined[key]).tobytes())
             if history_differing:
                 raise AssertionError(f"ranked history differs: {history_differing}")
         scalars = physics.carrier_scalars(state)

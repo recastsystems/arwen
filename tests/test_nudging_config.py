@@ -96,6 +96,27 @@ def test_every_door_refuses_overshooting_coefficients_at_load(tmp_path):
 ''')
 
 
+@pytest.mark.parametrize('width', [5, 10])
+def test_a_table_without_boundary_cells_protects_the_lateral_zone(width):
+    """``mode = "spectral"`` alone stopped at the forecast's start, after its download and preparation."""
+    from pathlib import Path
+    from gpuwm.domain_wizard import experiment_from_text
+    text = (Path(__file__).parents[1]/'examples/nudging/regional.toml').read_text()
+    text = text.replace('spec_bdy_width = 5', f'spec_bdy_width = {width}').replace('relax_zone = 4\n', '')
+    bare = text.replace('boundary_cells = 5\n', '')
+    exp = experiment_from_text(bare, source='bare')
+    controls, run = exp.nudging.for_domain(1), exp.root.run
+    assert controls.boundary_cells == run.spec_zone + run.relax_zone == width
+    # A width that cannot run, and one that leaves nothing to nudge, are named before any download.
+    with pytest.raises(ValueError, match=f'boundary_cells = 3 must protect .* = {width} cells'):
+        experiment_from_text(text.replace('boundary_cells = 5', 'boundary_cells = 3'), source='narrow')
+    with pytest.raises(ValueError, match='consumes the entire grid'):
+        experiment_from_text(text.replace('boundary_cells = 5', 'boundary_cells = 70'), source='wide')
+    # WRF's own convention keeps WRF's one cell.
+    grid = experiment_from_text(bare.replace('[nudging]', '[nudging]\nmode = "grid"'), source='grid')
+    assert grid.nudging.for_domain(1).boundary_cells == 1
+
+
 def test_off_does_not_read_fields_or_import_cuda():
     from gpuwm.spectral_nudging import build_nudger
     assert build_nudger(NudgingConfig(), None) is None
@@ -285,6 +306,37 @@ def test_dry_run_of_a_source_prepared_launch_fetches_and_writes_nothing(
     assert args.prepared_root is None
 
 
+@pytest.mark.parametrize('stamp, where', [('on', 'out/preparation'), ('off', 'out-inputs/preparation')])
+def test_an_unstamped_forecast_finds_its_folder_empty(stamp, where, monkeypatch, tmp_path):
+    # Breakage: with --run-stamp off the preparation stood in the forecast's own folder, which then refused it.
+    from types import SimpleNamespace
+    from gpuwm import era5_preparation, go_cli
+    from gpuwm.runplan import _validate_prepared_output
+    from gpuwm.spectral_nudging.cli import source_preparation
+    monkeypatch.setattr(go_cli, 'geography_refusal', lambda *_a, **_k: None)
+    folders = []
+
+    def prepare(plan, *, run_dir, **_more):
+        folders.extend((run_dir, plan.run_options['data_dir']))
+        return dict(prepared_root=run_dir / 'prepared', experiment_config=tmp_path / 'case.toml')
+
+    def launch(args, *, config, payload):
+        return args.prepared_root
+
+    config, payload = _ranked_era5_config(tmp_path)
+    monkeypatch.setattr(era5_preparation, 'prepare', prepare)
+    monkeypatch.setattr(go_cli, '_registered_launch', launch)
+    args = SimpleNamespace(dry_run=False, outdir=tmp_path / 'out', geog_root=tmp_path, data_dir=None, nudging=None,
+                           prepare_only=False, prepared_root=None, restart=None, run_stamp=stamp, devices=None)
+    (tmp_path / 'case.toml').write_bytes(config.read_bytes())
+    prepared = source_preparation(args, config, payload)
+    assert str(prepared).startswith(str(tmp_path / where)) and str(folders[1]).startswith(str(tmp_path / where.split('/')[0]))
+    if stamp == 'off':
+        assert not (tmp_path / 'out').exists()
+        _validate_prepared_output(SimpleNamespace(run_options={'prepared_root': prepared}, run_dir=tmp_path / 'out',
+                                                  config_path=args.config), require_empty=True)
+
+
 def test_dry_run_of_a_source_prepared_launch_keeps_the_memory_refusal(
         monkeypatch, tmp_path):
     """A split the card cannot hold is refused by the dry run, as go's own is."""
@@ -343,3 +395,77 @@ def test_an_unknown_nudging_key_is_a_sentence_naming_it(row, named):
 def test_contradictory_wrf_spellings_refuse(row):
     with pytest.raises(ValueError):
         from_mapping(row)
+
+
+def test_go_fetches_the_whole_window_before_it_nudges(capsys):
+    """An as-posted preparation refuses nudging: said for a run, set for an ensemble's members."""
+    from types import SimpleNamespace
+    from gpuwm.spectral_nudging.cli import whole_window
+
+    def after(payload, **flags):
+        args=SimpleNamespace(**{'whole_cycle':False,'prepared_root':None,'restart':None,**flags})
+        whole_window(args,payload,members=True)
+        return args.whole_cycle
+    domains=[{'grid_id':1},{'grid_id':2}]
+    for source in ('gfs','hrrr','rap'):
+        assert after({'fetch':{'source':source},'nudging':{'mode':'spectral'},'domain':domains}), source
+    assert '--whole-cycle' in capsys.readouterr().out
+    assert after({'fetch':{'source':'gfs'},'domain':domains,
+        'nudging':{'enabled':False,'domain':{'2':{'enabled':True,'mode':'grid'}}}})
+    # Nothing to nudge, nothing posted lead by lead, or already said.
+    assert not after({'fetch':{'source':'gfs'},'domain':domains})
+    assert not after({'fetch':{'source':'gfs'},'nudging':{'enabled':False},'domain':domains})
+    assert not after({'fetch':{'source':'era5'},'nudging':{'mode':'spectral'},'domain':domains})
+    assert not after({'fetch':{'source':'gfs','as_posted':False},'nudging':{'mode':'spectral'},'domain':domains})
+
+
+@pytest.mark.parametrize('source',['gfs','rap'])
+def test_go_plans_a_nudged_run_with_the_whole_window(monkeypatch,tmp_path,capsys,source):
+    """The chain holds the preparation back; the fetch keeps taking leads as they post.
+
+    With --whole-cycle set here a nudged run on a cycle still posting was
+    refused, and --late-after-minutes and --when-late were dropped."""
+    from gpuwm import go_cli
+    config=tmp_path/'nudged.toml'
+    config.write_text('[fetch]\nsource="%s"\ncycle="2026-12-01T00"\nhours=6\n'
+                      '[nudging]\nmode="spectral"\n[[domain]]\ngrid_id=1\n'%source)
+    seen=[]
+    def launched(args,**_kwargs):
+        seen.append(args.whole_cycle)
+        return 0
+    monkeypatch.setattr(go_cli,'_go_prepared_main',launched)
+    monkeypatch.setattr(go_cli,'_registered_launch',launched)
+    monkeypatch.setattr(go_cli,'_continue_late_source',lambda *_:None)
+    monkeypatch.setattr(go_cli,'_resume_prepare_only',lambda *_:None)
+    from gpuwm.cli import build_parser
+    args=build_parser().parse_args(['go',str(config)])
+    assert go_cli.go_main(args)==0
+    assert seen==[False]
+    assert capsys.readouterr().out.count('the whole window is fetched before the preparation')==1
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_a_nudged_grid_split_over_machines_is_refused_before_the_download(
+        monkeypatch, tmp_path, dry_run):
+    """The dry run admitted it, and the forecast stopped before its first step, after the whole download."""
+    from types import SimpleNamespace
+    from gpuwm import era5_preparation, go_cli
+    from gpuwm.spectral_nudging.cli import source_preparation
+    from gpuwm.toml_document import emit_experiment_toml
+
+    def no_preparation(*_args, **_kwargs):
+        raise AssertionError('the source was fetched and prepared')
+
+    monkeypatch.setattr(era5_preparation, 'prepare', no_preparation)
+    monkeypatch.setattr(go_cli, 'geography_refusal', lambda *_a, **_k: None)
+    monkeypatch.setattr(go_cli, 'memory_gate', lambda plan, **_k: {'verdict': '', 'refuse': False})
+    config, payload = _ranked_era5_config(tmp_path)
+    payload['nudging'] = {'mode': 'spectral'}
+    payload['devices'] = {'count': 2, 'hosts': 'a:0,b:0'}
+    config.write_text(emit_experiment_toml(payload))
+    args = SimpleNamespace(dry_run=dry_run, outdir=tmp_path / 'out', geog_root=tmp_path,
+                           data_dir=None, nudging=None, prepare_only=False,
+                           prepared_root=None, restart=None, render_products='none',
+                           no_memory_gate=False, devices=None)
+    with pytest.raises(go_cli.GoRefusal, match='over several machines, and nudging keeps the analyses'):
+        source_preparation(args, config, payload)

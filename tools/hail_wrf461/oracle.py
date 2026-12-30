@@ -1,7 +1,7 @@
 """Build the independent public-domain Fortran routine as a binary oracle.
 No forecast code calls this program. Input is ncol,nz, then for each column
 11 float32 profiles (T,z,p,rho,qv,qi,qc,qr,qs,qg,w), ht and wdur.
---form picks the generation (translate.FORMS): wrf_461 (default) or
+--form picks the generation (translate.FORMS): wrf_461 (default), wrf_481 or
 wrf_39_noaa, the operational HRRR v4.1.21 branch's copy.
 """
 from pathlib import Path
@@ -13,7 +13,7 @@ p.add_argument("--form",default="wrf_461");a=p.parse_args()
 spec=importlib.util.spec_from_file_location("hail_translate",Path(__file__).parent/"translate.py")
 translate=importlib.util.module_from_spec(spec);sys.modules[spec.name]=translate;spec.loader.exec_module(translate)
 form=translate.FORMS[a.form];first,last=form["lines"]
-src=form["source"].read_text().splitlines()
+src=translate.upstream(a.form).splitlines()
 body="\n".join(src[first-1:last])
 body=body.replace("      TFZL = tk_embryo","      sec=0.\n      D=0.\n      TFZL = tk_embryo")
 body=body.replace("      CALL INTERPP(PA, WFZLP, TCA, tk_embryo, IFOUT, nz)",

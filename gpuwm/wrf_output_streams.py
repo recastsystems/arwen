@@ -139,11 +139,13 @@ def _window_notes(warn, stem, ids, opens, asked, stream) -> None:
 
 def translate_streams(entries: dict[str, list], *, max_dom: int,
                       history_interval_s, directory: Path,
-                      changing_cadence=()) -> OutputStreams:
+                      changing_cadence=(), written_anyway=()) -> OutputStreams:
     """Read the stream keys of ``&time_control`` (raw, one list per key).
 
     ``changing_cadence`` holds the domains (0-based) whose history interval
     changes during the run; the quick-look stream needs one interval.
+    ``written_anyway`` holds the streams a diagnostics package writes: only
+    what a field file adds to them is read here.
     """
     result = OutputStreams([[] for _ in range(max_dom)])
     warn = result.warnings.append
@@ -237,7 +239,8 @@ def translate_streams(entries: dict[str, list], *, max_dom: int,
                     unknown.setdefault(name, []).append(n)
             wanted = [_SPELLING[name] for name in wanted if name in _SPELLING]
             if not wanted:
-                silent.setdefault((stream, "nothing"), []).append(n)
+                if stream not in written_anyway:
+                    silent.setdefault((stream, "nothing"), []).append(n)
             elif full and seconds % full == 0:
                 # Every stream time is a history time, and a history file
                 # holds every variable the field file has not taken out.
@@ -309,7 +312,8 @@ def translate_streams(entries: dict[str, list], *, max_dom: int,
                  "in the [[domain]] table.")
         else:
             seconds = asked[ids[0]][stream]
-            warn(f"{stem} is not written on {where}: its interval of {seconds} s "
+            what = f"the field list of {stem}" if stream in written_anyway else stem
+            warn(f"{what} is not written on {where}: its interval of {seconds} s "
                  "does not divide the history interval of "
                  f"{Fraction(str(history_interval_s[ids[0]]))} s, or that interval "
                  "changes during the run.  Its fields are in the wrfout files at "

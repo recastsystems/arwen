@@ -24,7 +24,7 @@ def augment_sfire_smoke_cache(source, target, domain_config):
     from gpuwm.core.chem_state import LEDGER_TOTALS, ledger_attr, process_attr
     from gpuwm.ingest.prepared_cache import (
         PREPARED_CACHE_SCHEMA, PreparedCacheReader, PreparedCacheMismatchError,
-        _BundleWriter, _canonical, _json_copy, _prepared_cache_staging_path,
+        GIVEN_AS_READ_IDENTITY_FIELDS, _BundleWriter, _canonical, _json_copy, _prepared_cache_staging_path,
         compare_prepared_domain_config, prepared_domain_config_identity,
     )
     source, target = Path(source).resolve(), Path(target).resolve()
@@ -69,7 +69,9 @@ def augment_sfire_smoke_cache(source, target, domain_config):
                                          + ", ".join(differences))
     reader.verify_all()
     identity = _json_copy(original["identity"])
-    identity["domain_config"] = document
+    # What the predecessor lacks and a reader gives it, its copy lacks too.
+    identity["domain_config"] = {name: value for name, value in document.items()
+                                 if name not in GIVEN_AS_READ_IDENTITY_FIELDS or name in prior_domain}
     identity["domain_config"]["chem_table_identity"] = _json_copy(table.identity)
     # Only serialize what the common ChemState allocation class persists.
     zeros = {row.state_attr: ((cfg.nz, cfg.ny, cfg.nx), "float32")}

@@ -52,7 +52,8 @@ class FuelTable:
 
     @classmethod
     def from_namelist(cls, path):
-        return cls.from_namelist_text(Path(path).read_text(encoding="utf-8"))
+        from gpuwm.fortran_namelist import read_namelist_text
+        return cls.from_namelist_text(read_namelist_text(path))
 
     @classmethod
     def from_namelist_text(cls, text):
@@ -156,7 +157,7 @@ def module_source(kernel_dir=None):
 @lru_cache(maxsize=None)
 def _module(device):
     import cupy as cp
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
     source = module_source()

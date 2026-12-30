@@ -16,6 +16,7 @@ class Endpoint:
     # The nest accumulation archive rides the domain-level state (2.9.7):
     # no store template here, so the attached node's own state.
     _nest_archive_state = StreamedDomain._nest_archive_state
+    hold_theta_for_nests = StreamedDomain.hold_theta_for_nests
     _template = None
 
     def publish(self, names):
@@ -35,7 +36,9 @@ def attach(node, *, clear=False):
     endpoint.scalars = physics_inventory.carrier_scalars(node.state)
     endpoint.host_store = False
     endpoint.reseeds = []
-    endpoint._run = SimpleNamespace(reseed_clock=lambda x: endpoint.reseeds.append(dict(x)))
+    endpoint._run = SimpleNamespace(reseed_clock=lambda x: endpoint.reseeds.append(dict(x)),
+                                    store=endpoint.store, ranked=False)
+    endpoint.tiled_run = endpoint._run      # a carried-on run asks its store for the ground it starts with
     node.state._streamed_domain = endpoint
     return endpoint
 

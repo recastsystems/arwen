@@ -64,6 +64,16 @@ def on_record(elapsed: float, times) -> float:
     return elapsed
 
 
+def write_clock(clock, values) -> None:
+    """The words of an operator's clock, in the order of the current stream.
+
+    A buffer of a domain in tiles takes its next window's clock while the graph of the last one may still wait to read
+    its own; a copy from the host would not stand in that queue.
+    """
+    for index, value in enumerate(values):
+        clock[index] = float(value)
+
+
 def largest_step(cfg) -> float:
     """The longest step the adaptive clock may take (max_time_step, or WRF's 8 s per km when unset)."""
     top = float(getattr(cfg, "max_time_step", -1) or -1)

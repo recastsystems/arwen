@@ -43,10 +43,12 @@ tests/test_km1_wrf461_oracle.py
 tests/test_km3_wrf461_column_oracle.py
 tests/test_lin_wrf461_parity.py
 tests/test_morrison_regime_oracle.py
+tests/test_mu_relax_wrf481.py
 tests/test_noaa_wrf39_fork_forms_oracle.py
 tests/test_noah_ua_parity.py
 tests/test_nssl1_wrf461_parity.py
 tests/test_nssl2_cd_carry_parity.py
+tests/test_ntu_wrf481.py
 tests/test_pd_vertical_source.py
 tests/test_phy_prep_strict_gpu.py
 tests/test_phy_prep_thermodynamics.py

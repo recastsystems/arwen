@@ -909,7 +909,8 @@ def test_the_run_loop_refuses_a_non_finite_cfl_and_not_only_a_non_finite_field()
     assert 'report["cfl"]' in monitored
     refusal = monitored[monitored.index('report["cfl"]'):]
     assert "math.isfinite" in refusal
-    assert "raise RuntimeError" in refusal
+    assert "raise _unstable(" in refusal
+    assert issubclass(runtime._UnstableCase, RuntimeError)
 
 
 def test_health_kernel_keeps_first_index_tie_and_nan_bits():

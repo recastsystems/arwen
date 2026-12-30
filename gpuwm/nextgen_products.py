@@ -20,11 +20,11 @@ def run_nextgen_products(request: Path, *, renderer: Path | None = None,
         raise RuntimeError("NextGen products require the rw_wrfbatch renderer")
     environment = renderer_env()
     probe = subprocess.run([str(binary), "--nextgen-products-abi"],
-                           env=environment, text=True, capture_output=True, timeout=15)
+                           env=environment, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=15)
     if probe.returncode or probe.stdout.strip() != NEXTGEN_PRODUCTS_ABI:
         raise RuntimeError("rw_wrfbatch needs a rebuild with this source tree's NextGen products ABI")
     result = subprocess.run([str(binary), "--nextgen-products", str(Path(request).resolve())],
-                            env=environment, text=True, capture_output=True, timeout=timeout)
+                            env=environment, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or "NextGen product renderer failed")
     if result.stderr:

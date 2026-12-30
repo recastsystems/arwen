@@ -85,6 +85,19 @@ def test_native_completion_preserves_bytes_and_avoids_final_payload_read(
             "path": str(path.resolve()), "bytes": path.stat().st_size,
             "sha256": expected}]
         assert sum(reads) == (path.stat().st_size if os.name == "nt" else 0)
+        # The commit event names that checksum and nobody reads the file for it.
+        from types import SimpleNamespace
+        from gpuwm.runplan import RunObserver
+        said = []
+        observer = RunObserver(SimpleNamespace(emit=lambda name, **row: said.append((name, row))))
+        reads.clear()
+        observer.output_committed(domain=1, valid_time="1974-04-03T12:00:00", path=path)
+        assert said[0][0] == "output_committed" and said[0][1]["sha256"] == expected and not reads
+        # A file that somebody has touched since is named without one, not with an old one.
+        os.link(path, tmp_path / "another-name")
+        said.clear()
+        observer.output_committed(domain=1, valid_time="1974-04-03T12:00:00", path=path)
+        assert "sha256" not in said[0][1] or os.name == "nt"
     finally:
         writer.close()
 

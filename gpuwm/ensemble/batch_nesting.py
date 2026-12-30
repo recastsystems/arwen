@@ -203,7 +203,7 @@ def member_edge_state_fields(cfg, fields, *, parent_diagnostics=False):
 
 def prepared_tree_edge_state_fields(domains):
     """Union each grid's actual child and parent edge dependencies."""
-    from gpuwm.core.preflight import nest_field_kinds
+    from gpuwm.core.nest_fields import edge_field_kinds
     by_id = {int(domain.grid_id): domain for domain in domains}
     result = {gid: set() for gid in by_id}
     for child in domains:
@@ -211,7 +211,7 @@ def prepared_tree_edge_state_fields(domains):
             continue
         gid, parent_id = int(child.grid_id), int(child.parent_id)
         parent = by_id[parent_id]
-        fields = tuple(nest_field_kinds(child.run))
+        fields = edge_field_kinds(child.run, parent.run)
         result[gid].update(member_edge_state_fields(child.run, fields))
         # The existing edge binder prepares parent EOS diagnostics even for
         # feedback off. Keep every pointer that binder validates and retains.

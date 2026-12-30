@@ -116,6 +116,12 @@ def test_public_emitted_config_bytes_match_independent_staging(
         assert all(domain.run.top_lid is False for domain in exp.domains)
         exp = replace(exp, domains=tuple(replace(
             domain, run=replace(domain.run, top_lid=True)) for domain in exp.domains))
+    # Declared default, 3.1.4: the pull of the column mass follows WRF 4.8.1;
+    # the baseline was captured under WRF 4.8.0's, which the document omits.
+    assert all(domain["run"]["mu_relax_version"] == "wrf_481"
+               for domain in experiment_config_document(exp)["domains"])
+    exp = replace(exp, domains=tuple(replace(
+        domain, run=replace(domain.run, mu_relax_version="wrf_480")) for domain in exp.domains))
     if inactive_nondefaults:
         exp = replace(exp, domains=tuple(replace(
             domain, run=replace(domain.run, chem_adv_opt=2, kemit=17,

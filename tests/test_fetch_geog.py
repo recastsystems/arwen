@@ -227,6 +227,20 @@ def test_the_wrf_selection_stages_what_an_hrrr_point_domain_reads():
         assert not {"bnu_soiltype_top", "bnu_soiltype_bot"} & set(selection)
 
 
+def test_the_wrf_selection_stages_what_the_default_suite_reads(tmp_path, capsys):
+    """Breakage it prevents: a computer prepared for offline work with `gpuwm fetch-geog --datasets wrf` lacks the lake
+    depth and terrain drag sets that every configuration `gpuwm domain` writes reads, and is stopped later."""
+    from gpuwm.cli import main
+    from gpuwm.geog_assets import geography_for_run
+    config = tmp_path / "f.toml"
+    assert main(["domain", "--card", "24gb", "--point", "41.5,-94", "--point-extent-km", "720", "--root-dx", "12",
+                 "--source", "gfs", "--cycle", "2024-05-21T18", "--hours", "3", "--out", str(config)]) == 0
+    capsys.readouterr()
+    wanted = set(geography_for_run(config)["datasets"])
+    assert {"lake_depth", "orogwd3_10m"} <= wanted
+    assert wanted <= set(parse_datasets("wrf")), wanted - set(parse_datasets("wrf"))
+
+
 def test_every_downloaded_pin_is_on_the_mirror_or_says_why_not():
     """A pinned archive either lists the mirror or carries the reason it is
     not republished there.
@@ -270,7 +284,9 @@ def test_lake_depth_is_explicitly_fetchable_without_changing_mandatory_wrf_data(
     assert archive.available_sources == geog_assets.GEOG_SOURCES
     assert not archive.in_mandatory_bundle
     assert parse_datasets("lake_depth") == ("lake_depth",)
-    assert "lake_depth" not in parse_datasets("wrf")
+    # Staged for regional forecasts, whose default suite runs the lake column; not demanded of a tree.
+    assert "lake_depth" in parse_datasets("wrf")
+    assert "lake_depth" not in geog_assets.datasets_required_by("wrf")
     assert archive_url(archive.filename, "ncar") == (
         "https://www2.mmm.ucar.edu/wrf/src/wps_files/lake_depth.tar.bz2")
 
@@ -511,7 +527,7 @@ def test_a_consumer_name_selects_that_doors_datasets():
     # a consumer name off the table's own scoping column, not a per-door
     # flag.  `--datasets wrf` is the WRF-only escape from the 13 GB.
     wrf = parse_datasets("wrf")
-    assert wrf == WRF_PINS
+    assert set(wrf) == {*WRF_PINS, "lake_depth", "orogwd3_10m"}
     assert wrf == geog_assets.datasets_staged_for(geog_assets.GEOG_CONSUMER_WRF)
     assert "soilgrids" in parse_datasets("wrf")
     assert "soiltype_top_30s" not in parse_datasets("wrf")
@@ -555,7 +571,8 @@ def test_orographic_drag_pins_are_ncar_data_in_the_default_fetch(
     assert archive.available_sources == geog_assets.GEOG_SOURCES
     assert not archive.in_mandatory_bundle
     assert dataset in parse_datasets("all")
-    assert dataset not in parse_datasets("wrf")
+    # The default regional suite's gwd_opt = 3 reads the one; an option by name reads the others.
+    assert (dataset in parse_datasets("wrf")) == (dataset == "orogwd3_10m")
 
 
 def test_the_orographic_children_are_the_static_builders_leaves():
@@ -957,26 +974,56 @@ def test_symlink_member_is_refused(tmp_path, monkeypatch):
                        {"alpha_ds.tar.bz2": payload}))
 
 
-def test_invalid_existing_dataset_is_quarantined_not_overwritten(
-        tmp_path, monkeypatch):
+@pytest.mark.parametrize("rebuilt_by", ["a deleted tile", "an emptied index"])
+def test_a_broken_dataset_of_our_own_download_is_completed_and_a_persons_own_is_left(tmp_path, monkeypatch, rebuilt_by):
+    """gpuwm fetch-geog renamed a WPS user's own folder and put its download there.  Only a folder this command
+    installed (geog-fetch-manifest.json says so) is loaded again; the same folder without that record stays."""
     payload = _build_archive(("alpha_ds",))
-    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES",
-                        (_pin("alpha_ds", payload),))
+    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", (_pin("alpha_ds", payload),))
     root = tmp_path / "WPS_GEOG"
-    broken = root / "alpha_ds"
-    broken.mkdir(parents=True)
-    (broken / "leftover").write_text("partial extraction debris")
+    ask = dict(root=root, datasets=("alpha_ds",), source="hf", progress=lambda *_: None,
+               urlopen_fn=_fake_transport({"alpha_ds.tar.bz2": payload}))
+    assert fetch_geog(**ask) == 1
+    folder = root / "alpha_ds"
+    tile = next(path for path in folder.iterdir() if path.name != "index")
 
-    staged = fetch_geog(root=root, datasets=("alpha_ds",), source="hf",
-                        progress=lambda *_: None,
-                        urlopen_fn=_fake_transport(
-                            {"alpha_ds.tar.bz2": payload}))
-    assert staged == 1
-    ok, _ = validate_dataset_dir(root, "alpha_ds")
-    assert ok
-    quarantined = list(root.glob("alpha_ds.rejected-*"))
-    assert len(quarantined) == 1
-    assert (quarantined[0] / "leftover").is_file()
+    def break_it():
+        if rebuilt_by == "a deleted tile":
+            tile.unlink()
+        else:
+            (folder / "index").write_text("")
+    break_it()
+    assert fetch_geog(**ask) == 1                       # ours: whole again, in its place
+    assert tile.is_file() and validate_dataset_dir(root, "alpha_ds")[0]
+    for path in root.glob("alpha_ds.rejected-*"):
+        path.rename(tmp_path / path.name)
+
+    (root / geog_assets.GEOG_FETCH_MANIFEST_NAME).unlink()      # the same folder as a person's own
+    (folder / "index").write_text("")
+    before = {path.name: path.read_bytes() for path in folder.iterdir()}
+    inode = folder.stat().st_ino
+    with pytest.raises(GeogFetchError, match="gpuwm did not download this folder, so nothing in it was changed") as stop:
+        fetch_geog(**{**ask, "urlopen_fn": lambda *_a, **_k: pytest.fail("a download")})
+    assert "gpuwm fetch-geog --datasets alpha_ds --root NEW_FOLDER" in str(stop.value)
+    assert {path.name: path.read_bytes() for path in folder.iterdir()} == before
+    assert folder.stat().st_ino == inode and not list(root.glob("*.rejected-*"))
+
+
+def test_a_file_or_leftovers_where_a_dataset_goes_stay_and_an_empty_folder_is_filled(tmp_path, monkeypatch):
+    payload = _build_archive(("alpha_ds",))
+    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", (_pin("alpha_ds", payload),))
+    ask = dict(datasets=("alpha_ds",), source="hf", progress=lambda *_: None,
+               urlopen_fn=_fake_transport({"alpha_ds.tar.bz2": payload}))
+    root = tmp_path / "WPS_GEOG"
+    (root / "alpha_ds").mkdir(parents=True)
+    (root / "alpha_ds" / "leftover").write_text("somebody's notes")
+    with pytest.raises(GeogFetchError, match="gpuwm did not download this folder"):
+        fetch_geog(root=root, **ask)
+    assert [path.name for path in root.glob("alpha_ds*")] == ["alpha_ds"]
+    assert (root / "alpha_ds" / "leftover").read_text() == "somebody's notes"
+    other = tmp_path / "other"
+    (other / "alpha_ds").mkdir(parents=True)
+    assert fetch_geog(root=other, **ask) == 1 and validate_dataset_dir(other, "alpha_ds")[0]
 
 
 # ---------------------------------------------------------------------------

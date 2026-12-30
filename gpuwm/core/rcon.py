@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 
 import numpy as np
+from gpuwm.core.device_cache import cuda_cache
 
 TABLE_FILENAME = "rcon-wrf471-tables.bin"
 TABLE_BYTES = 380970392
@@ -35,7 +36,7 @@ def table_identity():
             "table_bytes":TABLE_BYTES,"generated_source_sha256":sha256_file(source)}
 
 
-@lru_cache(None)
+@cuda_cache(maxsize=None, ready=True)
 def tables(root, device):
     import cupy as cp
     from gpuwm.file_digest import sha256_file

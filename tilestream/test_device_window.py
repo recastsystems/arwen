@@ -5,6 +5,17 @@ import pytest
 from tilestream import spec, rings
 
 
+@pytest.fixture(autouse=True)
+def _switches_are_asked_anew(monkeypatch):
+    """The process keeps the numerics mode of the first question: three tests of another file failed after one here."""
+    from gpuwm import numerics
+    from gpuwm.core import settled
+    monkeypatch.setattr(numerics, "_mode", numerics._mode)
+    settled.forget()
+    yield
+    settled.forget()
+
+
 @pytest.mark.parametrize("nx,ny,px,py,h", [(699,630,1,5,16),(699,630,2,2,16),
                                           (180,148,1,3,16),(177,173,3,2,13)])
 def test_balanced_clamped_axes(nx, ny, px, py, h):
@@ -63,6 +74,123 @@ def test_auto_device_price_covers_build_and_execution(monkeypatch):
         windows = st.tile_specs(run, d)
         assert (env.window_nx, env.window_ny) == (windows[0].cnx, windows[0].cny)
         assert len(windows) == d.ntiles
+
+
+@pytest.mark.parametrize("levels", (64, 128, 129, 179, 300, 384))
+def test_the_stack_of_a_deep_column_is_in_the_price(monkeypatch, levels):
+    """260 x 260 x 178 was planned at 9.06 GiB with 10.9 free and died: the kernels' stack was in no row.  200 x 200 x 300
+    out of main memory was planned at 7.07 GiB with 7.7 free and died the same way."""
+    from gpuwm import downscale_pricing as dp
+    from gpuwm.core import preflight as pf, prepared_tile_memory as pt, regional_speed, streaming as st
+    from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory
+    from tilestream import autoplan as ap, device_window
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda: True)
+    side = 500 if levels == 64 else 342
+    run = ap._config_for_rung(
+        side, side, levels, "full+mynn+noahmp", dx=100., dy=100., dt=.5,
+        mp_physics=18, sf_surface_physics=3, num_soil_layers=9,
+        periodic=False, specified=True, cu_physics=0, time_step_sound=4,
+        hybrid_opt=2, terrain_opt=1, map_proj=1, use_theta_m=1, run_seconds=60.)
+    card = pf.DeviceLocalMemoryProfile("84 processors", 84, 1536, compile_platform=("120", "13.4.92"))
+    machine = ap.Machine(14 * ap.GIB, 128 * ap.GIB, device_profile=card)
+    asked, price = [], device_window.price
+
+    def kept(fp, specs):
+        terms = price(fp, specs)
+        asked.append((fp.prepared_memory, dict(terms)))
+        return terms
+    monkeypatch.setattr(device_window, "price", kept)
+    with mynn_pricing_memory(total_bytes=16 * ap.GIB, free_bytes=machine.vram_bytes):
+        dp.price_child(run, st.StreamingOptions(mode="auto"), machine=machine, basis="test", profile=card, forcing_intervals=1)
+    assert asked
+    for model, terms in asked:
+        fixed = model.fixed_terms()
+        context, allowance, stack = (fixed[k] for k in ("cuda_context_bytes", "unmodelled_bytes", "local_memory_bytes"))
+        assert not model.offline_non_pool_bytes
+        assert (stack > 3 * allowance) == (levels > 128)
+        # The pool of the run may take what is left of the card beside this row, so the stack must be in it too.
+        assert terms["outside_pool_bytes"] == context + max(allowance, stack)
+        assert terms["fixed_bytes"] == terms["outside_pool_bytes"] + fixed["k_tables_bytes"] + fixed["physics_tables_bytes"]
+        assert terms["sweep_bytes"] == sum(terms[k] for k in ("store_bytes", "ring_bytes", "window_bytes", "fixed_bytes"))
+    # The same row where the fields lie in main memory, in the sum and by name.
+    window = (levels * 200 * 200, 2, (200, 200))
+    whole, named = model.vram_bytes(*window), model.terms(*window)
+    monkeypatch.setattr(pt.PreparedTileMemory, "snapshot_local_bytes", 0)
+    assert whole - model.vram_bytes(*window) == max(0, stack - allowance)
+    assert named.get("fixed/local_memory_bytes", 0) == max(0, stack - allowance)
+
+
+@pytest.mark.parametrize("scheme,levels,beyond", (
+    (18, 64, False), (18, 128, False), (8, 49, False), (8, 100, True), (8, 128, True), (6, 100, True)))
+def test_a_large_stack_is_in_the_price_at_any_depth(monkeypatch, scheme, levels, beyond):
+    """260 x 260 x 128 with Thompson was planned at 2.39 GiB with 3.1 free and died: only deeper columns had the row."""
+    from datetime import datetime
+    from gpuwm.core import preflight as pf, prepared_tile_memory as pt
+    from gpuwm.experiment import experiment_from_run_config
+    from tilestream import autoplan as ap
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    run = ap._config_for_rung(
+        342, 342, levels, "full+mynn+noahmp", dx=100., dy=100., dt=.5,
+        mp_physics=scheme, sf_surface_physics=3, num_soil_layers=9,
+        periodic=False, specified=True, cu_physics=0, time_step_sound=4,
+        hybrid_opt=2, terrain_opt=1, map_proj=1, use_theta_m=1, run_seconds=60.)
+    card = pf.DeviceLocalMemoryProfile("84 processors", 84, 1536, compile_platform=("120", "13.4.92"))
+    model = pt.PreparedTileMemory(experiment_from_run_config(run, datetime(2026, 1, 1)), card)
+    fixed = model.fixed_terms()
+    beside = fixed["local_memory_bytes"] - fixed["unmodelled_bytes"]
+    assert (beside > 0) == beyond and model.snapshot_local_bytes == max(0, beside)
+
+
+@pytest.mark.parametrize("gib,store", ((8.4, "device"), (6.2, "host")))
+def test_a_deep_nest_with_a_boundary_layer_keeps_its_windows_on_the_card(monkeypatch, gib, store):
+    """Above 128 levels a nest with MYNN has had card windows from the start; the search for host windows must not take them."""
+    from gpuwm import downscale_pricing as dp
+    from gpuwm.core import arwen_plus, preflight as pf, regional_speed, streaming as st
+    from gpuwm.core.mynn_pbl_scratch import mynn_pricing_memory
+    from tilestream import autoplan as ap
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda: True)
+    run = ap._config_for_rung(
+        200, 200, 129, "full+mynn+noahmp", dx=200., dy=200., dt=1., mp_physics=18, sf_surface_physics=3,
+        num_soil_layers=9, periodic=False, specified=True, cu_physics=0, time_step_sound=4, hybrid_opt=2,
+        terrain_opt=1, map_proj=1, use_theta_m=1, run_seconds=60.)
+    card = pf.DeviceLocalMemoryProfile("84 processors", 84, 1536, compile_platform=("120", "13.4.92"))
+    machine = ap.Machine(int(gib * ap.GIB), 128 * ap.GIB, device_profile=card)
+    with arwen_plus.offline_child_scope(), mynn_pricing_memory(total_bytes=16 * ap.GIB, free_bytes=machine.vram_bytes):
+        found = dp.price_child(run, st.StreamingOptions(mode="auto"), machine=machine, basis="test", profile=card,
+                               forcing_intervals=1).decision
+    assert (found.stream, found.store) == (True, store) and found.detail["balanced_window"]
+
+
+@pytest.mark.parametrize("levels,variant,held", ((107, "rrtmg_legacy", False), (108, "rrtmg_legacy", True),
+                                                 (300, "rrtmg_legacy", True), (300, "rte-rrtmgp", False)))
+def test_a_deep_window_holds_a_legacy_radiation_call(monkeypatch, levels, variant, held):
+    """Above 107 levels the ordinary RRTMG solver runs, and a window's price had no room for its call."""
+    from datetime import datetime
+    from gpuwm.core import preflight as pf, prepared_tile_memory as pt
+    from gpuwm.core.rrtmg_legacy import legacy_least_call_bytes
+    from gpuwm.experiment import experiment_from_run_config
+    from tilestream import autoplan as ap
+    run = ap._config_for_rung(
+        200, 200, levels, "full+mynn+noahmp", dx=100., dy=100., dt=.5, mp_physics=8, periodic=False, specified=True,
+        cu_physics=0, hybrid_opt=2, terrain_opt=1, map_proj=1, ra_lw_physics=4, ra_sw_physics=4,
+        ra_rrtmg_variant=variant, run_seconds=60.)
+    card = pf.DeviceLocalMemoryProfile("84 processors", 84, 1536, compile_platform=("120", "13.4.92"))
+    model = pt.PreparedTileMemory(experiment_from_run_config(run, datetime(2026, 1, 1)), card)
+    monkeypatch.setattr(pt.PreparedTileMemory, "snapshot_road", True)
+    terms = model.buffer_terms(110 * 100 * levels, (110, 100))
+    call = model.least_radiation_call_bytes(110 * 100)
+    assert (call > 0) == held == ("radiation_call_bytes" in terms)
+    if held:
+        assert call == legacy_least_call_bytes(ncol=11000, nz=levels, p_top=model.experiment.vertical.p_top,
+                                               resident_threads=card.resident_thread_capacity, fast=None)
+        assert terms["step_transient_bytes"] + terms["column_workspace_bytes"] + terms["radiation_call_bytes"] == call
 
 
 @pytest.mark.gpu

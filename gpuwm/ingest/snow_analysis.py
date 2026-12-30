@@ -39,7 +39,9 @@ water goes (:func:`clear_snow_the_map_sees_as_sea`).
 ``GPUWM_SNOW_ANALYSIS=off`` (or ``source``) is the opt-out: the forcing's
 snow, byte-identical to before this module existed.  An analysis that
 cannot be fetched or read falls back to the forcing's snow for that run and
-says so on stderr; it never stops a preparation.
+says so on stderr in one line; it never stops a preparation.  An archive that
+did not serve a day is not asked for that day again for an hour
+(:data:`gpuwm.start_files.REFUSAL_KEPT`).
 """
 
 from __future__ import annotations
@@ -54,11 +56,12 @@ import shutil
 import sys
 import tarfile
 import tempfile
-import time
 from typing import Mapping
+from urllib.parse import urlsplit
 
 import numpy as np
 
+from gpuwm import start_files
 from gpuwm.ingest import field_formula, host_arrays
 
 _TABLE = Path(__file__).resolve().parent.parent / "data" / "snow" / "snow-analysis.v1.json"
@@ -155,28 +158,85 @@ def _cache_root() -> Path:
     return Path(base) / "gpuwm" / "snow-analysis"
 
 
-def _fetch(row, date: datetime, root: Path) -> Path:
-    folder = root / row["id"]
-    destination = folder / _fill(row["transport"]["file"], date)
-    if destination.is_file() and tarfile.is_tarfile(destination):
-        return destination
-    folder.mkdir(parents=True, exist_ok=True)
-    from urllib.request import Request, urlopen
+def _whole_tar(path: Path) -> bool:
+    try:
+        with tarfile.open(path) as archive:
+            return bool(archive.getnames())
+    except (OSError, tarfile.TarError, EOFError):
+        return False
 
-    url = _fill(row["transport"]["url"], date)
-    part = destination.with_name(destination.name + f".part{os.getpid()}")
-    request = Request(url, headers={"User-Agent": "gpuwm-snow-analysis"})
-    with urlopen(request, timeout=120) as response, part.open("wb") as out:
-        while True:
-            block = response.read(1 << 22)
-            if not block:
-                break
-            out.write(block)
-    if not tarfile.is_tarfile(part):
-        part.unlink()
-        raise ValueError(f"{url} is not a tar archive")
-    os.replace(part, destination)
-    return destination
+
+def _file(row, date: datetime, root: Path, forcing=(), older=()) -> start_files.StartFile:
+    spec = row["transport"]
+    name = _fill(spec["file"], date)
+    return start_files.StartFile(
+        kind="snow", what=_fill(spec["what"], date), why=spec["why"], urls=(_fill(spec["url"], date),),
+        path=root / row["id"] / name, about_bytes=spec["about_bytes"], good=_whole_tar, older=tuple(older), tries=3,
+        local=start_files.copy_from(forcing, name, _whole_tar))
+
+
+def _fetch(row, date: datetime, root: Path) -> Path:
+    return start_files.fetch(_file(row, date, root))
+
+
+def _why(error) -> str:
+    """Why a file is not here, in few words: the line that says it names the day itself."""
+    if not isinstance(error, start_files.StartFileUnavailable) or not error.reasons:
+        return start_files.told(error)
+    said = "; ".join(f"{urlsplit(url).netloc}: {why}" for url, why in error.reasons.items())
+    return said + (f" (a start asks again from {error.until:%H:%M} UTC on)" if error.until else "")
+
+
+def _reaches(row, lat, lon) -> bool:
+    box = row["coverage_box"]
+    return bool(field_formula.count(
+        "(lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)", lat=lat, lon=lon, south=box["lat"][0],
+        north=box["lat"][1], west=box["lon"][0], east=box["lon"][1]))
+
+
+def _covering(context):
+    """``(row, its analysis times)`` of the first analysis that covers the start, or None."""
+
+    rules = load_rules()
+    if _disabled(rules):
+        return None
+    lat, lon = np.asarray(context.latitude, dtype=np.float64), host_arrays.wrap_longitude(context.longitude)
+    return next(((row, times) for row in rules["analyses"]
+                 if (times := analysis_times(row, context.valid_time)) and _reaches(row, lat, lon)), None)
+
+
+def wanted_files(context) -> list[start_files.StartFile]:
+    """The snow analysis a start asks for (:func:`gpuwm.start_files.wanted`), with the earlier ones that may stand in."""
+
+    found = _covering(context)
+    if found is None:
+        return []
+    row, times = found
+    newest, *before = (time.replace(tzinfo=None) for time in times)
+    older = [_file(row, date, _cache_root(), context.forcing) for date in before]
+    return [_file(row, newest, _cache_root(), context.forcing, older)]
+
+
+def wanted_hours(context) -> list[start_files.StartFile]:
+    """The hourly analyses that carry the snow to the start: from the analysis in the cache, or else from the newest."""
+
+    found, start = _covering(context), _utc(context.valid_time)
+    if found is None:
+        return []
+    row, times = found
+    carry, root = row.get("carry"), _cache_root()
+    analysed = next((time for time in times if _file(row, time.replace(tzinfo=None), root).cached()), times[0])
+    if not carry or start <= analysed or analysed < datetime.fromisoformat(carry["valid_from"].replace("Z", "+00:00")):
+        return []
+    between, last = _carry_hours(carry, analysed, start)
+
+    def file(hour, names, older=()):
+        return _hour_file(carry, hour, names, root, context.forcing, older)
+
+    # The start's own hour may not be posted yet; the reader then takes the one before it.
+    older = [file(hour, _WHOLE) for hour in (last - timedelta(hours=1), last - timedelta(hours=2)) if hour > analysed]
+    return [file(analysed, _WHOLE), *(file(hour, _WARMTH) for hour in between),
+            *([file(last, _WHOLE, older)] if last > analysed else [])]
 
 
 def _header(text: str) -> dict:
@@ -242,11 +302,13 @@ def _sample(values, head, lat, lon, spacing_m):
 
     if np.ndim(spacing_m) == 0:
         return sample_footprint(values, head, lat, lon, spacing_m)
-    mean, found = np.full(lat.shape, np.nan), np.zeros(lat.shape, bool)
-    size = np.rint(np.log(np.maximum(spacing_m, 1.0)) / math.log(1.1)).astype(np.int64)
-    for one in np.unique(size):
-        like = size == one
-        mean[like], found[like] = sample_footprint(values, head, lat[like], lon[like], float(np.median(spacing_m[like])))
+    mean, found = np.empty(lat.shape), np.empty(lat.shape, bool)
+    size, classes = host_arrays.size_classes(spacing_m, 1.1)
+    for one, middle in classes:
+        like = field_formula.compute("size == one", size=size, one=one)
+        cells = (host_arrays.take_flagged(host_arrays.contiguous(value), like) for value in (lat, lon))
+        for whole, part in zip((mean, found), sample_footprint(values, head, *cells, middle)):
+            host_arrays.put_flagged(whole, like, part)
     return mean, found
 
 
@@ -260,54 +322,48 @@ _CARRY_RECORDS = {
 }
 
 
-def _carry_read(url: str, byte_range: str | None = None) -> bytes:
-    from urllib.request import Request, urlopen
+#: Which of them are read: all where the snow itself is compared, the warmth in between.
+_WHOLE, _WARMTH = ("air", "dew", "water", "depth", "land"), ("air", "dew")
 
-    headers = {"User-Agent": "gpuwm-snow-analysis", **({"Range": f"bytes={byte_range}"} if byte_range else {})}
-    for attempt in (1, 2, 3):
-        try:
-            with urlopen(Request(url, headers=headers), timeout=30) as response:
-                if byte_range and response.status != 206:
-                    raise ValueError(f"{url}: a byte range was answered with HTTP {response.status}")
-                return response.read()
-        except Exception as error:
-            if attempt == 3 or getattr(error, "code", None) in (403, 404):
-                raise
-            time.sleep(float(attempt))
-    raise AssertionError("unreachable")
+
+def _hour_file(carry, hour: datetime, names, root: Path, forcing=(), older=()) -> start_files.StartFile:
+    from tools import download_hrrr_native_subset as transport
+
+    def select(rows):
+        found = []
+        for name in names:
+            label = _CARRY_RECORDS[name][0]
+            at = [k for k, row in enumerate(rows) if row.raw.split(":", 3)[3].startswith(label)]
+            if len(at) != 1:
+                raise ValueError(f"the index holds {len(at)} records of {label}")
+            found += at
+        return tuple(sorted(found))
+
+    path, about = carry["path"].format(time=hour), carry["about_bytes"]
+    return start_files.StartFile(
+        kind="snow-hours", what=carry["what"].format(time=hour), why=carry["start_why"],
+        urls=tuple(f"{host}/{path}" for host in carry["hosts"]),
+        path=root / carry["id"] / f"{hour:%Y%m%d%H}-{'-'.join(names)}.grib2", older=tuple(older), tries=3,
+        about_bytes=about["whole" if len(names) == len(_WHOLE) else "warmth"],
+        records=start_files.Records(transport._parse_index, select, lambda url: url + ".idx"),
+        local=start_files.records_from(forcing, [Path(path).name], hour,
+                                       {_CARRY_RECORDS[name][1:] for name in names}, len(names)))
 
 
 def _carry_file(carry, hour: datetime, names, root: Path) -> Path:
     """The named records of one hourly analysis as one GRIB2 file, from the first host that has them."""
 
-    destination = root / carry["id"] / f"{hour:%Y%m%d%H}-{'-'.join(names)}.grib2"
-    if destination.is_file():
-        return destination
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    told = []
-    for host in carry["hosts"]:
-        url = f"{host}/{carry['path'].format(time=hour)}"
-        try:
-            lines = _carry_read(url + ".idx").decode("ascii").splitlines()
-            starts = [int(line.split(":", 2)[1]) for line in lines]
-            payload = b""
-            for name in names:
-                at = [k for k, line in enumerate(lines) if line.split(":", 3)[3].startswith(_CARRY_RECORDS[name][0])]
-                if len(at) != 1:
-                    raise ValueError(f"{url}: {len(at)} records of {_CARRY_RECORDS[name][0]}")
-                end = str(starts[at[0] + 1] - 1) if at[0] + 1 < len(starts) else ""
-                record = _carry_read(url, f"{starts[at[0]]}-{end}")
-                if record[:4] != b"GRIB" or record[-4:] != b"7777":
-                    raise ValueError(f"{url}: {name} is not one whole GRIB2 record")
-                payload += record
-        except Exception as error:
-            told.append(f"{type(error).__name__}: {error}")
-            continue
-        part = destination.with_name(f"{destination.name}.{os.getpid()}-{time.time_ns()}.part")
-        part.write_bytes(payload)
-        os.replace(part, destination)
-        return destination
-    raise OSError("; ".join(told))
+    return start_files.fetch(_hour_file(carry, hour, names, root))
+
+
+def _carry_hours(carry, analysed: datetime, start: datetime):
+    """``(the hours between, the last one)`` that are read after the hour of the analysis itself."""
+
+    last = start.replace(minute=0, second=0, microsecond=0)
+    step, between = timedelta(hours=int(carry["step_hours"])), []
+    while analysed + step * (len(between) + 1) < last:
+        between.append(analysed + step * (len(between) + 1))
+    return between, last
 
 
 def _carry_decode(path: Path, names):
@@ -358,12 +414,8 @@ def carry_to_start(row, analysed: datetime, start: datetime, lat, lon, water, de
     try:
         if analysed < datetime.fromisoformat(carry["valid_from"].replace("Z", "+00:00")):
             raise ValueError(f"its archive begins {carry['valid_from']}")
-        last = start.replace(minute=0, second=0, microsecond=0)
-        whole, warmth = ("air", "dew", "water", "depth", "land"), ("air", "dew")
-        step, between = timedelta(hours=int(carry["step_hours"])), []
-        while analysed + step * (len(between) + 1) < last:
-            between.append(analysed + step * (len(between) + 1))
-        unread = {}
+        between, last = _carry_hours(carry, analysed, start)
+        whole, warmth, unread = _WHOLE, _WARMTH, {}
 
         def read(hour, names):
             try:
@@ -374,7 +426,7 @@ def carry_to_start(row, analysed: datetime, start: datetime, lat, lon, water, de
                     path.unlink(missing_ok=True)
                     raise
             except Exception as error:
-                unread[f"{hour:%Y-%m-%dT%H}Z"] = f"{type(error).__name__}: {error}"
+                unread[f"{hour:%Y-%m-%dT%H}Z"] = start_files.told(error)
                 return None
 
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -479,7 +531,7 @@ def snow_on_a_mesh(lat, lon, valid_time: datetime, *, spacing_m, land, neighbour
             host_arrays.take_flagged(field, here) for field in (lat, lon, host_arrays.contiguous(spacing_m))))
         if read is None:
             reasons.append(f"{row['id']}: " + "; ".join(tried))
-            _note(f"snow: analysis {row['id']} unavailable for this start ({'; '.join(tried)}); the source's snow stays",
+            _note(f"snow: this start has the source's own snow, not the observed analysis {row['id']}: {'; '.join(tried)}",
                   warning=True)
             continue
         date, path, swe, deep, found = read
@@ -519,8 +571,11 @@ def snow_on_a_mesh(lat, lon, valid_time: datetime, *, spacing_m, land, neighbour
 def _read_newest(row, dates, lat, lon, spacing_m):
     """``((date, path, water m, depth m, found), tried)`` of the first of ``dates`` that can be read, or ``(None, tried)``."""
 
-    tried = []
+    tried, unreachable = [], False
     for date in dates:
+        if unreachable and not _file(row, date.replace(tzinfo=None), _cache_root()).cached():
+            tried.append(f"{date:%Y-%m-%d %H}Z not asked for, at the same server")
+            continue
         try:
             path = _fetch(row, date.replace(tzinfo=None), _cache_root())
             with tarfile.open(path) as archive:
@@ -533,7 +588,8 @@ def _read_newest(row, dates, lat, lon, spacing_m):
             swe, found = _sample(swe_m, head, lat, lon, spacing_m)
             depth, _ = _sample(depth_m, head, lat, lon, spacing_m)
         except Exception as error:  # try the previous analysis, then the forcing, loudly
-            tried.append(f"{date:%Y-%m-%d %H}Z {type(error).__name__}: {error}")
+            tried.append(f"{date:%Y-%m-%d %H}Z {_why(error)}")
+            unreachable = unreachable or getattr(error, "no_network", False)
             continue
         return (date, path, swe, depth, found), tried
     return None, tried
@@ -732,20 +788,17 @@ def _replace_with_analysis(fields, *, context, landmask=None, lake_mask=None):
             reasons.append(f"{row['id']}: no analysis within {row['max_age_hours']} h "
                            f"before {start:%Y-%m-%d %H}Z (archive from {row['valid_from']})")
             continue
-        box = row["coverage_box"]
         lat = np.asarray(context.latitude, dtype=np.float64)
         lon = host_arrays.wrap_longitude(context.longitude)
-        if not field_formula.count(
-                "(lat >= south) & (lat <= north) & (lon >= west) & (lon <= east)", lat=lat, lon=lon, south=box["lat"][0],
-                north=box["lat"][1], west=box["lon"][0], east=box["lon"][1]):
+        if not _reaches(row, lat, lon):
             reasons.append(f"{row['id']}: the domain lies outside its coverage")
             continue
         spacing = _cell_spacing_m(lat, lon)
         read, tried = _read_newest(row, dates, lat, lon, spacing)
         if read is None:
             reasons.append(f"{row['id']}: " + "; ".join(tried))
-            _note(f"snow: analysis {row['id']} unavailable for this run "
-                  f"({'; '.join(tried)}); the forcing's snow stays", warning=True)
+            _note(f"snow: this start has the forcing's own snow, not the observed analysis {row['id']}: {'; '.join(tried)}",
+                  warning=True)
             continue
         date, path, swe, depth, found = read
         if tried:

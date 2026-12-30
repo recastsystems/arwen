@@ -436,7 +436,7 @@ def acquire_tracks(*, storm, start, source="auto", cache=None):
     """Acquire observed guidance through the bundled Rust fetch/parser."""
     import os
     import tempfile
-    import subprocess
+    from gpuwm import offline
     cache = Path(cache or os.environ.get("XDG_CACHE_HOME", str(Path.home()/".cache"))) / "gpuwm/cyclone-best-tracks"
     cache.mkdir(parents=True, exist_ok=True)
     sources = json.loads(Path(__file__).with_name("authorities").joinpath("cyclone-track-sources.v1.json").read_text())
@@ -450,8 +450,11 @@ def acquire_tracks(*, storm, start, source="auto", cache=None):
         request["output"] = str(output)
         path = directory/"request.json"
         path.write_text(json.dumps(request))
-        result = subprocess.run([native_track_binary("cyclone-tracks"), "cyclone-tracks", "--request", str(path)],
-                                text=True, capture_output=True, timeout=600)
+        result = offline.run([native_track_binary("cyclone-tracks"), "cyclone-tracks", "--request", str(path)],
+                                program="rw_fetch", error=ValueError,
+                                what=f"the observed track of storm {request['storm']} ({request['source']}, kept in {cache})",
+                                bring="repeat the command",
+                                text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=600)
         if result.returncode:
             raise ValueError("best-track-acquisition: " + result.stderr.strip())
         data = output.read_bytes()

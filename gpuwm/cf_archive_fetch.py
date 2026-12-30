@@ -83,6 +83,7 @@ from urllib.request import Request
 from gpuwm.nomads_governor import paced_urlopen as urlopen, retry_after_seconds
 
 from gpuwm import fetch_guard
+from gpuwm.clocks import counted_date
 
 TABLE = Path(__file__).with_name("authorities") / "native-cf-fetch.v1.json"
 MANIFEST_SCHEMA = "gpuwm-native-cf-fetch-manifest-v1"
@@ -200,21 +201,22 @@ def _cooldown_path(host: str) -> Path:
     return _state_root() / f"cf-host-{host}.cooldown.json"
 
 
-def cooldown_left(host: str, clock=time.time) -> float:
+def cooldown_left(host: str, clock=counted_date) -> float:
     """Seconds until this machine may ask ``host`` again (0 when it may)."""
     document = _cached_document(_cooldown_path(host)) or {}
     try:
-        return max(0.0, float(document.get("until", 0)) - clock())
+        # Never longer than the hold itself was: its end is a date, and the clock may have been set back since.
+        return max(0.0, min(float(document.get("until", 0)) - clock(), float(document.get("seconds", math.inf))))
     except (TypeError, ValueError):
         return 0.0
 
 
-def mark_cooldown(host: str, seconds: float, status: int, clock=time.time) -> None:
+def mark_cooldown(host: str, seconds: float, status: int, clock=counted_date) -> None:
     """Hold every process of this machine off ``host`` for ``seconds`` (never shortening a longer hold)."""
-    until = max(clock() + seconds, clock() + cooldown_left(host, clock))
+    seconds = max(seconds, cooldown_left(host, clock))
     try:
-        _json(_cooldown_path(host), {"host": host, "until": until, "status": status, "pid": os.getpid(),
-                                     "set": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        _json(_cooldown_path(host), {"host": host, "until": clock() + seconds, "seconds": seconds, "status": status,
+                                     "pid": os.getpid(), "set": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
     except OSError:
         pass  # this process still waits out its own backoff
 
@@ -223,7 +225,7 @@ class _HostTurn:
     """One of ``limit`` machine-wide request slots for ``host``, taken after any cooldown has passed."""
 
     def __init__(self, host: str, limit: int, deadline: float, stop: threading.Event | None,
-                 clock=time.time, sleeper=time.sleep, retry: bool = False) -> None:
+                 clock=counted_date, sleeper=time.sleep, retry: bool = False) -> None:
         self.host, self.limit, self.deadline, self.stop = host, max(1, int(limit)), deadline, stop
         self.clock, self.sleeper, self.stream, self.retry = clock, sleeper, None, retry
 
@@ -424,7 +426,7 @@ def _hands_over(error: BaseException) -> bool:
 
 
 def _download(url: str, destination: Path, policy: dict | None = None, *, deadline: float | None = None,
-              stop: threading.Event | None = None, clock=time.time, sleeper=time.sleep, twin: bool = False) -> None:
+              stop: threading.Event | None = None, clock=counted_date, sleeper=time.sleep, twin: bool = False) -> None:
     """``url`` at ``destination``, politely (module notes). With ``twin``, a failure that is the service's own (a
     timeout, a dropped connection, HTTP 5xx, the budget running out while it is slow) raises :class:`_SubsetFailed`
     at once, for the caller to ask the OPeNDAP twin; a 429 and a request the service calls wrong (4xx) do not."""
@@ -451,6 +453,7 @@ def _download(url: str, destination: Path, policy: dict | None = None, *, deadli
                         with urlopen(request, timeout=_read_timeout()) as response, temporary.open("wb") as stream:
                             while block := response.read(1024 * 1024):
                                 stream.write(block)
+                            fetch_guard.whole(response)
                     except Exception as error:
                         if twin and _hands_over(error):
                             mark_service_down(url, f"{service}: {error}", clock)  # before the turn is freed
@@ -539,16 +542,16 @@ def _down_path(host: str, service: str) -> Path:
     return _state_root() / f"cf-host-{host}.{service}-down.json"
 
 
-def service_down_left(url: str, clock=time.time) -> float:
+def service_down_left(url: str, clock=counted_date) -> float:
     """Seconds this machine still asks ``url``'s OPeNDAP twin first, because its service failed here lately."""
     document = _cached_document(_down_path(urlsplit(url).hostname or "archive", _service_of(url))) or {}
     try:
-        return max(0.0, float(document.get("until", 0)) - clock())
+        return max(0.0, min(float(document.get("until", 0)) - clock(), SUBSET_DOWN_SECONDS))
     except (TypeError, ValueError):
         return 0.0
 
 
-def mark_service_down(url: str, why: str, clock=time.time) -> None:
+def mark_service_down(url: str, why: str, clock=counted_date) -> None:
     host = urlsplit(url).hostname or "archive"
     try:
         _json(_down_path(host, _service_of(url)), {
@@ -824,7 +827,7 @@ def _axis(name: str, attributes: list) -> str:
 
 
 def _twin_download(url: str, variable: str, destination: Path, policy: dict, *,
-                   stop: threading.Event | None = None, clock=time.time, hand_over: bool = False) -> dict:
+                   stop: threading.Event | None = None, clock=counted_date, hand_over: bool = False) -> dict:
     """What ``url`` asks for, read from its OPeNDAP twin and written at ``destination``; returns the twin's receipt.
 
     A subset (``ncss``) URL: its variable at the times, levels and box the subset service would select (each edge to
@@ -962,7 +965,7 @@ from gpuwm.io import ncdata as netCDF4
 
 BLOCK, urls, folder, wait = int(spec["block"]), list(spec["urls"]), spec["blocks"], float(spec["timeout"])
 EXACT = min(BLOCK, 1 << 16)
-deadline = float(spec["deadline"])
+deadline = time.monotonic() + float(spec["seconds"])
 os.makedirs(folder, exist_ok=True)
 state = {"size": None, "busy": 0, "requests": 0, "bytes": 0, "again": 0, "seconds": 0.0, "slowest": 0.0}
 count, upstream = threading.Lock(), threading.Lock()
@@ -1016,21 +1019,21 @@ def ask(first=None, last=None):
     errors = []
     for attempt in range(int(spec["range_tries"])):
         url = urls[attempt % len(urls)]
-        if rest.get(url, 0.0) > time.time():
+        if rest.get(url, 0.0) > time.monotonic():
             url = min(urls, key=lambda u: rest.get(u, 0.0))
-        pause = rest.get(url, 0.0) - time.time()
+        pause = rest.get(url, 0.0) - time.monotonic()
         if pause > 0:
-            if time.time() + pause > deadline:
+            if time.monotonic() + pause > deadline:
                 break
             time.sleep(pause)
         headers = {"User-Agent": spec["agent"]}
         if first is not None:
             headers["Range"] = f"bytes={first}-{last}"
         state["requests"] += 1
-        began = time.time()
+        began = time.monotonic()
         try:
             status, said, body = answer(url, "GET" if first is not None else "HEAD", headers)
-            took = time.time() - began
+            took = time.monotonic() - began
             state["seconds"] += took
             state["slowest"] = max(state["slowest"], took)
             got = said.get("Content-Range") or ""
@@ -1043,13 +1046,13 @@ def ask(first=None, last=None):
                 return body
             if status in (429, 503):
                 after = (said.get("Retry-After") or "").strip()
-                rest[url] = time.time() + (min(float(after), 300.0) if after.isdigit() else 30.0)
+                rest[url] = time.monotonic() + (min(float(after), 300.0) if after.isdigit() else 30.0)
             errors.append(f"{url}: HTTP {status}" + (f" {got!r}, not bytes {first}-{last}" if first is not None else ""))
         except Exception as error:  # noqa: BLE001 - each failed ask is said and asked again
             errors.append(f"{url}: {type(error).__name__}: {error}")
         state["again"] += 1
         print(f"relay: {errors[-1]}; asking again", file=sys.stderr, flush=True)
-        if time.time() + 2.0 * (attempt + 1) > deadline:
+        if time.monotonic() + 2.0 * (attempt + 1) > deadline:
             break
         time.sleep(2.0 * (attempt + 1))
     raise OSError("; ".join(errors[-2:]) or "no time left")
@@ -1201,10 +1204,10 @@ while True:
         block, lat, lon, levels, ring = box()
         break
     except Exception as error:  # noqa: BLE001 - a read netCDF-C gave up on: wait for the relay, then read again
-        while state["busy"] and time.time() < deadline:
+        while state["busy"] and time.monotonic() < deadline:
             time.sleep(0.5)
         now = len([name for name in os.listdir(folder) if not name.endswith(".part")])
-        if now <= held or time.time() >= deadline:
+        if now <= held or time.monotonic() >= deadline:
             raise SystemExit(f"{type(error).__name__}: {error} (read {rounds} times; {state['again']} asks of the "
                              "mirror repeated)")
         held = now
@@ -1325,7 +1328,7 @@ def _budget(values, lat, lon, ring: bool, target_lat, target_lon, interpolation:
 
 
 def _mirror_read(table: dict, file: str, spec: dict, destination: Path, policy: dict, *,
-                 stop: threading.Event | None, deadline: float, clock=time.time, sleeper=time.sleep) -> dict:
+                 stop: threading.Event | None, deadline: float, clock=counted_date, sleeper=time.sleep) -> dict:
     """One box of a mirror file, read in a child process by our NetCDF reader (``#mode=bytes``) through the child's own relay
     on 127.0.0.1 (module notes): the relay asks the mirror's roots for a chunk's bytes as the reader asks them and for
     the file's metadata in whole blocks, over one kept-alive connection per host, gives each answer the read
@@ -1353,7 +1356,7 @@ def _mirror_read(table: dict, file: str, spec: dict, destination: Path, policy: 
                 with _HostTurn(host, int(table.get("max_concurrent", 1)), deadline, stop, clock, sleeper):
                     left = deadline - clock()
                     child = dict(spec, urls=urls, out=str(piece.resolve()), blocks=str(blocks.resolve()),
-                                 timeout=_read_timeout(), agent=_user_agent(), deadline=time.time() + left - 10,
+                                 timeout=_read_timeout(), agent=_user_agent(), seconds=left - 10,
                                  block=int(table.get("block_bytes", 1 << 20)),
                                  range_tries=int(table.get("range_tries", 6)))
                     try:
@@ -1395,7 +1398,7 @@ def _year_axis(year: int):
 
 
 def _mirror_download(url: str, plan: dict, destination: Path, policy: dict, *,
-                     stop: threading.Event | None = None, clock=time.time) -> dict:
+                     stop: threading.Event | None = None, clock=counted_date) -> dict:
     """``url``'s answer remade from the mirror (module notes) at ``destination``; returns the mirror's receipt.
 
     A subset: the provider's own selection of times, levels and box (chosen as :func:`_selection` chooses it for the
@@ -1616,8 +1619,10 @@ class _Store:
 
 
 def shared_store() -> _Store | None:
+    from gpuwm import offline
+
     uri = (os.environ.get(STORE_ENV) or "").strip()
-    if not uri:
+    if not uri or offline.on():         # boto3 opens connections of its own; what is missing is refused upstream
         return None
     if uri not in _STORES:
         _STORES[uri] = _Store(uri)
@@ -1631,6 +1636,10 @@ def _obtain(url: str, destination: Path, policy: dict, *, deadline: float | None
     """``url`` at ``destination`` (None), or, when ``variable`` is named and the service fails it, its OPeNDAP twin's
     answer at ``twin_destination`` (default ``destination``) and the twin's receipt; when the twin fails too and the
     row's mirror holds the file, the mirror's remade answer at ``mirror_destination`` and the mirror's receipt."""
+    from gpuwm import offline
+
+    if offline.forbids(url):            # neither asked, nor its mirror, nor written down as a service that is down
+        raise offline.NotAsked(offline.words(urlsplit(url).path.rsplit("/", 1)[-1]))
     if variable is None or opendap_twin(url) is None:
         _download(url, destination, policy, deadline=deadline, stop=stop)
         return None
@@ -1931,7 +1940,7 @@ def acquire(*, source: str, cycle: datetime, hours: int, cadence: int | None,
         _json(request_path, identity)
 
         policy = courtesy(source)
-        deadline = time.time() + float(policy["wait_budget_seconds"])
+        deadline = counted_date() + float(policy["wait_budget_seconds"])
 
         def transfer(item, stop):
             destination = out / item["name"]

@@ -204,8 +204,9 @@ class HeadCanaries:
     def watch(self, directory, *, source, config, namelist):
         """Watch only this preparation's published head, including retry age."""
         from datetime import datetime, timezone
+        from gpuwm.clocks import Began
         stopped = threading.Event()
-        started = time.time()
+        began = Began()
         errors = []
         def watch_head():
             try:
@@ -224,7 +225,7 @@ class HeadCanaries:
                         created = datetime.fromisoformat(head["created_utc"])
                         if created.tzinfo is None:
                             created = created.replace(tzinfo=timezone.utc)
-                        if created.timestamp() < started or not (head.get("decision") or {}).get("chained"):
+                        if created.timestamp() < began.since() or not (head.get("decision") or {}).get("chained"):
                             continue
                         from gpuwm import stage_cli
                         if head["basis"]["proof_head"].get("schema") not in stage_cli._schema_index():

@@ -36,9 +36,9 @@ def test_the_contract_bounds_are_the_launchers_own_bounds():
 
     assert YSU_VERTICAL_LEVEL_BOUNDS == ysu.VERTICAL_LEVEL_BOUNDS
     assert SHINHONG_VERTICAL_LEVEL_BOUNDS == shinhong.VERTICAL_LEVEL_BOUNDS
-    assert MYJ_VERTICAL_LEVEL_BOUNDS == (myjpbl.MYJ_MIN_COLUMN_LEVELS,
-                                         myjpbl.MYJ_MAX_COLUMN_LEVELS)
-    assert SASE_VERTICAL_LEVEL_BOUNDS[1] == sase_limits.MAX_COLUMN_LEVELS
+    assert MYJ_VERTICAL_LEVEL_BOUNDS == (myjpbl.MYJ_MIN_COLUMN_LEVELS, None)
+    assert SASE_VERTICAL_LEVEL_BOUNDS[1] is None
+    assert sase_limits.level_tier(300) == 320
 
 
 @pytest.mark.parametrize("define, module_name, bounds", (
@@ -65,13 +65,14 @@ def test_the_declared_ceiling_is_the_compiled_kernel_ceiling(
               .read_text(encoding="utf-8"))
     line = next(ln for ln in source.splitlines()
                 if ln.startswith(f"#define {define} "))
-    if bounds[1] is None:
-        # No ceiling: the file's value is the shipped guard a deeper column
-        # replaces (gpuwm.core.ysu.ysu_level_defines).
-        from gpuwm.core import ysu
-        assert int(line.split()[-1]) == ysu._KMAX
-        return
-    assert int(line.split()[-1]) == bounds[1]
+    # No ceiling: the file's value is the shipped depth a deeper column
+    # replaces (ysu_level_defines, shinhong_level_defines, column_lanes,
+    # sase_limits.level_tier).
+    from gpuwm.core import column_lanes, sase_limits, shinhong, ysu
+    assert bounds[1] is None
+    assert int(line.split()[-1]) == {
+        "YSU_KMAX": ysu._KMAX, "SHINHONG_KMAX": shinhong._KMAX, "MYJ_KMAX": column_lanes.shipped("myjpbl"),
+        "SASE_KMAX": sase_limits.MAX_COLUMN_LEVELS}[define]
 
 
 def _column(nz: int) -> np.ndarray:
@@ -103,27 +104,25 @@ def test_ysu_refuses_too_few_levels_by_name():
     assert "YSU PBL requires nz >= 4, got nz=3" in str(caught.value)
 
 
-def test_shinhong_refuses_out_of_range_levels_by_name():
+def test_shinhong_refuses_too_few_levels_by_name():
     from gpuwm.core.shinhong import launch_shinhong
 
     with pytest.raises(PhysicsVerticalPreflightError) as caught:
-        launch_shinhong(*(_column(130) for _ in range(6)), None, None, None,
+        launch_shinhong(*(_column(3) for _ in range(6)), None, None, None,
                         None, None, psfc=None, znt=None, ust=None, hfx=None,
                         qfx=None, wspd=None, br=None, psim=None, psih=None,
                         xland=None, u10=None, v10=None, corf=None,
                         dt=60.0, dx=1000.0, dy=1000.0)
-    assert ("Shin-Hong PBL requires 4 <= nz <= 128, got nz=130"
-            in str(caught.value))
+    assert "Shin-Hong PBL requires nz >= 4, got nz=3" in str(caught.value)
 
 
-def test_myj_refuses_out_of_range_levels_by_name():
+def test_myj_refuses_too_few_levels_by_name():
     from gpuwm.core.myjpbl import launch_myj_pbl
 
     with pytest.raises(PhysicsVerticalPreflightError) as caught:
-        launch_myj_pbl({"dz": _column(130)}, {"psfc": np.zeros((2, 2))},
+        launch_myj_pbl({"dz": _column(3)}, {"psfc": np.zeros((2, 2))},
                        None, None, None, dtturbl=60.0, flqi=False)
-    assert ("MYJ PBL requires 4 <= nz <= 128, got nz=130"
-            in str(caught.value))
+    assert "MYJ PBL requires nz >= 4, got nz=3" in str(caught.value)
 
 
 def test_a_named_refusal_is_still_a_value_error():

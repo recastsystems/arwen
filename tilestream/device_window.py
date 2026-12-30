@@ -49,10 +49,14 @@ def price(fp, specs):
     common = sum(fixed[k] for k in ("cuda_context_bytes", "unmodelled_bytes",
                                      "k_tables_bytes", "physics_tables_bytes"))
     common += model.snapshot_local_bytes
-    build = snapshot + common
+    # A large-eddy nest is built with arrays its windows do not keep. The windows alone were priced, and 340 x 340 x 64
+    # held 165 MiB more than its price before the first step.
+    build = max(snapshot + common, model.offline_build_bytes)
     sweep = kept + band + window + common
     return dict(build_bytes=build, store_bytes=kept, ring_bytes=band,
                 window_bytes=window, fixed_bytes=common, sweep_bytes=sweep,
+                outside_pool_bytes=(fixed["cuda_context_bytes"] + fixed["unmodelled_bytes"]
+                                    + model.snapshot_local_bytes),
                 vram_bytes=max(build, sweep), window=(x, y))
 
 
@@ -63,6 +67,13 @@ def choose(cfg, options, machine, fp, halo):
         return None
     nx, ny = int(cfg.nx), int(cfg.ny)
     budget = int(autoplan.budget_for(machine, fp))
+    if fp.prepared_memory.offline_build_bytes and machine.vram_headroom in (autoplan.VRAM_HEADROOM, 0.0):
+        # The build and the outside of the pool are measured, first use included, so nothing general is kept free beside
+        # them but as much as the program's own CUDA context: what is free beside it, for a price that holds it. The
+        # review and the run ask here with the same reading.
+        budget = int(machine.vram_bytes if machine.vram_free_bytes is None else machine.vram_free_bytes)
+        if machine.vram_beside_context_bytes is not None:
+            budget = min(budget, int(machine.vram_beside_context_bytes))
     band = max(1, autoplan.edge_band(cfg))
     limit = options.max_redundancy
     if limit is None:

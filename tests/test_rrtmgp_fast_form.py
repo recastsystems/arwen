@@ -34,3 +34,34 @@ def test_rrtmgp_fused_table_cache_is_table_owned_and_counters_exist():
     rrtmgp.reset_fused_path_counters()
     c = rrtmgp.fused_path_counters()
     assert c["fused_lw_launches"] == 0 and c["fused_sw_launches"] == 0
+
+
+def test_minor_stride_is_checked_within_each_gpoint():
+    import numpy as np
+    from gpuwm.core.rrtmgp import _pack_fused_minor
+
+    # Empty, two terms, one term. The next row may restart at slot 0.
+    offsets = np.array([0, 0, 2, 3])
+    limits = np.zeros((3, 2), dtype=np.int32)
+
+    def pack(seq, starts=(0, 16, 32)):
+        return _pack_fused_minor(3, offsets, np.array(seq), np.array(starts), limits)
+
+    words, regular = pack([1, 2, 0])
+    assert regular and words.tolist() == [(1 << 16) | 17, (2 << 16) | 33, 2]
+    assert not pack([2, 1, 0])[1]
+    assert not pack([0, 2, 0], starts=(0, 8, 16))[1]
+    assert not pack([1, 2, 0], starts=(0, 16, 33))[1]
+
+
+def test_longwave_uses_regular_minor_maps_in_both_regions():
+    from gpuwm.core.rrtmgp import _pack_fused_minor, load_gas_tables
+
+    t = load_gas_tables("lw")
+    for region in ("lower", "upper"):
+        _, regular = _pack_fused_minor(
+            t.ngpt, getattr(t, f"minor_gpt_start_{region}"),
+            getattr(t, f"minor_gpt_list_{region}"),
+            getattr(t, f"kminor_start_{region}"),
+            getattr(t, f"minor_limits_gpt_{region}"))
+        assert regular

@@ -13,14 +13,18 @@ wind_mav.cu's fitch_induction untouched, so its output is today's.
 import numpy as np
 
 from gpuwm.core.kernels import get_kernel
+from gpuwm.core.wind_farm import WindFarm
 from gpuwm.core.wind_induction import InductionFarm
 
 
 class Fitch480Farm(InductionFarm):
     def __init__(self, cfg, shape, *, induction, **kwargs):
-        super().__init__(cfg, shape, **kwargs)
         self.cfg = cfg
         self.induction = int(induction)
+        super().__init__(cfg, shape, **kwargs)
+
+    def get_kernels(self):
+        WindFarm.get_kernels(self)
         self.native_kernel = get_kernel(
             "wind_fitch_480", "fitch_induction_480" if self.induction else "fitch_original_480")
 

@@ -11,20 +11,21 @@ from datetime import timedelta
 class FixedRuntimeCounterObserver:
     def __init__(self, capture, prepared, stepper, *, start_time, domain_id,
                  run_seconds, outer_steps, output_outer_steps,
-                 history_begin_step, history_end_step, write_final_output):
+                 history_begin_step, history_end_step, write_final_output,
+                 time_step=None):
         from gpuwm.ensemble.output_counters import CounterDeadlineCalendar
         from gpuwm.runtime import history_output_due
         self.capture, self.prepared, self.stepper = capture, prepared, stepper
         self.start_time, self.domain_id = start_time, int(domain_id)
         self.collector = getattr(capture.callback, "__self__", capture.callback)
-        cfg = prepared.cfg
+        time_step = prepared.cfg.dt if time_step is None else time_step
         history = ([start_time] if history_begin_step == 0 else [])
         final_step = outer_steps if write_final_output else None
         for outer_step in range(outer_steps):
             if history_output_due(outer_step, output_outer_steps,
                     final_outer_step=final_step, history_begin_outer_step=history_begin_step,
                     history_end_outer_step=history_end_step):
-                history.append(start_time + timedelta(seconds=(outer_step + 1) * cfg.dt))
+                history.append(start_time + timedelta(seconds=float((outer_step + 1) * time_step)))
         self.calendar = CounterDeadlineCalendar.from_valid_times(grid_id=self.domain_id,
             start_time=start_time, run_end_time=start_time + timedelta(seconds=run_seconds),
             history_valid_times=tuple(history))

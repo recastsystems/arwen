@@ -147,12 +147,9 @@ max_move_parent_cells = 8
 min_overlap_fraction = 0.5
 # The 15-minute cadence this file's prose below already assumes.  It is
 # not optional decoration: absent, cadence_seconds defaults to EVERY
-# complete cycle (one 30 s root step), and the tracker's composite
-# -reflectivity fallback then asks for refl_10cm at instants where it
-# does not exist -- the microphysics stashes that plane at history
-# cadence (gpuwm.core.refl), so the run refuses at the first cadence at
-# which UH is under threshold.  900 s is both the documented policy and
-# the history interval, so the fallback signal is there when consulted.
+# complete cycle (one 30 s root step).  Any whole number of root steps
+# will do: the reflectivity a look needs is computed for it, whether the
+# parent writes a history file then or not.
 cadence_seconds = 900.0
 
 # The tracker (gpuwm.core.storm_tracking).  Thresholds are d01-scale:

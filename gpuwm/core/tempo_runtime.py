@@ -547,20 +547,24 @@ def build_blob(table_dir: str | Path, *, hailaware: bool = True,
     layout = blob_layout((kernel_dir(version) / "tempo_common.cuh").read_text())
     if tempo_rust.layout() != layout:
         raise RuntimeError("rw-tempo blob layout differs from tempo_common.cuh; rebuild rw-tempo")
+    # The state is this call's own: its constants are set where they lie, not in a copy of a gigabyte of tables.
     if version == "v3.2.5":
-        blob = with_v325_parameters(blob, layout)
+        _set_v325_parameters(blob, layout)
     if host_constants == "gfs":
-        blob = with_gfs_host_constants(blob, layout)
+        _set_gfs_host_constants(blob, layout)
     return blob
 
 
 def with_v325_parameters(blob: np.ndarray, layout) -> np.ndarray:
-    """v3.0.3 tempo_init state -> v3.2.5's (roverrv = rdry / rv, in float64)."""
+    """v3.0.3 tempo_init state -> v3.2.5's (roverrv = rdry / rv, in float64), in a copy."""
+    return _set_v325_parameters(np.array(blob, dtype=np.float64, copy=True), layout)
+
+
+def _set_v325_parameters(out: np.ndarray, layout) -> np.ndarray:
     offset, o = {}, 0
     for name, n in layout:
         offset[name] = o
         o += n
-    out = np.array(blob, dtype=np.float64, copy=True)
     out[offset["roverrv"]] = float(out[offset["rdry"]]) / float(out[offset["rv"]])
     return out
 
@@ -594,13 +598,16 @@ def with_gfs_host_constants(blob: np.ndarray, layout) -> np.ndarray:
     (module_mp_tempo_params.F90, v3.2.5), in the same operation order, in float64.
     Proven bitwise against that Fortran's own dump (tests/test_tempo_gfs_settings.py).
     The blob record ``r`` (v3.0.3's rdry, read by no kernel) follows rdry, as the
-    referee dump writes it.
+    referee dump writes it.  ``blob`` is left as it is; the state is a copy.
     """
+    return _set_gfs_host_constants(np.array(blob, dtype=np.float64, copy=True), layout)
+
+
+def _set_gfs_host_constants(out: np.ndarray, layout) -> np.ndarray:
     offset, o = {}, 0
     for name, n in layout:
         offset[name] = (o, n)
         o += n
-    out = np.array(blob, dtype=np.float64, copy=True)
 
     def get(name, i=0):
         return float(out[offset[name][0] + i])
@@ -734,12 +741,13 @@ class TempoRuntime:
         if self.tiled:
             # gfs_radii's binary64 kernel reads parameters only, all stored ahead of the first lookup
             # table (TEMPO_FIELDS order); keep that prefix, not the 1 GB of tables.
+            from gpuwm.ingest.host_arrays import owned
             o, first_table = 0, None
             for name, count in self.layout:
                 if count >= 100000 and first_table is None:
                     first_table = o
                 o += count
-            self._blob64_prefix = np.array(blob64[:first_table], dtype=np.float64, copy=True)
+            self._blob64_prefix = owned(blob64[:first_table])
             from gpuwm.core.tempo_fast import float_blob
             blob = float_blob(blob, self.layout)
         self.blob = cp.asarray(blob)

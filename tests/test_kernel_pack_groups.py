@@ -197,3 +197,21 @@ def test_the_wheel_share_is_cut_to_the_files_own_size_with_the_doors_whole(tmp_p
     assert doors <= {request_key(row) for row in kernel_pack.read(path, IDENTITY)}
     with pytest.raises(SystemExit, match="default doors' images alone"):
         fitted(rows, 20_000, doors, path, IDENTITY)
+
+
+def test_groups_are_packed_side_by_side_to_the_same_bytes_and_once(monkeypatch):
+    import lzma
+
+    from gpuwm import kernel_pack
+
+    blobs = [bytes([n]) * 4000 + bytes(range(256)) * n for n in range(1, 7)]
+    filters = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 64 << 20}]
+    alone = [lzma.compress(blob, format=lzma.FORMAT_XZ, filters=filters) for blob in blobs]
+    monkeypatch.setattr(kernel_pack, "_PACKED", {})
+    assert kernel_pack._pack_groups(blobs) == alone
+
+    def again(*_args, **_named):
+        raise AssertionError("a group already packed was packed again")
+
+    monkeypatch.setattr(kernel_pack.lzma, "compress", again)
+    assert kernel_pack._pack_groups(blobs[::-1]) == alone[::-1]

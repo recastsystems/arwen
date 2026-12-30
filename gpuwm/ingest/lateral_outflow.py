@@ -41,6 +41,7 @@ from types import MappingProxyType
 import numpy as np
 
 from gpuwm.core.ad_seams import seam
+from gpuwm.core.settled import by_card
 
 _THREADS = 256
 _SIDES = ("west", "east", "south", "north")
@@ -84,6 +85,79 @@ POINTERS = {
     "edge_outflow_corner": "xu_v xu_t yu_v yu_t yv_v yv_t xv_v xv_t",
     "edge_outflow_scalar": "weight value tendency mu_v mu_t mu_new out_v out_t mub2d mup field c1h c2h",
 }
+
+
+#: What differs from side to side in ``edge_outflow_columns``: its first pointers, and three of its numbers.
+_SIDE_POINTERS = tuple(POINTERS["edge_outflow_columns"].split()[:17])
+_SIDE_NUMBERS = ("side", "corners", "along")
+_SIDE_WRITES = frozenset(name for name in _SIDE_POINTERS if name.endswith(("_ov", "_ot")))
+_COLUMN_NUMBERS = ("p_top rd_p0 p0_inv cvcp rvovrd reach_lo reach_hi step_lo step_hi dtbc dt has_qv thb_3d theta_m "
+                   "side donor spec_zone corners along width nz ny nx").split()
+_SIDE = np.dtype([(name, np.uint64) for name in _SIDE_POINTERS] + [(name, np.int32) for name in (*_SIDE_NUMBERS, "count")])
+
+
+def joined_source(text: str) -> str:
+    """The unit's text with ``edge_outflow_columns`` over every side in one launch, ``edge_outflow_columns_sides``.
+
+    A column is one long chain of operations, so a side takes one column's time whatever its length, and four launches
+    one after another four times that.  The body is the ordinary kernel's; a thread finds its side first.
+    """
+    start = text.index('extern "C" __global__\nvoid edge_outflow_columns(')
+    kernel = text[start:text.index("\n}\n", start) + 3]
+    typed = {name: f"{'' if name in _SIDE_WRITES else 'const '}real* __restrict__ {name}" for name in _SIDE_POINTERS}
+    head, shared = kernel.index("(") + 1, kernel.index("    const real* __restrict__ mub2d,")
+    if [part.strip() for part in kernel[head:shared].replace("\n", " ").split(",") if part.strip()] != list(typed.values()):
+        raise ValueError("the outflow columns' tables changed")
+    fields = " ".join(f"{word.replace(' __restrict__', '')};" for word in typed.values())
+    numbers = " ".join(f"int {name};" for name in (*_SIDE_NUMBERS, "count"))
+
+    def pick(name):
+        return f"at == 0 ? s0.{name} : at == 1 ? s1.{name} : at == 2 ? s2.{name} : s3.{name}"
+
+    find = ("    int at = 0;\n    if (tid >= (size_t)s0.count) {\n        tid -= s0.count; at = 1;\n"
+            "        if (tid >= (size_t)s1.count) {\n            tid -= s1.count; at = 2;\n"
+            "            if (tid >= (size_t)s2.count) {\n                tid -= s2.count; at = 3;\n"
+            "                if (tid >= (size_t)s3.count) return;\n            }\n        }\n    }\n")
+    find += "".join(f"    const int {name} = {pick(name)};\n" for name in _SIDE_NUMBERS)
+    find += "".join(f"    {word} = {pick(name)};\n" for name, word in typed.items())
+    for old, new in (
+            (kernel[:shared], f"struct EdgeSide {{ {fields} {numbers} }};\n"
+             'extern "C" __global__\nvoid edge_outflow_columns_sides(\n    EdgeSide s0, EdgeSide s1, EdgeSide s2, EdgeSide s3,\n'),
+            ("    int side, int donor, int spec_zone, int corners, int along, int width,\n",
+             "    int donor, int spec_zone, int width,\n"),
+            ("    if (tid >= (size_t)along*width) return;\n", find)):
+        if kernel.count(old) != 1:
+            raise ValueError("the outflow columns' kernel changed: " + old.strip().splitlines()[0])
+        kernel = kernel.replace(old, new)
+    return text[:start] + kernel
+
+
+@by_card()
+def _joined_columns():
+    from gpuwm.core import dycore_fast, kernels
+    return kernels._load_module_preserving_subnormals(
+        "lbc_outflow_sides", joined_source(kernels.module_source("lbc_outflow")),
+        dycore_fast.FAST_UNIT_OPTIONS).get_function("edge_outflow_columns_sides")
+
+
+def _launch_joined(sides) -> None:
+    """``edge_outflow_columns`` of ``sides`` (each its pointers, its numbers and its count of threads) in one launch."""
+    rows = np.zeros((4, 1), _SIDE)
+    own = len(_SIDE_POINTERS)
+    for row, (pointers, scalars, count) in zip(rows, sides):
+        numbers = dict(zip(_COLUMN_NUMBERS, scalars))
+        row[0] = (*(a.data.ptr for a in pointers[:own]), *(numbers[name] for name in _SIDE_NUMBERS), count)
+    pointers, scalars, _ = sides[0]
+    total = sum(count for _, _, count in sides)
+    _joined_columns()(((total + _THREADS - 1)//_THREADS,), (_THREADS,), (
+        *(np.frombuffer(row.tobytes(), np.dtype(("V", _SIDE.itemsize))) for row in rows), *pointers[own:],
+        *(value for name, value in zip(_COLUMN_NUMBERS, scalars) if name not in _SIDE_NUMBERS)))
+
+
+def _joins() -> bool:
+    """One launch for all sides: not under the regional adjoint, which differentiates the launch of a side."""
+    from gpuwm.core import ad_seams, launch_observer
+    return ad_seams.HANDLER is None and launch_observer.OBSERVER is None
 
 
 def _root(cfg) -> bool:
@@ -155,7 +229,29 @@ def storage_shapes(cfg, values) -> dict:
     """The device storage the served tables add, before allocation (``values``: one interval's reals)."""
     if values <= 0 or not planned(cfg):
         return {}
-    return {_SLOT: (int(values),), _WEIGHT_SLOT: (weight_values(cfg),), _SHAPE_SLOT: (shape_values(cfg),)}
+    return {_SLOT: (int(values),), _WEIGHT_SLOT: (4, weight_values(cfg)), _SHAPE_SLOT: (shape_values(cfg),)}
+
+
+def shape_row(code, width, donor, window, domain=None) -> int:
+    """The row, counted in from side ``code``, on which the model's wind profile is read: ``SHAPE_DEPTH`` zone widths in,
+    never past the middle of the domain.
+
+    ``window`` is the (rows, columns) of the arrays, ``domain`` those of the domain they are a tile's window of.  The
+    middle is the domain's.  Named breakage: a window of 60 rows read row 29 where the domain read row 30, and a run in
+    tiles had another wind at its edge than the same run whole.
+    """
+    across = 1 if code < 2 else 0
+    size = int(window[across])
+    row = max(int(donor), min(SHAPE_DEPTH*int(width), int((window if domain is None else domain)[across])//2 - 1))
+    if row >= size:
+        # Named breakage: the kernel would read past the window's last row.
+        from gpuwm.config import ConfigurationRefused
+        name = ("tile_nx", "tile_ny")[1 - across]
+        raise ConfigurationRefused(
+            f"[tiles] {name}: a tile's window is {size} cells across here, and lbc_outflow = \"model\" reads the model's "
+            f"wind {row} cells in from the domain's edge.  Set {name} at least {row + 1 - size} larger, run it on fewer "
+            "cards, or set lbc_outflow = \"forcing\".")
+    return row
 
 
 def table_values(interval) -> int:
@@ -177,6 +273,11 @@ def serve(state, cfg, interval, dtbc, key):
     resident = state._lateral_boundary_device
     if resident.outflow_key == key:
         return resident.outflow_interval
+    domain = getattr(state.lateral_boundaries, "domain_shape", None)
+    if domain is None and getattr(state.lateral_boundaries, "seam_sides", ()):
+        # Named breakage: the wind profile would be read on the row the window gives, not the domain (shape_row).
+        raise ValueError("these boundary tables are of a part of a domain and do not say how large the domain is "
+                         "(LateralBoundaries.domain_shape)")
     fields = resident.outflow_fields
     if fields is None or tuple(fields) != tuple(interval.fields):      # a series may gain or lose a species
         size = max(table_values(interval), *map(table_values, resident.intervals))
@@ -210,21 +311,25 @@ def serve(state, cfg, interval, dtbc, key):
     evaluate(state, cfg, names=tuple(interval.fields),
              table=lambda name, side: pair(interval.fields, name, side),
              served=lambda name, side: pair(fields, name, side),
-             weights=lateral_bc._lbc_scratch(state, (weight_values(cfg),), _WEIGHT_SLOT),
+             weights=lateral_bc._lbc_scratch(state, (4, weight_values(cfg)), _WEIGHT_SLOT),
              shape=lateral_bc._lbc_scratch(state, (shape_values(cfg),), _SHAPE_SLOT),
              width=int(interval.fields["mu"].west.value.shape[-1]), dtbc=dtbc,
              seams=lateral_bc._relax_side_mask(state.lateral_boundaries),
-             thb_3d=state.thb.ndim == 3, launch=launch)
+             thb_3d=state.thb.ndim == 3, launch=launch, join=_launch_joined if _joins() else None,
+             domain=domain)
     resident.outflow_key = key
     return resident.outflow_interval
 
 
-def evaluate(state, cfg, *, names, table, served, weights, shape, width, dtbc, seams, thb_3d, launch) -> None:
+def evaluate(state, cfg, *, names, table, served, weights, shape, width, dtbc, seams, thb_3d, launch, join=None,
+             domain=None) -> None:
     """Write the served tables of one step from the frames and the step's start state.
 
     ``table(name, side)`` and ``served(name, side)`` give a side's (value, tendency) arrays,
     ``launch(entry, pointers, scalars, count)`` runs one kernel over ``count`` threads: a single run and a
-    packed member batch differ in those three only.
+    packed member batch differ in those three only.  ``join(sides)`` runs the columns of every side in one launch; the
+    weights of all sides then stand at once, a row of ``weights`` for each.  ``domain`` is the (rows, columns) of the
+    domain when ``state`` is a tile's window of it.
     """
     from gpuwm.core import constants as c
     from gpuwm.ingest import lateral_bc
@@ -242,34 +347,37 @@ def evaluate(state, cfg, *, names, table, served, weights, shape, width, dtbc, s
         (value, tendency), (out, out_t) = table(name, side), served(name, side)
         hold_frame(value, tendency, t, out, out_t)
 
-    for code, side in enumerate(_SIDES):
-        if not owns[side]:
-            for name in names:
-                hold(name, side)
-            continue
-        along = ny if code < 2 else nx
-        corners = i4(int(owns[_ENDS[side][0]]) + 2*int(owns[_ENDS[side][1]]))
-        mu = table("mu", side)
-        mass = (*mu, served("mu", side)[0])
+    def numbers(code, side):
+        return (ny if code < 2 else nx, i4(int(owns[_ENDS[side][0]]) + 2*int(owns[_ENDS[side][1]])), table("mu", side),
+                weights if join is None else weights[code])
+
+    def weigh(code, side):
+        along, corners, mu, weight = numbers(code, side)
         launch("edge_outflow_weight",
                (state.u, state.v, *table("u", side), *table("v", side), *mu, state.mub2d,
-                state.msfu, state.msfv, state.c1h, state.c2h, weights),
+                state.msfu, state.msfv, state.c1h, state.c2h, weight),
                (*map(f4, RAMP_M_S), t, i4(state.has_msf), i4(code),
                 i4(donor), corners, i4(along), i4(width), *grid),
                nz*along)
+
+    def columns(code, side):
+        along, corners, mu, weight = numbers(code, side)
         # A dry run passes the mass tables where vapour's would be; the kernel reads neither.
         vapour = "qv" if moist else "mu"
-        launch("edge_outflow_columns",
-               (weights, *table("theta", side), *table("phi", side), *mu, *table(vapour, side),
-                *served("theta", side), *served("phi", side), *served("mu", side), *served(vapour, side),
-                state.mub2d, state.mup, state.thb, state.thp, state.php, state.qv if moist else state.thp,
-                state.c1h, state.c2h, state.c1f, state.c2f, state.dnw),
-               (f4(state.p_top), f4(c.RD/c.P0), f4(1.0/c.P0), f4(c.CV/c.CP), f4(c.RVOVRD),
-                *map(f4, REACH_ETA), *map(f4, STEP_PA),
-                t, dt, i4(moist), i4(thb_3d), i4(getattr(cfg, "use_theta_m", 0) or 0),
-                i4(code), i4(donor), i4(zone), corners, i4(along), i4(width), *grid),
-               along*width)
-        deep = max(donor, min(SHAPE_DEPTH*width, (nx if code < 2 else ny)//2 - 1))
+        return ((weight, *table("theta", side), *table("phi", side), *mu, *table(vapour, side),
+                 *served("theta", side), *served("phi", side), *served("mu", side), *served(vapour, side),
+                 state.mub2d, state.mup, state.thb, state.thp, state.php, state.qv if moist else state.thp,
+                 state.c1h, state.c2h, state.c1f, state.c2f, state.dnw),
+                (f4(state.p_top), f4(c.RD/c.P0), f4(1.0/c.P0), f4(c.CV/c.CP), f4(c.RVOVRD),
+                 *map(f4, REACH_ETA), *map(f4, STEP_PA),
+                 t, dt, i4(moist), i4(thb_3d), i4(getattr(cfg, "use_theta_m", 0) or 0),
+                 i4(code), i4(donor), i4(zone), corners, i4(along), i4(width), *grid),
+                along*width)
+
+    def winds_and_scalars(code, side):
+        along, corners, mu, weight = numbers(code, side)
+        mass = (*mu, served("mu", side)[0])
+        deep = shape_row(code, width, donor, (ny, nx), domain)
         launch("edge_wind_shape",
                (state.u, state.v, *table("u", side), *table("v", side), *mu, state.mub2d,
                 state.msfu, state.msfv, state.c1h, state.c2h, state.dnw, shape),
@@ -281,7 +389,7 @@ def evaluate(state, cfg, *, names, table, served, weights, shape, width, dtbc, s
             launch("edge_outflow_wind",
                    (shape, *table(name, side), *mass, *served(name, side), state.mub2d, state.mup,
                     getattr(state, name), state.msfu if kind == 0 else state.msfv, state.c1h, state.c2h,
-                    weights, state.dnw, state.thb, state.thp),
+                    weight, state.dnw, state.thb, state.thp),
                    (t, dt, *map(f4, REACH_ETA), f4(STABLE_ETA), *map(f4, STABLE_K), i4(state.has_msf), i4(thb_3d),
                     i4(kind), i4(code), i4(donor), i4(zone), corners, i4(length), i4(along), i4(width), *grid),
                    nz*length*width)
@@ -293,10 +401,27 @@ def evaluate(state, cfg, *, names, table, served, weights, shape, width, dtbc, s
                 hold(name, side)        # chemistry has its own flow rule
                 continue
             launch("edge_outflow_scalar",
-                   (weights, *table(name, side), *mass, *served(name, side), state.mub2d, state.mup, field,
+                   (weight, *table(name, side), *mass, *served(name, side), state.mub2d, state.mup, field,
                     state.c1h, state.c2h),
                    (t, dt, i4(code), i4(donor), i4(zone), corners, i4(along), i4(width), *grid),
                    nz*along*width)
+
+    sides = [(code, side) for code, side in enumerate(_SIDES) if owns[side]]
+    for side in _SIDES:
+        if not owns[side]:
+            for name in names:
+                hold(name, side)
+    if join is None or len(sides) < 2:
+        for code, side in sides:
+            weigh(code, side)
+            launch("edge_outflow_columns", *columns(code, side))
+            winds_and_scalars(code, side)
+    else:
+        for code, side in sides:
+            weigh(code, side)
+        join([columns(code, side) for code, side in sides])
+        for code, side in sides:
+            winds_and_scalars(code, side)
 
     for x in ("west", "east"):
         for y in ("south", "north"):

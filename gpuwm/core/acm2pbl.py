@@ -124,20 +124,29 @@ class AcmFatal(FloatingPointError):
     """WRF's own stop: the bulk Richardson number never reaches RIC."""
 
 
-def _describe_status(word, plane, *, first=None, deferred=False):
+#: What a run with sf_sfclay_physics = 7 can do about the stop. Over ground much hotter than the air, with the wind at the
+#: scheme's floor of 0.1 m/s, its friction velocity falls below zero in step 1 (72 such columns through WRF 4.6.1's own
+#: module_sf_pxsfclay.F: 42 below zero, as here), and ACM2 finds no boundary-layer top the step after.
+CALM_START = (". With sf_sfclay_physics = 7 (Pleim-Xiu) a start with almost no wind over ground much hotter than the air "
+              "ends here, in WRF too: the friction velocity of that surface layer turns negative there. Start from an "
+              "analysis with its wind, or set sf_sfclay_physics = 1, which ACM2 runs with as well")
+
+
+def _describe_status(word, plane, *, first=None, deferred=False, window=None, surface_layer=None):
     """Decode device flags without retaining a column's atmospheric arrays."""
-    from gpuwm.core.health_ledger import deferred_note
+    from gpuwm.core.health_ledger import deferred_note, whole_column
     note = deferred_note() if deferred else ""
     if word & STATUS_RIB_NEVER_EXCEEDS_RIC:
         where = ""
         if first is not None:
-            idx = np.unravel_index(first, plane) if plane else ()
-            where = f" in column {tuple(int(i) for i in idx)} (flat {first})"
+            where = (f" in column {whole_column(first, plane, window) if plane else ()}"
+                     + (f" (flat {first})" if window is None else ""))
         raise AcmFatal(
             "ACM2 PBL: the bulk Richardson number never exceeds RIC = 0.25"
             f"{where}; WRF stops the model here (module_bl_acm.F:464-470, "
             "wrf_error_fatal 'RIBX never exceeds RIC'): no level satisfies "
-            f"the scheme's critical Richardson-number test{note}")
+            "the scheme's critical Richardson-number test"
+            f"{CALM_START if surface_layer == 7 else ''}{note}")
     for bit, name in enumerate(_FINITE_FIELDS, 1):
         if word & (1 << bit):
             raise FloatingPointError(
@@ -147,7 +156,7 @@ def _describe_status(word, plane, *, first=None, deferred=False):
 def acm2_pbl_step(*, u, v, theta, t, qv, qc, qi, rho, dz8w, ust, hfx, qfx,
                   wspd, pblh, regime, rmol, exch_h, exch_m, dtpbl: float,
                   xtime: int, ep1=EP_1, g=G, rd=R_D, cpd=CP, module=None,
-                  air_density: bool = False):
+                  air_density: bool = False, surface_layer: int | None = None):
     """One ACMPBL call over every column.
 
     3-D inputs are ``(nz, ...)`` float32 on the device, bottom level first,
@@ -161,6 +170,7 @@ def acm2_pbl_step(*, u, v, theta, t, qv, qc, qi, rho, dz8w, ust, hfx, qfx,
 
     Raises :class:`AcmFatal` where WRF would stop. Standalone calls name
     the first column; model calls report at the next health-ledger drain.
+    ``surface_layer`` (sf_sfclay_physics) only chooses the words of that stop.
     """
     import cupy as cp
     from gpuwm.core.physics_inventory import (
@@ -225,15 +235,20 @@ def acm2_pbl_step(*, u, v, theta, t, qv, qc, qi, rho, dz8w, ust, hfx, qfx,
             np.int32(ncol), np.int32(nz), np.float32(dtpbl),
             np.int32(xtime), np.float32(ep1), np.float32(g), np.float32(rd),
             np.float32(cpd)))
-    from gpuwm.core.health_ledger import read_status
-    word = read_status(status, site="acm2:column",
-                       describe=lambda flags: _describe_status(
-                           flags, plane, deferred=True))
+    from gpuwm.core.health_ledger import read_status, window
+    here = window()
+
+    def describe(flags, first=None):
+        _describe_status(flags, plane, first=first, deferred=True, window=here, surface_layer=surface_layer)
+
+    # Said too where another scheme meets the broken state before this one reports.
+    describe.hint = CALM_START if surface_layer == 7 else None
+    word = read_status(status, site="acm2:column", place=status[1:2], describe=describe)
     if word:
-        # Only a standalone failing call reads the column index. Production
-        # steps accumulate flags on the GPU and report at the model drain.
+        # Only a standalone failing call reads the column index here. A model
+        # step leaves flags and column on the GPU for the model's drain.
         first = (int(status[1].item())
                  if word & STATUS_RIB_NEVER_EXCEEDS_RIC else None)
-        _describe_status(word, plane, first=first)
+        _describe_status(word, plane, first=first, window=here, surface_layer=surface_layer)
     out["kpbl"] = kpbl
     return out

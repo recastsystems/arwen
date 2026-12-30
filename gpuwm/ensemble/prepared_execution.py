@@ -788,8 +788,9 @@ def make_automatic_prepared_executor(runner, *, request, collector, output_direc
             if getattr(inputs, "domains", None) is None:
                 # Single-domain prepared inputs carry their static fields
                 # directly; the tree road reads them off its domain bundle.
+                from gpuwm.ingest.ice_snow import with_start_ice
                 from gpuwm.runtime import _metadata_frame
-                output_metadata = _metadata_frame(node.grid, inputs.static, node.cfg.run)
+                output_metadata = with_start_ice(_metadata_frame(node.grid, inputs.static, node.cfg.run), node.state)
             def declined(reasons):
                 nonlocal admission
                 admission = {"contract": CONTRACT, "native_admitted": False,

@@ -1,9 +1,11 @@
 """Mapped regional substeps with the time-centered thermal ratio formed in the mass sweep."""
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
-from gpuwm.core import acoustic as ac
+from gpuwm.core import acoustic as ac, settled, wrf_later
 from gpuwm.core.arwen_plus_acoustic import _kernel, acoustic_source
 from gpuwm.core.state import DTYPE
 
@@ -11,6 +13,34 @@ from gpuwm.core.state import DTYPE
 def _compact_columns(nz: int, ny: int, nx: int) -> bool:
     """The whole staggered box, including the extra w level, fits signed indices."""
     return 3 <= nz and (int(nz) + 1) * (int(ny) + 1) * (int(nx) + 1) <= 0x7fffffff
+
+
+def _depth_ready(cfg) -> bool:
+    """The depth tier of the separate W solve, which a large-eddy nest may pass.
+
+    That tier sizes the column array of the separate solve. The mapped
+    launches below keep their recurrences in registers and in global
+    volumes, so one image serves every depth. The optional joined column
+    does contain that array, and both callers here leave it off. Other
+    domains keep the tier.
+    """
+    if ac._fusion_enabled(cfg.nz):
+        return True
+    from gpuwm.core import acoustic_fusion, arwen_plus
+    return (acoustic_fusion.ENABLED and not ac.WRF_EXACT
+            and ac.get_kernel is ac._LOADER_GET_KERNEL
+            and ac._w_phi_kernel is ac._LOADER_W_PHI_KERNEL
+            and arwen_plus.les_child(cfg))
+
+
+def _mapped_domain(cfg) -> bool:
+    """A main domain or a live nest with either thermal coordinate: no launch here reads which one theta is, and the
+    edges of a nest come from the same table and frame as those of a main domain."""
+    from gpuwm.core import arwen_plus
+    return arwen_plus.moist_coordinates(cfg) or bool(
+        not getattr(cfg, "use_theta_m", 0) and getattr(cfg, "moist", False)
+        and bool(getattr(cfg, "specified", False)) != bool(getattr(cfg, "nested", False))
+        and not getattr(cfg, "dfi_opt", 0) and not getattr(cfg, "chem_sets", ""))
 
 
 def _replace(source: str, old: str, new: str, count: int = 1) -> str:
@@ -44,8 +74,8 @@ def level_seed_kernel():
     return _kernel("level_seed", _seed_source, "small_step_init_column")
 
 
-def _compact_source() -> str:
-    """Move the averaged theta quotient into the mass update.
+def _compact_source(unit: str = "acoustic") -> str:
+    """Move the averaged theta quotient into the mass update.  ``unit``: gpuwm.core.wrf_later.acoustic.
 
     th_cur, th_new and t_c are live there.  The old separate solver loaded
     four volumes (old and new theta, thb, thp) for that quotient.  Now it
@@ -53,7 +83,7 @@ def _compact_source() -> str:
     replaces it with the diagnosed specific volume for the next substep.
     The boundary rows skip both parts and get alpha from the frame kernel.
     """
-    source = acoustic_source()
+    source = acoustic_source(unit)
     start = source.index("void advance_mu_th_msf_fast(")
     split = source.index("void advance_w_phi_msf_fast(", start)
     end = source.index("\n}", split) + 2
@@ -108,26 +138,31 @@ def _compact_source() -> str:
     return preamble + 'extern "C" __global__\n' + columns.replace("size_t", "int")
 
 
-def _stage_source() -> str:
+def _stage_source(unit: str = "acoustic") -> str:
     # The two identical pressure seeds let us keep the previous value by
     # alternating destinations, including in the one-cell boundary ring.
-    return _replace(_compact_source(), "p_pp_old[ci] = p_pp[ci];", "", 2)
+    return _replace(_compact_source(unit), "p_pp_old[ci] = p_pp[ci];", "", 2)
 
 
-def _get_compact_kernel(name: str, rotate: bool):
+def _label(form: str, unit: str) -> str:
+    """The name a form's image is kept under: the form's own for the kept text."""
+    return form + unit.removeprefix("acoustic")
+
+
+def _get_compact_kernel(name: str, rotate: bool, unit: str = "acoustic"):
     if rotate:
-        return _kernel("compact_stage", _stage_source, name)
-    return _kernel("compact", _compact_source, name)
+        return _kernel(_label("compact_stage", unit), lambda: _stage_source(unit), name)
+    return _kernel(_label("compact", unit), lambda: _compact_source(unit), name)
 
 
-def _retained_columns():
+def _retained_columns(unit: str = "acoustic"):
     """Use stage A's rounded full theta in the stencil and the EOS.
 
     thp is rebound to that sum, while the frame keeps its original inputs.
     The vertical solve also has c2a[k-1] available. Form the lower
     diagonal with the same products and division as compact_coefs.
     """
-    text = _stage_source()
+    text = _stage_source(unit)
     text = _replace(text, "thb[base3d ? (int)c : 0] + thp[c]", "thp[c]")
     text = _replace(text, """thb[(int)(k + 1) * bstr + (base3d ? (int)c : 0)]
                    + thp[ci + st]""", "thp[ci + st]")
@@ -148,6 +183,92 @@ def _retained_columns():
         c2a_dn = c2a_up;""")
 
 
+def _step_signature(text, name):
+    """Declarations in kernel argument order and the unmodified body."""
+    header, tail = text.split("void " + name + "(", 1)
+    args, body = tail.split(")\n{\n", 1)
+    return header, [arg.strip() for arg in args.split(",")], body[:body.index("\n}")]
+
+
+@lru_cache(maxsize=4)
+def _streamed_step(retain, unit="acoustic"):
+    """Keep the next two mass levels in front of W's forward solve.
+
+    The W right-hand side at k needs ww[k+2]. Seed two layers first,
+    then carry one centered ratio and one vertical flux. Each column
+    still writes the raw flux used for the stage mean. The reverse solve
+    replaces alpha'' at every level as before. Only rotated stages use
+    this entry, so pressure is an output of W and no input to mass.
+    """
+    text = _retained_columns(unit) if retain else _stage_source(unit)
+    header, mass, mu = _step_signature(text, "advance_mu_th_msf_fast")
+    _, vertical, w = _step_signature(text, "advance_w_phi_msf_fast")
+    # The identical names are the shared arguments of the separate
+    # launches. Retain the W pressure destination, including its parity.
+    drop = {"p_pp", "p_pp_old", "theta_ave"}
+    mi = tuple(i for i, arg in enumerate(mass) if arg.split()[-1] not in drop)
+    keys = {mass[i].split()[-1] for i in mi}
+    wi = tuple(i for i, arg in enumerate(vertical) if arg.split()[-1] not in keys)
+    declarations = [mass[i] for i in mi] + [vertical[i] for i in wi]
+
+    start = mu.index("    for (int k = 0; k < nz; ++k) {", mu.index("real dtau_msf"))
+    end = mu.index("\n    }", start)
+    layer = mu[start:end].split("{", 1)[1]
+    layer = _replace(layer, "theta_ave[ci] =", "real ratio =")
+    layer = _replace(layer, "ww_pp[ci + st] = wwk;", "ww_pp[ci + st] = wwk; raw = wwk;")
+    mu = mu[:start] + """    ww_pp[nz * st + c] = 0.0f;
+    auto layer = [&](int k, real& raw) {
+        raw = 0.0f;
+""" + layer + """
+        return ratio;
+    };
+    real ww_cur, ww1;
+    real theta_dn = layer(0,ww_cur);
+    real theta_next = layer(1,ww1);
+"""
+    # The mass boundary path updates only the frame and returns, so
+    # these are precisely the interior columns the W pass used to see.
+    w = w[:w.index("    int c = blockIdx.x")] + w[w.index("    int boff = "):]
+    for line in ("real muts = mut + mupp;", "real ep1 = 1.0f + epssm;",
+                 "real em1 = 1.0f - epssm;", "real ww_cur = ww_pp[st + c];",
+                 "real theta_dn = al_pp[c];"):
+        w = _replace(w, "    " + line, "")
+    w = _replace(w, "real mupp = mu_pp[c];", "real mupp = mu_new;")
+    # Read the same bottom flux the mass update just stored.
+    if mu.count("ww_pp[c] = 0.0f;") != 1:
+        raise RuntimeError("acoustic bottom flux seed moved")
+    w = _replace(w, "(ww_cur + ww_pp[c])", "(ww_cur + 0.0f)")
+    w = _replace(w, "real ww_nxt = ww_pp[(int)2 * st + c];", "real ww_nxt = ww1;")
+    w = _replace(w, "        int kr = k + 1;", "        int kr = k + 1;\n        real theta_up = theta_next;")
+    w = _replace(w, "            real ww_nxt = ww_pp[fr + st];",
+                 "            real ww_nxt;\n            theta_next = layer(kr,ww_nxt);")
+    w = _replace(w, "        real theta_up = al_pp[h];", "")
+    # The split solve contracts different products in the two gradients.
+    # Pin the same choices when mass and W share a compilation unit.
+    w = _replace(w, "(ep1 * mupp + em1 * mu_pp_old[c])",
+                 "__fmaf_rn(ep1, mupp, __fmul_rn(em1, mupp_cur))")
+    for level in ("1", "kr"):
+        w = _replace(w, f"(fnm[{level}] * wd_hi + fnp[{level}] * wd_lo)",
+                     f"__fmaf_rn(fnp[{level}], wd_lo, __fmul_rn(fnm[{level}], wd_hi))")
+    w = _replace(w, "ep1 * (rhs_hi - rhs_mid) + em1 * (phpp_up - phpp_cur)",
+                 "__fmaf_rn(em1, phpp_up - phpp_cur, __fmul_rn(ep1, rhs_hi - rhs_mid))")
+    w = _replace(w, "ep1 * (rhs_mid - rhs_lo) + em1 * (phpp_cur - phpp_dn)",
+                 "__fmaf_rn(ep1, rhs_mid - rhs_lo, __fmul_rn(em1, phpp_cur - phpp_dn))", 2)
+    w = _replace(w, "constexpr int kept = 18;", "constexpr int kept = 18;")
+    prefix = header[:header.rindex('extern "C" __global__')]
+    signature = 'extern "C" __global__ void __launch_bounds__(128,5) column_step(\n    '
+    return prefix + signature + ",\n    ".join(declarations) + ")\n{\n" + mu + "\n" + w + "\n}\n", mi, wi
+
+
+def chosen(cfg) -> bool:
+    """Whether the settings of a domain take the mapped launches; its arrays are asked at the launch itself."""
+    from gpuwm.core import acoustic_fusion as fusion, arwen_plus, dycore_fast
+    return (not ac.WRF_EXACT and arwen_plus.on("ARWEN_PLUS_ACOUSTIC", cfg)
+            and _mapped_domain(cfg) and cfg.spec_zone == 1 and not fusion.JOIN_COLUMN
+            and _depth_ready(cfg) and min(cfg.ny, cfg.nx) > 2
+            and _compact_columns(cfg.nz, cfg.ny, cfg.nx) and dycore_fast.acoustic_enabled())
+
+
 def prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, *, mudf=None, emdiv_args=None,
                                     sumflux=None, stage_substeps=None, stage_fields=None):
     """Reuse alpha'' for the inter-kernel ratio only between the UV read and W write.
@@ -156,16 +277,11 @@ def prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, *, mudf=None
     No private buffer is rebound. A diagnostic probe, observer, or alternative
     column fusion still goes through the original launcher.
     """
-    from gpuwm.core import acoustic_fusion as fusion, arwen_plus, dycore_fast, launch_observer
-    nz, ny, nx = cfg.nz, cfg.ny, cfg.nx
-    if (not ac.WRF_EXACT and arwen_plus.on("ARWEN_PLUS_ACOUSTIC", cfg)
-            and arwen_plus.moist_coordinates(cfg) and cfg.spec_zone == 1
-            and state.p.shape == (nz, ny, nx)
+    from gpuwm.core import acoustic_fusion as fusion, launch_observer
+    if (chosen(cfg) and state.p.shape == (cfg.nz, cfg.ny, cfg.nx)
             and emdiv_args is not None and mudf is not None and state.has_msf
             and len(coefficients) == 8 and coefficients[7]
-            and launch_observer.OBSERVER is None and not fusion.JOIN_COLUMN
-            and ac._fusion_enabled(nz) and min(ny, nx) > 2
-            and _compact_columns(nz, ny, nx) and dycore_fast.acoustic_enabled()):
+            and launch_observer.OBSERVER is None):
         try:
             return _mapped(state, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps,
                            sumflux, stage_fields)
@@ -175,6 +291,7 @@ def prepare_acoustic_substep_launch(state, cfg, dtau, coefficients, *, mudf=None
                                              emdiv_args=emdiv_args, sumflux=sumflux)
 
 
+@settled.by_domain(rests_on=lambda: (ac._substep_rests_on(), _kernel, _get_compact_kernel, _streamed_step))
 def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflux, stage_fields):
     nz, ny, nx = s.p.shape
     ac.wphi_level_tier(nz)
@@ -228,12 +345,32 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
     uv_grid, uv_block = ((nz * (ny + 1) * (nx + 1) + 255) // 256,), (256,)
     grid, block = ((ny * nx + 127) // 128,), (128,)
     rotate = stage_substeps is not None
-    if total is not None:
-        mu_kernel = _kernel("retained_stage", _retained_columns, "advance_mu_th_msf_fast")
-        w_kernel = _kernel("retained_stage", _retained_columns, "advance_w_phi_msf_fast")
+    unit = wrf_later.acoustic(cfg)
+    from gpuwm.core import regional_speed
+    # The upper-wind limiter only changes the saved stage winds, after W.
+    # The joined step has read them by then, as the separate launches have.
+    pipeline = ((whole or rotate and not cfg.use_theta_m) and nz == 49 and nx * ny >= 128 * 1024
+                and regional_speed.fast_defaults_active())
+    if whole and total is None and not pipeline and 64 <= nz <= 320:
+        # The compact mass and W launches are independent between columns.
+        # Keep the two-layer look-ahead only on a complete pressure rotation.
+        from gpuwm.core import les_fast
+        pipeline = les_fast.storm_operator(cfg, "STREAM_COLUMNS")
+    if pipeline:
+        import cupy as cp
+        pipeline = cp.cuda.Device().compute_capability == "120"
+    if pipeline:
+        source, mi, wi = _streamed_step(total is not None, unit)
+        label = _label("streamed_retained" if total is not None else "streamed_stage", unit)
+        mu_kernel = _kernel(label, lambda: source, "column_step")
+        w_kernel = None
+    elif total is not None:
+        retained = _label("retained_stage", unit), lambda: _retained_columns(unit)
+        mu_kernel = _kernel(*retained, "advance_mu_th_msf_fast")
+        w_kernel = _kernel(*retained, "advance_w_phi_msf_fast")
     else:
-        mu_kernel = _get_compact_kernel("advance_mu_th_msf_fast", rotate)
-        w_kernel = _get_compact_kernel("advance_w_phi_msf_fast", rotate)
+        mu_kernel = _get_compact_kernel("advance_mu_th_msf_fast", rotate, unit)
+        w_kernel = _get_compact_kernel("advance_w_phi_msf_fast", rotate, unit)
     first_args = (*mu[:28], rf, one, *mu[28:], eps)
     later_args = (*mu[:28], rf, zero, *mu[28:], eps)
     # al_pp appears once at the W launch, never through two restrict pointers.
@@ -248,6 +385,14 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
                             for x in uv_later)
         w_reversed = tuple(s.p_pp_old if x is s.p_pp else x for x in w_args)
         frame_reversed = ac._frame_ring_launch(s, cfg, dt, c2a, nz, ny, nx, pressure=s.p_pp_old)
+    if pipeline:
+        def column_args(mass, vertical):
+            return tuple(mass[i] for i in mi) + tuple(vertical[i] for i in wi)
+        # The one-step stage finishes in p_pp. Even-length stages
+        # start in p_pp_old and alternate destinations at each call.
+        seed = column_args(first_args, w_reversed if stage_substeps % 2 == 0 else w_args)
+        forward = column_args(later_args, w_args)
+        backward = column_args(later_args, w_reversed)
     # Each even-numbered step reads the previous undamped wind and
     # the new wind together. The stage with one step has a zero seed.
     # Bind before capture so a replay only sees stable kernel arguments.
@@ -285,8 +430,11 @@ def _mapped(s, cfg, dtau, coefficients, mudf, emdiv_args, stage_substeps, sumflu
             wind_flux(face_grid, face_block, face_args)
         else:
             uv_kernel(uv_grid, uv_block, uv_args)
-        mu_kernel(grid, block, first_args if first else later_args)
-        w_kernel(grid, block, w_reversed if write_old else w_args)
+        if pipeline:
+            mu_kernel(grid, block, seed if first else (backward if write_old else forward))
+        else:
+            mu_kernel(grid, block, first_args if first else later_args)
+            w_kernel(grid, block, w_reversed if write_old else w_args)
         if wind is not None:
             wind()
         (frame_reversed if write_old else frame)()
@@ -306,8 +454,8 @@ def prepare_acoustic_coefficients(state, cfg, dtau, cq=None):
     """Generate sound speed and eliminate the tridiagonal rows in the same pass."""
     from gpuwm.core import arwen_plus, dycore_fast, launch_observer
     if (ac.WRF_EXACT or not arwen_plus.on("ARWEN_PLUS_ACOUSTIC", cfg)
-            or not arwen_plus.moist_coordinates(cfg) or launch_observer.OBSERVER is not None
-            or not ac._fusion_enabled(cfg.nz) or not dycore_fast.acoustic_enabled()
+            or not _mapped_domain(cfg) or launch_observer.OBSERVER is not None
+            or not _depth_ready(cfg) or not dycore_fast.acoustic_enabled()
             or not state.has_msf or not _compact_columns(cfg.nz, cfg.ny, cfg.nx)
             or cq is None or not cq[3]):
         return ac.prepare_acoustic_coefficients(state, cfg, dtau, cq=cq)

@@ -34,7 +34,7 @@ from gpuwm.core.state import DTYPE, DomainState
 from gpuwm.core.wsm_family import (check_surface, check_volume, finish_fields,
                                     precipitation_surface, prepare_fields)
 
-from gpuwm.core.device_cache import cuda_cache
+from gpuwm.core.device_cache import cached_ready, cuda_cache
 from gpuwm.core.wsm6_constants import (WSM6_DEEP_KMAX, WSM6_SHALLOW_KMAX,
                                        WSM6_VERTICAL_LEVEL_BOUNDS,
                                        WSM6R_RADII_F32,
@@ -56,11 +56,7 @@ _INIT_WORDS: dict = {}
 def _init_words_on_device(hail_opt: int):
     """``mp_wsm6_init``'s float32 words for ``hail_opt``, uploaded once per device."""
     key = ("init", cp.cuda.runtime.getDevice(), int(hail_opt))
-    words = _INIT_WORDS.get(key)
-    if words is None:
-        words = cp.asarray(wrf_init_words(hail_opt))
-        _INIT_WORDS[key] = words
-    return words
+    return cached_ready(cp, _INIT_WORDS, key, lambda: cp.asarray(wrf_init_words(hail_opt)))
 
 
 def prepare_model_graph(cfg):
@@ -82,12 +78,8 @@ def wsm6_radar_words_on_device(hail_opt: int, *, initialization="column_oracle")
     scalar build's (wsm6_constants.wrf_radar_words).
     """
     key = ("radar", cp.cuda.runtime.getDevice(), int(hail_opt), initialization)
-    words = _INIT_WORDS.get(key)
-    if words is None:
-        f32, f64 = wrf_radar_words(hail_opt, initialization=initialization)
-        words = (cp.asarray(f32), cp.asarray(f64))
-        _INIT_WORDS[key] = words
-    return words
+    return cached_ready(cp, _INIT_WORDS, key, lambda: tuple(
+        cp.asarray(words) for words in wrf_radar_words(hail_opt, initialization=initialization)))
 
 
 def wsm6_kernel(func: str, nz: int, conservative_surface: bool = False):

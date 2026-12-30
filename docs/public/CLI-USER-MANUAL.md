@@ -2,7 +2,7 @@
 
 ArWen's `gpuwm` command creates configurations, acquires forcing, prepares model inputs, integrates forecasts, and renders saved history. You can run the complete workflow with `go` or use each stage independently.
 
-This manual describes the interface of gpuwm 3.1.2, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
+This manual describes the interface of gpuwm 3.1.4, the release it ships with. Check your executing version with `gpuwm version`; the command makes no network request unless `--check-pypi` is given. For the keyboard-and-mouse interface, see the [terminal workspace user manual](TUI-USER-MANUAL.md).
 
 ## Contents
 
@@ -140,6 +140,7 @@ Common variations:
 | Set vertical detail | `--nz N`. |
 | Set root or nest history cadence | `--history-interval SECONDS`, `--nest-history-interval SECONDS`. |
 | Allow planned tile streaming | `--tiles auto`. |
+| Run in tiles in a set amount of card memory | `--tiles-vram-gib 10`. |
 | Forecast without pictures | `go --products none`. |
 
 Changing resolution, extent, levels, nests, duration, or physics changes resource requirements. A point-based fit can change coverage. A polygon-based fit retains the required footprint or refuses it. Read the emitted geometry before downloading data.
@@ -261,7 +262,7 @@ The concise report gives the outcome and actionable diagnostics. `--explain` add
 
 When the configuration needs geography that is not staged, `check` prints the size `go` downloads first. A configuration with a `[case_data]` table reads the tree it names and nothing else: `check` exits 6 and names the missing datasets with the remedy `gpuwm fetch-geog --config CONFIG.toml`, and `go`, including `--dry-run`, refuses before downloading forcing data. A failing memory check keeps its own exit code.
 
-An estimate can report **INCOMPLETE** when only some gates could be evaluated. Exit zero then means those evaluated gates fit; it does not qualify an absent GPU or unevaluated requirements. An unpriced source-decode RAM requirement is unknown, not zero.
+An estimate can report **INCOMPLETE** when only some gates could be evaluated. Exit zero then means those evaluated gates fit; it does not qualify an absent GPU or unevaluated requirements. An unpriced source-decode RAM requirement is unknown, not zero. Exit zero is also the answer for a nest that only some cards of the named size can hold: the text says that this is an estimate and that the run plans again on the card it starts on. Exit 4 means that no card of that size holds it.
 
 To estimate for a machine you are not using, declare both free memory and its physical ceiling. This example assumes an 8 GiB card with 7 GiB free:
 
@@ -581,7 +582,7 @@ gpuwm resume CONFIG.toml --outdir runs/direct-case --from latest   # a direct ru
 
 For a forecast `gpuwm go` started, `resume` finds the newest valid checkpoint and hands it to `gpuwm go --restart`, which reads the prepared bundle and namelist that run used. `--outdir` may name the `run-...` folder or the case folder that holds it; without it, `<config-stem>-go` beside the configuration is searched. The rest of the forecast goes to a run folder of its own beside the first. The run's folder may stand in for the configuration. `--hours N` runs a finished forecast longer: only the added hours are fetched and computed (PREPARED-RESTART.md). `gpuwm run CONFIG.toml` likewise hands a configuration that names a download, and no prepared inputs, to `gpuwm go`.
 
-For a direct run, `resume` locates the newest valid complete checkpoint set in the interrupted run's output directory. To select an explicit checkpoint, replace `latest` with its real path. `resume` uses the same direct-run restart contract; it does not accept a different scientific configuration merely because the filenames match.
+For a direct run, `resume` locates the newest valid complete checkpoint set in the interrupted run's output directory. If an earlier run left later checkpoints in the same directory, the last run's own come first and `resume` names the other. To select an explicit checkpoint, replace `latest` with its real path. `resume` uses the same direct-run restart contract; it does not accept a different scientific configuration merely because the filenames match.
 
 The configuration argument is resolved against the run directory as well as
 the working directory. An argument that is not a readable file is tried with

@@ -326,7 +326,7 @@ def main(argv=None) -> int:
     parser.add_argument("--python", required=True, help="the interpreter of the environments")
     parser.add_argument("--cycle", required=True, help="the GFS cycle, YYYY-MM-DDTHH")
     parser.add_argument("--point", default="36.4,-112.0", help="the middle of the domain (%(default)s)")
-    parser.add_argument("--vram-gib", type=float, default=7.0, help="the size of the domain (%(default)s GiB)")
+    parser.add_argument("--vram-gib", type=float, default=8.0, help="the size of the domain (%(default)s GiB)")
     parser.add_argument("--seconds", type=int, default=900, help="how long the short starts run, and the old run to its checkpoint (%(default)s)")
     parser.add_argument("--limit", type=float, default=1800.0, help="seconds the old release has to its first checkpoint (%(default)s)")
     parser.add_argument("--lock", type=folder, metavar="FILE", help="the lock file through which this card is shared")

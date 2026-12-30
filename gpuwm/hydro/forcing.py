@@ -127,6 +127,17 @@ class PreparedCatchmentForcing:
                            np.int32(humidity=="mixing_ratio"), output, status)
         self._grid = ((n+127)//128,)
 
+    def read_parent_from(self, planes):
+        """Launch on ``planes`` in place of the parent's own arrays, by their names in ``arrays``."""
+        order = [f"parent/{key}" for key in FIELDS] + ["parent/rain_a", "parent/rain_b"]
+        self._arguments = (*self._arguments[:4], *(planes.get(name, old) for name, old in
+                                                  zip(order, self._arguments[4:4 + len(order)])),
+                           *self._arguments[4 + len(order):])
+
+    def totals_from_parts(self):
+        """The parts bring the run totals themselves from here on."""
+        self._refresh_rain = None
+
     #: Brings the run totals up to date before each interval (:func:`_run_totals`).
     _refresh_rain = None
 
@@ -218,6 +229,7 @@ def _run_totals(state,physics,accumulators):
         for name,total,a in zip(names,totals,accumulators):
             if name is not None:
                 total[...]=whole_of(state,name,a)
+    refresh.names=names
     refresh()
     return totals,refresh
 
@@ -262,4 +274,16 @@ def prepare_parent(*, settings, options, state, physics, device_id, mode, compon
         time_origin=options["time_origin"],rain_accumulators=accumulators,
         rain_baseline=baseline,humidity=options.get("humidity","specific_humidity"))
     prepared._refresh_rain=refresh
+    # What it shares with the parent, for a parent that is stepped in parts (gpuwm.hydro.windows).
+    prepared.parent_fields={f"parent/{key}":path for key,path in options["parent_fields"].items()
+                            if not path.startswith("components.")}
+    if accumulators is not None:
+        amounts=dict(zip(("parent/rain_a","parent/rain_b"),options["rain_accumulators"]))
+        prepared.parent_fields.update(amounts)
+        prepared.parent_reads=tuple(prepared.parent_fields)
+        prepared.parent_fields["parent/RAINRATE"]=options["parent_fields"][FIELDS[0]]  # stands there unread
+        if refresh is not None:
+            prepared.parent_buckets={key:name for key,name in zip(amounts,refresh.names) if name is not None}
+    else:
+        prepared.parent_reads=tuple(prepared.parent_fields)
     return prepared

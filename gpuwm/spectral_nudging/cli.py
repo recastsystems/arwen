@@ -1,4 +1,5 @@
 """Per-run nudging selection for the ordinary forecast command."""
+from gpuwm.config_authority import read_config_tables, read_config_text
 
 def preparation_data_directory(args, payload, case):
     from pathlib import Path
@@ -7,6 +8,17 @@ def preparation_data_directory(args, payload, case):
         return Path(args.data_dir) if args.data_dir is not None else Path(case)/'source-inputs'
     return (Path(args.data_dir) if args.data_dir is not None else
             managed_download_dir(case, config_fetch_request(payload)))
+
+def inputs_folder(args, case):
+    """Where a launch that prepares its analyses first keeps what the forecast starts from.
+
+    The forecast starts in an empty folder of its own. With ``--run-stamp off`` that is the folder given, so its inputs
+    stand beside it, in ``<outdir>-inputs``. Breakage: they stood inside, and the forecast refused them after the whole
+    download and preparation ("overlaps a prepared input").
+    """
+    from gpuwm.run_stamp import run_stamp_enabled
+    return case if run_stamp_enabled(args) else case.with_name(case.name+'-inputs')
+
 
 def at_flag(args, config, payload):
     mode = getattr(args, 'nudging', None)
@@ -45,6 +57,40 @@ def at_flag(args, config, payload):
     return out,loaded
 
 
+def whole_window(args, payload, *, members=False):
+    """Say that a nudged run prepares only once its whole window is down.
+
+    The analyses are bound to the finished window's manifest, so every
+    preparation refuses them beside a fetch still posting its leads
+    (NUDGING_UNSEALED_ANALYSIS_IDENTITY).  The three chains of a single run
+    hold the preparation back themselves (go_cli.posts_beside_preparation,
+    runplan._staged_beside_refusal, runplan.native_whole_window_reason) and
+    their fetch still takes each lead as it posts.  Breakage: this set
+    ``--whole-cycle`` for them too, so a nudged run on a cycle still posting
+    was refused, and --late-after-minutes and --when-late were dropped.
+
+    ``members``: an ensemble's members are fetched by that rule.
+    """
+    row = payload.get('nudging') or payload.get('spectral_nudging')
+    fetch = payload.get('fetch')
+    if (not row or not fetch or 'case_data' in payload
+            or getattr(args, 'whole_cycle', False) or fetch.get('as_posted') is False):
+        return
+    from .config import from_mapping
+    ids = tuple(int(domain.get('grid_id', index + 1))
+                for index, domain in enumerate(payload.get('domain') or ({},)))
+    if from_mapping(row, ids) is None:
+        return
+    from gpuwm.source_cli import prepares_as_posted
+    if not prepares_as_posted(str(fetch.get('source'))):
+        return
+    if members:
+        args.whole_cycle = True
+    print('go: nudging reads every analysis of the window, so the whole window '
+          'is fetched before the preparation' + (' (as --whole-cycle)' if members else ''),
+          flush=True)
+
+
 def source_preparation(args, config, payload):
     """Use a source row's existing native preparation owner on ordinary go.
 
@@ -75,7 +121,6 @@ def source_preparation(args, config, payload):
     from types import SimpleNamespace
     import hashlib
     import json
-    import tomllib
     from gpuwm import runplan
     from gpuwm.case_data import config_fetch_out
     from gpuwm.experiment import load_experiment
@@ -87,9 +132,19 @@ def source_preparation(args, config, payload):
     refusal = geography_refusal(geog,config=config)
     if refusal:
         raise GoRefusal(refusal)
+    from gpuwm.core.devices import DevicesRefused, override_device_count, refuse_split_readers
+    if ranked or (getattr(args, 'devices', None) or 1) > 1:
+        # Before the download: the forecast's own refusal comes after it.
+        exp = load_experiment(config)
+        try:
+            refuse_split_readers(exp, override_device_count(
+                exp.devices, getattr(args, 'devices', None), log=lambda _line: None))
+        except DevicesRefused as error:
+            raise GoRefusal(str(error)) from error
     identity = hashlib.sha256(config.read_bytes()).hexdigest()
     case = Path(args.outdir) if args.outdir is not None else config.parent/(config.stem+'-go')
-    root = case/'preparation'/identity[:16]
+    inputs = inputs_folder(args, case)
+    root = inputs/'preparation'/identity[:16]
     if getattr(args, 'dry_run', False):
         return _dry_run(args, config=config, payload=payload, source=source,
                         owner=owner, root=root, case=case, ranked=ranked)
@@ -104,7 +159,7 @@ def source_preparation(args, config, payload):
     target.with_suffix('.namelist.wps').write_text(_wps_text(exp,None,target.with_suffix('.namelist.wps'),raw,len(exp.domains),original_domain_ids=[d.grid_id for d in exp.domains]))
     # Match ordinary go's request-owned cache. A changed cycle or window must
     # not collide with another request's flat [fetch].out directory.
-    data = preparation_data_directory(args, payload, case)
+    data = preparation_data_directory(args, payload, inputs)
     plan = SimpleNamespace(run_options={'data_dir':str(data),'geog_root':str(geog),'experiment_config_suite':True},config_intent={},sha256=identity)
     events = runplan.EventStream(root/'preparation-events.jsonl',mirror=None)
     observer = runplan.RunObserver(events)
@@ -123,7 +178,7 @@ def source_preparation(args, config, payload):
     if result.get('wps_namelist') is not None:
         args.wps_namelist = Path(result['wps_namelist'])
     args.nudging = None
-    return _registered_launch(args,config=args.config,payload=tomllib.loads(args.config.read_text()))
+    return _registered_launch(args,config=args.config,payload=read_config_tables(args.config))
 
 
 def _dry_run(args, *, config, payload, source, owner, root, case, ranked):
@@ -139,7 +194,7 @@ def _dry_run(args, *, config, payload, source, owner, root, case, ranked):
     """
     from gpuwm.domain_wizard import experiment_from_text
     from gpuwm.go_cli import GoRefusal, memory_gate, memory_refusal_text
-    exp = experiment_from_text(config.read_text(encoding='utf-8'), source=str(config))
+    exp = experiment_from_text(read_config_text(config), source=str(config))
     why = ('a split across cards' if ranked else '[nudging]')
     stages = ['fetch', 'prepare source analyses', 'forecast']
     products = getattr(args, 'render_products', None)
@@ -160,4 +215,7 @@ def _dry_run(args, *, config, payload, source, owner, root, case, ranked):
                 raise GoRefusal(memory_refusal_text(gate))
     print(f'Output: {case}')
     print('Run: the same command without --dry-run')
+    if getattr(args, 'stages', False):
+        from gpuwm.go_cli import _print_registered_stages
+        _print_registered_stages(stages)
     return 0

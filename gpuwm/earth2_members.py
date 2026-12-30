@@ -245,7 +245,7 @@ def acquire_batch(*, model, cycle, hours, area, out, members, batch_size=None,
     ``completed`` names a finished ``gpuwm fetch`` folder of the same row whose
     members were drawn from these seeds: its frames are staged, no model runs.
     """
-    import fcntl
+    from gpuwm.earth2_runner import exclusive_lock
     from gpuwm.earth2_run import (model_table, model_python, producer_attributes,
                                  resolve_donor_policy, _donor)
 
@@ -288,8 +288,7 @@ def acquire_batch(*, model, cycle, hours, area, out, members, batch_size=None,
                                    seeds=seeds, profile=selected_donor["profile"])
         identity["completed_fetch"] = {"receipt": reused["receipt"], "sha256": reused["sha256"],
                                        "source_members": reused["source_members"]}
-    with (out / "earth2-batch.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (out / "earth2-batch.lock").open("a") as lock, exclusive_lock(lock):
         receipt_path = out / RECEIPT
         if receipt_path.exists():
             receipt = json.loads(receipt_path.read_text())

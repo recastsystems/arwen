@@ -70,6 +70,56 @@ def test_actual_tree_checkpoint_distinguishes_science_from_free_memory(tmp_path,
             restart.restore_tree_restart(checkpoint, resumed)
 
 
+NAMELIST = """ &time_control
+ history_interval = {history},
+ restart_interval = {restart},
+ interval_seconds = 3600,
+ /
+ &physics
+ mp_physics = {mp},
+ /
+"""
+
+
+def _bound(folder, *, history=2, restart=5, mp=8, array='a', table='t'):
+    """What a checkpoint of the met_em door binds of a preparation: (receipt, prepared cache)."""
+    from gpuwm import metem_forecast
+    folder.mkdir()
+    namelist, receipt = folder/'namelist.input', folder/'metgrid-import.json'
+    namelist.write_text(NAMELIST.format(history=history, restart=restart, mp=mp))
+    sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+    key = lambda name, value: {'key': name, 'value': value}
+    metem_forecast._json(receipt, {'schema': 'gpuwm-metgrid-import-v1',
+        'source_files': {'namelist_input': sha(namelist), 'met_em_d01': 'same',
+                         'experiment_config': f'{history} {restart} {mp}'},
+        'namelist_translation': {'translated': [key('history_interval', history), key('mp_physics', mp)]},
+        'namelist_translation_text': f'history {history}', 'domains': {}})
+    config = folder/'case.toml'
+    config.write_text('[experiment]\n')
+    inputs = SimpleNamespace(experiment_config=config, artifact_paths={'preparation_receipt': receipt, 'namelist_input': namelist},
+                             authority_sha256={'preparation_receipt': sha(receipt), 'experiment_config': sha(config)},
+                             domains=(), boundaries=None)
+    bundle = SimpleNamespace(cache_reader=SimpleNamespace(content_sha256='raw', header={
+        'schema': 'v', 'metadata': {}, 'payload_bytes': 4, 'arrays': {'t': {'sha256': array}},
+        'identity': {'namelist_sha256': f'{history} {restart} {mp}', 'source_manifest_sha256': sha(namelist),
+                     'domain_config': {'history_interval_s': history * 60, 'chem_table_identity': table},
+                     'static_cache_sha256': 'same'}}))
+    door = metem_forecast.MetemInitialization(inputs)
+    return door.preparation_receipt_sha256(), door.domain_content_sha256(bundle)
+
+
+@pytest.mark.parametrize('change', [{'history': 3}, {'restart': 10}, {'history': 1, 'restart': 1}])
+def test_the_output_cadence_of_the_namelist_does_not_bind_a_checkpoint(tmp_path, change):
+    assert _bound(tmp_path/'first') == _bound(tmp_path/'next', **change)
+
+
+def test_physics_and_arrays_still_bind_it(tmp_path):
+    first = _bound(tmp_path/'first')
+    assert _bound(tmp_path/'physics', mp=18)[0] != first[0]
+    assert _bound(tmp_path/'arrays', array='b')[1] != first[1]
+    assert _bound(tmp_path/'table', table='u')[1] != first[1]
+
+
 def test_raw_receipt_integrity_is_checked_before_excluding_observations(tmp_path):
     from test_checkpoint_route_contract import _wizard_config, _raw
     from gpuwm.experiment import build_experiment

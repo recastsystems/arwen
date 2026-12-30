@@ -121,6 +121,17 @@ def scalar_horizontal_order(cfg) -> int:
     return 5 if order == 2 and getattr(cfg, "_legacy_h_sca", False) else order
 
 
+def text_grid(open_x, spec, shape: tuple) -> tuple:
+    """``shape`` where a flux divergence is built with the grid in its text, else ``()``.
+
+    Fast runs share one text for every domain. The open eastern edge (``open_x``
+    without WRF's ``specified``) adds two products, and which of them the
+    compiler fuses depends on the grid being in the text: it stays there.
+    """
+    from gpuwm.core.kernel_shape import grid_at_launch
+    return () if grid_at_launch() and not (open_x and not spec) else shape
+
+
 def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
             dx: float, dy: float,
             nz: int, ny: int, nx: int, n_i: int, n_j: int, n_k: int,
@@ -164,15 +175,16 @@ def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
         has_msf = msf is not None
     if msf is None:
         msf = cp.ones(msf_shape, dtype=DTYPE)
+    grid_shape = text_grid(open_x, spec, (nz, ny, nx))
     if weno_scalar:
         kern = get_kernel_int_defines("advection", func,
                                       _with_time_sign(WENO_SCALAR_TIER),
-                                      (nz, ny, nx))
+                                      grid_shape)
         vorder = 5  # advect_scalar_weno fixes both stencil ladders to 5.
     elif weno:
         kern = get_kernel_int_defines("advection", func,
                                      _with_time_sign((("GPUWM_WENO_MOM", 1),)),
-                                     (nz, ny, nx))
+                                     grid_shape)
         vorder = 5  # Native advect_weno_* fixes both stencil ladders to 5.
     elif horder != 5:
         if horder not in (0, 2, 3, 4, 6):
@@ -183,12 +195,12 @@ def _launch(func: str, q, ru, rv, rw, tend, rdnw, fnm, fnp,
             assert horder == 0 and func == "flux_div_scalar"
             defines += (("GPUWM_THETA_OFFSET", 1),)
         kern = get_kernel_int_defines("advection", func, _with_time_sign(defines),
-                                      (nz, ny, nx))
+                                      grid_shape)
     elif _TIME_REVERSED.get():
         kern = get_kernel_int_defines("advection", func, TIME_REVERSED_TIER,
-                                      (nz, ny, nx))
+                                      grid_shape)
     else:
-        kern = get_kernel("advection", func, (nz, ny, nx))
+        kern = get_kernel("advection", func, grid_shape)
     grid = ((n_i + _TPB - 1) // _TPB, n_j, n_k)
     kern(grid, (_TPB, 1, 1),
          (q, ru, rv, rw, tend, cp.asarray(rdnw, dtype=DTYPE),

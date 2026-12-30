@@ -64,7 +64,7 @@ def opener(url, offset, length=None):
     return replay
 
 
-source = hf.SOILGRIDS_SOURCES[0]
+source = next(row for row in hf.SOILGRIDS_SOURCES if row.source_id == "isric-files")
 windows = hf.SoilgridsWindows()
 path = cache / "soilgrids_v2" / "clay_0-5cm_Q0.5_fixture.tif"
 item = hf._soilgrids_files_window(source, "clay", "0-5cm", TARGET, path, cache / "soilgrids_v2",

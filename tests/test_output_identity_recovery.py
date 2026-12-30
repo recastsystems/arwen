@@ -66,11 +66,17 @@ def test_hashing_rejects_atomic_replacement_even_when_size_matches(tmp_path, mon
         def __enter__(self): return self
         def __exit__(self, *args): return self.stream.__exit__(*args)
         def fileno(self): return self.stream.fileno()
-        def read(self, size=-1):
-            value = self.stream.read(size)
+        def seek(self, *args): return self.stream.seek(*args)
+        def _replaced(self):
             if not self.fired:
                 self.fired = True
                 os.replace(next_path, path)
+        def tell(self):   # asked right before the library reads the descriptor
+            self._replaced()
+            return self.stream.tell()
+        def read(self, size=-1):
+            value = self.stream.read(size)
+            self._replaced()
             return value
 
     def open_file(candidate, mode='r', *args, **kwargs):

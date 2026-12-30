@@ -104,8 +104,10 @@ class BlockExchange:
                     (self.roughness, self.geometry[3], self.zero if ice is None else ice,
                      target, np.int32(n)))
 
-    def history_field(self, key, array, wet):
+    def history_field(self, key, array, wet, *, target=None):
         import cupy as cp
-        if key not in self.history:
-            self.history[key] = cp.empty(self.shape, cp.float32)
-        return self.prolong(array, wet, target=self.history[key], mask=key not in ("elevation", "wet"))
+        if target is None:
+            if key not in self.history:
+                self.history[key] = cp.empty(self.shape, cp.float32)
+            target = self.history[key]
+        return self.prolong(array, wet, target=target, mask=key not in ("elevation", "wet"))

@@ -88,3 +88,43 @@ def test_native_warm_start_preserves_eclipse_scalars_and_held_ozone():
     assert fields_restore_plan('eclipse_initialized',raw)[:2] == ('cold',1.0)
     assert fields_restore_plan('eclipse_clear_heating',raw)[:2] == ('cold',0.0)
     assert _disposition('O3RAD').kind == 'read'
+
+
+def _farms_flags(monkeypatch, **selectors):
+    """The radius flags and radii FARMS is handed, NumPy standing in for the card."""
+    import datetime
+    import sys
+    from types import SimpleNamespace
+    import numpy as np
+    from gpuwm.core import farms
+    monkeypatch.setitem(sys.modules, 'cupy', np)
+    config = cfg(moist=True, icloud=0, swint_opt=2, ra_physics=4,
+                 ra_rrtmg_variant='rrtmg_legacy', **selectors)
+    shape = (3, 2, 2)
+    volume = lambda value: np.full(shape, value, np.float32)
+    atmosphere = {key: volume(1.) for key in ('qv','qc','qi','qs','rho','dz')}
+    atmosphere['p_interface'] = np.ones((4, 2, 2), np.float32)
+    state = SimpleNamespace(effc=volume(2.51), effi=volume(10.01), effs=volume(25.), elapsed_seconds=0.)
+    driver = SimpleNamespace(fields={'albedo': np.zeros((2, 2), np.float32)}, cldfra=None)
+    seen = {}
+    monkeypatch.setattr(farms, 'FARMS_FIELDS', ())
+    def surface(*args, **kwargs):
+        seen.update(kwargs, radii=args[13:16])
+        return ()
+    monkeypatch.setattr(farms, 'farms_surface_columns', surface)
+    owner = SimpleNamespace(start_time=datetime.datetime(2026, 6, 1, 18), coszen_loc=lambda now: None)
+    farms.FastSurfaceShortwave.every_step(owner, driver, atmosphere, state, config)
+    return tuple(seen['has_req' + key] for key in 'cis'), seen['radii']
+
+
+def test_farms_takes_no_radii_from_the_one_moment_nssl_scheme(monkeypatch):
+    """WRF declares NSSL's radii with predicted concentrations only (module_physics_init.F:1007).
+    The one-moment packages (mp_physics 19 and 21) leave the arrays at their start value, and
+    FARMS took that for the size of every droplet, crystal and snowflake of the run."""
+    one = dict(mp_physics=18, nssl_2moment_on=0, nssl_ccn_on=0, nssl_density_on=0, nssl_hail_on=0)
+    flags, radii = _farms_flags(monkeypatch, **one)
+    assert flags == (0, 0, 0)
+    assert all((value == 0).all() for value in radii)
+    flags, radii = _farms_flags(monkeypatch, mp_physics=18)
+    assert flags == (1, 1, 1)
+    assert all((value > 0).all() for value in radii)

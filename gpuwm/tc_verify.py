@@ -4,7 +4,9 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import sys
+
+from gpuwm import offline
 
 
 def run(args):
@@ -17,7 +19,11 @@ def run(args):
     if not binary:
         raise ValueError("tc-verify executable unavailable; install this release's bridge bundle or build tools/tc-verify")
     forward = ["--help"] if args.tc_verify_help else ["--version"] if args.tc_verify_version else args.tc_verify_args
-    return subprocess.run([binary, *forward], check=False).returncode
+    try:
+        return offline.run([binary, *forward], program="tc-verify", check=False).returncode
+    except offline.NotAsked as error:
+        print(f"gpuwm tc-verify: {error}", file=sys.stderr)
+        return 2
 
 
 def register_cli(subparsers):

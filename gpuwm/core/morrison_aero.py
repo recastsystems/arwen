@@ -54,10 +54,12 @@ MA_CONSTANT_NAMES: tuple[str, ...] = (
     + tuple(f"{name}_{m}" for name in _PER_SPECIES for m in range(1, 11))
     + tuple(f"CCNFACT_{s}_{m}" for m in range(1, 11) for s in range(1, 8)))
 
-#: Local sedimentation profiles are sized by a compile-time tier.
+#: Local sedimentation profiles are sized by a compile-time tier; above 256
+#: levels gpuwm.core.thompson_deep names it.
 from gpuwm.state_serialization_contract import MORRISON_AEROSOL_RESTART_FIELDS as AERO_DIAGNOSTIC_FIELDS
+from gpuwm.core.thompson_deep import MAX_LEVELS, capacity
 KMAX_TIERS = (64, 256)
-VERTICAL_LEVEL_BOUNDS = (2, KMAX_TIERS[-1])
+VERTICAL_LEVEL_BOUNDS = (2, MAX_LEVELS)
 
 _CELL_TPB = 128
 _SEDIMENT_TPB = 128           # four warps, three columns per warp
@@ -103,9 +105,13 @@ def _device_constants(morr_rimed_ice: int, activation_temperature: str):
 
 def _kernel(func: str, nz: int, activation_temperature: str, positive_sedimentation=False):
     from gpuwm.core.kernels.no_ftz import get_kernel_no_ftz
-    tier = next(t for t in KMAX_TIERS if nz <= t)
+    tier = KMAX_TIERS[0] if nz <= KMAX_TIERS[0] else capacity(nz)
     return get_kernel_no_ftz("morrison_aero", func, (("MA_KMAX", tier), ("MA_T0_MILLIKELVIN", 300000 if activation_temperature == "wrf" else 273150))
                              + ((("MA_POSITIVE_SEDIMENTATION", 1),) if positive_sedimentation else ()))
+
+
+#: The sizes published for cells without particles, in microns.
+NO_PARTICLE_RADII_UM = {"effc": 2.49, "effi": 4.99, "effs": 25.0, "effr": 25.0}
 
 
 def refuse_aercu_opt(aercu_opt: int, *, cu_physics: int = 0, mp_physics: int = 40) -> None:
@@ -372,8 +378,7 @@ def apply(state, cfg, dt, *, refl_10cm_due=False):
     # radii. Publish the same no-particle backgrounds as the active arm,
     # while leaving launch_morrison_aero's native replay outputs intact.
     inactive = work[20, 0][None, ...] == 0
-    for name, background in (("effc", 2.49), ("effi", 4.99),
-                             ("effs", 25.0), ("effr", 25.0)):
+    for name, background in NO_PARTICLE_RADII_UM.items():
         cp.copyto(getattr(state, name), cp.float32(background), where=inactive)
     if refl_10cm_due:
         from gpuwm.core.refl import compute_and_stash_refl_10cm

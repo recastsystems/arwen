@@ -26,8 +26,9 @@ def test_pending_clean_copy_cannot_erase_later_failure(monkeypatch):
     for flag in (2, 0, 4, 0):
         ledger.record('scheme', cp.asarray([flag], dtype=cp.uint32), refuse)
         ledger.poll()
-    assert ledger._pending is not None
-    with pytest.raises(FloatingPointError, match='0x6'):
+    assert len(ledger._pending) == ledger.SNAPSHOTS
+    # Each step's mark is told apart from the ones after it.
+    with pytest.raises(FloatingPointError, match='first failure 0x2$'):
         ledger.drain()
     # A caught failure was cleared, including the asynchronous snapshot.
     ledger.drain()

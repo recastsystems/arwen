@@ -46,10 +46,10 @@ its start and its ring take Thompson's three seeds
 which the same block leaves out, and P3 (mp=50 to 53) and ISHMAEL (mp=55),
 which hold a mass at N = 0 at their largest particle.
 Exact mode (correct-mode key hydrometeor_handover_numbers off) and a strict
-WRF process keep real.exe's flow-dependent rings for all of them.  A
-scheme whose cold start seeds no number (WSM6, WDM6, NSSL, Milbrandt-Yau)
-keeps its numbers flow-dependent, which is the zero the start state
-gives them too.  NSSL numbers its start's masses at its first step, and the
+WRF process keep real.exe's flow-dependent rings for all of them.  The
+schemes that size a mass without a number themselves (NSSL,
+Milbrandt-Yau, NTU) start at that zero, and their ring takes the number
+of their own rule (:mod:`gpuwm.ingest.edge_numbers`).  NSSL numbers its start's masses at its first step, and the
 start frame's echo takes those numbers without writing them
 (:func:`gpuwm.core.state_reflectivity._nssl_first_frame`).
 """
@@ -260,6 +260,11 @@ def boundary_hydrometeor_fields(cfg, species) -> tuple[str, ...]:
     if not getattr(cfg, "moist", False) or not getattr(cfg, "specified", True):
         return ()
     masses = _carried_masses(cfg, species)
+    if not masses:
+        # No mass, no number.  A caller that asks for the inventory without a source hands in a view of the
+        # configuration, not all of it, and every NSSL forecast from a prepared domain stopped at the rules below
+        # for want of the scheme's own settings.
+        return ()
     # The seeded numbers: real.exe's Thompson rows, TEMPO's and
     # graupel-hail's, and the Morrison handover closure (gpuwm.ingest.handover_numbers), so a ring
     # that brings a mass in brings its number too.
@@ -272,6 +277,9 @@ def boundary_hydrometeor_fields(cfg, species) -> tuple[str, ...]:
         # The graupel volume rides with its number.
         numbers += tuple(name for name in handover_graupel_moments(cfg)
                          if name not in numbers)
+    # The schemes that size a mass without a number themselves, by their own rule.
+    from gpuwm.ingest.edge_numbers import edge_number_pairs
+    numbers += tuple(moment for mass, moment in edge_number_pairs(cfg) if mass in masses)
     return (*masses, *numbers)
 
 
@@ -307,7 +315,8 @@ def external_scalar_fields(cfg, *, aerosol_from_input: bool | None = None,
             int(getattr(cfg, "aer_init_opt", 0)) > 0
             or getattr(cfg, "mp28_aerosol_source", "auto") == "climatology")
     hydrometeors = boundary_hydrometeor_fields(cfg, boundary_species)
-    if int(cfg.mp_physics) in (28, 38) and aerosol_from_input:
+    from gpuwm.config import thompson_aerosol_aware
+    if thompson_aerosol_aware(cfg.mp_physics) and aerosol_from_input:
         return ("qv", *hydrometeors, *AEROSOL_BOUNDARY_FIELDS)
     if tempo_analyzed_aerosol_boundaries(cfg):
         return ("qv", *hydrometeors, *AEROSOL_BOUNDARY_FIELDS)
@@ -353,7 +362,9 @@ def admissible_boundary_inventory(cfg, scalars) -> bool:
             return False
         rest.discard("qke_adv")
     aerosol = rest & set(AEROSOL_BOUNDARY_FIELDS)
-    if aerosol and int(getattr(cfg, "mp_physics", 0)) not in (28, 38)             and not tempo_analyzed_aerosol_boundaries(cfg):
+    from gpuwm.config import thompson_aerosol_aware
+    if aerosol and not thompson_aerosol_aware(getattr(cfg, "mp_physics", 0)) \
+            and not tempo_analyzed_aerosol_boundaries(cfg):
         return False
     if aerosol and aerosol != set(AEROSOL_BOUNDARY_FIELDS):
         from gpuwm.core.chem_mp_coupling import source_number_fields
@@ -387,8 +398,12 @@ def admissible_boundary_inventory(cfg, scalars) -> bool:
     # the masses alone: a known inventory, refused by name where a forecast
     # starts on it
     # (gpuwm.prepared_single_domain_forecast.refuse_ring_without_numbers).
+    # A ring sealed before 3.1.4 under a scheme that sizes its own start holds
+    # them alone too, and gets its numbers as it is read
+    # (gpuwm.ingest.edge_numbers.number_sealed_edge).
+    from gpuwm.ingest.edge_numbers import EDGE_NUMBERS
     return set(expected) == rest or (
-        int(getattr(cfg, "mp_physics", 0)) in RING_NUMBERS_SINCE
+        int(getattr(cfg, "mp_physics", 0)) in (*RING_NUMBERS_SINCE, *EDGE_NUMBERS)
         and set(masses) == rest)
 
 

@@ -146,7 +146,10 @@ def paired_package(row: dict) -> dict | None:
     requires = f">={paired['minimum']},<{paired['below']}"
     return {"distribution": paired["distribution"], "requires": requires,
             "installed": installed,
-            "install": f'pip install "{paired["distribution"]}{requires}"'}
+            # No upper bound: pip then takes the newest release that accepts
+            # the installed gpuwm.  Capped at the measured range it can only
+            # reach releases that ask for an older gpuwm.
+            "install": f'pip install "{paired["distribution"]}>={paired["minimum"]}"'}
 
 
 def install_blockers(row: dict) -> list[dict]:

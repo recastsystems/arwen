@@ -14,6 +14,10 @@
 #   tests/test_temf_thin_layers_gpu.py (3.1) skips whole under strict numerics, which keep WRF's fluxes; it passed whole in
 #   fast numerics on an RTX 5070 Ti, 24 Dec 2026.
 #
+#   tests/test_shinhong_storm_gpu.py and tests/test_nssl2_storm_gpu.py compare the resident storm columns, which run only
+#   in fast numerics on the RTX 50 series; under strict numerics all three tests skip. They passed whole in fast
+#   numerics on an RTX 5090, 29 Dec 2026.
+#
 # HOW IT WAS MADE (21 Dec 2026, one RTX PRO 6000)
 #   The 32 card files whose tests skip in a strict process were run in fast numerics; the 20 below passed whole.
 #   These 12 failed and stay off until their word-for-word claims are settled for binary32 (every kernel compiles in
@@ -48,3 +52,9 @@ tests/test_ysu_wrf461_wide_parity.py
 tests/test_hydro_routing_clock_cuda.py
 tests/test_rrtmg_fast_columns_gpu.py
 tests/test_temf_thin_layers_gpu.py
+tests/test_shinhong_storm_gpu.py
+tests/test_nssl2_storm_gpu.py
+tests/test_mu_relax_wrf481.py
+tests/test_two_nests_settle_apart_gpu.py
+tests/test_start_same_in_tiles_gpu.py
+tests/test_cyclone_products_tiles_gpu.py

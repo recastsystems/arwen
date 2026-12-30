@@ -8,6 +8,7 @@ from pathlib import Path
 
 from gpuwm.fortran_namelist import (
     parse_namelist, scan_namelist_text, value_end_through_blanks)
+from gpuwm.wrf_namelist_registry import keep_running_domain_columns
 
 
 NAMELIST_EXTENSION_INVARIANT_SCHEMA = (
@@ -86,6 +87,8 @@ def _validate_window(path: Path, *, cycle: datetime, run_seconds: int) -> None:
     max_dom = _integer(max_dom_values[0], label="domains.max_dom")
     if max_dom <= 0:
         raise ValueError("sealed namelist domains.max_dom must be positive")
+    # Columns kept for nests that do not run belong to no window.
+    keep_running_domain_columns(sections)
     time_control = sections.get("time_control")
     if not isinstance(time_control, dict):
         raise ValueError("sealed namelist lacks time_control")

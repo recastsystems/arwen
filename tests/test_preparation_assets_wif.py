@@ -114,6 +114,69 @@ def test_mapped_plan_declares_the_asset_without_acquiring_it(tmp_path, monkeypat
     assert not cache.exists()
 
 
+def _declared_inputs_case(tmp_path):
+    """The staged case as `gpuwm domain --source era5` writes it: its inputs named in [case_data]."""
+    from gpuwm.runplan import PLAN_SCHEMA, build_plan
+
+    _, config = _staged_case(tmp_path, "era5")
+    from gpuwm.fetch import era5_combined_name
+
+    text = config.read_text(encoding="utf-8")
+    assert text.count("[fetch]\n") == 1
+    config.write_text(text.replace("[fetch]\n", '[fetch]\nout = "data"\n') + "\n".join((
+        "", "[case_data]", f'forcing = ["data/{era5_combined_name("cds")}"]', 'vtable = "Vtable.ERA5_CDO"',
+        'wps_namelist = "case.namelist.wps"', "geog_root = " + json.dumps(str(tmp_path / "GEOG")),
+        "sfcp_to_sfcp = false", 'output_title = "declared inputs"', "")), encoding="utf-8")
+    document = {"schema": PLAN_SCHEMA, "name": "declared-wif", "route": "experiment", "config": {"path": str(config)},
+                "output_root": str(tmp_path / "run"), "run_options": {}}
+    return build_plan(document, source="declared inputs", base_dir=tmp_path,
+                      sha256=hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()), config
+
+
+def test_reviewing_a_config_that_names_its_inputs_downloads_nothing(tmp_path, monkeypatch):
+    """`gpuwm go era5.toml --dry-run` fetched the 225 MB dataset, and off line refused the plan."""
+    from gpuwm.runplan import resolve_plan
+
+    cache = _empty_cache(tmp_path, monkeypatch)
+    _forbid_acquisition(monkeypatch)
+    plan, _ = _declared_inputs_case(tmp_path)
+    document, experiment, _ = resolve_plan(plan, require_inputs=False)
+    pending = next(row for row in document["automatic_resolutions"]
+                   if row["key"] == "wif_climatology")
+    assert pending["domains"] == [experiment.root.grid_id]
+    assert not cache.exists()
+
+
+def test_a_dry_run_of_a_config_that_names_its_inputs_names_the_dataset(tmp_path, monkeypatch, capsys):
+    from gpuwm import cli, go_cli
+
+    cache = _empty_cache(tmp_path, monkeypatch)
+    _forbid_acquisition(monkeypatch)
+    _, config = _declared_inputs_case(tmp_path)
+    monkeypatch.setattr(go_cli, "geography_or_refuse", lambda root, *args, **kwargs: root)
+    assert cli.main(["go", str(config), "--dry-run", "--no-memory-gate"]) == 0
+    assert "aerosol climatology (QNWFA_QNIFA_SIGMA_MONTHLY.dat, 225 MB)" in capsys.readouterr().out
+    assert not cache.exists()
+
+
+def test_running_a_config_that_names_its_inputs_still_asks_for_the_dataset_first(tmp_path, monkeypatch):
+    from gpuwm import runplan
+
+    _empty_cache(tmp_path, monkeypatch)
+    _forbid_acquisition(monkeypatch)
+    plan, _ = _declared_inputs_case(tmp_path)
+    monkeypatch.setattr("gpuwm.capabilities.require", lambda *a, **k: None)
+    monkeypatch.setattr(runplan, "_run_fetch", lambda *a, **k: pytest.fail("forcing was fetched first"))
+    monkeypatch.setattr(runplan, "missing_inputs_refusal", lambda *a, **k: pytest.fail("a later question came first"))
+    events = tmp_path / "events.jsonl"
+    try:
+        code = runplan.execute_plan(plan, events=runplan.EventStream(events, mirror=None))
+        said = events.read_text(encoding="utf-8")
+    except ValueError as refusal:
+        code, said = 2, str(refusal)
+    assert code != 0 and "fetch-tables --wif" in said, said
+
+
 @pytest.mark.parametrize("source", ("hrrr-prs", "hrrr-native", "rap-native"))
 def test_mapped_dispatch_passes_the_acquisition_flag_before_preparation(tmp_path, monkeypatch, source):
     from test_runplan_hrrr_tree import _Observer
@@ -172,6 +235,22 @@ def test_mapped_offline_opt_out_keeps_the_missing_dataset_refusal(tmp_path, monk
         "[fetch]\n", "[fetch]\nwif = false\n"), encoding="utf-8")
     with pytest.raises(ValueError, match="fetch-tables --wif"):
         resolve_plan(plan, require_inputs=False)
+
+
+def test_plan_review_asks_no_host_for_the_dataset_a_config_opted_out_of(tmp_path, monkeypatch):
+    """`[fetch] wif = false` is refused by name; plan review (the web page's Run) started the 225 MB download first."""
+    from gpuwm.ingest import wif_climatology
+    from gpuwm.runplan import resolve_plan
+
+    _empty_cache(tmp_path, monkeypatch)
+    asked = []
+    monkeypatch.setattr(wif_climatology, "_download_wif_dataset", lambda root: asked.append(root) or 2)
+    plan, config = _staged_case(tmp_path, "hrrr-native")
+    config.write_text(config.read_text(encoding="utf-8").replace(
+        "[fetch]\n", "[fetch]\nwif = false\n"), encoding="utf-8")
+    with pytest.raises(ValueError, match="fetch-tables --wif"):
+        resolve_plan(plan, require_inputs=False)
+    assert asked == []
 
 
 def test_mapped_local_inputs_cannot_defer_the_missing_dataset(tmp_path, monkeypatch):
@@ -240,7 +319,7 @@ def test_fetch_stops_before_forcing_when_the_asset_cannot_be_acquired(tmp_path, 
     monkeypatch.setattr(fetch, "fetch_hrrr", lambda **kwargs: pytest.fail("forcing started after asset failure"))
     assert fetch.fetch_main(args) == 2
     message = capsys.readouterr().err
-    assert "zero-inflow" in message and "fetch-tables --wif --from DIR" in message
+    assert "zero-inflow" in message and "fetch-tables --wif --wif-only --from DIR" in message
 
 
 def test_a_shared_asset_cache_downloads_only_once(tmp_path, monkeypatch):

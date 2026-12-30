@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, accept_resolved,
+from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, accept_resolved, bridge_abi_matches,
                            artifact_remedy, executable_name,
                            fetch_on_demand, on_demand_failure,
                            rustwx_build_hint)
@@ -126,6 +126,9 @@ class Binary:
         if ABI_MARKER not in (result.stdout or ""):
             return False, ("--abi does not carry the request contract this "
                            f"front door writes; rebuild it: {rustwx_build_hint()}")
+        matches, why = bridge_abi_matches(self.name, path)
+        if not matches:
+            return False, f"it {why}"
         return True, "--abi matches this release's request contract"
 
 
@@ -652,8 +655,6 @@ def main(args) -> int:
         exe = BINARY.find()
         if (exe is None and not os.environ.get(BINARY.env_var)
                 and fetch_on_demand(BINARY.name)):
-            # On demand since 2.9.11 (PyPI per-file limit): pinned in this
-            # release's bundle, staged by the first export that needs it.
             exe = BINARY.find()
     except FileNotFoundError as error:
         print(f"ml-export: {error}", file=sys.stderr)

@@ -142,6 +142,7 @@ def test_short_run_retains_future_forcing_but_counts_only_served_span(monkeypatc
     from gpuwm.offline_edge import edge_plan
     plan = edge_plan(cfg, 120, "auto", source_mp=18)
     contract = SimpleNamespace(frames=(0, 1, 2), interval_seconds=120)
+    monkeypatch.setattr(tr.oc, "uneven_starts", lambda contract: None)
 
     def interpolate(frame):
         return SimpleNamespace(fields={"qr": np.ones((1, 24, 24), "f")}, receipt=frame)

@@ -251,6 +251,15 @@ reproduce them, not because their proofs are optional:
       This is the check the 1.4.1 preparation lacked when it nearly
       shipped platform zips from two different source revisions -- a
       stale binary hashes perfectly, so only the stamp can catch it.
+- [ ] After the last join and before any wheel: `python -m tools.battery.once_only`
+      makes every record that is made once, first the version in every file
+      that states it, the engine's pin on `gpuwm-native` among them, and
+      `--card FOLDER` in a lease the two that need a card.  The packed copy
+      lists of the tiles (`python -m tilestream.packed_records`) are the last:
+      one changed byte in a file a step runs through makes them all old.
+      `python -m tools.battery.once_only --check` ends with 0 on the commit
+      the wheels are built from; it holds `python -m tilestream.packed_records
+      --check` too, which names every default suite without a list.
 - [ ] Build the wheel/sdist *after* that write, from a tree with no
       `build/` directory left over from an earlier build.  `bdist_wheel`
       zips whatever is in `build/lib`, and `build_py` adds to that
@@ -290,6 +299,20 @@ reproduce them, not because their proofs are optional:
       reached 103.62 MiB; if either half approaches the cap again, the
       remedy is another directory into
       `gpuwm.data_assets.COMPANION_TREES`, not a dropped decoder.
+- [ ] `python tools/release/clean_install_gate.py` on the built wheels, with
+      `--python` for each Python of the release: new environments with these
+      wheels alone and no `GPUWM_*` variable, `tools/release/package_gate.py`
+      in each, and five settings from `gpuwm domain` to the maps.  A test form
+      of 3.1.4 passed every other proof with a reader handed over in
+      `GPUWM_RW_NETCDF` and stopped before its first step where that was unset.
+- [ ] `python tools/release/upgrade_gate.py` with `--old VERSION=DIR` for each
+      release a user may come from and `--new` for the built wheels: the
+      user's own `pip install -U "gpuwm[gpu]"`, one version of the engine, its
+      pin and the native package after it, and every start of the old release
+      (`go`, `run --wrfinput`, `run --met-em`, a prepared folder) goes on
+      beside a new one.  An upgrade over 3.1.2 kept the old native package and
+      stopped at every door, and `run --wrfinput --restart` refused each
+      checkpoint of 3.1.2.
 - [ ] Confirm the built package reads its own pins: the release matches
       the tag, every supported platform is pinned, and each bundle names
       every artifact in `gpuwm.bridge_assets.BUNDLED_ARTIFACTS`.
@@ -351,6 +374,17 @@ reproduce them, not because their proofs are optional:
       digest in `tests/test_companion_distribution.py`.  A wheel whose
       file list is right and whose resolver points at the checkout is a
       release that only works on the machine that built it.
+- [ ] **All card tests ran on the release commit, before anything is
+      uploaded.** The parts come from `tools/battery/gpu_shard_files.txt`
+      itself, so a file on that list cannot be left out:
+
+          python -m tools.battery.card_parts list
+          python -m tools.battery.card_parts run --part part01 --out DIR
+          python -m tools.battery.card_parts judge --out DIR
+
+      `judge` exits 1 and names every file that did not run at this commit,
+      failed, or ran no test. A file of `whole_card_files.txt` runs with
+      nothing else on the card.
 - [ ] Reconcile the target PyPI version before upload. Exact existing files
       are retained, only missing wheel/sdist files are staged for Trusted
       Publishing, and any filename/size/SHA-256 mismatch refuses. Prove the

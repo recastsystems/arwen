@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.standby import HTTPObjectStore, wait_for_object, wall_now
 
 
@@ -92,11 +93,10 @@ class PreparedStandby:
             row["results"] = results
 
         with receipt.stage("forecast_plan", parallelism="host orchestration") as row:
-            import tomllib
             from gpuwm.core.clock import build_schedule, resolve_clock
             from gpuwm.file_digest import sha256_file
             from gpuwm.source_adapters import default_edge_interval_seconds
-            fetch = tomllib.loads(self.args.config.read_text())["fetch"]
+            fetch = read_config_tables(self.args.config)["fetch"]
             interval = (float(fetch["cadence"]) * 3600 if fetch.get("cadence") is not None
                         else default_edge_interval_seconds(
                             fetch["source"], start_hour=fetch.get("forecast_start_hour") or 0,

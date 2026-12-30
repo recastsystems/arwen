@@ -145,6 +145,7 @@ class GfsPhotochemistry:
 
     def __post_init__(self):
         import cupy as cp
+        from gpuwm.ingest.host_arrays import contiguous
         if self.precision not in ("double", "single"):
             raise ValueError("gfs photochemistry precision must be 'double' or 'single'")
         if not (self.ozone or self.h2o):
@@ -157,15 +158,14 @@ class GfsPhotochemistry:
         rt = np.float64 if self.precision == "double" else np.float32
         self._rt = rt
         d = self._dev
-        lat = np.asarray(cp.asnumpy(self.latitude_deg) if hasattr(self.latitude_deg, "get")
-                         else self.latitude_deg, np.float64)
-        d["lat"] = cp.asarray(lat.astype(rt))
+        lat = contiguous(self.latitude_deg)
+        d["lat"] = cp.asarray(contiguous(lat, rt))
         for key, f in (("oz", self.oz), ("h", self.h2of)):
             if f is None:
                 continue
             d[key + "_lat"] = cp.asarray(f.lat.astype(rt))
             d[key + "_plog"] = cp.asarray(f.plog.astype(rt))
-            d[key + "_data"] = cp.asarray(np.ascontiguousarray(f.data).astype(rt))
+            d[key + "_data"] = cp.asarray(contiguous(f.data, rt))
         self.ncol = int(lat.size)
 
     def _kernel(self, name):

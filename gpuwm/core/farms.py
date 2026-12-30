@@ -135,7 +135,8 @@ class FastSurfaceShortwave(ShortwaveInterpolation):
             driver.cldfra[...] = cf
         if 'uw_cldfra' in driver.fields:
             driver.fields['uw_cldfra'][...] = cf
-        flags = legacy_scheme_has_req(cfg.mp_physics, cfg.use_mp_re)
+        flags = legacy_scheme_has_req(cfg.mp_physics, cfg.use_mp_re,
+                                      nssl_2moment_on=cfg.nssl_2moment_on)
         zero = cp.zeros((nz,nc), cp.float32)
         if blended is None:
             blended = {name: getattr(state, name, None) for name in ('effc','effi','effs')}

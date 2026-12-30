@@ -142,6 +142,41 @@ def test_disabled_spp_provider_n1_is_byte_identical_to_bare_forecast(monkeypatch
     print("DISABLED_SPP_N1_IDENTICAL_WORDS " + str(compared))
 
 
+def _launch_gf(module, fixture, pattern):
+    import test_gf_gfdrv_cuda as gf
+    import cupy as cp
+    n, nz = fixture.ncol, gf.NZ
+    lvin = np.stack([fixture.levels[name] for name in gf.DRV_IN_LEV], axis=1)
+    scin = np.concatenate([gf.drv_scalar_inputs(fixture, True),
+                           np.broadcast_to(np.asarray(pattern, dtype=np.float32), (n, 4))], axis=1)
+    iin = np.stack([fixture.surface[name] for name in ("kpbl", "ishallow", "ichoice")], axis=1).astype(np.int32)
+    lev = cp.zeros((n, len(gf.DRV_LEV_FIELDS), nz), dtype=cp.float32)
+    sca = cp.zeros((n, len(gf.DRV_SCA_FIELDS)), dtype=cp.float32)
+    isc = cp.zeros((n, len(gf.DRV_ISCA_FIELDS)), dtype=cp.int32)
+    module.get_function("gf_gfdrv_stage")(((n+63)//64,), (64,), (
+        cp.asarray(lvin), cp.asarray(scin), cp.asarray(iin), lev, sca, isc,
+        cp.empty(gf.gf_workspace_floats(nz,n), dtype=cp.float32),
+        np.int32(1), np.int32(n), np.int32(nz)))
+    return dict(lev=cp.asnumpy(lev), sca=cp.asnumpy(sca), isc=cp.asnumpy(isc))
+
+
+@pytest.mark.gpu
+def test_gf_spp_takes_the_closed_column():
+    """cu_physics = 3 with spp_conv = 1 under gf_closed_column, the default, stopped: no SPP define route for 'gf'."""
+    if os.environ.get("GPUWM_NO_LOCAL_GPU") == "1":
+        pytest.skip("GPU explicitly disabled")
+    import test_gf_gfdrv_cuda as gf
+    from gpuwm.core.gf import _gf_module
+    from gpuwm.core.kernels import load_module_int_defines
+    fixture = gf.load_gf_oracle()
+    module = _gf_module(gf.NZ, spp_conv=1, closed_column=True)
+    closed = gf._launch(load_module_int_defines("gf", (("GF_CLOSED_BUDGET", 1),)), fixture, 1)
+    zero, drawn = (_launch_gf(module, fixture, pattern) for pattern in ([0, 0, 0, 0], [.2, -.3, .4, -.5]))
+    for key in closed:
+        np.testing.assert_array_equal(zero[key].view(np.uint32), closed[key].view(np.uint32), err_msg=key)
+    assert np.any(drawn["lev"] != closed["lev"])
+
+
 def test_spp_compiled_sources_have_no_constant_division_rewrites():
     from tools.literal_division_census import production_units, census_unit, rewrite_sites
     selected = [unit for unit in production_units(reference.DATA.parents[2])
@@ -164,25 +199,13 @@ def test_gf_spp_native_and_zero_pattern_identity(oracle, monkeypatch):
     monkeypatch.setattr(native_gf, "GF_ORACLE_DIR", oracle)
     baseline = gf._launch(gf.load_module("gf"), fixture, 1)
     module = load_spp_module("gf")
-    n, nz = fixture.ncol, gf.NZ
     def launch(pattern):
-        lvin = np.stack([fixture.levels[name] for name in gf.DRV_IN_LEV], axis=1)
-        scin = np.concatenate([gf.drv_scalar_inputs(fixture, True),
-                               np.broadcast_to(np.asarray(pattern, dtype=np.float32), (n, 4))], axis=1)
-        iin = np.stack([fixture.surface[name] for name in ("kpbl", "ishallow", "ichoice")], axis=1).astype(np.int32)
-        lev = cp.zeros((n, len(gf.DRV_LEV_FIELDS), nz), dtype=cp.float32)
-        sca = cp.zeros((n, len(gf.DRV_SCA_FIELDS)), dtype=cp.float32)
-        isc = cp.zeros((n, len(gf.DRV_ISCA_FIELDS)), dtype=cp.int32)
-        module.get_function("gf_gfdrv_stage")(((n+63)//64,), (64,), (
-            cp.asarray(lvin), cp.asarray(scin), cp.asarray(iin), lev, sca, isc,
-            cp.empty(gf.gf_workspace_floats(nz,n), dtype=cp.float32),
-            np.int32(1), np.int32(n), np.int32(nz)))
-        return dict(lev=cp.asnumpy(lev), sca=cp.asnumpy(sca), isc=cp.asnumpy(isc))
+        return _launch_gf(module, fixture, pattern)
     zero = launch([0, 0, 0, 0])
     for key in baseline:
         np.testing.assert_array_equal(zero[key].view(np.uint32), baseline[key].view(np.uint32), err_msg=key)
     perturbed = launch([.2, -.3, .4, -.5])
-    levels = _fold_levels(_f32_columns(*_read_csv(oracle / "gf-spp-levels.csv")), fixture.key, nz)
+    levels = _fold_levels(_f32_columns(*_read_csv(oracle / "gf-spp-levels.csv")), fixture.key, gf.NZ)
     scalars = _f32_columns(*_read_csv(oracle / "gf-spp-surface.csv"))
     order_by_key = {(int(c),int(i),int(a)): j for j,(c,i,a) in enumerate(zip(scalars["case"],scalars["idx"],scalars["arm"]))}
     order = [order_by_key[tuple(map(int,key))] for key in fixture.key]

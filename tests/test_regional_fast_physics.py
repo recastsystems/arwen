@@ -100,7 +100,13 @@ def test_the_fast_diffs_ship_in_the_wheel():
     patterns = data["tool"]["setuptools"]["package-data"]["gpuwm.core.kernels"]
     assert "fast/*.diff" in patterns
     on_disk = sorted(p.name for p in (KDIR / "fast").glob("*.diff"))
-    assert on_disk == sorted(rs.FAST_DIFF_UNITS.values())
+    # Shin-Hong's joined sweep is no general fast form: shinhong_storm composes it for its own case only.
+    from gpuwm.core import shinhong_storm
+
+    own = "shinhong_480.cu.diff"
+    assert own in Path(shinhong_storm.__file__).read_text(encoding="utf-8")
+    assert own not in rs.FAST_DIFF_UNITS.values()
+    assert on_disk == sorted([*rs.FAST_DIFF_UNITS.values(), own])
 
 
 def test_no_ordinary_file_on_disk_is_a_fast_form():

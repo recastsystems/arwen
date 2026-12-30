@@ -7,6 +7,10 @@ children; domains without a fire grid have zero local source. Initial
 background and external inflow are zero unless a separately declared
 input supplies them. No satellite emissions are required.
 
+A nest with `ifire = 2` stays in one place. A nest that moves, or lies inside
+one that does, is refused with it, because a move does not carry the burnt area
+and the fuel that is left.
+
 The source follows WRF 4.7.1 SFIRE: each completed step's consumed fraction
 `BURNT_AREA_DT` times `FGIP`, multiplied by `fire_tracer_smoke` (default
 0.02). `FGIP` is the native effective wet fuel loading. The heat routine's

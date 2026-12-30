@@ -242,6 +242,32 @@ def _stage_from_checkout(source: Path, destination: Path) -> None:
     shutil.copyfile(source, destination)
 
 
+def test_a_new_link_to_a_table_is_not_taken_for_changed_content(tmp_path, monkeypatch):
+    """Breakage this prevents (3.1.0): uv links a table into a second environment while a run reads it. The file's change
+    time moves, its bytes do not, and 16 of 20 reads refused a correct table."""
+    import hashlib
+    import os
+    import time
+    from gpuwm.core import thompson_contract as contract
+    table, digest_of = tmp_path / "small.dat", contract._sha256_file
+    table.write_bytes(b"right bytes")
+    asset = contract.TableAsset("small.dat", 11, hashlib.sha256(b"right bytes").hexdigest())
+
+    def meanwhile(what):
+        def hashed(path, **how):
+            found = digest_of(path, **how)
+            time.sleep(0.05)   # the file system's clock moves in steps of some milliseconds
+            what(path)
+            return found
+        monkeypatch.setattr(contract, "_sha256_file", hashed)
+
+    meanwhile(lambda path: os.link(path, tmp_path / "second.dat"))
+    assert contract.read_validated_table_asset(tmp_path, asset) == b"right bytes"
+    meanwhile(lambda path: path.write_bytes(b"other bytes"))
+    with pytest.raises(ValueError, match="SHA-256"):
+        contract.read_validated_table_asset(tmp_path, asset)
+
+
 def _staged_root_without_externalized(tmp_path, monkeypatch) -> Path:
     """A table root holding the packaged (wheel-shipped) assets only.
 

@@ -41,14 +41,23 @@ def test_an_external_door_the_card_cannot_hold_streams(capsys):
     assert not exp.tiles.enabled
     streamed = _external_door_streams(exp, SimpleNamespace(), _refusal())
     assert streamed.tiles.mode == "auto"
-    # The tiles get what the restored domain leaves on the card.
-    held = int(7.59 * 2**30) + int(7.10 * 2**30) + int(0.92 * 2**30)
-    assert streamed.tiles.vram_budget_bytes == int(30.46 * 2**30) - held
+    # The restored domain leaves the card before the first step, so the tiles
+    # are planned in all of its free memory.
+    assert streamed.tiles.vram_budget_bytes is None
+    assert streamed.tiles.door_resident_bytes == _refusal().need_bytes
     assert streamed.domains == exp.domains
     said = capsys.readouterr().out
     assert "envelope against 30.46 GiB free" in said
-    assert "15.61 GiB held" in said
+    assert "the whole domain (15.61 GiB) is on the card for the start" in said
     assert "streams" in said
+
+
+def test_a_card_too_small_for_the_start_keeps_the_refusal():
+    """The door builds the whole domain on the card first: 15.61 GiB here."""
+    refusal = _refusal()
+    small = ResidentMemoryRefused("refused", need_bytes=refusal.need_bytes,
+                                  free_bytes=int(15.5 * 2**30), terms=refusal.terms)
+    assert _external_door_streams(_exp(), SimpleNamespace(), small) is None
 
 
 @pytest.mark.parametrize("change", ["prepared-door", "tree-table", "domain-table",
@@ -103,8 +112,8 @@ def test_the_tiles_are_planned_beside_what_the_analysis_door_holds(tmp_path, cap
     assert terms["balance probe planes"] == 12 * ny * nx
     assert 0.70 * 2**30 < sum(terms.values()) < 0.72 * 2**30
 
-    # The failing leg's own refusal: 13.10 GiB free, 3.80 GiB held by the
-    # restored state, physics and boundary tables.
+    # The failing leg's own refusal: 13.10 GiB free; the restored state, physics
+    # and boundary tables (3.80 GiB) leave the card before the first step.
     refusal_terms = {"model state": int(2.00 * 2**30), "physics": int(1.50 * 2**30),
                      "lateral boundary tables": int(0.30 * 2**30),
                      "workspaces, step transients, CUDA context and allocator headroom":
@@ -112,8 +121,7 @@ def test_the_tiles_are_planned_beside_what_the_analysis_door_holds(tmp_path, cap
     refusal = ResidentMemoryRefused("refused", need_bytes=sum(refusal_terms.values()),
                                     free_bytes=int(13.10 * 2**30), terms=refusal_terms)
     streamed = _external_door_streams(_exp(), initialization, refusal)
-    held = sum(refusal_terms[name] for name in ("model state", "physics", "lateral boundary tables"))
-    assert streamed.tiles.vram_budget_bytes == int(13.10 * 2**30) - held - sum(terms.values())
+    assert streamed.tiles.vram_budget_bytes == int(13.10 * 2**30) - sum(terms.values())
     said = capsys.readouterr().out
     assert "IAU forcing (float32) 0.61 GiB" in said
-    assert "the door holds beside it" in said
+    assert "the door holds beside them" in said

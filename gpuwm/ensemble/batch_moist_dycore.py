@@ -78,10 +78,13 @@ def prepare_moist_step(state, *, physics_adapter=None, tables=None, boundary_clo
     from gpuwm.config import validate_km_opt
     from gpuwm.core import dycore
     from gpuwm.core.physics import physics_enabled
+    from gpuwm.core.wrf_later import mu_relaxation_held
     from gpuwm.wrf_exact import ENABLED
     if not isinstance(state, BatchedDomainState):
         raise TypeError('moist RK needs an admitted member state')
     cfg = state.cfg
+    if mu_relaxation_held(cfg):
+        raise BatchStateUnsupported("mu_relax_version = 'wrf_481' relaxes the column mass in every stage; this step has the first-stage form")
     validate_km_opt(cfg)
     dycore._validate_geopotential_config(cfg, cfg.nx, cfg.ny)
     if not cfg.moist or (cfg.mp_physics or physics_enabled(cfg) or state.physics is not None) and physics_adapter is None:

@@ -43,6 +43,7 @@ def test_a_table_source_fetch_with_auto_reaches_its_transfer(tmp_path, monkeypat
         raise TransferReached
 
     monkeypatch.setattr(fetch_routes, "run_plan", transfer)
+    monkeypatch.setattr(fetch, "require_published_cycle", lambda *a, **k: None)     # the publisher is not asked
     with pytest.raises(TransferReached):
         fetch.fetch_main(args)
     # A typed plain ``rap`` asks for the publisher's 13 km files.

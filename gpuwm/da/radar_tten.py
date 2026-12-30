@@ -1157,7 +1157,7 @@ def _smooth_pass(src, dst, weight):
 
 def build_tendency(ref, theta, pressure_hpa, qv, height_agl_m,
                    config: RadarTtenConfig | None = None, *,
-                   intermediates: dict | None = None):
+                   intermediates: dict | None = None, rows: slice | None = None):
     """One tendency slot from reflectivity and a background.
 
     All five inputs are float32 device volumes ``(nz, ny, nx)``:
@@ -1178,7 +1178,8 @@ def build_tendency(ref, theta, pressure_hpa, qv, height_agl_m,
     order is the driver's: boundary-layer top, cone fill, then
     ``radar_ref2tten``.  ``intermediates``, when given, receives the
     boundary-layer top and the cone-filled reflectivity (device arrays), for
-    the oracle comparison.
+    the oracle comparison.  ``rows``: the rows the receipt speaks of, for a
+    domain that is built in parts (:func:`build_tendency_in_rows`).
     """
     cp = _require_device()
     cfg = RadarTtenConfig() if config is None else config
@@ -1240,22 +1241,76 @@ def build_tendency(ref, theta, pressure_hpa, qv, height_agl_m,
              np.int32(1 if cfg.convection_only else 0)) + dims)
     del tten, work
     before_strict = None
+    own = (lambda field: field) if rows is None else (lambda field: field[..., rows, :])
     if cfg.strict_suppression:
-        before_strict = suppression_receipt(slot, refc, cfg)
+        before_strict = suppression_receipt(own(slot), own(refc), cfg)
         _launch("rtt_strict_clear", slot.size - ncol,
                 (slot, refc, np.float64(cfg.echo_floor_dbz),
                  np.int64(slot.size - ncol)))
-    receipt = tendency_receipt(slot)
+    receipt = tendency_receipt(own(slot))
     if before_strict is not None:
         receipt["suppression_before_strict"] = before_strict
-    receipt["probable_convection_columns"] = int(cp.count_nonzero(probable))
+    receipt["probable_convection_columns"] = int(cp.count_nonzero(own(probable)))
     receipt["boundary_layer_top_level"] = {
-        "min": float(pblh.min()), "max": float(pblh.max())}
-    receipt["cone_changed_points"] = int(cp.count_nonzero(refc != ref))
-    receipt["pbl_extended_columns"] = int(cp.count_nonzero(extended))
-    receipt["suppression"] = suppression_receipt(slot, refc, cfg)
+        "min": float(own(pblh).min()), "max": float(own(pblh).max())}
+    receipt["cone_changed_points"] = int(cp.count_nonzero(own(refc) != own(ref)))
+    receipt["pbl_extended_columns"] = int(cp.count_nonzero(own(extended)))
+    receipt["suppression"] = suppression_receipt(own(slot), own(refc), cfg)
     receipt["config"] = config_record(cfg)
     return slot, receipt
+
+
+def rows_apart(config: RadarTtenConfig) -> int:
+    """How far from the edge of a part a slot can differ from the whole
+    domain's: the edge row itself is left alone by the cone fill, and every
+    smoothing pass carries its word one row further."""
+    return 1 + int(config.smooth_passes_tendency) + int(config.smooth_passes_flag)
+
+
+def build_tendency_in_rows(ref, background, config: RadarTtenConfig, *, rows: int, out) -> dict:
+    """:func:`build_tendency` for a domain in host memory, ``rows`` rows at a
+    time: the same slot, into the host array ``out``, and the same receipt.
+
+    ``ref`` is a host volume; ``background(j0, j1)`` gives the builder's
+    background of these rows on the device.
+    """
+    cp = _require_device()
+    ny, apart = int(ref.shape[1]), rows_apart(config)
+    said = []
+    for j0 in range(0, ny, int(rows)):
+        j1 = min(ny, j0 + int(rows))
+        # Three rows at least (_require_extent), whatever the last part has left.
+        a = max(0, min(j0 - apart, ny - 3))
+        b = min(ny, max(j1 + apart, a + 3))
+        own = slice(j0 - a, j1 - a)
+        slot, receipt = build_tendency(cp.asarray(np.ascontiguousarray(ref[:, a:b])), config=config,
+                                       rows=own, **background(a, b))
+        out[:, j0:j1] = cp.asnumpy(slot[:, own])
+        said.append(receipt)
+    return _one_receipt(said)
+
+
+def _one_receipt(said):
+    """The receipt of a whole domain from those of its parts: counts add up, a ``max`` is the largest."""
+    first = said[0]
+    if isinstance(first, dict):
+        out = {}
+        for name, value in first.items():
+            values = [row[name] for row in said]
+            if name == "config":
+                out[name] = value
+            elif name == "shape":
+                out[name] = [value[0], sum(row[1] for row in values), value[2]]
+            elif isinstance(value, bool):
+                out[name] = all(values)
+            elif not isinstance(value, dict) and "max" in name:
+                out[name] = max(values)
+            elif not isinstance(value, dict) and "min" in name:
+                out[name] = min(values)
+            else:
+                out[name] = _one_receipt(values)
+        return out
+    return sum(said)
 
 
 def config_record(config: RadarTtenConfig) -> dict:
@@ -1710,7 +1765,8 @@ class RadarTtenForcing:
                 "its own buffer, so a forcing attached to the whole-domain "
                 "state would be skipped or read at the wrong offsets.  A "
                 "multi-card run attaches one slab forcing per resident "
-                "rank instead (gpuwm.da.forecast_heating)")
+                "rank instead, a run in tiles one per buffer "
+                "(gpuwm.da.forecast_heating, tilestream.radar_windows)")
         refusal = slab_refusal(self.extent,
                                getattr(state, SLAB_ATTRIBUTE, None))
         if refusal is not None:

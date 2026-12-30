@@ -99,3 +99,49 @@ def test_check_uses_the_configured_geography_root(monkeypatch, tmp_path, declare
                         lambda root, **kwargs: seen.append(root))
     assert cli._check_geography(args) is None
     assert seen == [staged.resolve()]
+
+
+def test_static_names_every_missing_dataset_and_the_command_in_one_refusal(
+        tmp_path, capsys):
+    """`gpuwm static` on a WPS_GEOG tree without the datasets ended in a
+    traceback; the worked example of HIGHRES-TERRAIN.md is the config."""
+    import re
+
+    page = (Path(__file__).resolve().parents[1] / "docs" / "public"
+            / "HIGHRES-TERRAIN.md").read_text(encoding="utf-8")
+    wps = re.search(r"```\n(&share\n.*?)```", page, re.S).group(1)
+    toml = re.search(r"```toml\n(\[experiment\]\n.*?)```", page, re.S).group(1)
+    geog = tmp_path / "geog"
+    geog.mkdir()
+    (tmp_path / "alps.wps").write_text(wps, encoding="utf-8")
+    config = tmp_path / "alps.toml"
+    toml = re.sub(r"geog_root = .*", 'geog_root = "geog"', toml)
+    # what the default suite adds in a terminal; the suite's pin leaves it out
+    toml = toml.replace("[shared]\n", "[shared]\ngwd_opt = 3\nsf_lake_physics = 1\n")
+    config.write_text(toml, encoding="utf-8")
+
+    assert cli.main(["static", str(config),
+                     "--output", str(tmp_path / "out.npz")]) == 2
+    said = capsys.readouterr().err
+    for dataset in ("topo_gmted2010_30s", "lake_depth", "orogwd3_10m"):
+        assert dataset in said
+    assert f"gpuwm fetch-geog --config {config}" in said
+
+
+def test_the_terrain_drag_and_lake_builders_name_the_fetch_command(tmp_path):
+    from gpuwm.static.lake import build_lake_fields
+    from gpuwm.static.orographic import GWD_FIELDS, build_orographic_fields
+
+    with pytest.raises(ValueError, match="--datasets orogwd3_10m --root"):
+        build_orographic_fields(None, tmp_path, GWD_FIELDS[3],
+                                landuse_path=tmp_path)
+    with pytest.raises(ValueError, match="--datasets lake_depth --root"):
+        build_lake_fields(None, tmp_path, landuse_path=tmp_path)
+
+
+def test_datasets_fetch_geog_does_not_have_are_not_put_into_its_command(tmp_path):
+    from gpuwm.static.orographic import build_orographic_fields
+
+    with pytest.raises(ValueError, match="Unpack varsso_5m there from NCAR") as told:
+        build_orographic_fields(None, tmp_path, ("VAR_SSO",), landuse_path=tmp_path, tokens=("5m",))
+    assert "fetch-geog --datasets" not in str(told.value)

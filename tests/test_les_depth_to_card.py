@@ -229,3 +229,24 @@ def test_the_seeded_tree_loads_through_the_shared_config_gate(tmp_path):
     for index, domain in enumerate(domains):
         if domain.get("inflow_perturbation"):
             assert parent_pbl_refusal(parent_pbl[index - 1]) is None
+
+
+@pytest.mark.parametrize("pbl, layer, expected", [(2, 2, 1), (4, 4, 1), (10, 10, 1), (1, 91, None), (5, 5, None)])
+def test_an_les_nest_does_not_keep_a_surface_layer_that_reads_the_pbl_it_turns_off(pbl, layer, expected):
+    """A MYJ, QNSE or TEMF tree with an LES nest was refused: that surface layer runs only with its PBL."""
+    from gpuwm.config import RunConfig, validate_run_config
+
+    shared = f"[shared]\nbl_pbl_physics = {pbl}\nsf_sfclay_physics = {layer}\n"
+    text = (shared + "\n[[domain]]\ngrid_id = 1\nparent_id = 0\ndx = 1000.0\nspecified = true\n"
+            "\n[[domain]]\ngrid_id = 2\nparent_id = 1\nparent_grid_ratio = 5\n")
+    written = with_les_closure(text, 250.0)
+    root, nest = tomllib.loads(written)["domain"]
+    assert "sf_sfclay_physics" not in root and nest.get("sf_sfclay_physics") == expected
+    assert ("Surface layer: revised MM5" in written) is (expected is not None)
+    keys = ("bl_pbl_physics", "sf_sfclay_physics", "km_opt", "diff_opt", "mix_isotropic")
+    run = {"bl_pbl_physics": pbl, "sf_sfclay_physics": layer, **{k: nest[k] for k in keys if k in nest}}
+    validate_run_config(RunConfig(nx=60, ny=60, nz=30, dx=200.0, dy=200.0, ztop=20000.0, dt=1.0, run_seconds=600.0,
+                                  moist=True, mp_physics=8, sf_surface_physics=2, **run))
+    # A surface layer the nest's own table states stays as written.
+    stated = tomllib.loads(with_les_closure(text + f"sf_sfclay_physics = {layer}\n", 250.0))["domain"][1]
+    assert stated["sf_sfclay_physics"] == layer

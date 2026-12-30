@@ -37,7 +37,8 @@ from artifacts:
   records the preparer's own arguments with every path-valued one
   reduced to the digest of the file it named, so a changed cycle, run
   length, cadence, physics profile, domain spec or namelist all move it
-  and a relocated run directory does not.
+  and a relocated run directory does not; and beside them what the
+  preparer reads by a name alone (:mod:`gpuwm.preparation_inputs`).
 
 The source identity pins the engine's own git state, so an engine that
 has advanced invalidates every bundle it prepared.  That is not a
@@ -74,11 +75,11 @@ import hashlib
 import json
 import os
 import re
-import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Mapping, Sequence
+from gpuwm.config_authority import config_tables
 
 #: What a decision can be.  ``build`` is the ordinary first pass with
 #: nothing on disk; the other two are the recovery cases.
@@ -161,17 +162,27 @@ def argument_binding(arguments: Sequence[Any]) -> dict[str, Any]:
     A path is replaced by the digest of the file it names, so the same
     instructions over the same bytes bind identically from any
     directory and a changed file is a changed binding.  A directory
-    argument keeps its name only: hashing a geography root would cost
-    more than the stage being decided, and every directory a stage
-    reads is pinned by its named manifest arguments. Prepared-input
-    bundles additionally receive a complete content binding below.
+    argument keeps its name only here: hashing a geography root would
+    cost more than the stage being decided. What the stage reads out of it
+    is stated beside the arguments (:mod:`gpuwm.preparation_inputs`), and
+    prepared-input bundles receive a complete content binding below.
 
     An interpreter path is dropped for the same reason a path is: the
     module name is what identifies the work, and the code behind it is
     pinned by the source identity, not by which python found it.
+
+    An option given more than once keeps every value, in order: only the last
+    ``--supplement`` was compared, and another first one was not seen.
     """
 
     binding: dict[str, Any] = {}
+
+    def bind(option: str, value: Any) -> None:
+        if option in binding:
+            before = binding[option]
+            value = [*(before if isinstance(before, list) else [before]), value]
+        binding[option] = value
+
     tokens = [str(token) for token in arguments]
     index = 0
     positional = 0
@@ -179,18 +190,17 @@ def argument_binding(arguments: Sequence[Any]) -> dict[str, Any]:
         token = tokens[index]
         if token.startswith("--"):
             if token.startswith("--experiment-config="):
-                binding["--experiment-config"] = _experiment_argument_binding(
-                    token.split("=", 1)[1])
+                bind("--experiment-config",
+                     _experiment_argument_binding(token.split("=", 1)[1]))
                 index += 1
                 continue
             following = tokens[index + 1] if index + 1 < len(tokens) else None
             if following is None or following.startswith("--"):
-                binding[token] = True
+                bind(token, True)
                 index += 1
                 continue
-            binding[token] = (_experiment_argument_binding(following)
-                              if token == "--experiment-config"
-                              else _argument_value(following))
+            bind(token, _experiment_argument_binding(following)
+                 if token == "--experiment-config" else _argument_value(following))
             index += 2
             continue
         binding[f"[{positional}]"] = _argument_value(token,
@@ -211,6 +221,12 @@ def _experiment_argument_binding(token: str) -> Any:
     including scientific initial perturbations and forcing duration.
     The directory remains bound because relative input paths in a config
     have meaning there. A malformed config keeps the conservative byte pin.
+
+    One domain keeps the byte pin too. Its forecast is bound to the config
+    the preparation read: the HRRR route runs the preparation's own
+    ``experiment.toml`` and the mapped routes check the file's digest. Reused
+    across an edit, the first ran the old settings without a word and the
+    second refused every retry. A tree's forecast reads the config itself.
     """
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import build_experiment_from_config_tables
@@ -219,11 +235,13 @@ def _experiment_argument_binding(token: str) -> Any:
 
     try:
         authority = read_config_authority(Path(token))
-        raw = tomllib.loads(authority.payload.decode("utf-8"))
-        build_experiment_from_config_tables(
+        raw = config_tables(authority.payload)
+        experiment = build_experiment_from_config_tables(
             raw, source=str(authority.source), base_dir=authority.base_dir)
     except (OSError, ValueError, UnicodeDecodeError):
         return _argument_value(token)
+    if len(experiment.domains) == 1:
+        return {**_argument_value(token), "base_directory": str(authority.base_dir)}
     inert = {path.removeprefix("run.")
              for path in (PREPARATION_INERT_RUN_FIELDS
                           | INERT_DIAGNOSTIC_IDENTITY_FIELDS)
@@ -464,6 +482,11 @@ def write_binding(root: Path, *, arguments: Sequence[Any],
             payload["prepared_inputs"] = prepared_inputs
     except ValueError as error:
         payload["prepared_input_refusal"] = str(error)
+    from gpuwm.preparation_inputs import named_inputs
+    try:
+        payload["named_inputs"] = named_inputs(arguments)
+    except OSError as error:
+        payload["named_input_refusal"] = str(error)
     path.write_text(
         json.dumps(payload, indent=2, sort_keys=True) + "\n",
         encoding="utf-8")
@@ -622,6 +645,14 @@ def decide(root: Path, *, stated: Mapping[str, Any],
                                 "requested": _brief(inputs)})
     except ValueError as error:
         differences.append({"field": "prepared_inputs", "note": str(error)})
+    from gpuwm.preparation_inputs import changed_inputs, named_inputs
+    try:
+        for name, before, now in changed_inputs(binding.get("named_inputs"),
+                                                named_inputs(arguments)):
+            differences.append({"field": name, "recorded": _brief(before),
+                                "requested": _brief(now)})
+    except OSError as error:
+        differences.append({"field": "named_inputs", "note": str(error)})
     if snapshot is not None or binding.get("publication") is not None:
         old = binding.get("publication")
         if not isinstance(old, Mapping):

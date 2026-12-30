@@ -160,7 +160,8 @@ def attach_wrfinput_noah_mosaic(driver, cfg, restored, *,
     landusef = restored.raw.get("LANDUSEF")
     attrs = restored.global_attributes
     if landusef is None:
-        landusef = read_file_landusef(restored.path)
+        from gpuwm.ingest.wrfinput import rows_held
+        landusef = rows_held(restored, read_file_landusef(restored.path))
     attach_noah_mosaic_to_driver(
         driver, cfg, landusef=landusef, processed=True, landuse_attrs=attrs,
         fractional_seaice=fractional_seaice)

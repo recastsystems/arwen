@@ -198,12 +198,25 @@ def test_the_table_row_is_complete():
         (r["variable"], r["level"]) for r in row["records"]}
 
 
+def test_a_start_with_nests_says_that_only_the_outermost_domain_is_corrected(monkeypatch, capsys):
+    """The nests of a prepared tree start with the source's own vapour, and nothing said so."""
+    monkeypatch.setattr(start_air, "correct_start_air", lambda result, **_: (result, {"vapour_cells_changed": 9}))
+    root, nest, spawned = SimpleNamespace(), SimpleNamespace(spawn=None), SimpleNamespace(spawn=object())
+    for domains, said in (((root,), ""), ((root, spawned), ""), ((root, nest, nest, spawned), "the 2 nest(s) in it")):
+        start_air.correct_route_start(None, grid=None, cfg=None, valid_time=None, source="gfs",
+                                      exp=SimpleNamespace(domains=domains))
+        err = capsys.readouterr().err
+        assert said in err and bool(err) == bool(said)
+
+
 def test_every_start_route_calls_the_correction():
     from pathlib import Path
     import gpuwm
     root = Path(gpuwm.__file__).parent
     for route in ("gfs_direct.py", "mapped_direct.py"):
-        assert "correct_route_start(" in (root / route).read_text(encoding="utf-8"), route
+        text = (root / route).read_text(encoding="utf-8")
+        assert "correct_route_start(" in text, route
+        assert "exp=exp)" in text, route
 
 
 def test_a_plain_start_is_the_sources_own_and_says_nothing(monkeypatch, capsys):

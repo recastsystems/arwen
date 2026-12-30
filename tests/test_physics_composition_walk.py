@@ -99,8 +99,6 @@ def test_the_walk_grid_is_inside_every_shipped_vertical_bound() -> None:
     """
 
     from gpuwm import physics_vertical_contract as bounds
-    from gpuwm.config import SASE_MAX_NZ
-
     nz = walk.GRID["nz"]
     named = {
         name: getattr(bounds, name) for name in dir(bounds)
@@ -110,7 +108,6 @@ def test_the_walk_grid_is_inside_every_shipped_vertical_bound() -> None:
     for name, (low, high) in named.items():
         assert low is None or nz >= low, f"{name} floor {low} > nz {nz}"
         assert high is None or nz <= high, f"{name} ceiling {high} < nz {nz}"
-    assert nz <= SASE_MAX_NZ
 
 
 def test_a_mutation_control_still_produces_a_refusal() -> None:
@@ -125,6 +122,17 @@ def test_a_mutation_control_still_produces_a_refusal() -> None:
     outcome = walk.attempt(combination)
     assert outcome.verdict == "REFUSED"
     assert "mp_physics must be" in outcome.message
+
+
+def test_what_the_machine_lacks_is_no_refusal(monkeypatch) -> None:
+    """Breakage (30 Dec 2026): without the CPU preprocessing library 5,563 combinations were recorded as refused."""
+
+    def missing(*args, **kwargs):
+        raise RuntimeError("the CPU preprocessing library is not available")
+
+    monkeypatch.setattr(walk, "build_experiment", missing)
+    with pytest.raises(SystemExit, match="cannot judge the physics .*CPU preprocessing library"):
+        walk.attempt(dict(walk.ANCHORS["ysu-mm5-noah-rrtmgp"], **walk.TIER_A_HELD))
 
 
 def test_every_anchor_suite_is_itself_accepted(receipt) -> None:

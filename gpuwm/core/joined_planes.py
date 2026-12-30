@@ -22,6 +22,8 @@ from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 MOST = 48
 
 _BLOCK = 256
+#: Cells a thread of joined_zero_out takes (JOINED_RUN in the kernel text).
+_RUN = 16
 _LIST = np.dtype(("V", 8 * MOST))
 _RULES = np.dtype(("V", 4 * MOST))
 
@@ -95,16 +97,18 @@ def accumulate(targets, sources, dt) -> bool:
 
 def zero_out(fields, rules, least, skip) -> bool:
     """microphysics_zero_out's ring and interior rules on each field (rules: kernels/joined_planes.cu)."""
-    found = _lists(fields)
-    if found is None or any(field.shape != fields[0].shape for field in fields):
+    if not fields or any(field.shape != fields[0].shape for field in fields):
         return False
-    (volumes,), count, size = found
-    words = np.zeros(MOST, dtype=np.int32)
-    words[:len(rules)] = rules
+    parts = [(_lists(fields[at:at + MOST]), rules[at:at + MOST]) for at in range(0, len(fields), MOST)]
+    if any(found is None for found, _ in parts):
+        return False
     nz, ny, nx = fields[0].shape
-    _kernel("joined_zero_out")(_grid(size, count), (_BLOCK,), (
-        volumes, words.view(_RULES), np.float32(least), count, np.int32(skip),
-        np.int32(nz), np.int32(ny), np.int32(nx)))
+    for ((volumes,), count, size), part in parts:
+        words = np.zeros(MOST, dtype=np.int32)
+        words[:len(part)] = part
+        _kernel("joined_zero_out")(((int(size) + _RUN * _BLOCK - 1) // (_RUN * _BLOCK), int(count)), (_BLOCK,), (
+            volumes, words.view(_RULES), np.float32(least), count, np.int32(skip),
+            np.int32(nz), np.int32(ny), np.int32(nx)))
     return True
 
 

@@ -142,6 +142,7 @@ import math
 __all__ = [
     "SharedTileWorkspaces",
     "arena_shapes",
+    "assert_carriers_private",
     "attach",
     "build",
     "mynn_column_chunk",
@@ -179,6 +180,10 @@ def arena_shapes(tile_cfg, *, force_slots: tuple[str, ...] = ()) -> dict:
                                       shared_scratch_arena_shapes)
 
     shapes = shared_scratch_arena_shapes((_DomainShim(tile_cfg),))
+    # History rows that one window copies out while the other buffer computes: each buffer has its own.
+    from gpuwm.io.history_layout import P3_SPECIFIED_NC_DIAGNOSTICS, P3_TWO_CATEGORY_DIAGNOSTICS
+    for _, slot in P3_SPECIFIED_NC_DIAGNOSTICS + P3_TWO_CATEGORY_DIAGNOSTICS:
+        shapes.pop(slot, None)
     if force_slots:
         registry = scratch_slot_registry(tile_cfg, n_lbc_intervals=0)
         for slot in force_slots:
@@ -324,6 +329,29 @@ def attach(state, shared: SharedTileWorkspaces | None) -> None:
         return
     radiation.column_chunk = int(shared.rrtmgp.column_chunk)
     radiation.chunk_workspace = shared.rrtmgp
+
+
+def assert_carriers_private(inventories) -> None:
+    """Refuse buffers whose carriers lie in memory another buffer also uses.
+
+    One buffer's carriers are copied out while the next buffer computes.  A
+    carrier drawn from the shared arena would be overwritten under that copy,
+    and the forecast would be wrong with no error.
+    """
+    rows = sorted((int(a.data.ptr), int(a.data.ptr) + int(a.nbytes), owner, key)
+                  for owner, inventory in enumerate(inventories)
+                  for key, a in inventory.items() if hasattr(a, "data") and a.nbytes
+                  and hasattr(a.data, "ptr"))
+    last = {}
+    for lo, hi, owner, key in rows:
+        for other, (end, name) in last.items():
+            if other != owner and lo < end:
+                raise RuntimeError(
+                    f"tile buffers {other} and {owner} share the memory of the "
+                    f"carriers {name!r} and {key!r}; a carrier must be private to "
+                    "its buffer (tilestream.shared_workspace)")
+        if owner not in last or hi > last[owner][0]:
+            last[owner] = (hi, key)
 
 
 # --------------------------------------------------------------------------

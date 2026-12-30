@@ -13,8 +13,10 @@ def register_cli(subparsers):
     parser.add_argument("--dry", action="store_true", help="predict from observed posting times; no forecast")
     parser.add_argument("--hours", type=int, default=48, help="forecast horizon (default 48; use 1 for the live door test)")
     parser.add_argument("--outdir", type=Path, default=Path("race-runs"), help="parent for a fresh receipt/run directory")
-    parser.add_argument("--tiles", choices=("auto", "off", "on"), default="auto",
+    parser.add_argument("--tiles", choices=("auto", "off", "on"),
                         help="tiled run: auto (default; off on several cards), off or on")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(parser)
     parser.add_argument("--hydro", default="auto", metavar="auto|on|off|SETTINGS.toml",
                         help="hydro is opt-in: auto keeps the forecast default (off), on enables it, or select settings")
     from gpuwm.smoke_execution import SMOKE_FLAG_HELP

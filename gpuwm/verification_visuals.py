@@ -22,6 +22,8 @@ import sys
 import threading
 import time
 import uuid
+from gpuwm import offline
+from gpuwm.config_authority import read_config_tables
 
 REQUEST_SCHEMA = "gpuwm.verify-visuals.request.v1"
 STATE_SCHEMA = "gpuwm.verify-visuals.state.v1"
@@ -548,8 +550,8 @@ def _door(door, operation, arguments, schema, *, timeout):
     """Bound each public-source call and validate its native metadata receipt."""
     if _LOCAL_ONLY.get():
         raise RuntimeError("local-only verification cannot invoke a public observation source")
-    result = subprocess.run([str(door.require()), operation, *arguments],
-                            capture_output=True, text=True, errors="replace", timeout=_timeout(timeout))
+    result = offline.run([str(door.require()), operation, *arguments], program=door.name, error=RuntimeError,
+                         capture_output=True, text=True, errors="replace", timeout=_timeout(timeout))
     if result.returncode:
         raise RuntimeError(f"{door.name} {operation}: {result.stderr.strip()[-1600:]}")
     record = json.loads(result.stdout)
@@ -737,6 +739,7 @@ def score_available(root: Path, *, requests=None, cycle=None, refresh=False,
     from gpuwm.rustwx import (verification_inventory, verify_observations,
                              verification_reference, prepare_verification)
 
+    local_only = local_only or offline.on()
     root = Path(root).resolve()
     now = _time(now or datetime.now(UTC))
     if requests is None:
@@ -1037,8 +1040,7 @@ def _configured_cycle(config):
     """The forecast's start time from its experiment TOML, as the worker reads it."""
     if not config or Path(config).suffix.lower() != ".toml":
         return None
-    import tomllib
-    metadata = tomllib.loads(Path(config).read_text(encoding="utf-8"))
+    metadata = read_config_tables(config)
     return metadata.get("experiment", {}).get("start_time")
 
 

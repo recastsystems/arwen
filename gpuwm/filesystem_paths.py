@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import errno
+import glob
 import os
 from pathlib import Path
 import sys
@@ -15,6 +16,27 @@ import time
 #: Waiting longer costs nothing but time: the source stays complete and the
 #: prior destination intact until one replace succeeds.
 _REPLACE_BACKOFF_SECONDS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.19, 0.25, 0.25, 0.5, 0.5, 1.0, 1.0)
+
+
+def matching_paths(pattern: str | os.PathLike[str]) -> list[str]:
+    """What a ``*``, ``?`` or ``[`` pattern names, sorted, in the pattern's own spelling.
+
+    The leading folders that are there as written are taken as written, so a
+    project kept in ``Case [1]`` finds its own files; read as a pattern, that
+    folder name means ``Case 1`` and nothing under it is ever found.
+    """
+
+    path = Path(pattern)
+    for base in (path, *path.parents):
+        if os.path.exists(base):
+            break
+    else:
+        return sorted(glob.glob(str(path)))
+    if base == path:
+        return [str(path)]
+    rest = str(path.relative_to(base))
+    return sorted(glob.glob(rest if base == Path(".") else
+                            os.path.join(glob.escape(str(base)), rest)))
 
 
 def plain_path(path: str | os.PathLike[str]) -> Path:

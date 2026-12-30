@@ -29,13 +29,18 @@ Refusals (by name):
   - Regional adjoint / launch observer (``ad_seams.HANDLER`` or
     ``launch_observer.OBSERVER``).
   - Nested trees (``len(domains) > 1`` or ``cfg.nested``).
-  - Multi-card ``[devices]`` split runs and ``[tiles]`` streamed runs.
+  - Multi-card ``[devices]`` split runs.
+  - ``[tiles]`` streamed runs, for the settings that hold planes of the whole domain
+    between steps (:func:`keeps_domain_whole`): sparse radiation, the ``ab2``
+    extrapolation and a microphysics cadence above 1.
 """
 from __future__ import annotations
 
 import json
 import os
 from fractions import Fraction
+
+from gpuwm.core.settled import by_switches
 
 PROFILE_ENV = "GPUWM_STORM_SCALE_FAST"
 IEVA_LONG_STEP_ENV = "GPUWM_IEVA_LONG_STEP"
@@ -90,6 +95,7 @@ def profile_requested() -> bool:
     return bool(_parse_bool_env(PROFILE_ENV))
 
 
+@by_switches
 def requested_by(env: str) -> str | None:
     """Return the variable requesting ``env`` (``env`` itself, or ``GPUWM_STORM_SCALE_FAST`` for a
     switch of :data:`PROFILE_SWITCH_ENVS`), or None when off. Reads the environment only so OFF never
@@ -211,6 +217,32 @@ _DEVICES_REASONS = {
 }
 
 
+def keeps_domain_whole() -> tuple[str, str] | None:
+    """``(setting, why)`` for a requested switch that holds planes of the whole domain
+    between steps, or None.  Read from the environment only.
+
+    The long step and the multirate surface and boundary layer run in tiles: the
+    halo is planned for the longest step (adaptive_clock.acoustic_step_ceiling)
+    and the step count travels with the domain's clock
+    (tilestream.physics_inventory.carrier_scalars).  Named breakage: only
+    ``gpuwm run`` asked.  ``gpuwm go`` and ``gpuwm downscale`` in tiles kept one
+    count, and one set of the planes named here, per tile buffer, and each
+    buffer serves several tiles in turn.
+    """
+    if sparse_radiation_requested():
+        return (f"{SPARSE_RADIATION_ENV}=1",
+                "which keeps the last radiation of every column between calls")
+    if multirate_physics_requested():
+        if (os.environ.get("GPUWM_MULTIRATE_PBL_EXTRAP") or "").strip().lower() == "ab2":
+            return ("GPUWM_MULTIRATE_PBL_EXTRAP=ab2",
+                    "which keeps the boundary layer rates of two calls")
+        steps = _env_int("GPUWM_MULTIRATE_MP_STEPS", 1)
+        if steps > 1:
+            return (f"GPUWM_MULTIRATE_MP_STEPS={steps}",
+                    "which keeps microphysics increments between steps")
+    return None
+
+
 def refuse_if_nested(env: str | None = None, *, context: str = "nested domain") -> None:
     """Refuse active storm-scale switch(es) by name on nested trees."""
     targets = ((env, requested_by(env)),) if env is not None else any_requested()
@@ -224,7 +256,7 @@ def refuse_if_nested(env: str | None = None, *, context: str = "nested domain") 
 
 
 def refuse_if_split_or_streamed(env: str | None = None, *, road: str = "[devices]") -> None:
-    """Refuse active storm-scale switch(es) by name on ``[devices]`` or ``[tiles]`` runs."""
+    """Refuse active storm-scale switch(es) by name on ``[devices]`` runs."""
     targets = ((env, requested_by(env)),) if env is not None else any_requested()
     for sw, by in targets:
         if by is None:
@@ -248,11 +280,14 @@ def validate_experiment_door(exp) -> None:
         refuse_if_nested(context="nested trees")
     if getattr(getattr(exp, "devices", None), "enabled", False):
         refuse_if_split_or_streamed(road="[devices]")
-    tiles_on = bool(getattr(getattr(exp, "tiles", None), "enabled", False)) or any(
-        bool(getattr(getattr(dc, "tiles", None), "enabled", False)) for dc in domains
-    )
-    if tiles_on:
-        refuse_if_split_or_streamed(road="[tiles]")
+    # ``auto`` is left to the plan, which keeps such a domain whole or says why it cannot.
+    if any(getattr(tiles, "enabled", False) and getattr(tiles, "mode", "on") == "on"
+           for tiles in (getattr(exp, "tiles", None), *(getattr(dc, "tiles", None) for dc in domains))):
+        held = keeps_domain_whole()
+        if held is not None:
+            from gpuwm.core.devices import DevicesRefused
+            raise DevicesRefused(f"{held[0]} is refused on [tiles] runs: it is a setting "
+                                 f"{held[1]}, for the whole domain")
 
 
 # ---------------------------------------------------------------------------

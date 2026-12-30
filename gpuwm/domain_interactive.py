@@ -239,9 +239,8 @@ def detected_vram_gib() -> float | None:
     prompt session asks the same authority the memory preflight will ask
     later, rather than introducing a second opinion about the card.
 
-    None is a real answer and is handled by the caller: a machine whose
-    GPU cannot be read gets the documented ``--card`` default, and is
-    told so.
+    None is a real answer and is handled by the caller: no size is put in
+    the flags, and domain then measures the card through CUDA.
     """
 
     try:
@@ -253,6 +252,19 @@ def detected_vram_gib() -> float | None:
     if not total or total <= 0:
         return None
     return total / (1024 ** 3)
+
+
+def _unread_card_reason() -> str:
+    """Why :func:`detected_vram_gib` has no size: no card that answers, or a mask that does not say which."""
+
+    try:
+        from gpuwm.core.preflight import chosen_card_uuid
+
+        chosen_card_uuid()
+    except Exception as refusal:  # noqa: BLE001 - only the words are wanted
+        if str(refusal).startswith("CUDA_VISIBLE_DEVICES="):
+            return str(refusal)
+    return "no GPU readable"
 
 
 def _default_out_path(lat: float, lon: float) -> str:
@@ -339,14 +351,11 @@ def collect(*, printer=print) -> list[str]:
         argv += ["--vram-gib", f"{vram:.2f}"]
         printer(f"  card: {vram:.2f} GiB detected, used as the budget.")
     else:
-        # Not a failure: the flag path's own default applies, and the
-        # reader is told which number is about to size their domain
-        # rather than discovering it in the sizing line.
-        from gpuwm.domain_wizard import CARD_VRAM_GIB
-
-        printer(f"  card: no GPU readable, assuming "
-                f"{CARD_VRAM_GIB['24gb']:g} GiB (pass --card or "
-                "--vram-gib to state it).")
+        # Not a failure: with no size in the flags, domain asks CUDA for the
+        # card, which follows the mask, and says so if that has no answer.
+        # Nothing is assumed there, so nothing is said to be.
+        printer(f"  card: {_unread_card_reason()}; CUDA is asked for it next "
+                "(pass --card or --vram-gib to state it).")
     return argv
 
 

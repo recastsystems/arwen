@@ -87,6 +87,26 @@ def domain_column_keys() -> frozenset[tuple[str, str]]:
                      if row["nentries"] == "max_domains")
 
 
+def keep_running_domain_columns(sections: dict) -> int | None:
+    """Drop the columns of domains ``max_dom`` does not run, in place.
+
+    ``sections`` is one parsed ``namelist.input``.  A column past
+    ``max_dom`` is read by no domain, so it can neither be refused nor
+    disagree with a running one.  Lists of another length (``eta_levels``,
+    ``press_levels``) are left whole.  Returns ``max_dom``, or None (and
+    nothing dropped) when the namelist states no usable one.
+    """
+    value = (sections.get("domains", {}).get("max_dom") or [1])[0]
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return None
+    columns = domain_column_keys()
+    for section, entries in sections.items():
+        for key, values in entries.items():
+            if len(values) > value and (section, key) in columns:
+                entries[key] = values[:value]
+    return value
+
+
 def wrf_version(reference: str | None = None) -> str:
     return str(wrf_namelist_table(reference)["wrf"]["tag"])
 

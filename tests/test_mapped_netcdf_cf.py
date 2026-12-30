@@ -10,6 +10,7 @@ silent-zero failure mode in georeference form.  These tests pin the refusals.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import netCDF4
@@ -132,3 +133,25 @@ def test_regular_latitude_longitude_grid_still_decodes(tmp_path):
         container.grid_mapping_name = "latitude_longitude"
     frames = decode_mapped_source(mapping_path, [source])
     assert frames
+
+
+@pytest.mark.parametrize("axis", [(357.0, 358.0, 359.0, 360.0, 361.0, 362.0),
+                                  (-362.0, -361.0, -360.0, -359.0, -358.0, -357.0)],
+                         ids=["east", "west"])
+def test_longitudes_that_run_on_past_a_full_turn_decode(tmp_path, monkeypatch, axis):
+    """A region over Greenwich in a 0..360 file: its columns are still in order."""
+
+    monkeypatch.setenv("GPUWM_MAPPED_ENGINE", os.environ.get("GPUWM_MAPPED_ENGINE", "python"))
+    mapping_path, source = _prepare(tmp_path)
+    with netCDF4.Dataset(source, "a") as dataset:
+        dataset.variables["longitude"][:] = axis
+    frames = decode_mapped_source(mapping_path, [source])
+    np.testing.assert_array_equal(frames[0].longitude, axis)
+
+
+def test_longitudes_wider_than_the_globe_are_refused(tmp_path):
+    mapping_path, source = _prepare(tmp_path)
+    with netCDF4.Dataset(source, "a") as dataset:
+        dataset.variables["longitude"][:] = np.linspace(0.0, 400.0, 6)
+    with pytest.raises(ValueError, match="longitude coordinate reaches 400"):
+        decode_mapped_source(mapping_path, [source])

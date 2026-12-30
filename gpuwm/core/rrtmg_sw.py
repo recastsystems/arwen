@@ -2497,38 +2497,52 @@ def load_sw_tables(path=None, *, aer_opt=0, data_dir=None) -> SWTables:
     from gpuwm.ingest.rrtmg_coeffs import load_rrtmg_sw_coefficients
     tables = tables_from_coeffs(load_rrtmg_sw_coefficients(path))
     if aer_opt == 1:
-        from gpuwm.ingest.rrtmg_coeffs import DATA_DIR
-        import hashlib
-        import json
-        from pathlib import Path
-        root = DATA_DIR if data_dir is None else Path(data_dir)
-        from gpuwm.tables import table_path
-        manifest = json.loads(table_path("rrtmg-aer1", root / "rrtmg_aer1_manifest.json").read_text())
-        if data_dir is None:
-            from gpuwm import data_assets
-            asset = data_assets.data_path(AER1_CLIMATOLOGY_ASSET)
-        else:
-            asset = root / Path(AER1_CLIMATOLOGY_ASSET).name
-        from gpuwm.tables import CorruptTableAssets
-        try:
-            asset = table_path("rrtmg-aer1", asset)
-        except CorruptTableAssets as error:
-            raise CorruptTableAssets(f"aer_opt=1 climatology manifest hash mismatch: {error}") from error
-        if asset.stat().st_size != manifest["asset_size"] or hashlib.sha256(asset.read_bytes()).hexdigest() != manifest["asset_sha256"]:
-            raise ValueError("aer_opt=1 climatology manifest hash mismatch; altered aerosol values would change AODTOT and shortwave")
-        with npfiles.load(asset, allow_pickle=False) as source:
-            tables.aer1_climatology = {
-                name: (decode_aer1_climatology(source["climatology_xz"],
-                                               manifest["arrays"][name]["shape"])
-                       if name == "climatology" else source[name])
-                for name in manifest["arrays"]}
-        for name, pin in manifest["arrays"].items():
-            value = tables.aer1_climatology[name]
-            if list(value.shape) != pin["shape"] or str(value.dtype) != pin["dtype"] or hashlib.sha256(value.tobytes()).hexdigest() != pin["sha256"]:
-                raise ValueError(f"aer_opt=1 {name} array manifest mismatch")
-        tables.aer1_optics_sha256 = manifest["optics_sha256"]
-        validate_aer1_optics_tables(tables)
+        _add_aer1_climatology(tables, data_dir)
     return tables
+
+
+def load_aer1_tables() -> SWTables:
+    """The aer_opt=1 climatology and its band tables alone, for a radiation with its own gas tables."""
+    tables = SWTables()
+    for name in ("rsrtaua", "rsrpiza", "rsrasya"):
+        setattr(tables, name, _static(f"aer/{name}"))
+    _add_aer1_climatology(tables, None)
+    return tables
+
+
+def _add_aer1_climatology(tables, data_dir):
+    """Put the pinned six-type climatology on ``tables``."""
+    from gpuwm.ingest.rrtmg_coeffs import DATA_DIR
+    import hashlib
+    import json
+    from pathlib import Path
+    root = DATA_DIR if data_dir is None else Path(data_dir)
+    from gpuwm.tables import table_path
+    manifest = json.loads(table_path("rrtmg-aer1", root / "rrtmg_aer1_manifest.json").read_text())
+    if data_dir is None:
+        from gpuwm import data_assets
+        asset = data_assets.data_path(AER1_CLIMATOLOGY_ASSET)
+    else:
+        asset = root / Path(AER1_CLIMATOLOGY_ASSET).name
+    from gpuwm.tables import CorruptTableAssets
+    try:
+        asset = table_path("rrtmg-aer1", asset)
+    except CorruptTableAssets as error:
+        raise CorruptTableAssets(f"aer_opt=1 climatology manifest hash mismatch: {error}") from error
+    if asset.stat().st_size != manifest["asset_size"] or hashlib.sha256(asset.read_bytes()).hexdigest() != manifest["asset_sha256"]:
+        raise ValueError("aer_opt=1 climatology manifest hash mismatch; altered aerosol values would change AODTOT and shortwave")
+    with npfiles.load(asset, allow_pickle=False) as source:
+        tables.aer1_climatology = {
+            name: (decode_aer1_climatology(source["climatology_xz"],
+                                           manifest["arrays"][name]["shape"])
+                   if name == "climatology" else source[name])
+            for name in manifest["arrays"]}
+    for name, pin in manifest["arrays"].items():
+        value = tables.aer1_climatology[name]
+        if list(value.shape) != pin["shape"] or str(value.dtype) != pin["dtype"] or hashlib.sha256(value.tobytes()).hexdigest() != pin["sha256"]:
+            raise ValueError(f"aer_opt=1 {name} array manifest mismatch")
+    tables.aer1_optics_sha256 = manifest["optics_sha256"]
+    validate_aer1_optics_tables(tables)
 
 
 # ===========================================================================

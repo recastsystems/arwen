@@ -896,7 +896,9 @@ def _source_identity() -> dict[str, object]:
     # 128`, before a single byte of the user's data was read.  A wheel
     # has an identity -- the distribution version and the digests pip
     # wrote into RECORD -- and that is what it binds now.
-    identity = runtime_manifest.provenance(REPO)
+    # Settled: the preparation of added hours is held against this one, and a git
+    # that ran out of its time must not name another install for it.
+    identity = runtime_manifest.settled_provenance(REPO)
     manifest_sha256 = identity.pop("distribution_manifest_sha256", None)
     if manifest_sha256 is not None:
         source_sha256["distribution/manifest.json"] = manifest_sha256
@@ -3258,13 +3260,17 @@ def _boundary_static_sides(static, grid, run_cfg, *, width):
     so a strip that looked there found nothing.  With no coordinates every
     mp=28 boundary worker refused the WIF climatology at forecast start
     ("could not derive the model mass-point latitudes/longitudes"),
-    blocking every plain HRRR regional run on 2.8.6.  Only an mp=28 domain
-    reads strip geodesy (its aerosol climatology); other schemes keep the
-    small payload.
+    blocking every plain HRRR regional run on 2.8.6.  Only the
+    aerosol-aware Thompson family reads strip geodesy (its aerosol
+    climatology); other schemes keep the small payload.  RCON (mp=29) is a
+    member: its strips came without coordinates and stopped in the same way.
     """
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+
     return _compact_boundary_static(
         static, run_cfg, width=width,
-        latlon_mass=(grid.latlon_mass() if int(run_cfg.mp_physics) in (28, 38)
+        latlon_mass=(grid.latlon_mass()
+                     if int(run_cfg.mp_physics) in THOMPSON_AEROSOL_FAMILY
                      else None))
 
 
@@ -3282,6 +3288,7 @@ def _initialize_boundary_sides(
     receipt carries the controller's selection rather than "named by the
     caller" about a backend auto chose.
     """
+    from gpuwm.config import piece_of
     from gpuwm.ingest.preprocess_backend import resolve_preprocess_backend
 
     from gpuwm.core.grid import make_vertical_coord
@@ -3299,8 +3306,13 @@ def _initialize_boundary_sides(
         cpu_bridge=cpu_preprocess_bridge)
     if preprocess_selection is not None:
         preprocess.selection = dict(preprocess_selection)
-    xp = preprocess.array_module
     is_cuda = getattr(preprocess, "name", None) == "cuda"
+    # A host-returning CUDA backend deliberately exposes numpy as its
+    # array module. Streams and allocator counters belong to the runtime.
+    if getattr(preprocess, "bounded_cuda", False):
+        import cupy as xp
+    else:
+        xp = preprocess.array_module
 
     ny, nx = run_cfg.ny, run_cfg.nx
     rectangles = {
@@ -3329,7 +3341,7 @@ def _initialize_boundary_sides(
             started = time.perf_counter()
             strip_met = compact_mets[side]
             strip_static = static_sides[side]
-            strip_cfg = replace(run_cfg, nx=x1 - x0, ny=y1 - y0)
+            strip_cfg = piece_of(run_cfg, nx=x1 - x0, ny=y1 - y0)
             coord = make_vertical_coord(
                 strip_cfg.nz, hybrid_opt=strip_cfg.hybrid_opt,
                 etac=strip_cfg.etac, eta_levels=eta)
@@ -3496,6 +3508,29 @@ def _prep_step(args, stage: str, *, label: str):
             else nullcontext())
 
 
+def _initial_perimeter(state, width, *, band_columns=None, run_cfg=None):
+    """Retain the same strips, hydrometeor bands and wind rates one field at a time."""
+    from gpuwm.ingest.lateral_bc import (
+        _HYDROMETEOR_RING_FIELDS, _coupled_device_field_items, _frame_winds,
+        _hydrometeor_bands, extract_lateral_side)
+
+    frames = {side: {} for side in ("west", "east", "south", "north")}
+    bands = {side: {} for side in frames}
+    for name, value in _coupled_device_field_items(state):
+        for side, fields in frames.items():
+            fields.update(extract_lateral_side({name: value}, side, width))
+        if band_columns is not None and name in _HYDROMETEOR_RING_FIELDS:
+            _hydrometeor_bands(name, value, band_columns, bands)
+        del value
+    result = {side: dict(sorted(fields.items())) for side, fields in frames.items()}
+    if band_columns is not None and any(bands.values()):
+        # Same real winds and moving-frame correction as StateBoundaryFrames.
+        rates = _frame_winds(state, run_cfg, band_columns)
+        result["ring_bands"] = {
+            side: (dict(sorted(bands[side].items())), rates[side]) for side in frames}
+    return result
+
+
 def _native_boundary_species():
     """The hydrometeor masses the native HRRR decoder publishes per frame.
 
@@ -3559,6 +3594,9 @@ def _initialize_state(
         preprocess_backend=preprocess_backend,
         state_backend=state_backend,
         timing_report=state_timing,
+        **({"column_block_rows": preprocess_backend.column_rows(
+            (max(dc.run.nz + 1, met.levels_hpa.size), dc.run.ny, dc.run.nx + 1))}
+           if getattr(preprocess_backend, "bounded_cuda", False) else {}),
         boundary_species=_native_boundary_species())
     result.state.set_map_coriolis(
         static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
@@ -3760,7 +3798,7 @@ class _SealedBridgeLeads:
 
 
 def _write_chained_head(
-        args, *, chain, exp, dc, grid, static, soil_mesh, pipeline_producer,
+        args, *, chain, exp, dc, grid, static, landuse_attrs, soil_mesh, pipeline_producer,
         source_hash_receipt, source_window, timing, make_identity,
         sealed_leads, requested_cycle, source_forecast_hours,
         model_forcing_hours, requested_hours, initial_snapshot, root_result,
@@ -3815,7 +3853,7 @@ def _write_chained_head(
     # The same surface call the one-shot writer makes, on the same start
     # state; it reads no boundary hour.
     root_surface = resolve_prepared_noah_surface(
-        root_met, dc.run, static, soil_mesh=soil_mesh,
+        root_met, dc.run, static, soil_mesh=soil_mesh, landuse_attrs=landuse_attrs,
         land_state=start_land_state(grid, initial_snapshot.valid_time))
     soil_temperature_repair = soil_temperature_repair_proof(root_surface, grid)
     start_key = f"f{source_forecast_hours[0]:02d}"
@@ -3878,12 +3916,12 @@ def _write_chained_head(
     # A card producer is priced at the preparation's whole device price
     # (the start-state build and every spawned boundary worker), which
     # covers what it still holds while the forecast runs beside it.
-    device_bytes = (int(native_preparation_price(
-        dc.run, forcing_times=len(requested_hours),
-        prepare_workers=args.prepare_workers).need_bytes)
-        if backend == "cuda" else None)
+    device_bytes = _native_producer_bytes(
+        preprocess_receipt, dc.run, len(requested_hours), args.prepare_workers)
+    selection = preprocess_receipt.get("selection") or {}
     writer.admit(experiment=exp, backend=backend, device_bytes=device_bytes,
-                 source="hrrr")
+                 source="hrrr", **({"preprocess_selection": selection}
+                                   if selection.get("chunking") else {}))
     writer.write_head(
         initial_result=root_result, met=root_met,
         surface=root_surface.fields, metadata=metadata,
@@ -4124,7 +4162,7 @@ def _complete_posted_head_receipts(bundle, *, metadata, preprocess_receipt):
 
 
 def _write_posted_head(
-        args, *, chain, exp, dc, grid, static, soil_mesh, admitter,
+        args, *, chain, exp, dc, grid, static, landuse_attrs, soil_mesh, admitter,
         producer, posted_leads, decoded_records, timing, make_identity,
         requested_cycle, source_forecast_hours, model_forcing_hours,
         requested_hours, initial_snapshot, root_result, root_met,
@@ -4165,6 +4203,7 @@ def _write_posted_head(
 
     root_surface = resolve_prepared_noah_surface(
         root_met, dc.run, static, soil_mesh=soil_mesh, surface=reused_surface,
+        landuse_attrs=landuse_attrs,
         land_state=start_land_state(grid, initial_snapshot.valid_time))
     soil_temperature_repair = soil_temperature_repair_proof(root_surface, grid)
     start_key = f"f{source_forecast_hours[0]:02d}"
@@ -4212,12 +4251,12 @@ def _write_posted_head(
         staging=root, output_root=root, identity=identity,
         cache_name=CHAINED_CACHE_NAME, publish=_bundle_root_in_place)
     backend = str(preprocess_receipt["backend"])
-    device_bytes = (int(native_preparation_price(
-        dc.run, forcing_times=len(requested_hours),
-        prepare_workers=args.prepare_workers).need_bytes)
-        if backend == "cuda" else None)
+    device_bytes = _native_producer_bytes(
+        preprocess_receipt, dc.run, len(requested_hours), args.prepare_workers)
+    selection = preprocess_receipt.get("selection") or {}
     writer.admit(experiment=exp, backend=backend, device_bytes=device_bytes,
-                 source="hrrr")
+                 source="hrrr", **({"preprocess_selection": selection}
+                                   if selection.get("chunking") else {}))
     if shared_source is None:
         writer.bind_posted_leads(admitter.markers)
         writer.bind_decoded_leads(decoded_records)
@@ -4582,7 +4621,18 @@ def _budgeted_preprocess_backend(args, price=None):
     return preprocess, effective_preprocess_workers
 
 
-def native_preparation_price(run_cfg, *, forcing_times, prepare_workers):
+def _native_producer_bytes(receipt, run_cfg, times, workers):
+    if receipt["backend"] != "cuda":
+        return None
+    selection = receipt.get("selection") or {}
+    if selection.get("chunking"):
+        return int(selection["device_fit"]["need_bytes"])
+    return int(native_preparation_price(
+        run_cfg, forcing_times=times, prepare_workers=workers).need_bytes)
+
+
+def native_preparation_price(run_cfg, *, forcing_times, prepare_workers,
+                             host_return=False, chained=True):
     """The device price of this preparation: the f00 build, then the kept
     f00 state beside ``min(prepare_workers, forcing_times - 1)`` spawned
     boundary workers, each with its own CUDA context and one side strip.
@@ -4591,9 +4641,14 @@ def native_preparation_price(run_cfg, *, forcing_times, prepare_workers):
         NOMINAL_SOURCE_INVENTORIES, price_preparation)
 
     workers = max(0, min(int(prepare_workers), int(forcing_times) - 1))
-    return price_preparation(
+    price = price_preparation(
         "hrrr-native", [run_cfg], NOMINAL_SOURCE_INVENTORIES["hrrr-native"],
         boundary_workers=workers)
+    if host_return:
+        from gpuwm.ingest.preparation_price import native_batch_price
+        return native_batch_price(run_cfg, price, workers=workers,
+                                  forcing_times=forcing_times, chained=chained)
+    return price
 
 
 @preprocess_math_call(options_parameter="args")
@@ -4720,14 +4775,17 @@ def run(args):
     preprocess, effective_preprocess_workers = _budgeted_preprocess_backend(
         args, price=(native_preparation_price(
             dc.run, forcing_times=len(model_forcing_hours),
-            prepare_workers=args.prepare_workers) if preparing else None))
+            prepare_workers=args.prepare_workers,
+            host_return=args.prepare_only,
+            chained=getattr(args, "chained_bundle", None) is not None)
+            if preparing else None))
     preprocess_is_cuda = getattr(preprocess, "name", None) == "cuda"
     preprocess_receipt = preprocess.receipt()
     # CPU-only preparation/export must not import CuPy.  A benchmark that
     # continues into the GPU forecast still needs CuPy even when its mapping
     # and vertical transforms use the native CPU backend.
     cp = preprocess.array_module if preprocess_is_cuda else None
-    if not args.prepare_only and cp is None:
+    if getattr(preprocess, "bounded_cuda", False) or (not args.prepare_only and cp is None):
         import cupy as cp
 
     static, attrs, static_load = _load_static(
@@ -5318,6 +5376,11 @@ def run(args):
             from gpuwm.ingest.prepared_cache import select_prepared_met_fields
 
             root_result = result
+            if getattr(root_result.state, "chem", None) is not None:
+                from gpuwm.hrrr_native_static import attach_receipt_chem_statics
+                attach_receipt_chem_statics(
+                    root_result.state, grid, args.static_receipt,
+                    dust_opt=int(dc.run.dust_opt))
             if nudging_writer is not None:
                 nudging_writer.write(0, root_result)
             root_aerosol_initialization = dict(
@@ -5328,15 +5391,24 @@ def run(args):
             root_met = select_prepared_met_fields(met)
             initial_snapshot = SimpleNamespace(valid_time=snapshot.valid_time)
             valid_time_by_hour[0] = snapshot.valid_time
-            coupled = domain_boundary_snapshot(root_result.state)
-            boundary_sides_by_hour[0] = {
-                side: dict(extract_lateral_side(coupled, side, width))
-                for side in ("west", "east", "south", "north")
-            }
-            if band_columns is not None:
-                ring_bands_by_hour[0] = ring_bands(
-                    coupled, root_result.state, band_columns, float(dc.run.dx))
-            del coupled, met, snapshot
+            if getattr(f00_preprocess, "bounded_cuda", False):
+                del met, snapshot
+                sides = _initial_perimeter(root_result.state, width,
+                                           band_columns=band_columns, run_cfg=dc.run)
+                if band_columns is not None:
+                    ring_bands_by_hour[0] = sides.pop("ring_bands", None)
+                boundary_sides_by_hour[0] = sides
+                del sides
+            else:
+                coupled = domain_boundary_snapshot(root_result.state)
+                boundary_sides_by_hour[0] = {
+                    side: dict(extract_lateral_side(coupled, side, width))
+                    for side in ("west", "east", "south", "north")
+                }
+                if band_columns is not None:
+                    ring_bands_by_hour[0] = ring_bands(
+                        coupled, root_result.state, band_columns, float(dc.run.dx))
+                del coupled, met, snapshot
             free_setup_pool()
             setup_record_by_hour[0] = {
                 "forecast_hour": 0,
@@ -5368,7 +5440,7 @@ def run(args):
                 (writer, lbc_digest, posted_identity, root_surface,
                  soil_temperature_repair) = _write_posted_head(
                     args, chain=chain, exp=exp, dc=dc, grid=grid,
-                    static=static, soil_mesh=soil_mesh, admitter=admitter,
+                    static=static, landuse_attrs=attrs, soil_mesh=soil_mesh, admitter=admitter,
                     producer=pipeline_producer, posted_leads=posted_leads,
                     decoded_records=decoded_records, timing=timing,
                     make_identity=make_prepared_cache_identity,
@@ -5395,7 +5467,7 @@ def run(args):
                 (writer, lbc_digest, prepared_cache_identity, root_surface,
                  soil_temperature_repair, pipeline_report) = _write_chained_head(
                     args, chain=chain, exp=exp, dc=dc, grid=grid,
-                    static=static, soil_mesh=soil_mesh,
+                    static=static, landuse_attrs=attrs, soil_mesh=soil_mesh,
                     pipeline_producer=pipeline_producer,
                     source_hash_receipt=source_hash_receipt,
                     source_window=source_window, timing=timing,
@@ -5884,7 +5956,7 @@ def run(args):
             # The cache and fresh forecast consume the very same solved
             # surface, including the declared sub-source-cell soil treatment.
             root_surface = resolve_prepared_noah_surface(
-                root_met, dc.run, static, soil_mesh=soil_mesh,
+                root_met, dc.run, static, soil_mesh=soil_mesh, landuse_attrs=attrs,
                 land_state=start_land_state(grid, initial_snapshot.valid_time))
             canonical_surface = root_surface.fields
             # real.exe's TSLB reasonableness rebuild and the snow-covered

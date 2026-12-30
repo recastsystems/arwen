@@ -127,6 +127,9 @@ def native_prepared_eligibility(inputs, node=None, *, members=2, restart=None, k
         reasons.append("the selected mixing graph has no complete native RK binding")
     if cfg.diff_6th_opt == 1:
         reasons.append("the original moist graph has no non-monotonic sixth-order diffusion implementation")
+    from gpuwm.core.wrf_later import mu_relaxation_held
+    if mu_relaxation_held(cfg):
+        reasons.append("mu_relax_version = 'wrf_481' relaxes the column mass in every stage; the packed step relaxes it in the first")
     if cfg.open_x or cfg.open_y or cfg.nested:
         reasons.append("open or nested boundary graphs keep their original stage producers")
     if cfg.zadvect_implicit or cfg.nwp_diagnostics or cfg.tke_budget:
@@ -160,6 +163,12 @@ def native_prepared_eligibility(inputs, node=None, *, members=2, restart=None, k
             reasons.append("native packing needs the ordinary initialized driver attached to this state")
         if getattr(state.physics, "hmix_k_diag", None) is not None and not getattr(cfg, "hmix_k_diag", False):
             reasons.append("the initialized mixing diagnostic owner needs its original scratch-to-output handoff")
+        if "ice_volume" in (getattr(state.physics, "fields", None) or ()):
+            from gpuwm.ocean.seaice import class_identity
+            if class_identity(state.physics, cfg) is not None:
+                # A column that melts through the threshold gets a new land mask and soil. A pack holds one mask for
+                # all members, so the step that writes it stopped the forecast at its first call.
+                reasons.append("sea ice in the domain can melt in one member and not in another, and packed members share their land mask")
         radiation = getattr(state.physics, "radiation_callable", None)
         from gpuwm.core.radiation_composition import legacy_radiation_adapter
         legacy = legacy_radiation_adapter(radiation)

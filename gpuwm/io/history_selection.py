@@ -588,8 +588,8 @@ class HistorySelection:
             return self
         if float(lead_seconds) % interval < float(round_seconds) - 1e-6:
             return self
-        return _between_selection(self.between_preset,
-                                  self.between_history_add, self.source)
+        return _between_selection(self.between_preset, self.between_history_add, self.source,
+                                  frozenset(filter(self.keeps, restarted_fields())))
 
     @property
     def subhourly(self) -> bool:
@@ -694,6 +694,25 @@ class HistorySelection:
         total = PRESET_PRODUCT_COUNTS["full"]
         kept = PRESET_PRODUCT_COUNTS.get(self.preset, total)
         return kept, total, not (self.history_vars or self.history_drop)
+
+    def warn_fields_not_made(self, made, *, where: str) -> None:
+        """Name the fields this block asks for that the run does not make, with the nearest names it does.
+
+        ``made`` returns the names a history file of the domain can hold; it is asked only when the block adds
+        names of its own.  THE BREAKAGE THIS PREVENTS (29 Dec 2026): ``between_history_add = ["PMSL_M"]`` passed
+        ``gpuwm check``, because the name belongs to a scheme table, and two 48 h runs held no sea-level pressure."""
+        asked = [(key, name) for key in ("history_vars", "between_history_add") for name in getattr(self, key)
+                 if name not in STRUCTURAL_FIELDS]
+        if not asked:
+            return
+        made = set(made())
+        for key, name in asked:
+            if made and name not in made:
+                # A field name tells its kind at the front, so the same first letter counts for likeness.
+                near = sorted(made, key=lambda other: (
+                    -difflib.SequenceMatcher(None, other, name).ratio() - 0.25 * (name[0] == other[0]), other))[:3]
+                warn(f"[output] {key} of {where} names {name}, which this run does not make: no file will hold it."
+                     f"  The nearest names it makes: {', '.join(near)}.", once=True)
 
     def warn_lost_products(self, produced, *, where: str) -> None:
         """Name the render products this selection kills, at plan time.
@@ -894,7 +913,43 @@ class _MovingQuickLookSelection(QuickLookSelection):
         return self
 
 
-class _BetweenSevereSelection(HistorySelection):
+def restarted_fields() -> frozenset[str]:
+    """The extremes, and the mean fluxes of ``do_avgflx_em``, "since the last history frame": a frame starts them again."""
+    global _RESTARTED_FIELDS
+    if _RESTARTED_FIELDS is None:
+        from gpuwm.avgflx_contract import HISTORY as mean_fluxes
+        from gpuwm.core import afwa_diagnostics, hail, nwp_diagnostics, severe_diagnostics, uh_layers
+        _RESTARTED_FIELDS = frozenset(
+            {"UP_HELI_MAX"}
+            | {name for name, _, _ in (*nwp_diagnostics.HISTORY.values(), *uh_layers.HISTORY.values(),
+                                       *mean_fluxes.values())}
+            | {hail.HISTORY[slot][0] for slot in hail.WINDOW if slot not in hail.EMBRYOS}
+            | {severe_diagnostics.HISTORY[slot][0] for slot in severe_diagnostics.RESET_SLOTS}
+            | {afwa_diagnostics.SEVERE_HISTORY[slot][0] for slot in (
+                "afwa_llws", "tcoli_max", "grpl_flx_max", "afwa_tornado", "afwa_hail")})
+    return _RESTARTED_FIELDS
+
+
+_RESTARTED_FIELDS: frozenset[str] | None = None
+
+
+class _BetweenSelection(HistorySelection):
+    """The between-hours subset, with the fields this file starts again.
+
+    THE BREAKAGE THIS PREVENTS: light files every 15 minutes between hourly
+    ones left MAX_GUST10, HAIL_DIAM_MAX, HAIL_MAX2D, WSPD10MAX and the like
+    out and started them again all the same, so the hourly file held its last
+    15 minutes and the storm of the other 45 stood in no file.
+    """
+
+    #: Those of them the whole files keep (a ``history_drop`` holds here too).
+    restarted = frozenset()
+
+    def keeps(self, name: str) -> bool:
+        return name in self.restarted or super().keeps(name)
+
+
+class _BetweenSevereSelection(_BetweenSelection):
     """Keep live severe products when the between-hours preset becomes a list.
 
     The ordinary list and its provenance stay unchanged on an unmodified run.
@@ -904,18 +959,20 @@ class _BetweenSevereSelection(HistorySelection):
         return name in SEVERE_NAMES or super().keeps(name)
 
 
-def _between_selection(preset, add, source) -> HistorySelection:
+def _between_selection(preset, add, source, restarted=frozenset()) -> HistorySelection:
     """The between-hours subset as an ordinary selection (cached)."""
-    key = (preset, tuple(add), source)
+    key = (preset, tuple(add), source, restarted)
     found = _BETWEEN_CACHE.get(key)
     if found is None:
         base = HISTORY_PRESETS[preset]
         names = (tuple(sorted(base | frozenset(add))) if base is not None
                  else ())
-        selection = _BetweenSevereSelection if preset == "severe" else HistorySelection
+        selection = _BetweenSevereSelection if preset == "severe" else _BetweenSelection
         found = (selection(history_vars=names,
                            source=f"{source} (between full-history leads)")
                  if names else FULL)
+        if names:
+            object.__setattr__(found, "restarted", restarted)
         _BETWEEN_CACHE[key] = found
     return found
 

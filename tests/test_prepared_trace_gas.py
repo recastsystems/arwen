@@ -266,7 +266,7 @@ def test_external_input_provider_carries_pinned_gas_and_declared_column_cap(tmp_
     grid = SimpleNamespace(latlon_mass=lambda: (raw["XLAT"],raw["XLONG"]))
     restored = SimpleNamespace(raw=raw,initial_result=object(),met=object(),surface=object(),
         global_attributes={"CEN_LAT":37.5})
-    bundle = SimpleNamespace(restored=restored,landuse=object(),cache=object(),
+    bundle = SimpleNamespace(restored=restored,landuse=object(),cache=object(),cache_reader=None,
         cache_identity={},static_fields={},fractional_seaice=False,isoilwater=19,
         geog_selection=SimpleNamespace(landuse_global_attrs=lambda:{}))
     calls, factories = [], []

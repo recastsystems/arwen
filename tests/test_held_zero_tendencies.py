@@ -32,7 +32,9 @@ def test_held_zero_sources_preserve_coupling_composition_and_logical_inventory(m
         assert vars(old).keys() == vars(new).keys()
         for name, want in vars(old).items():
             got = getattr(new, name)
-            if want is None:
+            if name == 'handed':  # the names of the rates that were handed over
+                assert got == want
+            elif want is None:
                 assert got is None
             else:
                 assert got.flags.c_contiguous

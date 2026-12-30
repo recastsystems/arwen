@@ -59,6 +59,23 @@ def test_rain_beside_a_lost_number_is_rain_and_not_a_dot(mp):
     assert counts["nr"] > 0 and counts["ni"] > 0
 
 
+@pytest.mark.parametrize("mp, rain", [(18, "qnr"), (9, "nr"), (27, "nr"), (56, "nr")])
+def test_a_scheme_that_sizes_its_own_start_is_handed_no_lost_number(mp, rain):
+    """Zero, which the scheme sizes from the mass at its first call: NSSL kept the
+    leftover, its largest drop, and the others were given the largest drop."""
+    result = _start(mp)
+    number, qr = np.asarray(getattr(result.state, rain)), np.asarray(result.state.qr)
+    wet = qr > 1.0e-7
+    assert wet[:, :, :6].any() and wet[:, :, 6:].any()
+    assert not number[:, :, 7:][wet[:, :, 7:]].any()
+    assert np.abs(number[:, :, :6][wet[:, :, :6]] / 2.0e3 - 1.0).max() < 1.0e-3
+    if mp == 18:
+        icy = np.asarray(result.state.qi) > 1.0e-9
+        icy[:, :, :7] = False
+        assert icy.any() and not np.asarray(result.state.qni)[icy].any()
+    assert result.hydrometeor_initialization["lost_numbers"]["lost_number_cells"][rain] > 0
+
+
 def test_exact_mode_keeps_the_analysed_word():
     result = _start(28, mp28_aerosol_source="synthetic", **correct_mode.resolve("exact").settings)
     qr, nr = np.asarray(result.state.qr), np.asarray(result.state.nr)

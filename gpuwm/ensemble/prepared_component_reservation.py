@@ -230,7 +230,8 @@ def _physics_plan(cfg, metadata, *, members, device_id, reuse_original_workspace
 
 def _plans(domains, metadata_by_grid, *, members, device_id, shared_fields,
            reuse_original_workspaces=False, edge_state_only=False):
-    from gpuwm.core.preflight import nest_slot_shapes, nest_slot_dtypes, nest_field_kinds
+    from gpuwm.core.nest_fields import edge_field_kinds
+    from gpuwm.core.preflight import nest_slot_shapes, nest_slot_dtypes
     from gpuwm.ensemble.batch_nesting import member_nest_memory_plan
     plans, descriptors = {}, {}
     if type(edge_state_only) is not bool:
@@ -268,7 +269,7 @@ def _plans(domains, metadata_by_grid, *, members, device_id, shared_fields,
                 for name in ("ci", "ip", "cj", "jp", "xig", "xjg")})
         gid = int(child.grid_id)
         plans[f"edge:{gid}"] = member_nest_memory_plan(descriptors[int(child.parent_id)],
-            descriptors[gid], registrations, nest_field_kinds(child.run))
+            descriptors[gid], registrations, edge_field_kinds(child.run, parent.run))
     return plans
 
 
@@ -352,6 +353,8 @@ def plan_prepared_component_reservation(member_inputs, *, domain_metadata=None,
                               ("ruc_snow", ("wrf_45", "wrf_461"))):
             if type(getattr(cfg, name)) is not str or getattr(cfg, name) not in allowed:
                 return decline(f"domain {gid}: {name} does not name an original RUC numerical branch")
+        if cfg.ruc_hail_melt:
+            return decline(f"domain {gid}: RUC hail melt (ruc_hail_melt) has no packed binding")
         if cfg.ruc_snow_closure:
             return decline(f"domain {gid}: the RUC snow energy closure (ruc_snow_closure) has no packed binding")
         if getattr(cfg, "relax_theta_inflow_only", False) and getattr(cfg, "lbc_outflow", "model") != "model":

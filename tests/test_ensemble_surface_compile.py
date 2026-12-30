@@ -15,11 +15,11 @@ def test_surface_arm_compiles_without_cupy_adding_a_second_ftz(monkeypatch):
         return b'ptx', {}
     xp = SimpleNamespace(cuda=SimpleNamespace(
         runtime=SimpleNamespace(getDevice=lambda: 0),
-        compiler=SimpleNamespace(compile_using_nvrtc=compile_native),
         function=SimpleNamespace(Module=Module)))
     def refuse_raw(**kwargs):
         raise RuntimeError('CuPy RawModule appends -ftz=true')
     xp.RawModule = refuse_raw
+    monkeypatch.setattr('gpuwm.nvrtc_ptx_cache.compile_using_nvrtc', compile_native)
     monkeypatch.setattr(surface_recipe, '_MODULES', {})
     records = []
     monkeypatch.setattr(importlib.import_module('gpuwm.certify.kernel_manifest'),

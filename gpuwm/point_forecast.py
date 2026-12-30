@@ -20,9 +20,9 @@ import csv
 import math
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.soundings import SERIES_NAME, point
 
 #: The ``--abi`` token of an ``rw_hex_points`` that reads series files.
@@ -82,7 +82,7 @@ def run_start(run: Path) -> str | None:
     if not path.is_file():
         return None
     try:
-        config = tomllib.loads(path.read_text(encoding="utf-8"))
+        config = read_config_tables(path)
     except (OSError, ValueError):
         return None
     stack = [config]
@@ -103,7 +103,7 @@ def renderer() -> Path:
     except MeshRequestError as error:
         raise RuntimeError(str(error)) from None
     try:
-        abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, errors="replace", timeout=60).stdout
+        abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError(f"{exe} did not run: {error}") from None
     if SERIES_TOKEN not in (abi or "").strip().split("\t"):
@@ -218,7 +218,7 @@ def read_points(run: Path, places: list[dict], *, domain: str | None = None, mem
         if table_only:
             argv.append("--table-only")
         try:
-            result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout)
+            result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"rw_hex_points --series did not finish in {timeout:g} s on {path}") from None
         got = parse(result.stdout)

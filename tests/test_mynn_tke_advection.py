@@ -66,6 +66,31 @@ def test_every_microphysics_selector_has_its_nest_kinds_audited():
     assert missing == {}
 
 
+def test_every_pbl_selector_has_its_nest_kinds_audited():
+    """A nested K-epsilon or EEPS run stopped in its memory estimate: no row for 'nest_keps_tke_adv_bxs'."""
+    from gpuwm.core.nest_fields import nest_field_kinds
+    from gpuwm.core.preflight import scratch_slot_uses_arena
+    seen = set()
+    for pbl in range(100):
+        for kind in nest_field_kinds(replace(config(False), bl_pbl_physics=pbl)):
+            scratch_slot_uses_arena(f"nest_{kind}_bxs")
+            seen.add(kind)
+    assert {"pek_adv", "keps_tke_adv"} <= seen
+
+
+def test_every_transported_pbl_scalar_crosses_a_nest_edge():
+    """The TKE of bl_pbl_physics = 901 was advected in a nest and left out of
+    its boundary, so inflow carried the 0.2 m2/s2 of the start for the run."""
+    from gpuwm.core.nest_fields import nest_field_kinds
+    from gpuwm.core.physics_inventory import PBL_ADVECTED_SCALARS
+    from gpuwm.ingest.lateral_bc import COUPLED_SCALAR_STATE_FIELDS
+    for pbl, rows in PBL_ADVECTED_SCALARS.items():
+        kinds = nest_field_kinds(replace(config(False), bl_pbl_physics=pbl))
+        for name, _ in rows:
+            assert kinds.count(name) == 1, (pbl, name)
+            assert name in COUPLED_SCALAR_STATE_FIELDS
+
+
 def test_dry_scalar_prices_the_existing_pd_and_mass_flux_slots():
     from gpuwm.core.preflight import scratch_slot_registry, scratch_slot_lifetime
     cfg = replace(config(), moist=False, mp_physics=0)
@@ -172,6 +197,64 @@ def test_namelist_import_accepts_true(tmp_path):
     path.write_text(text)
     experiment = load_experiment(path)
     assert all(domain.run.bl_mynn_tkeadvect is True for domain in experiment.domains)
+
+
+def _tree(tmp_path, pbl, layer, extra):
+    from test_namelist_import import _pair, INPUT_TEXT
+    from gpuwm.experiment import load_experiment
+    from gpuwm.namelist_import import import_namelists
+    source = INPUT_TEXT.replace("&physics", "&physics\n" + extra)
+    source = source.replace("bl_pbl_physics = 11, 11,", f"bl_pbl_physics = {pbl},")
+    source = source.replace("sf_sfclay_physics = 91, 91,", f"sf_sfclay_physics = {layer},")
+    text, _ = import_namelists(*_pair(tmp_path, inp=source), name="mixed-pbl")
+    path = tmp_path / "resolved.toml"
+    path.write_text(text)
+    return load_experiment(path)
+
+
+@pytest.mark.parametrize("column", (".true., .true.,", ".true., .false.,"))
+def test_a_nest_without_a_pbl_scheme_does_not_refuse_its_mynn_parents_tke_transport(tmp_path, column):
+    tree = _tree(tmp_path, "5, 0", "5, 5", f" bl_mynn_tkeadvect = {column}\n")
+    assert [(d.run.bl_pbl_physics, d.run.bl_mynn_tkeadvect) for d in tree.domains] == [(5, True), (0, False)]
+
+
+@pytest.mark.parametrize("pbl", (16, 17, 901))
+def test_a_nested_run_on_a_scheme_with_its_own_transported_turbulence_is_priced(tmp_path, pbl):
+    from gpuwm.core.preflight import estimate_experiment
+    tree = _tree(tmp_path, f"{pbl}, {pbl}", "1, 1", "")
+    assert [d.run.bl_pbl_physics for d in tree.domains] == [pbl, pbl]
+    # The total reads the arena audit; building the estimate alone does not.
+    assert estimate_experiment(tree).resident_bytes > 0
+
+
+KEPS, EEPS, TKE_901 = ("keps_tke_adv", "keps_diss_adv", "keps_tpe_adv"), ("pek_adv", "pep_adv"), ("tke_edmf",)
+MYNN_ADVECTS = " bl_mynn_tkeadvect = {}, {},\n"
+
+
+@pytest.mark.parametrize("pbl, advects, names", [
+    ("1, 901", None, TKE_901), ("901, 1", None, TKE_901), ("901, 0", None, TKE_901), ("901, 901", None, ()),
+    ("1, 17", None, KEPS), ("17, 1", None, KEPS), ("17, 16", None, KEPS + EEPS), ("17, 17", None, ()),
+    ("1, 16", None, EEPS), ("16, 901", None, EEPS + TKE_901), ("16, 16", None, ()),
+    ("1, 5", (".true.", ".true."), ("qke_adv",)), ("5, 5", (".true.", ".true."), ())])
+def test_a_nest_runs_beside_a_domain_without_its_transported_turbulence(tmp_path, pbl, advects, names):
+    """Its turbulence crosses the edge between two domains that carry it;
+    beside another scheme the nest makes its own.  Such a nest was refused
+    when the file was read, and before that stopped at its first boundary:
+    state has no active nest field."""
+    from gpuwm.core.nest_fields import edge_field_kinds, nest_field_kinds
+    parent, nest = (d.run for d in _tree(tmp_path, pbl, "1, 1", MYNN_ADVECTS.format(*advects) if advects else "").domains)
+    assert set(nest_field_kinds(nest)) ^ set(nest_field_kinds(parent)) == set(names)
+    for run, other in ((nest, parent), (parent, nest)):
+        kinds = edge_field_kinds(run, other)
+        assert kinds == tuple(k for k in nest_field_kinds(run) if k not in names)
+        assert set(kinds) <= set(nest_field_kinds(other))
+
+
+def test_two_mynn_domains_of_which_one_advects_its_tke_share_the_other_fields():
+    from gpuwm.core.nest_fields import edge_field_kinds, nest_field_kinds
+    assert edge_field_kinds(config(True), config(False)) == nest_field_kinds(config(False))
+    assert edge_field_kinds(config(False), config(True)) == nest_field_kinds(config(False))
+    assert "qke_adv" in edge_field_kinds(config(True), config(True))
 
 
 @pytest.mark.parametrize("initflag", (0, 1))

@@ -411,3 +411,19 @@ def test_the_two_engines_write_the_same_file(tmp_path, monkeypatch):
             other.set_auto_maskandscale(False)
             assert np.asarray(variable[:]).tobytes() == \
                 np.asarray(other[:]).tobytes(), name
+
+
+@pytest.mark.parametrize("engine", ["python", "rust"])
+def test_the_written_file_says_whose_scheme_versions_it_runs(tmp_path, engine):
+    """The frozen contract lists real.exe's attributes only; the writer once
+    dropped this one, and only the TITLE rule still knew the file."""
+    from gpuwm.wrfinput_door import written_by_this_engine
+    if engine == "rust":
+        _require_rust_writer()
+    path = tmp_path / "wrfinput_d01"
+    _write(path, engine=engine)
+    with netCDF4.Dataset(path) as dataset:
+        header = {name: dataset.getncattr(name) for name in dataset.ncattrs()}
+    assert header[wrf_direct.PHYSICS_VERSIONS_ATTRIBUTE] == "engine"
+    header["TITLE"] = "renamed"
+    assert written_by_this_engine(header)

@@ -20,6 +20,7 @@ from gpuwm.core.column_schemes import COLUMN_SCHEMES
 import math
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
+from functools import lru_cache
 import threading
 
 import numpy as np
@@ -388,7 +389,8 @@ def refresh_model_time(state, clock, *, kernel_launch: bool = False,
     if kernel_launch and after_step:
         raise ValueError("kernel_launch and after_step are mutually exclusive")
     if kernel_launch:
-        value = float(clock.elapsed_seconds_fp32)
+        from gpuwm.core.clock import launch_seconds
+        value = launch_seconds(clock)
     else:
         ticks = clock.ticks + (clock.step_ticks if after_step else 0)
         value = ticks / clock.tick_den
@@ -444,11 +446,15 @@ def _height_half_from_phb(phb: np.ndarray) -> np.ndarray:
 
 
 def _copy_setup_float32(target, source, xp, native_host=False):
-    """Fill a large explicit host state without a second cast array."""
+    """Fill a large explicit host state without a second cast array; a base worked out on the card stays there."""
     if xp is np and target.ndim > 1:
         from gpuwm.ingest.host_arrays import copy_float32
         if copy_float32(target, source):
             return
+    elif xp is not np and not isinstance(target, np.ndarray):
+        from gpuwm.ingest.host_arrays import on_card
+        target[...] = on_card(source)
+        return
     target[...] = xp.asarray(source, dtype=np.float32)
 
 
@@ -519,6 +525,12 @@ def _column_kernel_row(mp_physics):
     row = consumer_row_for_selector("microphysics", "column_kernel",
                                     int(mp_physics))
     return row if isinstance(row, dict) else None
+
+
+@lru_cache(maxsize=None)
+def _slot_dtype(slot: str) -> np.dtype:
+    from gpuwm.core.misc_buckets import COUNTERS
+    return np.dtype(np.int32 if slot in COUNTERS else np.float32)
 
 
 class DomainState:
@@ -1403,8 +1415,11 @@ class DomainState:
             from gpuwm.core.chem_state import attach_chem_state
             attach_chem_state(self, cfg, xp)
 
-    def load_base(self, coord: VerticalCoord, base: BaseState, *, native_host=False) -> None:
-        """Copy the float64 setup-time coordinate/base arrays to device FP32."""
+    def load_base(self, coord: VerticalCoord, base: BaseState, *, native_host=False, passing=False) -> None:
+        """Copy the float64 setup-time coordinate/base arrays to device FP32.
+
+        The fields of ``base`` may be on the card already (gpuwm.core.nest_base).  ``passing``: the caller puts another
+        base in its place before anything asks for the heights of this one (:meth:`set_base_geopotential`)."""
         if getattr(self, "_moving_frame_velocity", None) and base.terrain_z is not None:
             raise ValueError("umove/vmove with terrain needs ground heights translated each step")
         xp = _state_array_module(self)
@@ -1415,7 +1430,9 @@ class DomainState:
         self._holds_wrf_theta = False   # thb is a base again (adopt_wrf_theta_carrier)
         for name in ("thb", "pb", "alb"):
             dev = getattr(self, name)
-            host = np.asarray(getattr(base, name), dtype=np.float64)
+            host = getattr(base, name)
+            if not hasattr(host, "__cuda_array_interface__"):
+                host = np.asarray(host, dtype=np.float64)
             if host.ndim != dev.ndim:
                 raise ValueError(
                     f"base state {name} is {host.ndim}-D but the state was "
@@ -1443,7 +1460,7 @@ class DomainState:
             self.ht[...] = 0.0
         else:
             _copy_setup_float32(self.ht, base.terrain_z, xp, native_host)
-        self.set_base_geopotential(base.phb, native_host=native_host)
+        self.set_base_geopotential(base.phb, native_host=native_host, passing=passing)
 
         # WRF surface extrapolation weights (dyn_em module_initialize):
         # quadratic-in-eta extrapolation of half-level fields to znw[0].
@@ -1458,7 +1475,7 @@ class DomainState:
             self.cfn = DTYPE(1.0 + coord.fnp[-1])
             self.cfn1 = DTYPE(-coord.fnp[-1])
 
-    def set_base_geopotential(self, phb, *, native_host=False) -> None:
+    def set_base_geopotential(self, phb, *, native_host=False, passing=False) -> None:
         """Install the base geopotential and everything derived from it.
 
         The sanctioned writer for ``phb``.  Besides the FP32 device copy
@@ -1484,8 +1501,25 @@ class DomainState:
         column's alt, and so a wrong p, pressure-gradient force and
         acoustic sound speed.  ``height_half()`` has no such protection,
         which is the other reason the in-tree writers come through here.
+
+        A profile that is on the card is split there
+        (:func:`gpuwm.core.nest_base.split_profile`, the same words), and
+        one already split is installed.  ``passing`` then leaves the
+        float64 snapshot where it is: another base follows at once, and
+        until it does ``height_half()`` refuses.
         """
         xp = _state_array_module(self)
+        if xp is not np and self.phb.ndim == 3:
+            from gpuwm.core.nest_base import SplitProfile, on_card, split_profile
+            split = phb if isinstance(phb, SplitProfile) else split_profile(phb) if on_card(phb) else None
+            if split is not None:
+                if tuple(split.shape) != tuple(self.phb.shape):
+                    raise ValueError(f"base state phb has shape {tuple(split.shape)}, the state was allocated for "
+                                     f"{tuple(self.phb.shape)}")
+                self.phb[...] = split.stored
+                self.dphb_resid[...] = split.residual
+                self._phb_host, self._dz_min = (None, None) if passing else split.host()
+                return
         host = np.asarray(phb.get() if hasattr(phb, "get") else phb,
                           dtype=np.float64)
         if host.ndim != self.phb.ndim:
@@ -1604,6 +1638,9 @@ class DomainState:
         path. With an arena, only registry-audited slots present in that arena
         draw a view; carrying/unproven slots still allocate per state.
         """
+        buf = self._scratch.get(slot)
+        if buf is not None and dtype is None and buf.shape == shape and buf.dtype == _slot_dtype(slot):
+            return buf                      # hundreds of times a step, a slot that has its shape and type
         shape = tuple(shape) if isinstance(shape, (tuple, list)) else (shape,)
         if dtype is None:
             from gpuwm.core.misc_buckets import COUNTERS

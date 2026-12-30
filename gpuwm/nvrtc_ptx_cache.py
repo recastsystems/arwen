@@ -27,14 +27,85 @@ _EVENT_LOCK = threading.Lock()
 _EVENTS: list[dict] = []
 
 
+_LITERAL_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_DIRECTIVE = re.compile(r"^[ \t\f\v]*(?:#|%:)[ \t\f\v]*(\w*)(.*)$", re.MULTILINE)
+_READS_A_FILE = ("include", "include_next", "import")
+_DECIDES = ("define", "undef", "if", "ifdef", "ifndef", "elif", "elifdef", "elifndef", "else", "endif", "error")
+_HAS_NO_SAY = ("", "pragma", "warning", "line", "ident")
+#: Raw strings, digits parted by ', questions about files, and macros changed by a pragma.
+_IN_DOUBT = re.compile(r'''\b(?:u8|[uUL])?R"[^()\\\s]{0,16}\(|\b\d[\da-fA-FxX]*'[\da-fA-F]|__has_|(?:push|pop)_macro''')
+
+
+def _without_comments(source: str) -> str:
+    """The text as the preprocessor sees it: spliced lines joined, each comment a space.
+
+    A ``/*`` inside a string or behind ``//`` opens nothing.
+    """
+    return _LITERAL_OR_COMMENT.sub(lambda m: " " if m[0][0] == "/" else m[0],
+                                   re.sub(r"\\\r?\n", "", source))
+
+
+def _directives(source: str) -> str | None:
+    """The preprocessor lines of ``source`` alone, each ``#include`` turned into an ``#error``.
+
+    None where dropping the other lines could change what the preprocessor decides.
+    """
+    if _IN_DOUBT.search(source):
+        return None
+    lines = []
+    for name, rest in _DIRECTIVE.findall(_without_comments(source)):
+        if name in _READS_A_FILE:
+            lines.append("#error an active include")
+        elif name in _DECIDES:
+            if "__LINE__" in rest or "__COUNTER__" in rest:
+                return None
+            lines.append(f"#{name}{rest}")
+        elif name not in _HAS_NO_SAY:
+            return None
+    return "\n".join(lines) + "\n"
+
+
+def _includes_switched_off(compiler, source, options, arch) -> bool:
+    """Whether the compiler skips every ``#include`` of ``source`` under these options.
+
+    THE BREAKAGE (2026-12-30, NVRTC 12.9.86 and 13.4.92, sm_120): the Grell-Freitas program
+    (gfl_873b414_lanes.cu) has five ``#include`` lines for the processor's compiler, under
+    ``#ifdef GF_HOST_WITNESS`` and ``#if !defined(__CUDACC_RTC__)``.  The card's compiler reads
+    none of them, but the program was never kept: every start compiled it again, 141 to 281 s.
+
+    The compiler itself decides.  It gets the preprocessor lines of the text with every
+    ``#include`` turned into ``#error``, under the same options.  No error: nothing outside
+    the text is read, and the key covers everything.  An error, or any doubt: not kept.
+    """
+    if _external_dependencies("", options):
+        return False
+    lines = _directives(source)
+    if lines is None:
+        return False
+    try:
+        target = str(compiler._get_arch() if arch is None else arch)
+        ask = compiler._preprocess
+    except Exception:
+        return False
+    try:
+        ask("#error\n", options, target, "nvrtc")
+    except Exception:
+        pass
+    else:
+        return False        # this compiler does not stop at #error: it cannot be asked
+    try:
+        ask(lines, options, target, "nvrtc")
+    except Exception:
+        return False
+    return True
+
+
 def _external_dependencies(source: str, options: tuple[str, ...]) -> bool:
     # Preprocessing splices lines and treats comments as whitespace before
     # reading directives. Match the ordinary and digraph forms of '#'.
-    directive_source = re.sub(r"\\\r?\n", "", source)
-    directive_source = re.sub(r"/\*.*?\*/", " ", directive_source,
-                              flags=re.DOTALL)
     if re.search(r"^\s*(?:#|%:)\s*(?:include|include_next|import)\b",
-                 directive_source, flags=re.MULTILINE):
+                 _without_comments(source), flags=re.MULTILINE):
         return True
     # Include paths alone do not read a header, but accepting them would
     # make this key depend on unrecorded external search directories.
@@ -271,8 +342,9 @@ def compile_using_nvrtc(source, options=(), arch=None, filename="kern.cu",
     """CuPy's direct call with an exact-image persistent cache, default-on.
 
     The forecast units use self-contained source and no template expressions.
-    Other compiler modes and source including external headers take CuPy's
+    Other compiler modes and source that reads external headers take CuPy's
     original route because their additional dependencies are not keyed here.
+    An ``#include`` that the options switch off reads nothing and is kept.
     """
     from gpuwm.local_gpu import NO_LOCAL_GPU_ENV, no_local_gpu
     if no_local_gpu():
@@ -298,9 +370,10 @@ def compile_using_nvrtc(source, options=(), arch=None, filename="kern.cu",
     compatible = (name_expressions is None and jitify is None
                   and method is None and not cache_in_memory
                   and os.environ.get("CUPY_CACHE_IN_MEMORY", "0") != "1"
-                  and not _external_dependencies(source, options)
                   and "__FILE__" not in source
-                  and "__DATE__" not in source and "__TIME__" not in source)
+                  and "__DATE__" not in source and "__TIME__" not in source
+                  and (not _external_dependencies(source, options)
+                       or _includes_switched_off(compiler, source, options, arch)))
     if compatible:
         try:
             identity = _cache_identity(

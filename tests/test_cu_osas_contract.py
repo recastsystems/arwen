@@ -94,7 +94,7 @@ def test_osas_warm_overlay_uses_cumulus_bounds_instead_of_radiation_bounds(monke
     monkeypatch.setattr(wrfrst, "_warm_start_driver_counters", lambda *args: None)
     monkeypatch.setattr(wrfrst, "_record_eos_checks", lambda *args: None)
     report = wrfrst.apply_warm_start_physics(
-        SimpleNamespace(), SimpleNamespace(cumulus_callable=None),
+        SimpleNamespace(), SimpleNamespace(cumulus_callable=None, fields={}),
         SimpleNamespace(raw=raw), _cfg(cu_physics=95))
     np.testing.assert_array_equal(targets["cumulus/last_htop"], raw["CUTOP"])
     np.testing.assert_array_equal(targets["cumulus/last_hbot"], raw["CUBOT"])

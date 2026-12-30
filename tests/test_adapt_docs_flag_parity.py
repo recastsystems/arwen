@@ -120,3 +120,16 @@ def test_vtable_is_optional_so_netcdf_can_reach_the_front_door():
             )
             return
     pytest.fail("--vtable is not defined at all")
+
+
+def test_the_worked_example_is_a_preparation_the_door_takes():
+    """Step 3 of the format page, as printed, leaves no required argument out."""
+
+    import shlex
+
+    from gpuwm.source_cli import _parser, _required_mapped_args
+
+    text = (REPO / "docs" / "intermediate-format.md").read_text(encoding="utf-8")
+    command = re.search(r"^rw-wps --source mapped .*?[^\\]\n", text, re.M | re.S).group(0)
+    argv = shlex.split(command.replace("\\\n", " "))[1:]
+    assert _required_mapped_args(_parser().parse_args(argv)) == []

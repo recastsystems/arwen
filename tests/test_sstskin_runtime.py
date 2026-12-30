@@ -108,3 +108,34 @@ def test_open_water_component_starts_from_the_bound_lake(monkeypatch, given):
         vegfra=55.0, tmn=286.0, swdown=450.0, glw=310.0, pblh=700.0)
     assert float(driver.fields["tsk_sea"][water]) == 280.
     assert float(driver.fields["tsk_sea"][0, 0]) == float(driver.fields["sst"][0, 0])
+
+
+@pytest.mark.gpu
+@requires_gpu
+@pytest.mark.parametrize("option", ["sst_skin", "sst_update"])
+def test_the_air_meets_the_water_the_ocean_model_made(tmp_path, monkeypatch, option):
+    """sf_ocean_physics = 1 beside sst_update or sst_skin, no sea ice: each step's fluxes start from the ocean's SST.
+
+    In the default numerics: the battery is strict, and strict keeps WRF's order."""
+    from gpuwm import numerics
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    import cupy as cp
+    from test_physics_driver import _full_state
+    from test_surface_analysis_gpu import START, manifest
+    water = np.zeros((2, 6), np.float32)
+    water[:, -1] = 1
+    lat, lon = np.full((2, 6), 25.), np.tile(np.arange(6.) - 80., (2, 1))
+    extra = {}
+    if option == "sst_update":
+        extra["surface_analysis"] = str(manifest(tmp_path / "surface", water, np.zeros_like(water), lat, lon))
+    state, cfg, driver = _full_state(sf_ocean_physics=1, oml_hml0=2.0, dt=1.0, radiation_start_time=START,
+                                     radiation_latitude=lat, radiation_longitude=lon, **{option: 1}, **extra)
+    fields, sea = driver.fields, cp.asarray(water) > .5
+    assert "ice_volume" not in fields
+    dry = fields["sst"][~sea].copy()
+    for second in range(4):
+        state.elapsed_seconds = float(second)
+        driver.compute(state, cfg)
+        assert bool((fields["sst"][sea] == fields["tml"][sea]).all())
+    assert bool((fields["tml"][sea] != fields["t0ml"][sea]).all())
+    assert bool((fields["sst"][~sea] == dry).all())

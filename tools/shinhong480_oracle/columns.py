@@ -2,7 +2,8 @@
 """WRF 4.8.0 Shin-Hong column replay: write inputs, read outputs, compare words.
 
     python -m tools.shinhong480_oracle.columns corpus IN.bin [MANIFEST.json]
-    python -m tools.shinhong480_oracle.columns compare IN.bin WRF-OUT.bin REPORT.json
+    python -m tools.shinhong480_oracle.columns corpus481 IN.bin
+    python -m tools.shinhong480_oracle.columns compare IN.bin WRF-OUT.bin REPORT.json [wrf_481]
     python -m tools.shinhong480_oracle.columns time IN.bin REPORT.json
 
 ``corpus`` writes v2 records (the format run_shinhong480_columns.F90 reads)
@@ -177,7 +178,7 @@ def _groups(recs):
 
 def run_port(recs, *, generation="wrf_480"):
     import cupy as cp
-    if generation == "wrf_480":
+    if generation != "wrf_461":
         from gpuwm.core.shinhong import launch_shinhong_480
     else:
         from gpuwm.core.shinhong import launch_shinhong
@@ -201,7 +202,7 @@ def run_port(recs, *, generation="wrf_480"):
                       br=sfc("br"), psim=sfc("psim"), psih=sfc("psih"),
                       xland=sfc("xland"), u10=sfc("u10"), v10=sfc("v10"),
                       corf=sfc("corf"), dt=dt)
-        if generation == "wrf_480":
+        if generation != "wrf_461":
             out = launch_shinhong_480(
                 lev("u"), lev("v"), lev("theta"), lev("qv"), lev("qc"),
                 lev("qi"), lev("p"), pin, lev("pi"), lev("dz"), lev("tke"),
@@ -210,6 +211,7 @@ def run_port(recs, *, generation="wrf_480"):
                 ke_dissipation=bool(flags & 4),
                 uoce=sfc("uoce"), voce=sfc("voce"),
                 topo=(sfc("ctopo"), sfc("ctopo2")) if topo else None,
+                generation=generation,
                 **common)
         else:
             out = launch_shinhong(
@@ -270,13 +272,39 @@ def compare(recs, wrf, port):
             "wrf_nan_cases": nan_cases}
 
 
+def corpus481():
+    """The corpus with a cloud layer, under every option pair, for WRF 4.8.1.
+
+    4.8.1 changes the cloud-top search and the flux of the YSU form, which the
+    first corpus reaches in few columns: here every base column at 1 km
+    carries liquid water between two of three heights (none, 0.2 to 0.7 km,
+    0.6 to 1.5 km), with cooling at its top.
+    """
+    out = []
+    for r in corpus():
+        if r["arm"] != "default" or round(float(r["scalars"]["dx"])) != 1000:
+            continue
+        if r["scalars"]["ust"] < 1.0e-12:
+            continue      # 0/0 inside min/max: the word is the compiler's choice
+        height = np.cumsum(np.asarray(r["dz"], F32))
+        for layer, (low, high, water) in enumerate(((0, 0, 0.0), (200, 700, 3.0e-4),
+                                                    (600, 1500, 8.0e-4))):
+            for flags in (0, 2, 3, 6, 7):
+                c = dict(r, flags=flags, arm=f"cloud{layer}", scalars=dict(r["scalars"]))
+                c["qc"] = np.where((height > low) & (height <= high), F32(water),
+                                   r["qc"]).astype(F32)
+                c["rthraten"] = _cooling(c)
+                out.append(c)
+    return out
+
+
 def _main(argv):
     if len(argv) < 3:
         print(__doc__)
         return 2
     cmd = argv[1]
-    if cmd == "corpus":
-        recs = corpus()
+    if cmd in ("corpus", "corpus481"):
+        recs = corpus() if cmd == "corpus" else corpus481()
         write_v2(recs, argv[2])
         if len(argv) > 3:
             Path(argv[3]).write_text(json.dumps(
@@ -394,7 +422,7 @@ def _main(argv):
     if cmd == "compare":
         recs = read_v2(argv[2])
         wrf = read_wrf_out(argv[3], recs)
-        port = run_port(recs)
+        port = run_port(recs, generation=argv[5] if len(argv) > 5 else "wrf_480")
         write_out(port, recs, Path(argv[4]).with_suffix(".port-out.bin"))
         rep = compare(recs, wrf, port)
         import os

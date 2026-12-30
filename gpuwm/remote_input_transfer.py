@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from gpuwm.remote_artifacts import _encoded, _file_sha as _hash, _stamp
+from gpuwm.remote_artifacts import _encoded, _file_sha as _hash, _held, _stamp
 
 #: No size or count cap of our own (the 16 GiB / 64 GiB / 64-object caps named no
 #: breakage, and a 72 h 3 km HRRR-driven run needs 146 native files).  What bounds
@@ -41,7 +41,7 @@ def describe(path, role="forcing"):
         raise ValueError(f"Selected {role} input '{path.name}' is {before[2]:,} bytes; "
                          "one streamed input must be nonempty and at most 16 GiB")
     digest = _hash(path)
-    if _stamp(path) != before:
+    if _held(path, before, digest) is None:
         raise ValueError(f"Selected {role} input '{path.name}' changed while hashing; review again")
     return {"source_path": str(path.resolve()), "size": before[2], "sha256": digest}
 
@@ -181,7 +181,8 @@ def upload(command, request, path, *, timeout=600):
                             " digest are the approved ones.")
                     digest.update(block)
                     process.stdin.write(block)
-            if copied != request["size"] or digest.hexdigest() != request["sha256"] or _stamp(path) != before:
+            if (copied != request["size"] or digest.hexdigest() != request["sha256"]
+                    or _held(path, before, request["sha256"]) is None):
                 raise ValueError(
                     f"Selected raw input '{path.name}' changed under the transfer: it read"
                     f" {copied} bytes with sha256 {digest.hexdigest()}, where the review approved"

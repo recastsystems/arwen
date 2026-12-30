@@ -38,6 +38,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core import gfs_funcphys as fp
+from gpuwm.core.device_cache import cuda_cache
 
 _KDIR = Path(__file__).resolve().parent / "kernels"
 
@@ -133,7 +134,7 @@ def _module(precision: str, device: int | None = None):
     return mod.get_function("samf_shal_run")
 
 
-@lru_cache(maxsize=1)
+@cuda_cache(ready=True)
 def _table_device():
     import cupy as cp
     c1, c2, tb = fp.gpvs()
@@ -297,4 +298,5 @@ def step_wrf_slot(driver, atmosphere, state, cfg):
     driver._pending_rainbl += cp.maximum(increment, dt32.type(0.0))
     if driver.ruc_params is not None or driver.noahmp_params is not None:
         f["surface_raincv"] += cp.maximum(increment, dt32.type(0.0))
-    driver.samf_shallow_fired = int((kcnv == 2).sum())
+    #: A count on the card: nobody reads it inside a step.
+    driver.samf_shallow_fired = (kcnv == 2).sum()

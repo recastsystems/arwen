@@ -66,6 +66,43 @@ def test_a_row_whose_source_moved_is_named(tool, monkeypatch):
     assert {row["source_sha256"] for row in stale[pack]} == {source}
 
 
+def test_a_request_of_a_default_door_that_no_row_answers_is_an_error(tool, monkeypatch, capsys):
+    """THE BREAKAGE (3.1.4, caught before the release): 57 texts that recorded default starts ask for had no call the tool
+    knew.  ``--prune`` dropped their rows, and ``--check`` passed over what was left."""
+    from tools.build_firstrun_pack import DOOR_MANIFEST, request_key
+    assert tool.unserved_doors() == []
+    doors = {request_key(request) for compiler in json.loads(DOOR_MANIFEST.read_text(encoding="utf-8"))["compilers"].values()
+             for request in compiler["requests"]}
+    pack = next(path for path in tool.shipped_packs() if path.name.startswith("firstrun-"))
+    lost = next(row for row in tool.read_rows(pack)[1] if request_key(row) in doors)
+    read_rows = tool.read_rows
+
+    def without(path):
+        identity, rows = read_rows(path)
+        return identity, [row for row in rows if path != pack or request_key(row) != request_key(lost)]
+    monkeypatch.setattr(tool, "read_rows", without)
+    monkeypatch.setattr(tool, "stale_rows", lambda: ({}, []))
+    line, = tool.unserved_doors()
+    assert lost["module_key"] in line and "a default start asks for it" in line
+    assert tool.main(["--check"]) == 1 and lost["module_key"] in capsys.readouterr().out
+
+
+def test_a_whole_pack_holds_what_the_wheels_leave_to_it_or_is_not_pinned(tool, monkeypatch):
+    """The images of sm_90 and sm_100 that the wheels leave out are looked up in the page file, each of them, before the pin
+    names those cards: a start there would else fetch the file and compile."""
+    from tools import build_kernel_image_bundles as bundles
+    path = next(path for path in tool.shipped_packs() if path.name.startswith("gfdleta-"))
+    identity, rows = tool.read_rows(path)
+    others = [arch for arch in ("sm_90", "sm_100") if arch not in {row["arch"] for row in rows}]
+    assert others
+    whole = [dict(row, arch=arch) for row in rows for arch in others]
+    assert sorted(bundles.unit_families(identity, whole)["gfdleta"]) == sorted(others)
+    lost = whole[0]
+    with pytest.raises(SystemExit, match=lost["module_key"]):
+        bundles.unit_families(identity, [row for row in whole if (row["module_key"], row["options"], row["arch"])
+                                         != (lost["module_key"], lost["options"], lost["arch"])])
+
+
 def test_every_shipped_row_s_image_is_in_a_pack_loaded_beside_it(tool):
     """THE BREAKAGE (19 Dec 2026, caught before a release): dropping 506 stale rows of the 13.4.92 compiler pack took the
     only copy of the images 12 live rows of its first-run pack name by digest (YSU and the joined acoustic step), and
@@ -108,6 +145,7 @@ def test_a_whole_pack_with_a_row_without_its_image_is_not_pinned(tool, tmp_path,
     shared = {key: value for key, value in rows[0].items() if key not in _IMAGE_FIELDS} | {SHARED_IMAGE: True}
     whole, pins = tmp_path / "full.json.xz", tmp_path / "pins.json"
     monkeypatch.setattr("sys.argv", ["x", str(whole), "--out", str(tmp_path / "out"), "--pins", str(pins)])
+    monkeypatch.setattr(bundles, "unit_families", lambda identity, rows: {})     # what this pack of one row lacks besides
     write(whole, identity, [shared], grouped=True)
     bundles.main()
     assert pins.is_file() and len(read(next((tmp_path / "out").iterdir()), identity)) == 1
@@ -116,3 +154,41 @@ def test_a_whole_pack_with_a_row_without_its_image_is_not_pinned(tool, tmp_path,
     with pytest.raises(SystemExit, match="1 rows name an image"):
         bundles.main()
     assert not pins.exists()
+
+
+def test_the_list_holds_every_form_a_default_run_takes_from_wrf_481(tool):
+    """THE BREAKAGE (3.1.4, caught before the packs were made): the list held UDM as WRF 4.7.1 has it, while a run takes WRF
+    4.8.1's form unless it names another, so every mp_physics = 27 run compiled; the other schemes moved with it were not
+    listed at all."""
+    from gpuwm.config import RunConfig
+    from gpuwm.core.wrf_later import MOVED_IN_3_1_4
+    assert set(tool.LATER_FORMS) == set(MOVED_IN_3_1_4)
+    fields = RunConfig.__dataclass_fields__
+    assert {fields[key].default for key in MOVED_IN_3_1_4} == {"wrf_481"}
+    sources = json.loads(tool.LEDGER.read_text(encoding="utf-8"))["sources"]
+    calls = [call for listed in tool.LATER_FORMS.values() for call in listed]
+    lost = [json.dumps(call) for call, source in zip(calls, tool.in_mode("door", "--evaluate", calls)) if source not in sources]
+    assert not lost, "these run by default and are not in the list: " + "; ".join(lost)
+
+
+def test_the_kernels_of_the_usual_nest_sizes_keep_their_calls(tool):
+    """THE BREAKAGE (3.1.4, caught before the packs were made): no grid the tool tries had 64 levels, so ``--write`` found no
+    call for a storm nest's rows and ``--prune`` would have dropped them again."""
+    assert {(64, 270, 270), (64, 360, 360)} <= set(tool.NESTS) and not set(tool.NESTS) & set(tool.GRIDS)
+    tried = {json.dumps(call) for call in tool.candidates()}
+    for grid in map(list, tool.NESTS):
+        for call in (["call", "core.rk_stage_fused", "source", grid, True, False],
+                     ["call", "core.rk_increments", "_mapped_kernel", 0, grid, True],
+                     ["call", "core.arwen_plus_rk3_slow", "_moist_unit", 0, grid, False, True, True]):
+            assert json.dumps(call) in tried, call
+
+
+def test_no_row_and_no_request_names_a_folder_of_the_machine_that_made_it(tool):
+    """A header folder outside ``@SITE@`` matches on no user's machine, and it would put our paths into a public file."""
+    from tools.build_firstrun_pack import DOOR_MANIFEST
+    rows = [row for path in tool.shipped_packs() for row in tool.read_rows(path)[1]]
+    rows += [request for compiler in json.loads(DOOR_MANIFEST.read_text(encoding="utf-8"))["compilers"].values()
+             for request in compiler["requests"]]
+    own = sorted({option for row in rows for option in map(str, row["options"])
+                  if option.startswith("-I") and not option.startswith("-I@SITE@/")})
+    assert not own, own[:4]

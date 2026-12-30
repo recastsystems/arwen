@@ -699,7 +699,7 @@ def _child_binding_case(monkeypatch, child_id, soil_case=None,
     horizontal = SimpleNamespace(fields={})
     cfg = SimpleNamespace(
         nx=5, ny=4, nz=2, dx=1.0, dy=1.0, moist=True,
-        terrain_opt=1, spec_bdy_width=5, hypsometric_opt=2,
+        terrain_opt=1, spec_bdy_width=5, hypsometric_opt=2, mp_physics=8,
         # The land-surface selector the soil seam routes on.  A cfg without
         # it no longer reaches an ingest at all, which is the point of the
         # seam: the geometry a run initialises on is a decision, not a
@@ -718,7 +718,8 @@ def _child_binding_case(monkeypatch, child_id, soil_case=None,
     child_dc = SimpleNamespace(
         grid_id=child_id, parent_id=child_id - 1, run=cfg, i_parent_start=3,
         j_parent_start=3, parent_grid_ratio=3, start_time=child_start)
-    parent_node = SimpleNamespace(cfg=SimpleNamespace(grid_id=child_id - 1))
+    parent_node = SimpleNamespace(cfg=SimpleNamespace(
+        grid_id=child_id - 1, run=cfg))
     catalog = SimpleNamespace(inventory=("SOILGEO",), valid_times=(object(),),
                               snapshots=(object(),), files=(),
                               water_temperature_policy="wrf_compat",
@@ -805,8 +806,8 @@ def _child_binding_case(monkeypatch, child_id, soil_case=None,
     monkeypatch.setattr(ni, "blend_terrain", blend)
     base = object()
     def adjust_then_rederive(_state, _cfg, _coord, _save_mub, ht_fine, *,
-                             blended, preparation=False):
-        assert preparation
+                             blended, preparation=False, thermal_on_card=False):
+        assert preparation and not thermal_on_card
         assert ht_fine is static["HGT_M"]
         # The re-derivation reads the float64 blend, and the FP32 state
         # already holds its rounding.
@@ -1028,7 +1029,7 @@ def test_press_adj_mu_matches_wrf_expression_after_eos(monkeypatch, prepared):
         ni, "_base_from_blended",
         lambda *_args, **_kwargs: events.append("rederive-base") or base)
 
-    def diagnose(_state, _hypsometric_opt, *, preparation=False):
+    def diagnose(_state, _hypsometric_opt, *, preparation=False, on_card=False):
         assert preparation == prepared
         events.append("eos")
         _state.al[0, 0] = np.array([0.02, 0.03], np.float32)
@@ -1159,7 +1160,7 @@ def test_parent_only_wk82_child_fixture_is_cpu_testable(monkeypatch):
             np.float32))
     diagnosed = []
     monkeypatch.setattr(
-        ni, "update_diagnostics", lambda *_: diagnosed.append(True))
+        ni, "update_diagnostics", lambda *_, **_k: diagnosed.append(True))
 
     result = ni.parent_only_init(child_dc, parent_node)
     reg = ni._mass_registration(child_dc, parent_node)
@@ -1201,7 +1202,7 @@ def test_device_child_from_host_parent_retains_full_child_geometry(monkeypatch):
         registrations.append(reg)
         return _DeviceSintPayload(np_sint(payload.value, reg, dtype=np.float64).astype(np.float32))
     monkeypatch.setattr(ni, 'sint', interpolate)
-    monkeypatch.setattr(ni, 'update_diagnostics', lambda *args: None)
+    monkeypatch.setattr(ni, 'update_diagnostics', lambda *args, **_k: None)
     result = ni.parent_only_init(child_dc, parent_node, clamp_undershoot=False)
     assert built == [child_run] and built[0] is child_run
     assert result.state.u.shape == (3, 4, 5) and result.state.v.shape == (3, 5, 4)
@@ -1284,7 +1285,7 @@ def test_mixed_parent_only_init_reuses_flat_force_slot_and_resets_heating(
     monkeypatch.setattr(ni, "sint", cpu_sint)
     monkeypatch.setattr(
         ni, "launch_microphysics_edge_parent_field", translate)
-    monkeypatch.setattr(ni, "update_diagnostics", lambda *_: None)
+    monkeypatch.setattr(ni, "update_diagnostics", lambda *_, **_k: None)
 
     result = ni.parent_only_init(child_dc, parent_node)
     state = result.state
@@ -1303,6 +1304,75 @@ def test_mixed_parent_only_init_reuses_flat_force_slot_and_resets_heating(
         assert np.all(target == field_value[name])
         if seed is not None:
             np.testing.assert_array_equal(seed, target)
+
+
+def _nest_across_the_edge(mp=28):
+    shape = (3, 4, 4)
+    phb = np.zeros((4, 4, 4), dtype=np.float32)
+    phb[1:] = (np.arange(1, 4, dtype=np.float32) * 490.5)[:, None, None]
+    state = SimpleNamespace(
+        nwfa=np.full(shape, 11.1e6, np.float32), nifa=np.full(shape, 5e3, np.float32),
+        nwfa2d=np.zeros((4, 4), np.float32), phb=phb, php=np.zeros_like(phb),
+        _microphysics_transition_init_count=1)
+    return state, SimpleNamespace(mp_physics=mp, dx=3000.0, dy=3000.0)
+
+
+@pytest.mark.parametrize("mp", [28, 38, 900])
+def test_a_nest_born_across_a_scheme_edge_has_the_climatology_emission(mp, monkeypatch):
+    """Under a parent of mp 8 or 10 the surface aerosol emission stayed zero to the nest's last step."""
+    from gpuwm.core import microphysics, physics
+    from gpuwm.ingest import wif_climatology as wif
+
+    asked = []
+    monkeypatch.setattr(microphysics, "microphysics_init", lambda state, cfg: {})
+    monkeypatch.setattr(wif, "acquire_wif_climatology",
+                        lambda path, **_: SimpleNamespace(path="monthly.dat"))
+    monkeypatch.setattr(wif, "load_wif_climatology", lambda path: path)
+
+    def number(climatology, lat, lon, date):
+        asked.append((climatology, lat.shape, date))
+        return np.full(lat.shape, 1.0e9, np.float32)
+
+    monkeypatch.setattr(wif, "wif_lowest_number_for_grid", number)
+    state, cfg = _nest_across_the_edge(mp)
+    place = dict(latitude=np.full((4, 4), 35.0), longitude=np.full((4, 4), -97.0),
+                 start_time=datetime(2026, 7, 29, 18))
+    receipt = physics.microphysics_cold_start(state, cfg, **place)
+    assert receipt == {"surface_aerosol_emission": "monthly climatology"}
+    assert asked == [("monthly.dat", (4, 4), "2026-07-29T18:00:00")]
+    # WRF's rule: number * 0.000196 * (50 m / first layer thickness), here 50 m.
+    np.testing.assert_allclose(state.nwfa2d, 1.0e9 * 0.000196 * 50.0 / (490.5 / 9.81), rtol=1e-5)
+    # The three-dimensional numbers stay the edge's own.
+    assert np.all(state.nwfa == np.float32(11.1e6))
+
+    # A parent that handed its emission on, and a nest with its own analysis, keep theirs.
+    kept, cfg = _nest_across_the_edge(mp)
+    kept.nwfa2d.fill(7.0)
+    assert physics.microphysics_cold_start(kept, cfg, **place) == {}
+    own, cfg = _nest_across_the_edge(mp)
+    del own._microphysics_transition_init_count
+    assert physics.microphysics_cold_start(own, cfg, **place) == {}
+    assert np.all(kept.nwfa2d == 7.0) and not own.nwfa2d.any() and len(asked) == 1
+
+
+def test_without_the_climatology_the_emission_is_the_profiles_and_said(monkeypatch, capsys):
+    from gpuwm.core import thompson_aerosol_state
+    from gpuwm.ingest import wif_climatology as wif
+
+    def profile(height, ccn, ice, emission, *, fill_ccn, fill_in):
+        assert height.shape == (2, 4, 4) and fill_ccn and not fill_in
+        emission[...] = 5.0
+
+    def absent(path, **_):
+        raise wif.MissingWifClimatologyDataset("no dataset here")
+
+    monkeypatch.setattr(thompson_aerosol_state, "launch_aerosol_init_profile", profile)
+    monkeypatch.setattr(wif, "acquire_wif_climatology", absent)
+    state, cfg = _nest_across_the_edge()
+    came_from = ni.surface_aerosol_emission_at_birth(
+        state, cfg, latitude=np.zeros((4, 4)), longitude=np.zeros((4, 4)), start_time="2026-07-29")
+    assert came_from == "thompson_init profile" and np.all(state.nwfa2d == 5.0)
+    assert "no dataset here" in capsys.readouterr().err
 
 
 def test_blend_zone_mask_matches_wrf_ten_row_frame():

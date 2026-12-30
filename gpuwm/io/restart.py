@@ -104,7 +104,7 @@ import numpy as np
 from gpuwm import perf_timing
 from gpuwm.io import parallel_npz
 from gpuwm.mp_generations import microphysics_algorithm_identity
-from gpuwm.io import restart_continuation
+from gpuwm.io import checkpoint_records, nest_ground, restart_continuation
 from gpuwm.checkpoint_identity import (
     CONFIG_DIAGNOSTIC_FIELDS,
     CUMULUS_ALGORITHM_IDENTITIES,
@@ -187,13 +187,16 @@ from gpuwm.state_serialization_contract import (
     STATE_SETUP_ARRAYS,
     STATE_OPTIONAL_SETUP_ARRAYS, STATE_OPTIONAL_SETUP_SCALARS, STATE_OPTIONAL_SETUP_JSON,
     STATE_SETUP_SCALARS,
+    SetupSnapshot,
     lateral_boundary_prefix_identity as _lateral_boundary_prefix_identity,
     serialized_state_attrs,
     retain_feedback_setup,
     retain_feedback_geography,
     setup_core_fingerprint as _shared_setup_core_fingerprint,
+    setup_core_fingerprint_matches as _shared_setup_core_fingerprint_matches,
     setup_fingerprint as _shared_setup_fingerprint,
     setup_fingerprint_matches as _shared_setup_fingerprint_matches,
+    setup_snapshot_arrays,
 )
 from gpuwm.io import npfiles
 
@@ -501,6 +504,7 @@ from gpuwm.core.fast_sbm_contract import BIN_SPECIES as _FSBM_BIN_SPECIES
 
 STATE_REBUILT_ATTRS = frozenset({
     "_rasm_theta_bound",  # rebuilt view of saved time-t theta
+    "_rasm_theta_held",  # a window's copy of it; the domain's plane is in the checkpoint (rasm.ParentTheta)
     "_rasm_bound_calls",  # rebuilt pointer and clock bindings
     "_misc_print_window", "_misc_print_origin", "_misc_print_records",
     "_native_nwp_prepared",  # set before every NWP sample; no cross-step authority
@@ -593,8 +597,11 @@ STATE_INFRA_ATTRS = frozenset({
     "_dfi_graph_resources", "_dfi_receipts", "_dfi_physics_epoch",
     # Initialized input publication only; rebuilt before DFI and spent before restart.
     "_dfi_input_snapshot",
+    # Of a window of a filter's pass (gpuwm.core.dfi_tiles): its share of the
+    # sums, and what tells the step that it is one.  No pass writes a checkpoint.
+    "_dfi_sums", "_dfi_held", "_dfi_native", "_dfi_diagnostics", "_dfi_boundary_start", "_dfi_constant_tables",
 
-    "_fddaobs_graph", "_fddaobs_owner", "_fddaobs_identity",
+    "_fddaobs_graph", "_fddaobs_owner", "_fddaobs_identity", "_fddaobs_earlier_identities",
     "_trajectory", "_trajectory_checkpoint", "_native_wrf_moisture",
     # Device pointer table identity, rebuilt from restored tracer arrays.
     "_tracer_pblmix_pointer_identity",
@@ -634,7 +641,7 @@ STATE_INFRA_ATTRS = frozenset({
     # Used only by analysis snapshot producers. The published LBC field
     # names/bytes, not this preparation selector, own forecast forcing and
     # are already covered by setup_fingerprint/lateral prefix identity.
-    "_external_scalar_boundary_fields",
+    "_external_scalar_boundary_fields", "_edge_number_rule",
     # Config binds speed; restored U/V already use this frame (see restore).
     "_moving_frame_velocity", "_moving_frame_initialized",
     # The HAILCAST generation a resumed run keeps (gpuwm.core.hail
@@ -696,6 +703,7 @@ STATE_INFRA_ATTRS = frozenset({
     # that can disagree.
     "domain_start_offset",
     "_interval_origin",  # from the same clock spec, by the same refresh
+    "_maxima_since",  # a header entry of its own (gpuwm.core.uh_diag.maxima_since)
     # mp_physics=50 (P3).  WRF's itimestep, which the adapter maintains
     # lazily on the state (gpuwm/core/p3.py, the ``it`` block).  It is a
     # plain int, not an array, and it is CLOCK-DERIVED rather than dropped:
@@ -717,6 +725,9 @@ STATE_INFRA_ATTRS = frozenset({
     # RestartManifestError and no mp=50 forecast could reach its first
     # history frame or write any checkpoint at all.
     "_p3_workspace",
+    # Which part of a window's buffer goes back to the store; the sweep sets it
+    # before every step (gpuwm.core.microphysics.clear_halo_cloud).
+    "_halo_box",
 
     # gpuwm.core.streaming.STREAMED_SCRATCH_ATTR: {slot: array} pointing at
     # the DOMAIN's scratch arrays while they live in a streaming store rather
@@ -804,6 +815,10 @@ STATE_INFRA_ATTRS = frozenset({
     # stopped at its first state digest.
     "_wrf_start_history_t",
     "_wrf_start_diagnostics_carried",
+    # The model time at which a run in tiles made the place of RCON's settled
+    # cloud total (gpuwm.core.streaming.prime_settled_cloud).  Read by the
+    # history frame of that moment alone; a resumed run has the total.
+    "_settled_cloud_from",
     # The history callback's per-frame note that a strict nest frame
     # carries the next force's round trip, and the run config it reads.
     "_wrf_frame_round_trip_due",
@@ -813,6 +828,10 @@ STATE_INFRA_ATTRS = frozenset({
     # reports.  Unclassified, a run whose move list moved such a nest stopped
     # at its next checkpoint or state digest.
     "_microphysics_transition_init_count",
+    # gpuwm.ingest.relocation_init: this nest was built by a move, so the
+    # driver's rebuild must not run WDM's first-step CCN fill.  Read only
+    # there, before the moved nest's first step.
+    "_ccn_from_parent",
 
 })
 
@@ -829,11 +848,17 @@ from gpuwm.core.hail import PERSISTENT as HAIL_PERSISTENT
 from gpuwm.core.output_diagnostics import PERSISTENT as OUTPUT_PERSISTENT
 from gpuwm.core.severe_diagnostics import PERSISTENT_SET as _SEVERE_SLOTS
 from gpuwm.avgflx_contract import PERSISTENT as AVGFLX_PERSISTENT
+from gpuwm.fast_sbm_radar_contract import SLOTS as FAST_SBM_RADAR_SLOTS
 
 _SEVERE_KEYS = frozenset("scratch/" + slot for slot in _SEVERE_SLOTS)
 
+_TKE_BUDGET_SLOTS = ("tke_budget_sums", "tke_budget_steps")
+
 SERIALIZED_SCRATCH_SLOTS = frozenset({
     *AVGFLX_PERSISTENT,
+    # The km_opt=2 TKE budget since the run began and its number of steps (gpuwm/core/tke_budget.py): history rows, so a
+    # run that is carried on goes on with them.
+    *_TKE_BUDGET_SLOTS,
 
     "afwa_precip", "afwa_totprecip", "afwa_pwat", "afwa_mslp",
     "afwa_heatidx", "afwa_wchill", "afwa_fits",
@@ -986,6 +1011,10 @@ CARRIED_SCRATCH_SLOTS = frozenset({
     # Strict mode only: the ring of mu_2 WRF's halo holds at the next step's
     # first RK stage (gpuwm/core/dycore.py WRF_MU_HALO_SLOT).
     "wrf_exact_mu_halo",
+    # Strict mode only: the lowest echo level of the last file, which REFD_MAX
+    # reads while a storm tracker looks between two files
+    # (gpuwm/core/signal_looks.py FILE_ECHO_SLOT).
+    "refl_of_last_file",
 })
 
 # These dycore carriers are absent in default mode. Rebuilding them from
@@ -993,7 +1022,7 @@ CARRIED_SCRATCH_SLOTS = frozenset({
 # and boundary fluxes. Keep their carry classification for streaming and
 # relocation, while including allocated members in ordinary checkpoints.
 CHECKPOINTED_CARRIED_SCRATCH_SLOTS = frozenset({
-    "wrf_exact_muts", "wrf_exact_mu_halo",
+    "wrf_exact_muts", "wrf_exact_mu_halo", "refl_of_last_file",
 })
 
 #: The same class, for the window family whose names are GENERATED.
@@ -1019,7 +1048,7 @@ CHECKPOINTED_CARRIED_SCRATCH_SLOTS = frozenset({
 #: ``uh_diag.UH_FOLLOW_WINDOW_PREFIX`` rather than restated: ``uh_diag
 #: .is_tracker_window_slot`` already answers this question for the rest of
 #: the model, and the two answering differently is what made this partial.
-CARRIED_SCRATCH_PREFIXES = (_UH_FOLLOW_WINDOW_PREFIX, "trajectory_")
+CARRIED_SCRATCH_PREFIXES = (_UH_FOLLOW_WINDOW_PREFIX,)
 
 #: Output scratch whose last producer value a later STEP reads, so every
 #: checkpoint carries it whenever the slot exists.
@@ -1230,6 +1259,8 @@ REBUILT_SCRATCH_SLOTS = frozenset({
     "mp_thompson_graupel_density",
     "mp_thompson_graupel_mvd",
     "mp_thompson_graupel_mvd_max",
+    # sbm_diagnostics = 1: worked out from the bins whenever a frame is due, read by the history writer alone.
+    *(slot for _, slot in FAST_SBM_RADAR_SLOTS),
     # mp_physics=50 (P3 one-category).  The adapter's three ice diagnostics
     # -- mass-weighted fall speed, mean diameter and bulk rime density --
     # are filled in full by p3_main on every call before the driver reads
@@ -1327,6 +1358,9 @@ REBUILT_SCRATCH_SLOTS |= _registered_column_rebuilt_slots()
 
 REBUILT_SCRATCH_PREFIXES = (
     "irrigation_",
+    # traj_opt = 1 (gpuwm.core.trajectory): the list of points, their clocks and the rows of output, which are written
+    # to the file before every checkpoint. Not one is a field: carried, they stopped a domain in tiles by its inventory.
+    "trajectory_",
     # cloud_shadow_3d = 1 (gpuwm.core.cloud_shadow3d): every work plane is
     # rewritten inside each radiation call before it is read.
     "cs3d_",
@@ -1370,13 +1404,10 @@ REBUILT_SCRATCH_PREFIXES = (
     # restore inside ONE microphysics.apply call (core/microphysics.py);
     # their contents are dead at any restart boundary.
     "mp_ring_save_",
-    # The km_opt=2 TKE budget's own slots (gpuwm/core/tke_budget.py).  The
+    # The km_opt=2 TKE budget's work arrays (gpuwm/core/tke_budget.py).  The
     # per-term 3-D fields and the mu totals are rewritten inside every step
-    # before anything reads them.  The slab accumulator and its step counter
-    # ARE carried across steps, but they are a report-only diagnostic window
-    # the caller drains and resets -- never trajectory state -- so a resumed
-    # run restarts the current window rather than continuing it, and the
-    # drained receipt records the step count it actually covered.
+    # before anything reads them.  The sums and their step counter are the
+    # exact serialized names above, deliberately NOT under this prefix.
     "tke_budget_",
     # MYNN's declared workspace (gpuwm/core/mynn_pbl_scratch.py).  Every one
     # of these is rebuilt inside the call that reads it; the scheme's carried
@@ -1532,6 +1563,8 @@ DRIVER_REBUILT_ATTRS = frozenset({
     # Evolving solar/RASM values live in serialized scratch, not here.
     "native_diagnostic_epoch", "native_diagnostic_lat", "native_diagnostic_lon",
     "wind_farm",  # Device tables and diagnostics rebuilt; QKE carriers persist.
+    # The name of the land-use map, given to the start again by the same input files.
+    "landuse_dataset",
     # Startup inventory/geometry decision, rebuilt from configuration and statics.
     # This receipt owns no evolving numerical state.
     "wind_farm_detection",
@@ -1544,10 +1577,14 @@ DRIVER_REBUILT_ATTRS = frozenset({
     "hydro_cost",
     # Run-local source provenance; scientific lake fields are serialized.
     "lake_initialization_receipt",
+    # Whether the start had an analyzed vegetation fraction: set again by the
+    # start a resume builds first; VEGFRA itself is serialized in fields.
+    "vegetation_analyzed",
     # User aerosol diagnostics are views of arrays serialized in fields.
     "aerosol2d",
     "_wrf_rthraten_coupled",
-    # Rebuilt from the setup-bound manifest and absolute model clock.
+    # Rebuilt from the setup-bound manifest and absolute model clock; the
+    # records its fields hold travel in the header (surface_analysis_held).
     # Bulk SST and ice arrays themselves use the serialized fields map.
     "surface_analysis",
     # gpuwm.ocean.seaice.step's XICE as ice_step finds it, overwritten at the
@@ -1581,6 +1618,9 @@ DRIVER_REBUILT_ATTRS = frozenset({
     # cloud_shadow_3d = 1 (gpuwm.core.cloud_shadow3d): latitude, longitude and
     # the start time, nothing a step writes; the fluxes it moves are fields.
     "cloud_shadow3d",
+    # Where a window's columns lie in the domain (tilestream.sfire.configure_tile): said anew whenever a buffer takes a
+    # window, and None for a whole domain.  No step writes it.
+    "window_spec",
     # Rebuilt geometry/kernel; all held undimmed arrays alias fields/*,
     # including the initialized marker used to preserve radiation cadence.
     "eclipse",
@@ -1741,6 +1781,9 @@ DRIVER_REBUILT_ATTRS = frozenset({
     "rainc", "cu_nca", "cu_pratec", "cu_raincv", "cu_expiring",
     "_cu_expiry_pending",
     "_cam_workspace", "shallow_tendencies",
+    # The domain's answer for a cycled start's first step, given to each of its
+    # windows as they are built (mynn_pbl_runtime.bind_cycled_start).
+    "mynn_cycled_start_is_calm",
     # Static GRIMS tables/grid and overwritten NSCV raw call outputs.
     # Evolving rain and cloud-level diagnostics are carried in fields.
     "_deng_tables",  # Immutable source-bound saturation lookup.
@@ -1756,7 +1799,8 @@ DRIVER_REBUILT_ATTRS = frozenset({
     # The one-step flag a mid-run driver rebuild (a spawn or a move) sets so
     # the rebuilt driver calls radiation on its first step
     # (gpuwm.runtime.rebuild_child_driver_from_land_state); the physics step
-    # clears it.  Rebuilt absent: a resumed driver takes the radiation
+    # clears it, and so does a restore (gpuwm.radiation_phase.call_on_the_first_step):
+    # a resumed driver takes the radiation
     # carriers the checkpoint restores, and an unclassified attribute here
     # stopped every checkpoint of a moving-nest run (2.9.4 R5, the storm).
     "force_radiation_next_step",
@@ -1831,7 +1875,10 @@ RADIATION_CALLABLE_ARRAYS = frozenset({
     "_o33d_grid", "_o33d_host", "_o33d_device",
     # Per-call scratch: the reused host buffer the CAM ozone time
     # interpolation fills at every radiation call, rebuilt by the next one.
-    "_ozmixt_buf"})
+    "_ozmixt_buf",
+    # aer_opt = 1: the monthly aerosol climatology and the coordinates it was
+    # made from, rebuilt from the live grid at the first radiation call.
+    "aerodm", "_aer1_latitude", "_aer1_longitude"})
 #: Containers CLASSIFIED as acceptable, deliberately (review F2 â€” no
 #: silent blind spots): the RRTMGP gas/cloud table objects are
 #: rebuild-on-load (module-level ``lru_cache`` loads of packaged
@@ -1945,8 +1992,9 @@ RESIDENT_WRITTEN_MODE = "resident"
 STREAMED_WRITTEN_MODE = "streamed"
 
 
-def written_mode_note(mode: str, cfg, *, store: str | None = None) -> dict:
-    """Which memory road wrote this checkpoint, and at what shape.
+def written_mode_note(mode: str, cfg, *, store: str | None = None,
+                      layout: dict | None = None) -> dict:
+    """Which memory road wrote this checkpoint, at what shape and in what layout.
 
     RESTART IDENTITY VERSUS RESTART PROVENANCE.  The combination restart
     x memory mode is free by construction: streaming contributes nothing
@@ -1973,19 +2021,17 @@ def written_mode_note(mode: str, cfg, *, store: str | None = None) -> dict:
     ``None`` where it is not.  The shape is the domain's, taken from
     ``cfg`` so every writer spells it the same way.
 
-    WHO STAMPS IT TODAY.  The resident writer (:func:`_write_restart`)
-    does, and it is the only writer in this package.  The streamed
-    writer builds its own header in
-    ``tilestream.restart_stream.write_streamed_restart`` and does not
-    call this yet, so a streamed archive carries no stamp and
-    :func:`header_written_mode` answers ``None`` for it.  That asymmetry
-    is safe by construction: both readers check for MISSING required
-    keys and neither rejects an extra one (:func:`_validate_restart` and
-    ``tilestream.restart_stream.validate_streamed_restart``), so it
-    costs a disclosure, never a resume.  ``streamed`` is defined here
-    rather than left for later so that the streamed writer, when it is
-    reached, stamps the same key with the same words through this one
-    function instead of inventing a second spelling.
+    ``layout`` is how the domain was cut (``StreamingDecision.layout``):
+    ``parts`` (tiles or slabs), their ``count``, the size of one and the
+    number of ``cards``.  A file without it was written whole, on one card,
+    or does not say.  A run that goes on in another layout says so in one
+    line (:func:`gpuwm.io.restart_continuation.other_layout`).
+
+    Every writer stamps it: the resident one (:func:`_write_restart`), which
+    also writes a domain whose tiles live on the card, and the two that write
+    a store (``tilestream.restart_stream`` and ``tilestream.checkpoint``).
+    Up to 3.1.3 the latter two did not, so a file of those releases that
+    carries no stamp may have been written in tiles.
     """
     if mode not in (RESIDENT_WRITTEN_MODE, STREAMED_WRITTEN_MODE):
         raise ValueError(
@@ -1994,7 +2040,21 @@ def written_mode_note(mode: str, cfg, *, store: str | None = None) -> dict:
     note = {"mode": mode, "shape": [int(cfg.ny), int(cfg.nx)]}
     if store is not None:
         note["store"] = str(store)
-    return note
+    return {**note, **(layout or {})}
+
+
+def layout_of(domain) -> dict:
+    """``mode``, ``store`` and ``layout`` of a live domain, for :func:`written_mode_note`.
+
+    ``domain`` is its state or what steps it.  Whole is what a domain is
+    that nothing cuts.
+    """
+    stepper = getattr(domain, "_streamed_domain", None) or domain
+    decision = getattr(stepper, "decision", None)
+    cut = getattr(decision, "layout", lambda: None)()
+    if cut is None:
+        return {"mode": RESIDENT_WRITTEN_MODE}
+    return {"mode": STREAMED_WRITTEN_MODE, "store": decision.store, "layout": cut}
 
 
 def header_written_mode(header) -> str | None:
@@ -2002,7 +2062,7 @@ def header_written_mode(header) -> str | None:
 
     ``None`` is a fact about the FILE and never a reason to refuse: a
     checkpoint written before the stamp existed reports it, so does one
-    written by the streamed writer, which does not stamp yet (see
+    that a release up to 3.1.3 wrote in tiles (see
     :func:`written_mode_note`), and every one of them still resumes.  So
     ``None`` may be read as "this file does not say", never as "this
     file was written resident".
@@ -2619,6 +2679,12 @@ def setup_core_fingerprint(state) -> str:
         state, error_type=RestartManifestError)
 
 
+def setup_core_fingerprint_matches(state, stored) -> bool:
+    """Is a checkpoint's setup without the boundary inventory the live state's?"""
+    return _shared_setup_core_fingerprint_matches(
+        state, stored, error_type=RestartManifestError)
+
+
 def lateral_boundary_prefix_identity(state, *,
                                      rebuilt_end_frames: bool = False):
     """Compact byte identity for the root forcing interval inventory."""
@@ -2668,10 +2734,10 @@ def _json_value(value, label: str):
 def _array_setup_identity(value) -> dict:
     """Shape/type/content identity for a resolved setup array."""
     host = np.ascontiguousarray(_host(value))
-    digest = hashlib.sha256()
+    digest = npfiles.Sha256()
     digest.update(str(tuple(host.shape)).encode("ascii"))
     digest.update(str(host.dtype).encode("ascii"))
-    digest.update(host.tobytes(order="C"))
+    digest.update(host)
     return {
         "shape": list(host.shape),
         "dtype": str(host.dtype),
@@ -2842,9 +2908,9 @@ def _recorded_asset_identity(role: str, relative: Path, size: int,
 
 
 def _shinhong_algorithm(cfg) -> str:
-    """The WRF 4.8.0 Shin-Hong restart identity, with its option word."""
+    """The WRF 4.8 Shin-Hong restart identity, with its option word."""
     from gpuwm.core.shinhong_generations import SHINHONG_SOURCES
-    base = SHINHONG_SOURCES["wrf_480"]["restart_algorithm_identity"]
+    base = SHINHONG_SOURCES[cfg.shinhong_version]["restart_algorithm_identity"]
     opts = "".join(flag for flag, on in (
         ("n", cfg.shinhong_nonlocal_flux), ("s", cfg.shinhong_scu_mixing),
         ("d", cfg.shinhong_ke_dissipation)) if on)
@@ -3232,6 +3298,12 @@ _DIGEST_DROPPED_DIAGNOSTIC_FIELDS = frozenset(
      # holding it at its default would put a 0 into the digest exactly when
      # it was switched on.  Dropped, both values digest as no switch.
      "uh_layers",
+     # The Fast SBM radar rows (gpuwm/core/fast_sbm_radar.py), by the same rule.
+     "sbm_diagnostics",
+     # Which rain totals a nest starts new ground with.  Its default changed
+     # after 3.1.3, and a nest's run of either default resumes on its own rule
+     # (restart_continuation.keep_settings).
+     "nest_accumulation_archive",
      "enable_severe_diagnostics", "severe_diagnostics_start_minutes"})
 
 
@@ -3413,7 +3485,8 @@ def _drop_default_off_run_keys(values: dict) -> None:
         values.pop('cam_abs_freq_s',None)
     if values.get("nssl_cccn", 0.5e9) == 0.5e9 or values.get("mp_physics") != 18:
         values.pop("nssl_cccn", None)
-    for name, default in (("nssl_alphah", 0.0), ("nssl_alphahl", 1.0), ("nssl_icdx", 6), ("nssl_icdxhl", 6)):
+    for name, default in (("nssl_alphah", 0.0), ("nssl_alphahl", 1.0), ("nssl_icdx", 6), ("nssl_icdxhl", 6),
+                          ("nssl_snow_number", "wrf_461")):
         if values.get(name, default) == default or values.get("mp_physics") != 18:
             values.pop(name, None)
     _drop_inert_fire_block(values)
@@ -3715,6 +3788,10 @@ def configuration_echo(cfg) -> dict:
     writer echoed nine default keys the resident writer drops, and two
     checkpoints of one state compared unequal with identical arrays).
     """
+    # The clock the run was asked for, on a leg that takes shorter steps past
+    # an unstable place (gpuwm.stability_retry); cfg itself otherwise.
+    from gpuwm.stability_retry import declared_run
+    cfg = declared_run(cfg)
     values = dataclasses.asdict(cfg)
     _drop_default_off_run_keys(values)
     from gpuwm.core.rrtmg_smoke_identity import bind_smoke_source_identity
@@ -4209,7 +4286,7 @@ def physics_algorithm_identities(cfg) -> dict:
         "pbl": (ysu_algorithm_identity(cfg.ysu_version, strict=ENABLED)
                 if cfg.bl_pbl_physics == 1 else _shinhong_algorithm(cfg)
                 if cfg.bl_pbl_physics == 11
-                and getattr(cfg, "shinhong_version", "wrf_461") == "wrf_480"
+                and getattr(cfg, "shinhong_version", "wrf_461") != "wrf_461"
                 else _scheme_algorithm(
                     PBL_ALGORITHM_IDENTITIES, cfg.bl_pbl_physics, "PBL")),
         "radiation": (lw_algorithm if lw_algorithm == sw_algorithm else
@@ -4285,6 +4362,9 @@ def physics_setup_identity(state, cfg) -> dict:
     parameters, selected Morrison constants, resolved driver cadence, and
     the byte digests of every packaged table active on this trajectory.
     """
+    # The run's own clock on a leg of shorter steps (gpuwm.stability_retry).
+    from gpuwm.stability_retry import declared_cadence, declared_run
+    cfg = declared_run(cfg)
     driver = getattr(state, "physics", None)
     algorithms = physics_algorithm_identities(cfg)
     microphysics = {"scheme_id": int(cfg.mp_physics)}
@@ -4425,7 +4505,7 @@ def physics_setup_identity(state, cfg) -> dict:
             if adaptive and name in derived:
                 continue
             cadence[name] = _json_value(
-                getattr(driver, name), f"PhysicsDriver.{name}")
+                declared_cadence(cfg, name, getattr(driver, name)), f"PhysicsDriver.{name}")
         driver_identity["cadence"] = cadence
         if cfg.sf_surf_irr_scheme:
             driver_identity['irrigation'] = {
@@ -4962,6 +5042,7 @@ def _driver_manifest(driver, *, streaming=False, state_shape=None) -> dict[str, 
     manifest.update(pbl_raw_manifest(driver))
     manifest.update(pbl_diagnostic_manifest(driver))
     manifest.update(_tracer_pbl_manifest(driver))
+    manifest.update(_cumulus_number_manifest(driver))
     manifest.update(_fire_manifest(driver))
     manifest.update(_hydro_manifest(driver))
     manifest.update(_ocean_manifest(driver))
@@ -5069,6 +5150,53 @@ def _tracer_pbl_manifest(driver):
         raise RestartManifestError(f"tracer PBL rate bank is missing {sorted(missing)}")
     return {f"driver/pbl_tendencies/extra_scalars/{name}": extra[name]
             for name in names}
+
+
+_CUMULUS_NUMBER_PREFIX = "driver/cumulus_tendencies/extra_scalars/"
+
+
+def _cumulus_number_manifest(driver):
+    """CAM deep convection's held droplet and ice number rates, coupled.
+
+    They act on every step until the next cumulus call, like the named rates
+    they are held beside.
+    """
+    from gpuwm.core.cam5_coupling import held_number_rates
+    names = [name for name, _rate in
+             held_number_rates(getattr(driver, "refl_config", None))]
+    if not names:
+        return {}
+    extra = getattr(driver.cumulus_tendencies, "extra_scalars", None) or {}
+    missing = set(names) - set(extra)
+    if missing:
+        raise RestartManifestError(f"held cumulus number rates are missing {sorted(missing)}")
+    return {_CUMULUS_NUMBER_PREFIX + name: extra[name] for name in names}
+
+
+def older_cumulus_numbers(stored, state, cfg) -> dict[str, np.ndarray]:
+    """The held number rates of a checkpoint written before it carried them.
+
+    Its CAM fields hold the rates themselves; they couple with its column
+    mass here as gpuwm.core.cam5_runtime.couple_numbers couples them.
+    ``state`` lends the mass coordinate.  The resident and the streamed
+    reader both add these members before they compare inventories.
+    """
+    from gpuwm.core.cam5_coupling import held_number_rates
+    rates = held_number_rates(cfg)
+    if (not rates or "state/mup" not in stored
+            or any(key.startswith(_CUMULUS_NUMBER_PREFIX) for key in stored)
+            or any(f"fields/cam_held_{rate}" not in stored for _name, rate in rates)):
+        return {}
+    members = {}
+    c1h, c2h, mub = (_host(getattr(state, name)) for name in ("c1h", "c2h", "mub2d"))
+    mass = c1h[:, None, None] * (mub + stored["state/mup"])[None] + c2h[:, None, None]
+    for name, rate in rates:
+        value = mass * stored[f"fields/cam_held_{rate}"]
+        if cfg.specified or cfg.nested:
+            value[:, [0, -1], :] = 0.0
+            value[:, :, [0, -1]] = 0.0
+        members[_CUMULUS_NUMBER_PREFIX + name] = value.astype(np.float32, copy=False)
+    return members
 
 
 def _hydro_manifest(driver):
@@ -5183,6 +5311,17 @@ def _validate_fire_payload(stored, header, driver):
             raise RestartMismatchError("restart SFIRE continuation metadata is malformed") from exc
 
 
+def restart_only_members(driver) -> dict[str, np.ndarray]:
+    """What ``driver`` holds of :data:`RESTART_ONLY_DRIVER_SLOTS`, on the host: ``{key: array}``.
+
+    A checkpoint has these and no window carries them, so a domain that is cut into tiles or slabs takes them from
+    here.  The list decides, not this function: a field added to it is handed over as well.
+    """
+    if driver is None:
+        return {}
+    return {key: _host(value) for key, value in _driver_manifest(driver).items() if key in RESTART_ONLY_DRIVER_SLOTS}
+
+
 def radiation_o33d_carrier(driver):
     """The array a manifest records as ``radiation/o33d_grid``, without a copy.
 
@@ -5280,9 +5419,13 @@ def prepare_restart(path, state, cfg, *, run_trackers=None,
     ``staging`` (a :class:`gpuwm.io.checkpoint_staging.StagedSnapshot`)
     takes the device arrays' host copies asynchronously, into pinned
     memory, on the model's stream; the returned callable waits for those
-    copies before it writes a byte.  Without it every array is copied
-    synchronously here, as before.
+    copies before it writes a byte.  The setup fingerprint is then hashed
+    there too, from the setup's own staged copies.  Without it every array
+    is copied, and the setup hashed, synchronously here, as before.
     """
+    later = None if staging is None else []
+    if staging is not None and getattr(staging, "folder", None) is None:
+        staging.folder = Path(path).parent
     with perf_timing.stage("io.restart.prepare_restart"):
         path, payload = _restart_payload(
             path, state, cfg, run_trackers=run_trackers,
@@ -5290,7 +5433,8 @@ def prepare_restart(path, state, cfg, *, run_trackers=None,
             extra_scratch_slots=extra_scratch_slots,
             sealed_forcing_extension=sealed_forcing_extension,
             preserved_forcing_prefix=preserved_forcing_prefix,
-            owned=True, staging=staging, reproducible=reproducible)
+            owned=True, staging=staging, reproducible=reproducible,
+            later=later)
     if staging is None:
         return lambda: _publish_restart_payload(path, payload)
     held = [payload]
@@ -5298,17 +5442,33 @@ def prepare_restart(path, state, cfg, *, run_trackers=None,
     def publish():
         try:
             staging.wait()
+            for settle in later:
+                held[0][_HEADER_KEY] = settle(held[0][_HEADER_KEY])
             return _publish_restart_payload(path, held[0])
         finally:
             # The pinned slab goes back to the pool for the next checkpoint.
             held.clear()
+            later.clear()
             staging.release()
 
     def release():
         held.clear()
+        later.clear()
         staging.release()
 
+    def keep():
+        """``(arrays, keys copied from the card)`` for a reader beside the writer.
+
+        Each array owns its memory, so they outlast the publication as long
+        as they are held. Every copy into them is complete on return.
+        """
+        staging.wait()
+        while later:        # the header names the setup only when that is hashed
+            held[0][_HEADER_KEY] = later.pop(0)(held[0][_HEADER_KEY])
+        return held[0], staging.staged_keys
+
     publish.release = release
+    publish.keep = keep
     return publish
 
 
@@ -5344,12 +5504,54 @@ def restart_header_array(header, *, reproducible=False):
                          .encode("utf-8"), dtype=np.uint8)
 
 
+#: Staged keys of the setup's own copies.  They sort after every manifest key
+#: and never reach the archive.
+_SETUP_STAGE = "~setup/"
+
+
+def _hashes_setup_later(state) -> bool:
+    """Whether the writer thread may read this domain's boundary series.
+
+    A plain tuple holds immutable tables and a prepared tree's streamed
+    series serves any thread.  A series made from a parent strip, or by an
+    offline child, names itself from its records or its own cache, builds
+    its tables on the thread that steps, and is hashed there as before.
+    """
+    from gpuwm.ingest.boundary_stream import StreamedIntervals
+
+    boundaries = getattr(state, "lateral_boundaries", None)
+    intervals = getattr(boundaries, "intervals", ())
+    # An ensemble member's own series (gpuwm.da.perturb.MemberIntervals)
+    # says it of the series it perturbs.
+    return (isinstance(intervals, (tuple, list, StreamedIntervals))
+            or bool(getattr(intervals, "any_thread", False)))
+
+
+def _settled_header(raw: np.ndarray, values: dict, *, reproducible: bool):
+    """``raw`` with each deferred member's stand-in replaced by its value."""
+    text = raw.tobytes().decode("utf-8")
+    for name, value in values.items():
+        stand_in = json.dumps(_later(name))
+        if text.count(stand_in) != 1:
+            raise RestartManifestError(
+                f"restart header holds {text.count(stand_in)} places for "
+                f"{name}, not one")
+        text = text.replace(stand_in, json.dumps(
+            value, allow_nan=False, sort_keys=reproducible))
+    return np.frombuffer(text.encode("utf-8"), dtype=np.uint8)
+
+
+def _later(name: str) -> str:
+    return f"~written beside the steps~{name}"
+
+
 def _restart_payload(path, state, cfg, *, run_trackers=None,
                      tree_header: dict | None = None,
                      extra_scratch_slots=(),
                      sealed_forcing_extension: bool = False,
                      preserved_forcing_prefix: bool = False,
-                     owned: bool = False, staging=None, reproducible: bool = False):
+                     owned: bool = False, staging=None, reproducible: bool = False,
+                     later: list | None = None):
     trajectory = getattr(state, "_trajectory", None)
     trajectory_payload = None if trajectory is None else trajectory.checkpoint_metadata()
     trajectory_header = None if trajectory_payload is None else trajectory_payload[0]
@@ -5365,12 +5567,22 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     # contract, and bound to the head it streams from.
     stream = None if sealed_forcing_extension else _pre_seal_intervals(state)
     view = state
+    # ``later`` receives the work the caller runs on the writer thread, once
+    # the staged copies have landed: every hash over the setup and the
+    # boundary tables.  Those are a few hundred MB for a day of boundaries
+    # and stood between two steps at every checkpoint.
+    hash_later = (later is not None and not sealed_forcing_extension
+                  and _hashes_setup_later(state))
+    ready = None
     if stream is not None:
         preserved_forcing_prefix = True
-        view = _ReadyPrefixState(state, stream)
-    if preserved_forcing_prefix:
-        if sealed_forcing_extension:
-            raise ValueError('A checkpoint cannot declare two forcing continuation modes')
+        if hash_later:
+            ready = int(stream.ready_prefix())
+        else:
+            view = _ReadyPrefixState(state, stream)
+    if preserved_forcing_prefix and sealed_forcing_extension:
+        raise ValueError('A checkpoint cannot declare two forcing continuation modes')
+    if preserved_forcing_prefix and not hash_later:
         _require_preservable_forcing_prefix(view, cfg, path=path,
             elapsed=_admissible_elapsed_seconds(state.elapsed_seconds, 'preserved restart write'))
     _validate_nssl2_live_restart_state(state, cfg)
@@ -5385,6 +5597,7 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     if trajectory_payload is not None:
         manifest['trajectory/output_prefix'] = trajectory_payload[1]
     manifest.update(state_manifest(state))
+    manifest.update(nest_ground.members(state, tree_header))
     manifest.update(_scratch_manifest(state))
     _require_severe_planes(manifest, cfg, getattr(cfg, "enable_severe_diagnostics", False))
     manifest.update(held_output_scratch_manifest(state))
@@ -5414,6 +5627,10 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
             "carriers": driver.carriers.state(),
             "surface_radiation_policy": driver.carriers.policy,
         }
+        sea = getattr(driver, "surface_analysis", None)
+        if sea is not None and sea.held_records():
+            # sst_update = 1: the records of sea temperature and ice the fields hold.
+            driver_header["surface_analysis_held"] = sea.held_records()
         if getattr(driver, "_wrf_rthraten", None) is not None:
             driver_header["wrf_rthraten_coupled"] = bool(driver._wrf_rthraten_coupled)
         driver_header.update(_fire_header(driver))
@@ -5440,7 +5657,10 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     if staging is not None:
         # Same keys, same order, same host arrays; the device ones are
         # copied asynchronously into pinned memory (checkpoint_staging).
-        staged = staging.stage(manifest, _owned_host)
+        setup_arrays = ({_SETUP_STAGE + name: value for name, value
+                         in setup_snapshot_arrays(state).items()}
+                        if hash_later else {})
+        staged = staging.stage({**manifest, **setup_arrays}, _owned_host)
     for key in sorted(manifest):
         host = staged[key] if staging is not None else to_host(manifest[key])
         arrays[key] = host
@@ -5457,16 +5677,15 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
         # that is speaking rather than a hand-maintained constant.
         "producer": producer_identity(),
         # Provenance, excluded from every identity by construction; see
-        # written_mode_note.  The resident writer materialises a full host
-        # copy of the domain, which is what "resident" names here.  The
-        # streamed writer lives in another package and does not stamp
-        # yet, so a header with no key says "this file does not say".
-        WRITTEN_MODE_HEADER_KEY: written_mode_note(
-            RESIDENT_WRITTEN_MODE, cfg),
+        # written_mode_note.  This writer also writes a domain whose tiles
+        # live on the card, so the domain says how it was computed.
+        WRITTEN_MODE_HEADER_KEY: written_mode_note(cfg=cfg, **layout_of(state)),
         "elapsed_seconds": _admissible_elapsed_seconds(
             state.elapsed_seconds, "restart write"),
         "config": config_echo,
-        "setup_fingerprint": setup_fingerprint(view),
+        **restart_continuation.header_defaults(cfg, config_echo),
+        "setup_fingerprint": (_later("setup_fingerprint") if hash_later
+                              else setup_fingerprint(view)),
         "physics_setup": physics_setup,
         "physics_setup_fingerprint": physics_setup_sha256,
         "driver": driver_header,
@@ -5486,35 +5705,42 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     if getattr(state, "_setup_feedback_base", None) is not None:
         header["strict_feedback_base"] = {
             "schema": 1, "children": dict(state._feedback_base_children)}
-    from gpuwm.core.nest_rain_relocation import HEADER_KEY as _RAIN_MOVES, header_rows as _rain_move_rows
-    rain_moves = _rain_move_rows(state)
-    if rain_moves:
-        header[_RAIN_MOVES] = rain_moves
+    header.update(checkpoint_records.written(state))
     if getattr(state, "_setup_feedback_geography", None) is not None:
         header["surface_feedback_geography"] = {
             "schema": 1, "names": sorted(state._setup_feedback_geography),
             "has_msf": bool(state.has_msf), "rotational": bool(state.rotational)}
     from gpuwm.core.hail import generation as _hail_generation
-    if getattr(state, "_native_wrf_moisture", False):
-        header["native_wrf_moisture"] = True
     if trajectory_header is not None:
         header["trajectory"] = trajectory_header
     if cfg.tslist and cfg.max_ts_locs:
         from gpuwm.core.tslist import checkpoint as tslist_checkpoint
         header["tslist"] = tslist_checkpoint(state)
     header[HAILCAST_VERSION_HEADER_KEY] = _hail_generation(state, cfg)
+    from gpuwm.core.uh_diag import maxima_header, maxima_since
+    header.update(maxima_header(cfg, maxima_since(state)))
     if stochastic_header is not None:
         header["ensemble_stochastic"] = stochastic_header
     if sealed_forcing_extension or preserved_forcing_prefix:
         header.update({
             "forcing_extension_mode": (PRESERVED_FORCING_PREFIX_MODE if preserved_forcing_prefix
                                        else SEALED_FORCING_EXTENSION_MODE),
-            "setup_core_fingerprint": setup_core_fingerprint(view),
-            "lateral_boundary_prefix": lateral_boundary_prefix_identity(view),
+            "setup_core_fingerprint": (
+                _later("setup_core_fingerprint") if hash_later
+                else setup_core_fingerprint(view)),
+            "lateral_boundary_prefix": (
+                _later("lateral_boundary_prefix") if hash_later
+                else lateral_boundary_prefix_identity(view)),
         })
     if stream is not None:
         header[BOUNDARY_STREAM_HEADER_KEY] = {
             "head_sha256": str(stream.head_sha256)}
+    each_interval = (stream is None and not (sealed_forcing_extension or preserved_forcing_prefix)
+                     and restart_continuation.holds_its_intervals(view))
+    if each_interval:
+        header[restart_continuation.INTERVALS_KEY] = (
+            _later(restart_continuation.INTERVALS_KEY) if hash_later
+            else restart_continuation.boundary_intervals(view))
     lbc_clock_identity = root_external_lbc_clock_identity(state, cfg)
     if lbc_clock_identity is not None:
         header["root_external_lbc_clock"] = lbc_clock_identity
@@ -5532,6 +5758,27 @@ def _restart_payload(path, state, cfg, *, run_trackers=None,
     # check has already passed.
     payload = {_HEADER_KEY: restart_header_array(header, reproducible=reproducible)}
     payload.update(arrays)
+    if hash_later:
+        setup = SetupSnapshot(state, {
+            key[len(_SETUP_STAGE):]: staged[key] for key in setup_arrays})
+        elapsed = header["elapsed_seconds"]
+
+        def settle(raw):
+            at_snapshot = (setup if stream is None else
+                           _ReadyPrefixState(setup, stream, count=ready))
+            values = {"setup_fingerprint": setup_fingerprint(at_snapshot)}
+            if each_interval:
+                values[restart_continuation.INTERVALS_KEY] = \
+                    restart_continuation.boundary_intervals(at_snapshot)
+            if preserved_forcing_prefix:
+                _require_preservable_forcing_prefix(
+                    at_snapshot, cfg, path=path, elapsed=elapsed)
+                values["setup_core_fingerprint"] = setup_core_fingerprint(at_snapshot)
+                values["lateral_boundary_prefix"] = \
+                    lateral_boundary_prefix_identity(at_snapshot)
+            return _settled_header(raw, values, reproducible=reproducible)
+
+        later.append(settle)
     return path, payload
 
 
@@ -5698,6 +5945,14 @@ _RESTART_ABSENT_RUN_DEFAULTS = {
     # the key ran the WRF 4.7.1 transcription.
     'ntu_version': 'wrf_471',
     'udm_version': 'wrf_471',
+    # WDM7 is the same code from WRF 4.6.1 to 4.8.0.
+    'wdm7_version': 'wrf_480',
+    # So is what gpuwm.core.wrf_later composes.
+    'fogdes_version': 'wrf_480',
+    'km5_version': 'wrf_480',
+    'diff_opt1_version': 'wrf_480',
+    'mu_relax_version': 'wrf_480',
+    'nssl_snow_number': 'wrf_461',
     'urban_table_dir': '',
     'use_rap_aero_icbc': False,
     'ruc_snow': 'wrf_461',
@@ -5734,6 +5989,11 @@ _RESTART_ABSENT_RUN_DEFAULTS = {
 }
 
 
+def run_default_before_the_key(key: str, otherwise=None):
+    """What a run ran whose record has no ``key``: the form before the key existed."""
+    return "wrf_461" if key == "shinhong_version" else _RESTART_ABSENT_RUN_DEFAULTS.get(key, otherwise)
+
+
 def resume_hailcast_version(header: Mapping, cfg, path) -> str:
     """The HAILCAST generation a resumed run keeps: its checkpoint's.
 
@@ -5766,6 +6026,22 @@ def resume_hailcast_version(header: Mapping, cfg, path) -> str:
         "is a diagnostic: the forecast state is unchanged.  Start a new "
         f"forecast to use {live!r}.")
     return stored
+
+
+def _note_another_rain_rule(node, header: Mapping) -> None:
+    """Say that a resumed nest takes other rain totals on new ground than the run it goes on from.
+
+    Only where its configuration asks for it: what the configuration does not name was taken from the checkpoint
+    (:func:`gpuwm.io.restart_continuation.keep_settings`).
+    """
+    run, before = node.cfg.run, bool((header.get("config") or {}).get("nest_accumulation_archive", False))
+    if not getattr(run, "nested", False) or before == bool(run.nest_accumulation_archive):
+        return
+    rule = {True: "only the rain it made itself, zero on ground it had not been on",
+            False: "the parent's rain totals on ground it newly covers"}
+    restart_continuation.note(header, (
+        f"the rain totals of d{int(node.cfg.grid_id):02d}: {rule[not before]} (nest_accumulation_archive = "
+        f"{str(not before).lower()}), before it {rule[before]}"))
 
 
 def _correct_mode_strict() -> bool:
@@ -5805,7 +6081,10 @@ def _in_one_spelling(cfg):
     return dataclasses.replace(cfg, **moved) if moved else cfg
 
 
-def _require_config_match(stored_config: dict, cfg, path) -> None:
+def _require_config_match(stored_config: dict, cfg, path, *, header=None) -> None:
+    """Compare every setting by name; ``header`` lets a default another release moved pass."""
+    from gpuwm.stability_retry import declared_run
+    cfg = declared_run(cfg)
     CHEM_RUN_FIELDS = _chem_run_fields()
     stored_config = _mosaic_checkpoint_config(stored_config)
     live_config = _mosaic_checkpoint_config(dataclasses.asdict(cfg))
@@ -5880,6 +6159,7 @@ def _require_config_match(stored_config: dict, cfg, path) -> None:
             values.pop("_legacy_h_sca", None)
     absent = object()
     differences = []
+    differing: dict[str, object] = {}
     policy_changes: list[str] = []
     # A fixed step may change at a restart: the schedules this engine counts
     # in steps are counted from model time, so they keep their instants.
@@ -6222,7 +6502,9 @@ def _require_config_match(stored_config: dict, cfg, path) -> None:
             continue
         if key == "lagday" and not stored_config.get("tmn_update", 0) and not live_config.get("tmn_update", 0):
             continue
-        if stored is not live and stored != live:
+        if (stored is not live and stored != live
+                and not restart_continuation.only_a_default_moved(header, key, stored, live, absent)
+                and not restart_continuation.settled_as_wrf(header, key, stored, live, absent, live_config)):
             # Name an ABSENT side rather than repr()-ing the sentinel.
             # The concrete breakage this replaces: `absent` is a bare
             # object(), so a key on only one side rendered as
@@ -6235,6 +6517,8 @@ def _require_config_match(stored_config: dict, cfg, path) -> None:
             # unreadable.  Every RunConfig field added after a checkpoint
             # was written inherits this line, so it is fixed for all of
             # them, not for P3.
+            if stored is not absent or key in ECHO_ABSENT_RUN_VALUES:
+                differing[key] = ECHO_ABSENT_RUN_VALUES[key] if stored is absent else stored
             if stored is absent:
                 differences.append(
                     f"{key}: absent from the restart file, run={live!r} "
@@ -6322,10 +6606,20 @@ def _require_config_match(stored_config: dict, cfg, path) -> None:
             message += "\n" + TERRAIN_CLOCK_PINNED_RESTART_NOTICE
         # The same accuracy for the 2.9.0 correct-mode default: an absent
         # key is the exact arithmetic every earlier checkpoint ran.
-        if _correct_mode_run_flip(stored_config, live_config):
+        if (_correct_mode_run_flip(stored_config, live_config)
+                and not any(item.partition(":")[0] in _SCHEME_SELECTORS for item in differences)):
             message += "\n" + CORRECT_MODE_RESTART_BREAK_NOTICE
-        raise RestartMismatchError(message)
+        refusal = RestartMismatchError(message)
+        refusal.settings_changed = True
+        refusal.differing = differing
+        raise refusal
 
+
+#: Options whose change picks another scheme.  The notes on moved defaults do
+#: not belong beside one: its own settings differ because the scheme does.
+_SCHEME_SELECTORS = frozenset({
+    "mp_physics", "bl_pbl_physics", "sf_sfclay_physics", "sf_surface_physics",
+    "cu_physics", "shcu_physics"})
 
 #: The configuration selector each ``algorithms`` component is chosen by,
 #: so a refusal names the setting the user wrote beside the identity that
@@ -6366,10 +6660,11 @@ _ALGORITHM_SELECTORS = {
 #: was rebuilt under ysu_version = "wrf_480" and refused as "ysu-v2 ->
 #: ysu-wrf-v4.8.0 ... no configuration change resumes it", when
 #: ysu_version = "wrf_461" resumes it; the same for the solar generation.
-#: Legacy nested checkpoints have no precipitation archive. Reconstructing
-#: their physics fingerprint with today's True default would refuse even the
-#: explicitly selected False compatibility policy that passed the config gate.
+#: A nested header without the rain rule's key says the parent's totals on
+#: new ground, whatever this build's default is
+#: (:func:`gpuwm.io.restart_continuation.keep_settings`).
 ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
+                          "ruc_hail_melt": False,
                           "terrain_clock": "measured",
                           "solar_generation": "wrf_461",
                           "ysu_version": "wrf_461",
@@ -6399,6 +6694,12 @@ ECHO_ABSENT_RUN_VALUES = {"nest_accumulation_archive": False,
                           "urban_water_balance": "wrf_471",
                           "ntu_version": "wrf_471",
                           "udm_version": "wrf_471",
+                          "wdm7_version": "wrf_480",
+                          "fogdes_version": "wrf_480",
+                          "km5_version": "wrf_480",
+                          "diff_opt1_version": "wrf_480",
+                          "mu_relax_version": "wrf_480",
+                          "nssl_snow_number": "wrf_461",
                           # The correct-mode keys (2.9.0): the default is
                           # on, the echo drops off, so a header without
                           # the key ran the exact arithmetic.
@@ -6526,13 +6827,14 @@ def _require_current_algorithm_identities(header, cfg, path) -> None:
         return
     if dict(stored) == current or dict(stored) == live:
         return
-    moves = _algorithm_moves(stored, current, rebuilt)
     if restart_continuation.other_release(header):
         # Same selectors, another release's code: the forecast goes on and
-        # the restore says which schemes moved.
-        for move in moves:
+        # the restore says which schemes moved.  Against the live run: the
+        # rebuilt one has today's default where the header names nothing.
+        for move in _algorithm_moves(stored, live, cfg):
             restart_continuation.note(header, move)
         return
+    moves = _algorithm_moves(stored, current, rebuilt)
     raise RestartMismatchError(
         f"restart file {path} was integrated by scheme implementations this "
         f"build does not run: {'; '.join(moves)}.  Continuing it here would "
@@ -6669,7 +6971,18 @@ def _require_physics_setup_match(header: dict, state, cfg, path) -> None:
             stored_cmp["configuration_sha256"] = live.get("configuration_sha256")
             stored_cmp["driver"] = _driver_at_the_live_step(
                 stored_cmp.get("driver"), live.get("driver"))
+    if stored.get("configuration_sha256") == live.get("configuration_sha256"):
+        # The writer's own digest is this run's: the same settings.  Rebuilding
+        # them from the header fills the settings no scheme reads with their
+        # oldest values, which hashed to another digest and was refused.
+        stored_cmp = {**stored_cmp, "configuration_sha256": live.get("configuration_sha256")}
     stored_cmp = _with_current_column_solver(stored_cmp)
+    series, bound = stored_cmp.get("surface_analysis"), live.get("surface_analysis")
+    if (isinstance(series, Mapping) and bound and series != bound
+            and {**series, "manifest_sha256": bound["manifest_sha256"]} == bound
+            and state.physics.surface_analysis.continues(series.get("manifest_sha256"))):
+        # The run goes on to a later hour; its series is the same one with more times.
+        stored_cmp = {**stored_cmp, "surface_analysis": bound}
     if stored_cmp != live and stored == live:
         # The live identity equals what the WRITING build stored, every
         # component and the configuration hash under that build's own
@@ -6683,6 +6996,8 @@ def _require_physics_setup_match(header: dict, state, cfg, path) -> None:
         # exactly (370e2dfb... both sides).
         return
 
+    stored_cmp = restart_continuation.without_radiation_layout(stored_cmp)
+    live = restart_continuation.without_radiation_layout(live)
     stored_run = (header.get("config") or {}) if isinstance(header.get("config"), Mapping) else {}
     if (stored_cmp != live and stored_run.get("sf_ocean_physics", 0) in (0, None)
             and getattr(getattr(cfg, "run", cfg), "sf_ocean_physics", 0) not in (0, None)
@@ -6716,9 +7031,16 @@ def _require_physics_setup_match(header: dict, state, cfg, path) -> None:
                 and isinstance(live.get("algorithms"), Mapping)):
             detail = " (" + "; ".join(_algorithm_moves(
                 stored_cmp["algorithms"], live["algorithms"], cfg)) + ")"
-        if ("configuration_sha256" not in moved
-                and restart_continuation.other_release(header)):
-            named = [key.replace("_", " ") for key in moved if key != "algorithms"]
+        if restart_continuation.other_release(header):
+            # Every setting has been compared by name (_require_config_match),
+            # so a digest over all of them says nothing more: what is left of
+            # it is a setting or a default this release added or moved.
+            if "algorithms" in moved and isinstance(stored_cmp.get("algorithms"), Mapping):
+                for move in _algorithm_moves(stored_cmp["algorithms"], live["algorithms"], cfg):
+                    restart_continuation.note(header, move)
+            named = [key.replace("_", " ") + restart_continuation.where_they_differ(
+                         stored_cmp.get(key), live.get(key))
+                     for key in moved if key not in ("algorithms", "configuration_sha256")]
             if named:
                 restart_continuation.note(header, "the setup of " + ", ".join(named))
             return
@@ -6830,7 +7152,24 @@ RESTART_MEMBER_NAMESPACES = (
     # The dedicated stochastic validator checks the exact spectrum inventory,
     # member, recipe and process metadata before this namespace closure.
     "stochastic/", "fire/", "hydro/", "ocean/", "trajectory/", "feedback_base/", "feedback_geography/", "longstep/",
+    nest_ground.MEMBER,
 )
+
+
+def _feedback_child_position(value) -> bool:
+    """Whether one ``strict_feedback_base`` entry is a key ``NestCoupler._feedback_base_key`` writes.
+
+    ``[i, j]``, and for a nest that has nests of its own ``[i, j, {their ids: their keys}]``.
+    """
+    return (isinstance(value, list) and len(value) in (2, 3)
+            and all(type(number) is int and number >= 1 for number in value[:2])
+            and (len(value) == 2 or _feedback_children(value[2])))
+
+
+def _feedback_children(children) -> bool:
+    return (isinstance(children, dict) and bool(children)
+            and all(isinstance(gid, str) and gid.isdecimal() and int(gid) >= 1
+                    and _feedback_child_position(value) for gid, value in children.items()))
 
 
 def _validate_feedback_base(header, stored, state, path):
@@ -6842,11 +7181,8 @@ def _validate_feedback_base(header, stored, state, path):
             or metadata["schema"] != 1 or not isinstance(metadata["children"], dict)
             or not metadata["children"]):
         raise RestartMismatchError(f"restart file {path} has malformed strict feedback base metadata")
-    for gid, position in metadata["children"].items():
-        if (not isinstance(gid, str) or not gid.isdecimal() or int(gid) < 1
-                or not isinstance(position, list) or len(position) != 2
-                or any(type(value) is not int or value < 1 for value in position)):
-            raise RestartMismatchError(f"restart file {path} has malformed strict feedback child position")
+    if not _feedback_children(metadata["children"]):
+        raise RestartMismatchError(f"restart file {path} has malformed strict feedback child position")
     if keys - {f"feedback_base/{name}" for name in FEEDBACK_TERRAIN_ATTRS} != {
             f"feedback_base/{name}" for name in FEEDBACK_BASE_ATTRS}:
         raise RestartMismatchError(f"restart file {path} lacks the complete strict feedback base")
@@ -6916,6 +7252,7 @@ def _validate_member_namespaces(stored, state, driver, path, format_version, *, 
                           for name in TRACER_NAMES)
     if driver is not None:
         allowed_driver.update(_tracer_pbl_manifest(driver))
+        allowed_driver.update(_cumulus_number_manifest(driver))
     if format_version == 2:
         allowed_driver.update(f"driver/microphysics/{name}"
                               for name in MICROPHYSICS_COMPONENTS)
@@ -7056,8 +7393,17 @@ def _validate_nssl2_stored_restart_state(
         expected_scratch.update(_SEVERE_KEYS)
     else:
         expected_scratch.difference_update(_SEVERE_KEYS)
+    # So is the precipitation archive of a nest that has moved: the state it
+    # is restored into has none yet, and the checkpoint brings it along
+    # (:func:`_validated_nest_archive` checks it).  THE BREAKAGE THIS
+    # PREVENTS: a run with a nest that had moved could be carried on under
+    # every microphysics but this one.
+    from gpuwm.core.nest_accumulation import is_archive_slot
+    expected_scratch = {key for key in expected_scratch
+                        if not is_archive_slot(key[len("scratch/"):])}
     optional_scratch = {key for key in stored_scratch
                         if (_is_tracker_window_slot(key[len("scratch/"):])
+                            or is_archive_slot(key[len("scratch/"):])
                             or key == REFL_STORE_KEY
                             # This shared diffusion reference is allocated
                             # lazily by the first diff_opt=1 step. It is
@@ -7222,6 +7568,15 @@ def require_tree_checkpoint_legal(model, *,
     return ticks, tick_den
 
 
+def _case_ground_header(model) -> dict:
+    """The record of the corridors a run from forcing files built (:class:`gpuwm.static.run_corridor.CaseGround`)."""
+    ground = getattr(model, "_case_ground", None)
+    if ground is None or not ground.record:
+        return {}
+    from gpuwm.static.run_corridor import CASE_GROUND_HEADER
+    return {CASE_GROUND_HEADER: ground.record}
+
+
 def _fingerprint_components(model):
     """The named restart-identity components, when the route publishes them."""
 
@@ -7351,14 +7706,32 @@ def _on_live_ticks(header, tick_den: int, gid: int):
     """``header`` with its exact times counted in the live clock's ticks.
 
     A changed step can change the tick (15 s counts in seconds, 7.5 s in
-    halves).  The same header comes back when the ticks already agree or it
-    is an adaptive run's, whose step is stored in its own ticks.
+    halves).  The same header comes back when the ticks already agree.  An
+    adaptive run stores its step in ticks as well: it is counted again with
+    the times when all of them are whole live ticks (a run that went back and
+    on with a shorter step, gpuwm.stability_retry), and otherwise the header
+    stays as written and the comparisons of the restore refuse it.
     """
     den = header.get("tick_den")
     if (isinstance(den, bool) or not isinstance(den, int) or den <= 0
-            or den == tick_den or header.get("adaptive_clock")):
+            or den == tick_den):
         return header
     out = dict(header)
+    clock = header.get("adaptive_clock")
+    if clock:
+        if not isinstance(clock, Mapping):
+            return header
+        stored = {name: header.get(name)
+                  for name in ("elapsed_ticks", "domain_start_ticks")}
+        stored["step_ticks"] = clock.get("step_ticks")
+        for value in stored.values():
+            if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, int)
+                    or value * int(tick_den) % den):
+                return header
+        if stored["step_ticks"] is not None:
+            out["adaptive_clock"] = {
+                **clock, "step_ticks": stored["step_ticks"] * int(tick_den) // den}
     for name in ("elapsed_ticks", "domain_start_ticks"):
         value = header.get(name)
         if isinstance(value, bool) or not isinstance(value, int):
@@ -7753,16 +8126,20 @@ def lifecycle_window_slots(state) -> tuple[str, ...]:
                         if _is_tracker_window_slot(slot)))
 
 
-def _lifecycle_checkpoint_slots(state) -> tuple[str, ...]:
+def _lifecycle_checkpoint_slots(node) -> tuple[str, ...]:
     """Actual held signals and windows selected for a lifecycle checkpoint.
 
     Keep ``lifecycle_window_slots`` restricted to 2-D UH windows: streaming
     uses it to allocate those windows on each tile. Reflectivity is a 3-D
     microphysics-time volume, already allocated by its producer or transport.
     No new plane is fabricated here, and the driver handoff stays consumed.
+    A nest that waits for its start has made no reflectivity: in tiles its
+    slot is there from the start and holds zeros, in a whole run it is not.
     """
-    slots = set(lifecycle_window_slots(state))
-    pool = getattr(state, "_scratch", {})
+    slots = set(lifecycle_window_slots(node.state))
+    if not getattr(node, "_started", True):
+        return tuple(sorted(slots))
+    pool = getattr(node.state, "_scratch", {})
     slots.update(slot for slot in LIFECYCLE_HELD_SCRATCH_SLOTS
                  if pool.get(slot) is not None)
     return tuple(sorted(slots))
@@ -7808,6 +8185,16 @@ def _require_held_lifecycle_reflectivity(model, nodes, headers, validated,
         first_due = (int(spec.first_history_ticks())
                      if hasattr(spec, "first_history_ticks")
                      else int(spec.start_ticks) + int(history_ticks))
+        # Whether a frame had been due is a question to the run that wrote
+        # the file, and a resume may change history_interval_s.  Asked of the
+        # new interval alone, a checkpoint at 30 min of a run with hourly
+        # frames was refused as an old file once the resume asked for one
+        # every 15 min.
+        written = (headers[gid].get("config") or {}).get("output_interval_s")
+        if written:
+            written_ticks = round(float(written) * int(headers[gid]["tick_den"]))
+            if written_ticks != int(history_ticks):
+                first_due = max(first_due, int(spec.start_ticks) + written_ticks)
         if int(headers[gid]["elapsed_ticks"]) < first_due:
             continue
         if (REFL_SCRATCH_SLOT not in stored_slots.get(str(gid), ())
@@ -7938,7 +8325,7 @@ def _publish_streamed_lifecycle_windows(nodes) -> None:
         streamed = getattr(node.state, "_streamed_domain", None)
         if streamed is None:
             continue
-        names = tuple(f"scratch/{slot}" for slot in _lifecycle_checkpoint_slots(node.state))
+        names = tuple(f"scratch/{slot}" for slot in _lifecycle_checkpoint_slots(node))
         present = _streaming.allocated_planes(node.state, names)
         if present:
             streamed.publish(present)
@@ -8008,7 +8395,7 @@ def _nest_lifecycle_header(model, nodes) -> dict | None:
         "window_slots": {
             str(int(node.cfg.grid_id)): list(slots)
             for node in nodes
-            for slots in (_lifecycle_checkpoint_slots(node.state),) if slots},
+            for slots in (_lifecycle_checkpoint_slots(node),) if slots},
     }
 
 
@@ -8243,7 +8630,19 @@ def read_tree_lifecycle_header(path, model=None) -> TreeLifecycleHeader:
     stored_leg = block["leg_seconds"]
     live_leg = None if model is None else getattr(
         model, "_spawn_leg_seconds", None)
-    if stored_leg is not None and live_leg is not None:
+    # A run with a follower and no dormant slot walks no legs.  With no
+    # [relocation] cadence_seconds either, the number is only the root's
+    # history interval, which a resume may change (docs/public/RESTARTS.md);
+    # compared all the same, it refused a storm-following run that change.
+    # A [relocation] cadence keeps the comparison: it moves the instants the
+    # tracker looks at, and nothing else here holds it.
+    history_only = (
+        block["spawn"] is None
+        and not getattr(getattr(getattr(model, "_declared_experiment", None),
+                                "relocation", None), "cadence_seconds", None)
+        and stored_leg == (header.get("config") or {}).get(
+            "output_interval_s"))
+    if stored_leg is not None and live_leg is not None and not history_only:
         stored_leg = float(stored_leg)
         live_leg = float(live_leg)
         if abs(stored_leg - live_leg) > 1.0e-9 * max(1.0, abs(stored_leg)):
@@ -8324,6 +8723,7 @@ class PendingTreeCheckpoint:
         self._root_id = int(root_id)
         self._members = list(members)
         self.deferrable = bool(deferrable)
+        self._published: Path | None = None
         self._released = threading.Event()
         for streamed in lenders:
             streamed.add_store_guard(self._released.wait)
@@ -8336,6 +8736,9 @@ class PendingTreeCheckpoint:
                 paths[gid] = Path(member())
                 published.append(paths[gid])
             if not retire:
+                # The files are whole: the check below reads them, not the store, so the next frame download need not
+                # wait for it (10 to 13 s for the 7 GB set of a 920 x 1000 grid).
+                self.abandon()
                 from gpuwm.supervisor import validate_manifest_checkpoint
                 for path in published:
                     validate_manifest_checkpoint(path)
@@ -8351,7 +8754,7 @@ class PendingTreeCheckpoint:
             # whether or not the write succeeded: a failed checkpoint must
             # not hold the next frame download forever.
             self.abandon()
-        self._model._last_checkpoint = paths[self._root_id]
+        self._model._last_checkpoint = self._published = paths[self._root_id]
         if retire:
             self.retire_superseded()
         return paths[self._root_id]
@@ -8364,7 +8767,7 @@ class PendingTreeCheckpoint:
         background writer must not.
         """
         from gpuwm.resume import retire_superseded_checkpoints
-        return retire_superseded_checkpoints(self.directory)
+        return retire_superseded_checkpoints(self.directory, written=self._published)
 
     def abandon(self) -> None:
         """Release the borrowed store without writing anything."""
@@ -8383,6 +8786,39 @@ def fixed_step_header(step_ticks, tick_den):
     from fractions import Fraction
     dt = Fraction(int(step_ticks), int(tick_den))
     return {"step_num": dt.numerator, "step_den": dt.denominator}
+
+
+def checkpoint_slab(state):
+    """This resident domain's checkpoint slab, being locked beside the steps.
+
+    Sized from the arrays the next checkpoint copies.  One the size misses
+    takes CuPy's pool, so the size decides speed and never content.
+    """
+    from gpuwm.io.checkpoint_staging import SlabReserve, staged_bytes
+
+    if getattr(state, "_streamed_domain", None) is not None:
+        return None
+    try:
+        manifest = {**state_manifest(state), **_scratch_manifest(state),
+                    **held_output_scratch_manifest(state)}
+        driver = getattr(state, "physics", None)
+        if driver is not None:
+            manifest.update(_driver_manifest(driver))
+        arrays = list(manifest.values())
+        if _hashes_setup_later(state):
+            arrays.extend(setup_snapshot_arrays(state).values())
+    except (RestartManifestError, ValueError):
+        return None  # the checkpoint itself refuses, at its own time
+    return SlabReserve.beside_the_steps(staged_bytes(arrays))
+
+
+def reserve_checkpoint_memory(model) -> None:
+    """Start locking every running domain's slab (``reserve_memory`` trait)."""
+    slabs = model.__dict__.setdefault("_checkpoint_slabs", {})
+    for node in model.walk_parent_first():
+        gid = int(node.cfg.grid_id)
+        if gid not in slabs and bool(getattr(node, "_started", True)):
+            slabs[gid] = checkpoint_slab(node.state)
 
 
 def write_tree_restart(directory, model, valid_time: datetime, *,
@@ -8536,7 +8972,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
         _publish_streamed_lifecycle_windows(nodes)
         nest_lifecycle = _nest_lifecycle_header(model, nodes)
         window_slots_by_gid = {
-            int(node.cfg.grid_id): _lifecycle_checkpoint_slots(node.state)
+            int(node.cfg.grid_id): _lifecycle_checkpoint_slots(node)
             for node in nodes}
     if sealed_forcing_extension:
         # A STREAMED domain lives in its store; ``node.state`` is the
@@ -8608,6 +9044,8 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
             step_ticks = node.clock.spec.step_ticks
             # Keep ordinary integral-step checkpoints byte compatible.
             exact = not node.cfg.run.use_adaptive_time_step and (strips or step_ticks % tick_den)
+            # For gpuwm downscale: how far a nest's ground is its parent's.
+            blend_width = int(getattr(getattr(model, "_declared_experiment", None), "blend_width", 5))
             tree_header = {
                 "experiment_fingerprint": model.experiment_fingerprint,
                 # The named components the fingerprint is a digest of,
@@ -8619,6 +9057,9 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 **({} if _fingerprint_components(model) is None else {
                     "experiment_fingerprint_components":
                         _fingerprint_components(model)}),
+                # How the ground of a nest that moves over steep terrain came
+                # about; absent wherever the run built none.
+                **_case_ground_header(model),
                 "checkpoint_set_id": checkpoint_set_id,
                 "grid_id": gid,
                 "parent_id": int(node.cfg.parent_id),
@@ -8627,6 +9068,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 "tick_den": tick_den,
                 **(fixed_step_header(step_ticks, tick_den) if exact else {}),
                 **({"parent_strips": strips} if strips else {}),
+                **({"blend_width": blend_width} if blend_width != 5 else {}),
                 "phase": PERIOD_BEGIN,
                 "domain_start_time": domain_start_time.isoformat(),
                 "domain_start_ticks": int(node.clock.spec.start_ticks),
@@ -8670,6 +9112,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                 # mismatch.  The root has no placement of its own and
                 # writes nulls.
                 "placement": _node_placement(node),
+                **nest_ground.header(node),
                 # The ruled posture, on the member that carries it.  This
                 # block was computed here and then dropped on the floor,
                 # so every checkpoint written after a move claimed
@@ -8714,10 +9157,9 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                         **header_options)
                     members.append(
                         (gid, lambda publish=publish: publish().path))
-                    if lends:
+                    if lends and hasattr(streamed._run, "add_store_guard"):
                         lenders.append(streamed)
-                    else:
-                        deferrable = False
+                    deferrable = deferrable and bool(lends)
                 else:
                     from gpuwm.io.checkpoint_staging import StagedSnapshot
                     members.append((gid, prepare_restart(
@@ -8725,7 +9167,9 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
                         run_trackers=trackers.get(gid), tree_header=tree_header,
                         extra_scratch_slots=window_slots_by_gid.get(gid, ()),
                         sealed_forcing_extension=sealed_forcing_extension,
-                        staging=StagedSnapshot(), **header_options)))
+                        staging=StagedSnapshot(slab=getattr(
+                            model, "_checkpoint_slabs", {}).get(gid)),
+                        **header_options)))
                 continue
             if streamed is not None and not sealed_forcing_extension:
                 # Publish the canonical store, without refreshing a full GPU
@@ -8770,7 +9214,7 @@ def write_tree_restart(directory, model, valid_time: datetime, *,
     # Only after the whole new set is published: the sets it supersedes
     # go when the run's retention says so (gpuwm.resume), never before.
     from gpuwm.resume import retire_superseded_checkpoints
-    retire_superseded_checkpoints(directory)
+    retire_superseded_checkpoints(directory, written=paths[root_id])
     return paths[root_id]
 
 
@@ -8855,6 +9299,7 @@ def restore_tree_restart(path, model, *,
                          ) -> TreeRestartInfo:
     """Validate the complete current-format set, then restore all domains."""
     from gpuwm.core.model import PERIOD_BEGIN, ModelRuntimeStatus
+    from gpuwm.ingest.ice_snow import keep_start_ground
 
     path = Path(path)
     nodes = {int(node.cfg.grid_id): node
@@ -8865,6 +9310,14 @@ def restore_tree_restart(path, model, *,
         root_header = read_restart_header(paths[int(model.root.cfg.grid_id)])
         stored_lifecycle_slots = dict(
             (root_header.get(NEST_LIFECYCLE_HEADER_KEY) or {}).get("window_slots", {}))
+    keep_start_ground(nodes.values())
+    # A birth blends over the experiment's rows, a move over WRF's five.
+    nest_ground.lay(nodes, paths, blend_width=max(
+        5, int(getattr(getattr(model, "_declared_experiment", None), "blend_width", 5))))
+
+    def why_refused(gid, error):
+        nest_ground.say_what_to_do(error, nodes[gid], read_restart_header(paths[gid]))
+
     # Load every payload and hoist restore_restart's config/setup/manifest/
     # inventory/boundary refusal checks across the COMPLETE member set before
     # touching any live domain.  The validated objects retain the exact host
@@ -8887,18 +9340,32 @@ def restore_tree_restart(path, model, *,
             if streamed is not None:
                 options = ({"extra_scratch_slots": tuple(stored_lifecycle_slots.get(str(gid), ()))}
                            if _declares_nest_lifecycle(model) else {})
-                validated[gid] = streamed.validate_restart(
-                    paths[gid], node.cfg.run, **options)
+                if node.children:
+                    streamed.hold_theta_for_nests(node.cfg.run)
+                try:
+                    validated[gid] = streamed.validate_restart(
+                        paths[gid], node.cfg.run, **options)
+                except RuntimeError as error:       # tilestream.restart_stream.RestartRefused
+                    why_refused(gid, error)
+                    raise
             else:
-                validated[gid] = _validate_restart(paths[gid], node.state, node.cfg.run)
+                try:
+                    validated[gid] = _validate_restart(paths[gid], node.state, node.cfg.run)
+                except RestartMismatchError as error:
+                    why_refused(gid, error)
+                    raise
     headers = {gid: _on_live_ticks(member.header, model.schedule.clock.tick_den, gid)
                for gid, member in validated.items()}
     # All geometry refusals precede the first mutation of any domain.
     for gid, header in headers.items():
         for child_id, position in (header.get("strict_feedback_base") or {}).get("children", {}).items():
             child = nodes.get(int(child_id))
-            if (child is None or child.parent is not nodes[gid]
-                    or position != [int(child.cfg.i_parent_start), int(child.cfg.j_parent_start)]):
+            if child is None:
+                # The set holds exactly this tree's domains, so this nest had
+                # retired: its parent keeps the base it fed back.
+                continue
+            if (child.parent is not nodes[gid]
+                    or position[:2] != [int(child.cfg.i_parent_start), int(child.cfg.j_parent_start)]):
                 raise RestartMismatchError("strict feedback base child placement disagrees with the restored tree")
     _require_held_lifecycle_reflectivity(
         model, nodes, headers, validated, stored_lifecycle_slots)
@@ -8934,6 +9401,7 @@ def restore_tree_restart(path, model, *,
              f"relocation(s) (segment {moved.get('segment_id')!r}).  "
              f"{moved.get('posture', '')}")
         model._restart_crossed_relocation = dict(moved)
+    nest_ground.say_ice_on_land(nodes, paths)
 
     elapsed_pairs = set()
     checkpoint_set_ids = set()
@@ -8956,8 +9424,11 @@ def restore_tree_restart(path, model, *,
                 not in install_bound_fingerprints(model.experiment_fingerprint)
                 and not _identity_matches_under_current_rules(header, model)
                 and not restart_continuation.accepts(header, model)):
-            raise RestartMismatchError(
+            refusal = RestartMismatchError(
                 tree_fingerprint_mismatch_reason(gid, header, model))
+            refusal.settings_changed = "Settings that differ" in str(refusal)
+            restart_continuation.add_way_out(refusal, header)
+            raise refusal
         checkpoint_set_id = header.get("checkpoint_set_id")
         if (not isinstance(checkpoint_set_id, str)
                 or not checkpoint_set_id):
@@ -9090,15 +9561,17 @@ def restore_tree_restart(path, model, *,
                       for gid, header in headers.items()}
     # All refusal checks over all members precede the first mutation.
     for gid, node in nodes.items():
+        restart_continuation.keep_notes(headers[gid], validated[gid].header)
         from tilestream.restart_stream import ValidatedStreamedRestart
         if isinstance(validated[gid], ValidatedStreamedRestart):
             node.state._streamed_domain.apply_restart(validated[gid])
         else:
             _apply_validated_restart(validated[gid], node.state, node.cfg.run,
                                      parent_by_grid=parent_by_grid)
+        _note_another_rain_rule(node, headers[gid])
         clock = node.clock
         clock.ticks = ticks
-        clock.dfi_start_ticks = int((headers[gid].get("driver") or {}).get("dfi_physics_epoch",0)*clock.tick_den)
+        _count_from_the_filtered_start(node, headers[gid])
         adaptive = headers[gid].get("adaptive_clock")
         if adaptive is None:
             clock.step_count = max(
@@ -9124,19 +9597,21 @@ def restore_tree_restart(path, model, *,
             node.coupler.invalidate()
             position = getattr(node.parent.state, "_feedback_base_children", {}).get(str(gid))
             if position is not None:
-                node.coupler._wrf_base_fed_back = list(position)
+                node.coupler._wrf_base_fed_back = nest_ground.given(node, headers[int(node.parent.cfg.grid_id)], position)
             reset_observation = getattr(
                 node.coupler, "reset_restart_observation", None)
             if reset_observation is not None:
                 reset_observation()
 
-    restart_continuation.announce(headers, model)
+    restart_continuation.announce(headers, model, {
+        gid: getattr(node, "state", None) for gid, node in nodes.items()})
     model._runtime_status = ModelRuntimeStatus()
     model._resumed = True
     model._resume_committed_history_grid_ids = frozenset(
         gid for gid, node in nodes.items() if node.clock.history_due())
     root_id = int(model.root.cfg.grid_id)
     model._last_checkpoint = paths[root_id]
+    checkpoint_records.say_where_records_begin(nodes.values(), headers)
     # A checkpoint read beside the leg's preparation (restart_prefetch.prefetch_beside) is applied:
     # its host arrays are not held through the integration.
     from gpuwm.io.restart_prefetch import release_beside
@@ -9206,6 +9681,8 @@ def _validate_scratch_target(state, slot: str, host: np.ndarray,
     # A non-arena missing slot will be allocated with the model field dtype.
     from gpuwm.lightning_contract import INTEGER_SCRATCH_SLOTS
     dtype = np.dtype(np.int32 if slot in INTEGER_SCRATCH_SLOTS or slot in ("clwrf_nsteps", "rasm_nsteps_mean", "rasm_nsteps_dtmp", "rasm_nsteps_diurn") else getattr(state.u, "dtype", np.float32))
+    if slot in _TKE_BUDGET_SLOTS:
+        dtype = np.dtype(np.int64 if slot == "tke_budget_sums" else np.float64)
     if host.dtype != dtype:
         raise RestartMismatchError(
             f"{key}: restart dtype {host.dtype} does not match state "
@@ -9239,6 +9716,12 @@ def _validate_driver_payload(stored, header, state, driver, elapsed,
         raise RestartMismatchError(
             "restart tracer PBL rate-bank inventory differs")
     for key, target in expected_tracers.items():
+        _check_array(stored[key], target, key)
+    if cfg is not None:
+        stored.update(older_cumulus_numbers(stored, state, cfg))
+    for key, target in _cumulus_number_manifest(driver).items():
+        if key not in stored:
+            raise RestartMismatchError(f"restart is missing {key}")
         _check_array(stored[key], target, key)
     expected_optional = {f"driver/{name}/{component}" for name in OPTIONAL_DRIVER_TENDENCY_ATTRS
                          if getattr(driver, name, None) is not None for component in TENDENCY_COMPONENTS
@@ -9284,8 +9767,10 @@ def _validate_driver_payload(stored, header, state, driver, elapsed,
     compared = set(stored_fields) - set(gated)
     expected = set(driver.fields) - set(gated)
     if compared != expected:
+        from gpuwm.ocean.seaice import filtered_checkpoint_refusal
+        said = filtered_checkpoint_refusal(expected - compared, compared - expected, header.get("config"))
         raise RestartMismatchError(
-            "restart surface-field inventory does not match the resuming "
+            said or "restart surface-field inventory does not match the resuming "
             f"driver (missing {sorted(expected - compared)}, "
             f"extra {sorted(compared - expected)})")
     for name in sorted(compared):
@@ -9785,7 +10270,7 @@ def _stored_prefix_view(header, state, *, path):
 def _require_preserved_forcing_prefix(header, state, cfg, *, path, elapsed):
     if header.get('forcing_extension_mode') != PRESERVED_FORCING_PREFIX_MODE:
         raise RestartMismatchError(f'{path}: this checkpoint has no preserved forcing-prefix contract; restore its exact preparation')
-    if header.get('setup_core_fingerprint') != setup_core_fingerprint(state):
+    if not setup_core_fingerprint_matches(state, header.get('setup_core_fingerprint')):
         raise RestartMismatchError(f'{path}: forcing renewal changes immutable base state, coordinates or map factors')
     stored_value = header.get('lateral_boundary_prefix')
     old_controls, old = _validated_forcing_prefix(
@@ -9854,13 +10339,10 @@ def _require_setup_match(header, state, cfg, *, path, elapsed,
                 f"from the prepared head {live}")
         preserved_forcing_prefix = True
 
-    def live_setup_fingerprint():
-        # Only the exact and the nested-extension checks compare the whole
-        # setup fingerprint.  It covers every forcing interval, so on a
-        # series still being prepared it waits for the seal, which the
-        # preserved-prefix check below does not need.
-        return setup_fingerprint(state)
-
+    # Only the exact and the nested-extension checks compare the whole setup
+    # fingerprint.  It covers every forcing interval, so on a series still
+    # being prepared it waits for the seal, which the preserved-prefix check
+    # does not need.
     if preserved_forcing_prefix:
         if sealed_forcing_extension:
             raise ValueError('A restore cannot declare two forcing continuation modes')
@@ -9886,10 +10368,8 @@ def _require_setup_match(header, state, cfg, *, path, elapsed,
                 raise RestartMismatchError(
                     f"restart file {path} nested child unexpectedly carries "
                     "a sealed external forcing inventory")
-            if (header.get("setup_core_fingerprint")
-                    != setup_core_fingerprint(state)
-                    or header["setup_fingerprint"]
-                    != live_setup_fingerprint()):
+            if not (setup_core_fingerprint_matches(state, header.get("setup_core_fingerprint"))
+                    and setup_fingerprint_matches(state, header["setup_fingerprint"])):
                 raise RestartMismatchError(
                     f"restart file {path} changed immutable child/nest setup "
                     "while extending root forcing")
@@ -9900,13 +10380,15 @@ def _require_setup_match(header, state, cfg, *, path, elapsed,
                 "child")
     elif not (restart_continuation.longer(header, cfg)
               and restart_continuation.same_start_and_forcing(header, state, elapsed)) \
-            and not setup_fingerprint_matches(state, header["setup_fingerprint"]):
+            and not setup_fingerprint_matches(state, header["setup_fingerprint"]) \
+            and not restart_continuation.same_start_and_fewer_intervals(header, state, elapsed):
         raise RestartMismatchError(
             f"restart file {path} was written on a different model setup "
             "(base state / coordinates / map factors fingerprint "
             "mismatch); rebuild the identical preparation before restoring")
 
 
+@restart_continuation.says_the_way_out
 def _validate_restart(path, state, cfg, *,
                       sealed_forcing_extension: bool = False,
                       preserved_forcing_prefix: bool = False
@@ -9946,7 +10428,7 @@ def _validate_restart(path, state, cfg, *,
     # walk's notes (the terrain clock's among them) must not be what the
     # user is sent to change first.
     _require_current_algorithm_identities(header, cfg, path)
-    _require_config_match(header["config"], cfg, path)
+    _require_config_match(header["config"], cfg, path, header=header)
     hailcast_version = resume_hailcast_version(header, cfg, path)
     live_lbc_clock = root_external_lbc_clock_identity(state, cfg)
     if live_lbc_clock is not None:
@@ -10007,6 +10489,8 @@ def _validate_restart(path, state, cfg, *,
         if not matches:
             raise RestartMismatchError(
                 f"restart member {key} does not match its manifest entry")
+    from gpuwm.fddaobs.earlier import laid_as_now
+    laid_as_now(stored, (cfg.nz, cfg.ny, cfg.nx))
 
     pool = getattr(state, "_scratch", {})
     live_severe = {"scratch/" + slot: pool[slot]
@@ -10027,15 +10511,25 @@ def _validate_restart(path, state, cfg, *,
     # Parent pre-feedback theta is created after its first solve. A fresh
     # setup has no copy yet; the checkpoint is its cross-step authority.
     if "_wrf_th_phy_m_t0" in stored_state:
-        if stored_state["_wrf_th_phy_m_t0"].shape != state.thp.shape:
+        # A run in tiles or on several cards keeps the lowest level, which is what the next step reads.
+        held = stored_state["_wrf_th_phy_m_t0"].shape
+        if held not in (state.thp.shape, (1, *state.thp.shape[1:])):
             raise RestartMismatchError("held pre-feedback theta shape differs from the domain")
         import cupy as cp
-        state._wrf_th_phy_m_t0 = cp.empty_like(state.thp)
+        state._wrf_th_phy_m_t0 = cp.empty(held, dtype=state.thp.dtype)
     expected_state = {name for name in serialized_state_attrs(state)
                       if getattr(state, name, None) is not None}
+    unused = set(stored_state) - expected_state
+    if unused and restart_continuation.other_release(header) and expected_state <= set(stored_state):
+        # This release computes without them; what it needs is all there.
+        for name in unused:
+            del stored_state[name], stored[f"state/{name}"]
+        restart_continuation.note(header, "without " + ", ".join(sorted(unused)))
     if set(stored_state) != expected_state:
         missing = expected_state - set(stored_state)
         detail = ""
+        if missing and restart_continuation.other_release(header):
+            detail = restart_continuation.missing_arrays(header, missing, cfg)
         if "thp0" in missing and getattr(state, "use_theta_m", 0):
             detail = (
                 " This use_theta_m=1 checkpoint lacks thp0, the previous "
@@ -10132,7 +10626,16 @@ def _grid_relocated(header, cfg, *, parent_by_grid=None) -> bool:
     far newer than the ring exclusion, so such a file has nothing to
     migrate, while normalizing it anyway would be the data loss this
     gate exists to stop.
+
+    A nest that started during the run is answered like a moved one: born
+    from its running parent it takes the parent's rain, its outermost cells
+    included, and no scheme writes there again.  Breakage: a run carried on
+    after the birth had those cells at zero (294 cells of a 105 x 90 nest),
+    and a later move brought the zeros inside.  Only builds newer than the
+    ring exclusion write ``domain_start_ticks``.
     """
+    if int(header.get("domain_start_ticks") or 0) > 0:
+        return True
     relocation = header.get("relocation")
     if not isinstance(relocation, Mapping):
         return False
@@ -10193,14 +10696,75 @@ def _restore_feedback_setup(header, stored, state):
             source.setup_written()
 
 
+def _count_from_the_filtered_start(node, header) -> None:
+    """The second a run with a digital filter counts its steps from, on the domain's clock and its state.
+
+    THE BREAKAGE THIS PREVENTS: a domain in tiles hands its windows the start its node's state names, and that state
+    did not get it from the checkpoint.  Carried on 15 minutes after a filtered start, radiation was called on
+    steps counted from zero, and 137 of 246 arrays of the next history file differed from the run never stopped.
+    """
+    epoch = (header.get("driver") or {}).get("dfi_physics_epoch")
+    node.clock.dfi_start_ticks = int((epoch or 0) * node.clock.tick_den)
+    if epoch is not None:
+        node.state._dfi_physics_epoch = node.state.domain_start_offset = float(epoch)
+
+
+def call_when_the_next_is_late(driver, cfg, header, *, start_offset: float = 0.0) -> bool:
+    """Ask a driver resumed on another fixed step for radiation at once when its regular call would come too late.
+
+    THE BREAKAGE THIS PREVENTS (a 3 km nest that went from steps of 12.5 s to its own 50 s): a fixed step calls radiation by
+    step number, whose multiples lie elsewhere on the longer step, so the next call was 1,262 s after the last one and the
+    land surface refused the old fluxes ("GLW is stale"). Asked exactly where that refusal
+    (:func:`gpuwm.core.radiation_carriers`, one interval and one step) would come before the next call: on an unchanged step,
+    and on a changed one whose next call is in time, nothing is asked and nothing differs.  Returns whether it was asked.
+    """
+
+    if (driver is None or not getattr(driver, "radiation_active", False)
+            or getattr(cfg, "use_adaptive_time_step", False)):
+        return False
+    from gpuwm.core.physics import _physics_interval_steps, _radiation_step_due
+
+    rows = [row for row in ((header.get("driver") or {}).get("carriers") or {}).values()
+            if row.get("source") == "radiation_scheme" and row.get("last_update_model_time") is not None]
+    if not rows:
+        return False
+    step, minutes = float(cfg.dt), float(driver.radt_minutes)
+    interval = _physics_interval_steps(minutes, cfg.dt)
+    first = int((float(header["elapsed_seconds"]) - float(start_offset)) / step + 0.5) + 1
+    due = next(first + ahead for ahead in range(interval + 1)
+               if _radiation_step_due(first + ahead, interval, minutes, int(getattr(cfg, "ra_call_offset", 0) or 0)))
+    last_held = float(start_offset) + (due - 2) * step          # the last step that still reads the old fluxes
+    if not any(last_held - float(row["last_update_model_time"])
+               > interval * step + max(step, float(row.get("step_seconds") or 0.0)) + 1e-3 for row in rows):
+        return False
+    driver.force_radiation_next_step = True
+    return True
+
+
+def _share_rates_nobody_writes(driver, cfg) -> None:
+    """Put the held rates without a producer back on one zero array, as a normal start has them.
+
+    The restore gives every part of the held cumulus and radiation rates
+    an array of its own. With mp 28 and no cumulus scheme these were eight
+    volumes of zeros too many: 249 MiB at 450 x 369 x 49, in every step after
+    a restart, and no price counted them. Every bit is read first; a
+    negative zero leaves all of them alone. Host states stay as they are.
+    """
+    if isinstance(driver.rthratenlw, np.ndarray):
+        return
+    import cupy as cp
+    from tilestream.device_window import _rejoin_zeros
+    _rejoin_zeros(driver, cfg, cp)
+
+
 def _apply_validated_restart(validated: _ValidatedRestart,
                              state, cfg, *,
-                             parent_by_grid=None) -> RestartInfo:
+                             parent_by_grid=None,
+                             keep_ring_totals=False) -> RestartInfo:
     """Apply an already complete-set-validated member in place."""
     header = validated.header
     if "trajectory" in header:
         state._trajectory_checkpoint = dict(header["trajectory"],prefix=validated.stored['trajectory/output_prefix'])
-    state._native_wrf_moisture = header.get("native_wrf_moisture", False)
     stored = validated.stored
     if cfg.tslist and cfg.max_ts_locs:
         old_output = state._tslist_output
@@ -10223,8 +10787,7 @@ def _apply_validated_restart(validated: _ValidatedRestart,
         state._wrf_mass_carriers_cold = False
 
     _restore_feedback_setup(header, stored, state)
-    from gpuwm.core.nest_rain_relocation import HEADER_KEY as _RAIN_MOVES, restore_rows as _restore_rain_moves
-    _restore_rain_moves(state, header.get(_RAIN_MOVES))
+    checkpoint_records.restore(header, state)
 
     stored_state = {key[len("state/"):]: value
                     for key, value in stored.items()
@@ -10280,6 +10843,12 @@ def _apply_validated_restart(validated: _ValidatedRestart,
                       f"{slot!r} but this run has nwp_diagnostics=0; the "
                       "diagnostic accumulator is dropped")
                 continue
+            if slot in _TKE_BUDGET_SLOTS and not (getattr(cfg, "tke_budget", 0) and cfg.km_opt == 2):
+                # An output-only switch a resume may turn off; the total
+                # would stand still in every later frame.
+                print(f"note: checkpoint {validated.path.name} carries "
+                      f"{slot!r} but this run has tke_budget=0; it is dropped")
+                continue
             if slot in _THOMPSON_CLOUD_BOOKING_SLOTS \
                     and state.existing_scratch(slot) is None:
                 # Correct mode WB1: the physics driver allocates the
@@ -10316,8 +10885,10 @@ def _apply_validated_restart(validated: _ValidatedRestart,
     if driver is not None:
         _restore_driver(stored, header, state, driver, elapsed, asarray,
                         format_version)
+        _share_rates_nobody_writes(driver, cfg)
         from gpuwm.radiation_phase import call_on_the_first_step
         call_on_the_first_step(driver, cfg, (header.get("config") or {}).get("ra_call_offset", 0))
+        call_when_the_next_is_late(driver, cfg, header, start_offset=getattr(state, "domain_start_offset", 0.0) or 0.0)
     stochastic_header = header.get("ensemble_stochastic")
     if stochastic_header is not None:
         from gpuwm.ensemble.stochastic_execution import restore_checkpoint_payload
@@ -10331,10 +10902,12 @@ def _apply_validated_restart(validated: _ValidatedRestart,
     # EXCEPT on a domain that relocated, whose ring holds accumulator
     # values a move shifted there out of the interior -- real history for
     # ground that is still in the domain, and zeroing it loses rain the
-    # rest of the forecast never puts back.
+    # rest of the forecast never puts back.  A child that began with
+    # --warm-from holds such values too, and its header does not say so:
+    # its caller does (keep_ring_totals).
     from gpuwm.core.microphysics import normalize_spec_zone_ring_after_restore
     normalize_spec_zone_ring_after_restore(
-        state, cfg, relocated=_grid_relocated(
+        state, cfg, relocated=keep_ring_totals or _grid_relocated(
             header, cfg, parent_by_grid=parent_by_grid))
     if getattr(cfg, "umove", 0.0) or getattr(cfg, "vmove", 0.0):
         from gpuwm.moving_frame import frame_velocity
@@ -10342,6 +10915,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
         state._moving_frame_initialized = True
     from gpuwm.core.hail import adopt_generation
     adopt_generation((state,), validated.hailcast_version)
+    from gpuwm.core.uh_diag import maxima_since_of, set_maxima_since
+    set_maxima_since(state, maxima_since_of(header))
     from gpuwm.core.lightning import invalidate_host_clock
     invalidate_host_clock(state)
     state.elapsed_seconds = elapsed
@@ -10352,7 +10927,8 @@ def _apply_validated_restart(validated: _ValidatedRestart,
                        header=header)
 
 
-def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False) -> RestartInfo:
+def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False,
+                    keep_ring_totals=False) -> RestartInfo:
     """Restore a restart file into a freshly PREPARED state, in place.
 
     The caller must have completed the normal deterministic setup first
@@ -10364,9 +10940,14 @@ def restore_restart(path, state, cfg, *, preserved_forcing_prefix=False) -> Rest
     W0AVG onto the cumulus adapter (rebinding its history to this state),
     and restores ``elapsed_seconds`` LAST, after
     ``attach_lateral_boundaries`` reset it to zero.
+
+    ``keep_ring_totals`` takes the precipitation totals of the specified
+    ring as the file has them.  Without it they are set to zero unless the
+    header says that the grid moved
+    (:func:`gpuwm.core.microphysics.normalize_spec_zone_ring_after_restore`).
     """
     validated = _validate_restart(path, state, cfg, preserved_forcing_prefix=preserved_forcing_prefix)
-    return _apply_validated_restart(validated, state, cfg)
+    return _apply_validated_restart(validated, state, cfg, keep_ring_totals=keep_ring_totals)
 
 
 def _restore_solar_split_provenance(driver, stored_fields) -> None:
@@ -10493,19 +11074,24 @@ def _restore_driver(stored, header, state, driver, elapsed, asarray,
             else:
                 components[comp] = None
         setattr(driver, tend_name, PhysicsTendencies(**components))
-    prefix = "driver/pbl_tendencies/extra_scalars/"
-    extra = {key[len(prefix):]: asarray(value)
-             for key, value in stored.items() if key.startswith(prefix)}
-    if extra:
-        driver.pbl_tendencies.extra_scalars = extra
+    for held, prefix in (
+            (driver.pbl_tendencies, "driver/pbl_tendencies/extra_scalars/"),
+            (driver.cumulus_tendencies, _CUMULUS_NUMBER_PREFIX)):
+        extra = {key[len(prefix):]: asarray(value)
+                 for key, value in stored.items() if key.startswith(prefix)}
+        if extra:
+            held.extra_scalars = extra
     config = header["config"]
     from gpuwm.core.multirate import pbl_steps as _mr_pbl_steps
+    # gpuwm.core.physics_inventory.physics_composes_tendencies, as attached.
+    composes = bool(driver.radiation_active or driver.cu_physics
+                    or config.get("shcu_physics"))
     reuse_pbl = bool(config.get("bl_pbl_physics")
                      and config.get("bldt") == 0.0
                      and _mr_pbl_steps() <= 1
-                     and (driver.radiation_active or driver.cu_physics))
+                     and composes)
     if (getattr(driver, "fire_tendencies", None) is None
-            and (not (driver.radiation_active or driver.cu_physics) or reuse_pbl)):
+            and (not composes or reuse_pbl)):
         # Preserve both proven identity paths and release the constructor's
         # superseded initial PBL buffers immediately on restore. Fire needs
         # a distinct composed target: += fire would otherwise mutate held
@@ -10544,6 +11130,8 @@ def _restore_driver(stored, header, state, driver, elapsed, asarray,
 
     driver_header = header["driver"]
     driver._swdd_from_scheme = bool(driver_header.get("swdd_from_scheme", False))
+    if getattr(driver, "surface_analysis", None) is not None and driver_header.get("surface_analysis_held"):
+        driver.surface_analysis.goes_on_with(driver_header["surface_analysis_held"], elapsed)
     if "wrf_rthraten_coupled" in driver_header:
         driver._wrf_rthraten_coupled = bool(driver_header["wrf_rthraten_coupled"])
 
@@ -10671,12 +11259,13 @@ __all__ = [
     "read_restart_header", "require_tree_checkpoint_legal",
     "restart_filename", "restore_restart", "restore_tree_restart",
     "lateral_boundary_prefix_identity", "setup_core_fingerprint",
-    "setup_fingerprint", "setup_fingerprint_matches", "state_manifest",
+    "setup_core_fingerprint_matches", "setup_fingerprint", "setup_fingerprint_matches", "state_manifest",
     "write_restart",
     "WRITTEN_MODE_HEADER_KEY", "RESIDENT_WRITTEN_MODE",
     "STREAMED_WRITTEN_MODE", "written_mode_note", "header_written_mode",
     "checkpoint_placements",
     "tree_restart_members",
+    "reserve_checkpoint_memory",
     "write_tree_restart",
 ]
 

@@ -115,6 +115,8 @@ def _make_domain(*, specified: bool = False, nested: bool = False,
         relax_zone=4,
         spec_bdy_width=5,
         use_theta_m=use_theta_m,
+        # The recorded step has the older pull of the column mass alone (_rk3_graph_eligible).
+        mu_relax_version="wrf_480",
     )
     if use_theta_m:
         state.use_theta_m = 1
@@ -254,11 +256,11 @@ def test_rk3_graph_adaptive_dt_specified_matches_eager(monkeypatch, qv_mass):
 
 @pytest.mark.parametrize("options, captures", [
     (dict(moist_adv_opt=4, scalar_adv_opt=4, momentum_adv_opt=3), 0), (dict(moist_adv_opt=3), 0), (dict(scalar_adv_opt=4), 0),
-    (dict(moist_adv_opt=2), 0), (dict(momentum_adv_opt=3), 1)])
+    (dict(moist_adv_opt=2), 0), (dict(mu_relax_version="wrf_481"), 0), (dict(momentum_adv_opt=3), 1)])
 def test_a_recorded_step_moves_with_the_transport_asked_for(monkeypatch, options, captures):
     """The recorded step has pointer kernels for the last stages 0 and 1 only.  With 2, 3 or 4 it stopped on an argument
-    those do not take, or moved with other fluxes; such a run takes the ordinary step.  WENO momentum has no step length in
-    its kernels and is recorded."""
+    those do not take, or moved with other fluxes; such a run takes the ordinary step, as one with WRF 4.8.1's pull of the
+    column mass does.  WENO momentum has no step length in its kernels and is recorded."""
     from gpuwm.core import dycore, rk3_graph
 
     one, cfg = _make_domain(specified=True)

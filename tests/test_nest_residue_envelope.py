@@ -168,8 +168,12 @@ def _run_check(argv):
     pf.register_cli(sub)
     args = parser.parse_args(argv)
     args.explain = False
+    # The answers below are the card's: the main memory of the test's machine,
+    # and what other programs leave of it, decides nothing here.
     with patch("gpuwm.doctor._cuda_headers_check", return_value=Check(
-            "CUDA kernel headers", "verified", "fixture kernels ready")):
+            "CUDA kernel headers", "verified", "fixture kernels ready")), \
+            patch("gpuwm.core.preflight.host_available_bytes", return_value=512 * GIB), \
+            patch("tilestream.autoplan._host_memtotal", return_value=512 * GIB):
         return args.func(args)
 
 

@@ -253,21 +253,18 @@ def test_the_run_route_admits_an_ordinary_nest():
 
 def test_the_prepared_tree_route_spawns_instead_of_refusing():
     """The prepared domain-tree runner reserves dormant slots, walks legs and
-    crops each newborn from its corridor; a slot with no corridor refuses by
-    name before anything restores."""
+    crops each newborn from its corridor; a slot whose tree seals none is
+    among the grids the start builds one for."""
     from gpuwm import prepared_domain_tree_forecast as tree
     from gpuwm import runtime
 
     source = Path(tree.__file__).read_text(encoding="utf-8")
     assert "runtime.walk_spawn_legs(" in source
     assert "runtime.build_prepared_tree_spawn_runner(" in source
-    assert "_refuse_dormant_without_corridor(exp, preparation)" in source
     assert callable(runtime.build_prepared_tree_spawn_runner)
-    with pytest.raises(ValueError, match="seals no statics corridor"):
-        tree._refuse_dormant_without_corridor(
-            SimpleNamespace(domains=(SimpleNamespace(grid_id=1, spawn=None, parent_id=0),
-                                     SimpleNamespace(grid_id=2, spawn=object(), parent_id=1))),
-            {"statics_corridor": {"domains": {}}})
+    assert tree._uncovered_corridor_ids(
+        (2, 3), {"statics_corridor": {"domains": {"d03": {}}}}) == (2,)
+    assert tree._uncovered_corridor_ids((2, 3), {}) == (2, 3)
 
 
 def test_the_hierarchy_export_prepares_dormant_slots_but_not_their_stock_wrf_twin():

@@ -182,7 +182,10 @@ def _oxidant_refusal(table, enabled_sources):
         return (f"the sulfur rows need the {missing} prescribed background "
                 "oxidant rows in the active chem table, and they are absent: "
                 "enabling an oxidant source alone supplies no state field, so "
-                "SO2 would never oxidize and sulfate would be emission-only")
+                "SO2 would never oxidize and sulfate would be emission-only. "
+                'Next: set chem_sets = "gocart_primary" (dust, sea salt, black '
+                'and organic carbon), "dust", "smoke" or "cams_aq", which run '
+                "without them")
     enabled = set(enabled_sources)
     for role in OXIDANT_ROLES:
         row = oxidants[role]
@@ -234,16 +237,35 @@ def _stepchem(cfg) -> int:
     return max(int(np.floor(chemdt * 60.0 / float(cfg.dt) + 0.5)), 1)
 
 
-def chem_step_dt(cfg, ktau, dt):
+def chem_step_dt(cfg, ktau, dt, begin=None):
     """``(run, dtstepc)``: WRF runs the mechanism at ktau 1 and every
     stepchem-th step after, over the time since the last chem step
-    (chem_driver.F:393-416)."""
+    (chem_driver.F:393-416).
+
+    An adaptive clock has no fixed count: ``begin``, the domain's own seconds
+    at the start of this step, makes the call due on the step that ends on or
+    passes a multiple of ``chemdt`` (chem_driver.F:397-402), over the
+    intervals it closes.  THE BREAKAGE THIS PREVENTS: ``ktau % stepchem``
+    with both counts taken from the step of the moment was met by chance, so
+    chemistry every 2 minutes paused for 9 and then ran twice in a minute."""
     step = _stepchem(cfg)
     if ktau == 1:
         return True, float(dt)
+    seconds = float(getattr(cfg, "chemdt", 0.0)) * 60.0
+    if begin is not None and seconds > 0 and getattr(cfg, "use_adaptive_time_step", False):
+        before, after = _intervals_closed(begin, seconds), _intervals_closed(begin + float(dt), seconds)
+        if after == before:
+            return False, 0.0
+        # The first call already covered the first step.
+        return True, (after - before) * seconds - (0.0 if before else min(float(dt), float(begin)))
     if step == 1 or ktau % step == 0:
         return True, float(dt) * (step if ktau > step else step - 1)
     return False, 0.0
+
+
+def _intervals_closed(at, seconds) -> int:
+    """Whole intervals up to ``at``, with WRF's 0.01 s and the grain of the clock's REAL(4) seconds."""
+    return int((float(at) + 0.01 + float(np.spacing(np.float32(at)))) // seconds)
 
 
 def init(ctx):
@@ -274,7 +296,9 @@ def step(ctx, dt, ktau):
     species, oxidants = _roles(ctx.table)
     if not species:
         return
-    run, dtstepc = chem_step_dt(ctx.cfg, ktau, dt)
+    from gpuwm.core.domain_step import domain_elapsed
+
+    run, dtstepc = chem_step_dt(ctx.cfg, ktau, dt, domain_elapsed(ctx.state))
     if not run:
         return
     chem = ctx.state.chem

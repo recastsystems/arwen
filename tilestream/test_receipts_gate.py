@@ -45,9 +45,9 @@ observed FIRING before its fix:
   ``acoustic=False`` and demands a DIFFERENT answer from the default sweep;
 * ``mass_flux_observer`` and ``mass_flux_accumulator`` must be REFUSED by a
   sweep, because a tile can only offer its own window's faces;
-* ``tilestream.receipts.tke_budget`` must REFUSE, and the naive
-  sum-over-buffers fold is printed beside the resident answer so the size of
-  the lie is on the record.
+* ``tilestream.receipts.tke_budget`` must give the resident run's budget, bit
+  for bit, from the drained store of the tiled run; a store that was made
+  without the sums must be refused.
 """
 from __future__ import annotations
 
@@ -134,6 +134,8 @@ def build_mapped(nsteps: int):
                               **harness.GEOGRAPHY_OVERRIDES)
     geo = harness.make_geography(cfg, periodic_faces=True)
     state, _drv = harness.make_physics_state(cfg, SEED, geography=geo)
+    from gpuwm.core import tke_budget
+    tke_budget.initialize(state, cfg)
     return cfg, state, {"geography": driver.geography_inventory(state)}
 
 
@@ -191,6 +193,7 @@ def receipt_case(label, build, nsteps: int) -> dict:
         run = driver.TiledRun(store, cfg, TX, TY, halo, 2, periodic=True,
                               write_mode="ring", **kwargs)
         run.sweep(nsteps, report=report)
+        run.drain()
     cp.cuda.runtime.deviceSynchronize()
 
     streamed_digest = digest_of(store)
@@ -278,23 +281,12 @@ def receipt_case(label, build, nsteps: int) -> dict:
                                else resident_tke["steps"]),
     }
 
-    # the TKE budget, where a streamed caller would look for it
-    record["streamed_tke_from_state"] = tke_budget.drain(stale_state, cfg)
-    buffers = []
-    for tile in run.tiles:
-        drained = tke_budget.drain(tile, run.tile_cfg, reset_window=False)
-        steps = float(_host(tile.scratch((1,), "tke_budget_steps",
-                                         dtype=np.float64))[0])
-        buffers.append({"steps": steps,
-                        "volume": None if drained is None
-                        else drained["volume"]})
-    record["tke_buffers"] = buffers
-    if resident_tke is not None and all(b["volume"] for b in buffers):
-        record["tke_naive_fold_ratio"] = {
-            name: (sum(b["volume"][name] for b in buffers)
-                   / resident_tke["volume"][name])
-            for name in resident_tke["volume"]
-            if resident_tke["volume"][name]}
+    # the TKE budget, from the drained store
+    if mapped:
+        tiled = receipts.tke_budget(store, cfg)
+        record["streamed_tke_equal"] = all(
+            np.array_equal(tiled[part][name], resident_tke[part][name])
+            for part in ("profiles", "volume") for name in resident_tke[part]) and tiled["steps"] == resident_tke["steps"]
 
     del run, stale_state
     cp.get_default_memory_pool().free_all_blocks()
@@ -441,12 +433,9 @@ def contract_receipts_refuse_what_they_cannot_take() -> list[str]:
     try:
         receipts.tke_budget(None, periodic)
     except receipts.ReceiptRefused:
-        lines.append("tke_budget with cfg.tke_budget=1: refused (a 3-D "
-                     "volume integral accumulated on the tile buffer)")
+        lines.append("tke_budget of a store without the sums: refused")
     else:
-        raise AssertionError(
-            "tke_budget returned a value for a streamed domain; the "
-            "accumulator is not in the store")
+        raise AssertionError("tke_budget returned a value from a store that holds no sums")
     return lines
 
 
@@ -647,17 +636,8 @@ def _fmt(record: dict) -> list[str]:
         f"from the truth, equals the t=0 mass: {record['stale_is_t0']}",
         f"resident TKE budget: {record['resident_tke_steps']} steps, "
         f"residual_rel {record['resident_tke_residual_rel']:.3e}; "
-        f"streamed drain from state: {record['streamed_tke_from_state']}",
+        f"the tiled run's equal to it: {record.get('streamed_tke_equal', 'not in this store')}",
     ]
-    if "tke_naive_fold_ratio" in record:
-        ratios = record["tke_naive_fold_ratio"]
-        worst = max(ratios, key=lambda k: abs(ratios[k] - 1.0))
-        lines.append(
-            f"CONTROL naive TKE fold over {len(record['tke_buffers'])} "
-            f"buffers ({record['tke_buffers'][0]['steps']:.0f} steps each "
-            f"vs the domain's {record['resident_tke_steps']:.0f}): "
-            f"shear {ratios.get('shear', float('nan')):.4f}x, worst term "
-            f"{worst!r} at {ratios[worst]:.4g}x")
     return lines
 
 
@@ -722,8 +702,7 @@ def main(argv=None) -> int:
             ("CONTROL state receipt is the t=0 mass", rec["stale_is_t0"], True),
             ("CONTROL gathered-window fold fires",
              abs(rec["gathered_ratio"] - 1.0) > 0.1, True),
-            ("CONTROL streamed TKE drain from state is unavailable",
-             rec["streamed_tke_from_state"] is None, True),
+            ("TKE budget of the tiled run is the resident run's", rec.get("streamed_tke_equal", True), True),
         )
         ok = all(got is want for _n, got, want in checks)
         print(f"  {'PASS' if ok else 'FAIL':4s}  "

@@ -19,8 +19,8 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tomllib
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.cycle.ledger import write_receipt_atomically
 
 
@@ -66,7 +66,7 @@ def publish(document, *, receipt, suite_sha256, row, cycle, source, config, go_f
     proof = prepared_root / "proof.json"
     if proof.is_file():
         files.append(proof)
-    raw = tomllib.loads(Path(config).read_text(encoding="utf-8"))
+    raw = read_config_tables(config)
     forcing = str(raw.get("fetch", {}).get("source", "")).strip().lower() or None
     write_receipt_atomically(Path(receipt), dict(
         schema="gpuwm.suite.prepared.v1", suite_sha256=suite_sha256, row=row, source=source,

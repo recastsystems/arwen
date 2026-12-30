@@ -16,6 +16,7 @@ class _CanonicalArrays(dict):
     """``{id(template array): canonical array}``, and how a reader has one brought up to date first."""
     refresh = None
     names = {}
+    waits_for = None
 
     def fresh(self, array):
         name = None if self.refresh is None else self.names.get(id(array))
@@ -34,6 +35,9 @@ class _CanonicalView:
         replacement = self._canonical_arrays.get(id(value))
         if replacement is not None:
             return self._canonical_arrays.fresh(replacement)
+        whole = getattr(type(value), "of_the_whole_domain", None)
+        if whole is not None:   # one for all windows, and none of its arrays is the store's: gpuwm.ocean.windows
+            return whole(value)
         if hasattr(value, "shape") and hasattr(value, "dtype"):
             if value.ndim >= 2:
                 raise CanonicalStateRefused("horizontal template array has no canonical store mapping")
@@ -66,6 +70,10 @@ class CanonicalStoreState(_CanonicalView):
     """
     _tslist_output = None
     _tslist_resume = None
+    #: The arrays are the store's own, so no run stands behind the view until one is attached.  A parent whose store lies
+    #: on the card lends its marked state as the template, and a nest above it stopped at its first move.
+    _streamed_domain = None
+
     def __init__(self, template, cfg, *, store, geography, scalars,
                  inventory, geography_inventory, scratch_allocator=None):
         arrays = _CanonicalArrays()
@@ -95,6 +103,14 @@ class CanonicalStoreState(_CanonicalView):
         if "setup/"+name in geography:
             return geography["setup/"+name]
         return super().__getattr__(name)
+
+    def read_behind(self, run):
+        """A read of this state waits for what ``run`` has under way: a nest's transaction leaves its copies there."""
+        arrays = self._canonical_arrays
+        if arrays.waits_for is not run:
+            arrays.waits_for = run
+            arrays.names = {id(value): key for key, value in self._canonical_store.items()}
+            arrays.refresh = lambda names: run.landed()
 
     def existing_scratch(self, slot):
         value = self._scratch.get(slot)

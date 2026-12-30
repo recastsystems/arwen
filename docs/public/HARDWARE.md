@@ -25,17 +25,17 @@ What that writes for each card when nothing else is set (49 levels, the 3 km sui
 
 | Card | Grid cells | Area | Card memory set aside for the suite's kernels |
 |---|---:|---:|---:|
-| 8 GB | 236 x 188 | 708 x 564 km | 2.23 GiB |
-| 10 GB | 316 x 252 | 948 x 756 km | 2.29 GiB |
-| 12 GB | 378 x 302 | 1134 x 906 km | 2.36 GiB |
-| 16 GB | 476 x 380 | 1428 x 1140 km | 2.48 GiB |
-| 24 GB | 592 x 472 | 1776 x 1416 km | 2.71 GiB |
-| 32 GB | 732 x 584 | 2196 x 1752 km | 2.95 GiB |
-| 48 GB | 954 x 762 | 2862 x 2286 km | 3.58 GiB |
-| 96 GB | 1038 x 830 | 3114 x 2490 km | 3.79 GiB |
+| 8 GB | 438 x 350 | 1314 x 1050 km | 1.25 GiB |
+| 10 GB | 512 x 408 | 1536 x 1224 km | 1.47 GiB |
+| 12 GB | 584 x 466 | 1752 x 1398 km | 1.62 GiB |
+| 16 GB | 694 x 556 | 2082 x 1668 km | 1.76 GiB |
+| 24 GB | 868 x 694 | 2604 x 2082 km | 2.35 GiB |
+| 32 GB | 1012 x 810 | 3036 x 2430 km | 2.89 GiB |
+| 48 GB | 1038 x 830 | 3114 x 2490 km | 2.70 GiB |
+| 96 GB | 1038 x 830 | 3114 x 2490 km | 3.08 GiB |
 
-At 96 GB the HRRR's own grid, not the card, stops the domain at this point: the wizard says so, and sizes the forecast at
-54 GiB of a 90 GiB budget. The memory set aside depends on the physics suite and grows with the card; `gpuwm domain`
+At 48 and 96 GB the HRRR's own grid, not the card, ends the domain at this point, and the wizard says so: the forecast
+needs 30 GiB there. Started from the GFS (`--source gfs`) the same cards take 1280 x 1024 and 1838 x 1470 cells. The memory set aside depends on the physics suite and grows with the card; `gpuwm domain`
 prints it ("Reserved from free VRAM") for the card and suite it sizes.
 
 Host RAM does not follow the card. It is set by the forcing, which is decoded in float64 on the source's own grid for
@@ -130,15 +130,24 @@ nothing was printed. When a card cannot load the post kernels now, the run
 prints one warning line naming the driver's error, and `gpuwm doctor` shows
 the same result on its "GPU post kernels" line.
 
-**The two majors give different forecasts.** Each extra compiles the
-forecast kernels with its own NVRTC, and different compilers produce
-different machine code. On the same card and driver, the same 12 km GFS case
-after 1 h differed in 1,700,303 of 3,438,677 float words between `all-cu12`
-and `all-cu13`: 2 m temperature by up to 0.34 K, accumulated rain by up to
-0.55 mm, and reflectivity by up to 68 dBZ at single points. Neither major is
-the reference. Compare runs, and quote identity results, within one major
-and one NVRTC build; [DETERMINISM.md](DETERMINISM.md) lists the NVRTC build
-among the pins.
+**A run made with CUDA 12 is not digit for digit the same as one made with
+CUDA 13.** Each extra compiles the forecast kernels with its own NVRTC (12.9.86
+and 13.4.92). Each compiler rounds in its own places, and the differences grow as
+in any forecast. Neither is the reference.
+
+- Most cells agree closely. Single cells can differ a lot where a scheme decides
+  yes or no: a cloud forms or not, the last snow has melted or not, the boundary
+  layer ends at this level or the next. CUDA 13 makes jumps like these by itself
+  when a last digit is moved. On a 12 km GFS case the 2 m temperature differed by
+  up to 0.34 K after 1 h and the reflectivity by up to 68 dBZ at single points.
+- To compare two runs digit by digit, make both with the same compiler version on
+  the same kind of card. [DETERMINISM.md](DETERMINISM.md) lists the NVRTC build
+  among the pins.
+- In nests, the engine uses fewer of its fast parts with 12.9.86 than with
+  13.4.92.
+- On one domain, CUDA 12 took 1 to 2 percent longer a step than CUDA 13 (RTX 5080,
+  256 x 240 x 49 cells, three setups, three runs each). Nests were not timed.
+
 The release identity gates run on the `cu13` extra: for 2.9.0, NVRTC
 13.4.92 on sm_120.
 
@@ -761,10 +770,11 @@ smaller forcing file fixes it. Surviving at 3600 s and dying at full
 length is not the decode; that is a forecast problem, and
 `--outdir/worker-01.stderr.log` has the traceback.
 
-### A tiled GFS preparation holds its grid in RAM as well
+### A tiled preparation holds its grid in RAM as well
 
-A config with `[tiles]` prepares GFS forcing on the CPU, so that phase
-holds no card memory and everything it builds is host RAM: the start
+A config with `[tiles]` whose preparation does not fit 1 GiB of the card
+is prepared there in batches of at most that much, so everything it builds
+is host RAM: the start
 time's analysis and state, every nest's initial state, the
 lateral-boundary tables, series and frames for every forcing time, and
 the setup temporaries. Unlike the decode above, this term grows with

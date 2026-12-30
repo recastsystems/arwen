@@ -53,6 +53,7 @@ from gpuwm.core import constants as _model_constants
 from gpuwm.io.classic_tape import ClassicTape
 from gpuwm.ingest.prepared_cache import (
     compare_prepared_domain_config,
+    prepare_again_command,
     prepared_domain_config_identity,
     prepared_identity_refusal,
     undelayed_identity_defaults,
@@ -363,17 +364,9 @@ def _canonical(value) -> str:
 
 def _array_sha256(array: np.ndarray) -> str:
     value = np.asarray(array)
-    if not value.flags.c_contiguous:
-        value = np.ascontiguousarray(value)
-    digest = hashlib.sha256()
-    digest.update(value.dtype.str.encode("ascii"))
-    digest.update(b";")
-    digest.update(_canonical(list(value.shape)).encode("ascii"))
-    digest.update(b";")
-    raw = memoryview(value).cast("B")
-    block_bytes = 8 * 1024 * 1024
-    for start in range(0, len(raw), block_bytes):
-        digest.update(raw[start:start + block_bytes])
+    digest = npfiles.Sha256()
+    digest.update(f"{value.dtype.str};{_canonical(list(value.shape))};".encode("ascii"))
+    digest.update(value)
     return digest.hexdigest()
 
 
@@ -1031,6 +1024,25 @@ def _wrf_soil_category(sct_dom, lu: np.ndarray, *,
         raw, np.asarray(lu, dtype=np.int32) != int(iswater))
 
 
+def filtered_inverse_density(values: Mapping[str, np.ndarray], *, use_theta_m: bool) -> np.ndarray:
+    """AL of a filtered start, from the pressure, temperature and vapour the same file carries.
+
+    WRF writes grid%al of the filtered state.  No frame carries AL, so the file kept the analysis's own, and in the
+    WRF-exact mode a nest's was worked out from a theta that holds the base twice.  Level by level: the sum is taken
+    in double precision, which a large domain has no room for as a whole.
+    """
+    out = np.empty(np.shape(values["P"]), dtype=np.float32)
+    for k in range(out.shape[0]):
+        pressure, base_pressure, theta, vapour, base = (
+            np.asarray(values[name][k], dtype=np.float64) for name in ("P", "PB", "THM", "QVAPOR", "ALB"))
+        pressure = pressure + base_pressure
+        theta = theta + _THETA_OFFSET_K
+        if not use_theta_m:
+            theta = theta * (1.0 + _RVOVRD * vapour)
+        out[k] = _RD * theta * (pressure / _P0) ** _RCP / pressure - base
+    return out
+
+
 def _moist_pressure(cache: PreparedCache) -> tuple[np.ndarray, np.ndarray]:
     """Reproduce the native/WRF moist hydrostatic pressure recurrence."""
     qv = np.asarray(cache.array("state/qv"), dtype=np.float64)
@@ -1239,6 +1251,14 @@ def _prepared_vertical_contract(
     return base_p_top
 
 
+#: Says in the file that it is this engine's own start, so a forecast from
+#: it (``gpuwm run --wrfinput``) runs the engine's own scheme versions, as
+#: ``gpuwm sim`` does from the same preparation.  Without it the TITLE's
+#: V4.6.1, which WRF's input gate needs, would name WRF 4.6.1's versions.
+PHYSICS_VERSIONS_ATTRIBUTE = "GPUWM_PHYSICS_VERSIONS"
+PHYSICS_VERSIONS_ENGINE = "engine"
+
+
 def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
                     dx: float, dy: float, dt: float,
                     geometry: Mapping[str, object],
@@ -1252,6 +1272,7 @@ def _global_updates(*, valid_time: datetime, nx: int, ny: int, nz: int,
         # token itself.  Preserve an accurate producer label while retaining
         # the required V4.x-compatible marker.
         "TITLE": " OUTPUT FROM GPUWM NATIVE WRF V4.6.1-COMPAT DIRECT EXPORTER",
+        PHYSICS_VERSIONS_ATTRIBUTE: PHYSICS_VERSIONS_ENGINE,
         # The representation the fields below are written in; WRF's input
         # gate compares it with the namelist (EXPORT_USE_THETA_M).
         "USE_THETA_M": int(cfg.get("use_theta_m", EXPORT_USE_THETA_M)),
@@ -1589,10 +1610,14 @@ def _surface_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
             f"expected {sorted(_CANONICAL_SURFACE_FIELDS)}, "
             f"got {sorted(declared)}")
     if declared:
-        result = {
-            name: np.asarray(cache.array(f"surface/{name}"), dtype=np.float64)
-            for name in sorted(_CANONICAL_SURFACE_FIELDS)
-        }
+        result = {name: cache.array(f"surface/{name}") for name in sorted(_CANONICAL_SURFACE_FIELDS)}
+        live = getattr(cache, "live_run", None)
+        if live is not None:
+            from gpuwm.ingest.prepared_cache import surface_as_read
+            result = surface_as_read(
+                result, identity=cache.header["identity"], cfg=live, static=static,
+                met_fields={name: cache.array(f"met/{name}") for name in ("LANDSEA", "SKINTEMP")})
+        result = {name: np.asarray(value, dtype=np.float64) for name, value in result.items()}
         land = result["LANDMASK"] >= 0.5
         green = np.asarray(static["GREENFRAC"], dtype=np.float64)
         snoalb = np.asarray(static["SNOALB"], dtype=np.float64) / 100.0
@@ -1798,7 +1823,10 @@ def runtime_wrfinput_fields(initial_result, met, soil, static, grid, cfg, valid_
                   for name, value in canonical_noah_surface(soil).items())
     arrays.update({'result/surface_pressure': initial_result.surface_pressure,
                    'result/surface_qv': initial_result.surface_qv})
-    view = SimpleNamespace(_arrays=arrays, array=lambda name: host(arrays[name]))
+    # The water surface's receipt says which field is the sea surface, on the terms the prepared cache keeps it by.
+    water = getattr(met, "water_temperature_receipt", None) or {}
+    metadata = ({"water_temperature": dict(water)} if water.get("lake_water_mapping") or water.get("water_fill") else {})
+    view = SimpleNamespace(_arrays=arrays, array=lambda name: host(arrays[name]), header={"metadata": metadata})
     geometry = native_geometry_contract(grid, cfg)
     values = _wrfinput_fields(view, native_static_export_fields(static, grid), geometry, valid_time,
         p_top=float(initial_result.base.p_top), mp_physics=cfg.mp_physics,
@@ -2025,7 +2053,9 @@ def _wrfinput_fields(cache: PreparedCache, static: Mapping[str, np.ndarray],
         "SNOWC": (snow >= 10.0).astype(np.float64),
         "LANDMASK": landmask,
         "LAKEMASK": lake_mask.astype(np.float64),
-        "SST": surface["TSK"],
+        "SST": (cache.array("met/SST") if
+                cache.header.get("metadata", {}).get("water_temperature", {}).get("policy") == "wps_water"
+                else surface["TSK"]),
     }
     # Source analyses generally do not carry scheme-specific extra moments.
     # WRF real.exe's Registry ``i0`` policy initializes absent package
@@ -2293,13 +2323,18 @@ def _held_wrfbdy_fields(cache: PreparedCache, interval_index: int,
 def _with_hydrometeor_attribute(contract: Mapping[str, object],
                                 statement: str) -> dict[str, object]:
     """The wrfbdy contract with :data:`WRFBDY_HYDROMETEOR_ATTRIBUTE`."""
-    result = copy.deepcopy(dict(contract))
-    result["global_attributes"] = {
-        **result["global_attributes"], WRFBDY_HYDROMETEOR_ATTRIBUTE: statement}
-    result["global_attribute_types"] = {
-        **result["global_attribute_types"],
-        WRFBDY_HYDROMETEOR_ATTRIBUTE: {"kind": "str"}}
-    return result
+    return _with_text_attribute(contract, WRFBDY_HYDROMETEOR_ATTRIBUTE,
+                                statement)
+
+
+def _with_text_attribute(contract: Mapping[str, object], name: str,
+                         value: str) -> dict[str, object]:
+    """``contract`` with one global text attribute real.exe does not write."""
+    return {
+        **contract,
+        "global_attributes": {**contract["global_attributes"], name: value},
+        "global_attribute_types": {
+            **contract["global_attribute_types"], name: {"kind": "str"}}}
 
 
 def _initial_boundary_head(wrfinput_fields: Mapping[str, np.ndarray],
@@ -2390,6 +2425,11 @@ def _write_wrfinput(path: Path, contract: Mapping[str, object],
                     global_updates: Mapping[str, object],
                     fields: Mapping[str, np.ndarray], stamp: str,
                     engine: str | None = None) -> None:
+    if PHYSICS_VERSIONS_ATTRIBUTE in global_updates:
+        # Not one of real.exe's, so the frozen contract does not list it.
+        contract = _with_text_attribute(
+            contract, PHYSICS_VERSIONS_ATTRIBUTE,
+            str(global_updates[PHYSICS_VERSIONS_ATTRIBUTE]))
     dataset = _create_dataset(path, contract, dimensions, global_updates,
                               engine)
     try:
@@ -2830,7 +2870,9 @@ def _prepared_domain_context(artifact: PreparedDomainArtifacts, domain,
                              exp, expected_grid, valid_time: datetime):
     cache = PreparedCache(artifact.prepared_cache)
     identity = cache.header["identity"]
-    expected_domain = prepared_domain_config_identity(domain)
+    from gpuwm.ingest.start_classes import nest_identity
+    expected_domain = nest_identity(
+        prepared_domain_config_identity(domain), exp, domain)
     # Default-tolerant on fields that postdate the header, strict on
     # everything else: a package upgrade that adds an unused identity
     # field must not make an existing prepared bundle unreadable, and a
@@ -2841,7 +2883,10 @@ def _prepared_domain_context(artifact: PreparedDomainArtifacts, domain,
     if differing:
         raise ValueError(prepared_identity_refusal(
             subject=f"d{domain.grid_id:02d} prepared cache",
-            header=cache.header, differing=differing))
+            header=cache.header, differing=differing,
+            re_prepare=prepare_again_command(artifact.prepared_cache)))
+    # The identity names no ruc_qvg_cold_start, which says whose ice fractions the files hold.
+    cache.live_run = domain.run
     cfg = identity["domain_config"]["run"]
     validate_stock_wrf_export_config(
         cfg, root=domain.grid_id == 1, label=f"d{domain.grid_id:02d} direct-export")

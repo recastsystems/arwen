@@ -99,7 +99,7 @@ def acoustic_source() -> str:
     return module_source("acoustic")
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None)
 def _audit_options():
     """The options the acoustic module compiles with, plus CuPy's arch flag."""
     from gpuwm.hip_backend import active
@@ -502,7 +502,7 @@ def _mean_uv_kernel(prefix, first, paired_rows):
         text = prefix.rstrip()[:-1] + """,
         real* __restrict__ sum_u, real* __restrict__ sum_v,
         const real* __restrict__ ref_u, const real* __restrict__ ref_v)
-""" + _FIRST_WINDS.replace("{coordinates}", _UV_ROWS)
+""" + _FIRST_WINDS.replace("{coordinates}", _UV_PAIRS if paired_rows else _UV_ROWS)
     else:
         body = _MAPPED_UV_BODY.replace("{coordinates}", _UV_PAIRS if paired_rows else _UV_ROWS)
         text = _paired_winds(prefix, body)
@@ -563,7 +563,9 @@ def _mapped_uv(source):
         if shape is None:
             return None
         nz, ny, nx = shape
-        pairs = not first and nx * ny >= 384 * 1024
+        # The first pass evaluates the full pressure gradient too.
+        # Keep its neighbours resident with the same traversal as later passes.
+        pairs = nx * ny >= 384 * 1024
         kernel = _mean_uv_kernel(source[:brace], first, pairs)
         if pairs:
             return kernel, ((nx + 64) // 64, nz, (ny + 2) // 2), (64, 2)

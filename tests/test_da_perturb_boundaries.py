@@ -212,7 +212,7 @@ def test_additive_inflation_off_and_single_member_add_nothing():
         additive_inflation(_priors(), _cfg(), seed=1, leg=0, scale=-0.1)
 
 
-def test_a_state_without_eager_tables_is_named_not_refused():
+def test_a_state_without_tables_is_named_not_refused():
     """The cycle driver records why and runs the shared tables."""
     from types import SimpleNamespace
 
@@ -220,10 +220,12 @@ def test_a_state_without_eager_tables_is_named_not_refused():
 
     assert boundary_perturbation_unavailable(_boundaries()) is None
     assert "no lateral boundary" in boundary_perturbation_unavailable(None)
-    streamed = SimpleNamespace(intervals=SimpleNamespace(bounds=((0, 1),)))
-    assert "streamed" in boundary_perturbation_unavailable(streamed)
     assert "holds no interval" in boundary_perturbation_unavailable(
         SimpleNamespace())
+    # Boundary files still on their way: each interval is perturbed as it
+    # is loaded (the tests at the end of this file).
+    arriving = SimpleNamespace(intervals=SimpleNamespace(bounds=((0, 1),)))
+    assert boundary_perturbation_unavailable(arriving) is None
 
 
 def test_echo_weight_marks_observed_echo_and_fades_around_it():
@@ -290,3 +292,317 @@ def test_threaded_frame_draws_are_the_serial_tables_byte_for_byte(monkeypatch):
                 sa, sb = getattr(a.fields[table], side), getattr(b.fields[table], side)
                 assert np.asarray(sa.value).tobytes() == np.asarray(sb.value).tobytes()
                 assert np.asarray(sa.tendency).tobytes() == np.asarray(sb.tendency).tobytes()
+
+
+# ------------------------------------------- boundary files still arriving
+#
+# THE BREAKAGE: a member started while its boundary files were still being
+# prepared ran the shared boundary tables, so it lost its spread at the rim,
+# and a line in a record was all that said so.  Each interval now takes the
+# member's perturbation as it is loaded, and the tables are the ones of a
+# member started when every file was there.
+
+class _Tree:
+    """A prepared tree of ``frames`` boundary times, written one interval at
+    a time by the preparation's own writer."""
+
+    def __init__(self, folder, frames=5, law=False):
+        from dataclasses import replace
+
+        from gpuwm.ingest.boundary_stream import PreparedTreeWriter, read_head
+        from gpuwm.ingest.lateral_bc import RationalTimeLaw, StateBoundaryFrames
+        from gpuwm.ingest.prepared_cache import boundary_schedule
+        from test_boundary_stream import PROOF_HEAD, _initial, _met
+
+        def lawful(interval):
+            sides = ("west", "east", "south", "north")
+            return replace(interval, fields={
+                name: type(field)(*(replace(
+                    getattr(field, side), time_law=RationalTimeLaw(
+                        np.full(getattr(field, side).value.shape, 1e-4),
+                        np.full(getattr(field, side).value.shape, 1e-5)))
+                    for side in sides))
+                for name, field in interval.fields.items()})
+
+        snapshots = [_snapshot(i) for i in range(frames)]
+        self.eager = build_lateral_boundaries(
+            snapshots, [float(i) * HOUR for i in range(frames)],
+            spec_bdy_width=WIDTH)
+        if law:
+            self.eager = replace(self.eager, intervals=tuple(
+                lawful(interval) for interval in self.eager.intervals))
+        staging = folder / ".tmp-tree"
+        staging.mkdir(parents=True)
+        self.root = folder / "tree"
+        self.proof = PROOF_HEAD
+        self.writer = PreparedTreeWriter(
+            staging=staging, output_root=self.root,
+            identity={"source": "member-boundaries"}, chained=True)
+        held = StateBoundaryFrames(spec_bdy_width=WIDTH, spec_zone=1,
+                                   relax_zone=4)
+        held.add_snapshot(snapshots[0], index=0)
+        self.writer.write_head(
+            initial_result=_initial(), met=_met(),
+            lbc=boundary_schedule(self.eager), proof_head=PROOF_HEAD,
+            forcing=held)
+        self.head = read_head(self.root)
+        self.written = 0
+
+    def arrive(self, count=1):
+        for _ in range(count):
+            self.writer.write_segment(
+                self.written, self.eager.intervals[self.written])
+            self.written += 1
+
+    def seal(self):
+        self.arrive(len(self.eager.intervals) - self.written)
+        receipt = self.writer.seal_cache()
+        self.writer.publish({
+            **self.proof,
+            "prepared_cache": {"content_sha256": receipt["content_sha256"]},
+            "boundary_stream": self.writer.boundary_stream_proof()})
+
+    def shared(self):
+        from gpuwm.ingest.boundary_stream import streamed_boundaries
+        boundaries = streamed_boundaries(self.root, head=self.head)
+        boundaries.intervals.poll_seconds = 0.01
+        return boundaries
+
+
+def _same_tables(got, want, label=""):
+    from test_boundary_stream import _assert_same_interval
+    _assert_same_interval(got, want, label)
+
+
+@pytest.mark.parametrize("law", [False, True])
+def test_a_member_started_early_has_the_tables_of_one_started_late(
+        tmp_path, law):
+    tree = _Tree(tmp_path, law=law)
+    late, late_record = _member(base=tree.eager)
+    tree.arrive()
+    # One interval of four is here; making the member must not wait.
+    early, record = _member(base=tree.shared())
+    assert len(early.intervals) == 4
+    assert early.intervals.bounds == tuple(
+        (iv.start_seconds, iv.end_seconds) for iv in tree.eager.intervals)
+    _same_tables(early.intervals[0], late.intervals[0], 0)
+    amplitude = {row["name"]: row["uncoupled_rms_per_frame"]
+                 for row in record["fields"]}
+    assert amplitude["u"][0] is not None and amplitude["u"][1:] == [None] * 3
+    assert record["tables_sha256"] is None and "loaded" in record["applied"]
+    for index in range(1, 4):
+        tree.arrive()
+        got = early.intervals[index]
+        _same_tables(got, late.intervals[index], index)
+        assert early.intervals[index] is got
+        assert np.any(got.fields["u"].west.value
+                      != tree.eager.intervals[index].fields["u"].west.value)
+    assert early.intervals.tables_sha256() == late_record["tables_sha256"]
+    assert [row["uncoupled_rms_per_frame"] for row in record["fields"]] == [
+        row["uncoupled_rms_per_frame"] for row in late_record["fields"]]
+
+
+def test_attaching_an_early_member_waits_for_nothing(tmp_path, monkeypatch):
+    """The ensemble driver attaches a member with the call it uses for a
+    complete series; one interval is here, and the others may be hours away."""
+    from types import SimpleNamespace
+
+    from gpuwm.ingest import lateral_bc
+
+    tree = _Tree(tmp_path)
+    tree.arrive()
+    base = tree.shared()
+
+    def waits(report):
+        raise AssertionError(f"it waits: {report}")
+
+    base.intervals.on_wait = waits
+    early, _ = _member(base=base)
+    taken = []
+    monkeypatch.setattr(lateral_bc, "attach_streaming_lateral_boundaries",
+                        lambda state, boundaries: taken.append(boundaries))
+    for boundaries in (base, early):
+        lateral_bc.attach_lateral_boundaries(SimpleNamespace(), boundaries)
+    assert taken == [base, early]
+
+
+def test_a_member_waits_for_its_interval_and_then_perturbs_it(tmp_path):
+    import threading
+
+    tree = _Tree(tmp_path, frames=4)
+    late, _ = _member(base=tree.eager)
+    tree.arrive()
+    early, _ = _member(base=tree.shared())
+    first = early.intervals[0]
+    got = {}
+    waiting = threading.Thread(
+        target=lambda: got.setdefault("interval", early.intervals[2]))
+    waiting.start()
+    waiting.join(0.3)
+    assert waiting.is_alive()
+    # The interval already made stays readable while that one is waited for.
+    assert early.intervals[0] is first
+    tree.arrive(2)
+    waiting.join(30.0)
+    _same_tables(got["interval"], late.intervals[2])
+
+
+def test_a_member_carried_on_late_draws_the_same_frames(tmp_path):
+    """A run that goes on at hour 5 asks for interval 5 first."""
+    tree = _Tree(tmp_path, frames=9)
+    late, record = _member(base=tree.eager)
+    tree.seal()
+    resumed, _ = _member(base=tree.shared())
+    for index in (5, 6, 2, 7, 0):
+        _same_tables(resumed.intervals[index], late.intervals[index], index)
+    assert resumed.intervals.tables_sha256() == record["tables_sha256"]
+    walked, _ = _member(base=tree.shared())
+    for index, interval in enumerate(walked.intervals):
+        _same_tables(interval, late.intervals[index], index)
+
+
+def test_the_checkpoint_names_the_same_forcing_early_and_late(tmp_path):
+    """A set written before the files were complete is carried on after."""
+    from test_boundary_stream import _state
+
+    from gpuwm.io import restart
+    from gpuwm.state_serialization_contract import (
+        lateral_boundary_prefix_identity, setup_fingerprint)
+
+    tree = _Tree(tmp_path)
+    late, _ = _member(base=tree.eager)
+    other, _ = _member(seed=8, base=tree.eager)
+    tree.arrive(2)
+    early, _ = _member(base=tree.shared())
+    state = _state(early)
+    stream = restart._pre_seal_intervals(state)
+    assert stream is early.intervals
+    assert stream.head_sha256 == tree.head["head_sha256"]
+    assert restart._hashes_setup_later(state)
+    before = lateral_boundary_prefix_identity(
+        restart._ReadyPrefixState(state, stream))
+    whole = lateral_boundary_prefix_identity(_state(late))
+    assert len(before["intervals"]) == 2
+    assert before["intervals"] == whole["intervals"][:2]
+    # The check every checkpoint before the seal passes: each interval ends
+    # where the next begins.
+    for document in (before, whole):
+        restart._validated_forcing_prefix(
+            document, label="live", path=tmp_path / "set")
+    assert before["intervals"] != lateral_boundary_prefix_identity(
+        _state(other))["intervals"][:2]
+    tree.seal()
+    assert restart._pre_seal_intervals(state) is None
+    assert setup_fingerprint(state) == setup_fingerprint(_state(late))
+    assert setup_fingerprint(state) != setup_fingerprint(_state(tree.eager))
+
+
+def test_an_edge_numbered_as_it_is_read_is_named_by_the_sealed_interval(tmp_path):
+    """A mass that gets its number as its interval is read: the end of a frame
+    is known from the sealed interval, so the start must be too."""
+    from dataclasses import replace
+    from test_boundary_stream import _state
+
+    from gpuwm.io import restart
+    from gpuwm.state_serialization_contract import (
+        lateral_boundary_prefix_identity)
+
+    def numbered(interval):
+        made = replace(interval, fields={
+            **interval.fields, "nr": interval.fields["qv"]})
+        object.__setattr__(made, "sealed_interval", interval)
+        return made
+
+    tree = _Tree(tmp_path)
+    late, _ = _member(base=replace(tree.eager, intervals=tuple(
+        numbered(interval) for interval in tree.eager.intervals)))
+    tree.arrive(2)
+    base = tree.shared()
+    base.intervals.give_numbers(numbered)
+    early, _ = _member(base=base)
+    _same_tables(early.intervals[1], late.intervals[1])
+    state = _state(early)
+    before = lateral_boundary_prefix_identity(
+        restart._ReadyPrefixState(state, restart._pre_seal_intervals(state)))
+    whole = lateral_boundary_prefix_identity(_state(late))
+    assert "nr" in before["intervals"][0]["fields"]
+    assert before["intervals"] == whole["intervals"][:2]
+    for document in (before, whole):
+        restart._validated_forcing_prefix(
+            document, label="live", path=tmp_path / "set")
+
+
+def test_the_clock_check_still_reads_the_shared_winds(tmp_path):
+    from gpuwm.ingest.boundary_stream import keep_interval_check
+
+    tree = _Tree(tmp_path)
+    tree.seal()
+    base = tree.shared()
+    early, _ = _member(base=base)
+    seen = []
+    early.intervals[0]
+    keep_interval_check(early.intervals, seen.append)
+    early.intervals[1], early.intervals[2], early.intervals[1]
+    assert seen == [base.intervals[1], base.intervals[2]]
+
+
+def test_an_interval_is_made_beside_the_model(tmp_path):
+    tree = _Tree(tmp_path)
+    late, _ = _member(base=tree.eager)
+    tree.arrive(2)
+    early, _ = _member(base=tree.shared())
+    assert not early.intervals.prefetch(2)          # not prepared yet
+    assert early.intervals.prefetch(1)
+    early.intervals._loading.join(30.0)
+    assert 1 in early.intervals._members
+    assert not early.intervals.prefetch(1)          # already here
+    _same_tables(early.intervals[1], late.intervals[1])
+
+
+class _Records:
+    """A series that keeps two intervals and names itself by its records, as
+    the tables made from a parent strip do."""
+
+    window_cache_size = 2
+    validate = None
+
+    def __init__(self, intervals):
+        self.intervals = tuple(intervals)
+        self.bounds = tuple((iv.start_seconds, iv.end_seconds)
+                            for iv in intervals)
+
+    def __len__(self):
+        return len(self.bounds)
+
+    def __getitem__(self, index):
+        return self.intervals[index]
+
+    def setup_digest(self, digest):
+        digest.update(b"the records")
+        return "records:" + digest.hexdigest()
+
+    def prefix(self, count):
+        return _Records(self.intervals[:count])
+
+
+def test_members_on_a_long_lazy_series_stay_small_and_are_told_apart():
+    from dataclasses import replace
+
+    from test_boundary_stream import _state
+
+    from gpuwm.state_serialization_contract import setup_fingerprint
+
+    eager = _boundaries(frames=6)
+    base = replace(eager, intervals=_Records(eager.intervals))
+    late, _ = _member(base=eager)
+    one, _ = _member(base=base)
+    for index, interval in enumerate(one.intervals):
+        _same_tables(interval, late.intervals[index], index)
+        assert len(one.intervals._members) <= 2
+    names = [setup_fingerprint(_state(each)) for each in (
+        base, one, _member(base=base)[0], _member(seed=8, base=base)[0])]
+    assert names[1] == names[2]
+    assert len(set(names)) == 3
+    first = one.intervals.prefix(3)
+    assert len(first) == 3
+    _same_tables(first[2], late.intervals[2])

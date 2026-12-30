@@ -24,7 +24,7 @@ import threading
 import cupy as cp
 import numpy as np
 
-_MODULES: dict[tuple[int, bool], "cp.RawModule"] = {}
+_MODULES: dict[tuple[int, bool, str], "cp.RawModule"] = {}
 _PSD_MODULES: dict[int, "cp.RawModule"] = {}
 _LOCK = threading.Lock()
 
@@ -81,7 +81,8 @@ extern "C" __global__ void hailcast_statistics(const float* e1,const float* e2,c
     }
 }
 """
-STONES = {"wrf_39_noaa": "hailcast_stones_wrf39", "wrf_461": "hailcast_stones_wrf461"}
+STONES = {"wrf_39_noaa": "hailcast_stones_wrf39", "wrf_461": "hailcast_stones_wrf461",
+          "wrf_481": "hailcast_stones_wrf461"}
 
 
 _SEEK = r"""int held=1;
@@ -184,26 +185,32 @@ def psd_kernel():
     return module.get_function("hail_psd")
 
 
-def _kernel(name: str):
+def _kernel(name: str, unit: str = "hail"):
     """The kernel, from the text and the compile options of the ordinary launch this process would make."""
     from gpuwm.core import arwen_plus
     plus = arwen_plus.on("ARWEN_PLUS_RADIATION")
-    key = (int(cp.cuda.Device().id), plus)
+    key = (int(cp.cuda.Device().id), plus, unit)
     with _LOCK:
         module = _MODULES.get(key)
         if module is None:
             if plus:
                 from gpuwm.core.arwen_plus_acoustic import hail_f32_source
-                text, options = one_stone_source(hail_f32_source()), ("-std=c++17",)
+                text, options = one_stone_source(hail_f32_source(unit)), ("-std=c++17",)
             else:
-                from gpuwm.core.kernels import module_options, module_source
-                text, options = one_stone_source(module_source("hail")), tuple(module_options("hail"))
+                from gpuwm.core.kernels import module_options
+                from gpuwm.core.wrf_later import source
+                text, options = one_stone_source(source(unit)), tuple(module_options("hail"))
             module = cp.RawModule(code=text, options=options)
             module.compile()
             from gpuwm.certify.kernel_manifest import record_module
-            record_module("gpuwm.core.hail_fast", source=text, options=options, module=module)
+            record_module("gpuwm.core.hail_fast" + unit.removeprefix("hail"), source=text, options=options, module=module)
             _MODULES[key] = module
     return module.get_function(name)
+
+
+def _unit(version: str) -> str:
+    from gpuwm.core.hail import _unit as unit_of
+    return unit_of(version)
 
 
 def active() -> bool:
@@ -218,9 +225,10 @@ def launch(version, profiles, ht, dur, outputs, listing, ncol, nz, threads, bloc
     # 21 Dec 2026): held once a card, the members of an ensemble on that card counted into one word, and a kernel took
     # list entries past its own columns as column numbers: an 8-member run stopped on an illegal address.
     count = cp.zeros(1, cp.int32)
+    unit = _unit(version)
     n, columns = np.int32(ncol), listing.view(cp.int32)
     embryos, (maximum, mean, sd, runmax) = outputs[:5], outputs[5:]
-    _kernel("hailcast_active")(((ncol + 127) // 128,), (128,), (dur, columns, count, n))
-    _kernel(STONES[version])((threads // block,), (block,),
+    _kernel("hailcast_active", unit)(((ncol + 127) // 128,), (128,), (dur, columns, count, n))
+    _kernel(STONES[version], unit)((threads // block,), (block,),
                              (*profiles, ht, dur, *embryos, runmax, columns, count, n, np.int32(nz), workspace))
-    _kernel("hailcast_statistics")(((ncol + 127) // 128,), (128,), (*embryos, maximum, mean, sd, runmax, columns, count))
+    _kernel("hailcast_statistics", unit)(((ncol + 127) // 128,), (128,), (*embryos, maximum, mean, sd, runmax, columns, count))

@@ -1,95 +1,167 @@
 {
  "bundles": [
   {
-   "bytes": 87694316,
-   "entries": 8968,
-   "filename": "gpuwm-kernel-images-v3.1.2-026d684e590f2d21.json.xz",
+   "bytes": 110167548,
+   "entries": 11526,
+   "filename": "gpuwm-kernel-images-v3.1.4-026d684e590f2d21.json.xz",
    "identity_sha256": "026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.4.92",
-   "sha256": "f8638c3bfa192c8af4068dc2936e79d8e4345632284c22778417795a18fe8538"
+   "sha256": "96d514f21bd2677dd33cefb78c7874829f70998b53893990899a430d9a3c2b31",
+   "unit_families": {
+    "gfdleta": [
+     "sm_90",
+     "sm_100"
+    ]
+   }
   },
   {
-   "bytes": 81605556,
-   "entries": 8604,
-   "filename": "gpuwm-kernel-images-v3.1.2-8ea73a3ec712119c.json.xz",
+   "bytes": 101507940,
+   "entries": 11119,
+   "filename": "gpuwm-kernel-images-v3.1.4-8ea73a3ec712119c.json.xz",
    "identity_sha256": "8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.9.86",
-   "sha256": "c38f005513a1f589cfaa70592b726688d2f5955f49ba7a020c5a8588ef0bc20c"
+   "sha256": "21a0f256fb2d1f45b5b31f05787e145200b59e385ca53b5c0fc40243868e4b33",
+   "unit_families": {
+    "gfdleta": [
+     "sm_90",
+     "sm_100"
+    ]
+   }
   },
   {
-   "bytes": 93121664,
-   "entries": 8472,
-   "filename": "gpuwm-kernel-images-v3.1.2-9fab193ba071b9cf.json.xz",
+   "bytes": 120183584,
+   "entries": 11135,
+   "filename": "gpuwm-kernel-images-v3.1.4-9fab193ba071b9cf.json.xz",
    "identity_sha256": "9fab193ba071b9cf6ad0274e42d782171b387d6ba68cf0027bc7d80c0eb12e04",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.2.86",
-   "sha256": "be1d53f2f6c1b14195b7f5337725f7039456c678dc25f8c825c9f73b60f4dd2d"
+   "sha256": "bc497f7bc293507ddad58eb0daa69de693378fe74382179c640c81a8b0768690",
+   "unit_families": {
+    "firstrun": [
+     "sm_100",
+     "sm_90"
+    ]
+   }
   },
   {
-   "bytes": 90694564,
-   "entries": 8476,
-   "filename": "gpuwm-kernel-images-v3.1.2-cbc666714b5e84c7.json.xz",
+   "bytes": 111247204,
+   "entries": 11082,
+   "filename": "gpuwm-kernel-images-v3.1.4-cbc666714b5e84c7.json.xz",
    "identity_sha256": "cbc666714b5e84c7bb02c848197b895aa8a2592ddbfb889317d1395be2593e2b",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.8.93",
-   "sha256": "63394e3f86cf2d73b911d26b348109d42544d67df8d593cbd098ee8045580506"
+   "sha256": "f3b1cb714f2b8282bded7f692e54ba1638588903d826e54b88c8cecf053f3a93"
   }
  ],
  "note": "Size and SHA-256 of each compiler's whole first-run kernel pack, a release asset beside the bridges bundle, fetched on first use by gpuwm.kernel_images. Written by tools/build_kernel_image_bundles.py from the uploaded bytes.",
  "older_cards": [
   {
    "architecture": "sm_75",
-   "bytes": 11065004,
-   "entries": 905,
-   "filename": "gpuwm-kernel-images-v3.1.2-026d684e590f2d21-sm_75.json.xz",
+   "bytes": 17785852,
+   "entries": 1544,
+   "filename": "gpuwm-kernel-images-v3.1.4-026d684e590f2d21-sm_75.json.xz",
    "identity_sha256": "026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.4.92",
-   "sha256": "0e579ab465f75b0f16a2fbc569f6538cc468b5c27da07d517ce643b30db56deb"
+   "sha256": "f6a684d9f34ecf41bb8574fd0177661c4ee449fd499fcdb86d1744a75e1d93a4"
   },
   {
    "architecture": "sm_80",
-   "bytes": 11342756,
-   "entries": 906,
-   "filename": "gpuwm-kernel-images-v3.1.2-026d684e590f2d21-sm_80.json.xz",
+   "bytes": 18146260,
+   "entries": 1545,
+   "filename": "gpuwm-kernel-images-v3.1.4-026d684e590f2d21-sm_80.json.xz",
    "identity_sha256": "026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.4.92",
-   "sha256": "265804d0214f65f972b6e2eaa75d62299048a3fbbb76f0f4de9028c56f17f1a5"
+   "sha256": "6373079f33432f19374102ba9fa08660c9afd6a6f925e5aa9550a312a79627d9"
   },
   {
    "architecture": "sm_86",
-   "bytes": 11170580,
-   "entries": 906,
-   "filename": "gpuwm-kernel-images-v3.1.2-026d684e590f2d21-sm_86.json.xz",
+   "bytes": 17922296,
+   "entries": 1692,
+   "filename": "gpuwm-kernel-images-v3.1.4-026d684e590f2d21-sm_86.json.xz",
    "identity_sha256": "026d684e590f2d21c84c8b36db0ab61e932ab16f8417dee17f8cbac72e58fa4e",
    "nvrtc_package": "nvidia-cuda-nvrtc==13.4.92",
-   "sha256": "8c214c3f3902fb6b1b7221d54080ccb6557dd7e201864c9bdadefbd529668772"
+   "sha256": "05731cbd0fbbaeaee32e3f4d5d51439976eb6286d3a0cf3f9eecccc934f0b126"
   },
   {
    "architecture": "sm_75",
-   "bytes": 11037344,
-   "entries": 935,
-   "filename": "gpuwm-kernel-images-v3.1.2-8ea73a3ec712119c-sm_75.json.xz",
+   "bytes": 16212912,
+   "entries": 1542,
+   "filename": "gpuwm-kernel-images-v3.1.4-8ea73a3ec712119c-sm_75.json.xz",
    "identity_sha256": "8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.9.86",
-   "sha256": "76ebb621318894e7001475f6dfef06d35076e3e3b3849b12b12effee9a2489a0"
+   "sha256": "5e492d6f3050a52e9c91f8ada4cbe1e43e97f616f44c7cb037197a1dcf75b546"
   },
   {
    "architecture": "sm_80",
-   "bytes": 11376484,
-   "entries": 936,
-   "filename": "gpuwm-kernel-images-v3.1.2-8ea73a3ec712119c-sm_80.json.xz",
+   "bytes": 16123284,
+   "entries": 1543,
+   "filename": "gpuwm-kernel-images-v3.1.4-8ea73a3ec712119c-sm_80.json.xz",
    "identity_sha256": "8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.9.86",
-   "sha256": "3cfda2af4024e9356fd8109d12587e245c9b04babbac8dbad312f7adb439f916"
+   "sha256": "6ac314358d7861bd608e5297f8c003642bf5a2b0d33a94a93e2f848ebbeb376e"
   },
   {
    "architecture": "sm_86",
-   "bytes": 11170764,
-   "entries": 936,
-   "filename": "gpuwm-kernel-images-v3.1.2-8ea73a3ec712119c-sm_86.json.xz",
+   "bytes": 16697244,
+   "entries": 1711,
+   "filename": "gpuwm-kernel-images-v3.1.4-8ea73a3ec712119c-sm_86.json.xz",
    "identity_sha256": "8ea73a3ec712119ca29cf53e92f3cb31e197047910d00c3f132d373066d5ab09",
    "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.9.86",
-   "sha256": "95e1a953663762e7d6cab843d07a0acb3a398179b1bd98189b8039552efe4f2b"
+   "sha256": "d8c39a81e43d2cf2b5c93bc5325d6ee6dd2dbf9e68d5a7f642011eac0290cedb"
+  },
+  {
+   "architecture": "sm_75",
+   "bytes": 14113356,
+   "entries": 1010,
+   "filename": "gpuwm-kernel-images-v3.1.4-9fab193ba071b9cf-sm_75.json.xz",
+   "identity_sha256": "9fab193ba071b9cf6ad0274e42d782171b387d6ba68cf0027bc7d80c0eb12e04",
+   "nvrtc_package": "nvidia-cuda-nvrtc==13.2.86",
+   "sha256": "8d6d825f000f19193fb87bcf0699498b5eaeaf23c5a079bb079b271e2648baaa"
+  },
+  {
+   "architecture": "sm_80",
+   "bytes": 14390388,
+   "entries": 1010,
+   "filename": "gpuwm-kernel-images-v3.1.4-9fab193ba071b9cf-sm_80.json.xz",
+   "identity_sha256": "9fab193ba071b9cf6ad0274e42d782171b387d6ba68cf0027bc7d80c0eb12e04",
+   "nvrtc_package": "nvidia-cuda-nvrtc==13.2.86",
+   "sha256": "d4b1d17d381848320b5418d1712f585c27d08d086d940876cd657a64669265ef"
+  },
+  {
+   "architecture": "sm_86",
+   "bytes": 14128024,
+   "entries": 1010,
+   "filename": "gpuwm-kernel-images-v3.1.4-9fab193ba071b9cf-sm_86.json.xz",
+   "identity_sha256": "9fab193ba071b9cf6ad0274e42d782171b387d6ba68cf0027bc7d80c0eb12e04",
+   "nvrtc_package": "nvidia-cuda-nvrtc==13.2.86",
+   "sha256": "5c1e12f67461e18d8f4bd842541cfde94826bcbdb94f4b68ad545c5861373cb7"
+  },
+  {
+   "architecture": "sm_75",
+   "bytes": 12423864,
+   "entries": 977,
+   "filename": "gpuwm-kernel-images-v3.1.4-cbc666714b5e84c7-sm_75.json.xz",
+   "identity_sha256": "cbc666714b5e84c7bb02c848197b895aa8a2592ddbfb889317d1395be2593e2b",
+   "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.8.93",
+   "sha256": "fb642f8073e6e419d1a4b40ec6e087a3b5bf159e722b575e8240145233b305da"
+  },
+  {
+   "architecture": "sm_80",
+   "bytes": 12614232,
+   "entries": 977,
+   "filename": "gpuwm-kernel-images-v3.1.4-cbc666714b5e84c7-sm_80.json.xz",
+   "identity_sha256": "cbc666714b5e84c7bb02c848197b895aa8a2592ddbfb889317d1395be2593e2b",
+   "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.8.93",
+   "sha256": "f8b193368c3874185ca2fbed014dfd1f5a3475567cd54f924f5829c58bedd495"
+  },
+  {
+   "architecture": "sm_86",
+   "bytes": 12443484,
+   "entries": 977,
+   "filename": "gpuwm-kernel-images-v3.1.4-cbc666714b5e84c7-sm_86.json.xz",
+   "identity_sha256": "cbc666714b5e84c7bb02c848197b895aa8a2592ddbfb889317d1395be2593e2b",
+   "nvrtc_package": "nvidia-cuda-nvrtc-cu12==12.8.93",
+   "sha256": "d977f3aef19166a72596317a45d6c897b70cf16f8ed18677554c603f6bcc61e8"
   }
  ],
- "release": "v3.1.2",
+ "release": "v3.1.4",
  "schema": "gpuwm-kernel-image-pins-v1"
 }

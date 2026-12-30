@@ -261,6 +261,7 @@ def engine_state(arrays, meta, arm):
                     ztop=20000.0, run_seconds=0.0,
                     open_x=boundary == "open", open_y=boundary == "open",
                     specified=boundary == "specified", km_opt=c["km_opt"], diff_opt=1,
+                    diff_opt1_version="wrf_480",   # WRF v4.6.1's words are what the engine is held to here
                     c_s=C_S, c_k=C_K, mix_isotropic=c["isotropic"], isfflx=c["isfflx"],
                     bl_pbl_physics=c["pbl"], mix_upper_bound=MIX_UPPER_BOUND,
                     tke_drag_coefficient=0.0013, tke_heat_flux=0.24)

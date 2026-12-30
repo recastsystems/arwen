@@ -28,7 +28,8 @@ def test_irregular_minor_table_keeps_fluxes(monkeypatch):
     get = rrtmgp._get_fused_tables
     permuted = set()
 
-    def reversed_coefficients(tables, is_lw):
+    def reversed_coefficients(tables, is_lw, *, compact=False):
+        assert not compact, "a table that has no regular layout is read through its packed indices"
         # Reverse only the coefficient axis and replace every packed
         # coefficient index k by nk-1-k. Neither gas order nor the
         # order of summation changes. The stride is no longer +16.
@@ -51,6 +52,7 @@ def test_irregular_minor_table_keeps_fluxes(monkeypatch):
     args = (50, 5000., 18)
     columns.test_the_fused_kernels_give_the_ordinary_fluxes(monkeypatch, *args)
     standard = columns.fluxes(*args)
+    monkeypatch.setattr(rrtmgp, "_fast_minor_plan", lambda tables: None)
     monkeypatch.setattr(rrtmgp, "_get_fused_tables", reversed_coefficients)
     irregular = columns.fluxes(*args)
     assert permuted == {True, False}

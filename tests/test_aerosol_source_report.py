@@ -571,3 +571,14 @@ def test_both_key_names_are_found_by_one_grep():
     """Two shapes, two names, one substring -- so no run hides from a sweep."""
     assert AEROSOL_SOURCE_KEY in AEROSOL_SOURCE_BY_DOMAIN_KEY
     assert AEROSOL_SOURCE_KEY != AEROSOL_SOURCE_BY_DOMAIN_KEY
+
+
+def test_every_aerosol_aware_thompson_names_its_source():
+    """A graupel-hail (38) or RCON (29) report said nothing of its aerosol."""
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+
+    for scheme in THOMPSON_AEROSOL_FAMILY:
+        entry = aerosol_source_report_entry(
+            {"aerosol_source": "wif-climatology"}, mp_physics=scheme,
+            when_unrecorded="unused")[AEROSOL_SOURCE_KEY]
+        assert entry["dataset_used"] is True and entry["mp_physics"] == scheme

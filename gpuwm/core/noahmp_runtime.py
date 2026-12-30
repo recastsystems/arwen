@@ -74,6 +74,7 @@ will meet at hour three of a forecast.
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
 import threading
@@ -86,6 +87,8 @@ from typing import Any
 
 import numpy as np
 
+from gpuwm.ingest.field_formula import compute
+from gpuwm.ingest.host_arrays import all_finite, contiguous, first_flagged, of_category
 from gpuwm.core.noahmp import (DEFAULT_VEGETATION_DATASET,
                                load_noahmp_parameters,
                                transfer_mp_parameters)
@@ -910,6 +913,8 @@ def guard_noahmp_glacier_columns(fields, params: "NoahmpRuntimeParameters"):
     """
     import cupy as cp
 
+    if params.glacier_path:
+        return  # admitted either way: nothing to count, and the host does not wait
     xice = cp.asarray(fields["xice"])
     xland = cp.asarray(fields["xland"])
     vegtyp = cp.asarray(fields["ivgtyp"])
@@ -919,12 +924,10 @@ def guard_noahmp_glacier_columns(fields, params: "NoahmpRuntimeParameters"):
     offending = masks["glacier"]
     if not bool(cp.any(offending)):
         return
-    if params.glacier_path:
-        return
     flat = int(cp.argmax(offending.reshape(-1)).item())
-    j, i = (int(value) for value in np.unravel_index(
-        flat, tuple(int(value) for value in offending.shape)))
-    category = int(vegtyp[j, i].item())
+    from gpuwm.core.health_ledger import whole_column, window
+    category = int(vegtyp.reshape(-1)[flat].item())
+    j, i = whole_column(flat, offending.shape, window())
     raise NoahmpGlacierColumnError(
         "post-static Noah-MP glacier guard: first offending active land "
         f"cell is (j={j}, i={i}), VEGTYP={category}=ISICE_TABLE. "
@@ -1516,14 +1519,12 @@ class NoahmpSolarGeometry:
         solar_generation(generation)
         self.solar_generation = generation
         self.start_time = start_time
-        self.latitude_deg = np.ascontiguousarray(
-            np.asarray(latitude_deg, dtype=np.float32))
-        self.longitude_deg = np.ascontiguousarray(
-            np.asarray(longitude_deg, dtype=np.float32))
+        self.latitude_deg = contiguous(np.atleast_1d(latitude_deg), np.float32)
+        self.longitude_deg = contiguous(np.atleast_1d(longitude_deg), np.float32)
         if self.latitude_deg.shape != self.longitude_deg.shape:
             raise ValueError(
                 "Noah-MP latitude/longitude shapes must match")
-        if not np.isfinite(self.latitude_deg).all():
+        if not all_finite(self.latitude_deg):
             raise ValueError("Noah-MP latitude must be finite")
 
     def device_static_fields(self, shape, dzs):
@@ -1534,13 +1535,31 @@ class NoahmpSolarGeometry:
         the actual parent grid before the gather kernel sees it.
         """
         import cupy as cp
-        key = (cp.cuda.Device().id, tuple(shape), id(dzs))
+        key = (cp.cuda.Device().id, id(dzs))
         cache = self.__dict__.setdefault("_device_static_cache", {})
+        if key not in cache:
+            cache[key] = (cp.asarray(zsoil_from_dzs(dzs)), dzs)
+        return self._device_latitude(shape), cache[key][0]
+
+    def _device_latitude(self, shape):
+        import cupy as cp
+        key = (cp.cuda.Device().id, tuple(shape))
+        cache = self.__dict__.setdefault("_device_latitude_cache", {})
         if key not in cache:
             latitude = np.broadcast_to(self.latitude_deg, shape)
             radians = np.ascontiguousarray(np.deg2rad(latitude), dtype=np.float32)
-            cache[key] = (cp.asarray(radians), cp.asarray(zsoil_from_dzs(dzs)), dzs)
-        return cache[key][:2]
+            cache[key] = cp.asarray(radians)
+        return cache[key]
+
+    def device_geography(self):
+        """The latitude plane the kernels read, for the tile gather.
+
+        A buffer that serves several windows kept the first one's: across the
+        equator the leaf season was the other hemisphere's.
+        """
+        if self.latitude_deg.ndim != 2:
+            return {}
+        return {"latitude_radians": self._device_latitude(self.latitude_deg.shape)}
 
     def valid_time(self, elapsed_seconds: float) -> datetime:
         return self.start_time + timedelta(seconds=float(elapsed_seconds))
@@ -1666,6 +1685,20 @@ def _column_sla(params, identity, vegtyp: int) -> float:
     return params.veg_value("SLA", int(vegtyp))
 
 
+def start_leaf_area(cfg, leaf_area) -> dict:
+    """The start's LAI for ``initialize_physics``, where NOAHMP_INIT's result depends on it.
+
+    NOAHMP_INIT makes the leaf and stem carbon and the stem area from the LAI of the start (module_sf_noahmpdrv.F,
+    2156-2280).  The dynamic options (dveg 2, 5, 6) take every later leaf area from that carbon and dveg 7, 8, 9 keep
+    the LAI itself.  Without it both started from the allocation's 2.0 on every column, midwinter wheat and rain forest
+    alike.  dveg 1, 3, 4 read the monthly table at every step, so those starts are not touched.
+    """
+    if (leaf_area is None or int(getattr(cfg, "sf_surface_physics", 0)) != 4
+            or int(getattr(cfg, "dveg", 4)) in (1, 3, 4)):
+        return {}
+    return {"noahmp_leaf_area": leaf_area}
+
+
 def noahmp_cold_start(fields, *, params: NoahmpRuntimeParameters,
                       dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """``NOAHMP_INIT`` + ``SNOW_INIT`` over the whole slab.
@@ -1766,6 +1799,25 @@ def start_warm_under_trace_of_ice(fields) -> None:
         fields[name][trace] = tsk[trace]
 
 
+class _FieldRows:
+    """The columns of a kernel's (column, field) table, held a field a row so that each goes in and out as one block."""
+
+    def __init__(self, rows):
+        self.rows = rows
+
+    def __setitem__(self, at, value):
+        """``table[:, field] = value`` for a number or a field of the columns."""
+        row = self.rows[at[1]]
+        if np.ndim(value):
+            compute("value", value=value, into=row, dtype=row.dtype)
+        else:
+            row.fill(value)
+
+    def give(self, field, target):
+        """``target[...] = table[:, field]``, in the target's type."""
+        compute("value", value=self.rows[field], into=target, dtype=target.dtype)
+
+
 def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
                          dzs, sf_urban_physics: int = 0, latitude=None) -> None:
     """``NOAHMP_INIT`` + ``SNOW_INIT`` for the whole slab, on the GPU.
@@ -1806,37 +1858,28 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
             raise ValueError(
                 f"Noah-MP cold start: {name} is not C-contiguous")
 
-    vegtyp = np.ascontiguousarray(slab["ivgtyp"]).reshape(ncol).astype(
-        np.int32)
-    soiltyp = np.ascontiguousarray(slab["isltyp"]).reshape(ncol).astype(
-        np.int32)
+    vegtyp = contiguous(slab["ivgtyp"], np.int32).reshape(ncol)
+    soiltyp = contiguous(slab["isltyp"], np.int32).reshape(ncol)
 
     # 2047-2057: WRF aborts.  A zero ISLTYP is what an ingest path that forgot
     # the soil category produces, and running with it would index the table at
     # -1.  Scanned before the launch and reported at the first offending
     # column in the host arm's own row-major order, so the two arms refuse the
     # same grid with the same words.
-    offending = np.flatnonzero(soiltyp < 1)
-    if offending.size:
-        j, i = divmod(int(offending[0]), nx)
+    offending = first_flagged(compute("soil < 1", soil=soiltyp), 1)
+    if offending:
+        j, i = divmod(offending[0][0], nx)
         raise ValueError(
-            f"Noah-MP cold start: ISLTYP={int(soiltyp[offending[0]])} at "
+            f"Noah-MP cold start: ISLTYP={int(soiltyp[offending[0][0]])} at "
             f"(j={j}, i={i})")
 
     # BEXP/SMCMAX/PSISAT and SLA are ``<NAME>_TABLE(index)`` reads, one per
     # distinct category rather than one per column -- a 360,000-column nest
     # carries a handful of land-use and soil classes.
-    bexp = np.empty(ncol, dtype=np.float32)
-    smcmax = np.empty(ncol, dtype=np.float32)
-    psisat = np.empty(ncol, dtype=np.float32)
-    for category in np.unique(soiltyp):
-        rows = soiltyp == category
-        bexp[rows] = params.soil_value("BB", int(category))
-        smcmax[rows] = params.soil_value("MAXSMC", int(category))
-        psisat[rows] = params.soil_value("SATPSI", int(category))
-    sla = np.empty(ncol, dtype=np.float32)
-    for category in np.unique(vegtyp):
-        sla[vegtyp == category] = _column_sla(params, identity, int(category))
+    bexp, smcmax, psisat = (
+        of_category(soiltyp, functools.partial(params.soil_value, name))
+        for name in ("BB", "MAXSMC", "SATPSI"))
+    sla = of_category(vegtyp, functools.partial(_column_sla, params, identity))
 
     def flat(name, layer=None):
         """One carrier as a flat ``ncol`` view, in the grid's row-major order.
@@ -1846,15 +1889,16 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
         makes the ISLTYP refusal above name the same column WRF would.
         """
         array = slab[name] if layer is None else slab[name][layer]
-        return np.ascontiguousarray(array).reshape(ncol)
+        return contiguous(array, array.dtype).reshape(ncol)
 
     for start in range(0, ncol, SLAB_COLUMN_CHUNK):
         stop = min(start + SLAB_COLUMN_CHUNK, ncol)
         span = slice(start, stop)
         n = stop - start
 
-        x = np.zeros((n, NI_IN_STRIDE), dtype=np.float32)
-        ix = np.zeros((n, NI_IX_STRIDE), dtype=np.int32)
+        # A field a row here; the card turns them into the kernel's row a column.
+        x = _FieldRows(np.zeros((NI_IN_STRIDE, n), dtype=np.float32))
+        ix = _FieldRows(np.zeros((NI_IX_STRIDE, n), dtype=np.int32))
 
         ix[:, NI_IX["nsoil"]] = nsoil
         ix[:, NI_IX["nsnow"]] = NSNOW
@@ -1900,7 +1944,8 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
             for k in range(NSNOW):
                 x[:, NI_IN[name] + k] = flat(name, k)[span]
 
-        y = cp.asnumpy(run_noahmp_init(x, ix))
+        y = _FieldRows(cp.asnumpy(cp.ascontiguousarray(run_noahmp_init(
+            cp.asarray(x.rows).T, cp.asarray(ix.rows).T).T)))
 
         for name, out in (("snow", "snow"), ("snowh", "snowh"),
                           ("canwat", "canwat"), ("lai", "lai"),
@@ -1913,27 +1958,27 @@ def cold_start_on_device(slab, *, params: NoahmpRuntimeParameters,
                           ("qrainxy", "qrain"), ("wslakexy", "wslake"),
                           ("waxy", "wa"), ("xsaixy", "xsai"),
                           ("t2mvxy", "t2mv"), ("t2mbxy", "t2mb")):
-            slab[name].reshape(ncol)[span] = y[:, NI_OUT[out]]
+            y.give(NI_OUT[out], slab[name].reshape(ncol)[span])
         if _runoff_carrier(params.land_options) in (1,2) or params.land_options.get("opt_tdrn",0):
             for name,out in (("zwtxy","zwt"),("wtxy","wt")):
-                if name in slab:slab[name].reshape(ncol)[span]=y[:,NI_OUT[out]]
+                if name in slab:y.give(NI_OUT[out],slab[name].reshape(ncol)[span])
         if params.land_options.get("dveg",4) in (2,5,6) or params.land_options.get("opt_crop",0):
             from gpuwm.core.noahmp_carbon_slab import CARBON_POOLS
             for name in CARBON_POOLS:
-                slab[name+"xy"].reshape(ncol)[span]=y[:,NI_OUT[name]]
+                y.give(NI_OUT[name],slab[name+"xy"].reshape(ncol)[span])
         # ISNOWXY is the integer carrier; the kernel returns it as a float
         # over -3..0, which every integer dtype in the tree holds exactly.
-        slab["isnowxy"].reshape(ncol)[span] = y[:, NI_OUT["isnow"]]
+        y.give(NI_OUT["isnow"], slab["isnowxy"].reshape(ncol)[span])
         for name, out in (("tslb", "tslb"), ("smois", "smois"),
                           ("sh2o", "sh2o")):
             for k in range(nsoil):
-                slab[name][k].reshape(ncol)[span] = y[:, NI_OUT[out] + k]
+                y.give(NI_OUT[out] + k, slab[name][k].reshape(ncol)[span])
         for k in range(NSNOW + nsoil):
-            slab["zsnsoxy"][k].reshape(ncol)[span] = y[:, NI_OUT["zsnso"] + k]
+            y.give(NI_OUT["zsnso"] + k, slab["zsnsoxy"][k].reshape(ncol)[span])
         for name, out in (("tsnoxy", "tsno"), ("snicexy", "snice"),
                           ("snliqxy", "snliq")):
             for k in range(NSNOW):
-                slab[name][k].reshape(ncol)[span] = y[:, NI_OUT[out] + k]
+                y.give(NI_OUT[out] + k, slab[name][k].reshape(ncol)[span])
 
 
 def cold_start_on_host(slab, *, params: NoahmpRuntimeParameters,
@@ -2640,6 +2685,32 @@ class _NoahmpSlabGraph:
         }
 
 
+#: Entries replaced in a row, none of them ever replayed, after which a ledger's calls stay eager.
+_NOAHMP_GRAPH_MISSES = 8
+
+
+def _graph_entry(per_card, dev_id, key, build):
+    """The card's graph entry for ``key``; None once captures have proved useless here.
+
+    A buffer of a tiled run serves several windows, each with its own number of
+    land columns.  Every call then replaced the entry of the call before and
+    captured nothing: the first call of an entry only warms its pool.
+    """
+    entry = per_card.get(dev_id)
+    if entry is not None and entry[0] == key:
+        per_card["missed", dev_id] = 0
+        return entry
+    missed = per_card.get(("missed", dev_id), 0) + (entry is not None)
+    per_card["missed", dev_id] = missed
+    if entry is not None:
+        entry[1].release()
+        del per_card[dev_id]
+    if missed >= _NOAHMP_GRAPH_MISSES:
+        return None
+    entry = per_card[dev_id] = (key, build())
+    return entry
+
+
 def _noahmp_graph_key(fields, layout, ledger, n_land, ny, nx, dx32f,
                       options, noahmp_snow_age, dev_id):
     """What a captured graph baked in: shapes, pointers, options, the cell size.
@@ -2662,7 +2733,7 @@ def _noahmp_graph_key(fields, layout, ledger, n_land, ny, nx, dx32f,
     return (
         int(dev_id), int(ny), int(nx), int(n_land),
         float(dx32f), str(noahmp_snow_age),
-        int(id(ledger)), int(ledger.slots.data.ptr),
+        ledger.number, int(ledger.slots.data.ptr),
         fptrs, lptrs, opts_key,
     )
 
@@ -2800,6 +2871,7 @@ def _lsm_step_slab(
     # the eager slab's, under default and strict numerics, fixed and adaptive
     # dt.  GPUWM_NOAHMP_CUDA_GRAPH=0 runs every call eagerly.
     from gpuwm.core import health_ledger as _hl_mod
+    from gpuwm.core.physics_graph import number_of
     _ledger = _hl_mod.active()
     _land_j_all = layout["land_j"]
     _n_land_all = int(_land_j_all.size)
@@ -2820,17 +2892,18 @@ def _lsm_step_slab(
     )
     if _want_graph:
         _dev_id = int(cp.cuda.Device().id)
-        _gkey = _noahmp_graph_key(
+        # THE BREAKAGE THIS PREVENTS: a nest that moves keeps the ledger of its leg and can get its old field addresses
+        # again.  Its latitudes and its parameters are new, and the old recording read those of the place it left.
+        _gkey = (_noahmp_graph_key(
             fields, layout, _ledger, _n_land_all, ny, nx, dx32f,
             options, noahmp_snow_age, _dev_id,
-        )
+        ), number_of(params), int(latitude.data.ptr), int(zsoil_row.data.ptr))
         _per_card = _NOAHMP_GRAPH_CACHE.setdefault(_ledger, {})
-        _entry = _per_card.get(_dev_id)
-        if _entry is None or _entry[0] != _gkey:
-            if _entry is not None:
-                _entry[1].release()
-            _entry = (_gkey, _NoahmpSlabGraph(cp, ny, nx, _n_land_all, layout))
-            _per_card[_dev_id] = _entry
+        _entry = _graph_entry(
+            _per_card, _dev_id, _gkey,
+            lambda: _NoahmpSlabGraph(cp, ny, nx, _n_land_all, layout))
+        _want_graph = _entry is not None
+    if _want_graph:
         _ng = _entry[1]
         _caller_stream = cp.cuda.get_current_stream()
         _use_aux = (_caller_stream.ptr == cp.cuda.Stream.null.ptr)
@@ -2884,6 +2957,8 @@ def _lsm_step_slab(
             for _site, _desc in _ng.saved_describes.items():
                 _ledger._describe[_site] = _desc
                 _ledger.records += 1
+            if _ledger is not None:
+                _ledger.wrote_on(_run_stream)
             if _use_aux:
                 _ev_out = cp.cuda.Event(disable_timing=True)
                 _ev_out.record(_run_stream)
@@ -3011,7 +3086,7 @@ def _lsm_step_slab(
                     _exec_graph_body()
                     _ng.warmed = True
                 else:
-                    _before_desc = set(_ledger._describe.keys())
+                    _before_desc = dict(_ledger._describe)
                     _run_stream.begin_capture(mode=cp.cuda.runtime.streamCaptureModeThreadLocal)
                     try:
                         _exec_graph_body()
@@ -3037,7 +3112,7 @@ def _lsm_step_slab(
                         _ng.graph = _graph
                         _ng.saved_describes = {
                             k: v for k, v in _ledger._describe.items()
-                            if k.startswith("noahmp.") or k not in _before_desc
+                            if k.startswith("noahmp.") or _before_desc.get(k) is not v
                         }
                         _ng.graph.launch(_run_stream)
         if _use_aux:
@@ -3217,10 +3292,12 @@ def _lsm_step_slab(
         from gpuwm.core.noahmp_scf import check_spacing
         if "noahmp_cell_dx" in fields:
             gather_2d["scf_dx"] = "noahmp_cell_dx"
-            checked = params.__dict__.setdefault("_scf_spacing_checked", set())
-            if id(fields["noahmp_cell_dx"]) not in checked:
-                check_spacing(fields["noahmp_cell_dx"])
-                checked.add(id(fields["noahmp_cell_dx"]))
+            checked = params.__dict__.setdefault("_scf_spacing_checked", {})
+            spacing = fields["noahmp_cell_dx"]
+            seen = checked.get(id(spacing))
+            if seen is None or seen() is not spacing:      # another field may lie where a checked one lay
+                check_spacing(spacing)
+                checked[id(spacing)] = weakref.ref(spacing)
         else:
             check_spacing(float(dx))
 
@@ -3595,6 +3672,7 @@ __all__ = [
     "cold_start_on_host",
     "guard_noahmp_glacier_columns",
     "noahmp_cold_start",
+    "start_leaf_area",
     "noahmp_lsm_step",
     "year_length",
     "zsoil_from_dzs",

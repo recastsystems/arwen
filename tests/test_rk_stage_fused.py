@@ -72,3 +72,61 @@ def test_missing_vertical_forcing_is_reported_before_boundary_launch(monkeypatch
 
     with pytest.raises(RuntimeError, match="relax_w = true needs a w boundary table"):
         stage._tail(state, cfg, 1, unexpected)
+
+
+@pytest.mark.parametrize("word,joined", [
+    ("1", True), ("true", True), ("on", True), ("", True), ("wide", True), ("safe", True),
+    ("0", False), ("off", False), ("false", False),
+])
+def test_a_word_for_on_keeps_the_joined_stage(monkeypatch, word, joined):
+    """GPUWM_RK_STAGE_FUSED=1 turned the joined kernels off."""
+    from types import SimpleNamespace
+
+    reached = []
+    monkeypatch.setattr(stage, "_allowed", lambda: reached.append(1))
+    monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", word)
+    assert stage.prepare(None, SimpleNamespace(use_theta_m=True), None) is None
+    assert bool(reached) is joined
+
+
+def test_the_early_compile_reads_the_word_as_the_run_does(monkeypatch):
+    """GPUWM_RK_STAGE_FUSED=1 ran the joined kernels and the early compile left them out."""
+    from gpuwm import early_dynamics
+
+    monkeypatch.setattr(stage, "_allowed", lambda: True)
+    labels = {}
+    for word in (None, "1", "on", "", "safe", "0"):
+        if word is None:
+            monkeypatch.delenv("GPUWM_RK_STAGE_FUSED", raising=False)
+        else:
+            monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", word)
+        labels[word] = [row[0] for row in early_dynamics._rk_units((49, 274, 199))]
+    assert labels["1"] == labels["on"] == labels[""] == labels[None]
+    assert any(name.startswith("rk_stage_r3_wide") for name in labels["1"])
+    assert any(name.startswith("rk_stage_r3_safe") for name in labels["safe"])
+    assert labels["0"] == []
+
+
+def test_order_5_changes_three_numbers_and_order_3_none():
+    """The text of order 3 is what every kernel cache and pack holds."""
+    shape = (49, 274, 199)
+    three, five = stage.source(shape, True, False), stage.source(shape, True, False, (5, 5))
+    assert stage.source(shape, True, False, (3, 3)) == three
+    changed = [(a, b) for a, b in zip(three.splitlines(), five.splitlines(), strict=True) if a != b]
+    assert [(a.strip(), b.strip()) for a, b in changed] == [("rdx,rdy,nz,ny,nx,1,1,1,1,3);", "rdx,rdy,nz,ny,nx,1,1,1,1,5);")] * 3
+    mixed = stage.source(shape, True, False, (5, 3))
+    assert sum(a != b for a, b in zip(three.splitlines(), mixed.splitlines(), strict=True)) == 1       # w alone
+
+
+def test_the_early_compile_asks_for_the_order_of_the_run(monkeypatch):
+    from gpuwm import early_dynamics
+
+    monkeypatch.setattr(stage, "_allowed", lambda: True)
+    monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", "1")
+    shape = (49, 274, 199)
+    three, five = ({row[0]: row[1] for row in early_dynamics._rk_units(shape, orders)} for orders in ((3, 3), (5, 5)))
+    assert set(three) - set(five) == {"rk_stage_r3_wide_49_274_199_stage_b"}
+    assert set(five) - set(three) == {"rk_stage_r3_wide_49_274_199_v55_stage_b"}
+    assert five["rk_stage_r3_wide_49_274_199_v55_stage_b"] == stage.source(shape, True, False, (5, 5))
+    monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", "safe")
+    assert not list(early_dynamics._rk_units(shape, (5, 5)))

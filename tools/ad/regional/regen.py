@@ -71,6 +71,8 @@ def generate(generator: Path, out: dict[str, Path]) -> None:
 
 
 def main(argv=None) -> int:
+    # The forward texts are read as the strict numerics compile them, whatever the caller has set.
+    os.environ["GPUWM_NUMERICS"] = "strict"
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--check", action="store_true", help="fail if regenerating changes any committed byte")
     ap.add_argument("--generator", type=Path, help="a built cuda-ad-gen (default: build it with cargo)")

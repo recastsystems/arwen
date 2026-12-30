@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
+import ctypes
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from fractions import Fraction
@@ -17,11 +18,14 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import struct
 import time
 import zlib
 
 import numpy as np
+
+from gpuwm.stage_cli import add_strip_arguments  # noqa: F401  (declared there: both wheels carry it)
 
 
 _ENV = "GPUWM_CHILD_STRIPS"
@@ -29,28 +33,6 @@ _CLEANUP = ContextVar("strip_cleanup", default=None)
 _MAGIC = b"GPUWMPS1"
 _TRAILER = struct.Struct("<Q32s8s")
 _SIDES = (("west", "east"), ("south", "north"))
-
-
-def add_strip_arguments(parser):
-    from gpuwm.cli_numbers import positive_int
-
-    parser.add_argument("--child-strip", action="append", metavar="I,J,NX,NY,RATIO[,WIDTH]",
-                        help="save a perimeter strip for an offline child. --met-em "
-                        "writes for active direct nests by default. Use off to disable. "
-                        "Use one-based parent starts and child mass-cell counts, 'namelist' "
-                        "for direct children of d01, or a separate namelist.input path. "
-                        "Repeat for siblings.")
-    parser.add_argument("--strip-point", action="append", metavar="LAT,LON,NX,NY,RATIO",
-                        help="save a strip centred like downscale --point with a fixed --child-size")
-    parser.add_argument("--strip-steps", type=positive_int,
-                        help="write every N parent steps (default fits the remaining "
-                        "forecast in intervals up to 60 s, minimum one step; on a variable "
-                        "clock N counts the configured step)")
-    parser.add_argument("--strip-child-dt", metavar="SECONDS",
-                        help="align the strip to an independent child step "
-                        "(decimal or fraction, e.g. 4/3)")
-    parser.add_argument("--strip-start-seconds", type=int,
-                        help="start strip output this many seconds after the parent starts")
 
 
 def _namelist_boxes(path, *, active_only=False):
@@ -97,6 +79,23 @@ def strip_scope(args):
             yield
 
 
+def _go_met_em(args):
+    """The met_em folder ``gpuwm go`` was given in the place of a CONFIG, or None.
+
+    go hands it to ``run --met-em``, whose strips are the namelist's active
+    direct nests, but its own scope is entered first: ``--strip-steps`` or
+    ``--strip-child-dt`` alone was refused there for want of a declared strip.
+    """
+    config = getattr(args, "config", None)
+    if config is None or getattr(args, "restart", None):
+        return None
+    folder = Path(config)
+    if folder.name == "namelist.input":
+        folder = folder.parent
+    return (folder if (folder / "namelist.input").is_file()
+            and not (folder / "wrfinput_d01").is_file() else None)
+
+
 @contextmanager
 def _declarations(args):
     """Propagate declarations to supervised workers and restore the caller's CLI scope."""
@@ -120,6 +119,8 @@ def _declarations(args):
         yield
         return
     met = getattr(args, "met_em", None)
+    if met is None and configured and getattr(args, "command", None) == "go":
+        met = _go_met_em(args)
     automatic = False
     if (not requests and not point_requests and met and _ENV not in os.environ
             and getattr(args, "command", None) in ("run", "go")
@@ -171,8 +172,11 @@ def _declarations(args):
     if getattr(args, "follow", None):
         raise ValueError("a moving parent cannot write a fixed-grid strip")
     previous = os.environ.get(_ENV)
-    os.environ[_ENV] = json.dumps(dict(boxes=boxes, points=points, steps=steps, delay=delay,
-                                      automatic=automatic, child_dt=child_dt), allow_nan=False)
+    request = dict(boxes=boxes, points=points, steps=steps, delay=delay,
+                   automatic=automatic, child_dt=child_dt)
+    if getattr(args, "command", None) == "sim" and getattr(args, "restart", None):
+        request["sim_restart"] = True
+    os.environ[_ENV] = json.dumps(request, allow_nan=False)
     try:
         yield
     finally:
@@ -336,37 +340,113 @@ def _append_live(stream, step, payload):
     return [step, offset, len(payload), digest.hex()]
 
 
+class _Record(ctypes.Structure):
+    _fields_ = [("step", ctypes.c_uint64), ("at", ctypes.c_uint64), ("len", ctypes.c_uint64),
+                ("sum", ctypes.c_uint8 * 32)]
+
+
+_RUST = None
+
+
+def _library():
+    """The project's library with the strip's two calls bound, or None where it is not installed or is an older one."""
+    global _RUST
+    if _RUST is None:
+        try:
+            from gpuwm.io import ncdata
+            library = ncdata._library()
+            p, u64, i64, i32 = ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int64, ctypes.c_int32
+            for name, args in (("gpuwm_strip_add", [i64, u64, i64, u64, u64, ctypes.c_char_p, u64, p, p]),
+                               ("gpuwm_strip_carry", [i64, p, ctypes.c_size_t, i64, u64, i32, ctypes.c_size_t])):
+                function = getattr(library, name)
+                function.argtypes, function.restype = args, i32
+            _RUST = library
+        except (ImportError, OSError, RuntimeError, AttributeError):
+            _RUST = False
+    return _RUST or None
+
+
+def _handle(stream):
+    """What the library knows an open file by. Bytes Python still held are in it first."""
+    if stream.writable():
+        stream.flush()
+    if os.name == "nt":
+        import msvcrt
+        return msvcrt.get_osfhandle(stream.fileno())
+    return stream.fileno()
+
+
+def _said(library, code):
+    if code:
+        from gpuwm.io import ncdata
+        message = ncdata._message(library)
+        raise ValueError(message) if code == 51 else OSError(message)
+
+
+def _carry(src, index, dest=None, *, live=False):
+    """Check the records of ``index`` and put them behind what ``dest`` holds, on all cores with the library.
+
+    Returns their index there. Without ``dest`` they are only checked."""
+    library = _library()
+    if library is None:
+        out = []
+        for entry in index:
+            payload = _payload(src, entry)
+            if dest is None:
+                continue
+            if live:
+                out.append(_append_live(dest, entry[0], payload))
+            else:
+                out.append([entry[0], dest.tell(), len(payload), entry[3]])
+                dest.write(payload)
+        return out
+    rows = (_Record * len(index))()
+    start = at = 0 if dest is None else dest.seek(0, 2)
+    out = []
+    for row, (step, pos, length, digest) in zip(rows, index):
+        row.step, row.at, row.len = step, pos, length
+        row.sum[:] = bytes.fromhex(digest)
+        at += _RECORD.size if live else 0
+        out.append([step, at, length, digest])
+        at += length
+    _said(library, library.gpuwm_strip_carry(
+        _handle(src), ctypes.byref(rows), len(rows), -1 if dest is None else _handle(dest), start, int(live), 0))
+    if dest is None:
+        return []
+    dest.seek(0, 2)
+    return out
+
+
+def _end_sealed(dest, header, index):
+    """The index and the trailer behind the records of a finished strip."""
+    meta = {k: v for k, v in header.items()
+            if k not in ("index", "live", "complete_bytes")}
+    # For an integral clock the original format already stores
+    # the exact rational as interval / (step[1] - step[0]).
+    # Preserve its bytes when there is no independent child dt.
+    if meta["step_den"] == 1 and "child_step" not in meta:
+        for key in ("step_num", "step_den", "stride"):
+            meta.pop(key)
+    data = json.dumps(dict(meta, index=index), separators=(",", ":")).encode()
+    dest.write(data)
+    dest.write(_TRAILER.pack(len(data), hashlib.sha256(data).digest(), _MAGIC))
+
+
 def _convert(path, header, *, seal):
     """Keep the source readable even if the process dies during publication."""
     from tempfile import NamedTemporaryFile
 
-    meta = {k: v for k, v in header.items()
-            if k not in ("index", "live", "complete_bytes")}
-    index = []
     with NamedTemporaryFile(dir=path.parent, prefix=path.name + ".",
                             suffix=".part", delete=False) as dest:
         temp = Path(dest.name)
         try:
             with path.open("rb") as src:
                 if not seal:
-                    _begin_live(dest, meta)
-                for entry in header["index"]:
-                    payload = _payload(src, entry)
-                    if seal:
-                        index.append([entry[0], dest.tell(), len(payload), entry[3]])
-                        dest.write(payload)
-                    else:
-                        index.append(_append_live(dest, entry[0], payload))
+                    _begin_live(dest, {k: v for k, v in header.items()
+                                       if k not in ("index", "live", "complete_bytes")})
+                index = _carry(src, header["index"], dest, live=not seal)
             if seal:
-                # For an integral clock the original format already stores
-                # the exact rational as interval / (step[1] - step[0]).
-                # Preserve its bytes when there is no independent child dt.
-                if meta["step_den"] == 1 and "child_step" not in meta:
-                    for key in ("step_num", "step_den", "stride"):
-                        meta.pop(key)
-                data = json.dumps(dict(meta, index=index), separators=(",", ":")).encode()
-                dest.write(data)
-                dest.write(_TRAILER.pack(len(data), hashlib.sha256(data).digest(), _MAGIC))
+                _end_sealed(dest, header, index)
             dest.close()
             temp.replace(path)
         except BaseException:
@@ -374,6 +454,62 @@ def _convert(path, header, *, seal):
             temp.unlink(missing_ok=True)
             raise
     return index
+
+
+class _Finished:
+    """The strip in its finished form, written along with the growing one.
+
+    THE BREAKAGE THIS PREVENTS: the finished file was made of the growing one
+    after the last step, record by record, while the run still held its card:
+    about 70 s for a strip of 5.41 GB. Each record now goes into both files at
+    once and the end writes the index only.
+
+    It costs no more of the disk than the second copy at the end did, only
+    sooner, and it steps aside where the disk is short: the records then go
+    into the growing file alone and the end makes the other of it, as before.
+    The file has no name until it is whole where the system can do that
+    (Linux), so a killed run leaves nothing of it behind.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.temp = path.with_name(path.name + ".part")
+        self.index = []
+        self.at = 0
+        flag = getattr(os, "O_TMPFILE", None)
+        self.named = flag is None
+        if flag is not None:
+            try:
+                self.stream = os.fdopen(os.open(path.parent, flag | os.O_RDWR, 0o666), "w+b")
+            except OSError:              # a file system without it
+                self.named = True
+        if self.named:
+            self.stream = self.temp.open("w+b")
+
+    def room(self, length):
+        """Whether the disk still takes as much again as this file will hold."""
+        return shutil.disk_usage(self.path.parent).free > self.at + 2 * length
+
+    def publish(self, header):
+        with self.stream:
+            self.stream.seek(self.at)
+            _end_sealed(self.stream, header, self.index)
+            self.stream.flush()
+            if not self.named:
+                self.temp.unlink(missing_ok=True)
+                folder = os.open(self.path.parent, os.O_RDONLY)
+                try:
+                    # With a folder given, link() goes through the open file and not to the name under /proc.
+                    os.link(f"/proc/self/fd/{self.stream.fileno()}", self.temp.name, dst_dir_fd=folder)
+                finally:
+                    os.close(folder)
+                self.named = True
+        self.temp.replace(self.path)
+
+    def drop(self):
+        self.stream.close()
+        if self.named:
+            self.temp.unlink(missing_ok=True)
 
 
 def _resume_index(path, expected, step):
@@ -412,8 +548,7 @@ def _resume_index(path, expected, step):
             due = first + (keep - 1) * stride
             raise ValueError(f"last record at step {last}, expected {due} for restart step {step}")
         with path.open("rb") as stream:
-            for entry in index[:keep]:
-                _payload(stream, entry)
+            _carry(stream, index[:keep])
         resumed = dict(saved, index=index[:keep])
         if saved.get("live") and keep < len(index):
             # Cut at the header of the first record past the restart step.
@@ -427,7 +562,7 @@ class _Writer:
     """One bounded readback queue. Each complete record is independently readable."""
 
     def __init__(self, directory, cfg, placement, width, start, delay, stride, *,
-                 resume_step=None, child_dt=None, variable_dt=None):
+                 resume_step=None, child_dt=None, variable_dt=None, prefix_directory=None):
         dt = _fraction(cfg.dt) if variable_dt is None else variable_dt
         if delay < 0 or delay / dt % 1:
             raise ValueError("strip start must fall on a nonnegative parent step")
@@ -445,8 +580,10 @@ class _Writer:
             self.header["clock"] = "variable"
         if child_dt is not None and child_dt != dt / placement.parent_grid_ratio:
             self.header["child_step"] = str(child_dt)
+        self.prefix = (self.path if prefix_directory is None
+                       else Path(prefix_directory) / self.path.name)
         admitted = (None if resume_step is None else
-                    _resume_index(self.path, self.header, resume_step))
+                    _resume_index(self.prefix, self.header, resume_step))
         # found: the file as reviewed. previous: the part kept for the resume.
         self.found, self.previous = admitted or (None, None)
         self.index = [] if self.previous is None else self.previous["index"].copy()
@@ -459,6 +596,7 @@ class _Writer:
         self.pool = None
         self.pending = []
         self.held = None
+        self.finished = None
         if _CLEANUP.get() is not None:
             _CLEANUP.get().callback(self.close, False)
 
@@ -514,9 +652,18 @@ class _Writer:
         from gpuwm.output_claim import acquire_output
         self.claim = acquire_output(self.path, prepare=lambda: self.path)
         try:
-            if self.previous is None:
+            if self.previous is None or self.prefix != self.path:
                 if self.path.exists() or self.path.is_symlink():
                     raise ValueError(f"parent strip already exists: {self.path}")
+                if self.previous is not None:
+                    # sim resumes into a fresh run. Copy only verified records
+                    # through its checkpoint, leaving the previous run intact.
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                    with self.prefix.open("rb") as src, self.path.open("xb") as dst:
+                        _begin_live(dst, self.header)
+                        self.index = _carry(src, self.index, dst, live=True)
+                        self.previous = dict(self.header, live=True, index=self.index,
+                                             complete_bytes=dst.tell())
             elif self.path.is_symlink() or _header(self.path) != self.found:
                 raise ValueError(f"parent strip changed since restart review: {self.path}")
         except BaseException:
@@ -546,13 +693,59 @@ class _Writer:
                 self.stream.truncate(self.previous["complete_bytes"])
             self.stream.seek(0, 2)
         self.pool = ThreadPoolExecutor(max_workers=1)
+        if _library() is not None:
+            self.pending.append(self.pool.submit(self._begin_finished))
+
+    def _begin_finished(self):
+        """Open the finished file and bring over the records kept from before a restart."""
+        try:
+            finished = _Finished(self.path)
+        except OSError:
+            return
+        try:
+            if self.index and not finished.room(sum(row[2] for row in self.index)):
+                finished.drop()
+                return
+            with self.path.open("rb") as src:
+                finished.index = _carry(src, self.index, finished.stream)
+            finished.at = finished.stream.tell()
+        except OSError:
+            finished.drop()
+            return
+        except BaseException:
+            finished.drop()
+            raise
+        self.finished = finished
 
     def _write(self, ready, host, step):
         if ready is not None:
             ready.synchronize()
         if not np.isfinite(host).all():
             raise ValueError(f"non-finite parent strip at step {step}")
-        self.index.append(_append_live(self.stream, step, _encode(host)))
+        self._append(step, _encode(host))
+
+    def _append(self, step, payload):
+        library, finished = _library(), self.finished
+        if library is None:
+            self.index.append(_append_live(self.stream, step, payload))
+            return
+        if finished is not None and not finished.room(len(payload)):
+            finished.drop()
+            finished = self.finished = None
+        at = self.stream.seek(0, 2)
+        digest, lost = (ctypes.c_uint8 * 32)(), ctypes.c_int32()
+        _said(library, library.gpuwm_strip_add(
+            _handle(self.stream), at, -1 if finished is None else _handle(finished.stream),
+            0 if finished is None else finished.at, step, payload, len(payload),
+            ctypes.byref(digest), ctypes.byref(lost)))
+        row = [step, at + _RECORD.size, len(payload), bytes(digest).hex()]
+        self.index.append(row)
+        if lost.value:
+            finished.drop()
+            self.finished = None
+        elif finished is not None:
+            finished.index.append([step, finished.at, len(payload), row[3]])
+            finished.at += len(payload)
 
     def flush(self):
         while self.pending:
@@ -566,6 +759,14 @@ class _Writer:
                 self.claim.close()
 
     def _finish(self, success):
+        try:
+            self._end(success)
+        finally:
+            finished, self.finished = self.finished, None
+            if finished is not None:
+                finished.drop()
+
+    def _end(self, success):
         if self.stream is not None:
             if self.stream.closed:
                 return
@@ -577,7 +778,14 @@ class _Writer:
             return
         if len(self.index) < 2:
             raise ValueError("parent strip did not capture two snapshots")
-        if self.stream is not None or self.previous.get("live"):
+        published = False
+        if self.finished is not None:
+            try:
+                self.finished.publish(self.header)
+                published = True
+            except OSError:              # the growing file has it all
+                pass
+        if not published and (self.stream is not None or self.previous.get("live")):
             _convert(self.path, dict(self.header, index=self.index), seal=True)
         print(f"Parent strip {self.path.name} saved {len(self.index)} snapshots "
               f"every {self.header['interval']} s, {self.path.stat().st_size} bytes.", flush=True)
@@ -656,10 +864,13 @@ class StripOutput:
             writer = _Writer(directory, cfg, p, width[0] if width else max(5, 2 * ratio + 1),
                              start, delay, stride, resume_step=resume_step,
                              variable_dt=dt if variable else None,
+                             prefix_directory=request.get("prefix_directory"),
                              child_dt=(child_dt if not variable or request.get("child_dt")
                                        else None))
             self.writers[p] = writer
             saved = request.get("checkpoint")
+            if writer.prefix != writer.path and writer.index and saved is None:
+                raise ValueError(f"parent strip {writer.path}: restart has no strip checkpoint")
             if saved is not None:
                 record = saved.get(writer.path.name)
                 if record is None:
@@ -691,13 +902,15 @@ class StripOutput:
     @staticmethod
     def _fields(state, stepper):
         from gpuwm.core.streamed_state import CanonicalStoreState
-        from gpuwm.core.streaming import refresh_streamed_state
+        from gpuwm.core.streaming import is_streaming, refresh_streamed_state
         from gpuwm.io.wrfout import _device_state_frame
 
-        if isinstance(state, CanonicalStoreState):
-            # The device snapshot has been released. Gather the store's
-            # host views synchronously before the next sweep changes them.
-            return stepper.history_fields()
+        if isinstance(state, CanonicalStoreState) or is_streaming(stepper) and stepper.host_store:
+            # The store holds the domain; the state is a snapshot, a view of
+            # the store or one row. Gather the store's host views
+            # synchronously before the next sweep changes them.
+            fields = stepper.history_fields()
+            return fields.materialize() if getattr(fields, "deferred", False) else fields
         refresh_streamed_state(stepper, state)
         return _device_state_frame(state)
 
@@ -756,10 +969,14 @@ class StripOutput:
 
 
 def strip_output(directory, cfg, start, latlon, *, resume_step=None, review=False,
-                 restart_path=None, variable=False, resume_seconds=None):
+                 restart_path=None, variable=False, resume_seconds=None, tree_checkpoint=None):
     if _ENV not in os.environ:
         return None
     request = json.loads(os.environ[_ENV])
+    if request.get("sim_restart") and tree_checkpoint is not None:
+        # The root member is authoritative even when --restart named a child.
+        restart_path = Path(tree_checkpoint)
+        request["prefix_directory"] = restart_path.parent / "wrfout"
     if restart_path is not None:
         from gpuwm.io.restart import read_restart_header
         checkpoint = read_restart_header(restart_path)
@@ -781,20 +998,44 @@ def strip_output(directory, cfg, start, latlon, *, resume_step=None, review=Fals
 def tree_strips(model, directory, adaptive):
     if _ENV not in os.environ:
         return None
+    if getattr(model, "_open_strips", None) is not None:
+        # The next leg of one run (:func:`end_tree_leg`).
+        strips, model._open_strips = model._open_strips, None
+        return strips
     root = model.root
     # The physics step in run.dt is rounded to FP32. Only the schedule
     # knows that, for example, step 30 is exactly 144 seconds after start.
     clock = model.schedule.clock
     cfg = replace(root.cfg.run, dt=clock.dt_exact(root.cfg.grid_id))
     resumed = getattr(model, "_resumed", False)
+    checkpoint = getattr(model, "_last_checkpoint", None) if resumed else None
     if adaptive is not None:
         return strip_output(
             Path(directory) / "wrfout", cfg, clock.start_time, root.grid.latlon_mass,
-            variable=True, resume_seconds=(Fraction(root.clock.ticks, root.clock.tick_den)
-                                           if resumed else None))
+            variable=True, tree_checkpoint=checkpoint,
+            resume_seconds=(Fraction(root.clock.ticks, root.clock.tick_den)
+                            if resumed else None))
     resume = root.clock.step_count if resumed else None
     return strip_output(Path(directory) / "wrfout", cfg, clock.start_time,
-                        root.grid.latlon_mass, resume_step=resume)
+                        root.grid.latlon_mass, resume_step=resume, tree_checkpoint=checkpoint)
+
+
+def end_tree_leg(model, strips, finished):
+    """Close the strips at the run's end; keep them open between two legs.
+
+    THE BREAKAGE THIS PREVENTS: a run with a nest to be born is walked in
+    legs (gpuwm.runtime.walk_spawn_legs), and every leg sealed the strips as
+    if the run had ended there.  ``gpuwm go --nest-at LAT,LON --child-strip
+    ...`` stopped at the birth, one step in, with "parent strip did not
+    capture two snapshots", as did any strip that starts after the first
+    leg.  A run that stops between two legs releases its strips where the
+    command does (:func:`strip_scope`).
+    """
+    if finished and model._leg_before_run_end:
+        strips.flush()
+        model._open_strips = strips
+        return
+    strips.close(finished)
 
 
 @dataclass(frozen=True)
@@ -1090,9 +1331,10 @@ def point_strip_placement(choice, contract, placement, position, *, point):
 
 def initial_strip_history(path, binding, cadence):
     """One full frame starts the child even before the next history is due."""
-    from gpuwm.offline_child import ParentHistoryContract, inspect_parent_history_frame
+    from gpuwm.offline_child import ParentHistoryContract, _tell_two_way, inspect_parent_history_frame
 
     frame = inspect_parent_history_frame(path, source_mp_physics=int(binding.mp_physics))
+    _tell_two_way((frame,))
     return ParentHistoryContract(
         frames=(frame,), interval_seconds=cadence, geometry_sha256=frame.geometry_sha256,
         source_kind=frame.source_kind, source_mp_physics=frame.source_mp_physics,
@@ -1200,9 +1442,6 @@ def strip_differences(header, placement, contract, cfg):
     if not cfg.spec_bdy_width <= header["width"] <= min(cfg.nx, cfg.ny):
         found.append(f"width does not fit: strip {header['width']} columns, child needs "
                      f"{cfg.spec_bdy_width} to {min(cfg.nx, cfg.ny)}")
-    if cfg.use_theta_m and not header["moist"]:
-        found.append("moisture differs: strip carries no moist theta (THM), "
-                     "child runs use_theta_m")
     return found
 
 
@@ -1296,6 +1535,8 @@ class _Donors:
         self.info = contract.frames[0]
         mp = contract.source_mp_physics
         moist = strip.header["moist"]
+        # A parent with use_theta_m = 0 wrote T and QVAPOR alone: the child's moist temperature is formed from every record.
+        self.forms_moist = bool(getattr(child_cfg, "use_theta_m", 0)) and not moist
         self.coords = _coordinates(placement, strip.header["width"])
         self.layout = list(_layout(_inventory(mp, moist), self.coords, strip.header["nz"]))
         self.width = child_cfg.spec_bdy_width
@@ -1305,9 +1546,12 @@ class _Donors:
         held = None if initial_donors is None else initial_donors.take(self.info.path)
         if held is not None:
             self.raw, self.moisture, self.vertical = held
+            # The start alone reads how rimed the ice is. Left here it entered the identity of the tables, and a child
+            # whose first frame was too new to be held then refused its own checkpoint.
+            self.raw = {name: value for name, value in self.raw.items() if name != oc._RIME}
         else:
             with oc._ParentHistory(self.info.path) as dataset:
-                self.raw, self.moisture = oc._raw_parent_state(dataset, mp, use_theta_m=moist)
+                self.raw, self.moisture = oc._raw_parent_state(dataset, mp, use_theta_m=moist or self.forms_moist)
                 extra = oc._INITIAL_CORE_FIELDS if geography is not None else ("PHB", "P", "PB")
                 if mp == 28 and geography is not None:
                     extra += oc._AEROSOL_SURFACE_EMISSION_WRF
@@ -1322,6 +1566,8 @@ class _Donors:
                            (self.moisture, mapping[name]))
             fields[key] = fields[key].copy()
             self.arrays[name] = fields[key].reshape(levels, -1)
+        if self.forms_moist:
+            self.raw["THM"] = self.raw["THM"].copy()
         self.identity = self._identity(placement)
 
     def _identity(self, placement):
@@ -1343,6 +1589,7 @@ class _Donors:
         drop_unread_mp_switches(settings)
         levels = options.get("child_eta_levels")
         hybrid_opt, etac, p_top = self.vertical[1:]
+        own = oc._own_coordinate(cfg, hybrid_opt, etac)
         plain = dict(
             strip={key: header[key] for key in ("width", "nz", "mp", "moist")},
             placement=asdict(placement), settings=settings,
@@ -1354,6 +1601,7 @@ class _Donors:
             child_eta_levels=None if levels is None else [float(v) for v in levels],
             own_ground=options["geography"] is not None,
             hybrid_opt=hybrid_opt, etac=etac, p_top=p_top,
+            **({} if own is None else {"child_coordinate": own}),
             # A processor and a card round differently.
             backend=options["backend"])
         arrays = sorted([*(("frame/" + name, value) for name, value in self.raw.items()),
@@ -1385,6 +1633,10 @@ class _Donors:
                 raise oc.OfflineChildContractError(
                     f"parent strip {name} does not match the initial history frame")
             array[:, indices] = values
+        if self.forms_moist:
+            at, vapour = self.coords[""], self.arrays.get("QVAPOR")
+            self.raw["THM"].reshape(self.strip.header["nz"], -1)[:, at] = oc._formed_moist_theta(
+                self.arrays["T"][:, at], None if vapour is None else vapour[:, at])
         self.anchored = True
         oc._validate_parent_mass_fields(self.moisture)
         sides = {}
@@ -1416,6 +1668,13 @@ class _Intervals:
         self.pool = None
         self.pending = None
         self.first_table = None
+        self.species = None
+
+    def give_species(self, make):
+        """Give every table the species no parent record holds (gpuwm.offline_child_bins)."""
+        with self.lock:
+            self.species = make
+            self.cache = {i: make(interval) for i, interval in self.cache.items()}
 
     def start_prefetch(self):
         """Prepare one future seam while the solver advances the current one."""
@@ -1530,7 +1789,8 @@ class _Intervals:
             for side in right:
                 for _, array in getattr(field, side).array_items():
                     array.flags.writeable = False
-        return oc.record_built_end_frame(replace(iv, ring_prepared=True), iv.end_frame_sha256)
+        iv = oc.record_built_end_frame(replace(iv, ring_prepared=True), iv.end_frame_sha256)
+        return iv if self.species is None else self.species(iv)
 
 
 class _FirstIntervals:

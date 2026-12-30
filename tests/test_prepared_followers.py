@@ -211,8 +211,19 @@ def test_collection_writer_attachment_includes_descendant_and_containment():
     assert calls == [((gid, role), writer) for gid in (2, 3)
                      for role in ('target', 'descendants', 'containment')]
 
+def _built_at_the_start(monkeypatch):
+    """Stand-ins for the static geography and the builder; returns the grids the start was asked to build, in order."""
+    from gpuwm.static import run_corridor
+    asked = []
+    def build(*, grid_ids, **_kwargs):
+        asked.append(tuple(grid_ids))
+        return {gid:(f'built {gid}', f'd{gid:02d}.npz') for gid in grid_ids}
+    monkeypatch.setattr(run_corridor, 'find_geography', lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(run_corridor, 'corridors_at_start', build)
+    return asked
+
 @pytest.mark.parametrize('document', ['hrrr', 'gfs'])
-def test_prepared_manifest_requires_and_loads_every_declared_corridor(tmp_path, monkeypatch, document):
+def test_prepared_manifest_loads_every_declared_corridor_and_builds_the_others(tmp_path, monkeypatch, document):
     import tomllib
     import test_prepared_domain_tree_forecast as fixture
     from gpuwm.branch import emit_experiment_toml
@@ -239,11 +250,13 @@ def test_prepared_manifest_requires_and_loads_every_declared_corridor(tmp_path, 
     monkeypatch.setattr(fixture.runner, 'grids_from_projection_config',
                         lambda exp: tuple(object() for _ in exp.domains))
     receipt = fixture._as_document(prepared, receipt, document)
-    with pytest.raises(ValueError, match='--statics-corridor'):
-        fixture._preflight(prepared, receipt, config)
+    asked = _built_at_the_start(monkeypatch)
+    assert fixture._preflight(prepared, receipt, config).statics_corridor == {2:'built 2', 3:'built 3'}
+    monkeypatch.setattr('gpuwm.static.corridor.load_child_statics_corridor',
+                        lambda directory, **kwargs: kwargs['grid_id'])
     fixture._bind_corridor(receipt, fixture._D02_CORRIDOR_SET)
-    with pytest.raises(ValueError, match=r"missing \['d03'\]"):
-        fixture._preflight(prepared, receipt, config)
+    assert fixture._preflight(prepared, receipt, config).statics_corridor == {2:2, 3:'built 3'}
+    assert asked == [(2, 3), (3,)]
     corridor_set = {'schema':'gpuwm-statics-corridor-set-v1', 'status':'READY',
                    'domains':{f'd{gid:02d}':{'cache':{'path':f'd{gid:02d}.npz',
                                                     'sha256':str(gid)*64}}
@@ -259,6 +272,7 @@ def test_prepared_manifest_requires_and_loads_every_declared_corridor(tmp_path, 
     assert [row['grid_id'] for row in calls] == [2, 3]
     assert all(row['expected_set_receipt'] == corridor_set for row in calls)
     assert all(row['frame_kwargs'] == {} for row in calls)
+    assert asked == [(2, 3), (3,)]
 
 def test_collection_summary_preserves_tree_restore_event_and_other_follower():
     collection = RelocationRunnerCollection()
@@ -295,18 +309,17 @@ def test_prepared_follower_activation_keeps_route_and_corridor_contracts(
     monkeypatch.setattr(fixture, '_write_two_domain_config', write)
     prepared, receipt, config = fixture._synthetic_prepared_tree(
         tmp_path, monkeypatch, delayed=activation == 'delayed')
+    # The route spawns dormant followers (docs/storm-nests.md) and crops each
+    # newborn from its corridor, and a follower that starts late moves over
+    # its own: a bundle sealed without one gets it at the start.
+    asked = _built_at_the_start(monkeypatch)
+    assert fixture._preflight(prepared, receipt, config).statics_corridor == {2:'built 2'}
+    assert asked == [(2,)]
     if activation == 'spawn':
-        # The route spawns dormant followers now (docs/storm-nests.md) and
-        # crops each newborn from its sealed corridor, so a bundle sealed
-        # without one is refused by name before anything restores.
-        with pytest.raises(ValueError, match='statics corridor'):
-            fixture._preflight(prepared, receipt, config)
         return
 
     # A fixed delayed start is implemented. Its dated child analysis must
-    # retain the follow declaration and require the same sealed corridor.
-    with pytest.raises(ValueError, match='--statics-corridor'):
-        fixture._preflight(prepared, receipt, config)
+    # retain the follow declaration and take the same sealed corridor.
     fixture._bind_corridor(receipt, fixture._D02_CORRIDOR_SET)
     corridor = object()
     loaded = []

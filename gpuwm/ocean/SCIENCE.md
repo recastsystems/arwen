@@ -8,8 +8,12 @@ earth-relative winds and stress with water-cell area weights. Vectors rotate
 before averaging. The inverse map is piecewise constant and masks land and ice.
 This numerical map is an explicit first-order exchange choice; it does not add
 wave energy or momentum to the atmosphere when roughness_feedback is false.
-Moving children retain the atmosphere's own surface laws and never reuse stale
-parent wave indices. Wave feedback on moving children is not claimed.
+A nest runs over the ocean of the domain around it: its surface layer takes the
+roughness of those waves, as the parent's step left them, and its history shows
+the same rows. The wave cells over its columns follow from where it lies, so a
+nest that moves reads the sea of its new place. The nest's own wind does not
+move that ocean. A fixed nest with an ocean_config prepared for its own grid, in
+its own [[domain]] table, has an ocean of its own instead.
 
 The spectral solver supplies effective roughness from its wave-supported stress.
 The relevant stress formulation is Janssen (1991), Journal of Physical

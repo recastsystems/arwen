@@ -134,6 +134,8 @@ _TOP_LEVEL_EXCLUDES = {
     # prepared_domain_tree_forecast.py, is the forecast runner this wheel
     # does not carry; a preprocessing wheel runs no forecast to recover.
     "stability_recovery.py",
+    # The runners' way back from an unstable step: imported by the forecast runners and their restart alone.
+    "stability_retry.py",
     # Its only importer, go_cli.py, is excluded, as is its dependency
     # gpuwm.supervisor. A preprocessing wheel does not run forecasts.
     "forecast_supervisor.py",
@@ -154,6 +156,10 @@ _TOP_LEVEL_EXCLUDES = {
     # stages, so the unresolved-import scan refused the whole staging.  A
     # preprocessing wheel runs no forecast whose frames it could draw.
     "live_products.py",
+    # The frames in memory and the warm drawing program of that renderer, and
+    # the door of the quick set: each reaches for the drawing modules above,
+    # and only live_products.py, render.py and render_compare.py import them.
+    "live_frames.py", "live_renderer.py", "render_quick.py",
     # The any-point column store (rw-store v2) a forecast writes as its frames
     # land.  Its importers are runplan.py, offline_child_run.py and
     # gpuwm/ensemble/batch_product_output.py, none staged here, and it reads
@@ -200,6 +206,13 @@ _TOP_LEVEL_EXCLUDES = {
     # reach gpuwm.core.model and the whole CUDA side, which RW-WPS does
     # not stage.
     "prepared_single_domain_forecast.py",
+    # Only the single-domain forecast initiates predictive compilation.
+    # kernel_plan checks for its already loaded module and otherwise
+    # uses its normal pool. Standalone preparation has no forecast step.
+    "early_compile.py",
+    "early_dynamics.py",
+    "early_hint.py",
+    "early_physics.py",
     "prepared_domain_tree_forecast.py",
     # Per-model-time-step progress for those two runners: the WRF-shaped
     # `Timing for main:` line, progress.jsonl and the frame-ready
@@ -273,6 +286,17 @@ _TOP_LEVEL_EXCLUDES = {
     # Own-geography preparation belongs to the offline forecast child;
     # its parent-history readers are excluded with that route.
     "offline_child_geography.py",
+    # The size bins a downscaled child of FAST_SBM makes: asked by offline_child.py and offline_child_run.py alone.
+    "offline_child_bins.py",
+    # A downscaled child's own variable step: asked by downscale.py, offline_child_run.py, offline_child_carry.py and the
+    # following child's modules alone.
+    "offline_child_clock.py",
+    # The ground a parent's own moving nest leaves in its files: asked by moving_downscale.py, moving_ground.py and
+    # offline_child.py alone.
+    "nest_ground.py",
+    # What a child takes over from its parent's files (sea, stations, levels) reads the module above; its importers are
+    # downscale.py and moving_downscale.py, both excluded.
+    "offline_child_keeps.py",
     # The child's restart (gpuwm downscale --restart, 3.0.16) reads gpuwm.offline_child at import; its importers are
     # offline_child_run.py and downscale.py, both excluded.  Staged, it refused the whole standalone wheel.
     "offline_child_resume.py",
@@ -289,14 +313,32 @@ _TOP_LEVEL_EXCLUDES = {
     # offline_child.py and offline_edge.py, both excluded.
     "offline_transport.py",
     "parent_strip.py",
+    # The part of its parent a downscaled nest reads; offline_child.py and offline_child_run.py, excluded above, ask for it.
+    "parent_window.py",
     "tile_budget_scope.py",
     # Moving nest-downs (`gpuwm downscale --follow`, `--warm-from`): the
-    # moving child orchestrator, its warm start from a parent restart and the
-    # follow-target detector.  Their only importers are downscale.py and
+    # moving child orchestrator, its warm start from a parent restart, a whole
+    # child's checkpoint carried to its next place and the follow-target
+    # detector.  Their only importers are downscale.py and
     # offline_child_run.py (excluded above), and they reach gpuwm.offline_child,
     # gpuwm.io.restart and gpuwm.io.netcdf_serialization, none staged here.
     "moving_downscale.py",
+    "moving_resident.py",
+    "offline_child_carry.py",
     "offline_child_warm.py",
+    # What a following child prepares ahead of its next segment.  Imported by the modules above and by the child's
+    # writer (gpuwm.io.child_history) alone; they reach gpuwm.offline_child and gpuwm.io.restart.  What static
+    # preparation asks of a chain stands in moving_publication.py, which is staged and imports none of them.
+    "moving_analysis.py",
+    "moving_compile.py",
+    "moving_close.py",
+    "moving_inputs.py",
+    "moving_restart.py",
+    # The start of a following child at its next place; offline_child.py and moving_analysis.py alone ask for it.
+    "moving_start.py",
+    "moving_terrain_boundaries.py",
+    "moving_ground.py",
+    "moving_window.py",
     "setup_targets.py",
     # `gpuwm resume` locates a forecast checkpoint and hands it to the
     # supervisor's `run --restart` dispatch.  It reached this staging
@@ -379,8 +421,9 @@ _TOP_LEVEL_EXCLUDES = {
     # runners (wrfinput_forecast, prepared_*_forecast) and warm_kernels,
     # and it reaches gpuwm.core.preflight, which is not staged and reads
     # gpuwm.io.restart (refused below).  A preprocessing wheel compiles no
-    # kernels.
-    "kernel_prewarm.py",
+    # kernels.  Host work done beside a forecast's restore (start_ahead) is
+    # begun by it alone.
+    "kernel_prewarm.py", "start_ahead.py",
     # The capability lanes' forecast/product doors (2.9.4): hub-height wind
     # maps are a render product (development branch; importers gpuwm.render,
     # gpuwm.go_cli, gpuwm.cli) and the tropical-cyclone accumulator is a
@@ -757,13 +800,15 @@ _CORE_MODULES = {
 #: slabs of a ranked parent, imports `gpuwm.core.streaming` and the tilestream
 #: gather at module scope, and its only importer is
 #: `gpuwm/prepared_domain_tree_forecast.py`, excluded above.
+#: `streamed_spawn.py` is its counterpart for a nest born into tiles on one card, with the same single importer.
 #: `moved_ground.py` fills the columns a nest reaches when it moves during a
 #: forecast, from the LIVE parent and the relocation initializer's donor rule;
 #: its importers are `relocation_continuation.py` (excluded here),
 #: `gpuwm/runtime.py` and `gpuwm/core/physics_continuation.py`, neither staged.
 _INGEST_EXCLUDES = {"preflight.py", "nest_spawn_init.py",
                     "relocation_init.py", "relocation_continuation.py",
-                    "moved_ground.py", "case_store.py", "ranked_spawn.py"}
+                    "moved_ground.py", "case_store.py", "ranked_spawn.py",
+                    "streamed_spawn.py"}
 #: `gpuwm/obs/sources.py` is the seam between the ingest lane and the scoring
 #: lane: it builds the scorer's dataclasses and reaches
 #: `gpuwm.verify.obs.contracts` to do it.  RW-WPS ships no verification
@@ -895,12 +940,12 @@ _ENSEMBLE_MODULES = {
 #: installed wheel could not import the domain-artifact reader.  Module
 #: scope is contextlib and threading; netCDF4 itself loads on first use.
 #:
-#: ``ncdata``, ``npfiles`` and ``parallel_npz`` read and write every file the
+#: ``ncdata``, ``npfiles``, ``parallel_npz`` and ``files_ahead`` read and write every file the
 #: package opens, through the netcdf_writer library the archive carries.
 _IO_MODULES = {"__init__.py", "classic_product.py", "classic_tape.py",
                "history_selection.py", "nc_writer_bridge.py",
                "netcdf_serialization.py",
-               "ncdata.py", "npfiles.py", "parallel_npz.py",
+               "files_ahead.py", "ncdata.py", "npfiles.py", "parallel_npz.py",
                "wrf_output_schema.py", "sfire_schema.py",
                # Import-free WRF registry data used by input and output schemas.
                "wrf_input_history_schema.py"}
@@ -955,6 +1000,63 @@ _WRFRST_LIVE_OVERLAY = ("apply_warm_start_physics and apply_warm_start_clock "
                         "overlay a WRF restart file onto a live forecast "
                         "state; preparation only reads and checks the file")
 
+#: The streamed forecast (``tilestream``) is not part of this package.  The modules staged beside the preparation that
+#: name it, and why none of those lines runs here.  Any other module that imports it is refused at staging, and so is
+#: an import at module scope, or one in the admission of a preparation outside a function that asks
+#: ``forecast_installed``: that function is reached here, with a card short of memory.
+_FORECAST = "steps, tiles or prices a forecast, which this package cannot start"
+_STORE = "fills the pinned host store of a streamed forecast"
+_TILESTREAM_IMPORTERS = {
+    "gpuwm/core/build_spill.py": _STORE,
+    "gpuwm/core/card_room.py": _FORECAST,
+    "gpuwm/core/devices.py": _FORECAST,
+    "gpuwm/core/health.py": _FORECAST,
+    "gpuwm/core/nest_operands.py": _FORECAST,
+    "gpuwm/core/severe_diagnostics.py": _FORECAST,
+    "gpuwm/core/step_scratch.py": _FORECAST,
+    "gpuwm/core/streaming.py": _FORECAST,
+    "gpuwm/core/wind_windows.py": _FORECAST,
+    "gpuwm/da/forecast_heating.py": _FORECAST,
+    "gpuwm/downscale_pricing.py": _FORECAST,
+    "gpuwm/hydro/windows.py": _FORECAST,
+    "gpuwm/ocean/windows.py": _FORECAST,
+    "gpuwm/ingest/edge_copy.py": _FORECAST,
+    "gpuwm/ingest/prepared_store.py": _STORE,
+    "gpuwm/ingest/preprocess_backend.py": "forecast_installed",
+    "gpuwm/ingest/reconstruction_store.py": _STORE,
+    "gpuwm/spectral_nudging/prepared.py": _FORECAST,
+}
+
+
+def _tilestream_imports(destination: Path) -> list[str]:
+    """The staged imports of ``tilestream`` that this package could reach, as ``path:line: why``."""
+    found = []
+    for source in sorted(destination.rglob("*.py")):
+        text = source.read_text(encoding="utf-8")
+        if "tilestream" not in text:
+            continue
+        path = source.relative_to(destination).as_posix()
+        reason = _TILESTREAM_IMPORTERS.get(path)
+
+        def walk(node, function):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.If) and "TYPE_CHECKING" in ast.unparse(child.test):
+                    continue
+                names = ([alias.name for alias in child.names] if isinstance(child, ast.Import)
+                         else [child.module or ""] if isinstance(child, ast.ImportFrom) and not child.level else [])
+                if any(name.partition(".")[0] == "tilestream" for name in names):
+                    why = ("this module is not known to import it" if reason is None
+                           else "at module scope" if function is None
+                           else f"{function.name} does not ask forecast_installed first"
+                           if reason == "forecast_installed" and reason not in ast.unparse(function) else None)
+                    if why:
+                        found.append(f"{path}:{child.lineno}: {why}")
+                walk(child, child if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else function)
+
+        walk(ast.parse(text), None)
+    return found
+
+
 _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/ocean/seaice/__init__.py", "gpuwm.core.physics"):
         "capture_precipitation reads the live microphysics snow ratio inside a "
@@ -995,8 +1097,20 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/core/aer_opt2.py", "gpuwm.core.kernels"):
         "forecast-only aer_opt = 2 device optics (optics_device); standalone "
         "configuration only validates the user-aerosol options and values",
+    ("gpuwm/ingest/prepared_cache.py", "gpuwm.io.restart"):
+        "say_forms_moved_since() names the form a start of an earlier version was prepared for; only the forecast doors "
+        "of the engine call it, with a prepared start in hand.",
+    ("gpuwm/ingest/moved_lakes.py", "gpuwm.io.restart"):
+        "lakes_as_checkpoint reads the checkpoint a forecast is carried on "
+        "from; preparation makes a start and carries nothing on",
     ("gpuwm/ingest/wrfrst.py", "gpuwm.io.restart"):
         "the checkpoint manifest carriers the overlay fills, inside apply_warm_start_physics; "
+        + _WRFRST_LIVE_OVERLAY,
+    ("gpuwm/wrfinput_door.py", "gpuwm.io.restart_continuation"):
+        "the settings of the checkpoint that gpuwm run --wrfinput --restart goes on from; a preparation restarts no "
+        "forecast",
+    ("gpuwm/ingest/wrfrst.py", "gpuwm.fddaobs.forecast"):
+        "the observation nudging a WRF restart carries, inside apply_warm_start_physics; "
         + _WRFRST_LIVE_OVERLAY,
     ("gpuwm/ingest/wrfrst.py", "gpuwm.core.physics"):
         "the held-tendency coupling and physics cadence, inside apply_warm_start_physics; "
@@ -1039,6 +1153,9 @@ _OPTIONAL_STAGED_IMPORTS = {
     ("gpuwm/core/chem_sulfur.py", "gpuwm.core.kernels"):
         "CUDA launch only; preparation reads process allocation rows "
         "without compiling or stepping a chemistry kernel",
+    ("gpuwm/core/wind_farm.py", "gpuwm.core.physics"):
+        "the forces of a wind farm's disks onto a forecast step's tendencies "
+        "(WindFarm push), called inside the step; a preparation takes no step",
     ("gpuwm/core/adaptive_clock.py", "gpuwm.core.physics"):
         "the physics cadence helpers inside _refresh_physics_cadence, "
         "called by the executing adaptive driver. The function returns "
@@ -1095,6 +1212,14 @@ _OPTIONAL_STAGED_IMPORTS = {
         "gpuwm.ensemble.posted_native.checked_source_inputs, which refuses a "
         "provider member on a preparation-only install by name before the "
         "producer is used",
+    ("gpuwm/ingest/prepared_store.py", "gpuwm.fddaobs.forecast"):
+        "the reports of a forecast whose domain is made in rows, attached to its live state; standalone preparation "
+        "nudges nothing",
+    ("gpuwm/ingest/reconstruction_store.py", "gpuwm.fddaobs.forecast"):
+        "the reports of a forecast whose domain is made in rows, attached to its live state; standalone preparation "
+        "nudges nothing",
+    ("gpuwm/ingest/prepared_store.py", "gpuwm.core.fire_rows"):
+        "starts the fire of a forecast whose domain was made in rows; it needs a card and the forecast's store",
     ("gpuwm/ingest/prepared_store.py", "gpuwm.core.terrain_drag"):
         "the topo_wind=1 halo refresh of a forecast slab's physics "
         "initialization (CuPy, imported inside the function); standalone "
@@ -1141,15 +1266,72 @@ _OPTIONAL_STAGED_IMPORTS = {
         "caller prices a downscaled forecast child "
         "(downscale_pricing.price_child).  The clause also catches a failed "
         "import and states the refusal without the cost",
+    ("gpuwm/core/streaming.py", "gpuwm.core.kernel_stack"):
+        "the stack of a forecast's kernels, put on the card before its first "
+        "step (place_kernel_stack, settle_tile_pool and the recording of a "
+        "step); this wheel steps no forecast",
+    ("gpuwm/core/streaming.py", "gpuwm.core.nested_run_price"):
+        "the fastest layout of a whole nested forecast on one card, asked by "
+        "the admission planners beside gpuwm.core.preflight (above); "
+        "standalone preparation only reads StreamingOptions",
+    ("gpuwm/core/card_room.py", "gpuwm.core.kernel_stack"):
+        "keep_to_lease counts the kernels' stack beside the pool of a forecast "
+        "under a memory lease; the staged radiation reads only this module's "
+        "switch",
+    ("gpuwm/core/card_room.py", "gpuwm.core.preflight"):
+        "keep_to_lease reads the card's profile for a forecast under a memory "
+        "lease; the staged radiation reads only this module's switch",
+    ("gpuwm/core/arwen_plus.py", "gpuwm.core.rk_stage_fused"):
+        "the line a forecast prints at its start on its ArWen+ parts, which "
+        "asks whether the joined Runge-Kutta stage takes its steps; "
+        "standalone preparation starts no forecast",
+    ("gpuwm/core/streaming.py", "gpuwm.core.storm_start"):
+        "the lines a forecast prints at its start on the fast nest parts its "
+        "compiler leaves off, around a runner's tile pools and its resident "
+        "stepper; standalone preparation starts neither",
+    ("gpuwm/core/streaming.py", "gpuwm.core.rrtmgp"):
+        "the widths of a forecast's radiation pieces, handed over by the admission planners beside gpuwm.core.preflight "
+        "(above)",
+    ("gpuwm/core/streaming.py", "gpuwm.fddaobs.forecast"):
+        "the reports a tiled forecast nudges toward, taken from its live state (resident store view); standalone "
+        "preparation nudges nothing",
+    ("gpuwm/core/streaming.py", "gpuwm.core.resident_main"):
+        "whether a forecast's main domain runs whole on one card, inside the "
+        "admission planners beside gpuwm.core.preflight (above); standalone "
+        "preparation only reads StreamingOptions",
+    ("gpuwm/io/wrfout.py", "gpuwm.core.resident_main"):
+        "whether a running main domain hands its history frame over without a "
+        "copy on the card, inside the asynchronous writer's submit; a "
+        "preparation writes no history frame of a running state",
     ("gpuwm/core/streaming.py", "gpuwm.io.restart"):
         "live forecast tile builder inventories restart tracker slots; "
         "standalone preparation constructs no tile stepper",
+    ("gpuwm/core/streaming.py", "gpuwm.io.child_store_checkpoint"):
+        "the checkpoint a tiled forecast writes from a copy of its store "
+        "while it steps on; standalone preparation writes no checkpoint",
+    ("gpuwm/core/streaming.py", "gpuwm.core.child_memory"):
+        "the packed size of a nested child's boundary rows, read by "
+        "_price_host_forcing only for a forecast's child in tiles whose "
+        "store is in system memory; standalone preparation decides no "
+        "child's tiles",
+    ("gpuwm/core/edge_store.py", "gpuwm.core.child_memory"):
+        "the packed size of one window's boundary rows, read by the plan of a "
+        "forecast in tiles (above); standalone preparation decides no tiles",
     ("gpuwm/input_cycle.py", "gpuwm.io.restart"):
         "the checkpoint clock (read_restart_header and "
         "_admissible_elapsed_seconds), imported inside verify only when a "
         "--restart checkpoint is the run's input.  This package resumes no "
         "checkpoint and does not stage the restart reader, so a --cycle "
         "check here reads a prepared bundle's or declared forcing's start",
+    ("gpuwm/output_formats.py", "gpuwm.resume"):
+        "the configuration that `gpuwm resume RUNFOLDER` goes on with, asked "
+        "by _config_of for the resume command alone. This package resumes no "
+        "run",
+    ("gpuwm/output_formats.py", "gpuwm.wrfinput_go"):
+        "the folder `gpuwm go WRFDIR` writes under without --outdir, asked "
+        "by _default_root for the watcher that command_scope opens around a "
+        "forecast's history. This package starts no forecast and reads "
+        "output_formats.py for the [output] table alone",
     ("gpuwm/downscale_pricing.py", "gpuwm.resume"):
         "verified_zero_rates reads a child's own checkpoint before it is "
         "priced.  This package runs and resumes no child; without --restart "
@@ -1177,6 +1359,13 @@ _OPTIONAL_STAGED_IMPORTS = {
         "whose callers (gpuwm/go_cli.py and gpuwm/runplan.py) run a "
         "forecast and are not staged; standalone preparation never "
         "chains, so it never calls run_chained",
+    ("gpuwm/geog_assets.py", "gpuwm.companion_domains"):
+        "renew_imported_wps inside geography_for_run, which reads what "
+        "geography a configuration needs for `gpuwm fetch-geog --config` "
+        "and the start check of `gpuwm go`.  This wheel has neither "
+        "command (cli.py, go_cli.py excluded above), and `gpuwm "
+        "import-namelist`, which writes the namelist renewed here, is "
+        "not in it either",
     ("gpuwm/hrrr_route_inputs.py", "gpuwm.companion_domains"):
         "the doors' WPS namelist renderer (candidate_wps_text) inside "
         "run_route_inputs, reached only when a native hrrr configuration "
@@ -1261,6 +1450,29 @@ _OPTIONAL_STAGED_IMPORTS = {
         "the card memory of a downscaled child on the fused paths, inside "
         "estimate_child, which first imports gpuwm.core.preflight (below); "
         "a preprocessing wheel prices no child",
+    ("gpuwm/downscale_pricing.py", "gpuwm.core.les_child_memory"):
+        "the card memory of a downscaled child on the fused paths, inside "
+        "estimate_child, which first imports gpuwm.core.preflight (below); "
+        "a preprocessing wheel prices no child",
+    ("gpuwm/downscale_pricing.py", "gpuwm.core.child_price_terms"):
+        "the card memory of every other child on the fused paths, inside "
+        "estimate_child after gpuwm.core.preflight (below), and the compile "
+        "platform of a live card; a preprocessing wheel prices no child",
+    ("gpuwm/core/nssl2_shape.py", "gpuwm.core.nssl2_fast"):
+        "the forecast-only choice of a compiled NSSL kernel. The "
+        "preparation reads the shape parameters and drag values but "
+        "never requests a microphysics kernel",
+    ("gpuwm/core/les_fast.py", "gpuwm.core.les_mixing"):
+        "mixing_eligible asks the forecast-only LES mixing for the summary "
+        "of an offline child. Preparation never starts a storm child or "
+        "runs a mixing stage",
+    ("gpuwm/core/les_fast.py", "gpuwm.core.preflight"):
+        "the compile platform for automatic LES selection in an offline "
+        "forecast child. Preparation never runs an offline child",
+    ("gpuwm/core/les_fast.py", "gpuwm.core.nssl2_fast"):
+        "the deep LES fallout selector inside _mixing_parts, reached only "
+        "when a forecast selects the 80-level NSSL scheme. A preparation "
+        "does not launch an LES step or select its microphysics kernels",
     ("gpuwm/downscale_pricing.py", "gpuwm.core.prepared_tile_memory"):
         "the card memory of a child in prepared tiles, inside price_child, "
         "which first imports gpuwm.core.preflight (below); a preprocessing "
@@ -1506,6 +1718,14 @@ _OPTIONAL_STAGED_IMPORTS = {
         "the wizard's fetch_window; it answers the web page's calendar and the "
         "case catalog, neither staged here. The module stays because "
         "gpuwm/source_adapters.py reads ArchiveWindow from it at import",
+    ("gpuwm/prefetch.py", "gpuwm.storm_nests"):
+        "`_with_its_storm_nests` alone, for a configuration with a "
+        "[storm_nests] table, which `gpuwm go` takes; a preparation takes "
+        "an experiment without one",
+    ("gpuwm/static/wrf_ground.py", "gpuwm.offline_child_geography"):
+        "`_own_ground` alone, the fine ground of a moving nest from our own "
+        "static data (`--nest-ground`), which only a forecast run asks for; "
+        "preparation takes the ground of the WRF files themselves",
     ("gpuwm/static/corridor.py", "gpuwm.core.nest_relocation"):
         "the older-corridor check inside load_child_statics_corridor, which "
         "compares a corridor sealed under an earlier build contract with "
@@ -2174,7 +2394,9 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
         # CuPy and no forecast executor.  Turning radar bytes into gridded
         # observation files is preprocessing, which is what this wheel is.
         ("obs", _OBS_EXCLUDES),
-        ("static", set()),
+        # run_corridor.py builds a corridor at a forecast's start; only the
+        # prepared-tree forecast runner, which this wheel leaves out, calls it.
+        ("static", {"run_corridor.py"}),
         # The rental time ledger (2.8.9): fetch, geography, table and
         # composition stages emit timing records through it. Stdlib only;
         # the waterfall's matplotlib import is function-local.
@@ -2284,6 +2506,11 @@ def _stage_rw_wps_python_project(destination: Path) -> dict[str, object]:
             raise RuntimeError(
                 f"RW-WPS wheel staging contains forecast executors: {forbidden}"
             )
+        streamed = _tilestream_imports(destination)
+        if streamed:
+            raise RuntimeError(
+                "RW-WPS wheel staging imports the streamed forecast "
+                f"(tilestream), which the package does not carry: {streamed}")
         verification_imports = _staged_verification_imports(destination, scan=scan)
         if verification_imports:
             raise RuntimeError(

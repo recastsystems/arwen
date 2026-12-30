@@ -124,8 +124,10 @@ COMPILED_IMAGE_FILES = ("gpuwm-kernels/gpuwm_kernels/data/kernel-pack-cuda12.jso
 OPTION_LIST_FILES = ("tools/firstrun_doors.json",
                      "tools/cuda_rounding_baseline.json")
 
-#: Tables of names, not prose: an airport code spells the pattern, and the table is one line of 700,000 characters.
-NAME_TABLE_FILES = ("gpuwm/data/stations/world-stations.v1.json",)
+#: Tables of names, not prose: an airport code spells the pattern (one line of 700,000 characters), a test file name does,
+#: and so do 27 lines of the land cover's checksums in base64.
+NAME_TABLE_FILES = ("gpuwm/data/stations/world-stations.v1.json", "tools/battery/card_seconds.json",
+                    "gpuwm/data/static_sources/landcover-block-sums.v1.json")
 
 #: Files whose FTZ mention motivates shipped behaviour rather than describing
 #: it.  They are REGISTERED here and left untouched: revisiting any of them

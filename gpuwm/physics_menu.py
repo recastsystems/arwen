@@ -366,10 +366,16 @@ def source_soil_blocker(switches, source) -> str | None:
         surface = int(dict(switches).get("sf_surface_physics"))
     except (TypeError, ValueError):
         return None
-    admission = _land_surface_soil_admissions().get(surface)
+    return _soil_refusal(surface, str(source), _land_surface_soil_admissions, _source_soil_contract)
+
+
+@lru_cache(maxsize=None)
+def _soil_refusal(surface, source, admissions, contract_of) -> str | None:
+    """One land surface on one source: the help of ``gpuwm`` asks it for every suite and source, 7,500 times."""
+    admission = admissions().get(surface)
     if admission is None:
         return None
-    contract = _source_soil_contract(str(source))
+    contract = contract_of(source)
     if contract is None:
         return None
     scheme, admit = admission
@@ -1198,10 +1204,9 @@ def _templates_without_a_runtime_switch_row() -> dict[str, str]:
         return {}
     cited: dict[str, str] = {}
     reason = (
-        "audit R-068: no fixed-template runner route declares it, so the "
-        "single-domain door resolves no runtime product for it and no "
-        "runner accepts it; declaring it on a fixed-template route is what "
-        "retires this citation")
+        "audit R-068: no fixed-template runner route declares it, so no "
+        "single-domain menu offers it; declaring it on a fixed-template "
+        "route is what retires this citation")
     offered = set(SINGLE_DOMAIN_PHYSICS_PROFILES)
     for template_id in sorted(physics_registry()["templates"]):
         if (template_id in offered or template_id in cited

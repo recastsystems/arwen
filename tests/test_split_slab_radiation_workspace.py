@@ -34,7 +34,7 @@ def _rebuild(monkeypatch, **kwargs):
 
     import gpuwm.core.landuse as landuse
     monkeypatch.setattr(runtime, "_child_radiation_adapter", adapter)
-    monkeypatch.setattr(runtime, "monthly_interp_to_date", lambda field, now: 0.5)
+    monkeypatch.setattr("gpuwm.ingest.vegetation.climatology", lambda static, now: 50.0)
     monkeypatch.setattr(landuse, "surface_leaf_area", lambda cfg, lai, now: None)
     shared = object()
     model = types.SimpleNamespace(_activation_context={"radiation_workspace": shared})

@@ -694,7 +694,9 @@ class StepLog:
             # a lost line.  Breakage it prevents: the attempt restarted
             # at sequence 1 and every reader of the whole file refused it.
             self._sequence = _continue_sequence(path)
-            self._stream = path.open("a", encoding="utf-8", newline="\n")
+            from gpuwm.io import beside
+
+            self._stream = beside.log(path)
             self._owns_stream = True
             self.jsonl_path = path
         else:
@@ -1560,6 +1562,11 @@ def open_step_log(*, outdir, start_time, run_seconds,
         jsonl_path = STDOUT_SENTINEL
     else:
         jsonl_path = Path(progress_output)
+    if text_stream is None or text_stream is sys.stdout:
+        # The step's sentences go to a file beside its steps, like the records: a flush there waits for the disk too.
+        from gpuwm.io import beside
+        beside.standard_output()
+        text_stream = None
     stream = sys.stdout if text_stream is None else text_stream
     if fmt == "text" and jsonl_path == STDOUT_SENTINEL:
         raise ValueError(

@@ -71,7 +71,7 @@ def test_real_parameter_power_is_not_rewritten_to_integer_power():
     assert module.expr("x**3",symbols) == "tc_pow(x,3)"
 
 
-@pytest.mark.parametrize("levels,expected", ((49,50016),(64,50016),(65,100000),(128,100000),(129,199968),(256,199968)))
+@pytest.mark.parametrize("levels,expected", ((49,50016),(64,50016),(65,64),(128,64),(256,64)))
 def test_preflight_prices_the_capacity_that_will_launch(levels, expected):
     from datetime import datetime
     from gpuwm.config import RunConfig
@@ -86,6 +86,23 @@ def test_generation_table_price_counts_only_the_uploaded_records():
     cfg = SimpleNamespace(mp_physics=8,thompson_version="wrf_44")
     # 5 rain-graupel, 12 rain-snow, 6 freezing, 5 auxiliary records.
     assert thompson_generation_coefficient_bytes(cfg) == 373927424
+
+
+def test_every_generation_a_user_may_name_has_a_price():
+    """Tiles over two cards with mp 8 were planned with the WRF 3.9 generation of an HRRR file and stopped at a KeyError.
+    The configuration refuses that pair by name; the plan asks before it."""
+    from gpuwm.config import THOMPSON_VERSIONS
+    from gpuwm.core.preflight import (experiment_thompson_coefficient_bytes, thompson_coefficient_bytes,
+                                      thompson_generation_coefficient_bytes)
+    assert set(THOMPSON_VERSIONS) == {"wrf_461", "wrf_39_noaa", "wrf_44"}
+    for version in THOMPSON_VERSIONS:
+        for scheme in (8, 28):
+            cfg = SimpleNamespace(mp_physics=scheme, thompson_version=version)
+            price = thompson_generation_coefficient_bytes(cfg)
+            assert price > 0
+            assert experiment_thompson_coefficient_bytes(SimpleNamespace(domains=[SimpleNamespace(run=cfg)])) == price
+            if (scheme, version) != (8, "wrf_44"):
+                assert price == thompson_coefficient_bytes(scheme == 28)
 
 
 def test_neutral_directory_omitted_by_checkpoint_can_resume(tmp_path):

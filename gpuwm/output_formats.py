@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
-import tomllib
+from gpuwm.config_authority import config_tables, read_config_tables
 
 TABLE = Path(__file__).with_name("data") / "output_formats.json"
 ABI_MARKER = ("rw_icechunk --request REQUEST.json schema=icechunk-output.request/v1 "
@@ -134,12 +134,54 @@ def _config_payload(config):
     return path.read_bytes() if path.is_file() else None
 
 
+def _config_of(arguments):
+    """The file whose ``[output]`` table this command reads."""
+    config = (getattr(arguments, "output_config", None) or getattr(arguments, "config", None)
+              or getattr(arguments, "experiment_config", None) or getattr(arguments, "child_config", None))
+    if (config is not None and getattr(arguments, "command", None) == "resume"
+            and getattr(arguments, "output_config", None) is None):
+        # `gpuwm resume RUN` names the run, and the run names its configuration
+        # (gpuwm.cli._settle_resume_folder first makes RUN the output folder).
+        if Path(config).is_dir() and Path(config) != Path(arguments.outdir):
+            return config
+        from gpuwm.resume import resolve_resume_experiment
+        try:
+            return resolve_resume_experiment(config, arguments.outdir).path
+        except ValueError:
+            return config  # resume refuses it in its own words
+    return config
+
+
+def _named_file(config, block):
+    """``--output-config FILE`` has to say something this command reads.
+
+    THE BREAKAGE: a mistyped path, or a mistyped key such as ``format``, ran
+    the whole forecast on the default and wrote no store.
+    """
+    if not Path(config).is_file():
+        raise ValueError(f"--output-config {config}: no such file")
+    if not isinstance(block, dict) or not {"formats", "icechunk_store"} & set(block):
+        raise ValueError(
+            f"--output-config {config} sets neither formats nor icechunk_store in an [output] table, and "
+            "those two are all that is read from it. Write for example: [output] with formats = "
+            '["netcdf", "icechunk"]. The variables a history file holds are chosen in the [output] table '
+            "of the forecast's own configuration.")
+
+
 def options(arguments):
-    config = (getattr(arguments, "output_config", None) or getattr(arguments, "config", None) or getattr(arguments, "experiment_config", None))
+    config = _config_of(arguments)
     block = {}
-    payload = _config_payload(config) if config and Path(config).suffix == ".toml" else None
+    named = getattr(arguments, "output_config", None) is not None
+    payload = _config_payload(config) if config and (named or Path(config).suffix == ".toml") else None
     if payload is not None:
-        block = tomllib.loads(payload.decode("utf-8")).get("output", {})
+        try:
+            block = config_tables(payload).get("output", {})
+        except ValueError as error:
+            if named:
+                raise ValueError(f"--output-config {config} is not a TOML file: {error}") from None
+            raise
+    if named:
+        _named_file(config, block)
     formats = getattr(arguments, "output_format", None)
     if formats is None:
         formats = block.get("formats")
@@ -149,6 +191,13 @@ def options(arguments):
     rows = selected(formats)
     if store is not None and not any(r["writer"] for r in rows):
         raise ValueError("--icechunk-store needs an output format with a store writer")
+    if store is not None and str(store).startswith("s3://"):
+        from gpuwm import offline
+        # The writer's own order (tools/rw_icechunk/src/main.rs).
+        server = os.environ.get("AWS_ENDPOINT_URL_S3") or os.environ.get("AWS_ENDPOINT_URL") or str(store)
+        if offline.forbids(server):
+            raise ValueError(f"the output store {store} is on another computer and {offline.ENV} is set, so nothing is "
+                             f"written there; name a folder of this computer, or unset {offline.ENV}")
     return rows, store
 
 
@@ -190,10 +239,13 @@ class HistoryOutputs:
     path existing by itself is insufficient. Failed exports are surfaced at
     close and preserved in the receipt, never converted to successful runs.
     """
-    def __init__(self, root, rows, store=None, *, engine="gpuwm"):
+    def __init__(self, root, rows, store=None, *, engine="gpuwm", continues=None):
         self.root = Path(root).resolve()
         self.rows = [(r, require_binary(r)) for r in rows if r["writer"]]
         self.store = store
+        #: The run folder's name in the store path where this forecast goes on
+        #: from a checkpoint: the earlier run's, or "" for none.
+        self.continues = continues
         self.engine = engine
         self.seen = set()
         self.repositories = set()
@@ -202,6 +254,10 @@ class HistoryOutputs:
         self.success = True
         self.stop = threading.Event()
         self.thread = None
+        #: What lay under ``root`` before this command: ledger -> its length.
+        self.before = {}
+        #: The command went on as another one that watches a folder of its own.
+        self.handed_over = False
 
     def finish(self, result):
         self.success = result in (None, 0)
@@ -209,14 +265,13 @@ class HistoryOutputs:
 
     def __enter__(self):
         if self.rows:
+            self.before = {ledger: ledger.stat().st_size for ledger in self._records()[0]}
             self.thread = threading.Thread(target=self._work, name="history-output-formats", daemon=True)
             self.thread.start()
         return self
 
-    def _published(self):
-        paths = set()
-        if not self.root.is_dir():
-            return []
+    def _records(self):
+        """The publication ledgers and durable markers under the root."""
         journals, markers = [], []
         for directory, folders, files in os.walk(self.root):
             folders[:] = [n for n in folders if n not in ("icechunk", "output-formats", "scratch", "cache", ".git", ".frames")]
@@ -226,8 +281,26 @@ class HistoryOutputs:
             if ".history-written" in files:
                 journals.append(folder / ".history-written")
             markers.extend(folder / n for n in files if n.endswith(".durable.json"))
+        return journals, markers
+
+    def _published(self):
+        paths = set()
+        if not self.root.is_dir():
+            return []
+        journals, markers = self._records()
         for ledger in journals:
-            for name in ledger.read_text(encoding="utf-8").splitlines():
+            lines = ledger.read_bytes()
+            old = self.before.get(ledger, 0)
+            # `gpuwm go` keeps every forecast of a configuration in a run folder
+            # of its own under one root: what an earlier one wrote is not this
+            # command's history, unless this command goes on in that folder.
+            if len(lines) > old or not self._earlier_forecast(ledger):
+                for name in lines[:old].decode("utf-8").splitlines():
+                    # A frame removed before this command began is no frame it lost.
+                    if (name.startswith("wrfout_d") and Path(name).name == name
+                            and (ledger.parent / name).is_file()):
+                        paths.add(ledger.parent / name)
+            for name in lines[old:].decode("utf-8").splitlines():
                 if name.startswith("wrfout_d") and Path(name).name == name:
                     paths.add(ledger.parent / name)
         for marker in markers:
@@ -247,6 +320,11 @@ class HistoryOutputs:
             paths.add(path)
         return sorted(paths, key=lambda p: (p.name, str(p)))
 
+    def _earlier_forecast(self, path):
+        """Whether ``path`` lies in a stamped run folder below the root."""
+        from gpuwm.run_stamp import is_run_folder
+        return any(is_run_folder(part) for part in path.parent.relative_to(self.root).parts)
+
     def _store_for(self, row, path):
         match = re.search(r"wrfout_(d\d+)_", path.name)
         domain = match.group(1) if match else "mesh"
@@ -255,6 +333,12 @@ class HistoryOutputs:
         # Keep independent member, segment and domain histories independent.
         relative = path.parent.relative_to(self.root)
         parts = [p for p in relative.parts if p not in ("run", "history", "wrfout", "chain")]
+        if self.continues is not None:
+            # THE BREAKAGE: the rest of a run is written to a run folder of its
+            # own, and that name went into the store path, so the frames after
+            # the checkpoint never reached the store they continue.
+            from gpuwm.run_stamp import is_run_folder
+            parts = [name for p in parts if (name := self.continues if is_run_folder(p) else p)]
         return "/".join([str(self.store).rstrip("/"), *parts, domain])
 
     def _invoke(self, row, binary, store, inputs, mode):
@@ -303,6 +387,9 @@ class HistoryOutputs:
             return False
         self.stop.set()
         self.thread.join()
+        if self.handed_over:
+            # The command it became has its own scope, store and receipt.
+            return False
         try:
             if self.error is not None:
                 raise self.error
@@ -347,6 +434,36 @@ def argument_values(arguments, *, relative=None):
     return result
 
 
+def _default_root(arguments):
+    """The folder ``gpuwm go`` writes under when ``--outdir`` names none.
+
+    THE BREAKAGE: a start from WRF's own files went elsewhere than this said,
+    so ``gpuwm go WRFDIR --output-format icechunk`` ran the forecast and then
+    failed for a store that had received no frame, and ``gpuwm go --wrfinput
+    WRFDIR`` was refused; so was a run with ``--output-config FILE``, watched
+    beside FILE instead of beside its configuration.
+    """
+    config = getattr(arguments, "config", None) or getattr(arguments, "experiment_config", None)
+    native = getattr(arguments, "wrfinput", None)
+    if native is None and config is not None:
+        native = Path(config).parent if Path(config).name == "namelist.input" else Path(config)
+        if not native.is_dir():
+            return Path(config).with_name(Path(config).stem + "-go")
+        if (native / "namelist.input").is_file() and not (native / "wrfinput_d01").is_file():
+            return native / "gpuwm-go"      # met_em files (gpuwm.go_cli)
+    if native is None:
+        named = getattr(arguments, "output_config", None)
+        if named is not None:
+            return Path(named).with_name(Path(named).stem + "-go")
+        raise ValueError("output formats need a run output directory")
+    from gpuwm.wrfinput_go import default_root
+    return default_root(native)
+
+
+#: The scopes this process has open, outermost first.
+_OPEN_SCOPES = []
+
+
 @contextmanager
 def command_scope(arguments, *, engine="gpuwm"):
     if engine == "gpuwm" and getattr(arguments, "command", None) not in (
@@ -364,37 +481,45 @@ def command_scope(arguments, *, engine="gpuwm"):
         yield
         return
     restart = getattr(arguments, "restart", None)
-    if store is None and engine == "gpuwm" and restart:
-        previous = Path(restart).resolve().parent / "wrfout" / "icechunk"
-        if previous.is_dir():
-            store = str(previous)
+    continues = None
+    if engine == "gpuwm" and restart:
+        from gpuwm.run_stamp import owning_run
+        earlier = Path(restart).resolve()
+        previous = earlier.parent / "wrfout" / "icechunk"
+        if store is not None:
+            run = owning_run(earlier)
+            continues = "" if run is None else Path(run).name
+        elif previous.is_dir():
+            store, continues = str(previous), ""
     # Ensemble aggregation normally retires or omits raw frames. A native
     # store explicitly asks for those frames, so retain their source history.
     if engine == "gpuwm":
         ensemble = getattr(arguments, "members", None)
         config = getattr(arguments, "config", None) or getattr(arguments, "experiment_config", None)
         if config and Path(config).is_file() and Path(config).suffix == ".toml":
-            with Path(config).open("rb") as stream:
-                ensemble = ensemble or tomllib.load(stream).get("ensemble")
+            ensemble = ensemble or read_config_tables(config).get("ensemble")
         if ensemble:
             arguments.keep_member_files = True
     root = getattr(arguments, "outdir", None) or getattr(arguments, "out", None)
     if root is None:
-        config = (getattr(arguments, "output_config", None) or getattr(arguments, "config", None) or getattr(arguments, "experiment_config", None))
-        if config:
-            root = Path(config).with_name(Path(config).stem + "-go")
-        else:
-            raise ValueError("output formats need a run output directory")
+        root = _default_root(arguments)
     root = Path(root).resolve()
     inherited = os.environ.get("GPUWM_OUTPUT_SCOPE_ROOT")
     if inherited and root.is_relative_to(Path(inherited)):
         yield None
         return
-    with HistoryOutputs(root, rows, store, engine=engine) as scope:
+    with HistoryOutputs(root, rows, store, engine=engine, continues=continues) as scope:
+        # `gpuwm run` and `gpuwm resume` hand a `gpuwm go` configuration to
+        # `gpuwm go`, whose run folder is not theirs: only that scope sees frames.
+        for outer in _OPEN_SCOPES:
+            outer.handed_over = True
+            outer.stop.set()
+        _OPEN_SCOPES.append(scope)
         os.environ["GPUWM_OUTPUT_SCOPE_ROOT"] = str(root)
         try:
             yield scope
         finally:
+            _OPEN_SCOPES.remove(scope)
             if inherited is None:
                 os.environ.pop("GPUWM_OUTPUT_SCOPE_ROOT", None)
             else:

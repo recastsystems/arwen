@@ -108,9 +108,10 @@ MOVED = {
                             {"sf_surface_mosaic", "mosaic_cat",
                              "urban_water_balance",
                              "mosaic_urban_canopy", *_SEAICE_BOUND}),
-    "diff_opt": (dict(diff_opt=1), {"diff_opt", "mix_full_fields"}),
+    # diff_opt = 1 runs WRF 4.8.1's fluxes, which an echo without the key does not name.
+    "diff_opt": (dict(diff_opt=1), {"diff_opt", "mix_full_fields", "diff_opt1_version"}),
     "mix_full_fields": (dict(diff_opt=1, mix_full_fields=False),
-                        {"diff_opt", "mix_full_fields"}),
+                        {"diff_opt", "mix_full_fields", "diff_opt1_version"}),
     "scalar_pblmix": (dict(scalar_pblmix=1), {"scalar_pblmix"}),
     "use_rap_aero_icbc": (dict(use_rap_aero_icbc=True), {"use_rap_aero_icbc"}),
     "sf_lake_physics": (dict(sf_lake_physics=1),
@@ -190,6 +191,8 @@ DEFAULT_OFF = frozenset({
     "tke_adv_opt", "sfs_opt", "m_opt", "tke_mix2_off", "tke_mix6_off",
     "do_avgflx_em", "do_avgflx_cugd",
     "output_diagnostics", "diag_int", "wind_int",
+    # The radar rows of Fast SBM, output only, absent while off.
+    "sbm_diagnostics",
     # 2.9.10: WRF's ghg_input at the engine's fixed gases (0), absent as in
     # a header written before the key (checkpoint_identity).
     "ghg_input",
@@ -207,6 +210,7 @@ DEFAULT_OFF = frozenset({
     # key (checkpoint_identity).
     "lbc_hydrometeor_envelope_km",
     "ruc_snow_closure",
+    "ruc_hail_melt",
     "qv_relaxation_mass",
     "umove", "vmove",
     # 2.9.11: the Fitch wind-farm controls with farm physics off
@@ -330,7 +334,8 @@ DEFAULT_OFF = frozenset({
     "noahmp_snow_age", "urban_water_balance",
     # The NTU/UDM source generations (gpuwm.mp_generations) are scheme-scoped
     # too; this fixture runs neither scheme.
-    "ntu_version", "udm_version",
+    "ntu_version", "udm_version", "wdm7_version",
+    "fogdes_version", "km5_version", "diff_opt1_version", "mu_relax_version",
     # 2.9.0 correct mode (gpuwm/correct_mode.py): default on, but echoed only
     # where its scheme reads it; this fixture runs neither WSM6 nor New
     # Tiedtke, so both are absent, as in a 2.8.9 header.
@@ -402,7 +407,7 @@ DEFAULT_OFF = frozenset({
     'frames_per_auxhist22', 'frames_per_auxhist23', 'io_form_sgfdda', 'max_obs',
     'max_ts_level', 'max_ts_locs', 'mean_diag', 'mean_freq',
     'mean_interval', 'mfshconv', 'moist_adv_dfi_opt', 'nssl_alphah',
-    'nssl_alphahl', 'nssl_cccn', 'nssl_icdx', 'nssl_icdxhl',
+    'nssl_alphahl', 'nssl_cccn', 'nssl_icdx', 'nssl_icdxhl', 'nssl_snow_number',
     'ntu_ccnty', 'num_traj', 'obs_coef_mois', 'obs_coef_pstr',
     'obs_coef_temp', 'obs_coef_wind', 'obs_domain_id', 'obs_dpsmx',
     'obs_dtramp', 'obs_idynin', 'obs_inputfile', 'obs_ionf',

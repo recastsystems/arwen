@@ -133,7 +133,8 @@ def _module(xp):
         # RawModule appends -ftz=true, which NVRTC refuses beside the
         # explicitly unflushed policy. Compile directly, as the existing
         # legacy radiation adapter does, retaining every requested option.
-        image, _ = xp.cuda.compiler.compile_using_nvrtc(
+        from gpuwm.nvrtc_ptx_cache import compile_using_nvrtc
+        image, _ = compile_using_nvrtc(
             _SOURCE, options, None, "ensemble_surface.cu")
         image = image.encode() if isinstance(image, str) else image
         module = xp.cuda.function.Module()

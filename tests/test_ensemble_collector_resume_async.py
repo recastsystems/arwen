@@ -486,6 +486,8 @@ def test_a_nest_that_reached_a_new_place_after_the_checkpoint_goes_there_again(t
     (root / "ensemble-run.json").write_text("{}", encoding="utf-8")
     record = restart_roster.seal(root, collector=stopped)
     _follow(stopped, range(2, 5))
+    for spool in stopped.spools.values():
+        spool.flush_manifest()      # a stopped process writes nothing more
     before = {path.parent.name for path in root.glob("*/ensemble-manifest.json")}
     removed = restart_roster.restore_roster(record, root=root)["removed_after_seal"]
     left = {path.parent.name for path in root.glob("*/ensemble-manifest.json")}
@@ -667,4 +669,37 @@ def test_a_nest_only_one_member_has_does_not_fail_the_finished_ensemble(tmp_path
     owner.finish_run()
     receipt = owner.require_complete()
     assert [(row["domain"], row["members_received"]) for row in receipt["unavailable_products"]] == [("d02-episode-001", [0])]
+    assert "1 of 2 members" in receipt["unavailable_products"][0]["reason"]
+
+
+@pytest.mark.parametrize("trigger, fails", [("uh", False), ("reflectivity", False), ("pressure", False), ("time", True)])
+def test_a_storm_born_nest_without_retire_does_not_fail_the_finished_ensemble(tmp_path, monkeypatch, trigger, fails):
+    """THE BREAKAGE THIS PREVENTS (28 Dec 2026): a nest with `spawn` and no `retire` keeps episode 0, so an hour at which
+    one member of two had it failed the finished run, as if a member's output were lost.  One born at a set time is every
+    member's, and its missing hour stays an error."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from gpuwm.core.nest_lifecycle import output_episode
+    from gpuwm.core.nest_spawn import build_spawn_config
+    from gpuwm.ensemble import production
+    spawn = build_spawn_config(
+        {"trigger": "time", "at_s": 900.0} if trigger == "time" else
+        {"trigger": trigger, "threshold": 40.0, "earliest_s": 900.0, "latest_s": 7200.0}, "case.toml", grid_id=2)
+    nest = SimpleNamespace(grid_id=2, spawn=spawn, retire=None, rearm=None)
+    experiment = SimpleNamespace(domains=(SimpleNamespace(grid_id=1, spawn=None), nest))
+    grids = getattr(production, "storm_born_grids", lambda experiments: None)([experiment])
+    owner = _ensemble(tmp_path, monkeypatch, requests=(FieldProducts("rain_total", "mm", (1.0,)),),
+                      **({} if grids is None else {"storm_born": grids}))
+    owner.defer_replay = False
+    y, x = np.mgrid[0:4, 0:6].astype(np.float32)
+    owner.submit(state=None, streamed=_Frame({"RAINNC": x, "SNOWNC": x * 0, "SNOW10": x * 0, "DEPTH": x * 0}),
+        metadata={"XLAT": 35 + y * np.float32(.01), "XLONG": -97 + x * np.float32(.01)}, refl_field=None,
+        valid_time=datetime(2026, 12, 22, 21) + timedelta(hours=1), grid_id=2, episode=output_episode(nest, 1), member_id=0)
+    owner.finish_run()
+    if fails:
+        with pytest.raises(RuntimeError, match="roster incomplete for d02"):
+            owner.require_complete()
+        return
+    receipt = owner.require_complete()
+    assert [(row["domain"], row["members_received"]) for row in receipt["unavailable_products"]] == [("d02", [0])]
     assert "1 of 2 members" in receipt["unavailable_products"][0]["reason"]

@@ -58,7 +58,7 @@ import time
 
 #: The units the direct, uncached NVRTC route compiles for the WRF
 #: dycore, in the order the first step asks for them.
-DIFFUSION_ROUTE_MODULES = ("smag2d", "diff_opt1", "diff6")
+DIFFUSION_ROUTE_MODULES = ("smag2d", "diff_opt1", "diff_opt1_wrf481", "diff6")
 
 #: ``GPUWM_KERNEL_PREWARM=0`` turns the background compile off (step 1
 #: then compiles, as before).  Default on.
@@ -68,6 +68,7 @@ ENV = "GPUWM_KERNEL_PREWARM"
 def modules_for(experiment) -> tuple[str, ...]:
     """The diffusion-route units this experiment's dycore launches."""
 
+    from gpuwm.core import wrf_later
     domains = tuple(getattr(experiment, "domains", ()) or ())
     runs = [getattr(domain, "run", None) for domain in domains]
     runs = [run for run in runs if run is not None]
@@ -77,8 +78,8 @@ def modules_for(experiment) -> tuple[str, ...]:
     if any(int(getattr(run, "diff_opt", 0) or 0) >= 1
            or int(getattr(run, "km_opt", 0) or 0) != 0 for run in runs):
         wanted.append("smag2d")
-    if any(int(getattr(run, "diff_opt", 0) or 0) == 1 for run in runs):
-        wanted.append("diff_opt1")
+    wanted += {wrf_later.chosen("diff_opt1", run)
+               for run in runs if int(getattr(run, "diff_opt", 0) or 0) == 1}
     if any(int(getattr(run, "diff_6th_opt", 0) or 0) != 0 for run in runs):
         wanted.append("diff6")
     return tuple(name for name in DIFFUSION_ROUTE_MODULES if name in wanted)
@@ -103,18 +104,18 @@ class Prewarm:
     def _run(self) -> None:
         try:
             import cupy as cp
-            from gpuwm.core import kernels
+            from gpuwm.core import kernels, wrf_later
             from gpuwm.physics_params import _affected_modules
 
             affected = set(_affected_modules())
-            unknown = set(self.modules) - set(kernels._DIFFUSION_MODULES)
+            unknown = {wrf_later.kept(name) for name in self.modules} - set(kernels._DIFFUSION_MODULES)
             if unknown:
                 raise ValueError(f"not diffusion-route units: {sorted(unknown)}")
             # The worker's card is device 0 of its mask, the device the run
             # opens; the cache entry is keyed by it.
             with cp.cuda.Device(0):
                 for name in self.modules:
-                    if name in affected:
+                    if wrf_later.kept(name) in affected:
                         self.errors[name] = "carries physics-parameter literals; not warmed"
                         continue
                     began = time.perf_counter()
@@ -125,7 +126,7 @@ class Prewarm:
                         # the restore loads (V12 probe with a 10 s read:
                         # init 3.9 s became 36.6 s).  load_module(name) for
                         # these units is this call, so step 1 hits its entry.
-                        kernels._load_diffusion_module(name)
+                        (wrf_later.module if name in wrf_later.UNITS else kernels._load_diffusion_module)(name)
                     except Exception as error:  # noqa: BLE001 - step 1 reports it
                         self.errors[name] = f"{type(error).__name__}: {error}"
                     self.seconds[name] = round(time.perf_counter() - began, 3)
@@ -210,6 +211,11 @@ def static_modules(experiment) -> tuple[str, ...]:
     # The frame inventory omits zero-frame helpers from some selector rows.
     # They still compile on first use, so the cold-cache plan needs them.
     modules.update({"rk_bookkeeping", "held_heating", "surface_w", "real_init", "real_init_math"})
+    # The base state of a nest that is born or moved during the run.
+    if (getattr(getattr(experiment, "relocation", None), "enabled", False)
+            or any(getattr(dc, name, None) is not None for dc in getattr(experiment, "domains", ())
+                   for name in ("spawn", "follow"))):
+        modules.add("nest_base")
     if "diff6" in modules:
         modules.add("diff6_seam")
     if "rrtmgp_rte" in modules:
@@ -221,6 +227,13 @@ def static_modules(experiment) -> tuple[str, ...]:
            for dc in getattr(experiment, "domains", ())):
         modules.add("sfs_output")
     modules -= set(preflight.UNMEASURED_KERNEL_MODULES)
+    # The preflight prices the sibling plume unit for every MYNN run; only a
+    # run whose scalars are mixed inside MYNN launches it. Each text of it is
+    # as long as MYNN itself (9 s of one core).
+    if "mynn_dmp_sibling" in modules:
+        from gpuwm.config import mynn_mixscalars_driver_value
+        if not any(mynn_mixscalars_driver_value(dc.run) for dc in experiment.domains):
+            modules.discard("mynn_dmp_sibling")
     for domain in getattr(experiment, "domains", ()):
         run = getattr(domain, "run", None)
         if getattr(run, "ua_phys", False):
@@ -278,7 +291,7 @@ def static_jobs(experiment, *, columns: bool = False, hydro: bool = False) -> li
     # cold go route, so start that long compile beside the largest units.
     for name in sorted(static_modules(experiment), key=lambda n: (n != "sfclay", -_source_bytes(n), n)):
         if name == "flg_column":
-            from gpuwm.physics_compat import radiation_scheme_ids
+            from gpuwm.config import radiation_scheme_ids
             for nv1 in sorted({int(dc.run.nz)+1 for dc in experiment.domains
                                if radiation_scheme_ids(dc.run)[0] == 7}):
                 defines = (("FLG_NV1", nv1),)
@@ -327,6 +340,15 @@ def static_jobs(experiment, *, columns: bool = False, hydro: bool = False) -> li
                 jobs.append((label, load_module_no_ftz.__wrapped__, (name, defines)))
         elif name in kernels._DIFFUSION_MODULES:
             jobs.append((name, kernels._load_diffusion_module.__wrapped__, (name,)))
+        elif name == "noah":
+            # Without a ready image of the unit, the entries these domains start, each a program of its own.
+            from gpuwm.core.noah import started_entries
+            for entry in started_entries(getattr(dc, "run", None) for dc in getattr(experiment, "domains", ())):
+                alone = kernels.started_alone(name, entry)
+                job = ((f"{name}[{entry}]" if alone else name), kernels.load_module.__wrapped__,
+                       (name, entry) if alone else (name,))
+                if job not in jobs:
+                    jobs.append(job)
         else:
             jobs.append((name, kernels.load_module.__wrapped__, (name,)))
         for loader, defines in STATIC_TIERS.get(name, ()):
@@ -364,6 +386,50 @@ def static_jobs(experiment, *, columns: bool = False, hydro: bool = False) -> li
         job[0].split("[")[0] != "sfclay", -_source_bytes(job[0].split("[")[0]), job[0]))
 
 
+def _mynn_launch_columns(nz, columns):
+    """The column counts of the MYNN launches of a whole domain on this card.
+
+    A domain above the card's MYNN width is walked in equal pieces, and the
+    column count is written into the text. The whole domain's count compiled
+    texts no launch asks for (584 x 466: 272,144 columns against two launches
+    of 136,072) and left the launched ones to the first step. The width is
+    chosen here without the memo, so the run still makes its own choice.
+    """
+    from gpuwm.core.mynn_pbl_scratch import choose_mynn_column_chunk, mynn_column_pieces
+
+    piece = mynn_column_pieces(columns, min(columns, choose_mynn_column_chunk(nz).chunk))
+    return tuple(dict.fromkeys((piece, columns % piece or piece)))
+
+
+def _mynn_column_mass(run):
+    """Whether this domain's gsd_41 transport kernels are compiled with the column mass (mynn_pbl_kernel)."""
+    from gpuwm.core import mynn_w30
+
+    return (int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
+            and getattr(run, "mynn_column_mass", False) is True
+            and getattr(run, "bl_mynn_version", "wrf_461") == "gsd_41"
+            and not mynn_w30.enabled())
+
+
+def _shaped_function(name, run):
+    """The kernel of unit ``name`` whose text a forecast of ``run`` builds with its grid, or None.
+
+    A grid text nobody launches costs about 1.5 s of one core at every first
+    start on another domain size.
+    """
+    from gpuwm.core.kernel_shape import FUNCTIONS
+    if name == "advection":
+        from gpuwm.core.advection import text_grid
+        forced = bool(getattr(run, "specified", False) or getattr(run, "nested", False))
+        if not text_grid(bool(getattr(run, "open_x", False)), forced, (1,)):
+            return None
+    if name == "acoustic":
+        from gpuwm.core import acoustic_columns
+        if getattr(run, "emdiv", 0.0) > 0.0 and acoustic_columns.chosen(run):
+            return "advance_frame_phi_w_ring"   # the only shaped kernel beside the mapped launches
+    return FUNCTIONS[name][0]
+
+
 def _variant_jobs(experiment, modules):
     """Compile selector and dimension variants before their first launch.
 
@@ -372,7 +438,7 @@ def _variant_jobs(experiment, modules):
     those domains. Integer dimensions stay part of the compiled source/key.
     """
     from gpuwm.core import kernels
-    from gpuwm.core.kernel_shape import FUNCTIONS, shape_defines
+    from gpuwm.core.kernel_shape import FUNCTIONS, mynn_tier, shape_defines
     from gpuwm.core.thompson_aerosol_launch import AEROSOL_KERNEL_MODULES, WRF39_DEFINES
     from gpuwm.ingest.lateral_bc import relaxation_shapes
     from gpuwm.core.mynn_sfclay import MYNN_SFCLAY_DEFINES
@@ -429,16 +495,21 @@ def _variant_jobs(experiment, modules):
                         tiers.append((("GPUWM_NO_HADV", 1), ("GPUWM_THETA_OFFSET", 1)))
             if name in FUNCTIONS and all(hasattr(run, dim) for dim in ("nz", "ny", "nx")):
                 nz, ny, nx = (int(getattr(run, dim)) for dim in ("nz", "ny", "nx"))
+                function = _shaped_function(name, run)
                 shapes = ([(1, 1, ny * nx)] if name == "mynn_surface" else
-                          [(nz, 1, ny * nx)] if name.startswith("mynn_") else
+                          [(nz, 1, columns) for columns in _mynn_launch_columns(nz, ny * nx)]
+                          if name.startswith("mynn_") else
                           # Breakage (fix/hydro-attach-replay, 2026-10-22):
                           # only the mass shape was named, so the staggered
                           # u/v/w/mu relaxations compiled one after another
                           # inside step 1 (4 x 0.5 s on one core, 3 km 60x48).
                           list(relaxation_shapes(nz, ny, nx)) if name == "lbc_state" else
                           [(nz, ny, nx)])
-                tiers.extend(defines + shape_defines(name, FUNCTIONS[name][0], shape)
-                             for shape in shapes)
+                # The column-mass correction goes into both MYNN kernels that
+                # take a grid, so the grid without it has no launch.
+                if name != "mynn_pbl" or not _mynn_column_mass(run):
+                    tiers.extend(defines + shape_defines(name, function, shape)
+                                 for shape in shapes)
                 if (name == "mynn_pbl"
                         and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
                         and getattr(run, "mynn_boulac_down_sign", False) is True
@@ -449,17 +520,14 @@ def _variant_jobs(experiment, modules):
                     # Neither of them is a shaped function (kernel_shape.FUNCTIONS).
                     from gpuwm.core.mynn_pbl_gpu import MYNN_BOULAC_DOWN_SIGN_DEFINE
                     tiers.append(defines + MYNN_BOULAC_DOWN_SIGN_DEFINE)
-                if (name == "mynn_pbl"
-                        and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
-                        and getattr(run, "mynn_column_mass", False) is True
-                        and getattr(run, "bl_mynn_version", "wrf_461") == "gsd_41"):
+                if name == "mynn_pbl" and _mynn_column_mass(run):
                     # Correct-mode MY2 compiles the three gsd_41 transport
                     # kernels with its define, under the launcher's own
                     # defines (gpuwm/core/mynn_pbl_gpu.py mynn_pbl_kernel);
                     # two of them are shaped functions.
                     from gpuwm.core.mynn_pbl_gpu import MYNN_COLUMN_MASS_DEFINE
                     mass = defines + MYNN_COLUMN_MASS_DEFINE
-                    tiers.extend([mass, *(mass + shape_defines(name, FUNCTIONS[name][0], shape)
+                    tiers.extend([mass, *(mass + shape_defines(name, function, shape)
                                           for shape in shapes)])
                 if (name == "mynn_pbl"
                         and int(getattr(run, "bl_pbl_physics", 0) or 0) == 5
@@ -479,9 +547,12 @@ def _variant_jobs(experiment, modules):
                             + (MYNN_COLUMN_MASS_DEFINE
                                if gsd41 and getattr(run, "mynn_column_mass", False) is True else ())
                             + MYNN_FILL_HEAT_ONCE_DEFINE)
-                    tiers.extend(fill + shape_defines(name, FUNCTIONS[name][0], shape)
+                    tiers.extend(fill + shape_defines(name, function, shape)
                                  for shape in shapes)
             for tier in tiers:
+                if not tier:
+                    continue  # The ordinary module is already scheduled.
+                tier = mynn_tier(name, tier)
                 if (name, tier) in seen:
                     continue
                 seen.add((name, tier))
@@ -629,16 +700,18 @@ def joined_prewarm_units(cfg) -> tuple[str, ...]:
     """
     from gpuwm.core import acoustic_fusion as fusion
     from gpuwm.core.acoustic import _fusion_enabled, _frame_takes_table_w, _mass_w_boundary_zone
+    from gpuwm.core.acoustic_columns import _depth_ready
 
     nz = int(cfg.nz)
-    if not _fusion_enabled(nz):
+    if not _depth_ready(cfg):
         return ()
     specified_frame = bool(getattr(cfg, "specified", False)) and not _frame_takes_table_w(cfg)
     frame = (specified_frame and fusion.JOIN_COLUMN_FRAME
              and int(cfg.spec_zone) == _mass_w_boundary_zone(cfg))
     source, options = fusion.acoustic_source(), fusion._audit_options()
     units = []
-    for mapped in (True, False):
+    # Above 128 levels only the mapped columns take the joined wind launch.
+    for mapped in ((True, False) if _fusion_enabled(nz) else (True,)):
         for sumflux in ((False, True) if fusion.JOIN_COLUMN_SUMFLUX else (False,)):
             try:
                 units.append(fusion.joined_unit(source, mapped, frame, sumflux, options)[0])
@@ -1070,6 +1143,8 @@ def start_plan(experiment) -> dict | None:
 
         if no_local_gpu():
             return None
+        from gpuwm import start_ahead
+        start_ahead.begin(experiment)
         if not kernel_plan.install(tag_text=plan_tag(experiment)):
             return None
         record = kernel_plan.start()

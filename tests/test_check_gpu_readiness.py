@@ -80,10 +80,38 @@ def test_failure_is_concise_and_uses_existing_remedy(tmp_path, monkeypatch, caps
     assert len(output.splitlines()) <= 7
     assert "toolkit headers missing" in output and "cupy-cuda13x[ctk]" in output
     assert "CPU required-memory estimate" in output
-    assert "on the reference card, none read here" in output
+    assert f"for {pf.MEASURED_LOCAL_MEMORY_PROFILE.name}, none read here" in output
     assert "Budget and fit judgment: unavailable" in output
     assert "--free-gib FREE_GIB --vram-gib CAPACITY_GIB" in output
     assert "long compiler detail" not in output
+
+
+def test_the_estimate_without_a_card_says_that_a_smaller_card_can_need_less(tmp_path, monkeypatch, capsys, _no_card):
+    """3.1.3: an area `gpuwm domain --card 12gb` had just sized to 10.75 GiB read 13.68 on a computer with no card."""
+    from pathlib import Path
+    demo = Path(__file__).resolve().parents[1] / "configs" / "hrrr_prs_3km_demo.toml"
+    config = str(demo)
+    monkeypatch.setattr(pf, "_warn_unstaged_physics_tables", lambda *_: None)
+    monkeypatch.setattr(doctor, "_cuda_headers_check", lambda **_kw: doctor.Check(
+        "CUDA kernel headers", "untested", "no cupy", brief="needs cupy"))
+
+    def report(*flags):
+        args = _args(Path("."), *flags)
+        args.config = config
+        pf.check_main(args)
+        return capsys.readouterr().out
+
+    assert "A smaller card can need less: it takes narrower MYNN columns" in report()
+    wide = json.loads(report("--json"))["required_memory"]["resident_forecast_peak_envelope_bytes"]
+    small = json.loads(report("--json", "--free-gib", "11.25", "--vram-gib", "12"))
+    assert small["observed_peak_envelope_bytes"] < wide
+    # 80 x 80 columns fit in the narrowest width: no card takes them narrower, and nothing is added.
+    text = demo.read_text(encoding="utf-8").replace("nx = 190", "nx = 80").replace("ny = 152", "ny = 80")
+    small_area = tmp_path / "small.toml"
+    small_area.write_text(text, encoding="utf-8")
+    config = str(small_area)
+    output = report()
+    assert "GiB forecast envelope" in output and "A smaller card" not in output
 
 
 def test_declared_estimate_does_not_probe_gpu(tmp_path, monkeypatch, capsys):

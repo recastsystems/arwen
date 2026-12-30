@@ -15,7 +15,7 @@ from functools import lru_cache
 import cupy as cp
 import numpy as np
 
-from gpuwm.core import ruc, ruc_gpu, ruc_memory as layout
+from gpuwm.core import ruc, ruc_gpu, ruc_memory as layout, settled
 from gpuwm.core.ruc_tier import ruc_fused_kernel
 
 
@@ -33,7 +33,7 @@ _DRIVER_FLAG_SLOTS = 20  # the 40 uint32 driver words as uint64 slab slots
 
 def _runtime_sfctmp(values, *, run, delt, conflx, ivgtyp, iland, nroot, ilnb,
                     isice, c1sn, c2sn, isncovr_opt, mminlu, parameters, flags,
-                    soilprop="wrf_45", snow="wrf_461", spp=None):
+                    soilprop="wrf_45", snow="wrf_461", spp=None, **settle):
     """The fused sfctmp, behind the runtime's leaf-set wiring seam.
 
     Tests replace the runtime leaf sets to prove that a host leaf cannot be
@@ -51,7 +51,7 @@ def _runtime_sfctmp(values, *, run, delt, conflx, ivgtyp, iland, nroot, ilnb,
             and arrays is ruc_gpu.RUC_DEVICE_ARRAYS):
         return ruc_gpu.ruc_sfctmp_full_width_fused(values, run=run, flags=flags,
                                                    soilprop=soilprop, snow=snow, spp=spp,
-                                                   **kwargs)
+                                                   **settle, **kwargs)
     flags.fill(0)
     index = cp.nonzero(run)[0]
     take = {name: array[..., index] for name, array in values.items()}
@@ -150,14 +150,18 @@ class _Workspace:
         # them.  The three are pinned and reused, and a copy reads pinned memory when the card reaches it, not
         # when it is queued.
         self.staged = cp.cuda.Event(disable_timing=True)
-        # ARWEN_PLUS only, one a domain (its skin temperature's address): the cell census of its last step read
+        # One a domain or window (its skin temperature's address): the cell census of its last step read
         # back, and _defer_refusal's latch.  Two nests of one shape share this workspace; sharing these too gave
         # one nest's cell counts for the other's and let a later nest's step overwrite an unread refusal.
         self.deferred = {}
+        #: Skin temperature's address -> what that domain's last land step worked out (_settled_step).
+        self.settled = {}
         self._last_uploaded = {}
 
 
 _WORKSPACES = {}
+#: The place of the step number among the prologue's arguments.
+_PROLOGUE_STEP = 21
 
 
 def _upload(w, device, host, stream):
@@ -246,6 +250,8 @@ def _observe_driver(values, fields, params, timestep, itimestep,
     if callback is ruc.ruc_land_surface_step:
         return
     copied = dict(values)
+    if "_hail_columns" in fields:
+        copied["_hail_columns"] = fields["_hail_columns"]
     copied["albbck"], ice = runtime._ruc_seaice_albedo_override(
         copied["albbck"], copied["xice"], params.seaice_albedo_default, arrays=cp,
         xice_threshold=params.xice_threshold)
@@ -282,12 +288,99 @@ def _ruc_exner_powers_kernel():
     )
 
 
+def _sources():
+    """Where each address of the three tables comes from: ("field", key), ("air", key) or ("rain", attribute)."""
+    from gpuwm.core.ruc_runtime import RUC_PROFILE_BINDING, RUC_STATE_BINDING
+    bound = {argument: name for binding in (RUC_STATE_BINDING, RUC_PROFILE_BINDING)
+             for name, argument in binding.items()}
+    air = {"z3d": "dz", "p8w": "pressure", "t3d": "temperature", "qv3d": "qv", "qc3d": "qc", "rho3d": "rho"}
+    rain = {"rainncv": "rain_nonconvective", "snowncv": "snow_nonconvective", "graupelncv": "graupel_nonconvective"}
+    given = {**bound, "frzfrac": "sr", "tbot": "tmn"}
+    written = {**bound, **{name: name for name in layout.DRIVER_EXTRAS},
+               **{name: "ruc_" + name for name in ("infiltr", "smelt", "runoff1", "runoff2")},
+               **{name: name for name in ("t2", "th2", "q2", "albbck", "chs", "flhc", "flqc")}}
+    names = [name for name in layout.DRIVER_INPUT_NAMES if name not in air and name not in rain]
+    return ([given.get(name, name) for name in names] + ["ivgtyp", "isltyp"],
+            [layout.DRIVER_INPUT_NAMES.index(name) for name in names]
+            + [len(layout.DRIVER_INPUT_NAMES), len(layout.DRIVER_INPUT_NAMES) + 1],
+            [(layout.DRIVER_INPUT_NAMES.index(name), key) for name, key in air.items()],
+            [(layout.DRIVER_INPUT_NAMES.index(name), key) for name, key in rain.items()],
+            [written[name] for name in layout.DRIVER_TARGET_NAMES])
+
+
+_SOURCES = lru_cache(maxsize=1)(_sources)
+
+
+def _given(fields, atmosphere, precipitation):
+    """Every array one land step reads, in the order of the pointer table's places."""
+    named, places, air, rain, _ = _SOURCES()
+    return ([fields[name] for name in named] + [atmosphere[key] for _, key in air]
+            + [getattr(precipitation, key) for _, key in rain],
+            places + [place for place, _ in air] + [place for place, _ in rain])
+
+
+def _question(w, fields, given, params, options):
+    """Everything besides the addresses in the three tables that a land step's launches rest on.
+
+    The tables are written anew on each call and sent when a word of them moved, so the arrays they name may move."""
+    from gpuwm.core import ruc_runtime as runtime
+    return (options, dict(vars(params)), params.bundle, settled.form(given),
+            settled.form([fields[name] for name in _SOURCES()[4]]),
+            settled.layout([fields["psfc"], fields.get("landusef"), fields.get("soilctop")]),
+            _RUC_SFCTMP_FULL_WIDTH, runtime.ruc_land_surface_step, runtime.ruc_device_sfctmp_sets(),
+            ruc_gpu.ruc_sfctmp_full_width_fused, ruc_fused_kernel, ruc_gpu.ruc_fused_kernel_words())
+
+
+def _same_question(held, asked) -> bool:
+    if held is None or held["answers"] is not settled.answers():
+        return False
+    try:
+        return held["question"] == asked
+    except ValueError:                      # two arrays that are not the same object have no one truth
+        return False
+
+
+def _settled_step(w, held, fields, atmosphere, given, places, params, itimestep, stream):
+    """The launches of this domain's last land step again, around the tables of the addresses as they are now.
+
+    The step it repeats passed every check of a shape, a type and an option, and _question found them all unchanged;
+    what a check of a VALUE finds, the card writes in the flag words as ever.  False: nothing was launched."""
+    w.staged.synchronize()
+    w.ihost[places] = [array.data.ptr for array in given]
+    _upload(w, w.iptr, w.ihost, stream)
+    first, last = held["first"], held["last"]
+    first.rows[-1][1][2][held["count"]] = np.int32(itimestep)
+    first.again()
+    try:
+        result = ruc_gpu.ruc_sfctmp_again(held["sfctmp"], w.n, w.nzs)
+    except Exception:
+        _refuse_now(w.flag_slab.get(), params, held["sflags"])
+        raise
+    if result is None:
+        # Another scratch: the step is worked out from the start.  The prologue writes its own work only.
+        return False
+    w.ohost[:] = [result[name].data.ptr for name in layout.SFCTMP_OUTPUT_NAMES]
+    _upload(w, w.optr, w.ohost, stream)
+    _exner_powers(w, fields["psfc"])
+    last.rows[0][0](*last.rows[0][1])
+    w.chost[:] = [fields[name].data.ptr for name in _SOURCES()[4]]
+    _upload(w, w.cptr, w.chost, stream)
+    last.rows[1][0](*last.rows[1][1])
+    return True
+
+
+def _exner_powers(w, psfc):
+    from gpuwm.core.ruc_runtime import SFCDIAGS_ROVCP
+    _ruc_exner_powers_kernel()(cp.ascontiguousarray(psfc).reshape(-1), np.float32(SFCDIAGS_ROVCP),
+                               w.arrays["scale"], w.arrays["inverse"])
+
+
 def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
          mosaic_lu=0, mosaic_soil=0, lakemodel=0, irrigation="wrf_461",
          soilprop="wrf_45", qvg_cold_start="wrf", diagnostic_2m="flux",
          snow="wrf_461", spp=None):
-    from gpuwm.core.ruc_tier import (ruc_2m_diagnostic_form,
-                                     ruc_qvg_cold_start_form, ruc_snow_form,
+    from gpuwm.core.ruc_tier import (ruc_2m_diagnostic_form, ruc_hail_melt_active,
+                                     ruc_qvg_cold_start_form, ruc_snow_closure_active, ruc_snow_form,
                                      ruc_soilprop_form)
     soilprop = ruc_soilprop_form(soilprop)
     snow = ruc_snow_form(snow)
@@ -318,6 +411,18 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         w = _WORKSPACES[key] = _Workspace(shape, nzs)
     from gpuwm.core import regional_speed as _rs
     device_exner = _rs.ruc_device_exner_enabled()
+    whose = int(fields["tsk"].data.ptr)
+    given, places = _given(fields, atmosphere, precipitation)
+    question, closure = None, ruc_snow_closure_active()
+    # The snow closure and the hail option hand the stages arrays of their own: worked out on each step.
+    if (device_exner and spp is None and not settled.capturing()
+            and not closure and not ruc_hail_melt_active()):
+        question = _question(w, fields, given, params, (
+            timestep, mosaic_lu, mosaic_soil, lakemodel, irrigation_selector, soilprop, snow, qvg_air, log_profile))
+        held = w.settled.get(whose)
+        if _same_question(held, question) and _settled_step(
+                w, held, fields, atmosphere, given, places, params, itimestep, stream):
+            return _finish(w, fields, params, held["sflags"])
     psfc_field = fields["psfc"]
     if device_exner:
         if not isinstance(psfc_field, cp.ndarray):
@@ -372,7 +477,8 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         keep.append(array)
         w.ihost[offset] = array.data.ptr
     _upload(w, w.iptr, w.ihost, stream)
-    w.flags.data.memset_async(0, w.flags.nbytes, stream)
+    first, last, held_sfctmp = settled.Launches(), settled.Launches(), {}
+    first.zero(w.flags.data.ptr, w.flags.nbytes)
     sflags_key = (key[0], w.sflags.data.ptr)
     tables, nv, ns, _ = ruc_gpu._bundle_device_tables(params.bundle, params.dataset_identifier)
     geometry = ruc_gpu._device_soil_half_levels(key[0], nzs)
@@ -406,7 +512,7 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         "ifortbl", "z0tbl", "lemitbl", "pctbl", "laitbl", "bb", "drysmc", "hc",
         "maxsmc", "refsmc", "satpsi", "satdk", "wltsmc", "qtz"))
     tbq = ruc_gpu._device_tbq(key[0])
-    prologue(grid, block, (w.iptr, w.sptr, w.integer, w.run, w.flags, *table_args,
+    first.launch(prologue, grid, block, (w.iptr, w.sptr, w.integer, w.run, w.flags, *table_args,
                            tbq, np.int32(w.n), np.int32(itimestep), timestep,
                            np.int32(iswater), np.int32(isice),
                            np.int32(nv), np.int32(ns),
@@ -418,8 +524,8 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
                            np.float32(params.xice_threshold),
                            np.int32(params.fractional_seaice)))
     sfvalues = {name: w.arrays[source] for name, source in _SF_VALUES.items()}
-    from gpuwm.core.ruc_tier import ruc_snow_closure_active
-    closure = ruc_snow_closure_active()
+    if "_hail_columns" in fields:
+        sfvalues["_hail_columns"] = fields["_hail_columns"].reshape(-1)
     if closure:
         from gpuwm.core.ruc_runtime import _mass_commit, _mass_work
         mass = _mass_work(fields)
@@ -438,6 +544,8 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         hook_kwargs["snow"] = snow
     if spp is not None:
         hook_kwargs["spp"] = spp
+    if _RUC_SFCTMP_FULL_WIDTH is _runtime_sfctmp:
+        hook_kwargs["held"] = held_sfctmp
     try:
         result = _RUC_SFCTMP_FULL_WIDTH(sfvalues, **hook_kwargs)
     except Exception:
@@ -447,13 +555,7 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         w.ohost[index] = result[name].data.ptr
     _upload(w, w.optr, w.ohost, stream)
     if device_exner:
-        from gpuwm.core.ruc_runtime import SFCDIAGS_ROVCP
-        _ruc_exner_powers_kernel()(
-            cp.ascontiguousarray(psfc_field).reshape(-1),
-            np.float32(SFCDIAGS_ROVCP),
-            w.arrays["scale"],
-            w.arrays["inverse"],
-        )
+        _exner_powers(w, psfc_field)
     else:
         # The two power expressions stay on the host with their float32
         # boundaries, and take glibc's powf there on every host, as the
@@ -466,7 +568,7 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
         w.arrays["inverse"].reshape(shape).set(w.inverse, stream=w.side)
         w.power_ready.record(w.side)
         stream.wait_event(w.power_ready)
-    epilogue(grid, block, (w.sptr, w.optr, w.integer, w.run, w.flags, tbq,
+    last.launch(epilogue, grid, block, (w.sptr, w.optr, w.integer, w.run, w.flags, tbq,
                            tables.lemitbl, geometry, timestep, np.int32(w.n),
                            landusef, np.int32(landusef.shape[0]), np.int32(mosaic_lu),
                            np.int32(crop), np.int32(natural),
@@ -488,21 +590,38 @@ def step(fields, atmosphere, *, params, precipitation, dt, itimestep,
     for index, name in enumerate(target_names):
         w.chost[index] = targets[name].data.ptr
     _upload(w, w.cptr, w.chost, stream)
-    commit(grid, block, (w.sptr, w.cptr, w.flags, w.sflags,
+    last.launch(commit, grid, block, (w.sptr, w.cptr, w.flags, w.sflags,
                          np.int32(ruc_gpu._SFCTMP_FLAG_WORDS), np.int32(w.n)))
     if closure:
         _mass_commit(fields, mass, params, lakemodel)
-    from gpuwm.core import arwen_plus
-    deferrable = arwen_plus.on("ARWEN_PLUS_LAND")
-    domain = _deferred_of(w, fields["tsk"]) if deferrable else None
-    if deferrable and domain["census"] is not None and _defer_refusal(w, domain, params, sflags_key):
+    elif question is not None and held_sfctmp and all(
+            any(home.data.ptr <= address < home.data.ptr + home.nbytes for home in (w.storage, w.integer))
+            for address in held_sfctmp["given"]):
+        if len(w.settled) >= 128:
+            w.settled.clear()
+        # The tables on the card and the empty stand-ins for absent fractions are held; the fields are not.
+        w.settled[whose] = {
+            "answers": settled.answers(), "question": question, "first": first, "last": last, "sfctmp": held_sfctmp,
+            "sflags": sflags_key, "count": _PROLOGUE_STEP, "tables": (tables, tbq, geometry)}
+    return _finish(w, fields, params, sflags_key)
+
+
+def _finish(w, fields, params, sflags_key):
+    """Read this step's flag words, now or with the forecast's ledger; the census of its cells.
+
+    Every form of the land step hands its words to the ledger of the run, if there is one.  THE BREAKAGE: only the
+    form of ARWEN_PLUS_LAND did.  A nest with moist potential temperature takes the ordinary form, and its host
+    waited here for the card in every window of every step, with half of the step's launches still to be issued.
+    The census is then the one of the first land step of this domain or window.
+    """
+    domain = _deferred_of(w, fields["tsk"])
+    if domain["census"] is not None and _defer_refusal(w, domain, params, sflags_key):
         return dict(domain["census"])
     slab = w.flag_slab.get()
     _refuse_now(slab, params, sflags_key)
     census = slab[:_DRIVER_FLAG_SLOTS].view(np.uint32)[36:40]
     result = dict(zip(("land", "water", "lake", "sea_ice"), map(int, census)))
-    if deferrable:
-        domain["census"] = dict(result)
+    domain["census"] = dict(result)
     return result
 
 
@@ -529,9 +648,9 @@ def clear_deferred():
 
 
 def _deferred_of(w, tsk) -> dict:
-    """The census and refusal latch of the domain/tile that owns ``tsk``."""
-    tk = getattr(_TILE_SCOPE, "key", None)
-    key = int(tsk.data.ptr) if tk is None else (int(tsk.data.ptr), tk)
+    """The census and refusal latch of the domain or window that owns ``tsk``: a buffer lends it to several windows."""
+    from gpuwm.core import health_ledger
+    key = (int(tsk.data.ptr), getattr(_TILE_SCOPE, "key", None), health_ledger.window())
     if key not in w.deferred:
         if len(w.deferred) >= 128:
             w.deferred.clear()
@@ -567,8 +686,17 @@ def _unstable(refusal, note=""):
                       f"a shorter time step is the usual cure{note}")
 
 
+def _typed(refusal, note=""):
+    """:func:`_unstable` with the type the recovery of a nested run answers, the same read at once and read later."""
+    plain = _unstable(refusal, note)
+    if plain is refusal:
+        return refusal
+    from gpuwm.core import health_ledger
+    return health_ledger.deferred_error(plain, "ruc-fused")
+
+
 def _refuse_now(slab, params, sflags_key):
-    """:func:`_refusal` for a step read at once: a domain's first land step, a run without the ledger, or ARWEN_PLUS_LAND off.
+    """:func:`_refusal` for a step read at once: a domain's first land step or a run without the ledger.
 
     THE BREAKAGE: only the deferred read said that the forecast had gone unstable and raised the type the recovery of
     a nested run answers.  Read at once, the same state ended the run with a bare "p8w must be finite" and no shorter step.
@@ -576,15 +704,14 @@ def _refuse_now(slab, params, sflags_key):
     try:
         _refusal(slab, params, sflags_key)
     except ValueError as refusal:
-        plain = _unstable(refusal)
-        if plain is refusal:
+        typed = _typed(refusal)
+        if typed is refusal:
             raise
-        from gpuwm.core import health_ledger
-        raise health_ledger.deferred_error(plain, "ruc-fused") from refusal
+        raise typed from refusal
 
 
 def _defer_refusal(w, domain, params, sflags_key) -> bool:
-    """``ARWEN_PLUS`` (experimental, opt-in): hand this step's refusal words to the forecast's health ledger.
+    """Hand this step's refusal words to the forecast's health ledger.
 
     The words are folded on the card into one status the ledger reads after the step, and before any history
     frame, checkpoint or the run's end, so the land step does not wait for the card.  The first refusing step's
@@ -617,7 +744,7 @@ def _defer_refusal(w, domain, params, sflags_key) -> bool:
             try:
                 _refusal(words, params, sflags_key)
             except ValueError as refusal:
-                raise _unstable(refusal, health_ledger.deferred_note()) from refusal
+                raise _typed(refusal, health_ledger.deferred_note()) from refusal
         raise FloatingPointError("the RUC land step refused a column" + health_ledger.deferred_note())
 
     health_ledger.read_status(status, site="ruc-fused", describe=describe)

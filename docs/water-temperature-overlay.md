@@ -25,6 +25,18 @@ lake with no analysis of its own cannot import another basin's water. Every
 water cell carries a provider id in the diagnostic `WATER_TEMP_SOURCE`, and a
 water cell that reaches the end without a provider is a refusal, not a fill.
 
+### A start that is to match WPS
+
+`water_temperature_policy = "wps_water"` gives a water cell the source's sea surface temperature wherever WPS's four source
+points all carry one. Only the cells WPS leaves without a value are filled. They take, in this order: the mean of the sea
+points within two source cells (weighted by the inverse square of the distance), the source's lake water temperature, the
+nearest water point, the nearest skin temperature, and last the lowest air temperature. Water below 271.4 K is raised to
+that value. The snow of the start follows WRF's rule, unless `[ingest] snow_depth` says otherwise.
+
+It was compared with ERA5 starts made from WPS's met_em files: on a 9 km Gulf coast case (24 May 2011) and a January case
+over the Great Lakes no open water cell differed by more than 0.05 K. GFS and AIFS carry no lake water temperature, so a
+small lake they do not resolve starts from the nearest water or the skin temperature.
+
 ### Which routes it covers, and how that stays true
 
 The guarantee is enforced at the soil preprocessing routers, which are the one

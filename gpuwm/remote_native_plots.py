@@ -251,7 +251,7 @@ def _render(root, record, bound, event, authority, entry, spacing, selection):
     from gpuwm.render import require_renderer
     from gpuwm.rustwx import renderer_env
     source = ra._inside(entry["source_path"], bound[0])
-    if list(ra._stamp(source)) != entry["source_stamp"]:
+    if ra._held(source, entry["source_stamp"], entry["source_sha256"]) is None:
         raise ValueError("WRF output changed after compact preparation")
     legacy._check_identity(entry["native_result"], bound[2]["run_id"], event, entry["source_sha256"])
     products = [row["slug"] for row in entry["products"] if row["available"]]
@@ -293,7 +293,7 @@ def _render(root, record, bound, event, authority, entry, spacing, selection):
         total += panel["bytes"]
     if total > MAX_GALLERY_BYTES:
         raise ValueError("Native frame gallery exceeds its transfer bound")
-    if list(ra._stamp(source)) != entry["source_stamp"]:
+    if ra._held(source, entry["source_stamp"], entry["source_sha256"]) is None:
         raise ValueError("WRF output changed during native rendering")
     _check_theme_selection(selection)
     _publish_receipt(output, panels, products)
@@ -565,7 +565,8 @@ def catalog(request, workspace):
     if published["state"] == "failed":
         value["error"] = published["error"]
         return value
-    if published["run_id"] != manifest["run_id"] or list(ra._stamp(ra._inside(published["source_path"], bound[0]))) != published["source_stamp"]:
+    if published["run_id"] != manifest["run_id"] or ra._held(
+            ra._inside(published["source_path"], bound[0]), published["source_stamp"], published["source_sha256"]) is None:
         raise ValueError("Native plot source changed after publication")
     value.update(waiting=False, frame_id=published["frame_id"], panels=published["panels"],
         unavailable=published["unavailable"], bytes=published["bytes"],
@@ -601,7 +602,7 @@ def stream(request, workspace, output):
             digest.update(block)
             output.write(block)
     output.flush()
-    if copied != panel["bytes"] or digest.hexdigest() != panel["sha256"] or ra._stamp(path) != before:
+    if copied != panel["bytes"] or digest.hexdigest() != panel["sha256"] or ra._held(path, before, panel["sha256"]) is None:
         raise ValueError("Native plot changed during transfer")
 
 

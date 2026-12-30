@@ -838,7 +838,7 @@ __device__ __noinline__ void FN_NAME( \
   if (VAL_OF(T.prr_sml[1]) > 0.0f) fl |= FL_SMLPOS; \
   NS::sum_tendencies(P, C, nz, W.rho, W.temp, W.idx_bg, W.lvap, W.ocp, T, W.tten, W.qvten, W.qcten, \
                      W.ncten, W.qiten, W.niten, W.qsten, W.qrten, W.nrten, W.qgten, W.ngten, W.qbten, W.qhten); \
-  if (C.rain_snow_closed_flag) NS::collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.ocp, T, W.tten); \
+  if (C.rain_snow_closed_flag) NS::collected_cloud_fusion_heat(P, nz, W.rho, W.temp, W.lvap, W.ocp, T, W.tten); \
   W.temp[1] = t1d[1] + W.tten[1] * C.global_dt; \
   W.qv[1] = NS::tmax(RT(PS(min_qv)), qv1d[1] + W.qvten[1] * C.global_dt); \
   W.rho[1] = RT(PS(roverrv)) * W.pres[1] / (RT(PS(rdry)) * W.temp[1] * (W.qv[1] + RT(PS(roverrv)))); \
@@ -5212,6 +5212,9 @@ class Tempo325AnalyticalF32Twin:
                 depth = max(depth, code - 1000000)
             slab = min(2 * slab, SL_SLAB_MAX)
             self.release()
+            # release() gave the kernels' own slabs back as well. THE BREAKAGE: the rerun wrote to that freed memory
+            # (CUDA_ERROR_ILLEGAL_ADDRESS in the graupel reverse, fast numerics, RTX 4090 and 5090).
+            self._set_wide_slab(n)
             rchunk = max(32, min(max(ng, nr), budget // (slab * depth)) // 32 * 32)
             retry_g[:] = 0
             retry_r[:] = 0

@@ -253,3 +253,37 @@ def test_arrays_that_share_memory_are_blended_one_after_another(monkeypatch):
     twice = (once.astype(np.float64) + w.mass * (3.5 - once.astype(np.float64))).astype(np.float32)
     blend_state_in_place(_Blender(w, None, ROW["lid_taper_m"]), "state", outside, inside)
     assert shared.tobytes() == twice.tobytes()      # b read what a wrote, as the one-by-one loop does
+
+
+def test_a_nested_run_with_a_separate_start_is_refused_by_name_at_both_doors(tmp_path, monkeypatch, capsys):
+    """Breakage: `gpuwm domain --initial-source hrrr-gfs` with a nest was written without a word, and the run then
+    stopped with "MAPPED SOURCE single-domain adapter received 2 domains; use validate_native_lambert_contracts"."""
+    import json
+    from gpuwm import runplan
+    from gpuwm.cli import main
+    out = tmp_path / "nested.toml"
+    domain = ["domain", "--point", "35.5,-97.5", "--ladder", "12-3", "--source", "gfs-pressure", "--hours", "6",
+              "--cycle", "2026-12-10T12", "--vram-gib", "24", "--out", str(out)]
+    assert main([*domain, "--initial-source", "hrrr-gfs"]) != 0
+    assert "a separate start covers one domain and this configuration has 2" in " ".join(
+        capsys.readouterr().err.split())
+    assert not out.exists()
+    # The same configuration written by hand.
+    assert main(domain) == 0
+    text = out.read_text(encoding="utf-8")
+    assert text.count('source = "gfs-pressure"\n') == 1
+    out.write_text(text.replace('source = "gfs-pressure"\n', 'source = "gfs-pressure"\ninitial_source = "hrrr-gfs"\n'),
+                   encoding="utf-8")
+    geog = tmp_path / "GEOG"
+    geog.mkdir()
+    monkeypatch.setattr(runplan, "_run_fetch", lambda *_a, **_k: pytest.fail("downloaded a refused run"))
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps({"schema": runplan.PLAN_SCHEMA, "name": "nested", "route": "prepared",
+                                "config": {"path": str(out)}, "output_root": str(tmp_path / "run"),
+                                "run_options": {"geog_root": str(geog), "render_products": "none"}}), encoding="utf-8")
+    plan = runplan.load_plan(path)
+    plan.run_dir.mkdir(parents=True, exist_ok=True)
+    with runplan.EventStream(plan.run_dir / runplan.EVENTS_FILENAME, mirror=None) as events:
+        assert runplan.execute_plan(plan, events=events) != 0
+    last = runplan.read_events(plan.run_dir / runplan.EVENTS_FILENAME)[-1]
+    assert "a separate start covers one domain and this configuration has 2" in last["message"]

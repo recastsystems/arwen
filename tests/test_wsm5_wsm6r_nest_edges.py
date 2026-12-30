@@ -56,9 +56,13 @@ def test_wsm5_and_wsm6r_are_appended_not_inserted():
     through = {name for mp in PORTED_MP_PHYSICS[:14]
                for name in mt._TARGET_FIELDS[mp]}
     assert through == earlier
-    # TEMPO's graupel volume is the one code appended after them.
-    assert set(mt._ALL_EDGE_FIELDS) == earlier | {"volg"}
-    assert len(mt._EDGE_FIELD_CODES) == len(earlier) + 1
+    # Appended after them: TEMPO's graupel volume, the rime factor and the
+    # fractions of the Ferrier schemes, and the second ice category and the
+    # sixth ice moment of P3.
+    later = {"volg", "f_rimef", "qrimef", "qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy",
+             "qi2", "ni2", "qir2", "qib2", "qzi"}
+    assert set(mt._ALL_EDGE_FIELDS) == earlier | later
+    assert len(mt._EDGE_FIELD_CODES) == len(earlier) + len(later)
     assert mt._MASS_FIELDS[4] == ("qv", "qc", "qr", "qi", "qs")
     assert mt._MASS_FIELDS[106] == ("qv", "qc", "qr", "qi", "qs", "qg")
     assert mt._MOMENT_FIELDS[4] == () and mt._MOMENT_FIELDS[106] == ()
@@ -115,7 +119,7 @@ def test_published_matrix_carries_every_new_edge():
     rows = registry["transitions"]["microphysics-one-way-v1"]["cross_options"]
     published = {(r["parent_option_id"], r["child_option_id"]) for r in rows}
     n = len(PORTED_MP_PHYSICS)
-    assert len(rows) == n * (n - 1) == 240
+    assert len(rows) == n * (n - 1) == 650
     for pair in (("wsm5-mp4", "wsm6r-mp106"), ("wsm6r-mp106", "wsm5-mp4"),
                  ("thompson-mp8", "wsm6r-mp106"), ("wsm6-mp6", "wsm5-mp4"),
                  ("wsm5-mp4", "nssl2-mp18")):

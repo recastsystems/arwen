@@ -266,6 +266,10 @@ ACCEPTED_MP_PHYSICS = frozenset({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 900, 13, 
 KNOWN_SCHEME_KEYED_DICTS_WITHOUT_28 = {
     "gpuwm/core/microphysics_transition.py",
     "gpuwm/core/rrtmgp.py",
+    # The shared work arrays of a main domain that stays on the card: supported() takes mp 8 and 18 only.
+    "gpuwm/core/resident_workspace.py",
+    # Rows a window's price leaves out: only schemes whose live blocks were listed on a card; mp 28 keeps its full rows.
+    "gpuwm/core/root_tile_price.py",
 }
 
 
@@ -423,7 +427,7 @@ def test_no_new_scheme_keyed_dict_omits_28():
     assert (set(mt.UNVALIDATED_MIXED_EDGE_MOMENTS)
             == set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS)
             == set(mt._UNVALIDATED_MIXED_EDGE_REASONS)
-            == {3, 5, 14, 15, 26, 27, 29, 30, 40, 51, 52, 53, 55, 56, 95, 97}
+            == {29, 30, 40, 55, 56, 97}
             | (set(NAMED_MP_IDS) - set(mt.PORTED_MP_PHYSICS)))
     # WDM6 is double-moment in cloud AND rain and carries a CCN reservoir:
     # ncr(:,:,1)=nn, ncr(:,:,2)=nc, ncr(:,:,3)=nr (module_mp_wdm6.F:238-240),
@@ -508,15 +512,18 @@ def test_the_hrrr_route_admission_is_derived_not_respelled():
     # WSM5 (4) and WSM6R (106) were APPENDED in 3.0.10 as mass-only edges.
     # Thompson graupel-hail (38) and TEMPO (900) were APPENDED in 3.1.2
     # with their graupel number and volume closure.
-    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900}
-    # WSM3 (3, phase split), Ferrier-Aligo (5, rime factor) and FAST_SBM (30) are refused for a
+    # WSM3 (3), WDM5 (14), WDM7 (26) and UDM (27), then Ferrier-Aligo (5, 15) and Eta
+    # Ferrier (95),
+    # then P3 with 51, 52 and 53 were APPENDED in 3.1.4.
+    assert set(mt.PORTED_MP_PHYSICS) == STALE_REFL_ADMISSION | {50, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900, 3, 14, 26, 27, 5, 15, 95, 51, 52, 53}
+    # FAST_SBM (30) is refused for a
     # genuine missing closure (no
     # bulk-to-spectrum entry closure is validated for a mixed edge), and the
     # named schemes are refused by name; both are therefore outside
     # PORTED_MP_PHYSICS and this route's admission.  Any other refused
     # selector is a regression.
-    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {3, 5, 14, 15, 26, 27, 29, 30, 40, 51, 52, 53, 55, 56, 95, 97} | (set(NAMED_MP_IDS) - set(mt.PORTED_MP_PHYSICS)), (
-        "a selector other than WSM3, Ferrier-Aligo, FAST_SBM, GCE or a named scheme is refused for a "
+    assert set(mt.UNVALIDATED_MIXED_EDGE_SELECTORS) == {29, 30, 40, 55, 56, 97} | (set(NAMED_MP_IDS) - set(mt.PORTED_MP_PHYSICS)), (
+        "a selector other than FAST_SBM, GCE or a named scheme is refused for a "
         "missing closure again; every other mixed edge in this release runs "
         "with its mapping named")
 
@@ -606,8 +613,8 @@ def test_the_run_plan_door_refuses_before_it_fetches(tmp_path, monkeypatch,
     other two doors were fixed for -- review says PASS, 10-15 GB is
     downloaded, then the run refuses -- survived on the front door a
     desktop forecast actually takes.  Both halves are driven here: plan
-    review (``--resolve``) answers with the sentence, and a full
-    execution never reaches the fetch stage, with ``_run_fetch`` replaced
+    review (``--resolve``) names the file, and a full execution that
+    cannot get it never reaches the fetch stage, with ``_run_fetch`` replaced
     by a seam that fails the test if it is called.
     """
 
@@ -631,9 +638,11 @@ def test_the_run_plan_door_refuses_before_it_fetches(tmp_path, monkeypatch,
 
     # 1. PLAN REVIEW.  This is the call the desktop makes before it
     #    offers a Launch button: run-plan --resolve, then --estimate,
-    #    then the run itself.
-    assert cli_main(["run-plan", str(plan_path), "--resolve"]) == 2
-    _says_the_precondition(capsys.readouterr().err)
+    #    then the run itself.  It downloads nothing and names the file as
+    #    one the run gets first (a98d5c396a).
+    assert cli_main(["run-plan", str(plan_path), "--resolve"]) == 0
+    review = capsys.readouterr().out
+    assert '"wif_climatology"' in review and "QNWFA_QNIFA_SIGMA_MONTHLY.dat" in review
     assert not run_root.exists(), "plan review claimed a run root"
 
     # 2. THE RUN, with the fetch stage armed to fail the test.
@@ -1895,7 +1904,8 @@ def test_the_offline_child_lane_converts_every_ported_edge():
     from gpuwm.core import microphysics_transition as mt
 
     assert 28 in OFFLINE_CHILD_MP_PHYSICS
-    assert _CAPABILITIES["same_scheme_mp_physics"] == [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 38, 40, 50, 51, 53, 55, 56, 97, 106, 900]
+    assert _CAPABILITIES["same_scheme_mp_physics"] == [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 50, 51, 52, 53, 55, 56, 95, 96, 97, 106, 900]
     assert _CAPABILITIES["cross_scheme_transitions"]["mp_physics"] == sorted(
         PARENT_SCHEME_CONTRACT)
     assert PARENT_SCHEME_CONTRACT == (

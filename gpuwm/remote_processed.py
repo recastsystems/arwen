@@ -200,8 +200,9 @@ def _convert(root, record, bound, event, authority):
     if not 0 < stamp[2] <= 16 * 1024**3 or event.get("size_bytes", stamp[2]) != stamp[2]:
         raise ValueError("Native committed WRF size is invalid or changed")
     digest = ra._file_sha(source)
-    if ra._stamp(source) != stamp:
+    if ra._held(source, stamp, digest) is None:
         raise ValueError("Native committed WRF changed while deriving its store identity")
+    ra._committed_bytes(event, digest)
     directory = _owned_directory(root / record["id"] / "objects" / f"d{event['domain']:02d}" / digest)
     store_root = _owned_directory(directory / "native")
     result_path, request_path = directory / "native-result.json", directory / "native-request.json"
@@ -219,7 +220,7 @@ def _convert(root, record, bound, event, authority):
                                 stdout=log, stderr=log, timeout=3600, check=False, env=renderer_env())
     if result.returncode != 0:
         raise ValueError(f"Native WRF processing exited {result.returncode}; see {directory / 'native.log'}")
-    if ra._stamp(source) != stamp:
+    if ra._held(source, stamp, digest) is None:
         raise ValueError("Native committed source changed during processing")
     result, _ = ra._raw(result_path, 256 * 1024)
     _check_identity(result, bound[2]["run_id"], event, digest)
@@ -365,7 +366,7 @@ def catalog(request, workspace, *, start=True):
         value["processing"] = {**value["processing"], "state": "failed", "error": entry.get("error")}
         return value
     source = ra._inside(entry["source_path"], bound[0])
-    if list(ra._stamp(source)) != entry["source_stamp"]:
+    if ra._held(source, entry["source_stamp"], entry["source_sha256"]) is None:
         raise ValueError("Native WRF changed after the processed store was published")
     _check_identity({"frame": entry["frame"], "domain": f"d{domain:02d}"}, manifest["run_id"], event, entry["source_sha256"])
     archive = ra._inside(entry["archive_path"], root)
@@ -398,7 +399,7 @@ def stream(request, workspace, output):
                 raise ValueError("Native store archive grew during transfer")
             digest.update(block); output.write(block)
     output.flush()
-    if copied != archive["size_bytes"] or digest.hexdigest() != archive["sha256"] or ra._stamp(path) != before:
+    if copied != archive["size_bytes"] or digest.hexdigest() != archive["sha256"] or ra._held(path, before, archive["sha256"]) is None:
         raise ValueError("Native store archive changed during transfer")
 
 

@@ -95,24 +95,35 @@ def test_two_buffer_ranking_and_diagnostic_reach(mosaic, diag):
     cfg = suite(nx=750, ny=660, sf_surface_mosaic=mosaic,
                 nwp_diagnostics=diag, uh_layers=diag)
     p = plan(cfg)
+    free = FREE
+    if arwen_plus._automatic_child(cfg):
+        # The former six-window example can now run whole at this
+        # budget. Test both sides of admission and still exercise the
+        # same grid, species, transfers and halo one byte below it.
+        assert p.mode == "resident"
+        threshold = p.peak_envelope_bytes + pf.EXTERNAL_MARGIN_BYTES
+        assert plan(cfg, free=threshold).mode == "resident"
+        free = threshold - 1
+        p = plan(cfg, free=free)
     d = p.decision
     assert d.stream
-    assert d.halo == (18 if diag else 16)
+    # 4 substeps; then the limiter's cell, or the two of the updraft helicity, which cover it.
+    assert d.halo == 10 + 6 + (2 if diag else 1)
     if not arwen_plus._automatic_child(cfg):
         assert not isinstance(p.estimate, cm.ChildWorkspaceEstimate)
         return
-    assert d.nbuffers == 2 and d.store == "host"
+    assert d.store == "host" and (d.nbuffers == 2 or d.detail["card_home_bytes"] > 0)
     assert d.detail["predicted_ms"] > 0
-    machine = ap.Machine(FREE, 62 * 2**30, device_profile=DEVICE)
-    with mynn_pricing_memory(total_bytes=16_611_278_848, free_bytes=FREE):
+    machine = ap.Machine(free, 62 * 2**30, device_profile=DEVICE)
+    with mynn_pricing_memory(total_bytes=16_611_278_848, free_bytes=free):
         env = st.streamed_envelope(cfg, p.options, machine=machine, decision=d,
                                    resident_estimate=p.estimate)
     assert env.peak_vram_bytes == d.resident_bytes <= d.budget_bytes
     assert env.pinned_bytes <= machine.host_budget_bytes
-    # Without the diagnostics the tiles take the transfer inventory of physics_inventory._standalone_shin,
-    # and with it the forcing bank, which is in the price.
+    # The forcing bank is in the price exactly where the plan keeps the domain's edge data on the card.  Which way it
+    # takes follows the size of its windows, so one cell of halo more may turn it (the mosaic without diagnostics).
     terms = dict(env.terms)
-    assert (terms["fixed/forcing_bank_bytes"] > 0) == (not diag)
+    assert (terms["fixed/forcing_bank_bytes"] > 0) == (d.detail["edge_data"] == "domain")
     assert "buffers/shared_saved_bytes" not in terms
 
 

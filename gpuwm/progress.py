@@ -33,6 +33,7 @@ is long: a handful of lines across a long transfer, not ten thousand.
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 import threading
 import time
@@ -110,6 +111,9 @@ def prep_stage(stage: str, *, label: str | None = None,
         if value is not None})
 
     def emit(event, **details):
+        from gpuwm.moving_publication import defer
+        if defer(emit, event, **details):
+            return
         payload = {**fields, "event": event, **details}
         if stderr:
             print(PREP_EVENT_PREFIX + json.dumps(
@@ -231,6 +235,25 @@ def closing_phase_words(phase: str) -> str:
     return next((words for start, words in _CLOSING_PHASE_WORDS if phase.startswith(start)), "finishing its files")
 
 
+#: Who shows the stages of this forecast's start, and the stage it is in.
+_STAGE = None
+
+
+def at_stage(report, phase: str) -> None:
+    """Keep who shows the start's stages, so that long work inside one can say how far it is."""
+
+    global _STAGE
+    _STAGE = (report, phase)
+
+
+def inside_stage(words: str | None) -> None:
+    """Show ``words`` as what the start is doing now, such as a file on its way; None shows the stage itself again."""
+
+    if _STAGE is not None:
+        report, phase = _STAGE
+        report(phase if words is None else words)
+
+
 class ForecastProgress:
     """Show validated supervisor heartbeats without replaying worker logs.
 
@@ -312,6 +335,14 @@ def line_buffer_stdout() -> None:
     (a replaced ``sys.stdout``, a ``StringIO`` under a test harness, a
     detached stream on a Windows service) keeps whatever buffering it
     has, and the command runs exactly as before.
+
+    A stream that stops at a sign its encoding lacks is told to write the
+    sign's escape instead.  Breakage this prevents: on Windows a pipe or a
+    file takes the machine's code page (cp1252), so a stage of `gpuwm go`
+    ended as soon as it named a folder with a letter outside that code
+    page (such as an L with a stroke), and
+    `gpuwm run --wrfinput DIR > run.log` at the arrow of its first
+    "WRF import:" line, before the forecast.
     """
 
     for stream in (sys.stdout, sys.stderr):
@@ -319,9 +350,41 @@ def line_buffer_stdout() -> None:
         if reconfigure is None:
             continue
         try:
-            reconfigure(line_buffering=True)
+            if getattr(stream, "errors", None) == "strict":
+                reconfigure(line_buffering=True, errors="backslashreplace")
+            else:
+                reconfigure(line_buffering=True)
         except (ValueError, OSError):                # pragma: no cover
             continue
+
+
+def left_by_reader() -> bool:
+    """Did the program reading this process's output go away?
+
+    Asked after a ``BrokenPipeError``, which another pipe can raise too: only
+    a stdout or stderr whose reader closed it answers yes.  Such a stream is
+    pointed at the null device, so the interpreter's own flush at exit does
+    not print a second error.
+    """
+
+    import select
+
+    if not hasattr(select, "poll"):        # Windows: no way to ask
+        return False
+    gone = False
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            handle = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            continue
+        waiting = select.poll()
+        waiting.register(handle, 0)
+        if any(event & select.POLLERR for _, event in waiting.poll(0)):
+            gone = True
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, handle)
+            os.close(null)
+    return gone
 
 
 def _mib(count: int) -> str:

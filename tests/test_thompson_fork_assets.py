@@ -186,10 +186,80 @@ def test_a_named_bad_source_does_not_fall_through_to_a_mirror(transfers, monkeyp
 
 def test_unavailable_canonical_source_names_the_real_offline_command(transfers):
     _source, root, _payloads = transfers
-    with pytest.raises(FileNotFoundError, match="--thompson-fork-only --from DIR"):
+    with pytest.raises(FileNotFoundError, match="--schemes thompson-fork --from DIR"):
         fork.ensure_thompson_fork_tables(root)
     assert not list(root.glob("*.dat"))
     assert not list(root.glob(".fork-build-*"))
+
+
+def test_every_command_a_failed_download_names_stages_this_set(transfers, monkeypatch):
+    """The HRRR tables could not be fetched, and the refusal said `gpuwm fetch-tables --from DIR`: that command stages
+    the classic set, so with the right four files in DIR it stopped at "qr_acr_qg_V4.dat: not found"."""
+    from gpuwm import thompson_fork_build
+    _source, root, _payloads = transfers
+    empty = root.parent / "empty"
+    empty.mkdir()
+    server, url = _published_server(empty, fork.FORK_PUBLISHED_PREFIX)
+
+    def build(work, log):
+        monkeypatch.setattr(thompson_fork_build, "SOURCE_BASE", url)
+        return thompson_fork_build.build_canonical_fork_tables(work, log_path=log)
+    monkeypatch.setattr(thompson_fork_build, "_command", lambda *a: ["false"])
+    monkeypatch.setattr(fork, "_build_source", build)
+    try:
+        monkeypatch.setenv(fork.FORK_RELEASE_BASE_ENV, url)
+        with pytest.raises(FileNotFoundError) as caught:
+            fork.ensure_thompson_fork_tables(root)
+    finally:
+        server.shutdown()
+    message = str(caught.value)
+    assert "The published release also failed" in message and "module_mp_thompson.F" in message
+    named = [part.split("DIR")[0] for part in message.split("gpuwm fetch-tables ")[1:]]
+    assert len(named) >= 3 and set(named) == {"--schemes thompson-fork --from "}, message
+
+
+def test_the_named_offline_command_takes_the_files_the_release_publishes(transfers, monkeypatch, tmp_path):
+    """The failed URLs end in thompson-wrf39-noaa-NAME; carried over under those names, the four files were refused
+    by the command the text named, which knew only the plain names."""
+    import argparse
+    import shlex
+    from gpuwm import thompson_fork_build
+    from gpuwm.core import thompson_contract
+    _source, _root, payloads = transfers
+    root = tmp_path / "staged"
+    monkeypatch.setenv("GPUWM_THOMPSON_FORK_TABLE_ROOT", str(root))
+    monkeypatch.setattr(thompson_contract, "FORK_TABLE_ASSETS", fork.FORK_TABLE_ASSETS)
+    carried = tmp_path / "carried"
+    carried.mkdir()
+    for name, data in payloads.items():
+        (carried / fork.published_asset_name(name)).write_bytes(data)
+    parser = argparse.ArgumentParser()
+    table_assets.register_cli(parser.add_subparsers(dest="command"))
+    command = thompson_fork_build.OFFLINE_COMMAND.removeprefix("gpuwm ").replace("DIR", shlex.quote(str(carried)))
+    assert table_assets.fetch_tables_main(parser.parse_args(shlex.split(command))) == 0
+    assert {name: (root / name).read_bytes() for name in payloads} == payloads
+
+
+@pytest.mark.parametrize("layout", ("{}", "thompson-wrf39-noaa-{}", "thompson-wrf39-noaa/{}"))
+def test_a_folder_of_release_files_or_a_copied_cache_stages(transfers, monkeypatch, tmp_path, layout):
+    """The release publishes the four files as thompson-wrf39-noaa-NAME and another computer keeps them in a folder
+    thompson-wrf39-noaa; `fetch-tables CONFIG.toml --from DIR` found neither.  The classic set has files of the same
+    names, so a file of the plain name beside them does not win."""
+    from gpuwm import tables
+    from gpuwm.core import thompson_contract
+    source, _root, payloads = transfers
+    root = tmp_path / ".gpuwm" / "tables" / "thompson-wrf39-noaa"
+    monkeypatch.setenv("GPUWM_THOMPSON_FORK_TABLE_ROOT", str(root))
+    monkeypatch.setattr(thompson_contract, "FORK_TABLE_ASSETS", fork.FORK_TABLE_ASSETS)
+    carried = tmp_path / "carried"
+    for name, data in payloads.items():
+        target = carried / layout.format(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        if layout != "{}":
+            (carried / name).write_bytes(b"the classic set's file of this name")
+    tables.stage_schemes(["thompson-fork"], source_dir=carried)
+    assert {name: (root / name).read_bytes() for name in payloads} == payloads
 
 
 def test_fork_cli_only_uses_the_same_transaction_and_leaves_classic_alone(transfers, monkeypatch):
@@ -457,14 +527,14 @@ def test_only_the_fork_generation_reaches_the_fork_tables():
     assert owners == ["_apply_thompson_fork_call", "_apply_thompson_aerosol_call"]
     owner = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                  and n.name == "_apply_thompson_aerosol_call")
-    branch = next(n for n in ast.walk(owner) if isinstance(n, ast.If)
-                  and isinstance(n.test, ast.Name) and n.test.id == "wrf39")
-    assert any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-               and n.func.id == "_wrf39_table_root"
-               for stmt in branch.body for n in ast.walk(stmt))
-    assert not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
-                   and n.func.id == "_wrf39_table_root"
-                   for stmt in branch.orelse for n in ast.walk(stmt))
+    def roots(body):
+        return sum(isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_wrf39_table_root"
+                   for stmt in body for n in ast.walk(stmt))
+    # Wherever the branch stands (a caller that hands its tables in comes first), the call is in an `if wrf39:` body.
+    branches = [n for n in ast.walk(owner) if isinstance(n, ast.If)
+                and isinstance(n.test, ast.Name) and n.test.id == "wrf39"]
+    assert roots(owner.body) == 1 == sum(roots(branch.body) for branch in branches)
+    assert not any(roots(branch.orelse) for branch in branches)
     assert any(isinstance(n, ast.Assign)
                and any(isinstance(t, ast.Name) and t.id == "wrf39" for t in n.targets)
                and ast.unparse(n.value) == "version == 'wrf_39_noaa'"

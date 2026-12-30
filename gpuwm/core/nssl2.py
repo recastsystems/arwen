@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
+from gpuwm.core.nssl2_contract import VERTICAL_LEVEL_BOUNDS, fallout_defines
 from gpuwm.core.nssl2_driver_support import _step32, _validate_surface_fields
 from gpuwm.core.state import DTYPE
 
 
 _SHALLOW_KMAX = 64
-_KMAX = 256
-VERTICAL_LEVEL_BOUNDS = (3, _KMAX)
+_KMAX = VERTICAL_LEVEL_BOUNDS[1]
 _COLUMN_TPB = 64
 
 
@@ -719,7 +719,9 @@ def _launch_sedimentation(category, fields, surfaces, dt_s):
             raise ValueError(f"{name} must be C-contiguous")
 
     suffix = "64" if nz <= _SHALLOW_KMAX else "256"
-    kernel = get_kernel("nssl2", f"nssl2_{category}_sediment_{suffix}")
+    name, depth = f"nssl2_{category}_sediment_{suffix}", fallout_defines(nz)
+    kernel = (get_kernel_int_defines("nssl2", name, depth) if depth
+              else get_kernel("nssl2", name))
     ncol = ny * nx
     blocks = (ncol + _COLUMN_TPB - 1) // _COLUMN_TPB
     kernel((blocks,), (_COLUMN_TPB,),

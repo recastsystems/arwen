@@ -434,6 +434,9 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
     # branch. Histories are counted from the earliest retained instant (below); packs hold the run's own count, so that
     # instant is named only when every one of them is still dry there.
     from gpuwm.ensemble.batch_product_output import totals_stamp
+    # A branched set's storm-born nests are each member's own: an hour some have none has no common product.
+    from gpuwm.ensemble.mass_products import own_nest_frames
+    own = {f"d{grid:02d}-episode-{episode:03d}" for grid, episode in own_nest_frames(members)}
     totals_from = {}
     # When each frame's running maxima began, where the run's own records say so (its manifest's frames, a branched set's
     # rows): the rotation maps name their period from it, as the run's own do.
@@ -471,6 +474,10 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
         selected_keys = select_frame_keys(frames, hours=hours, all_frames=all_frames)
         for domain, valid in selected_keys:
             rows = frames[(domain, valid)]
+            if domain in own and set(rows) != set(order):
+                result.setdefault("unavailable", []).append(dict(domain=domain, valid_time=valid,
+                    reason=f"{len(rows)} of {len(order)} members had this nest at this time"))
+                continue
             if set(rows) != set(order):
                 raise ValueError(f"{domain} {valid}: missing members; partial-roster probabilities would change the denominator")
             started = time.perf_counter()
@@ -486,7 +493,11 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
                 with open_dataset(coordinate) as data:
                     lat, lon = (np.asarray(data.variables[key][:]) for key in ("XLAT", "XLONG"))
             if any("latitude" in a and (not np.array_equal(a["latitude"], lat) or not np.array_equal(a["longitude"], lon)) for a in arrays):
-                raise ValueError("family members do not share one diagnostic grid")
+                if domain not in own:
+                    raise ValueError("family members do not share one diagnostic grid")
+                result.setdefault("unavailable", []).append(dict(domain=domain, valid_time=valid,
+                    reason="the members hold this nest at different places"))
+                continue
             bbox = bbox_around(lat, lon)
             if bbox not in caches:
                 cache_root = Path(mrms_cache or out / "mrms-cache")
@@ -580,6 +591,8 @@ def run_products(run, out, *, member_map=None, dx_m=None, offline=False,
             (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if not result["frames"]:
         raise ValueError("no selected output hour; use --all-frames or --valid-time for saved sub-hour frames")
+    if result.get("unavailable"):  # the hours left out after the last drawn one belong in the receipt too
+        (out / "family-products.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     if result["scores"]:
         with (out / "scores.csv").open("w") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(result["scores"][0]))

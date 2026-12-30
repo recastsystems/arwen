@@ -131,6 +131,38 @@ def test_a_path_never_downloads_more_ground_than_its_places_would_one_by_one():
     assert 1 < len(areas) < 15 and sum(map(size, areas)) < 30 * one
 
 
+def test_every_place_of_a_path_is_named_also_one_that_shares_no_ground():
+    """A nest that moved 60 km at once waited for its land cover in the middle of its forecast."""
+    from gpuwm.moving_downscale import path_ground, path_places
+    from gpuwm.static.highres_fetch import domain_footprint
+    from gpuwm.static.highres_production import HALO
+
+    parent, places = _parent_grid(), _places((60, 100), (120, 100), (60, 100))
+    assert path_ground(places, parent, ratio=3) == []
+    boxes = path_places(places, parent, ratio=3)
+    assert len(boxes) == 2                      # where it comes back to is there already
+    for place, (needed, wide) in zip(places, boxes):
+        own = domain_footprint(parent.nest(place.child_i + 1, place.child_j + 1, 3, 91, 91), HALO)
+        assert wide.contains(own) and wide.contains(needed)
+        for edge in ("lat_min", "lat_max", "lon_min", "lon_max"):
+            assert abs(getattr(needed, edge) - getattr(own, edge)) < 1e-3
+
+
+@pytest.mark.parametrize("asked, got, said", [("400,400", (399, 399), "400x400 is adjusted to 399x399"),
+                                              ("450,450", (450, 450), None), ("91", (90, 90), "91x91 is adjusted to 90x90")])
+def test_a_size_the_ratio_does_not_divide_is_named(monkeypatch, asked, got, said):
+    """A still child said it; a following one ran 399x399 for 400,400 without a word."""
+    from types import SimpleNamespace
+
+    from gpuwm import explain
+    from gpuwm.moving_downscale import _child_extent
+
+    lines = []
+    monkeypatch.setattr(explain, "warn", lambda text, **more: lines.append(text))
+    assert _child_extent(SimpleNamespace(child_size=asked), 3) == got
+    assert [said in line for line in lines] == ([] if said is None else [True])
+
+
 def test_segments_end_on_frames():
     frames = _moving()
     targets, _ = child_targets(frames, _Lattice(), mode="parent",
@@ -756,3 +788,112 @@ def test_a_segment_carries_the_mean_a_lightning_jump_is_judged_by(monkeypatch, t
             expected[:, :nx - 3] = stored[f"scratch/{slot}"][:, 3:]
         assert plane.tobytes() == expected.tobytes(), slot
     assert receipt["severe_filters"] == {slot: ny * (nx - 3) for slot in FILTER_SLOTS}
+
+
+def _warm_segment(monkeypatch, tmp_path, stored, *, planes, fields, run=None, **written):
+    """``apply_warm_start`` of a 6x8 child moved three cells east, from ``stored`` alone; its receipt."""
+    from types import SimpleNamespace
+
+    import gpuwm.core.diagnostics as diagnostics
+    import gpuwm.core.nest_relocation as relocation
+    import gpuwm.ingest.nest_init as nest_init
+    import gpuwm.offline_child_resume as resume
+    from gpuwm import offline_child_warm as warm
+
+    monkeypatch.setattr(warm, "_load", lambda path: (
+        {"config": {"nx": 8, "ny": 6, "nz": 5, **written}, "elapsed_seconds": 1800.0}, stored))
+    monkeypatch.setattr(resume, "wrong_strict_child", lambda path, header: None)
+    monkeypatch.setattr(relocation, "relocatable_attrs", lambda child: [])
+    monkeypatch.setattr(relocation, "transplant_overlap",
+                        lambda **_: {"stamped_field_count": 0, "skipped": {}})
+    monkeypatch.setattr(diagnostics, "update_diagnostics", lambda child, opt: None)
+    monkeypatch.setattr(nest_init, "seed_rk_time_t_copies", lambda child: [])
+    cfg = SimpleNamespace(nx=8, ny=6, nz=5, dx=300.0, dy=300.0, grid_id=2, spec_zone=1, **(run or {}))
+    return warm.apply_warm_start(SimpleNamespace(existing_scratch=planes.get), cfg, SimpleNamespace(fields=fields),
+                                 checkpoint=tmp_path / "c.npz", shift=(3, 0))
+
+
+def test_a_segment_carries_the_hail_of_the_whole_run(monkeypatch, tmp_path):
+    """``gpuwm downscale --follow``: HAIL_MAX2D_RUN and HAILCAST_RUNMAX, "entire-run" maxima, began again at every move,
+    and with them the time each updraft has stood, which HAILCAST grows its stones by."""
+    import numpy as np
+
+    from gpuwm.core import hail
+
+    rng = np.random.default_rng(4)
+    stored = {f"scratch/{slot}": rng.random((6, 8), dtype="f4") for slot in hail.PERSISTENT}
+    planes = {slot: np.zeros((6, 8), "f4") for slot in hail.PERSISTENT}
+    receipt = _warm_segment(monkeypatch, tmp_path, stored, planes=planes, fields={})
+    whole_run = {"hail_maxk1_run", "hail_max2d_run", "hailcast_runmax", "hailcast_wup_mask", "hailcast_wdur"}
+    for slot, plane in planes.items():
+        expected = np.zeros((6, 8), "f4")
+        if slot in whole_run:                    # the others were zeroed by the frame the segment ended on
+            expected[:, :5] = stored[f"scratch/{slot}"][:, 3:]
+        assert plane.tobytes() == expected.tobytes(), slot
+    assert receipt["hail_since_the_start"] == dict.fromkeys(whole_run, 30)
+
+
+def test_a_segment_carries_the_surface_totals_since_the_start(monkeypatch, tmp_path):
+    """``gpuwm downscale --follow``: ACHFX, ACLHF, SFROFF and ACSNOM began again at every move beside a rain total
+    since the start of the forecast. What a bucket (bucket_J) was emptied of goes back into its total."""
+    import numpy as np
+
+    rng = np.random.default_rng(5)
+    names = ("achfx", "aclhf", "acgrdflx", "sfcrunoff", "udrunoff", "acsnom", "snowfallac", "acswdnb")
+    stored = {f"fields/{name}": rng.random((6, 8), dtype="f4") for name in names}
+    stored["scratch/i_acswdnb"] = np.full((6, 8), 2, "i4")
+    fields = {name: np.zeros((6, 8), "f4") for name in names}
+    receipt = _warm_segment(monkeypatch, tmp_path, stored, planes={}, fields=fields, bucket_j=100.0)
+    for name in names:
+        expected = np.zeros((6, 8), "f4")
+        expected[:, :5] = stored[f"fields/{name}"][:, 3:] + np.float32(200.0 if name == "acswdnb" else 0.0)
+        assert fields[name].tobytes() == expected.tobytes(), name
+    assert set(names) <= set(receipt["land_fields_stamped"])
+
+
+@pytest.mark.parametrize("due,left", [(1806.0, 6.0), (2400.0, 600.0), (0.0, 0.0)])
+def test_a_segment_carries_the_flashes_since_the_start(monkeypatch, tmp_path, due, left):
+    """``gpuwm downscale --follow`` of a parent with ``lightning_option = 1``: IC_FLASHCOUNT and CG_FLASHCOUNT began
+    again at every move, and ``lightning_start_seconds`` silenced each segment again. The next call keeps its time."""
+    import numpy as np
+
+    from gpuwm.lightning_contract import LIGHTNING_OPTIONS
+
+    rng = np.random.default_rng(6)
+    names = LIGHTNING_OPTIONS[1]["fields"]
+    assert {"ic_flashcount", "cg_flashcount"} <= set(names)
+    stored = {f"scratch/ltng_{name}": rng.random((6, 8), dtype="f4") for name in names}
+    stored["scratch/ltng_ltngacttime"] = np.array([due], "f4")
+    planes = {f"ltng_{name}": np.zeros((6, 8), "f4") for name in names}
+    planes["ltng_ltngacttime"] = np.array([600.0], "f4")
+    receipt = _warm_segment(monkeypatch, tmp_path, stored, planes=planes, fields={}, run={"lightning_option": 1})
+    for name in names:
+        expected = np.zeros((6, 8), "f4")
+        expected[:, :5] = stored[f"scratch/ltng_{name}"][:, 3:]
+        assert planes[f"ltng_{name}"].tobytes() == expected.tobytes(), name
+    assert planes["ltng_ltngacttime"].tolist() == [left]
+    assert receipt["lightning"] == dict.fromkeys(names, 30)
+
+
+def test_a_segment_goes_on_with_the_rain_of_its_interval(monkeypatch, tmp_path):
+    """``gpuwm downscale --follow`` every half hour with ``prec_acc_dt = 60``: each move began PREC_ACC_NC again, so the
+    hour's rain held its last thirty minutes. The third segment here starts at the hour, where the sum does begin."""
+    import numpy as np
+
+    slots = ("prec_acc_c", "prec_acc_nc", "snow_acc_nc", "graup_acc_nc")
+    rng = np.random.default_rng(7)
+    epoch = np.zeros(2, "f4")
+    for segment, begins in ((1, False), (2, True)):
+        stored = {f"scratch/{slot}": rng.random((6, 8), dtype="f4") for slot in slots}
+        stored["scratch/prec_acc_epoch"] = epoch
+        planes = {slot: np.zeros((6, 8), "f4") for slot in slots} | {"prec_acc_epoch": np.zeros(2, "f4")}
+        receipt = _warm_segment(monkeypatch, tmp_path, stored, planes=planes, fields={}, run={"prec_acc_dt": 60.0})
+        for slot in slots:
+            expected = np.zeros((6, 8), "f4")
+            expected[:, :5] = stored[f"scratch/{slot}"][:, 3:]
+            assert planes[slot].tobytes() == expected.tobytes(), slot
+        assert receipt["interval_precipitation"] == dict.fromkeys(slots, 30)
+        epoch = planes["prec_acc_epoch"]
+        # What the kernel (native_precipitation_buckets) asks on the segment's first step.
+        since = 0.0 - (float(epoch[0]) + float(epoch[1]))
+        assert since == 1800.0 * segment and (since % 3600.0 == 0.0) == begins

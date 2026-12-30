@@ -151,8 +151,8 @@ def test_the_auto_sizer_prices_the_child_on_the_childs_own_ladder():
     # The fix: the search prices on the ladder the run will actually use.
     # (The fitter returns the extent with the price it was decided on.)
     size, _ = _fit_child_size(
-        {"nx": 100, "ny": 100, "dx": 3000.0, "dy": 3000.0},
-        parent_config, j0=50, i0=50, ratio=3,
+        {"nx": 160, "ny": 160, "dx": 3000.0, "dy": 3000.0},     # wide enough that the card sets the size
+        parent_config, j0=80, i0=80, ratio=3,
         run_seconds=1800.0, output_interval_s=300.0, vram_gib=10.0,
         child_eta_levels=eta)
     sized = derived(size, eta)
@@ -164,8 +164,8 @@ def test_the_auto_sizer_prices_the_child_on_the_childs_own_ladder():
     # have returned -- priced at the parent's 49 levels -- does not fit on
     # the 128-level ladder the run would then have been built with.
     unladdered, _ = _fit_child_size(
-        {"nx": 100, "ny": 100, "dx": 3000.0, "dy": 3000.0},
-        parent_config, j0=50, i0=50, ratio=3, run_seconds=1800.0,
+        {"nx": 160, "ny": 160, "dx": 3000.0, "dy": 3000.0},     # wide enough that the card sets the size
+        parent_config, j0=80, i0=80, ratio=3, run_seconds=1800.0,
         output_interval_s=300.0, vram_gib=10.0)
     assert unladdered > size
     peak, limit = _peak_and_limit(derived(unladdered, eta))
@@ -513,3 +513,24 @@ def test_the_boundary_remap_reads_its_strips_off_the_device(monkeypatch):
     assert np.asarray(out["theta"]).shape == (len(child_znw) - 1, ny, nx)
     assert np.isfinite(np.asarray(out["theta"])).all()
     assert [entry.field for entry in receipts] == ["theta"]
+
+
+def test_a_child_takes_its_parents_level_files_and_stations_over(tmp_path, capsys):
+    """Both came down with the parent's physics and were turned off with a line; the child writes them now."""
+    from gpuwm.offline_child import resolve_child_run_config
+
+    stations = tmp_path / "tslist"
+    stations.write_text("header\n", encoding="utf-8")
+    parent = {**_parent_config(), "p_lev_diags": 1, "press_levels": [85000.0, 50000.0],
+              "auxhist23_interval_s": 3600.0, "tslist": str(stations)}
+    child = tmp_path / "child.toml"
+    child.write_text(_render_child_toml(_derive_child_run_config(
+        parent, parent={"dx": 3000.0, "dy": 3000.0}, ratio=3,
+        child_nx=120, child_ny=120, run_seconds=1800.0, output_interval_s=300.0)), encoding="utf-8")
+    cfg = resolve_child_run_config(child)
+    assert (cfg.p_lev_diags, cfg.tslist) == (1, str(stations))
+    assert "station" not in capsys.readouterr().err
+    # The list stayed where the parent ran: no station files, and a line.
+    stations.unlink()
+    assert resolve_child_run_config(child).tslist == ""
+    assert "names a station list that is not there" in capsys.readouterr().err

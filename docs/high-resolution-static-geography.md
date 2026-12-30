@@ -20,16 +20,20 @@ Copernicus DEM GLO-30 elsewhere, land cover from CGLC-MODIS-LCZ (100 m,
 2018, 60 S to 78 N) by default or the Annual NLCD year nearest the case
 date on request, and soil from SoilGrids v2 250 m -- fetched on demand for
 the domain footprint + halo (`gpuwm.static.highres_fetch`), cached under
-`cache_root`, whole published artifacts only (complete 1x1-degree terrain
-tiles, the one CGLC-MODIS-LCZ GeoTIFF pinned by size, MD5 and SHA-256, the
-complete Annual NLCD year bundle), with the SHA-256 of every fetched byte
-recorded into a per-domain receipt at fetch time.  SoilGrids windows are
-read from ISRIC's file server (each layer's VRT, its tile index, cached
-whole, about 5.9 MB a layer once; then HTTP range reads of only the rows
-of the tiles the window covers), with ISRIC's WCS as the second source
-(`SOILGRIDS_SOURCES`); the receipt's `soilgrids_fetch` names the source of
-each layer, and when every source refuses the refusal names each one and
-what it answered.  Land-cover sources are
+`cache_root` (complete 1x1-degree terrain tiles, of Annual NLCD the window
+its publisher's map service sends: `gpuwm.static.landcover_service`, and of the one CGLC-MODIS-LCZ GeoTIFF, pinned by size, MD5 and
+SHA-256, the blocks the footprint covers, each checked against sums taken
+from the pinned file: `gpuwm.static.landcover_blocks`), with the SHA-256 of
+every fetched byte recorded into a per-domain receipt at fetch time.
+SoilGrids windows are cut by ISRIC's WCS, one request a layer and four at a
+time (`gpuwm.static.soilgrids_service`); the first thing that goes wrong
+ends it for the run, and ISRIC's file server gives the rest (HTTP range
+reads of only the rows of the tiles the window covers; the VRTs that say
+where the tiles lie ship with gpuwm and are downloaded, about 5.9 MB a
+layer, only when the server holds newer ones).  Both are rows of
+`SOILGRIDS_SOURCES` and give the same pixels; the receipt's
+`soilgrids_fetch` names the source of each layer, and when every source
+refuses the refusal names each one and what it answered.  Land-cover sources are
 rows of `LANDCOVER_SOURCES` (fetch kind, crosswalk into MODIS 21, water
 rule, years, licence), so another collection is a row, not a code path.
 CGLC-MODIS-LCZ's Local Climate Zones (51 to 61, WRF's numbering since
@@ -59,7 +63,7 @@ receipt. An all-water footprint is valid even with zero terrain cells replaced.
 The former `fallback-30s` workaround is retired; required land coverage still
 stops the case when unavailable.  A
 case far from the land-cover map's year (2018 for CGLC-MODIS-LCZ, before
-1985 or after 2024 for NLCD) takes the nearest map and the receipt names
+1985 or after 2025 for NLCD) takes the nearest map and the receipt names
 the anachronism in years.
 
 ## The pilot

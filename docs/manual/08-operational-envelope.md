@@ -166,7 +166,7 @@ receipt above is the one measured where a user stands [commit 6775450d9].
 - **Python.** The package floor is `requires-python >= 3.11` [pyproject.toml:21].
   The full install including the render extra is measured to resolve on Python
   3.10 through 3.14 since wrf-rust 0.2.39 published cp310-cp314 wheels on all
-  five platforms; 2.5.0's suites are exercised against 0.2.39, and the runtime
+  five platforms; 2.5.0's suites are exercised against 0.2.52, and the runtime
   window still accepts >= 0.2.35 [CHANGELOG.md, engine 2.5.0]. The supported
   window to state is therefore 3.11 to 3.14.
 - **GPU.** CUDA via CuPy (`cupy-cuda12x >= 13.0` lower bound

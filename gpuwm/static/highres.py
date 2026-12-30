@@ -1160,7 +1160,8 @@ def coverage_warning(domain_id: int, coverage: Mapping[str, Mapping]
             f"{outside} of {int(record['cell_count'])} cells{where}")
     if not parts:
         return None
-    return (f"[static.highres] d{int(domain_id):02d}: WARNING: part of this "
+    # "WARNING " first: `gpuwm go` shows a stage's lines only when they open so.
+    return (f"WARNING [static.highres] d{int(domain_id):02d}: part of this "
             "domain lies outside the high-resolution sources and takes the "
             "30-arc-second baseline there: " + "; ".join(parts)
             + f" (blended over {COVERAGE_BLEND_CELLS} cells at each "

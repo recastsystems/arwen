@@ -67,9 +67,9 @@ NOTES: dict[str, str] = {
         "`--pair-labels`, `--pair-subtitle` and `--pair-title` title and "
         "label the paired CPU-vs-GPU figure `--pair` composes."),
     "gpuwm-prepared-forecast": (
-        "`--tiles JSON` is the only way to stream this route: its "
-        "hash-bound experiment cannot carry a `[tiles]` table, so the "
-        "table rides on the flag.  `--render-products` (with "
+        "`--tiles`, a mode or the whole table as JSON, is the only way to "
+        "stream this route: its hash-bound experiment cannot carry a "
+        "`[tiles]` table, so the table rides on the flag.  `--render-products` (with "
         "`--render-dir`) is render-on-first-committed-frame, off by "
         "absence.  `--materialize-authorities` and `--show-capabilities` "
         "each select a DIFFERENT program with its own options and must "

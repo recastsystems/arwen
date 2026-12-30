@@ -4,6 +4,8 @@
 #
 #   bash tools/fogdes_wrf461_oracle/build.sh WRF_SOURCE_ROOT BUILD_DIR [WRF_BUILD_ROOT]
 #
+# FOGDES_SOURCES=SOURCES-4.8.1.sha256 names another release's files.
+#
 # WRF_SOURCE_ROOT holds the pristine v4.6.1 tree; the three files
 # SOURCES.sha256 pins are checked before anything compiles, so a fixture can
 # never come from an edited file.  Compiled byte-unmodified:
@@ -38,8 +40,9 @@ source_root=$(realpath "$1")
 build_dir=$(realpath -m "$2")
 wrf_build=${3:+$(realpath "$3")}
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+sources=${FOGDES_SOURCES:-SOURCES.sha256}
 
-( cd "${source_root}" && grep -v '^#' "${script_dir}/SOURCES.sha256" \
+( cd "${source_root}" && grep -v '^#' "${script_dir}/${sources}" \
     | sha256sum -c --quiet - ) || {
     echo "a WRF source differs from SOURCES.sha256; refusing to build" >&2
     exit 3
@@ -50,6 +53,9 @@ cd "${build_dir}"
 rm -rf O0 wrfopt wrfexe fixtures
 
 ff=(-ffree-form -ffree-line-length-none)
+# From v4.7 on sf_fogdes takes the land-use dataset by name.
+driver=(-UFOGDES_MMINLU)
+if grep -qi mminlu "${source_root}/phys/module_sf_fogdes.F"; then driver=(-DFOGDES_MMINLU); fi
 wrfopt=(-O2 -fno-fast-math -ffp-contract=off -fno-tree-vectorize)
 
 build_arm() {
@@ -74,7 +80,7 @@ build_arm() {
         done
         gfortran -c -O0 "${ff[@]}" "${script_dir}/stub_wrf.F90"
         gfortran -c -O0 "${ff[@]}" "${script_dir}/../urban_wrf471_oracle/oracle_io.F90"
-        gfortran -c -O0 "${ff[@]}" "${script_dir}/run_fogdes.F90"
+        gfortran -c -O0 -cpp "${driver[@]}" "${ff[@]}" "${script_dir}/run_fogdes.F90"
         gfortran -o run_fogdes run_fogdes.o module_bl_fogdes.o \
             module_sf_fogdes.o module_model_constants.o stub_wrf.o oracle_io.o
         mkdir -p fixtures
@@ -103,7 +109,7 @@ if [[ -n "${wrf_build}" ]]; then
         cp ../O0/*.mod .
         gfortran -c -O0 "${ff[@]}" "${script_dir}/stub_wrf.F90"
         gfortran -c -O0 "${ff[@]}" "${script_dir}/../urban_wrf471_oracle/oracle_io.F90"
-        gfortran -c -O0 "${ff[@]}" "${script_dir}/run_fogdes.F90"
+        gfortran -c -O0 -cpp "${driver[@]}" "${ff[@]}" "${script_dir}/run_fogdes.F90"
         gfortran -o run_fogdes run_fogdes.o module_bl_fogdes.o \
             module_sf_fogdes.o module_model_constants.o stub_wrf.o oracle_io.o
         mkdir -p fixtures
@@ -127,7 +133,7 @@ cp -r O0/fixtures fixtures
     echo "arms: O0 wrfopt${wrf_build:+ wrfexe} (byte-identical)"
 } > fixtures/TOOLCHAIN.txt
 cp libm-report.txt fixtures/
-( cd "${source_root}" && grep -v '^#' "${script_dir}/SOURCES.sha256" ) \
+( cd "${source_root}" && grep -v '^#' "${script_dir}/${sources}" ) \
     > fixtures/SOURCES.sha256
 ( cd "${script_dir}" && sha256sum build.sh run_fogdes.F90 stub_wrf.F90 \
     ../urban_wrf471_oracle/oracle_io.F90 ) > fixtures/HARNESS.sha256

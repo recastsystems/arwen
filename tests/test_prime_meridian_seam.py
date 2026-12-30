@@ -20,6 +20,7 @@ from gpuwm.ingest.grib import Era5Snapshot
 from gpuwm.ingest.horiz import (
     _regular_coordinates,
     global_longitude_period_columns,
+    orient_forcing_times,
     orient_global_source_longitudes,
 )
 from gpuwm.static.lambert import LambertGrid
@@ -125,6 +126,51 @@ def test_negative_control_unoriented_source_still_refuses(centre_lon):
     latitude = np.arange(21.0, 59.0 + 0.5 * DX_DEG, DX_DEG)
     with pytest.raises(ValueError, match="fall outside the source grid"):
         _map(grid, _snapshot(longitude, latitude))
+
+
+@pytest.mark.parametrize("first, centre_lat, centre_lon", [
+    (0.0, 51.5, 0.0), (-180.0, -18.0, 179.0), (0.0, 78.0, 1.0)])
+def test_every_time_of_a_whole_globe_era5_file_is_turned_clear_of_the_domain(
+        first, centre_lat, centre_lon):
+    """The ERA5 door's decoded times, for London, Fiji and Svalbard."""
+    grid = _domain(centre_lat, centre_lon)
+    latitude = -90.0 + DX_DEG * np.arange(721)
+    times = [_snapshot(first + _ring(), latitude) for _ in range(2)]
+    with pytest.raises(ValueError, match="fall outside the source grid"):
+        _map(grid, times[1])
+    for snapshot in orient_forcing_times(times, (grid,)):
+        _, x = _map(grid, snapshot)
+        # Inside the half turn the water temperature assembly reaches.
+        assert float(x.min()) >= 1.0 and float(x.max()) < 720.0
+        # Each column still holds the values of its own meridian.
+        off = (snapshot.fields["LONMARK"][0] - snapshot.longitude + 180.0) % 360.0 - 180.0
+        assert snapshot.longitude.size == 1440 and np.abs(off).max() < 1.0e-6
+    america = _domain(40.0, -97.0)
+    assert orient_forcing_times(times, (america,))[1] is times[1]
+
+
+@pytest.mark.parametrize("side, gap", [(-1.0, 0.35), (1.0, 0.15)])
+def test_a_domain_that_only_nears_the_cut_keeps_the_ring_it_started_from(side, gap):
+    """These runs started before the re-cut existed; turned, their start numbers moved."""
+    half = _domain(46.0, 0.0).latlon_mass()[1]
+    reach = float(np.max(np.abs(half)))
+    grid = _domain(46.0, side * (reach + gap))
+    snapshot = _snapshot(_ring(), -90.0 + DX_DEG * np.arange(721))
+    _, x = _map(grid, snapshot)     # accepted as stored
+    # Within the stencil's reach of the cut, where the GFS rule would turn it.
+    assert x.min() < 1.0 or x.max() > snapshot.longitude.size - 3.0
+    assert orient_global_source_longitudes(
+        snapshot, grid.latlon_mass()[1]) is not snapshot
+    assert orient_forcing_times((snapshot,), (grid,))[0] is snapshot
+
+
+def test_the_era5_door_turns_its_forcing_before_anything_reads_it():
+    import inspect
+
+    from gpuwm import era5_direct
+    source = inspect.getsource(era5_direct)
+    turned = source.index("snapshots = orient_forcing_times(snapshots, grids)")
+    assert turned < source.index("snapshots = tuple(era5_snow_depth(")
 
 
 def test_refusal_names_the_point_and_the_source_span():

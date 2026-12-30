@@ -1,16 +1,15 @@
 """Take a host-store history at a sweep boundary, deriving rows on the writer."""
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 
 def copy_rows(sources, destination):
-    """Copy disjoint rows into the pre-touched buffer, in parallel.
+    """Copy disjoint rows into the pre-touched buffer, on the library's threads.
 
-    Never yield a partial inventory. NumPy releases the GIL on the large
-    contiguous copies. The pool shutdown joins every copy even on a stop.
+    Never yield a partial inventory.
     """
+    from gpuwm.ingest import host_arrays
     result = {}
     offset = 0
     for name, value in sources.items():
@@ -22,12 +21,9 @@ def copy_rows(sources, destination):
         result[name] = destination[offset:end].view(value.dtype).reshape(value.shape)
         offset = (end + 255) & ~255
 
-    def copy(name):
-        np.copyto(result[name], sources[name], casting="no")
-
     try:
-        with ThreadPoolExecutor(4, thread_name_prefix="child-copy") as pool:
-            list(pool.map(copy, sorted(result, key=lambda k: -result[k].nbytes)))
+        for name, row in result.items():
+            host_arrays.put(row, sources[name])
     except (MemoryError, OSError, RuntimeError) as exc:
         from gpuwm.io.child_history import _resource_refusal
         if not _resource_refusal(exc):
@@ -59,8 +55,12 @@ def freeze_frame(stepper, cfg, refl, destination, selection=None):
     owner waits for publication before reusing the destination.
     """
     from gpuwm.core.streaming import _solar_split_as
+    from gpuwm.wrf_exact import ENABLED as wrf_exact
     from tilestream.output import StoreFrame, store_frame_plan
 
+    if wrf_exact:
+        # Its rows of the moment are made on the card (StreamedDomain._strict_rows), not from the copied inputs.
+        return None
     store = stepper.store
     split = stepper._live_solar_split()
     with _solar_split_as(stepper.template, split):

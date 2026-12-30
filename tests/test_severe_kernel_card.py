@@ -97,7 +97,7 @@ def test_the_first_frame_has_the_maps_gust(monkeypatch):
                             GUST10=0.0, MAX_GUST10=0.0, UH25=0.0).items():
         frame[name] = np.full((ny, nx), value, "f4")
     frame["UST"] *= rng.random((ny, nx)).astype("f4") + 0.5
-    made = severe.fill_start(frame)
+    made = severe.fill_start(frame, None)
     work = {spec.name: cp.empty(spec.shape, dtype=spec.dtype) for spec in gust.memory_plan((ny, nx)).arrays}
     # The map still uses the column. The first severe frame supplies the effective ground instead.
     rows = {**{name: None for name in gust.OPTIONAL}, **frame, "QKE": None}
@@ -115,12 +115,12 @@ def test_the_first_frame_has_the_maps_gust(monkeypatch):
     assert np.array_equal(made["GUST10"], whole) and np.array_equal(made["MAX_GUST10"], whole)
     assert (whole > 1.2 * np.hypot(7.0, 1.0)).all() and not frame["GUST10"].any() and made["UH25"] is frame["UH25"]
     monkeypatch.setattr(severe, "START_COLUMNS", 5 * nx)      # in bands, from the card's own arrays
-    card = severe.fill_start({name: cp.asarray(value) for name, value in frame.items()})
+    card = severe.fill_start({name: cp.asarray(value) for name, value in frame.items()}, None)
     assert isinstance(card["GUST10"], cp.ndarray) and np.array_equal(cp.asnumpy(card["GUST10"]), whole)
     # Two positive values across the domain, one in each band. The energy choice must stay global.
     frame["QKE"][:,:5], frame["QKE"][:,5:] = 6, 10
-    by_band = severe.fill_start(frame)
+    by_band = severe.fill_start(frame, None)
     monkeypatch.setattr(severe, "START_COLUMNS", ny * nx)
-    assert np.array_equal(by_band["GUST10"], severe.fill_start(frame)["GUST10"])
-    lacking = severe.fill_start({name: value for name, value in frame.items() if name != "PSFC"})
+    assert np.array_equal(by_band["GUST10"], severe.fill_start(frame, None)["GUST10"])
+    lacking = severe.fill_start({name: value for name, value in frame.items() if name != "PSFC"}, None)
     assert np.allclose(lacking["GUST10"], np.hypot(7.0, 1.0))

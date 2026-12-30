@@ -344,3 +344,74 @@ def test_host_snapshot_does_not_retry_writer_errors(monkeypatch):
 
     with pytest.raises(OSError, match="history disk full"), module.ChildHistory() as q:
         assert q.submit_host_snapshot({}, failed, lambda: pytest.fail("ready before success"))
+
+
+def _two_frames(writer, tmp_path, first, last, dropped):
+    """One file being written, the last one behind it, and a checkpoint beside both."""
+    seen = []
+    writer._enqueue(first, lambda: seen.append("first"))
+    writer._accept_owned(last, lambda: seen.append("last"), lambda: dropped.append(True))
+    assert writer._waiting is not None
+    final = tmp_path / "checkpoint.npz"
+    publish = writer.staged_checkpoint(
+        final, lambda private: lambda: private.write_bytes(b"state"), drained_later=True)
+    return seen, final, publish
+
+
+def test_a_checkpoint_follows_the_last_frame_that_waits_behind_another(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    go, dropped = Event(), []
+    with ThreadPoolExecutor(1) as pool, ChildHistory() as writer:
+        seen, final, publish = _two_frames(
+            writer, tmp_path, lambda: go.wait(10), lambda: (tmp_path / "last").write_bytes(b"x"), dropped)
+        joined = pool.submit(publish)
+        assert not final.exists() and not joined.done()
+        go.set()
+        writer.finish()
+        assert joined.result(10) == final
+    assert seen == ["first", "last"] and not dropped
+    assert (tmp_path / "last").exists() and final.read_bytes() == b"state"
+
+
+@pytest.mark.parametrize("failing", ["first", "last"])
+def test_no_checkpoint_when_either_of_the_last_two_frames_failed(tmp_path, failing):
+    from concurrent.futures import ThreadPoolExecutor
+
+    go, dropped, wrote = Event(), [], []
+
+    def first():
+        go.wait(10)
+        if failing == "first":
+            raise OSError("disk full")
+
+    def last():
+        if failing == "last":
+            raise OSError("disk full")
+        wrote.append(True)
+
+    with pytest.raises(OSError, match="disk full"), ThreadPoolExecutor(1) as pool, ChildHistory() as writer:
+        seen, final, publish = _two_frames(writer, tmp_path, first, last, dropped)
+        joined = pool.submit(publish)
+        go.set()
+        try:
+            writer.finish()
+        finally:
+            with pytest.raises((OSError, RuntimeError)):    # told, never left waiting
+                joined.result(10)
+    assert not final.exists() and not list(tmp_path.glob(".checkpoint*"))
+    assert bool(dropped) == (failing == "first") and not wrote
+
+
+def test_an_error_between_the_checkpoint_and_the_hand_over_does_not_hang(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    error = RuntimeError("the model failed")
+    with pytest.raises(RuntimeError, match="the model failed"), ThreadPoolExecutor(1) as pool, \
+            ChildHistory() as writer:
+        seen, final, publish = _two_frames(writer, tmp_path, lambda: None, lambda: None, [])
+        joined = pool.submit(publish)
+        writer.finish_followed(error)
+        assert joined.result(10) == final
+        raise error
+    assert seen == ["first", "last"]

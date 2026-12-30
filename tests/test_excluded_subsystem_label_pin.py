@@ -11,9 +11,10 @@ imported, not copied, so the rule tested is the rule the scans apply.
 
 from __future__ import annotations
 
-from test_excluded_subsystem_absent import _radar_writer_masked, _tier1_match
+from test_excluded_subsystem_absent import _radar_writer_masked, _tier1_match, needs_private_markers
 
 
+@needs_private_markers   # without them the masking rule knows only placeholder names, and this test was red (3.1.0)
 def test_the_display_label_allowance_admits_only_the_exact_label():
     """The pin stays narrow: one phrase, in its files, and nothing else."""
 

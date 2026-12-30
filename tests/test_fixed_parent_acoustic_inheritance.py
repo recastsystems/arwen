@@ -132,6 +132,8 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
     cp = SimpleNamespace(
         ndarray=np.ndarray, asnumpy=np.asarray, asarray=np.asarray, max=np.max,
         cuda=SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None)))
+    # This stand-in has no card, stream or event, so nothing is staged.
+    monkeypatch.setenv("GPUWM_CHECKPOINT_PINNED", "0")
     monkeypatch.setitem(sys.modules, "cupy", cp)
     monkeypatch.setitem(sys.modules, "gpuwm.core.dycore",
                         SimpleNamespace(step=resident_step))
@@ -143,7 +145,6 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
     monkeypatch.setattr(runtime, "apply_single_domain_pbl_cadence", lambda *a: None)
     monkeypatch.setattr(runtime, "trajectory_digest_enabled", lambda: False)
     monkeypatch.setattr(uh_diag, "reset_up_heli_max", lambda *a: None)
-    monkeypatch.setattr(runtime, "_reset_streamed_up_heli_max", lambda *a: None)
 
     def history(prepared, output_dir, valid_time, **kwargs):
         path = output_dir / f"wrfout_d01_{valid_time:%Y-%m-%d_%H_%M_%S}"
@@ -157,7 +158,7 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
         store = {key: value.copy() for key, value in
                  physics_inventory.carrier_manifest(state).items()}
         stepper = _CpuStreamedDomain(
-            SimpleNamespace(store=store, cfg=cfg, tiles=[state],
+            SimpleNamespace(store=store, cfg=cfg, tiles=[state], drain=lambda: None,
                             reseed_clock=lambda value: reseeds.append(dict(value))), None,
             state=state, scalars=physics_inventory.carrier_scalars(state),
             host_store=False)
@@ -180,7 +181,7 @@ def _parent_checkpoint(tmp_path, monkeypatch, producer, choice, *, resumed=False
         # inheritance, independently of forcing downloads or CUDA dynamics.
         from gpuwm.ingest import preflight
         step = ({"time_step": 4, "time_step_fract_num": 1, "time_step_fract_den": 2}
-                if between else {})
+                if between else {"time_step": 15})
         exp = replace(exp, domains=(replace(exp.root, run=cfg, **step,
                                            history_interval_s=every),),
                       run_seconds=end, restart_interval_s=every)

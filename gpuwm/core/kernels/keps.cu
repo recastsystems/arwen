@@ -526,9 +526,12 @@ __device__ void ke_keps1d(const KeCol &col, int nz, int c, int ncol, float dt,
         float te = W(KS_TE, iz), d = W(KS_D, iz);
         if (FDIV(fabsf(te), fabsf(d)) > 1e4f && d <= 1e-6f)
             d = FDIV(FMUL(KE_1O1P4, KE_POW(te, 1.5f)), W(KS_DLS, iz));
-        const float theta = FDIV(ke_max(KE_TEMIN, te), ke_max(KE_DMIN, d));
+        // WRF's downward length can come out below zero (BOULAC_DOWN_SIGN); its root, and the repaired d, is then not
+        // a number, and the reference build's max gives dmin.
+        d = d > KE_DMIN ? d : KE_DMIN;
+        const float theta = FDIV(ke_max(KE_TEMIN, te), d);
         // max(temin,te)**alpha with alpha = 1: folded to the base by WRF's -O2.
-        const float phi = FMUL(KE_POW(ke_max(KE_DMIN, d), KE_BETA), ke_max(KE_TEMIN, te));
+        const float phi = FMUL(KE_POW(d, KE_BETA), ke_max(KE_TEMIN, te));
         const float sh = W(KS_SH, iz), bu = W(KS_BU, iz), pra = W(KS_PRA, iz);
         float C = FMUL(KE_CMU, FADD(FMUL(KE_C1M1, sh), FDIV(FMUL(KE_C3M1, bu), pra)));
         const float A = FMUL(KE_CMU, FADD(sh, FDIV(bu, pra)));

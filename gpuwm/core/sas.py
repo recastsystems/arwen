@@ -24,6 +24,8 @@ import os
 
 import numpy as np
 
+from gpuwm.core.device_cache import cached_ready
+
 #: WRF's own number for SASSCHEME (module_cumulus_driver.F CASE (SASSCHEME)).
 SAS_CU_PHYSICS = 94
 
@@ -122,15 +124,15 @@ def tables():
     """The funcphys tables on the current device, built once (exact binary64)."""
     import cupy as cp
     dev = cp.cuda.Device().id
-    tb = _TABLES.get(dev)
-    if tb is None:
+
+    def build():
         tb = cp.zeros(TB_TOTAL, dtype=cp.float64)
         nthreads = NXPVS + 1 + NXTHE * NYTHE + NYMA + NXTLCL * NYTLCL
         kern = module().get_function("sas_tables")
         kern(((nthreads + _THREADS - 1) // _THREADS,), (_THREADS,),
              (tb, *(np.float64(b) for b in TABLE_BOUNDS)))
-        _TABLES[dev] = tb
-    return tb
+        return tb
+    return cached_ready(cp, _TABLES, dev, build)
 
 
 def _tables_for_mode(single: bool):
@@ -138,11 +140,7 @@ def _tables_for_mode(single: bool):
         return tables()
     import cupy as cp
     dev = cp.cuda.Device().id
-    tb = _TABLES_F32.get(dev)
-    if tb is None:
-        tb = cp.ascontiguousarray(tables().astype(cp.float32))
-        _TABLES_F32[dev] = tb
-    return tb
+    return cached_ready(cp, _TABLES_F32, dev, lambda: cp.ascontiguousarray(tables().astype(cp.float32)))
 
 
 def gfs_workspace_bytes(nz: int, columns: int, single: bool = False) -> int:

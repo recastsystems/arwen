@@ -665,6 +665,40 @@ def format_row(*, valid_time, lat, lon, mslp_mb=None, vmax_m_s=None,
 # The writer
 # ---------------------------------------------------------------------------
 
+def begin_tracks(exp, outdir) -> None:
+    """Remove an earlier forecast's track files from a new run's folder.
+
+    A writer continues the file it finds, which is right for a resume and for
+    a nest born during the run.  ``gpuwm run`` may also start a NEW forecast
+    in a used folder; without this its track began with the earlier
+    forecast's rows wherever those were older than its own first row (a later
+    start time, a nest born later).  A path outside the folder is left to
+    :meth:`_Stream._refuse_to_clobber`.  The rows of births and moves go with
+    them, for the same reason.
+    """
+    root = Path(outdir)
+    for rows in (*root.glob("spawn_receipts.jsonl"), *root.glob("relocation_receipts*.json")):
+        try:
+            rows.unlink()
+        except PermissionError:          # Windows, while a reader has it open
+            rows.write_bytes(b"")
+    owners = (getattr(exp, "relocation", None),
+              *(getattr(dc, "follow", None) for dc in exp.domains))
+    for track in (getattr(owner, "track", None) for owner in owners):
+        if track is None:
+            continue
+        path = Path(track.path)
+        path = path if path.is_absolute() else root / path
+        if root.resolve() not in path.resolve().parents:
+            continue
+        for held in (path, path.with_suffix(".fixes.jsonl"),
+                     path.with_suffix(".atcf")):
+            try:
+                held.unlink(missing_ok=True)
+            except PermissionError:      # Windows, while a reader has it open
+                held.write_bytes(b"")
+
+
 @dataclass
 class _Stream:
     """The open file, its cadence, and its tally."""
@@ -693,16 +727,39 @@ class _Stream:
     skipped: int = 0
     faults: list[str] = field(default_factory=list)
     _last_emit_t: float | None = None
+    #: Rows are asked for between steps of the root: the interval, or the
+    #: cadence they ride on, is no whole number of them.  Set by the runner.
+    uneven_interval: bool = False
+    #: The file held this track's earlier rows when it was opened.
+    _continues: bool = False
 
     def due(self, t: float) -> bool:
         interval = self.config.interval_seconds
         if interval is None or self._last_emit_t is None:
             return True                    # every consultation
-        return (t - self._last_emit_t) >= interval - 1.0e-6
+        from gpuwm.core.storm_tracking import _waited
+        waited = _waited(t, self._last_emit_t,
+                         interval if self.uneven_interval else None)
+        return waited >= interval - 1.0e-6
 
     def open(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._refuse_to_clobber()
+        header = csv_header(self.levels, tracked_field=self.tracked_field,
+                            output_level=self.output_level) + "\n"
+        # A FILE OF THIS RUN WITH THE SAME COLUMNS IS CONTINUED, not begun
+        # again.  ``gpuwm resume`` writes into the folder of the run it
+        # continues, and every nest birth builds the followers' writers
+        # anew beside the live ones: truncating here erased the storm's
+        # track up to that moment.  The first row written drops the rows at
+        # or after its own time, so a resume from an earlier checkpoint
+        # leaves one row per time.  A NEW forecast in a used folder removes
+        # the earlier one's files before it builds a writer (begin_tracks).
+        if self._holds(header):
+            self.handle = self.path.open("r+", buffering=1, encoding="utf-8",
+                                         newline="\n")
+            self._continues = True
+            return
         # Truncate at construction, append thereafter: one file per run,
         # never renamed, so tailing it cannot break the forecast the way
         # a rewrite-and-rename can on Windows (a user tailing the
@@ -715,15 +772,32 @@ class _Stream:
         # byte of the file -- only when those bytes leave this process.
         self.handle = self.path.open("w", buffering=1, encoding="utf-8",
                                      newline="\n")
-        self.handle.write(
-            csv_header(self.levels, tracked_field=self.tracked_field,
-                       output_level=self.output_level)
-            + "\n")
+        self.handle.write(header)
         # THE HEADER IS ON DISK BEFORE THE FIRST CONSULTATION.  A tail
         # attaches when the run starts, which is before the tracker has
         # been asked anything; a reader that finds an empty file has no
         # column names and has to guess the shape of what follows.
         self.handle.flush()
+
+    def _holds(self, header: str) -> bool:
+        """Whether the file already is this track: the same column line."""
+        try:
+            with self.path.open("r", encoding="utf-8", newline="\n") as held:
+                return held.readline() == header
+        except (OSError, UnicodeDecodeError):
+            return False
+
+    def _keep_rows_before(self, stamp: str) -> None:
+        """Cut the continued file at its first row not older than ``stamp``."""
+        self.handle.seek(0)
+        held = self.handle.readlines()
+        end = len(held[0].encode("utf-8"))
+        for row in held[1:]:
+            if not row.endswith("\n") or row.split(",", 1)[0] >= stamp:
+                break
+            end += len(row.encode("utf-8"))
+        self.handle.seek(end)
+        self.handle.truncate()
 
     def _refuse_to_clobber(self) -> None:
         """Never destroy rows this run did not write.
@@ -783,6 +857,11 @@ class _Stream:
         one line.  Not fsync -- see the module docstring for why a
         device flush does not belong on the model's thread.
         """
+        if self._continues:
+            self._continues = False
+            self._keep_rows_before(line.split(",", 1)[0])
+            from gpuwm.tc.field_products import keep_before
+            keep_before(self.path, float(t) / 3600.0)
         self.handle.write(line + "\n")
         self.handle.flush()
         self.emitted += 1
@@ -1095,10 +1174,15 @@ class TrackWriter:
             out.append((lat, lon, found.height_dam))
         return out
 
-    def close(self) -> dict:
+    def receipt(self) -> dict:
+        """What the file holds so far."""
         receipt = self.stream.receipt()
         if self.termination is not None:
             receipt["termination"] = dict(self.termination)
+        return receipt
+
+    def close(self) -> dict:
+        receipt = self.receipt()
         self.stream.close()
         return receipt
 

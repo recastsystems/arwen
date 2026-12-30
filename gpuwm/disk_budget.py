@@ -155,11 +155,14 @@ def _picture_projection(nx, ny, run_seconds, interval_s, products, *, history_fr
     if frames <= 0:
         return 0, per_frame
     total = 0.0
+    each_frame = {}
     for name, (kind, first_hour, copies) in sorted(selected.items()):
         fallback = table["generic_bytes"] if kind == "generic" else [table["fallback_bytes"]] * 2
         small, large = table["products"].get(name, [kind, first_hour, *fallback])[2:]
-        count = frames
-        if kind == "windowed":
+        price = copies * (small + weight * (large - small))
+        if kind != "windowed":
+            each_frame[name] = price
+        else:
             if interval_s <= 0:
                 continue
             # The renderer now uses every sub-hourly baseline, but each
@@ -189,8 +192,21 @@ def _picture_projection(nx, ny, run_seconds, interval_s, products, *, history_fr
             if (frames > regular_frames and run_seconds % 3600 == 0
                     and run_seconds >= max(3600, first_hour * 3600)):
                 count += 1
-        total += copies * count * (small + weight * (large - small))
+            total += count * price
+    total += frames * _frame_price(table, each_frame)
     return math.ceil(total * table["headroom"]), per_frame
+
+
+def _frame_price(table, maps: dict[str, float]) -> float:
+    """Bytes of one frame's maps: their sum, or a whole set's own measured bytes where those are fewer.
+
+    Each map is priced at its largest measured size, and no frame draws a whole set at that size.
+    """
+    price = sum(maps.values())
+    for entry in table.get("sets", {}).values():
+        members = set(entry["maps"])
+        price = min(price, entry["bytes"] + sum(p for name, p in maps.items() if name not in members))
+    return price
 
 
 def _frames(run_seconds: float, interval_s: float) -> int:

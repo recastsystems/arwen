@@ -70,8 +70,7 @@ def test_the_shortwave_width_of_an_unknown_device_is_the_narrow_one():
     maximum, so the unknown device prices the smaller workspace.
     """
 
-    reference = card_local_memory_profile(DECLARED_GIB)
-    threads = reference.resident_thread_capacity
+    threads = card_local_memory_profile(32.).resident_thread_capacity
 
     assert _sw.sw_batch_column_chunk(50, resident_threads=0) == 2048
     assert _sw.sw_batch_column_chunk(50, resident_threads=threads) == 2560
@@ -112,8 +111,8 @@ def test_a_measured_card_still_prices_its_own_workspace(tmp_path):
     """The fix resolves an ABSENT card and overrides no present one.
 
     A caller that measured the device it is sizing for hands that
-    profile in, and a 128-SM card must not be priced on the 170-SM
-    reference: that is the mixing this repair exists to stop, in the
+    profile in, and a 56-SM card must not be priced on the 84 SMs of
+    the largest card of its size: that is the mixing this repair exists to stop, in the
     other direction.
 
     Emitted on a NAMED YSU + Kain-Fritsch suite, both schemes priced per
@@ -130,7 +129,7 @@ def test_a_measured_card_still_prices_its_own_workspace(tmp_path):
                    suite="morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1")
     exp = load_experiment(out)
     measured = DeviceLocalMemoryProfile(
-        name="present card", multiprocessor_count=128,
+        name="present card", multiprocessor_count=56,
         max_threads_per_multiprocessor=1536)
 
     on_card = estimate_experiment(exp, vram_gib=DECLARED_GIB,

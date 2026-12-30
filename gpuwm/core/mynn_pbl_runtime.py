@@ -25,6 +25,7 @@ from collections.abc import Mapping
 import threading
 import numpy as np
 
+from gpuwm.core import settled
 from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.kernels import get_kernel
 from gpuwm.core.mynn_pbl_gpu import (
@@ -165,6 +166,32 @@ MYNN_MIXSCALARS_QN = (
 _MYNN_SCALAR_WORK: dict[tuple[int, int, int], cp.ndarray] = {}
 
 
+def written_fields(options, fields, tendencies, numbers) -> dict:
+    """``{name: array}`` for every array a warm call writes, as :func:`mynn_pbl_step` writes them.
+
+    A window of a domain in tiles takes the columns an earlier window has solved
+    (gpuwm.core.window_share). All of them must arrive: some are the window's own.
+    """
+    version = options.get("bl_mynn_version", "wrf_461")
+    wrf471 = version in ("wrf_471", "wrf_480")
+    names = [field for name, field in _STATE_FIELD.items()
+             if not (version == "wrf_471" and options.get("icloud_bl", 1) == 0
+                     and name in ("qc_bl", "qi_bl", "cldfra_bl"))]
+    names += ["exch_h", "exch_m", "pblh", "rmol", "kpbl"]
+    names += [name for name in (*MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D)
+              if not (wrf471 and (options.get("bl_mynn_edmf", 1) == 0 or name == "ktop_plume"))]
+    if wrf471:
+        from gpuwm.core.mynn471_gpu import BUDGET, PLUMES
+        names += [name for name in (*BUDGET, *PLUMES) if name in fields]
+    if version == "wrf_480" and options.get("bl_mynn_edmf", 1) > 0:
+        from gpuwm.core.mynn480_gpu import EDMF_2D_NEW
+        names += [name for name in EDMF_2D_NEW if name in fields]
+    if options.get("bl_mynn_tkeadvect", False):
+        names.append("qke_adv")
+    return ({name: fields[name] for name in names}
+            | {f"rate {name}": array for name, array in (*tendencies.items(), *numbers.items())})
+
+
 def _borrow_mynn_scalar_work(size: int) -> cp.ndarray:
     """Per-(device, thread, stream) reusable scalar-diffusion scratch (PTDS-safe)."""
     stream = cp.cuda.get_current_stream()
@@ -182,6 +209,23 @@ def _borrow_mynn_scalar_work(size: int) -> cp.ndarray:
         buf = cp.empty(size, dtype=DTYPE)
         _MYNN_SCALAR_WORK[key] = buf
     return buf[:size]
+
+
+def _scalar_work(need: int) -> cp.ndarray:
+    from gpuwm.core import regional_speed
+    from gpuwm.core.device_cache import stream_capturing
+    # Inside a graph capture the work is the capture's retained one.
+    return (_borrow_mynn_scalar_work(need) if (regional_speed.mynn_scratch_enabled() or stream_capturing())
+            else cp.empty(need, dtype=DTYPE))
+
+
+def _number_diffusion(source, out, exch_h, delt, piece):
+    """WRF's diff4d of the wrapper's number concentrations, a call per chunk, on the EXCH_H the driver writes."""
+    from gpuwm.core.mynn_scalar_mix_gpu import scalar_pblmix_chunks
+    nz, ncol = exch_h.shape
+    return scalar_pblmix_chunks(
+        [source[solver] for solver, _, _ in MYNN_MIXSCALARS_QN], exch_h, DTYPE(delt),
+        [out[name].reshape(nz, ncol) for _, _, name in MYNN_MIXSCALARS_QN], _scalar_work(piece * (5 * nz + 1)))
 
 
 def release_mynn_scalar_work_cache() -> None:
@@ -367,6 +411,94 @@ def _replayable(state, source, options, dx, *, initflag, stochastic,
             and not cp.cuda.get_current_stream().is_capturing())
 
 
+def cycled_start_is_calm(lowest_level) -> bool:
+    """Whether a cycled start's QKE is below WRF's floor everywhere, so that it is seeded anew."""
+    return float(lowest_level.max()) < float(DTYPE(0.0002))
+
+
+def bind_cycled_start(cfg, windows, lowest_levels, *, agree=None) -> None:
+    """Give every window of a domain the domain's own answer to :func:`cycled_start_is_calm`.
+
+    ``lowest_levels`` cover the domain between them, or this host's part of it with ``agree`` to join the hosts' answers.
+    THE BREAKAGE THIS PREVENTS: a run in tiles or over several cards
+    asked each window by itself, so a window of calm air was seeded anew where the whole run kept its start, and the two
+    were other forecasts from the first step.
+    """
+    if not getattr(cfg, "cycling", False) or int(cfg.bl_pbl_physics) != 5:
+        return
+    calm = all([cycled_start_is_calm(level) for level in lowest_levels])
+    if agree is not None:
+        calm = all(agree(calm))
+    for window in windows:
+        window.physics.mynn_cycled_start_is_calm = calm
+
+
+#: The names of ``fields`` the fused driver reads or writes.
+_FUSED_FIELDS = tuple(dict.fromkeys((
+    *_STATE_FIELD.values(), *(key for _, key in _COLUMN_FIELDS), "kpbl", "exch_h", "exch_m",
+    *MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D)))
+_TENDENCY_SLOTS = tuple(mynn_pbl_tendency_field_shapes(1, 1, 1))
+
+
+def _carried(atmosphere) -> list:
+    """The atmosphere the driver reads: made anew on each step, so its addresses may move (Launches.moving)."""
+    return [atmosphere[key] for _, key in _ATMOSPHERE_LAYERS]
+
+
+def _fused_question(state, atmosphere, fields, w, dx, delt, mp_physics, chunk, scalar_pblmix, options):
+    """Everything the fused driver's launches rest on besides the workspace: compared whole, on every call."""
+    from gpuwm.core import arwen_plus_mynn, mynn_pbl_gpu
+    return (float(dx), float(delt), int(mp_physics), chunk, int(scalar_pblmix), options,
+            arwen_plus_mynn.columns, mynn_pbl_gpu.mynn_pbl_kernel, mynn_pbl_gpu.get_kernel,
+            settled.form(_carried(atmosphere)),
+            settled.layout([fields[name] for name in _FUSED_FIELDS]), settled.layout((w,)))
+
+
+def _fused_workspace(state, slots, lease):
+    """The addresses the launches found their work in: the borrowed block and the state's own slots."""
+    held = state._scratch
+    return (None if lease is None else (lease.block.buffer.data.ptr, lease.block.capacity),
+            settled.layout([held.get(slot) for slot in slots]))
+
+
+def _fused_again(state, question, atmosphere, fields, qn_scalars, delt, columns):
+    """The fused driver's launches of the call before, when nothing they rest on moved; the results, or None.
+
+    Thrown away by: a switch, the numerics mode, an observer or adjoint (gpuwm.core.settled); another step length,
+    spacing, option or column piece; an atmosphere array of another shape; a field, ``w``, a scratch slot or the
+    borrowed block at another address.  ``columns`` (first, last) has launches of its own: a window in tiles solves
+    those no earlier window has solved.  The driver's own checks need no second reading: they are questions about exactly these."""
+    held = settled.domain(state).get(("mynn fused", *columns))
+    if held is None or held[0] is not settled.answers() or held[1] != question:
+        return None
+    slots, need, offset, workspace, launches, pieces = held[2:]
+    lease = None if need is None else state.transient_block().lease("mynn_pbl", need)
+    try:
+        if _fused_workspace(state, slots, lease) != workspace:
+            return None
+        if lease is not None:
+            lease.offset = offset
+        if not launches.again(_carried(atmosphere)):
+            return None
+    finally:
+        if lease is not None:
+            lease.close()
+    tendencies = {name: state._scratch[slot] for name, slot in zip(MYNN_PBL_TENDENCY_FIELDS, _TENDENCY_SLOTS)}
+    if qn_scalars is None:
+        return tendencies
+    # The number species keep arrays of their own on every call, so their launches are worked out here.
+    nz, ny, nx = shape = tendencies["du"].shape
+    flat = (nz, ny * nx)
+    source = {solver: qn_scalars[name].reshape(flat) for solver, name, _ in MYNN_MIXSCALARS_QN if name in qn_scalars}
+    out = {name: cp.zeros(shape, dtype=DTYPE) for _, _, name in MYNN_MIXSCALARS_QN}
+    dz, rho, exch_h = (a.reshape(flat) for a in (atmosphere["dz"], atmosphere["rho"], fields["exch_h"]))
+    diffuse = _number_diffusion(source, out, exch_h, delt, pieces[0][1] - pieces[0][0])
+    for lo, hi in pieces:
+        diffuse(lo, hi, dz[:, lo:hi].T, rho[:, lo:hi].T)
+    tendencies.update(out)
+    return tendencies
+
+
 def mynn_pbl_step(
     atmosphere: Mapping[str, cp.ndarray],
     fields: Mapping[str, cp.ndarray],
@@ -441,6 +573,32 @@ def mynn_pbl_step(
     if chunk < 1:
         raise ValueError("MYNN PBL column_chunk must be a positive integer")
     chunk = min(chunk, ncol)
+
+    # In a window of a domain in tiles, the rows an earlier window of this step
+    # has solved come from it, and the walk starts below them. The first call
+    # reduces over the domain, so it takes every column.
+    first, last, strips = 0, ncol, None
+    if state is not None and int(itimestep) != 1:
+        from gpuwm.core import window_share
+        strips = window_share.group("mynn", state)
+        if strips is not None:
+            part = strips.part((int(itimestep), float(delt)))
+            first, last = part.y * nx, (part.y + part.height) * nx
+
+    question = None
+    if (state is not None and int(itimestep) != 1 and not stochastic and np.ndim(dx) == 0
+            and options.get("bl_mynn_version") == "gsd_41" and int(options.get("bl_mynn_mixscalars", 0)) != 1
+            and not settled.capturing()):
+        question = _fused_question(state, atmosphere, fields, w, dx, delt, mp_physics, chunk, scalar_pblmix,
+                                   dict(options))
+        result = _fused_again(state, question, atmosphere, fields,
+                              qn_scalars if scalar_pblmix == 1 else None, delt, (first, last))
+        if result is not None:
+            if strips is not None:
+                strips.join(written_fields(options, fields, result, {}))
+            if check_tendencies is not None:
+                check_tendencies(result)
+            return result
 
     if state is None:
         work = MynnPblScratch.standalone(chunk, nz)
@@ -517,28 +675,21 @@ def mynn_pbl_step(
                        for name, array in tendencies.items()}
 
     initflag = 1 if int(itimestep) == 1 else 0
-    if initflag and options.get("cycling", False):
+    if (initflag and options.get("cycling", False)
+            and options.get("initialize_qke") is None):
         # WRF v4.6.1 :661-671 and the fork :4007-4018: a cycled
         # start keeps the input QKE unless its lowest-level maximum is
         # below 0.0002.  WRF reduces over its tile; the decision here is the
         # domain's, made once before the column pieces, so every piece
         # takes the same branch (one WRF tile spanning the domain).
-        options = dict(options, initialize_qke=bool(
-            float(cp.max(source["qke"][0])) < float(DTYPE(0.0002))))
+        options = dict(options, initialize_qke=cycled_start_is_calm(source["qke"][0]))
     from gpuwm.core import mynn_w30
     w30 = mynn_w30.enabled()
     if w30:
         mynn_w30.check_version(options.get("bl_mynn_version", "wrf_461"))
-    piece = mynn_column_pieces(ncol, chunk)
-    if scalar_diffusion_on:
-        from gpuwm.core.mynn_scalar_mix_gpu import scalar_pblmix_columns_cuda
-        from gpuwm.core import regional_speed as _rs
-        need = piece * (5 * nz + 1)
-        from gpuwm.core.device_cache import stream_capturing
-        # Inside a graph capture the work is the capture's retained one.
-        scalar_work = (_borrow_mynn_scalar_work(need)
-                       if (_rs.mynn_scratch_enabled() or stream_capturing())
-                       else cp.empty(need, dtype=DTYPE))
+    piece = mynn_column_pieces(last - first, chunk)
+    diffuse = (_number_diffusion(qn_source, qn_out, out_state["exch_h"], delt, piece)
+               if scalar_diffusion_on else None)
     # ARWEN_PLUS (experimental, opt-in): the warm gsd_41 step in eleven launches, read and written in place.
     from gpuwm.core import arwen_plus
     fused = None
@@ -552,6 +703,7 @@ def mynn_pbl_step(
                          scalar_diffusion_on=scalar_diffusion_on, fused=fused, w30=w30)
     copy_fields = _copy_columns if replay else copy_many
 
+    launches = settled.Launches(_carried(atmosphere))
     source_table = None
     # The absent MP28 species is a read-only zero input on every piece.
     # Reuse one dense prefix even when the last piece is shorter.
@@ -573,14 +725,13 @@ def mynn_pbl_step(
                     or not all(a.dtype == DTYPE for a in state_dest.values())
                     or any(p[1] > q[0] for p, q in zip(intervals, intervals[1:]))):
                 state_dest = {}
-        for lo in range(0, ncol, piece):
-            hi = min(lo + piece, ncol)
+        for lo in range(first, last, piece):
+            hi = min(lo + piece, last)
             n = hi - lo
             if fused is not None:
                 fused(lo, hi, work=work, source=source, flat_columns=flat_columns, out_state=out_state,
                       flat_tendencies=flat_tendencies, fields=fields, dx=dx, delt=delt, options=options,
-                      scalars=((qn_source, qn_out, MYNN_MIXSCALARS_QN, scalar_work)
-                               if scalar_diffusion_on else None))
+                      scalars=diffuse, run=launches)
                 continue
             stage = work.group(SLOT_STAGE_LAYER, MYNN_PBL_STAGE_LAYERS, (n, nz))
             # The generated routes' pack reads any strided input, so only the
@@ -757,20 +908,10 @@ def mynn_pbl_step(
                 for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
                     qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = (
                         out[f"r{solver_name}blten"].T)
-            if scalar_diffusion_on:
-                # module_pbl_driver.F calls diff4d after MYNN. Its local solve
-                # replaces, rather than adds to, any MYNN scalar plume rate.
-                # Precipitating number scalars are excluded by WRF's diff4d.
-                for solver_name, _, out_name in MYNN_MIXSCALARS_QN:
-                    solved, rate = scalar_pblmix_columns_cuda(
-                        cp.asfortranarray(qn_source[solver_name][:, lo:hi].T),
-                        stage["dz"], stage["rho"], out["exch_h"],
-                        DTYPE(delt), scratch=scalar_work[:n * (5 * nz + 1)].reshape(
-                            (n, 5 * nz + 1), order="F"))
-                    qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = rate.T
-                    # The stream orders the copy before allocator reuse. Drop
-                    # both outputs before the next species builds its buffers.
-                    del solved, rate
+            if diffuse is not None:
+                # The ordered copy above published out["exch_h"].T to the state.
+                # Diffusion replaces any plume rates.
+                diffuse(lo, hi, stage["dz"], stage["rho"], out["exch_h"])
 
     local_checks = None
     if replay:
@@ -787,7 +928,8 @@ def mynn_pbl_step(
             # Align successive work levels to a warp. Keep the same
             # piece count and capacity, and avoid a small final launch.
             aligned = (piece + 31) // 32 * 32
-            tail = ncol - ((ncol - 1) // piece) * aligned
+            count = last - first
+            tail = count - ((count - 1) // piece) * aligned
             if aligned <= chunk and tail >= piece // 2:
                 piece = aligned
         graph = graphs.get("split")
@@ -806,7 +948,7 @@ def mynn_pbl_step(
 
         diagnostics = {k: fields[k] for k in (
             "kpbl", *MYNN_PBL_DIAGNOSTICS_2D, *MYNN_PBL_DIAGNOSTICS_INT_2D)}
-        key = (nz, ncol, chunk, piece, int(mp_physics), DTYPE(dx).tobytes(),
+        key = (nz, ncol, first, last, chunk, piece, int(mp_physics), DTYPE(dx).tobytes(),
                DTYPE(delt).tobytes(), tuple(sorted(options.items())),
                addresses(source) if source_table is None else source_table.data.ptr,
                addresses(out_state), addresses(flat_columns),
@@ -825,7 +967,17 @@ def mynn_pbl_step(
                 graph.run(key, walk)
     else:
         walk()
+    if strips is not None:
+        strips.join(written_fields(options, fields, tendencies, qn_out))
 
+    lease = getattr(work, "_lease", None)
+    if (question is not None and fused is not None and launches.whole
+            and (lease is None or lease.offset <= lease.block.capacity)):
+        slots = (*work._kept_slots, *_TENDENCY_SLOTS)
+        settled.domain(state)["mynn fused", first, last] = (
+            settled.answers(), question, slots, None if lease is None else work._lease_need,
+            0 if lease is None else lease.offset, _fused_workspace(state, slots, lease), launches,
+            [(lo, min(lo + piece, last)) for lo in range(first, last, piece)])
     # Every view of the borrowed workspace is dead here: the chunk loop has
     # copied each output into its state field or tendency slot.
     work.close()
@@ -865,7 +1017,7 @@ _VALIDITY_FLAGS: dict[tuple[int, int], cp.ndarray] = {}
 
 
 def release_mynn_stream_scratch(*, device_id, stream):
-    """Retire the completed member queue's mutable tendency validity words."""
+    """Retire the finished queue's validity words and its scalar-diffusion work."""
     device_id = int(device_id)
     if int(cp.cuda.runtime.getDevice()) != device_id:
         raise ValueError("MYNN scratch release requires the owning CUDA device")
@@ -874,6 +1026,8 @@ def release_mynn_stream_scratch(*, device_id, stream):
     present = key in _VALIDITY_FLAGS
     _VALIDITY_FLAGS.pop(key, None)
     _DEFERRED_VALIDITY_FLAGS.pop(key, None)
+    for work in [work for work in tuple(_MYNN_SCALAR_WORK) if (work[0], work[2]) == key]:
+        _MYNN_SCALAR_WORK.pop(work, None)
     return {"validity_flags": int(present)}
 
 

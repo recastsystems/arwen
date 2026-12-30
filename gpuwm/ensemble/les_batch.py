@@ -42,7 +42,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-import tomllib
+from gpuwm.config_authority import read_config_tables
 
 LES_BATCH_CONTRACT = "gpuwm-les-batch-v1"
 PHYSICS = ("dry", "thompson", "full")
@@ -171,7 +171,7 @@ def load_plan(path):
     in ``[les_batch]`` repeats the defaults N times with seeds 0..N-1 when no
     rows are given.
     """
-    document = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    document = read_config_tables(path)
     shape = _shape_from(document.get("les", {}))
     defaults = dict(document.get("member_defaults", {}))
     rows = document.get("member", [])
@@ -254,7 +254,8 @@ def batch_memory(shape, member, *, profile=None):
     """
     from gpuwm.core import preflight
     experiment = _member_experiment(shape, member)
-    price = preflight.estimate_experiment(experiment, profile=profile)
+    # A member keeps the ordinary storage and the workspace of member_radiation_workspace, so it is priced with them.
+    price = preflight.estimate_experiment(experiment, profile=profile, allow_main_workspace=False)
     domain = price.domains[0]
     itemized = domain.resident_bytes + domain.transient_bytes + price.workspace_bytes
     context = int(price.local_memory_profile.cuda_context_bytes)
@@ -380,9 +381,9 @@ def member_radiation_workspace(shape, member, *, array_module=None):
     """
     if shape.physics != "full":
         return None
-    from gpuwm.core.model import SharedRRTMGPChunkWorkspace, uses_modern_rrtmgp_workspace
+    from gpuwm.core.model import SharedRRTMGPChunkWorkspace, builds_shared_radiation_workspace
     experiment = _member_experiment(shape, member)
-    if not uses_modern_rrtmgp_workspace(experiment):
+    if not builds_shared_radiation_workspace(experiment):
         return None
     return SharedRRTMGPChunkWorkspace(nz=experiment.root.run.nz, column_chunk=experiment.column_chunk,
                                       p_top=experiment.vertical.p_top, _array_module=array_module)

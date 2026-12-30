@@ -11,10 +11,13 @@ geographic number arrives from the caller's grid.
 Contract:
 
 - Sources that publish whole artifacts are fetched whole.  Terrain is
-  fetched as complete 1x1-degree GeoTIFF tiles, CGLC-MODIS-LCZ as its one
-  global GeoTIFF (pinned by size, MD5 and SHA-256) and Annual NLCD as the
-  complete published CONUS year bundle; none is ever range-subset from
-  the network.  SoilGrids is read from ISRIC's file server: each layer's
+  fetched as complete 1x1-degree GeoTIFF tiles and CGLC-MODIS-LCZ as its
+  one global GeoTIFF (pinned by size, MD5 and SHA-256) where a domain
+  cannot read its own blocks of it (:mod:`gpuwm.static.landcover_blocks`).
+  Annual NLCD comes by window from the publisher's map service
+  (:mod:`gpuwm.static.landcover_service`); the complete published CONUS
+  year bundle is fetched when it is asked for or is the smaller download.
+  SoilGrids is read from ISRIC's file server: each layer's
   VRT (its tile index) is cached whole and only the rows of the tiles
   the window covers are range-read; the WCS windowing service, the
   pilot's route, stays as the second source (:data:`SOILGRIDS_SOURCES`).
@@ -53,6 +56,7 @@ import json
 import math
 import os
 import posixpath
+import queue
 import re
 import secrets
 import shutil
@@ -63,16 +67,19 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Mapping
 
 import numpy as np
 
-from gpuwm import fetch_endpoints, fetch_guard
+from gpuwm import fetch_endpoints, fetch_guard, offline
+from . import kept_connections
 from gpuwm.ingest.source_coverage import PreparationRefusal
 
 from .highres import (CGLC_MODIS_LCZ_TO_MODIS21, NLCD_TO_MODIS21_INLAND,
@@ -99,10 +106,24 @@ ANNUAL_NLCD_URL = ("https://www.mrlc.gov/downloads/sciweb1/shared/mrlc/"
                    "data-bundles/Annual_NLCD_LndCov_{year}_CU_C1V1.zip")
 ANNUAL_NLCD_SOURCE_URL = "https://www.mrlc.gov/data"
 ANNUAL_NLCD_LICENSE = ("US-PD", "https://www.mrlc.gov/data")
+#: Collection 1.2 added 2025.  Its earlier years are the files of 1.1 (the
+#: checksums in both bundles of 1985, 2000, 2011, 2020, 2023 and 2024 are
+#: the same), so bundles in a cache stay good.
+ANNUAL_NLCD_LATER_URLS = {
+    2025: ("https://www.mrlc.gov/downloads/sciweb1/shared/mrlc/data-bundles/"
+           "Annual_NLCD_LndCov_{year}_CU_C1V2.zip")}
 #: Years the Annual NLCD collection publishes.  Cases before the first
 #: year take the earliest map and the receipt names the anachronism.
 ANNUAL_NLCD_FIRST_YEAR = 1985
-ANNUAL_NLCD_LAST_YEAR = 2024
+ANNUAL_NLCD_LAST_YEAR = 2025
+#: The same maps by window, from the publisher's map service (WCS 1.0.0; its
+#: capabilities state fees NONE and access constraints NONE).
+ANNUAL_NLCD_SERVICE_URL = (
+    "https://www.mrlc.gov/geoserver/mrlc_Land-Cover-Native_conus_year_data/wcs"
+    "?service=WCS&version=1.0.0&request=GetCoverage"
+    "&coverage=Land-Cover-Native_conus_year_data&crs=EPSG:5070"
+    "&bbox={west},{south},{east},{north}&width={width}&height={height}"
+    "&time={year}-01-01T00:00:00.000Z&format=GeoTIFF")
 
 #: CGLC-MODIS-LCZ, the hybrid 100 m global land cover WRF and WPS ship
 #: from version 4.5 as tiled WPS data: the Copernicus Global Land Service
@@ -181,16 +202,21 @@ class SoilgridsSource:
     label: str
 
 
-#: Asked in this order, per preparation.  The file server first: it is
-#: a plain static host, and on 2026-11-29 and 30 the WCS answered HTTP 400
-#: to every request (answering again by 2026-11-30 08:20Z).  A row that
-#: refuses is not asked again for the other layers of the same preparation.
+#: Asked in this order, per preparation.  The WCS first: it cuts the window
+#: itself, 16 MB for 47, in 97 and 117 s for 158 and 270 (a domain of 207 x
+#: 270 km, 28 Dec 2026), and ISRIC names it as the way to a subset.  On
+#: 2026-11-29 and 30 it answered HTTP 400 to every request (answering again
+#: by 2026-11-30 08:20Z), so the file server stands behind it, and it is
+#: asked only until something goes wrong
+#: (:mod:`gpuwm.static.soilgrids_service`).  A row that refuses is not asked
+#: again for the other layers of the same preparation, the WCS not again in
+#: the same run.
 SOILGRIDS_SOURCES: tuple[SoilgridsSource, ...] = (
+    SoilgridsSource("isric-wcs", "wcs-window", SOILGRIDS_WCS_URL,
+                    "ISRIC WCS (GetCoverage windows)"),
     SoilgridsSource("isric-files", "vrt-ranges", SOILGRIDS_FILES_VRT_URL,
                     "ISRIC file server (layer VRT, ranged GeoTIFF tile "
                     "reads)"),
-    SoilgridsSource("isric-wcs", "wcs-window", SOILGRIDS_WCS_URL,
-                    "ISRIC WCS (GetCoverage windows)"),
 )
 
 #: A copy of ISRIC's published SoilGrids layers, named by this environment
@@ -511,6 +537,51 @@ LANDCOVER_FETCH_KINDS = ("yearly-zip-bundle", "whole-geotiff")
 
 
 @dataclass(frozen=True)
+class WindowService:
+    """A map service that sends any window of a yearly land-cover map.
+
+    ``url`` takes the window in the service's coordinates, which are the
+    map's own to within a fraction of a cell; the rest is the published
+    file's grid, projection and coordinate tags, so that a window is placed
+    by the published file and not by the service's answer.
+    """
+
+    url: str
+    west: float
+    north: float
+    cell_m: float
+    columns: int
+    rows: int
+    nodata: float
+    #: Albers equal-area on the published ellipsoid.
+    standard_parallels: tuple[float, float]
+    origin_lat: float
+    origin_lon: float
+    semi_major_m: float
+    inverse_flattening: float
+    #: The published GeoTIFF's tags 34735, 34736 and 34737.
+    geo_keys: tuple[int, ...]
+    geo_doubles: tuple[float, ...]
+    geo_text: str
+
+
+#: The grid and coordinate tags of the published Annual NLCD GeoTIFFs.
+ANNUAL_NLCD_SERVICE = WindowService(
+    url=ANNUAL_NLCD_SERVICE_URL, west=-2415585.0, north=3314805.0,
+    cell_m=30.0, columns=160000, rows=105000, nodata=250.0,
+    standard_parallels=(29.5, 45.5), origin_lat=23.0, origin_lon=-96.0,
+    semi_major_m=6378137.0, inverse_flattening=298.257223563,
+    geo_keys=(1, 1, 0, 18, 1024, 0, 1, 1, 1025, 0, 1, 1, 1026, 34737, 17, 0,
+              2048, 0, 1, 4326, 2049, 34737, 7, 17, 2054, 0, 1, 9102,
+              2057, 34736, 1, 7, 2059, 34736, 1, 6, 3072, 0, 1, 32767,
+              3074, 0, 1, 32767, 3075, 0, 1, 11, 3076, 0, 1, 9001,
+              3078, 34736, 1, 0, 3079, 34736, 1, 1, 3080, 34736, 1, 3,
+              3081, 34736, 1, 2, 3082, 34736, 1, 4, 3083, 34736, 1, 5),
+    geo_doubles=(29.5, 45.5, 23.0, -96.0, 0.0, 0.0, 298.257223563, 6378137.0),
+    geo_text="AEA        WGS84|WGS 84|")
+
+
+@dataclass(frozen=True)
 class LandcoverSource:
     """One land-cover collection, as data the production path reads.
 
@@ -552,6 +623,14 @@ class LandcoverSource:
     #: collection WPS has no token for.  Not part of :meth:`echo`: it says
     #: how a WPS namelist names the collection, not what is built.
     wps_geog_tokens: tuple[str, ...] = ()
+    #: Bundles of the years that ``url`` does not name.
+    later_urls: Mapping[int, str] = field(default_factory=dict)
+    #: The publisher's service for one window of the map, asked before the
+    #: whole of it is (:mod:`gpuwm.static.landcover_service`).
+    window_service: WindowService | None = None
+    #: The year the user named (``landcover_year``); None is the year nearest
+    #: the case.
+    named_year: int | None = None
 
     def __post_init__(self):
         if self.fetch not in LANDCOVER_FETCH_KINDS:
@@ -576,10 +655,17 @@ class LandcoverSource:
         return self.coverage.source_id
 
     def year_for(self, case_date: date) -> tuple[int, int]:
-        """(represented year nearest the case date, anachronism in years)."""
-        year = min(max(int(case_date.year), self.first_year),
-                   self.last_year)
+        """(the year the user named, else the represented year nearest the
+        case date; anachronism in years)."""
+        year = self.named_year
+        if year is None:
+            year = min(max(int(case_date.year), self.first_year),
+                       self.last_year)
         return year, abs(int(case_date.year) - year)
+
+    def url_of(self, year: int) -> str:
+        """Where the whole map of ``year`` is published."""
+        return self.later_urls.get(int(year), self.url).format(year=int(year))
 
     def bound_id(self, year: int) -> str:
         """The source id a bound raster and the receipt carry."""
@@ -594,7 +680,11 @@ class LandcoverSource:
                 "pinned_sha256": self.pinned_sha256,
                 "legend": self.legend, "nodata": self.nodata,
                 "crosswalk": {str(raw): int(target) for raw, target
-                              in sorted(self.crosswalk.items())}}
+                              in sorted(self.crosswalk.items())},
+                **({} if self.window_service is None
+                   else {"window_service": self.window_service.url}),
+                **({} if self.named_year is None
+                   else {"named_year": int(self.named_year)})}
 
 
 #: CGLC-MODIS-LCZ's published extent: the GeoTIFF runs from 78 N to 60 S
@@ -651,7 +741,8 @@ LANDCOVER_SOURCES: dict[str, LandcoverSource] = {
         water=WATER_SPLIT_BY_BASELINE,
         first_year=ANNUAL_NLCD_FIRST_YEAR, last_year=ANNUAL_NLCD_LAST_YEAR,
         label="Annual NLCD",
-        legend="NLCD Anderson classes 11-95"),
+        legend="NLCD Anderson classes 11-95",
+        later_urls=ANNUAL_NLCD_LATER_URLS, window_service=ANNUAL_NLCD_SERVICE),
 }
 
 #: What ``landcover_source = "auto"`` selects: the global collection,
@@ -842,6 +933,11 @@ def soilgrids_fetch_remedy(cache: Path) -> str:
 #: any one of them ends the whole preparation, so it never takes fewer
 #: tries than a source fetch does.
 FETCH_ATTEMPTS = fetch_endpoints.TRANSIENT_ATTEMPTS
+#: The seconds a host may stand still at first (:class:`_Patience`), and those
+#: a request for a whole file always had; one for a part has
+#: :data:`gpuwm.static.kept_connections.TIMEOUT_S`.
+QUICK_S = (15.0, 40.0)
+WHOLE_FILE_S = 120.0
 
 #: The longest ``Retry-After`` a host may ask for and still be waited out.
 FETCH_RETRY_WAIT_LIMIT_S = fetch_endpoints.TRANSIENT_WAIT_LIMIT_S
@@ -874,6 +970,108 @@ def _network_reason(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+class _NoAnswer(ConnectionError):
+    """A host that stood still through every limit is not asked again."""
+
+
+class _Patience:
+    """An opener whose requests know together how long a host stands still.
+
+    THE BREAKAGE (29 Dec 2026): every request waited 120 s, five times over,
+    so a line that never answers held one domain's terrain for 10.5 minutes.
+    A host that stands still has :data:`QUICK_S` first, then the time such a
+    request always had, and one that lets this pass too is not asked again.  A host
+    that answers late keeps the patience it needed, and one that has answered
+    is never given up here: how often it is asked stays with the caller,
+    which does not count a try that was cut short (``error.hurried``).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._step: dict[str, int] = {}
+        self._answered: set[str] = set()
+
+    def __call__(self, url: str, offset: int, length: int | None = None):
+        if length is None:
+            return self._ask(url, WHOLE_FILE_S, lambda limit: _default_urlopen(url, offset, timeout=limit))
+        return self._ask(url, kept_connections.TIMEOUT_S,
+                         lambda limit: _kept_urlopen(url, offset, length, timeout=limit))
+
+    def head(self, url: str):
+        while True:
+            try:
+                return self._ask(url, kept_connections.TIMEOUT_S, lambda limit: _kept_head(url, timeout=limit))
+            except _NETWORK_FAULTS as error:
+                if not hurried(error):
+                    raise
+
+    def _ask(self, url: str, patient: float, open_within):
+        host = urllib.parse.urlsplit(url).netloc
+        with self._lock:
+            step = self._step.get(host, 0)
+        if step > len(QUICK_S):
+            raise _NoAnswer(f"{host} did not answer within {patient:.0f} s")
+
+        def failed(error):
+            self._failed(host, step, patient, error)
+
+        try:
+            response = open_within(QUICK_S[step] if step < len(QUICK_S) else patient)
+        except Exception as error:
+            failed(error)
+            raise
+        with self._lock:
+            self._answered.add(host)
+        return _Watched(response, failed)
+
+    def _failed(self, host: str, step: int, patient: float, error: BaseException) -> None:
+        if not isinstance(getattr(error, "reason", error), TimeoutError):
+            return
+        error.hurried = step < len(QUICK_S)
+        with self._lock:
+            if self._step.get(host, 0) != step or (host in self._answered and not error.hurried):
+                return
+            self._step[host] = step + 1
+        if step + 1 == len(QUICK_S):
+            print(f"[static.highres] {host}: no answer within {QUICK_S[-1]:.0f} s; the line may be slow: "
+                  f"waiting up to {patient:.0f} s before giving up", file=sys.stderr, flush=True)
+
+
+class _Watched:
+    """A response that says when its body stands still."""
+
+    def __init__(self, response, failed):
+        self._response, self._failed = response, failed
+
+    def read(self, *size):
+        try:
+            return self._response.read(*size)
+        except Exception as error:
+            self._failed(error)
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    def __enter__(self):
+        self._response.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._response.__exit__(*exc)
+
+
+def hurried(error: BaseException) -> bool:
+    """Whether a try ended at a limit shorter than the one it always had."""
+    return bool(getattr(error, "hurried", False))
+
+
+def _pause_before(error: BaseException, attempt: int) -> float | None:
+    """Seconds before the next try; None when there is no use in one."""
+    return None if isinstance(error, _NoAnswer) else fetch_endpoints.retry_delay(
+        error, attempt, wait_limit_s=FETCH_RETRY_WAIT_LIMIT_S)
+
+
 def _staged_bytes(partial: Path) -> int:
     try:
         return partial.stat().st_size
@@ -881,7 +1079,8 @@ def _staged_bytes(partial: Path) -> int:
         return 0
 
 
-def _default_urlopen(url: str, offset: int, length: int | None = None):
+def _default_urlopen(url: str, offset: int, length: int | None = None, *,
+                     timeout: float = WHOLE_FILE_S):
     """GET ``url`` from ``offset`` to the end, or ``length`` bytes of it.
 
     An injected opener is called the same way: ``(url, offset)`` for a
@@ -893,7 +1092,7 @@ def _default_urlopen(url: str, offset: int, length: int | None = None):
     elif offset:
         request.add_header("Range", f"bytes={offset}-")
     try:
-        return urllib.request.urlopen(request, timeout=120)
+        return urllib.request.urlopen(request, timeout=timeout)
     except urllib.error.HTTPError as error:
         if error.code in (403, 404):
             # S3 buckets report absent keys as 403 without list permission;
@@ -916,6 +1115,8 @@ def _read_sidecar(path: Path) -> dict | None:
     sidecar = _sidecar(path)
     if not path.is_file() or not sidecar.is_file():
         return None
+    from gpuwm.moving_publication import watch
+    watch(path, sidecar)
     try:
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
@@ -942,46 +1143,120 @@ def _read_sidecar(path: Path) -> dict | None:
 _VERIFIED_DIGESTS: dict[tuple, str] = {}
 
 
+def _digest_key(path, algorithm):
+    info = path.stat()
+    return (str(path.resolve()), info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, algorithm)
+
+
 def _verified_digest(path: Path, algorithm: str) -> str:
     path = Path(path)
     from gpuwm.child_inputs import take_digest
 
-    def key():
-        info = path.stat()
-        return (str(path.resolve()), info.st_dev, info.st_ino, info.st_size,
-                info.st_mtime_ns, info.st_ctime_ns, algorithm)
-
-    before = key()
+    before = _digest_key(path, algorithm)
     digest = _VERIFIED_DIGESTS.get(before)
     if digest is None:
-        digest = take_digest(path, algorithm)
+        digest = _begun_digest(before) or take_digest(path, algorithm)
         if digest is None:
             digest = (sha256_file(path) if algorithm == "sha256"
                       else _md5_stream(path))
-        if key() == before:
+        if _digest_key(path, algorithm) == before:
             _VERIFIED_DIGESTS[before] = digest
     return digest
+
+
+#: Digests begun with the command: the key of :data:`_VERIFIED_DIGESTS` to their thread and its answer.
+_DIGESTS_BEGUN: dict[tuple, tuple] = {}
+
+
+def _cached_landcover(config, dx_m) -> tuple[Path, tuple[str, ...]] | None:
+    """The whole land-cover file a domain at ``dx_m`` will read from the cache, and the digests asked of it."""
+    from .highres_production import spacing_in_scope
+
+    if (config is None or not getattr(config, "enabled", False) or not spacing_in_scope(config, dx_m)
+            or config.fields == "terrain"):
+        return None
+    try:
+        source = landcover_source(config.landcover_source)
+        if source.fetch != "whole-geotiff":
+            return None
+        path = Path(config.cache_root) / source.cache_dir / source.file_name
+        if not _sidecar(path).is_file() or not path.is_file():
+            return None
+    except (CoverageError, OSError):
+        return None
+    return path, ("md5", "sha256") if source.pinned_md5 else ("sha256",)
+
+
+def _digest_beside(path, key, algorithm, answer) -> None:
+    digest = hashlib.new(algorithm, usedforsecurity=False)
+    try:
+        with open(path, "rb") as stream:
+            while block := stream.read(1 << 20):
+                digest.update(block)
+        if _digest_key(path, algorithm) == key:
+            answer.append(digest.hexdigest())
+    except (MemoryError, OSError):
+        pass    # whoever asks reads the file itself and meets the error
+
+
+def begin_landcover_digests(config, dx_m) -> None:
+    """Begin, in a command's first second, the digests its land cover will be asked for. Fetches nothing.
+
+    THE COST THIS REMOVES.  A computer that holds the whole 2.28 GB file reads it twice at every start of a nest at
+    600 m or finer, and the start stood still for 1.9 s of it: the reading began only at the plan review.  The
+    answer is taken where the file was always checked, so one that differs is refused there, in the same words.
+    """
+    found = _cached_landcover(config, dx_m)
+    if found is None:
+        return
+    path, algorithms = found
+    try:
+        info = path.stat()
+        if time.time_ns() - max(info.st_mtime_ns, info.st_ctime_ns) < 2_000_000_000:
+            return      # written just now: a change within the clock's tick would not show
+        for algorithm in algorithms:
+            key = _digest_key(path, algorithm)
+            if key in _DIGESTS_BEGUN or key in _VERIFIED_DIGESTS:
+                continue
+            answer = []
+            thread = threading.Thread(target=_digest_beside, args=(path, key, algorithm, answer),
+                                      name="land-cover-digest", daemon=True)
+            thread.start()
+            _DIGESTS_BEGUN[key] = (thread, answer)
+    except (MemoryError, OSError, RuntimeError):
+        pass            # read in its place, as before
+
+
+def _begun_digest(key) -> str | None:
+    """The digest begun for the file in this very state, waited for and taken once."""
+    thread, answer = _DIGESTS_BEGUN.pop(key, (None, ()))
+    if thread is not None:
+        thread.join()
+    return answer[0] if answer else None
 
 
 def prefetch_landcover_digests(config, grid):
     """Read the cached raster beside plan review. Never fetch or publish here."""
     from gpuwm.child_inputs import start_digest
-    from .highres_production import overlay_active
 
-    if not overlay_active(config, grid) or config.fields == "terrain":
+    found = _cached_landcover(config, grid.dx)
+    if found is None:
         return
-    try:
-        source = landcover_source(config.landcover_source)
-        if source.fetch != "whole-geotiff":
+    path, algorithms = found
+    # A chain of moving children can spend the whole next move reading
+    # the same multi-GB map for a speculative hash nobody will consume.
+    # Leave the actual sidecar and pinned-digest checks to their readers.
+    from gpuwm.moving_publication import active
+    moving = active()
+    for algorithm in algorithms:
+        try:
+            key = _digest_key(path, algorithm)
+            if key in _DIGESTS_BEGUN or moving and key in _VERIFIED_DIGESTS:
+                continue
+        except OSError:
             return
-        path = Path(config.cache_root) / source.cache_dir / source.file_name
-        if not _sidecar(path).is_file() or not path.is_file():
-            return
-    except (CoverageError, OSError):
-        return
-    if source.pinned_md5:
-        start_digest(path, "md5")
-    start_digest(path)
+        start_digest(path, algorithm)
 
 
 def _write_sidecar(path: Path, payload: dict) -> None:
@@ -1107,19 +1382,21 @@ PROGRESS_EVERY_S = 15.0
 class _Progress:
     """The lines a person waiting for one large file sees."""
 
-    def __init__(self, name: str, url: str, total: int | None, have: int):
-        self.name, self.total, self.have = name, total, have
-        self.quiet = total is None or total < PROGRESS_FROM_BYTES
+    def __init__(self, name: str, url: str, total: int | None, have: int, *, tag: str = "[static.highres]",
+                 always: bool = False, opening: bool = True):
+        self.name, self.total, self.have, self.tag = name, total, have, tag
+        self.quiet = total is None or (total < PROGRESS_FROM_BYTES and not always)
+        self.small = always         # files of a few MB: a decimal, and kB/s on a slow line
         self.start = self.said = time.monotonic()
         self.first = have
-        if not self.quiet:
+        if opening and not self.quiet:
             host = urllib.parse.urlsplit(url).netloc
             self._say(f"downloading {total / 1e6:,.0f} MB from {host}"
                       + (f", {have / 1e6:,.0f} MB of it here already" if have else "")
                       + "; kept for later runs")
 
     def _say(self, text: str) -> None:
-        print(f"[static.highres] {self.name}: {text}", file=sys.stderr, flush=True)
+        print(f"{self.tag} {self.name}: {text}", file=sys.stderr, flush=True)
 
     def add(self, count: int) -> None:
         self.have += count
@@ -1129,8 +1406,9 @@ class _Progress:
         self.said = now
         rate = (self.have - self.first) / max(now - self.start, 1e-3)
         left = (self.total - self.have) / rate if rate else None
-        self._say(f"{self.have / 1e6:,.0f} of {self.total / 1e6:,.0f} MB"
-                  + (f", {rate / 1e6:.1f} MB/s, about "
+        digits = 1 if self.small and self.total < 1e7 else 0
+        self._say(f"{self.have / 1e6:,.{digits}f} of {self.total / 1e6:,.{digits}f} MB"
+                  + (", " + (f"{rate / 1e6:.1f} MB/s" if rate >= 1e5 or not self.small else f"{rate / 1e3:.0f} kB/s") + ", about "
                      + (f"{left / 60:.0f} min" if left >= 90 else f"{left:.0f} s") + " left"
                      if left is not None else ""))
 
@@ -1330,7 +1608,9 @@ def fetch_file(url: str, path: Path, *, urlopen=None,
     if admitted(cached):
         return cached
 
-    opener = _default_urlopen if urlopen is None else urlopen
+    from gpuwm.moving_publication import foreground_only
+    foreground_only()
+    opener = _Patience() if urlopen is None else urlopen
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         writer = _one_writer(path).acquire()
@@ -1345,14 +1625,14 @@ def fetch_file(url: str, path: Path, *, urlopen=None,
             return cached
         partial = _new_partial(path)
         _resume_partial(path, partial, url)
-        waited_s = 0.0
-        for attempt in range(1, FETCH_ATTEMPTS + 1):
+        waited_s, attempt = 0.0, 0
+        while True:
+            attempt += 1
             try:
                 total_bytes = _transfer(opener, url, partial, path.name)
                 break
             except Exception as error:  # noqa: BLE001 - classified below
-                delay = fetch_endpoints.retry_delay(
-                    error, attempt, wait_limit_s=FETCH_RETRY_WAIT_LIMIT_S)
+                delay = _pause_before(error, attempt)
                 if delay is None and not isinstance(error, _NETWORK_FAULTS):
                     raise
                 if delay is None or attempt == FETCH_ATTEMPTS:
@@ -1371,6 +1651,7 @@ def fetch_file(url: str, path: Path, *, urlopen=None,
                       file=sys.stderr, flush=True)
                 _sleep(delay)
                 waited_s += delay
+                attempt -= hurried(error)
         record = _publish_partial(
             partial, path, url=url,
             expected_bytes=(total_bytes if expected_bytes is None
@@ -1452,6 +1733,7 @@ def _fetch_tile_set(tiles, url_for, path_for, *, urlopen=None,
     downscaled child prefetched hours earlier stopped at its start when the
     connection was down then.  Deleting the marker asks again."""
     order = list(tiles)
+    opener = _Patience() if urlopen is None else urlopen     # one for all: they ask one host
 
     def one(tile):
         url, path = url_for(tile), path_for(tile)
@@ -1459,7 +1741,7 @@ def _fetch_tile_set(tiles, url_for, path_for, *, urlopen=None,
                 and _remembered_absent(path, url):
             return None
         try:
-            return fetch_file(url, path, urlopen=urlopen)
+            return fetch_file(url, path, urlopen=opener)
         except SourceAbsent as error:
             # Only a 404 is the host's own "no such tile" (the Copernicus
             # bucket answers an unpublished tile so).  A 403 is also what a
@@ -2066,7 +2348,7 @@ def nlcd_year_for(case_date: date) -> tuple[int, int]:
 
 
 def fetch_landcover(source: LandcoverSource, year: int, cache_root: Path,
-                    *, urlopen=None
+                    *, urlopen=None, bbox: FootprintBBox | None = None
                     ) -> tuple[tuple[FetchedFile, ...], FetchedFile]:
     """Fetch one land-cover source's raster for ``year``.
 
@@ -2074,7 +2356,20 @@ def fetch_landcover(source: LandcoverSource, year: int, cache_root: Path,
     (hashed at fetch time) and the GeoTIFF the window step decodes.  The
     fetch kind is the row's, so the dispatch below is over publication
     shapes, never over collections.
+
+    With ``bbox`` one footprint is wanted, not the raster: where the source
+    can be read by window (:mod:`gpuwm.static.landcover_blocks`,
+    :mod:`gpuwm.static.landcover_service`) the second value is that window's
+    ``LandcoverRead``, and nothing else is loaded.
     """
+    if bbox is not None:
+        from .landcover_blocks import read_landcover_window
+        from .landcover_service import read_service_window
+        read = read_landcover_window(source, bbox, cache_root, urlopen=urlopen)
+        if read is None:
+            read = read_service_window(source, year, bbox, cache_root, urlopen=urlopen)
+        if read is not None:
+            return (), read
     if source.fetch == "yearly-zip-bundle":
         bundle, raster = _fetch_yearly_zip_bundle(source, year, cache_root,
                                                   urlopen=urlopen)
@@ -2141,6 +2436,8 @@ def _fetch_pinned_geotiff(source: LandcoverSource, path: Path, *,
     cached = _cache_hit(path, source.url)
     if admitted(cached):
         return cached
+    from gpuwm.moving_publication import foreground_only
+    foreground_only()
     row = _pinned_row_of(source)
     transport = None
     # Each source's answer, so a land cover that no source publishes is said
@@ -2214,6 +2511,8 @@ def _fetch_whole_geotiff(source: LandcoverSource, cache_root: Path, *,
     """
     path = Path(cache_root) / source.cache_dir / source.file_name
     if _read_sidecar(path) is None:
+        from gpuwm.moving_publication import foreground_only
+        foreground_only()
         size = ("" if source.pinned_bytes is None
                 else f" ({_human_bytes(source.pinned_bytes)})")
         print(f"[static.highres] fetching {source.label or source.source_id}"
@@ -2241,6 +2540,36 @@ def fetch_annual_nlcd(year: int, cache_root: Path, *, urlopen=None
                                     cache_root, urlopen=urlopen)
 
 
+def yearly_bundle_path(source: LandcoverSource, year: int, cache_root: Path) -> Path:
+    """Where the publisher's zip of one year is kept, and looked for."""
+    return Path(cache_root) / source.cache_dir / Path(source.url_of(year)).name
+
+
+def _take_bundle_put_here(bundle: Path, url: str) -> None:
+    """A bundle copied into the cache by hand is used once its own checksum
+    holds; the publisher states none."""
+    if _sidecar(bundle).is_file() or not bundle.is_file():
+        return
+    with _one_writer(bundle):
+        if _sidecar(bundle).is_file():
+            return
+        print(f"[static.highres] checking {bundle.name}, put into {bundle.parent} by hand",
+              file=sys.stderr, flush=True)
+        try:
+            with zipfile.ZipFile(bundle) as archive:
+                maps = [Path(name).stem for name in archive.namelist()
+                        if name.lower().endswith(".tif")]
+                wrong = (f"it holds {maps}" if maps != [bundle.stem] else
+                         "it is damaged" if archive.testzip() is not None else "")
+        except (zipfile.BadZipFile, zlib.error, EOFError):
+            wrong = "it is not a whole zip file"
+        if wrong:
+            raise HighresFetchRefusal(
+                f"[static.highres] {bundle} is not the publisher's file: {wrong}",
+                remedy=f"remedy: put {url} there, or remove the file.", folders=(bundle.parent,))
+        record_local_artifact(bundle, url=f"{url} (put here by hand)")
+
+
 def _fetch_yearly_zip_bundle(source: LandcoverSource, year: int,
                              cache_root: Path, *, urlopen=None
                              ) -> tuple[FetchedFile, FetchedFile]:
@@ -2257,9 +2586,10 @@ def _fetch_yearly_zip_bundle(source: LandcoverSource, year: int,
             f"{name} publishes {source.first_year}..{source.last_year}; "
             f"there is no year {year}")
     cache = Path(cache_root) / source.cache_dir
-    url = source.url.format(year=int(year))
+    url = source.url_of(year)
+    _take_bundle_put_here(yearly_bundle_path(source, year, cache_root), url)
     try:
-        bundle = fetch_file(url, cache / Path(url).name, urlopen=urlopen)
+        bundle = fetch_file(url, yearly_bundle_path(source, year, cache_root), urlopen=urlopen)
     except SourceAbsent as error:
         raise CoverageError(
             f"{name} year {year} is not published at {url}") from error
@@ -2360,6 +2690,12 @@ class SoilgridsWindows(dict):
         self.refusals: dict[str, str] = {}
         self.indexes: dict[str, dict] = {}
         self.index_files: dict[str, FetchedFile] = {}
+        #: The tiles being fetched for all layers (:class:`_SoilTiles`).
+        self.tiles = None
+        #: The window service, while it is asked (:class:`WindowService`).
+        self.service = None
+        #: The file server did not say what it holds: no layer asks again.
+        self.no_headers = False
         self._lock = threading.Lock()
 
     def moved(self, source_id: str, *, requests: int = 0,
@@ -2430,16 +2766,16 @@ def _range_get(opener, url: str, offset: int, length: int
     """:func:`_range_body` under the shared transient-fault schedule
     (the one :func:`fetch_file` keeps); a fault that outlasts it is
     :class:`HighresFetchRefusal`, an absent file :class:`SourceAbsent`."""
-    waited_s = 0.0
+    waited_s, attempt = 0.0, 0
     name = urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1]
-    for attempt in range(1, FETCH_ATTEMPTS + 1):
+    while True:
+        attempt += 1
         try:
             return _range_body(opener, url, offset, length)
         except SourceAbsent:
             raise
         except Exception as error:  # noqa: BLE001 - classified below
-            delay = fetch_endpoints.retry_delay(
-                error, attempt, wait_limit_s=FETCH_RETRY_WAIT_LIMIT_S)
+            delay = _pause_before(error, attempt)
             if delay is None and not isinstance(error, _NETWORK_FAULTS):
                 raise
             if delay is None or attempt == FETCH_ATTEMPTS:
@@ -2458,7 +2794,7 @@ def _range_get(opener, url: str, offset: int, length: int
                   file=sys.stderr, flush=True)
             _sleep(delay)
             waited_s += delay
-    raise AssertionError("unreachable")  # pragma: no cover
+            attempt -= hurried(error)
 
 
 #: Rounds of "what does the replica still lack" before a tile is called
@@ -2466,60 +2802,305 @@ def _range_get(opener, url: str, offset: int, length: int
 _RANGED_ROUNDS = 6
 
 
+@dataclass
+class _Replica:
+    """A partial local copy of the remote GeoTIFF ``url``, for a read of
+    ``src_window``.  The Rust reader decides which bytes it still lacks
+    (``tiff-ranged-missing``); the driver only moves them."""
+
+    url: str
+    path: Path
+    src_window: tuple
+    present: list = field(default_factory=list)
+    total: int | None = None
+    rounds: int = 0
+    lock: object = field(default_factory=threading.Lock)
+
+    def start(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_bytes(b"")
+
+    def missing(self, bridge) -> list[tuple[int, int]]:
+        ask = {"kind": "tiff-ranged-missing", "source": str(self.path),
+               "present": self.present, "window": list(self.src_window)}
+        if self.total is not None:
+            ask["file_len"] = self.total
+        missing = bridge.highres_derive_window(ask)["missing"]
+        self.rounds += 1
+        if missing and self.rounds > _RANGED_ROUNDS:
+            raise ValueError(f"{self.url}: the replica still lacked bytes after "
+                             f"{_RANGED_ROUNDS} rounds of range reads")
+        return [(int(offset), int(length)) for offset, length in missing]
+
+    def take(self, opener, offset: int, length: int) -> int:
+        """Read one part into the copy; its bytes are returned."""
+        start, body, size = _range_get(opener, self.url, offset, length)
+        with self.lock:
+            if self.total is None:
+                self.total = size
+                with self.path.open("r+b") as stream:
+                    stream.truncate(size)
+            elif size != self.total:
+                raise http.client.HTTPException(
+                    f"{self.url} changed length mid-read ({self.total} -> {size} "
+                    "bytes)")
+            with self.path.open("r+b") as stream:
+                stream.seek(start)
+                stream.write(body)
+            self.present.append([start, len(body)])
+        return len(body)
+
+
 def _ranged_replica(bridge, opener, url: str, replica: Path,
                     src_window) -> tuple[int, int]:
     """Make ``replica`` a partial copy of the remote GeoTIFF ``url``
     holding every byte a read of ``src_window`` needs; return
-    ``(requests, bytes)`` moved.  The Rust reader decides which bytes
-    (``tiff-ranged-missing``); this driver only moves them."""
-    present: list[list[int]] = []
-    total: int | None = None
+    ``(requests, bytes)`` moved."""
+    copy = _Replica(url, replica, tuple(src_window))
+    copy.start()
     requests = moved = 0
-    replica.parent.mkdir(parents=True, exist_ok=True)
-    replica.write_bytes(b"")
-    for _ in range(_RANGED_ROUNDS):
-        ask = {"kind": "tiff-ranged-missing", "source": str(replica),
-               "present": present, "window": list(src_window)}
-        if total is not None:
-            ask["file_len"] = total
-        missing = bridge.highres_derive_window(ask)["missing"]
-        if not missing:
-            return requests, moved
+    while missing := copy.missing(bridge):
         for offset, length in missing:
-            start, body, size = _range_get(opener, url, int(offset),
-                                           int(length))
+            moved += copy.take(opener, offset, length)
             requests += 1
-            moved += len(body)
-            if total is None:
-                total = size
-                with replica.open("r+b") as stream:
-                    stream.truncate(total)
-            elif size != total:
-                raise http.client.HTTPException(
-                    f"{url} changed length mid-read ({total} -> {size} "
-                    "bytes)")
-            with replica.open("r+b") as stream:
-                stream.seek(start)
-                stream.write(body)
-            present.append([start, len(body)])
-    raise ValueError(f"{url}: the replica still lacked bytes after "
-                     f"{_RANGED_ROUNDS} rounds of range reads")
+    return requests, moved
+
+
+#: Requests to the soil's file server at once, over all layers together.
+#: Before 28 Dec 2026 it was up to 32, one layer after another.
+SOIL_READS_AT_ONCE = 6
+#: One request takes at most this much of a tile.  The tiles are not
+#: compressed (405 kB for 450 x 450 pixels), and on a line that loses packets
+#: a long answer slows to a tenth of its first speed
+#: (:mod:`gpuwm.static.kept_connections`).
+SOIL_PART_BYTES = 102_400
+
+
+class _SoilTiles:
+    """The tiles of every layer, a few requests at a time, first layer first.
+
+    THE BREAKAGE (28 Dec 2026): the layers were read one after another, each
+    as fast as its slowest tile, 191 s for the 480 requests of one domain.
+    Here the requests of all layers stand in one line, so none of the few
+    connections waits for a layer to end, and a layer is painted as soon as
+    its own tiles are here: what an interrupted preparation had painted stays.
+
+    A tile that cannot be had stops its own layer and those after it.  The
+    layer that is asked for it raises the tile's own error, and the source is
+    given up as before.
+    """
+
+    def __init__(self, bridge, opener, source: SoilgridsSource, windows, staging: Path):
+        self.bridge, self.opener, self.source = bridge, opener, source
+        self.windows, self.staging = windows, Path(staging)
+        self._line: queue.PriorityQueue = queue.PriorityQueue()
+        self._lock = threading.Lock()
+        self._left: list[int] = []          # tiles each layer still lacks
+        self._ready: list[threading.Event] = []
+        self._copies: list[dict[str, _Replica]] = []
+        self._numbers: dict[str, int] = {}
+        self._waiting: dict[int, int] = {}  # parts asked for, by copy
+        self._error: tuple[int, BaseException] | None = None
+        self._ended = False
+        self._count = 0
+        self._workers: list[threading.Thread] = []
+
+    def add(self, layer: str, vrt_url: str, reads) -> None:
+        number = self._numbers[layer] = len(self._left)
+        base = vrt_url.rsplit("/", 1)[0] + "/"
+        copies = {}
+        for position, read in enumerate(reads):
+            url = (urllib.parse.urljoin(base, read["file"])
+                   if read.get("relative", True) else read["file"])
+            copies[read["file"]] = _Replica(
+                url, self.staging / layer / f"{position:04d}.tif", tuple(read["src_window"]))
+        self._copies.append(copies)
+        self._left.append(len(copies))
+        self._ready.append(threading.Event())
+        if not copies:
+            self._ready[number].set()
+        for copy in copies.values():
+            copy.start()
+            self._ask(number, copy)
+
+    def start(self) -> None:
+        for _ in range(min(SOIL_READS_AT_ONCE, sum(self._left))):
+            worker = threading.Thread(target=self._work, daemon=True, name="soil-tiles")
+            worker.start()
+            self._workers.append(worker)
+
+    def take(self, layer: str) -> dict[str, str] | None:
+        """``{tile: local copy}`` of ``layer`` once it is complete; None
+        when it is not among these layers or was stopped with an earlier one."""
+        number = self._numbers.get(layer)
+        if number is None:
+            return None
+        self._ready[number].wait()
+        with self._lock:
+            error = self._error
+            whole = self._left[number] == 0
+        if whole:
+            return {name: str(copy.path) for name, copy in self._copies[number].items()}
+        if error is not None and error[0] == number:
+            raise error[1]
+        return None
+
+    def close(self) -> None:
+        with self._lock:
+            self._ended = True
+        for ready in self._ready:
+            ready.set()
+        for _ in self._workers:
+            self._line.put((-1, 0, None, 0, 0))
+        until = time.monotonic() + 5.0
+        for worker in self._workers:
+            worker.join(max(0.0, until - time.monotonic()))
+        shutil.rmtree(self.staging, ignore_errors=True)
+
+    def _ask(self, number: int, copy: _Replica) -> None:
+        """Put what ``copy`` lacks in line; a complete one is counted off."""
+        parts = []
+        for offset, length in copy.missing(self.bridge):
+            pieces = -(-length // SOIL_PART_BYTES)
+            size = -(-length // pieces)
+            parts += [(at, min(size, offset + length - at))
+                      for at in range(offset, offset + length, size)]
+        with self._lock:
+            if not parts:
+                self._left[number] -= 1
+                if self._left[number] == 0:
+                    self._ready[number].set()
+                return
+            self._waiting[id(copy)] = len(parts)
+            for part in parts:
+                self._count += 1
+                self._line.put((number, self._count, copy, *part))
+
+    def _work(self) -> None:
+        while True:
+            number, _, copy, offset, length = self._line.get()
+            with self._lock:
+                if self._ended:
+                    return
+                if self._error is not None and number >= self._error[0]:
+                    continue
+            try:
+                moved = copy.take(self.opener, offset, length)
+                self.windows.moved(self.source.source_id, requests=1, bytes_=moved)
+                with self._lock:
+                    self._waiting[id(copy)] -= 1
+                    whole = self._waiting[id(copy)] == 0
+                if whole:
+                    self._ask(number, copy)
+            except BaseException as error:  # noqa: BLE001 - raised by take()
+                with self._lock:
+                    if self._error is None or number < self._error[0]:
+                        self._error = (number, error)
+                for ready in self._ready[number:]:
+                    ready.set()
+
+
+#: Where ISRIC's tiles lie, for the fifteen layers read here.
+SOILGRIDS_LAYOUT_PATH = (Path(__file__).resolve().parents[1] / "data"
+                         / "static_sources" / "soilgrids-layout.v1.json")
+_SOILGRIDS_LAYOUT_SCHEMA = "gpuwm-soilgrids-layout-v1"
+
+
+@lru_cache(maxsize=1)
+def _soilgrids_layout() -> dict:
+    layout = json.loads(SOILGRIDS_LAYOUT_PATH.read_text(encoding="utf-8"))
+    if layout.get("schema") != _SOILGRIDS_LAYOUT_SCHEMA:
+        raise ValueError(f"{SOILGRIDS_LAYOUT_PATH}: schema is "
+                         f"{layout.get('schema')!r}, expected {_SOILGRIDS_LAYOUT_SCHEMA!r}")
+    return layout
+
+
+def soilgrids_layer_index(layer: str) -> bytes:
+    """ISRIC's VRT of ``layer`` ("clay_0-5cm"), byte for byte, out of the
+    packaged layout.
+
+    THE BREAKAGE (28 Dec 2026): the fifteen VRTs are 89 of the 159 MB and 302
+    of the 494 s that the soil of a first domain took, and apart from the
+    layer's name and a few notes they are one and the same table.
+    """
+    layout = _soilgrids_layout()
+    row, name = layout["layers"][layer], f"{layer}_Q0.5"
+    text = [layout["head"], "  <Metadata>\n", row["metadata"], "  </Metadata>\n",
+            layout["after_metadata"]]
+    for tile in layout["tiles"]:
+        folder, part, x, y, *size = tile.split(" ")
+        width, height = size[:2] if size else ("450", "450")
+        wide, high = size[2:] if len(size) == 4 else (width, height)
+        # GDAL's strips of a file that names none: 8 KiB, whole rows.
+        strip = min(8192 // (2 * int(width)), int(height))
+        text.append(
+            "    <ComplexSource>\n"
+            f'      <SourceFilename relativeToVRT="1">./{name}/tileSG-{folder}/tileSG-{folder}_{part}.tif'
+            "</SourceFilename>\n"
+            "      <SourceBand>1</SourceBand>\n"
+            f'      <SourceProperties RasterXSize="{width}" RasterYSize="{height}" DataType="Int16" '
+            f'BlockXSize="{width}" BlockYSize="{strip}" />\n'
+            f'      <SrcRect xOff="0" yOff="0" xSize="{width}" ySize="{height}" />\n'
+            f'      <DstRect xOff="{x}" yOff="{y}" xSize="{wide}" ySize="{high}" />\n'
+            "      <NODATA>-32768</NODATA>\n"
+            "    </ComplexSource>\n")
+    text.append(layout["tail"])
+    return "".join(text).encode("utf-8")
+
+
+def _soilgrids_packaged_index(vrt_url: str, layer: str, path: Path, *, urlopen,
+                              windows: SoilgridsWindows) -> FetchedFile | None:
+    """The layer's VRT out of the package, when the server still holds the
+    file it was taken from (same size, same date); None when the VRT is in
+    the cache already, or has to be fetched."""
+    head = getattr(urlopen, "head", None)
+    component, _, depth = layer.partition("_")
+    if head is None or windows.no_headers or path.is_file() \
+            or vrt_url != SOILGRIDS_FILES_VRT_URL.format(component=component, depth=depth):
+        return None
+    try:
+        row = _soilgrids_layout()["layers"][layer]
+        try:
+            with head(vrt_url) as answer:
+                same = (int(answer.headers.get("Content-Length") or 0) == row["bytes"]
+                        and answer.headers.get("Last-Modified") == row["last_modified"])
+        except _NETWORK_FAULTS:
+            windows.no_headers = True
+            return None
+        if not same:
+            return None
+        with _derivation_writer(path) as partial:
+            cached = _cache_hit(path, vrt_url)
+            if cached is not None:
+                return cached
+            partial.write_bytes(soilgrids_layer_index(layer))
+            return _publish_partial(partial, path, url=vrt_url, expected_bytes=row["bytes"],
+                                    expected_sha256=row["sha256"])
+    except (SourceAbsent, KeyError, ValueError):
+        return None     # the server's own copy, with its own words on a fault
 
 
 def _soilgrids_index(source: SoilgridsSource, component: str, depth: str,
                      cache: Path, *, urlopen, windows: SoilgridsWindows
                      ) -> FetchedFile:
-    """One layer's VRT (its tile index), fetched whole and cached once."""
+    """One layer's VRT (its tile index), cached once: out of the package
+    when the server still holds that very file, else fetched whole."""
     layer = f"{component}_{depth}"
     index = windows.index_files.get(layer)
     if index is None:
         vrt_url = source.url.format(component=component, depth=depth)
-        index = fetch_file(vrt_url, cache / "vrt" / Path(
-            urllib.parse.urlsplit(vrt_url).path).name, urlopen=urlopen)
+        path = cache / "vrt" / Path(urllib.parse.urlsplit(vrt_url).path).name
+        index = _soilgrids_packaged_index(vrt_url, layer, path, urlopen=urlopen, windows=windows)
+        packaged = index is not None
+        if index is None:
+            index = fetch_file(vrt_url, path, urlopen=urlopen)
         windows.index_files[layer] = index
         if not index.cache_hit:
-            windows.moved(source.source_id, requests=1, bytes_=index.bytes)
-        windows.indexes[layer] = index.receipt()
+            windows.moved(source.source_id, requests=1,
+                          bytes_=0 if packaged else index.bytes)
+        windows.indexes[layer] = {**index.receipt(), **({
+            "read": "packaged layout; the server's file has the size and date it was "
+                    "taken at, and these bytes have its SHA-256"} if packaged else {})}
     return index
 
 
@@ -2543,9 +3124,36 @@ def _prefetch_soilgrids_indexes(source: SoilgridsSource, layers, cache: Path,
     layers = list(layers)
     if not layers:
         return
-    with ThreadPoolExecutor(min(8, len(layers)),
+    with ThreadPoolExecutor(min(SOIL_READS_AT_ONCE, len(layers)),
                             thread_name_prefix="soil-index") as pool:
         list(pool.map(one, layers))
+
+
+def _start_soilgrids_tiles(source: SoilgridsSource, layers, window_m, cache: Path,
+                           *, urlopen, windows: SoilgridsWindows) -> _SoilTiles | None:
+    """Put the tiles of all ``layers`` in one line.  A layer whose VRT or
+    plan fails here is left to its own fetch, which says why."""
+    bridge = _static_rust("SoilGrids file-server window")
+    if bridge is None:
+        return None
+    x0, x1, y0, y1 = window_m
+    tiles = _SoilTiles(
+        bridge, _default_urlopen if urlopen is None else urlopen, source, windows,
+        cache / f"tiles.partial-{os.getpid()}-{secrets.token_hex(6)}")
+    for component, depth in layers:
+        index = windows.index_files.get(f"{component}_{depth}")
+        if index is None:
+            continue
+        try:
+            plan = bridge.highres_derive_window({
+                "kind": "vrt-plan", "source": str(index.path),
+                "window_m": [x0, x1, y0, y1]})
+        except ValueError:
+            continue
+        tiles.add(f"{component}_{depth}",
+                  source.url.format(component=component, depth=depth), plan["reads"])
+    tiles.start()
+    return tiles
 
 
 def _soilgrids_files_window(source: SoilgridsSource, component: str,
@@ -2581,6 +3189,18 @@ def _soilgrids_files_window(source: SoilgridsSource, component: str,
         if bridge is None:
             _soilgrids_files_window_python(vrt_url, window_m, partial)
             return _publish_partial(partial, path, url=record_url)
+
+        def paint(replicas):
+            bridge.highres_derive_window({
+                "kind": "vrt-window", "source": str(index.path),
+                "window_m": [x0, x1, y0, y1], "replicas": replicas,
+                "nodata_as": SOILGRIDS_NODATA, "out_path": str(partial)})
+            return _publish_partial(partial, path, url=record_url)
+
+        here = (None if windows.tiles is None
+                else windows.tiles.take(f"{component}_{depth}"))
+        if here is not None:
+            return paint(here)
         plan = bridge.highres_derive_window({
             "kind": "vrt-plan", "source": str(index.path),
             "window_m": [x0, x1, y0, y1]})
@@ -2597,7 +3217,7 @@ def _soilgrids_files_window(source: SoilgridsSource, component: str,
                 return read["file"], replica, requests, moved
 
             reads = list(enumerate(plan["reads"]))
-            workers = max(1, min(int(TILE_FETCH_WORKERS), len(reads)))
+            workers = max(1, min(SOIL_READS_AT_ONCE, len(reads)))
             with ThreadPoolExecutor(workers,
                                     thread_name_prefix="soil-ranges") as pool:
                 results = list(pool.map(one, reads))
@@ -2606,11 +3226,7 @@ def _soilgrids_files_window(source: SoilgridsSource, component: str,
                 replicas[name] = str(replica)
                 windows.moved(source.source_id, requests=requests,
                               bytes_=moved)
-            bridge.highres_derive_window({
-                "kind": "vrt-window", "source": str(index.path),
-                "window_m": [x0, x1, y0, y1], "replicas": replicas,
-                "nodata_as": SOILGRIDS_NODATA, "out_path": str(partial)})
-            return _publish_partial(partial, path, url=record_url)
+            return paint(replicas)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
 
@@ -2650,14 +3266,10 @@ def _soilgrids_files_window_python(vrt_url: str, window_m, out_path: Path
 def _soilgrids_wcs_window(source: SoilgridsSource, component: str,
                           depth: str, window_m, path: Path, cache: Path, *,
                           urlopen, windows: SoilgridsWindows) -> FetchedFile:
-    """One layer's window from the WCS (``wcs-window`` rows)."""
-    x0, x1, y0, y1 = window_m
-    url = source.url.format(component=component, depth=depth,
-                            x0=x0, x1=x1, y0=y0, y1=y1)
-    item = fetch_file(url, path, urlopen=urlopen)
-    if not item.cache_hit:
-        windows.moved(source.source_id, requests=1, bytes_=item.bytes)
-    return item
+    """One layer's window from the WCS (``wcs-window`` rows), which loads
+    the layers it is asked for side by side
+    (:mod:`gpuwm.static.soilgrids_service`)."""
+    return windows.service.take((component, depth))
 
 
 class _S3Reply:
@@ -2692,6 +3304,7 @@ _S3_CLIENTS: list = []
 def _s3_urlopen(url: str, offset: int, length: int | None = None):
     """:func:`fetch_file`'s opener for ``s3://bucket/key``, with this
     machine's own AWS credentials; a missing key is :class:`SourceAbsent`."""
+    offline.refuse(url)                          # boto3 opens connections of its own
     if not _S3_CLIENTS:
         try:
             import boto3
@@ -2868,6 +3481,23 @@ _SOILGRIDS_INDEXERS = {"vrt-ranges": _soilgrids_index,
                        "copy-tiles": _soilgrids_copy_index}
 
 
+def _kept_urlopen(url: str, offset: int, length: int, *, timeout: float = kept_connections.TIMEOUT_S):
+    """:func:`_default_urlopen` for one part of a file, over connections
+    that serve the next part too."""
+    try:
+        return kept_connections.open_range(
+            url, offset, length, timeout=timeout, connect_timeout=min(timeout, kept_connections.CONNECT_TIMEOUT_S))
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 404):
+            raise SourceAbsent(f"{url} -> HTTP {error.code}") from error
+        raise
+
+
+def _kept_head(url: str, *, timeout: float = kept_connections.TIMEOUT_S):
+    return kept_connections.open_range(
+        url, 0, 0, method="HEAD", timeout=timeout, connect_timeout=min(timeout, kept_connections.CONNECT_TIMEOUT_S))
+
+
 class _CountedResponse:
     """A reply whose bytes are counted as they are read."""
 
@@ -2927,9 +3557,16 @@ class _SoilProgress:
 
     def opener(self, urlopen):
         """``urlopen`` (or the module's own) with every byte counted."""
-        def opened(*args):
-            ask = _default_urlopen if urlopen is None else urlopen
-            return _CountedResponse(ask(*args), self._count)
+        ask = _Patience() if urlopen is None else urlopen
+
+        def opened(url, offset, *length):
+            return _CountedResponse(ask(url, offset, *length), self._count)
+
+        opened.head = getattr(ask, "head", None)
+        if urlopen is None:
+            from .soilgrids_service import open_window
+            opened.window = lambda url, on_open: _CountedResponse(
+                open_window(url, on_open), self._count)
         return opened
 
     def _repeat(self) -> None:
@@ -2953,28 +3590,49 @@ class _SoilProgress:
 
 #: Areas a caller will ask many windows in (:func:`soil_areas`).
 _SOIL_AREAS: tuple[FootprintBBox, ...] = ()
+#: What gives the places of a following child, and whether its forecast has
+#: begun (:func:`soil_areas`).
+_PLACES = None
+_BEGUN = False
 
 _SOILGRIDS_WINDOW_NAME = re.compile(
     r"_Q0\.5_x(-?\d+)_(-?\d+)_y(-?\d+)_(-?\d+)\.tif$")
 
 
+def places_to_come() -> list[tuple[FootprintBBox, FootprintBBox]]:
+    """Every place a following child will ask ground for: its footprint, and
+    the same with the spare width its placement may take."""
+    return [] if _PLACES is None else list(_PLACES())
+
+
+def forecast_begun() -> bool:
+    """Whether a segment of this call has run already: ground asked for now
+    makes a forecast wait."""
+    return _BEGUN
+
+
 @contextmanager
-def soil_areas(areas):
-    """Say which areas the soil windows asked inside this block lie in.
+def soil_areas(areas, *, places=None, begun: bool = False):
+    """Say which areas the soil and land-cover windows asked inside this
+    block lie in.
 
     The first window asked inside an area downloads the whole area, and
     every window after it is cut from that on disk.  Whether a grid reads
     SoilGrids at all, from where and into which cache stays the decision
     of its own preparation: an area nothing asks a window in is never
     downloaded.
+
+    ``places`` (called when it is needed) gives :func:`places_to_come`, whose
+    land-cover blocks the first window loads; ``begun`` is
+    :func:`forecast_begun`.
     """
-    global _SOIL_AREAS
-    before = _SOIL_AREAS
-    _SOIL_AREAS = tuple(areas)
+    global _SOIL_AREAS, _PLACES, _BEGUN
+    before = _SOIL_AREAS, _PLACES, _BEGUN
+    _SOIL_AREAS, _PLACES, _BEGUN = tuple(areas), places, bool(begun)
     try:
         yield
     finally:
-        _SOIL_AREAS = before
+        _SOIL_AREAS, _PLACES, _BEGUN = before
 
 
 def _covering_soil_window(cache: Path, component: str, depth: str, window_m):
@@ -3008,6 +3666,26 @@ def _cut_soil_window(component: str, depth: str, window_m, path: Path, cache: Pa
         return False
     (a, b, c, d), hit = covering
     x0, x1, y0, y1 = window_m
+    with _derivation_writer(path) as partial:
+        if _read_sidecar(path) is not None:
+            return True
+        try:
+            _paint_from_window(bridge, hit.path, (a, b, c, d), window_m, partial)
+        except (OSError, RuntimeError, ValueError) as error:
+            from gpuwm.moving_publication import foreground_only
+            foreground_only()
+            print(f"[static.highres] SoilGrids: {path.name} could not be cut from {hit.path.name} "
+                  f"({type(error).__name__}: {error}); it is downloaded", file=sys.stderr, flush=True)
+            return False
+        _publish_partial(partial, path, url=(
+            f"{hit.url.split('#', 1)[0]}#window=x{x0:.0f}_{x1:.0f}_y{y0:.0f}_{y1:.0f}"))
+        return True
+
+
+def _paint_from_window(bridge, held: Path, edges, window_m, out_path: Path) -> dict:
+    """Write ``window_m`` out of the GeoTIFF ``held``, whose pixels fill
+    ``edges``; the audit of what was painted."""
+    (a, b, c, d), (x0, x1, y0, y1) = edges, window_m
     pixel = SOILGRIDS_PIXEL_M
     width, height = round((b - a) / pixel), round((d - c) / pixel)
     rect = f'xOff="0" yOff="0" xSize="{width}" ySize="{height}"'
@@ -3016,24 +3694,22 @@ def _cut_soil_window(component: str, depth: str, window_m, path: Path, cache: Pa
              f'<VRTRasterBand dataType="Int16" band="1"><NoDataValue>{SOILGRIDS_NODATA!r}</NoDataValue>'
              '<SimpleSource><SourceFilename relativeToVRT="0">window</SourceFilename><SourceBand>1</SourceBand>'
              f"<SrcRect {rect}/><DstRect {rect}/></SimpleSource></VRTRasterBand></VRTDataset>")
-    with _derivation_writer(path) as partial:
-        if _read_sidecar(path) is not None:
-            return True
-        source = partial.with_name(partial.name + ".vrt")
-        try:
-            source.write_text(index, encoding="utf-8")
-            bridge.highres_derive_window({
-                "kind": "vrt-window", "source": str(source), "window_m": [x0, x1, y0, y1],
-                "replicas": {"window": str(hit.path)}, "nodata_as": SOILGRIDS_NODATA, "out_path": str(partial)})
-        except (OSError, RuntimeError, ValueError) as error:
-            print(f"[static.highres] SoilGrids: {path.name} could not be cut from {hit.path.name} "
-                  f"({type(error).__name__}: {error}); it is downloaded", file=sys.stderr, flush=True)
-            return False
-        finally:
-            source.unlink(missing_ok=True)
-        _publish_partial(partial, path, url=(
-            f"{hit.url.split('#', 1)[0]}#window=x{x0:.0f}_{x1:.0f}_y{y0:.0f}_{y1:.0f}"))
-        return True
+    source = out_path.with_name(out_path.name + ".vrt")
+    try:
+        source.write_text(index, encoding="utf-8")
+        return bridge.highres_derive_window({
+            "kind": "vrt-window", "source": str(source), "window_m": [x0, x1, y0, y1],
+            "replicas": {"window": str(held)}, "nodata_as": SOILGRIDS_NODATA, "out_path": str(out_path)})
+    finally:
+        source.unlink(missing_ok=True)
+
+
+def soil_is_here(bbox: FootprintBBox, cache_root: Path) -> bool:
+    """Whether every SoilGrids window of ``bbox`` is in the cache, by itself
+    or inside a larger one."""
+    cache, window_m = Path(cache_root) / "soilgrids_v2", _soilgrids_window_m(bbox)
+    return all(_covering_soil_window(cache, component, depth, window_m) is not None
+               for component in SOILGRIDS_COMPONENTS for depth in SOILGRIDS_DEPTHS)
 
 
 def _soil_area_first(bbox: FootprintBBox, window_m, cache_root: Path, *, urlopen, sources,
@@ -3073,7 +3749,8 @@ def fetch_soilgrids(bbox: FootprintBBox, cache_root: Path, *, urlopen=None,
     at native 250 m, cached under one name whichever source produced it
     (a window cached from the WCS before is the same pixels).  The rows
     of ``sources`` (:data:`SOILGRIDS_SOURCES`) are asked in order; one
-    that refuses is not asked again in this call.  When every row
+    that refuses is not asked again in this call, and the WCS not again in
+    this run (:mod:`gpuwm.static.soilgrids_service`).  When every row
     refuses a layer, the refusal names each row and what it answered: a
     :class:`CoverageError` when every row reported the file absent, else
     :class:`HighresFetchRefusal`.  There is no fall-back to the
@@ -3102,40 +3779,96 @@ def fetch_soilgrids(bbox: FootprintBBox, cache_root: Path, *, urlopen=None,
                                         cache / f"{component}_{depth}_Q0.5_{key}.tif", cache)]
 
     uncached = cut(missing())
+    if uncached:
+        from gpuwm.moving_publication import foreground_only
+        foreground_only()
     if uncached and _SOIL_AREAS:
         _soil_area_first(bbox, window_m, cache_root, urlopen=urlopen, sources=sources, windows=out)
         uncached = cut(uncached)
     if not (uncached and rows):
         return _soilgrids_layers(rows, window_m, key, cache, uncached, out,
                                  urlopen=urlopen)
-    with _SoilProgress(uncached, rows[0], out) as progress:
-        return _soilgrids_layers(rows, window_m, key, cache, uncached, out,
-                                 urlopen=progress.opener(urlopen))
+    window = cache / f"window_{key}"
+    try:
+        with _SoilProgress(uncached, _first_asked(rows), out) as progress, fetch_guard.hold(
+                _FETCH_LOCK_KIND, window,
+                progress=lambda line: print(f"[static.highres] {line}",
+                                            file=sys.stderr, flush=True),
+                holder_progress=fetch_guard.DirectoryProgress(cache)):
+            # Another preparation may have fetched them while this one waited.
+            uncached = missing()
+            return _soilgrids_layers(rows, window_m, key, cache, uncached, out,
+                                     urlopen=progress.opener(urlopen))
+    except fetch_guard.FetchLockBusy as busy:
+        raise _lock_refusal(window, busy) from busy
+    finally:
+        if out.tiles is not None:
+            out.tiles.close()
+        if out.service is not None:
+            out.service.close()
+
+
+def _first_asked(rows) -> SoilgridsSource:
+    """The row a preparation asks first: not a window service that refused
+    this run already."""
+    from .soilgrids_service import refused_this_run
+    return next((row for row in rows if row.fetch != "wcs-window" or not refused_this_run(row)),
+                rows[-1])
 
 
 def _soilgrids_layers(rows, window_m, key: str, cache: Path, uncached,
                       out: SoilgridsWindows, *, urlopen) -> SoilgridsWindows:
     """:func:`fetch_soilgrids`, layer by layer."""
     refused: dict[str, str] = {}
-    if uncached and rows and rows[0].fetch in _SOILGRIDS_INDEXERS:
-        _prefetch_soilgrids_indexes(rows[0], uncached, cache,
-                                    urlopen=urlopen, windows=out)
+    begun: set[str] = set()
+
+    def path_of(layer):
+        return cache / f"{layer[0]}_{layer[1]}_Q0.5_{key}.tif"
+
+    def begin(number, row):
+        """When ``row``'s turn comes: load what every layer still lacks
+        side by side.  Not while a row before it still serves: then the one
+        layer that row does not publish is asked for here, alone."""
+        if row.fetch == "wcs-window" and out.service is None:
+            from .soilgrids_service import WindowService
+            then = next((urllib.parse.urlsplit(other.url).netloc for other in rows[number + 1:]), None)
+            out.service = WindowService(row, window_m, path_of, opener=urlopen or _default_urlopen,
+                                        windows=out, instead=then)
+        if row.source_id in begun or any(other.source_id not in refused for other in rows[:number]):
+            return
+        begun.add(row.source_id)
+        left = [layer for layer in uncached if layer not in out and not path_of(layer).is_file()
+                and not (out.service is not None and out.service.gives(layer))]
+        if row.fetch == "wcs-window":
+            out.service.want(left)
+        if row.fetch in _SOILGRIDS_INDEXERS:
+            _prefetch_soilgrids_indexes(row, left, cache, urlopen=urlopen, windows=out)
+        if row.fetch == "vrt-ranges":
+            out.tiles = _start_soilgrids_tiles(row, left, window_m, cache,
+                                               urlopen=urlopen, windows=out)
+
     for component in SOILGRIDS_COMPONENTS:
         for depth in SOILGRIDS_DEPTHS:
             layer = f"{component}_{depth}"
-            path = cache / f"{component}_{depth}_Q0.5_{key}.tif"
+            path = path_of((component, depth))
+            came = None if out.service is None else out.service.finished((component, depth))
+            if came is not None:
+                out[(component, depth)] = came
+                out.sources[layer] = _soilgrids_source_of(came.url)
+                continue
             hit = _cache_hit(path, "")
             if hit is not None:
                 out[(component, depth)] = hit
                 out.sources[layer] = _soilgrids_source_of(hit.url)
                 continue
             answers: list[tuple[SoilgridsSource, str, bool]] = []
-            for row in rows:
+            for number, row in enumerate(rows):
                 if row.source_id in refused:
                     answers.append((row, refused[row.source_id]
                                     + " (not asked again)", False))
                     continue
                 fetcher = _SOILGRIDS_FETCHERS[row.fetch]
+                begin(number, row)
                 try:
                     item = fetcher(row, component, depth, window_m, path,
                                    cache, urlopen=urlopen, windows=out)
@@ -3160,7 +3893,8 @@ def _soilgrids_layers(rows, window_m, key: str, cache: Path, uncached,
                               "layers", file=sys.stderr, flush=True)
                     continue
                 out[(component, depth)] = item
-                out.sources[layer] = row.source_id
+                out.sources[layer] = (_soilgrids_source_of(item.url) if item.cache_hit
+                                      else row.source_id)
                 break
             else:
                 said = "; ".join(
@@ -3354,8 +4088,49 @@ def landcover_window_audit(window: FetchedFile) -> dict | None:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def landcover_window_path(raster: FetchedFile, bbox: FootprintBBox,
+                          cache_root: Path) -> Path:
+    """Where :func:`derive_landcover_window` keeps ``bbox``'s window."""
+    identity = hashlib.sha256(json.dumps(
+        {"source": raster.sha256, "bbox": bbox.as_dict(),
+         "kind": "landcover-window-v1"},
+        sort_keys=True).encode("utf-8")).hexdigest()[:20]
+    return Path(cache_root) / "derived" / f"landcover_{identity}.tif"
+
+
+def _check_landcover_blocks(audit: dict, classes, read_by_blocks) -> None:
+    """Hold a window cut from single blocks to the source's own classes,
+    and write into its audit where the blocks came from.  A window cut from
+    the whole pinned file (``read_by_blocks`` None) is left as it is."""
+    if read_by_blocks is None:
+        return
+    strange = {int(value) for value in audit.get("category_pixels", {})} - set(classes)
+    if strange:
+        raise ValueError(f"the window holds the classes {sorted(strange)}, which "
+                         "the source does not publish")
+    place = read_by_blocks.get("window_cells")
+    if place is not None:
+        _count_from_the_map_corner(audit, place)
+    audit["read_by_blocks"] = read_by_blocks
+
+
+def _count_from_the_map_corner(audit: dict, place: dict) -> None:
+    """Give the window cut from a service's answer as cells of the whole map,
+    and refuse one the answer does not hold whole."""
+    column, row, columns, rows = audit["requested_window"]
+    for start, count, first, held, whole in (
+            (column, columns, place["first_column"], place["columns"], place["map_columns"]),
+            (row, rows, place["first_row"], place["rows"], place["map_rows"])):
+        if (start < 0 < first) or (start + count > held and first + held < whole):
+            raise ValueError("the answer of the map service ends inside the domain")
+    for name in ("window", "requested_window"):
+        audit[name] = [audit[name][0] + place["first_column"],
+                       audit[name][1] + place["first_row"], *audit[name][2:]]
+
+
 def derive_landcover_window(raster: FetchedFile, bbox: FootprintBBox,
-                            cache_root: Path) -> FetchedFile:
+                            cache_root: Path, *, read_by_blocks: dict | None = None,
+                            classes=()) -> FetchedFile:
     """Clip a whole land-cover raster to the footprint (cached).
 
     Decode, the footprint densification into the raster's own CRS, the
@@ -3374,13 +4149,13 @@ def derive_landcover_window(raster: FetchedFile, bbox: FootprintBBox,
     The step's audit, including the pixel count of every raw category in
     the window, is kept beside the window (:func:`landcover_window_audit`)
     and copied into the receipt.
+
+    ``read_by_blocks`` (:mod:`gpuwm.static.landcover_blocks`) says that
+    ``raster`` holds only the blocks this footprint needs, and where they
+    came from; ``classes`` are then all the values they may hold.
     """
-    identity = hashlib.sha256(json.dumps(
-        {"source": raster.sha256, "bbox": bbox.as_dict(),
-         "kind": "landcover-window-v1"},
-        sort_keys=True).encode("utf-8")).hexdigest()[:20]
-    out_dir = Path(cache_root) / "derived"
-    out_path = out_dir / f"landcover_{identity}.tif"
+    out_path = landcover_window_path(raster, bbox, cache_root)
+    out_dir = out_path.parent
     audit_path = _landcover_audit_path(out_path)
     derivation_url = f"derived:clip of {raster.path.name}"
     with _derivation_writer(out_path) as partial:
@@ -3407,6 +4182,7 @@ def derive_landcover_window(raster: FetchedFile, bbox: FootprintBBox,
             except StaticCoverageRefusal as refusal:
                 partial.unlink(missing_ok=True)
                 raise CoverageError(str(refusal)) from refusal
+            _check_landcover_blocks(audit, classes, read_by_blocks)
             artifact = _publish_partial(partial, out_path, url=derivation_url)
             fetch_guard.atomic_write_text(audit_path, json.dumps(audit, indent=2, sort_keys=True)
                                   + "\n")
@@ -3462,6 +4238,7 @@ def derive_landcover_window(raster: FetchedFile, bbox: FootprintBBox,
                     for category, count in zip(categories, counts)
                     if np.isfinite(category)},
             }
+        _check_landcover_blocks(audit, classes, read_by_blocks)
         artifact = _publish_partial(partial, out_path, url=derivation_url)
         fetch_guard.atomic_write_text(audit_path, json.dumps(audit, indent=2, sort_keys=True) + "\n")
         return artifact
@@ -3473,7 +4250,7 @@ __all__ = [
     "CGLC_MODIS_LCZ_LICENSE", "CGLC_MODIS_LCZ_MD5", "CGLC_MODIS_LCZ_SHA256",
     "CGLC_MODIS_LCZ_SOURCE_URL", "CGLC_MODIS_LCZ_URL", "CGLC_MODIS_LCZ_YEAR",
     "DEFAULT_LANDCOVER_SOURCE", "LANDCOVER_FETCH_KINDS", "LandcoverSource",
-    "fetch_landcover", "landcover_source",
+    "fetch_landcover", "landcover_source", "landcover_window_path",
     "landcover_source_ids_by_wps_token", "landcover_window_audit",
     "margin_degrees",
     "COPERNICUS_DEM_ATTRIBUTION", "COPERNICUS_DEM_LAT_STEP_DEG",
@@ -3485,7 +4262,7 @@ __all__ = [
     "SOILGRIDS_COPY_ENV",
     "SOILGRIDS_FILES_NODATA", "SOILGRIDS_FILES_VRT_URL", "SOILGRIDS_NODATA",
     "SOILGRIDS_SCALE", "SOILGRIDS_SOURCES", "SoilgridsSource",
-    "SoilgridsWindows", "SRTM_GL1_LICENSE",
+    "SoilgridsWindows", "soilgrids_layer_index", "SRTM_GL1_LICENSE",
     "SRTM_GL1_ATTRIBUTION", "SRTM_GL1_NODATA", "SRTM_GL1_SOURCE_URL",
     "SRTM_GL1_STEP_DEG", "SRTM_GL1_TILE_URL", "SRTM_GL1_VERTICAL_DATUM",
     "SourceAbsent", "SourceCoverage",

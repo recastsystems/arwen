@@ -235,6 +235,9 @@ def test_the_default_is_rural_and_passes():
     validate_radiation_driver_options(cfg)
     validate_radiation_driver_options(
         _cfg(aer_opt=3, rrtmg_aer3_type_source="landmask", **_LEGACY))
+    validate_radiation_driver_options(
+        _cfg(aer_opt=3, rrtmg_aer3_type_source="landmask", mp_physics=28,
+             ra_physics=4, ra_rrtmg_variant="rte-rrtmgp"))
 
 
 @pytest.mark.parametrize("overrides,match", [
@@ -242,7 +245,7 @@ def test_the_default_is_rural_and_passes():
     (dict(rrtmg_aer3_type_source="landmask"), "never read"),
     (dict(rrtmg_aer3_type_source="landmask", aer_opt=0, **_LEGACY), "never read"),
     (dict(rrtmg_aer3_type_source="landmask", aer_opt=3, mp_physics=28,
-          ra_physics=4, ra_rrtmg_variant="rte-rrtmgp"), "legacy"),
+          ra_lw_physics=1, ra_sw_physics=1), "aer_opt=3"),
 ])
 def test_refusals_name_the_breakage(overrides, match):
     from gpuwm.config import validate_radiation_driver_options

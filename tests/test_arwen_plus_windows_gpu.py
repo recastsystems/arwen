@@ -7,6 +7,7 @@ interior is kept, so a split or streamed forecast must be the one-card fused for
 from __future__ import annotations
 
 import dataclasses
+import functools
 
 import numpy as np
 import pytest
@@ -19,7 +20,7 @@ pytestmark = [requires_gpu, pytest.mark.gpu]
 @pytest.fixture(autouse=True)
 def fused(monkeypatch):
     from gpuwm import numerics
-    from gpuwm.core import arwen_plus_advection, dycore
+    from gpuwm.core import arwen_plus_advection, dycore, rk_stage_fused_dry
     if dycore.WRF_EXACT:
         pytest.skip("strict numerics refuses the switch")
     monkeypatch.setenv("GPUWM_NUMERICS", "fast")
@@ -27,8 +28,24 @@ def fused(monkeypatch):
     monkeypatch.setenv("ARWEN_PLUS", "1")
     launch, taken = arwen_plus_advection.launch, []
     monkeypatch.setattr(arwen_plus_advection, "launch", lambda *a, **k: taken.append(launch(*a, **k)) or taken[-1])
+    # The joined dry stage carries the same advection inside its own launches.
+    prepare, fluxes, stages = rk_stage_fused_dry.prepare, dycore.stage_fluxes, []
+
+    def prepared(*args, **kwargs):
+        stage = prepare(*args, **kwargs)
+        if stage is None:
+            return None
+
+        @functools.wraps(stage)
+        def counted(*a, **k):
+            stage(*a, **k)
+            taken.append(True)
+        return counted
+    monkeypatch.setattr(rk_stage_fused_dry, "prepare", prepared)
+    monkeypatch.setattr(dycore, "stage_fluxes", lambda *a, **k: stages.append(True) or fluxes(*a, **k))
     yield taken
-    assert taken and all(taken), "the fused advection did not run in every window"
+    assert taken and all(taken) and len(taken) >= len(stages), (
+        f"the fused advection did not run in every window: {sum(map(bool, taken))} of {len(stages)} stages")
 
 
 def _config():

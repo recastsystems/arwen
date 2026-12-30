@@ -283,6 +283,10 @@ _ENTRIES = {
     "gpuwm_flagged_columns": [_P, _N, _N, _N, _P, _P, _U, _N],
     "gpuwm_field_formula": [_P, _N, _P, _N, _P, _N, _P, _U, ctypes.c_int64, _P, _N],  # gpuwm/ingest/field_formula.py
     "gpuwm_field_sum": [_P, _U, _N, _U, _P],
+    "gpuwm_storm_centre": [_P, _U, _N, _N, _D, _P, _P],
+    "gpuwm_mapped_hydraulics": [_P, _N, _N, _D, _P, _N, _P, _P, _N, _D, _D, _U, _N, _P, _P, _N],
+    "gpuwm_selected": [_P, _N, _P, _N, _P, _N],
+    "gpuwm_class_that_holds": [_P, _N, _P, _N, _P, _N, _D, _P, _P, _N],
 }
 #: What an entry returns for a value the caller must refuse.
 REFUSED = 3
@@ -310,15 +314,34 @@ def _threads(workers, size):
 
 
 def contiguous(value, dtype=np.float64, *, workers=None):
-    """``value`` as one C-ordered block of ``dtype`` (f32 or f64): itself when it is one, else a native copy."""
-    value = np.asarray(value)
+    """``value`` (a field on the card is fetched) as one C-ordered block of ``dtype``: itself when it is one, else a
+    native copy of up to four dimensions."""
+    value = np.asarray(value.get() if hasattr(value, "get") else value)
     dtype = np.dtype(dtype)
+    if not value.flags.aligned and _one_block(value) and value.size:
+        value = duplicate(value, workers=workers)
     if value.dtype == dtype and value.flags.c_contiguous and value.flags.aligned:
         return value
-    if (value.dtype not in (np.float32, np.float64) or not value.flags.aligned or not 1 <= value.ndim <= 3
-            or value.size == 0):
-        return np.require(value, dtype=dtype, requirements=["C", "A"]).reshape(value.shape)
-    return owned(value, dtype, workers=workers)
+    real, simple = (np.float32, np.float64), ("int32", "int64", "uint32", "float32", "float64")
+    if value.dtype in real and dtype in real and value.flags.aligned and 1 <= value.ndim <= 3 and value.size:
+        return owned(value, dtype, workers=workers)
+    if value.dtype in (*simple, "bool") and dtype in simple and 1 <= value.ndim <= 4 and value.size:
+        from gpuwm.ingest.field_formula import compute
+        return compute("value", value=value, dtype=dtype, workers=workers)
+    return np.require(value, dtype=dtype, requirements=["C", "A"]).reshape(value.shape)
+
+
+def frozen(value, *, workers=None):
+    """A read-only copy of an array on the storage of a ``bytes`` object, which nothing can write any more."""
+    value = _block(value)
+    if value.dtype.hasobject or not value.size:
+        return np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
+    make = ctypes.pythonapi.PyBytes_FromStringAndSize
+    make.restype, make.argtypes = ctypes.py_object, [_P, ctypes.c_ssize_t]
+    held = make(None, value.nbytes)   # filled here, before anyone else has it
+    out = np.frombuffer(held, dtype=value.dtype).reshape(value.shape)
+    _call("gpuwm_copy_bytes", value.ctypes.data, out.ctypes.data, value.nbytes, _threads(workers, value.size))
+    return out
 
 
 def owned(value, dtype=np.float64, *, workers=None):
@@ -652,7 +675,7 @@ _ENTRIES.update({
 
 def _ready(value):
     """``value`` as one C-ordered block of f32 or f64: itself when it is one."""
-    value = np.asarray(value)
+    value = np.asarray(value.get() if hasattr(value, "get") else value)
     return contiguous(value, value.dtype if value.dtype in (np.float32, np.float64) else np.float64)
 
 
@@ -712,8 +735,20 @@ def nest_base(mub, c3h, c4h, p_top, base_temp, p0, rd, rcp, *, workers=None):
 
 
 def wind_to_earth(u, v, sine, cosine, *, back=False, workers=None):
-    """Map winds ``([nz,] ny, nx)`` turned to east and north by one plane's rotation (f32); ``back``: the other way."""
-    fields = [contiguous(value, np.float32, workers=workers) for value in (u, v, sine, cosine)]
+    """Map winds ``([nz,] ny, nx)`` turned to east and north by one plane's rotation (f32); ``back``: the other way.
+
+    A rotation given as one number, one row, one column or one plane a level is spread over the winds, as on the card.
+    """
+    given = [np.asarray(value) for value in (u, v, sine, cosine)]
+    if given[0].shape == given[1].shape and any(value.shape != given[0].shape[-2:] for value in given[2:]):
+        try:
+            spread = np.broadcast_arrays(*given)
+        except ValueError:
+            raise ValueError("winds and their rotation do not share one grid") from None
+        turned = wind_to_earth(*(contiguous(value, np.float32, workers=workers).reshape(1, -1) for value in spread),
+                               back=back, workers=workers)
+        return tuple(value.reshape(spread[0].shape) for value in turned)
+    fields = [contiguous(value, np.float32, workers=workers) for value in given]
     out = np.empty(fields[0].shape, np.float32), np.empty(fields[0].shape, np.float32)
     columns = fields[2].size
     if fields[1].shape != fields[0].shape or fields[3].size != columns or fields[0].shape[-2:] != fields[2].shape:
@@ -961,7 +996,7 @@ def snow_ease_edge(lat, lon, open_land, rim, old, new, *, reach, most, light, he
     shape = np.shape(old[0])
     lat, lon = contiguous(lat), contiguous(lon)
     flags = [np.ascontiguousarray(value, dtype=np.bool_) for value in (open_land, rim)]
-    old, new = (contiguous(np.stack([np.asarray(part, dtype=np.float64) for part in pair])) for pair in (old, new))
+    old, new = (stack([contiguous(part) for part in pair]) for pair in (old, new))
     out, moved, rules = np.empty((2, *shape)), ctypes.c_uint64(), np.array([reach, most, light, heavy])
     if any(value.size != out.size // 2 for value in (lat, lon, *flags)) or new.shape != out.shape:
         raise ValueError("a snow analysis and its start do not share one grid")
@@ -1027,14 +1062,52 @@ def soil_water_remap(theta, usable, source, target, *, whole, workers=None):
         raise ValueError(f"soil water {theta.shape} is not on the cells {usable.shape}")
     saturated = source[2] is not None
     parts = [*source[:2], source[2] if saturated else np.nan]
-    source, target = (contiguous(np.stack([np.broadcast_to(np.asarray(part, dtype=np.float64), usable.shape)
-                                           for part in group])) for group in (parts, target))
+    source, target = (stack([contiguous(np.broadcast_to(part, usable.shape)) for part in group]) for group in (parts, target))
     out, cells, bounded = np.empty(theta.shape, theta.dtype), np.empty(usable.shape, np.bool_), ctypes.c_uint64()
     if theta.size:
         _call("gpuwm_soil_water_remap", theta.ctypes.data, theta.itemsize, theta.shape[0], usable.size,
               usable.ctypes.data, source.ctypes.data, saturated, target.ctypes.data, whole, out.ctypes.data,
               cells.ctypes.data, ctypes.byref(bounded), _threads(workers, theta.size))
     return out, cells, bounded.value
+
+
+def mapped_hydraulics(classes, step, values, latitude, longitude, dlat, dlon, *, between, reach, workers=None):
+    """What the soils of a class map (``step`` degrees, from 90N and 0E) hold at points between a source's mesh points
+    ``dlat`` by ``dlon`` apart: ``(values (3, points), found)``, NaN where no soil is.
+
+    ``values`` is each class's wilting point, field capacity and saturation; ``between`` gives a mesh point the mean of the
+    soils out to its neighbours, else its own class; ``reach`` is how many map points away a soil may lie."""
+    classes, values = np.ascontiguousarray(classes, dtype=np.uint8), contiguous(values)
+    latitude, longitude = contiguous(latitude), contiguous(longitude)
+    if latitude.shape != longitude.shape:
+        raise ValueError(f"latitudes {latitude.shape} and longitudes {longitude.shape} are not of the same points")
+    out, known = np.empty((3, *latitude.shape)), np.empty(latitude.shape, np.bool_)
+    _call("gpuwm_mapped_hydraulics", classes.ctypes.data, *classes.shape, step, values.ctypes.data, len(values),
+          latitude.ctypes.data, longitude.ctypes.data, known.size, dlat, dlon, between, reach, out.ctypes.data,
+          known.ctypes.data, _threads(workers, 16 * known.size))
+    return out, known
+
+
+def selected(field, flag):
+    """``field[flag]``: the values where a flag stands, in reading order."""
+    field, flag = _block(field), _flags(flag)
+    if field.shape != flag.shape:
+        raise ValueError(f"flags of {flag.shape} are not on a field of {field.shape}")
+    out = np.empty(flagged(flag), field.dtype)
+    _call("gpuwm_selected", field.ctypes.data, field.itemsize, flag.ctypes.data, flag.size, out.ctypes.data, out.size)
+    return out
+
+
+def class_that_holds(peak, values, order, tolerance, out, *, workers=None):
+    """Where the saturation ``out[2]`` cannot hold the wettest layer ``peak``, ``out`` takes the first class of ``order``
+    that can, else the last: where that is."""
+    peak, values, order = contiguous(peak), contiguous(values), np.array(order, np.int64)
+    replaced = np.empty(peak.shape, np.bool_)
+    if out.shape != (3, *peak.shape) or out.dtype != np.float64 or not out.flags.c_contiguous:
+        raise ValueError(f"the wettest layers {peak.shape} are not on the cells of {out.shape}")
+    _call("gpuwm_class_that_holds", peak.ctypes.data, peak.size, values.ctypes.data, len(values), order.ctypes.data,
+          order.size, tolerance, out.ctypes.data, replaced.ctypes.data, _threads(workers, peak.size))
+    return replaced
 
 
 def sea_ice_column(xice, tsk, sst, deep, ice, temperature, moisture, liquid, *, workers=None):
@@ -1293,6 +1366,17 @@ _ENTRIES.update({
 _LARGEST = float(np.finfo(np.float64).max)
 
 
+def on_card(value, dtype=np.float32, cp=None):
+    """``cupy.asarray(value, dtype)``: a host field of another type is converted by the library before it goes up.
+
+    ``cp``: the caller's own array module, where it has bound one."""
+    if cp is None:
+        import cupy as cp
+    if isinstance(value, np.ndarray) and value.size >= 4096 and value.dtype != dtype and value.dtype.isnative:
+        value = contiguous(value, dtype)
+    return cp.asarray(value, dtype=dtype)
+
+
 def all_finite(field, *, workers=None) -> bool:
     """Whether no cell of a field is a NaN or an infinity."""
     return outside(field, -_LARGEST, _LARGEST, workers=workers) == 0
@@ -1438,6 +1522,7 @@ def stencil_leaves(ix, iy, columns, rows, *, workers=None):
 _ENTRIES.update({
     "gpuwm_cell_spacing": [_P, _P, _N, _N, _P, _N],
     "gpuwm_footprint_cells": [_P, _P, _N, _P, _D, _P, _P, _P, _N],
+    "gpuwm_size_classes": [_P, _N, _D, _P, _N, _P, _P, _P, _N],
     "gpuwm_snow_carry": [_P] * 6 + [_N] + [_P] * 4 + [_N],
     "gpuwm_add_column": [_P, _U, _P, _N, _N, _P, _N],
     "gpuwm_column_band": [_P, _U, _N, _N, _D, _D, _P, _N],
@@ -1453,6 +1538,17 @@ def cell_spacing(lat, lon, *, workers=None) -> float:
     _call("gpuwm_cell_spacing", lat.ctypes.data, lon.ctypes.data, *lat.shape, ctypes.byref(out),
           _threads(workers, 8 * lat.size))
     return out.value
+
+
+def size_classes(spacing, ratio, *, workers=None):
+    """``(class of every cell, [(class, median spacing of its cells), ...])``: the nearest power of ``ratio`` (m)."""
+    spacing, room, count = contiguous(spacing), 4096, ctypes.c_uint64()
+    out, classes, middles = np.empty(spacing.shape, np.int64), (ctypes.c_int64 * room)(), (_D * room)()
+    _call("gpuwm_size_classes", spacing.ctypes.data, spacing.size, float(ratio), out.ctypes.data, room, classes, middles,
+          ctypes.byref(count), _threads(workers, spacing.size))
+    if count.value > room:
+        raise ValueError(f"{count.value} size classes in one mesh")
+    return out, [(classes[at], middles[at]) for at in range(count.value)]
 
 
 def footprint_cells(lat, lon, raster, spacing, *, workers=None):
@@ -1918,11 +2014,49 @@ def same_bytes(a, b, *, workers=None) -> bool:
 
 def duplicate(value, *, workers=None):
     """A copy of an array, in its own layout, made by the native workers."""
+    if isinstance(value, np.ma.MaskedArray):
+        return value.copy()
     value = np.asarray(value)
     if value.dtype.hasobject or not _one_block(value):
         return np.array(value, copy=True, order="K")
     out = np.empty_like(value)
     _call("gpuwm_copy_bytes", value.ctypes.data, out.ctypes.data, value.nbytes, _threads(workers, value.size))
+    return out
+
+
+def put(target, source, *, workers=None):
+    """``source`` into ``target``, both of one shape: byte for byte where both are whole blocks of one type, else each
+    value in the target's type."""
+    if target.shape != source.shape:
+        raise ValueError(f"{source.shape} does not go into {target.shape}")
+    if not target.size:
+        return target
+    if target.dtype == source.dtype and target.flags.c_contiguous and source.flags.c_contiguous:
+        _call("gpuwm_copy_bytes", source.ctypes.data, target.ctypes.data, target.nbytes, _threads(workers, target.size))
+    elif (target.dtype in (np.float32, np.float64) and source.dtype in (np.float32, np.float64) and target.ndim <= 3
+          and target.flags.c_contiguous and target.flags.aligned and source.flags.aligned):
+        pad = 3 - source.ndim
+        _call("gpuwm_field_gather", source.ctypes.data, source.itemsize,
+              (ctypes.c_ssize_t * 3)(*(0,) * pad, *source.strides), (_N * 3)(*(1,) * pad, *source.shape),
+              target.ctypes.data, target.itemsize, _threads(workers, target.size))
+    elif (target.dtype == source.dtype and not target.dtype.hasobject and target.flags.writeable and 2 <= target.ndim <= 3
+          and target.strides[-1] == source.strides[-1] == target.itemsize       # rows that lie apart, as a run in tiles keeps them
+          and all(step >= 0 and not step % target.itemsize for step in (*target.strides, *source.strides))):
+        steps = [step // a.itemsize for a in (target, source) for step in (a.strides[-2], a.strides[0] if a.ndim == 3 else 0)]
+        _call("gpuwm_copy_windows", (_WindowPair * 1)(_WindowPair(
+            target.ctypes.data, source.ctypes.data, target.itemsize, target.shape[0] if target.ndim == 3 else 1,
+            *target.shape[-2:], *steps)), 1, _threads(workers, target.size), allowed=())
+    else:
+        np.copyto(target, source, casting="same_kind")
+    return target
+
+
+def with_empty_top(volume, *, workers=None):
+    """A volume with one more level of zeros above it."""
+    volume = _block(volume)
+    out = np.zeros((volume.shape[0] + 1, *volume.shape[1:]), dtype=volume.dtype)
+    if volume.size:
+        _call("gpuwm_copy_bytes", volume.ctypes.data, out.ctypes.data, volume.nbytes, _threads(workers, volume.size))
     return out
 
 
@@ -2007,6 +2141,14 @@ def less(a, b, *, workers=None):
     return _sum(a, b, 1, workers)
 
 
+def minus(a, b):
+    """``a - b`` wherever the two fields lie: :func:`less` for two host fields of one type and shape."""
+    if (isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and a.size and a.shape == b.shape
+            and a.dtype == b.dtype and a.dtype in (np.float32, np.float64)):
+        return less(a, b)
+    return a - b
+
+
 # ----------------------------------- category fractions, donors and RUC's cold start (tools/grib1_bridge/src/category_rules.rs)
 
 _ENTRIES.update({
@@ -2026,6 +2168,207 @@ def nearest_donors(valid):
     row, column = (np.empty(valid.shape, np.int32) for _ in range(2))
     refused = _call("gpuwm_nearest_donors", valid.ctypes.data, *valid.shape, row.ctypes.data, column.ctypes.data)
     return None if refused else (row, column)
+
+
+_ENTRIES.update({
+    "gpuwm_axis_places": [_P, _N, _P, _N, _P, _P, _N],
+    "gpuwm_nearest_of_kind": [_P, _N, _N, _P, ctypes.c_int8, _P, _P, _N, _P, _P, _N],
+    "gpuwm_carry_strip": [_N, _N, ctypes.c_int64, ctypes.c_int64, _N, _P, _P, _N],
+    "gpuwm_carry_donors": [_P, _P, _N, _N, _P, _N],
+    "gpuwm_carry_places": [_P, _N, _N, ctypes.c_int64, ctypes.c_int64, _N, _P, _P, _N],
+    "gpuwm_carry_window": [_P, _P, _N, _N, _N, _N, _P, _P, _N],
+    "gpuwm_copy_windows": [_P, _N, _N],
+    "gpuwm_windows_differ": [_P, _N, _P, _N],
+    "gpuwm_cells_that_hold": [_P, _N, _N, _N, _N, _D, _P, _N, _N, _N, _P, _P],
+})
+
+
+def axis_places(axis, points, *, workers=None):
+    """``(cell, part)`` of points on a rising axis: the entry below each, at most the last but one, and how far to the
+    next, 0 to 1; a point off the axis stands on its end."""
+    axis, points = contiguous(axis), contiguous(points)
+    cell, part = np.empty(points.shape, np.int64), np.empty(points.shape)
+    _call("gpuwm_axis_places", axis.ctypes.data, axis.size, points.ctypes.data, points.size, cell.ctypes.data,
+          part.ctypes.data, _threads(workers, points.size), allowed=())
+    return cell, part
+
+
+def _windows(window, shape):
+    """A move's window (``RelocationPlan.window``) of a field of ``shape`` as the library reads it, rows then columns: the
+    first cell in the new field, the first in the old one, how many; zeros when the places share nothing."""
+    told = []
+    for (to, source), length in zip(window or (), shape):
+        (first, last, step), (start, stop, stride) = to.indices(length), source.indices(length)
+        if (step, stride, last - first) != (1, 1, stop - start):
+            raise ValueError(f"{to} and {source} are no window of {length} cells")
+        told += [first, start, last - first]
+    return (_N * 6)(*told)
+
+
+def carry_strip(shape, window, shift, ring, *, workers=None):
+    """The cells of a moved ``(ny, nx)`` field outside ``window``, and those that were the ``ring`` outermost of the old one;
+    ``shift`` is the move in rows and columns."""
+    out = np.empty(shape, np.bool_)
+    if out.size:
+        _call("gpuwm_carry_strip", *shape, *shift, ring, _windows(window, shape), out.ctypes.data,
+              _threads(workers, out.size), allowed=())
+    return out
+
+
+def carry_donors(inside, land, *, workers=None):
+    """For every cell the flat place (i64) of the column it takes: its own where ``inside``, else the nearest inside on
+    the same surface, the first in row order of several as near; of any surface where its own has none.  None when no cell
+    is inside."""
+    inside, land = _flags(inside), _flags(land)
+    if inside.shape != land.shape or inside.ndim != 2:
+        raise ValueError(f"overlap mask {inside.shape} and landmask {land.shape} disagree")
+    out = np.empty(inside.shape, np.int64)
+    refused = _call("gpuwm_carry_donors", inside.ctypes.data, land.ctypes.data, *inside.shape, out.ctypes.data,
+                    _threads(workers, out.size))
+    return None if refused else out
+
+
+def carry_places(shape, window, shift, ring, donors=None, *, workers=None):
+    """The flat place in the old field of every cell of the moved one: the nearest column at least ``ring`` cells inside
+    it, or with ``donors`` (:func:`carry_donors`) the donor's; in ``window``, when one is given, its own."""
+    out = np.empty(int(shape[0]) * int(shape[1]), np.int64)
+    _call("gpuwm_carry_places", None if donors is None else donors.ctypes.data, *shape, *shift, ring, _windows(window, shape),
+          out.ctypes.data, _threads(workers, out.size), allowed=())
+    return out
+
+
+def carry_window(target, source, window, only=None, *, workers=None):
+    """``target[..., to] = source[..., from]`` for a move's window, in place; with ``only`` on its flagged cells alone."""
+    source = np.ascontiguousarray(source)
+    if source.shape != target.shape or source.dtype != target.dtype or not target.flags.c_contiguous:
+        raise ValueError(f"a field of {source.dtype} {source.shape} does not go into {target.dtype} {target.shape}")
+    ny, nx = target.shape[-2:]
+    only = None if only is None else _flags(only)
+    if only is not None and only.shape != (ny, nx):
+        raise ValueError(f"flags of {only.shape} do not lie on a field of {target.shape}")
+    if target.size:
+        _call("gpuwm_carry_window", source.ctypes.data, target.ctypes.data, target.itemsize, target.size // (ny * nx), ny, nx,
+              _windows(window, (ny, nx)), None if only is None else only.ctypes.data, _threads(workers, target.size), allowed=())
+    return target
+
+
+class _WindowPair(ctypes.Structure):
+    """One field of a set of windows as the library reads it (``WindowPair`` in child_carry.rs)."""
+
+    _fields_ = [("a", _P), ("b", _P), *((name, _N) for name in (
+        "kind", "levels", "rows", "columns", "a_row", "a_level", "b_row", "b_level"))]
+
+
+def _window_pair(a, b, a_window, b_window, kind):
+    """The library's row for ``a[..., a_window]`` beside ``b[..., b_window]``: two C-ordered fields of one type and one
+    count of levels, each window two slices with both ends given."""
+    (aj, ai), (bj, bi) = a_window, b_window
+    rows, columns = aj.stop - aj.start, ai.stop - ai.start
+    levels = int(np.prod(a.shape[:-2], dtype=np.int64))
+    for value, (j, i) in ((a, a_window), (b, b_window)):
+        ny, nx = value.shape[-2:]
+        if (not value.flags.c_contiguous or value.dtype != a.dtype or value.shape[:-2] != a.shape[:-2]
+                or (j.stop - j.start, i.stop - i.start) != (rows, columns) or min(rows, columns) < 0
+                or not (0 <= j.start and j.stop <= ny and 0 <= i.start and i.stop <= nx)):
+            raise ValueError(f"windows {a_window} of {a.shape} and {b_window} of {b.shape} do not lie on each other")
+    size, (any_, anx), (bny, bnx) = a.itemsize, a.shape[-2:], b.shape[-2:]
+    return _WindowPair(a.ctypes.data + (aj.start * anx + ai.start) * size, b.ctypes.data + (bj.start * bnx + bi.start) * size,
+                       kind, levels, rows, columns, anx, any_ * anx, bnx, bny * bnx)
+
+
+def crop_fields(fields, rows, columns, *, workers=None):
+    """``field[..., rows, columns]`` of every field of a mapping, each a block of its own, in one call."""
+    fields = {name: _block(value) for name, value in fields.items()}
+    whole = slice(0, rows.stop - rows.start), slice(0, columns.stop - columns.start)
+    out = {name: np.empty((*value.shape[:-2], whole[0].stop, whole[1].stop), value.dtype) for name, value in fields.items()}
+    pairs = [_window_pair(out[name], value, whole, (rows, columns), value.itemsize)
+             for name, value in fields.items() if out[name].size]
+    _call("gpuwm_copy_windows", (_WindowPair * max(1, len(pairs)))(*pairs), len(pairs),
+          _threads(workers, sum(value.size for value in out.values())), allowed=())
+    return out
+
+
+def paste_windows(target, parts, *, workers=None):
+    """``target[..., rows, columns] = part`` for every ``(part, (rows, columns))``, in place and in one call."""
+    pairs = [_window_pair(target, part, window, (slice(0, part.shape[-2]), slice(0, part.shape[-1])), target.itemsize)
+             for part, window in parts if part.size]
+    if pairs:
+        _call("gpuwm_copy_windows", (_WindowPair * len(pairs))(*pairs), len(pairs),
+              _threads(workers, sum(part.size for part, _window in parts)), allowed=())
+    return target
+
+
+def copy_windows(parts, *, workers=None):
+    """``target[..., window] = source[..., source_window]`` for every ``(target, source, window, source_window)``, in
+    place and in one call."""
+    if parts:
+        pairs = [_window_pair(target, source, window, source_window, target.itemsize)
+                 for target, source, window, source_window in parts]
+        _call("gpuwm_copy_windows", (_WindowPair * len(pairs))(*pairs), len(pairs),
+              _threads(workers, sum(pair.levels * pair.rows * pair.columns for pair in pairs)), allowed=())
+
+
+def windows_differ(pairs, *, workers=None):
+    """How many values differ in each ``(a, b, a_window, b_window)``: ``(by more than one, by exactly one)`` step to the
+    next number of their kind, in one call for all of them.  Whole numbers and flags differ or do not (the first count);
+    a NaN differs from everything."""
+    from gpuwm.ingest.field_formula import _STORED
+
+    told, held, values = [], [], 0
+    for a, b, a_window, b_window in pairs:
+        dtype = np.result_type(a, b)
+        if dtype not in _STORED:
+            raise TypeError(f"windows of {dtype} are not compared here")
+        a, b = contiguous(a, dtype), contiguous(b, dtype)
+        held += [a, b]
+        told.append(_window_pair(a, b, a_window, b_window, _STORED[dtype]))
+        values += told[-1].levels * told[-1].rows * told[-1].columns
+    counts = (ctypes.c_uint64 * max(1, 2 * len(told)))()
+    _call("gpuwm_windows_differ", (_WindowPair * max(1, len(told)))(*told), len(told), counts, _threads(workers, values),
+          allowed=())
+    return [(int(counts[2 * at]), int(counts[2 * at + 1])) for at in range(len(told))]
+
+
+def cells_that_hold(plane, value, parts, shape):
+    """The flat numbers (i32, in order) of the cells of a ``shape`` window that hold ``value``: the window is put together
+    from ``parts`` of ``plane``, each ``(row, column in the plane, row, column in the window, rows, columns)``; a cell no
+    part covers holds nothing."""
+    if plane.ndim != 2:
+        raise ValueError(f"a window is cut from one plane, not from {plane.shape}")
+    if plane.dtype not in (np.float32, np.float64) or not plane.flags.aligned or plane.strides[1] != plane.itemsize or (
+            plane.strides[0] < plane.shape[1] * plane.itemsize or plane.strides[0] % plane.itemsize):
+        plane = contiguous(plane, np.float32 if plane.dtype == np.float32 else np.float64)
+    parts = np.asarray(parts, dtype=np.int64).reshape(-1, 6)
+    out, count = np.empty(shape[0] * shape[1], np.int32), ctypes.c_uint64()
+    _call("gpuwm_cells_that_hold", plane.ctypes.data, plane.itemsize, *plane.shape, plane.strides[0] // plane.itemsize, float(value),
+          parts.ctypes.data, len(parts), *shape, out.ctypes.data, ctypes.byref(count), allowed=())
+    return out[:count.value].copy()
+
+
+def nearest_of_kind(kinds, value, window, y, x, *, workers=None):
+    """``(row, column)`` (i64) of the cell of ``kinds`` (int8, rows x columns) that is ``value`` and lies nearest to each
+    target, the first in row order of several as near, looked for in ``window`` (first and end row, first and end
+    column); None when none is there."""
+    kinds, y, x = (np.ascontiguousarray(part, kind) for part, kind in ((kinds, np.int8), (y, np.int64), (x, np.int64)))
+    row, column = np.empty(y.shape, np.int64), np.empty(y.shape, np.int64)
+    refused = _call("gpuwm_nearest_of_kind", kinds.ctypes.data, *kinds.shape, (_N * 4)(*window), int(value), y.ctypes.data,
+                    x.ctypes.data, y.size, row.ctypes.data, column.ctypes.data, _threads(workers, y.size))
+    return None if refused else (row, column)
+
+
+def cells_of(flag):
+    """``numpy.nonzero`` of a two-dimensional mask: the rows and the columns of its cells."""
+    from gpuwm.ingest.field_formula import compute
+    at, columns = places(flag), np.shape(flag)[1]
+    return tuple(compute(rule, at=at, columns=columns, dtype=np.int64)
+                 for rule in ("floor(at / columns)", "float64(at) % columns"))
+
+
+def same_or_both_lost(one, other) -> bool:
+    """``numpy.array_equal(..., equal_nan=True)`` of two fields of numbers."""
+    from gpuwm.ingest.field_formula import count
+    return np.shape(one) == np.shape(other) and not count(
+        "(one != other) & ((one == one) | (other == other))", one=np.asarray(one), other=np.asarray(other))
 
 
 def soil_columns_missing(fractions, land, water, *, workers=None):
@@ -2102,7 +2445,20 @@ def ruc_cold_start(temperature, moisture, soil, use, ice, soil_rows, roughness_r
     return liquid, frozen, availability, roughness
 
 
-_ENTRIES.update({"gpuwm_dominant_category": [_P, _U, _N, _N, _P, _N], "gpuwm_land_heights": [_P, _P, _P, _N, _N, _P]})
+_ENTRIES.update({"gpuwm_dominant_category": [_P, _U, _N, _N, _P, _N], "gpuwm_land_heights": [_P, _P, _P, _N, _N, _P],
+                 "gpuwm_tiles_to_categories": [_P, _P, _N, _N, _P, _N, _N]})
+
+
+def tiles_to_categories(weights, index, categories, *, workers=None):
+    """Fractions of ``categories`` levels (f32) with each tile's weight added to its 1-based category, or None where a
+    tile names another; ``weights`` and ``index`` are (tile, y, x)."""
+    weights, index = contiguous(weights, np.float32), contiguous(index, np.int64)
+    if weights.ndim != 3 or index.shape != weights.shape:
+        raise ValueError(f"tiles of {weights.shape} and their categories of {index.shape} are not one block")
+    out = np.empty((int(categories), *weights.shape[1:]), dtype=np.float32)
+    refused = _call("gpuwm_tiles_to_categories", weights.ctypes.data, index.ctypes.data, weights.shape[0],
+                    weights[0].size, out.ctypes.data, out.shape[0], _threads(workers, weights.size + out.size))
+    return None if refused else out
 
 
 def dominant_category(fractions, *, workers=None):
@@ -2331,6 +2687,26 @@ def scaled(values, factor, *, divisor=1.0, workers=None):
     return out
 
 
+def storm_centre(window, threshold, *, radius=None, steps, tolerance):
+    """The centre of what reaches ``threshold`` in a window, as ``gpuwm.core.storm_tracking.weighted_centroid`` defines
+    it: None, or ``(row, column, greatest value, its cells or None, steps, settled, rival)`` with ``rival`` the greatest
+    value beside the centre, its row and its column, or None."""
+    window = _block(window)
+    if window.dtype not in (np.float32, np.float64):
+        window = contiguous(window)
+    if not window.size:
+        return None
+    rule = (_D * 4)(*((float("nan"),) * 2 if radius is None else (float(radius), float(radius) ** 2)), steps, tolerance)
+    out = (_D * 11)()
+    _call("gpuwm_storm_centre", window.ctypes.data, window.itemsize, *window.shape, float(threshold), rule, out)
+    if not out[0] or out[4] == 0:
+        return None
+    if out[4] != out[4]:
+        return out[1], out[2], out[3], int(out[0]), None, None, None
+    rival = (out[8], int(out[9]), int(out[10])) if out[7] else None
+    return out[1], out[2], out[3], int(out[4]), int(out[5]), bool(out[6]), rival
+
+
 def depth_line(depths, top, bottom, *, reach, workers=None):
     """The straight line from ``top`` at the ground to ``bottom`` at ``reach``, at each depth: (depths, y, x), f64."""
     depths, top, bottom = contiguous(depths), contiguous(top), contiguous(bottom)
@@ -2467,3 +2843,37 @@ def half_heights(phi, gravity, *, workers=None):
     _call("gpuwm_half_heights_f64", phi.ctypes.data, out.shape[0], phi.size // phi.shape[0], float(gravity),
           out.ctypes.data, _threads(workers, out.size))
     return out
+
+
+def places(flag):
+    """``numpy.flatnonzero`` of a mask, as int32."""
+    flag = _flags(flag).reshape(-1)
+    return take_flagged(np.arange(flag.size, dtype=np.int32), flag)
+
+
+def mean(field):
+    """``numpy.mean`` of an f32 or f64 field: a number of its type."""
+    from gpuwm.ingest.field_formula import mean as mean_of
+    field = _ready(field)
+    return field.dtype.type(mean_of(field))
+
+
+def categories(field, limit=4096) -> list[int]:
+    """The different whole numbers of a field, the smallest first."""
+    field = contiguous(field).reshape(-1)
+    found = flagged_distinct(field, np.ones(field.size, np.bool_), limit)
+    if len(found) == limit:
+        raise ValueError(f"a field of categories holds {limit} different values or more")
+    return [int(value) for value in found]
+
+
+def of_category(field, value_of):
+    """``value_of(category)`` for each column of a field of categories, float32; asked once a category."""
+    from gpuwm.ingest.field_formula import compute
+    present = categories(field)
+    if present and present[0] < 0:
+        raise ValueError(f"category {present[0]} is below 0")
+    table = np.zeros((present[-1] if present else 0) + 1, np.float32)
+    for category in present:
+        table[category] = value_of(category)
+    return compute("take(table, field)", table=table, field=field)

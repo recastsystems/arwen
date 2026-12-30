@@ -4,9 +4,7 @@ The experiment and WRF namelist doors accept RUC `mosaic_lu = 1`,
 `mosaic_soil = 1`, and `sf_lake_physics = 1`. In a file you write yourself
 all three default to zero, as in WRF, and selecting RUC does not turn the mosaic
 or lake model on. Files written by `gpuwm domain`, `gpuwm go` and `gpuwm
-downscale` for the HRRR suite set all three to 1, as NOAA's HRRR does. A
-nest that follows a storm, moves or is spawned mid-run, and a following
-downscale, run without the lake columns, because a move does not carry them.
+downscale` for the HRRR suite set all three to 1, as NOAA's HRRR does.
 
 ```toml
 [shared]
@@ -71,8 +69,8 @@ geography root as the land-use data:
 gpuwm fetch-geog --datasets lake_depth --source ncar --root /path/to/WPS_GEOG
 ```
 
-The existing `--datasets wrf` set is unchanged. The catalogue pins the
-official NCAR archive and its extracted index; `--datasets all` includes it.
+`--datasets wrf` and `--datasets all` include it. The catalogue pins the
+official NCAR archive and its extracted index.
 A supplied nonpositive depth falls back to
 `lakedepth_default`, whose WRF default is 50 m. Explicit
 `use_lakedepth = 0` uses that constant depth everywhere. Missing bathymetry
@@ -88,9 +86,12 @@ grid cell; sparse work is additional. Configuration-only memory estimates
 bound the sparse work by the full grid and RUC fractions by the largest
 supported category tables.
 
-Lake domains must be fixed and present from the start. Moving and spawned
-nests are refused before preparation because their land-state rebuild does
-not yet transfer lake water, ice, snow and sediment heat storage.
+A nest that moves carries the lake columns of the ground it keeps, word for
+word. On new ground, and in a nest that is spawned mid-run, a lake cell takes
+the column of the parent's nearest lake cell within 12 parent cells. The nest
+keeps its own depth: water temperature and ice are averaged onto its own ten
+layers by depth, snow and sediment are the parent's. Lakes without such a
+parent column start as at a run's start.
 
 The existing real-data land-use initializer derives sea ice from the
 supplied ice fraction. It does not synthesize WRF's additional cold-water

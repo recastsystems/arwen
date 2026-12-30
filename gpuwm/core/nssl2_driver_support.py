@@ -19,13 +19,13 @@ import math
 import numpy as np
 
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
-from gpuwm.core.nssl2_shape import DEFAULT_SHAPES, shape_kernel
-from gpuwm.core.nssl2_contract import DEFAULT_RESTART_FIELDS
+from gpuwm.core.nssl2_shape import DEFAULT_SHAPES, shape_kernel, snow470_kernel
+from gpuwm.core.nssl2_contract import DEFAULT_RESTART_FIELDS, VERTICAL_LEVEL_BOUNDS, fallout_defines
 from gpuwm.core.state import DTYPE
 
 _FIELD_COUNT = 16
 _SHALLOW_KMAX = 64
-_KMAX = 256
+_KMAX = VERTICAL_LEVEL_BOUNDS[1]
 _ELEMENT_TPB = 256
 _COLUMN_TPB = 64
 
@@ -187,7 +187,8 @@ def _cached_velocity_gamma_table(device_id, shapes=DEFAULT_SHAPES):
     """Fill with device tgamma once and preserve the cross-stream dependency."""
     import cupy as cp
 
-    with cp.cuda.Device(device_id):
+    from gpuwm.core.kept_on_card import for_the_run
+    with cp.cuda.Device(device_id), for_the_run():
         table = cp.empty((2, 120), dtype=cp.float64)
         kernel = shape_kernel("nssl2_driver_support", "nssl2_fill_velocity_gamma", shapes)
         kernel((2,), (64,), (table,))
@@ -207,6 +208,8 @@ def gather_initialize_and_sediment(
         predicted_ccn: bool = True,
         nssl_cccn: float = 0.5e9,
         shapes=DEFAULT_SHAPES,
+        snow_number_wrf470: bool = False,
+        _storm_window=None,
         ) -> NSSL2DriverWorkspace:
     """Gather once, initialize moments, diagnose KF numbers, and sediment.
 
@@ -230,6 +233,8 @@ def gather_initialize_and_sediment(
     unactivated CCN from the base concentration every step
     (``module_mp_nssl_2mom.F:2734``).  ``qnn`` is then neither read nor
     written by the scheme.
+
+    ``snow_number_wrf470`` (``RunConfig.nssl_snow_number``) is read by the first step alone.
     """
     if not isinstance(first_step, bool):
         raise TypeError("first_step must be bool")
@@ -288,15 +293,17 @@ def gather_initialize_and_sediment(
     state = (cp.empty((_FIELD_COUNT, nz, ny, nx), dtype=DTYPE)
              if workspace is None else workspace.state)
     # With no first-step initialization or cumulus rates, load the
-    # Registry directly in the six shallow solvers. Capture without a
+    # Registry directly in the six block solvers. Capture without a
     # cached gamma table, unusual modes and public scratch-free calls
     # retain the original gather. All six surface receipts are overwritten.
     from gpuwm.core import nssl2_fast
-    if (workspace is not None and nz <= _SHALLOW_KMAX and not first_step
-            and not cu_used and predicted_ccn and shapes == DEFAULT_SHAPES
+    if (workspace is not None and not first_step
+            and not cu_used and shapes == DEFAULT_SHAPES
+            and (predicted_ccn or (nz >= 49 and nssl2_fast.diagnostic_ccn_enabled()))
             and nssl2_cccn_concentration(nssl_cccn) == np.float32(0.5e9)
             and hasattr(state, "__cuda_array_interface__") and nssl2_fast.enabled()
-            and cp.cuda.Device().compute_capability == "120"):
+            and cp.cuda.Device().compute_capability == "120"
+            and (height := nssl2_fast.direct_fall(nz)) is not None):
         registry = (qv, qc, qr, qi, qs, qg, qh, qndrop, qnr,
                     qni, qns, qng, qnh, qnn, qvolg, qvolh)
         gamma = _velocity_gamma_table(cp.cuda.runtime.getDevice(), shapes)
@@ -305,12 +312,17 @@ def gather_initialize_and_sediment(
                 workspace.category_surface_export, workspace.ignored_accumulator):
             gamma_table, ready, _ = gamma
             cp.cuda.get_current_stream().wait_event(ready)
-            # Each warp spans four levels of eight columns. Level 49
-            # needs 13 complete warps. Other profiles keep 16 warps.
-            height = 52 if nz == 49 else 64
-            nssl2_fast.kernel("nssl2_registry_fall", "nssl2_sediment_all_parallel_64", height)(
+            unit = "nssl2_registry_fall" if predicted_ccn else "nssl2_registry_fall_diagnostic_ccn"
+            bounds = ()
+            kwargs = {}
+            if _storm_window is not None:
+                box = _storm_window
+                bounds = (np.int32(box.x), np.int32(box.x + box.width),
+                          np.int32(box.y), np.int32(box.y + box.height))
+                kwargs["windowed"] = True
+            nssl2_fast.kernel(unit, "nssl2_sediment_all_parallel_64", height, **kwargs)(
                 (ny * nx, 7), (_COLUMN_TPB,),
-                (*registry, air_density, temperature_k, state, dz, workspace.ignored_accumulator,
+                (*bounds, *registry, air_density, temperature_k, state, dz, workspace.ignored_accumulator,
                  workspace.category_surface_export, gamma_table, step,
                  np.int32(nz), np.int32(ny), np.int32(nx)))
             return workspace
@@ -333,11 +345,12 @@ def gather_initialize_and_sediment(
 
     element_blocks = (size + _ELEMENT_TPB - 1) // _ELEMENT_TPB
     coefficient_args = ()
+    gather = snow470_kernel if snow_number_wrf470 and first_step else shape_kernel
     if nssl2_cccn_concentration(nssl_cccn) == np.float32(0.5e9):
-        gather_kernel = shape_kernel(
+        gather_kernel = gather(
             "nssl2_driver_support", "nssl2_driver_gather_initialize", shapes)
     else:
-        gather_kernel = shape_kernel(
+        gather_kernel = gather(
             "nssl2_driver_support", "nssl2_driver_gather_initialize", shapes,
             (("NSSL2_VARIABLE_CCCN", 1),))
         coefficient_args = (background_ccn_per_kg,)
@@ -361,6 +374,7 @@ def gather_initialize_and_sediment(
         # export receipt after those launches.
         ignored_accumulator[...] = DTYPE(0.0)
     suffix = "64" if nz <= _SHALLOW_KMAX else "256"
+    depth = fallout_defines(nz)
 
     gamma = None
     if isinstance(state, getattr(cp, "ndarray", ())):
@@ -379,8 +393,10 @@ def gather_initialize_and_sediment(
             (column_blocks,),(_COLUMN_TPB,),
             (state,air_density,drag_cd,np.int32(nz),np.int32(ny),np.int32(nx),np.int32(1)))
 
-    if gamma is not None and nz <= _SHALLOW_KMAX:
-        shape_kernel("nssl2_driver_support", "nssl2_sediment_all_parallel_64", shapes)(
+    deep = nssl2_fast.first_fall(nz) if gamma is not None and tuple(shapes) == DEFAULT_SHAPES else None
+    if gamma is not None and (nz <= _SHALLOW_KMAX or deep):
+        name = "nssl2_driver_support", "nssl2_sediment_all_parallel_64"
+        (nssl2_fast.kernel(*name, deep) if deep else shape_kernel(*name, shapes))(
             (ncol, 6), (_COLUMN_TPB,),
             (air_density, temperature_k, state, dz, ignored_accumulator,
              category_export, gamma_table, step,
@@ -406,11 +422,11 @@ def gather_initialize_and_sediment(
                 arguments.append(gamma_table[export_index - 3])
             if volume_index is not None and carry:
                 arguments.append(drag_cd[export_index-3,0])
-            shape_kernel("nssl2_driver_support", kernel_name, shapes)(
+            shape_kernel("nssl2_driver_support", kernel_name, shapes, depth)(
                 (column_blocks,), (_COLUMN_TPB,), tuple(arguments))
 
         # Cloud overwrites the ignored accumulator after the other categories.
-        shape_kernel("nssl2_driver_support", f"nssl2_cloud_sediment_{suffix}", shapes)(
+        shape_kernel("nssl2_driver_support", f"nssl2_cloud_sediment_{suffix}", shapes, depth)(
             (column_blocks,), (_COLUMN_TPB,),
             (air_density, temperature_k, state[_QC], state[_NC], dz,
              ignored_accumulator, step,

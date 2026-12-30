@@ -67,8 +67,6 @@ def binary(name):
         path = shutil.which(name)
         candidate = bridges.accept_resolved(Path(path)) if path else None
     if candidate is None and bridges.fetch_on_demand(name):
-        # rw_tc_fields is on demand since 2.9.4 (PyPI per-file limit): pinned
-        # in this release's bundle, staged by the first run that needs it.
         candidate = bridges.find_artifact(env, bridges.executable_name(name),
                                           crate_relative='tools/rustwx')
     if candidate is None:
@@ -80,7 +78,7 @@ def binary(name):
 
 
 def run(cmd, **kw):
-    return subprocess.run([str(x) for x in cmd], check=True, text=True, **kw)
+    return subprocess.run([str(x) for x in cmd], check=True, text=True, encoding="utf-8", errors="replace", **kw)
 
 
 def inventory(path):
@@ -383,6 +381,7 @@ def best_track(path, storm=None, *, start=None):
                 raise ValueError('saved best track belongs to another storm')
             return dict(result, saved_tracks=dict(path=str(Path(path).resolve()), sha256=sha(path)))
     import tempfile
+    from gpuwm import offline
     from gpuwm.cyclone_tracks import load_tracks, native_track_binary
     path = Path(path).resolve()
     if path.suffix.lower() == ".json":
@@ -396,8 +395,9 @@ def best_track(path, storm=None, *, start=None):
                 parse_window=start is not None, cache=str(root/"cache"), output=str(output))
             req = root/"request.json"
             dump(req, request)
-            result = subprocess.run([native_track_binary("cyclone-tracks"), "cyclone-tracks", "--request", str(req)],
-                                    capture_output=True, text=True, timeout=600)
+            result = offline.run([native_track_binary("cyclone-tracks"), "cyclone-tracks", "--request", str(req)],
+                                 program="rw_fetch", at=str(path),
+                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
             if result.returncode:
                 raise ValueError("best-track-parser: "+result.stderr.strip())
             doc, _, _ = load_tracks(output)
@@ -432,7 +432,7 @@ def scores(members, tracks, best):
         dump(request, dict(members=members, tracks=tracks, best=best,
                            association_max_distance_km=limit))
         result = subprocess.run([native_track_binary("cyclone-score"), "cyclone-score", "--request", str(request)],
-                                capture_output=True, text=True, timeout=120)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
         if result.returncode:
             raise ValueError("track-score: "+result.stderr.strip())
         return json.loads(result.stdout)

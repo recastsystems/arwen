@@ -796,6 +796,16 @@ def test_tree_checkpoint_header_and_pending_work_refusal(monkeypatch,
             tmp_path, model, datetime(1982, 5, 20, 0, 2))
 
 
+def _stand_in_files(monkeypatch, headers):
+    """Files that hold no checkpoint: both readers of a header answer with ``headers``, by the grid id in the name."""
+    def header(path):
+        return headers[int(path.name.split("_d")[1][:2])]
+
+    monkeypatch.setattr(restart, "read_restart_header", header)
+    monkeypatch.setattr(restart, "_validate_restart",
+                        lambda path, *_args: SimpleNamespace(header=header(path)))
+
+
 def test_tree_restart_preserves_not_started_child_then_activates_at_seam(
         monkeypatch, tmp_path):
     exp, source = _delayed_model()
@@ -827,10 +837,7 @@ def test_tree_restart_preserves_not_started_child_then_activates_at_seam(
         exp.start_time + timedelta(seconds=120)).isoformat()
 
     _fresh_exp, resumed = _delayed_model()
-    monkeypatch.setattr(
-        restart, "_validate_restart",
-        lambda path, *_args: SimpleNamespace(
-            header=captured[int(path.name.split("_d")[1][:2])]))
+    _stand_in_files(monkeypatch, captured)
     monkeypatch.setattr(
         restart, "_apply_validated_restart", lambda *args, **kwargs: None)
     restart.restore_tree_restart(root_path, resumed)
@@ -927,10 +934,7 @@ def test_tree_restore_refuses_partial_phase_and_mismatched_ticks(
     _exp, model = _model()
     paths = _tree_files(tmp_path)
     headers = _tree_headers(model)
-    monkeypatch.setattr(
-        restart, "_validate_restart",
-        lambda path, *_args: SimpleNamespace(
-            header=headers[int(path.name.split("_d")[1][:2])]))
+    _stand_in_files(monkeypatch, headers)
     monkeypatch.setattr(restart, "_apply_validated_restart",
                         lambda *args, **kwargs: None)
 
@@ -954,10 +958,7 @@ def test_tree_restore_invalidates_children_and_forbids_eager_force(
     _exp, model = _model()
     paths = _tree_files(tmp_path)
     headers = _tree_headers(model)
-    monkeypatch.setattr(
-        restart, "_validate_restart",
-        lambda path, *_args: SimpleNamespace(
-            header=headers[int(path.name.split("_d")[1][:2])]))
+    _stand_in_files(monkeypatch, headers)
     monkeypatch.setattr(restart, "_apply_validated_restart",
                         lambda *args, **kwargs: None)
 

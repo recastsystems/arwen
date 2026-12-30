@@ -268,7 +268,7 @@
         "warnings": [
           "The strict column check is tools/ferrier_hires_wrf461_oracle/check_port.py. No forecast skill claim is made. Stock WRF's Rcw arithmetic order is retained.",
           "REFLECTIVITY: WRF v4.6.1 computes Ferrier's DBZ_col and discards it, leaving REFL_10CM unwritten under mp=5.  gpuwm writes that column (clear air -20 dBZ) as REFL_10CM; its 10*ALOG10 is CUDA's log10f, so the diagnostic alone is outside the 0 ULP claim.",
-          "NEST AND OFFLINE CHILD: no cross-scheme nest edge is ported for mp=5 and the offline child refuses a Ferrier parent (no F_RIMEF_PHY wrfout row); same-scheme online nests run."
+          "NEST AND OFFLINE CHILD: no cross-scheme nest edge is ported for mp=5; same-scheme online nests and offline children run."
         ]
       },
       "etanew-mp95": {
@@ -704,8 +704,8 @@
             "refusal": "MP52 (P3 two-category) is ported and runs, but it has no validated cross-scheme entry closure for its moments (nc, ni, qir, qib, ni2, qir2, qib2); the reason is recorded at gpuwm.core.microphysics_transition._UNVALIDATED_MIXED_EDGE_REASONS[52]"
           },
           "offline_child": {
-            "refusal": "the offline-child route has no verified two-category parent completeness and partition contract",
-            "same_scheme": false
+            "refusal": null,
+            "same_scheme": true
           },
           "radar_da": {
             "clear_air_floor_dbz": -36.98970031738281,

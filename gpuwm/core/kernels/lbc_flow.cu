@@ -102,6 +102,53 @@ void flow_dependent_batch(
     }
 }
 
+// flow_dependent_batch for a list of fields, with zero inflow: one point of one field for a thread.
+#define FLOW_LIST 256
+struct FlowList { real* field[FLOW_LIST]; };
+#if __CUDA_ARCH__ >= 700
+#define FLOW_LIST_PARAM const __grid_constant__ FlowList
+#else
+#define FLOW_LIST_PARAM const FlowList
+#endif
+extern "C" __global__
+void flow_dependent_list(
+    FLOW_LIST_PARAM list,
+    const real* __restrict__ u_flux,
+    const real* __restrict__ v_flux,
+    int nfield, int spec_zone, int nz, int ny, int nx, int frame_count)
+{
+    const int tid = blockIdx.x*blockDim.x + threadIdx.x, points = nz*frame_count, n = blockIdx.y;
+    if (tid >= points || n >= nfield) return;
+    int k = tid/frame_count;
+    int p = tid - k*frame_count;
+    int j, i, d;
+    if (!flow_frame_point(p, ny, nx, spec_zone, &j, &i, &d)) return;
+
+    size_t destination = I3(k, j, i, ny, nx);
+    size_t source;
+    bool outflow;
+    if (j == d) {
+        int inner_i = min(max(i, spec_zone), nx - 1 - spec_zone);
+        source = I3(k, spec_zone, inner_i, ny, nx);
+        outflow = v_flux[I3(k, j, i, ny + 1, nx)] < 0.0f;
+    } else if (j == ny - 1 - d) {
+        int inner_i = min(max(i, spec_zone), nx - 1 - spec_zone);
+        source = I3(k, ny - 1 - spec_zone, inner_i, ny, nx);
+        outflow = v_flux[I3(k, j + 1, i, ny + 1, nx)] > 0.0f;
+    } else if (i == d) {
+        int inner_j = min(max(j, spec_zone), ny - 1 - spec_zone);
+        source = I3(k, inner_j, spec_zone, ny, nx);
+        outflow = u_flux[I3(k, j, i, ny, nx + 1)] < 0.0f;
+    } else {
+        int inner_j = min(max(j, spec_zone), ny - 1 - spec_zone);
+        source = I3(k, inner_j, nx - 1 - spec_zone, ny, nx);
+        outflow = u_flux[I3(k, j, i + 1, ny, nx + 1)] > 0.0f;
+    }
+
+    real* field = list.field[n];
+    field[destination] = outflow ? field[source] : 0.0f;
+}
+
 extern "C" __global__
 void zero_gradient_w(real* __restrict__ field,
                      int spec_zone, int nz, int ny, int nx, int frame_count)

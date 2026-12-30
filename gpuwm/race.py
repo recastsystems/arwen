@@ -357,7 +357,7 @@ def dry_race(args, row, cycle, root, receipt):
 def materialize_config(row, cycle, hours, root):
     import tomllib
     from gpuwm.toml_document import emit_experiment_toml
-    config = tomllib.loads((REGISTRY.parent / row["config"]).read_text())
+    config = tomllib.loads((REGISTRY.parent / row["config"]).read_text(encoding="utf-8"))
     config["experiment"].update(start_time=cycle.replace(tzinfo=None), run_seconds=float(hours * 3600))
     config["fetch"].update(cycle=cycle.strftime("%Y-%m-%dT%H"), hours=hours, cadence=1)
     # The race publishes hourly. The recipe's operational cadence change
@@ -385,8 +385,12 @@ def command_for(args, row, cycle, root):
     # refuses enabled [tiles] ("one domain has one road"); "auto" there means
     # the cards hold it, so a plain multi-card race resolves auto to off.
     # An explicit --tiles on still reaches that refusal by name.
-    tiles = "off" if args.tiles == "auto" and (args.devices or 0) > 1 else args.tiles
-    command += ["--outdir", str(root / "forecast"), "--tiles", tiles,
+    from gpuwm.tiles_flags import arguments as tiles_arguments, effective_mode
+    limit = getattr(args, "tiles_vram_gib", None)
+    tiles = effective_mode(args.tiles, limit) or "auto"
+    if tiles == "auto" and (args.devices or 0) > 1 and limit is None:
+        tiles = "off"
+    command += ["--outdir", str(root / "forecast"), *tiles_arguments(tiles, limit),
                 "--products", args.products]
     # go treats any nonempty value except "off" as a settings filename.
     # Preserve its absent-option default instead of trying to open "auto".
@@ -528,7 +532,9 @@ def live_race(args, row, cycle, root, receipt):
                 if not standby:
                     receipt["launch_at"] = receipt["command_started_at"]
                 print("race: " + " ".join(command), flush=True)
-                process = subprocess.Popen(command, start_new_session=(os.name == "posix"))
+                from gpuwm.runtime_manifest import child_module_env
+                process = subprocess.Popen(command, start_new_session=(os.name == "posix"),
+                                           env=child_module_env())
             code = process.poll() if process else None
             if metadata is None or time.monotonic() >= next_metadata or code is not None:
                 metadata = collect_receipts(root, args.publish_receipt, publish_root=args.publish_root, cycle=cycle)

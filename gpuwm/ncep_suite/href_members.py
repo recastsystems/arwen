@@ -21,6 +21,8 @@ import time
 import urllib.error
 import urllib.request
 
+from gpuwm import offline
+
 SOURCES = pathlib.Path(__file__).resolve().parents[1] / "data" / "ncep_suite" / "href_sources.json"
 ROOT = [""]  # --local-root, for members written on this machine
 
@@ -70,6 +72,8 @@ def get(url, gov, rng=None, tries=6):
             err = e
         except Exception as e:  # network hiccup: retry with backoff
             err = e
+        if k + 1 == tries or offline.refused(err):
+            break
         time.sleep(min(30, 2 ** k))
     raise RuntimeError(f"{url} {rng}: {err}")
 

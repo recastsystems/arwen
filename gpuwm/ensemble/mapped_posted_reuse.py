@@ -93,6 +93,7 @@ def prepare_posted_mapped_member(provider, member_index, *, posted_plan,
         admit_preparation, preprocess_identity, release_backend_memory)
     from gpuwm.ingest.preparation_price import price_forcing_preparation
     from gpuwm.ingest.real import initialize_real
+    from gpuwm.ingest.wrfinput_startup import fill_start_vertical_velocity
     from gpuwm.moisture_floor_receipt import moisture_floor_proof_entry
     from gpuwm.native_wrf_contract import native_geometry_contract, native_static_export_fields
     from gpuwm.wrf_direct import (export_prepared_wrf, StockWrfExportUnsupported,
@@ -191,6 +192,8 @@ def prepare_posted_mapped_member(provider, member_index, *, posted_plan,
             boundary_species=boundary_species)
         initialized.state.set_map_coriolis(*map_factors, *coriolis,
             sina=rotation[0], cosa=rotation[1])
+        if index == 0:
+            fill_start_vertical_velocity(initialized, cfg)
         return met, initialized
 
     output_root = Path(output_root)

@@ -6,6 +6,7 @@ from dataclasses import asdict
 from pathlib import Path
 import tempfile
 import tomllib
+from gpuwm.config_authority import config_tables
 
 
 #: The route name a native HRRR root preparation gives the shared
@@ -73,8 +74,14 @@ def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
         # a single-domain [perturbation] block here, before any source is
         # decoded: the prepared single-domain runner applies no bubble.
         root_perturbation_deferral(experiment_config, announce=False)
-        raw = tomllib.loads(read_config_authority(experiment_config).payload.decode("utf-8"))
+        raw = config_tables(read_config_authority(experiment_config).payload)
         authority = str(read_config_authority(experiment_config).source)
+        # Quoted numbers read as numbers before the fills below look at the
+        # schemes, as in the loader behind the forecast: with
+        # mp_physics = "28" the forecast ran HRRR's Thompson generation and
+        # this preparation recorded WRF v4.6.1's.
+        from gpuwm.experiment import with_settled_setting_types
+        raw = with_settled_setting_types(raw, authority)
         # The scheme generations the declared [fetch] source carries are
         # filled BEFORE the table is split off, exactly as the config-table
         # loader behind `gpuwm sim` fills them
@@ -203,11 +210,9 @@ def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
         if isinstance(raw.get(key),dict) and 'domain' in raw[key]:
             raw[key]['domain'] = {gid:control for gid,control in raw[key]['domain'].items()
                                   if int(gid) == full.root.grid_id}
-    from gpuwm.experiment import (drop_unreached_grell_selectors,
-                                  drop_unreached_relocation,
-                                  drop_unreached_sase_selectors)
-    drop_unreached_sase_selectors(raw, [full.root.run])
-    drop_unreached_grell_selectors(raw, [full.root.run])
+    from gpuwm.experiment import (drop_unreached_relocation,
+                                  drop_unreached_scheme_settings)
+    drop_unreached_scheme_settings(raw, [full.root.run])
     drop_unreached_relocation(raw, [full.root.grid_id])
     # Rebuilding d01 must not ask the one-grid validator to place a nest.
     # An implicit all-grid split already includes the root.
@@ -235,9 +240,8 @@ def resolve_root_experiment(*, target, vertical, namelist_input, start_time,
     from gpuwm.case_data import resolved_case_data_paths
     from gpuwm.static.highres_production import parse_static_table
     base_dir = Path(authority).resolve().parent
-    from gpuwm.config import _anchor_config_file_paths
-    for table in [raw.get("shared", {}), *raw.get("domain", [])]:
-        _anchor_config_file_paths(table, Path(authority), keys=("wind_farm_table", "wind_farms"))
+    from gpuwm.config import anchor_experiment_file_paths
+    anchor_experiment_file_paths(raw, Path(authority))
     if "case_data" in raw:
         raw["case_data"] = resolved_case_data_paths(
             raw["case_data"], base_dir=base_dir, source=authority)

@@ -41,6 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from gpuwm.clocks import Unrenewed
 from gpuwm.render_layout import fs_path
 
 GEOREF_FILENAME = "render-georef.json"
@@ -167,7 +168,7 @@ def _acquire(outdir: Path) -> Path:
 
     lock = Path(fs_path(outdir / (GEOREF_FILENAME + LOCK_SUFFIX)))
     started = time.monotonic()
-    refused_since = None
+    refused_since, unrenewed = None, Unrenewed(confirm=2.0)
     while True:
         try:
             handle = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -187,7 +188,8 @@ def _acquire(outdir: Path) -> Path:
                 elif now - refused_since > _REFUSED_GRACE_SECONDS:
                     raise
         try:
-            age = time.time() - lock.stat().st_mtime
+            taken = lock.stat().st_mtime
+            age = unrenewed.seconds(taken, taken)
         except OSError:
             age = None
         if age is not None and age > _LOCK_STALE_SECONDS:

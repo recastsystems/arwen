@@ -36,6 +36,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import contextvars
+import json
+import os
 import sys
 
 #: Separates a message's ACTION half from its WHY half inside one string.
@@ -83,15 +85,6 @@ def invocation() -> tuple[str, ...] | None:
     return _INVOCATION
 
 
-def _shell_word(token: str) -> str:
-    """``token`` spelled so a shell reads it back as one word."""
-
-    if token and not any(char.isspace() for char in token) \
-            and '"' not in token:
-        return token
-    return '"' + token.replace('"', '\\"') + '"'
-
-
 def reinvocation(fallback: str | None = None) -> str | None:
     """The reader's own command line, re-runnable, else ``fallback``.
 
@@ -105,7 +98,8 @@ def reinvocation(fallback: str | None = None) -> str | None:
 
     if _INVOCATION is None:
         return fallback
-    return " ".join(("gpuwm", *map(_shell_word, _INVOCATION)))
+    from gpuwm.prep_output import shell_word
+    return " ".join(("gpuwm", *map(shell_word, _INVOCATION)))
 
 
 def layered(action: str, why: str) -> str:
@@ -394,9 +388,36 @@ def warn_once(key: str, action: str, why: str = "") -> None:
     warn(action, why)
 
 
-#: Sentences a ``warn(..., once=True)`` call has already printed in this
-#: process.
-_PRINTED_ONCE: set[str] = set()
+#: The environment entry with the lines the process that started this one has printed (:func:`said_environment`).
+SAID_ENV = "GPUWM_SAID_BY_PARENT"
+
+
+def _said_by_parent() -> set[str]:
+    try:
+        said = json.loads(os.environ.get(SAID_ENV, "[]"))
+    except ValueError:
+        said = ()
+    return {line for line in said if isinstance(line, str)} if isinstance(said, list) else set()
+
+
+#: Sentences a ``warn(..., once=True)`` or :func:`say_once` call has already printed in this
+#: process, or in the door that started it on the same terminal.
+_PRINTED_ONCE: set[str] = _said_by_parent()
+
+
+def said_environment() -> dict:
+    """The entry for a worker that writes on this terminal: what was said once is not said again.
+
+    THE BREAKAGE: ``gpuwm run --wrfinput`` and ``--met-em`` start a worker that loads the same case, and each run named its
+    renderer twice and warned twice over the same setting."""
+    return {SAID_ENV: json.dumps(sorted(_PRINTED_ONCE))} if _PRINTED_ONCE else {}
+
+
+def say_once(line: str) -> None:
+    """Print ``line`` on stderr, at most once for this terminal."""
+    if line not in _PRINTED_ONCE:
+        _PRINTED_ONCE.add(line)
+        print(line, file=sys.stderr, flush=True)
 
 
 def tell(action: str) -> None:
@@ -463,6 +484,6 @@ __all__ = [
     "each_warning_once",
     "explain_enabled", "explain_scope", "layered", "muted_warnings",
     "reinvocation",
-    "remove_warning_observer", "render", "set_explain",
+    "remove_warning_observer", "render", "said_environment", "say_once", "set_explain",
     "set_invocation", "split", "tell", "warn",
 ]

@@ -123,7 +123,8 @@ def test_prepared_restart_without_locator_is_refused_before_any_work(tmp_path, c
         plan_for(config, tmp_path / "out", restart=tmp_path / "old.npz")
     text = config.read_text().split("[case_data]", 1)[0]
     config.write_text(text)
-    assert main(["go", str(config), "--restart", "old.npz", "--outdir",
+    (tmp_path / "old.npz").write_bytes(b"checkpoint operand")
+    assert main(["go", str(config), "--restart", str(tmp_path / "old.npz"), "--outdir",
                  str(tmp_path / "out"), "--dry-run"]) == 2
     assert "prepared_root" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
@@ -226,7 +227,7 @@ def test_a_dry_run_refuses_a_start_the_forecast_would_refuse(tmp_path, capsys, e
                  "--outdir", str(tmp_path / "unused"), "--products", "none", "--dry-run"])
     said = capsys.readouterr()
     assert code == (2 if earlier else 0), said.err
-    assert ("moist_adv_opt (changed)" in said.err and "Next: launch the configuration without --prepared-root" in said.err) is earlier
+    assert ("moist_adv_opt (changed)" in said.err and f"The command: gpuwm go {config} --prepare-only" in said.err) is earlier
 
 
 @pytest.mark.parametrize("damage", ["source", "child missing"])

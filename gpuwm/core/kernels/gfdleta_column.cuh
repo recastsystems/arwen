@@ -437,6 +437,7 @@ typedef struct {
     myis = *its;
     myie = *ite;
     i__1 = myie;
+#pragma unroll 1
     for (iq = myis; iq <= i__1; iq += 64) {
 	itop = iq + 63;
 	if (itop > myie) {
@@ -444,12 +445,15 @@ typedef struct {
 	}
 	jtop = itop - iq + 1;
 	i__2 = jtop;
+#pragma unroll 1
 	for (ip = 1; ip <= i__2; ++ip) {
 	    ir = iq + ip - 1;
 	    if (nclds[ir] == 0) {
 		i__3 = lp1;
+#pragma unroll 1
 		for (j = 1; j <= i__3; ++j) {
 		    i__4 = lp1;
+#pragma unroll 1
 		    for (i__ = 1; i__ <= i__4; ++i__) {
 			cldipt[i__ + (j + ip * 82) * 82 - 6807] = 1.f;
 
@@ -461,11 +465,13 @@ typedef struct {
 		k1 = ktop[ir + 2] + 1;
 		k2 = kbtm[ir + 2];
 		i__4 = lp1;
+#pragma unroll 1
 		for (j = 1; j <= i__4; ++j) {
 		    cldrow[j - 1] = 1.f;
 
 		}
 		i__4 = k2;
+#pragma unroll 1
 		for (j = 1; j <= i__4; ++j) {
 		    cldrow[j - 1] = xcld;
 
@@ -474,8 +480,10 @@ typedef struct {
 		i__4 = k1, i__3 = k2 + 1;
 		kb = max(i__4,i__3);
 		i__4 = lp1;
+#pragma unroll 1
 		for (k = kb; k <= i__4; ++k) {
 		    i__3 = lp1;
+#pragma unroll 1
 		    for (kp = 1; kp <= i__3; ++kp) {
 			cldipt[kp + (k + ip * 82) * 82 - 6807] = cldrow[kp -
 				1];
@@ -483,11 +491,13 @@ typedef struct {
 		    }
 		}
 		i__3 = lp1;
+#pragma unroll 1
 		for (j = 1; j <= i__3; ++j) {
 		    cldrow[j - 1] = 1.f;
 
 		}
 		i__3 = lp1;
+#pragma unroll 1
 		for (j = k1; j <= i__3; ++j) {
 		    cldrow[j - 1] = xcld;
 
@@ -496,8 +506,10 @@ typedef struct {
 		i__3 = k1 - 1;
 		kt = min(i__3,k2);
 		i__3 = kt;
+#pragma unroll 1
 		for (k = 1; k <= i__3; ++k) {
 		    i__4 = lp1;
+#pragma unroll 1
 		    for (kp = 1; kp <= i__4; ++kp) {
 			cldipt[kp + (k + ip * 82) * 82 - 6807] = cldrow[kp -
 				1];
@@ -506,8 +518,10 @@ typedef struct {
 		}
 		if (k2 + 1 <= k1 - 1) {
 		    i__4 = k1 - 1;
+#pragma unroll 1
 		    for (j = k2 + 1; j <= i__4; ++j) {
 			i__3 = lp1;
+#pragma unroll 1
 			for (i__ = 1; i__ <= i__3; ++i__) {
 			    cldipt[i__ + (j + ip * 82) * 82 - 6807] = 1.f;
 
@@ -515,8 +529,10 @@ typedef struct {
 		    }
 		} else if (k1 <= k2) {
 		    i__3 = k2;
+#pragma unroll 1
 		    for (j = k1; j <= i__3; ++j) {
 			i__4 = lp1;
+#pragma unroll 1
 			for (i__ = 1; i__ <= i__4; ++i__) {
 			    cldipt[i__ + (j + ip * 82) * 82 - 6807] = xcld;
 
@@ -526,16 +542,19 @@ typedef struct {
 	    }
 	    if (nclds[ir] >= 2) {
 		i__4 = nclds[ir];
+#pragma unroll 1
 		for (nc = 2; nc <= i__4; ++nc) {
 		    xcld = 1.f - camt[ir + (nc + 1)];
 		    k1 = ktop[ir + (nc + 1)] + 1;
 		    k2 = kbtm[ir + (nc + 1)];
 		    i__3 = lp1;
+#pragma unroll 1
 		    for (j = 1; j <= i__3; ++j) {
 			cldrow[j - 1] = 1.f;
 
 		    }
 		    i__3 = k2;
+#pragma unroll 1
 		    for (j = 1; j <= i__3; ++j) {
 			cldrow[j - 1] = xcld;
 
@@ -544,8 +563,10 @@ typedef struct {
 		    i__3 = k1, i__5 = k2 + 1;
 		    kb = max(i__3,i__5);
 		    i__3 = lp1;
+#pragma unroll 1
 		    for (k = kb; k <= i__3; ++k) {
 			i__5 = lp1;
+#pragma unroll 1
 			for (kp = 1; kp <= i__5; ++kp) {
 			    cldipt[kp + (k + ip * 82) * 82 - 6807] *= cldrow[
 				    kp - 1];
@@ -553,11 +574,13 @@ typedef struct {
 			}
 		    }
 		    i__5 = lp1;
+#pragma unroll 1
 		    for (j = 1; j <= i__5; ++j) {
 			cldrow[j - 1] = 1.f;
 
 		    }
 		    i__5 = lp1;
+#pragma unroll 1
 		    for (j = k1; j <= i__5; ++j) {
 			cldrow[j - 1] = xcld;
 
@@ -566,8 +589,10 @@ typedef struct {
 		    i__5 = k1 - 1;
 		    kt = min(i__5,k2);
 		    i__5 = kt;
+#pragma unroll 1
 		    for (k = 1; k <= i__5; ++k) {
 			i__3 = lp1;
+#pragma unroll 1
 			for (kp = 1; kp <= i__3; ++kp) {
 			    cldipt[kp + (k + ip * 82) * 82 - 6807] *= cldrow[
 				    kp - 1];
@@ -576,8 +601,10 @@ typedef struct {
 		    }
 		    if (k1 <= k2) {
 			i__3 = k2;
+#pragma unroll 1
 			for (j = k1; j <= i__3; ++j) {
 			    i__5 = lp1;
+#pragma unroll 1
 			    for (i__ = 1; i__ <= i__5; ++i__) {
 				cldipt[i__ + (j + ip * 82) * 82 - 6807] *=
 					xcld;
@@ -591,10 +618,13 @@ typedef struct {
 
 	}
 	i__2 = lp1;
+#pragma unroll 1
 	for (j = 1; j <= i__2; ++j) {
 	    i__4 = lp1;
+#pragma unroll 1
 	    for (i__ = 1; i__ <= i__4; ++i__) {
 		i__5 = jtop;
+#pragma unroll 1
 		for (ip = 1; ip <= i__5; ++ip) {
 		    ir = iq + ip - 1;
 		    cldfac[ir + (i__ + j * 82)] = cldipt[i__ + (j + ip * 82) *
@@ -693,8 +723,10 @@ typedef struct {
     myis = *its;
     myie = *ite;
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tmp3[i__ + k - 2] = (real)r_lg10(&avephi[i__ + k]) + *h16e1;
 	    r__1 = tmp3[i__ + k - 2] * *ten;
@@ -710,11 +742,13 @@ typedef struct {
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	emiss[i__ + l] = *haf * (emiss[i__ + l] + emiss[i__ + lp1]);
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	it1[i__ - 1] = fxoe1[i__ + 1];
 	ww1[i__ - 1] = *ten - dte1[i__ + 1];
@@ -722,8 +756,10 @@ typedef struct {
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    it1[i__ + (k + 1) - 2] = fyo[i__ + k - 2] + fxoe1[i__ + (k + 1)];
 	    it1[i__ + (lp2 + k - 1) - 2] = fyo[i__ + k - 2] + fxoe1[i__ + k];
@@ -733,14 +769,17 @@ typedef struct {
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (kp = 1; kp <= i__1; ++kp) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    it1[i__ + (kp + llp1) - 2] = fyo[i__ + kp - 2] + fxoe1[i__ + 1];
 
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__1 = ww1[i__ - 1] * ww2[i__ - 1];
 	r__2 = ww2[i__ - 1] * dte1[i__ + 1];
@@ -750,8 +789,10 @@ typedef struct {
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__3 = ww1[i__ + (k + 1) - 2] * ww2[i__ + (k + 1) - 2];
 	    r__4 = ww2[i__ + (k + 1) - 2] * dte1[i__ + (k + 1)];
@@ -777,8 +818,10 @@ typedef struct {
 	}
     }
     i__1 = lp1;
+#pragma unroll 1
     for (kp = 2; kp <= i__1; ++kp) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__3 = ww1[i__ - 1] * ww2[i__ + kp - 2];
 	    r__4 = ww2[i__ + kp - 2] * dte1[i__ + 1];
@@ -794,6 +837,7 @@ typedef struct {
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__1 = ww1[i__ - 1] * ww2[i__ - 1];
 	r__2 = ww2[i__ - 1] * dte1[i__ + 1];
@@ -802,8 +846,10 @@ typedef struct {
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__3 = ww1[i__ + (k + 1) - 2] * ww2[i__ + (k + 1) - 2];
 	    r__4 = ww2[i__ + (k + 1) - 2] * dte1[i__ + (k + 1)];
@@ -899,8 +945,10 @@ typedef struct {
     myis = *its;
     myie = *ite;
     i__1 = lp2 - *klen;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tmp3[i__ + k - 2] = (real)r_lg10(&avephi[i__ + (*klen + k - 1)])
 		    + *h16e1;
@@ -918,13 +966,16 @@ typedef struct {
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	emiss[i__ + l] = *haf * (emiss[i__ + l] + emiss[i__ + lp1]);
 
     }
     i__2 = lp1 - *klen;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    dt[i__ + k - 2] = dte2[i__ + (*klen - 1)];
 	    ival[i__ + k - 2] = fyo[i__ + k - 2] + fxoe2[i__ + (*klen - 1)];
@@ -932,8 +983,10 @@ typedef struct {
 	}
     }
     i__1 = lp1 - *klen;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = gd_tables__1.t1[ival[i__ + k - 2] - 1] + du[i__ + k - 2] *
 		    gd_tables__1.t2[ival[i__ + k - 2] - 1];
@@ -994,8 +1047,10 @@ typedef struct {
 
     myis = *its;
     myie = *ite;
+#pragma unroll 1
     for (k = 1; k <= 2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tmp3[i__ + k - 2] = (real)r_lg10(&avephi[i__ + k]) + *h16e1;
 	    r__1 = tmp3[i__ + k - 2] * *ten;
@@ -1069,8 +1124,10 @@ typedef struct {
     myis = *its;
     myie = *ite;
     i__1 = llp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = tv[i__ + k] * *hp1;
 	    fxo[i__ + k - 2] = (real)r_int(&r__1);
@@ -1218,21 +1275,27 @@ typedef struct {
 	goto L100;
     }
     i__1 = *jme;
+#pragma unroll 1
     for (j = *jms; j <= i__1; ++j) {
 	i__2 = *kme;
+#pragma unroll 1
 	for (k = *kms; k <= i__2; ++k) {
 	    i__3 = *ime;
+#pragma unroll 1
 	    for (i__ = *ims; i__ <= i__3; ++i__) {
 		cldfra[i__ + (k + j * 82)] = 0.f;
 	    }
 	}
     }
     i__1 = *kme;
+#pragma unroll 1
     for (k = *kms; k <= i__1; ++k) {
 	kflip = *kme + 1 - k;
 	i__2 = *jte;
+#pragma unroll 1
 	for (j = *jts; j <= i__2; ++j) {
 	    i__3 = *ite;
+#pragma unroll 1
 	    for (i__ = *its; i__ <= i__3; ++i__) {
 		p8wflip[i__ + (k + j * 82) - 84] = p8w[i__ + (kflip + j * 82)]
 			;
@@ -1240,11 +1303,14 @@ typedef struct {
 	}
     }
     i__1 = *kte;
+#pragma unroll 1
     for (k = *kts; k <= i__1; ++k) {
 	kflip = *kte + 1 - k;
 	i__2 = *jte;
+#pragma unroll 1
 	for (j = *jts; j <= i__2; ++j) {
 	    i__3 = *ite;
+#pragma unroll 1
 	    for (i__ = *its; i__ <= i__3; ++i__) {
 		tflip[i__ + (k + j * 82) - 84] = t[i__ + (kflip + j * 82)];
 
@@ -1267,8 +1333,10 @@ typedef struct {
 	}
     }
     i__1 = *jte;
+#pragma unroll 1
     for (j = *jts; j <= i__1; ++j) {
 	i__2 = *ite;
+#pragma unroll 1
 	for (i__ = *its; i__ <= i__2; ++i__) {
 	    cubot[i__ + j - 2] = *kte + 1 - hbot[i__ + j];
 	    cutop[i__ + j - 2] = *kte + 1 - htop[i__ + j];
@@ -1292,11 +1360,14 @@ typedef struct {
 	    jms, jme, kms, kme, its, ite, jts, jte, kts, kte, gt, clock, work);
     if (*gfdl_lw__) {
 	i__1 = *jte;
+#pragma unroll 1
 	for (j = *jts; j <= i__1; ++j) {
 	    i__2 = *kte;
+#pragma unroll 1
 	    for (k = *kts; k <= i__2; ++k) {
 		kflip = *kte + 1 - k;
 		i__3 = *ite;
+#pragma unroll 1
 		for (i__ = *its; i__ <= i__3; ++i__) {
 		    thratenlw[i__ + (k + j * 82)] = tendl[i__ + (kflip + j *
 			    81) - 83] / pi3d[i__ + (k + j * 82)];
@@ -1310,11 +1381,14 @@ typedef struct {
     }
     if (*gfdl_sw__) {
 	i__1 = *jte;
+#pragma unroll 1
 	for (j = *jts; j <= i__1; ++j) {
 	    i__2 = *kte;
+#pragma unroll 1
 	    for (k = *kts; k <= i__2; ++k) {
 		kflip = *kte + 1 - k;
 		i__3 = *ite;
+#pragma unroll 1
 		for (i__ = *its; i__ <= i__3; ++i__) {
 		    thratensw[i__ + (k + j * 82)] = tends[i__ + (kflip + j *
 			    81) - 83] / pi3d[i__ + (k + j * 82)];
@@ -1323,8 +1397,10 @@ typedef struct {
 	}
     }
     i__1 = *jte;
+#pragma unroll 1
     for (j = *jts; j <= i__1; ++j) {
 	i__2 = *ite;
+#pragma unroll 1
 	for (i__ = *its; i__ <= i__2; ++i__) {
 	    hbotr[i__ + j] = hbot[i__ + j];
 	    htopr[i__ + j] = htop[i__ + j];
@@ -1336,11 +1412,14 @@ typedef struct {
 L100:
     if (*gfdl_sw__) {
 	i__1 = *jte;
+#pragma unroll 1
 	for (j = *jts; j <= i__1; ++j) {
 	    i__2 = *kte;
+#pragma unroll 1
 	    for (k = *kts; k <= i__2; ++k) {
 		kflip = *kte + 1 - k;
 		i__3 = *ite;
+#pragma unroll 1
 		for (i__ = *its; i__ <= i__3; ++i__) {
 		    thraten[i__ + (k + j * 82)] += thratensw[i__ + (k + j *
 			    82)];
@@ -1602,8 +1681,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
     myis = *its;
     myie = *ite;
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = temp[i__ + k] * *hp1;
 	    vtmp3[i__ + k - 2] = (real)r_int(&r__1);
@@ -1614,8 +1695,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__1 = t[i__ + (k + 1)] * *hp1;
 	    vtmp3[i__ + k - 2] = (real)r_int(&r__1);
@@ -1625,6 +1708,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	fxoe2[i__ + lp1 - 2] = fxo[i__ + l - 2];
 	dte2[i__ + lp1 - 2] = dt[i__ + l - 2];
@@ -1635,8 +1719,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] - 1];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] - 1];
@@ -1644,8 +1730,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 82) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2] *
 		     dsorc[i__ + k - 2];
@@ -1653,8 +1741,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 27];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 27];
@@ -1662,8 +1752,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 164) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1671,8 +1763,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 55];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 55];
@@ -1680,8 +1774,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 246) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1689,8 +1785,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 83];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 83];
@@ -1698,8 +1796,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 328) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1707,8 +1807,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 111];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 111];
@@ -1716,8 +1818,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 410) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1725,8 +1829,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 139];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 139];
@@ -1734,8 +1840,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 492) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1743,8 +1851,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 167];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 167];
@@ -1752,8 +1862,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 574) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1761,8 +1873,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 195];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 195];
@@ -1770,8 +1884,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 656) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1779,8 +1895,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 223];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 223];
@@ -1788,8 +1906,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 738) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1797,8 +1917,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 251];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 251];
@@ -1806,8 +1928,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 820) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1815,8 +1939,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 279];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 279];
@@ -1824,8 +1950,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 902) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1833,8 +1961,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 307];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 307];
@@ -1842,8 +1972,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 984) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		    * dsorc[i__ + k - 2];
@@ -1851,8 +1983,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 335];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 335];
@@ -1860,8 +1994,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 1066) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		     * dsorc[i__ + k - 2];
@@ -1869,8 +2005,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    vtmp3[i__ + k - 2] = gd_tables__1.source[ixo[i__ + k - 2] + 363];
 	    dsorc[i__ + k - 2] = gd_tables__1.dsrce[ixo[i__ + k - 2] + 363];
@@ -1878,8 +2016,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    sorc[i__ + (k + 1148) - 84] = vtmp3[i__ + k - 2] + dt[i__ + k - 2]
 		     * dsorc[i__ + k - 2];
@@ -1887,8 +2027,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = sorc[i__ + (k + 902) - 84] + sorc[i__ + (k + 984) - 84];
 	    ss1[i__ + k - 2] = r__1 + sorc[i__ + (k + 1148) - 84];
@@ -1896,8 +2038,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    csour[i__ + k - 2] = sorc[i__ + (k + 738) - 84] + sorc[i__ + (k +
 		    820) - 84];
@@ -1905,8 +2049,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__2 = temp[i__ + k] * temp[i__ + k];
 	    r__1 = r__2 * temp[i__ + k];
@@ -1915,8 +2061,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    oss[i__ + (k + 1) - 2] = sorc[i__ + (k + 1067) - 84] - sorc[i__ +
 		    (k + 1066) - 84];
@@ -1929,14 +2077,17 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    avephi[i__ + k - 2] = totphi[i__ + (k + 1)];
 
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	avephi[i__ + lp1 - 2] = avephi[i__ + lm1 - 2] + emx1[i__];
 
@@ -1946,8 +2097,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite,
 	    jts, jte, kts, kte, gt, clock, work);
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = bo3rnd[2] * tphio3[i__ + (k + 1)] / toto3[i__
 		    + (k + 1)];
@@ -1967,8 +2120,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    co2sp[i__ + (k + 1) - 2] = over1d[i__ + k - 2] * co21[i__ + ((k +
 		    1) * 82 + 1)];
@@ -1976,21 +2131,26 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    co21[i__ + (k + 83)] *= over1d[i__ + k - 2];
 
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	rlog[i__ - 1] = over1d[i__ - 1] * co2nbl[i__ + 1];
 
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__2 = tc[i__ - 1] * e1flx[i__ + k - 2] + ss1[i__ - 1] * cnttau[
 		    i__ + (k - 1) - 2];
@@ -2001,6 +2161,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = tc[i__ - 1] * e1flx[i__ - 1] + ss1[i__ - 1];
 	r__1 = r__2 + sorc[i__ + 983];
@@ -2008,8 +2169,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = lp1;
+#pragma unroll 1
     for (kp = 2; kp <= i__2; ++kp) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__2 = oss[i__ + kp - 2] * to3sp[i__ + (kp - 1) - 2] + ss2[i__ +
 		    kp - 2] * cnttau[i__ + (kp - 1) - 2];
@@ -2027,13 +2190,16 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    jde, kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte,
 	    kts, kte, gt, clock, work);
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	vtmp3[i__ - 1] = 1.f;
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    vtmp3[i__ + (k + 1) - 2] = cnttau[i__ + k - 2] * cldfac[i__ + (k
 		    + 83)];
@@ -2041,8 +2207,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__1 = *radcon * delp[i__ + k];
 	    cts[i__ + k - 2] = r__1 * (tc[i__ + k - 2] * (e1ctw2[i__ + k - 2]
@@ -2053,8 +2221,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    vtmp3[i__ + k - 2] = tc[i__ + k - 2] * (cldfac[i__ + (k + 82)] * (
 		    e1cts1[i__ + k - 2] - e1ctw1[i__ + k - 2]) - cldfac[i__ +
@@ -2063,6 +2233,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__1 = tc[i__ + lp1 - 2] * cldfac[i__ + (lp1 + 82)];
 	flx1e1[i__ - 1] = r__1 * (e1cts1[i__ + lp1 - 2] - e1ctw1[i__ + lp1 -
@@ -2070,8 +2241,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    flx1e1[i__ - 1] += vtmp3[i__ + k - 2];
 
@@ -2079,11 +2252,14 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = lm1;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	klen = k;
 	i__1 = lp1 - k;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    i__3 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__3; ++i__) {
 		avephi[i__ + (kk + k - 1) - 2] = totphi[i__ + (kk + k)] -
 			totphi[i__ + k];
@@ -2091,6 +2267,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__3 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__3; ++i__) {
 	    avephi[i__ + lp1 - 2] = avephi[i__ + lm1 - 2] + emx1[i__];
 
@@ -2099,8 +2276,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 		haf, ten, ids, ide, jds, jde, kds, kde, ims, ime, jms, jme,
 		kms, kme, its, ite, jts, jte, kts, kte, gt, clock, work);
 	i__3 = lp1 - k;
+#pragma unroll 1
 	for (kk = 1; kk <= i__3; ++kk) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		avmo3[i__ + (kk + k - 1) - 2] = toto3[i__ + (kk + k)] - toto3[
 			i__ + k];
@@ -2114,8 +2293,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__1 = lp1 - k;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    i__3 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__3; ++i__) {
 		fac1[i__ + (k + kk - 1) - 2] = bo3rnd[2] * avpho3[i__ + (k +
 			kk - 1) - 2] / avmo3[i__ + (k + kk - 1) - 2];
@@ -2137,8 +2318,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__3 = lp1;
+#pragma unroll 1
 	for (kp = k + 1; kp <= i__3; ++kp) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		co21[i__ + (k + kp * 82)] = over1d[i__ + (kp - 1) - 2] * co21[
 			i__ + (k + kp * 82)];
@@ -2146,13 +2329,16 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    rlog[i__ + k - 2] = over1d[i__ + k - 2] * co2nbl[i__ + k];
 
 	}
 	i__1 = lp1;
+#pragma unroll 1
 	for (kp = k + 1; kp <= i__1; ++kp) {
 	    i__3 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__3; ++i__) {
 		r__2 = oss[i__ + kp - 2] * to31d[i__ + (kp - 1) - 2] + ss2[
 			i__ + kp - 2] * cont1d[i__ + (kp - 1) - 2];
@@ -2163,8 +2349,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__3 = lp1;
+#pragma unroll 1
 	for (kp = k + 1; kp <= i__3; ++kp) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		r__2 = oss[i__ + k - 2] * to31d[i__ + (kp - 1) - 2] + ss2[i__
 			+ k - 2] * cont1d[i__ + (kp - 1) - 2];
@@ -2177,6 +2365,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	tpl[i__ - 1] = temp[i__ + l];
 	tpl[i__ + lp1 - 2] = *haf * (t[i__ + lp1] + temp[i__ + l]);
@@ -2184,8 +2373,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tpl[i__ + k - 2] = t[i__ + k];
 	    tpl[i__ + (k + l) - 2] = t[i__ + k];
@@ -2193,6 +2384,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	avephi[i__ - 1] = var2[i__ + l];
 	avephi[i__] = var2[i__ + l] + empl[i__ + l];
@@ -2205,14 +2397,17 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	    kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts,
 	    kte, gt, clock, work);
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    emisdg[i__ + k - 2] = emd[i__ + (k + l) - 2] + emd[i__ + k - 2];
 
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	emspec[i__ - 1] = (emd[i__ - 1] * empl[i__ + 1] - emd[i__ + lp1 - 2] *
 		 empl[i__ + lp1]) / emx1[i__] + *quartr * (emiss[i__ - 1] +
@@ -2223,6 +2418,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	fac1[i__ + l - 2] = bo3rnd[2] * var4[i__ + l] / var3[i__ + l];
 	r__2 = *four * ao3rnd[2];
@@ -2239,16 +2435,20 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    rlog[i__ + k - 2] = (real)gd_log(rlog[i__ + k - 2]);
 
 	}
     }
     i__1 = lm1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    delpr1[i__ + (k + 1) - 2] = delp[i__ + (k + 1)] * (press[i__ + (k
 		    + 1)] - p[i__ + (k + 1)]);
@@ -2258,8 +2458,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    delpr2[i__ + (k + 1) - 2] = delp[i__ + k] * (p[i__ + (k + 1)] -
 		    press[i__ + k]);
@@ -2269,6 +2471,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	alp[i__ + ll - 2] = -rlog[i__ + l - 2];
 	alp[i__ + llp1 - 2] = -rlog[i__ + l - 2] * (real)gd_sqrt((real)(delp[i__
@@ -2276,8 +2479,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__1 = llp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    c__[i__ + k - 2] = alp[i__ + k - 2] * (*hmp66667 + alp[i__ + k -
 		    2] * (*quartr + alp[i__ + k - 2] * *hm6666m2));
@@ -2285,6 +2490,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	co21[i__ + (lp1 + lp1 * 82)] = *one + c__[i__ + l - 2];
 	co21[i__ + (lp1 + l * 82)] = *one + (delp2[i__ + l] * c__[i__ + ll -
@@ -2296,8 +2502,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    co21[i__ + (k + k * 82)] = *one + *haf * (c__[i__ + (lm1 + k) - 2]
 		     + c__[i__ + (k - 1) - 2]);
@@ -2305,8 +2513,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = lm1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    csub[i__ + (k + 1) - 2] = cntval[i__ + (k + 1)] * delpr1[i__ + (k
 		    + 1) - 2];
@@ -2316,8 +2526,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = llm2;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    csub2[i__ + (k + 1) - 2] = gd_tables__1.sko3r * csub[i__ + (k + 1)
 		     - 2];
@@ -2331,14 +2543,17 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	contdg[i__ + lp1 - 2] = c__[i__ + llm1 - 2] + 1.f;
 	to3dg[i__ + lp1 - 2] = c2[i__ + llm1 - 2] + 1.f;
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    contdg[i__ + k - 2] = *one + *haf * (c__[i__ + k - 2] + c__[i__ +
 		    (lm1 + k) - 2]);
@@ -2348,8 +2563,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__2 = dtc[i__ + k - 2] * emisdg[i__ + k - 2] + ss2[i__ + k - 2] *
 		     contdg[i__ + k - 2];
@@ -2360,6 +2577,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = css[i__ + lp1 - 2] * co21[i__ + (lp1 + l * 82)] + dtc[i__ +
 		lp1 - 2] * emspec[i__];
@@ -2374,8 +2592,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = *radcon * (flx[i__ + (k + 1) - 2] - flx[i__ + k - 2]);
 	    heatem[i__ + k - 2] = r__1 * delp[i__ + k];
@@ -2383,8 +2603,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    heatra[i__ + k] = heatem[i__ + k - 2] - cts[i__ + k - 2] - ctso3[
 		    i__ + k - 2] + excts[i__ + k - 2];
@@ -2392,8 +2614,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = heatra[i__ + k] * delp2[i__ + k];
 	    vsum1[i__ + k - 2] = r__1 * *radcon1;
@@ -2401,14 +2625,17 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topflx[i__] = flx1e1[i__ - 1] + gxcts[i__ - 1];
 	flxnet[i__ - 1] = topflx[i__];
 
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    flxnet[i__ + k - 2] = flxnet[i__ + (k - 1) - 2] + vsum1[i__ + (k
 		    - 1) - 2];
@@ -2416,12 +2643,14 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	grnflx[i__] = flxnet[i__ + lp1 - 2];
 
     }
     icnt = 0;
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	icnt += nclds[i__];
 
@@ -2431,6 +2660,7 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
     }
     kclds = nclds[myis];
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 
 	i__2 = nclds[i__];
@@ -2438,10 +2668,12 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
     }
     i__1 = kclds;
+#pragma unroll 1
     for (kk = 1; kk <= i__1; ++kk) {
 	kmin = lp1;
 	kmax = 0;
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    j1 = ktop[i__ + (kk + 1)];
 	    j3 = kbtm[i__ + (kk + 1)];
@@ -2459,8 +2691,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
 	++kmin;
 	i__2 = kmax;
+#pragma unroll 1
 	for (k = kmin; k <= i__2; ++k) {
 	    i__3 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__3; ++i__) {
 		if (ktop[i__ + (kk + 1)] < k && k <= kbtm[i__ + (kk + 1)]) {
 		    z1[i__ + k - 2] = (p[i__ + k] - ptop[i__ - 1]) * delptc[
@@ -2476,8 +2710,10 @@ GD_DEVICE real fpvs_(real *t, GDTable *gt, GDClock *clock, GDScratch *work)
 
 L6999:
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = *radcon * (flxnet[i__ + (k + 1) - 2] - flxnet[i__ + k - 2])
 		    ;
@@ -3254,25 +3490,30 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
     nk = 81;
     nkp = nk + 1;
     i__1 = np;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 
 	r__1 = phalf[k] * .01f;
 	phalf[k] = r__1 * 1e3f;
     }
     i__1 = nk;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	ph[k - 1] *= 1013250.f;
 
 	p[k - 1] *= 1013250.f;
     }
     ph[nkp - 1] *= 1013250.f;
+#pragma unroll 1
     for (k = 1; k <= 25; ++k) {
+#pragma unroll 1
 	for (l = 1; l <= 10; ++l) {
 	    ro31[l + k * 10 - 11] = o3hi[l + k * 10 - 11];
 	    ro32[l + k * 10 - 11] = o3hi[l + k * 10 - 11];
 
 	}
     }
+#pragma unroll 1
     for (ncase = 1; ncase <= 4; ++ncase) {
 	itape = ncase + 50;
 	iplace = 2;
@@ -3286,7 +3527,9 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	    iplace = 3;
 	}
 	if (ncase == 1 || ncase == 2) {
+#pragma unroll 1
 	    for (k = 26; k <= 41; ++k) {
+#pragma unroll 1
 		for (l = 1; l <= 10; ++l) {
 		    ro31[l + k * 10 - 11] = o3lo1[l + (k - 25) * 10 - 11];
 		    ro32[l + k * 10 - 11] = o3lo2[l + (k - 25) * 10 - 11];
@@ -3295,7 +3538,9 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	if (ncase == 3 || ncase == 4) {
+#pragma unroll 1
 	    for (k = 26; k <= 41; ++k) {
+#pragma unroll 1
 		for (l = 1; l <= 10; ++l) {
 		    ro31[l + k * 10 - 11] = o3lo3[l + (k - 25) * 10 - 11];
 		    ro32[l + k * 10 - 11] = o3lo4[l + (k - 25) * 10 - 11];
@@ -3304,7 +3549,9 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	    }
 	}
 	i__1 = nkk;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
+#pragma unroll 1
 	    for (l = 1; l <= 10; ++l) {
 		duo3n[l + kk * 19 - 20] = ro31[11 - l + kk * 10 - 11];
 
@@ -3316,11 +3563,14 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	}
 	if (ncase == 2 || ncase == 4) {
 	    i__1 = nkk;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
+#pragma unroll 1
 		for (l = 1; l <= 19; ++l) {
 		    tempn[l - 1] = duo3n[20 - l + kk * 19 - 20];
 
 		}
+#pragma unroll 1
 		for (l = 1; l <= 19; ++l) {
 		    duo3n[l + kk * 19 - 20] = tempn[l - 1];
 
@@ -3328,8 +3578,10 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 
 	    }
 	}
+#pragma unroll 1
 	for (l = 1; l <= 19; ++l) {
 	    i__1 = nkk;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 
 		rstd[kk - 1] = duo3n[l + kk * 19 - 20];
@@ -3337,6 +3589,7 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	    nkm = nk - 1;
 	    nkmm = nk - 3;
 	    i__1 = nkmm;
+#pragma unroll 1
 	    for (k = 4; k <= i__1; k += 2) {
 		ki = k / 2;
 
@@ -3346,15 +3599,18 @@ GD_DEVICE real gausin_(real *xsd, GDTable *gt, GDClock *clock, GDScratch *work)
 	    rdata[1] = (rstd[1] + rstd[0]) * .5f;
 	    rdata[nkm - 1] = (rstd[nkk - 1] + rstd[nkk - 2]) * .5f;
 	    i__1 = nk;
+#pragma unroll 1
 	    for (k = 1; k <= i__1; k += 2) {
 		kq = (k + 1) / 2;
 
 		rdata[k - 1] = rstd[kq - 1];
 	    }
 	    i__1 = n;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 		rbar[kk - 1] = 0.f;
 		i__2 = nk;
+#pragma unroll 1
 		for (k = 1; k <= i__2; ++k) {
 		    if (ph[k] < phalf[kk]) {
 			goto L98;
@@ -3380,6 +3636,7 @@ L98:
 		    goto L99;
 		}
 		i__2 = nk;
+#pragma unroll 1
 		for (k = 1; k <= i__2; ++k) {
 		    if (ph[k - 1] < phalf[kk] && ph[k] >= phalf[kk + 1]) {
 			rbar[kk - 1] = rdata[k - 1];
@@ -3390,6 +3647,7 @@ L99:
 		;
 	    }
 	    o3rd = 0.f;
+#pragma unroll 1
 	    for (kk = 1; kk <= 80; ++kk) {
 
 		o3rd += rdata[kk - 1] * (ph[kk] - ph[kk - 1]);
@@ -3398,6 +3656,7 @@ L99:
 	    o3rd /= 980.f;
 	    o3tot = 0.f;
 	    i__1 = n;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 
 		o3tot += rbar[kk - 1] * (phalf[kk + 1] - phalf[kk]);
@@ -3405,6 +3664,7 @@ L99:
 	    o3tot /= 980.f;
 	    o3du = o3tot / 2.144f;
 	    i__1 = n;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 
 		dduo3[l + kk * 19 - 20] = rbar[kk - 1] * .01f;
@@ -3412,11 +3672,14 @@ L99:
 
 	}
 	i__1 = n;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
+#pragma unroll 1
 	    for (l = 1; l <= 19; ++l) {
 		o35deg[(l << 1) - 1 + kk * 37 - 38] = dduo3[l + kk * 19 - 20];
 
 	    }
+#pragma unroll 1
 	    for (l = 1; l <= 18; ++l) {
 		o35deg[(l << 1) + kk * 37 - 38] = (dduo3[l + kk * 19 - 20] +
 			dduo3[l + 1 + kk * 19 - 20]) * .5f;
@@ -3425,32 +3688,40 @@ L99:
 
 	}
 	if (iplace == 1) {
+#pragma unroll 1
 	    for (jj = 1; jj <= 37; ++jj) {
 		i__1 = n;
+#pragma unroll 1
 		for (ken = 1; ken <= i__1; ++ken) {
 		    dduo3n[jj + ken * 37] = o35deg[jj + ken * 37 - 38];
 
 		}
 	    }
 	} else if (iplace == 2) {
+#pragma unroll 1
 	    for (jj = 1; jj <= 37; ++jj) {
 		i__1 = n;
+#pragma unroll 1
 		for (ken = 1; ken <= i__1; ++ken) {
 		    ddo3n2[jj + ken * 37] = o35deg[jj + ken * 37 - 38];
 
 		}
 	    }
 	} else if (iplace == 3) {
+#pragma unroll 1
 	    for (jj = 1; jj <= 37; ++jj) {
 		i__1 = n;
+#pragma unroll 1
 		for (ken = 1; ken <= i__1; ++ken) {
 		    ddo3n3[jj + ken * 37] = o35deg[jj + ken * 37 - 38];
 
 		}
 	    }
 	} else if (iplace == 4) {
+#pragma unroll 1
 	    for (jj = 1; jj <= 37; ++jj) {
 		i__1 = n;
+#pragma unroll 1
 		for (ken = 1; ken <= i__1; ++ken) {
 		    ddo3n4[jj + ken * 37] = o35deg[jj + ken * 37 - 38];
 
@@ -3524,13 +3795,16 @@ L99:
 
 
     i__1 = *myie;
+#pragma unroll 1
     for (i__ = *myis; i__ <= i__1; ++i__) {
 	th2 = xlat[i__] * .2f;
 	jjrow[i__ - 1] = 19.001f - th2;
 	tthan[i__ - 1] = 19 - jjrow[i__ - 1] - th2;
     }
+#pragma unroll 1
     for (k = 1; k <= 81; ++k) {
 	i__1 = *myie;
+#pragma unroll 1
 	for (i__ = *myis; i__ <= i__1; ++i__) {
 	    r__2 = gd_tables__1.xduo3n[jjrow[i__ - 1] + k * 37 - 38] +
 		    gd_clock__1.rsin1 * gd_tables__1.xdo3n2[jjrow[i__ - 1] +
@@ -3561,16 +3835,20 @@ L20:
     goto L20;
 L25:
     i__1 = *lk;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	nhalf = 41;
 	i__2 = *myie;
+#pragma unroll 1
 	for (i__ = *myis; i__ <= i__2; ++i__) {
 	    jjrow[i__ - 1] = nhalf;
 	}
 	i__2 = numitr;
+#pragma unroll 1
 	for (it = 1; it <= i__2; ++it) {
 	    nhalf = (nhalf + 1) / 2;
 	    i__3 = *myie;
+#pragma unroll 1
 	    for (i__ = *myis; i__ <= i__3; ++i__) {
 		if (pozn[i__ + k] < gd_tables__1.prgfdl[jjrow[i__ - 1] - 2]) {
 		    jjrow[i__ - 1] -= nhalf;
@@ -3588,6 +3866,7 @@ L25:
 
 	}
 	i__2 = *myie;
+#pragma unroll 1
 	for (i__ = *myis; i__ <= i__2; ++i__) {
 	    if (pozn[i__ + k] < gd_tables__1.prgfdl[0]) {
 		qo3[i__ + k] = qo3o3[i__ - 1];
@@ -3943,6 +4222,7 @@ GD_DEVICE real radfs_c_b85 = 50.f;
     ssolar = 1.9600000381469727f / (gd_clock__1.r1 * gd_clock__1.r1);
     ssolar *= .97f;
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	ir = i__ + *ibeg - 1;
 	th2 = xlat[ir] * .20000000298023224f;
@@ -3956,8 +4236,10 @@ GD_DEVICE real radfs_c_b85 = 50.f;
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    ir = i__ + *ibeg - 1;
 	    temp[i__ + k - 2] = tt[ir + k];
@@ -3973,8 +4255,10 @@ GD_DEVICE real radfs_c_b85 = 50.f;
 	goto L65;
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    qo3[i__ + k - 2] = o3qo3[i__ + *ibeg - 1 + k];
 
@@ -3986,6 +4270,7 @@ L65:
     }
     iq = 11;
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	if (coszen[i__ - 1] > 0.f && slmsk[i__ + *ibeg - 1] > .5f) {
 
@@ -4016,10 +4301,12 @@ L110:
 	goto L135;
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	phalf[0] = 0.f;
 	phalf[lp1 - 1] = ppi[i__ + *kme];
 	i__2 = lm1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    phalf[k] = pp[i__ + k];
 	}
@@ -4027,6 +4314,7 @@ L110:
 		 kde, ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts,
 		kte, gt, clock, work);
 	i__2 = l;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    r__2 = dduo3n[jjrow[i__ - 1] + k * 37 - 38] + gd_clock__1.rsin1 *
 		    ddo3n2[jjrow[i__ - 1] + k * 37 - 38];
@@ -4050,6 +4338,7 @@ L110:
     }
 L135:
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	alvd[i__ - 1] = sfcalb[i__ - 1];
 	alnd[i__ - 1] = sfcalb[i__ - 1];
@@ -4074,16 +4363,20 @@ L135:
 	}
 
     }
+#pragma unroll 1
     for (n = 1; n <= 2; ++n) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    rrcl[i__ + (n + 12)] = alvd[i__ - 1];
 	    ttcl[i__ + (n + 12)] = 0.f;
 
 	}
     }
+#pragma unroll 1
     for (n = 3; n <= 12; ++n) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    rrcl[i__ + (n + 12)] = alnd[i__ - 1];
 	    ttcl[i__ + (n + 12)] = 0.f;
@@ -4097,8 +4390,10 @@ L135:
 	goto L300;
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    eqcmt[i__ + k - 2] = camt[i__ + k] * emcld[i__ + k];
 
@@ -4117,6 +4412,7 @@ L135:
 	    radfs_c_b53, &radfs_c_b54, &radfs_c_b55, &radfs_c_b56, ids, ide, jds, jde, kds, kde, ims,
 	    ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte, gt, clock, work);
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	ir = i__ + *ibeg - 1;
 	flwup[ir] = topflx[i__ - 1] * .001f;
@@ -4129,14 +4425,17 @@ L135:
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	tdum = (heatra[i__ + l - 2] + heatra[i__ + lm1 - 2]) * .5f;
 	heatra[i__ + l - 2] = tdum;
 	heatra[i__ + lm1 - 2] = tdum;
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    hlw[i__ + *ibeg - 1 + k] = heatra[i__ + k - 2] *
 		    1.1574000382097438e-5f;
@@ -4157,6 +4456,7 @@ L300:
 	    radfs_c_b44, ids, ide, jds, jde, kds, kde, ims, ime, jms, jme, kms, kme,
 	     its, ite, jts, jte, kts, kte, gt, clock, work);
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	ir = i__ + *ibeg - 1;
 	fswup[ir] = uf[i__ - 1] * .001f;
@@ -4171,8 +4471,10 @@ L300:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    swh[i__ + *ibeg - 1 + k] = hsw[i__ + k - 2] *
 		    1.1574000382097438e-5f;
@@ -4430,8 +4732,10 @@ GD_DEVICE integer radtn_c__0 = 0;
     lm1 = lm - 1;
     lp1 = lm + 1;
     i__1 = *jte;
+#pragma unroll 1
     for (j = *jts; j <= i__1; ++j) {
 	i__2 = *ite;
+#pragma unroll 1
 	for (i__ = *its; i__ <= i__2; ++i__) {
 	    lmh[i__ + j - 2] = *kme - 1;
 	    lvl[i__ + j - 2] = 0;
@@ -4466,8 +4770,10 @@ GD_DEVICE integer radtn_c__0 = 0;
     gd_clock__1.rcos2 = (real)gd_cos((real)(rang * 2.f));
     if (short__) {
 	i__1 = myje;
+#pragma unroll 1
 	for (j = myjs; j <= i__1; ++j) {
 	    i__2 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__2; ++i__) {
 		czmean[i__ + j] = 0.f;
 		tot[i__ + j - 2] = 0.f;
@@ -4475,6 +4781,7 @@ GD_DEVICE integer radtn_c__0 = 0;
 	}
 	i__1 = *nrads;
 	i__2 = *nphs;
+#pragma unroll 1
 	for (ii = 0; i__2 < 0 ? ii >= i__1 : ii <= i__1; ii += i__2) {
 	    times = *xtime * 60.f + ii * *dt;
 	    zenith_(&times, &dayi, &hour, &idat[1], ihrst, &glon[2], &glat[2],
@@ -4482,8 +4789,10 @@ GD_DEVICE integer radtn_c__0 = 0;
 		    kds, kde, ims, ime, jms, jme, kms, kme, its, ite, jts,
 		    jte, kts, kte, gt, clock, work);
 	    i__3 = myje;
+#pragma unroll 1
 	    for (j = myjs; j <= i__3; ++j) {
 		i__4 = myie;
+#pragma unroll 1
 		for (i__ = myis; i__ <= i__4; ++i__) {
 		    if (czen[i__ + j - 2] > 0.f) {
 			czmean[i__ + j] += czen[i__ + j - 2];
@@ -4493,8 +4802,10 @@ GD_DEVICE integer radtn_c__0 = 0;
 	    }
 	}
 	i__2 = myje;
+#pragma unroll 1
 	for (j = myjs; j <= i__2; ++j) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		if (tot[i__ + j - 2] > 0.f) {
 		    czmean[i__ + j] /= tot[i__ + j - 2];
@@ -4503,17 +4814,22 @@ GD_DEVICE integer radtn_c__0 = 0;
 	}
     }
     i__2 = lm;
+#pragma unroll 1
     for (l = 2; l <= i__2; ++l) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    pozn[i__ + l - 2] = 1.f;
 	}
     }
     i__2 = myje;
+#pragma unroll 1
     for (j = myjs; j <= i__2; ++j) {
 	i__1 = lm;
+#pragma unroll 1
 	for (l = 1; l <= i__1; ++l) {
 	    i__3 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__3; ++i__) {
 		tmid[i__ + l - 2] = t[i__ + (j * 82 + 1)];
 		qmid[i__ + l - 2] = 9.999999960041972e-13f;
@@ -4527,8 +4843,10 @@ GD_DEVICE integer radtn_c__0 = 0;
 	    }
 
 	}
+#pragma unroll 1
 	for (n = 1; n <= 3; ++n) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		cldcfr[i__ + n - 2] = 0.f;
 		mtop[i__ + n - 2] = 0;
@@ -4537,10 +4855,12 @@ GD_DEVICE integer radtn_c__0 = 0;
 
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    lml = lmh[i__ + j - 2];
 	    lvlij = lvl[i__ + j - 2];
 	    i__3 = lml;
+#pragma unroll 1
 	    for (l = 1; l <= i__3; ++l) {
 		pmid[i__ + (l + lvlij) - 2] = pflip[i__ + (l + j * 82)];
 		pint[i__ + (l + lvlij + 1) - 2] = p8wflip[i__ + (l + 1 + j *
@@ -4557,6 +4877,7 @@ GD_DEVICE integer radtn_c__0 = 0;
 	    }
 	    if (lvlij > 0) {
 		kntlyr = 0;
+#pragma unroll 1
 		for (l = lvlij; l >= 1; --l) {
 		    ++kntlyr;
 		    pmid[i__ + l - 2] = p8wflip[i__ + (j * 82 + 1)] - (real) (
@@ -4575,6 +4896,7 @@ GD_DEVICE integer radtn_c__0 = 0;
 
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    psfc[i__ - 1] = p8wflip[i__ + (*kme + j * 82)];
 	    d__1 = (doublereal) (psfc[i__ - 1] * 1e-5f);
@@ -4597,10 +4919,12 @@ GD_DEVICE integer radtn_c__0 = 0;
 
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    lml = lmh[i__ + j - 2];
 	    lvlij = lvl[i__ + j - 2];
 	    i__3 = lml;
+#pragma unroll 1
 	    for (l = 1; l <= i__3; ++l) {
 		ll = l + lvlij;
 		wv = qmid[i__ + ll - 2] / (1.f - qmid[i__ + ll - 2]);
@@ -4659,11 +4983,13 @@ L255:
 	}
 	if (cncld) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		if (cubot[i__ + j] - cutop[i__ + j] > 1.f) {
 		    clfr = cc[0];
 		    pmod = cuppt[i__ + j] * convprate;
 		    if (pmod > ppt[0]) {
+#pragma unroll 1
 			for (nc = 1; nc <= 10; ++nc) {
 			    if (pmod > ppt[nc - 1]) {
 				nmod = nc;
@@ -4687,6 +5013,7 @@ L255:
 		    lcnvb = i_nint(&cubot[i__ + j]) + lvlij;
 		    lcnvb = min(lm,lcnvb);
 		    i__3 = lcnvb;
+#pragma unroll 1
 		    for (ll = lcnvt; ll <= i__3; ++ll) {
 
 			r__1 = 0.f, r__2 = 1.f - csmid[i__ + ll - 2];
@@ -4697,11 +5024,14 @@ L255:
 	    }
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    i__3 = lm;
+#pragma unroll 1
 	    for (l = 0; l <= i__3; ++l) {
 		cldamt[l] = 0.f;
 	    }
+#pragma unroll 1
 	    for (nlvl = 1; nlvl <= 3; ++nlvl) {
 		cldmax = 0.f;
 		malvl = lm;
@@ -4718,6 +5048,7 @@ L255:
 		    llbot = lm1;
 		}
 		i__3 = llbot;
+#pragma unroll 1
 		for (l = lltop; l <= i__3; ++l) {
 
 		    r__1 = csmid[i__ + l - 2], r__2 = ccmid[i__ + l - 2];
@@ -4735,6 +5066,7 @@ L255:
 		kth1 = 0;
 		kth2 = 0;
 		i__3 = llbot;
+#pragma unroll 1
 		for (ll = lltop; ll <= i__3; ++ll) {
 		    l = llbot - ll + lltop;
 		    bit1 = FALSE_;
@@ -4804,10 +5136,12 @@ L480:
 
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    taudar[i__ - 1] = 1.f;
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    lml = lmh[i__ + j - 2];
 	    lvlij = lvl[i__ + j - 2];
@@ -4816,16 +5150,19 @@ L480:
 	    kbtm[i__ - 1] = lp1;
 	    camt[i__ - 1] = 1.f;
 	    kcld[i__ - 1] = 2;
+#pragma unroll 1
 	    for (nband = 1; nband <= 12; ++nband) {
 		rrcl[i__ + (nband + 12) - 14] = 0.f;
 		ttcl[i__ + (nband + 12) - 14] = 1.f;
 	    }
 	    i__3 = lp1;
+#pragma unroll 1
 	    for (l = 2; l <= i__3; ++l) {
 		camt[i__ + l - 2] = 0.f;
 		ktop[i__ + l - 2] = 1;
 		kbtm[i__ + l - 2] = 1;
 		emis[i__ + l - 2] = 0.f;
+#pragma unroll 1
 		for (nband = 1; nband <= 12; ++nband) {
 		    rrcl[i__ + (nband + l * 12) - 14] = 0.f;
 		    ttcl[i__ + (nband + l * 12) - 14] = 1.f;
@@ -4834,6 +5171,7 @@ L480:
 	    }
 	    new_cloud__ = TRUE_;
 	    i__3 = lml;
+#pragma unroll 1
 	    for (l = 2; l <= i__3; ++l) {
 		ll = lml - l + 1 + lvlij;
 
@@ -4873,6 +5211,7 @@ L480:
 	    ncld = nclds[i__ - 1];
 	    if (ncld >= 1) {
 		i__3 = ncld + 1;
+#pragma unroll 1
 		for (nc = 2; nc <= i__3; ++nc) {
 		    tauc = 0.f;
 		    qsum = 0.f;
@@ -4886,6 +5225,7 @@ L480:
 		    i__4 = nbtm, i__5 = kbtm[i__ + nc - 2];
 		    nbtm = max(i__4,i__5);
 		    i__4 = nbtm;
+#pragma unroll 1
 		    for (ll = nktp; ll <= i__4; ++ll) {
 			if (ll >= ktop[i__ + nc - 2] && ll <= kbtm[i__ + nc -
 				2] && bitx) {
@@ -4915,6 +5255,7 @@ L480:
 				-2.4900000095367432f));
 		    }
 		    if (qsum >= 9.9999997473787516e-6f) {
+#pragma unroll 1
 			for (nband = 1; nband <= 12; ++nband) {
 			    if (bitx) {
 				prod = abcff[nband - 1] * qsum;
@@ -4956,6 +5297,7 @@ L480:
 
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fctr = pint[i__] / (pint[i__] - pint[i__ - 1]);
 	    pozn[i__ - 1] = fctr * (pmid[i__ - 1] - pint[i__ - 1]);
@@ -4973,6 +5315,7 @@ L480:
 		kts, kte, &imd, &jmd, &jndx, gt, clock, work);
 	if (long__) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		glw[i__ + j] = flwdns[i__ - 1];
 		rlwtoa[i__ + j] = flwup[i__ - 1];
@@ -4980,6 +5323,7 @@ L480:
 	}
 	if (short__) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		gsw[i__ + j] = fswdns[i__ - 1] - fswups[i__ - 1];
 		rswin[i__ + j] = fswdns[i__ - 1];
@@ -4988,6 +5332,7 @@ L480:
 	    }
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    cfracl[i__ + j] = cldcfr[i__ - 1];
 	    cfracm[i__ + j] = cldcfr[i__];
@@ -4996,6 +5341,7 @@ L480:
 		cfsmax = 0.f;
 		cfcmax = 0.f;
 		i__3 = lmh[i__ + j - 2];
+#pragma unroll 1
 		for (l = 1; l <= i__3; ++l) {
 		    ll = l + lvl[i__ + j - 2];
 
@@ -5017,6 +5363,7 @@ L480:
 	    }
 	    lml = lmh[i__ + j - 2];
 	    i__3 = lml;
+#pragma unroll 1
 	    for (l = 1; l <= i__3; ++l) {
 		ll = lml - l + 1 + lvl[i__ + j - 2];
 
@@ -5219,8 +5566,10 @@ L1031:
     myis = *its;
     myie = *ite;
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    x[i__ + k - 2] = temp[i__ + k] - *h25e2;
 	    y[i__ + k - 2] = x[i__ + k - 2] * x[i__ + k - 2];
@@ -5228,6 +5577,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	ctmp[i__ - 1] = *one;
 	ctmp2[i__ - 1] = 1.f;
@@ -5235,8 +5585,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[1] * x[i__ + k - 2] + bpcm[1] *
 		     y[i__ + k - 2]);
@@ -5264,14 +5616,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5281,8 +5636,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[1] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5295,8 +5652,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] = sorc[i__ + (k + 82)] * (ctmp[i__ + (k + 1) - 2]
 		    - ctmp[i__ + k - 2]);
@@ -5304,6 +5663,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5315,8 +5675,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[2] * x[i__ + k - 2] + bpcm[2] *
 		     y[i__ + k - 2]);
@@ -5344,14 +5706,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5361,8 +5726,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[2] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5375,8 +5742,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 164)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5384,6 +5753,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5395,8 +5765,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[3] * x[i__ + k - 2] + bpcm[3] *
 		     y[i__ + k - 2]);
@@ -5424,14 +5796,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5441,8 +5816,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[3] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5455,8 +5832,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 246)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5464,6 +5843,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5475,8 +5855,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[4] * x[i__ + k - 2] + bpcm[4] *
 		     y[i__ + k - 2]);
@@ -5504,14 +5886,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5521,8 +5906,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[4] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5535,8 +5922,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 328)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5544,6 +5933,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5555,8 +5945,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[5] * x[i__ + k - 2] + bpcm[5] *
 		     y[i__ + k - 2]);
@@ -5584,14 +5976,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5601,8 +5996,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[5] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5617,8 +6014,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 410)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5626,6 +6025,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5637,8 +6037,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[6] * x[i__ + k - 2] + bpcm[6] *
 		     y[i__ + k - 2]);
@@ -5666,14 +6068,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5683,8 +6088,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[6] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5699,8 +6106,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 492)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5708,6 +6117,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5719,8 +6129,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[7] * x[i__ + k - 2] + bpcm[7] *
 		     y[i__ + k - 2]);
@@ -5748,14 +6160,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5765,8 +6180,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[7] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5781,8 +6198,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 574)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5790,6 +6209,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5801,8 +6221,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[8] * x[i__ + k - 2] + bpcm[8] *
 		     y[i__ + k - 2]);
@@ -5830,14 +6252,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5847,8 +6272,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[8] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5863,8 +6290,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 656)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5872,6 +6301,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5883,8 +6313,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[9] * x[i__ + k - 2] + bpcm[9] *
 		     y[i__ + k - 2]);
@@ -5912,14 +6344,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -5929,8 +6364,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[9] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -5945,8 +6382,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 738)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -5954,6 +6393,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -5965,8 +6405,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[10] * x[i__ + k - 2] + bpcm[10]
 		     * y[i__ + k - 2]);
@@ -5994,14 +6436,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -6011,8 +6456,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[10] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -6027,8 +6474,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 820)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -6036,6 +6485,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -6047,8 +6497,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[11] * x[i__ + k - 2] + bpcm[11]
 		     * y[i__ + k - 2]);
@@ -6076,14 +6528,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -6093,8 +6548,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[11] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -6109,8 +6566,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 902)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -6118,6 +6577,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -6129,8 +6589,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[12] * x[i__ + k - 2] + bpcm[12]
 		     * y[i__ + k - 2]);
@@ -6158,14 +6620,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -6175,8 +6640,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[12] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -6191,8 +6658,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 984)] * (ctmp[i__ + (k + 1) - 2]
 		     - ctmp[i__ + k - 2]);
@@ -6200,6 +6669,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -6211,8 +6681,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[13] * x[i__ + k - 2] + bpcm[13]
 		     * y[i__ + k - 2]);
@@ -6240,14 +6712,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -6257,8 +6732,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fac1[i__ + k - 2] = acomb[13] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -6274,8 +6751,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 1066)] * (ctmp[i__ + (k + 1) -
 		    2] - ctmp[i__ + k - 2]);
@@ -6283,6 +6762,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -6294,8 +6774,10 @@ L1031:
 
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    f[i__ + k - 2] = *h44194m2 * (apcm[14] * x[i__ + k - 2] + bpcm[14]
 		     * y[i__ + k - 2]);
@@ -6323,14 +6805,17 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	topm[i__ - 1] = phitmp[i__ - 1];
 	topphi[i__ - 1] = psitmp[i__ - 1];
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    topm[i__ + k - 2] = topm[i__ + (k - 1) - 2] + phitmp[i__ + k - 2];
 	    topphi[i__ + k - 2] = topphi[i__ + (k - 1) - 2] + psitmp[i__ + k
@@ -6340,8 +6825,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    fac1[i__ + k - 2] = acomb[14] * topm[i__ + k - 2];
 	    fac2[i__ + k - 2] = fac1[i__ + k - 2] * topm[i__ + k - 2] / (
@@ -6356,8 +6843,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    excts[i__ + k] += sorc[i__ + (k + 1148)] * (ctmp[i__ + (k + 1) -
 		    2] - ctmp[i__ + k - 2]);
@@ -6365,6 +6854,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	r__2 = *haf * delp[i__ + l];
 	r__1 = r__2 * (tt[i__ + lm1 - 2] * (p[i__ + lp1] - press[i__ + l]) +
@@ -6376,16 +6866,20 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    gxcts[i__] -= excts[i__ + k];
 
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = excts[i__ + k] * *radcon;
 	    excts[i__ + k] = r__1 * delp[i__ + k];
@@ -6393,8 +6887,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    ctmp2[i__ + (k + 1) - 2] = co2sp[i__ + (k + 1)] * cldfac[i__ + (k
 		    + 83)];
@@ -6404,8 +6900,10 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = *radcon * delp[i__ + k];
 	    ctso3[i__ + k] = r__1 * (csour[i__ + k] * (ctmp2[i__ + (k + 1) -
@@ -6583,6 +7081,7 @@ L1031:
     myie = *ite;
     myis1 = myis + 1;
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	r__1 = *h1224e3 * coszro[i__];
 	secz[i__ - 1] = *h35e1 / (real)gd_sqrt((real)(r__1 * coszro[i__] + *one))
@@ -6593,8 +7092,10 @@ L1031:
 
     }
     i__1 = lm1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    pp[i__ + (k + 1) - 2] = *haf * (press[i__ + (k + 1)] + press[i__
 		    + k]);
@@ -6602,8 +7103,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    dp[i__ + k - 2] = pp[i__ + (k + 1) - 2] - pp[i__ + k - 2];
 	    pr2[i__ + k - 2] = *haf * (pp[i__ + k - 2] + pp[i__ + (k + 1) - 2]
@@ -6612,15 +7115,19 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    pr2[i__ + k - 2] *= tmp1[i__ - 1];
 
 	}
     }
+#pragma unroll 1
     for (n = 1; n <= 12; ++n) {
 	i__2 = myie;
+#pragma unroll 1
 	for (ip = myis; ip <= i__2; ++ip) {
 	    r__3 = *ssolar * *h69766e5;
 	    r__2 = r__3 * coszro[ip];
@@ -6630,6 +7137,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	rray[i__ - 1] = *hp219 / (*one + *hp816 * coszro[i__]);
 	r__1 = (*one - rray[i__ - 1]) * (*one - *rrayav);
@@ -6638,6 +7146,7 @@ L1031:
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	rray[i__ - 1] = .104f / (*one + coszro[i__] * 4.8f);
 	r__1 = (*one - rray[i__ - 1]) * (*one - .093f);
@@ -6646,8 +7155,10 @@ L1031:
 
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__2 = *ginv * rh2o[i__ + k];
 	    r__1 = r__2 * dp[i__ + k - 2];
@@ -6663,6 +7174,7 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (ip = myis; ip <= i__1; ++ip) {
 	ud[ip - 1] = *zero;
 	udco2[ip - 1] = *zero;
@@ -6672,8 +7184,10 @@ L1031:
 
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 2; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    ud[i__ + k - 2] = ud[i__ + (k - 1) - 2] + du[i__ + (k - 1) - 2] *
 		    secz[i__ - 1];
@@ -6687,6 +7201,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (ip = myis; ip <= i__2; ++ip) {
 	ur[ip + lp1 - 2] = ud[ip + lp1 - 2];
 	urco2[ip + lp1 - 2] = udco2[ip + lp1 - 2];
@@ -6695,8 +7210,10 @@ L1031:
 	uco2[ip + (lp1 + lp1) - 2] = urco2[ip + lp1 - 2];
 
     }
+#pragma unroll 1
     for (k = l; k >= 1; --k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (ip = myis; ip <= i__2; ++ip) {
 	    ur[ip + k - 2] = ur[ip + (k + 1) - 2] + du[ip + k - 2] * *diffctr;
 	    urco2[ip + k - 2] = urco2[ip + (k + 1) - 2] + duco2[ip + k - 2] *
@@ -6709,8 +7226,10 @@ L1031:
 	}
     }
     i__2 = ll;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tco2[i__ + (k + 1) - 2] = *one - *two * (*h235m3 * (real)gd_exp((
 		    real)(*hp26 * (real)gd_log((real)(uco2[i__ + (k + 1) - 2] + *
@@ -6719,16 +7238,20 @@ L1031:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tdco2[i__ + (k + 1) - 2] = tco2[i__ + (k + 1) - 2];
 
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tuco2[i__ + k - 2] = tco2[i__ + (lp1 + k) - 2];
 
@@ -6737,8 +7260,10 @@ L1031:
     r__1 = *h1036e2 * *h1036e2;
     htemp = r__1 * *h1036e2;
     i__1 = ll;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    r__1 = *two * uo3[i__ + (k + 1) - 2];
 	    r__4 = htemp * uo3[i__ + (k + 1) - 2];
@@ -6753,24 +7278,30 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tdo3[i__ + (k + 1) - 2] = to3[i__ + (k + 1) - 2];
 
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tuo3[i__ + k - 2] = to3[i__ + (lp1 + k) - 2];
 
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 
 	    r__1 = *fifty, r__2 = abcff[1] * ud[i__ + (k + 1) - 2];
@@ -6786,14 +7317,17 @@ L1031:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	dfn[i__ - 1] = *one;
 	ufn[i__ + lp1 - 2] = dfn[i__ + lp1 - 2];
 
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    dfswl[i__ + k] = dfn[i__ + k - 2] * dfntop[i__ - 1];
 	    r__1 = refl[i__ - 1] * ufn[i__ + k - 2];
@@ -6802,6 +7336,7 @@ L1031:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	gdfvb[i__] = dfswl[i__ + lp1] * (real)gd_exp((real)(secz[i__ - 1] *
 		-.15746f));
@@ -6811,11 +7346,14 @@ L1031:
 	gdfnd[i__] = *zero;
 
     }
+#pragma unroll 1
     for (n = 2; n <= 12; ++n) {
 	if (n == 2) {
 	    i__2 = l;
+#pragma unroll 1
 	    for (k = 1; k <= i__2; ++k) {
 		i__1 = myie;
+#pragma unroll 1
 		for (i__ = myis; i__ <= i__1; ++i__) {
 		    dfn[i__ + (k + 1) - 2] = ttd[i__ + (k + 1) - 2] * tdco2[
 			    i__ + (k + 1) - 2];
@@ -6825,8 +7363,10 @@ L1031:
 	    }
 	} else {
 	    i__1 = l;
+#pragma unroll 1
 	    for (k = 1; k <= i__1; ++k) {
 		i__2 = myie;
+#pragma unroll 1
 		for (i__ = myis; i__ <= i__2; ++i__) {
 
 		    r__1 = *fifty, r__2 = abcff[n] * ud[i__ + (k + 1) - 2];
@@ -6841,14 +7381,17 @@ L1031:
 	    }
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    dfn[i__ - 1] = *one;
 	    ufn[i__ + lp1 - 2] = dfn[i__ + lp1 - 2];
 
 	}
 	i__2 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    i__1 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__1; ++i__) {
 		dfswl[i__ + k] += dfn[i__ + k - 2] * dfntop[i__ + n - 2];
 		r__1 = alnb[i__] * ufn[i__ + k - 2];
@@ -6857,6 +7400,7 @@ L1031:
 	    }
 	}
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    gdfnb[i__] += dfn[i__ + lp1 - 2] * dfntop[i__ + n - 2];
 
@@ -6864,16 +7408,20 @@ L1031:
 
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    fswl[i__ + k] = ufswl[i__ + k] - dfswl[i__ + k];
 
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    hswl[i__ + k] = *radcon * (fswl[i__ + (k + 1)] - fswl[i__ + k]) /
 		    dp[i__ + k - 2];
@@ -6882,6 +7430,7 @@ L1031:
     }
     kclds = nclds[myis];
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis1; i__ <= i__1; ++i__) {
 
 	i__2 = nclds[i__];
@@ -6889,8 +7438,10 @@ L1031:
 
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    dfswc[i__ + k] = dfswl[i__ + k];
 	    ufswc[i__ + k] = ufswl[i__ + k];
@@ -6899,8 +7450,10 @@ L1031:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    hswc[i__ + k] = hswl[i__ + k];
 
@@ -6910,14 +7463,17 @@ L1031:
 	return 0;
     }
     i__1 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    xamt[i__ + k - 2] = camt[i__ + k];
 
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	nnclds = nclds[i__];
 	ccmax[i__ - 1] = *zero;
@@ -6926,6 +7482,7 @@ L1031:
 	}
 	ccmax[i__ - 1] = *one;
 	i__1 = nnclds;
+#pragma unroll 1
 	for (k = 1; k <= i__1; ++k) {
 	    ccmax[i__ - 1] *= *one - camt[i__ + (k + 1)];
 
@@ -6933,6 +7490,7 @@ L1031:
 	ccmax[i__ - 1] = *one - ccmax[i__ - 1];
 	if (ccmax[i__ - 1] > *zero) {
 	    i__1 = nnclds;
+#pragma unroll 1
 	    for (k = 1; k <= i__1; ++k) {
 		xamt[i__ + (k + 1) - 2] = camt[i__ + (k + 1)] / ccmax[i__ - 1]
 			;
@@ -6943,8 +7501,10 @@ L470:
 	;
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    ff[i__ + k - 2] = *diffctr;
 	    ffco2[i__ + k - 2] = *diffctr;
@@ -6953,9 +7513,11 @@ L470:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (ip = myis; ip <= i__1; ++ip) {
 	jtop = ktopsw[ip + (nclds[ip] + 1)];
 	i__2 = jtop;
+#pragma unroll 1
 	for (k = 1; k <= i__2; ++k) {
 	    ff[ip + k - 2] = secz[ip - 1];
 	    ffco2[ip + k - 2] = secz[ip - 1];
@@ -6964,6 +7526,7 @@ L470:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	rray[i__ - 1] = *hp219 / (*one + *hp816 * coszro[i__]);
 	r__1 = (*one - rray[i__ - 1]) * (*one - *rrayav);
@@ -6972,6 +7535,7 @@ L470:
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (ip = myis; ip <= i__2; ++ip) {
 	ud[ip - 1] = *zero;
 	udco2[ip - 1] = *zero;
@@ -6981,8 +7545,10 @@ L470:
 
     }
     i__2 = lp1;
+#pragma unroll 1
     for (k = 2; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    ud[i__ + k - 2] = ud[i__ + (k - 1) - 2] + du[i__ + (k - 1) - 2] *
 		    ff[i__ + k - 2];
@@ -6996,6 +7562,7 @@ L470:
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (ip = myis; ip <= i__1; ++ip) {
 	ur[ip + lp1 - 2] = ud[ip + lp1 - 2];
 	urco2[ip + lp1 - 2] = udco2[ip + lp1 - 2];
@@ -7004,8 +7571,10 @@ L470:
 	uco2[ip + (lp1 + lp1) - 2] = urco2[ip + lp1 - 2];
 
     }
+#pragma unroll 1
     for (k = l; k >= 1; --k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (ip = myis; ip <= i__1; ++ip) {
 	    ur[ip + k - 2] = ur[ip + (k + 1) - 2] + du[ip + k - 2] * *diffctr;
 	    urco2[ip + k - 2] = urco2[ip + (k + 1) - 2] + duco2[ip + k - 2] *
@@ -7018,8 +7587,10 @@ L470:
 	}
     }
     i__1 = ll;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tco2[i__ + (k + 1) - 2] = *one - *two * (*h235m3 * (real)gd_exp((
 		    real)(*hp26 * (real)gd_log((real)(uco2[i__ + (k + 1) - 2] + *
@@ -7028,24 +7599,30 @@ L470:
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tdco2[i__ + (k + 1) - 2] = tco2[i__ + (k + 1) - 2];
 
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tuco2[i__ + k - 2] = tco2[i__ + (lp1 + k) - 2];
 
 	}
     }
     i__2 = ll;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    r__1 = *two * uo3[i__ + (k + 1) - 2];
 	    r__4 = htemp * uo3[i__ + (k + 1) - 2];
@@ -7060,33 +7637,40 @@ L470:
 	}
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    tdo3[i__ + (k + 1) - 2] = to3[i__ + (k + 1) - 2];
 
 	}
     }
     i__2 = l;
+#pragma unroll 1
     for (k = 1; k <= i__2; ++k) {
 	i__1 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__1; ++i__) {
 	    tuo3[i__ + k - 2] = to3[i__ + (lp1 + k) - 2];
 
 	}
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	cr[i__ - 1] = refl[i__ - 1];
 
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L581;
 	}
 	i__2 = kclds + 1;
+#pragma unroll 1
 	for (kk = 2; kk <= i__2; ++kk) {
 	    cr[i__ + kk - 2] = crr[i__ + (kk * 12 + 1)] * xamt[i__ + kk - 2];
 	    ct[i__ + kk - 2] = *one - (*one - ctt[i__ + (kk * 12 + 1)]) *
@@ -7097,12 +7681,14 @@ L581:
 	;
     }
     i__1 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__1; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L591;
 	}
 	i__2 = kclds;
+#pragma unroll 1
 	for (kk = 1; kk <= i__2; ++kk) {
 	    if (kbtmsw[i__ + (kk + 1)] - 1 > ktopsw[i__ + (kk + 1)]) {
 		pptop[i__ + kk - 2] = pp[i__ + ktopsw[i__ + (kk + 1)] - 2];
@@ -7115,8 +7701,10 @@ L591:
 	;
     }
     i__1 = l;
+#pragma unroll 1
     for (k = 1; k <= i__1; ++k) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 
 	    r__1 = *fifty, r__2 = abcff[1] * ud[i__ + (k + 1) - 2];
@@ -7132,12 +7720,14 @@ L591:
 	}
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	ttd[i__ - 1] = *one;
 	ttu[i__ + lp1 - 2] = ttd[i__ + lp1 - 2];
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	tdcl1[i__ - 1] = ttd[i__ + lp1 - 2];
 	tucl1[i__ - 1] = ttu[i__ + lp1 - 2];
@@ -7147,12 +7737,14 @@ L591:
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L631;
 	}
 	i__1 = kclds + 1;
+#pragma unroll 1
 	for (kk = 2; kk <= i__1; ++kk) {
 	    tdcl1[i__ + kk - 2] = ttd[i__ + ktopsw[i__ + kk] - 2];
 	    tucl1[i__ + kk - 2] = ttu[i__ + ktopsw[i__ + kk] - 2];
@@ -7163,12 +7755,14 @@ L631:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L641;
 	}
 	i__1 = kclds + 1;
+#pragma unroll 1
 	for (kk = 2; kk <= i__1; ++kk) {
 	    dfntrn[i__ + kk - 2] = *one / tdcl1[i__ + kk - 2];
 	    ufntrn[i__ + kk - 2] = *one / tucl1[i__ + kk - 2];
@@ -7178,12 +7772,14 @@ L641:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L651;
 	}
 	i__1 = kclds;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    r__1 = tdcl1[i__ + kk - 2] * dfntrn[i__ + (kk + 1) - 2];
 	    tclu[i__ + kk - 2] = r__1 * ct[i__ + (kk + 1) - 2];
@@ -7195,6 +7791,7 @@ L651:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
@@ -7206,12 +7803,14 @@ L660:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L671;
 	}
 	i__1 = kclds + 1;
+#pragma unroll 1
 	for (kk = 2; kk <= i__1; ++kk) {
 	    r__1 = tclu[i__ + (kk - 1) - 2] * tclu[i__ + (kk - 1) - 2];
 	    r__3 = tcld[i__ + (kk - 1) - 2] * tcld[i__ + (kk - 1) - 2];
@@ -7225,6 +7824,7 @@ L671:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
@@ -7237,11 +7837,13 @@ L680:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L691;
 	}
+#pragma unroll 1
 	for (kk = kclds; kk >= 1; --kk) {
 	    ufnclu[i__ + kk - 2] = ufnclu[i__ + (kk + 1) - 2] * alfau[i__ + (
 		    kk + 1) - 2] / (alfa[i__ + (kk + 1) - 2] * tclu[i__ + kk
@@ -7253,12 +7855,14 @@ L691:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L701;
 	}
 	i__1 = kclds + 1;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    ufntrn[i__ + kk - 2] = ufnclu[i__ + kk - 2] * ufntrn[i__ + kk - 2]
 		    ;
@@ -7270,6 +7874,7 @@ L701:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
@@ -7277,6 +7882,7 @@ L701:
 	}
 	j2 = kbtmsw[i__ + 2];
 	i__1 = lp1;
+#pragma unroll 1
 	for (k = j2; k <= i__1; ++k) {
 	    ufn[i__ + k - 2] = ufntrn[i__ - 1] * ttu[i__ + k - 2];
 	    dfn[i__ + k - 2] = dfntrn[i__ - 1] * ttd[i__ + k - 2];
@@ -7286,12 +7892,14 @@ L720:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L760;
 	}
 	i__1 = kclds + 1;
+#pragma unroll 1
 	for (kk = 2; kk <= i__1; ++kk) {
 	    j1 = ktopsw[i__ + kk];
 	    j2 = kbtmsw[i__ + (kk + 1)];
@@ -7299,6 +7907,7 @@ L720:
 		goto L755;
 	    }
 	    i__3 = j1;
+#pragma unroll 1
 	    for (k = j2; k <= i__3; ++k) {
 		ufn[i__ + k - 2] = ufntrn[i__ + kk - 2] * ttu[i__ + k - 2];
 		dfn[i__ + k - 2] = dfntrn[i__ + kk - 2] * ttd[i__ + k - 2];
@@ -7311,6 +7920,7 @@ L720:
 		tempg = (dfnclu[i__ + kk - 2] - dfn[i__ + j3 - 2]) * dpcld[
 			i__ + (kk - 1) - 2];
 		i__3 = j3 - 1;
+#pragma unroll 1
 		for (k = j1 + 1; k <= i__3; ++k) {
 		    ufn[i__ + k - 2] = ufnclu[i__ + kk - 2] + tempf * (pp[i__
 			    + k - 2] - pptop[i__ + (kk - 1) - 2]);
@@ -7326,12 +7936,14 @@ L760:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L770;
 	}
 	i__1 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__1; ++k) {
 	    dfswc[i__ + k] = dfn[i__ + k - 2] * dfntop[i__ - 1];
 	    ufswc[i__ + k] = ufn[i__ + k - 2] * dfntop[i__ - 1];
@@ -7341,6 +7953,7 @@ L770:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
@@ -7354,14 +7967,17 @@ L770:
 L780:
 	;
     }
+#pragma unroll 1
     for (n = 2; n <= 12; ++n) {
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L791;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (k = 1; k <= i__1; ++k) {
 		cr[i__ + k - 2] = crr[i__ + (n + k * 12)] * xamt[i__ + k - 2];
 		ct[i__ + k - 2] = *one - (*one - ctt[i__ + (n + k * 12)]) *
@@ -7373,18 +7989,21 @@ L791:
 	}
 	if (n == 2) {
 	    i__2 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__2; ++i__) {
 		kclds = nclds[i__];
 		if (kclds == 0) {
 		    goto L800;
 		}
 		i__1 = lp1;
+#pragma unroll 1
 		for (kk = 2; kk <= i__1; ++kk) {
 		    ttd[i__ + kk - 2] = ttdb1[i__ + kk - 2] * tdco2[i__ + kk
 			    - 2];
 
 		}
 		i__1 = l;
+#pragma unroll 1
 		for (kk = 1; kk <= i__1; ++kk) {
 		    ttu[i__ + kk - 2] = ttub1[i__ + kk - 2] * tuco2[i__ + kk
 			    - 2];
@@ -7395,12 +8014,14 @@ L800:
 	    }
 	} else {
 	    i__2 = myie;
+#pragma unroll 1
 	    for (i__ = myis; i__ <= i__2; ++i__) {
 		kclds = nclds[i__];
 		if (kclds == 0) {
 		    goto L810;
 		}
 		i__1 = lp1;
+#pragma unroll 1
 		for (kk = 2; kk <= i__1; ++kk) {
 
 		    r__1 = *fifty, r__2 = abcff[n] * ud[i__ + kk - 2];
@@ -7409,6 +8030,7 @@ L800:
 
 		}
 		i__1 = l;
+#pragma unroll 1
 		for (kk = 1; kk <= i__1; ++kk) {
 
 		    r__1 = *fifty, r__2 = abcff[n] * ur[i__ + kk - 2];
@@ -7421,6 +8043,7 @@ L810:
 	    }
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7432,6 +8055,7 @@ L820:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7446,12 +8070,14 @@ L830:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L841;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (kk = 2; kk <= i__1; ++kk) {
 		tdcl1[i__ + kk - 2] = ttd[i__ + ktopsw[i__ + kk] - 2];
 		tucl1[i__ + kk - 2] = ttu[i__ + ktopsw[i__ + kk] - 2];
@@ -7462,12 +8088,14 @@ L841:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L851;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (kk = 2; kk <= i__1; ++kk) {
 		dfntrn[i__ + kk - 2] = *one / tdcl1[i__ + kk - 2];
 		ufntrn[i__ + kk - 2] = *one / tucl1[i__ + kk - 2];
@@ -7477,12 +8105,14 @@ L851:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L861;
 	    }
 	    i__1 = kclds;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 		r__1 = tdcl1[i__ + kk - 2] * dfntrn[i__ + (kk + 1) - 2];
 		tclu[i__ + kk - 2] = r__1 * ct[i__ + (kk + 1) - 2];
@@ -7494,6 +8124,7 @@ L861:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7505,12 +8136,14 @@ L870:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L881;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (kk = 2; kk <= i__1; ++kk) {
 		r__1 = tclu[i__ + (kk - 1) - 2] * tclu[i__ + (kk - 1) - 2];
 		r__3 = tcld[i__ + (kk - 1) - 2] * tcld[i__ + (kk - 1) - 2];
@@ -7524,6 +8157,7 @@ L881:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7536,11 +8170,13 @@ L890:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L901;
 	    }
+#pragma unroll 1
 	    for (kk = kclds; kk >= 1; --kk) {
 		denom = alfa[i__ + (kk + 1) - 2] * tclu[i__ + kk - 2];
 		if (denom > 1.0000000036274937e-15f) {
@@ -7561,12 +8197,14 @@ L901:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L911;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (kk = 1; kk <= i__1; ++kk) {
 		ufntrn[i__ + kk - 2] = ufnclu[i__ + kk - 2] * ufntrn[i__ + kk
 			- 2];
@@ -7578,6 +8216,7 @@ L911:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7585,6 +8224,7 @@ L911:
 	    }
 	    j2 = kbtmsw[i__ + 2];
 	    i__1 = lp1;
+#pragma unroll 1
 	    for (k = j2; k <= i__1; ++k) {
 		ufn[i__ + k - 2] = ufntrn[i__ - 1] * ttu[i__ + k - 2];
 		dfn[i__ + k - 2] = dfntrn[i__ - 1] * ttd[i__ + k - 2];
@@ -7594,12 +8234,14 @@ L930:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L970;
 	    }
 	    i__1 = kclds + 1;
+#pragma unroll 1
 	    for (kk = 2; kk <= i__1; ++kk) {
 		j1 = ktopsw[i__ + kk];
 		j2 = kbtmsw[i__ + (kk + 1)];
@@ -7607,6 +8249,7 @@ L930:
 		    goto L965;
 		}
 		i__3 = j1;
+#pragma unroll 1
 		for (k = j2; k <= i__3; ++k) {
 		    ufn[i__ + k - 2] = ufntrn[i__ + kk - 2] * ttu[i__ + k - 2]
 			    ;
@@ -7621,6 +8264,7 @@ L930:
 		    tempg = (dfnclu[i__ + kk - 2] - dfn[i__ + j3 - 2]) *
 			    dpcld[i__ + (kk - 1) - 2];
 		    i__3 = j3 - 1;
+#pragma unroll 1
 		    for (k = j1 + 1; k <= i__3; ++k) {
 			ufn[i__ + k - 2] = ufnclu[i__ + kk - 2] + tempf * (pp[
 				i__ + k - 2] - pptop[i__ + (kk - 1) - 2]);
@@ -7636,12 +8280,14 @@ L970:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
 		goto L980;
 	    }
 	    i__1 = lp1;
+#pragma unroll 1
 	    for (k = 1; k <= i__1; ++k) {
 		dfswc[i__ + k] += dfn[i__ + k - 2] * dfntop[i__ + n - 2];
 		ufswc[i__ + k] += ufn[i__ + k - 2] * dfntop[i__ + n - 2];
@@ -7651,6 +8297,7 @@ L980:
 	    ;
 	}
 	i__2 = myie;
+#pragma unroll 1
 	for (i__ = myis; i__ <= i__2; ++i__) {
 	    kclds = nclds[i__];
 	    if (kclds == 0) {
@@ -7664,12 +8311,14 @@ L990:
 
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L1100;
 	}
 	i__1 = lp1;
+#pragma unroll 1
 	for (k = 1; k <= i__1; ++k) {
 	    dfswc[i__ + k] = tmp1[i__ - 1] * dfswl[i__ + k] + ccmax[i__ - 1] *
 		     dfswc[i__ + k];
@@ -7681,12 +8330,14 @@ L1100:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L1200;
 	}
 	i__1 = lp1;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    fswc[i__ + kk] = ufswc[i__ + kk] - dfswc[i__ + kk];
 
@@ -7695,12 +8346,14 @@ L1200:
 	;
     }
     i__2 = myie;
+#pragma unroll 1
     for (i__ = myis; i__ <= i__2; ++i__) {
 	kclds = nclds[i__];
 	if (kclds == 0) {
 	    goto L1250;
 	}
 	i__1 = l;
+#pragma unroll 1
 	for (kk = 1; kk <= i__1; ++kk) {
 	    hswc[i__ + kk] = *radcon * (fswc[i__ + (kk + 1)] - fswc[i__ + kk])
 		     / dp[i__ + kk - 2];
@@ -7773,6 +8426,7 @@ L1250:
     if (idat[1] > 1) {
 	kmnth = idat[1] - 1;
 	i__1 = kmnth;
+#pragma unroll 1
 	for (knt = 1; knt <= i__1; ++knt) {
 	    day += (real) month[knt - 1];
 
@@ -7826,8 +8480,10 @@ L1250:
     }
     hrang = sidtim - ra;
     i__1 = *myje;
+#pragma unroll 1
     for (j = *myjs; j <= i__1; ++j) {
 	i__2 = *myie;
+#pragma unroll 1
 	for (i__ = *myis; i__ <= i__2; ++i__) {
 	    r__1 = hrang + glon[i__ + j];
 	    hrlcl = r__1 + 6.2831850051879883f;

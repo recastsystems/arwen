@@ -49,7 +49,7 @@ def take_turn(scratch, *, every_thread: bool = False) -> None:
 
 def _forget_finished_threads() -> None:
     alive = {thread.ident for thread in threading.enumerate()}
-    for key in [key for key in tuple(_ARENA) if key[1] not in alive]:
+    for key in [key for key in _ARENA.copy() if key[1] not in alive]:
         _ARENA.pop(key, None)
 
 
@@ -87,7 +87,7 @@ def held_bytes() -> int:
 def release(device: int | None = None) -> int:
     """Drop this thread's arena on one card (``device``), or every arena; returns the bytes dropped."""
     if device is None:
-        freed = sum(int(buf.nbytes) for buf in tuple(_ARENA.values()))
+        freed = sum(int(buf.nbytes) for buf in _ARENA.copy().values())
         _ARENA.clear()
         _LAST_STREAM.clear()
         return freed

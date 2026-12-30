@@ -194,6 +194,67 @@ def test_a_hills_own_fog_stops_counting_where_the_ray_leaves_the_hill():
     assert share[20, 30] > 1.5 * column[20, 30]
 
 
+def test_split_ranks_shade_their_columns_as_the_whole_domain_does():
+    """Two ranks of a split grid meet (tilestream.cloud_shadow_gather) and
+    each gets the one-card run's surface shortwave, word for word.  A rank
+    that reads only its own window misses the shadow of a cloud 34 cells
+    away on the other side of the seam (sun 4.6 degrees up, cloud 8.25 km)."""
+    import threading
+    from types import SimpleNamespace
+    import cupy as cp
+    from gpuwm.core.cloud_shadow3d import redistribute, scratch_shapes
+    from tilestream.cloud_shadow_gather import CloudShadowGather
+    from tilestream.multigpu import plan_split
+
+    cloud = _slab(16, slice(15, 26), slice(40, 46))
+    fields, scratch = _sky(qc=cloud, mu=0.08, toward=(1.0, 0.0))
+    whole_b, whole_d = _run(fields, scratch)
+    specs = plan_split(NX, NY, 5, gx=2, gy=1, periodic=False)
+    run = SimpleNamespace(ngpu=2, ny=NY, nx=NX, specs=specs,
+                          tiles=[SimpleNamespace(physics=None)] * 2)
+    meeting = CloudShadowGather(run)
+    host = {k: cp.asnumpy(v) for k, v in fields.items()}
+
+    def window(side, value):
+        return cp.asarray(np.ascontiguousarray(value[..., side.rows, :][..., side.cols]))
+
+    out, errors = [None, None], []
+
+    def rank(r, gathered):
+        try:
+            side = meeting.ranks[r]
+            mine = {k: window(side, v) for k, v in host.items()}
+            ny, nx = side.shape
+            space = {n: cp.zeros(s, cp.float32) for n, s in scratch_shapes(NZ, ny, nx).items()}
+            b, d = redistribute(**mine, scratch=space, ranked=side if gathered else None)
+            out[r] = (cp.asnumpy(b), cp.asnumpy(d))
+        except BaseException as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+            meeting.abort()
+
+    for gathered in (True, False):
+        threads = [threading.Thread(target=rank, args=(r, gathered)) for r in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors, errors
+        for r, side in enumerate(meeting.ranks):
+            b, d = out[r]
+            rows, cols = side.own
+            jy, ix = side.place
+            same = (np.array_equal(b[rows, cols], whole_b[jy, ix])
+                    and np.array_equal(d[rows, cols], whole_d[jy, ix]))
+            if gathered:
+                assert same, f"rank {r} differs from the whole domain"
+            elif r == 0:
+                # The shadow fell on rank 0's own columns from a cloud it
+                # does not hold.
+                assert not same
+                assert np.min(whole_b[jy, ix]) < 0.5 * np.min(b[rows, cols])
+    assert meeting.calls == 1
+
+
 def test_rays_that_leave_the_domain_see_their_own_column():
     import cupy as cp
     cloud = np.zeros((NZ, NY, NX)); cloud[16, :, :3] = 1.5e-3

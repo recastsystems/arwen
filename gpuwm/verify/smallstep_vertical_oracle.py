@@ -84,6 +84,7 @@ def make_vertical_state(raw, metadata):
                     run_seconds=1.0, moist=False,
                     specified=bool(metadata.get("specified", False)),
                     spec_zone=1, relax_zone=4, spec_bdy_width=5,
+                    mu_relax_version="wrf_480",     # WRF v4.7.1's words; the default is WRF 4.8.1's pull
                     top_lid=bool(metadata.get("top_lid", False)),
                     damp_opt=int(metadata.get("damp_opt", 0)),
                     dampcoef=float(metadata.get("dampcoef", 0.2)),

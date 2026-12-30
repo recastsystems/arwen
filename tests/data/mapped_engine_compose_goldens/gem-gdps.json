@@ -1,7 +1,7 @@
 {
   "composition": {
     "name": "rw-wps-gem-gdps-grib2.composition.json",
-    "sha256": "2f1c6e6b9690a76fab1cd26b2d79d92eb16d5b83613f41a0816bdf92963c2dbf"
+    "sha256": "6a8b04b51a1da461f4c2c8163dadd798c2125cac05cfe08b537e1ae3057646c7"
   },
   "mapping": {
     "name": "rw-wps-gem-gdps-grib2.mapping.json",

@@ -8,7 +8,7 @@ import pytest
 from gpuwm.experiment import load_experiment
 from gpuwm.namelist_import import import_namelists
 from gpuwm.sfire_config import FireRunFields
-from test_namelist_import import INPUT_TEXT, _pair
+from test_namelist_import import INPUT_TEXT, _import_with, _load, _pair
 
 
 def test_fire_registry_has_a_typed_config_field_for_every_input():
@@ -56,3 +56,23 @@ def test_native_fixed_subcell_geometry_is_checked_during_import(tmp_path, key):
 """
     with pytest.raises(ValueError, match=key):
         import_namelists(*_pair(tmp_path, inp=text))
+
+
+def test_a_moving_nest_refuses_a_fire_it_would_start_again(tmp_path):
+    """Every move rebuilt the fire grid: burnt area and fuel were back at the start, without a word."""
+    from types import SimpleNamespace as NS
+
+    from test_noah_mosaic_doors import _RELOCATION_TABLES
+    text, _ = _import_with(tmp_path)
+    assert text.count("grid_id = 2\n") == 1
+    text = text.replace("grid_id = 2\n", "grid_id = 2\nifire = 2\nsr_x = 4\nsr_y = 4\n")
+    assert _load(tmp_path, text).domains[1].run.ifire == 2
+    with pytest.raises(ValueError, match="grid_id = 2 of .* moves with ifire = 2: a move does not carry the fire"):
+        _load(tmp_path, text + _RELOCATION_TABLES, name="moving-fire.toml")
+    from gpuwm.experiment import _refuse_moving_fire_nest
+    # The nest around the fire moves it too; one born during the run lights its own.
+    domains = [NS(grid_id=g, parent_id=g - 1, follow=None, spawn=None, run=NS(ifire=2 if g == 3 else 0)) for g in (1, 2, 3)]
+    with pytest.raises(ValueError, match="grid_id = 3 of t.toml moves with d02"):
+        _refuse_moving_fire_nest(domains, NS(enabled=True, grid_id=2, moves=(object(),), follow=None), "t.toml")
+    domains[2].spawn = object()
+    _refuse_moving_fire_nest(domains, None, "t.toml")

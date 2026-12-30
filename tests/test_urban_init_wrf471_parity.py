@@ -143,4 +143,23 @@ def test_wrfs_legend_mismatch_fatals_are_kept():
     with pytest.raises(ValueError, match="OLD 3 URBAN CLASSES"):
         urban_var_init_host(option=1, use_wudapt_lcz=1, params=params1,
                             categories=cats,
-                            ivgtyp=np.array([[10, 10]]), **kw)
+                            ivgtyp=np.array([[53, 10]]), **kw)
+
+
+@pytest.mark.parametrize("option", [1, 2, 3])
+def test_a_grid_with_no_city_starts_with_the_lcz_table(option):
+    """A row slab, a tile buffer or a nest may hold no city cell.
+
+    BREAKAGE PREVENTED.  Such a grid under use_wudapt_lcz = 1 stopped with
+    "USING URBPARM_LCZ.TBL WITH OLD 3 URBAN CLASSES", although it has no
+    urban class at all: a streamed Local Climate Zone run ended when its
+    first tile buffer or its first 64-row slab without a city was built.
+    """
+    one = np.ones((1, 2), dtype=np.float32)
+    soil = np.ones((4, 1, 2), dtype=np.float32)
+    host = urban_var_init_host(
+        option=option, use_wudapt_lcz=1, params=load_urban_params(option, 1),
+        categories=urban_category_set(isurban=13), ivgtyp=np.array([[10, 17]]),
+        tsk=one * 290, tslb=soil * 285, tmn=one * 280, smois=soil * 0.3,
+        dims=resolve_dimensions(option))
+    assert not host["utype_urb2d"].any() and not host["frc_urb2d"].any()

@@ -125,3 +125,22 @@ def test_the_koren_option_keeps_the_analysis_liquid_in_frozen_soil():
     out1, _ = start.partition_soil_water(stc, smc, analysis, np.array([GRASS]), np.array([LOAM]),
                                          np.array([True]), TABLE)
     assert out1[0, 0] == pytest.approx(_limit(265.0, LOAM))
+
+
+@pytest.mark.parametrize("frz", (1, 2))
+def test_the_native_library_splits_the_soil_water_as_numpy_did(frz):
+    """THE BREAKAGE THIS PREVENTS: this was the one stage of a default GFS v17 start that NumPy worked out, on one core."""
+    from numpy_references import partition_soil_water
+
+    rng = np.random.default_rng(17)
+    stc, smc = rng.uniform(235.0, 300.0, (4, 5000)), rng.uniform(0.02, 0.5, (4, 5000))
+    stc[:, :50] = start.NOAHMP_TFRZ                          # at the freezing point itself: all of it liquid
+    slc = smc * rng.uniform(0.0, 1.0, smc.shape)
+    vtype, stype = rng.integers(0, 21, 5000).astype(np.int32), rng.integers(0, 20, 5000).astype(np.int32)
+    land = rng.random(5000) < 0.7
+    given = [field.copy() for field in (stc, smc, slc)]
+    ours, counted = start.partition_soil_water(stc, smc, slc, vtype, stype, land, TABLE, frz=frz)
+    theirs, counts = partition_soil_water(stc, smc, slc, vtype, stype, land, TABLE, frz=frz)
+    assert counted == counts and counts["thawed_cells"] > 500 and (counts["frozen_cells"] > 500) == (frz == 1)
+    np.testing.assert_array_max_ulp(ours, theirs, maxulp=2)  # NumPy's own power depends on the processor
+    assert all(np.array_equal(field, kept) for field, kept in zip((stc, smc, slc), given))

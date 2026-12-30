@@ -622,6 +622,18 @@ def make_base_state(coord: VerticalCoord, sounding: Sounding,
     for ``hybrid_opt`` 0/1 the coefficients are identically zero for any
     p_top, so reuse is inert (and every output is bitwise Phase 1).
     """
+    if np.ndim(terrain_z) == 2 and np.size(terrain_z) > 1 and not any(np.asarray(terrain_z).strides):
+        # One height for every column (np.broadcast_to of a number, as a tile
+        # buffer's ground is given): one column is worked out, by the statements
+        # below, and the library lays it over the plane.
+        from gpuwm.ingest.host_arrays import contiguous
+        one = make_base_state(coord, sounding, p_surf, ztop, terrain_z[:1, :1])
+
+        def everywhere(part):
+            return contiguous(np.broadcast_to(part, (*part.shape[:-2], *np.shape(terrain_z))))
+        return BaseState(p_top=one.p_top, **{name: everywhere(getattr(one, name))
+                                             for name in ("mub", "pb", "alb", "thb", "phb", "terrain_z")})
+
     # 1. Fine-grid Exner integration: pi[n+1] = pi[n] - G*dz/(CP*theta(z_mid)).
     zf = np.append(np.arange(0.0, ztop, 1.0), ztop)
     dz = np.diff(zf)

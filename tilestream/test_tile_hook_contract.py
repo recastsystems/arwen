@@ -150,10 +150,14 @@ def test_driver_call_site_passes_the_documented_four():
         f"tile_hook call site passes {len(call.args)} arguments, contract "
         f"says {len(CONTRACT)}")
     # arg 0 is the buffer (a subscript, tiles[b]); 1..3 are plain names and
-    # are the ones the binder's parameter ORDER has to agree with.
-    # A run over several cards maps its share's index to the plan's
-    # (plan_of[itile]): the plan's index of the same tile.
-    names = (a.slice if isinstance(a, ast.Subscript) else a for a in call.args[1:])
+    # are the ones the binder's parameter ORDER has to agree with.  The index
+    # is handed over as the domain plan's own, plan_of[itile]: a run that
+    # sweeps one card's share of the tiles must name tile k as k.
+    index = call.args[2]
+    assert (isinstance(index, ast.Subscript) and ast.unparse(index.value) == "plan_of"), (
+        f"tile_hook gets the index {ast.unparse(index)}, which is a place in this "
+        "run's share and not the domain plan's index")
+    names = [index.slice if a is index else a for a in call.args[1:]]
     passed = tuple(a.id for a in names if isinstance(a, ast.Name))
     assert passed == CONTRACT[1:], (
         f"tile_hook call site passes {passed}, contract says {CONTRACT[1:]}")

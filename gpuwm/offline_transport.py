@@ -6,7 +6,7 @@ parent fields until all trajectories through the interval have been served.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import tempfile
 import threading
@@ -195,7 +195,11 @@ def _donor(frame, names, cfg, x, y, axis, sign, xp):
             return xp.asarray(oc._read_record(ds, key))
 
         raw = {key: oc._read_record(ds, key) for key in ("ZNW", "ZNU", "P_TOP")}
-        coeff, *_ = oc._vertical_coefficients(raw, ds)
+        coeff, hybrid_opt, etac, _ = oc._vertical_coefficients(raw, ds)
+        if oc._own_coordinate(cfg, hybrid_opt, etac) is not None:
+            raise oc.OfflineChildContractError(
+                "Full parent trajectories need the parent's own levels, and the child's hybrid_opt or etac puts "
+                "them elsewhere. Use --child-transport linear for this child.")
         mu = read("MU") + read("MUB")
         mass = (xp.asarray(coeff["c1h"], dtype='f')[:, None, None]*mu
                 + xp.asarray(coeff["c2h"], dtype='f')[:, None, None])
@@ -295,8 +299,9 @@ class Tables:
     validate = None
     _current = None
 
-    def __init__(self, plan, names, ring):
+    def __init__(self, plan, names, ring, starts=None):
         self.plan, self.names, self.ring = plan, names, ring
+        self.starts = starts
         self.anchors = []
         self.bounds = []
         self._rows = tempfile.TemporaryFile()
@@ -306,7 +311,7 @@ class Tables:
 
     def append(self, row=None):
         i = len(self.bounds)
-        self.bounds.append((float(i*self.plan.step), float((i+1)*self.plan.step)))
+        self.bounds.append(self.plan.span(i, self.starts))
         if row is not None:
             data = np.ascontiguousarray(row, dtype='f')
             self._locations[i+1] = (self._rows.tell(), data.nbytes, data.shape)
@@ -432,7 +437,7 @@ def _host(array):
 def _pair(first, last, inner0, inner1, cfg, spacing, tables, delivery, xp):
     ring, plan, names = tables.ring, tables.plan, tables.names
     n = plan.divisions
-    dt = plan.seconds*n
+    dt = plan.seconds*n if tables.starts is None else tables.starts[len(tables)//n + 1] - tables.starts[len(tables)//n]
     flow, chi, confidence = _motion(first, last, dt, spacing, xp)
     # A core may be absent at this location at BOTH archived times.
     # Associate its width with every edge point its trajectory can reach.
@@ -497,7 +502,7 @@ def prepare(contract, placement, cfg, plan, interpolate, backend, width, spec, r
         records.append(snapshot.receipt)
         if previous is None:
             names = oc.child_condensate(cfg, snapshot.fields)
-            tables = Tables(plan, names, ring)
+            tables = Tables(plan, names, ring, oc.uneven_starts(contract))
             delivery = Delivery(ring, names, xp)
         sides, inner = _anchor(snapshot, ring, names)
         tables.anchors.append(sides)
@@ -508,10 +513,12 @@ def prepare(contract, placement, cfg, plan, interpolate, backend, width, spec, r
     if delivery.maximum <= 1.:
         # No substeps are needed. Preserve original FP32 tables, timing,
         # and exact end-frame metadata, including in a partial final span.
+        whole = replace(plan, divisions=1)
         original = tuple(oc._single_precision_interval(oc.build_lateral_interval_from_sides(
-            a, b, start_seconds=i*contract.interval_seconds,
-            end_seconds=(i+1)*contract.interval_seconds))
-            for i, (a, b) in enumerate(zip(tables.anchors, tables.anchors[1:])))
+            a, b, start_seconds=start, end_seconds=end))
+            for a, b, (start, end) in zip(tables.anchors, tables.anchors[1:], (
+                (i*contract.interval_seconds, (i+1)*contract.interval_seconds) if tables.starts is None
+                else whole.span(i, tables.starts) for i in range(len(tables.anchors) - 1))))
         report = oc.child_edge_plan(cfg, contract.interval_seconds, plan=plan)
         report.update(policy="linear", interval_seconds=contract.interval_seconds,
                       transport_table_bytes=0)

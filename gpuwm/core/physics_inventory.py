@@ -107,7 +107,13 @@ def hmix_k_diag_names(cfg: RunConfig) -> tuple[str, ...]:
 
 
 def physics_enabled(cfg: RunConfig) -> bool:
-    """Whether any non-timesplit physics scheme is configured."""
+    """Whether any non-timesplit physics scheme is configured.
+
+    A backward pass of the digital filter has none; its nudging toward
+    reports reads the boundary layer the pass before it left behind.
+    """
+    if getattr(cfg, "DFI_BACKWARD", False):
+        return False
     return bool(cfg.obs_nudge_opt or cfg.tmn_update or cfg.sst_update or cfg.sst_skin or radiation_enabled(cfg) or cfg.sf_sfclay_physics
                 or cfg.sf_surface_physics or getattr(cfg, "sf_ocean_physics", 0)
                 or cfg.bl_pbl_physics
@@ -196,6 +202,17 @@ def physics_retains_ysu_output(cfg: RunConfig) -> bool:
     return bool(cfg.bl_pbl_physics == YSU_PBL_SCHEME and cfg.bldt > 0.0)
 
 
+def physics_composes_tendencies(cfg: RunConfig) -> bool:
+    """Whether radiation, cumulus or shallow convection adds to the PBL rates.
+
+    The sum then needs a target of its own, unless every step replaces the
+    PBL stack (:func:`physics_reuses_pbl_composition`).  Summed into a PBL
+    stack held between calls, the added rates would grow with every step.
+    """
+    return bool(radiation_enabled(cfg) or cfg.cu_physics
+                or getattr(cfg, "shcu_physics", 0))
+
+
 def physics_reuses_pbl_composition(cfg: RunConfig) -> bool:
     """Whether the composed tendency target can be the fresh PBL stack.
 
@@ -210,7 +227,7 @@ def physics_reuses_pbl_composition(cfg: RunConfig) -> bool:
     if _mr_pbl_steps() > 1:
         return False
     return bool(cfg.bl_pbl_physics and cfg.bldt == 0.0
-                and (radiation_enabled(cfg) or cfg.cu_physics or getattr(cfg,"shcu_physics",0)))
+                and physics_composes_tendencies(cfg))
 
 
 def inactive_les_tendency_components(cfg: RunConfig) -> tuple[str, ...]:
@@ -1293,6 +1310,7 @@ __all__ = [
     "hmix_k_diag_names",
     "microphysics_scratch_slots", "physics_driver_required",
     "physics_enabled", "physics_retains_ysu_output",
+    "physics_composes_tendencies",
     "physics_reuses_pbl_composition", "ysu_workspace_floats",
 ]
 

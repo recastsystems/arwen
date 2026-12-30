@@ -146,6 +146,19 @@ def test_the_metem_door_writes_the_choice_into_every_domain(metgrid_directory):
     assert chosen.toml_text.replace('lake_state_source = "forcing"\n', '') == plain.toml_text
 
 
+@requires_netcdf_bridge
+@pytest.mark.parametrize('words, full', [(' mix_full_fields = .true.,', True), (' mix_full_fields = .false.,', False), ('', False)])
+def test_the_metem_door_runs_the_mixing_the_namelist_names(metgrid_directory, words, full):
+    """diff_opt = 2 with mix_full_fields false or left out (WRF's default) was refused here and ran from wrfinput files."""
+    from gpuwm.metem_door import resolve_metem_run
+    namelist = metgrid_directory / 'namelist.input'
+    text = namelist.read_text()
+    assert ' mix_full_fields = .true.,' in text
+    namelist.write_text(text.replace(' mix_full_fields = .true.,', words))
+    run = resolve_metem_run(metgrid_directory)
+    assert [d.run.mix_full_fields for d in run.experiment.domains] == [full]
+
+
 @pytest.mark.parametrize('door, flag', [('metem_forecast', '--met-em'),
                                         ('wrfinput_forecast', '--wrfinput')])
 def test_gpuwm_run_hands_the_choice_to_both_doors(monkeypatch, door, flag):

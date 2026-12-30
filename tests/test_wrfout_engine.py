@@ -299,3 +299,33 @@ def test_the_async_worker_writes_through_the_default_engine(
         if compression is None:
             assert ds.variables["T"].filters()["zlib"]
         assert int(getattr(ds, "GPUWM_WRITE_COMPLETE")) == 1
+
+
+# ---------------------------------------------------------------------------
+# What users do to a finished history file with their own tools.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rename", [
+    lambda d: d.renameVariable("MU", "MU_OLD"),
+    lambda d: d.renameDimension("west_east", "lon"),
+], ids=["variable", "dimension"])
+def test_a_history_file_can_have_a_name_changed(tmp_path, monkeypatch, rename):
+    """netCDF4-python and ncrename: netCDF-C stopped with "NetCDF: Problem
+    with HDF5 dimscales", because the dimension scales did not list the
+    variables on them (REFERENCE_LIST); with that list alone it crashed on
+    the DIMENSION_LIST entries the variables shared."""
+    _require_rust_writer()
+    monkeypatch.delenv(WRFOUT_WRITER_ENV, raising=False)
+    monkeypatch.delenv(HISTORY_COMPRESSION_ENV, raising=False)
+    path = tmp_path / "wrfout_d01_2026-06-01_00_00_00"
+    frame = _frame()
+    with WrfoutWriter(path, nx=5, ny=4, nz=3, dx=1000.0, dy=1000.0) as writer:
+        writer.write_frame("2026-06-01_00:00:00", frame)
+    with netCDF4.Dataset(path, "a") as data:
+        assert data.data_model == "NETCDF4_CLASSIC"
+        rename(data)
+    with netCDF4.Dataset(path) as data:
+        assert "MU_OLD" in data.variables or "lon" in data.dimensions
+        held = {name.removesuffix("_OLD"): v for name, v in data.variables.items()}
+        for name, values in frame.items():
+            np.testing.assert_array_equal(held[name][0], values)

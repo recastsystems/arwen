@@ -209,9 +209,19 @@
       "coverage_box": {"comment": "lat/lon box around the HRRR CONUS grid corners (21.14N 122.72W, 47.84N 134.10W, 47.84N 60.92W, 21.14N 72.43W); a domain with no point inside is not fetched for", "lat": [21.0, 53.0], "lon": [-134.2, -60.8]},
       "transport": {
         "url": "https://noaa-hrrr-bdp-pds.s3.amazonaws.com/hrrr.{cycle:%Y%m%d}/conus/hrrr.t{cycle:%H}z.wrfprsf00.grib2",
+        "mirrors": ["https://storage.googleapis.com/high-resolution-rapid-refresh/hrrr.{cycle:%Y%m%d}/conus/hrrr.t{cycle:%H}z.wrfprsf00.grib2"],
         "index_suffix": ".idx",
-        "kind": "soil"
+        "kind": "soil",
+        "what": "the soil of the HRRR analysis of {cycle:%Y-%m-%d %H} UTC",
+        "why": "the RUC land model starts from its own model's soil water, not from the forcing's",
+        "about_bytes": 28000000,
+        "forcing_files": {
+          "comment": "The same records in a forcing folder: the published file itself, or the soil part gpuwm fetch keeps of it. Records are [discipline, category, parameter, first surface].",
+          "names": ["hrrr.t{cycle:%H}z.wrfprsf00.grib2", "hrrr.t{cycle:%H}z.soilf00.grib2"],
+          "records": [[2, 0, 192, 106], [2, 0, 2, 106]]
+        }
       },
+      "own_sources": ["hrrr", "rrfs", "rap", "refs"],
       "grib2": {
         "soil_moisture": {"discipline": 2, "category": 0, "parameter": 192, "level_type": 106},
         "earth_radius_m": 6370000.0

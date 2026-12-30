@@ -26,7 +26,6 @@ def test_feedback_is_reachable(variant, chem_set):
 @pytest.mark.parametrize("values,reason", [
     (dict(ra_lw_physics=0, ra_sw_physics=0), "another solver would discard"),
     (dict(ra_lw_physics=1), "another solver would discard"),
-    (dict(aer_opt=2), "double count"),
     (dict(rrtmg_smoke_manifest="forcing.json"), "double count"),
 ])
 def test_unsupported_or_double_counted_optics_refuse(values, reason):

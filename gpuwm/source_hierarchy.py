@@ -678,7 +678,14 @@ def _validate_deferred_series(head, snapshots) -> None:
         head.forcing_offsets_seconds)
     receipt = _spatial_coverage_receipt(
         snapshots, head.grids, head.exp, head.source_name)
-    if receipt != dict(head.source_coverage_receipt):
+    certified = dict(head.source_coverage_receipt)
+    if getattr(snapshots, "grid_may_move", False):
+        # A storm-following source's later grids were certified just now;
+        # the start's is the one the children were prepared under.
+        receipt, certified = (
+            item.get("source_grids", [{"coverage": item}])[0]["coverage"]
+            for item in (receipt, certified))
+    if receipt != certified:
         raise ValueError(
             f"{head.source_name} forcing posted after the tree's head "
             "changes the source coverage its children were prepared under")

@@ -161,6 +161,22 @@ class DeviceLocalMemoryProfile:
                     * self.resident_thread_capacity)
         return int(bare) + CONTEXT_RUNTIME_GROWTH_BYTES
 
+    @property
+    def own_context_bytes(self) -> int:
+        """The part of :attr:`cuda_context_bytes` that is on the card once a program has read the card's free memory."""
+        return 0 if self.backend == "hip" else self.cuda_context_bytes - CONTEXT_RUNTIME_GROWTH_BYTES
+
+    def free_before_own_context(self, free_bytes: int, total_bytes: int | None = None) -> int:
+        """Free memory read by a program that has a CUDA context, as it was before that context.
+
+        A price holds the whole context, so it is compared with a card that does not hold it yet.
+
+        THE BREAKAGE: the reading was short of the context and the price held it as well. Every run was planned with
+        0.12 GiB (36 processors) to 0.56 GiB (170) less than the card had: a domain that fits whole ran in tiles.
+        """
+        free = int(free_bytes) + self.own_context_bytes
+        return free if total_bytes is None else min(free, int(total_bytes))
+
     def reservation_bytes(self, max_local_size_bytes: int) -> int:
         """Device bytes the driver reserves for a launched kernel whose
         per-thread local frame is ``max_local_size_bytes``.  Zero when the
@@ -180,6 +196,54 @@ class DeviceLocalMemoryProfile:
         return 0 if over <= 0 else over * self.resident_thread_capacity
 
 
+def profile_from_device_probe(payload) -> DeviceLocalMemoryProfile | None:
+    """The probe payload's device-profile half, typed, or ``None``.
+
+    ``None`` falls back exactly like :func:`gpuwm.core.preflight.live_device_local_memory_profile`
+    returning ``None``: the callers price against the reference profile,
+    which over-prices rather than under-prices.
+
+    This build's own probe ships no ``bare_context_bytes``; the context is
+    priced from the census (see
+    :data:`MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD`).  A payload
+    that STATES one -- a target-hardware sizing document, an older node's
+    probe -- is priced as stated, because a stated number reads the same
+    every time.
+    """
+
+    profile = payload.get("profile") if isinstance(payload, dict) else None
+    if not isinstance(profile, dict):
+        return None
+    bare = profile.get("bare_context_bytes")
+    if isinstance(bare, bool) or not isinstance(bare, int) or bare <= 0:
+        # Absent or unusable prices from the census, never from zero: a
+        # zero-byte CUDA context is not a thing this could mean.
+        bare = None
+    platform = profile.get("compile_platform")
+    # Both halves as non-empty strings, or the platform is unread: an
+    # older probe does not carry the field, and "unavailable" is not a
+    # platform anyone measured.
+    if (not isinstance(platform, (list, tuple)) or len(platform) != 2
+            or any(not isinstance(v, str) or not v or v == "unavailable"
+                   for v in platform)):
+        platform = None
+    else:
+        platform = (str(platform[0]), str(platform[1]))
+    try:
+        return DeviceLocalMemoryProfile(
+            name=str(profile["name"]),
+            multiprocessor_count=int(profile["multiprocessor_count"]),
+            max_threads_per_multiprocessor=int(
+                profile["max_threads_per_multiprocessor"]),
+            default_stack_limit_bytes=int(
+                profile["default_stack_limit_bytes"]),
+            bare_context_bytes=bare,
+            compile_platform=platform,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 #: Measured 2026-07-26 from ``cudaGetDeviceProperties`` +
 #: ``cudaDeviceGetLimit(cudaLimitStackSize)`` on the run host.
 #:
@@ -187,8 +251,7 @@ class DeviceLocalMemoryProfile:
 #: card's bare context WAS measured (530,579,456 B, test host B,
 #: 2026-08-20).  This profile is what an ABSENT card is priced against,
 #: and the absent-card path may never be more optimistic than the
-#: present-card one -- the 2026-08-03 lesson that retired
-#: :data:`gpuwm.core.preflight.CARD_CLASS_MULTIPROCESSORS`.  A card in
+#: present-card one (the lesson of 2026-08-03).  A card in
 #: the machine is read for its own census
 #: (:func:`gpuwm.core.preflight.local_memory_profile_from_device`) and
 #: priced from that census at the same per-thread rate.
@@ -199,10 +262,10 @@ MEASURED_LOCAL_MEMORY_PROFILE = DeviceLocalMemoryProfile(
     default_stack_limit_bytes=1024,
 )
 
-#: The census an ABSENT card larger than 32 GiB is priced on: the RTX PRO
+#: The census an ABSENT 96 GB card is priced on: the RTX PRO
 #: 6000 Blackwell's (188 SMs x 1536 threads, read on the rented boxes'
 #: cards with ``cudaGetDeviceProperties``), the 96 GB card the hosted
-#: workers and the rented boxes run.  The 170-SM reference above is the
+#: workers and the rented boxes run.  The 170-SM card above is the
 #: largest census of a card of 32 GiB or less, and a declared 96 GB card
 #: priced on it was MORE optimistic than the present card's own census,
 #: the inequality the reference exists to keep: the HRRR suite at
@@ -217,14 +280,116 @@ LARGE_CARD_LOCAL_MEMORY_PROFILE = DeviceLocalMemoryProfile(
     default_stack_limit_bytes=1024,
 )
 
-#: Declared capacity above which an absent card takes
-#: :data:`LARGE_CARD_LOCAL_MEMORY_PROFILE`: no card of 32 GiB or less has
-#: more than the 170-SM reference's census.
-LARGE_CARD_MIN_GIB = 32.0
+_MAKER = "https://www.nvidia.com/"
+_GEFORCE = _MAKER + "en-us/geforce/graphics-cards/compare/"
+_GEFORCE_LAPTOPS_30 = _MAKER + "en-us/geforce/laptops/compare/30-series"
+_LINE_CARD_2021 = _MAKER + ("content/dam/en-zz/ja/Solutions/design-visualization/documents/"
+                            "quadro-ampere-a2000-linecard-1818927-us-web-jp.pdf")
+_LINE_CARD_2022 = _MAKER + ("content/dam/en-zz/Solutions/gtcs22/design-visualization/quadro-product-literature/"
+                            "quadro-ampere-linecard-us-nvidia-web.pdf")
+_PRO_6000 = _MAKER + ("content/dam/en-zz/Solutions/data-center/rtx-pro-6000-blackwell-workstation-edition/"
+                      "workstation-blackwell-rtx-pro-6000-workstation-edition-nvidia-us-3519208-web.pdf")
+#: The card with the most processors of each memory size: desktop, laptop, workstation and data centre, of compute
+#: capability 7.5 and newer, mining cards left out.  ``(GiB, card, processors, threads a processor holds, source)``, read
+#: at the source on 29 Dec 2026.  The GeForce and RTX pages give CUDA cores: 128 a processor.  A size that is not here
+#: takes the next larger one.  20 GB keep the count of 16 GB: with the 56 processors of its own largest card a 20 GB
+#: card was offered more cells at 128 levels than one of 23 GB.  The V100 and the Titan V (2017) hold more threads than any newer card of 12 and 16 GB:
+#: a V100 is priced by its name.
+LARGEST_CARDS = (
+    (4., "RTX 3050 Ti laptop", 20, 1536, _GEFORCE_LAPTOPS_30),
+    (6., "RTX A3000 laptop", 32, 1536, _LINE_CARD_2021),
+    (8., "RTX 3070 Ti", 48, 1536, _GEFORCE),
+    (10., "RTX 3080", 68, 1536, _GEFORCE),
+    (12., "RTX 3080 Ti", 80, 1536, _GEFORCE),
+    (16., "RTX 5080", 84, 1536, _GEFORCE),
+    (20., "RTX 5080, for the RTX A4500 and its 56", 84, 1536, _GEFORCE),
+    (24., "RTX 4090", 128, 1536, _GEFORCE),
+    (32., "RTX 5090", 170, 1536, _GEFORCE),
+    (40., "A100", 108, 2048, "https://developer.nvidia.com/blog/nvidia-ampere-architecture-in-depth/"),
+    (48., "RTX 6000 Ada", 142, 1536, _LINE_CARD_2022),
+    (80., "H100 SXM5", 132, 2048, "https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/"),
+    (95.6, "RTX PRO 6000", 188, 1536, _PRO_6000),
+    (180., "Blackwell data centre cards, the whole chip", 160, 2048,
+     "https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era"),
+)
+#: ``(GiB, processors)`` of them, a processor counted as 1,536 threads.
+MOST_PROCESSORS = tuple((size, -(-count * threads // 1536)) for size, _, count, threads, _ in LARGEST_CARDS)
+
+
+def most_processors(vram_gib) -> int:
+    """The most processors a card of ``vram_gib`` can have.
+
+    A card reports up to 7 percent less than its name (ECC, the driver's share), so that much below a size counts as
+    the size.  Between two sizes, where no card is sold, the count climbs evenly to a larger one: a jump there would
+    give a little more memory a smaller domain.
+    """
+    if vram_gib is None:
+        return MEASURED_LOCAL_MEMORY_PROFILE.multiprocessor_count
+    gib = float(vram_gib)
+    below, fewer = 0., MOST_PROCESSORS[0][1]
+    for size, count in MOST_PROCESSORS:
+        start, end = 1.03 * below, 0.93 * size
+        if gib <= start:
+            return fewer
+        if gib <= size:
+            if count <= fewer or gib >= end:
+                return count
+            return fewer + int(-(-(count - fewer) * (gib - start) // (end - start)))
+        below, fewer = size, count
+    return fewer
+
+
+#: One profile a count, for a card nobody named or read: the object itself says so (:data:`ABSENT_CARD_PROFILES`).
+LARGEST_CARD_PROFILES = {
+    count: DeviceLocalMemoryProfile(name="the largest card of this memory size", multiprocessor_count=count,
+                                    max_threads_per_multiprocessor=1536, default_stack_limit_bytes=1024)
+    for count in range(MOST_PROCESSORS[0][1], MOST_PROCESSORS[-1][1] + 1)}
+
+
+def largest_card_profile(vram_gib) -> DeviceLocalMemoryProfile:
+    """The profile a card known by its memory alone is priced on."""
+    count = most_processors(vram_gib)
+    for card in (MEASURED_LOCAL_MEMORY_PROFILE, LARGE_CARD_LOCAL_MEMORY_PROFILE):
+        if card.multiprocessor_count == count:
+            return card
+    return LARGEST_CARD_PROFILES[count]
+
+#: Processors of a card that was named by its model ("RTX 5080"), by the
+#: maker's data sheet: shaders over 128, over 64 on the A100 and the A30.
+#: Read 29 Dec 2026: NVIDIA's GeForce compare pages (desktop; laptops 50, 40, 30), its professional line card of Nov
+#: 2022, RTX PRO, L40S, T4 and V100 data sheets, "Hopper Architecture In-Depth" and the Ada whitepaper (L4); A30 and
+#: H200 from TechPowerUp.
+#: The keys are those of :data:`gpuwm.domain_wizard.KNOWN_CARD_VRAM_GIB`.
+#: Where a model shipped with two counts the larger one stands, so that the
+#: price is not below the card's own.  A memory size alone ("16gb") names no
+#: model: it is priced on the most processors a card of that size has
+#: (:func:`most_processors`).
+NAMED_CARD_PROCESSORS = {
+    "3060ti": 38, "3060": 28, "3070ti": 48, "3070": 46, "3080ti": 80, "3080": 70, "3090ti": 84, "3090": 82,
+    "4060ti": 34, "4060": 24, "4070tisuper": 66, "4070ti": 60, "4070super": 56, "4070": 46, "4080super": 80,
+    "4080": 76, "4090": 128,
+    "5060ti": 36, "5060": 30, "5070ti": 70, "5070": 48, "5080": 84, "5090": 170,
+    "a6000": 84, "a5000": 64, "a4000": 48, "a40": 84, "a30": 56, "a10": 72, "a100": 108, "h100": 132, "h200": 132,
+    "l40s": 142, "l40": 142, "l4": 58, "t4": 40, "v100": 80, "pro6000": 188,
+    # The 3080 and 3080 Ti laptops have no memory row (gpuwm.domain_wizard): they read as the desktop card,
+    # whose larger count prices them on the safe side.
+    "3060laptop": 30, "3070laptop": 40, "3070tilaptop": 46,
+    "4060laptop": 24, "4070laptop": 36, "4080laptop": 58, "4090laptop": 76,
+    "5060laptop": 26, "5070laptop": 36, "5070tilaptop": 46, "5080laptop": 60, "5090laptop": 82,
+}
+#: Threads a processor holds where it is not 1,536: 2,048 at compute capability 7.0, 8.0 and 9.0, 1,024 at 7.5.
+NAMED_CARD_THREADS = {"v100": 2048, "a100": 2048, "a30": 2048, "h100": 2048, "h200": 2048, "t4": 1024}
+#: One profile a model.  Nobody has read the card, so its compiler is unknown.
+NAMED_CARD_PROFILES = {
+    model: DeviceLocalMemoryProfile(name=f"{model}, by name", multiprocessor_count=count,
+                                    max_threads_per_multiprocessor=NAMED_CARD_THREADS.get(model, 1536),
+                                    default_stack_limit_bytes=1024)
+    for model, count in NAMED_CARD_PROCESSORS.items()}
 
 #: Every profile an absent card can be priced on, for the bases that say so.
 ABSENT_CARD_PROFILES = (MEASURED_LOCAL_MEMORY_PROFILE,
-                        LARGE_CARD_LOCAL_MEMORY_PROFILE)
+                        LARGE_CARD_LOCAL_MEMORY_PROFILE, *NAMED_CARD_PROFILES.values(),
+                        *LARGEST_CARD_PROFILES.values())
 
 
 def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
@@ -495,11 +660,13 @@ def state_array_shapes(cfg: RunConfig) -> dict[str, tuple[int, ...]]:
         if named is not None:
             # A NAMED scheme: the capability row is the manifest, the same
             # row gpuwm/core/state.py allocates from.
-            species = (named.ice_mass_species + named.moment_species
-                       + named.aerosol_species)
+            from gpuwm.core.tempo_profile import absent_species
+            absent = absent_species(cfg) if named.name == "tempo" else ()
+            species = tuple(name for name in (named.ice_mass_species + named.moment_species
+                                              + named.aerosol_species) if name not in absent)
             for name in species + tuple(n + "0" for n in species) + ("effc", "effi", "effs"):
                 shapes[name] = m
-            for name in named.surface_fields:
+            for name in () if absent else named.surface_fields:
                 shapes[name] = s2
             for name in named.diagnostic_species:
                 shapes[name] = m
@@ -672,9 +839,11 @@ def lbc_interval_values(cfg: RunConfig, *, boundary_species=()) -> int:
 __all__ = [
     "CONTEXT_RUNTIME_GROWTH_BYTES", "DeviceLocalMemoryProfile",
     "MEASURED_LOCAL_MEMORY_PROFILE", "LARGE_CARD_LOCAL_MEMORY_PROFILE",
-    "LARGE_CARD_MIN_GIB", "ABSENT_CARD_PROFILES",
+    "LARGEST_CARDS", "MOST_PROCESSORS", "most_processors", "LARGEST_CARD_PROFILES", "largest_card_profile", "ABSENT_CARD_PROFILES",
+    "NAMED_CARD_PROCESSORS", "NAMED_CARD_THREADS", "NAMED_CARD_PROFILES",
     "MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD",
-    "chem_state_array_shapes", "lbc_interval_values", "state_array_shapes",
+    "chem_state_array_shapes", "lbc_interval_values", "profile_from_device_probe",
+    "state_array_shapes",
 ]
 
 

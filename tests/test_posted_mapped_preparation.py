@@ -83,6 +83,24 @@ def test_batches_that_disagree_on_a_whole_window_key_are_refused_by_name():
         merge_batch_alignment([first, second], label="terrain")
 
 
+def test_batches_that_regrid_a_donor_alike_merge_whatever_their_clocks_said():
+    # Each batch of an as-posted HAFS window regrids the GFS soil itself; the
+    # seal of every window of two batches was refused on the seconds it took.
+    def donor(time, seconds, **regrid):
+        return {"horizontal_regrid": {"source_shape": [721, 1440], "target_shape": [901, 1101],
+                                      "seconds": seconds, "threads": 8, **regrid},
+                "broadcast_primary_valid_times": [time]}
+
+    first = donor("2026-09-30T12:00:00", 1.5)
+    merged = merge_batch_alignment(
+        [first, donor("2026-09-30T15:00:00", 0.25, threads=16)], label="land binding")
+    assert merged["horizontal_regrid"] == {
+        "source_shape": [721, 1440], "target_shape": [901, 1101], "seconds": 1.75, "threads": 16}
+    with pytest.raises(PostedCompositionRefusal, match="disagree on 'horizontal_regrid'"):
+        merge_batch_alignment(
+            [first, donor("2026-09-30T15:00:00", 1.5, target_shape=[900, 1101])], label="land binding")
+
+
 def test_overlapping_batch_times_are_refused():
     first = _terrain(["2026-09-30T12:00:00", "2026-09-30T15:00:00"], [])
     second = _terrain(["2026-09-30T15:00:00"], [])

@@ -44,13 +44,21 @@ def test_stage_radius_is_the_last_stage_cone(ns, stage, step):
     (0, 0, 0), (3, 3, 0), (1, 1, 1), (2, 2, 1), (4, 4, 1), (3, 4, 1), (4, 3, 1)])
 def test_a_limited_transport_reads_one_cell_beyond_the_last_stage(moist, scalar, beyond):
     """The limiter scales a face's flux by the content of the cell it leaves, so the first owned
-    column beside a seam hangs on that cell's far face too."""
+    column beside a seam hangs on that cell's far face too.
+
+    The whole step's halo pays it as well: without it one owned cell of snow beside the seam of a
+    two-way 1 km nest in two tiles was another after 36 steps."""
     cfg = _cfg(time_step_sound=8, moist_adv_opt=moist, scalar_adv_opt=scalar)
     assert harness.stage_halo_radius(cfg) == 3 + 8 + beyond
-    assert harness.halo_radius(cfg) == 22
+    assert harness.halo_radius(cfg) == 22 + beyond
     # The updraft-helicity stencil reads winds, which no limiter touches: the wider of the two.
     from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
     assert harness.stage_halo_radius(replace(cfg, nwp_diagnostics=1)) == 3 + 8 + UH_DIAGNOSTIC_HALO_CELLS
+    assert harness.halo_radius(replace(cfg, nwp_diagnostics=1)) == 22 + UH_DIAGNOSTIC_HALO_CELLS
+    # The gust reads the moisture the limiter moved: its two cells come on top.
+    severe = replace(cfg, enable_severe_diagnostics=True)
+    assert harness.stage_halo_radius(severe) == 3 + 8 + beyond + 2
+    assert harness.halo_radius(severe) == 22 + beyond + 2
 
 
 def test_the_default_transport_is_a_limited_one():
@@ -68,6 +76,17 @@ def test_stage_radius_pays_the_same_widening_consumers_as_the_step():
     assert harness.stage_halo_radius(kf) == 9
     with pytest.raises(ValueError, match="even"):
         harness.stage_halo_radius(replace(base, time_step_sound=5))
+
+
+@pytest.mark.parametrize("avedx, closed, more", [(1, False, 2), (3, False, 3), (1, True, 3), (3, True, 5)])
+def test_grell_3d_pays_for_the_columns_it_leaves_out_beside_a_cut_edge(avedx, closed, more):
+    """The scheme gives no convection to the outer columns of the array it is handed and shares heating with its
+    neighbours, so a window's outer five to eight columns hold other rates than the domain's.  The card test
+    tests/test_g3_halo.py counts them."""
+    base = _cfg(time_step_sound=4)
+    g3 = replace(base, cu_physics=5, cugd_avedx=avedx, gf_closed_column=closed)
+    assert harness.stage_halo_radius(g3) == harness.stage_halo_radius(base) + more
+    assert harness.halo_radius(g3) == harness.halo_radius(base) + more
 
 
 def test_ranked_halo_is_one_stage_plus_seam_fiction():

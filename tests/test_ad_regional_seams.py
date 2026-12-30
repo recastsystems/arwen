@@ -8,6 +8,7 @@ the recorded derivative with nothing said; (3) a second handler or observer
 attached on top of the first would record into the wrong session.
 """
 import importlib
+from types import SimpleNamespace
 
 import pytest
 
@@ -72,7 +73,7 @@ def test_every_engine_seam_has_an_adjoint_handler_and_no_handler_is_orphaned():
 
 def test_the_seam_list_is_the_one_documented():
     names = {n for n in _all_seams() if not n.startswith(("test.", "tests."))}
-    assert len(names) == 55, sorted(names)
+    assert len(names) == 57, sorted(names)
 
 
 def test_the_radiation_bound_passes_its_gradient_inside_the_tables_and_none_at_an_edge(monkeypatch):
@@ -184,6 +185,41 @@ def test_the_relaxed_mass_heat_passes_its_gradient_to_the_mass_and_the_top_theta
     assert abs(dot - slope) < 1e-8 * abs(slope)
 
 
+@pytest.mark.parametrize("shape", [(3, 14, 16), (3, 7, 9)])       # with rows inside the relaxation zone, and all of it zone
+def test_the_held_mass_heat_passes_its_gradient_to_the_mass(monkeypatch, shape):
+    """The transpose of ``rth += 300 c1h rmu / msft`` in the relaxation zone (WRF 4.8.1's mass pull), by its dot product."""
+    import numpy as np
+    from gpuwm.ad.regional import seams
+    ops, grads = [], {}
+    tape = SimpleNamespace(
+        pin=lambda arr: None, mark_written=lambda arr: None, has_dirty_grad=lambda arr: id(arr) in grads,
+        record_custom_op=lambda name, fn: ops.append((name, fn)), grad_view=lambda arr: grads[id(arr)],
+        add_grad=lambda arr, g: grads.__setitem__(id(arr), grads.get(id(arr), 0.0) + g))
+    monkeypatch.setattr(seams, "cp", np)
+    monkeypatch.setattr(seams, "det_sum_axis", lambda a, axis: a.sum(axis=axis))
+    monkeypatch.setattr(seams, "_eng", lambda: tape)
+    rng = np.random.default_rng(5)
+    ny, nx = shape[1:]
+    zone = np.zeros((ny, nx), bool)
+    zone[1:-1, 1:-1] = True
+    if min(ny, nx) > 8:
+        zone[4:-4, 4:-4] = False
+
+    def add(rth, rmu, c1h, msft, spec, relax):
+        rth += np.where(zone, 300.0 * c1h[:, None, None] * rmu / msft, 0.0)
+
+    rth, rmu, msft, c1h = (rng.normal(0, 5, shape), rng.normal(0, 0.3, shape[1:]), rng.uniform(0.9, 1.1, shape[1:]),
+                           np.array([1.0, 0.7, 0.2]))
+    seams.SEAMS["lateral_bc.add_relaxed_mass_heat"](add, rth, rmu, c1h, msft, 1, 4)
+    assert [name for name, _ in ops] == ["seam::held_mass_heat"]
+    weight, d_mu = rng.normal(0, 1, shape), rng.normal(0, 1, shape[1:])
+    grads[id(rth)] = weight.copy()
+    ops[0][1]()
+    slope = np.zeros(shape)
+    add(slope, d_mu, c1h, msft, 1, 4)
+    assert (grads[id(rmu)] * d_mu).sum() == pytest.approx((slope * weight).sum(), rel=1e-12)
+
+
 def test_watched_modules_and_elementwise_kernels_are_inert_while_the_slot_is_empty():
     class Mod:
         def get_function(self, name):
@@ -235,3 +271,62 @@ def test_the_module_loaders_hand_out_their_cached_module_while_the_slot_is_empty
                    kernels.load_module_no_ftz):
         assert callable(loader.cache_clear)
         assert loader.__wrapped_loader__ is not loader
+
+
+def test_a_species_with_boundary_tables_keeps_its_advection_on_the_first_stages(monkeypatch):
+    """Breakage this prevents: the lateral seam cleared the gradient of the array its caller had just filled with the
+    advection (stages one and two of every condensate species in a real nest), so the backward run saw one Euler step."""
+    import types
+
+    import numpy as np
+    from gpuwm.ad.regional import seams
+
+    class Array(np.ndarray):
+        @property
+        def data(self):
+            return types.SimpleNamespace(ptr=self.__array_interface__["data"][0])
+
+    class Tape:
+        def __init__(self):
+            self.grads, self.ops = {}, []
+
+        def pin(self, arr):
+            pass
+
+        mark_written = pin
+
+        def record_custom_op(self, name, fn):
+            self.ops.append((name, fn))
+
+        def record_zero(self, arr, name):
+            self.ops.append((name, lambda: self.grads.pop(id(arr), None)))
+
+        def grad_view(self, arr):
+            return self.grads.get(id(arr))
+
+    tape = Tape()
+    monkeypatch.setattr(seams, "cp", types.SimpleNamespace(ndarray=np.ndarray))
+    monkeypatch.setattr(seams, "_eng", lambda: tape)
+    monkeypatch.setattr(seams, "W", types.SimpleNamespace(dtype=np.float64, name="f64"))
+    tend = np.ones((2, 3, 4)).view(Array)
+    msft = np.linspace(0.9, 1.1, 12).reshape(3, 4)
+    nothing = lambda *a, **k: None
+
+    def lateral(target):
+        seams.SEAMS["lateral_bc.apply_state_scalar_lateral_boundary"](nothing, None, None, "qs", target, apply_relax=True)
+
+    def scale(t, m):
+        t *= m[None]
+
+    seams.SEAMS["moist.launch_flux_div_scalar"](nothing, None, None, None, None, tend)
+    seams.SEAMS["moist._scale_by_map_factor"](scale, tend, msft)
+    lateral(tend)
+    assert np.allclose(tend, msft[None])
+    assert [n for n, _ in tape.ops] == ["seam::moist_zero_tend", "seam::moist_map_factor"]
+    tape.grads[id(tend)] = np.full(tend.shape, 3.0)
+    tape.ops[1][1]()
+    assert np.allclose(tape.grads[id(tend)], 3.0 * msft[None])          # the advection still has its gradient, times the map factor
+
+    seams.SEAMS["moist._update_scalar_in_place"](nothing, None, None, tend, None, None, None, None, 1.0)
+    lateral(tend)                                                       # last stage: the caller cleared the array itself
+    assert tape.ops[-1][0] == "seam::lbc_zero_held_qs"

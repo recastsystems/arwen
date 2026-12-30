@@ -1297,6 +1297,10 @@ distribution" without qualification. That was inaccurate: the Rust
 crate wrf-core 0.1.0, the library underneath it, IS vendored, at
 tools/rustwx/vendor/crates-io/wrf-core. See "Vendored Rust crates".
 
+The effective inflow layer there is found by bounds on the parcel's ascent
+(src/met/effective_scan.rs), an idea of wrf-rust 0.2.52 (MIT); the code is
+this project's own.
+
 --------------------------------------------------------------------------
 
 Observation network and radar site tables
@@ -1341,6 +1345,16 @@ cartographic boundary file cb_2023_us_county_5m (a work of the United
 States Government, not subject to copyright under 17 U.S.C. 105).
 Neither carries a redistribution condition. Source URLs and status are
 recorded in the asset directories' README files.
+
+The ground of the drawing styles (`--look next` and the others) is the folder
+assets/basemap/ground: heights and depths cut from NOAA's ETOPO 2022 global
+relief model, map lines from the U.S. Census Bureau's cartographic boundary
+and road files and from Natural Earth, and place names from the U.S.
+Geological Survey's Geographic Names Information System, the Census Bureau
+and Natural Earth. The NOAA, Census and USGS files are works of the United
+States Government, not subject to copyright under 17 U.S.C. 105; Natural
+Earth is public domain. NOAA asks users to cite ETOPO 2022, doi:10.25921/
+fd45-gt74. The folder's README.md says how it is made.
 
 The web page's Create map (gpuwm/gui/static/map/basemap.json) is built
 by tools/build_gui_basemap.py from the Natural Earth 1:50m coastline,

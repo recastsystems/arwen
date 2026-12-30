@@ -122,7 +122,7 @@ def stage_on_first_use(root: Path) -> str | None:
     """
     import sys
 
-    from gpuwm.table_assets import TableAssetError, fetch_asset_from_url
+    from gpuwm.table_assets import TableAssetError, fetch_asset_from_url, scheme_command
 
     absent = set(missing_tables(root))
     gaps = [asset for asset in ISHMAEL_TABLE_ASSETS if asset.filename in absent]
@@ -135,7 +135,8 @@ def stage_on_first_use(root: Path) -> str | None:
     try:
         Path(root).mkdir(parents=True, exist_ok=True)
         for asset in gaps:
-            fetch_asset_from_url(Path(root), asset, TABLE_URL_BASE + "/" + asset.filename)
+            fetch_asset_from_url(Path(root), asset, TABLE_URL_BASE + "/" + asset.filename,
+                                 offline_command=scheme_command("ishmael"))
     except (TableAssetError, OSError, ValueError) as error:
         return str(error)
     return None

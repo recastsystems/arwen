@@ -327,3 +327,156 @@ def test_a_key_row_refuses_a_default_of_the_wrong_type():
         KeyRow("x", "whole", None, "not a TOML type")
     with pytest.raises(ValueError):
         KeyRow("x", "string", None, "")
+
+
+def _demo_tables() -> dict:
+    import tomllib
+    root = pathlib.Path(__file__).resolve().parents[1]
+    return tomllib.loads((root / "configs/hrrr_prs_demo.toml").read_text())
+
+
+@pytest.mark.parametrize("table", ["shared", "domain"])
+@pytest.mark.parametrize("key, value, words", [
+    ("moist", "false", "true or false, without quotes"),
+    ("moist_cq", ".false.", "true or false, without quotes"),
+    ("khdif", "3km", "a number, without quotes or a unit"),
+    ("diff_6th_opt", "on", "a number, without quotes or a unit"),
+    ("diff_6th_opt", 1.5, "a whole number"),
+    ("dampcoef", [0.2, 0.2], "one number, not a list"),
+])
+def test_a_run_setting_of_the_wrong_type_is_refused_by_name(table, key, value,
+                                                            words):
+    """A quoted "false" ran as true, and "3km" stopped as a bare TypeError."""
+
+    raw = _demo_tables()
+    (raw["shared"] if table == "shared" else raw["domain"][0])[key] = value
+    with pytest.raises(ValueError) as refused:
+        E.build_experiment(raw, source="case.toml")
+    assert f"{key} in [{'[domain]' if table == 'domain' else table}]" in str(
+        refused.value)
+    assert words in str(refused.value)
+
+
+def test_a_quoted_number_on_a_run_setting_reads_as_the_number():
+    raw = _demo_tables()
+    raw["shared"].update(mp_physics="8", dampcoef="0.3", khdif="0")
+    run = E.build_experiment(raw, source="case.toml").domains[0].run
+    assert (run.mp_physics, run.dampcoef, run.khdif) == (8, 0.3, 0.0)
+    assert type(run.mp_physics) is int and type(run.dampcoef) is float
+    assert raw["shared"]["dampcoef"] == "0.3"  # the caller's table is kept
+
+
+@pytest.mark.parametrize("written", ["true", "True", "TRUE"])
+def test_a_quoted_true_goes_on_reading_as_true(written):
+    raw = _demo_tables()
+    raw["shared"].update(moist=written)
+    assert E.build_experiment(raw, source="case.toml").domains[0].run.moist is True
+
+
+def test_an_unset_field_of_a_table_built_in_python_is_no_wrong_type():
+    raw = _demo_tables()
+    raw["shared"].update(thompson_table_dir=None)
+    run = E.build_experiment(raw, source="case.toml").domains[0].run
+    assert run.thompson_table_dir is None
+
+
+def test_a_single_domain_file_refuses_a_quoted_boolean(tmp_path):
+    path = tmp_path / "run.toml"
+    path.write_text(
+        "[grid]\nnx = 20\nny = 20\nnz = 10\ndx = 1000.0\ndy = 1000.0\n"
+        "ztop = 10000.0\n[dynamics]\ndt = 6.0\nmoist = \"false\"\n"
+        "[run]\nrun_seconds = 60.0\n")
+    with pytest.raises(ValueError, match="moist in .dynamics.*without quotes"):
+        config_module.load_config(path)
+
+
+@pytest.mark.parametrize("table, key, value, words", [
+    ("domain", "run_seconds", 3600.0, "run_seconds belongs in [experiment]"),
+    ("domain", "restart_interval_s", 3600.0,
+     "restart_interval_s belongs in [experiment]"),
+    ("domain", "restart_interval", 60, "(write restart_interval_s in [experi"),
+    ("domain", "max_dom", 2, "(write one [[domain]] table for each grid)"),
+    ("shared", "history_interval_s", 3600.0, "(it belongs in [[domain]])"),
+    ("shared", "history_interval", 60, "(write history_interval_s in [[domain"),
+    ("shared", "start_time", 0, "(it belongs in [experiment])"),
+    ("shared", "cudt", 5, "(write cudt_minutes, in minutes as in WRF)"),
+    ("experiment", "output_interval_s", 300.0,
+     "(it belongs in [[domain]] history_interval_s)"),
+    ("experiment", "mp_physics", 8, "(it belongs in [shared])"),
+])
+def test_a_key_in_the_wrong_table_names_the_table_that_takes_it(
+        table, key, value, words):
+    """The hint was the nearest spelling: reset_interval1 for WRF's
+    restart_interval, max_obs for max_dom, and [shared] for run_seconds,
+    which [shared] refuses."""
+
+    raw = _demo_tables()
+    (raw["domain"][0] if table == "domain" else raw[table])[key] = value
+    with pytest.raises(ValueError) as refused:
+        E.build_experiment(raw, source="case.toml")
+    assert words in str(refused.value)
+
+
+@pytest.mark.parametrize("table, key, value", [
+    ("experiment", "run_seconds", "6h"),
+    ("experiment", "restart_interval_s", "1h"),
+    ("projection", "ref_lat", "40N"),
+    ("domain", "history_interval_s", "1h"),
+])
+def test_a_number_with_a_unit_is_refused_with_its_key(table, key, value):
+    raw = _demo_tables()
+    (raw["domain"][0] if table == "domain" else raw[table])[key] = value
+    with pytest.raises(ValueError) as refused:
+        E.build_experiment(raw, source="case.toml")
+    assert f"{key} in [{table}] of case.toml must be a number" in str(
+        refused.value)
+
+
+@pytest.mark.parametrize("table", ["shared", "domain"])
+@pytest.mark.parametrize("key", ["epssm", "mix_isotropic"])
+def test_text_on_a_setting_that_takes_auto_says_that_it_takes_auto(table, key):
+    """epssm = "default" was told to write a number, with no word of the
+    "auto" the key also takes."""
+
+    raw = _demo_tables()
+    (raw["shared"] if table == "shared" else raw["domain"][0])[key] = "default"
+    with pytest.raises(ValueError, match='the string "auto"') as refused:
+        E.build_experiment(raw, source="case.toml")
+    assert key in str(refused.value)
+
+
+@pytest.mark.parametrize("key", ["khdif", "bl_pbl_physics", "time_step_sound"])
+def test_auto_on_a_setting_that_does_not_take_it_is_refused_by_name(key):
+    """khdif = "auto" was carried on as text."""
+
+    raw = _demo_tables()
+    raw["shared"][key] = "auto"
+    with pytest.raises(ValueError, match=f"{key} in .shared.*a number"):
+        E.build_experiment(raw, source="case.toml")
+
+
+@pytest.mark.parametrize("key, value", [
+    ("starting_time_step", 12.5), ("max_time_step", 22.5),
+    ("min_time_step", 2.5), ("max_step_increase_pct", 2.5)])
+def test_the_adaptive_clock_keeps_a_fraction(key, value):
+    """max_time_step = 22.5 ran a 22.5 s ceiling; it is no type mistake."""
+
+    from fractions import Fraction
+    from gpuwm.core.adaptive_clock import _interval
+
+    raw = _demo_tables()
+    raw["shared"].update({"use_adaptive_time_step": True, key: value})
+    run = E.build_experiment(raw, source="case.toml").domains[0].run
+    assert getattr(run, key) == value
+    assert _interval(getattr(run, key), 0) == Fraction(value)
+
+
+@pytest.mark.parametrize("value", [{"roughness_feedback": True, "coarsening": 1},
+                                   '{"coarsening": 1, "roughness_feedback": true}'])
+def test_the_settings_of_the_waves_are_a_table_or_its_text(value):
+    """docs/public/SETTINGS.md gives waves_options as a table; the check of the types refused it: "must be text in quotes"."""
+
+    raw = _demo_tables()
+    raw["shared"].update({"waves": "on", "waves_options": value})
+    run = E.build_experiment(raw, source="case.toml").domains[0].run
+    assert run.waves_options == '{"coarsening": 1, "roughness_feedback": true}'

@@ -33,6 +33,10 @@ def test_the_operational_hrrr_values_pass_on_legacy_rrtmg_with_mp28():
     validate_radiation_driver_options(_cfg(swint_opt=1, aer_opt=3, **_HRRR))
 
 
+def test_aerosol_from_thompson_passes_on_the_default_radiation_too():
+    validate_radiation_driver_options(_cfg(aer_opt=3, mp_physics=28, ra_physics=4, ra_rrtmg_variant="rte-rrtmgp"))
+
+
 @pytest.mark.parametrize(("overrides", "match"), [
     # swint_opt = 2 (FARMS) runs since its port; 3 is no WRF value.
     (dict(swint_opt=3), "swint_opt=3"),
@@ -42,9 +46,8 @@ def test_the_operational_hrrr_values_pass_on_legacy_rrtmg_with_mp28():
     # aer_opt = 3 without the Thompson aerosol numbers
     (dict(aer_opt=3, mp_physics=8, ra_physics=4,
           ra_rrtmg_variant="rrtmg_legacy"), "mp_physics=28"),
-    # aer_opt = 3 on the RTE+RRTMGP mapping, which takes no aerosol optics
-    (dict(aer_opt=3, mp_physics=28, ra_physics=4,
-          ra_rrtmg_variant="rte-rrtmgp"), "legacy RRTMG"),
+    # aerosol on a shortwave that is not RRTMG and would discard it
+    (dict(aer_opt=3, mp_physics=28, ra_lw_physics=4, ra_sw_physics=1), "would discard the aerosol"),
     # swint_opt = 1 without a shortwave, and on a shortwave that hands the
     # fit no direct beam
     (dict(swint_opt=1, ra_lw_physics=4, ra_sw_physics=0,

@@ -68,11 +68,12 @@ def _isentropic(nx=30, ny=28, nz=30, msf=False, **over):
 
 @requires_gpu
 @pytest.mark.skipif(WRF_EXACT, reason="strict mode keeps WRF's words")
+@pytest.mark.parametrize("version", ["wrf_480", "wrf_481"])
 @pytest.mark.parametrize("over", [dict(), dict(msf=True), dict(epssm=0.1, time_step_sound=6)])
-def test_one_potential_temperature_stays_one_in_the_relaxation_zone(over):
+def test_one_potential_temperature_stays_one_in_the_relaxation_zone(over, version):
     from gpuwm.core import dycore
 
-    state, cfg = _isentropic(**over)
+    state, cfg = _isentropic(mu_relax_version=version, **over)
     for _ in range(10):
         dycore.step(state, cfg)
     off = np.abs(state.thp.get())

@@ -335,9 +335,9 @@ def open_bundle(root) -> RealAnalysis:
 # --------------------------------------------------------------------------
 
 def _window_cfg(cfg, spec: _spec.TileSpec):
-    from dataclasses import replace
+    from gpuwm.config import piece_of
 
-    return replace(cfg, nx=int(spec.cnx), ny=int(spec.cny))
+    return piece_of(cfg, nx=int(spec.cnx), ny=int(spec.cny))
 
 
 def build_rank_state(analysis: RealAnalysis, spec: _spec.TileSpec, *,

@@ -84,8 +84,15 @@ def test_actual_depth_and_shader_reservation():
     a, b, c = (plan(mapped(nx=510, ny=528, nz=z)).estimate for z in (49, 64, 65))
     assert all(isinstance(e, ChildWorkspaceEstimate) for e in (a, b, c))
     assert a.backing_bytes < b.backing_bytes < c.backing_bytes
-    assert c.non_pool_device_bytes >= DEVICE.cuda_context_bytes + DEVICE.reservation_bytes(15504)
-    assert b.non_pool_device_bytes < c.non_pool_device_bytes
+    # Above 64 levels the fallout runs in registers from the first step on, so the radiation solver's stack is the
+    # largest one launched, not the 15,504 bytes of the fallout that keeps 256 levels there.
+    solver = DEVICE.cuda_context_bytes + DEVICE.reservation_bytes(28 * 66 + 24)
+    assert solver <= c.non_pool_device_bytes < DEVICE.cuda_context_bytes + DEVICE.reservation_bytes(15504)
+    assert b.non_pool_device_bytes <= c.non_pool_device_bytes
+    # A compiler whose parallel fallout nobody has checked keeps the deep one.
+    unread = replace(DEVICE, compile_platform=("120", "13.5"))
+    e = plan(mapped(nx=510, ny=528, nz=65), profile=unread, free=23*2**30).estimate
+    assert e.non_pool_device_bytes >= unread.cuda_context_bytes + unread.reservation_bytes(15392)
     assert plan(mapped(nx=510, ny=528, nz=65)).mode == "resident"
     assert plan(mapped(nz=65)).mode == "streamed"
     assert plan(mapped(), top=16000.).estimate.solver_bytes > a.solver_bytes

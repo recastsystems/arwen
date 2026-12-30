@@ -27,9 +27,18 @@ then coupled to dry column mass by the physics driver. There is no added
 positivity clamp. Elimination runs from the top downward before the
 bottom-up substitution, preserving WRF `invert` operation order.
 
-WRF's `share/module_check_a_mundo.F:2497-2511` disables `scalar_pblmix`
-when MYNN's `bl_mynn_mixscalars=1` is selected. The engine rejects that
-contradictory pair rather than silently changing either requested value.
+WRF settles the value itself, domain by domain
+(`share/module_check_a_mundo.F:2491-2526` in 4.7.1). With `mp_physics` 28 or
+29 and aerosol from the input (`use_aero_icbc` or `use_rap_aero_icbc`) it runs
+1 whatever the namelist says and whatever the boundary layer is; with a MYNN
+that mixes the numbers itself (`bl_mynn_mixscalars=1`) it runs 0. Every way to
+a forecast here does the same through one function,
+`gpuwm.scheme_settings.wrf_scalar_pblmix`, where the settings of a domain are
+made final, and prints one line when that changes what the file has. A start
+prepared before is used as it is. Two limits: a boundary layer called less
+often than every step (`bldt` above 0) mixes no numbers here, so such a domain
+keeps its 0 and the line says so; and `gpuwm.config.validate_run_config`,
+called directly on a configuration that holds both mixings, still refuses it.
 
 The fixture builder extracts the three unmodified Fortran routines from
 the pinned source and compiles them with `gfortran -O0 -fno-fast-math

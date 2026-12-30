@@ -1368,3 +1368,106 @@ def test_default_tmp_lock_root_cannot_nest_under_scratch(tmp_path):
 
     with pytest.raises(ValueError, match="shared GPU lock root.*overlaps"):
         multi_run._validate_lock_root_isolation(plan, lock_root)
+
+
+# ------------------------- a declared input that was touched or replaced, with the bytes as they were (gpuwm.held_file)
+
+
+def _link_and_unlink(path):
+    link = path.with_suffix(".link")
+    os.link(path, link)
+    link.unlink()
+
+
+def _equal_copy(path):
+    copy = path.with_suffix(".copy")
+    copy.write_bytes(path.read_bytes())
+    copy.replace(path)
+
+
+def _other_copy(path):
+    copy = path.with_suffix(".copy")
+    data = path.read_bytes()
+    copy.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    copy.replace(path)
+
+
+def _byte_behind_the_old_write_time(path):
+    was, data = path.stat(), path.read_bytes()
+    with path.open("r+b") as stream:
+        stream.write(bytes([data[0] ^ 1]))
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+    assert path.stat().st_mtime_ns == was.st_mtime_ns and path.stat().st_size == was.st_size
+
+
+def _touch_and_watch(tmp_path, monkeypatch, name, change):
+    """One monitor over a plan while ``change`` meets the file ``name``: its verdict on the file and the checksums taken."""
+    import threading
+
+    plan = load_plan(_write_plan(tmp_path, preflight="off"))
+    target, read, real = tmp_path / name, [], multi_run._file_sha256
+
+    def counted(path):
+        read.append((Path(path).name, threading.current_thread().name))
+        return real(path)
+
+    monkeypatch.setattr(multi_run, "_file_sha256", counted)
+    monitor = multi_run.FileAuthorityMonitor(plan, poll_seconds=0.001).start()
+    polls = monitor._poll_count
+    while monitor._poll_count < polls + 20:
+        multi_run.time.sleep(0.005)
+    assert not monitor.failed and not read
+    change(target)
+    polls = monitor._poll_count
+    while monitor._poll_count < polls + 50:
+        multi_run.time.sleep(0.005)
+    verification = monitor.stop()
+    record = next(item for item in verification["files"] if Path(item["path"]).name == name)
+    return verification, record, read
+
+
+_posix = pytest.mark.skipif(os.name == "nt", reason="Windows reports the creation time as the status time")
+
+
+@pytest.mark.parametrize("name", ["plan.toml", "config_a.toml"])
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda path: os.link(path, path.with_suffix(".link")), id="hard_link", marks=_posix),
+    pytest.param(lambda path: path.chmod(0o440), id="chmod", marks=_posix),
+    pytest.param(_equal_copy, id="equal_copy")])
+def test_the_monitor_goes_on_with_a_touched_file_of_the_same_bytes(tmp_path, monkeypatch, capsys, name, change):
+    verification, record, read = _touch_and_watch(tmp_path, monkeypatch, name, change)
+    assert verification["status"] == "PASS" and record["status"] == "PASS"
+    # One checksum, in the monitor's own thread, and one line; not one for every look after it.
+    assert read == [(name, "gpuwm-file-authority-monitor")]
+    said = [line for line in capsys.readouterr().out.splitlines() if "the runs go on" in line]
+    assert len(said) == 1 and name in said[0]
+    seen = [item for item in record["observations"] if item["event"] == "same_bytes"]
+    assert len(seen) == 1 and seen[0]["observed_sha256"] == record["expected_sha256"]
+    assert record["observations"][-1]["event"] == "monitor_stopped"
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(_byte_behind_the_old_write_time, id="changed_byte", marks=_posix),
+    pytest.param(_other_copy, id="other_copy"), pytest.param(Path.unlink, id="gone")])
+def test_the_monitor_still_stops_at_a_changed_or_missing_file(tmp_path, monkeypatch, capsys, change):
+    verification, record, _ = _touch_and_watch(tmp_path, monkeypatch, "config_a.toml", change)
+    assert verification["status"] == "FAIL" and record["status"] == "FAIL"
+    assert "the runs go on" not in capsys.readouterr().out
+
+
+@_posix
+def test_the_monitor_looks_once_more_when_the_file_moves_under_the_checksum(tmp_path, monkeypatch):
+    real, moved = multi_run._file_sha256, []
+
+    def moving(path):
+        digest = real(path)
+        if not moved:
+            moved.append(path)
+            multi_run.time.sleep(0.02)
+            _link_and_unlink(Path(path))
+        return digest
+
+    monkeypatch.setattr(multi_run, "_file_sha256", moving)
+    verification, record, read = _touch_and_watch(tmp_path, monkeypatch, "config_a.toml", _link_and_unlink)
+    assert verification["status"] == "PASS" and record["status"] == "PASS"
+    assert len(read) == 2

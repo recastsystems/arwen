@@ -19,10 +19,20 @@ p.add_argument('--out', type=Path, required=True)
 p.add_argument('--set', action='append', default=[])
 p.add_argument('--limit', type=int, default=0)
 p.add_argument('--image', type=Path)
+p.add_argument('--shipped', action='store_true',
+               help="Grade the tree's own strict text and image; the work folder gives only the referee and its schema")
 p.add_argument('--native-only', action='store_true')
 p.add_argument('--host', action='store_true', help='Debug lowering on CPU, never a GPU qualification')
 a = p.parse_args()
 meta = json.loads((a.work / 'schema.json').read_text())
+if a.shipped:
+    from gpuwm.core.mynn471_gpu import image, schema
+    from gpuwm.numerics import is_strict
+    from source import shipped_text
+    if a.image or a.host or not is_strict():
+        raise ValueError('--shipped takes the tree\'s own image in a strict process (GPUWM_WRF_EXACT=1)')
+    assert meta['arguments'] == schema(meta['nz'])['arguments']
+    meta = schema(meta['nz'])  # the same argument list; the arena is the shipped text's
 fields = {n: f for n, f in meta['arguments'].items() if f['type'] != 'character'}
 overrides = dict(item.split('=', 1) for item in a.set)
 for name in overrides:
@@ -115,7 +125,7 @@ else:
     import cupy as cp
     from gpuwm.core.kernels import compile_module_no_ftz
     from source import cuda_source
-    source=cuda_source(a.work)
+    source=None if a.shipped else cuda_source(a.work)
 if not a.host and a.image:
     import hashlib
     manifest = json.loads(a.image.with_suffix('.json').read_text())
@@ -125,6 +135,8 @@ if not a.host and a.image:
     assert manifest['schema_sha256'] == hashlib.sha256((a.work/'schema.json').read_bytes()).hexdigest()
     module = cp.cuda.function.Module()
     module.load(a.image.read_bytes())
+elif a.shipped:
+    module, _ = image(meta['nz'], cp.cuda.Device().id, True)
 elif not a.host:
     module = compile_module_no_ftz('mynn471', source)
 if not a.host:
@@ -142,6 +154,8 @@ if not a.host:
     host = {s: cp.asnumpy(v) for s, v in device.items()}
 column_differences=np.zeros(n,dtype=np.int64)
 report = dict(columns=n, overrides=overrides, compared=0, differing=0, fields={})
+if a.shipped:
+    report['runtime_source_sha256'] = shipped_text(meta['nz'])[1]
 for name, f in fields.items():
     if f['intent'] == 'in':
         continue

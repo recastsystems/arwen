@@ -148,20 +148,22 @@ def _strip_mask(plan, shape, ring: int = 0) -> np.ndarray:
     total is not a total, and kept it drew a line of too little rain inside
     the new child, one per move.
     """
-    ny, nx = shape
-    mask = np.ones(shape, dtype=bool)
-    window = plan.window(shape)
-    if window is not None:
-        (dst_j, _), (dst_i, _) = window
-        mask[dst_j, dst_i] = False
-    if ring > 0:
-        jj, ii = np.meshgrid(np.arange(ny) + plan.shift_j,
-                             np.arange(nx) + plan.shift_i, indexing="ij")
-        inside = (jj >= 0) & (jj < ny) & (ii >= 0) & (ii < nx)
-        on_ring = inside & ((jj < ring) | (jj >= ny - ring)
-                            | (ii < ring) | (ii >= nx - ring))
-        mask |= on_ring
-    return mask
+    from gpuwm.ingest.host_arrays import carry_strip
+
+    return carry_strip(shape, plan.window(shape), (int(plan.shift_j), int(plan.shift_i)), max(0, int(ring)))
+
+
+def _seed_strip(target, mask, seeded) -> None:
+    """``target[..., mask] = seeded[mask]`` for a total on the card or the host."""
+    from gpuwm.ingest.host_arrays import choose, contiguous
+
+    host = np.asarray(target.get() if hasattr(target, "get") else target)
+    value = choose(mask, contiguous(seeded, host.dtype), host)
+    if hasattr(target, "__cuda_array_interface__"):
+        import cupy as cp
+
+        value = cp.asarray(value)
+    target[...] = value
 
 
 def _start_cold(child, cfg, *, checkpoint, header, plan, shift, strip) -> dict:
@@ -187,15 +189,7 @@ def _start_cold(child, cfg, *, checkpoint, header, plan, shift, strip) -> dict:
                     f"child's is {tuple(target.shape)}")
             mask = _strip_mask(plan, tuple(target.shape[-2:]),
                                ring=int(getattr(cfg, "spec_zone", 1) or 0))
-            host = (np.asarray(target.get()) if hasattr(target, "get")
-                    else np.array(target, copy=True))
-            host[..., mask] = seeded.astype(host.dtype)[mask]
-            if hasattr(target, "__cuda_array_interface__"):
-                import cupy as cp
-
-                target[...] = cp.asarray(host)
-            else:
-                target[...] = host
+            _seed_strip(target, mask, seeded)
             entry["strip_cells"] = int(mask.sum())
         accumulators[slot] = entry
     return {
@@ -220,6 +214,56 @@ def _start_cold(child, cfg, *, checkpoint, header, plan, shift, strip) -> dict:
     }
 
 
+def _carry_lightning(existing, child, cfg, stored, header, plan) -> dict:
+    """The flash counts since the start, the held rates, and the time of the next lightning call.
+
+    THE BREAKAGE THIS PREVENTS: with ``gpuwm downscale --follow`` of a parent
+    that runs ``lightning_option``, IC_FLASHCOUNT and CG_FLASHCOUNT started
+    from zero at every move, and ``lightning_start_seconds`` silenced each
+    segment's lightning again.  This child's clock starts at zero, so the
+    earlier one's next call comes that much sooner.
+    """
+    option = int(getattr(cfg, "lightning_option", 0) or 0)
+    clock = existing("ltng_ltngacttime") if option and callable(existing) else None
+    due = stored.get("scratch/ltng_ltngacttime")
+    if clock is None or due is None:
+        return {}
+    from gpuwm.core.lightning import invalidate_host_clock
+    from gpuwm.lightning_contract import LIGHTNING_OPTIONS
+    carried = {}
+    for name in LIGHTNING_OPTIONS[option]["fields"]:
+        target, source = existing(f"ltng_{name}"), stored.get(f"scratch/ltng_{name}")
+        if target is not None and source is not None and tuple(source.shape) == tuple(target.shape):
+            carried[name] = _stamp(target, source, plan)
+    clock[0] = np.float32(max(float(due[0]) - float(header["elapsed_seconds"]), 0.0))
+    invalidate_host_clock(child)
+    return carried
+
+
+def _carry_interval_rain(existing, cfg, stored, header, plan) -> dict:
+    """The sums of ``prec_acc_dt`` so far, and the instant their intervals count from.
+
+    THE BREAKAGE THIS PREVENTS: a child that ``gpuwm downscale --follow``
+    moves every hour, with ``prec_acc_dt = 180``, began its three-hour
+    PREC_ACC_NC again at every move, so it never held more than one hour.
+    """
+    epoch = (existing("prec_acc_epoch") if callable(existing)
+             and float(getattr(cfg, "prec_acc_dt", 0.0) or 0.0) > 0 else None)
+    since = stored.get("scratch/prec_acc_epoch")
+    if epoch is None or since is None:
+        return {}
+    carried = {}
+    for slot in ("prec_acc_c", "prec_acc_nc", "snow_acc_nc", "graup_acc_nc"):
+        target, source = existing(slot), stored.get(f"scratch/{slot}")
+        if target is not None and source is not None and tuple(source.shape) == tuple(target.shape):
+            carried[slot] = _stamp(target, source, plan)
+    # This child's clock starts at zero where the earlier one's stood at its last step.
+    origin = float(since[0]) + float(since[1]) - float(header["elapsed_seconds"])
+    epoch[0] = np.float32(origin)
+    epoch[1] = np.float32(origin - float(np.float32(origin)))
+    return carried
+
+
 def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
                      strip=None, ground=False) -> dict:
     """Carry ``checkpoint``'s state onto ``child`` where the two overlap.
@@ -240,7 +284,8 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
 
     checkpoint = Path(checkpoint)
     shift_i, shift_j = (int(shift[0]), int(shift[1]))
-    header, stored = _load(checkpoint)
+    from gpuwm.moving_restart import load_at_seam
+    header, stored = load_at_seam(_load, checkpoint)
     from gpuwm.offline_child_resume import wrong_strict_child
     wrong = wrong_strict_child(checkpoint, header)
     if wrong:
@@ -294,6 +339,8 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
 
     fields = getattr(driver, "fields", None) or {}
     continuation = [*LAND_SURFACE_CONTINUATION_FIELDS, *(GROUND_FIELDS if ground else ())]
+    if "ruc_hail_pack" in fields:
+        continuation.append("ruc_hail_pack")
     if getattr(cfg, "sf_surface_mosaic", 0):
         # Tile identity, weights and prognostics move together. Newly exposed
         # ground keeps the cold start built from the new land-use fractions.
@@ -309,6 +356,12 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
         continuation.extend(tiles)
     own = _lakes_of_another_ice(fields, stored, plan, cfg)
     land = carry_ground(fields, stored, plan, continuation, own, checkpoint)
+    # THE BREAKAGE THIS PREVENTS: ACHFX, ACLHF, the runoff and the melted snow of a following child began again
+    # at every move, beside a rain total that counts from the start of the forecast.
+    from gpuwm.core.physics_continuation import relocated_totals
+    totals = {f"fields/{name}": whole(stored.get(f"fields/{name}"), stored.get(f"scratch/i_{name}"),
+                                      config.get("bucket_j")) for name in relocated_totals()}
+    land |= carry_ground(fields, totals, plan, relocated_totals(), None, checkpoint)
 
     accumulators = {}
     strip_values = {}
@@ -337,15 +390,7 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
                     f"child's is {tuple(target.shape)}")
             mask = _strip_mask(plan, tuple(target.shape[-2:]),
                                ring=int(getattr(cfg, "spec_zone", 1) or 0))
-            host = (np.asarray(target.get()) if hasattr(target, "get")
-                    else np.array(target, copy=True))
-            host[..., mask] = seeded.astype(host.dtype)[mask]
-            if hasattr(target, "__cuda_array_interface__"):
-                import cupy as cp
-
-                target[...] = cp.asarray(host)
-            else:
-                target[...] = host
+            _seed_strip(target, mask, seeded)
             entry["strip_cells"] = int(mask.sum())
         accumulators[slot] = entry
 
@@ -359,6 +404,20 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
         source = stored.get(f"scratch/{slot}")
         if target is not None and source is not None and tuple(source.shape) == tuple(target.shape):
             filters[slot] = _stamp(target, source, plan)
+
+    # The hail planes no frame starts again: the run's largest stones and how long each column's updraft has
+    # stood.  THE BREAKAGE THIS PREVENTS: with gpuwm downscale --follow the "entire-run" HAIL_MAX2D_RUN and
+    # HAILCAST_RUNMAX started from zero at every move, and HAILCAST grew its stones in a storm just begun.
+    from gpuwm.core import hail
+    hail_run = {}
+    for slot in hail.PERSISTENT:
+        target = existing(slot) if callable(existing) and slot not in hail.WINDOW else None
+        source = stored.get(f"scratch/{slot}")
+        if target is not None and source is not None and tuple(source.shape) == tuple(target.shape):
+            hail_run[slot] = _stamp(target, source, plan)
+
+    lightning = _carry_lightning(existing, child, cfg, stored, header, plan)
+    interval_rain = _carry_interval_rain(existing, cfg, stored, header, plan)
 
     update_diagnostics(child, int(getattr(cfg, "hypsometric_opt", 1)))
     seeded = seed_rk_time_t_copies(child)
@@ -375,6 +434,9 @@ def apply_warm_start(child, cfg, driver, *, checkpoint, shift,
         "land_fields_stamped": sorted(land),
         "accumulators": accumulators,
         **({"severe_filters": filters} if filters else {}),
+        **({"hail_since_the_start": hail_run} if hail_run else {}),
+        **({"lightning": lightning} if lightning else {}),
+        **({"interval_precipitation": interval_rain} if interval_rain else {}),
         "strip_accumulations": None if strip is None else str(strip),
         "rk_seeds_refreshed": list(seeded),
     }

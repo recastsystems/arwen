@@ -167,8 +167,9 @@ def test_default_soil_reads_the_file_server_while_the_wcs_refuses(tmp_path):
                                       err_msg=f"{component} {depth}")
         assert item.url.startswith("https://files.isric.org/")
     assert (fixture["wcs"] == 0).any() and (fixture["wcs"] > 0).any()
-    # The first source is asked first and never the WCS.
-    assert not any("maps.isric.org" in url for url, _, _ in host.calls)
+    # The WCS is asked first, for one layer, and then no more.
+    assert sum("maps.isric.org" in url for url, _, _ in host.calls) == 1
+    assert "maps.isric.org" in host.calls[0][0]
     # Windowed: tiles are read by range only, and far less than whole.
     tile_reads = [call for call in host.calls if call[1:] != (0, None)]
     assert tile_reads and all(length is not None
@@ -177,8 +178,9 @@ def test_default_soil_reads_the_file_server_while_the_wcs_refuses(tmp_path):
     totals = {row["file"]: row["total"] for row in fixture["ranges"]}
     assert asked < 0.25 * 15 * sum(totals.values())
     receipt = windows.receipt()
-    assert receipt["transfer"]["isric-files"]["requests"] == len(host.calls)
-    assert receipt["refusals"] == {}
+    assert receipt["transfer"]["isric-files"]["requests"] == len(host.calls) - 1
+    assert list(receipt["refusals"]) == ["isric-wcs"]
+    assert "HTTP 400" in receipt["refusals"]["isric-wcs"]
 
 
 def test_a_second_preparation_is_served_from_the_cache(tmp_path):
@@ -233,7 +235,7 @@ def test_the_wcs_alone_refuses_as_it_did_before(tmp_path):
     fixture = _fixture()
     with pytest.raises(hf.HighresFetchRefusal) as caught:
         hf.fetch_soilgrids(fixture["bbox"], tmp_path, urlopen=_Host(fixture),
-                           sources=(hf.SOILGRIDS_SOURCES[1],))
+                           sources=(hf.SOILGRIDS_SOURCES[0],))
     assert "HTTP 400" in str(caught.value)
 
 
@@ -310,7 +312,11 @@ def test_the_soil_download_says_that_it_starts_and_how_far_it_is(
     lines = [line for line in capsys.readouterr().err.splitlines()
              if line.startswith("[static.highres] soil: ")]
     assert "getting 15 soil layers" in lines[0]
-    assert "files.isric.org" in lines[0] and "size unknown" in lines[0]
+    assert "maps.isric.org" in lines[0] and "size unknown" in lines[0]
+    # The WCS refuses here, which is said once, with who gives the soil now.
+    (switch,) = [line for line in lines if "files.isric.org is used" in line]
+    assert "maps.isric.org" in switch and "HTTP 400" in switch
+    lines.remove(switch)
     assert len(lines) > 1 and all(" of 15 layers ready, " in line
                                   for line in lines[1:])
     assert len(windows) == 15

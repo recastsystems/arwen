@@ -184,3 +184,60 @@ def test_noah_binary_threshold_and_config_door():
     assert cfg.seaice_threshold == 100.0
     with pytest.raises(ConfigurationRefused, match="seaice_threshold"):
         validate_run_config(RunConfig(**base, seaice_threshold=float("nan")))
+
+
+@pytest.mark.parametrize("settings", [
+    dict(fractional_seaice=True, seaice_threshold=271.4), dict(fractional_seaice=False)])
+def test_a_tiled_case_start_runs_the_threshold_cells_as_ice(tmp_path, monkeypatch, settings):
+    """A [case_data] start built slab by slab from the host store gives the
+    land use the sea-ice cells the whole-domain start gives it.  At the
+    default settings XICE alone already names them, so nothing moves."""
+    from types import SimpleNamespace
+
+    from gpuwm import runtime
+    from gpuwm.core.landuse import initialize_landuse
+    from gpuwm.ingest import case_store
+    from gpuwm.native_wrf_contract import canonical_noah_surface
+
+    fields, kw = _deck()
+    fields["SEAICE"] = np.array([[0.0, 0.0, 0.7, 0.0]])
+    from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
+    soil = preprocess_land_surface_soil(fields, **kw, **settings)
+
+    def categories(soil):
+        made = initialize_landuse(
+            np.array([[17, 17, 17, 10]], np.int32),
+            soil_type=np.array([[14, 14, 14, 8]], np.int32),
+            landmask=LANDMASK, snow=0.0, xice=soil.xice,
+            sea_ice_cells=getattr(soil, "sea_ice_cells", None),
+            valid_time=datetime(2024, 1, 15, 0), cen_lat=45.0,
+            mminlu="MODIFIED_IGBP_MODIS_NOAH", iswater=17, islake=21,
+            isice=15, fractional_seaice=settings["fractional_seaice"])
+        return {name: np.asarray(getattr(made, name)) for name in (
+            "ivgtyp", "isltyp", "xland", "albedo", "emiss")}
+
+    seen = {}
+    monkeypatch.setattr(case_store, "_write_case_cache", lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(runtime, "apply_single_domain_pbl_cadence", lambda *a: None)
+    monkeypatch.setattr(
+        runtime, "_initialize_real_case_physics",
+        lambda result, cfg, met, soil, *a, **k: seen.update(categories(soil)))
+    inputs = case_store.write_case_store_input(
+        case_store.CaseStoreRequest(tmp_path / "cache"), cfg=None, vertical=None,
+        times=(), initial_result=None, met=None, soil=soil, soil_fields=fields,
+        reconciled_soil_type=np.full(SHAPE, 14), boundaries=None, landuse_attrs={},
+        trace_gas_overrides=None, radiation_column_chunk=8, constant_glw_wm2=None)
+    surface = SimpleNamespace(fields=canonical_noah_surface(soil))
+    inputs.physics(
+        SimpleNamespace(state=SimpleNamespace(physics=None)),
+        SimpleNamespace(nx=SHAPE[1], ny=SHAPE[0]), None, surface, {}, {}, None, None,
+        row_start=0, domain_rows=SHAPE[0])
+
+    whole = categories(soil)
+    expected = [[15, 17, 15, 10]] if "seaice_threshold" in settings else [[17, 17, 15, 10]]
+    np.testing.assert_array_equal(whole["ivgtyp"], expected)
+    for name, value in whole.items():
+        np.testing.assert_array_equal(seen[name], value, name)
+    without = categories(SimpleNamespace(xice=soil.xice))
+    moved = any(not np.array_equal(without[name], whole[name]) for name in whole)
+    assert moved == ("seaice_threshold" in settings)

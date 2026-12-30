@@ -122,6 +122,18 @@ def pbl_step_decision(driver, dt: float, now: float, *, cfg=None) -> tuple[bool,
     return False, float(dt)
 
 
+def pbl_step_ahead(driver, dt: float) -> float | None:
+    """What :func:`pbl_step_decision` will answer for this step, without counting it: the call's interval, 0 on a
+    step without one, and None without the switch."""
+    n_pbl = pbl_steps()
+    if n_pbl <= 1:
+        return None
+    st = _PBL_STATES.get(driver)
+    if st is None:
+        return float(dt)
+    return 0.0 if st.step_idx % n_pbl else st.dt_accum + float(dt)
+
+
 def pbl_after_eval(driver, now: float) -> None:
     """Snapshot PBL tendencies after a due evaluation when AB2 extrapolation is enabled."""
     if pbl_steps() <= 1 or pbl_extrap_mode() != "ab2":
@@ -214,8 +226,12 @@ def pbl_checkpoint_payload(driver) -> tuple[dict | None, dict[str, object]]:
 
 
 def pbl_restore_payload(driver, meta: dict | None, stored: dict, asarray) -> None:
-    """Restore multi-rate PBL state from a checkpoint."""
-    if not meta:
+    """Restore multi-rate PBL state from a checkpoint.
+
+    Without the switch there is nothing to restore: the held interval is the
+    switch's, and a run resumed without it called the surface at every step
+    with the time of two."""
+    if not meta or pbl_steps() <= 1:
         return
     st = _PblState()
     st.step_idx = int(meta["step_idx"])
@@ -239,6 +255,17 @@ def pbl_restore_payload(driver, meta: dict | None, stored: dict, asarray) -> Non
             if k in stored:
                 st.prev_rates[name] = asarray(stored[k]).copy()
     _PBL_STATES[driver] = st
+
+
+def set_pbl_cadence(driver, cadence: dict | None) -> None:
+    """Put the domain's step count on a tile buffer's driver; None is a domain not stepped yet.
+
+    THE BREAKAGE THIS PREVENTS: the count is kept per driver, and a tile
+    buffer's driver steps several windows per model step.  Its own count went
+    up once per window, so with two windows on one buffer the first called the
+    surface at every step and the second at none."""
+    _PBL_STATES.pop(driver, None)
+    pbl_restore_payload(driver, cadence, {}, None)
 
 
 # ---------------------------------------------------------------------------

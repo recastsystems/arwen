@@ -150,10 +150,10 @@ def test_step_refreshes_density_before_first_smag_evaluation():
     refresh = ("    if wrf_mixing_package_active(cfg) and not _wrf_reuse_diagnostics(state):\n"
                "        _diagnose_thermal_change(state, cfg)\n")
     # Both snapshot and ordinary steps must reach the same first K.
-    first_k = ("        if snapshot:\n"
-               "            prepare_fixed_tendencies(state, cfg, physics_tendencies, snapshot=snapshot)\n"
-               "        else:\n"
-               "            prepare_fixed_tendencies(state, cfg, physics_tendencies)\n")
+    first_k = ("            if snapshot:\n"
+               "                prepare_fixed_tendencies(state, cfg, physics_tendencies, snapshot=snapshot)\n"
+               "            else:\n"
+               "                prepare_fixed_tendencies(state, cfg, physics_tendencies)\n")
     assert step_source.count(refresh) == 1 and step_source.count(first_k) == 1
     start = step_source.index(refresh) + len(refresh)
     end = step_source.index(first_k)

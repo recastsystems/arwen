@@ -539,6 +539,8 @@ def _native_args(args, recipe: dict, staged: Path, sizing, *, profile: dict | No
         command.append(f"--physics-profile={args.physics_profile}")
     if args.tiles:
         command.append(f"--tiles={args.tiles}")
+    if getattr(args, "tiles_vram_gib", None) is not None:
+        command.append(f"--tiles-vram-gib={args.tiles_vram_gib:.12g}")
     if args.nz is not None:
         command.append(f"--nz={args.nz}")
     for acknowledgement in args.ack:
@@ -845,7 +847,8 @@ def create_workspace(args) -> dict:
                    "run_seconds": experiment.run_seconds, "domains": domains,
                    "requested_overrides": {"hours": args.hours, "nz": args.nz,
                                            "physics_profile": args.physics_profile,
-                                           "tiles": args.tiles},
+                                           "tiles": args.tiles,
+                                           "tiles_vram_gib": getattr(args, "tiles_vram_gib", None)},
                    "admission": admission,
                    "geometry_review": _geometry_review(experiment),
                    "required_next_steps": ["Review actual geometry and scientific settings",
@@ -954,6 +957,8 @@ def register_cli(subparsers) -> None:
     create.add_argument("--physics-profile", help="native physics suite override; omitted keeps the admitted source default")
     create.add_argument("--nz", type=int, help="explicit vertical-level override")
     create.add_argument("--tiles", choices=("off", "auto", "on"), help="explicit native tile-streaming mode; host-memory and transfer costs remain subject to admission")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(create)
     create.add_argument("--ack", action="append", default=[], help="native source acknowledgement code; repeat for each required acknowledgement")
     create.add_argument("--json", action="store_true", help="emit the created workspace receipt, geometry, resource budget and required next steps as compact JSON")
     create.set_defaults(func=research_main)

@@ -244,7 +244,8 @@ def load_aerosol_device_tables(
     # read it -- the defect measured on RRTMGP's tables (rrtmgp._upload_once).
     # So the load is serialized, the upload is waited on its own stream, and
     # a published copy is never replaced while it can be read.
-    with _DEVICE_CACHE_LOCK:
+    from gpuwm.core.kept_on_card import for_the_run
+    with _DEVICE_CACHE_LOCK, for_the_run():
         existing = _DEVICE_CACHE.get(key) if cache else None
         if existing is not None and (
                 existing.roundtrip_verified or not verify_roundtrip):

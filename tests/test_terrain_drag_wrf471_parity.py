@@ -152,9 +152,18 @@ GWDO_MAX_ULP = {3000: 0, 12000: 0, 30000: 0}
 GSL_MAX_ULP = {1000: 0, 3000: 0, 5000: 0, 9000: 0, 15000: 0}
 
 
+@pytest.fixture(params=(None, 256, 1024), ids=lambda room: f"{room or 128}-levels")
+def room(request, monkeypatch):
+    """The kernels with room for so many levels: the ones a deeper column takes answer as the ordinary ones do."""
+    from gpuwm.core import terrain_drag
+    if request.param:
+        monkeypatch.setattr(terrain_drag, "_room", lambda nz, option: request.param)
+    return request.param
+
+
 @requires_gpu
 @pytest.mark.parametrize("dx", sorted(GWDO_MAX_ULP))
-def test_gwdo_matches_wrf_bl_gwdo(dx):
+def test_gwdo_matches_wrf_bl_gwdo(dx, room):
     import cupy as cp
 
     from gpuwm.core.terrain_drag import launch_gwdo
@@ -186,7 +195,7 @@ def test_gwdo_matches_wrf_bl_gwdo(dx):
 
 @requires_gpu
 @pytest.mark.parametrize("dx", sorted(GSL_MAX_ULP))
-def test_gwdo_gsl_matches_wrf_module_bl_gwdo_gsl(dx):
+def test_gwdo_gsl_matches_wrf_module_bl_gwdo_gsl(dx, room):
     import cupy as cp
 
     from gpuwm.core.terrain_drag import (GSL_DIAGNOSTIC_NAMES, gsl_kpblmax,
@@ -566,7 +575,8 @@ def test_oracle_gate_rejects_an_active_scheme_mutation(monkeypatch, mutation):
             else:
                 patch.setattr(terrain_drag, "module_source", lambda: changed)
             with pytest.raises(AssertionError):
-                gates[gate](*(() if value is None else (value,)))
+                gates[gate](*(() if value is None else (value,)),
+                            **({"room": None} if gate in ("gwdo", "gsl") else {}))
     finally:
         clear_modules()
         # Reload after restoring both source factory and record dictionary:

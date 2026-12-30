@@ -1743,6 +1743,20 @@ REGISTRY_VAR_META: dict[str, tuple[str, str]] = {
     # exactly when the run carries the accumulator (nwp_diagnostics = 1;
     # gpuwm.core.uh_diag owns the per-step update and the post-write reset).
     "UP_HELI_MAX": ("MAX UPDRAFT HELICITY", "m2 s-2"),
+    # tke_budget = 1 with km_opt = 2 (gpuwm/core/tke_budget.py): one profile a frame, no WRF row.  Each is the
+    # mass-weighted mean of a level and of the TKEB_STEPS steps since the run began.
+    "TKEB_SHEAR": ("TKE budget, domain mean since the start: shear production", "m2 s-3"),
+    "TKEB_BUOYANCY": ("TKE budget, domain mean since the start: buoyancy production", "m2 s-3"),
+    "TKEB_DISSIPATION": ("TKE budget, domain mean since the start: dissipation", "m2 s-3"),
+    "TKEB_LIMITER": ("TKE budget, domain mean since the start: added so that TKE stays positive", "m2 s-3"),
+    "TKEB_DIFF_H": ("TKE budget, domain mean since the start: horizontal diffusion", "m2 s-3"),
+    "TKEB_DIFF_V": ("TKE budget, domain mean since the start: vertical diffusion", "m2 s-3"),
+    "TKEB_DIFF_6TH": ("TKE budget, domain mean since the start: sixth-order filter", "m2 s-3"),
+    "TKEB_TRANSPORT": ("TKE budget, domain mean since the start: resolved advection", "m2 s-3"),
+    "TKEB_CLIP": ("TKE budget, domain mean since the start: moved by the bounds on TKE", "m2 s-3"),
+    "TKEB_STORAGE": ("TKE budget, domain mean since the start: change of TKE", "m2 s-3"),
+    "TKEB_RESIDUAL": ("TKE budget, domain mean since the start: change of TKE less all other terms", "m2 s-3"),
+    "TKEB_STEPS": ("Steps since the start that the TKE budget is a mean over", ""),
     "HGT": ("Terrain Height", "m"),
     "PSFC": ("SFC PRESSURE", "Pa"),
     # RAINC/RAINSH/RAINNC/SNOWNC/GRAUPELNC/HAILNC used to live here.  They
@@ -1972,6 +1986,13 @@ for (_slot, (_symbol, _units, _description)), _stagger in zip(_AVGFLX_HISTORY.it
     AVGFLX_OUTPUT_FIELDS[_symbol] = _field
     REGISTRY_VAR_META[_symbol] = (_description, _units)
 
+from gpuwm.fast_sbm_radar_contract import HISTORY as _FAST_SBM_RADAR_HISTORY
+FAST_SBM_RADAR_OUTPUT_FIELDS = {}
+for _symbol, (_description, _units) in _FAST_SBM_RADAR_HISTORY.items():
+    HISTORY_FIELDS_BY_NETCDF_NAME[_symbol] = FAST_SBM_RADAR_OUTPUT_FIELDS[_symbol] = WrfOutputField(
+        _symbol, "f4", "", _description, _units, "WRF v4.8.1 Registry/registry.polrad", wrf_history=True)
+    REGISTRY_VAR_META[_symbol] = (_description, _units)
+
 from gpuwm.core.output_diagnostics import HISTORY as _OUTPUT_HISTORY
 REGISTRY_VAR_META.update({symbol: (description, units)
     for symbol, units, description in _OUTPUT_HISTORY.values()})
@@ -1981,6 +2002,7 @@ REGISTRY_VAR_META.update({symbol: (description, units)
 
 __all__ = [
     "AVGFLX_OUTPUT_FIELDS",
+    "FAST_SBM_RADAR_OUTPUT_FIELDS",
 
     "ACM2_OUTPUT_FIELDS",
     "HISTORY_FIELDS_BY_NETCDF_NAME",

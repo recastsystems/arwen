@@ -10,6 +10,7 @@ the same size, and the whole set was removed.
 from __future__ import annotations
 
 import json
+import os
 
 import numpy as np
 import pytest
@@ -73,6 +74,63 @@ def test_single_domain_checkpoints_are_whole_by_themselves(tmp_path):
     retire_superseded_checkpoints(tmp_path, keep=1)
     left = discover_checkpoint_sets(tmp_path)
     assert [item.valid_time.hour for item in left] == [3]
+
+
+@pytest.mark.parametrize("hour", [1, 2])
+def test_a_second_run_into_the_same_folder_keeps_the_set_it_just_wrote(tmp_path, hour):
+    """``gpuwm run CONFIG`` twice, or ``gpuwm resume CONFIG --from`` an earlier checkpoint.
+
+    Breakage: the first run's later set counted as the newest, so the second
+    run removed its own set as soon as it was written, and the heartbeat ended
+    the run on its next step: the checkpoint could not be read back.
+    """
+    from gpuwm.supervisor import RuntimeHeartbeat
+
+    def single(at, written):
+        path = tmp_path / f"gpuwmrst_d01_2026-09-27_{at:02d}_00_00.npz"
+        header = {"grid_id": 1, "array_manifest": {}}
+        with path.open("wb") as stream:
+            np.savez(stream, __gpuwm_restart_header__=np.frombuffer(
+                json.dumps(header).encode("utf-8"), dtype=np.uint8))
+        os.utime(path, (written, written))
+        return path
+
+    first_run = single(12, 1_000_000)
+    earlier = single(0, 1_000_100)
+    mine = single(hour, 1_000_200)
+    removed = retire_superseded_checkpoints(tmp_path, keep=1)
+    assert mine.exists() and first_run.exists()
+    assert removed == [earlier]
+    heartbeat = RuntimeHeartbeat(
+        tmp_path / "run-progress.json", run_id="again", config_sha256="0" * 64,
+        started_at_utc="2026-12-29T00:00:00Z")
+    for step in (1, 2):
+        heartbeat(model_elapsed_seconds=60.0 * step, outer_step=step,
+                  last_durable_wrfout=None, last_checkpoint=mine)
+        if heartbeat._checkpoint_check is not None:
+            heartbeat._checkpoint_check.thread.join()
+
+
+def test_the_set_a_writer_names_is_kept_whatever_the_file_times_say(tmp_path):
+    """The machine's clock was set back, or the folder came from one that runs ahead.
+
+    Breakage: the first run's later set then has the newest file time, and the
+    second run's sets were removed as soon as they were written.
+    """
+    for hour, written in ((0, 500), (1, 1_000), (12, 2_000)):
+        _generation(tmp_path, hour, [1, 2])
+        for path in tmp_path.glob(f"*__s{hour}.npz"):
+            os.utime(path, (written, written))
+    mine = tmp_path / "gpuwmrst_d01_2026-09-27_01_00_00__s1.npz"
+    retire_superseded_checkpoints(tmp_path, keep=1, written=mine)
+    assert _left(tmp_path) == ["s1", "s12"]
+    # The next set of the same run retires the one before it, and no other.
+    _generation(tmp_path, 2, [1, 2])
+    for path in tmp_path.glob("*__s2.npz"):
+        os.utime(path, (1_100, 1_100))
+    retire_superseded_checkpoints(
+        tmp_path, keep=1, written=tmp_path / "gpuwmrst_d01_2026-09-27_02_00_00__s2.npz")
+    assert _left(tmp_path) == ["s12", "s2"]
 
 
 def test_the_tree_writer_keeps_one_set_after_a_nest_retires(tmp_path, monkeypatch):

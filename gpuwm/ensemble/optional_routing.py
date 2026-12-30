@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import json
 import sys
+from gpuwm.config_authority import read_config_tables
 
 
 def activation_settings(settings):
@@ -55,9 +56,7 @@ def _door_decision():
 def _file_settings(path):
     if path is None or not Path(path).is_file():
         return None
-    import tomllib
-    with Path(path).open("rb") as source:
-        settings = tomllib.load(source).get("hydro")
+    settings = read_config_tables(path).get("hydro")
     if settings is None:
         return None
     if not isinstance(settings, dict):
@@ -148,7 +147,5 @@ def read_product_options(config):
     """The mass launcher's absent-policy path needs no optional package."""
     if config is None:
         return None
-    import tomllib
-    with Path(config).open("rb") as source:
-        policy = tomllib.load(source).get("ensemble", {}).get("hydro")
+    policy = read_config_tables(config).get("ensemble", {}).get("hydro")
     return None if policy is None else product_options(policy)

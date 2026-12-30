@@ -477,6 +477,7 @@ def write_native_domain_artifacts(
         metadata: Mapping[str, object] | None = None,
         input_preparation_seconds: float | None = None,
         preprocess_receipt: Mapping[str, object] | None = None,
+        exp=None,
 ) -> NativeDomainArtifactBuild:
     """Build one root/child artifact set in an atomic directory.
 
@@ -542,6 +543,10 @@ def write_native_domain_artifacts(
             source_identity=source_identity, valid_time=valid_time,
             forcing_origin_time=forcing_origin_time, metadata=metadata)
         identity = dict(binding.identity)
+        if exp is not None:
+            from gpuwm.ingest.start_classes import nest_identity
+            identity["domain_config"] = nest_identity(
+                identity["domain_config"], exp, domain)
         user_metadata = dict(binding.metadata)
         forcing_identity = dict(binding.forcing_identity)
         prepared_receipt = write_prepared_cache(
@@ -676,7 +681,7 @@ def write_child_domain_artifacts(
             valid_time=_domain_valid_time(exp, domain, valid_time),
             forcing_origin_time=valid_time, metadata=metadata,
             input_preparation_seconds=result.input_preparation_seconds,
-            preprocess_receipt=result.preprocess_receipt))
+            preprocess_receipt=result.preprocess_receipt, exp=exp))
     return builds
 
 

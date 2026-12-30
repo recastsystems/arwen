@@ -198,6 +198,7 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
         if clock is not node.clock:
             raise RuntimeError("native forecast changed the ordinary initialized node clock")
         if output_metadata is None:
+            from gpuwm.ingest.ice_snow import with_start_ice
             from gpuwm.runtime import _metadata_frame
             bundle = next(bundle for bundle in inputs.domains if int(bundle.grid_id) == int(node.cfg.grid_id))
             # A WRF-file door domain writes the file's own grid words, as the
@@ -206,7 +207,7 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
             # (AREA2D, DX2D, the seed arrays, NEST_POS ...) are written too, as
             # prepared_domain_tree_forecast passes domain.run (here the batch RunConfig).
             from gpuwm.io.history_layout import wrf_file_grid_history_fields
-            output_metadata = {**_metadata_frame(node.grid, bundle.static_fields, cfg),
+            output_metadata = {**with_start_ice(_metadata_frame(node.grid, bundle.static_fields, cfg), node.state, bundle),
                                **wrf_file_grid_history_fields(bundle, cfg)}
         # Each allocation receives a current remaining budget. An integer caller
         # budget is decremented by all native plans already constructed above.
@@ -228,6 +229,12 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
             f"{type(refusal).__name__}: {refusal}") from refusal
     if launch_prepared is not None:
         launch_prepared()
+    # What the ordinary runner hands the collector before its first step (runtime_context.observe_initial_diagnostics):
+    # every packed member lies on this root's grid. THE BREAKAGE THIS PREVENTS (28 Dec 2026): a pack handed nothing, so
+    # its product files named no map projection or spacing and their maps moved lines and cell edges by up to a pixel.
+    observe_initial = getattr(collector, "observe_initial_state", None)
+    if callable(observe_initial):
+        observe_initial(model=SimpleNamespace(walk_parent_first=lambda: (node,)))
     initial_health = validator.require_healthy(phase="initialized-or-restored")
     initialized = time.perf_counter()
     history, validation_records = [], []
@@ -294,13 +301,14 @@ def run_initialized_native_ensemble(inputs, node, *, members, member_ids=None, m
             "ticks": int(clock.ticks), "elapsed_seconds": float(clock.elapsed_seconds), **report}
             for member, report in zip(owners.member_ids, reports))
     frame_if_due()
+    from gpuwm.core.clock import launch_seconds
     while not clock.at_stop_time:
         frame_if_due()
         if clock.lbc_reset_due():
             clock.mark_force()
             lbc_resets += 1
         clock.prepare_step()
-        batch.elapsed_seconds = float(clock.elapsed_seconds_fp32)
+        batch.elapsed_seconds = launch_seconds(clock)
         batch.clock["dtbc_fp32"] = clock.dtbc_fp32
         before = _clock_snapshot(clock)
         step_started = time.perf_counter()

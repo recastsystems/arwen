@@ -572,3 +572,45 @@ def test_every_preparation_with_source_clouds_builds_the_moved_ring():
                         == "StateBoundaryFrames" and not any(word.arg == "motion" for word in node.keywords)):
                     without.add(path.relative_to(root).as_posix())
     assert without == held
+
+
+def test_each_packed_member_gets_the_piece_its_clock_is_in(fast):
+    """THE BREAKAGE THIS PREVENTS: members of an ensemble that share a card had one line an hour for the clouds and rain
+    at their edges, where a member alone has a line for each ten minutes: other clouds at the edges, and with them
+    another forecast."""
+    from gpuwm.config import RunConfig
+    from gpuwm.ensemble.batch_boundaries import MemberBoundaryTables
+
+    nz, ny, nx, width = 4, 14, 16, 5
+    rng = np.random.default_rng(3)
+    shapes = {"u": (nz, ny, nx + 1), "v": (nz, ny + 1, nx), "theta": (nz, ny, nx), "phi": (nz + 1, ny, nx),
+              "mu": (ny, nx), "qv": (nz, ny, nx), "qc": (nz, ny, nx), "qr": (nz, ny, nx)}
+
+    def boundaries(moved):
+        made = lb.build_lateral_boundaries(
+            [{name: rng.random(shape) + 1.0 for name, shape in shapes.items()} for _ in range(3)],
+            [0.0, 3600.0, 7200.0], spec_bdy_width=width)
+        for interval in made.intervals if moved else ():
+            lb.attach_ring_motion(interval, lb.RingMotion(6, MappingProxyType({
+                (name, side): rng.random((5, *getattr(interval.fields[name], side).value.shape)).astype(np.float32)
+                for name in ("qc", "qr") for side in ("west", "east", "south", "north")})))
+        return made
+
+    members = boundaries(True), boundaries(True), boundaries(False)     # one whose source brought no moved ring
+    cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=3000.0, dy=3000.0, ztop=16000.0, dt=20.0, run_seconds=7200.0, moist=True,
+                    mp_physics=8, specified=True, spec_bdy_width=width, spec_zone=1, relax_zone=4)
+    tables = MemberBoundaryTables.from_prepared(members, cfg, array_module=np, available_bytes=2**30)
+    radius = lb.ring_cell_radius(cfg)
+    for elapsed, interval, piece in ((0.0, 0, 0), (580.0, 0, 0), (600.0, 0, 1), (3580.0, 0, 5), (3600.0, 1, 0),
+                                     (5400.0, 1, 3), (20.0, 0, 0)):     # the last: a run that starts again
+        chosen = tables.select(SimpleNamespace(elapsed_seconds=elapsed, dt_fp32=np.float32(20.0),
+                                               dtbc_launch_fp32=np.float32(elapsed % 3600.0)))
+        assert chosen.interval == interval
+        for member, source in enumerate(members):
+            alone = (lb._held_host_sides(source.intervals[interval], radius) if member == 2
+                     else lb._moving_host_sides(source.intervals[interval], piece))
+            assert len(alone) == 16
+            for (name, side, item), table in alone.items():
+                assert tables.value(chosen, name, side, item)[member].tobytes() == table.tobytes(), (elapsed, member, name, side)
+    assert [row.pieces for ledger in tables.ring_ledgers[:2] for row in ledger.values()] == [6] * 4
+    assert not any(isinstance(row, lb._MovedRow) for row in tables.ring_ledgers[2].values())

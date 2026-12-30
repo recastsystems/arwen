@@ -22,6 +22,7 @@ The first call of a run (``initflag``) and any option set :func:`applies` does n
 from __future__ import annotations
 
 import re
+from functools import partial
 
 import cupy as cp
 import numpy as np
@@ -1633,11 +1634,10 @@ def applies(options, source, *, initflag: int, stochastic: bool) -> bool:
 
 
 def columns(lo: int, hi: int, *, work, source, flat_columns, out_state, flat_tendencies, fields, dx, delt,
-            options, scalars=None) -> None:
+            options, scalars=None, run) -> None:
     """One chunk of columns, ``lo`` to ``hi``, of :func:`gpuwm.core.mynn_pbl_runtime.mynn_pbl_step`.
 
-    ``scalars`` is ``(qn_source, qn_out, species, scalar_work)`` when the wrapper also diffuses the aerosol-aware
-    scheme's number concentrations (WRF's diff4d, after MYNN), else None.
+    ``scalars`` runs the wrapper's optional number diffusion after MYNN.
     """
     from gpuwm.core.mynn471_gpu import copy_many
     from gpuwm.core.mynn_pbl_runtime import (
@@ -1652,11 +1652,12 @@ def columns(lo: int, hi: int, *, work, source, flat_columns, out_state, flat_ten
         read = {name: array.T for name, array in source.items()}
     else:
         staged = [name for name in source if name not in _READ_IN_PLACE + _NOT_READ]
-        copy_many([(stage[name].T, source[name][:, lo:hi]) for name in staged])
+        copy_many([(stage[name].T, source[name][:, lo:hi]) for name in staged], run)
         read = {name: stage[name] for name in staged}
     out = _driver(read, {name: source[name] for name in _READ_IN_PLACE},
                   {name: array[lo:hi] for name, array in flat_columns.items()},
-                  out_state, flat_tendencies, stage, work, lo, ncol, whole, dx=dx, delt=delt, options=options)
+                  out_state, flat_tendencies, stage, work, lo, ncol, whole, dx=dx, delt=delt, options=options,
+                  run=run)
 
     copies = []
 
@@ -1672,21 +1673,12 @@ def columns(lo: int, hi: int, *, work, source, flat_columns, out_state, flat_ten
     for solver_name, tendency_name in _TENDENCY_OUT:
         if solver_name in out:
             put(flat_tendencies[tendency_name][:, lo:hi], out[solver_name].T)
-    copy_many(copies)
+    copy_many(copies, run)
     if scalars is not None:
-        from gpuwm.core.mynn_scalar_mix_gpu import scalar_pblmix_columns_cuda
-        qn_source, qn_out, species, scalar_work = scalars
-        exch_h = cp.asfortranarray(out_state["exch_h"][:, lo:hi].T)
-        for solver_name, _, out_name in species:
-            solved, rate = scalar_pblmix_columns_cuda(
-                cp.asfortranarray(qn_source[solver_name][:, lo:hi].T), read["dz"], read["rho"], exch_h,
-                np.float32(delt),
-                scratch=scalar_work[:n * (5 * nz + 1)].reshape((n, 5 * nz + 1), order="F"))
-            qn_out[out_name].reshape(nz, ncol)[:, lo:hi] = rate.T
-            del solved, rate
+        scalars(lo, hi, read["dz"], read["rho"])
 
 
-def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, pitch, whole, *, dx, delt, options):
+def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, pitch, whole, *, dx, delt, options, run):
     """The warm gsd_41 step of ``mynn_bl_driver_cuda`` in eleven launches.
 
     ``read`` holds this chunk's columns; ``species`` the whole-domain arrays the fused units read in place.
@@ -1701,7 +1693,6 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
     options = dict(options)
     dz = read["dz"]
     ncol, nz = dz.shape
-    stream = cp.cuda.get_current_stream()
     mass = {"mynn_column_mass": True} if options.get("mynn_column_mass", False) else {}
     # MY3: the fused tendency solve's repair heats its layer once.
     fill = {"mynn_fill_heat_once": True} if options.get("mynn_fill_heat_once", False) else {}
@@ -1709,7 +1700,8 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
     old_cloud = i32(options.get("bl_mynn_cloud_tendency_form", "wrf_461") == "gsd_41")
 
     def kernel(name, shape=(), **kw):
-        return g.mynn_pbl_kernel(name, "gsd_41", shape, **kw)
+        # These launches hand over work rows of the fused form, whatever is asked or kept elsewhere.
+        return partial(run.launch, g.mynn_pbl_kernel(name, "gsd_41", shape, fused=True, **kw))
 
     u, v, w, th, p = (read[name] for name in ("u", "v", "w", "th", "p"))
     exner, rho, tk, qke_in, el_in = (read[name] for name in ("exner", "rho", "tk", "qke", "el"))
@@ -1717,11 +1709,12 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
         surface_in[name] for name in ("xland", "ts", "ps", "ust", "hfx", "qfx", "wspd", "rmol"))
     dx_col = work.one(SLOT_STAGE_DX, (ncol,))
     if np.ndim(dx) == 0:
-        dx_col.fill(f32(dx))
+        run.fill(dx_col, f32(dx))
     else:
+        run.whole = False
         dx_col[...] = dx.reshape(-1)[lo:lo + dx_col.size].reshape(dx_col.shape)
     delt_column = work.one(g.SLOT_DELT, (ncol,))
-    delt_column.fill(f32(delt))
+    run.fill(delt_column, f32(delt))
     zero = work.group(g.SLOT_ZERO_LAYER, ("zero", "snow"), (ncol, nz))["zero"]
 
     col_blocks = (ncol + tpb - 1) // tpb
@@ -1782,7 +1775,7 @@ def _driver(read, species, surface_in, out_state, tendencies, stage, work, lo, p
     sh = out_state["sh"].T if whole else level2["sh"]
     level2 = {**level2, "sm": sm, "sh": sh}
     for name in ("dtl", "dqw", "dtv", "gm", "gh", "sm", "sh"):
-        level2[name].data.memset_async(0, ncol * 4, stream)
+        run.zero(level2[name].data.ptr, ncol * 4)
     pairs = ncol * (nz - 1)
     above, below = (slice(None), slice(1, None)), (slice(None), slice(None, -1))
     kernel("mynn_level2_pairs")(((pairs + tpb - 1) // tpb,), block, (

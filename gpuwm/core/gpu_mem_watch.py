@@ -59,10 +59,13 @@ measures in single-digit microseconds per pass CPU-side; at the default
 20 Hz the device-facing cost is one ``cudaMemGetInfo`` plus two pool
 counter reads per tick -- the same queries the boundary callbacks
 already issued, now on a fixed, low cadence instead of per event.  The
-NVML views add one ``nvidia-smi`` subprocess pair per
-:data:`NVIDIA_SMI_INTERVAL_SECONDS` from their own daemon thread, each
-call bounded by :data:`NVIDIA_SMI_TIMEOUT_SECONDS`; the main thread's
-boundary ``sample()`` costs three in-process counter reads.
+driver is asked by the project's library, which lets go of the
+interpreter's lock meanwhile (:mod:`gpuwm.core.card_memory`), and so is
+NVML, once per :data:`NVIDIA_SMI_INTERVAL_SECONDS` from its own daemon
+thread; without the library that pass is a pair of ``nvidia-smi``
+subprocesses, each bounded by :data:`NVIDIA_SMI_TIMEOUT_SECONDS`.  The
+main thread's boundary ``sample()`` costs three in-process counter
+reads.
 """
 
 from __future__ import annotations
@@ -132,8 +135,10 @@ def default_cupy_probes() -> tuple[MemoryProbe, ...]:
     """
     import cupy as cp
 
+    from gpuwm.core import card_memory
+
     def cuda_device_used() -> int:
-        free, total = cp.cuda.runtime.memGetInfo()
+        free, total = card_memory.free_and_total()
         return int(total - free)
 
     def pool_total() -> int:
@@ -176,6 +181,10 @@ class TransientProbeError(RuntimeError):
 
 
 def _run_nvidia_smi_text(arguments: list[str]) -> str:
+    from gpuwm.core import card_memory
+    rows = card_memory.smi_rows(arguments)
+    if rows is not None:
+        return rows
     try:
         result = subprocess.run(
             [*__import__('gpuwm.gpu_smi', fromlist=['command']).command(), *arguments], check=False, capture_output=True,

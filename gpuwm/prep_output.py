@@ -177,9 +177,14 @@ def run_tool(command, *, about=None, **options):
     """``subprocess.run`` for a tool whose text is kept.
 
     A failure raises :class:`ToolFailed`.  ``about`` names the file the
-    tool was given, which its own message often leaves out.
+    tool was given, which its own message often leaves out.  Text is read
+    as UTF-8, which the native programs write on every system: Windows
+    would read it in its code page and lose a folder with an accent.
     """
 
+    if options.get("text"):
+        options.setdefault("encoding", "utf-8")
+        options.setdefault("errors", "replace")
     try:
         return subprocess.run(command, check=True, capture_output=True, **options)
     except subprocess.CalledProcessError as error:
@@ -226,6 +231,27 @@ def _powershell_word(word) -> str:
     for quote in _POWERSHELL_SINGLE_QUOTES:
         word = word.replace(quote, quote + quote)
     return "'" + word + "'"
+
+
+def shell_word(word) -> str:
+    """``word`` spelled so the reader's shell reads it back as one word.
+
+    Every path inside a printed command goes through here.  A folder with a
+    space, or a file a browser saved as ``case(1).toml``, otherwise makes a
+    command that stops, or names another file, when it is pasted.  An ordinary
+    path comes back as it is.
+    """
+
+    if host_shell() != "powershell":
+        return shlex.quote(str(word))
+    typed = _powershell_word(word)
+    # cmd.exe knows no single quotes, and both Windows shells read double
+    # ones.  A sign PowerShell expands inside them keeps the single quotes,
+    # and so does a backslash that would take the closing quote with it.
+    word = str(word)
+    if typed != word and not set(word) & set('$`"\u201c\u201d\u201e') and not word.endswith("\\"):
+        return '"' + word + '"'
+    return typed
 
 
 def shell_command(words, *, shell: str | None = None) -> str:

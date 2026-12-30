@@ -142,7 +142,13 @@ contains
       fgdp_in(:, s) = fgdp(:, 1)
       dfgdp = 0.
       call sf_fogdes(vdfg, fgdp, dfgdp, ivgtyp, lai, wspd, qc,          &
+#ifdef FOGDES_MMINLU
                      dtbl, rho, dz8w, gs, nlcat,                      &
+                     merge('USGS                    ',                &
+                           'MODIFIED_IGBP_MODIS_NOAH', nlcat==24 .or. nlcat==28), &
+#else
+                     dtbl, rho, dz8w, gs, nlcat,                      &
+#endif
                      1, ncol, 1, 1, 1, nk,                            &
                      1, ncol, 1, 1, 1, nk,                            &
                      1, ncol, 1, 1, 1, nz)

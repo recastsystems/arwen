@@ -20,6 +20,7 @@ import sys
 import tempfile
 
 from gpuwm import ml_export
+from gpuwm.bridges import bridge_abi_matches
 
 REQUEST_SCHEMA = "grib2-export.request/v1"
 #: Rotation tracks, wind maxima, rain and snow are written hourly by default.
@@ -47,11 +48,14 @@ class Binary(ml_export.Binary):
     def probe(self, path: Path) -> tuple[bool, str]:
         try:
             result = subprocess.run([str(path), "--abi"], capture_output=True,
-                                    text=True, timeout=60)
+                                    text=True, encoding="utf-8", errors="replace", timeout=60)
         except (OSError, subprocess.SubprocessError) as error:
             return False, str(error)
         ok = result.returncode == 0 and ABI_MARKER in result.stdout
-        return ok, "GRIB2 request contract matches" if ok else "rebuild the GRIB2 exporter for this release"
+        if not ok:
+            return False, "rebuild the GRIB2 exporter for this release"
+        matches, why = bridge_abi_matches(self.name, path)
+        return matches, "GRIB2 request contract matches" if matches else f"{path} {why}"
 
 
 BINARY = Binary()
@@ -64,7 +68,7 @@ def probe_post_device(path: Path, *, timeout: float = 120) -> dict | None:
     context, so callers honour ``GPUWM_NO_LOCAL_GPU`` first."""
     try:
         result = subprocess.run([str(path), "--probe-post-device"], capture_output=True,
-                                text=True, timeout=timeout)
+                                text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode != 0:
@@ -170,7 +174,7 @@ def invoke(exe: Path, request: dict, *, as_json=False, stream=None,
         # A file keeps diagnostics from blocking a full stdout pipe.
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as error_log:
             process = subprocess.Popen([str(exe), "--request", str(path)], stdout=subprocess.PIPE,
-                                       stderr=error_log, text=True, errors="replace",
+                                       stderr=error_log, text=True, encoding="utf-8", errors="replace",
                                        env=dict(os.environ))
             try:
                 if on_process is not None:
@@ -235,7 +239,7 @@ def main(args) -> int:
         print(f"export-grib2: {reason}", file=sys.stderr)
         return 3
     if args.list:
-        result = subprocess.run([str(exe), "--list"], capture_output=True, text=True)
+        result = subprocess.run([str(exe), "--list"], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if result.returncode:
             print(result.stderr, file=sys.stderr)
             return result.returncode

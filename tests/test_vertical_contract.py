@@ -103,6 +103,32 @@ def test_source_top_refuses_before_inputs_or_memory(
         {"fetch": {"source": "gfs"}, "shared": {"p_top": 5000}}, context="extended")
 
 
+@pytest.mark.parametrize("source, cycle, p_top, lid", [
+    ("hrrr", "2024-06-01T12", 1000.0, 1500.0),
+    ("hrrr", "latest", 1000.0, 1500.0),
+    ("hrrr", None, 1000.0, 1500.0),
+    ("hrrr", "2019-05-20T12", 1500.0, 2000.0),
+    ("hrrr-native", "2019-05-20T12", 1500.0, 2000.0),
+    ("rap-native", "2024-06-01T12", 500.0, 1000.0),
+])
+def test_model_level_source_lid_is_checked_before_the_download(source, cycle, p_top, lid):
+    from gpuwm.domain_wizard import _ETA_LEVELS
+    from gpuwm.ingest.source_coverage import VerticalLadderRefusal
+    from gpuwm.vertical_contract import validate_config_source_top
+
+    fetch = {"source": source, **({} if cycle is None else {"cycle": cycle})}
+
+    def check(top):
+        return validate_config_source_top(
+            {"fetch": fetch, "shared": {"p_top": top, "eta_levels": list(_ETA_LEVELS)}},
+            context="case.toml")
+
+    with pytest.raises(VerticalLadderRefusal, match=f"model-top check REFUSED.*{lid:g} Pa"):
+        check(p_top)
+    check(lid)
+    check(5000.0)
+
+
 def test_coordinate_shape_contract_derives_every_extent():
     shapes = expected_coordinate_shapes(80)
     validate_coordinate_shapes(shapes, nz=80, context="prepared cache")
@@ -138,7 +164,7 @@ def test_wrf_namelist_vertical_parser_rejects_mismatch_and_malformed_eta(
         tmp_path):
     path = tmp_path / "namelist.input"
     path.write_text(
-        "&domains\n e_vert = 5, 6,\n"
+        "&domains\n max_dom = 2,\n e_vert = 5, 6,\n"
         " eta_levels = 1, .75, .5, .25, 0,\n"
         " p_top_requested = 10000,\n/\n"
         "&dynamics\n hybrid_opt = 2,\n etac = .2,\n/\n",
@@ -152,3 +178,64 @@ def test_wrf_namelist_vertical_parser_rejects_mismatch_and_malformed_eta(
     path.write_text(malformed, encoding="ascii")
     with pytest.raises(ValueError, match="strictly decreasing"):
         explicit_vertical_from_wrf_namelist(path, context="test")
+
+
+def test_hrrr_doors_leave_out_the_columns_of_nests_that_do_not_run(tmp_path):
+    """One namelist kept for three domains, run with max_dom = 1.
+
+    ``e_vert = 50, 45, 45`` beside ``max_dom = 1`` was refused by the HRRR
+    preparation ("shared vertical grid requires uniform e_vert"), and a
+    three-column end time or land surface by its sealed and hierarchy
+    stages, while import-namelist took the same file.
+    """
+    from datetime import datetime
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.hrrr_hierarchy_direct import _require_raw_stock_delta
+    from gpuwm.hrrr_route_inputs import (route_input_paths,
+                                         write_hrrr_route_inputs)
+    from gpuwm.namelist_seal import namelist_extension_invariant
+    from gpuwm.wrf_namelist_registry import domain_column_keys
+
+    configs = Path(__file__).resolve().parents[1] / "configs"
+    exp = load_experiment(configs / "hrrr_native_quick_demo.toml")
+    config = tmp_path / "one.toml"
+    write_hrrr_route_inputs(
+        config, exp,
+        wps_text=(configs / "hrrr_native_quick_demo.namelist.wps").read_text(),
+        writer=lambda path, content: path.write_text(content, encoding="utf-8"))
+    paths = route_input_paths(config)
+    native, stock = paths["namelist_input"], paths["stock_namelist_input"]
+    assert parse_namelist(native)["domains"]["max_dom"] == [1]
+    vertical = explicit_vertical_from_wrf_namelist(native)
+    receipt = _require_raw_stock_delta(native, stock)
+
+    # Two spare columns behind every per-domain key, each unlike the first.
+    for path in (native, stock):
+        lines = []
+        group = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("&"):
+                group = line[1:].strip().lower()
+            key = line.split("=")[0].strip().lower()
+            if "=" in line and (group, key) in domain_column_keys():
+                value = parse_namelist(path)[group][key][0]
+                spare = (".false." if value is True else ".true."
+                         if value is False else "'spare'"
+                         if isinstance(value, str) else repr(value - 1))
+                line = line.rstrip().rstrip(",") + f", {spare}, {spare},"
+            lines.append(line)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    e_vert = parse_namelist(native)["domains"]["e_vert"]
+    assert len(e_vert) == 3 and e_vert[1] != e_vert[0]
+
+    assert explicit_vertical_from_wrf_namelist(native) == vertical
+    assert _require_raw_stock_delta(native, stock) == receipt
+    control = parse_namelist(native)["time_control"]
+    assert len(control["end_hour"]) == 3
+    start, end = (datetime(*(control[f"{edge}_{unit}"][0] for unit in (
+        "year", "month", "day", "hour", "minute", "second")))
+        for edge in ("start", "end"))
+    assert namelist_extension_invariant(
+        native, cycle=start, run_seconds=int((end - start).total_seconds()))

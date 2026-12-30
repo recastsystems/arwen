@@ -202,7 +202,7 @@
  
  // Fold one g-point tile into the running SW fluxes, ascending g-point order.
  extern "C" __global__ void rrtmgp_sw_flux_reduce(
-@@ -1033,3 +1174,1360 @@
+@@ -1033,3 +1174,1588 @@
    flux_dn[o] = sd;
    flux_dir[o] = sr;
  }
@@ -374,10 +374,21 @@
 +    const unsigned int* __restrict__ fz_mask_bits,
 +    float* __restrict__ flux_up, float* __restrict__ flux_dn,
 +    float* __restrict__ clr_up, float* __restrict__ clr_dn,
-+    int ncol, int nlay, int ngas, int nflav, int ngpt,
-+    int ntemp, int npres, int neta, int nband, int nplanck,
-+    int nk_lower, int nk_upper, int idx_h2o,
-+    int nminor_lower, int nminor_upper) {
++    int ncol, int nlay, int arg_ngas, int arg_nflav, int arg_ngpt,
++    int arg_ntemp, int npres, int arg_neta, int arg_nband, int nplanck,
++    int arg_nk_lower, int arg_nk_upper, int idx_h2o,
++    int arg_nminor_lower, int arg_nminor_upper) {
++#ifdef RRTMGP_REGULAR_LW
++  constexpr int ngas = 19, nflav = 10, ngpt = 256;
++  constexpr int ntemp = 14, neta = 9, nband = 16;
++  constexpr int nk_lower = 960, nk_upper = 544;
++  constexpr int nminor_lower = 60, nminor_upper = 34;
++#else
++  const int ngas = arg_ngas, nflav = arg_nflav, ngpt = arg_ngpt;
++  const int ntemp = arg_ntemp, neta = arg_neta, nband = arg_nband;
++  const int nk_lower = arg_nk_lower, nk_upper = arg_nk_upper;
++  const int nminor_lower = arg_nminor_lower, nminor_upper = arg_nminor_upper;
++#endif
 +  const int col = blockIdx.x;
 +  const int gpt = threadIdx.x;
 +  if (col >= ncol || gpt >= ngpt || nlay > RRTMGP_MAX_LAYERS) return;
@@ -402,12 +413,17 @@
 +  // deriving any addresses. Irregular bands still use the full list.
 +  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
 +  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
++#if defined(RRTMGP_REGULAR_LW)
++  // The host checked the stride on every nonempty row at upload.
++  constexpr bool contiguous = true;
++#else
 +  bool contiguous = true;
 +  for (int q = q0_lo + 1; q < q1_lo; ++q)
 +    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
 +  for (int q = q0_hi + 1; q < q1_hi; ++q)
 +    contiguous &= __ldg(&minor_packed_upper[q]) == hi + (q - q0_hi) * 0x10010u;
 +
++#endif
 +  __shared__ struct {
 +    float plk_lay[RRTMGP_MAX_LAYERS][16];
 +    float plk_lev[RRTMGP_MAX_LAYERS + 1][16];
@@ -425,6 +441,9 @@
 +      float h2o[RRF_TILE_K_LW];
 +      RrfFlavorW flv[RRF_TILE_K_LW][RRF_MAX_FLAV][2];
 +      float scaling[RRF_TILE_K_LW][RRF_MAX_MINOR];
++#if defined(RRTMGP_COMPACT_VMR)
++      float gases[RRF_TILE_K_LW][20];
++#endif
 +    } p1;
 +  } sm;
 +
@@ -541,12 +560,25 @@
 +  for (int k_hi = nlay; k_hi > 0; k_hi -= RRF_TILE_K_LW) {
 +    const int k0 = (k_hi > RRF_TILE_K_LW) ? (k_hi - RRF_TILE_K_LW) : 0;
 +    const int ntk = k_hi - k0;
++#if defined(RRTMGP_COMPACT_VMR)
++    for (int i = gpt; i < ntk*20; i += 256) {
++      const int r = i/20;
++      const int slot = i - r*20;
++      const int pair = 20 + (col*nlay + k0 + r)*2;
++      const int at = slot == 1 ? pair : (slot == 3 ? pair + 1 : slot);
++      sm.p1.gases[r][slot] = vmr[at];
++    }
++#endif
 +    if (gpt < ntk) {
 +      const int k = k0 + gpt;
 +      const int cell = col * nlay + k;
 +      const float p = play[cell];
 +      const float t = tlay[cell];
++#if defined(RRTMGP_COMPACT_VMR)
++      const float h2o = vmr[20 + cell * 2];
++#else
 +      const float h2o = vmr[cell * ngas1 + idx_h2o];
++#endif
 +      const float fact_dry = 1.0f / (1.0f + h2o);
 +      const float m_air = fmaf(0.018016f, h2o, 0.028964f) * fact_dry;
 +      const float dp = fabsf(plev[col * nlev + k + 1] - plev[col * nlev + k]);
@@ -569,13 +601,36 @@
 +      const int jt = sm.p1.jt[kl];
 +      const float ft = sm.p1.ftemp[kl];
 +      const float cd = sm.p1.col_dry[kl];
++#if defined(RRTMGP_COMPACT_VMR)
++      const float* vmr_cell = sm.p1.gases[kl];
++#else
 +      const float* vmr_cell = vmr + cell * ngas1;
++#endif
 +      rrf_compute_flavor_weight(fl, iatm, jt, 1.0f - ft, cd, vmr_cell, vmr_ref,
 +                                flavor, ngas, ntemp, neta, sm.p1.flv[kl][fl][0]);
 +      rrf_compute_flavor_weight(fl, iatm, jt + 1, ft, cd, vmr_cell, vmr_ref,
 +                                flavor, ngas, ntemp, neta, sm.p1.flv[kl][fl][1]);
 +    }
 +
++#if defined(RRTMGP_COMPACT_VMR)
++    // One warp prepares one layer. Two 5-bit fields map the original
++    // slot order back to the lane that owns its scale calculation.
++    for (int kl = warp; kl < ntk; kl += 8) {
++      const int region = sm.p1.iatm[kl];
++      const int count = region == 0 ? nminor_lower : nminor_upper;
++      const int* desc = region == 0 ? idx_minor_lower : idx_minor_upper;
++      const unsigned token = lane < count ? __ldg(desc+lane) : 0u;
++      const int im = token & 31;
++      const int sg = (token >> 5) & 31;
++      const float cd = sm.p1.col_dry[kl];
++      const float* vm = sm.p1.gases[kl];
++      float scale = im == 0 ? cd : vm[im]*cd;
++      if (token & 1024u) {
++        scale *= sm.p1.p_over_t[kl];
++        if (sg > 0) {
++          const float v = vm[sg] / (1.0f + sm.p1.h2o[kl]);
++          scale *= (token & 2048u) ? (1.0f - v) : v;
++#else
 +    for (int idx = gpt; idx < ntk * RRF_MAX_MINOR; idx += 256) {
 +      const int kl = idx >> 6;
 +      const int m = idx & 63;
@@ -598,9 +653,17 @@
 +            const float v = vmr_cell[sg] / (1.0f + sm.p1.h2o[kl]);
 +            sc *= comp[m] ? (1.0f - v) : v;
 +          }
++#endif
 +        }
++#if defined(RRTMGP_COMPACT_VMR)
++#else
 +        sm.p1.scaling[kl][m] = sc;
++#endif
 +      }
++#if defined(RRTMGP_COMPACT_VMR)
++      sm.p1.scaling[kl][lane] = __shfl_sync(0xffffffffu, scale, (token>>12)&31u);
++      sm.p1.scaling[kl][lane+32] = __shfl_sync(0xffffffffu, scale, (token>>17)&31u);
++#endif
 +    }
 +    __syncthreads();
 +
@@ -651,13 +714,38 @@
 +      const int nk = (iatm == 0) ? nk_lower : nk_upper;
 +      const int m_stride_e = ntemp * nk;
 +      const float* kminor = (iatm == 0) ? kminor_T_lower : kminor_T_upper;
++#if defined(RRTMGP_COMPACT_VMR)
++#else
 +      const unsigned int* mpack = (iatm == 0) ? minor_packed_lower : minor_packed_upper;
++#endif
 +      const int q0 = (iatm == 0) ? q0_lo : q0_hi;
 +      const int q1 = (iatm == 0) ? q1_lo : q1_hi;
 +      const int e0_off = w0.je * m_stride_e + jt * nk;
 +      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
 +      const unsigned first = iatm == 0 ? lo : hi;
++#if defined(RRTMGP_COMPACT_VMR)
++      const int im = first >> 16;
++      const int ik = first & 65535;
++      const int terms = q1-q0;
++      #pragma unroll
++      for (int ii=0; ii<5; ++ii) if (2*ii+1 < terms) {
++        const int off = ik + (gpt & 15) + 32*ii;
++        const float2 x = __ldg(reinterpret_cast<const float2*>(kminor+e0_off+off));
++        const float2 y = __ldg(reinterpret_cast<const float2*>(kminor+e0_off+off+m_stride_e));
++        const float2 z = __ldg(reinterpret_cast<const float2*>(kminor+e1_off+off));
++        const float2 w = __ldg(reinterpret_cast<const float2*>(kminor+e1_off+off+m_stride_e));
++        const float ma = w0.fm0 * x.x + w0.fm1 * y.x + w1.fm0 * z.x + w1.fm1 * w.x;
++        const float mb = w0.fm0 * x.y + w0.fm1 * y.y + w1.fm0 * z.y + w1.fm1 * w.y;
++        tg = fmaf(sm.p1.scaling[kl][im+2*ii], ma, tg);
++        tg = fmaf(sm.p1.scaling[kl][im+2*ii+1], mb, tg);
++#else
++      // Issue independent minor coefficient loads ahead of the
++      // ordered, single-accumulator FMA chain.
++#if defined(RRTMGP_REGULAR_LW)
++      #pragma unroll 4
++#else
 +      #pragma unroll 2
++#endif
 +      for (int j = 0; j < q1 - q0; ++j) {
 +        const unsigned pk = contiguous ? first + j * 0x10010u : __ldg(&mpack[q0 + j]);
 +        const int m = (int)(pk >> 16);
@@ -667,8 +755,19 @@
 +        const float kv = w0.fm0 * __ldg(&kminor[k0m]) + w0.fm1 * __ldg(&kminor[k0m + m_stride_e])
 +                       + w1.fm0 * __ldg(&kminor[k1m]) + w1.fm1 * __ldg(&kminor[k1m + m_stride_e]);
 +        tg = fmaf(sm.p1.scaling[kl][m], kv, tg);
++#endif
 +      }
++#if defined(RRTMGP_COMPACT_VMR)
++      if (terms & 1) {
++        const int off = ik + 16 * ((terms-1));
++        const int a0=e0_off+off, a1=e1_off+off;
++        const float v = w0.fm0 * __ldg(kminor+a0) + w0.fm1 * __ldg(kminor+a0+m_stride_e)
++                      + w1.fm0 * __ldg(kminor+a1) + w1.fm1 * __ldg(kminor+a1+m_stride_e);
++        tg = fmaf(sm.p1.scaling[kl][im+(terms-1)], v, tg);
++      }
++#else
 +
++#endif
 +      if (k_prev < 0) {
 +        lev_above = pf * sm.plk_lev[nlay][band];
 +      } else {
@@ -1156,6 +1255,13 @@
 +}
 +#endif
 +
++// With RRTMGP_AEROSOL: optical depth, single scattering albedo and asymmetry
++// by column, RRTMG band and layer, the ground first (gpuwm.core.shortwave_aerosol).
++#if defined(RRTMGP_AEROSOL)
++#define RRF_AEROSOL_ARGS , const float* __restrict__ aer_tau, const float* __restrict__ aer_ssa, const float* __restrict__ aer_g, int aer_nlay
++#else
++#define RRF_AEROSOL_ARGS
++#endif
 +// Fused v4 SW Gas Optics + Rayleigh + Two-Stream PIFM Pair (ngpt=224)
 +extern "C" __global__ __launch_bounds__(224, 3)
 +void rrtmgp_fused_sw_pair(
@@ -1187,10 +1293,18 @@
 +    float* __restrict__ flux_up, float* __restrict__ flux_dn,
 +    float* __restrict__ flux_dir,
 +    float* __restrict__ clr_up, float* __restrict__ clr_dn,
++#if defined(RRTMGP_COMPACT_VMR)
++    int ncol, int nlay, int arg_ngas, int arg_nflav, int arg_ngpt,
++    int arg_ntemp, int npres, int arg_neta, int arg_nband,
++    int arg_nk_lower, int arg_nk_upper, int idx_h2o,
++    int arg_nminor_lower, int arg_nminor_upper RRF_AEROSOL_ARGS) {
++  constexpr int ngas=19, nflav=9, ngpt=224, ntemp=14, neta=9, nband=14, nk_lower=544, nk_upper=384, nminor_lower=34, nminor_upper=24;
++#else
 +    int ncol, int nlay, int ngas, int nflav, int ngpt,
 +    int ntemp, int npres, int neta, int nband,
 +    int nk_lower, int nk_upper, int idx_h2o,
-+    int nminor_lower, int nminor_upper) {
++    int nminor_lower, int nminor_upper RRF_AEROSOL_ARGS) {
++#endif
 +  const int col = blockIdx.x;
 +  const int gpt = threadIdx.x;
 +  if (col >= ncol || gpt >= ngpt || nlay > RRTMGP_MAX_LAYERS) return;
@@ -1212,6 +1326,9 @@
 +  // deriving any addresses. Irregular bands still use the full list.
 +  const unsigned lo = q0_lo < q1_lo ? __ldg(&minor_packed_lower[q0_lo]) : 0;
 +  const unsigned hi = q0_hi < q1_hi ? __ldg(&minor_packed_upper[q0_hi]) : 0;
++#if defined(RRTMGP_COMPACT_VMR)
++  constexpr int fallback = 0;
++#else
 +  bool contiguous = true;
 +  for (int q = q0_lo + 1; q < q1_lo; ++q)
 +    contiguous &= __ldg(&minor_packed_lower[q]) == lo + (q - q0_lo) * 0x10010u;
@@ -1221,6 +1338,7 @@
 +  // Keep the general packed lookup for tables too wide for this stride.
 +  const int fallback = __syncthreads_or(!contiguous ||
 +      ((lo & 0xffffu) + 5 * 16 > 0xffffu) || ((hi & 0xffffu) + 5 * 16 > 0xffffu));
++#endif
 +  __shared__ union {
 +    struct {
 +      int iatm[RRF_TILE_K];
@@ -1233,6 +1351,9 @@
 +      float h2o[RRF_TILE_K];
 +      RrfFlavorW flv[RRF_TILE_K][RRF_MAX_FLAV][2];
 +      float scaling[RRF_TILE_K][RRF_MAX_MINOR];
++#if defined(RRTMGP_COMPACT_VMR)
++      float gases[RRF_TILE_K][20];
++#endif
 +    } p1;
 +    struct {
 +      float cld_tau[RRTMGP_MAX_LAYERS][14];
@@ -1245,8 +1366,13 @@
 +    } p2;
 +  } sm;
 +
++#if defined(RRTMGP_COMPACT_VMR)
++  float2 gas[RRTMGP_MAX_LAYERS];
++
++#else
 +  float ta[RRTMGP_MAX_LAYERS];
 +  float sa[RRTMGP_MAX_LAYERS];
++#endif
 +  float ga[RRTMGP_MAX_LAYERS];
 +  float sup_src[RRTMGP_MAX_LAYERS];
 +  float alb[RRTMGP_MAX_LAYERS];
@@ -1255,12 +1381,25 @@
 +  const int ngas1 = ngas + 1;
 +  for (int k0 = 0; k0 < nlay; k0 += RRF_TILE_K) {
 +    const int ntk = (nlay - k0 < RRF_TILE_K) ? (nlay - k0) : RRF_TILE_K;
++#if defined(RRTMGP_COMPACT_VMR)
++    for (int i = gpt; i < ntk*20; i += 224) {
++      const int r = i/20;
++      const int slot = i - r*20;
++      const int pair = 20 + (col*nlay + k0 + r)*2;
++      const int at = slot == 1 ? pair : (slot == 3 ? pair + 1 : slot);
++      sm.p1.gases[r][slot] = vmr[at];
++    }
++#endif
 +    if (gpt < ntk) {
 +      const int k = k0 + gpt;
 +      const int cell = col * nlay + k;
 +      const float p = play[cell];
 +      const float t = tlay[cell];
++#if defined(RRTMGP_COMPACT_VMR)
++      const float h2o = vmr[20 + cell * 2];
++#else
 +      const float h2o = vmr[cell * ngas1 + idx_h2o];
++#endif
 +      const float fact_dry = 1.0f / (1.0f + h2o);
 +      const float m_air = fmaf(0.018016f, h2o, 0.028964f) * fact_dry;
 +      const float dp = fabsf(plev[col * nlev + k + 1] - plev[col * nlev + k]);
@@ -1283,7 +1422,11 @@
 +      const int jt = sm.p1.jt[kl];
 +      const float ft = sm.p1.ftemp[kl];
 +      const float cd = sm.p1.col_dry[kl];
++#if defined(RRTMGP_COMPACT_VMR)
++      const float* vmr_cell = sm.p1.gases[kl];
++#else
 +      const float* vmr_cell = vmr + cell * ngas1;
++#endif
 +      rrf_compute_flavor_weight(fl, iatm, jt, 1.0f - ft, cd, vmr_cell, vmr_ref,
 +                                flavor, ngas, ntemp, neta, sm.p1.flv[kl][fl][0]);
 +      rrf_compute_flavor_weight(fl, iatm, jt + 1, ft, cd, vmr_cell, vmr_ref,
@@ -1297,7 +1440,11 @@
 +      const int nminor = (iatm == 0) ? nminor_lower : nminor_upper;
 +      if (m < nminor) {
 +        const int cell = col * nlay + (k0 + kl);
++#if defined(RRTMGP_COMPACT_VMR)
++        const float* vmr_cell = sm.p1.gases[kl];
++#else
 +        const float* vmr_cell = vmr + cell * ngas1;
++#endif
 +        const int* idx_m = (iatm == 0) ? idx_minor_lower : idx_minor_upper;
 +        const unsigned char* dens = (iatm == 0) ? density_lower : density_upper;
 +        const unsigned char* comp = (iatm == 0) ? complement_lower : complement_upper;
@@ -1352,16 +1499,36 @@
 +      const int nk = (iatm == 0) ? nk_lower : nk_upper;
 +      const int m_stride_e = ntemp * nk;
 +      const float* kminor = (iatm == 0) ? kminor_T_lower : kminor_T_upper;
++#if defined(RRTMGP_COMPACT_VMR)
++#else
 +      const unsigned int* mpack = (iatm == 0) ? minor_packed_lower : minor_packed_upper;
++#endif
 +      const int q0 = (iatm == 0) ? q0_lo : q0_hi;
 +      const int q1 = (iatm == 0) ? q1_lo : q1_hi;
 +      const int e0_off = w0.je * m_stride_e + jt * nk;
 +      const int e1_off = w1.je * m_stride_e + (jt + 1) * nk;
 +      const unsigned first = iatm == 0 ? lo : hi;
 +      const int im = first >> 16;
++#if defined(RRTMGP_COMPACT_VMR)
++      const int ik = first & 65535;
++      const int terms = q1-q0;
++#else
 +      const int ik = first & 0xffff;
 +      const int terms = fallback ? 0 : q1 - q0;
++#endif
 +      #pragma unroll
++#if defined(RRTMGP_COMPACT_VMR)
++      for (int ii=0; ii<2; ++ii) if (2*ii+1 < terms) {
++        const int off = ik + (gpt & 15) + 32*ii;
++        const float2 x = __ldg(reinterpret_cast<const float2*>(kminor+e0_off+off));
++        const float2 y = __ldg(reinterpret_cast<const float2*>(kminor+e0_off+off+m_stride_e));
++        const float2 z = __ldg(reinterpret_cast<const float2*>(kminor+e1_off+off));
++        const float2 w = __ldg(reinterpret_cast<const float2*>(kminor+e1_off+off+m_stride_e));
++        const float ma = w0.fm0 * x.x + w0.fm1 * y.x + w1.fm0 * z.x + w1.fm1 * w.x;
++        const float mb = w0.fm0 * x.y + w0.fm1 * y.y + w1.fm0 * z.y + w1.fm1 * w.y;
++        tau_abs = fmaf(sm.p1.scaling[kl][im+2*ii], ma, tau_abs);
++        tau_abs = fmaf(sm.p1.scaling[kl][im+2*ii+1], mb, tau_abs);
++#else
 +      for (int j = 0; j < 6; ++j) if (j < terms) {
 +        const int m = im + j;
 +        const int kk = ik + 16 * j;
@@ -1370,7 +1537,16 @@
 +        const float kv = w0.fm0 * __ldg(&kminor[k0m]) + w0.fm1 * __ldg(&kminor[k0m + m_stride_e])
 +                       + w1.fm0 * __ldg(&kminor[k1m]) + w1.fm1 * __ldg(&kminor[k1m + m_stride_e]);
 +        tau_abs = fmaf(sm.p1.scaling[kl][m], kv, tau_abs);
++#endif
 +      }
++#if defined(RRTMGP_COMPACT_VMR)
++      if (terms & 1) {
++        const int off = ik + 16 * ((terms-1));
++        const int a0=e0_off+off, a1=e1_off+off;
++        const float v = w0.fm0 * __ldg(kminor+a0) + w0.fm1 * __ldg(kminor+a0+m_stride_e)
++                      + w1.fm0 * __ldg(kminor+a1) + w1.fm1 * __ldg(kminor+a1+m_stride_e);
++        tau_abs = fmaf(sm.p1.scaling[kl][im+(terms-1)], v, tau_abs);
++#else
 +      for (int q = q0 + (fallback ? 0 : 6); q < q1; ++q) {
 +        const unsigned int pk = __ldg(&mpack[q]);
 +        const int m = (int)(pk >> 16);
@@ -1380,8 +1556,12 @@
 +        const float kv = w0.fm0 * __ldg(&kminor[k0m]) + w0.fm1 * __ldg(&kminor[k0m + m_stride_e])
 +                       + w1.fm0 * __ldg(&kminor[k1m]) + w1.fm1 * __ldg(&kminor[k1m + m_stride_e]);
 +        tau_abs = fmaf(sm.p1.scaling[kl][m], kv, tau_abs);
++#endif
 +      }
++#if defined(RRTMGP_COMPACT_VMR)
++#else
 +
++#endif
 +      const int r0 = ((iatm * ntemp + jt) * neta + w0.je) * ngpt + gpt;
 +      const int r1 = ((iatm * ntemp + jt + 1) * neta + w1.je) * ngpt + gpt;
 +      const float kray = w0.fm0 * __ldg(&rayleigh[r0]) + w0.fm1 * __ldg(&rayleigh[r0 + ngpt])
@@ -1390,8 +1570,13 @@
 +      const float tau_g = tau_abs + tau_ray;
 +      const float ssa_g = (tau_g > 2.3509887e-38f) ? (tau_ray / tau_g) : 0.0f;
 +
++#if defined(RRTMGP_COMPACT_VMR)
++      gas[k].x = tau_g;
++      gas[k].y = ssa_g;
++#else
 +      ta[k] = tau_g;
 +      sa[k] = ssa_g;
++#endif
 +    }
 +    __syncthreads();
 +  }
@@ -1430,6 +1615,10 @@
 +  const unsigned int* mbits = fz_mask_bits + (size_t)col * nlay * nwords;
 +  const int w_idx = gpt >> 5;
 +  const unsigned int w_bit = 1u << (gpt & 31);
++#if defined(RRTMGP_AEROSOL)
++  // RRTMG lists the band RRTMGP begins with, 820 cm-1, last.
++  const size_t aer_at = ((size_t)col * 14 + (band == 0 ? 13 : band - 1)) * aer_nlay;
++#endif
 +
 +  float inc = inc_top;
 +  {
@@ -1438,11 +1627,27 @@
 +  }
 +  #pragma unroll 2
 +  for (int li = nlay - 1; li >= 0; --li) {
++#if defined(RRTMGP_COMPACT_VMR)
++    float tv = gas[li].x;
++    float sv = gas[li].y;
++#else
 +    float tv = ta[li];
 +    float sv = sa[li];
++#endif
 +    const float mu0_lay = sm.p2.mu0_s[li];
 +    float R_k, T_k, Rdir_k, Tdir_k, Tn_k;
++#if defined(RRTMGP_AEROSOL)
++    // Gas and aerosol make the clear layer; a cloudy one takes all three.
++    const float gas_tau = tv, gas_ssa = sv;
++    const float at = li < aer_nlay ? aer_tau[aer_at + li] : 0.0f;
++    const float aw = at > 0.0f ? aer_ssa[aer_at + li] : 1.0f;
++    const float ag = at > 0.0f ? aer_g[aer_at + li] : 0.0f;
++    float clear_g = 0.0f;
++    if (at > 0.0f) rrtmgp_sw_pair_combine(gas_tau, gas_ssa, at, aw, ag, tv, sv, clear_g);
++    rrtmgp_sw_pair_layer(tv, sv, clear_g, mu0_lay, R_k, T_k, Rdir_k, Tdir_k, Tn_k);
++#else
 +    rrtmgp_sw_pair_layer(tv, sv, 0.0f, mu0_lay, R_k, T_k, Rdir_k, Tdir_k, Tn_k);
++#endif
 +    if (col_cloudy) {
 +      const float sup_k = (mu0_lay > 0.0f) ? (Rdir_k * dc) : 0.0f;
 +      const float sdn_k = (mu0_lay > 0.0f) ? (Tdir_k * dc) : 0.0f;
@@ -1459,13 +1664,25 @@
 +      const float ct = sm.p2.cld_tau[li][band];
 +      if (ct > 0.0f) {
 +        float gv;
++#if defined(RRTMGP_AEROSOL)
++        const float cs = ct * sm.p2.cld_ssa[li][band], as = at * aw;
++        const float both = cs + as;
++        rrtmgp_sw_pair_combine(gas_tau, gas_ssa, ct + at, both / (ct + at),
++                               (cs * sm.p2.cld_g[li][band] + as * ag) / fmaxf(both, 1.0e-30f), tv, sv, gv);
++#else
 +        rrtmgp_sw_pair_combine(tv, sv, ct, sm.p2.cld_ssa[li][band],
 +                               sm.p2.cld_g[li][band], tv, sv, gv);
++#endif
 +        rrtmgp_sw_pair_layer(tv, sv, gv, mu0_lay, rd, td, rdir, tdir, tnos);
 +      }
 +    }
++#if defined(RRTMGP_COMPACT_VMR)
++    gas[li].x = rd;
++    gas[li].y = td;
++#else
 +    ta[li] = rd;
 +    sa[li] = td;
++#endif
 +    ga[li] = (mu0_lay > 0.0f) ? (tdir * inc) : 0.0f;
 +    sup_src[li] = (mu0_lay > 0.0f) ? (rdir * inc) : 0.0f;
 +    inc = tnos * inc;
@@ -1511,9 +1728,15 @@
 +    const float sup_k = sup_src[k];
 +    alb[k] = cur_alb;
 +    sup_src[k] = cur_src;
++#if defined(RRTMGP_COMPACT_VMR)
++    const float dn_ = 1.0f / (1.0f - gas[k].x * cur_alb);
++    const float td_dn = gas[k].y * dn_;
++    cur_alb = gas[k].x + gas[k].y * td_dn * cur_alb;
++#else
 +    const float dn_ = 1.0f / (1.0f - ta[k] * cur_alb);
 +    const float td_dn = sa[k] * dn_;
 +    cur_alb = ta[k] + sa[k] * td_dn * cur_alb;
++#endif
 +    cur_src = sup_k + td_dn * (cur_src + alb[k] * ga[k]);
 +  }
 +  {
@@ -1528,8 +1751,13 @@
 +  float dnv = 0.0f;
 +  #pragma unroll 2
 +  for (int k = nlay - 1; k >= 0; --k) {
++#if defined(RRTMGP_COMPACT_VMR)
++    const float dn_ = 1.0f / (1.0f - gas[k].x * alb[k]);
++    dnv = (gas[k].y * dnv + gas[k].x * sup_src[k] + ga[k]) * dn_;
++#else
 +    const float dn_ = 1.0f / (1.0f - ta[k] * alb[k]);
 +    dnv = (sa[k] * dnv + ta[k] * sup_src[k] + ga[k]) * dn_;
++#endif
 +    const float upv = dnv * alb[k] + sup_src[k];
 +    const float wu = rrf_warp_sum(upv);
 +    const float wd = rrf_warp_sum(dnv);

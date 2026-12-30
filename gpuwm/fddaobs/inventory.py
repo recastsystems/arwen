@@ -35,11 +35,12 @@ def array_shapes(cfg):
     if binary is None:
         raise FileNotFoundError('FDDAOBS_RUST_READER: observation memory admission requires rw_fddaobs')
     count=_count(_sources(cfg),str(binary))
-    nxy=(cfg.nx+1)*(cfg.ny+1);volume=nxy*cfg.nz
+    nxy=(cfg.nx+1)*(cfg.ny+1);volume=nxy*cfg.nz;mass=int(cfg.nx)*int(cfg.ny)
     # The source arrays, mutable native reports, Fortran packing/weight work,
     # three VIF height pairs and their first-zero prefix, and graph clocks.
     return {'fddaobs/reports':(24,count),
-            'fddaobs/savwt':(6,volume),
+            'fddaobs/savwt':(6,mass*cfg.nz),
+            'fddaobs/ratios':(3,mass),
             'fddaobs/work':(13 if cfg.obs_scl_neg_qv_innov else 11,volume),
             'fddaobs/planes':(27,nxy),
             'fddaobs/controls':(18+109+(0 if cfg.obs_scl_neg_qv_innov else 2),)}

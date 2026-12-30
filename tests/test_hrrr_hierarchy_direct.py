@@ -374,6 +374,182 @@ def _prepare_without_inputs(output, tmp_path, monkeypatch):
         valid_time=datetime(2026, 9, 5), output_root=output)
 
 
+@pytest.mark.parametrize("sealed_ago, arrives, sleeps", [
+    (0, True, 1), (3600, False, 1), (-3600, False, 3)])
+def test_a_root_sealed_moments_ago_is_waited_for_until_its_report_is_there(
+        tmp_path, monkeypatch, sealed_ago, arrives, sleeps):
+    """The root writes proof.json from inside its run and report.json after it.
+
+    A nested HRRR run whose tree stage looked in between ended with
+    FileNotFoundError; an old seal without a report still does, once it was looked at twice, and
+    one dated ahead of the clock does after the grace, not at that date.
+    """
+    import os
+    import time
+    from gpuwm import hrrr_hierarchy_direct as join
+
+    root, there = tmp_path / "root", tmp_path / "input"
+    there.write_text("", encoding="utf-8")
+    paths = join._root_paths(root)
+    paths["prepared_cache"].mkdir(parents=True)
+    paths["preparation_report"].parent.mkdir()
+    paths["bridge"].mkdir()
+    for name in ("static_cache", "static_receipt", "bridge_manifest"):
+        paths[name].write_text("", encoding="utf-8")
+    proof = root / "proof.json"
+    proof.write_text("{}", encoding="utf-8")
+    os.utime(proof, (time.time() - sealed_ago,) * 2)
+    slept = []
+
+    def the_report_arrives(seconds):
+        slept.append(seconds)
+        assert len(slept) < 9, "the wait has no end"
+        if arrives:
+            paths["preparation_report"].write_text("{}", encoding="utf-8")
+
+    class PastTheInputs(Exception):
+        pass
+
+    def past_the_inputs(*_args):
+        raise PastTheInputs
+
+    monkeypatch.setattr(join.time, "sleep", the_report_arrives)
+    # Each look is 25 s after the last on the wait's own clock.
+    monkeypatch.setattr(join.time, "monotonic", lambda: 25.0 * len(slept))
+    monkeypatch.setattr(join, "resolve_cpu_bridge", lambda path: there)
+    monkeypatch.setattr(join, "_require_raw_stock_delta", past_the_inputs)
+    with pytest.raises(PastTheInputs if arrives and sleeps else FileNotFoundError):
+        join.prepare_hrrr_hierarchy(
+            root_preparation=root, root_domain_spec=there, wps_namelist=there,
+            namelist_input=there, stock_wrf_namelist_input=there, geog_root=there,
+            source_manifest=there, source_manifest_sha256="0" * 64,
+            valid_time=datetime(2026, 9, 5), output_root=tmp_path / "out")
+    assert len(slept) == sleeps
+
+
+class _PastTheReport(Exception):
+    pass
+
+
+def _tail_up_to_the_report(join, monkeypatch, root, sealed, tmp_path):
+    """The chained tail of a tree on ``root``: its own code, with everything but the root's seal stood in for."""
+    from unittest.mock import MagicMock
+    from gpuwm import native_domain_artifacts, native_hierarchy, native_wrf_contract
+    from gpuwm.ingest import boundary_stream
+
+    class RootIntervals:                        # none left to relay: what follows them is the root's seal
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __len__(self):
+            return 0
+
+        def consumed_markers(self):
+            return {}
+
+        def wait_sealed(self):
+            assert sealed.wait(30)
+
+    writer = MagicMock()
+    writer.seal_cache.side_effect = _PastTheReport
+    monkeypatch.setattr(boundary_stream, "PreparedTreeWriter", lambda **_kwargs: writer)
+    monkeypatch.setattr(boundary_stream, "StreamedIntervals", RootIntervals)
+    monkeypatch.setattr(boundary_stream, "TreeStartStates", MagicMock())
+    monkeypatch.setattr(boundary_stream, "domain_tree_head_fields", MagicMock())
+    monkeypatch.setattr(boundary_stream, "verify_seal", lambda *_args, **_kwargs: {"content_sha256": "c" * 64})
+    monkeypatch.setattr(native_hierarchy, "initialize_native_hierarchy_children", lambda **_kwargs: ([], 0.0))
+    monkeypatch.setattr(native_domain_artifacts, "write_domain_static_files",
+                        lambda *_args, **_kwargs: ({"sha256": "0" * 64}, None))
+    monkeypatch.setattr(native_domain_artifacts, "write_child_domain_artifacts", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(native_domain_artifacts, "root_domain_artifact_binding",
+                        lambda **_kwargs: SimpleNamespace(identity={}, metadata={}))
+    monkeypatch.setattr(native_wrf_contract, "canonical_noah_surface", MagicMock())
+    for name in ("emit_statics_corridor_set", "corridor_birth_statics", "catalog_with_corridor_births",
+                 "_interval_host_bytes"):
+        monkeypatch.setattr(join, name, lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(join, "_aerosol_entry", lambda *_args: {})
+    stock, staging = tmp_path / "namelist.input", tmp_path / "staging"
+    stock.write_text("", encoding="utf-8")
+    staging.mkdir()
+    chained = MagicMock(root_preparation=root, staging=staging, stock_wrf_namelist_input=stock,
+                        paths=join._root_paths(root), root_deferral=None, forcing_hours=(0, 1), provenance={},
+                        root_head={"basis": {"cache": {"lbc": {}}}})
+    join._chained_hierarchy_tail(chained)
+
+
+@pytest.mark.parametrize("door", ["the root had sealed before the tree began", "the tree waited for the seal"])
+def test_the_tree_waits_while_the_root_still_writes_its_report(tmp_path, monkeypatch, door):
+    """The race itself: the root's own main() writes proof.json inside its run and report.json after it, and here it is
+    held between the two until the tree has looked.  The tree ended with FileNotFoundError on report.json."""
+    import threading
+    import time
+    from gpuwm import hrrr_hierarchy_direct as join
+    from tools import hrrr_single_domain_benchmark as preparation
+
+    root, there = tmp_path / "root", tmp_path / "input"
+    there.write_text("", encoding="utf-8")
+    paths = join._root_paths(root)
+    paths["prepared_cache"].mkdir(parents=True)
+    paths["preparation_report"].parent.mkdir()
+    paths["bridge"].mkdir()
+    for name in ("static_cache", "static_receipt", "bridge_manifest"):
+        paths[name].write_text("", encoding="utf-8")
+    sealed, looked, events = threading.Event(), threading.Event(), []
+
+    def run(_args):
+        (paths["prepared_cache"] / "header.json").write_text(json.dumps({
+            "schema": "gpuwm-prepared-real-cache-v1", "status": "READY", "content_sha256": "c" * 64,
+            "identity": {"source_identity": "hrrr"}}), encoding="utf-8")
+        (root / "proof.json").write_text("{}", encoding="utf-8")
+        events.append("sealed")
+        sealed.set()
+        return {"status": "PASS", "run_seconds": 0.0, "io_mode": "none", "source_identity": "hrrr",
+                "memory": {"gpu_peak_used_bytes_observed": None}, "prepared_cache": {"content_sha256": "c" * 64}}
+
+    write, sleep, tree = preparation._atomic_json, time.sleep, threading.current_thread()
+
+    def held_back(path, payload):
+        assert Path(path) == paths["preparation_report"]
+        looked.wait(30)
+        events.append("report")
+        write(path, payload)
+
+    def slept(seconds):
+        if threading.current_thread() is tree:
+            if not looked.is_set():
+                events.append("looked")
+            looked.set()
+        sleep(seconds)
+
+    monkeypatch.setattr(preparation, "_parse_args",
+                        lambda _argv: SimpleNamespace(outdir=paths["preparation_report"].parent))
+    monkeypatch.setattr(preparation, "run", run)
+    monkeypatch.setattr(preparation, "_atomic_json", held_back)
+    monkeypatch.setattr(join.time, "sleep", slept)
+    monkeypatch.setattr(join, "resolve_cpu_bridge", lambda path: there)
+
+    def past_the_inputs(*_args):
+        raise _PastTheReport
+
+    monkeypatch.setattr(join, "_require_raw_stock_delta", past_the_inputs)
+    root_process = threading.Thread(target=preparation.main, args=(["--prepare-only"],))
+    root_process.start()
+    try:
+        with pytest.raises(_PastTheReport):
+            if door.startswith("the tree waited"):
+                _tail_up_to_the_report(join, monkeypatch, root, sealed, tmp_path)
+            else:
+                assert sealed.wait(30)
+                join.prepare_hrrr_hierarchy(
+                    root_preparation=root, root_domain_spec=there, wps_namelist=there, namelist_input=there,
+                    stock_wrf_namelist_input=there, geog_root=there, source_manifest=there,
+                    source_manifest_sha256="0" * 64, valid_time=datetime(2026, 9, 5), output_root=tmp_path / "out")
+    finally:
+        looked.set()
+        root_process.join(30)
+    assert events == ["sealed", "looked", "report"]
+
+
 def _deepest_published(output):
     return (output / "hierarchy-artifacts" / "domains" / "d01"
             / "prepared-cache" / "header.json")
@@ -1220,7 +1396,7 @@ def test_public_gate_accepts_a_child_only_inflow_perturbation():
     drifted = replace(seeded, domains=(
         seeded.domains[0],
         replace(seeded.domains[1], run=replace(
-            seeded.domains[1].run, sf_sfclay_physics=1)),
+            seeded.domains[1].run, sf_surface_physics=3)),
     ))
     with pytest.raises(ValueError, match="trajectory controls differ"):
         _slice(drifted, _target())
@@ -1643,7 +1819,6 @@ def test_raw_namelist_gate_refuses_mismatched_or_undefined_theta(
         ("interval_seconds = 3600", "interval_seconds = 1800",
          "interval_seconds"),
         ("io_form_input = 2", "io_form_input = 3", "io_form_input"),
-        ("isfflx = 1", "isfflx = 0", "isfflx"),
         ("num_soil_layers = 4", "num_soil_layers = 9",
          "num_soil_layers"),
         ("interval_seconds = 3600", "interval_seconds = 3600.0",
@@ -1670,7 +1845,7 @@ def test_raw_namelist_gate_rejects_dropped_runtime_drift(
 
 
 @pytest.mark.parametrize("land_surface,soil_layers,refused", [
-    (2, 4, False), (2, 9, True), (3, 9, False), (3, 4, True), (4, 4, False), (4, 9, True)])
+    (2, 4, False), (2, 9, True), (3, 9, False), (3, 6, False), (3, 4, True), (4, 4, False), (4, 9, True)])
 def test_the_soil_pin_follows_the_land_surface(tmp_path, land_surface, soil_layers, refused):
     """Four layers for Noah and Noah-MP, nine for RUC, one column count for the tree.
 
@@ -1691,6 +1866,26 @@ def test_the_soil_pin_follows_the_land_surface(tmp_path, land_surface, soil_laye
         return
     receipt = _require_raw_stock_delta(native, stock)
     assert receipt["certified_native_runtime"]["physics.num_soil_layers"] == [soil_layers]
+
+
+@pytest.mark.parametrize("old,new", [
+    ("sf_urban_physics = 0, 0", "sf_urban_physics = 1, 1"),
+    ("icloud = 1", "icloud = 3"),
+    ("isfflx = 1", "isfflx = 0"),
+    ("ra_lw_physics = {lw}", "ra_lw_physics = 1, 1"),
+    ("ra_lw_physics = {lw}", "ra_lw_physics = 5, 5")])
+def test_a_nested_hrrr_run_keeps_its_own_physics_choices(tmp_path, old, new):
+    """The contract held the city model at 0, icloud and isfflx at 1 and the longwave at 0 or 4,
+    so a nested HRRR run with any other was refused after the download and the root preparation."""
+
+    native = tmp_path / "native.input"
+    stock = tmp_path / "stock.input"
+    for path, longwave, keys in ((native, 0, {}), (stock, 1, {"ghg_input": 0, "do_radar_ref": 1})):
+        text = _raw_runtime_namelist(2, longwave=longwave, theta_m=0, **keys)
+        found = old.format(lw=f"{longwave}, {longwave}")
+        assert found in text
+        path.write_text(text.replace(found, new), encoding="ascii")
+    assert _require_raw_stock_delta(native, stock)["status"] == "PASS"
 
 
 def test_the_soil_pin_refuses_a_tree_without_one_land_surface(tmp_path):

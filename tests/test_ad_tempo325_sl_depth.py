@@ -66,6 +66,10 @@ def test_stage_a_takes_every_step_the_closed_forward_adds():
     source, _ = TF.generate_fast_f32_source(check=True)
     cell = source.split("#define DEFINE_STAGE_A_CELL(", 1)[1].split("ya_out[YA_TEMP]", 1)[0]
     assert not [name for name in sorted(steps) if f"NS::{name}(" not in cell]
+    # With the forward's own arguments: the heat of the layer's temperature gave the forward's call one more, the twin's
+    # call kept the old list, and the twin stopped compiling on a card.
+    calls = re.findall(r"if \(C\.rain_snow_closed_flag\) (\w+\([^;]*\);)", main)
+    assert calls and not [call for call in calls if f"NS::{call}" not in cell]
 
 
 def test_generated_source_compiles_without_a_card():
@@ -176,12 +180,9 @@ def test_adjoint_is_transpose_beyond_10_substeps_with_the_closed_rain_snow_limit
     assert rel < 1.0e-4
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "KNOWN DEFECT, open: with the upstream rain-snow limiter (rain_snow_closed_flag 0, what strict numerics "
-    "selects for gfs_v17) the fast TEMPO adjoint is not the transpose of its tangent on these columns "
-    "(relative gap about 1 at dt 600 s, 0.87 at dt 120 s, which needs at most 10 sub-steps, so it predates "
-    "the sub-step fix). The closed limiter agrees to 6e-6."))
 def test_adjoint_is_transpose_with_the_upstream_rain_snow_limiter():
+    """The limiter strict numerics selects for gfs_v17 (rain_snow_closed_flag 0).  Marked as an open defect until
+    28 Dec 2026 (relative gap about 1); on these columns the two products now agree to 2e-13."""
     from gpuwm.ad.gfs_v17.analytical import tempo325_ad_fast as TF
     cp, R, rt, ctx, fields, nz, ncol = _twin_case(closed_flag=0)
     tw = TF.Tempo325AnalyticalF32Twin(rt, nz)

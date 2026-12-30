@@ -1021,7 +1021,7 @@ def _index_direction(indices: np.ndarray, size: int) -> int:
     return 1 if int(np.mod(differences[0], size)) == 1 else -1
 
 
-#: The two DECLARED shapes a terrain supplement's clock can take.
+#: The DECLARED shapes a terrain supplement's clock can take.
 #:
 #: ``valid_time_exact`` requires a terrain frame at every primary valid
 #: time -- the default, and the only accurate choice for a producer that
@@ -1034,9 +1034,11 @@ def _index_direction(indices: np.ndarray, size: int) -> int:
 #: the one invariant field is carried to every primary valid time of the
 #: ONE source cycle, with the carried times named in the receipt.  It is
 #: the composition-side twin of the mapping grammar's
-#: ``time_binding: cycle_invariant``.
+#: ``time_binding: cycle_invariant``.  ``static_broadcast`` is the same
+#: carry for a series that states no source cycle, a NetCDF analysis
+#: series with terrain at one time only.
 _TERRAIN_TIME_ALIGNMENTS = frozenset({
-    "valid_time_exact", "cycle_invariant_broadcast",
+    "valid_time_exact", "cycle_invariant_broadcast", "static_broadcast",
 })
 
 
@@ -1094,7 +1096,7 @@ def _compose_terrain(
         raise ValueError(
             f"terrain supplement lacks exact primary valid time(s) {missing_times}"
         )
-    if time_alignment != "valid_time_exact":
+    if time_alignment == "cycle_invariant_broadcast":
         # The producer publishes terrain at the analysis step only; the
         # supplement's one proven-invariant record answers every primary
         # valid time of the one source cycle.  One broadcast belongs to
@@ -1876,7 +1878,12 @@ class MappedSourceBundle:
             raise ValueError("composed source bundle lacks terrain in a canonical frame")
         terrain_hashes = {digest for _time, _names, digest in summary}
         if len(terrain_hashes) != 1:
-            raise ValueError("composed canonical terrain changes across forcing times")
+            # A storm-following grid brings the ground under it at each time,
+            # so the ground is held fixed on each grid, not over the window.
+            grounds: dict[tuple[str, str], str] = {}
+            if any(grounds.setdefault(_frame_grid(frames, index), digest) != digest
+                   for index, (_time, _names, digest) in enumerate(summary)):
+                raise ValueError("composed canonical terrain changes across forcing times")
         if not isinstance(frames, _ABCSequence):
             frames = tuple(frames)
         object.__setattr__(self, "frames", frames)
@@ -1952,6 +1959,16 @@ class MappedSourceBundle:
             if isinstance(budget_bytes, bool) or not isinstance(budget_bytes, int) or budget_bytes < 1:
                 raise ValueError("future decode budget must be positive integer bytes")
             self._native_decode_control["budget_bytes"] = budget_bytes
+
+
+def _frame_grid(frames, index: int) -> tuple[str, str]:
+    """The digests of one frame's latitude and longitude axes."""
+
+    coordinates = getattr(frames, "coordinates", None)
+    latitude, longitude = (
+        (frames[index].latitude, frames[index].longitude)
+        if coordinates is None else coordinates(index))
+    return _array_sha256(np.asarray(latitude)), _array_sha256(np.asarray(longitude))
 
 
 def _frame_summary(frames) -> tuple[tuple[object, tuple[str, ...], str], ...]:
@@ -2179,6 +2196,12 @@ class _RegularSnapshots(_ABCSequence):
         while count < len(self) and self._order[count] < ready:
             count += 1
         return count
+
+    @property
+    def grid_may_move(self) -> bool:
+        """Whether the source's times may lie on different grids (:func:`grid_may_move`)."""
+
+        return bool(getattr(self._bundle.frames, "grid_may_move", False))
 
     def decoded_positions(self) -> int:
         """How many leading snapshots read with no decode and no wait (all, unless as posted)."""
@@ -3778,12 +3801,13 @@ class PostedFrames(_ABCSequence):
     """
 
     def __init__(self, valid_times, locate, *, prefetch=None, decoded=None,
-                 posted=None):
+                 posted=None, grid_may_move=False):
         self._valid_times = tuple(valid_times)
         self._locate = locate
         self._prefetch = prefetch
         self._decoded = decoded
         self._posted = posted
+        self.grid_may_move = bool(grid_may_move)
         self._parts: list = []
 
     def prefetch_through(self, index) -> None:
@@ -3926,13 +3950,69 @@ _FIRST_TIME_KEYS = frozenset({"field_subset_sha256"})
 _COMPANION_FIRST_TIME_KEYS = frozenset({"companion_slab_sha256", "lent_column_sha256"})
 
 
+#: Alignment receipt keys that describe the grid a batch was decoded on.
+_BATCH_GRID_KEYS = frozenset({
+    "primary_shape", "supplement_shape", "latitude_index_range",
+    "longitude_index_range", "latitude_sha256", "longitude_sha256",
+    "terrain_full_sha256", "terrain_subset_sha256", "horizontal_regrid",
+})
+
+
+def grid_may_move(mapping_path: str | Path) -> bool:
+    """Whether a mapping's files may each lie on a grid of their own.
+
+    HAFS's storm-following output does: each lead's grid is centred on the
+    storm, and the mapping keeps the largest whole rectangle of each
+    (``largest_common_finite_rectangle``), which the engine reads one grid a
+    decode.  A mapping that cannot be read is the decode's to refuse.
+    """
+
+    try:
+        document = json.loads(Path(mapping_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    horizontal = document.get("coordinates", {}).get("horizontal", {})
+    return (horizontal.get("normalization")
+            == "largest_common_finite_rectangle")
+
+
+#: Keys of a donor binding's ``horizontal_regrid`` receipt that say how long
+#: the regrid took and on how many threads: this run's clock, not the source.
+_REGRID_CLOCK_KEYS = frozenset({"seconds", "threads"})
+
+
+def _merged_regrids(values):
+    """The one regrid receipt of batches that regridded alike, or ``None``.
+
+    The batches' seconds are summed and their widest thread count kept.
+    Breakage it prevents: every batch of an as-posted HAFS window regrids the
+    GFS analysis's soil on its own clock, so the seal of every window longer
+    than its first batch was refused as "receipts disagree on
+    'horizontal_regrid'", after the whole preparation.
+    """
+
+    if not all(isinstance(value, Mapping) for value in values):
+        return None
+    bare = [{key: item for key, item in value.items()
+             if key not in _REGRID_CLOCK_KEYS} for value in values]
+    if any(item != bare[0] for item in bare[1:]):
+        return None
+    merged = dict(values[0])
+    if "seconds" in merged:
+        merged["seconds"] = sum(float(value["seconds"]) for value in values)
+    if "threads" in merged:
+        merged["threads"] = max(int(value["threads"]) for value in values)
+    return merged
+
+
 def _without_first_time_companion_keys(value):
     return {key: item for key, item in value.items()
             if key not in _COMPANION_FIRST_TIME_KEYS}
 
 
 def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
-                          label: str) -> dict[str, object]:
+                          label: str, moving_grid: bool = False
+                          ) -> dict[str, object]:
     """The alignment receipt one decode of every batch's times would write.
 
     A key every batch agrees on is kept; a time list is the batches' lists
@@ -3940,6 +4020,10 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
     name each time once, in order; a key the receipt takes from the first
     valid time is the first batch's.  Anything else that differs is refused
     by name, because the one-shot receipt could not be written from it.
+
+    ``moving_grid``: the batches may lie on different grids
+    (:func:`grid_may_move`).  What describes a batch's grid is then the
+    first batch's, and ``grids`` lists every batch's with its valid times.
     """
 
     if any(receipt.get("companion_window") != receipts[0].get("companion_window")
@@ -3957,6 +4041,7 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
                 f"({sorted(set(receipt) ^ set(first))}); one decode of the "
                 "window would write one receipt")
     merged: dict[str, object] = {}
+    moved: list[str] = []
     for key in first:
         values = [receipt[key] for receipt in receipts]
         if all(value == values[0] for value in values):
@@ -3969,6 +4054,9 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
                 == _without_first_time_companion_keys(values[0])
                 for value in values):
             merged[key] = values[0]
+        elif key == "horizontal_regrid" and (
+                regrid := _merged_regrids(values)) is not None:
+            merged[key] = regrid
         elif key in _BATCH_TIME_LIST_KEYS and all(
                 isinstance(value, list) for value in values):
             joined = [item for value in values for item in value]
@@ -3977,11 +4065,23 @@ def merge_batch_alignment(receipts: Sequence[Mapping[str, object]], *,
                     f"the lead batches' {label} {key} overlap or run out of "
                     f"order ({joined}); each batch composes its own times")
             merged[key] = joined
+        elif moving_grid and key in _BATCH_GRID_KEYS:
+            merged[key] = values[0]
+            moved.append(key)
         else:
             raise PostedCompositionRefusal(
                 f"the lead batches' {label} receipts disagree on {key!r}, "
                 "which one decode of the window writes once; this source "
                 "cannot be decoded lead batch by lead batch")
+    if moved:
+        merged["grids"] = [{
+            "valid_times": sorted({
+                *receipt.get("matched_primary_valid_times", ()),
+                *receipt.get("broadcast_primary_valid_times", ())}),
+            **{key: receipt[key] for key in moved},
+        } for receipt in receipts]
+        if "invariant_across_all_supplement_times" in merged:
+            merged["invariant_across_all_supplement_times"] = False
     return merged
 
 
@@ -4047,6 +4147,7 @@ def posted_composition_bundle(
     input_manifest_path: Path, input_manifest_sha256: str,
     supplement_files: Mapping[str, Sequence[Path]],
     shared_primary: bool,
+    moving_grid: bool = False,
 ) -> MappedSourceBundle:
     """The bundle one decode of the whole window would have returned.
 
@@ -4060,6 +4161,7 @@ def posted_composition_bundle(
     merged by :func:`merge_batch_alignment`.  ``shared_primary`` says a
     primary object (a cycle-invariant field) was decoded by every batch, in
     which case record alias counts cannot be summed and are refused.
+    ``moving_grid`` is :func:`merge_batch_alignment`'s.
     """
 
     digests: dict[str, str] = {}
@@ -4106,7 +4208,7 @@ def posted_composition_bundle(
                      for path, digest in zip(paths, shas)],
             "alignment": merge_batch_alignment(
                 [item["alignment"] for item in records],
-                label=f"{record['binding']} binding"),
+                label=f"{record['binding']} binding", moving_grid=moving_grid),
         })
     aliases = [dict(batch.record_aliases or {}) for batch in batches]
     record_aliases = None
@@ -4122,7 +4224,8 @@ def posted_composition_bundle(
             for name, count in counts.items():
                 record_aliases[name] = record_aliases.get(name, 0) + int(count)
     alignment = merge_batch_alignment(
-        [batch.alignment_receipt for batch in batches], label="terrain")
+        [batch.alignment_receipt for batch in batches], label="terrain",
+        moving_grid=moving_grid)
     return MappedSourceBundle(
         frames=frames,
         mapping_path=_identical([b.mapping_path for b in batches], "mappings"),
@@ -4156,7 +4259,7 @@ def posted_composition_bundle(
 __all__ = [
     "COMPOSITION_SCHEMA", "INPUT_MANIFEST_SCHEMA", "RECEIPT_SCHEMA",
     "MappedSourceBundle", "PostedCompositionRefusal", "PostedFrames",
-    "composition_receipt_binding_matches", "merge_batch_alignment",
+    "composition_receipt_binding_matches", "grid_may_move", "merge_batch_alignment",
     "posted_composition_bundle", "without_earlier_batch_times",
     "composition_receipt_identity", "composition_receipt_identity_sha256",
     "decode_composed_source", "decoded_vertical_ladder",

@@ -19,6 +19,7 @@ import numpy as np
 from gpuwm.ingest.horiz import HorizontalSnapshot
 from gpuwm.ingest.analyzed_numbers import METGRID_NUMBER_FIELDS
 from gpuwm.netcdf_bridge import open_dataset
+from gpuwm.static.orographic import GSL_LS_FIELDS, GSL_SS_FIELDS, GWDO_480_EXTRA_FIELDS
 
 
 class MetgridRefusal(ValueError):
@@ -90,6 +91,14 @@ _OPTIONAL_2D = (
     "LANDMASK", "LU_INDEX", "SOILTEMP", "SCT_DOM", "SCB_DOM", "SNOALB",
     "CON", "VAR", "VAR_SSO", "OA1", "OA2", "OA3", "OA4",
     "OL1", "OL2", "OL3", "OL4",
+    # gwd_opt = 3 (GSL drag, WPS v4.3 on), gwd_opt = 1 of WRF v4.8 and
+    # sf_lake_physics = 1: read here or the run stops for a field its own
+    # met_em files hold.
+    *GSL_LS_FIELDS, *GSL_SS_FIELDS, *GWDO_480_EXTRA_FIELDS, "LAKE_DEPTH",
+    # The urban canopy's built share of each cell (WPS geogrid's NLCD or
+    # NUDAPT urban fraction), which real.exe carries into wrfinput; without
+    # it every city cell took URBPARM.TBL's one value for its class.
+    "FRC_URB2D",
     "MAPFAC_M", "MAPFAC_U", "MAPFAC_V", "MAPFAC_MX", "MAPFAC_MY",
     "MAPFAC_UX", "MAPFAC_UY", "MAPFAC_VX", "MAPFAC_VY",
     "F", "E", "SINALPHA", "COSALPHA",
@@ -258,7 +267,11 @@ def _read(dataset, name: str, *, why: str, want: tuple[int, ...]):
         if dimensions != ("Time", "num_metgrid_levels", ydim, xdim):
             raise MetgridRefusal(f"met_em {name}: expected Time/num_metgrid_levels/C-grid dimensions, got {dimensions}")
     scale, offset = _unit_transform(variable, name)
-    values = np.asarray(variable.read_transformed(scale=scale, offset=offset, cache=False))
+    # THE BREAKAGE: each of a file's 70 variables went through a process and a temporary file of its own, 1.9 s a file at
+    # 500 x 500 x 24 levels, and a preparation from 13 files waited 7.5 s for them.
+    values = variable.stored_float32() if (scale, offset) == (1.0, 0.0) else None
+    if values is None:
+        values = np.asarray(variable.read_transformed(scale=scale, offset=offset, cache=False))
     if values.ndim and values.shape[0] == 1 and len(values.shape) == len(want) + 1:
         values = values[0]
     if values.shape != want:
@@ -376,8 +389,11 @@ def read_met_em_terrain(path: Path | str) -> np.ndarray:
             np.asarray(dataset.variables["HGT_M"][0]), dtype=np.float64)
 
 
-def read_met_em(path: Path | str) -> MetgridCase:
+def read_met_em(path: Path | str, *, maps=()) -> MetgridCase:
     """One met_em file -> the forcing object ArWen's real ingest takes.
+
+    ``maps`` names the maps this domain's options read beside the statics
+    every start takes (:func:`gpuwm.ingest.start_maps.start_map_names`).
 
     No interpolation and no wind rotation happen here: metgrid already
     put the fields on this domain's C grid and already rotated the winds
@@ -389,10 +405,10 @@ def read_met_em(path: Path | str) -> MetgridCase:
     path = Path(path)
     domain, valid_time = parse_met_em_name(path)
     with open_dataset(path) as dataset:
-        return _read_met_em_dataset(path, domain, valid_time, dataset)
+        return _read_met_em_dataset(path, domain, valid_time, dataset, maps)
 
 
-def _read_met_em_dataset(path, domain, valid_time, dataset):
+def _read_met_em_dataset(path, domain, valid_time, dataset, maps=()):
     if "Time" not in dataset.dimensions or len(dataset.dimensions["Time"]) != 1:
         raise MetgridRefusal(f"{path.name}: met_em requires one Time record")
     times = _variable(dataset, "Times", why="each file must identify its valid time")
@@ -646,6 +662,12 @@ def _read_met_em_dataset(path, domain, valid_time, dataset):
             if len(shape) != 4 or shape[0] != 1:
                 raise MetgridRefusal(f"{path.name}: {name} must have Time/category/y/x dimensions")
             statics[name] = _read(dataset, name, want=(shape[1], ny, nx), why="category fields share the declared C grid")
+            field_map[name] = f"static {name}"
+    for name in maps:
+        if name in dataset.variables:
+            layers = tuple(dataset.variables[name].shape)[1:-2]
+            statics[name] = _read(dataset, name, want=(*layers, ny, nx),
+                                  why="maps a land option reads share the declared C grid")
             field_map[name] = f"static {name}"
     statics["HGT_M"] = two_d["HGT_M"]
     if "SOILHGT" in two_d:

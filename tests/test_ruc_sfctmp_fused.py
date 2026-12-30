@@ -232,7 +232,8 @@ def test_completed_uploads_are_retired_and_in_flight_ones_kept(monkeypatch):
         run=run, **keywords)
     key = (int(cp.cuda.runtime.getDevice()), cp.cuda.get_current_stream().ptr)
     pending = ruc_gpu._SFCTMP_UPLOADS[key]
-    assert 1 <= len(pending) <= 2, len(pending)
+    # A call whose arrays lie where the last call's lay uploads no pointers.
+    assert len(pending) <= 2, len(pending)
     # Nothing older than this call survives the retirement.
     cp.cuda.get_current_stream().synchronize()
     assert all(entry[0].done for entry in pending)

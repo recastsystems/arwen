@@ -91,8 +91,13 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `morr_rimed_ice` | 1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `wsm6_hail_opt` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ntu_ccnty` | 2 | Background aerosol of the NTU microphysics (`mp_physics = 56`): 1 marine, 2 clean continental, 3 average continental, 4 urban. |
-| `ntu_version` | "wrf_480" | [CONFIGURATION.md](CONFIGURATION.md) |
-| `udm_version` | "wrf_480" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `ntu_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `udm_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `wdm7_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `fogdes_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `km5_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `diff_opt1_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
+| `mu_relax_version` | "wrf_481" | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ra_lw_physics` | -1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ra_sw_physics` | -1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `icloud` | 1 | [CONFIGURATION.md](CONFIGURATION.md) |
@@ -351,7 +356,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `nscv_closed_budget` | true | [CONFIGURATION.md](CONFIGURATION.md) |
 | `shallow_dry_mass_coupling` | true | [CONFIGURATION.md](CONFIGURATION.md) |
 | `uwshcu_surface_rain` | true | [CONFIGURATION.md](CONFIGURATION.md) |
-| `sf_ocean_physics` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
+| `sf_ocean_physics` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ocean_levels` | 30 | 3-D PWP ocean (`sf_ocean_physics = 2`): number of ocean levels, 2 to 256. |
 | `ocean_analysis` | empty | File with an ocean analysis that the mixed-layer or 3-D PWP ocean starts from; empty starts from the profile or depth settings below. |
 | `ocean_analysis_source` | "rtofs" | Which model wrote `ocean_analysis`. |
@@ -392,7 +397,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `wetscav_onoff` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `chem_conv_tr` | 1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `vertmix_onoff` | 1 | 1 mixes the chemistry and smoke fields vertically; 0 does not. |
-| `aer_ra_feedback` | 0 | [SMOKE-AND-AIR-QUALITY.md](SMOKE-AND-AIR-QUALITY.md) |
+| `aer_ra_feedback` | 0 | [RELEASE-3.1.4.md](RELEASE-3.1.4.md) |
 | `aer_op_opt` | 1 | [chem-radiation-feedback.md](../chem-radiation-feedback.md) |
 | `dust_alpha` | 1 | AFWA dust: factor on the dust emission. |
 | `dust_gamma` | 1 | AFWA dust: exponent of the soil erodibility. |
@@ -585,7 +590,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `fire_static` | empty | [CONFIGURATION.md](CONFIGURATION.md) |
 | `fire_fuel_namelist` | empty | [CONFIGURATION.md](CONFIGURATION.md) |
 | `fire_smoke` | false | [CONFIGURATION.md](CONFIGURATION.md) |
-| `ocean_config` | empty | [README.md](../ocean/README.md) |
+| `ocean_config` | empty | [CONFIGURATION.md](CONFIGURATION.md) |
 | `waves` | "off" | [CONFIGURATION.md](CONFIGURATION.md) |
 | `waves_options` | empty | Settings of the wave model named by `waves`, as a table; `--waves-options` gives the same. |
 | `hailcast_opt` | -1 | [CONFIGURATION.md](CONFIGURATION.md) |
@@ -610,7 +615,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `output_diagnostics` | 0 | [PHYSICS.md](PHYSICS.md) |
 | `diag_int` | 15 | HRRR climate statistics: minutes per window of temperature, moisture and radiation. |
 | `wind_int` | 5 | HRRR climate statistics: minutes per window of wind. |
-| `nest_accumulation_archive` | true | [nest-lifecycle.md](../nest-lifecycle.md) |
+| `nest_accumulation_archive` | false | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ghg_input` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `cldovrlp` | 2 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `idcor` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
@@ -701,8 +706,8 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `afwa_severe_opt` | 0 | [PHYSICS.md](PHYSICS.md) |
 | `afwa_ptype_ccn_tmp` | 264.15 | AFWA diagnostics: temperature in kelvin at which ice forms, for precipitation type. |
 | `afwa_ptype_tot_melt` | 50 | AFWA diagnostics: energy in J/kg that melts all falling ice, for precipitation type. |
-| `bucket_mm` | -1 | [PHYSICS.md](PHYSICS.md) |
-| `bucket_j` | -1 | [PHYSICS.md](PHYSICS.md) |
+| `bucket_mm` | -1 | [CONFIGURATION.md](CONFIGURATION.md) |
+| `bucket_j` | -1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `acc_phy_tend` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `p_lev_diags` | 0 | [PHYSICS.md](PHYSICS.md) |
 | `z_lev_diags` | 0 | [PHYSICS.md](PHYSICS.md) |
@@ -823,6 +828,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `nssl_alphahl` | 1 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `nssl_icdx` | 6 | [PHYSICS.md](PHYSICS.md) |
 | `nssl_icdxhl` | 6 | [PHYSICS.md](PHYSICS.md) |
+| `nssl_snow_number` | "edge" | [CONFIGURATION.md](CONFIGURATION.md) |
 | `polar` | false | [CONFIGURATION.md](CONFIGURATION.md) |
 | `fft_filter_lat` | 45 | Latitude-longitude global grid: latitude in degrees poleward of which short waves are filtered. |
 | `ra_call_offset` | -1; 0 in an exact run | [CONFIGURATION.md](CONFIGURATION.md) |
@@ -830,7 +836,8 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `madwrf_cldinit` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `madwrf_dt_relax` | 60 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `madwrf_dt_nudge` | 60 | [CONFIGURATION.md](CONFIGURATION.md) |
-| `uh_layers` | 0 | [RESTARTS.md](RESTARTS.md) |
+| `uh_layers` | 0 | [RELEASE-3.1.4.md](RELEASE-3.1.4.md) |
+| `sbm_diagnostics` | 0 | Fast spectral bin microphysics (`mp_physics = 30`): 1 writes WRF's 54 polarimetric radar fields, among them `Total_zh`, `Total_zdr`, `Total_kdp` and `Total_crs` ([radar fields of Fast SBM](FAST-SBM-RADAR.md)). |
 | `enable_severe_diagnostics` | false | `true` writes updraft helicity of the step, a derived 10 m gust, lightning and hail size, with their maxima since the last history frame ([severe weather fields](SEVERE-WEATHER-FIELDS.md)). |
 | `severe_diagnostics_start_minutes` | 15 | Minutes after a cold start before the maxima of `enable_severe_diagnostics` begin to count, so that the start-up shock is not in them. |
 | `sf_mynn_sfcflux_land` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
@@ -843,7 +850,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `gwd_if_nonhyd` | true | [CONFIGURATION.md](CONFIGURATION.md) |
 | `windfarm_fitch_version` | "wrf_480" | [CONFIGURATION.md](CONFIGURATION.md) |
 | `cu_gf_version` | "gfl_873b414" | [CONFIGURATION.md](CONFIGURATION.md) |
-| `shinhong_version` | "wrf_480" | Shin-Hong boundary layer (`bl_pbl_physics = 11`): code of WRF 4.8.0 (`wrf_480`) or 4.6.1 (`wrf_461`). |
+| `shinhong_version` | "wrf_481" | Shin-Hong boundary layer (`bl_pbl_physics = 11`): code of WRF 4.8.0 (`wrf_480`), 4.8.1 (`wrf_481`) or 4.6.1 (`wrf_461`). |
 | `shinhong_nonlocal_flux` | true | Shin-Hong, WRF 4.8.0: `true` adds the transport by large eddies. |
 | `shinhong_scu_mixing` | false | Shin-Hong, WRF 4.8.0: `true` adds mixing from the tops of stratocumulus. |
 | `shinhong_ke_dissipation` | false | Shin-Hong, WRF 4.8.0: `true` returns dissipated wind energy as heat. |
@@ -860,6 +867,7 @@ out; `gpuwm domain` and the physics profiles write values of their own.
 | `opt_runsub` | 0 | [WRF-NAMELIST-VALUES.md](WRF-NAMELIST-VALUES.md) |
 | `lbc_hydrometeor_envelope_km` | 25 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `ruc_snow_closure` | false | [CONFIGURATION.md](CONFIGURATION.md) |
+| `ruc_hail_melt` | false | `true` lets RUC count separate hail as dense ice and charge the ground for its melting ([RUC hail](RUC-HAIL.md)). |
 | `pbl3d_opt` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `cloud_shadow_3d` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |
 | `p3_wet_ice_refl` | 0 | [CONFIGURATION.md](CONFIGURATION.md) |

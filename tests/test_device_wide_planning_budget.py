@@ -119,7 +119,9 @@ def test_public_check_caps_the_current_cuda_card_after_device_reordering(
     args.config = _fetch_only_config(tmp_path)
     pf.check_main(args)
     report = json.loads(capsys.readouterr().out)
-    assert report["measured_free_bytes"] == 3 * GIB
+    # Read beside the check's own context, which the price holds as well.
+    own = pf.card_local_memory_profile(12.).own_context_bytes
+    assert own > 0 and report["measured_free_bytes"] == 3 * GIB + own
     assert report["free_bytes_source"].startswith("measured machine-wide")
     assert len(observed) == 2
     assert all(f"--id={current_pci}" in call for call in observed)
@@ -147,3 +149,61 @@ def test_public_declared_check_never_resolves_a_cuda_device(tmp_path, monkeypatc
     assert report["measured_free_bytes"] == 24 * GIB
     assert report["free_bytes_source"] == "declared (--free-gib)"
     assert report["gpu_readiness"]["status"] == "not_checked"
+
+
+def _two_cards(monkeypatch):
+    """nvidia-smi on a machine with a 24 GiB and an 8 GiB card."""
+    from gpuwm import supervisor
+    cards = [("GPU-aaaa", "NVIDIA GeForce RTX 4090", 24576, 1024),
+             ("GPU-bbbb", "NVIDIA GeForce RTX 5060", 8192, 512)]
+
+    def smi(arguments):
+        wanted = [a.split("=", 1)[1] for a in arguments if a.startswith("--id=")]
+        rows = [(n, *card) for n, card in enumerate(cards)
+                if not wanted or wanted[0] in (str(n), card[0])]
+        query = arguments[0]
+        if query == "--query-gpu=index,uuid,driver_version,name":
+            return "".join(f"{n}, {uuid}, 610.43, {name}\n" for n, uuid, name, *_ in rows)
+        column = {"--query-gpu=memory.total": 3, "--query-gpu=memory.used": 4}[query]
+        return "".join(f"{row[column]}\n" for row in rows)
+    monkeypatch.setattr(supervisor, "_run_nvidia_smi", smi)
+
+
+def test_the_probe_gives_each_card_its_own_memory(monkeypatch):
+    """`gpuwm run-plan --probe` gave every card the first card's size and use."""
+    from gpuwm import runplan
+    _two_cards(monkeypatch)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    devices = runplan.probe_environment(readiness=False)["devices"]
+    assert [(d["index"], d["memory_total_bytes"] // GIB, d["memory_used_bytes"] // 1024 ** 2)
+            for d in devices] == [(0, 24, 1024), (1, 8, 512)]
+
+
+@pytest.mark.parametrize("mask,order,total", [
+    (None, None, 24), ("", None, 24), ("GPU-bbbb", None, 8), ("GPU-aaaa", None, 24),
+    ("1", "PCI_BUS_ID", 8), ("1,0", "PCI_BUS_ID", 8)])
+def test_the_card_that_is_measured_is_the_one_the_mask_names(monkeypatch, mask, order, total):
+    """CUDA_VISIBLE_DEVICES=GPU-bbbb gpuwm domain: the questions sized the first card."""
+    from gpuwm.domain_interactive import detected_vram_gib
+    _two_cards(monkeypatch)
+    for name, value in (("CUDA_VISIBLE_DEVICES", mask), ("CUDA_DEVICE_ORDER", order)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    assert detected_vram_gib() == total
+    assert pf.device_wide_used_bytes() == (512 if total == 8 else 1024) * 1024 ** 2
+
+
+def test_a_mask_that_does_not_say_which_card_is_told_and_not_guessed(monkeypatch):
+    """A number on a machine of different cards: the run refuses it, so the size is not taken from either."""
+    from gpuwm import domain_interactive
+    _two_cards(monkeypatch)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    assert domain_interactive.detected_vram_gib() is None
+    reason = domain_interactive._unread_card_reason()
+    assert "PCI_BUS_ID" in reason and "CUDA_VISIBLE_DEVICES=GPU-..." in reason
+    assert "--gpu-uuid" not in reason                   # neither domain nor check has that option
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert domain_interactive._unread_card_reason() == "no GPU readable"

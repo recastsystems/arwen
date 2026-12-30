@@ -213,3 +213,12 @@ def test_the_restart_help_says_how_to_keep_more_checkpoints():
     text = " ".join(next(action.help for action in go._actions
                          if "--restart" in action.option_strings).split())
     assert "--keep-checkpoints" in text
+
+
+@pytest.mark.parametrize("given, said", [("chain/run", "is a folder"), ("chain/run/gone.npz", "does not exist")])
+def test_a_restart_that_is_no_file_is_said_and_answered_with_resume(tmp_path, monkeypatch, given, said):
+    """Both were answered with "needs run_options.prepared_root", for a flag that would not have helped."""
+    run = _go_run(tmp_path, monkeypatch, prepare_only=False)
+    with pytest.raises(go_cli.GoRefusal, match=said) as refused:
+        _launch(monkeypatch, run["config"], "--restart", run["folder"] / given)
+    assert "gpuwm resume " in str(refused.value)

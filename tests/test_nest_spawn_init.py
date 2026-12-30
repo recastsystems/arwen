@@ -123,6 +123,54 @@ def test_no_statics_spawn_is_bitwise_parent_only_init(micro):
     assert out["child_result"].static_fields is None
 
 
+@pytest.mark.parametrize("mp", [900, 9, 15, 95, 55, 56, 30])
+def test_a_nest_born_in_a_run_takes_every_transported_species(mp):
+    """TEMPO's graupel volume, Milbrandt-Yau's hail number, Ferrier's rime
+    and total condensate, the further P3 and NTU moments and the spectral
+    scheme's bins were left at zero beside the parent's masses."""
+    from gpuwm.core.nest_fields import nest_field_kinds
+
+    exp = _experiment()
+    exp = replace(exp, domains=tuple(
+        replace(dc, run=replace(dc.run, mp_physics=mp)) for dc in exp.domains))
+    parent, _ = _live_parent(exp)
+    species = [name for name in nest_field_kinds(exp.domains[1].run)
+               if name not in ("u", "v", "w", "t", "ph", "mu")]
+    for index, name in enumerate(species):
+        getattr(parent.state, name)[...] = 1.0e-4 * (index + 1)
+    child = spawn_child_from_parent(
+        exp.domains[1], parent, array_module=np)["child_result"].state
+    for index, name in enumerate(species):
+        for field in (name, name + "0"):
+            np.testing.assert_allclose(
+                getattr(child, field), 1.0e-4 * (index + 1), rtol=1e-5,
+                err_msg=field)
+
+
+@pytest.mark.parametrize("mp, name", [(900, "volg"), (9, "nh")])
+def test_a_nest_born_under_another_scheme_takes_the_edge_s_last_moment(
+        monkeypatch, mp, name):
+    """Under a Thompson parent the scheme boundary diagnoses TEMPO's graupel
+    volume and Milbrandt-Yau's hail number; the parent fill left both out."""
+    from gpuwm.ingest import nest_init
+
+    exp = _experiment()
+    exp = replace(exp, domains=tuple(
+        replace(dc, run=replace(dc.run, mp_physics=scheme))
+        for dc, scheme in zip(exp.domains, (8, mp))))
+    parent, _ = _live_parent(exp)
+    # The kernel needs a card; what is tested is which fields go through it.
+    monkeypatch.setattr(
+        nest_init, "launch_microphysics_edge_parent_field",
+        lambda _edge, _state, field, *, out, coupled: out.fill(
+            3.0e-3 if field == name else 1.0e-3))
+    child = spawn_child_from_parent(
+        exp.domains[1], parent, array_module=np)["child_result"].state
+    for field in (name, name + "0"):
+        np.testing.assert_allclose(getattr(child, field), 3.0e-3, rtol=1e-5)
+    np.testing.assert_allclose(child.qg, 1.0e-3, rtol=1e-5)
+
+
 def test_receipt_carries_the_birth_certificate(micro):
     child_dc = micro["exp"].domains[1]
     trigger = {"decision": "fired", "trigger": "uh",
@@ -203,7 +251,7 @@ def test_a_spawn_the_card_cannot_hold_refuses_before_any_allocation(
     assert f"physics {expected['physics'] / mib:.1f} MiB" in text
     assert f"nest interpolation tables {expected['nest'] / mib:.1f} MiB" in text
     assert f"can hand out {small / mib:.1f} MiB now" in text
-    assert "out-of-memory" in text
+    assert "something has taken that memory since" in text
 
 
 def test_a_spawn_the_card_can_hold_is_built_unchanged(micro):

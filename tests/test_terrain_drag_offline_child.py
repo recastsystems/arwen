@@ -78,7 +78,8 @@ def test_child_physics_receives_the_child_statics(monkeypatch, topo, gwd):
         return SimpleNamespace(fields={})
 
     monkeypatch.setattr(physics, "initialize_physics", initialize)
-    monkeypatch.setattr(landuse, "initialize_landuse", lambda *args, **kwargs: None)
+    monkeypatch.setattr(landuse, "initialize_landuse",
+                        lambda *args, **kwargs: SimpleNamespace(ivgtyp=np.ones((2, 2))))
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace())
     fields = {name: np.ones((2, 2)) for name in
               ("XLAT", "XLONG", "LU_INDEX", "ISLTYP", "LANDMASK", "SNOW",

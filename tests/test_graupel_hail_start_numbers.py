@@ -209,7 +209,7 @@ def _ring_tables(names):
     return shapes, tables
 
 
-def test_the_hold_cuts_the_volume_with_its_mass_and_leaves_nssls_alone():
+def test_the_hold_cuts_the_volume_with_its_mass():
     from gpuwm.ingest.lateral_bc import hold_hydrometeor_ring_envelope
     for number in ("ng", "qng"):
         shapes, tables = _ring_tables(
@@ -221,9 +221,6 @@ def test_the_hold_cuts_the_volume_with_its_mass_and_leaves_nssls_alone():
         for side in shapes:
             q, volume = tables["qg", side, "value"], tables["qvolg", side, "value"]
             assert (q < 0.95 * before["qg", side, "value"])[q > 0].any()
-            if number == "qng":
-                np.testing.assert_array_equal(volume, before["qvolg", side, "value"])
-                continue
             has = q > 0
             np.testing.assert_allclose(
                 (volume / np.where(has, q, 1))[has], 1 / 400.0, rtol=1e-4)
@@ -302,9 +299,9 @@ def test_the_first_frame_is_zero_only_where_the_start_has_no_numbers():
 
 
 @requires_gpu
-def test_the_device_closure_gives_the_host_closures_numbers():
+def test_the_store_of_a_domain_in_tiles_starts_from_the_card_states_numbers():
     import cupy as cp
-    host, _ = _start()
+    host, _ = _start(state_backend="store")
     device, _ = _start(state_backend="cuda")
     for _, number in PAIRS:
         np.testing.assert_array_equal(
@@ -312,9 +309,9 @@ def test_the_device_closure_gives_the_host_closures_numbers():
             np.asarray(getattr(host.state, number)), err_msg=number)
     for moment in ("ng", "qvolg"):
         assert np.asarray(getattr(host.state, moment)).any()
-        np.testing.assert_allclose(
+        np.testing.assert_array_equal(
             cp.asnumpy(getattr(device.state, moment)),
-            np.asarray(getattr(host.state, moment)), rtol=3e-7, err_msg=moment)
+            np.asarray(getattr(host.state, moment)), err_msg=moment)
 
 
 @requires_gpu

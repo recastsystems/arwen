@@ -5,6 +5,7 @@ from dataclasses import asdict, dataclass
 import math
 import re
 from typing import Mapping
+from gpuwm.config_authority import config_tables
 
 
 SCAN_STRATEGIES = {
@@ -335,9 +336,8 @@ def declared_key_rows():
 
 def load_options(path):
     """Read only the same authorized TOML bytes the run consumes."""
-    import tomllib
     from gpuwm.config_authority import read_config_authority
-    document = tomllib.loads(read_config_authority(path).payload.decode("utf-8-sig"))
+    document = config_tables(read_config_authority(path).payload)
     return SimulatedRadarOptions.from_mapping(document.get("simulated_radar"), source=str(path))
 
 

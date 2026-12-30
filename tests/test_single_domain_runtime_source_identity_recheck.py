@@ -51,7 +51,7 @@ import subprocess
 
 import pytest
 
-from gpuwm import prepared_single_domain_forecast as runner
+from gpuwm import prepared_single_domain_forecast as runner, runtime_manifest
 from gpuwm.provenance import git_executable
 
 
@@ -339,6 +339,49 @@ def test_the_published_identity_shape_did_not_move():
     assert set(identity) == expected
 
 
+def test_a_git_that_ran_out_of_its_time_adds_no_key(monkeypatch, tmp_path):
+    """The ladder says why the status is unknown under a key of its own, and a
+    busy machine sealed a run under an identity of nine members (3.1.4)."""
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    timed_out = _editable(status=None)
+    timed_out.pop("source_sha256")
+    timed_out["installed_editable"]["git"].update(
+        dirty=None, dirty_files=None, untracked_files=None,
+        dirty_unknown_reason="git status timed out after 5 seconds")
+    monkeypatch.setattr(
+        "gpuwm.runtime_manifest.provenance",
+        lambda root, **kwargs: {**timed_out, "git_status_unknown_reason": "timed out"})
+    monkeypatch.setattr("gpuwm.provenance.git_dir_identity",
+                        lambda root, **kwargs: {"commit_full": _COMMIT})
+    settled = runtime_manifest.settled_provenance(tmp_path)
+    assert set(settled) == set(_checkout()) - {"source_sha256"}
+
+    # The same tree with an answer at the other end: no change; another commit is one.
+    end = {**settled, "source_sha256": dict(_SOURCES)}
+    assert runner._runtime_source_identity_change(_editable(), end) is None
+    assert runner._runtime_source_identity_change(end, _editable()) is None
+    assert runner._runtime_source_identity_change(
+        _editable(commit=_OTHER_COMMIT), end).startswith("git_commit ")
+
+
+def test_a_checkout_no_rung_can_name_is_named_by_its_own_head(monkeypatch, tmp_path):
+    """A preparation from a checkout stopped with "not a git checkout either" when git did not answer."""
+
+    def refusing(root, **kwargs):
+        raise runtime_manifest.IdentityError("no identity")
+
+    monkeypatch.setattr("gpuwm.runtime_manifest.provenance", refusing)
+    monkeypatch.setattr(runner.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr("gpuwm.provenance.git_dir_identity",
+                        lambda root, **kwargs: {"commit_full": _COMMIT})
+    with pytest.raises(runtime_manifest.IdentityError):
+        runtime_manifest.settled_provenance(tmp_path)
+    (tmp_path / ".git").mkdir()
+    assert runtime_manifest.settled_provenance(tmp_path)["git_commit"] == _COMMIT
+
+
 def test_the_real_identity_of_this_checkout_compares_equal_to_itself():
     """The gate, resolved twice for real, must pass."""
 
@@ -602,8 +645,7 @@ def test_a_linked_worktree_binds_its_own_head_not_the_main_checkouts(
     assert main_head != linked_head, "the premise: two trees, two commits"
     assert (linked / ".git").is_file(), "a linked worktree's .git is a file"
 
-    monkeypatch.setattr(runner, "REPO", linked)
-    assert runner._repo_head_identity()["git_commit"] == linked_head
+    assert runtime_manifest._checkout_head_identity(linked)["git_commit"] == linked_head
 
 
 def test_a_fallthrough_commit_is_replaced_by_the_running_trees_own(
@@ -706,4 +748,4 @@ def test_a_git_that_runs_out_of_its_time_is_asked_once(monkeypatch, tmp_path):
     seconds = 0.01
     asked.clear()
     runner._runtime_provenance()
-    assert len(asked) == runner._IDENTITY_ATTEMPTS
+    assert len(asked) == runtime_manifest.IDENTITY_ATTEMPTS

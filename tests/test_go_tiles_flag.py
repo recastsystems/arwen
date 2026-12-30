@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpuwm import go_cli, runplan
+from gpuwm.core.devices import DeviceOptions
 from gpuwm.core.streaming import StreamingOptions
 
 
@@ -103,6 +104,79 @@ def test_a_resumed_run_keeps_the_tiles_of_the_run_it_goes_on_from(tmp_path, caps
     assert runplan._prepared_launch_tiles(_plan(restart=str(whole)), _exp(None), bundle) is None
 
 
+def test_tiles_switched_off_in_the_configuration_stay_off_after_a_stop(tmp_path):
+    """[tiles] may change at a restart (docs/public/RESTARTS.md): mode = "off" written since was not read."""
+    bundle, off = _bundle(tmp_path), StreamingOptions.from_mapping({"mode": "off"}).to_mapping()
+    first = _stopped_run(tmp_path / "first", tiles=StreamingOptions.from_mapping({"mode": "on"}).to_mapping())
+    assert runplan._prepared_launch_tiles(_plan(restart=str(first)), _exp("off"), bundle).mode == "off"
+    # A run whose configuration said off all along and was given --tiles on goes on in tiles.
+    flagged = _stopped_run(tmp_path / "flagged", tiles=off, forecast_tiles="on")
+    second = _stopped_run(tmp_path / "second", tiles=off, restart=str(flagged))
+    assert runplan._prepared_launch_tiles(_plan(restart=str(second)), _exp("off"), bundle).mode == "on"
+    # The table a --prepare-only launch recorded beside the bundle gives way as well.
+    go_cli._record_launch_tiles(Path(bundle["document"]).parent, _exp("auto"), tmp_path / "x.toml")
+    assert runplan._prepared_launch_tiles(_plan(), _exp("off"), bundle).mode == "off"
+
+
+@pytest.mark.parametrize("copy", ["tiles/on", "lake-ice/analysis"])
+@pytest.mark.parametrize("two_step", [False, True], ids=["go", "prepare-only, then go"])
+def test_a_configuration_that_says_off_and_was_launched_with_tiles_goes_on_in_tiles(tmp_path, copy, two_step):
+    """The GFS starter says [tiles] mode = "off"; launched with --tiles on, its forecast ran a copy that says on."""
+    bundle, on = _bundle(tmp_path), StreamingOptions.from_mapping({"mode": "on"}).to_mapping()
+    for folder in ("tiles/on", copy):
+        ran = tmp_path / "starter-go" / folder / "starter.toml"
+        ran.parent.mkdir(parents=True, exist_ok=True)
+        ran.write_text("", encoding="utf-8")
+    stopped = _stopped_run(tmp_path / "run", tiles=None if two_step else on)
+    if two_step:
+        go_cli._record_launch_tiles(Path(bundle["document"]).parent, _exp("on"), ran)
+    else:
+        events = tmp_path / "run" / "events.jsonl"
+        event = {**json.loads(events.read_text(encoding="utf-8")), "config_source": str(ran)}
+        events.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    assert runplan._prepared_launch_tiles(_plan(restart=str(stopped)), _exp("off"), bundle).mode == "on"
+    assert runplan._prepared_launch_tiles(
+        _plan(restart=str(stopped), forecast_tiles="off"), _exp("off"), bundle).mode == "off"
+
+
+def _own(mode, tree=None):
+    """A run of one domain whose ``[[domain]]`` carries ``tiles = {...}`` itself."""
+    return SimpleNamespace(tiles=_exp(tree).tiles, domains=(SimpleNamespace(
+        grid_id=1, tiles=StreamingOptions.from_mapping(
+            {"mode": mode, **({} if mode == "off" else {"nbuffers": 2})})),))
+
+
+def test_the_table_of_the_only_domain_reaches_the_forecast(tmp_path):
+    """It was priced in tiles and ran whole on the card, in one step, in two and after a stop."""
+    from gpuwm.core.devices import tiles_as_written
+
+    bundle, plain = _bundle(tmp_path), SimpleNamespace(tiles=_exp(None).tiles, domains=(SimpleNamespace(tiles=None),))
+    assert tiles_as_written(_own("on")).nbuffers == 2
+    assert tiles_as_written(_own("off", tree="on")) is None and tiles_as_written(plain) is None
+    go_cli._record_launch_tiles(Path(bundle["document"]).parent, _own("on"), tmp_path / "n1t.toml")
+    assert runplan._prepared_launch_tiles(_plan(), plain, bundle).mode == "on"
+    assert runplan._prepared_launch_tiles(_plan(), _own("off"), bundle).mode == "off"
+    (Path(bundle["document"]).parent / go_cli.LAUNCH_TILES_NAME).unlink()
+    stopped = _stopped_run(tmp_path / "run", tiles=_exp(None).tiles.to_mapping())
+    events = tmp_path / "run" / "events.jsonl"
+    event = json.loads(events.read_text(encoding="utf-8"))
+    event["configuration"]["experiment"]["domains"] = [{"tiles": _own("on").domains[0].tiles.to_mapping()}]
+    events.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    assert runplan._prepared_launch_tiles(_plan(restart=str(stopped)), plain, bundle).mode == "on"
+
+
+def test_the_flag_stands_over_the_table_of_the_only_domain(tmp_path):
+    config, _ = _own_files(tmp_path)
+    config.write_text(config.read_text(encoding="utf-8") + 'tiles = { mode = "on", nbuffers = 2 }\n', encoding="utf-8")
+    import tomllib
+    payload = tomllib.loads(config.read_text(encoding="utf-8"))
+    for mode, said in (("off", {"mode": "off"}), ("on", {"mode": "on", "nbuffers": 2})):
+        args = SimpleNamespace(tiles=mode, prepared_root=None, restart=None, outdir=tmp_path / mode)
+        _, stated = go_cli._at_flag_tiles(args, config, payload)
+        assert "tiles" not in stated["domain"][0]
+        assert {key: stated["tiles"][key] for key in said} == said
+
+
 def test_a_resident_launch_records_nothing(tmp_path):
     root = tmp_path / "prepared"
     root.mkdir()
@@ -116,8 +190,8 @@ def test_a_tree_bundle_takes_only_an_explicit_flag(tmp_path):
     bundle = _bundle(tmp_path, layout="tree")
     assert runplan._prepared_launch_tiles(_plan(), _exp("auto"), bundle) is None
     asked = runplan._prepared_launch_tiles(_plan(forecast_tiles="auto"), _exp(None), bundle)
-    with pytest.raises(stage_cli.StageRefusal, match="single-domain runner"):
-        stage_cli.streaming_flags("tree", tiles=asked)
+    flag, table = stage_cli.streaming_flags("tree", tiles=asked)
+    assert flag == "--tiles" and json.loads(table)["mode"] == "auto"
 
 
 def test_the_flag_reaches_the_runner_as_its_own_tiles(tmp_path):
@@ -204,8 +278,22 @@ def test_a_fetching_launch_runs_a_restated_copy(tmp_path):
     assert Path(without["fetch"].pop("out")).is_absolute()
     original["fetch"].pop("out")
     assert without == original
+    # A station list beside the original is named in full in the copy.
+    listed = tmp_path / "case" / config.name
+    listed.parent.mkdir()
+    (listed.parent / "stations.txt").write_text("x", encoding="utf-8")
+    listed.write_text(config.read_text(encoding="utf-8").replace(
+        "[shared]\n", '[shared]\ntslist = "stations.txt"\n', 1), encoding="utf-8")
+    elsewhere = SimpleNamespace(tiles="auto", prepared_root=None, restart=None,
+                                outdir=tmp_path / "out2", config=listed)
+    _, copied = go_cli._at_flag_tiles(
+        elsewhere, listed, tomllib.loads(listed.read_text(encoding="utf-8")))
+    assert copied["shared"]["tslist"] == str((listed.parent / "stations.txt").resolve())
     # Asked again for the mode it already states: the same file runs.
     assert go_cli._at_flag_tiles(args, out, restated) == (out, restated)
+    # A limit written without a mode is "auto" already, and keeps its limit.
+    limited = {**restated, "tiles": {"max_redundancy": False}}
+    assert go_cli._at_flag_tiles(args, out, limited) == (out, limited)
 
 
 def _demo(tmp_path):
@@ -266,3 +354,73 @@ def test_the_refusal_stands_wherever_streaming_is_not_the_answer(tmp_path, chang
         args.devices = 2
     assert go_cli._streams_instead(args, gate, config, payload) is None
     assert args.tiles in (None, "off")
+
+
+def _cards(monkeypatch, tmp_path, **options):
+    """The [devices] the plan and the runner's own command get, on a configuration that names none."""
+    from gpuwm import stage_cli
+    text = (Path(__file__).resolve().parent / "fixtures" / "devices_hrrr_grid_admission.toml"
+            ).read_text(encoding="utf-8").split("[devices]")[0]
+    config = tmp_path / "experiment.toml"
+    config.write_text(text, encoding="utf-8")
+    bundle, told = _bundle(tmp_path), {}
+    monkeypatch.setattr(runplan, "_existing_prepared_bundle", lambda plan: {**bundle, "source": "hrrr"})
+    monkeypatch.setattr(runplan, "_staged_forecast", lambda command, **_: None)
+    monkeypatch.setattr(runplan, "_validate_prepared_output", lambda plan, **_: None)
+    monkeypatch.setattr(runplan, "_chain_render_plan", lambda *_, **__: None)
+    monkeypatch.setattr(runplan, "_chain_render", lambda *_, **__: {})
+    monkeypatch.setattr(stage_cli, "sim_command", lambda *_, **said: told.update(said) or ["x"] * 4)
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "goes-on", "route": "prepared", "config": {"path": str(config)},
+         "output_root": str(tmp_path / "out"),
+         "run_options": {"prepared_root": str(tmp_path / "prepared"), "wps_namelist": str(config), **options}},
+        source="gpuwm go", base_dir=tmp_path, sha256="0" * 64)
+    _resolution, exp, _data = runplan.resolve_plan(plan, require_inputs=False)
+    runplan._existing_prepared_forecast(
+        plan, config_path=config, exp=exp, run_dir=tmp_path / "out",
+        observer=SimpleNamespace(arm_first_products=lambda _: None, enter_stage=lambda *_, **__: None))
+    assert told.get("devices_options") == (exp.devices if exp.devices.enabled else None)
+    return exp.devices
+
+
+def test_a_split_run_goes_on_on_its_cards(monkeypatch, tmp_path):
+    """The bundle's own configuration names no [devices]: a split run went on on one card, without a word."""
+    split = DeviceOptions(count=2)
+    first = _stopped_run(tmp_path / "first")
+    record = first.parents[2] / "events.jsonl"
+    event = json.loads(record.read_text(encoding="utf-8"))
+    event["configuration"]["experiment"]["devices"] = split.to_mapping()
+    record.write_text(json.dumps(event) + "\n", encoding="utf-8")
+    second = _stopped_run(tmp_path / "second", restart=str(first))
+    whole = _stopped_run(tmp_path / "whole")
+    # Resumed once with --devices 1, it stays on one card.
+    one = _stopped_run(tmp_path / "one", restart=str(first), devices=1)
+    for checkpoint, cards in ((first, 2), (second, 2), (whole, 1), (one, 1)):
+        assert _cards(monkeypatch, tmp_path, restart=str(checkpoint)).count == cards
+        # A split launch is not masked to the freest card before its plan is read.
+        assert go_cli._goes_on_over_several_cards(
+            SimpleNamespace(restart=str(checkpoint)), tmp_path / "c.toml") is (cards == 2)
+    assert _cards(monkeypatch, tmp_path, restart=str(first), devices=1).count == 1
+
+
+def test_the_second_step_of_prepare_only_runs_on_the_cards_of_the_first(monkeypatch, tmp_path):
+    root = _bundle(tmp_path)["document"].parent
+    for count in (1, 2):
+        go_cli._record_launch_tiles(
+            root, SimpleNamespace(tiles=_exp(None).tiles, devices=DeviceOptions(count=count)), tmp_path / "c")
+        assert _cards(monkeypatch, tmp_path).count == count
+
+
+def test_a_composed_gfs_run_goes_on_on_its_cards(monkeypatch, tmp_path):
+    """That route's events name no run options, so ``--devices`` was nowhere in its run folder."""
+    run = tmp_path / "case"
+    go_cli.claim_run_root({"root": run, "case_root": run, "config": tmp_path / "c.toml", "devices": {"count": 2},
+                           "devices_count_override": 2})
+    (run / "run").mkdir()
+    checkpoint = run / "run" / "gpuwmrst_d01_2024-05-21_18_20_00__0.npz"
+    checkpoint.write_bytes(b"")
+    assert _cards(monkeypatch, tmp_path, restart=str(checkpoint)).count == 2
+    # Stopped and resumed once more, from the record of the first resume.
+    again = _stopped_run(tmp_path / "again", restart=str(checkpoint))
+    assert _cards(monkeypatch, tmp_path, restart=str(again)).count == 2
+    assert _cards(monkeypatch, tmp_path, restart=str(checkpoint), devices=1).count == 1

@@ -20,8 +20,7 @@ gpuwm ml-export run/wrfout --out ml/x --levels model --variables +vertical_veloc
 gpuwm ml-export --list                                            # level sets, variables, naming schemes
 ```
 
-Platform wheels carry the native exporter. Fallback installs can obtain it
-with `gpuwm fetch-bridges --partial --artifact rw_mlexport`.
+The program behind it, `rw_mlexport`, comes with `gpuwm-native`, which pip installs with gpuwm.
 
 Inputs can be history files, folders holding them (searched for
 `wrfout_dNN_*`), gzip-compressed history files, or ZIPs whose members are

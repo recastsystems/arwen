@@ -116,7 +116,7 @@ def _declared_extras() -> dict[str, list[str]]:
 
 
 #: `gpuwm[a,b]` and the checkout form `.[a,b]`, in quotes or bare.
-_EXTRA_PATTERN = re.compile(r"(?:gpuwm|\.)\[([a-z0-9,._-]+)\]")
+_EXTRA_PATTERN = re.compile(r"(?:gpuwm|\.)\[([a-z0-9][a-z0-9,._-]*)\]")
 
 
 def _fenced_lines(text: str) -> list[str]:
@@ -210,7 +210,7 @@ def _extras_named_by_code() -> dict[str, list[str]]:
     # distribution by name, never the checkout-relative `.[...]` form.
     found: dict[str, list[str]] = {}
     root = _repo_root()
-    pattern = re.compile(r"gpuwm\[([a-z0-9,._-]+)\]")
+    pattern = re.compile(r"gpuwm\[([a-z0-9][a-z0-9,._-]*)\]")
     for path in _code():
         try:
             text = path.read_text(encoding="utf-8")
@@ -559,6 +559,73 @@ def test_every_flag_the_docs_pass_is_defined_by_that_door():
     assert not offenders, (
         "a user-facing document passes a flag the command does not "
         "define; the pasted command exits 2:\n  "
+        + "\n  ".join(offenders))
+
+
+def _fenced_commands(text: str):
+    """``(lineno, command)`` for fenced lines, continuation lines joined."""
+
+    inside = False
+    start, held = 0, ""
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if re.match(r"^\s*(?:```|~~~)", line):
+            inside, held = not inside, ""
+            continue
+        if not inside:
+            continue
+        start = start if held else lineno
+        held += line
+        if line.rstrip().endswith("\\"):
+            held = held.rstrip()[:-1] + " "
+            continue
+        yield start, held
+        held = ""
+
+
+def test_every_whole_command_the_docs_print_has_its_required_arguments():
+    """The flag check above reads one line at a time and cannot see an
+    argument that is absent: SWITCHES.md printed `gpuwm downscale` without
+    --out, and the pasted line exited 2."""
+
+    import contextlib
+    import io
+    import shlex
+
+    from gpuwm.surface_analysis import wrflowinp_parser
+
+    doors = _doors()
+    root = _repo_root()
+    offenders: list[str] = []
+    read = 0
+    for path in _user_facing_docs():
+        for lineno, command in _fenced_commands(path.read_text(encoding="utf-8")):
+            command = re.sub(r"^\s*(?:\$ )?(?:[A-Z][A-Z0-9_]*=\S*\s+)*", "", command)
+            resolved = _resolve_door(command, doors)
+            # A line with a placeholder or an ellipsis is a pattern to fill in.
+            if (resolved is None or resolved[0] not in doors
+                    or re.search(r"[<>\[\]$|]|\.\.\.", command)):
+                continue
+            name, body = resolved
+            argv = shlex.split(body, comments=True)
+            if name == "rw-wps" and argv[1:2] == ["wrflowinp"]:
+                parser, argv = wrflowinp_parser(), argv[2:]
+            elif body.startswith(name):
+                parser, argv = doors[name], argv[len(name.split()):]
+            else:
+                continue
+            read += 1
+            said = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+                    parser.parse_args(argv)
+            except SystemExit:
+                missing = re.search(r"the following arguments are required: .*", said.getvalue())
+                if missing:
+                    offenders.append(f"{path.relative_to(root).as_posix()}:{lineno}: "
+                                     f"{command.strip()[:70]}: {missing.group(0)}")
+    assert read > 100
+    assert not offenders, (
+        "a page prints a command that stops for a missing argument:\n  "
         + "\n  ".join(offenders))
 
 

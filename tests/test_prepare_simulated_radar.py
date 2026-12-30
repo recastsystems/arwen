@@ -291,10 +291,14 @@ def test_era5_prepare_accepts_worker_table_after_manifest_verification(tmp_path,
     _assert_radar_authority(config, exp)
 
 
-def test_era5_prepare_publishes_worker_request_and_forecast_binding(tmp_path, monkeypatch):
-    from gpuwm import era5_direct, gfs_direct, stage_cli
-    from gpuwm.experiment import load_experiment
-    from gpuwm.ingest import boundary_stream, prepared_cache
+def era5_array_fixture(tmp_path, monkeypatch, *, hybrid_opt=2):
+    """``prepare_era5_wrf``'s arguments over the CPU array fixtures: ``(args, exp, config, wps)``.
+
+    ERA5 loading, input verification and the route's own order stay real; decoding and array construction
+    stop at their small fixture boundaries.
+    """
+    from gpuwm import era5_direct, gfs_direct
+    from gpuwm.ingest import boundary_stream
     from gpuwm.core import grid as core_grid
     from gpuwm.static import highres_production
     from test_hrrr_configured_physics import _case
@@ -302,8 +306,12 @@ def test_era5_prepare_publishes_worker_request_and_forecast_binding(tmp_path, mo
     from test_gfs_initial_perturbation import _cpu_preparation
 
     _baseline, _target, config, _namelist, wps = _case(tmp_path)
+    text = config.read_text(encoding="utf-8")
+    assert "hybrid_opt = 2" in text
+    config.write_text(text.replace("hybrid_opt = 2", f"hybrid_opt = {hybrid_opt}"),
+                      encoding="utf-8")
     exp = _worker_config(config)
-    before = config.read_bytes()
+    assert exp.root.run.hybrid_opt == hybrid_opt
     loader = era5_direct.load_era5_adapter_config
     args = _era5_inputs(tmp_path, monkeypatch, domains=1)
     args.update(experiment_config=config, wps_namelist=wps,
@@ -339,6 +347,7 @@ def test_era5_prepare_publishes_worker_request_and_forecast_binding(tmp_path, mo
     snapshots = tuple(SimpleNamespace(
         valid_time=exp.start_time + timedelta(hours=hour),
         levels_hpa=np.asarray([1000., 50.]), analyzed_species=None,
+        latitude=np.arange(34., 37.), longitude=np.arange(-99., -96.),
         fields={"SKINTEMP": np.ones((3, 3)), "SOILGEO": np.zeros((3, 3))})
         for hour in (0, 3))
     monkeypatch.setattr(era5_direct, "cached_era5_snapshots", lambda *a, **kw: snapshots)
@@ -352,6 +361,21 @@ def test_era5_prepare_publishes_worker_request_and_forecast_binding(tmp_path, mo
         lambda *a, **kw: SimpleNamespace(before_initialize=lambda *a: None))
     monkeypatch.setattr(core_grid, "make_vertical_coord", lambda *a, **kw: object())
     monkeypatch.setattr(boundary_stream, "_host_available", lambda: 64 * 1024 ** 3)
+    return args, exp, config, wps
+
+
+@pytest.mark.parametrize("hybrid_opt", [2, 0])
+def test_era5_prepare_publishes_worker_request_and_forecast_binding(
+        tmp_path, monkeypatch, capsys, hybrid_opt):
+    """``hybrid_opt = 0`` (the sigma coordinate) is one no unchanged-WRF
+    file holds: the export refused it after everything else was built, and
+    the finished preparation was deleted."""
+    from gpuwm import era5_direct, prepared_single_domain_forecast, stage_cli, wrf_direct
+    from gpuwm.experiment import load_experiment
+    from gpuwm.ingest import prepared_cache
+
+    args, exp, config, wps = era5_array_fixture(tmp_path, monkeypatch, hybrid_opt=hybrid_opt)
+    before = config.read_bytes()
     monkeypatch.setenv("GPUWM_CHAINED_PREP", "1")
 
     class ArrayTransport:
@@ -391,9 +415,23 @@ def test_era5_prepare_publishes_worker_request_and_forecast_binding(tmp_path, mo
                     "content_sha256": content, "array_count": 0, "payload_bytes": 0}
 
     monkeypatch.setattr(prepared_cache, "PreparedCacheStream", ArrayTransport)
-    monkeypatch.setattr(era5_direct, "export_prepared_wrf",
-                        lambda *a, **kw: {"status": "fixture", "files": {}})
+
+    def export(cache, *a, experiment_config_suite=False, **kw):
+        # The exporter's own configuration check, on the cache's own record.
+        run = json.loads((Path(cache) / "header.json").read_text())[
+            "identity"]["domain_config"]["run"]
+        wrf_direct.validate_stock_wrf_export_config(
+            run, configured_suite=experiment_config_suite)
+        return {"status": "fixture", "files": {}}
+
+    monkeypatch.setattr(era5_direct, "export_prepared_wrf", export)
     proof = era5_direct.prepare_era5_wrf(**args)
+    without_export = (
+        "stock_wrf_export" in proof
+        and prepared_single_domain_forecast._optional_stock_wrf_export(
+            proof, proof["export"]))
+    assert without_export is (hybrid_opt == 0)
+    assert ("no unchanged-WRF files" in capsys.readouterr().err) is without_export
     published = json.loads((args["output_root"] / "proof.json").read_text())
     assert published == proof
     assert proof["status"].startswith("READY")

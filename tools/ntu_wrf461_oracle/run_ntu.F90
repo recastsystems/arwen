@@ -6,10 +6,29 @@
 ! arithmetic.
 !
 ! usage: run_ntu BATCH.bin OUT.bin
+!
+! With -DWRF481 (build_oracle_481.sh) it drives v4.8.1's MP_NTU: OUT.bin is the
+! same, and OUT.bin.echo has REFL_10CM, re_cloud, re_ice, re_snow of each step.
+! A third argument "quiet" calls it as on a step without output.
+!
+! NTU_INIT compares the pressure of a level above the column, which it never
+! sets, with 850 hPa.  With -DNTU_FILL_LOCALS that word is 8.65e8 Pa and not
+! what the heap held, so the answer is the one of the levels that exist.
 program run_ntu
+#ifdef NTU_FILL_LOCALS
+  use iso_c_binding, only: c_int
+#endif
   use module_mp_ntu
   implicit none
   integer, parameter :: nmass = 33
+#ifdef NTU_FILL_LOCALS
+  interface
+    integer(c_int) function mallopt(what, value) bind(C, name='mallopt')
+      import :: c_int
+      integer(c_int), value :: what, value
+    end function
+  end interface
+#endif
   character(len=4), parameter :: mass_names(nmass) = (/ &
     'TH  ','P   ','DZ  ','PII ','ALT ','QV  ','QC  ','QR  ','QI  ','QS  ', &
     'QG  ','QH  ','NC  ','NR  ','NI  ','NS  ','NG  ','NH  ','QDCN','QTCN', &
@@ -24,6 +43,11 @@ program run_ntu
   real, allocatable :: grapnc(:,:), grapncv(:,:), hailnc(:,:), hailncv(:,:)
   real, allocatable :: sr(:,:), xland(:,:), buf2(:,:), buf1(:)
   character(len=1024) :: pin, pout
+#ifdef WRF481
+  real, allocatable :: echo(:,:,:,:)     ! (ncol, kme, 1, 4)
+  character(len=16) :: how
+  integer :: uecho
+#endif
 
   call get_command_argument(1, pin)
   call get_command_argument(2, pout)
@@ -59,12 +83,25 @@ program run_ntu
 
   open(newunit=uout, file=trim(pout), access='stream', form='unformatted', &
        status='replace', action='write')
+#ifdef WRF481
+  call get_command_argument(3, how)
+  allocate(echo(ncol, kme, 1, 4))
+  echo = -999.
+  open(newunit=uecho, file=trim(pout)//'.echo', access='stream', &
+       form='unformatted', status='replace', action='write')
+#endif
+#ifdef NTU_FILL_LOCALS
+  if (mallopt(-6_c_int, 177_c_int) == 0) error stop 5
+#endif
   ! NTU_INIT: kte = kde (the w-level count), exactly as start_em passes it.
   call ntu_init(phb, ph, m(:,:,:,2), pb, m(:,:,:,5), m(:,:,:,6), &
                 m(:,:,:,19), m(:,:,:,20), m(:,:,:,21), m(:,:,:,22), &
                 m(:,:,:,23), xland, ccnty, restart, &
                 1, ncol + 1, 1, 2, 1, kme, 1, ncol, 1, 1, 1, kme, &
                 1, ncol, 1, 1, 1, kme)
+#ifdef NTU_FILL_LOCALS
+  if (mallopt(-6_c_int, 0_c_int) == 0) error stop 5
+#endif
   do f = 19, 23
     write(uout) m(:, 1:nz, 1, f)
   end do
@@ -77,6 +114,10 @@ program run_ntu
                 m(:,:,:,22), m(:,:,:,23), m(:,:,:,24), m(:,:,:,25), &
                 m(:,:,:,26), m(:,:,:,27), m(:,:,:,28), m(:,:,:,29), &
                 m(:,:,:,30), m(:,:,:,31), m(:,:,:,32), m(:,:,:,33), &
+#ifdef WRF481
+                1, 1, 1, echo(:,:,:,2), echo(:,:,:,3), echo(:,:,:,4), &
+                echo(:,:,:,1), trim(how) /= 'quiet', 1, &
+#endif
                 rainnc, rainncv, snownc, snowncv, grapnc, grapncv, &
                 hailnc, hailncv, &
                 1, ncol + 1, 1, 2, 1, kme, 1, ncol, 1, 1, 1, kme, &
@@ -87,6 +128,11 @@ program run_ntu
     end do
     write(uout) rainnc(:,1), rainncv(:,1), snownc(:,1), snowncv(:,1), &
                 grapnc(:,1), grapncv(:,1), hailnc(:,1), hailncv(:,1), sr(:,1)
+#ifdef WRF481
+    do f = 1, 4
+      write(uecho) echo(:, 1:nz, 1, f)
+    end do
+#endif
   end do
   close(uout)
 end program run_ntu

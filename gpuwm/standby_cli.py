@@ -5,8 +5,8 @@ from datetime import datetime, timedelta, timezone
 import math
 from pathlib import Path
 import sys
-import tomllib
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.standby import run_standby
 
 
@@ -27,7 +27,7 @@ def recipe_document(recipe, *, table=None):
         from gpuwm.region_recipe import recipe_row
         row = recipe_row(recipe, table)
         path = table.parent / row["config"]
-    return row, path, tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    return row, path, read_config_tables(path)
 
 
 def resolve_cycle(value, *, source, now=None):
@@ -84,8 +84,11 @@ def standby_main(args):
         document["experiment"]["run_seconds"] = hours * 3600.0
         document["fetch"].update(cycle=cycle.strftime("%Y-%m-%dT%H"),
                                   hours=math.ceil(hours), as_posted=False)
-        if args.tiles is not None:
-            document.setdefault("tiles", {})["mode"] = args.tiles
+        limit = getattr(args, "tiles_vram_gib", None)
+        if args.tiles is not None or limit is not None:
+            from gpuwm.tiles_flags import domains_have_tables, stated_table
+            document["tiles"] = stated_table(document.get("tiles"), args.tiles, limit,
+                                             domain_tables=domains_have_tables(document.get("domain")))
         if args.devices is not None:
             if args.devices < 1:
                 raise ValueError("devices must be positive")
@@ -156,6 +159,8 @@ def register_cli(subparsers):
     parser.add_argument("--tiles", choices=("auto", "on", "off"),
                         help="[tiles] mode for the forecast (default: the recipe's); with --devices above 1, "
                              "auto means the cards hold the domain")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(parser)
     parser.add_argument("--geog-root", type=Path,
                         help="override the geography tree, as on gpuwm go")
     parser.add_argument("--data-dir", type=Path,

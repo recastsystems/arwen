@@ -7,6 +7,12 @@
 // the ordinary route's contracted multiply-adds and flushed subnormals: the tensors move at the
 // 1e-6 relative level, so the forecast moves.  Appended to the smag2d unit (its macros, real,
 // G, I3, I3S, IDX3 and SmagIndex) and never compiled alone.
+//
+// Every product that is joined with a sum is joined by hand (the halvings left to the compiler are
+// exact).  The ordinary program and the one for mapped domains (GPUWM_SMAG_MAPPED) share this text;
+// left to the compiler, NVRTC 12.9.86 joined them in different places, and a forecast with ArWen+
+// parted from one without it in the last digit.  The places are those NVRTC 13.4.92 took in both.
+// Write any new sum of products the same way.
 extern "C" __global__
 void wrf_smag_deform_fast(
     const real* __restrict__ u, const real* __restrict__ v, const real* __restrict__ w,
@@ -54,12 +60,12 @@ void wrf_smag_deform_fast(
     auto zx_at = [&](int kw, int jj, int iface) -> real {
         if (boundary_x && iface <= 0) return 0.0f;
         if (boundary_x && iface >= nx) iface = nx - 1;
-        return rdxG * (phi_at(kw, jj, iface) - phi_at(kw, jj, iface - 1));
+        return __fmul_rn(rdxG, phi_at(kw, jj, iface) - phi_at(kw, jj, iface - 1));
     };
     auto zy_at = [&](int kw, int jface, int ii) -> real {
         if (boundary_y && jface <= 0) return 0.0f;
         if (boundary_y && jface >= ny) jface = ny - 1;
-        return rdyG * (phi_at(kw, jface, ii) - phi_at(kw, jface - 1, ii));
+        return __fmul_rn(rdyG, phi_at(kw, jface, ii) - phi_at(kw, jface - 1, ii));
     };
     auto rdzw_at = [&](int jj, int ii) -> real {
         return G / (phi_at(k + 1, jj, ii) - phi_at(k, jj, ii));
@@ -92,14 +98,28 @@ void wrf_smag_deform_fast(
                           + zx_at(k + 1, j, i) + zx_at(k + 1, j, i + 1));
     auto ux_pair = [&](int kk) -> real { return uhat(kk, j, i) + uhat(kk, j, i + 1); };
     real slope11 = (full_interp(k + 1, ux_pair) - full_interp(k, ux_pair)) * tmpzx11 * rdzw_c;
-    real out11 = two_mm2 * (rdx * (uhat(k, j, i + 1) - uhat(k, j, i)) - slope11);
+    real out11 = two_mm2 * __fmaf_rn(rdx, uhat(k, j, i + 1) - uhat(k, j, i), -slope11);
 
     // d22
-    real tmpzy22 = 0.25f * (zy_at(k, j, i) + zy_at(k, j + 1, i)
-                          + zy_at(k + 1, j, i) + zy_at(k + 1, j + 1, i));
+    real tmpzy22 = zy_at(k, j, i);
+#if __CUDA_ARCH__ >= 1000
+    auto rise_y = [&](int kw) -> real {     // zy_at(kw, j + 1, i) before its product
+        int jface = boundary_y && j + 1 >= ny ? ny - 1 : j + 1;
+        return phi_at(kw, jface, i) - phi_at(kw, jface - 1, i);
+    };
+    tmpzy22 = __fmaf_rn(rdyG, rise_y(k), tmpzy22);
+    tmpzy22 = __fadd_rn(tmpzy22, zy_at(k + 1, j, i));
+    tmpzy22 = __fmaf_rn(rdyG, rise_y(k + 1), tmpzy22);
+#else
+    // For cards before sm_100 the same compiler joined nothing in this one sum; their words stay too.
+    tmpzy22 = __fadd_rn(tmpzy22, zy_at(k, j + 1, i));
+    tmpzy22 = __fadd_rn(tmpzy22, zy_at(k + 1, j, i));
+    tmpzy22 = __fadd_rn(tmpzy22, zy_at(k + 1, j + 1, i));
+#endif
+    tmpzy22 *= 0.25f;
     auto vy_pair = [&](int kk) -> real { return vhat(kk, j, i) + vhat(kk, j + 1, i); };
     real slope22 = (full_interp(k + 1, vy_pair) - full_interp(k, vy_pair)) * tmpzy22 * rdzw_c;
-    real out22 = two_mm2 * (rdy * (vhat(k, j + 1, i) - vhat(k, j, i)) - slope22);
+    real out22 = two_mm2 * __fmaf_rn(rdy, vhat(k, j + 1, i) - vhat(k, j, i), -slope22);
 
     // d12
     int i12 = boundary_x ? (i <= 0 ? (nx > 1 ? 1 : 0) : (i >= nx ? nx - 1 : i)) : i;
@@ -118,8 +138,9 @@ void wrf_smag_deform_fast(
                           + zx_at(k + 1, j12 - 1, i12) + zx_at(k + 1, j12, i12));
     auto vc_pair = [&](int kk) -> real { return vhat(kk, j12, i12 - 1) + vhat(kk, j12, i12); };
     real vslope = (full_interp(k + 1, vc_pair) - full_interp(k, vc_pair)) * 0.25f * tmpzx12 * rr;
-    real out12 = mm12 * (rdy * (uhat(k, j12, i12) - uhat(k, j12 - 1, i12)) - uslope
-                       + rdx * (vhat(k, j12, i12) - vhat(k, j12, i12 - 1)) - vslope);
+    real shear = __fmaf_rn(rdy, uhat(k, j12, i12) - uhat(k, j12 - 1, i12), -uslope);
+    shear = __fmaf_rn(rdx, vhat(k, j12, i12) - vhat(k, j12, i12 - 1), shear);
+    real out12 = mm12 * __fsub_rn(shear, vslope);
 
     SmagIndex idx = IDX3(k, j, i);
     d11[idx] = out11;

@@ -8,7 +8,7 @@ TABLES={'goddard-cloud':{'folder':'goddard','file':'cloud-table.le.bin.gz',
  'source_sha256':'ad4bb1dd8446a2b00559ac425e21255a01b79a4cac7b5e3e693a3c98c222a1c8',
  'words':3*2*11*6*109}}
 
-@cuda_cache(maxsize=None)
+@cuda_cache(ready=True)
 def radiation_table_words(name):
     import numpy as np
     import cupy as cp

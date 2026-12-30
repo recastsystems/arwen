@@ -45,8 +45,9 @@ SHARED_FILES = ("headers/ad_dual_rev.cuh", "regional/precision.py")
 #: Files outside a family's folder that its derivative rules are built from, relative to gpuwm/ad: hashed with the
 #: family, so a change to one calls for the family's proof again.  ``smag_branches.py`` compiles the kernel that
 #: takes the forward's binary32 Smagorinsky decisions which ``diff_lbc``'s tangent and reverse of
-#: ``wrf_smag2d_km`` follow.
-OUTSIDE_FILES = {"diff_lbc": ("regional/smag_branches.py",)}
+#: ``wrf_smag2d_km`` follow.  ``acoustic_held_mass`` calls the kept mass update's kernels.
+OUTSIDE_FILES = {"diff_lbc": ("regional/smag_branches.py",),
+                 "acoustic_held_mass": ("regional/families/acoustic_adv/acoustic_col_ad.py",)}
 #: Families only a particular configuration runs, proven on their own: ``session.attach`` does not
 #: require them (the regional suite never launches them); the configuration that runs them does
 #: (``session.require_proven_families``), and ``record_proven.py`` records one only when named

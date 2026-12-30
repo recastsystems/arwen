@@ -1,0 +1,162 @@
+@@ -401,8 +401,9 @@
+     ShCol en2 = SHWS_AT(wsb, 3, wskp);
+     ShCol elm = SHWS_AT(wsb, 4, wskp);
+     ShCol rel = SHWS_AT(wsb, 5, wskp);
+-    for (int k = 0; k < wskp; ++k)
+-        q1[k] = dth[k] = gh[k] = en2[k] = elm[k] = rel[k] = 0.0f;
++    // mixlen accumulates q1 even above lpbl. All other slots
++    // have a producer for each level used by the column.
++    for (int k = 0; k < wskp; ++k) q1[k] = 0.0f;
+-
++
+     const real elocp = 2.72e6f / CP;             // :1880
+     const real ct = 0.0f;                        // :1881 (inout, zeroed here)
+@@ -590,8 +591,7 @@
+     ShCol cr = SHWS_AT(wsb, 9, wskp);
+     ShCol cm = SHWS_AT(wsb, 10, wskp);
+     ShCol rsq2 = SHWS_AT(wsb, 11, wskp);
+-    for (int k = 0; k < wskp; ++k)
+-        zfacentk[k] = dtoz[k] = akq[k] = cr[k] = cm[k] = rsq2[k] = 0.0f;
++    // vdifq fills levels 3..kte before its descending solve.
+-
++
+     for (int k = 2; k <= kte; ++k) {             // :2183-2186
+         real zak = 0.5f * (z[k] + z[k - 1]);     // za(k-1) of shinhong2d
+@@ -120,6 +120,39 @@
+     q2[1] = sh8_maxc(rc02 * ustar * ustar, epsq2l);
+ }
+-
++
++// This fast-only entry uses the same binary32 products and fused
++// differences as sh_tridi_factor and sh_tridi_solve. Each RHS keeps its
++// preceding solution in a register. All RHS share this column's diagonal.
++// No level can consume the solution of a different RHS.
++template<int N>
++__device__ __forceinline__
++void sh8_sweep(ShColC al, ShColC ad, ShColC cu, ShCol lau,
++               ShCol t, ShCol u, ShCol v, int n) {
++    real inv = __fdiv_rn(1.f, ad[1]);
++    real upper = __fmul_rn(inv, cu[1]);
++    lau[1] = upper;
++    real a = __fmul_rn(inv,t[1]), b = 0.f, c = 0.f;
++    t[1] = a;
++    if (N >= 2) u[1] = b = __fmul_rn(inv, u[1]);
++    if (N == 3) v[1] = c = __fmul_rn(inv, v[1]);
++    #pragma unroll 4
++    for (int k = 2; k <= n; ++k) {
++        const real lo = al[k-1];
++        inv = __fdiv_rn(1.f, __fmaf_rn(-lo, upper, ad[k]));
++        if (k < n) lau[k] = upper = __fmul_rn(inv, cu[k]);
++        t[k] = a = __fmul_rn(inv, __fmaf_rn(-lo,a,t[k]));
++        if (N >= 2) u[k] = b = __fmul_rn(inv, __fmaf_rn(-lo,b,u[k]));
++        if (N == 3) v[k] = c = __fmul_rn(inv, __fmaf_rn(-lo,c,v[k]));
++    }
++    #pragma unroll 4
++    for (int k = n-1; k >= 1; --k) {
++        upper = lau[k];
++        t[k] = a = __fmaf_rn(-upper,a,t[k]);
++        if (N >= 2) u[k] = b = __fmaf_rn(-upper,b,u[k]);
++        if (N == 3) v[k] = c = __fmaf_rn(-upper,c,v[k]);
++    }
++}
++
+ template <bool TOPO>
+ __device__ __forceinline__
+ void shinhong480_column_body(
+@@ -194,20 +227,13 @@
+     ShCol al = SHWS_AT(wsb, 31, wskp);
+     ShCol ad = SHWS_AT(wsb, 32, wskp);
+     ShCol au = SHWS_AT(wsb, 33, wskp);
+-    ShCol fkk = SHWS_AT(wsb, 34, wskp);
+     ShCol lau = SHWS_AT(wsb, 35, wskp);
+     ShCol r1 = SHWS_AT(wsb, 36, wskp);
+     ShCol r2 = SHWS_AT(wsb, 37, wskp);
+     ShCol r3 = SHWS_AT(wsb, 38, wskp);
+-    for (int k = 0; k < wskp; ++k) {
+-        thvx[k] = zq[k] = za[k] = delp[k] = dza[k] = 0.0f;
+-        q2x[k] = hgame2d[k] = 0.0f;
+-        tflux_e[k] = qflux_e[k] = tvflux_e[k] = 0.0f;
+-        mf[k] = entfacmf[k] = entfac[k] = 0.0f;
+-        xkzm[k] = xkzh[k] = xkzq[k] = xkzml[k] = xkzhl[k] = zfacent[k] = 0.0f;
+-        al[k] = ad[k] = au[k] = fkk[k] = lau[k] = 0.0f;
+-        r1[k] = r2[k] = r3[k] = 0.0f;
+-    }
++    // Only mf and zfacent are live on levels outside their masks.
++    // All band entries and RHS are assigned by their own setup passes.
++    for (int k = 0; k < wskp; ++k) mf[k] = zfacent[k] = 0.0f;
+-
++
+     const real psfcv = psfc[col], zntv = znt[col], ustv = ust[col];
+     const real hfxv = hfx[col], qfxv = qfx[col], wspdv = wspd[col];
+@@ -755,8 +781,7 @@
+     // the addition maps a -0 right-hand side to +0 and is.
+     for (int k = 1; k <= kte; ++k)
+         r1[k] = r1[k] + bep0 * dt2;
+-    sh_tridi_factor(al, ad, au, fkk, lau, kte);  // tridin_ysu :1048
+-    sh_tridi_solve(al, fkk, lau, r1, kte);
++    sh8_sweep<1>(al, ad, au, lau, r1, r2, r3, kte);
+     // ttnp, in temperature units until the wrapper divides it by pi after
+     // the dissipation term (module_bl_shinhong.F:461); held in the TKE
+     // chain's q2xk slot, which is free until then.
+@@ -773,10 +798,6 @@
+     // ---- moisture (:1061-1150) ----
+     for (int k = 1; k <= kte - 1; ++k)
+         if (k >= kpbl) xkzq[k] = xkzh[k];
+-    for (int k = 0; k < wskp; ++k) {
+-        al[k] = ad[k] = au[k] = 0.0f;
+-        r1[k] = r2[k] = r3[k] = 0.0f;
+-    }
+     ad[1] = 1.0f;
+     r1[1] = SH_QVX(1) + (1.0f - bepswitch) * qfxv * G / delp[1] * dt2;
+     for (int k = 1; k <= kte - 1; ++k) {
+@@ -821,10 +842,7 @@
+         r2[k] = SH_QCX(k);
+         r3[k] = SH_QIX(k);
+     }
+-    sh_tridi_factor(al, ad, au, fkk, lau, kte);
+-    sh_tridi_solve(al, fkk, lau, r1, kte);
+-    sh_tridi_solve(al, fkk, lau, r2, kte);
+-    sh_tridi_solve(al, fkk, lau, r3, kte);
++    sh8_sweep<3>(al, ad, au, lau, r1, r2, r3, kte);
+     for (int k = kte; k >= 1; --k) {             // :1124-1137
+         real qtend = (r1[k] - SH_QVX(k)) * rdt;
+         SH_G(dqv, k) = qtend + 0.0f;
+@@ -853,10 +871,7 @@
+         SH_G(dqi, k) = (r3[k] - SH_QIX(k)) * rdt + 0.0f;
+-
++
+     // ---- momentum (:1199-1295) ----
+-    for (int k = 0; k < wskp; ++k) {
+-        al[k] = ad[k] = au[k] = 0.0f;
+-        r1[k] = r2[k] = r3[k] = 0.0f;
+-    }
++    // Dissipation is off in this entry. Its spare r3 levels are dead.
+     {
+         real s = wspd1 / wspdv;
+         real tau0 = ustv * ustv / wspd1 * rhox * G / delp[1] * dt2 * (s * s);
+@@ -912,9 +927,7 @@
+         r1[k] = r1[k] + bep0 * dt2;
+         r2[k] = r2[k] + bep0 * dt2;
+     }
+-    sh_tridi_factor(al, ad, au, fkk, lau, kte);
+-    sh_tridi_solve(al, fkk, lau, r1, kte);
+-    sh_tridi_solve(al, fkk, lau, r2, kte);
++    sh8_sweep<2>(al, ad, au, lau, r1, r2, r3, kte);
+     // r3 holds dishxi(kts..kte+1), zeroed above (:503).
+     real uflux = 0.0f, vflux = 0.0f;
+     for (int k = kte; k >= 1; --k) {             // :1296-1318
+@@ -966,12 +979,8 @@
+         ShCol s2k = SHWS_AT(wsb, 47, wskp);
+         ShCol rigk = SHWS_AT(wsb, 48, wskp);
+         ShCol elk = SHWS_AT(wsb, 49, wskp);
+-        for (int k = 0; k < wskp; ++k) {
+-            q2xk[k] = akmk[k] = akhk[k] = mfk[k] = 0.0f;
+-            ufxpblk[k] = vfxpblk[k] = qfxpblk[k] = 0.0f;
+-            s2k[k] = rigk[k] = elk[k] = 0.0f;
+-            ptke1[k] = 1.0f;
+-        }
++        // Only the unmodified ptke1 levels carry an initial value.
++        for (int k = 0; k < wskp; ++k) ptke1[k] = 1.0f;
+         for (int k = 1; k <= kte; ++k)
+             q2xk[k] = sh8_maxc(q2x[k], 0.0001f);
+         for (int k = 1; k <= kte - 1; ++k) {

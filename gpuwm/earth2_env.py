@@ -35,6 +35,8 @@ import sys
 import time
 import urllib.request
 
+from gpuwm import offline
+
 AUTHORITIES = Path(__file__).with_name("authorities")
 TABLE = AUTHORITIES / "earth2-env.v1.json"
 MODELS = AUTHORITIES / "earth2-models.v1.json"
@@ -307,6 +309,8 @@ def _say(progress, text: str) -> None:
 
 def _run(argv, log: Path, env=None) -> None:
     argv = [str(a) for a in argv]
+    # Every step here is one of an installation: pip, uv and micromamba bring packages.
+    offline.refuse(f"what `{shlex.join(argv)}` installs for Earth-2 in {root()}", "repeat the command")
     with log.open("a") as stream:
         stream.write("$ " + shlex.join(argv) + "\n")
         stream.flush()
@@ -506,6 +510,10 @@ def ensure(extras=None, *, python: bool = True, tempest: bool = True, progress=N
             jobs["tempest"] = lambda: _build_tempest(progress, base / "build-tempest.log")
         if not jobs:
             return dict(root=str(base), built=[])
+        try:
+            offline.refuse(f"the Earth-2 environment ({' and '.join(jobs)}, in {base})", "repeat the command")
+        except offline.NotAsked as refusal:
+            raise ValueError(str(refusal)) from refusal
         start = time.monotonic()
         with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
             futures = {name: pool.submit(job) for name, job in jobs.items()}

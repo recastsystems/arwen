@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import subprocess
 
+from gpuwm import offline
 from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
                            default_bridge_dir,
                            legacy_bridge_candidates, lazy_build_hints,
@@ -165,7 +166,7 @@ def probe_nexrad_bin(path: Path) -> tuple[bool, str]:
 
     try:
         version = subprocess.run(
-            [str(path), "--version"], capture_output=True, text=True,
+            [str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as error:
         return False, f"{path} did not run: {error}"
@@ -174,7 +175,7 @@ def probe_nexrad_bin(path: Path) -> tuple[bool, str]:
     transcript = (version.stdout or "").strip()
     try:
         abi = subprocess.run(
-            [str(path), "--abi"], capture_output=True, text=True,
+            [str(path), "--abi"], capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as error:
         return False, f"{path} --abi did not run: {error}"
@@ -189,8 +190,9 @@ def _run(command: list[str], *, what: str, schema: str) -> dict:
     """Run one ``rw_nexrad`` subcommand and parse its JSON record."""
 
     try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, errors="replace")
+        result = offline.run(
+            command, program="rw_nexrad", error=RuntimeError,
+            capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         raise RuntimeError(f"rw_nexrad failed to launch: {error}") from error
     if result.returncode != 0:

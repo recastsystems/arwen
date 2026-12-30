@@ -58,6 +58,7 @@ import sys
 
 import pytest
 
+from basemap_stubs import stage_map_files
 from gpuwm import bridge_assets, rustwx
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -107,7 +108,7 @@ def _stub_payload(artifact) -> bytes:
 
     from gpuwm import bridges
 
-    marker = bridges.BRIDGE_ABI_MARKERS.get(artifact.name, b"")
+    marker = bridges.BRIDGE_ABI_MARKERS.get(artifact.name, b"") + bridges.BRIDGE_ICE_WORDS.get(artifact.name, b"")
     stamp = bridge_assets.SOURCE_REV_MARKER + SOURCE_REV.encode()
     return f"stub::{artifact.name}::".encode() + marker + b"::" + stamp
 
@@ -486,6 +487,8 @@ def test_a_renderer_with_no_basemaps_warns_before_it_draws(tmp_path,
     # And silence once the assets are where the renderer looks.
     staged = bridges / "assets" / "basemap"
     staged.mkdir(parents=True)
+    assert "no coastlines" in render.missing_basemap_notice(renderer)
+    stage_map_files(staged)
     assert render.missing_basemap_notice(renderer) is None
     # A renderer that does not exist at all is the fallback notice's
     # business, not this one's.
@@ -508,7 +511,7 @@ def test_platform_renderer_receives_separately_staged_basemaps(tmp_path, monkeyp
     # 2.8.0, or edited): the copy fetch-bridges staged is still used.
     monkeypatch.setattr(rustwx, "companion_basemap_dir", lambda: None)
     staged = home / ".gpuwm" / "bridges" / "assets" / "basemap"
-    staged.mkdir(parents=True)
+    stage_map_files(staged)
     packaged = tmp_path / "venv" / "site-packages" / "gpuwm" / "libexec" / "bridges" / "rw_wrfbatch"
     packaged.parent.mkdir(parents=True)
     packaged.write_bytes(b"unexecuted-artifact-location")
@@ -697,7 +700,7 @@ def wheel_with_companion(tmp_path, monkeypatch, *, maps: bool = True):
     if maps:
         companion = (tmp_path / "venv" / "lib" / "python3" / "site-packages"
                      / "gpuwm_data" / "data" / "basemap")
-        companion.mkdir(parents=True)
+        stage_map_files(companion)
     monkeypatch.setattr(rustwx, "companion_basemap_dir", lambda: companion)
     return companion
 
@@ -744,8 +747,7 @@ def test_a_wheel_install_with_no_staged_estate_draws_its_maps(tmp_path,
 def test_an_explicit_override_still_outranks_the_companion(tmp_path,
                                                            monkeypatch):
     wheel_install(tmp_path, monkeypatch)
-    mine = tmp_path / "my maps"
-    mine.mkdir()
+    mine = stage_map_files(tmp_path / "my maps")
     monkeypatch.setenv("RUSTWX_BASEMAP_DIR", str(mine))
     assert rustwx.renderer_env()["RUSTWX_BASEMAP_DIR"] == str(mine)
     assert rustwx.resolve_basemap_dir(rustwx.find_renderer()) == mine
@@ -765,7 +767,9 @@ def test_the_companion_copy_is_the_renderers_own_byte_for_byte():
     if not COMPANION_BASEMAP.is_dir():
         pytest.skip("the companion's copy needs the source tree")
     source = SOURCE_ASSETS / "basemap"
-    layers = sorted(p.name for p in source.iterdir() if p.is_dir())
+    # The ground of the drawing styles comes with the renderer's bundle alone: the companion wheel
+    # has no room for its 25 MB, and a style without it draws the layers below and the run's terrain.
+    layers = sorted(p.name for p in source.iterdir() if p.is_dir() and p.name != "ground")
     carried = sorted(p.name for p in COMPANION_BASEMAP.iterdir()
                      if p.is_dir())
     remedy = ("copy each layer directory of tools/rustwx/assets/basemap "

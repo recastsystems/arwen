@@ -470,3 +470,178 @@ def test_the_mixing_length_rule_is_the_experiment_loaders(tmp_path, monkeypatch)
     plain = _cfg()
     assert offline_child.child_mixing_config(plain, path, "frame") == (plain, None)
     assert offline_child_run.child_mixing_config is offline_child.child_mixing_config
+
+
+@pytest.mark.parametrize("pbl, layer, expected", [(2, 2, 1), (4, 4, 1), (10, 10, 1), (1, 91, 91)])
+def test_an_les_child_of_a_myj_parent_takes_a_surface_layer_it_can_run(pbl, layer, expected):
+    """The Eta, QNSE and TEMF layers read the PBL the closure turns off, and every such child was refused."""
+    from gpuwm.downscale import child_physics_config
+
+    parent = {**_PARENT, "bl_pbl_physics": pbl, "sf_sfclay_physics": layer, "sf_surface_physics": 2}
+    assert _derived(parent, 100.0)["sf_sfclay_physics"] == expected
+    basis = child_physics_config(parent, child_dx_m=100.0, requested="parent", les_below_m=250.0)[2]
+    assert ("revised MM5 surface layer" in basis) is (expected != layer)
+    assert _derived(parent, 500.0)["sf_sfclay_physics"] == layer
+
+
+def _coarse_parent(**settings):
+    """A 12 km run as `gpuwm domain` writes it: the 4 to 15 km suite and the closure that comes with it."""
+    from gpuwm.domain_wizard import profile_switches
+    from gpuwm.physics_menu import COARSE_GRID_PROFILE_ID
+    from gpuwm.physics_source_defaults import suite_physics_defaults
+
+    return {**_PARENT, "dx": 12000.0, "dy": 12000.0, "dt": 60.0, "specified": True, "nested": False, "grid_id": 1,
+            "nz": 40, "ztop": 20000.0,
+            **profile_switches(COARSE_GRID_PROFILE_ID), **suite_physics_defaults(COARSE_GRID_PROFILE_ID), **settings}
+
+
+def _child_of(parent, dx, requested=None):
+    from gpuwm.downscale import child_physics_config
+
+    merged, _, _ = child_physics_config(parent, child_dx_m=dx, requested=requested, les_below_m=250.0)
+    return _derive_child_run_config(merged, parent=parent, ratio=int(parent["dx"] / dx), child_nx=100,
+                                    child_ny=100, run_seconds=600.0, output_interval_s=300.0)
+
+
+def test_a_storm_scale_child_of_a_default_12_km_run_starts():
+    """The parent's Grell-Freitas closure came along without the scheme, and the child was refused."""
+    parent = _coarse_parent()
+    assert (parent["cu_physics"], parent["clos_choice"]) == (3, 10)
+    child = _child_of(parent, 3000.0)
+    assert (child["cu_physics"], child["clos_choice"]) == (0, 0)
+    # A child that keeps the scheme keeps its closure.
+    kept = _child_of(parent, 4000.0, requested="parent")
+    assert (kept["cu_physics"], kept["clos_choice"]) == (3, 10)
+
+
+@pytest.mark.parametrize("settings", [
+    {"cu_physics": 3, "ishallow": 1}, {"cu_physics": 1, "kfeta_trigger": 2, "cudt_minutes": 5.0},
+    {"cu_physics": 96, "nsas_dx_factor": 1}, {"cu_physics": 5, "cugd_avedx": 3, "cu_diag": 1}])
+def test_a_child_without_the_parents_cumulus_scheme_leaves_its_settings(settings):
+    from gpuwm.config import validate_run_config
+
+    parent = {**_PARENT, "dx": 12000.0, "dy": 12000.0, "dt": 60.0, "specified": True, "nested": False,
+              "nz": 40, "ztop": 20000.0, "cudt_minutes": 0.0, **settings}
+    validate_run_config(RunConfig(**{k: v for k, v in parent.items() if k in RunConfig.__dataclass_fields__}))
+    assert _child_of(parent, 3000.0)["cu_physics"] == 0
+    # The same on a 200 m child that keeps the rest of the parent's physics.
+    assert _child_of({**parent, "dx": 1000.0, "dy": 1000.0, "dt": 5.0}, 200.0, requested="parent")["cu_physics"] == 0
+
+
+@pytest.mark.parametrize("requested", [None, "parent"])
+@pytest.mark.parametrize("setting", ["bl_mynn_tkeadvect", "spp_pbl", "tke_budget", "bl_mynn_mixscalars"])
+def test_an_les_child_leaves_the_settings_only_the_mynn_pbl_reads(setting, requested):
+    """The closure turned MYNN off, its settings came along, and the child was refused for them."""
+    from gpuwm.config import validate_run_config
+    from gpuwm.downscale import child_physics_config
+
+    parent = {**_PARENT, "nz": 40, "ztop": 20000.0, "specified": True, "nested": False, "grid_id": 1,
+              "bl_pbl_physics": 5, "sf_sfclay_physics": 5, setting: True if setting == "bl_mynn_tkeadvect" else 1}
+    validate_run_config(RunConfig(**parent))
+    assert not _child_of(parent, 200.0, requested=requested)[setting]
+    asked = dict(child_dx_m=200.0, requested=requested, les_below_m=250.0)
+    assert setting in child_physics_config(parent, **asked)[2]
+    # The TKE closure keeps its own budget; a child that keeps the PBL keeps them all.
+    tke = child_physics_config(parent, **asked, les_closure="tke")[0]
+    assert bool(tke[setting]) is (setting == "tke_budget")
+    assert _child_of(parent, 500.0, requested="parent")[setting] == parent[setting]
+
+
+@pytest.mark.parametrize("settings", [
+    {"bl_pbl_physics": 1, "sf_sfclay_physics": 1, "shcu_physics": 3},
+    {"bl_pbl_physics": 2, "sf_sfclay_physics": 2, "shcu_physics": 5, "icloud_bl": 0}])
+def test_a_storm_scale_child_leaves_a_shallow_scheme_its_suite_refuses(settings):
+    """The suite's MYNN mass flux and the parent's shallow scheme were one refused pair."""
+    from gpuwm.downscale import child_physics_config
+
+    parent = {**_PARENT, "dx": 12000.0, "dy": 12000.0, "dt": 60.0, "nz": 40, "ztop": 20000.0, "cu_physics": 1,
+              "cudt_minutes": 5.0, **settings}
+    child = _child_of(parent, 3000.0)
+    assert (child["bl_pbl_physics"], child["shcu_physics"], child.get("icloud_bl", 1)) == (5, 0, 1)
+    assert "shallow scheme" in child_physics_config(parent, child_dx_m=3000.0, requested=None, les_below_m=250.0)[2]
+    # A child that keeps the parent's physics keeps the scheme.
+    assert _child_of(parent, 4000.0, requested="parent")["shcu_physics"] == settings["shcu_physics"]
+
+
+@pytest.mark.parametrize("setting, value, default", [
+    ("sf_surface_mosaic", 1, 0), ("opt_thcnd", 2, 1), ("rdmaxalb", False, True), ("ua_phys", True, False)])
+def test_a_storm_scale_child_of_a_noah_parent_leaves_the_settings_only_noah_reads(setting, value, default):
+    from gpuwm.downscale import child_physics_config
+
+    parent = {**_PARENT, "dx": 12000.0, "dy": 12000.0, "dt": 60.0, "nz": 40, "ztop": 20000.0, setting: value}
+    child = _child_of(parent, 3000.0)
+    assert (child["sf_surface_physics"], child[setting]) == (3, default)
+    assert setting in child_physics_config(parent, child_dx_m=3000.0, requested=None, les_below_m=250.0)[2]
+    assert _child_of(parent, 4000.0, requested="parent")[setting] == value
+
+
+def _twelve_km(**settings):
+    from gpuwm.config import validate_run_config
+
+    parent = {**_PARENT, "dx": 12000.0, "dy": 12000.0, "dt": 60.0, "nz": 40, "ztop": 20000.0, "specified": True,
+              "nested": False, **settings}
+    validate_run_config(RunConfig(**parent))
+    return parent
+
+
+_MYNN = {"bl_pbl_physics": 5, "sf_sfclay_physics": 5}
+
+
+@pytest.mark.parametrize("key, value, beside", [
+    ("grav_settling", 1, {}), ("grav_settling", 2, {}), ("nssl_cccn", 1.0e9, {"mp_physics": 18}),
+    ("nssl_hail_on", 0, {"mp_physics": 18}), ("wdm6_hail_opt", 1, {"mp_physics": 16}),
+    ("p3_wet_ice_refl", 1, {"mp_physics": 50}), ("gsfcgce_hail", 1, {"mp_physics": 97}),
+    ("tempo_decfl", 3, {"mp_physics": 900}), ("seaice_thickness_opt", 1, {}), ("seaice_thickness_default", 1.5, {}),
+    ("lightning_option", 11, {"cu_physics": 3, "cudt_minutes": 0.0})])
+def test_a_storm_scale_child_leaves_the_settings_of_a_scheme_it_does_not_run(key, value, beside):
+    """The suite replaced the parent's microphysics and land model, their settings came along, and the child was
+    refused for them.  grav_settling goes because the suite's aerosol-aware Thompson settles its cloud water itself."""
+    from gpuwm.downscale import child_physics_config
+
+    parent = _twelve_km(**beside, **{key: value})
+    child = _child_of(parent, 3000.0)
+    assert (child["mp_physics"], child["sf_surface_physics"]) == (28, 3)
+    assert child[key] == RunConfig.__dataclass_fields__[key].default
+    assert key in child_physics_config(parent, child_dx_m=3000.0, requested=None, les_below_m=250.0)[2]
+    assert _child_of(parent, 4000.0, requested="parent")[key] == value
+
+
+@pytest.mark.parametrize("key, value, beside", [
+    ("icloud_bl", 0, {}), ("bldt", 1.0, {}),
+    ("isfflx", 2, {"bl_pbl_physics": 0, "sf_sfclay_physics": 1, "km_opt": 2, "tke_heat_flux": 0.1}),
+    ("bl_mynn_edmf", 0, _MYNN), ("bl_mynn_closure", 2.5, _MYNN), ("spp_pbl", 1, _MYNN),
+    ("bl_mynn_mixscalars", 1, {**_MYNN, "mp_physics": 28})])
+def test_a_storm_scale_child_leaves_a_setting_its_suites_boundary_layer_does_not_run(key, value, beside):
+    """The default suite runs the GSD MYNN with scalar diffusion beside it, and refused each of these."""
+    from gpuwm.downscale import child_physics_config
+
+    parent = _twelve_km(**beside, **{key: value})
+    default = RunConfig.__dataclass_fields__[key].default
+    child = _child_of(parent, 3000.0)
+    assert (child["bl_pbl_physics"], child[key]) == (5, default)
+    basis = child_physics_config(parent, child_dx_m=3000.0, requested=None, les_below_m=250.0)[2]
+    assert f"{key} = {default:g}" in basis and "in place of the parent's" in basis
+    assert _child_of(parent, 4000.0, requested="parent")[key] == value
+
+
+@pytest.mark.parametrize("key, value", [("bldt", 1.0), ("icloud_bl", 0)])
+def test_an_les_child_on_the_default_suite_keeps_what_only_a_boundary_layer_refuses(key, value):
+    """The LES closure turns the suite's MYNN off, so nothing refuses these, and bldt still times the land calls."""
+    assert _child_of(_twelve_km(**{key: value}), 200.0)[key] == value
+
+
+@pytest.mark.parametrize("dx", [3000.0, 200.0])
+def test_a_child_leaves_the_surface_flux_forms_its_suites_mynn_layer_does_not_read(dx):
+    """The LES closure keeps the suite's MYNN surface layer, which refuses them with and without the boundary layer."""
+    assert _child_of(_twelve_km(sf_mynn_sfcflux_land=-1), dx)["sf_mynn_sfcflux_land"] == 0
+
+
+def test_every_setting_one_microphysics_scheme_owns_is_in_the_table_a_child_is_cut_by():
+    """A field added for one scheme and refused under the others would refuse the storm-scale child of its parent."""
+    from gpuwm.core.model import SCHEME_SCOPED_RUN_FIELDS
+    from gpuwm.scheme_settings import scheme_settings
+
+    owned = {key for keys in SCHEME_SCOPED_RUN_FIELDS.values() for key in keys}
+    # These two are taken under any scheme.
+    assert owned - set(scheme_settings()) <= {"wif_climatology_path", "mp28_aerosol_source"}
+    assert set(scheme_settings()) <= set(RunConfig.__dataclass_fields__)

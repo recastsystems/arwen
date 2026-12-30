@@ -551,7 +551,9 @@ def _reconstruct_pre_guards(text: str) -> str:
     GPUWM_RUC_GROUND_VAPOUR, GPUWM_RUC_LEVEL_HEAT and the GPUWM_RUC_*_BOOKS.  Every
     ``#else`` and ``#endif`` of theirs names its guard, so no other
     conditional is read and an unnamed arm stays and breaks the digest."""
-    for guard in ("GPUWM_RUC_CANOPY_DRIP", "GPUWM_RUC_GROUND_COVER", "GPUWM_RUC_SNOW_BOOKS",
+    # Resolve the new hail guard before comparing the same historical bytes.
+    for guard in ("GPUWM_RUC_HAIL_MELT",
+                  "GPUWM_RUC_CANOPY_DRIP", "GPUWM_RUC_GROUND_COVER", "GPUWM_RUC_SNOW_BOOKS",
                   "GPUWM_RUC_SOIL_BOOKS", "GPUWM_RUC_HEAT_BOOKS", "GPUWM_RUC_DRAINAGE", "GPUWM_RUC_LEAF_TRANSPIRATION",
                   "GPUWM_RUC_GROUND_VAPOUR", "GPUWM_RUC_LEVEL_HEAT",
                   "GPUWM_RUC_SNOW_CLOSURE"):

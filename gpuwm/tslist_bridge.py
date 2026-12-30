@@ -103,6 +103,9 @@ def place_stations(plan, x, y, nx, ny, *, library=None):
 
 
 def validate_files(saved):
+    if not os.path.isdir(saved["directory"]):
+        raise ValueError(f"the station files this checkpoint goes on with are in {saved['directory']}, and that folder "
+                         "is not there. Put the run's folder back in its place and restart again")
     library = load()
     if library.gpuwm_tslist_validate(os.fsencode(saved["directory"]),
             saved["plan"].encode("ascii"), bool(saved["geographic"]),

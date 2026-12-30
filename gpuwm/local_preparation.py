@@ -8,6 +8,8 @@ import math
 from pathlib import Path
 from typing import Mapping
 
+from gpuwm.prep_output import shell_word
+
 
 def _sha256(path: Path) -> str:
     result = hashlib.sha256()
@@ -42,7 +44,7 @@ def _fetch_hint(fetch, folder: Path, *, cycle=None, hours=None,
     parts.append("--area AREA")
     if fetch_routes.supplement_fetch_retrieves(fetch):
         parts.append("--era5-provider cds --retrieve")
-    parts.append(f"--out {folder}")
+    parts.append(f"--out {shell_word(folder)}")
     return " ".join(parts)
 
 

@@ -287,7 +287,23 @@ class WrfHistorySource:
             raise ValueError(
                 f"LANDMASK takes values {unique[:6]}, not the 0/1 flag the "
                 f"station admission reads it as")
-        return values >= 0.5
+        return self._without_ice(self.frame_path(first), values) >= 0.5
+
+    @staticmethod
+    def _without_ice(path, land) -> np.ndarray:
+        """``land`` without the cells that started under sea or lake ice: LANDMASK calls them land, and a station's
+        admission has always counted them as water."""
+        from gpuwm import netcdf_bridge
+        from gpuwm.ingest.ice_snow import UNDER_ICE_FIELDS, ground_under_ice
+
+        with netcdf_bridge.open_dataset(path) as dataset:
+            if "LU_INDEX" not in dataset.variables or "ISICE" not in dataset.ncattrs():
+                return land
+            identity = {name: int(dataset.getncattr(name)) if name in dataset.ncattrs() else -1
+                        for name in ("ISICE", "ISWATER", "ISLAKE")}
+            told = {name: np.asarray(dataset.variables[name][:]).reshape(land.shape)
+                    for name in ("LU_INDEX", *UNDER_ICE_FIELDS) if name in dataset.variables}
+        return np.asarray(ground_under_ice({"LANDMASK": land, **told}, identity)[0])
 
     def precipitation_accumulation(self, valid_time: str) -> np.ndarray:
         """Run-total precipitation on the model grid, mm."""

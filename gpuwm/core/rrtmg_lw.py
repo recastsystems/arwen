@@ -3437,13 +3437,18 @@ _GPU_MODULE = {}
 _GPU_KERNELS = {}
 _GPU_PREFLIGHTED = set()
 
-#: The layer count the march of the current call is compiled at (:func:`_bind_depth`).
-_LAYER_TIER = [LEGACY_LONGWAVE_LAYER_TIERS[0]]
+class _LayerTier(threading.local):
+    """The layer count the march of this thread's call is compiled at (:func:`_bind_depth`).  Of the thread: two nests of
+    different depth can be in their radiation at once, and a march of too few layers writes past its columns."""
+    layers = LEGACY_LONGWAVE_LAYER_TIERS[0]
+
+
+_LAYER_TIER = _LayerTier()
 
 
 def _bind_depth(layers):
     """Every kernel of this call comes from the module whose march holds ``layers``."""
-    _LAYER_TIER[0] = legacy_longwave_layer_tier(layers)
+    _LAYER_TIER.layers = legacy_longwave_layer_tier(layers)
 
 
 def _at_depth(source, tier):
@@ -3840,8 +3845,17 @@ def _lw_coalesced_source(chain):
     return chain
 
 
+def _binary32() -> bool:
+    """Under ``ARWEN_PLUS`` (experimental, opt-in) a longwave module takes its math library in binary32.
+
+    THE BREAKAGE: no key below held this, so of two nests of one process that differ in it the second ran the module the
+    first had compiled."""
+    from gpuwm.core import arwen_plus
+    return arwen_plus.on("ARWEN_PLUS_RADIATION")
+
+
 @cuda_cache(maxsize=None)
-def _gpu_module(tier=LEGACY_LONGWAVE_LAYER_TIERS[0]):
+def _gpu_module(tier=LEGACY_LONGWAVE_LAYER_TIERS[0], binary32=False):
     """Compile the translation unit via NVRTC DIRECTLY and load the PTX.
 
     cupy.RawModule cannot be used here: CuPy's _compile_with_cache_cuda
@@ -3863,12 +3877,12 @@ def _gpu_module(tier=LEGACY_LONGWAVE_LAYER_TIERS[0]):
     target changes.
     """
     import cupy as cp
-    device = int(cp.cuda.Device().id), tier
+    device = int(cp.cuda.Device().id), tier, binary32
     if device not in _GPU_MODULE:
         import cupy as cp
         from gpuwm import nvrtc_ptx_cache as _cc
         ptx, _mapping = _cc.compile_using_nvrtc(
-            _at_depth(_float_math(_gpu_source()), tier),
+            _at_depth(_float_math(_gpu_source(), binary32), tier),
             ("-std=c++17", "--ftz=false"),
             None, "rrtmg_lw.cu")
         mod = cp.cuda.function.Module()
@@ -3878,16 +3892,15 @@ def _gpu_module(tier=LEGACY_LONGWAVE_LAYER_TIERS[0]):
 
 
 def _gpu_kernel_ordinary(name):
-    return _gpu_kernel_ordinary_at(name, _LAYER_TIER[0])
+    return _gpu_kernel_ordinary_at(name, _LAYER_TIER.layers, _binary32())
 
 
 @cuda_cache(maxsize=None)
-def _gpu_kernel_ordinary_at(name, tier):
+def _gpu_kernel_ordinary_at(name, tier, binary32):
     import cupy as cp
-    key = (int(cp.cuda.Device().id), name, tier)
+    key = (int(cp.cuda.Device().id), name, tier, binary32)
     if key not in _GPU_KERNELS:
-        module = _gpu_module() if tier == LEGACY_LONGWAVE_LAYER_TIERS[0] else _gpu_module(tier)
-        _GPU_KERNELS[key] = module.get_function(name)
+        _GPU_KERNELS[key] = _gpu_module(tier, binary32).get_function(name)
     return _GPU_KERNELS[key]
 
 
@@ -3895,25 +3908,24 @@ _GPU_MODULE_FAST = {}
 _GPU_KERNELS_FAST = {}
 
 
-def _float_math(source):
-    """``source``; under ``ARWEN_PLUS`` (experimental, opt-in) with its math library in binary32."""
-    from gpuwm.core import arwen_plus
-    if not arwen_plus.on("ARWEN_PLUS_RADIATION"):
+def _float_math(source, binary32):
+    """``source``, with its math library in binary32 where :func:`_binary32` says so."""
+    if not binary32:
         return source
     from gpuwm.core.arwen_plus_acoustic import scrub_rrtmg_lw_f64
     return scrub_rrtmg_lw_f64(source)
 
 
-def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0]):
+def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0], binary32=False):
     """GPUWM_RRTMG_FAST's longwave module (experimental, opt-in;
     gpuwm/core/rrtmg_fast.py), assembled from :func:`_gpu_source` and
     compiled the way :func:`_gpu_module` compiles the ordinary one."""
     import cupy as cp
-    device = int(cp.cuda.Device().id), tier
+    device = int(cp.cuda.Device().id), tier, binary32
     if device not in _GPU_MODULE_FAST:
         from gpuwm import nvrtc_ptx_cache as _cc
         from gpuwm.core import rrtmg_fast
-        source = _at_depth(_float_math(rrtmg_fast.lw_fast_source(_gpu_source())), tier)
+        source = _at_depth(_float_math(rrtmg_fast.lw_fast_source(_gpu_source()), binary32), tier)
         ptx, _mapping = _cc.compile_using_nvrtc(
             source, ("-std=c++17", "--ftz=false"), None, "rrtmg_lw_fast.cu")
         mod = cp.cuda.function.Module()
@@ -3925,15 +3937,15 @@ def _gpu_module_fast(tier=LEGACY_LONGWAVE_LAYER_TIERS[0]):
 
 
 def _gpu_kernel_fast(name):
-    return _gpu_kernel_fast_at(name, _LAYER_TIER[0])
+    return _gpu_kernel_fast_at(name, _LAYER_TIER.layers, _binary32())
 
 
 @cuda_cache(maxsize=None)
-def _gpu_kernel_fast_at(name, tier):
+def _gpu_kernel_fast_at(name, tier, binary32):
     import cupy as cp
-    key = (int(cp.cuda.Device().id), name, tier)
+    key = (int(cp.cuda.Device().id), name, tier, binary32)
     if key not in _GPU_KERNELS_FAST:
-        _GPU_KERNELS_FAST[key] = _gpu_module_fast(tier).get_function(name)
+        _GPU_KERNELS_FAST[key] = _gpu_module_fast(tier, binary32).get_function(name)
     return _GPU_KERNELS_FAST[key]
 
 
@@ -4749,7 +4761,8 @@ def _lw_dev_consts(cp, C):
     Sizes priced by lw_batched_const_bytes -- keep the two in step.
     The current coefficient object is retained per device; replacement
     drops that device cache. Coefficients must remain immutable."""
-    with _LW_CONST_LOCK:
+    from gpuwm.core.kept_on_card import for_the_run
+    with _LW_CONST_LOCK, for_the_run():
         return _lw_dev_consts_locked(cp, C)
 
 

@@ -47,6 +47,13 @@ def _pairs(names, values):
     return tuple(zip(names.split(), values, strict=True))
 
 
+def _moved_ring(cfg, interval):
+    """The moved ring a member's interval is served with, or None where it is held (lateral_bc._served_ring_motion)."""
+    if cfg.nested or original.ring_motion_off_reason(cfg) is not None:
+        return None
+    return original.interval_ring_motion(interval)
+
+
 @dataclass(frozen=True)
 class BoundarySelection:
     interval: int
@@ -187,7 +194,12 @@ class MemberBoundaryTables:
             for interval in range(len(times)):
                 for member, source in enumerate(boundaries):
                     held_interval = source.intervals[interval]
-                    held, served = original._held_host_sides_served(held_interval, radius)
+                    motion = _moved_ring(cfg, held_interval)
+                    if motion is not None:      # the first piece now, the next ones when the clock comes to them
+                        held = original._moving_host_sides(held_interval, 0)
+                        served = original._moved_interval_row(held_interval, motion)
+                    else:
+                        held, served = original._held_host_sides_served(held_interval, radius)
                     if served is not None:
                         ring_ledgers[member][(float(held_interval.start_seconds),
                                               float(held_interval.end_seconds))] = served
@@ -203,6 +215,8 @@ class MemberBoundaryTables:
         result.seam_sides = tuple(first.seam_sides)
         result.ring_ledgers = tuple(ring_ledgers)
         result._evaluated_key = result._served_key = None
+        result._array_module = array_module
+        result._pieces = [0] * len(times)
         result._views = {}
         result._view_owners = {}
         result._view_cache = {}
@@ -227,7 +241,30 @@ class MemberBoundaryTables:
             raise ValueError("boundary launch DTBC must be finite")
         interval = 0 if self.cfg.nested else original.interval_index(
             self.boundaries[0].intervals, clock.elapsed_seconds)
+        self._move_ring(interval, clock.elapsed_seconds)
         return BoundarySelection(interval, clock.dtbc_launch_fp32)
+
+    def _move_ring(self, interval, elapsed):
+        """Bring the piece of the moved ring the clock is in (lateral_bc.RingMotion), each member's own, as a run of one
+        member does: ten minutes of the clouds and rain that the wind carries through the edge rows.
+
+        THE BREAKAGE THIS PREVENTS: the packed step served one line an interval, so a member's clouds at the edges,
+        and with them its whole forecast, were not those of the member alone."""
+        start, end = self.times[interval]
+        moved = [(member, source.intervals[interval], motion) for member, source in enumerate(self.boundaries)
+                 if (motion := _moved_ring(self.cfg, source.intervals[interval])) is not None]
+        if not moved:
+            return
+        # Every member's interval has the same length and so the same pieces.
+        piece = moved[0][2].piece_at(float(elapsed) - float(start), float(end) - float(start))
+        if piece == self._pieces[interval]:
+            return
+        for member, source, _ in moved:
+            for (name, side, item), table in original._moving_host_sides(source, piece).items():
+                _copy_host(self.storage.arrays[_table_key(interval, name, side, item)][member], table)
+            _finish_host_copies(self.storage, self._array_module)
+        self._pieces[interval] = piece
+        self._evaluated_key = self._served_key = None
 
     def value(self, selection, name, side, item, *, evaluated=False):
         """``evaluated``: False the packed table, True its time law's words, "served" the step's with the
@@ -549,13 +586,61 @@ def force_back_scalars(cfg, fields) -> list[str]:
     A member takes the edges it takes alone (lateral_bc.apply_state_boundary_values): under strict
     numerics a specified root forces back water vapour alone, as wrf.exe does with have_bcs_moist off
     (gpuwm.boundary_fields.vapour_only_ring), and the other species take flow_dep_bdy
-    (batch_moist.supplied_ring).
+    (batch_moist.supplied_ring).  A specified root's numbers go back with their masses
+    (:func:`_closes_ring_numbers`).
     """
     from gpuwm.boundary_fields import ring_scalar_names, scalar_array_boundary_fields
-    return list(ring_scalar_names(cfg, (
+    scalars = ring_scalar_names(cfg, (
         name for name in fields
         if name in original.COUPLED_SCALAR_STATE_FIELDS
-        and (cfg.nested or name not in scalar_array_boundary_fields(cfg)))))
+        and (cfg.nested or name not in scalar_array_boundary_fields(cfg))))
+    if _closes_ring_numbers(cfg):
+        scalars += original.paired_ring_numbers(fields, scalars)
+    return list(scalars)
+
+
+def _closes_ring_numbers(cfg) -> bool:
+    """Whether a specified root holds each hydrometeor number to its table with its mass.
+
+    THE BREAKAGE THIS PREVENTS: a packed member put its masses back on the specified rows and left
+    their numbers to the boundary tendency, where the member run alone puts back both: rain and ice
+    stood at number 0 on its outermost row wherever the microphysics had emptied the row before.
+    """
+    from gpuwm.boundary_fields import vapour_only_ring
+    from gpuwm.ingest.handover_numbers import closure_active
+    return bool(cfg.specified) and closure_active(cfg) and not vapour_only_ring(cfg)
+
+
+class _MemberFields:
+    """One member's own arrays by state name, for a rule written for one state."""
+
+    def __init__(self, state, member):
+        self._state, self._member = state, member
+
+    def __getattr__(self, name):
+        if name in self._state.storage.arrays:
+            return self._state.member_view(name, self._member)
+        return getattr(self._state, name)
+
+
+def _ring_number_closure(state, cfg, tables, clock, names):
+    """The last step of a boundary record closes the numbers left at zero beside a mass
+    (lateral_bc.close_ring_numbers), member by member, as the member alone does."""
+    from gpuwm.ingest.handover_numbers import ring_number_pairs
+
+    pairs = () if cfg.nested or not _closes_ring_numbers(cfg) else ring_number_pairs(names)
+    if not pairs:
+        return lambda: None
+    selection = tables.select(clock)
+    if not original.ends_ring_record(
+            tables.boundaries[0].intervals[selection.interval], selection.offset, cfg):
+        return lambda: None
+
+    def close():
+        for member in range(state.members):
+            original.close_ring_numbers(_MemberFields(state, member), cfg, pairs)
+
+    return close
 
 
 def prepare_dry_boundary_values(state, cfg, tables, clock):
@@ -565,6 +650,7 @@ def prepare_dry_boundary_values(state, cfg, tables, clock):
     _state_check(state, cfg, tables)
     selection, evaluated = tables.serve(state, cfg, clock)
     scalar_names = force_back_scalars(cfg, tables.fields)
+    close_numbers = _ring_number_closure(state, cfg, tables, clock, scalar_names)
     if state.members == 1:
         scalar = _BoundaryScalarState(state, tables)
         names = ["u", "v"] + (["w"] if cfg.nested or original.specified_relaxes_w(cfg) else []) + ["theta", "phi"] + scalar_names
@@ -576,6 +662,7 @@ def prepare_dry_boundary_values(state, cfg, tables, clock):
                 original._launch_finalize_field(
                     scalar, name, tables.scalar_field(selection, name, evaluated),
                     old, selection.offset, cfg.spec_zone)
+            close_numbers()
 
         return launch_original
     frame_count = original._perimeter_count(cfg.ny, cfg.nx, cfg.spec_zone)
@@ -606,6 +693,7 @@ def prepare_dry_boundary_values(state, cfg, tables, clock):
         install()
         for finalize in finalizers:
             finalize()
+        close_numbers()
 
     return launch
 

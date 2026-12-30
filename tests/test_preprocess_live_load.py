@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from gpuwm.core import device_probe, preflight
+from gpuwm.ingest import bounded_cuda  # noqa: F401 - its class derives from the one replaced below
 from gpuwm.ingest import preprocess_backend as backend
 
 
@@ -38,6 +39,7 @@ def test_auto_keeps_cuda_for_measured_busy_card(
         monkeypatch, capsys, candidates, free, utilization, reason_fragment):
     measured = {"free_bytes": free * 2**30, "total_bytes": 32 * 2**30,
                 "utilization_gpu_percent": utilization}
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", lambda **_: measured)
     chosen = backend.resolve_preprocess_backend("auto")
     assert chosen is candidates[0]
@@ -62,6 +64,7 @@ def test_auto_keeps_cuda_for_measured_busy_card(
 @pytest.mark.parametrize("probe", [None], ids=['None'])
 def test_auto_keeps_idle_or_unmeasured_card_choice(
         monkeypatch, capsys, candidates, probe):
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", lambda **_: probe)
     chosen = backend.resolve_preprocess_backend("auto")
     assert chosen is candidates[0]
@@ -92,6 +95,7 @@ def test_auto_waits_when_a_certified_card_is_temporarily_unavailable(
         asked.update(kwargs)
         return next(readings)
 
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", probe)
     chosen = backend.resolve_preprocess_backend("auto")
     assert chosen is candidates[0], "contention must not change preparation arithmetic"
@@ -116,6 +120,7 @@ def test_auto_waits_when_a_certified_card_is_temporarily_unavailable(
 def test_explicit_backend_does_not_apply_auto_load_policy(monkeypatch, candidates):
     def unexpected(**_):
         pytest.fail("an explicit choice queried automatic load policy")
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", unexpected)
     assert backend.resolve_preprocess_backend("cuda") is candidates[0]
     assert backend.resolve_preprocess_backend("cpu") is candidates[1]
@@ -123,6 +128,7 @@ def test_explicit_backend_does_not_apply_auto_load_policy(monkeypatch, candidate
 
 def test_auto_rechecks_load_for_each_preparation(monkeypatch, candidates):
     values = iter([0, 99])
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", lambda **_: {
         "free_bytes": 30 * 2**30, "total_bytes": 32 * 2**30,
         "utilization_gpu_percent": next(values)})
@@ -161,6 +167,7 @@ def test_cuda_waits_for_memory_without_changing_arithmetic(monkeypatch, candidat
                       "utilization_gpu_percent": 99},
                      {"free_bytes": 30 * 2**30, "total_bytes": 32 * 2**30,
                       "utilization_gpu_percent": 99}])
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess", lambda **_: next(readings))
     sleeps = []
     monkeypatch.setattr(time, "sleep", lambda seconds: sleeps.append(seconds))

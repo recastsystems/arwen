@@ -9,8 +9,8 @@ def _rows():
     return json.loads(path.read_text(encoding="utf-8"))["schemes"]
 
 def vertical_level_bounds(mp_physics):
-    row=_rows()[str(int(mp_physics))]
-    return int(row["min_levels"]),max(map(int,row["level_tiers"]))
+    # No maximum: a column above the deepest tier runs from a workspace (gpuwm.core.column_lanes).
+    return int(_rows()[str(int(mp_physics))]["min_levels"]),None
 
 def selectors():
     """Execution selectors declared by the family table."""

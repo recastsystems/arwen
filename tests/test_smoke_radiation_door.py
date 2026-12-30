@@ -91,14 +91,41 @@ def test_go_door_reaches_resolved_config_and_namelist(tmp_path, monkeypatch, mod
     assert re.search(r"\bsimple_dir_fdb\s*=\s*0\b", namelist)
 
 
-def test_explicit_on_cannot_fall_back_to_chemistry_off(tmp_path, monkeypatch):
+def _go_with_radiating_smoke(tmp_path, monkeypatch, launch, *more):
+    """``gpuwm go --smoke --smoke-radiation on`` where the smoke does not fit the card whole."""
     from gpuwm import go_cli, smoke_execution
     from gpuwm.cli import main
     from gpuwm.core import preflight
     recipe = Path(__file__).resolve().parents[1] / "gpuwm/data/recipes/hrrr_v4_gsd41.toml"
     monkeypatch.setattr(preflight, "device_memory_probe_subprocess", lambda: None)
     monkeypatch.setattr(smoke_execution, "capacity_reason", lambda *a, **kw: "test resident envelope exceeds memory")
-    monkeypatch.setattr(go_cli, "_registered_launch", lambda *a, **kw: pytest.fail("silently launched"))
-    assert main(["go", str(recipe), "--smoke", "--smoke-radiation", "on",
+    monkeypatch.setattr(go_cli, "_registered_launch", launch)
+    return main(["go", str(recipe), "--smoke", "--smoke-radiation", "on", *more,
                  "--outdir", str(tmp_path / "run"),
-                 "--wps-namelist", str(tmp_path / "input.namelist.wps")]) != 0
+                 "--wps-namelist", str(tmp_path / "input.namelist.wps")])
+
+
+@requires_cupy
+def test_explicit_on_goes_into_tiles_with_its_smoke(tmp_path, monkeypatch, capsys):
+    """Refused before: the smoke was taken out of a run that a card holds in tiles."""
+    from gpuwm.experiment import load_experiment
+    launched = []
+
+    def launch(args, *, config, **kwargs):
+        launched.append(load_experiment(config))
+        return 0
+
+    assert _go_with_radiating_smoke(tmp_path, monkeypatch, launch) == 0
+    run = launched[0].root.run
+    assert (run.chem_sets, run.aer_ra_feedback, launched[0].tiles.mode) == ("smoke", 1, "auto")
+    assert "the run keeps its smoke, in tiles" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("no_tiles", ["they do not fit either", "--tiles off"])
+def test_explicit_on_cannot_fall_back_to_chemistry_off(tmp_path, monkeypatch, capsys, no_tiles):
+    from gpuwm import smoke_execution
+    if no_tiles != "--tiles off":
+        monkeypatch.setattr(smoke_execution, "_runs_in_tiles", lambda *a: False)
+    assert _go_with_radiating_smoke(tmp_path, monkeypatch, lambda *a, **kw: pytest.fail("silently launched"),
+                                    *(no_tiles.split() if no_tiles.startswith("--") else ())) != 0
+    assert "smoke-radiation-capacity" in capsys.readouterr().err

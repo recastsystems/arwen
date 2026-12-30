@@ -53,6 +53,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import threading
 from typing import Callable
 
@@ -117,6 +118,8 @@ _REASON_MARK = "rw_fetch: "
 #: line is the only live count there is.  It never contains
 #: ``_REASON_MARK``, so it cannot be read as a failure's reason.
 _PROGRESS_MARK = "rw_fetch-progress "
+#: The line of a download that finds its file held by another process.
+_WAITING_MARK = "rw_fetch-waiting "
 
 #: The environment variable that bounds how many chunk streams one
 #: ``rw_fetch`` keeps open at once (16 when unset).
@@ -303,7 +306,7 @@ def probe_fetch_bin(path: Path) -> tuple[bool, str]:
     try:
         with quiet_loader_errors():
             probe = subprocess.run(
-                [str(path), "--version"], capture_output=True, text=True,
+                [str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except OSError as error:
         return False, f"exists but failed to execute: {error}"
@@ -318,7 +321,7 @@ def probe_fetch_bin(path: Path) -> tuple[bool, str]:
     try:
         with quiet_loader_errors():
             abi = subprocess.run(
-                [str(path), "--abi"], capture_output=True, text=True,
+                [str(path), "--abi"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, f"executes but --abi failed: {error}"
@@ -357,8 +360,13 @@ def parse_progress(segment: str) -> tuple[int, int | None] | None:
     return received, total
 
 
-def _relay(segment: str, on_progress: ProgressCallback) -> None:
-    parsed = parse_progress(segment)
+def _relay(segment: str, on_progress: ProgressCallback | None) -> None:
+    if _WAITING_MARK in segment:
+        # Said whether or not the caller shows progress: a start that waits for another one's download without a word
+        # was taken for a dead one (29 Dec 2026).
+        print("note: " + segment.split(_WAITING_MARK, 1)[1].strip(), file=sys.stderr, flush=True)
+        return
+    parsed = None if on_progress is None else parse_progress(segment)
     if parsed is None:
         return
     try:
@@ -371,7 +379,7 @@ def _relay(segment: str, on_progress: ProgressCallback) -> None:
 def _idle_capable(binary, identity):
     try:
         result = subprocess.run([binary, "--help"], capture_output=True,
-                                text=True, timeout=5)
+                                text=True, encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.returncode == 0 and "GPUWM_FETCH_NO_IDLE_CONNECTIONS" in result.stdout
@@ -434,12 +442,21 @@ def _run_process(command: list[str], *, what: str,
 
     from gpuwm import fetch_pool
 
+    from gpuwm.parent_death import PARENT_ENV
+
+    from gpuwm import offline
+
+    if offline.on() and offline.asks("rw_fetch", command[1:]):
+        raise RwFetchError(what, offline.words("the file"), returncode=1)
+
     job = fetch_pool.current_job()
     fetch_pool.raise_if_stopped(job)
     try:
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            env=env)
+        # The download ends with this process however it ends (rw-fetch, bound.rs): left behind, it held the partial
+        # file and the next start waited for it.
+        process = offline.popen(
+            command, program="rw_fetch", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env={**(os.environ if env is None else env), PARENT_ENV: str(os.getpid())})
     except OSError as error:
         raise RuntimeError(
             f"rw_fetch failed to launch: {error}") from error
@@ -452,14 +469,13 @@ def _run_process(command: list[str], *, what: str,
             block = process.stderr.read1(65536)
             text = decoder.decode(block, final=not block)
             kept.append(text)
-            if on_progress is not None:
-                pending += text
-                *complete, pending = re.split(r"[\r\n]", pending)
-                for segment in complete:
-                    _relay(segment, on_progress)
+            pending += text
+            *complete, pending = re.split(r"[\r\n]", pending)
+            for segment in complete:
+                _relay(segment, on_progress)
             if not block:
                 break
-        if on_progress is not None and pending:
+        if pending:
             _relay(pending, on_progress)
 
     reader = threading.Thread(target=drain, name="rw_fetch-stderr",

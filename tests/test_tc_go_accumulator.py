@@ -124,22 +124,34 @@ def test_naive_model_clock_initializes_utc_track(config,request_file):
     assert capture.request['analysis_time']=='2022-09-27T00:00:00+00:00'
 
 
-def test_cyclone_setup_tiles_auto_is_accepted_and_on_refused(tmp_path, request_file):
-    # cyclone-setup --vram-gib authors [tiles] mode = "auto"; --cyclone-products refused it
-    # (TC phase 1: arwenrun.sh had to sed the mode to "off").  "auto" keeps the domain
-    # resident when it fits, so only "on" (streams every domain) refuses up front.
+def test_a_domain_in_tiles_or_over_cards_keeps_its_cyclone_products(tmp_path, request_file):
+    """The door refused [tiles] mode = "on", --tiles on and a split grid: the products read ground planes from the store now."""
+    from argparse import Namespace
+    from gpuwm.tc_accumulator import go_scope
     base = '[experiment]\nname="test"\nstart_time=2022-09-27T00:00:00\n[[domain]]\ngrid_id=1\n[[domain]]\ngrid_id=2\n'
-    auto, on = tmp_path/'auto.toml', tmp_path/'on.toml'
-    auto.write_text(base + '["tiles"]\n"mode" = "auto"\n"store" = "host"\n')
-    on.write_text(base + '["tiles"]\n"mode" = "on"\n')
-    assert load_request(request_file, auto)['grid_id'] == 2
-    with pytest.raises(GoRefusal, match="mode = 'on' streams every domain"):
-        load_request(request_file, on)
+    for number, table in enumerate(('', '[tiles]\nmode = "auto"\nstore = "host"\n', '[tiles]\nmode = "on"\n',
+                                    '[devices]\ncount = 2\ndomains = [2]\n')):
+        config = tmp_path/f'{number}.toml'
+        config.write_text(base + table)
+        assert load_request(request_file, config)['grid_id'] == 2
+        for tiles in (None, 'on'):
+            args = Namespace(cyclone_products=str(request_file), config=str(config), tiles=tiles, tiles_vram_gib=None,
+                             devices=None, dry_run=True)
+            assert go_scope(lambda args, **_: 'planned')(args) == 'planned'
 
 
-def test_auto_tiles_that_stream_the_observed_domain_refuse_at_first_sample(config, request_file):
-    from gpuwm.tc_accumulator import Capture
-    capture = Capture(load_request(request_file, config))
-    node = SimpleNamespace(cfg=SimpleNamespace(grid_id=2), state=SimpleNamespace(_streamed_domain=object()))
-    with pytest.raises(RuntimeError, match="streamed d02"):
-        capture.committed_step(node=node, model=None)
+def test_the_planes_come_from_the_store_of_a_streamed_domain_not_from_its_first_state():
+    import numpy as np
+    from gpuwm.core.ground_planes import RAIN, ground_of
+    whole = SimpleNamespace(physics=object())
+    assert ground_of(whole) is whole
+    asked = []
+    planes = {'fields/u10': np.ones((2, 3), np.float32), 'scratch/mp_rainnc': np.zeros((2, 3), np.float32), 'state/p': None}
+    split = SimpleNamespace(ranked=True, store_keys=planes.keys, download=asked.append, pending_downloads=lambda: ('one',),
+                            wait_downloads=asked.append, raw_store=planes)
+    streamed = SimpleNamespace(tiled_run=split, read_store=lambda: pytest.fail('a split domain sends every carrier here'))
+    state = SimpleNamespace(elapsed_seconds=60.0, physics=SimpleNamespace(surface_enabled=False), _streamed_domain=streamed)
+    ground = ground_of(state)
+    assert asked == [['fields/u10', 'scratch/mp_rainnc'], ('one',)]          # the named planes only, and they have landed
+    assert ground.elapsed_seconds == 60.0 and ground.physics.surface_enabled is False
+    assert 'u10' in ground.physics.fields and 'v10' not in ground.physics.fields and 'cu_rainc' in RAIN

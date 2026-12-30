@@ -109,10 +109,15 @@ def widened_height(ht):
     return cp.ascontiguousarray(cp.pad(ht, 2, mode="edge"))
 
 
+def _column_numbers(shape):
+    import cupy as cp
+    return cp.arange(shape[0] * shape[1], dtype=cp.int32).reshape(shape)
+
+
 def terrain_shadow(ht, xlat, xlong, sina, cosa, *, xtime_minutes: float,
                    gmt: float, radt_minutes: float, declin: float,
                    dx: float, dy: float, shadlen: float,
-                   parent_shadow=None):
+                   parent_shadow=None, columns=None):
     """``(shadowmask, ht_shad)`` for one radiation call (toposhad).
 
     ``xtime_minutes`` is WRF's XTIME at the call, ``radt_minutes`` its
@@ -120,7 +125,10 @@ def terrain_shadow(ht, xlat, xlong, sina, cosa, *, xtime_minutes: float,
     call's solar declination in radians.  ``parent_shadow`` is a nest's
     HT_SHAD as forced from its parent: only its two outer rows on each side
     are read (spec_bdyfield with spec_zone 2), and it switches on WRF's
-    nested branch of toposhad_init; ``None`` is a root domain.
+    nested branch of toposhad_init; ``None`` is a root domain.  ``columns``
+    is every column's number in the whole domain (int32, row times the
+    domain's width plus column); ``None`` says these arrays are the whole
+    domain.  The scan rounds sums of that number, so a window has to know it.
     """
     import cupy as cp
 
@@ -142,6 +150,7 @@ def terrain_shadow(ht, xlat, xlong, sina, cosa, *, xtime_minutes: float,
                           np.float32(gmt), np.float32(radt_minutes),
                           np.float32(declin), np.float32(dx), np.float32(dy),
                           np.float32(shadlen), np.int32(nx), np.int32(ny),
+                          _column_numbers(shape) if columns is None else columns,
                           mask, ht_shad))
     return mask, ht_shad
 
@@ -188,8 +197,12 @@ class SurfaceShortwaveSave:
 
 def adjust_surface_shortwave(swdown, gsw, *, xlat, coszen, shadowmask,
                              diffuse_frac, hrang, slope, slp_azi,
-                             declin: float) -> SurfaceShortwaveSave:
-    """Scale SWDOWN and GSW in place for slope and shadow (TOPO_RAD_ADJ)."""
+                             declin) -> SurfaceShortwaveSave:
+    """Scale SWDOWN and GSW in place for slope and shadow (TOPO_RAD_ADJ).
+
+    ``declin`` is a number, or a float32 device array whose first word is it: the kernel reads that word itself.
+    Read back to the host instead, it made every window of a domain in tiles wait for the card in every step.
+    """
     import cupy as cp
 
     shape = tuple(swdown.shape)
@@ -204,6 +217,10 @@ def adjust_surface_shortwave(swdown, gsw, *, xlat, coszen, shadowmask,
     mask = cp.ascontiguousarray(cp.asarray(shadowmask, dtype=cp.int32))
     if mask.shape != shape:
         raise ValueError("shadowmask shape differs from SWDOWN")
+    declination = (cp.ascontiguousarray(declin) if isinstance(declin, cp.ndarray)
+                   else cp.asarray([declin], dtype=cp.float32))
+    if declination.dtype != cp.float32 or not declination.size:
+        raise ValueError("the solar declination must be a float32 device array")
     _kernel("topo_rad_adjust")(
         *_grid(n), (_f32(cp, xlat, shape, "xlat"),
                     _f32(cp, coszen, shape, "coszen"), mask,
@@ -211,7 +228,7 @@ def adjust_surface_shortwave(swdown, gsw, *, xlat, coszen, shadowmask,
                     _f32(cp, hrang, shape, "hrang"),
                     _f32(cp, slope, shape, "slope"),
                     _f32(cp, slp_azi, shape, "slp_azi"),
-                    np.float32(declin), np.int32(n),
+                    declination, np.int32(n),
                     swdown, gsw, swnorm, gswsave))
     return SurfaceShortwaveSave(swnorm=swnorm, gswsave=gswsave)
 
@@ -323,6 +340,8 @@ class TopoShortwave:
         # a buffer serves many tiles, so nothing is derived from them here.
         self.latitude_deg = _f32(cp, latitude, self.shape, "latitude")
         self.longitude_deg = _f32(cp, longitude, self.shape, "longitude")
+        # Gathered like them: a window's own window of the domain's numbers.
+        self.column_indices = _column_numbers(self.shape) if self.shading else None
         slope, slp_azi = slope_geometry(
             state.ht, state.msft, state.msft, state.sina, state.cosa,
             dx=self.dx, dy=self.dy,
@@ -448,7 +467,8 @@ class TopoShortwave:
                 xtime_minutes=float(shadow_xtime), gmt=float(gmt),
                 radt_minutes=float(radt), declin=float(declin),
                 dx=self.dx, dy=self.dy, shadlen=self.shadlen,
-                parent_shadow=f["ht_shad"] if self.nested else None)
+                parent_shadow=f["ht_shad"] if self.nested else None,
+                columns=self.column_indices)
             f["shadowmask"][...] = mask
             f["ht_shad"][...] = shad
 
@@ -468,7 +488,7 @@ class TopoShortwave:
             f["swdown"], gsw, xlat=self.xlat, coszen=f["topo_coszen"],
             shadowmask=mask, diffuse_frac=f["diffuse_frac"],
             hrang=f["hrang"], slope=f["slope"], slp_azi=f["slp_azi"],
-            declin=float(cp.asnumpy(f["topo_declin"].reshape(-1)[:1])[0]))
+            declin=f["topo_declin"])
         save.gsw = gsw
         return save
 

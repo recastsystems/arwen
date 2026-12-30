@@ -14,7 +14,7 @@ from conftest import requires_gpu
 pytestmark = [pytest.mark.gpu, requires_gpu]
 
 
-def _setup(case, mp, relax, damping):
+def _setup(case, mp, relax, damping, orders=(3, 3)):
     import cupy as cp
     from gpuwm.core import physics
     from gpuwm.core.state import DomainState
@@ -32,7 +32,7 @@ def _setup(case, mp, relax, damping):
                   emdiv=0.01, smdiv=0.1, epssm=0.1, damp_opt=3, w_damping=damping,
                   relax_w=relax, relax_zone=6, spec_bdy_width=7, time_step_sound=4,
                   dt=15.0 if mp == 8 else 1.2, h_sca_adv_order=5, h_mom_adv_order=5,
-                  v_sca_adv_order=3, v_mom_adv_order=3)
+                  v_sca_adv_order=orders[0], v_mom_adv_order=orders[1])
     s = DomainState(cfg)
     for name in ("u v w php phb pb p alt mup mub2d ht thb msft msfu msfv "
                  "cf1 cf2 cf3").split():
@@ -143,8 +143,12 @@ def _stage(s, cfg, phys, mode, stage, nsub, dtau):
     ("real_initial", 8, False, 0),
     ("real_evolved", 18, True, 1),
 ])
-@pytest.mark.parametrize("mode", ["safe", "wide"])
-def test_mapped_rk_stage_matches_plain(monkeypatch, case, mp, relax, damping, mode):
+@pytest.mark.parametrize("mode, orders", [
+    ("safe", (3, 3)), ("wide", (3, 3)),
+    # A downscaled child on the HRRR-like suite under a parent with moist theta; one order alone, to tell them apart.
+    ("wide", (5, 5)), ("wide", (5, 3)), ("wide", (3, 5)),
+])
+def test_mapped_rk_stage_matches_plain(monkeypatch, case, mp, relax, damping, mode, orders):
     import cupy as cp
     from gpuwm import numerics
     from gpuwm.core import dycore, rk_stage_fused
@@ -161,7 +165,7 @@ def test_mapped_rk_stage_matches_plain(monkeypatch, case, mp, relax, damping, mo
     results = {}
     for form in ("off", mode):
         monkeypatch.setenv("GPUWM_RK_STAGE_FUSED", form)
-        s, cfg, phys = _setup(case, mp, relax, damping)
+        s, cfg, phys = _setup(case, mp, relax, damping, orders)
         assert dycore._can_join_dry_increments(s, cfg, phys)
         assert dycore._can_defer_momentum(s, cfg)
         for stage, (nsub, dtau) in enumerate(dycore._rk_acoustic_stages(cfg)):
@@ -176,11 +180,11 @@ def test_mapped_rk_stage_matches_plain(monkeypatch, case, mp, relax, damping, mo
                         assert words.shape == before.shape
                         if not np.array_equal(words, before):
                             bad = tuple(np.argwhere(words != before)[0])
-                            pytest.fail(f"{case} mp={mp} {mode} {key} {bad}: "
+                            pytest.fail(f"{case} mp={mp} {mode} {orders} {key} {bad}: "
                                         f"{before[bad]:08x} -> {words[bad]:08x}, "
                                         f"{np.count_nonzero(words != before)} differing words")
     digest = hashlib.sha256(b"".join(a.tobytes() for a in results.values())).hexdigest()
-    print(case, mp, mode, len(results), sum(a.size for a in results.values()), digest)
+    print(case, mp, mode, orders, len(results), sum(a.size for a in results.values()), digest)
 
 
 def test_vertical_damping_changes_the_tendency(monkeypatch):
@@ -227,3 +231,17 @@ def test_vertical_damping_changes_the_tendency(monkeypatch):
             assert np.isfinite(words.view(np.float32)).all(), name
             np.testing.assert_array_equal(observed[name], words, err_msg=name)
         print("CFL=2", form, sum(a.size for a in observed.values()), "equal words")
+
+
+def test_the_safe_stage_keeps_order_3(monkeypatch):
+    """It launches the mapped transport, whose kernels hold order 3 alone."""
+    from gpuwm import numerics
+    from gpuwm.core import dycore, rk_stage_fused
+    if dycore.WRF_EXACT:
+        pytest.skip("WRF-exact excludes the mapped fast stage")
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    for key, val in {"GPUWM_FAST_DEFAULTS": "1", "GPUWM_NUMERICS": "fast", "ARWEN_PLUS": "1",
+                     "GPUWM_RK_STAGE_FUSED": "safe"}.items():
+        monkeypatch.setenv(key, val)
+    s, cfg, phys = _setup("real_initial", 8, False, 0, (5, 5))
+    assert rk_stage_fused.prepare(s, cfg, phys) is None

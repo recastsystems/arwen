@@ -32,10 +32,28 @@ def frozen_fraction(total,snow,graupel):
     return cp.where(total>0,frozen/cp.maximum(cp.maximum(total,frozen),np.float32(1.e-30)),np.float32(0))
 
 
+def kept_columns(state,cfg,radius=2):
+    """The columns of a tile that this visit keeps, with ``radius`` more on every side; None for a whole domain.
+
+    A tile computes a halo of 16 columns that the step's transport needs and the visit then drops. The scheme is
+    the last part of the step: what comes after it in the visit reads at most two columns sideways (the gust box;
+    lightning and hail one). A column takes nothing from its neighbours, so the kept ones get the same words.
+    """
+    if not getattr(state,"_tile_buffer",False): return None
+    from gpuwm.core.nssl2_window import owned_ring
+    from gpuwm.core.streaming import _WindowedIntervals
+    # The ownership of this visit, never that of the tile that used the buffer before.
+    intervals=getattr(getattr(state,"lateral_boundaries",None),"intervals",None)
+    if not isinstance(intervals,_WindowedIntervals) or intervals._seam!="zeros": return None
+    spec=intervals._spec
+    if spec.periodic_x or spec.periodic_y or (spec.cnx,spec.cny)!=(cfg.nx,cfg.ny): return None
+    return owned_ring(spec,cfg.nz,radius)
+
+
 def apply(state,cfg,dt,*,refl_10cm_due=False):
     import cupy as cp
     from gpuwm.core import constants as c
-    from gpuwm.core.fast_sbm_cuda import launch
+    from gpuwm.core.fast_sbm_cuda import by_cells,launch
     from gpuwm.core.microphysics import (save_pre_mp_theta,moist_physics_finish,
                                         MicrophysicsDiagnostics)
     if getattr(state,"fast_sbm_bins",None) is None:
@@ -85,8 +103,11 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
         previous=getattr(getattr(driver,"microphysics",None),name,None)
         if name.endswith("ncv") or previous is None: source[name].fill(0)
         else: source[name][:]=previous
-    packed={}
-    for name in STATE_FIELDS:
+    source["chem"]=state.fast_sbm_bins
+    # The state's own arrays, wherever they are whole ones: no copy of the 142 distributions goes in or out.
+    placed=by_cells()
+    packed={name:a if a.flags.c_contiguous else cp.ascontiguousarray(a) for name,a in source.items()} if placed else {}
+    for name in () if placed else STATE_FIELDS:
         if name=="chem":
             raw=state.scratch((143,ny+2,nz+1,nx+2),"fsbm_frame_chem")
             raw.fill(0)
@@ -105,22 +126,32 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
     # Global mass cells use WRF indices 1..nx and 1..ny. The specified
     # ring is excluded here, so its spectral carriers never enter CGS.
     width=max(int(cfg.spec_zone),0) if cfg.specified or cfg.nested else 0
-    dims=(1,nx+1,1,ny+1,1,nz+1,0,nx+1,0,ny+1,1,nz+1,
-          width+1,nx-width,width+1,ny-width,1,nz)
+    first_x,last_x,first_y,last_y=width+1,nx-width,width+1,ny-width
+    kept=kept_columns(state,cfg) if placed else None
+    if kept is not None:
+        first_x,last_x=max(first_x,kept.x+1),min(last_x,kept.x+kept.width)
+        first_y,last_y=max(first_y,kept.y+1),min(last_y,kept.y+kept.height)
+    memory=(1,nx,1,ny,1,nz) if placed else (0,nx+1,0,ny+1,1,nz+1)
+    dims=(1,nx+1,1,ny+1,1,nz+1,*memory,first_x,last_x,first_y,last_y,1,nz)
     prior=getattr(state,"fast_sbm_itimestep",None)
     if prior is None: prior=1 if domain_elapsed(state)>0 else 0
     step=int(prior)+1
     save_pre_mp_theta(state)
-    launch(step,dt,cfg.dx,cfg.dy,dims,packed,state.scratch)
+    launch(step,dt,cfg.dx,cfg.dy,dims,packed,state.scratch,grid_id=getattr(cfg,"grid_id",None),masses=False,columns=(nx-2*width)*(ny-2*width))
     state.fast_sbm_itimestep=step
-    state.fast_sbm_bins[:]=packed["chem"][1:nx+1,:nz,1:ny+1,1:].transpose(3,1,2,0)
-    for name in ("qv","qc","qr","qi","qs","qg","th_old","qv_old"):
-        source[name][:]=packed[name][1:nx+1,:nz,1:ny+1].transpose(1,2,0)
-    th[:]=packed["th"][1:nx+1,:nz,1:ny+1].transpose(1,2,0)
-    for name in NUMBER_MAP:
-        source[name][:]=packed[name][1:nx+1,:nz,1:ny+1].transpose(1,2,0)
-    for name in SURFACE_FIELDS[1:]:
-        source[name][:]=packed[name][1:nx+1,1:ny+1].T
+    written=("qv","qc","qr","qi","qs","qg","th_old","qv_old","th",*NUMBER_MAP)
+    if placed:
+        for name in ("chem",*written,*SURFACE_FIELDS[1:]):
+            if packed[name] is not source[name]: source[name][...]=packed[name]
+    else:
+        state.fast_sbm_bins[:]=packed["chem"][1:nx+1,:nz,1:ny+1,1:].transpose(3,1,2,0)
+        for name in written:
+            source[name][:]=packed[name][1:nx+1,:nz,1:ny+1].transpose(1,2,0)
+        for name in SURFACE_FIELDS[1:]:
+            source[name][:]=packed[name][1:nx+1,1:ny+1].T
+    if refl_10cm_due:
+        from gpuwm.core.fast_sbm_radar import stash as stash_radar
+        stash_radar(state,cfg,th,pii,rho)
     moist_physics_finish(state,cfg,th,dt)
     if refl_10cm_due:
         from gpuwm.core.moment_refl import stash

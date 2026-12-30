@@ -677,7 +677,9 @@ def test_recorded_process_jobs_leave_warm_threads_free(monkeypatch, plan_dir, tr
                 [(("A", ()), {}), (("B", ()), {})])
     here = _StubCompiler()
     _fresh(monkeypatch, here)
-    monkeypatch.setenv(kernel_plan.WORKERS_ENVIRONMENT, "2")
+    # Two compiles are held at once below, so two must fit: on a host with one processor the plan opens one, the second
+    # job came after the clean-up had answered the first, and close() waited for it for ever.
+    monkeypatch.setattr(kernel_plan, "_workers", lambda: 2)
     monkeypatch.setattr(kernel_plan, "_process_compiler_identity", lambda arch: {"worker": 1})
     jobs = []
 
@@ -896,6 +898,28 @@ def test_an_idle_compile_worker_does_not_hold_the_exit():
             time.sleep(0.01)
         assert not process.is_alive()
     pool.shutdown(wait=True, cancel_futures=True)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no SIGTERM to outlive")
+def test_a_worker_that_catches_sigterm_does_not_hold_the_exit(tmp_path):
+    """Breakage (2026-12-28): NVRTC catches SIGTERM while it compiles; a refused run waited 23 min on such a worker."""
+    import multiprocessing
+    pool = concurrent.futures.ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"))
+    processes, results = pool._processes, pool._result_queue
+    pool.submit(exec, "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                      f"open({str(tmp_path / 'up')!r}, 'w').close(); time.sleep(600)")
+    manager = pool._executor_manager_thread
+    deadline = time.monotonic() + 60
+    while not (tmp_path / "up").exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    started = list(processes.values())
+    try:
+        kernel_plan._drop_at_exit(pool, processes, results)
+        manager.join(20)
+        assert not manager.is_alive()
+    finally:
+        for process in started:
+            process.kill()
 
 
 #: Run in a spawn compile worker by the builtin ``exec``: write a result header that promises 1 MiB, send

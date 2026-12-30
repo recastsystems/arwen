@@ -182,3 +182,12 @@ def test_handover_twins_pass_on_real_columns():
     rep = handover.gates(load_pool(os.environ["GPUWM_GFS_V17_POOL"]))
     assert rep["worst_dev"] <= 1e-6, rep
     assert rep["dot_state_in"] <= 1e-12 and rep["dot_state_out"] <= 1e-12, rep
+
+
+def test_every_forward_pin_names_todays_source():
+    """THE BREAKAGE THIS PREVENTS: a helper added to gpuwm/core/tempo_profile.py moved a pin no test read without a
+    card, and the whole gfs_v17 adjoint then refused to run on its TEMPO slot.  A pin on gpuwm's own source moves only
+    with the twin's gates passed again."""
+    moved = [f"{slot}: {item}" for slot, rows in P.load().items() for item, want in rows.items()
+             if not item.startswith("hexfile:") and P.digest(item) != want]
+    assert not moved, moved

@@ -584,7 +584,7 @@ def estimate_device_bytes(nx: int, ny: int, nz: int, physics: RunConfig, *,
     """
     from types import SimpleNamespace
     from gpuwm.core.preflight import estimate_domain
-    cfg = replace(physics, nx=nx, ny=ny, nz=nz)
+    cfg = replace(physics, nx=nx, ny=ny, nz=nz, whole_nest=None)
     estimate = estimate_domain(SimpleNamespace(run=cfg, grid_id=cfg.grid_id, parent_id=0),
                                p_top=p_top, n_lbc_intervals=n_lbc_intervals)
     return int(estimate.resident_bytes + estimate.transient_bytes)

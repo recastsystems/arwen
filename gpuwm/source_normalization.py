@@ -651,7 +651,7 @@ def _run(spec: NormalizationSpec, command: list[str]) -> None:
     # No stage timeout: the native stage's own time scales with the domain,
     # and a large domain past the document's figure is slow, not broken.
     done = subprocess.run(command, check=False, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, text=True)
+                          stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     if done.returncode:
         raise RuntimeError(
             f"native normalization failed ({done.returncode}): "
@@ -820,7 +820,7 @@ def _check_cache(spec: NormalizationSpec, directory: Path, request: dict) -> dic
     text = "".join(_path_token(directory / "fields" / row["name"]) + "\n"
                    for row in rows)
     listing = directory / "inputs.txt"
-    if listing.is_symlink() or listing.read_text() != text:
+    if listing.is_symlink() or listing.read_text(encoding="utf-8") != text:
         raise ValueError("normalized input-list was changed")
     return provenance
 
@@ -1121,7 +1121,7 @@ def normalize_namespace(spec: NormalizationSpec, args) -> dict[str, object]:
     # Materialize a compact list, but never modify the fetch's raw input-list.
     text = "".join(_path_token(path) + "\n" for path in normalized)
     input_list = directory / "inputs.txt"
-    if input_list.is_symlink() or input_list.read_text() != text:
+    if input_list.is_symlink() or input_list.read_text(encoding="utf-8") != text:
         raise ValueError("normalized input-list was changed")
     args.mapped_inputs = normalized
     args.input_list = input_list

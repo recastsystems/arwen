@@ -90,7 +90,7 @@ def test_the_projected_built_in_case_has_map_factors_that_are_not_one():
     for m in (msft, msfu, msfv):
         assert 1.0 < float(m.min()) and float(m.max()) < 1.06 and float(m.max() - m.min()) > 0.02
     assert all(np.all(m == 1.0) for m in map_factors(8, 8, 0.0))
-    assert all(c.map_factor == 0.0 for n, c in CASES.items() if n != "storm32-msf")
+    assert all(c.map_factor == 0.0 for n, c in CASES.items() if n not in ("storm32-msf", "storm32-relax480"))
 
 
 def test_the_aggregate_radiation_spelling_of_a_real_case_is_the_supported_suite():

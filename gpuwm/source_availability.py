@@ -15,6 +15,7 @@ import json
 import math
 from pathlib import Path
 import sys
+from gpuwm.config_authority import read_config_tables
 
 
 @dataclass(frozen=True)
@@ -52,8 +53,12 @@ class ArchiveWindow:
     #: the bounds document above cannot be read.  None: the source's
     #: cycle grid delay holds for this transport too.
     publication_lag_hours: float | None = None
+    #: The last cycle of a model that no longer runs; empty while it runs.
+    last_cycle: str = ""
 
     def __post_init__(self) -> None:
+        if self.last_cycle:
+            parse_cycle(self.last_cycle)
         if self.start or self.retention_hours is None:
             parse_cycle(self.start)
         if self.early_start:
@@ -82,6 +87,20 @@ def parse_cycle(value: str) -> datetime:
             raise ValueError("Enter UTC rather than a local timezone offset.")
         result = result.replace(tzinfo=None)
     return result
+
+
+def typed_cycle(text: str) -> str:
+    """A typed cycle as ``YYYY-MM-DDTHH``.
+
+    ``2026-12-20T00Z``, ``T00:00`` and ``T00:00:00Z`` name the same hour and
+    were refused, although gpuwm itself prints the first.  Any other text
+    (``latest``, minutes, a local offset) comes back as it is, for the
+    command to refuse in its own words.
+    """
+    try:
+        return parse_cycle(text).strftime("%Y-%m-%dT%H")
+    except ValueError:
+        return text
 
 
 _BOUNDS: dict[str, tuple[float, datetime | None]] = {}
@@ -163,8 +182,7 @@ def _context(source: str | None, hours: float | None,
     if hours is not None:
         hours = span(hours, "Duration")
     if config is not None:
-        import tomllib
-        document = tomllib.loads(config.read_text(encoding="utf-8"))
+        document = read_config_tables(config)
         fetch = document.get("fetch", {})
         source = source or fetch.get("source") or document.get("case_data", {}).get("source")
         if hours is None:
@@ -192,8 +210,7 @@ def _config_cadence(config: Path | None) -> int | None:
 
     if config is None:
         return None
-    import tomllib
-    return tomllib.loads(config.read_text(encoding="utf-8")).get("fetch", {}).get("cadence")
+    return read_config_tables(config).get("fetch", {}).get("cadence")
 
 
 def _as_posted(source: str) -> bool:

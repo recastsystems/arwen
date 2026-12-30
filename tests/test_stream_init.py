@@ -142,13 +142,14 @@ def test_the_larger_of_the_two_terms_wins_in_both_directions():
     assert wide["priced_resident_bytes"] == wide["measured_priced_bytes"]
 
 
-@pytest.mark.parametrize("size, expected", [(None, "store"), (128, "resident")])
-def test_full_conus_recipe_prices_its_own_resident_inventory(size, expected):
+@pytest.mark.parametrize("size, fits", [(None, False), (128, True)])
+def test_full_conus_recipe_prices_its_own_resident_inventory(size, fits):
     """Box D's 2026-10-21 OOM: the lighter measured route said 69.05 GiB fits.
 
     Use the packaged recipe with smoke off, as in the failing forecast, and
-    the same free/total card readings. A small crop keeps the resident road.
-    Both pricing and road selection run entirely on the CPU.
+    the same free/total card readings. A small crop would fit whole; both
+    fill the store slab by slab, so nothing of the whole domain stays on
+    the card beside the windows. Both pricing and road selection run entirely on the CPU.
     """
     from dataclasses import replace
 
@@ -171,8 +172,8 @@ def test_full_conus_recipe_prices_its_own_resident_inventory(size, expected):
     road, receipt = runner._choose_stream_init_road(
         "auto", decision=decision, reader=reader, cfg=cfg,
         resident_estimate=estimate, device_memory=(free, total))
-    assert road == expected
-    assert receipt["fits"] is (expected == "resident")
+    assert road == "store"
+    assert receipt["fits"] is fits
     terms = {label: estimate.domains[0].category_bytes(category)
              for label, category in (("model state", "state"),
                                      ("physics", "physics"),
@@ -444,27 +445,28 @@ def test_auto_refuses_the_resident_road_when_the_tiles_will_not_also_fit():
     assert "radiation" in receipt["why"]
 
 
-def test_the_parity_venue_keeps_the_resident_road_on_the_card_it_fits():
-    """384 x 384 on a 16 GiB card must not be pushed onto the store.
+def test_the_parity_venue_fits_whole_and_fills_its_store_by_slabs():
+    """384 x 384 on a 16 GiB card has room for all three terms, and says so.
 
-    The streamed term is a real cost and adding it moves the crossover, but a
-    domain with genuine room for all three terms is still the resident road's
-    -- it is the faster one and the one every pre-existing receipt was written
-    by.  A fix that swept the parity venue onto the store would be a
-    regression dressed as a repair.
+    A domain with a host store is built slab by slab all the same (3.1.4):
+    the resident road left the whole domain on the card beside the windows,
+    8.5 GB of a 3 km run. ``--stream-init resident`` still takes that road.
     """
     cfg = _real_cfg(384)
     decision = _pinned_decision(cfg)
     road, receipt = runner._choose_stream_init_road(
         "auto", decision=decision, reader=_manifest(1 * GIB), cfg=cfg,
         device_memory=(15 * GIB, 16 * GIB))
-    assert road == "resident"
+    assert road == "store"
     assert receipt["fits"] is True
     assert receipt["streamed_peak_bytes"] > 0
+    assert runner._choose_stream_init_road(
+        "resident", decision=decision, reader=_manifest(1 * GIB), cfg=cfg,
+        device_memory=(15 * GIB, 16 * GIB))[0] == "resident"
 
 
-def test_the_same_domain_flips_road_on_the_smaller_card():
-    """One domain, two cards, two roads -- the instrument in both directions.
+def test_the_same_domain_stops_fitting_on_the_smaller_card():
+    """One domain, two cards, two answers -- the instrument in both directions.
 
     The old rule priced the resident state against a FRACTION of free VRAM, so
     it answered the same way on both cards up to a scale factor and could not
@@ -473,13 +475,14 @@ def test_the_same_domain_flips_road_on_the_smaller_card():
     """
     cfg = _real_cfg(384)
     decision = _pinned_decision(cfg)
-    big, _ = runner._choose_stream_init_road(
+    big_road, big = runner._choose_stream_init_road(
         "auto", decision=decision, reader=_manifest(1 * GIB), cfg=cfg,
         device_memory=(15 * GIB, 16 * GIB))
-    small, _ = runner._choose_stream_init_road(
+    small_road, small = runner._choose_stream_init_road(
         "auto", decision=decision, reader=_manifest(1 * GIB), cfg=cfg,
         device_memory=(CARD10_FREE_BYTES, CARD10_TOTAL_BYTES))
-    assert (big, small) == ("resident", "store")
+    assert (big["fits"], small["fits"]) == (True, False)
+    assert (big_road, small_road) == ("store", "store")
 
 
 def test_a_fitting_domain_still_takes_the_resident_road():

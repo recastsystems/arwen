@@ -106,9 +106,11 @@ spawn, original = forbid("process spawn"), subprocess.Popen.__init__
 def popen(self, args, *rest, **kwargs):
     # CPython's ctypes.util.find_library reads the Linux linker cache with
     # `ldconfig -p` while GPU libraries are imported.  That is a library
-    # lookup, not a download, a device call or work for the request.
+    # lookup, not a download, a device call or work for the request.  `git`
+    # is the receipt's question for the commit, asked beside the start
+    # (gpuwm.provenance).
     argv = list(args) if isinstance(args, (list, tuple)) else [args]
-    if argv and str(argv[0]).rsplit("/", 1)[-1] == "ldconfig":
+    if argv and str(argv[0]).rsplit("/", 1)[-1] in ("ldconfig", "git"):
         return original(self, args, *rest, **kwargs)
     return spawn(self, args, *rest, **kwargs)
 subprocess.Popen.__init__ = popen

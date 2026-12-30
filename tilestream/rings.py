@@ -128,6 +128,7 @@ through: 3276^2 at tile 512 leaves 13 ragged tiles and costs 24.46%, against
 
 from __future__ import annotations
 
+import math
 from collections import namedtuple
 from dataclasses import dataclass, field as _dc_field
 from typing import Any, Iterable, Mapping, Sequence
@@ -367,53 +368,8 @@ class RingPlan:
         return out
 
 
-def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
-                    margin_mode: str = "exact",
-                    prefetch_depth: int = 0) -> RingPlan:
-    """Work out the ring for a plan: what to save, what to patch, what to order.
-
-    ``specs`` is a :func:`tilestream.spec.plan_tiles` list; tiles are
-    processed in exactly that order and the answer depends on the order, so
-    the two must not be permuted independently.
-
-    A driver which issues the next ``prefetch_depth`` gathers before
-    each scatter can fence those reads directly via ``war_deps``. Their
-    inputs are still at time t, so no save or patch is needed for those
-    pairs. This requires the overlap schedule and its gather events.
-    Other callers use the self-contained ring (depth zero).
-
-    ``margin_mode`` is ``"exact"`` for a forecast.  The other two are broken
-    on purpose, and what they do to the ANSWER is not what one would guess:
-
-    ``"exact"``
-        Every margin comes from the intersections of the plan's own gather
-        and scatter rectangles.  Provably sufficient, and SMALLER than the
-        naive frame (44,862 saved cells against 67,200 on a 192^2 3x3 plan),
-        because a band only a preceding tile reads is not saved at all.
-
-    ``"halo"``
-        A band exactly ``spec.halo`` wide on all four sides -- the plausible
-        mistake.  It genuinely violates the invariant: MEASURED 192 cells on
-        a 192^2 3x3 plan, 9,280 on a ragged 200x192 one, which
-        :func:`assert_ring_covers_reads` reports and refuses.  And yet it is
-        BIT-EXACT against a monolithic run at halo 14, 15 and 16 alike.  The
-        cells it misses are the staggered closing face and the deep reach of
-        a ragged tile, both of which sit at the OUTER edge of the reading
-        tile's window, outside the influence cone that decides that tile's
-        interior.  So this mode is the demonstration that the hash gate
-        CANNOT see this class of error and the geometric invariant is not
-        redundant with it.  Do not conclude that the naive ring is fine: it
-        is unsound at any halo, and its soundness margin is invisible.
-
-    ``"x_only"``
-        Margins in x only, i.e. the mistake of thinking about the x seam and
-        forgetting the y one.  This one does change the answer, in any plan
-        with a y seam, which is what makes it the negative control the gate
-        runs.
-    """
-    if margin_mode not in ("exact", "halo", "x_only"):
-        raise ValueError(f"margin_mode must be 'exact', 'halo' or 'x_only', "
-                         f"got {margin_mode!r}")
+def _saved_bands(specs, kinds, margin_mode, prefetch_depth):
+    """What :func:`build_ring_plan` saves, before anybody patches it."""
     specs = list(specs)
     if not specs:
         raise RingError("empty plan")
@@ -482,6 +438,63 @@ def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
                         tile_x0=w_tile.x0 + (rect.x0 - w_full.x0),
                         plane_offset=plane_cells[kind]))
                     plane_cells[kind] += bands[-1].cells
+    return specs, kinds, reads, bands, plane_cells, needed, war
+
+
+def saved_cells(specs: Sequence, prefetch_depth: int = 0) -> dict[str, int]:
+    """:attr:`RingPlan.plane_cells` of the exact ring alone: a planner sizes hundreds of rings and runs one."""
+    return _saved_bands(specs, GEOMETRY_KINDS, "exact", prefetch_depth)[4]
+
+
+def build_ring_plan(specs: Sequence, kinds: Iterable[str] = GEOMETRY_KINDS, *,
+                    margin_mode: str = "exact",
+                    prefetch_depth: int = 0) -> RingPlan:
+    """Work out the ring for a plan: what to save, what to patch, what to order.
+
+    ``specs`` is a :func:`tilestream.spec.plan_tiles` list; tiles are
+    processed in exactly that order and the answer depends on the order, so
+    the two must not be permuted independently.
+
+    A driver which issues the next ``prefetch_depth`` gathers before
+    each scatter can fence those reads directly via ``war_deps``. Their
+    inputs are still at time t, so no save or patch is needed for those
+    pairs. This requires the overlap schedule and its gather events.
+    Other callers use the self-contained ring (depth zero).
+
+    ``margin_mode`` is ``"exact"`` for a forecast.  The other two are broken
+    on purpose, and what they do to the ANSWER is not what one would guess:
+
+    ``"exact"``
+        Every margin comes from the intersections of the plan's own gather
+        and scatter rectangles.  Provably sufficient, and SMALLER than the
+        naive frame (44,862 saved cells against 67,200 on a 192^2 3x3 plan),
+        because a band only a preceding tile reads is not saved at all.
+
+    ``"halo"``
+        A band exactly ``spec.halo`` wide on all four sides -- the plausible
+        mistake.  It genuinely violates the invariant: MEASURED 192 cells on
+        a 192^2 3x3 plan, 9,280 on a ragged 200x192 one, which
+        :func:`assert_ring_covers_reads` reports and refuses.  And yet it is
+        BIT-EXACT against a monolithic run at halo 14, 15 and 16 alike.  The
+        cells it misses are the staggered closing face and the deep reach of
+        a ragged tile, both of which sit at the OUTER edge of the reading
+        tile's window, outside the influence cone that decides that tile's
+        interior.  So this mode is the demonstration that the hash gate
+        CANNOT see this class of error and the geometric invariant is not
+        redundant with it.  Do not conclude that the naive ring is fine: it
+        is unsound at any halo, and its soundness margin is invisible.
+
+    ``"x_only"``
+        Margins in x only, i.e. the mistake of thinking about the x seam and
+        forgetting the y one.  This one does change the answer, in any plan
+        with a y seam, which is what makes it the negative control the gate
+        runs.
+    """
+    if margin_mode not in ("exact", "halo", "x_only"):
+        raise ValueError(f"margin_mode must be 'exact', 'halo' or 'x_only', "
+                         f"got {margin_mode!r}")
+    specs, kinds, reads, bands, plane_cells, needed, war = _saved_bands(specs, kinds, margin_mode, prefetch_depth)
+    ntiles = len(specs)
 
     by_kind: dict[str, list[Band]] = {k: [] for k in kinds}
     for band in bands:
@@ -557,6 +570,15 @@ def assert_ring_covers_reads(plan: RingPlan) -> None:
                     "silent and plausible-looking.")
 
 
+def _layers(shape) -> int:
+    """The horizontal planes of a field, over every leading axis.
+
+    The first axis alone kept 10 of the 490 planes of the aerosol (kinds, levels, y, x): the next tile then read the
+    rest of its halo from the step the tile before it had already written.
+    """
+    return math.prod(int(n) for n in shape[:-2])
+
+
 def field_geometry(home: Mapping[str, Any], *, nz: int | None = None
                    ) -> list[tuple[str, str, int, int]]:
     """``[(name, geometry kind, leading depth, itemsize)]`` for an inventory.
@@ -571,7 +593,7 @@ def field_geometry(home: Mapping[str, Any], *, nz: int | None = None
     for name, arr in home.items():
         kind = geometry_kind(_gather.classify(arr.shape, dnz, dny, dnx,
                                               layers_ok=layers_ok))
-        depth = int(arr.shape[0]) if arr.ndim >= 3 else 1
+        depth = _layers(arr.shape)
         out.append((name, kind, depth, int(arr.dtype.itemsize)))
     return out
 
@@ -603,7 +625,7 @@ def arena_bytes_for_manifest(plan: RingPlan, manifest, nz: int, ny: int,
         shape = spec.shape(nz, ny, nx)
         kind = geometry_kind(_gather.classify(shape, nz, ny, nx,
                                               layers_ok=True))
-        depth = int(shape[0]) if len(shape) >= 3 else 1
+        depth = _layers(shape)
         total += plan.plane_cells.get(kind, 0) * depth * spec.dtype.itemsize
     return int(total)
 
@@ -1175,6 +1197,10 @@ class RingArena:
         if self._step_inventory is None:
             return blocks
         skip = self._step_inventory.inputs
+        # The owner still gathers and scatters its own old extrema.
+        # A neighbour never needs those words in its halo.
+        if self._step_inventory.interior_only:
+            skip |= self._step_inventory.interior_only
         if not skip or not blocks.groups:
             return blocks
         # Cache a small set of masks (ordinary, pre-rad, rad, output) so

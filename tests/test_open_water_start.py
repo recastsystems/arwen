@@ -64,11 +64,12 @@ def test_open_water_starts_no_colder_than_it_freezes(numerics_fast):
     assert "raised_to_freezing" not in receipt
 
 
-def test_strict_numerics_keep_the_mapped_water(monkeypatch):
+@pytest.mark.parametrize("chosen", [{}, {"policy": "external_overlay"}])
+def test_strict_numerics_keep_the_mapped_water(monkeypatch, chosen):
     monkeypatch.setattr("gpuwm.numerics.peek", lambda: "strict")
     values, _, receipt = assemble_water_temperature(
         mapped_sst=None, mapped_skin=np.full((2, 2), 260.0), target_land=np.zeros((2, 2), dtype=bool),
-        target_lake=np.zeros((2, 2), dtype=bool))
+        target_lake=np.zeros((2, 2), dtype=bool), **chosen)
     assert (values == 260.0).all() and "raised_to_freezing" not in receipt
 
 

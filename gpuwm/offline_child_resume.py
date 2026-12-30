@@ -280,16 +280,19 @@ def admit_child_checkpoint(path: Path, cfg, *, steps: int, requested: str,
     ``exact_step`` is the child's rational step when its parent ran one
     (``dt`` is that step in floating point).
     """
+    from gpuwm.io import restart_continuation
     from gpuwm.io.restart import (RestartManifestError, RestartMismatchError,
                                   _require_config_match, read_restart_header)
 
+    header = {}
     try:
         header = read_restart_header(path)
         if not isinstance(header.get("config"), dict):
             raise RestartMismatchError(
                 f"restart file {path} header carries no configuration echo")
-        _require_config_match(header["config"], cfg, path)
+        _require_config_match(header["config"], cfg, path, header=header)
     except (RestartMismatchError, RestartManifestError) as error:
+        restart_continuation.add_way_out(error, header)
         raise OfflineChildContractError(
             f"{RESTART_FLAG} {path} does not belong to this child: {error}"
         ) from None
@@ -391,3 +394,20 @@ def kept_frames(outdir, *, start: datetime, grid_id: int, output_steps: int,
             "checkpoint whose earlier frames are all on disk, or run the "
             "child again from its start.")
     return frames
+
+
+def maxima_begin_anew(header, step: int, output_steps: int) -> bool:
+    """Whether the checkpoint of a run that ended between two history files lost the maxima since the last of them.
+
+    Versions before 3.1.4 set them to zero with the file they wrote at the end.  Their checkpoints do not say from when
+    the maxima count (gpuwm.core.uh_diag.maxima_since_of); one is carried on as before, and the run says so.
+    """
+    from gpuwm.core.uh_diag import keeps_maxima, maxima_since_of
+    from gpuwm.io.restart_continuation import stored_run_seconds
+
+    config = header.get("config")
+    if maxima_since_of(header) is not None or not isinstance(config, dict) or step % output_steps == 0:
+        return False
+    ended = stored_run_seconds(header)
+    return (keeps_maxima(config)
+            and ended is not None and abs(ended - float(header["elapsed_seconds"])) < 1.0e-3)

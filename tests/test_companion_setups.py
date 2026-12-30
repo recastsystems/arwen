@@ -561,3 +561,40 @@ def test_round_trip_save_start_validate(tmp_path):
     assert started_exp.start_time == datetime(2013, 5, 31, 15)
     assert started_exp.run_seconds == 25200.0
     assert started_exp.start_time - timedelta(hours=3) == datetime(2013, 5, 31, 12)
+
+
+@pytest.mark.parametrize("cycle, hours, cadence, window", [
+    ("2019-07-10T00", 7, 3, 9),    # the archive before 2021 keeps every third hour
+    ("2026-06-02T00", 144, 3, 144),  # hourly files end at f120
+    ("2026-06-02T00", 7, 1, 7)])
+def test_an_hourly_gfs_setup_takes_the_spacing_published_for_its_new_window(
+        tmp_path, cycle, hours, cadence, window):
+    source, raw = gfs_case(tmp_path)
+    raw["fetch"].update(cycle="2026-06-01T00", cadence=1)
+    raw["experiment"].update(start_time=datetime(2026, 6, 1), run_seconds=hours * 3600.0)
+    raw["fetch"]["hours"] = min(hours, 7)
+    source.write_text(emit_experiment_toml(raw), encoding="utf-8")
+    source.with_suffix(".namelist.wps").write_text(
+        render_wps_namelist(editor._build(raw, source)), encoding="utf-8")
+    from gpuwm import starter_template
+    from test_starter_template import args
+
+    save(source, tmp_path / "setups")
+    started, fitted, moved = (tmp_path / name for name in ("new.toml", "fit.toml", "go.toml"))
+    setups.start_setup(setup_path=tmp_path / "setups" / SAVED_SLUG / "setup.toml", cycle=cycle,
+                       hours=hours, forecast_start_hour=0, name="new", out=started)
+    assert starter_template.fit_main(args(
+        source, fitted, point="35,-98", start_time=cycle + ":00:00", hours=hours, write=True)) == 0
+    doors = [started, fitted]
+    if hours == 7:
+        setups.retime_to_cycle(source, fetch.parse_cycle(cycle, "gfs"), moved)
+        doors.append(moved)
+    for path in doors:
+        table = tomllib.loads(path.read_text(encoding="utf-8"))["fetch"]
+        assert (table["cadence"], table["hours"]) == (cadence, window), path.name
+        wps = parse_namelist_text(path.with_suffix(".namelist.wps").read_text(encoding="utf-8"))
+        assert wps["share"]["interval_seconds"] == [cadence * 3600]
+        # Every hour of the window has a file on a host that keeps the cycle.
+        leads = fetch.container_forecast_hours("gfs", table["hours"], table["cadence"], 0)
+        assert fetch.probe_cycle_window("gfs", fetch.parse_cycle(table["cycle"], "gfs"), leads,
+                                        probe=lambda url: True)["available"] is True

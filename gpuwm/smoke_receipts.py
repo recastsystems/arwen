@@ -11,10 +11,15 @@ DEFAULT_OFF_LINE = ("HRRR-Smoke is off by default (opt in with --smoke); with "
                     "interval, hourly unless set")
 
 
+#: The end of a reason: the tiles were asked too, so a line that names them again would send the user in a circle.
+NOR_IN_TILES = ", and in tiles it does not fit either"
+
+
 def message(reason):
     if reason == DEFAULT_OFF_LINE:
         return reason
-    return f"smoke off for this run: {reason}; run with --devices 2 to carry it"
+    way = "--devices 2" if reason.endswith(NOR_IN_TILES) else "--tiles on or --devices 2"
+    return f"smoke off for this run: {reason}; run with {way} to carry it"
 
 
 def receipt(cfg):

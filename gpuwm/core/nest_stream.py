@@ -343,6 +343,9 @@ def make_nest_tile_hook(node):
         attach_streaming_nest_boundaries(
             tile_state, node.state, tspec, node.clock)
 
+    # It binds this buffer's own boundary slot and touches no carrier, so the
+    # copies of the window before it may still be on their way back.
+    hook.binds_inputs_only = True
     return hook
 
 

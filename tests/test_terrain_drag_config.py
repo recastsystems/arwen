@@ -278,10 +278,11 @@ def test_the_two_placements_disagreeing_is_refused(tmp_path):
                                 dynamics=" gwd_opt = 3, 0,\n"))
 
 
-def test_topo_wind_under_shin_hong_is_refused_not_dropped(tmp_path):
-    # WRF's Shin-Hong reads ctopo too; gpuwm carries the arm in YSU only.
-    with pytest.raises(ValueError, match="Shin-Hong"):
-        _import(tmp_path, _with(physics=" topo_wind = 1, 1,\n"))
+def test_topo_wind_translates_under_shin_hong(tmp_path):
+    """The import said gpuwm carries topo_wind in YSU only, long after Shin-Hong's arm was ported."""
+    text, _ = _import(tmp_path, _with(physics=" topo_wind = 1, 2,\n"))
+    exp = build_experiment(tomllib.loads(text), source="test")
+    assert [(d.run.bl_pbl_physics, d.run.topo_wind) for d in exp.domains] == [(11, 1), (11, 2)]
 
 
 def test_out_of_range_values_are_refused(tmp_path):
@@ -295,6 +296,39 @@ def _drag(exp):
     return [(d.run.topo_wind, d.run.gwd_opt) for d in exp.domains]
 
 
+def _tree(tmp_path, nest_pbl, **shared):
+    """An imported two-domain YSU tree whose nest names another boundary layer."""
+    text, _ = _import(tmp_path, _ysu(_with()))
+    raw = tomllib.loads(text)
+    raw["shared"].update(shared)
+    for dom in raw["domain"]:
+        for key in ("topo_wind", "gwd_opt"):
+            dom.pop(key, None)
+    raw["domain"][1]["bl_pbl_physics"] = nest_pbl
+    return raw
+
+
+@pytest.mark.parametrize("nest_pbl", [0, 17])
+def test_a_nest_that_cannot_run_the_shared_drag_says_that_it_runs_without_it(tmp_path, monkeypatch, nest_pbl):
+    """It was switched off there without a word."""
+    from gpuwm import experiment
+
+    said = []
+    monkeypatch.setattr(experiment, "warn", lambda text, *a, **kw: said.append(text))
+    exp = build_experiment(_tree(tmp_path, nest_pbl, topo_wind=1, gwd_opt=3), source="tree.toml")
+    assert _drag(exp) == [(1, 3), (0, 0)]
+    line, = [line for line in said if "of [shared]" in line]
+    assert "grid_id = 2 of tree.toml runs without topo_wind = 1 and gwd_opt = 3 of [shared]" in line
+    assert f"bl_pbl_physics = {nest_pbl};" in line
+
+
+def test_a_nest_that_states_the_drag_its_scheme_cannot_read_is_still_refused(tmp_path):
+    raw = _tree(tmp_path, 8)
+    raw["domain"][1]["topo_wind"] = 1
+    with pytest.raises(ValueError, match="is neither"):
+        build_experiment(raw, source="tree.toml")
+
+
 def test_a_fixed_nest_runs_terrain_drag_with_statistics_of_its_own_grid(tmp_path):
     """Every nest was refused: its statics were built without the statistics."""
     from gpuwm.static.orographic import child_static_options
@@ -304,6 +338,39 @@ def test_a_fixed_nest_runs_terrain_drag_with_statistics_of_its_own_grid(tmp_path
     assert _drag(exp) == [(0, 3), (0, 3)]
     assert child_static_options(exp.domains[1].run) == {"cfg": exp.domains[1].run}
     assert child_static_options(_cfg()) == {}
+
+
+def test_surface_form_drag_asks_for_its_statistic_on_every_start(tmp_path, monkeypatch):
+    """kim_tofd reads VAR through the surface layer alone: a nest, an ERA5 or
+    GFS start on its own geography and a downscaled child asked for none and
+    were refused."""
+    from types import SimpleNamespace
+
+    from gpuwm import era5_direct
+    from gpuwm.downscale import _on_parent_terrain
+    from gpuwm.offline_child_geography import load_child_static_policy
+    from gpuwm.static.orographic import child_static_options, require_prepared_terrain_drag
+
+    cfg = _cfg(kim_tofd=True, sf_sfclay_physics=1)
+    assert child_static_options(cfg) == {"cfg": cfg}
+    with pytest.raises(ValueError, match="prepared_terrain_drag_missing.*VAR"):
+        require_prepared_terrain_drag({}, cfg)
+
+    seen = {}
+    monkeypatch.setattr(era5_direct, "verified_static_catalog", lambda *a, **kw: (None, {}))
+    monkeypatch.setattr(era5_direct, "build_static_for_domain",
+                        lambda *a, **kw: seen.update(kw) or {})
+    monkeypatch.setattr(era5_direct, "geog_selection_from_catalog", lambda *a: SimpleNamespace(
+        landuse_global_attrs=dict))
+    monkeypatch.setattr(era5_direct, "_validated_static", lambda fields, *a, **kw: fields)
+    era5_direct._static_from_geog(tmp_path, tmp_path, None, cfg)
+    assert seen["cfg"] is cfg
+
+    child = tmp_path / "child.toml"
+    child.write_text('[static]\nterrain = "parent"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="kim_tofd = false"):
+        load_child_static_policy(child, cfg)
+    assert _on_parent_terrain({"kim_tofd": True}) == {"kim_tofd": False}
 
 
 @pytest.mark.parametrize("born", ["moves", "spawns"])
@@ -630,3 +697,16 @@ def test_every_real_data_start_hands_the_physics_its_terrain_statistics():
     missing = [node.lineno for node in calls
                if not any(word.arg == "terrain_drag_static" for word in node.keywords)]
     assert missing == []
+
+
+def test_a_column_above_128_levels_has_kernels_with_room_for_it():
+    """The default suite stopped at 128 levels for its drag alone: every other scheme of it holds a deeper column."""
+    from gpuwm.core import terrain_drag as td
+    assert [td._room(nz, 3) for nz in (2, 49, 128, 129, 256, 257, 512, 513, 1024)] == [
+        None, None, None, 256, 256, 512, 512, 1024, 1024]
+    with pytest.raises(ValueError, match="at most 1024 levels per thread, got 1025"):
+        td._room(1025, 1)
+    for source in (td.module_source(), td.gwdo480_module_source(), td.gwdo481_module_source()):
+        assert td._with_room(source, None) is source
+        deep = td._with_room(source, 512)
+        assert deep == source.replace("#define TD_KMAX 128\n", "#define TD_KMAX 512\n") != source

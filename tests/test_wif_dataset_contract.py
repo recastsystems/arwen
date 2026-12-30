@@ -175,6 +175,17 @@ def test_the_staging_command_verifies_before_it_installs(tmp_path,
     assert list(destination.glob("*")) == []
 
 
+def test_the_offline_command_a_refusal_names_asks_for_this_file_alone():
+    """The refusals said `gpuwm fetch-tables --wif --from DIR`, which also stages the Thompson tables from DIR: a
+    folder with this one file in it ended in REFUSED and exit 2 although the file was staged."""
+    from pathlib import Path
+
+    package = Path(wd.__file__).parents[1]
+    wrong = [path.name for path in sorted(package.rglob("*.py"))
+             if "--wif --from DIR" in path.read_text(encoding="utf-8")]
+    assert not wrong, wrong
+
+
 def test_presence_is_answered_without_hashing(tmp_path):
     """The preflight question costs a stat, not 215 MiB.
 
@@ -189,3 +200,39 @@ def test_presence_is_answered_without_hashing(tmp_path):
     _fake_dataset(tmp_path / "present")
     assert wd.wif_dataset_is_staged(
         tmp_path / "present", env={}) is True
+
+
+def test_the_offline_command_the_refusal_names_works_from_the_folder_it_names(
+        tmp_path, monkeypatch):
+    """The command has to pass from a folder that holds only this dataset.
+
+    ``--wif --from DIR`` also asks DIR for the classic Thompson tables, so
+    a copy of another machine's ``~/.gpuwm/wif`` ended in REFUSED, exit 2.
+    """
+
+    import argparse
+    import re
+    import shlex
+
+    from gpuwm import table_assets
+
+    payload = b"aerosol climatology"
+    asset = table_assets.TableAsset(
+        wd.WIF_DATASET_FILE, len(payload), hashlib.sha256(payload).hexdigest())
+    monkeypatch.setattr(wd, "WIF_DATASET_ASSET", asset)
+    monkeypatch.setenv(wd.WIF_DATASET_ROOT_ENV, str(tmp_path / "staged"))
+    monkeypatch.setenv("GPUWM_THOMPSON_TABLE_ROOT", str(tmp_path / "tables"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    source = tmp_path / "wif"
+    source.mkdir()
+    (source / wd.WIF_DATASET_FILE).write_bytes(payload)
+
+    message = wd._missing_dataset_message([], explicit=False)
+    command = re.search(r"`gpuwm (fetch-tables [^`]*--from DIR)`", message)[1]
+    parser = argparse.ArgumentParser()
+    table_assets.register_cli(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(
+        shlex.split(command.replace("DIR", shlex.quote(str(source)))))
+
+    assert table_assets.fetch_tables_main(args) == 0
+    assert (tmp_path / "staged" / wd.WIF_DATASET_FILE).read_bytes() == payload

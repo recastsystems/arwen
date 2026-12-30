@@ -926,7 +926,10 @@ def _run_render(command: Sequence[str], *, width: int | None = None,
     planned width, for a caller that does not count.
     """
 
-    from gpuwm.first_products import _run_render as run
+    # The run's warm renderers (gpuwm.live_renderer), when it has them.
+    run = options.pop("run", None)
+    if run is None:
+        from gpuwm.first_products import _run_render as run
 
     available = _available_cpus()
     concurrency = _render_concurrency() if width is None else width
@@ -940,6 +943,11 @@ def _run_render(command: Sequence[str], *, width: int | None = None,
         "RUSTWX_LIVE_RENDER_DRAWING": str(sharing),
         "RAYON_NUM_THREADS": os.environ.get(
             "RAYON_NUM_THREADS", str(max(1, (available - (0 if finishing else 1)) // sharing))),
+        # The cards belong to the model. Each frame's renderer opened a CUDA
+        # context on the forecast's first card and filled its maps there,
+        # though the processors fill one in a few milliseconds. A caller's own
+        # RUSTWX_RASTER_DEVICE still names a card.
+        "RUSTWX_RASTER_DEVICE": os.environ.get("RUSTWX_RASTER_DEVICE") or "cpu",
     }
     options.setdefault("nice", 0 if finishing else LIVE_RENDER_NICE)
     return run(command, **options)
@@ -998,7 +1006,11 @@ class LiveProducts:
         # but its own, or a frame still waiting for its slot would start
         # beside a render that took every processor.
         self._claimed = 0
-        self._runner = (partial(_run_render, width=self._concurrency)
+        from gpuwm.live_frames import LiveFrames
+        #: The frames in memory and the warm renderers that draw them; empty for a caller's own runner.
+        self._live_frames = LiveFrames(self, enabled=runner is None)
+        self._render_options = self._live_frames.render_options()
+        self._runner = (partial(_run_render, width=self._concurrency, **self._render_options)
                         if runner is None else runner)
         self._default_runner = self._runner if runner is None else None
         #: Each render starts in a process group of its own, for a host
@@ -1024,6 +1036,8 @@ class LiveProducts:
         # same folder.
         self._publish = threading.Lock()
         self._abandoned = False
+        # Set under ``_cond``: the worker's first question is answered, and the run was stopped.
+        self._asked = self._halted = False
         # Each grid's frames since its latest whole-hour frame (that frame
         # first), drawn or claimed by the early render: the baselines that
         # close the next whole hour's windows.
@@ -1126,6 +1140,8 @@ class LiveProducts:
 
         frame = Path(path)
         from gpuwm.product_publish import instant
+        if self._live_frames.landed(frame, valid_time=valid_time, domain=domain, draw=draw):
+            return                       # its maps are being drawn from memory, or were noted when it was written
         # A quick-look frame (gpuwm.io.wrfout.quicklook_path) carries the
         # subset only: it is drawn alone, with the quick-look maps, and is
         # never the baseline of an hour's window products.
@@ -1135,23 +1151,34 @@ class LiveProducts:
                 return
             if self._web.cycle is None:
                 self._web.cycle = instant(valid_time)
-            closes = False if quicklook else self._closes_a_window(frame)
-            context = [] if quicklook else self._closing_frames(frame)
+            closes, context = self._note(frame, quicklook)
             if not draw or (not quicklook and off_map_cadence(frame)):
                 return
-            self._queue.append({"domain": int(domain),
-                                "valid_time": valid_time,
-                                "hour_closed_at": self._closed_at.pop(
-                                    (int(domain), instant(valid_time).isoformat()), None),
-                                "frame": frame,
-                                "context": context,
-                                "closes": closes})
-            if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._ended.run, args=(self._loop,),
-                    name="gpuwm-live-products", daemon=True)
-                self._thread.start()
-            self._cond.notify_all()
+            self._enqueue({"domain": int(domain),
+                           "valid_time": valid_time,
+                           "hour_closed_at": self._closed_at.pop(
+                               (int(domain), instant(valid_time).isoformat()), None),
+                           "frame": frame,
+                           "context": context,
+                           "closes": closes})
+
+    def _note(self, frame: Path, quicklook: bool = False) -> tuple[bool, list[Path]]:
+        """Whether a window can end on ``frame``, and the frames of the hour it closes; noted once, held under
+        ``_cond``."""
+        noted = self._live_frames.noted.pop(frame, None)
+        if noted is not None:
+            return noted
+        return (False, []) if quicklook else (self._closes_a_window(frame), self._closing_frames(frame))
+
+    def _enqueue(self, item: dict[str, Any]) -> None:
+        """Queue one frame and see that the worker runs.  Held under ``_cond``."""
+        self._queue.append(item)
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._ended.run, args=(self._loop,),
+                name="gpuwm-live-products", daemon=True)
+            self._thread.start()
+        self._cond.notify_all()
 
     def _closing_frames(self, frame: Path) -> list[Path]:
         """The frames of the hour ``frame`` closes, and note ``frame``.
@@ -1238,6 +1265,7 @@ class LiveProducts:
             self._ended.wait(timeout)
             with self._cond:
                 dropped = len(self._queue)
+                self._live_frames.drop(self._queue)
                 self._queue.clear()
                 self._cond.notify_all()
             if not self._ended.ended:
@@ -1258,6 +1286,7 @@ class LiveProducts:
                     "and is not published, and the end-of-run render draws "
                     "every frame it cannot prove is published",
                     render_dir=str(self.render_dir))
+        self._live_frames.close()
         self._remove_scratch_root()
         return self._summary(dropped)
 
@@ -1277,11 +1306,13 @@ class LiveProducts:
         from gpuwm.first_products import end_render
 
         with self._cond:
-            self._closed = True
+            self._closed = self._halted = True
             dropped = len(self._queue)
+            self._live_frames.drop(self._queue)
             self._queue.clear()
             self._cond.notify_all()
             thread = self._thread
+        self._live_frames.close()
         with self._publish:
             self._abandoned = True
         if thread is not None and not self._ended.ended:
@@ -1323,14 +1354,22 @@ class LiveProducts:
         record = self._memory_record()
         if record is not None:
             summary["memory_admission"] = record
+        in_memory = self._live_frames.record()
+        if in_memory is not None:
+            summary["frames_in_memory"] = in_memory
         return summary
 
     # -- the worker -----------------------------------------------------
 
     def _loop(self) -> None:
-        self._draws_windows_only()
-        self._requests_windows()
+        # What the renderer can draw is asked beside this thread. In a source checkout the answer waits for ``git
+        # status`` (30 s at most) and the renderer's list (120 s at most), and a stop does not wait for either.
+        threading.Thread(target=self._ask, name="gpuwm-live-question", daemon=True).start()
         with self._cond:
+            while not self._asked and not self._halted:
+                self._cond.wait()
+            if self._halted:
+                return
             for index in range(self._concurrency):
                 ended = WorkerEnd()
                 worker = threading.Thread(
@@ -1340,6 +1379,15 @@ class LiveProducts:
                 worker.start()
         for worker, _ in self._workers:
             worker.join()
+
+    def _ask(self) -> None:
+        try:
+            self._draws_windows_only()
+            self._requests_windows()
+        finally:
+            with self._cond:
+                self._asked = True
+                self._cond.notify_all()
 
     def _draw_loop(self) -> None:
         while True:
@@ -1367,6 +1415,14 @@ class LiveProducts:
     def _draw_one(self, item: dict[str, Any], turn: object | None) -> bool:
         """Draw one queued frame; ``False`` once the pass was halted."""
 
+        held = item.get("held")
+        try:
+            return self._draw_held(item, turn)
+        finally:
+            if held is not None:
+                held.box.release()
+
+    def _draw_held(self, item: dict[str, Any], turn: object | None) -> bool:
         if not item.pop("closes", True) and self._draws_windows_only():
             # A request made only of windows has nothing to draw where
             # no window ends: its render exited 1 with no picture and
@@ -1414,7 +1470,7 @@ class LiveProducts:
 
         if not isinstance(self._slot, _LiveRenderSlots):
             return self._slot
-        frame = Path(item["frame"])
+        frame = Path(item["held"].box.path if item.get("held") else item["frame"])
         price = live_frame_peak_bytes(
             frame, self._imported_baselines(item.get("context") or ()))
         if turn is None:
@@ -1440,11 +1496,21 @@ class LiveProducts:
                 if context and self._requests_windows() else [])
 
     def _render(self, *, domain: int, valid_time: Any, frame: Path,
-                context: Sequence[Path] = (), hour_closed_at=None) -> None:
+                context: Sequence[Path] = (), hour_closed_at=None, held=None) -> None:
         from gpuwm.go_cli import render_command
         from gpuwm.render import SCRATCH_SUFFIX, announce_missing_basemap
         from gpuwm.product_publish import PRIORITY_PRODUCTS, utc_now
 
+        quicklook = None
+        if is_quicklook_frame(frame):
+            # The quick-look subset draws only the maps its variables make;
+            # asking it for the full set failed every frame ("produced no
+            # picture as it landed (render exited 1)"), and so did a subset
+            # of one's own that makes none of them (--quicklook-vars HFX,LH).
+            from gpuwm.render import history_dropped_variables
+            quicklook = quicklook_products(self.render_products, history_dropped_variables(frame))
+            if not quicklook:
+                return
         started = time.perf_counter()
         render_start = utc_now()
         render_dir = self.render_dir
@@ -1461,6 +1527,7 @@ class LiveProducts:
         from gpuwm.colour_scales import run_hold
         hold = run_hold(self._plan)
         baselines = self._imported_baselines(context)
+        priority_out = lambda: None
         try:
             # A small native import for the headline set starts before the
             # expensive pressure volumes/parcel diagnostics of the full set.
@@ -1471,38 +1538,57 @@ class LiveProducts:
             if STANDARD_KEYWORD in terms:
                 terms |= set(STANDARD_MAPS)
             plan = dict(self._plan)
-            if is_quicklook_frame(frame):
-                # The quick-look subset draws only the maps its variables
-                # make; asking it for the full set failed every frame
-                # ("produced no picture as it landed (render exited 1)").
-                plan["render_products"] = quicklook_products(self.render_products)
-                terms = set(plan["render_products"].split(","))
+            if quicklook is not None:
+                plan["render_products"] = quicklook
+                terms = set(quicklook.split(","))
             priority = [p for p in PRIORITY_PRODUCTS if "all" in terms or p in terms]
             if len(priority) == len(PRIORITY_PRODUCTS) and terms != set(priority):
-                priority_done = self._run_render(render_command(
-                    {**plan, "render": scratch, "scale_hold": hold,
-                     "render_products": ",".join(priority)}, [frame],
-                    context_frames=baselines))
+                first = {**plan, "render": scratch, "scale_hold": hold, "render_products": ",".join(priority)}
+
+                def draw(source, beside):
+                    return self._run_render(render_command(first, [source], context_frames=beside))
+                if held is None:
+                    priority_done = draw(frame, baselines)
+                else:
+                    priority_done = self._live_frames.draw_first(held, scratch, draw, baselines)
                 if self._abandoned:
                     return
-                if _render_was_stopped(priority_done.returncode):
+                if priority_done is None:
+                    pictures = []               # the box did not serve; the full pass says why
+                elif _render_was_stopped(priority_done.returncode):
                     # Said as the full pass says it. THE BREAKAGE: a render
                     # stopped in this first pass returned without a word, so
                     # a frame was neither drawn nor said as left undrawn.
                     self._warn_stopped(frame, priority_done.returncode)
                     return
-                pictures = finished_pictures(scratch, iter_rendered(scratch),
-                                             priority_done.returncode)
+                else:
+                    pictures = finished_pictures(scratch, iter_rendered(scratch),
+                                                 priority_done.returncode)
                 if pictures:
-                    with self._publish:
-                        if self._abandoned:
-                            return
-                        self._publish_web(scratch, pictures, frame=frame, domain=domain,
-                            valid_time=valid_time, hour_closed_at=hour_closed_at,
-                            render_start=render_start, render_end=utc_now(), complete=False)
-            completed = self._run_render(render_command(
-                {**plan, "render": scratch, "scale_hold": hold}, [frame],
-                context_frames=baselines))
+                    drawn = utc_now()
+
+                    def publish_priority(source, pictures):
+                        with self._publish:
+                            if not self._abandoned:
+                                self._publish_web(source, pictures, frame=frame, domain=domain,
+                                    valid_time=valid_time if held is None else held.valid_time,
+                                    hour_closed_at=hour_closed_at if held is None else held.hour_closed_at,
+                                    render_start=render_start, render_end=drawn, complete=False)
+                    if held is None:
+                        publish_priority(scratch, pictures)
+                    else:
+                        priority_out = self._live_frames.when_landed(held, scratch, pictures, publish_priority)
+                    if self._abandoned:
+                        return
+            full = {**plan, "render": scratch, "scale_hold": hold}
+            completed = None
+            if held is not None:
+                completed = self._live_frames.draw(held, scratch, lambda source, beside: self._run_render(
+                    render_command(full, [source], context_frames=beside)), baselines)
+                valid_time, hour_closed_at = held.valid_time, held.hour_closed_at
+                priority_out()                  # the headline maps are out before the whole set is
+            if completed is None and not self._abandoned:
+                completed = self._run_render(render_command(full, [frame], context_frames=baselines))
             render_end = utc_now()
             if self._abandoned:
                 # Halted while it drew: the halt ended this render, and
@@ -1540,6 +1626,7 @@ class LiveProducts:
                     render_start=render_start, render_end=render_end,
                     complete=published["complete"])
         finally:
+            priority_out()
             shutil.rmtree(fs_path(scratch, descend=True), ignore_errors=True)
             shutil.rmtree(
                 fs_path(scratch.with_name(scratch.name + SCRATCH_SUFFIX),
@@ -1586,7 +1673,7 @@ class LiveProducts:
                          and self._claimed <= 1)
         if self._runner is self._default_runner:
             if finishing:
-                return _run_render(command, width=1, finishing=True, **kwargs)
+                return _run_render(command, width=1, finishing=True, **self._render_options, **kwargs)
             return self._runner(command, drawing=drawing, **kwargs)
         return self._runner(command, **kwargs)
 
@@ -2302,8 +2389,16 @@ def is_quicklook_frame(frame) -> bool:
     return by_folder(frame)
 
 
-def quicklook_products(requested: str | None) -> str:
-    """The run's asked maps that a quick-look frame can make, else all of those."""
+def quicklook_products(requested: str | None, dropped: Sequence[str] = ()) -> str:
+    """The run's asked maps that a quick-look frame can make, else all of those.
+
+    ``dropped`` are the variables the frame says it left out; a map drawn
+    from one of them is not asked for ("" when none is left).
+    """
+    if dropped:
+        from gpuwm.io.history_selection import lost_products
+        lost = lost_products(dropped)
+        return ",".join(p for p in quicklook_products(requested).split(",") if p not in lost)
     terms = [p.strip() for p in (requested or DEFAULT_RENDER_PRODUCTS).split(",") if p.strip()]
     if "all" in terms or DEFAULT_RENDER_PRODUCTS in terms:
         return ",".join(QUICKLOOK_PRODUCTS)
@@ -2311,13 +2406,46 @@ def quicklook_products(requested: str | None) -> str:
     return ",".join(chosen or QUICKLOOK_PRODUCTS)
 
 
+#: Seconds past the hour at which a folder's run started, by folder and grid.
+_START_PAST_HOUR: dict[tuple[str, str], int] = {}
+
+
+def _start_past_hour(frame: Path, grid: str) -> int:
+    """Seconds past the hour of the run's start, from the frame's own header.
+
+    The reader is a program of its own, so it is started once for each
+    folder and grid, whatever it answers, and never for a file that is not
+    NetCDF.  0 while no frame can say.
+    """
+
+    key = (str(Path(frame).parent), grid)
+    if key not in _START_PAST_HOUR:
+        try:
+            with open(fs_path(frame), "rb") as handle:
+                if handle.read(4)[:3] not in (b"CDF", b"\x89HD"):
+                    return 0
+        except OSError:
+            return 0
+        from gpuwm.run_stamp import wrfout_init
+
+        start = wrfout_init(frame)
+        _START_PAST_HOUR[key] = 0 if start is None else 60 * start.minute + start.second
+    return _START_PAST_HOUR[key]
+
+
 def _grid_and_whole_hour(frame: Path) -> tuple[str, bool] | None:
-    """``(grid, whether the frame is on a whole hour)`` from its name."""
+    """``(grid, whether the frame is on a whole hour of its run)``.
+
+    Counted from the run's start, as the engine counts the leads its windows
+    end on: a run from 21:30 has its 1 h rain at 22:30, 23:30 and so on.
+    Asked by the clock's hour, such a run drew no window at any hour.
+    """
 
     match = _FRAME_TIME.search(Path(frame).name)
     if match is None:
         return None
-    return match.group(1), match.group(2) == "00" and match.group(3) == "00"
+    past = 60 * int(match.group(2)) + int(match.group(3))
+    return match.group(1), past == _start_past_hour(Path(frame), match.group(1))
 
 
 def _grid_series(frames: Sequence[Path]

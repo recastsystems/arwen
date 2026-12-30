@@ -60,6 +60,9 @@ def _stub_metem(monkeypatch, directory, interval=10800):
                                interval_seconds=interval)
 
     monkeypatch.setattr("gpuwm.metem_door.resolve_metem_run", resolve)
+    # The stand-in holds no files to ask the run's plan-review questions of.
+    monkeypatch.setattr("gpuwm.metem_forecast.review_metem_start", lambda run: None)
+    monkeypatch.setattr("gpuwm.metem_forecast.unread_map_lines", lambda run: [])
     return seen
 
 
@@ -147,3 +150,50 @@ def test_a_real_metgrid_directory_is_priced_from_its_files(
     assert report["geography_blocker"] is None
     assert report["met_em"] == str(directory)
     assert report["memory_verdict"] != "fail"
+
+
+@requires_netcdf_bridge
+def test_the_check_says_that_an_urban_run_leaves_the_files_building_shapes(
+        monkeypatch, capsys, tmp_path, no_card_no_geography):
+    """URB_PARAM was left out without a word at the check and in the run, where
+    the wrfinput door refuses the same fields by name."""
+    import numpy as np
+    from gpuwm import cli
+    from test_lake_state_door import _NAMELIST
+    from test_metem_ingest import write_case
+
+    def city(ds):
+        ds.createDimension("z-dimension0132", 132)
+        ds.createVariable("LU_INDEX", "f4", ("Time", "south_north", "west_east"))[0] = 10.
+        ds["LU_INDEX"][0, 2, 1:4] = [13., 53., 13.]
+        shape = np.zeros((132, 5, 5), np.float32)
+        shape[93, 2, 1:3] = 14.
+        shape[93, 0, 0] = 9.
+        ds.createVariable("URB_PARAM", "f4", ("Time", "z-dimension0132", "south_north", "west_east"))[0] = shape
+
+    def check(name, urban):
+        directory = tmp_path / name
+        directory.mkdir()
+        for stamp in ("2021-06-01_00:00:00", "2021-06-01_03:00:00"):
+            write_case(directory / f"met_em.d01.{stamp.replace(':', '_')}.nc", time=stamp, mutate=city,
+                       global_override={"FLAG_PSFC": 1, "FLAG_SOILHGT": 1, "GRID_ID": 1, "NUM_LAND_CAT": 61,
+                                        "PARENT_ID": 1, "I_PARENT_START": 1, "J_PARENT_START": 1,
+                                        "PARENT_GRID_RATIO": 1})
+        assert "&physics\n" in _NAMELIST
+        (directory / "namelist.input").write_text(
+            _NAMELIST.replace("&physics\n", f"&physics\n sf_urban_physics = {urban},\n num_land_cat = 61,\n"))
+        cli.combined_check_main(_args("--met-em", str(directory), "--json", *DECLARED))
+        return capsys.readouterr().err
+
+    from gpuwm.netcdf_bridge import Variable, open_dataset
+    real = Variable._load
+    monkeypatch.setattr(Variable, "_load", lambda self: real(self) if self.name != "URB_PARAM" else pytest.fail(
+        "all 132 layers were read for the one that is used"))
+    said = check("city", 1)
+    with open_dataset(tmp_path / "city" / "met_em.d01.2021-06-01_00_00_00.nc") as ds:
+        layer = ds.variables["URB_PARAM"].read_layer(93)
+        assert layer.shape == (1, 1, 5, 5) and layer[0, 0, 2].tolist() == [0., 14., 14., 0., 0.]
+        with pytest.raises(ValueError, match="no layer 132"):
+            ds.variables["URB_PARAM"].read_layer(132)
+    assert "URB_PARAM holds building heights and densities for 2 city cells" in said, said
+    assert "URB_PARAM" not in check("plain", 0)

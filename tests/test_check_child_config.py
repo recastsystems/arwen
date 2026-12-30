@@ -26,6 +26,8 @@ def child(tmp_path, monkeypatch):
 
     def write(tiles="auto", host_gib=128):
         monkeypatch.setattr(streaming, "_host_total_bytes", lambda: host_gib * 1024 ** 3)
+        # The planner also asks what is free this second, and a busy computer is not what this test is about.
+        monkeypatch.setattr(autoplan, "_host_memavailable", lambda: host_gib * 1024 ** 3)
         path = tmp_path / "child.toml"
         text, count = re.subn(r'(?m)^\[tiles\]\nmode = "auto"$', f'[tiles]\nmode = "{tiles}"', CHILD_TOML)
         assert count == 1
@@ -48,7 +50,7 @@ def test_a_child_is_priced_whole_in_tiles_or_refused(child, capsys):
 
     code, out, err = _check(capsys, child(), "--free-gib", "15.2")
     assert code == 0, err
-    assert "tiles, one after another" in out
+    assert " cells, one after another, with up to " in out and " GiB of system memory" in out
 
     code, out, err = _check(capsys, child(tiles="off"), "--free-gib", "15.2")
     assert code == 4 and "15.20 GiB free" in out
@@ -80,3 +82,16 @@ def test_any_other_configuration_goes_the_old_way(child, tmp_path):
     assert "\n[static]\n" in CHILD_TOML
     plain.write_text(CHILD_TOML.split("\n[static]\n")[0], encoding="utf-8")
     assert not is_child_config(plain)
+
+
+def test_a_child_whose_land_maps_stay_with_its_parent_is_refused(child, capsys):
+    from pathlib import Path
+
+    path = Path(child())
+    text = path.read_text(encoding="utf-8")
+    for old, new in (("sf_surface_physics = 2", "sf_surface_physics = 4"), ("opt_run = 3", "opt_run = 5")):
+        assert text.count(f"\n{old}\n") == 1
+        text = text.replace(f"\n{old}\n", f"\n{new}\n")
+    path.write_text(text, encoding="utf-8")
+    code, out, err = _check(capsys, str(path), "--free-gib", "60")
+    assert code == 2 and "opt_run = 5 needs FDEPTH" in err, out + err

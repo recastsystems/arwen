@@ -72,6 +72,7 @@ def _lone_force_back(monkeypatch, cfg):
     monkeypatch.setattr(lateral_bc, "_launch_mu_boundary_values", lambda *a: None)
     monkeypatch.setattr(lateral_bc, "_launch_finalize_field", lambda s, name, *a: calls.append(name))
     monkeypatch.setattr(lateral_bc, "specified_relaxes_w", lambda c: False)
+    monkeypatch.setattr(lateral_bc, "_ring_at_record_end", lambda s, c: False)
     state = SimpleNamespace(qv=object(), lateral_boundaries=object(),
                             _lateral_boundary_device=SimpleNamespace(clock=object()))
     lateral_bc.apply_state_boundary_values(state, cfg)
@@ -91,5 +92,37 @@ def test_a_packed_member_takes_the_edges_it_takes_alone_under_strict(mode, monke
     assert force_back_scalars(root, FIELDS) == lone
     assert supplied_ring(root, FIELDS) == frozenset({"u", "v", "theta", "phi", "mu", "qv"})
     mode("fast")
-    assert {"qc", "qr", "qi", "qs", "qg"} <= set(force_back_scalars(root, FIELDS)), "fast keeps the analysed ring"
+    lone = _lone_force_back(monkeypatch, root)
+    assert lone == ["qv", "qc", "qr", "qi", "qs", "qg", "nr", "ni"], "fast keeps the analysed ring"
+    assert force_back_scalars(root, FIELDS) == lone, "a number goes back with its mass, packed or alone"
     assert supplied_ring(root, FIELDS) == frozenset(FIELDS)
+
+
+@pytest.mark.parametrize("dtbc, closes", [(1797., False), (3600., True)])
+def test_a_packed_member_closes_its_edge_numbers_at_the_end_of_a_record(mode, dtbc, closes):
+    """Breakage this prevents: rain at number 0, which a scheme sizes at its largest drops, stood on a packed
+    member's outermost row after a forcing time; the member run alone numbers it there."""
+    import numpy as np
+    from gpuwm.ensemble.batch_boundaries import _ring_number_closure
+
+    mode("fast")
+    shape = (2, 3, 6, 7)
+    member = {name: np.zeros(shape, np.float32) for name in ("qc", "qr", "qi", "qs", "qg", "nr", "ni", "thp")}
+    member["qr"][...] = 1.0e-3
+    member.update(qv=np.full(shape, 0.01, np.float32), alt=np.full(shape, 0.9, np.float32),
+                  p=np.full(shape, 9.0e4, np.float32))
+    member["qr"][1] *= 2.0                                   # each member's own rain
+    arrays = {**member, "thb": np.full(3, 300., np.float32)}
+    state = SimpleNamespace(members=2, use_theta_m=0, storage=SimpleNamespace(arrays=arrays),
+                            member_view=lambda name, m: arrays[name][m] if name in member else arrays[name])
+    root = SimpleNamespace(specified=True, nested=False, spec_zone=1, mp_physics=8, dt=18.)
+    tables = SimpleNamespace(
+        boundaries=[SimpleNamespace(intervals=[SimpleNamespace(start_seconds=0., end_seconds=3600.)])],
+        select=lambda clock: SimpleNamespace(interval=0, offset=np.float32(dtbc)))
+    _ring_number_closure(state, root, tables, None, ["qv", "qc", "qr", "qi", "qs", "qg", "nr", "ni"])()
+    number = member["nr"]
+    assert not number[:, :, 1:-1, 1:-1].any()
+    rim = np.concatenate((number[:, :, 0], number[:, :, -1], number[:, :, :, 0], number[:, :, :, -1]), axis=2)
+    assert (rim > 0.).all() == closes and rim.any() == closes
+    if closes:
+        assert rim[0].max() < rim[1].min()

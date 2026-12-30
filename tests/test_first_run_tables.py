@@ -195,7 +195,7 @@ def test_go_gets_the_tables_before_its_run_folder(tmp_path, monkeypatch, capsys)
 
     seen = []
 
-    def stage(experiment, *, say):
+    def stage(experiment, *, say, beside=False):
         seen.append((bool(experiment.domains), (tmp_path / "out").exists()))
         return "the physics tables this forecast reads could not be put in place: no network"
     monkeypatch.setattr(preparation_assets, "stage_tables_for_run", stage, raising=False)

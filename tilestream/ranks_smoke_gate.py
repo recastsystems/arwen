@@ -11,6 +11,8 @@ class SyntheticFire:
     """A tiny RAVE-schema tape, with a burning cell on each side of a seam."""
     #: Every soil layer's volumetric water (m3 m-3) in the prepared surface.
     soil_moisture = .25
+    #: The seam between the ranks then runs over land and over sea.
+    sea_in_the_north = False
 
     def __init__(self, directory):
         self.directory = Path(directory)
@@ -45,22 +47,25 @@ class SyntheticFire:
         base = make_base_state(coord, lambda z: wk82_sounding(z)[0],
             p_surf=cfg.p_surf, ztop=cfg.ztop, terrain_z=geo.terrain)
         plane = np.ones((cfg.ny, cfg.nx), np.float32)
+        land = plane.copy()
+        if self.sea_in_the_north:
+            land[cfg.ny // 2:] = 0
         static = dict(HGT_M=geo.terrain, MAPFAC_M=geo.msft,
             MAPFAC_U=geo.msfu, MAPFAC_V=geo.msfv, F=geo.f, E=geo.e,
             SINALPHA=geo.sina, COSALPHA=geo.cosa,
-            LU_INDEX=np.full(plane.shape, 7, np.int32),
-            SCT_DOM=np.full(plane.shape, 6, np.int32), LANDMASK=plane,
+            LU_INDEX=np.where(land > 0, 7, 17).astype(np.int32),
+            SCT_DOM=np.where(land > 0, 6, 14).astype(np.int32), LANDMASK=land,
             GREENFRAC=np.full((12, *plane.shape), .5),
             ALBEDO12M=np.full((12, *plane.shape), 20.),
             LAI12M=np.full((12, *plane.shape), 2.), SNOALB=60.*plane)
-        met = SimpleNamespace(fields=dict(LANDSEA=plane, SKINTEMP=286.*plane,
+        met = SimpleNamespace(fields=dict(LANDSEA=land, SKINTEMP=286.*plane,
             T2=286.*plane, U10=np.full((cfg.ny, cfg.nx+1), 25., np.float32),
             V10=np.zeros((cfg.ny+1, cfg.nx), np.float32)))
         surface = dict(TSK=286.*plane,
             TSLB=np.full((cfg.num_soil_layers, *plane.shape), 285., np.float32),
             SMOIS=np.full((cfg.num_soil_layers, *plane.shape), self.soil_moisture, np.float32),
             SH2O=np.full((cfg.num_soil_layers, *plane.shape), self.soil_moisture, np.float32),
-            TMN=284.*plane, SEAICE=0.*plane, XLAND=plane, LANDMASK=plane,
+            TMN=284.*plane, SEAICE=0.*plane, XLAND=2 - land, LANDMASK=land,
             SNOW=0.*plane, SNOWH=0.*plane)
         initial = SimpleNamespace(state=state, coord=coord, base=base,
             surface_pressure=cp.asnumpy(state.physics.fields['psfc']),

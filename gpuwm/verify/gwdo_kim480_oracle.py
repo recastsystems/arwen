@@ -153,7 +153,7 @@ def run_gpu(inputs, *, gwdo_version: str = "wrf_480",
     oa = [row(inputs["oa"][m]) for m in range(4)]
     ol = [row(inputs["ol"][m]) for m in range(4)]
     if cases is None:
-        if gwdo_version == "wrf_480":
+        if gwdo_version != "wrf_471":
             cases = list(zip(inputs["dx"], inputs["dt"], inputs["dx_factor"],
                              inputs["if_nonhyd"]))
         else:

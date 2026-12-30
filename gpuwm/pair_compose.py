@@ -42,8 +42,8 @@ from gpuwm.render_layout import (UNDATED, engine_name, episode_number,
 #: (:func:`gpuwm.render._rebrand_engine_output`), ``rustwx_`` is what
 #: the vendored engine writes natively and what every directory rendered
 #: before the rebrand still holds -- so an old render pairs against a
-#: new one.
-LEAD_MARKER = re.compile(r"^(?:arwen|rustwx)_.+?_f\d{3}_")
+#: new one.  Three digits are the padding: hour 1000 is ``f1000``.
+LEAD_MARKER = re.compile(r"^(?:arwen|rustwx)_.+?_f\d{3,}_")
 
 #: The domain token a pairing key starts with (``d02-3km_``,
 #: ``d05-111m_``).  ``native_grid`` deliberately does not match: a
@@ -140,7 +140,7 @@ def _compose_pairs_rust(renderer: Path, pairs: dict, out_dir: Path, *,
     try:
         done = subprocess.run(
             [str(renderer), "--pair-sheet", str(request)],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             env=rustwx.renderer_env())
     finally:
         request.unlink(missing_ok=True)

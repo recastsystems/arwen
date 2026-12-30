@@ -58,7 +58,7 @@ def _setup(members, mapped, mode, nonlinear=False):
         prepared.append(PreparedHostMember(cfg, {name: cp.asnumpy(getattr(state, name)) for name in shapes},
             scalars, clock_snapshot, scratch={name: cp.asnumpy(value) for name, value in state._scratch.items()},
             phb_host=state._phb_host))
-    registry = scratch_slot_registry(cfg)
+    registry = scratch_slot_registry(cfg, held_relaxation=True)   # as the batch itself asks
     slots = {name: np.float32 for name in registry if name.startswith("lbc_")}
     state = BatchedDomainState.from_prepared(prepared, array_module=cp, available_bytes=2**30,
         shared_fields=tuple(SHARED_STATE_CANDIDATES & state_array_shapes(cfg).keys()), scratch_slots=slots)

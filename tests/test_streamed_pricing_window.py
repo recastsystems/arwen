@@ -308,7 +308,7 @@ def test_gpuwm_check_prints_the_terms_under_a_streamed_refusal(tmp_path, capsys)
 # THE SIZING SHAPE, where only a cell count is known
 # --------------------------------------------------------------------------
 
-def test_the_sizing_rectangle_is_a_legal_window_and_bounds_every_legal_one(tmp_path):
+def test_the_sizing_rectangle_is_a_legal_window_and_bounds_every_legal_one(tmp_path, monkeypatch):
     exp = pf._load_experiment_any(_user_config(tmp_path))
     _phases_, machine = _phases(exp, free_gib=10.69)
     pm = _footprint(exp, machine).prepared_memory
@@ -326,7 +326,10 @@ def test_the_sizing_rectangle_is_a_legal_window_and_bounds_every_legal_one(tmp_p
     assert exact["resident_bytes"] <= bound["resident_bytes"] <= 1.1 * exact["resident_bytes"]
     assert exact["step_transient_bytes"] <= bound["step_transient_bytes"]
 
-    # Every LEGAL rectangle of a given area is inside the bound.
+    # Every LEGAL rectangle of a given area is inside the bound.  What the windows hand each other
+    # follows from the plan and not from the area: its own bound, over every plan of balanced
+    # windows, is held in tilestream/test_window_bands.py.
+    monkeypatch.setattr(type(pm), "window_bands_bytes", lambda self, nx, ny, sized=True: 0)
     for nx, ny in [(37, 37), (37, 608), (100, 250), (286, 286), (536, 152), (608, 50)]:
         assert lo <= min(nx, ny) and max(nx, ny) <= hi
         cells = nx * ny * 49

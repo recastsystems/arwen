@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import urllib.request
 from gpuwm import rustwx
+from gpuwm.fetch_guard import whole
 
 
 def _renderer():
@@ -44,6 +45,7 @@ def _fetch(args, catalog):
     with urllib.request.urlopen(request, timeout=60) as response, temporary.open('wb') as stream:
         while block := response.read(65536):
             stream.write(block)
+        whole(response)
     temporary.replace(target)
     receipt = {"schema": "gpuwm.solar-acquisition.v1", "url": url,
                "path": str(target.resolve()), "bytes": target.stat().st_size,

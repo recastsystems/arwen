@@ -974,6 +974,73 @@ def test_a_move_stays_on_the_card_when_it_holds_a_second_copy():
     assert choose_staging(state, free_bytes=need - 1)[0] == "host"
 
 
+def test_the_second_copy_counts_what_the_physics_driver_keeps_in_dictionaries():
+    """Fields, tendencies and cumulus rates were left out of the price, so a
+    nest could be judged to fit twice and run out of memory in its move."""
+    from dataclasses import dataclass
+
+    from gpuwm.core.nest_relocation import (
+        SECOND_COPY_FACTOR, SECOND_COPY_HEADROOM_BYTES, choose_staging)
+
+    def array(at, mib, base=None, shape=(49, 150, 151)):
+        return SimpleNamespace(__cuda_array_interface__={"data": (at, False)}, nbytes=mib << 20, base=base, shape=shape)
+
+    @dataclass
+    class Tendencies:
+        ru: object
+        rqr: object = None
+
+    p, qv = array(1, 40, shape=(49, 150, 150)), array(2, 40)
+    physics = SimpleNamespace(
+        tsk=array(3, 1), fields={"p_hyd": array(4, 40), "p": p, "a table every nest reads": array(9, 700, shape=(16, 59, 9)), "shared": array(5, 500, base=p)},
+        pbl_tendencies=Tendencies(array(6, 40)), cu_rates={"rthcuten": array(7, 40), "again": qv},
+        slabs=[array(8, 2), array(8, 2)])
+    physics.fields["itself"] = physics.fields
+    state = SimpleNamespace(p=p, qv=qv, physics=physics, chem=None)
+    _mode, price = choose_staging(state, free_bytes=0)
+    held = (40 + 40 + 1 + 40 + 40 + 40 + 2) << 20
+    assert price["second_copy_bytes"] == int(held * SECOND_COPY_FACTOR) + SECOND_COPY_HEADROOM_BYTES
+
+
+def test_a_memory_limit_counts_before_the_cards_free_bytes(monkeypatch):
+    """A run held to 8.5 GB on a 24 GB card took the second copy for the card's own free bytes and ran out of memory."""
+    import sys
+
+    from gpuwm.core.nest_relocation import SECOND_COPY_HEADROOM_BYTES, choose_staging
+
+    own = 2**28
+    need = int(own * 1.5) + SECOND_COPY_HEADROOM_BYTES
+    pool = SimpleNamespace(get_limit=lambda: limit, total_bytes=lambda: 7 * 2**30, free_bytes=lambda: 2**20)
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        get_default_memory_pool=lambda: pool,
+        cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (15 * 2**30, 24 * 2**30)))))
+    state = SimpleNamespace(u=_CardArray(own))
+    for limit, mode, free in ((0, "device", 15 * 2**30), (7 * 2**30 + need, "device", need),
+                              (7 * 2**30 + need - 2**21, "host", need - 2**21), (6 * 2**30, "host", 0)):
+        chosen, price = choose_staging(state)
+        assert (chosen, price["free_bytes"]) == (mode, free + 2**20)
+    limit = 7 * 2**30 + need
+    assert choose_staging(state, copies=2)[0] == "host"
+
+
+def test_released_arrays_are_not_kept_by_the_domains_settled_launches():
+    from gpuwm.core import settled
+
+    class Array(np.ndarray):
+        pass
+
+    class State:
+        pass
+
+    state = State()
+    state.u = np.zeros(4, np.float32).view(Array)
+    held = weakref.ref(state.u)
+    settled.domain(state)["a launch"] = (state.u,)
+    release_state_arrays(state)
+    gc.collect()
+    assert held() is None and not settled.domain(state)
+
+
 def test_auto_staging_moves_on_the_card_and_matches_the_host_road(monkeypatch):
     import gpuwm.core.nest_relocation as relocation
 

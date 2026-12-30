@@ -59,6 +59,7 @@ extern "C" __global__ void cold_start_numbers(
         double nv = __ddiv_rn(__dmul_rn(__dmul_rn(__dmul_rn(
             cs_widen(cs_div(v,(float)c[1])),lam),lam),lam),c[0]);
         seeded = gfk_d2f_rn(nv);
+        if ((__float_as_uint(v) & 0x7fffffffu) == 0u) seeded = v;    // a trace that is zero per volume has no drops
     } else if (species == 1) {
         long long raw_idx = (long long)cs_sub(t,179.0f);
         int idx = (int)max(1LL,min(raw_idx,94LL));

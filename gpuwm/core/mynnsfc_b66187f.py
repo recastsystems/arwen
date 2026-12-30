@@ -211,16 +211,22 @@ OPTIONS = ("-std=c++17", "--ftz=false", "--prec-div=true", "--prec-sqrt=true",
 
 
 def module():
-    """The compiled unit for the current device, psi tables filled."""
+    """The compiled unit for the current device, psi tables filled.
+
+    The first caller's stream fills them; another stream waits for that.
+    """
     import cupy as cp
     from gpuwm.core import regional_speed
+    from gpuwm.core.device_cache import cached_ready
     fast_libm = regional_speed.fast_libm_enabled()
     dev = cp.cuda.runtime.getDevice()
     from gpuwm.core.mynn_surface import zolri_solve_enabled
     cache_key = (dev, fast_libm, zolri_solve_enabled())
-    mod = _MODULES.get(cache_key)
-    if mod is not None:
-        return mod
+    return cached_ready(cp, _MODULES, cache_key, lambda: _build_module(fast_libm))
+
+
+def _build_module(fast_libm):
+    import cupy as cp
     from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
@@ -239,7 +245,6 @@ def module():
     mod.get_function("mynnsfc_wrf_tables")((1,), (1,), (error,))
     if int(error.get()[0]) != 0:
         raise RuntimeError("MYNN-SFC psi_init reported an error")
-    _MODULES[cache_key] = mod
     return mod
 
 

@@ -146,6 +146,22 @@ def prepare_radiation_clouds(atmosphere, fields, state, cfg):
     return RadiationCloudView(dict(atmosphere),original_fields,state,None)
 
 
+def settled_cloud_fraction(fields, qc, qi, *, icloud, mp_physics, f_qi, columns):
+    """The cloud fraction a solver takes as it is, or None where ``cal_cldfra1`` forms it.
+
+    The driver's own (icloud = 3, and Kain-Fritsch's cloud feedback) comes with ``fields``; icloud = 2 is cloud or no
+    cloud per cell.  THE BREAKAGE: CAM, Fu-Liou-Gu and the GSFC shortwave formed icloud = 1's fraction for those too,
+    or stopped at icloud = 3 when the run was built, and New Goddard formed it for icloud = 2.
+    ``columns`` turns a (nz, ny, nx) field into the solver's layout, which ``qc`` and ``qi`` already have.
+    """
+    if "radiation_cldfra3" in fields:
+        return columns(fields["radiation_cldfra3"])
+    if int(icloud) == 2:
+        from gpuwm.core.rrtmgp import cal_cldfra2
+        return cal_cldfra2(qc, qi, f_qc=int(mp_physics) != 0, f_qi=f_qi)
+    return None
+
+
 def prepare_cloud_fraction3(atmosphere, fields, state, cfg):
     """Prepare both solvers' temporary moisture with WRF's diagonal dx.
 

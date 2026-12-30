@@ -470,8 +470,12 @@ def _validate_urban_types(utype, use_wudapt_lcz: int, *,
         raise ValueError("USING 10 WUDAPT LCZ WITHOUT URBPARM_LCZ.TBL. SET "
                          "USE_WUDAPT_LCZ=1 (WRF's fatal: LCZ types 4-11 have "
                          "no row in URBPARM.TBL)")
+    # A grid with no city cell reads no table row, so nothing can be read
+    # wrongly there.  It is a streamed domain's neutral tile buffer, a row
+    # slab of a prepared domain that holds no city, or a rural nest beside a
+    # city nest; refused, none of those runs could start.
     if (not table_bounds_only and int(use_wudapt_lcz) == 1
-            and max_utype <= 3):
+            and 0 < max_utype <= 3):
         raise ValueError("USING URBPARM_LCZ.TBL WITH OLD 3 URBAN CLASSES. SET "
                          "USE_WUDAPT_LCZ=0 (WRF's fatal: the LCZ table's rows "
                          "1-3 are not the three NLCD urban classes)")

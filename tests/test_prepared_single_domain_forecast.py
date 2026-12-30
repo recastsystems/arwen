@@ -370,6 +370,29 @@ def test_the_reader_and_the_writer_agree_on_the_mapped_proof_inventory():
         "drifted apart")
 
 
+def test_capabilities_name_the_donor_fields_icon_eu_and_gem_starts_read():
+    """The listing said ICON-EU reads no sea ice and GEM has one soil layer over an
+    anchor; both compositions bind GFS for those fields."""
+
+    authorities = Path(__file__).resolve().parents[1] / "gpuwm" / "authorities"
+
+    def composition(name):
+        return json.loads((authorities / f"rw-wps-{name}-grib2.composition.json")
+                          .read_text(encoding="utf-8"))
+
+    def words(source):
+        return " ".join(runner.runner_capabilities()["source_profiles"][source]["limitations"])
+
+    assert "sea_ice_fraction" in composition(
+        "icon-eu-regular")["field_sources"]["seaice"]["fields"]
+    assert "none is read" not in words("icon-eu")
+    assert "sea-ice fraction; it is read from the newest GFS analysis" in words("icon-eu")
+    for source in ("gem-gdps", "gem-hrdps", "gem-rdps"):
+        assert composition(source)["soil_layers"]["deep_donor"]["source_id"] == "gfs"
+        assert "deep-soil temperature" not in words(source)
+        assert "read from GFS at the same valid time" in words(source)
+
+
 def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
         tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
@@ -435,6 +458,11 @@ def test_prepared_runner_capability_query_is_side_effect_free_without_run_args(
         "rap-native-na": "uniform-positive-whole-hour",
         "rrfs": "uniform-positive-whole-hour",
     }
+    # The top a reader is told is the one the source row holds a run to.
+    from gpuwm.source_adapters import get_source_adapter
+    lid = get_source_adapter("icon-d2").certified_source_top_pa / 100
+    assert any(f"no higher than {lid:g} hPa" in limit
+               for limit in payload["source_profiles"]["icon-d2"]["limitations"])
     twentycr = payload["source_profiles"]["20crv3"]
     assert twentycr["member_identity"] \
         == "filename_memNNN_not_grib2_pdt"
@@ -2239,7 +2267,7 @@ def test_prepared_highres_preflight_accepts_relocated_config(
     fixture = _prepared_fixture(tmp_path, "gfs", highres={
         "enabled": True, "cache_root": "highres-cache", "fields": "terrain"})
     _bind_synthetic_preflight_geometry(monkeypatch, hierarchy=False)
-    relocated = tmp_path / "relocated" / fixture.experiment.name
+    relocated, former = tmp_path / "relocated" / fixture.experiment.name, fixture.experiment
     relocated.parent.mkdir()
     shutil.copyfile(fixture.experiment, relocated)
     assert relocated.read_bytes() == fixture.experiment.read_bytes()
@@ -2247,8 +2275,12 @@ def test_prepared_highres_preflight_accepts_relocated_config(
     if changed_fields:
         relocated.write_text(relocated.read_text().replace(
             'fields = "terrain"', 'fields = "all"'), encoding="utf-8")
-        with pytest.raises(ValueError, match="experiment_config differs from the portable source manifest"):
+        with pytest.raises(ValueError, match="experiment_config differs from the portable source manifest") as refusal:
             _preflight_fixture(fixture)
+        said = str(refusal.value)       # which setting, and what to do
+        assert "is not the file this start was prepared from: " in said and "prepare it again with gpuwm go " in said
+        assert f"give the file it was prepared from: {former}" in said and former.is_file()
+        assert "static.highres.fields ('terrain' when prepared, 'all' now)" in said
     else:
         inputs = _preflight_fixture(fixture)
         assert inputs.cache_reader.verify_all()["status"] == "PASS"
@@ -2658,7 +2690,6 @@ _EXPECTED_280_PREFLIGHT_REFUSALS = {
         "registry physics of parameters.icloud (changed)",
         # 3.0: MYNN's icloud_bl cloud coupling is a declared parameter.
         "registry physics of parameters.icloud_bl (changed)",
-        "registry physics of parameters.moist_cq (changed)",
         # 3.0.20: a configuration that names no ra_call_offset calls
         # radiation on the output times (-1, gpuwm/radiation_phase.py);
         # 2.8.0 called it at step 0, so the phase is a physics change.
@@ -2676,7 +2707,6 @@ _EXPECTED_280_PREFLIGHT_REFUSALS = {
         "registry physics of parameters.icloud (changed)",
         # 3.0: MYNN's icloud_bl cloud coupling is a declared parameter.
         "registry physics of parameters.icloud_bl (changed)",
-        "registry physics of parameters.moist_cq (changed)",
         # 3.0.20: a configuration that names no ra_call_offset calls
         # radiation on the output times (-1, gpuwm/radiation_phase.py);
         # 2.8.0 called it at step 0, so the phase is a physics change.
@@ -3190,6 +3220,31 @@ def test_the_forecast_door_refuses_the_content_sha_without_a_traceback(
     # Refused before any directory was claimed: a mistyped digest must
     # not leave a run directory behind to clean up.
     assert not outdir.exists()
+
+
+@requires_cupy
+@pytest.mark.parametrize("name", ["CannotPlan", "StreamingRefused"])
+def test_the_forecast_door_refuses_a_tiling_without_a_traceback(tmp_path, monkeypatch, capsys, name):
+    """A domain no tiling fits, or one whose memory another program took: a sentence and exit code 2.
+
+    ``gpuwm sim`` of 200 x 160 x 300 on 8 GB ended in the traceback of the planner and exit code 1.
+    """
+    from tilestream.autoplan import CannotPlan
+    fixture = _prepared_fixture(tmp_path, "gfs", physics_profile=None)
+    _bind_synthetic_preflight_geometry(monkeypatch, hierarchy=False)
+    error = (CannotPlan("no usable road, draw a smaller box", "vram") if name == "CannotPlan" else
+             runner.streaming.StreamingRefused("no usable road, draw a smaller box"))
+
+    def refused(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(runner, "run_prepared_forecast", refused)
+    rc = runner.main([
+        "--source", "gfs", "--prepared-root", str(fixture.prepared),
+        "--proof-sha256", _sha256(fixture.proof), "--source-manifest-sha256", _sha256(fixture.source_manifest),
+        "--prepared-content-sha256", fixture.content_sha256, "--experiment-config", str(fixture.experiment),
+        "--wps-namelist", str(fixture.wps), "--io-mode", "history", "--outdir", str(tmp_path / "outdir")])
+    terminal = capsys.readouterr().err
+    assert rc == 2 and "refused: no usable road, draw a smaller box" in terminal and "Traceback" not in terminal
 
 
 def test_20crv3_preflight_rejects_stale_mapped_proof_content_hash(

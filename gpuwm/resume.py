@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.checkpoint_retention import (  # noqa: F401 -- re-exported: the doors import them from here too
     DEFAULT_KEEP_CHECKPOINTS, KEEP_CHECKPOINTS_ENV, add_retention_argument, checkpoint_sets_argument)
 
@@ -200,14 +201,19 @@ def apply_retention_argument(args) -> None:
         os.environ[KEEP_CHECKPOINTS_ENV] = str(int(args.keep_checkpoints))
 
 
-def retire_superseded_checkpoints(outdir, keep: int | None = None) -> list[Path]:
+def retire_superseded_checkpoints(outdir, keep: int | None = None, *,
+                                  written: Path | None = None) -> list[Path]:
     """Remove every checkpoint set older than the newest ``keep`` complete ones.
 
     ``keep`` defaults to :func:`checkpoint_retention`.  A set counts as
     complete when every domain its own header declares is on disk
     (:func:`_whole_on_disk`); a torn set newer than the kept ones is left
     alone (resume skips it with its reason), and anything older than the
-    kept ones goes.  Returns the removed files.
+    kept ones goes.  Sets valid after the one written last belong to an
+    earlier run into the same folder and stay.  ``written`` is a file of that
+    set, which a writer names; without it the files' times say which it is,
+    and those mislead where the clock was set back or the folder was copied
+    from a machine whose clock runs ahead.  Returns the removed files.
 
     A retired set's ``.member.json`` binding (the ensemble member identity
     record ``restart_roster.bind_checkpoint_member`` writes beside a set's
@@ -230,6 +236,19 @@ def retire_superseded_checkpoints(outdir, keep: int | None = None) -> list[Path]
     sets = discover_checkpoint_sets(outdir)
     if not sets:
         return []
+    # This runs right after a set was written, so the set written last is this
+    # run's.  Sets of LATER valid times are an earlier run's into this folder
+    # (the same command again, or a restart from an earlier checkpoint): they
+    # supersede nothing, and nothing here supersedes them.  Counted among the
+    # newest, they had the run remove each set it had just written and stop on
+    # its next step, because its checkpoint could not be read back.
+    named = None if written is None else Path(written).name
+    last = next((item for item in sets if named is not None and named in
+                 {path.name for path in item.members.values()}), None)
+    if last is None:
+        last = max(sets, key=_written_at)
+    sets = [last] + [item for item in sets if item is not last
+                     and item.valid_time <= last.valid_time]
     kept, removed, kept_sets, said = 0, [], [], []
     for item in sets:
         if kept < keep:
@@ -285,6 +304,15 @@ def _say_retention(outdir: Path, keep: int | None) -> None:
         how = "keeps every restart set"
     print(f"checkpoint retention: {_retention_folder(outdir)} {how} "
           f"({KEEP_CHECKPOINTS_ENV}={asked})", flush=True)
+
+
+def _written_at(item: CheckpointSet) -> tuple:
+    """When ``item`` was written; the later valid time on a tie."""
+    stamps = [0]
+    for path in item.members.values():
+        with contextlib.suppress(OSError):
+            stamps.append(path.stat().st_mtime_ns)
+    return max(stamps), item.valid_time
 
 
 def _whole_on_disk(item: CheckpointSet) -> bool:
@@ -372,11 +400,9 @@ def _resolved_memory_mode(config) -> str | None:
     config = Path(config)
     if not config.is_file():
         return None
-    import tomllib
 
     try:
-        with open(config, "rb") as stream:
-            raw = tomllib.load(stream)
+        raw = read_config_tables(config)
     except (OSError, ValueError):
         return None
     tables = [raw.get("tiles")]
@@ -426,20 +452,25 @@ def resume_written_mode_note(checkpoint, *, read_header=_default_read_header,
 
     ``None`` costs nothing and refuses nothing.  It is the answer for a
     checkpoint that names no road (one written before the stamp existed,
-    or one written by the streamed writer, which does not stamp yet; see
+    or in tiles by a release up to 3.1.3; see
     ``gpuwm.io.restart.written_mode_note``) and for a header that cannot
     be read at all, which the restart machinery refuses a moment later
     with the file in its hands.  So no note is read as "the file does
     not say", and the note is only ever made about a file that does.
     """
-    from gpuwm.io.restart import header_written_mode
+    from gpuwm.io.restart import WRITTEN_MODE_HEADER_KEY, header_written_mode
+    from gpuwm.io.restart_continuation import layout_words
 
     try:
-        written = header_written_mode(read_header(checkpoint))
+        header = read_header(checkpoint)
+        written = header_written_mode(header)
+        cut = layout_words(header[WRITTEN_MODE_HEADER_KEY]) if written else None
     except Exception:
         return None
     if written is None:
         return None
+    if cut and cut != "whole":
+        written += f" ({cut})"
     resolved = None if config is None else _resolved_memory_mode(config)
     if resolved is None:
         return (f"this checkpoint was WRITTEN {written}; the restart is "
@@ -452,6 +483,38 @@ def resume_written_mode_note(checkpoint, *, read_header=_default_read_header,
             "identity), so the difference is disclosed and never refused")
 
 
+def _last_runs_first(outdir: Path, sets: list[CheckpointSet]
+                     ) -> list[CheckpointSet]:
+    """``sets``, newest first, with the last run's own before the others.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm run`` with a changed configuration
+    into a folder that already held a longer run, stopped halfway.  The set
+    valid latest is the earlier run's, so ``gpuwm resume`` took that one and
+    ended in "differ(s) from the checkpoint" beside this run's own good set.
+
+    The last run's are the set ``run-progress.json`` names and those written
+    after that run started; the record's own start is that of the worker, and
+    a recovered run's first worker began when its configuration was captured.  Without that record, or in a copied folder whose
+    files are all newer than it, the order stays.
+    """
+    from gpuwm.supervisor import HEARTBEAT_NAME, read_heartbeat
+
+    try:
+        record = read_heartbeat(outdir / HEARTBEAT_NAME)
+        started = datetime.fromisoformat(
+            record.started_at_utc.replace("Z", "+00:00")).timestamp()
+    except (OSError, TypeError, ValueError):
+        return sets
+    with contextlib.suppress(OSError):
+        started = min(started, (
+            outdir / f"captured-config-{record.run_id}.toml").stat().st_mtime)
+    named = re.split(r"[\\/]", record.last_checkpoint or "")[-1]
+    own = [item for item in sets
+           if _written_at(item)[0] / 1e9 >= started
+           or any(path.name == named for path in item.members.values())]
+    return own + [item for item in sets if item not in own]
+
+
 def resolve_resume_checkpoint(outdir, spec: str | Path = LATEST, *,
                               validate=_default_validate,
                               read_header=_default_read_header,
@@ -460,7 +523,8 @@ def resolve_resume_checkpoint(outdir, spec: str | Path = LATEST, *,
 
     An explicit path is returned as-is after an existence check -- the
     restart machinery owns its validation and its identity refusals.
-    ``latest`` walks the discovered sets newest first and returns the
+    ``latest`` walks the discovered sets newest first, the last run's
+    before an earlier run's (:func:`_last_runs_first`), and returns the
     first whose members are all manifest-valid and whose tree header
     agrees with the files on disk; every newer set refused on the way is
     recorded so the caller can print why the resume point is older than
@@ -510,6 +574,8 @@ def resolve_resume_checkpoint(outdir, spec: str | Path = LATEST, *,
             "must have written a restart (restart_interval_s).  Resume "
             "requires a complete valid set of gpuwmrst_d*.npz "
             "checkpoints")
+    latest = candidates[0]
+    candidates = _last_runs_first(outdir, candidates)
     skipped: list[str] = []
     for candidate in candidates:
         try:
@@ -517,6 +583,11 @@ def resolve_resume_checkpoint(outdir, spec: str | Path = LATEST, *,
         except Exception as exc:
             skipped.append(f"{candidate.describe()}: {exc}")
             continue
+        if (latest.valid_time > candidate.valid_time
+                and candidates.index(latest) > candidates.index(candidate)):
+            notes += (f"{latest.handle} is valid later but is an earlier "
+                      "run's into this folder; name it with --from to "
+                      "continue that one",)
         return ResumeResolution(checkpoint=candidate.handle,
                                 checkpoint_set=candidate,
                                 skipped=tuple(skipped),

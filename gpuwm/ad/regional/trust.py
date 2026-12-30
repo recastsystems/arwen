@@ -121,7 +121,7 @@ def ratio_words(rows: list, more: str = "") -> tuple[str, str]:
 
 
 def check(state, cfg, slot, steps: int, grads: dict, start: dict, measure, j0: float, *, edge: int = 5,
-          sizes=SIZES, trace_ice: float = 0.0) -> dict:
+          sizes=SIZES, trace_cut: float = 0.0) -> dict:
     """Run the engine from the moved starts; ``{"verdict", "line", "rows"}``.
 
     ``state`` is a model state of the window (it is left at the end of the last run), ``slot`` a
@@ -157,6 +157,6 @@ def check(state, cfg, slot, steps: int, grads: dict, start: dict, measure, j0: f
                      "made_plus": got[1.0] - j0, "made_minus": got[-1.0] - j0,
                      "ratio": made / predicted if predicted and math.isfinite(predicted) else float("nan")})
     thompson = int(getattr(cfg, "mp_physics", 0) or 0) == 8
-    verdict, line = ratio_words(rows, ", or take Thompson's derivative to traces of ice at a finite amount (--trace-ice 1e-6)"
-                                if thompson and not trace_ice else "")
+    verdict, line = ratio_words(rows, ", or drop the derivative to traces of cloud and ice between the steps (--trace-cut 1e-6)"
+                                if thompson and not trace_cut else "")
     return {"verdict": verdict, "line": line, "rows": rows, "largest_move": dict(SIZE)}

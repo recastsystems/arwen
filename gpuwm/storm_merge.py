@@ -195,8 +195,17 @@ def perturbation_targets(doc, valid_time):
                       f"{float(record['minimum_pressure_pa']) / 100:.0f} hPa")
 
 
-def compose_donor(doc, work_dir, workers=None):
+def compose_donor(doc, work_dir, workers=None, *, valid_time):
+    """The donor's canonical frames, holding ``valid_time`` where its files do.
+
+    A donor whose grid follows the storm (HAFS ``DOMAIN=storm``) is composed
+    one grid at a time and only up to the start, the one time the merge reads.
+    Breakage it prevents: given the files its ordinary fetch writes, every
+    such donor was refused, "finite rectangle requires one grid per decode
+    batch".
+    """
     from gpuwm.mapped_authoring import author_input_manifest
+    from gpuwm.mapped_direct import _moving_grid_batches
     from gpuwm.mapped_engine_bridge import run_engine
     from gpuwm.source_adapters import get_source_adapter
     from gpuwm.source_authorities import (packaged_authorities, packaged_contributing_mappings,
@@ -209,18 +218,25 @@ def compose_donor(doc, work_dir, workers=None):
     work_dir.mkdir(parents=True, exist_ok=False)
     primary = [Path(v) for v in doc["input_files"]]
     supplements = {k: [Path(v) for v in values] for k, values in doc["supplements"].items()}
-    manifest = author_input_manifest(work_dir / "inputs.json", mapping_path=authorities["mapping"],
-        composition_path=authorities["composition"], primary_files=primary,
-        supplement_files=supplements, provenance_files=provenance, contributing_mappings=contributing)
-    execution = run_engine("compose", mapping=authorities["mapping"], files=primary,
-        composition=authorities["composition"], supplements=supplements, provenance=provenance,
-        contributing_mappings=contributing, input_manifest=manifest["manifest"]["path"],
-        input_manifest_sha256=manifest["manifest"]["sha256"], output=work_dir / "composed",
-        threads=workers, lead_batch=True)
-    evidence = {"donor-input-manifest.json": (work_dir / "inputs.json").read_bytes()}
+    batches = _moving_grid_batches(authorities["mapping"], primary, supplements) or [(0, primary, supplements)]
+    for ordinal, files, roles in batches:
+        inputs, composed = work_dir / f"inputs-{ordinal}.json", work_dir / f"composed-{ordinal}"
+        manifest = author_input_manifest(inputs, mapping_path=authorities["mapping"],
+            composition_path=authorities["composition"], primary_files=files,
+            supplement_files=roles, provenance_files=provenance, contributing_mappings=contributing)
+        execution = run_engine("compose", mapping=authorities["mapping"], files=files,
+            composition=authorities["composition"], supplements=roles, provenance=provenance,
+            contributing_mappings=contributing, input_manifest=manifest["manifest"]["path"],
+            input_manifest_sha256=manifest["manifest"]["sha256"], output=composed,
+            threads=workers, lead_batch=True)
+        held = {frame["valid_time"] for frame in json.loads((composed / "frames.json").read_bytes())["frames"]}
+        if valid_time in held or ordinal == batches[-1][0]:
+            break
+        shutil.rmtree(composed)
+    evidence = {"donor-input-manifest.json": inputs.read_bytes()}
     for role, path in {**authorities, **contributing, **provenance}.items():
         evidence[f"donor-{role}.json"] = Path(path).read_bytes()
-    return work_dir / "composed", execution, evidence
+    return composed, execution, evidence
 
 
 def run_merge(background, donor, output, *, valid_time, declaration, workers=None):
@@ -244,12 +260,38 @@ def run_merge(background, donor, output, *, valid_time, declaration, workers=Non
     request_path.write_text(json.dumps(request, indent=2) + "\n")
     from gpuwm.ingest.preparation_workers import worker_environment
     completed = subprocess.run([str(binary), "--request", str(request_path)],
-        env=worker_environment(workers), capture_output=True, text=True)
+        env=worker_environment(workers), capture_output=True, text=True, encoding="utf-8", errors="replace")
     if completed.returncode:
         raise ValueError(completed.stderr.strip() or "native storm merge failed")
     receipt = json.loads(completed.stdout)
     receipt["engine_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     return receipt, request_path.read_bytes()
+
+
+def start_frames(frames, valid_time):
+    """The native frameset that holds the start, or ``None``.
+
+    A window decoded grid by grid (a storm-following source) keeps one
+    frameset a grid; every other window is one frameset.
+    """
+    from gpuwm.mapped_engine_bridge import FrameSet
+    return next((part for part in getattr(frames, "parts", (frames,)) if isinstance(part, FrameSet)
+                 and valid_time in {value.isoformat() for value in part.valid_times}), None)
+
+
+def with_start(frames, start, changed):
+    """``frames`` with the frameset ``start`` replaced by ``changed``, or ``None`` where their clocks differ."""
+    from gpuwm.mapped_composition import PostedFrames
+    if changed.valid_times != start.valid_times:
+        return None
+    if frames is start:
+        return changed
+    parts = [changed if part is start else part for part in frames.parts]
+    where = [(part, local) for part in parts for local in range(len(part))]
+    window = PostedFrames(frames.valid_times, where.__getitem__)
+    for part in parts:
+        window.add_part(part)
+    return window
 
 
 class _MergedBundle:
@@ -316,34 +358,35 @@ def apply_to_bundle(bundle, doc, *, valid_time, scratch, workers=None, native_gr
     """Insert once, before every root/child initialization interpolates."""
     import tempfile
     from gpuwm.mapped_engine_bridge import FrameSet
-    if not isinstance(bundle.frames, FrameSet):
-        raise ValueError("storm merge requires the native canonical frame writer")
+    start = start_frames(bundle.frames, valid_time)
+    if start is None:
+        raise ValueError(f"storm merge requires the native canonical frame writer's frame at {valid_time}")
     work = tempfile.TemporaryDirectory(prefix="gpuwm-storm-merge-", dir=scratch)
     try:
         root = Path(work.name)
-        donor, execution, evidence = compose_donor(doc, root / "donor", workers)
+        donor, execution, evidence = compose_donor(doc, root / "donor", workers, valid_time=valid_time)
         applied = dict(doc)
         if 'target_grid' not in applied and native_grids:
             radius = doc['radius_km']+doc['blend_width_km']
             if doc.get('core_perturbation'):
                 row = perturbation_row(doc['core_perturbation']['table'],doc['core_perturbation']['row'])
                 radius = max(radius,row['outer_radius_km']+row['shift_max_km'])
-            lattice = initialization_lattice(bundle.frames.directory,donor,valid_time=valid_time,
+            lattice = initialization_lattice(start.directory,donor,valid_time=valid_time,
                 native_grids=native_grids,centre=doc['center_deg'],radius_km=radius)
             if lattice is not None:
                 applied['target_grid'] = lattice
                 print(f"storm-merge: preserve donor core on {lattice['nx']} x {lattice['ny']} "
                       f"initialization points at {lattice['spacing_deg']:.6g} degrees; "
                       "resolution from donor and receiving domains",flush=True)
-        receipt, request = run_merge(bundle.frames.directory, donor, root / "merged",
+        receipt, request = run_merge(start.directory, donor, root / "merged",
             valid_time=valid_time, declaration=applied, workers=workers)
-        frames = FrameSet(root / "merged")
-        if frames.valid_times != bundle.frames.valid_times:
+        frames = with_start(bundle.frames, start, FrameSet(root / "merged"))
+        if frames is None:
             raise ValueError("storm merge changed the forcing clock")
         evidence.update({"request.json": request,
             "receipt.json": (json.dumps(receipt, sort_keys=True) + "\n").encode(),
             "declaration.json": (json.dumps(doc, sort_keys=True) + "\n").encode(),
-            "background-frames.json": (bundle.frames.directory / "frames.json").read_bytes(),
+            "background-frames.json": (start.directory / "frames.json").read_bytes(),
             "donor-frames.json": (donor / "frames.json").read_bytes(),
             "merged-frames.json": (root / "merged/frames.json").read_bytes()})
         if doc.get("core_perturbation"):

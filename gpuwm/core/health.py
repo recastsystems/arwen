@@ -403,6 +403,15 @@ class StepStabilityError(RuntimeError):
                 else f"step.d{self.grid_id:02d}")
 
 
+class StabilityGateError(FloatingPointError):
+    """A runner's own state gate: the history-frame threshold, or the state a run ends or resumes on.
+
+    Still a :class:`FloatingPointError` with the gate's own text. Typed so
+    that :mod:`gpuwm.stability_retry` can tell a model state out of bounds
+    from any other arithmetic error and go back instead of ending the run.
+    """
+
+
 class HealthCheckError(FloatingPointError):
     """A synchronized model-state health gate failed."""
 
@@ -1125,7 +1134,13 @@ def _native_health_entry():
     from gpuwm.core import portable_math
     try:
         library = portable_math._load()
-        entry = getattr(library, "gpuwm_validate_health_fields_rim", None)
+        entry = getattr(library, "gpuwm_validate_health_fields_steps", None)
+        supports_steps = entry is not None
+        if entry is None:
+            entry = getattr(library, "gpuwm_validate_health_fields_moved", None)
+        supports_moves = entry is not None
+        if entry is None:
+            entry = getattr(library, "gpuwm_validate_health_fields_rim", None)
         supports_rim = entry is not None
         if entry is None:
             entry = getattr(library, "gpuwm_validate_health_fields", None)
@@ -1135,6 +1150,8 @@ def _native_health_entry():
         entry.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
                           ctypes.POINTER(_HostHealthResult)]
         entry.supports_rim = supports_rim
+        entry.supports_moves = supports_moves
+        entry.supports_steps = supports_steps
         if supports_rim:
             entry.argtypes += [ctypes.c_void_p]
         entry.restype = ctypes.c_int32
@@ -1149,6 +1166,43 @@ def _rim_geometry(field: HealthField) -> tuple[int, int, int]:
     return int(shape[-2]), int(shape[-1]), field.rule.rim_width
 
 
+def _row_steps(values, auxiliary=None):
+    """``(numbers in a row, how many further on the next row begins, the same of the auxiliary)`` as the library reads
+    them: zeros where both lie in one piece.  None when more than the rows lies apart.
+
+    The host store of a run in tiles pads its rows (tilestream/host_rows.py), and NumPy read each of its fields on one
+    core at every full check."""
+    def step(array):
+        if array.flags.c_contiguous:
+            return array.shape[-1] if array.ndim else 0
+        apart, rest = divmod(array.strides[-2], array.itemsize)
+        even = all(array.shape[at] == 1 or array.strides[at] == array.strides[at + 1] * array.shape[at + 1]
+                   for at in range(array.ndim - 2))
+        return apart if even and not rest and array.strides[-1] == array.itemsize and apart >= array.shape[-1] else None
+
+    beside = auxiliary is not None and auxiliary.shape == values.shape
+    if values.flags.c_contiguous and (auxiliary is None or auxiliary.flags.c_contiguous):
+        return 0, 0, 0
+    if values.ndim < 2 or not (auxiliary is None or beside or auxiliary.flags.c_contiguous):
+        return None
+    steps = step(values), step(auxiliary) if beside else 0
+    return None if None in steps else (values.shape[-1], *steps)
+
+
+def _rim_words(entry, fields):
+    """The rim of each field as ``entry`` reads it; one that takes moved planes gets the move beside it, and one that
+    takes rows that lie apart gets their steps."""
+    rims = [_rim_geometry(field) for field in fields]
+    if not getattr(entry, "supports_moves", False):
+        return np.asarray(rims, dtype=np.uintp)
+    moves = [field.rule.rim_shift or (0, 0) for field in fields]
+    words = [(*rim, int(dj), int(di)) for rim, (di, dj) in zip(rims, moves)]
+    if getattr(entry, "supports_steps", False):
+        words = [(*word, *_row_steps(np.asarray(field.values), None if field.auxiliary is None else np.asarray(field.auxiliary)))
+                 for word, field in zip(words, fields)]
+    return np.asarray(words, dtype=np.int64)
+
+
 def _native_health_descriptor(field):
     # Metadata only. Unusual arrays keep their original conversion and scan.
     host_types = (np.ndarray, np.generic, float, int)
@@ -1156,19 +1210,19 @@ def _native_health_descriptor(field):
         return None
     values = np.asarray(field.values)
     types = {np.dtype(np.float32): 1, np.dtype(np.float64): 2}
-    if (values.dtype not in types or not values.flags.c_contiguous
-            or values.size >= 1 << 48 or field.rule.status_class not in STATUS_BITS
+    whole = values.dtype == np.int32 and field.auxiliary is None        # compared with the bounds in double precision
+    if (not (whole or values.dtype in types) or values.size >= 1 << 48 or field.rule.status_class not in STATUS_BITS
             or any(bound is not None and type(bound) not in (float, int)
                    for bound in (field.rule.lower, field.rule.upper))):
         return None
     auxiliary = None
     mode, plane, auxiliary_type = 0, 0, 0
-    result_type = types[values.dtype]
+    result_type = 2 if whole else types[values.dtype]
     if field.auxiliary is not None:
         if not isinstance(field.auxiliary, host_types):
             return None
         auxiliary = np.asarray(field.auxiliary)
-        if auxiliary.dtype not in types or not auxiliary.flags.c_contiguous:
+        if auxiliary.dtype not in types:
             return None
         if field.aux_mode == "inactive-positive-infinity" and auxiliary.shape == values.shape:
             mode, plane = 3, field.plane_size
@@ -1187,6 +1241,8 @@ def _native_health_descriptor(field):
         result_type = types.get(np.result_type(values, auxiliary))
         if result_type is None:
             return None
+    if _row_steps(values, auxiliary) is None:
+        return None
     flags = ((_LOWER if field.rule.lower is not None else 0)
              | (_UPPER if field.rule.upper is not None else 0)
              | (_STRICT_LOWER if field.rule.strict_lower else 0))
@@ -1202,7 +1258,7 @@ def _native_health_descriptor(field):
         return None
     descriptor = _HostHealthDescriptor(values.ctypes.data,
         None if auxiliary is None else auxiliary.ctypes.data, values.size, plane,
-        types[values.dtype], auxiliary_type, result_type, mode, flags,
+        3 if whole else types[values.dtype], auxiliary_type, result_type, mode, flags,
         field.rule.status_bit, lower, upper)
     return descriptor, values, auxiliary
 
@@ -1220,16 +1276,20 @@ def validate_fields_cpu(fields: Mapping[str, Any] | Sequence[HealthField],
         return _validate_fields_numpy(fields, phase=phase)
     descriptors = (tuple(field_from_array(name, value) for name, value in fields.items())
                    if isinstance(fields, Mapping) else tuple(fields))
-    if (any(field.rule.rim_shift is not None for field in descriptors)
+    if ((not getattr(entry, "supports_moves", False)
+                and any(field.rule.rim_shift is not None for field in descriptors))
             or (not getattr(entry, "supports_rim", False)
                 and any(_rim_geometry(field)[2] for field in descriptors))):
-        # An older ABI cannot represent the allowance, and none can
-        # represent a rim that has moved. The NumPy path
+        # An older ABI cannot represent the allowance, or not the one of a
+        # rim that has moved. The NumPy path
         # retains the floor and applies the same known domain geometry.
         return _validate_fields_numpy(descriptors, phase=phase)
     native, indices, keepalive, fallback = [], [], [], []
     for index, field in enumerate(descriptors):
         prepared = _native_health_descriptor(field)
+        if (prepared is not None and not getattr(entry, "supports_steps", False)
+                and (prepared[0].value_type == 3 or any(_row_steps(*prepared[1:])))):
+            prepared = None                 # a library that reads real numbers in one piece only
         if prepared is None:
             # Preserve uncommon conversion/comparison exception ordering.
             # Integer, boolean and other real numeric arrays can coexist
@@ -1250,8 +1310,7 @@ def validate_fields_cpu(fields: Mapping[str, Any] | Sequence[HealthField],
         result = _HostHealthResult()
         args = [jobs, len(native), portable_math._workers(None), ctypes.byref(result)]
         if getattr(entry, "supports_rim", False):
-            geometry = np.asarray([_rim_geometry(descriptors[i]) for i in indices],
-                                  dtype=np.uintp)
+            geometry = _rim_words(entry, [descriptors[i] for i in indices])
             args.append(geometry.ctypes.data)
         code = int(entry(*args))
         if code:
@@ -1359,6 +1418,12 @@ def _store_health_descriptors(state, carriers, store, *, domain_shape,
     auxiliaries = {} if auxiliaries is None else auxiliaries
     ny, nx = int(domain_shape[0]), int(domain_shape[1])
     key_by_id = {id(array): key for key, array in carriers.items()}
+    # What belongs to the domain and not to a place on its map: a row for every turbine, every followed point or every
+    # report, a clock.  It is the same on a slab and in the store.
+    # THE BREAKAGE THIS PREVENTS: a farm of 120 turbines in tiles stopped before its first step, "store carrier
+    # 'fields/wind_mav_hub' is (120, 10), whose horizontal extent is not this domain's (240, 240)".
+    from tilestream.global_inventory import global_keys
+    tables = frozenset(global_keys(carriers))
     descriptors: list[HealthField] = []
     covered: list[str] = []
     uncovered: list[str] = []
@@ -1382,7 +1447,12 @@ def _store_health_descriptors(state, carriers, store, *, domain_shape,
                 f"store carrier {key!r} is {values.ndim}-D {values.dtype} "
                 f"against a gated field {field.name!r} of "
                 f"{getattr(field.values, 'ndim', '?')}-D {field.values.dtype}")
-        if values.ndim >= 2 and (
+        if key in tables:
+            if tuple(values.shape) != tuple(field.values.shape):
+                raise ValueError(
+                    f"store carrier {key!r} is a table of the domain of {tuple(values.shape)} against "
+                    f"{tuple(field.values.shape)} on the domain's part")
+        elif values.ndim >= 2 and (
                 int(values.shape[-2]) not in (ny, ny + 1)
                 or int(values.shape[-1]) not in (nx, nx + 1)):
             raise ValueError(
@@ -1461,6 +1531,94 @@ def _cuda_pointer(value: Any, name: str) -> int:
     return int(value.data.ptr)
 
 
+def _gate_tables(collected, ceiling):
+    """The kernel's lists for ``collected``, as the words each of its arrays takes.
+
+    Returns the fields scanned, the integer fields left out, the lists by the name of the validator's array
+    (``_ptr``, ``_aux``, ...), and the chunk length and count of the launch.
+    """
+    fields: list[HealthField] = []
+    excluded: list[HealthField] = []
+    storage_flags: list[int] = []
+    pointers_by_field: list[int] = []
+    seen: set[tuple] = set()
+    for field in collected:
+        flag = gpu_integer_policy(field.name, field.values.dtype)
+        if flag is None:
+            excluded.append(field)
+            continue
+        pointer = _cuda_pointer(field.values, field.name)
+        # collect_state_fields reaches the cumulus-tendency and
+        # microphysics-accumulator buffers twice, once as a driver
+        # attribute and once as restart-persistent scratch.  A second
+        # descriptor over the identical allocation, extent and rule reads
+        # the same bytes to the same verdict, and atomicMin already keeps
+        # the first registration, so scanning it again buys nothing.  The
+        # auxiliary enters the key by object identity rather than by base
+        # pointer: anything short of provably the same scan is kept.
+        key = (pointer, int(field.values.size), flag, field.rule,
+               id(field.auxiliary), field.aux_mode, field.plane_size)
+        if key in seen:
+            continue
+        seen.add(key)
+        fields.append(field)
+        storage_flags.append(flag)
+        pointers_by_field.append(pointer)
+    fields_tuple = tuple(fields)
+    pointers = np.zeros(ceiling, dtype=np.uint64)
+    auxiliaries = np.zeros(ceiling, dtype=np.uint64)
+    sizes = np.zeros(ceiling, dtype=np.uint64)
+    bounds = np.zeros((ceiling, 2), dtype=np.float32)
+    flags = np.zeros(ceiling, dtype=np.uint32)
+    planes = np.zeros(ceiling, dtype=np.uint32)
+    bits = np.zeros(ceiling, dtype=np.uint64)
+    rims = np.zeros((ceiling, 3), dtype=np.uint32)
+    for index, field in enumerate(fields):
+        pointers[index] = pointers_by_field[index]
+        sizes[index] = int(field.values.size)
+        rule = field.rule
+        rims[index] = _rim_geometry(field)
+        flags[index] |= storage_flags[index]
+        if rule.lower is not None and rule.rim_shift is None:
+            flags[index] |= _LOWER
+            bounds[index, 0] = np.float32(rule.lower)
+        if rule.upper is not None:
+            flags[index] |= _UPPER
+            bounds[index, 1] = np.float32(rule.upper)
+        if rule.strict_lower:
+            flags[index] |= _STRICT_LOWER
+        if field.auxiliary is not None:
+            if np.dtype(field.auxiliary.dtype) != np.dtype(np.float32):
+                raise TypeError(
+                    f"GPU health auxiliary for {field.name!r} must be "
+                    "float32")
+            auxiliaries[index] = _cuda_pointer(
+                field.auxiliary, field.name + " auxiliary")
+            flags[index] |= _ADD_AUX
+            if field.aux_mode == "inactive-positive-infinity":
+                if field.auxiliary.shape != field.values.shape:
+                    raise ValueError("native diagnostic activity shape differs from values")
+                flags[index] |= _INACTIVE_POSINF
+                planes[index] = field.plane_size
+            elif field.aux_mode == "level":
+                flags[index] |= _AUX_LEVEL
+                planes[index] = field.plane_size
+            elif field.aux_mode != "direct":
+                raise ValueError(
+                    f"unknown auxiliary mode {field.aux_mode!r}")
+        bits[index] = rule.status_bit
+    initial = np.asarray([0, (1 << 64) - 1], dtype=np.uint64)
+    tables = dict(
+        ptr=_word_floats(_u64_words(pointers)), aux=_word_floats(_u64_words(auxiliaries)),
+        size=_word_floats(_u64_words(sizes)), bounds=bounds, flags=_word_floats(flags),
+        planes=_word_floats(planes), status=_word_floats(_u64_words(bits)),
+        rim=rims.view(np.float32), result=_word_floats(_u64_words(initial)))
+    scanned = sizes[:len(fields)]
+    chunk = max(_MIN_CHUNK_ELEMENTS, int(scanned.sum()) // _CHUNK_TARGET_BLOCKS)
+    largest = int(scanned.max(initial=0))
+    return fields_tuple, tuple(excluded), tables, chunk, max(1, (largest + chunk - 1) // chunk)
+
+
 class StateHealthValidator:
     """Reusable one-launch CUDA validator for one prepared DomainState."""
 
@@ -1509,93 +1667,10 @@ class StateHealthValidator:
             self.state, backend="gpu", extra_tables=self.extra_tables)
             if self._field_provider is None else self._field_provider())
         collected = _with_carried_rim(collected, self.rim_shift())
-        fields: list[HealthField] = []
-        excluded: list[HealthField] = []
-        storage_flags: list[int] = []
-        pointers_by_field: list[int] = []
-        seen: set[tuple] = set()
-        for field in collected:
-            flag = gpu_integer_policy(field.name, field.values.dtype)
-            if flag is None:
-                excluded.append(field)
-                continue
-            pointer = _cuda_pointer(field.values, field.name)
-            # collect_state_fields reaches the cumulus-tendency and
-            # microphysics-accumulator buffers twice, once as a driver
-            # attribute and once as restart-persistent scratch.  A second
-            # descriptor over the identical allocation, extent and rule reads
-            # the same bytes to the same verdict, and atomicMin already keeps
-            # the first registration, so scanning it again buys nothing.  The
-            # auxiliary enters the key by object identity rather than by base
-            # pointer: anything short of provably the same scan is kept.
-            key = (pointer, int(field.values.size), flag, field.rule,
-                   id(field.auxiliary), field.aux_mode, field.plane_size)
-            if key in seen:
-                continue
-            seen.add(key)
-            fields.append(field)
-            storage_flags.append(flag)
-            pointers_by_field.append(pointer)
-        fields_tuple = tuple(fields)
-        pointers = np.zeros(self._ceiling, dtype=np.uint64)
-        auxiliaries = np.zeros(self._ceiling, dtype=np.uint64)
-        sizes = np.zeros(self._ceiling, dtype=np.uint64)
-        bounds = np.zeros((self._ceiling, 2), dtype=np.float32)
-        flags = np.zeros(self._ceiling, dtype=np.uint32)
-        planes = np.zeros(self._ceiling, dtype=np.uint32)
-        bits = np.zeros(self._ceiling, dtype=np.uint64)
-        rims = np.zeros((self._ceiling, 3), dtype=np.uint32)
-        for index, field in enumerate(fields):
-            pointers[index] = pointers_by_field[index]
-            sizes[index] = int(field.values.size)
-            rule = field.rule
-            rims[index] = _rim_geometry(field)
-            flags[index] |= storage_flags[index]
-            if rule.lower is not None and rule.rim_shift is None:
-                flags[index] |= _LOWER
-                bounds[index, 0] = np.float32(rule.lower)
-            if rule.upper is not None:
-                flags[index] |= _UPPER
-                bounds[index, 1] = np.float32(rule.upper)
-            if rule.strict_lower:
-                flags[index] |= _STRICT_LOWER
-            if field.auxiliary is not None:
-                if np.dtype(field.auxiliary.dtype) != np.dtype(np.float32):
-                    raise TypeError(
-                        f"GPU health auxiliary for {field.name!r} must be "
-                        "float32")
-                auxiliaries[index] = _cuda_pointer(
-                    field.auxiliary, field.name + " auxiliary")
-                flags[index] |= _ADD_AUX
-                if field.aux_mode == "inactive-positive-infinity":
-                    if field.auxiliary.shape != field.values.shape:
-                        raise ValueError("native diagnostic activity shape differs from values")
-                    flags[index] |= _INACTIVE_POSINF
-                    planes[index] = field.plane_size
-                elif field.aux_mode == "level":
-                    flags[index] |= _AUX_LEVEL
-                    planes[index] = field.plane_size
-                elif field.aux_mode != "direct":
-                    raise ValueError(
-                        f"unknown auxiliary mode {field.aux_mode!r}")
-            bits[index] = rule.status_bit
-        self._ptr.set(_word_floats(_u64_words(pointers)))
-        self._aux.set(_word_floats(_u64_words(auxiliaries)))
-        self._size.set(_word_floats(_u64_words(sizes)))
-        self._bounds.set(bounds)
-        self._flags.set(_word_floats(flags))
-        self._planes.set(_word_floats(planes))
-        self._status.set(_word_floats(_u64_words(bits)))
-        self._rim.set(rims.view(np.float32))
-        initial = np.asarray([0, (1 << 64) - 1], dtype=np.uint64)
-        self._result.set(_word_floats(_u64_words(initial)))
-        scanned = sizes[:len(fields)]
-        self._chunk = max(_MIN_CHUNK_ELEMENTS,
-                          int(scanned.sum()) // _CHUNK_TARGET_BLOCKS)
-        largest = int(scanned.max(initial=0))
-        self._chunk_count = max(1, (largest + self._chunk - 1) // self._chunk)
-        self.fields = fields_tuple
-        self.excluded_integer_fields = tuple(excluded)
+        self.fields, self.excluded_integer_fields, tables, self._chunk, self._chunk_count = \
+            _gate_tables(collected, self._ceiling)
+        for name, words in tables.items():
+            getattr(self, "_" + name).set(words)
 
     def validate(self, *, phase: str | None = None) -> ValidationReport:
         """Launch the fused gate once and return its compact host result."""
@@ -1699,7 +1774,7 @@ __all__ = [
     "MAX_HEALTH_FIELDS", "STATUS_BITS", "StateHealthValidator",
     "THETA_CEILING_AT_REFERENCE_LID_K", "THETA_CEILING_REFERENCE_LID_PA",
     "ValidationReport",
-    "benchmark_validator", "carried_rim", "collect_state_fields", "cuda_source",
+    "attached_health_validator", "benchmark_validator", "carried_rim", "collect_state_fields", "cuda_source",
     "field_from_array", "gpu_integer_policy", "health_field_ceiling",
     "health_field_ceiling_for_config", "rule_for_field",
     "theta_ceiling_for_lid",
@@ -1723,11 +1798,10 @@ def prepared_store_health_auxiliaries(bundle, cfg) -> dict[str, object]:
     a second instrument, one rounding apart from the one being matched.
     """
 
+    from gpuwm.ingest.host_arrays import contiguous
+
     def host(value):
-        if hasattr(value, '__cuda_array_interface__'):
-            import cupy as cp
-            value = cp.asnumpy(value)
-        return np.asarray(value, dtype=np.float32)
+        return contiguous(value, np.float32)
 
     base = bundle.base
     out: dict[str, object] = {}
@@ -1743,6 +1817,81 @@ def prepared_store_health_auxiliaries(bundle, cfg) -> dict[str, object]:
                       else host(mub))
     return out
 
+
+
+class WindowHealth:
+    """The full check of a domain in tiles, made on the card while each window lies there.
+
+    The host-store scan below waits for the whole sweep and then reads every carrier on the processor: 0.2 s of every
+    fourth step for 434 x 348 x 49 cells, with the card at rest.  Here the same kernel under the same rules runs behind
+    a window's step, ahead of its scatter, and only four words come back.  The windows cover the domain, so when all of
+    them pass, the domain does.  A window is checked with its overlap, whose outer rows were stepped with too few
+    neighbours and are written nowhere: a hail volume below zero there sent every check of a 449 x 369 x 49 domain to the
+    whole-store scan, 0.2 s with the card at rest.  So a window that fails says which classes of fields failed, and only
+    those are read again in the store, which holds no overlap (:meth:`StoreHealthValidator._windows_healthy`).
+    """
+
+    def __init__(self, p_top=None):
+        self.p_top = p_top
+        self.armed = False
+        self._pending = {}
+        self._host = None
+        self._count = 0
+        #: The status bits the windows of the last verdict failed with, and the names each class was checked under.
+        self.failed = 0
+        self.names = {}
+
+    def arm(self) -> None:
+        """Check the windows of the next sweep."""
+        self._wait()
+        self._pending.clear()
+        self.names = {}
+        self.armed = True
+
+    def window(self, tile, itile: int, count: int, stream) -> None:
+        """Queue the check of one window on ``stream``, the one its step ran on.  Nothing waits."""
+        import cupy as cp
+        from gpuwm.core.kernels import get_kernel
+        from gpuwm.core.streaming import streamed_store_inventory
+
+        carriers = streamed_store_inventory()(tile, None)
+        fields, _ = _store_health_descriptors(
+            tile, carriers, carriers, domain_shape=tile.mub2d.shape,
+            auxiliaries={"thp": tile.thb, "mup": tile.mub2d}, p_top=self.p_top, device=True)
+        fields, _, tables, chunk, chunks = _gate_tables(fields, health_field_ceiling(tile))
+        for field in fields:
+            self.names.setdefault(field.rule.status_bit, set()).add(field.name)
+        if self._host is None or self._count != count:
+            self._host = cp.cuda.alloc_pinned_memory(16 * count)
+            self._count = count
+        # New arrays, filled in the stream's order: a window queued before may not have read its own yet.
+        on_card = {name: cp.asarray(words) for name, words in tables.items()}
+        if fields:
+            get_kernel("health", "validate_full_state")((chunks, len(fields)), (256,), (
+                *(on_card[name] for name in ("ptr", "aux", "size", "bounds", "flags", "planes", "status", "rim",
+                                             "result")), np.int32(len(fields)), np.uint64(chunk)))
+        on_card["result"].data.copy_to_host_async(self._host.ptr + 16 * itile, 16, stream)
+        self._pending[itile] = stream.record()
+        if itile + 1 == count:
+            self.armed = False
+
+    def _wait(self) -> None:
+        for done in self._pending.values():
+            done.synchronize()
+
+    def verdict(self) -> int | None:
+        """The rules met by a sweep whose windows all passed, as status bits; None when it was not checked or one failed."""
+        self.failed = 0
+        if self.armed or not self._count or len(self._pending) != self._count:
+            return None
+        self._wait()
+        self._pending.clear()
+        words = np.frombuffer(self._host, dtype=np.uint64, count=2 * self._count).reshape(-1, 2)
+        status = int(np.bitwise_or.reduce(words[:, 0]))
+        if (words[:, 1] != np.uint64((1 << 64) - 1)).any():
+            self.failed = status
+            return None
+        return status
 
 
 class StoreHealthValidator:
@@ -1765,6 +1914,8 @@ class StoreHealthValidator:
             bundle.template, field_provider=self._device_fields)
             if self.device else None)
         self._slabs = None
+        #: The domain's step count when its windows were last told to be checked (:meth:`expect_in_step`).
+        self._armed_at = None
 
     @property
     def across_hosts(self) -> bool:
@@ -1786,6 +1937,65 @@ class StoreHealthValidator:
             domain_shape=self.domain_shape, auxiliaries=self.auxiliaries,
             p_top=getattr(self.bundle.base, 'p_top', None), device=True)
         return fields
+
+    def _tiled_run(self):
+        return getattr(getattr(self.bundle, "_owner", None), "tiled_run", None)
+
+    def _steps_taken(self):
+        """How many steps the domain has made, by its own count; None where nothing counts them."""
+        return getattr(getattr(self.bundle, "_owner", None), "steps", None)
+
+    def expect_in_step(self) -> None:
+        """The next step ends with this check: let its windows be checked on the card as they pass."""
+        run = self._tiled_run()
+        if (self.device or self.rim_shift() is not None or not hasattr(run, "window_health")
+                or getattr(run, "ranked", False)):
+            return
+        if run.window_health is None:
+            run.window_health = WindowHealth(getattr(self.bundle.base, "p_top", None))
+        run.window_health.arm()
+        self._armed_at = self._steps_taken()
+
+    def _windows_healthy(self, phase):
+        """The verdict of the windows of the step just made, when they were checked and all passed; else None."""
+        scan = getattr(self._tiled_run(), "window_health", None)
+        if scan is None:
+            return None
+        started = time.perf_counter()
+        status = scan.verdict()
+        if self._armed_at is not None and self._steps_taken() != self._armed_at + 1:
+            # The domain has stepped since: a nest makes several steps between two checks of the whole run.
+            return None
+        again = ()
+        if status is None:
+            again = self._healthy_in_the_store(scan)
+            if not again:
+                return None
+            status = 0
+        self.coverage = {"road": "each window was scanned on the card", "read_again_in_the_store": again,
+                         "seconds": time.perf_counter() - started}
+        return ValidationReport(True, status, phase=phase)
+
+    def _healthy_in_the_store(self, scan) -> tuple:
+        """The fields of every class a window failed in, when all of them pass in the store; else nothing.
+
+        The store holds the cells the windows own and none of an overlap.  The other classes passed on the card, overlap
+        included.  Nothing is said, and the whole store is scanned as before, when a value is bad there too (that scan
+        names the field and the cell) or when a field of a failed class was not sent back by the last step.
+        """
+        wanted = {name for bit, names in scan.names.items() if bit & scan.failed for name in names}
+        if not wanted:
+            return ()
+        fields, _ = _store_health_descriptors(
+            self.bundle.template, self.carriers, self.bundle.store, domain_shape=self.domain_shape,
+            auxiliaries=self.auxiliaries, p_top=getattr(self.bundle.base, "p_top", None))
+        fields = tuple(field for field in fields if field.rule.status_bit & scan.failed)
+        if not wanted <= {field.name for field in fields}:
+            return ()
+        prepare = getattr(self.bundle, "prepare_fields", None)
+        if prepare is not None:
+            prepare(fields)
+        return tuple(field.name for field in fields) if validate_fields_cpu(fields).ok else ()
 
     def _slabs_healthy(self, phase):
         """Whether every card's slab passes the rules, each scanned where it lives; its report, else None.
@@ -1820,7 +2030,7 @@ class StoreHealthValidator:
             report = self._device_validator.validate(phase=phase)
             self.coverage['seconds'] = time.perf_counter() - started
             return report
-        report = self._slabs_healthy(phase)
+        report = self._windows_healthy(phase) or self._slabs_healthy(phase)
         if report is not None:
             return report
         report, self.coverage = validate_store_fields(
@@ -1876,23 +2086,31 @@ def health_validator_for_domain(model, node):
     return validator
 
 
-def _canonical_validator(model, node):
+def attached_health_validator(attached, state, cfg):
+    """The full check of a domain in tiles or split over cards, made on the arrays its steps write.
+
+    ``attached`` is the domain's stepper and ``state`` the one it was prepared with, which no step writes.  The check asks the
+    stepper for its store at every scan, so it waits for the last window's copy and reads slabs that live on several cards.
+    """
     from types import SimpleNamespace
 
+    template = getattr(attached, 'template', None)
+    if template is None:
+        template = state
+    # Classification comes from a real device template. Base arrays and
+    # carriers belong to the current footprint, including after a move.
+    geography = getattr(attached, '_geography', None) or {}
+    base = SimpleNamespace(
+        thb=geography.get('setup/thb', state.thb),
+        mub=geography.get('setup/mub2d', state.mub2d),
+        p_top=getattr(state, 'p_top', None))
+    return StoreHealthValidator(_AttachedStoreBundle(attached, template, base), cfg)
+
+
+def _canonical_validator(model, node):
     attached = getattr(node.state, '_streamed_domain', None)
     if attached is not None:
-        template = getattr(attached, 'template', None)
-        if template is None:
-            template = node.state
-        # Classification comes from a real device template. Base arrays and
-        # carriers belong to the current footprint, including after a move.
-        geography = getattr(attached, '_geography', None) or {}
-        base = SimpleNamespace(
-            thb=geography.get('setup/thb', node.state.thb),
-            mub=geography.get('setup/mub2d', node.state.mub2d),
-            p_top=getattr(node.state, 'p_top', None))
-        return StoreHealthValidator(
-            _AttachedStoreBundle(attached, template, base), node.cfg.run)
+        return attached_health_validator(attached, node.state, node.cfg.run)
     prepared = getattr(model, '_prepared_by_grid_id', {}).get(node.cfg.grid_id)
     bundle = getattr(prepared, 'streamed_store', None)
     if bundle is None:

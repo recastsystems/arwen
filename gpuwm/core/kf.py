@@ -184,6 +184,11 @@ def kf_phase_mode_for_microphysics(mp_physics: int) -> KFPhaseMode:
     # NTU (56): WRF 4.7.1 Registry.EM_COMMON:3049 ntu moist:qv,qc,qr,qi,qs,qg,qh.
     if int(mp_physics) in (2, 6, 7, 8, 9, 10, 13, 14, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 56, 106) + SIX_MASS_TABLE_SCHEMES:
         return KFPhaseMode.SEPARATE_ICE_SNOW
+    if int(mp_physics) == 96:
+        # WRF 4.7.1 Registry.EM_COMMON:3052: madwrf_mp is moist:qv,qc,qi,qs, so F_QI and F_QS are true.  It has no qr:
+        # kf_has_rain_for_microphysics.  THE BREAKAGE: `gpuwm domain` writes a 12 km grid of this scheme with
+        # Grell-Freitas, and the run stopped while it was built with the sentence at the end of this function.
+        return KFPhaseMode.SEPARATE_ICE_SNOW
     if int(mp_physics) == 1:
         return KFPhaseMode.WARM_RAIN
     if int(mp_physics) == 95:
@@ -259,13 +264,12 @@ def kf_phase_mode_for_microphysics(mp_physics: int) -> KFPhaseMode:
 def kf_has_rain_for_microphysics(mp_physics: int) -> bool:
     """WRF's ``F_QR`` for a KF-admitted microphysics scheme.
 
-    Every admitted scheme but ``mp_physics=0`` carries a rain species, so
-    KF_eta_CPS returns DQRDT as RQRCUTEN.  With no microphysics there is no
-    QR and the rain tendency is folded into RQCCUTEN
-    (module_cu_kfeta.F:492-505).
+    Every admitted scheme but ``mp_physics=0`` and 96 (MAD-WRF) carries a
+    rain species, so KF_eta_CPS returns DQRDT as RQRCUTEN.  Without QR the
+    rain tendency is folded into RQCCUTEN (module_cu_kfeta.F:492-505).
     """
     kf_phase_mode_for_microphysics(mp_physics)       # same admission
-    return int(mp_physics) != 0
+    return int(mp_physics) not in (0, 96)
 
 
 def _model_clock_dt(cfg) -> float:
@@ -1050,9 +1054,8 @@ class KainFritsch:
             return
         self.ensure_trigger_history(state)
         clock_dt = _model_clock_dt(cfg)
-        stepcu = (1 if cfg.cudt_minutes <= 0.0 else
-                  max(int(np.floor(
-                      cfg.cudt_minutes * 60.0 / clock_dt + 0.5)), 1))
+        from gpuwm.core.physics import _physics_interval_steps
+        stepcu = _physics_interval_steps(cfg.cudt_minutes, clock_dt)
         factors = w0avg_factors(
             cudt_minutes=float(cfg.cudt_minutes), dt=clock_dt,
             stepcu=stepcu,
@@ -1215,8 +1218,8 @@ def launch_kfcup_columns(buffers, *, dt, dx, ntst, numbins, thbinsize, rbinsize,
     if lev.ndim!=3 or lev.shape[0]!=len(KFCUP_LEVEL_INPUTS):
         raise ValueError('KF-CuP packed level inputs require (12,nz,ncol)')
     _,nz,ncol=lev.shape
-    if not KFCUP_VERTICAL_LEVEL_BOUNDS[0]<=nz<=KFCUP_VERTICAL_LEVEL_BOUNDS[1]:
-        raise ValueError(f'KF-CuP supports 8 through 128 levels, got {nz}')
+    if nz<KFCUP_VERTICAL_LEVEL_BOUNDS[0]:
+        raise ValueError(f'KF-CuP needs at least {KFCUP_VERTICAL_LEVEL_BOUNDS[0]} levels, got {nz}')
     shapes={'lev_in':lev.shape,'sca_in':(len(KFCUP_SURFACE_INPUTS),ncol),
             'kpbl':(ncol,),'held':(len(KFCUP_HELD_SCALARS),ncol),
             'iheld':(len(KFCUP_HELD_INTS),ncol),
@@ -1307,7 +1310,8 @@ class KFCumulusPotential(KainFritsch):
     def update_trigger_history(self,*,state,cfg):
         from gpuwm.core.kernels import get_kernel
         avg=self.ensure_trigger_history(state)
-        stepcu=max(int(np.floor(cfg.cudt_minutes*60/_model_clock_dt(cfg)+0.5)),1)
+        from gpuwm.core.physics import _physics_interval_steps
+        stepcu=_physics_interval_steps(cfg.cudt_minutes,_model_clock_dt(cfg))
         get_kernel('kfcup','kfcup_trigger_history')(((avg.size+255)//256,),(256,),
             (avg,state.w,DTYPE(2*stepcu),np.int32(avg.shape[1]*avg.shape[2]),np.int32(avg.shape[0])))
         self._history_time=float(state.elapsed_seconds)
@@ -1363,8 +1367,9 @@ class KFCumulusPotential(KainFritsch):
         flags|=4 if getattr(state,'qi',None) is not None else 0
         flags|=8 if getattr(state,'qs',None) is not None else 0
         flags|=KFCUP_CLOSED_HEAT_FLAG if getattr(cfg,'kf_closed_heat',False) else 0
+        from gpuwm.core.physics import _physics_interval_steps
         launch_kfcup_columns(b,dt=dt,dx=cfg.dx,
-            ntst=max(int(np.floor(cfg.cudt_minutes*60/dt+0.5)),1),
+            ntst=_physics_interval_steps(cfg.cudt_minutes,dt),
             flags=flags,workspace=self._ws,status=self._cup_status,**{k:getattr(cfg,k,v) for k,v in KFCUP_PARAMETER_DEFAULTS.items() if k!='shallowcu_forced_ra'})
         from gpuwm.core.physics import _NativeKFCumulusResult
         outputs={key:self.cup_levels[i].reshape(nz,ny,nx) for i,key in enumerate(KFCUP_LEVEL_OUTPUTS)}

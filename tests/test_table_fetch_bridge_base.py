@@ -101,12 +101,12 @@ def test_offline_refusal_names_the_file_its_pin_and_the_folder(
     monkeypatch.setenv("GPUWM_BRIDGE_ASSET_URL_BASE", str(packet))
     with pytest.raises(TableAssetError) as refused:
         table_assets.fetch_asset_from_sources(tmp_path / "staged", ASSET,
-                                              offline_command="gpuwm fetch-tables --wif --from DIR")
+                                              offline_command="gpuwm fetch-tables --wif --wif-only --from DIR")
     message = str(refused.value)
     assert f"place {ASSET.filename} ({ASSET.bytes:,} B, SHA-256 {ASSET.sha256[:12]}...)" in message, message
     assert f"in {packet}," in message, message
     assert "GPUWM_BRIDGE_ASSET_URL_BASE" in message, message
-    assert "`gpuwm fetch-tables --wif --from DIR`" in message, message
+    assert "`gpuwm fetch-tables --wif --wif-only --from DIR`" in message, message
     assert "missing scheme" not in message, message
 
 

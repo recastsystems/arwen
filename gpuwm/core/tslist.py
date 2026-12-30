@@ -6,6 +6,7 @@ CUDA samples weather. No weather word returns to the stepping host thread.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import ctypes as ct
 import hashlib
 from pathlib import Path
@@ -90,6 +91,23 @@ def skipped_stations(cfg, source, placed):
     return ". ".join(words)
 
 
+def _coordinates(fields, streamed):
+    """The input's XLAT and XLONG over the whole grid, or None where the run has none.
+
+    A tiled run's own fields are one window's. Read by the domain's indices they gave the header of a station the
+    coordinates of another cell; its geography, or else its store, holds the planes of the whole grid.
+    """
+    if streamed is None:
+        return (fields["tslist_lat"], fields["tslist_lon"]) if "tslist_lat" in fields else None
+    geography, store = getattr(streamed, "_geography", None) or {}, getattr(streamed, "store", None) or {}
+    for key in sorted(geography):
+        if key.endswith("/latitude_deg"):
+            return geography[key], geography[key[:-len("latitude_deg")] + "longitude_deg"]
+    if "fields/tslist_lat" in store:
+        return store["fields/tslist_lat"], store["fields/tslist_lon"]
+    return None
+
+
 def placement(node, streamed=None):
     """One setup readback of selected static header metadata, never per step."""
     import cupy as cp
@@ -122,8 +140,9 @@ def placement(node, streamed=None):
         height = state.ht[y, x] if isinstance(state.ht, cp.ndarray) else state.ht[ij[:, 1], ij[:, 0]]
         if isinstance(height, cp.ndarray):
             height = height.get()
-    if "tslist_lat" in f:
-        lat, lon = f["tslist_lat"], f["tslist_lon"]
+    coordinates = _coordinates(f, streamed)
+    if coordinates is not None:
+        lat, lon = coordinates
         lat = lat[y, x].get() if isinstance(lat, cp.ndarray) else lat[ij[:, 1], ij[:, 0]]
         lon = lon[y, x].get() if isinstance(lon, cp.ndarray) else lon[ij[:, 1], ij[:, 0]]
     else:
@@ -142,6 +161,12 @@ def validate_saved(saved, cfg):
         if saved is not None:
             raise ValueError("checkpoint has active tslist output but this configuration disabled it")
         return
+    if saved is None:
+        # Up to 3.1.3 `gpuwm run` of one domain on a fixed step wrote no station files, and its checkpoints were refused
+        # here.
+        print(f"tslist: d{int(cfg.grid_id):02d}: the checkpoint is of a run that wrote no station files; they begin "
+              "at its time", flush=True)
+        return
     if (not isinstance(saved, dict) or saved.get("schema") != "gpuwm.tslist/v1"
             or saved.get("station_sha256") != _sha(cfg.tslist)
             or saved.get("levels") != cfg.max_ts_level
@@ -149,6 +174,127 @@ def validate_saved(saved, cfg):
             or saved.get("domain") != cfg.grid_id):
         raise ValueError("tslist checkpoint station file, levels, wind sampling or domain differs")
     validate_files(saved)
+
+
+def _lanes_of(run):
+    """The cards a tiled run's stations are sampled on, and which of them steps each tile.
+
+    A domain split over cards has a lane for each part, one streamed over cards a lane for each card. A domain
+    streamed through one card has one lane without a card of its own: it works on the caller's stream.
+    """
+    if getattr(run, "ranked", False):
+        return list(run.devices), list(range(len(run.specs)))
+    cards = getattr(run, "tile_devices", None)
+    if cards is None:
+        return [None], [0] * len(run.specs)
+    lanes = sorted(set(cards.values()))
+    return lanes, [lanes.index(cards[index]) for index in range(len(run.specs))]
+
+
+def _owning_tile(specs, points):
+    """The tile that owns the cell of each point ``[i, j, ...]``; redundant halo cells own nothing."""
+    found = np.full(len(points), -1, dtype=np.int64)
+    for index, spec in enumerate(specs):
+        found[(points[:, 0] >= spec.i0) & (points[:, 0] < spec.i1)
+              & (points[:, 1] >= spec.j0) & (points[:, 1] < spec.j1)] = index
+    if (found < 0).any():
+        raise RuntimeError("a tslist station cell belongs to no tile")
+    return found
+
+
+class _Lane:
+    """What one card holds of a domain's stations.
+
+    ``part`` samples the stations whose cells the card owns. ``ghosts`` and ``neighbors`` are the wind packets of
+    those stations; rows behind them are neighbors that the card owns and a station of another card averages with.
+    ``stream`` orders the work after a step; without one it is the caller's.
+    """
+    def __init__(self, part, card=None, stream=None):
+        self.part, self.card, self.stream = part, card, stream
+        self.tiles = []
+
+    @contextmanager
+    def current(self):
+        import cupy as cp
+        if self.stream is None:
+            yield cp.cuda.get_current_stream()
+        else:
+            with cp.cuda.Device(self.card), self.stream:
+                yield self.stream
+
+    def hold_winds(self, rows, levels):
+        import cupy as cp
+        from gpuwm.core.kernels import get_kernel
+        with self.current():
+            self.ghosts, self.neighbors = (cp.empty((rows, 2, levels), dtype=cp.float32) for _ in range(2))
+            self.wind_boundary = get_kernel("tslist", "tslist_wind_boundary")
+            self.wind_neighbors = get_kernel("tslist", "tslist_wind_neighbors")
+            self.wind_finish = get_kernel("tslist", "tslist_wind_finish")
+            self.consumed = cp.cuda.Event(disable_timing=True)
+            self.consumed.record()
+
+
+class _WindMove:
+    """Wind neighbors that one card owns and a station of another averages with.
+
+    They go by way of pinned host memory. The cards' streams wait for each other; the forecast thread does not.
+    """
+    def __init__(self, source, target, first, slots, directions):
+        import cupy as cp
+        self.source, self.target = source, target
+        self.block = source.neighbors[first:first + len(slots)]
+        self.pinned = cp.cuda.alloc_pinned_memory(self.block.nbytes)
+        with source.current():
+            self.sent = cp.cuda.Event(disable_timing=True)
+        with target.current():
+            self.arrived = cp.empty(self.block.shape, dtype=cp.float32)
+            self.taken = cp.cuda.Event(disable_timing=True)
+            self.rows = cp.asarray(np.arange(len(slots)) * 2 + directions)
+            self.slots = cp.asarray(slots * 2 + directions)
+
+    def send(self):
+        import cupy as cp
+        with self.source.current() as stream:
+            stream.wait_event(self.taken)
+            cp.cuda.runtime.memcpyAsync(self.pinned.ptr, self.block.data.ptr, self.block.nbytes,
+                                        cp.cuda.runtime.memcpyDeviceToHost, stream.ptr)
+            self.sent.record(stream)
+
+    def receive(self):
+        import cupy as cp
+        with self.target.current() as stream:
+            stream.wait_event(self.sent)
+            cp.cuda.runtime.memcpyAsync(self.arrived.data.ptr, self.pinned.ptr, self.block.nbytes,
+                                        cp.cuda.runtime.memcpyHostToDevice, stream.ptr)
+            self.taken.record(stream)
+            levels = self.block.shape[2]
+            self.target.neighbors.reshape(-1, levels)[self.slots] = self.arrived.reshape(-1, levels)[self.rows]
+
+
+class _HostWinds:
+    """Wind neighbors that a card of one machine owns and a station on another machine averages with.
+
+    Every machine of the split makes one, whether or not it has a part in them, because all of them exchange at once.
+    ``out`` lists ``(lane, first row, rows)`` of this machine; ``into`` lists ``(machine, its byte offset, lane, slots,
+    directions)``. The forecast thread waits for the few levels to arrive, only in a split whose machines meet beside a
+    station.
+    """
+    def __init__(self, session, out, into, levels):
+        self.session, self.out, self.into, self.levels = session, out, into, levels
+
+    def exchange(self):
+        import cupy as cp
+        packets = []
+        for lane, first, rows in self.out:
+            with lane.current():
+                packets.append(cp.asnumpy(lane.neighbors[first:first + rows]).tobytes())
+        arrived = self.session.allgather("step", "tslist winds", b"".join(packets))
+        for host, offset, lane, slots, directions in self.into:
+            block = np.frombuffer(arrived[host][1], dtype=np.float32, offset=offset,
+                                  count=len(slots) * 2 * self.levels).reshape(-1, self.levels)
+            with lane.current():
+                lane.neighbors.reshape(-1, self.levels)[cp.asarray(slots * 2 + directions)] = cp.asarray(
+                    block[np.arange(len(slots)) * 2 + directions])
 
 
 class StationOutput:
@@ -197,13 +343,15 @@ class StationOutput:
                     unstagger=cfg.tslist_unstagger_winds,
                     theta_m=bool(getattr(cfg, "use_theta_m", 0)), writer=writer,
                     staged_winds=True)
-                self._bind_winds(ij, cfg)
+                self.lanes = [_Lane(self.sampler)]
+                self._plan_winds(ij, cfg)
+                if self.unstagger:
+                    self.lanes[0].hold_winds(len(ij), cfg.max_ts_level)
+                    self.wind_jobs = cp.asarray(self.wind_plan)
+                    self.edge_jobs = cp.asarray(self.wind_plan[self.wind_plan[:, 4] != 0])
             else:
-                self.sampler = TslistSampler.output_only(shape=(cfg.nz, cfg.ny, cfg.nx),
-                    points=len(ij), levels=cfg.max_ts_level,
-                    buffer_size=cfg.ts_buf_size, writer=writer)
-                self._bind_winds(ij, cfg)
-                self._bind_tiles(ij, cfg)
+                self._plan_winds(ij, cfg)
+                self._bind_tiles(ij, cfg, writer)
         except BaseException:
             if hasattr(self, "sampler"):
                 self.sampler.close()
@@ -222,28 +370,33 @@ class StationOutput:
         if self.streamed is None:
             self.sampler.gather(_hour(clock))
             if self.unstagger:
-                self._wind_neighbors(self.wind_jobs, self.state)
+                self._wind_neighbors(self.lanes[0], self.wind_jobs, self.state)
                 self._finish_winds()
             self.sampler.end_sample()
         else:
-            import cupy as cp
-            if self.seen != self.required_tiles:
+            if self.seen != set(self.events):
                 raise RuntimeError("tslist sweep omitted a station-owning tile")
-            for index in self.seen:
-                cp.cuda.get_current_stream().wait_event(self.events[index])
+            for lane in self.lanes:
+                with lane.current() as stream:
+                    for index in lane.tiles:
+                        stream.wait_event(self.events[index])
             if self.unstagger:
+                for move in self.moves:
+                    move.send()
+                for move in self.moves:
+                    move.receive()
+                if self.host_winds is not None:
+                    self.host_winds.exchange()
                 self._finish_winds()
             self.sampler.end_sample()
 
-    def _bind_winds(self, ij, cfg):
+    def _plan_winds(self, ij, cfg):
         """GPU packets are per-step output work, drained before checkpointing.
 
         No packet is a prognostic carrier: each new step overwrites all jobs
         before finish. A restart reconstructs this bounded workspace and its
         static jobs from the saved plan, just like the output batch slots.
         """
-        import cupy as cp
-        from gpuwm.core.kernels import get_kernel
         self.wind_plan = np.empty((0, 5), dtype=np.int32)
         if not self.unstagger:
             return
@@ -259,125 +412,215 @@ class StationOutput:
                     y = cfg.ny-1 if physical else 0
                 jobs.append((x, y, station, direction, int(physical)))
         self.wind_plan = np.asarray(jobs, dtype=np.int32).reshape(-1, 5)
-        self.wind_jobs = cp.asarray(self.wind_plan)
-        self.edge_jobs = cp.asarray(self.wind_plan[self.wind_plan[:, 4] != 0])
-        shape = (len(ij), 2, cfg.max_ts_level)
-        self.ghosts, self.neighbors = (cp.empty(shape, dtype=cp.float32) for _ in range(2))
-        self.wind_boundary = get_kernel("tslist", "tslist_wind_boundary")
-        self.wind_neighbors = get_kernel("tslist", "tslist_wind_neighbors")
-        self.wind_finish = get_kernel("tslist", "tslist_wind_finish")
-        self.active_edges = {}
-        self.wind_consumed = cp.cuda.Event(disable_timing=True)
-        self.wind_consumed.record()
 
-    def _launch_wind(self, kernel, jobs, arguments):
+    def _launch_wind(self, lane, kernel, jobs, arguments):
         import cupy as cp
-        if self.sampler.measure:
+        part = lane.part
+        if part.measure:
             begin, end = cp.cuda.Event(), cp.cuda.Event()
             begin.record()
         kernel((jobs,), (128,), arguments)
-        if self.sampler.measure:
+        if part.measure:
             end.record()
-            self.sampler.timings[self.sampler.slot].append((begin, end))
+            part.timings[part.slot].append((begin, end))
 
     def capture_boundary(self, tile):
         """Native physical halo copy, before the final forced edge reset."""
         if not self.unstagger:
             return
-        jobs = self.edge_jobs if self.streamed is None else self.active_edges[id(tile)]
+        lane, jobs = ((self.lanes[0], self.edge_jobs) if self.streamed is None
+                      else (self.tile_lanes[id(tile)], self.active_edges[id(tile)]))
         if jobs.shape[0]:
             nz, ny, nx = tile.p.shape
-            self._launch_wind(self.wind_boundary, jobs.shape[0], (jobs, np.int32(jobs.shape[0]),
-                tile.u, tile.v, self.ghosts, np.int32(nx), np.int32(ny),
+            self._launch_wind(lane, lane.wind_boundary, jobs.shape[0], (jobs, np.int32(jobs.shape[0]),
+                tile.u, tile.v, lane.ghosts, np.int32(nx), np.int32(ny),
                 np.int32(self.sampler.levels)))
 
-    def _wind_neighbors(self, jobs, tile):
+    def _wind_neighbors(self, lane, jobs, tile):
         if jobs.shape[0]:
             nz, ny, nx = tile.p.shape
-            self._launch_wind(self.wind_neighbors, jobs.shape[0], (jobs, np.int32(jobs.shape[0]),
-                tile.u, tile.v, tile.cosa, tile.sina, self.ghosts, self.neighbors,
+            self._launch_wind(lane, lane.wind_neighbors, jobs.shape[0], (jobs, np.int32(jobs.shape[0]),
+                tile.u, tile.v, tile.cosa, tile.sina, lane.ghosts, lane.neighbors,
                 np.int32(nx), np.int32(ny), np.int32(self.sampler.levels)))
 
     def _finish_winds(self):
-        s = self.sampler
-        if s.points:
-            self._launch_wind(self.wind_finish, s.points, (s.slots[s.slot][0], self.neighbors,
-                np.int32(s.points), np.int32(s.levels), np.int32(s.count)))
-            self.wind_consumed.record()
+        for lane in self.lanes:
+            part = lane.part
+            with lane.current():
+                if part.points:
+                    self._launch_wind(lane, lane.wind_finish, part.points, (part.slots[part.slot][0],
+                        lane.neighbors, np.int32(part.points), np.int32(part.levels), np.int32(part.count)))
+                lane.consumed.record()
 
-    def _bind_tiles(self, ij, cfg):
+    def _bind_tiles(self, ij, cfg, writer):
         import cupy as cp
+        from gpuwm.core.tslist_sampler import JoinedSampler, TslistSampler
         run = self.streamed.tiled_run
+        self.ranked = bool(getattr(run, "ranked", False))
+        # Over several machines a machine holds some of the parts; the plan of stations and winds is made for all of
+        # them, the same on every machine, and each takes its own share of it.
+        hosts = getattr(run, "hosts", None) or None
+        if hosts:
+            from gpuwm.core.multihost import session as host_session
+            session = host_session()
+            specs, here = run.all_specs, [int(g) for g in run.global_ranks]
+            host_of = [int(h) for h in run.options.host_of_rank()]
+            cards, lane_of_tile = [None] * len(specs), list(range(len(specs)))
+            for card, part in zip(run.devices, here, strict=True):
+                cards[part] = card
+        else:
+            session, specs, here, host_of = None, run.specs, None, None
+            cards, lane_of_tile = _lanes_of(run)
+        lane_of_tile = np.asarray(lane_of_tile, dtype=np.int64)
+        station_tile = _owning_tile(specs, ij)
+        home = lane_of_tile[station_tile]
+        everyone = range(len(cards))
+        mine_here = everyone if here is None else here
+        shape = (cfg.nz, cfg.ny, cfg.nx)
+        sizes = dict(shape=shape, levels=cfg.max_ts_level, buffer_size=cfg.ts_buf_size, writer=writer)
+        if cards == [None]:
+            self.sampler = TslistSampler.output_only(points=len(ij), **sizes)
+            self.lanes = [_Lane(self.sampler)]
+        else:
+            shares = []
+            for lane in mine_here:
+                with cp.cuda.Device(cards[lane]):
+                    shares.append((cards[lane], cp.cuda.Stream(non_blocking=True), np.flatnonzero(home == lane)))
+            away = None if session is None else [
+                np.concatenate([np.flatnonzero(home == lane) for lane in everyone if host_of[lane] == host])
+                for host in range(session.nhosts)]
+            self.sampler = JoinedSampler(shares=shares, session=session, hosts_stations=away, **sizes)
+            self.lanes = [_Lane(part, part.device, stream) for part, stream, _stations in self.sampler.shares]
+        # The row of each station on its own card, and the row in which the card that owns a wind neighbor puts it:
+        # the station's row where they are one card, else a row of its own behind that card's stations.
+        row = np.empty(len(ij), dtype=np.int32)
+        held = []
+        for lane in everyone:
+            mine = np.flatnonzero(home == lane)
+            row[mine] = np.arange(len(mine))
+            held.append(len(mine))
+        jobs = self.wind_plan.copy()
+        stations, directions = self.wind_plan[:, 2], self.wind_plan[:, 3]
+        job_tile = _owning_tile(specs, jobs)
+        owner, wanted = lane_of_tile[job_tile], home[stations]
+        jobs[:, 2] = row[stations]
+        moves = []
+        for source, target in sorted(set(zip(owner.tolist(), wanted.tolist()))):
+            if source != target:
+                away = np.flatnonzero((owner == source) & (wanted == target))
+                moves.append((source, target, held[source], away))
+                jobs[away, 2] = held[source] + np.arange(len(away))
+                held[source] += len(away)
+        self.moves, self.host_winds = [], None
+        if self.unstagger:
+            for lane, number in zip(self.lanes, mine_here, strict=True):
+                lane.hold_winds(held[number], cfg.max_ts_level)
+            local = dict(zip(mine_here, self.lanes, strict=True))
+            out, into, sent = [], [], {}
+            for source, target, first, away in moves:
+                slots, sides = row[stations[away]].astype(np.int64), directions[away].astype(np.int64)
+                if session is None or host_of[source] == host_of[target]:
+                    if source in local:
+                        self.moves.append(_WindMove(local[source], local[target], first, slots, sides))
+                    continue
+                offset = sent.get(host_of[source], 0)
+                sent[host_of[source]] = offset + len(away) * 2 * cfg.max_ts_level * 4
+                if source in local:
+                    out.append((local[source], first, len(away)))
+                if target in local:
+                    into.append((host_of[source], offset, local[target], slots, sides))
+            if sent:
+                self.host_winds = _HostWinds(session, out, into, cfg.max_ts_level)
         self.tile_points, self.bindings, self.events = {}, {}, {}
         self.tile_winds, self.tile_edges = {}, {}
-        self.graph_edges = bool(run.graph_steppers)
-        self.required_tiles = set()
+        self.active_edges, self.tile_lanes = {}, {}
+        self.graph_edges = not self.ranked and bool(run.graph_steppers)
         self.seen = set()
         for index, spec in enumerate(run.specs):
-            owned = np.flatnonzero((ij[:, 0] >= spec.i0) & (ij[:, 0] < spec.i1)
-                & (ij[:, 1] >= spec.j0) & (ij[:, 1] < spec.j1)).astype(np.int32)
-            if owned.size:
-                local = ij[owned] - np.array((spec.ci0, spec.cj0), dtype=np.int32)
-                self.tile_points[index] = cp.asarray(local), cp.asarray(owned)
-            winds = self.wind_plan
-            selected = winds[((winds[:, 0] >= spec.i0) & (winds[:, 0] < spec.i1)
-                & (winds[:, 1] >= spec.j0) & (winds[:, 1] < spec.j1))].copy()
-            selected[:, :2] -= np.array((spec.ci0, spec.cj0), dtype=np.int32)
-            self.tile_winds[index] = cp.asarray(selected)
-            self.tile_edges[index] = cp.asarray(selected[selected[:, 4] != 0])
+            part = index if here is None else here[index]
+            lane = self.lanes[lane_of_tile[index] if here is None else index]
+            offset = np.array((spec.ci0, spec.cj0), dtype=np.int32)
+            owned = np.flatnonzero(station_tile == part)
+            selected = jobs[job_tile == part]
+            selected[:, :2] -= offset
+            edges = selected[selected[:, 4] != 0]
             if self.unstagger and self.graph_edges:
                 # Captured boundary kernels must keep one address and launch
                 # shape per reusable buffer, even when it changes tile.
                 padded = np.full((len(self.wind_plan), 5), -1, dtype=np.int32)
-                edge = selected[selected[:, 4] != 0]
-                padded[:len(edge)] = edge
-                self.tile_edges[index] = cp.asarray(padded)
-            if owned.size or len(selected):
-                self.required_tiles.add(index)
-                self.events[index] = cp.cuda.Event(disable_timing=True)
-        for tile in run.tiles:
-            surface, moisture = _weather(tile)
-            refs = [*surface, *moisture]
-            self.bindings[id(tile)] = dict(
-                surface_ptrs=cp.asarray([a.data.ptr for a in surface], dtype=cp.uint64),
-                moisture_ptrs=cp.asarray([a.data.ptr for a in moisture], dtype=cp.uint64),
-                carriers=(tile.u, tile.v, tile.w, tile.phb, tile.php, tile.thp,
-                    tile.p, tile.cosa, tile.sina, tile.fnm, tile.fnp),
-                theta_base=tile.thb, theta_base_column=np.int32(tile.thb.ndim == 1),
-                shape=(tile.p.shape[2], tile.p.shape[1], tile.p.shape[0]),
-                selectors=tuple(np.int32(x) for x in (0, tile.phb.ndim == 1,
-                                                      bool(getattr(cfg, "use_theta_m", 0)))))
-            # Keep absent-species zero storage and all pointer targets alive.
-            self.bindings[id(tile)]["references"] = refs
-            tile._tslist_output = self
-            if self.unstagger and self.graph_edges:
-                self.active_edges[id(tile)] = cp.empty_like(self.wind_jobs)
+                padded[:len(edges)] = edges
+                edges = padded
+            with lane.current():
+                if owned.size:
+                    self.tile_points[index] = cp.asarray(ij[owned] - offset), cp.asarray(row[owned])
+                self.tile_winds[index] = cp.asarray(selected)
+                self.tile_edges[index] = cp.asarray(edges)
+                if owned.size or len(selected):
+                    lane.tiles.append(index)
+                    self.events[index] = cp.cuda.Event(disable_timing=True)
+        by_card = {lane.card: lane for lane in self.lanes}
+        for number, tile in enumerate(run.tiles):
+            lane = self.lanes[number] if self.ranked else by_card.get(tile.p.device.id, self.lanes[0])
+            self.tile_lanes[id(tile)] = lane
+            with lane.current():
+                surface, moisture = _weather(tile)
+                refs = [*surface, *moisture]
+                self.bindings[id(tile)] = dict(
+                    surface_ptrs=cp.asarray([a.data.ptr for a in surface], dtype=cp.uint64),
+                    moisture_ptrs=cp.asarray([a.data.ptr for a in moisture], dtype=cp.uint64),
+                    carriers=(tile.u, tile.v, tile.w, tile.phb, tile.php, tile.thp,
+                        tile.p, tile.cosa, tile.sina, tile.fnm, tile.fnp),
+                    theta_base=tile.thb, theta_base_column=np.int32(tile.thb.ndim == 1),
+                    shape=(tile.p.shape[2], tile.p.shape[1], tile.p.shape[0]),
+                    selectors=tuple(np.int32(x) for x in (0, tile.phb.ndim == 1,
+                                                          bool(getattr(cfg, "use_theta_m", 0)))))
+                # Keep absent-species zero storage and all pointer targets alive.
+                self.bindings[id(tile)]["references"] = refs
+                tile._tslist_output = self
+                if self.ranked:
+                    # A part of a split domain stays on its card: its edge jobs never change.
+                    self.active_edges[id(tile)] = self.tile_edges[number]
+                elif self.unstagger and self.graph_edges:
+                    self.active_edges[id(tile)] = cp.empty((len(self.wind_plan), 5), dtype=cp.int32)
+        for lane in self.lanes:
+            if lane.stream is not None:
+                # The parts read these small tables on streams of their own.
+                lane.stream.synchronize()
+        if self.ranked:
+            self.previous_hook = self.previous_pre_hook = None
+            run.station_hook = self._sample_tile
+            return
         self.previous_hook = run.post_step_hook
         self.previous_pre_hook = run.pre_step_hook
         def pre_hook(tile, spec, index, stream):
             if self.previous_pre_hook is not None:
                 self.previous_pre_hook(tile, spec, index, stream)
             if self.unstagger:
-                stream.wait_event(self.wind_consumed)
+                stream.wait_event(self.tile_lanes[id(tile)].consumed)
                 if self.graph_edges:
                     cp.copyto(self.active_edges[id(tile)], self.tile_edges[index])
                 else:
                     self.active_edges[id(tile)] = self.tile_edges[index]
         run.pre_step_hook = pre_hook
-        def hook(tile, spec, index, stream):
-            if self.previous_hook is not None:
-                self.previous_hook(tile, spec, index, stream)
-            if index in self.tile_points:
-                points, ids = self.tile_points[index]
-                binding = self.bindings[id(tile)]
-                self.sampler.gather(self.hour, ij=points, output_indices=ids,
-                    **{key: value for key, value in binding.items() if key != "references"})
-            if self.unstagger:
-                self._wind_neighbors(self.tile_winds[index], tile)
-            if index in self.required_tiles:
-                self.events[index].record(stream)
-                self.seen.add(index)
-        run.post_step_hook = hook
+        run.post_step_hook = self._sample_tile
+
+    def _sample_tile(self, tile, spec, index, stream):
+        """The stations of one tile at the end of its step, read from cells the tile owns."""
+        if self.previous_hook is not None:
+            self.previous_hook(tile, spec, index, stream)
+        lane = self.tile_lanes[id(tile)]
+        if index in self.tile_points:
+            points, rows = self.tile_points[index]
+            binding = self.bindings[id(tile)]
+            lane.part.gather(self.hour, ij=points, output_indices=rows,
+                **{key: value for key, value in binding.items() if key != "references"})
+        if self.unstagger:
+            if self.ranked:
+                stream.wait_event(lane.consumed)
+            self._wind_neighbors(lane, self.tile_winds[index], tile)
+        if index in self.events:
+            self.events[index].record(stream)
+            self.seen.add(index)
 
     def checkpoint(self):
         return {**self.metadata, "files": self.sampler.checkpoint()}
@@ -392,18 +635,24 @@ class StationOutput:
                 self.sampler.close()
             finally:
                 if self.streamed is not None:
-                    self.streamed.tiled_run.post_step_hook = self.previous_hook
-                    self.streamed.tiled_run.pre_step_hook = self.previous_pre_hook
-                    for tile in self.streamed.tiled_run.tiles:
+                    run = self.streamed.tiled_run
+                    if self.ranked:
+                        run.station_hook = None
+                    else:
+                        run.post_step_hook = self.previous_hook
+                        run.pre_step_hook = self.previous_pre_hook
+                    for tile in run.tiles:
                         tile._tslist_output = None
                     self.bindings.clear()
                     self.tile_points.clear()
                     self.tile_winds.clear()
                     self.tile_edges.clear()
-                if self.unstagger:
-                    self.wind_jobs = self.edge_jobs = None
-                    self.ghosts = self.neighbors = None
+                    self.tile_lanes.clear()
                     self.active_edges.clear()
+                    self.moves.clear()
+                elif self.unstagger:
+                    self.wind_jobs = self.edge_jobs = None
+                self.lanes.clear()
                 self.state._tslist_output = None
                 self.closed = True
 

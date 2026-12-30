@@ -265,6 +265,6 @@ def test_every_non_test_frame_builder_states_which_it_wants():
         src = inspect.getsource(module)
         assert "require_complete=False" in src, module.__name__
 
-    product = inspect.getsource(streaming.StreamedDomain.history_fields)
+    product = inspect.getsource(streaming.StreamedDomain._planned_frame)
     assert "StoreFrame(" in product
     assert "require_complete" not in product

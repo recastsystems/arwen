@@ -70,12 +70,15 @@ from __future__ import annotations
 
 import dataclasses
 import inspect
+import math
 import numbers
 from datetime import datetime
 from types import MappingProxyType
 
 import numpy as np
 
+from gpuwm.ingest.field_formula import compute
+from gpuwm.ingest.host_arrays import all_finite, contiguous, finite_and_positive, stack, take_columns
 from gpuwm.core.mpas_column_batch import (
     _GRAUPEL_SCHEMES,
     _MP_PHYSICS_BY_SCHEME,
@@ -510,12 +513,12 @@ class MpasColumnSuitePhysics(MpasColumnBatchPhysics):
                 f"{terrain.shape}")
         dx_column = None
         if dx_column_m is not None:
-            dx_column = np.asarray(dx_column_m, dtype=np.float32).reshape(-1)
+            dx_column = contiguous(dx_column_m, np.float32).reshape(-1)
             if dx_column.shape != (ncol,):
                 raise ValueError(
                     f"dx_column_m must have one value per column ({ncol},), "
                     f"got {dx_column.shape}")
-            if not np.all(np.isfinite(dx_column)) or np.any(dx_column <= 0.0):
+            if not finite_and_positive(dx_column):
                 raise ValueError("dx_column_m must be finite and positive")
         from gpuwm.core.gf import cumulus_active_column as _cu_active
         active_column = _cu_active(cumulus_active_column, ncol, cumulus_scheme)
@@ -557,7 +560,7 @@ class MpasColumnSuitePhysics(MpasColumnBatchPhysics):
         oro = {}
         for name in need:
             value = np.asarray(given[name], dtype=np.float32).reshape(-1)
-            if value.shape != (ncol,) or not np.all(np.isfinite(value)):
+            if value.shape != (ncol,) or not all_finite(value):
                 raise ValueError(
                     f"orographic statistic {name} must be finite with one "
                     f"value per column ({ncol},), got {value.shape}")
@@ -649,8 +652,8 @@ class MpasColumnSuitePhysics(MpasColumnBatchPhysics):
             self._identity["physics_correct"] = list(correct.applied)
         area = None
         if cell_area_m2 is not None:
-            area = np.asarray(cell_area_m2, dtype=np.float64).reshape(-1)
-            if area.shape != (ncol,) or not np.all(np.isfinite(area)) or np.any(area <= 0):
+            area = contiguous(cell_area_m2).reshape(-1)
+            if area.shape != (ncol,) or not finite_and_positive(area):
                 raise ValueError("cell_area_m2 must be finite and positive with one value per column")
         if cfg.tempo_surface_emission_before and microphysics_scheme == "tempo" and area is None:
             raise ValueError("native TEMPO surface emissions require supplied cell_area_m2; using nominal spacing would change the source rate on a variable mesh")
@@ -1164,7 +1167,7 @@ def _allocator_layout(cfg) -> dict:
     from gpuwm.config import RunConfig
     from gpuwm.core.state import DomainState
     from gpuwm.core.moist import WRF_MOIST_ARRAY_SPECIES, moist_species
-    probe_cfg = dataclasses.replace(cfg, nx=_PROBE_NX, ny=_PROBE_NY)
+    probe_cfg = dataclasses.replace(cfg, nx=_PROBE_NX, ny=_PROBE_NY, whole_nest=None)
     probe = DomainState(probe_cfg, array_module=np)
     bare = DomainState(
         RunConfig(nx=_PROBE_NX, ny=_PROBE_NY, nz=cfg.nz, dx=cfg.dx,
@@ -1404,13 +1407,10 @@ class _GenericColumnState(_SuiteColumnState):
         # E = 2*EOMEG*cos(lat)).
         self.c1f = xp.ones(nz + 1, dtype=np.float32)
         self.c2f = xp.zeros(nz + 1, dtype=np.float32)
-        latitude = np.deg2rad(np.asarray(latitude_deg, dtype=np.float64))
-        self.f = xp.asarray(
-            (2.0 * _EOMEG * np.sin(latitude)).astype(np.float32)
-        ).reshape(ny, nx)
-        self.e = xp.asarray(
-            (2.0 * _EOMEG * np.cos(latitude)).astype(np.float32)
-        ).reshape(ny, nx)
+        latitude = contiguous(latitude_deg)
+        self.f, self.e = (xp.asarray(compute(
+            f"twice * {part}(angle * share)", angle=latitude, share=math.pi / 180.0, twice=2.0 * _EOMEG,
+            dtype=np.float32)).reshape(ny, nx) for part in ("sine", "cosine"))
         fields = layout["fields"]
         # The frozen base state seeds a radius triple and scheme carriers
         # by scheme id; this state takes all of that from the allocator.
@@ -1526,20 +1526,19 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
                 f"{terrain.shape}")
         dx_column = None
         if dx_column_m is not None:
-            dx_column = np.asarray(dx_column_m, dtype=np.float32).reshape(-1)
+            dx_column = contiguous(dx_column_m, np.float32).reshape(-1)
             if dx_column.shape != (ncol,):
                 raise ValueError(
                     f"dx_column_m must have one value per column ({ncol},), "
                     f"got {dx_column.shape}")
-            if not np.all(np.isfinite(dx_column)) or np.any(dx_column <= 0.0):
+            if not finite_and_positive(dx_column):
                 raise ValueError("dx_column_m must be finite and positive")
         from gpuwm.core.gf import cumulus_active_column as _cu_active
         active_column = _cu_active(cumulus_active_column, ncol, ("gf" if int(cfg.cu_physics or 0) == 3 else f"cu_physics={int(cfg.cu_physics or 0)}"))
         area = None
         if cell_area_m2 is not None:
-            area = np.asarray(cell_area_m2, dtype=np.float64).reshape(-1)
-            if (area.shape != (ncol,) or not np.all(np.isfinite(area))
-                    or np.any(area <= 0)):
+            area = contiguous(cell_area_m2).reshape(-1)
+            if area.shape != (ncol,) or not finite_and_positive(area):
                 raise ValueError(
                     "cell_area_m2 must be finite and positive with one "
                     "value per column")
@@ -1609,8 +1608,8 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
                 "zero statistics is a drag switched off without saying so")
         oro = {}
         for name in need:
-            value = np.asarray(supplied[name], dtype=np.float32).reshape(-1)
-            if value.shape != (ncol,) or not np.all(np.isfinite(value)):
+            value = contiguous(supplied[name], np.float32).reshape(-1)
+            if value.shape != (ncol,) or not all_finite(value):
                 raise ValueError(
                     f"static {name} must be finite with one value per "
                     f"column ({ncol},), got {value.shape}")
@@ -1770,7 +1769,7 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
         if getattr(cfg, "oz_phys_2015", False) or getattr(cfg, "h2o_phys", False):
             from gpuwm.core.gfs_photochem import GfsPhotochemistry
             self._photochem = GfsPhotochemistry(
-                latitude_deg=np.asarray(latitude_deg, dtype=np.float64).reshape(-1),
+                latitude_deg=contiguous(latitude_deg).reshape(-1),
                 start_time=start_time, ozone=bool(getattr(cfg, "oz_phys_2015", False)),
                 h2o=bool(getattr(cfg, "h2o_phys", False)),
                 precision=str(getattr(cfg, "gfs_photochem_precision", "double")))
@@ -1795,10 +1794,9 @@ class MpasColumnPhysics(MpasColumnBatchPhysics):
             _gfs_nmesh = registered_start_nmesh()
             _seed_gfs_surface_from_start(str(gfs_v17_start), self._driver.fields, ncol, cells=_gfs_cells,
                                          nmesh=_gfs_nmesh)
-            self._gfs_args = dict(start_time=start_time, latitude_deg=np.asarray(latitude_deg, np.float64),
-                                  longitude_deg=np.asarray(longitude_deg, np.float64),
-                                  cell_area_m2=np.asarray(cell_area_m2, np.float64),
-                                  terrain_height_m=np.asarray(terrain_height_m, np.float64),
+            self._gfs_args = dict(start_time=start_time, latitude_deg=contiguous(latitude_deg), longitude_deg=contiguous(longitude_deg),
+                                  cell_area_m2=contiguous(cell_area_m2),
+                                  terrain_height_m=contiguous(terrain_height_m),
                                   start_file=str(gfs_v17_start),
                                   cells=_gfs_cells, nmesh=_gfs_nmesh)
         self._step_index = 0
@@ -2467,29 +2465,29 @@ def _seed_gfs_surface_from_start(path, fields, ncol, *, cells=None, nmesh=None) 
     the init's soil, and from 1 h on the host's own; land-mean snow on the maps jumped 36.0 -> 73.3 kg m-2 between
     0 h and 1 h while the model's snow never jumped."""
     from gpuwm.io.ncdata import Dataset
-    idx = None if cells is None else np.asarray(cells, dtype=np.int64).reshape(-1)
+    idx = None if cells is None else contiguous(cells, np.int64).reshape(-1)
     with Dataset(path) as d:
         d.set_auto_mask(False)
         names = d.variables
 
         def col(name):
-            arr = np.asarray(names[name][...], np.float64).reshape(-1)
-            return arr[:ncol] if idx is None else arr[idx]
+            arr = contiguous(names[name][...]).reshape(-1)
+            return arr[:ncol] if idx is None else take_columns(arr, idx)
 
         if "gfs_slmsk" not in names:
             return
-        land = np.rint(col("gfs_slmsk")) == 1
+        land = compute("round(surface) == 1", surface=col("gfs_slmsk"))
         put = {}
         if "gfs_weasd" in names:
             put["snow"] = col("gfs_weasd")
         if "gfs_snowd" in names:
-            put["snowh"] = col("gfs_snowd") * 0.001
+            put["snowh"] = compute("depth * 0.001", depth=col("gfs_snowd"))
         if "gfs_fice" in names:
             put["xice"] = col("gfs_fice")       # the host's ice concentration (k-icec), as _GFS_SURFACE_PUBLISH
         for name, (target, stem) in {"tslb": ("tslb", "gfs_stc"), "smois": ("smois", "gfs_smc"),
                                      "sh2o": ("sh2o", "gfs_slc")}.items():
             if all(f"{stem}{k + 1}" in names for k in range(4)):
-                put[name] = np.stack([col(f"{stem}{k + 1}") for k in range(4)])
+                put[name] = stack([col(f"{stem}{k + 1}") for k in range(4)])
     for name, val in put.items():
         target = fields.get(name) if hasattr(fields, "get") else None
         if target is None:

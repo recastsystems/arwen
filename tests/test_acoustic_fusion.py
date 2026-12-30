@@ -82,8 +82,9 @@ def _state(seed, *, msf, hill, specified, moist):
             if array is not None:
                 array[...] = cp.asarray(1e-3 * rng.random(array.shape), dtype=cp.float32)
     if specified:
+        # The joined column is composed from the kept text; WRF 4.8.1's pull, the default, runs the separate kernels.
         cfg = dataclasses.replace(cfg, specified=True, spec_zone=1,
-                                  relax_zone=4, spec_bdy_width=5)
+                                  relax_zone=4, spec_bdy_width=5, mu_relax_version="wrf_480")
     return state, cfg
 
 

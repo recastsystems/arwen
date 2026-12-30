@@ -11,6 +11,7 @@ import pytest
 
 from conftest import requires_netcdf_bridge
 from gpuwm import offline_child_run, offline_child_warm as warm
+from gpuwm.offline_child import GROUND_WATER_FIELDS
 from test_offline_child_ice_thickness import PLACE, WHEN, _parent
 
 GIVEN = {"QVG": 0.0125, "QCG": 0.0, "SOILT1": 290.0, "CANWAT": 0.2}
@@ -44,7 +45,7 @@ def _own_geography(path, **changes):
 @pytest.mark.parametrize("surface", (_derived, _own_geography))
 def test_a_followed_nest_reads_the_parents_ground(tmp_path, surface):
     path = _with_ground(tmp_path / "wrfout_d01_2025-12-22_12_00_00")
-    fields = surface(path, ground_water=True).fields
+    fields = surface(path, ground_water=GROUND_WATER_FIELDS).fields
     for name, value in GIVEN.items():
         np.testing.assert_allclose(fields[name], value, rtol=1e-6)
     plain = surface(path)                                       # any other child: the fields and the receipt of before
@@ -53,9 +54,16 @@ def test_a_followed_nest_reads_the_parents_ground(tmp_path, surface):
 
 @requires_netcdf_bridge
 @pytest.mark.parametrize("surface", (_derived, _own_geography))
+def test_a_nest_with_another_land_model_reads_the_leaf_water_alone(tmp_path, surface):
+    path = _with_ground(tmp_path / "wrfout_d01_2025-12-22_12_00_00")
+    assert set(GIVEN) & set(surface(path, ground_water=("CANWAT",)).fields) == {"CANWAT"}
+
+
+@requires_netcdf_bridge
+@pytest.mark.parametrize("surface", (_derived, _own_geography))
 def test_a_parent_without_ground_vapour_starts_a_followed_nest_as_before(tmp_path, surface):
     path = _parent(tmp_path / "wrfout_d01_2025-12-22_12_00_00")
-    assert set(surface(path, ground_water=True).fields) == set(surface(path).fields)
+    assert set(surface(path, ground_water=GROUND_WATER_FIELDS).fields) == set(surface(path).fields)
 
 
 def test_the_land_model_starts_from_it():
@@ -77,6 +85,38 @@ def test_only_a_followed_nest_with_ruc_takes_it(monkeypatch, args, land, exact, 
     monkeypatch.setattr(wrf_exact, "ENABLED", exact)
     assert offline_child_run.takes_parent_ground(
         SimpleNamespace(**args), SimpleNamespace(sf_surface_physics=land)) is taken
+
+
+@pytest.mark.parametrize("args, land, exact, names", [
+    (dict(moving_child=True), 3, False, GROUND_WATER_FIELDS), (dict(moving_child=True), 2, False, ("CANWAT",)),
+    (dict(moving_child=True), 4, False, ("CANWAT",)), (dict(moving_child=True), 2, True, ()),
+    (dict(moving_child=True), 5, False, ()), (dict(), 2, False, ()), (dict(), 3, False, ())])
+def test_what_a_followed_nest_reads_of_the_parents_ground(monkeypatch, args, land, exact, names):
+    """Noah and Noah-MP empty the leaves at every start: dry again at each move on the new strip."""
+    from gpuwm import wrf_exact
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    assert offline_child_run.parent_ground_water(
+        SimpleNamespace(**args), SimpleNamespace(sf_surface_physics=land)) == names
+
+
+@pytest.mark.parametrize("land, given, held", [
+    (2, 0.2, [0.2, 0.0]),       # on land; none on the lake cell
+    (2, 0.9, [0.5, 0.0]),       # no more than Noah's leaves hold
+    (3, 0.9, [0.9, 0.9]),       # RUC takes the parent's words as they are, as before
+    (2, None, [0.0, 0.0])])
+def test_the_parents_leaf_water_starts_each_land_model(monkeypatch, land, given, held):
+    from gpuwm.core.noah import GEN
+    from gpuwm.ingest import leaf_water
+    monkeypatch.setattr(leaf_water, "_exact", lambda: False)
+    gen = np.zeros(max(GEN.values()) + 1)
+    gen[GEN["cmcmax"]] = 0.5e-3
+    fields = {name: np.asarray([value], "f4") for name, value in dict(
+        canwat=[0, 0], xland=[1, 2], xice=[0, 0], vegfra=[60, 0]).items()}
+    driver = SimpleNamespace(fields=fields, noah_params=SimpleNamespace(gen=gen))
+    surface = {} if given is None else {"CANWAT": np.full((1, 2), given, "f4")}
+    offline_child_run.seed_surface(fields, surface, np)
+    offline_child_run.seed_leaves(driver, SimpleNamespace(sf_surface_physics=land), surface)
+    np.testing.assert_allclose(fields["canwat"][0], held, rtol=1e-6)
 
 
 def test_a_move_carries_it_over_the_shared_ground():

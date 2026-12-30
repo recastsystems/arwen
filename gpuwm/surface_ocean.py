@@ -49,6 +49,18 @@ def ocean_statement(cfg):
         start = words["start_" + str(get("ocean_mld_climatology", "woa18"))]
     return words[str(option)].format(start=start)
 
+def ocean_overwriters(cfg):
+    """The settings of this run that write the sea temperature back at every
+    step, so the surface fluxes never see an ocean model beside them.
+
+    ``gpuwm domain`` writes ``sst_update = 1`` for a GFS or ERA5 run over 24 h
+    and the offer below names the ocean model for one of 48 h: the pair ran
+    with the ocean's own output moving and the fluxes over the start's sea.
+    """
+    get = _reader(cfg)
+    return [name for name in ("sst_update", "sst_skin")
+            if int(get(name, 0) or 0) == 1]
+
 def ocean_offer(cfg, run_seconds=None):
     """The one-line offer of the long-run ocean, or None.
 
@@ -67,11 +79,20 @@ def ocean_offer(cfg, run_seconds=None):
             or (offer["requires_surface_fluxes"] and
                 int(get("sf_sfclay_physics", RunConfig.sf_sfclay_physics) or 0) == 0)):
         return None
-    return offer["words"].format(hours=seconds / 3600.0)
+    words = offer["words"].format(hours=seconds / 3600.0)
+    held = ocean_overwriters(cfg)
+    if held:
+        words += _table()["overwritten"]["offer"].format(
+            setting=" and ".join(held))
+    return words
 
 def ocean_lines(cfg, prefix="ocean: ", run_seconds=None):
-    """The statement, then the offer when there is one, ready to print."""
+    """The statement, what else in the run undoes the ocean model, then the
+    offer when there is one, ready to print."""
     lines = [prefix + ocean_statement(cfg)]
+    if int(_reader(cfg)("sf_ocean_physics", 0) or 0):
+        lines += [prefix + "WARNING: " + _table()["overwritten"][name]
+                  for name in ocean_overwriters(cfg)]
     offer = ocean_offer(cfg, run_seconds)
     if offer is not None:
         lines.append(prefix + "offer: " + offer)

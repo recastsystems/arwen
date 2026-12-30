@@ -343,6 +343,7 @@ class Writer:
             self.outdir = directory
             _report_output_directory(self.outdir)
         import cupy as cp
+        from .windows import arrays_of
         start = time.perf_counter()
         # A scheduled stage can capture several times per parent macrostep.
         # Validate every history before publishing even the restart envelope.
@@ -356,7 +357,7 @@ class Writer:
         self.outdir.mkdir(parents=True, exist_ok=True)
         with cp.cuda.Device(driver.device_id):
             stream = cp.cuda.get_current_stream()
-            arrays, offsets, payload = _snapshot(driver.arrays, stream)
+            arrays, offsets, payload = _snapshot(arrays_of(driver), stream)
         snapshot_ms = (time.perf_counter() - start) * 1000
         checkpoint, _ = _call({"operation": "checkpoint-write",
                               "path": str(self.outdir / "restart.nc"),
@@ -367,7 +368,7 @@ class Writer:
                 continue
             base = name + "/"
             options = history.options
-            plan = {"output_directory": str(self.outdir / name), "origin": options["origin"],
+            plan = {"output_directory": str(self.outdir / name), "origin": series_origin(driver, options["origin"]),
                     "interval_seconds": int(history.interval),
                     "cadence_steps": history.cadence, "frames": frames,
                     "final_time_seconds": history.final_time_seconds,
@@ -392,6 +393,23 @@ class Writer:
                         "output_scope": "GPU capture launches per step; D2H and Rust I/O only at finish"})
         (self.outdir / "receipt.json").write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
         return receipt
+
+
+def series_origin(driver, origin):
+    """The time the series of ``driver`` counts from: ``origin``, or later where its parent's forecast begins later.
+
+    The rivers count their own steps, and take the first one where the forecast of their parent begins. Behind a
+    digital filter, and in a nest that starts later, that is not the start of the run, which the settings name: with
+    dfi_opt = 1 over ten minutes every row of streamflow.csv stood five minutes early. The files hold whole seconds.
+    """
+    begin = round(float(getattr(driver, "parent_begin_seconds", 0.0) or 0.0))
+    if not begin:
+        return origin
+    from datetime import datetime, timedelta
+    text = str(origin)
+    moved = datetime.fromisoformat(text.replace("Z", "+00:00")) + timedelta(seconds=begin)
+    moved = moved.isoformat(sep="T" if "T" in text else " ")
+    return moved.replace("+00:00", "Z") if text.endswith("Z") else moved
 
 
 def prepare(*, settings, driver, outdir):

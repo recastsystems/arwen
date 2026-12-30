@@ -9,6 +9,10 @@ struct Grid {
  __device__ int xy(int i,int j) const {return i-ims+(ime-ims+1)*(j-jms);}
  __device__ int at(int i,int k,int j) const {return i-ims+(ime-ims+1)*(k-kms+(kme-kms+1)*(j-jms));}
 };
+// Where one weight lies: native Fortran order, unless the including unit says otherwise (forecast.cu).
+#ifndef FDDAOBS_SAVWT
+#define FDDAOBS_SAVWT(ivar,i,k,j) (g.at(i,k,j)*nvar+(ivar)-1)
+#endif
 __device__ int bound(int a,int lo,int hi){return max(lo,min(a,hi));}
 __device__ int nintf(float x){return x>=0.f?int(x+0.5f):int(x-0.5f);}
 __device__ float bilinear(const float*a,Grid g,int i,int k,int j,float dx,float dy){
@@ -39,14 +43,18 @@ extern "C" __global__ void fddaobs_ratios(const float*ur,const float*vr,float*up
   if(je==g.jde-1&&j==je+1)vp[g.xy(i,j)]=vr[g.xy(i,je)];
  }
 }
-/* One thread per report: no atomic reductions or observation-order changes. */
+/* One thread per report: no atomic reductions or observation-order changes. A part of the domain takes the
+ * reports of its own cells, oi0..oi1 by oj0..oj1 counted from 1; every report has one cell. */
 extern "C" __global__ void fddaobs_errob(
  const float*ub,const float*vb,const float*tb,const float*qv,const float*pb,const float*pp,
  const float*z,const float*ur,const float*vr,const float*tr,const int*kpbl,
  const float*rio,const float*rjo,float*rko,float*obs,float*err,
- int count,int nvar,int nerr,int wind,int temp,int mois,float t0,float rcp,Grid g,const Frame*frame){
+ int count,int nvar,int nerr,int wind,int temp,int mois,float t0,float rcp,Grid g,const Frame*frame,
+ int oi0,int oi1,int oj0,int oj1){
  int n=int(blockIdx.x*blockDim.x+threadIdx.x);if(n>=count)return;
  if(frame&&(!frame->enabled||!frame->update||n<frame->first||n>=frame->last))return;
+ int ci=bound(int(rio[n]-.5f),1,g.ide-1),cj=bound(int(rjo[n]-.5f),1,g.jde-1);
+ if(ci<oi0||ci>oi1||cj<oj0||cj>oj1)return;
  float*e=err+n*nerr;float*o=obs+n*nvar;for(int v=0;v<nerr;v++)e[v]=0.f;
  int kend=min(g.kte,g.kde-1);
  float mx=rio[n]-.5f,my=rjo[n]-.5f;int mi=int(mx),mj=int(my);
@@ -222,12 +230,12 @@ extern "C" __global__ void fddaobs_nudob_rows(
   }
   for(int k=kbeg;k<=kend;k++)for(int i=ibeg;i<=iend;i++){
    if(WT(A(i,k))==0.f){W2(A(i,k))=0.f;WT(A(i,k))=1.f;}
-   savwt[(A(i,k))*nvar+ivar-1]=W2(A(i,k))/WT(A(i,k));
+   savwt[FDDAOBS_SAVWT(ivar,i,k,j)]=W2(A(i,k))/WT(A(i,k));
   }
  }
  int is=c.inest==1?max(g.its,2):max(g.its,3),ie=c.inest==1?min(g.ite,g.ide-1):min(g.ite,g.ide-2);
  for(int k=kbeg;k<=kend;k++)for(int i=max(is,ibeg);i<=min(ie,iend);i++){
-  float w=savwt[A(i,k)*nvar+ivar-1];
+  float w=savwt[FDDAOBS_SAVWT(ivar,i,k,j)];
   if(ivar<3){float scale=mu[XY(i)]/(ivar==1?msfy[XY(i)]:msfx[XY(i)]);aten[A(i,k)]=aten[A(i,k)]+c.coefficient*scale*w*c.tfaci*1.f*1.f;}
   else aten[A(i,k)]=aten[A(i,k)]+c.coefficient*(c1h[k-g.kms]*mu[XY(i)]+c2h[k-g.kms])*w*c.tfaci*1.f*1.f;
  }

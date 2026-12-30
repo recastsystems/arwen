@@ -127,7 +127,7 @@ def test_actual_data_constraints_still_refuse_before_preparation(tmp_path, monke
     assert not (tmp_path / 'prepared').exists()
 
 
-@pytest.mark.parametrize('requested,expected', [(None, 'cpu'), ('cpu', 'cpu'),
+@pytest.mark.parametrize('requested,expected', [(None, 'auto'), ('cpu', 'cpu'),
                                                ('cuda', 'cuda'), ('auto', 'auto')])
 def test_metem_estimate_and_preparation_use_one_policy(tmp_path, monkeypatch, requested, expected):
     from dataclasses import replace
@@ -168,7 +168,7 @@ def test_metem_preparation_is_priced_and_decided_before_it_allocates(
     the 900 s per-test timeout."""
     from types import SimpleNamespace
     from gpuwm.core import device_probe
-    from gpuwm.ingest import preprocess_backend
+    from gpuwm.ingest import bounded_cuda, preprocess_backend  # noqa: F401 - its class derives from the one replaced below
 
     run = _case(tmp_path, monkeypatch, device_low=False, host_low=False)
     runtime = SimpleNamespace(getDeviceCount=lambda: 1, getDevice=lambda: 0,
@@ -188,6 +188,7 @@ def test_metem_preparation_is_priced_and_decided_before_it_allocates(
     monkeypatch.setattr(preprocess_backend, '_gpu_runtime_installed', lambda: True)
     monkeypatch.setattr(preprocess_backend, '_ANNOUNCED_AUTO_REASONS', set())
     total = 2**20 if card == 'too-small' else 24 * 2**30
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, 'device_memory_probe_subprocess', lambda **_: {
         'free_bytes': 2**20, 'total_bytes': total,
         'utilization_gpu_percent': 0})
@@ -201,8 +202,9 @@ def test_metem_preparation_is_priced_and_decided_before_it_allocates(
     # and the CPU legs set it.
     monkeypatch.delenv('GPUWM_NO_LOCAL_GPU', raising=False)
     if card == 'too-small':
+        # The met_em doors do not take --preprocess-backend, so the remedy does not name it.
         with pytest.raises(preprocess_backend.PreparationDeviceRefused,
-                           match='--preprocess-backend cpu'):
+                           match='remedy: a card with more memory'):
             metem_forecast.prepare_metem_run(run, tmp_path / 'prepared',
                                              preprocess_backend=requested)
     else:

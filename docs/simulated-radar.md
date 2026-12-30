@@ -164,8 +164,8 @@ azimuth_step_deg = 1.0
 volume_duration_s = 300.0
 ```
 
-Platform wheels carry the native radar engine. Fallback installs can obtain
-it with `gpuwm fetch-bridges --partial --artifact rw_simradar`.
+The native radar engine is fetched the first time it is needed. To have it before, on a machine without a
+network say, run `gpuwm fetch-bridges --partial --artifact rw_simradar`.
 
 An absent table disables this optional product. A present table enables it
 unless `enabled = false`. The table changes output products only; it does not
@@ -349,7 +349,7 @@ The supported integration routes are distinct from this shared replay API:
 | Model route | Native integration requirement |
 | --- | --- |
 | Regional and cyclone | The experiment `[simulated_radar]` table reaches the durable-history runner; prepared runs carry `--simulated-radar-table JSON` |
-| HEX | No forecast option: `gpuwm-hex forecast` takes no radar argument. With `GPUWM_HEX_RADAR_MINUTES=5` (or `10`) set, the forecast writes the radar columns (theta, pressure, water species, `w` and the reconstructed winds) every 5 or 10 minutes between histories, for a radar consumer; `rw_mpas_convert` turns them into a scene with `field_set=full`, the run mesh and the initial vertical coordinate. ArWen's `live_routes` reports the HEX route as `missing_companion_hook` |
+| HEX | No forecast option: `gpuwm-hex forecast` takes no radar argument. ArWen's `live_routes` reports the HEX route as `missing_companion_hook` |
 | Global | Companion experiment carries `[simulated_radar]`; its checkpoint producer writes native temperature and a geometric vertical-wind derivative using an actual model step |
 
 The qualified candidate global source is

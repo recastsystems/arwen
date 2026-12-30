@@ -293,3 +293,33 @@ def test_the_field_follows_the_childs_own_latitudes():
         START, latitude, np.full((ny, nx), -97.0), ROUTING_ROOT_CLIMATOLOGY)
     field = owner.evaluate(pressure, 0.0)
     assert not np.allclose(field[:, 0, 0], field[:, 1, 0])
+
+
+@pytest.mark.parametrize("routing, built_with, given_later", [
+    (ROUTING_ROOT_CLIMATOLOGY, None, None),
+    (ROUTING_CHILD_GRID_CLIMATOLOGY, None, None),
+    (ROUTING_PARENT_INTERPOLATED, "parent", None),
+    (ROUTING_ROOT_CLIMATOLOGY, None, "parent"),       # a nest: attach_cam_ozone gives it the provider after the build
+])
+def test_a_tiles_adapter_is_built_the_way_its_domains_was(routing, built_with, given_later):
+    from gpuwm.core.streaming import _twin_rrtmg_legacy
+
+    provider = lambda: None                            # noqa: E731
+
+    class Adapter:
+        def __init__(self, start_time, lat, lon, *, p_top, column_chunk, o3input, ozone_parent, ozone_routing,
+                     longwave, shortwave, aer_opt, **_):
+            self.start_time, self.p_top, self.column_chunk, self.o3input = start_time, p_top, column_chunk, o3input
+            self.longwave, self.shortwave, self.aer_opt = longwave, shortwave, aer_opt
+            self.ozone_routing = resolve_ozone_routing(ozone_routing, o3input=o3input,
+                                                       has_parent=ozone_parent is not None)
+            self._ozone_provider = ozone_parent
+
+    domain = Adapter(None, None, None, p_top=5000.0, column_chunk=None, o3input=2,
+                     ozone_parent=provider if built_with else None, ozone_routing=routing, longwave=True,
+                     shortwave=True, aer_opt=0)
+    if given_later:
+        domain._ozone_provider = provider
+    twin = _twin_rrtmg_legacy(domain, Adapter, None, None)
+    assert twin.ozone_routing == routing
+    assert twin._ozone_provider is domain._ozone_provider

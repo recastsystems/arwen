@@ -51,6 +51,24 @@ def test_history_switch_matches_clock_fixed_runner_and_inventory(tmp_path):
         after_seconds=64800) == tuple(row for row in schedule if row[0] > 64800)
 
 
+def test_a_run_that_ends_on_the_first_frame_of_its_second_interval():
+    """Ten minute output for an hour, then hourly, in a two hour run: "gpuwm go"
+    stopped with "run-seconds must be finite and positive"."""
+    from fractions import Fraction
+    from gpuwm.core.clock import DomainTicks
+    import numpy as np
+    spec = DomainTicks(
+        1, 0, 1, 20, np.float32(20), 600, None, None, None, None, None, None, None,
+        history_interval2_ticks=3600, history_interval_change_ticks=3600)
+    expected = [0, 600, 1200, 1800, 2400, 3000, 3600, 7200]
+    assert list(spec.history_offsets(7200)) == expected
+    for step in (None, Fraction(20)):
+        rows = _history_output_schedule(
+            start_time=datetime(2026, 1, 1), run_seconds=7200, cadence_seconds=600,
+            interval2_seconds=3600, change_seconds=3600, step_seconds=step)
+        assert [row[0] for row in rows] == expected
+
+
 def test_importer_preserves_history_switch_past_short_run(tmp_path):
     from gpuwm.namelist_import import import_namelists
     from test_namelist_import import WPS_TEXT, INPUT_TEXT

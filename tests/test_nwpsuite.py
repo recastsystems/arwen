@@ -196,7 +196,20 @@ def test_override_member_selection_survives_to_door():
     assert len(selected)==6,plan['refusals']
     assert ['cu_physics' in j['settings'].get('physics',{}) for j in selected]==[False,False,False,True,True,True]
 
-def test_unpriceable_scheme_change_refuses_instead_of_crashing():
+def test_a_scheme_change_is_priced_with_its_own_scheme():
+    suite=example(); suite['override']=[{'system':'cam-ens','set':{'members[3..5].physics.mp':8}}]
+    plan=plan_suite(suite)
+    peaks=[j['peak_mib_per_card'] for j in plan['jobs'] if j['row']=='cam-ens' and j['cycle_hour']==0]
+    assert plan['admitted'] and len(peaks)==6 and len(set(peaks[:3]))==len(set(peaks[3:]))==1 and peaks[0]!=peaks[3]
+
+def test_unpriceable_scheme_change_refuses_instead_of_crashing(monkeypatch):
+    from gpuwm.nwpsuite import planner
+    price=planner.recipe_memory
+    def without_a_card(*args):
+        if args[-1]:
+            raise RuntimeError('this scheme has no price without a card')
+        return price(*args)
+    monkeypatch.setattr(planner,'recipe_memory',without_a_card)
     suite=example(); suite['override']=[{'system':'cam-ens','set':{'members[3..5].physics.mp':8}}]
     plan=plan_suite(suite)
     assert not plan['admitted']

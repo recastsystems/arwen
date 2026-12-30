@@ -314,13 +314,14 @@ def test_no_layout_refusal_ranks_profiles_by_priced_envelope(monkeypatch):
     # 2026-08-21 frame cuts (2bb15b22f, c0f818ef1) retired the YSU/KF
     # local-memory reservation, so a 12 km rung now genuinely fits in
     # 4.5 GiB free on this card and the refusal this test exercises
-    # needs a floor no layout can reach.
+    # needs a floor no layout can reach.  The size is that of a
+    # card with 170 processors: a 10 GB one has 68 and holds a layout.
     with pytest.raises(dw.DomainFitError) as caught:
         dw.fit_ladder(
             ladder="12", free_bytes=int(3.0 * GIB), hours=6,
             start_time=START, projection=PROJECTION, source="gfs",
             name="area_test", profile=dw.DEFAULT_PHYSICS_PROFILE,
-            vram_gib=WALK_TOTAL_GIB)
+            vram_gib=32.)
     message = str(caught.value)
     assert "does not fit" in message
     assert "grid-independent" in message

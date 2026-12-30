@@ -131,6 +131,30 @@ def test_live_drawing_is_on_whenever_the_end_of_run_draws(products, armed):
     assert live_render_requested(products) is armed
 
 
+@pytest.mark.parametrize("names, drawn", [
+    (("HFX", "LH"), None), (("T2", "U10", "V10"), "2m_temperature,10m_wind_speed_and_direction"),
+    (("REFL_10CM", "U10", "V10", "T2", "RAINNC"),
+     "composite_reflectivity,2m_temperature,10m_wind_speed_and_direction,total_qpf")])
+def test_a_quicklook_frame_is_asked_only_for_maps_its_own_variables_make(tmp_path, names, drawn):
+    """``--quicklook-vars HFX,LH`` holds none of the quick-look maps: every frame was sent to the renderer all the
+    same, was refused there, and warned "the end-of-run render draws it", which it cannot either."""
+    netcdf = pytest.importorskip("netCDF4")
+    from gpuwm.io.history_selection import QuickLookSelection
+
+    valid = _START + timedelta(minutes=5)
+    path = tmp_path / "run" / "wrfout" / "quicklook" / f"wrfout_d01_{valid:%Y-%m-%d_%H_%M_%S}"
+    path.parent.mkdir(parents=True)
+    attrs = QuickLookSelection(history_vars=names).wrfout_attrs(
+        ("T2", "U10", "V10", "REFL_10CM", "RAINNC", "RAINC", "HFX", "LH"))
+    with netcdf.Dataset(path, "w") as frame:
+        frame.setncatts(attrs)
+    renderer, recorder = _Renderer(), _Recorder()
+    live = LiveProducts(_plan(tmp_path), report=recorder.report, warn=recorder.warn, runner=renderer)
+    live._render(domain=1, valid_time=valid, frame=path)
+    assert [_products(call) for call in renderer.calls][-1:] == ([] if drawn is None else [drawn])
+    assert not recorder.warnings
+
+
 def test_every_grid_is_drawn_within_the_concurrency_bound(tmp_path):
     renderer = _Renderer(delay=0.05)
     recorder = _Recorder()
@@ -318,6 +342,61 @@ def test_a_fifteen_minute_nest_has_its_windows_drawn_on_its_whole_hours(
                                            windowed_slugs=lambda f: {"qpf_1h"})
     assert [_names(w) for w, _, _ in missed
             if _names(w)[0].startswith("wrfout_d02")] == []
+
+
+def test_a_run_from_half_past_has_its_windows_at_its_own_whole_hours(tmp_path):
+    """The engine counts a window's hours from the run's start; asked by the clock's hour, a run from 21:30
+    drew no 1 h rain at any time."""
+
+    from datetime import datetime, timedelta
+
+    from gpuwm.io import ncdata as netCDF4
+    from gpuwm.restart_render import hour_before
+
+    start = datetime(2026, 9, 25, 21, 30)
+    frames = []
+    for minutes in range(0, 121, 30):
+        path = tmp_path / f"wrfout_d01_{start + timedelta(minutes=minutes):%Y-%m-%d_%H_%M_%S}"
+        with netCDF4.Dataset(path, "w") as dataset:
+            dataset.createDimension("Time", 1)
+            dataset.setncattr("SIMULATION_START_DATE", f"{start:%Y-%m-%d_%H:%M:%S}")
+        frames.append(path)
+    assert [f for f in frames if live_products.closes_a_window(f, frames)] == [frames[2], frames[4]]
+    (wanted, context, _products), = live_products.windowed_passes(
+        frames, frames, "qpf_1h", windowed_slugs=lambda f: {"qpf_1h"})
+    assert wanted == [frames[2], frames[4]] and context == [frames[0], frames[1], frames[3]]
+    # And the frame drawn as it lands, or first after a restart, gets the hour it closes.
+    assert hour_before(frames[4], frames[:4]) == frames[2:4]
+
+
+def test_the_hour_of_rain_of_a_run_from_half_past_is_delivered(tmp_path, monkeypatch):
+    """The renderer names that map 18z_f001, the start's hour and the lead: read as 19:00 it belonged to no
+    frame of the run, and the drawn map was thrown away without a word."""
+
+    from gpuwm import render, rustwx
+    from gpuwm.io import ncdata as netCDF4
+    from test_render_rust import _write_wrfout
+
+    frames = []
+    for stamp in ("18:30", "19:00", "19:30"):
+        path = _write_wrfout(tmp_path / f"wrfout_d02_1974-04-03_{stamp.replace(':', '_')}_00",
+                             (f"1974-04-03_{stamp}:00",))
+        with netCDF4.Dataset(path, "a") as dataset:
+            dataset.setncattr("SIMULATION_START_DATE", "1974-04-03_18:30:00")
+        frames.append(path)
+
+    def engine(_renderer, _series, *, out_dir, **_kwargs):
+        png = Path(out_dir) / "rustwx_wrf_19740403_18z_f001_d02-1km_qpf_1h.png"
+        png.parent.mkdir(parents=True, exist_ok=True)
+        png.write_bytes(b"png")
+        return [png], [], []
+
+    monkeypatch.setattr(render, "require_renderer", lambda: Path("rw_wrfbatch"))
+    monkeypatch.setattr(render, "_available_window_request", lambda *a, **k: ("qpf_1h", []))
+    monkeypatch.setattr(rustwx, "run_renderer_series", engine)
+    written, _failures, _skipped = render.render_series_rust(
+        frames, products="qpf_1h", timeidx=None, outdir=tmp_path / "png", size=None, context_paths=frames[:2])
+    assert [png.parent.parent.name for png in written] == ["qpf_1h"]
 
 
 def test_a_fifteen_minute_nest_finalize_batch_holds_every_frame_of_each_window(

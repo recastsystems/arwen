@@ -40,12 +40,24 @@ is recorded, byte for byte as with nothing attached, whatever is set here.
     kind are standard in variational assimilation (Mahfouf 1999; Janiskova et
     al. 1999; Laroche et al. 2002; Fillion and Mahfouf 2003).
 
+``trace_cut`` (kg/kg, float, default 0.0, off; ``gpuwm sensitivity`` takes 1e-6 with Thompson)
+    With an amount Q > 0 the derivative to cloud, rain, ice, snow, graupel and
+    hail, and to their numbers and volumes, is set to 0 between two steps in
+    the cells that hold less than Q of that species at the start of the later
+    step.  Every step itself keeps its exact derivative, and vapour,
+    temperature, pressure and wind keep theirs in every cell, so the chain
+    through condensation inside a step is whole.  What is left out is the
+    answer to a trace put into a nearly empty cell: there the number rule above
+    and its like in other kernels make the derivative that of a change far
+    under any a forecast holds, and each step multiplies it by the next.  The
+    cut is a projection, its own transpose, taken at the forecast's own state.
+
 Python::
 
     from gpuwm.ad.regional import Adjoint, Regularisation
     adj = Adjoint(state, cfg, regularisation=Regularisation(diff6_limiter_width=2.0))
 
-Command line: ``--diff6-limiter-width W``, ``--cloud-fraction held`` and ``--trace-ice Q`` on
+Command line: ``--diff6-limiter-width W``, ``--cloud-fraction held``, ``--trace-ice Q`` and ``--trace-cut Q`` on
 ``gpuwm adjoint-test CASE`` and ``gpuwm sensitivity CASE``.
 """
 from __future__ import annotations
@@ -54,11 +66,14 @@ import contextlib
 import dataclasses
 import math
 
-__all__ = ["Regularisation", "CLOUD_FRACTION_MODES", "TRACE_ICE", "current", "sensitivity_default", "use"]
+__all__ = ["Regularisation", "CLOUD_FRACTION_MODES", "TRACE_CUT", "TRACE_OF", "current", "sensitivity_default", "use"]
 
 CLOUD_FRACTION_MODES = ("live", "held")
-#: the amount of cloud ice (kg/kg) ``gpuwm sensitivity`` takes Thompson's derivative to a trace of ice at
-TRACE_ICE = 1e-6
+#: the amount (kg/kg) under which ``gpuwm sensitivity`` drops the derivative to a species between two steps, with Thompson
+TRACE_CUT = 1e-6
+#: what the cut acts on, and the mass that decides it: a number or a volume goes with its own species
+TRACE_OF = {"qc": "qc", "qr": "qr", "qi": "qi", "qs": "qs", "qg": "qg", "qh": "qh", "ni": "qi", "nr": "qr",
+            "qndrop": "qc", "qnr": "qr", "qni": "qi", "qns": "qs", "qng": "qg", "qnh": "qh", "qvolg": "qg", "qvolh": "qh"}
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +83,7 @@ class Regularisation:
     diff6_limiter_width: float = 0.0
     cloud_fraction: str = "live"
     trace_ice: float = 0.0
+    trace_cut: float = 0.0
 
     def __post_init__(self):
         w = float(self.diff6_limiter_width)
@@ -76,22 +92,25 @@ class Regularisation:
         object.__setattr__(self, "diff6_limiter_width", w)
         if self.cloud_fraction not in CLOUD_FRACTION_MODES:
             raise ValueError(f"cloud_fraction must be one of {CLOUD_FRACTION_MODES}, not {self.cloud_fraction!r}")
-        q = float(self.trace_ice)
-        if not math.isfinite(q) or q < 0.0:
-            raise ValueError(f"trace_ice must be a finite amount in kg/kg >= 0 (0 is off), not {q!r}")
-        object.__setattr__(self, "trace_ice", q)
+        for name in ("trace_ice", "trace_cut"):
+            q = float(getattr(self, name))
+            if not math.isfinite(q) or q < 0.0:
+                raise ValueError(f"{name} must be a finite amount in kg/kg >= 0 (0 is off), not {q!r}")
+            object.__setattr__(self, name, q)
 
     @property
     def active(self) -> bool:
         """True when any option changes the derivative from the exact one."""
-        return self.diff6_limiter_width > 0.0 or self.cloud_fraction != "live" or self.trace_ice > 0.0
+        return (self.diff6_limiter_width > 0.0 or self.cloud_fraction != "live" or self.trace_ice > 0.0
+                or self.trace_cut > 0.0)
 
     def as_dict(self) -> dict:
         return dataclasses.asdict(self)
 
 
 def sensitivity_default(regularisation, cfg) -> Regularisation:
-    """What ``gpuwm sensitivity`` runs when ``--trace-ice`` is not given: ``TRACE_ICE`` with Thompson (``mp_physics = 8``).
+    """What ``gpuwm sensitivity`` runs when neither ``--trace-cut`` nor ``--trace-ice`` is given: the cut at ``TRACE_CUT``
+    with Thompson (``mp_physics = 8``).
 
     THE BREAKAGE THIS PREVENTS: over 75 steps of a real 3 km storm domain the exact derivative said the wind would rise
     by 4.4 where the forecast's fell by 7.7, and over 150 steps it said 6.1e10 for a change of 408, both through traces
@@ -100,7 +119,7 @@ def sensitivity_default(regularisation, cfg) -> Regularisation:
     regularisation = regularisation or Regularisation()
     if int(getattr(cfg, "mp_physics", 0) or 0) != 8:
         return regularisation
-    return dataclasses.replace(regularisation, trace_ice=TRACE_ICE)
+    return dataclasses.replace(regularisation, trace_cut=TRACE_CUT)
 
 
 _DEFAULT = Regularisation()

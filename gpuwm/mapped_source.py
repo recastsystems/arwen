@@ -22,6 +22,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -245,12 +246,9 @@ def _sha256(path: Path) -> str:
 
 def _array_sha256(value: np.ndarray) -> str:
     array = np.ascontiguousarray(value)
-    digest = hashlib.sha256()
-    digest.update(array.dtype.str.encode("ascii"))
-    digest.update(b"\0")
-    digest.update(json.dumps(array.shape).encode("ascii"))
-    digest.update(b"\0")
-    digest.update(memoryview(array).cast("B"))
+    digest = npfiles.Sha256()
+    digest.update(array.dtype.str.encode("ascii") + b"\0" + json.dumps(array.shape).encode("ascii") + b"\0")
+    digest.update(array)
     return digest.hexdigest()
 
 
@@ -1435,6 +1433,21 @@ def _validate_when_absent(
                 f"{tuple(mapped['target_axes'])} are not {axes}")
 
 
+#: The keys of a mapping document and of one of its fields.  A descriptor
+#: takes the same ones (gpuwm.mapped_authoring), so a key the mapping gains
+#: is one a user can write in a descriptor.
+MAPPING_KEYS = frozenset({
+    "schema", "name", "format", "coordinates", "fields", "derivations",
+    "target", "grid", "record_aliases", "producer_attributes",
+})
+MAPPING_FIELD_KEYS = frozenset({
+    "selectors", "derivation", "units", "source_axes", "target_axes",
+    "location", "staggering", "missing", "selector_stack_axis",
+    "time_binding", "provider", "when_absent", "dependency_only",
+    "published_levels", "repeated_record", "optional",
+})
+
+
 def load_mapping(
     path: str | Path,
     *,
@@ -1456,10 +1469,7 @@ def load_mapping(
     mapping = _object(
         raw,
         "mapping",
-        allowed={
-            "schema", "name", "format", "coordinates", "fields", "derivations",
-            "target", "grid", "record_aliases", "producer_attributes",
-        },
+        allowed=set(MAPPING_KEYS),
         required={"schema", "name", "format", "coordinates", "fields", "target"},
     )
     if mapping.get("producer_attributes") is not None:
@@ -1728,12 +1738,7 @@ def load_mapping(
         field = _object(
             raw_field,
             f"fields.{name}",
-            allowed={
-                "selectors", "derivation", "units", "source_axes", "target_axes",
-                "location", "staggering", "missing", "selector_stack_axis",
-                "time_binding", "provider", "when_absent", "dependency_only",
-                "published_levels", "repeated_record", "optional",
-            },
+            allowed=set(MAPPING_FIELD_KEYS),
             required={"units", "source_axes", "target_axes", "location", "missing"},
         )
         if field.get("repeated_record", "last") != "last":
@@ -1799,14 +1804,6 @@ def load_mapping(
                     "and accumulations are not bindable initialization state"
                 )
             if binding == "cycle_invariant":
-                if source_format == "netcdf":
-                    raise ValueError(
-                        f"fields.{name}.time_binding='cycle_invariant' is a "
-                        "GRIB frame-assembly capability; the NetCDF mapped "
-                        "decoder binds time through coordinate variables and "
-                        "has no cycle-invariant broadcast, so declaring it "
-                        "there would silently do nothing"
-                    )
                 coordinate_height = (
                     field["source_axes"] == ["half_level", "y", "x"]
                     and field["target_axes"] == ["half_level", "y", "x"]
@@ -2869,8 +2866,43 @@ def _utc_datetime(value: object, label: str) -> datetime:
     return result
 
 
+_CF_REFERENCE_TIME = re.compile(
+    r"\s*(s|secs?|seconds?|mins?|minutes?|h|hrs?|hours?|d|days?)\s+since\s+\S",
+    re.IGNORECASE)
+
+
+#: One unit, one scale, several spellings (lower case, blanks stripped).
+_NC_UNIT_SPELLINGS = MappingProxyType({
+    "hPa": frozenset({"hpa", "mb", "mbar", "millibar", "millibars"}),
+    "m": frozenset({"m", "meter", "meters", "metre", "metres"}),
+    "cm": frozenset({"cm", "centimeter", "centimeters", "centimetre", "centimetres"}),
+    "mm": frozenset({"mm", "millimeter", "millimeters", "millimetre", "millimetres"}),
+})
+
+
+def _same_nc_units(observed: object, declared: str) -> bool:
+    """Whether a file's unit is the mapping's, spelled the same or another way.
+
+    Only spellings of one unit at one scale: Copernicus writes the land mask's
+    ``(0 - 1)`` with and without blanks, and hPa as millibars; a depth is
+    ``m`` in one file and ``meters`` in the next.  The Rust engine's
+    ``same_units`` holds the same rows.
+    """
+
+    def canonical(units: str) -> str:
+        spelled = units.strip().lower()
+        for unit, spellings in _NC_UNIT_SPELLINGS.items():
+            if spelled in spellings:
+                return unit
+        compact = "".join(units.split())
+        return compact if compact == "(0-1)" else units
+
+    return isinstance(observed, str) and canonical(observed) == canonical(declared)
+
+
 def _nc_coordinate_values(variable, *, expected_units: str | None, label: str) -> np.ndarray:
-    if expected_units is not None and getattr(variable, "units", None) != expected_units:
+    if expected_units is not None \
+            and not _same_nc_units(getattr(variable, "units", None), expected_units):
         raise ValueError(
             f"{label} units {getattr(variable, 'units', None)!r} differ from "
             f"mapping {expected_units!r}"
@@ -2976,7 +3008,12 @@ def _require_geographic_coordinate(
 def _require_geographic_range(values: np.ndarray, *, axis: str, label: str) -> None:
     limit = 90.0 if axis == "latitude" else 360.0
     extreme = float(np.max(np.abs(values)))
-    if extreme > limit:
+    # A region over the meridian the file counts from continues past a full
+    # turn (359, 360, 361).  Its columns are still degrees and in order, and
+    # every reader of the axis counts whole turns.
+    past_the_seam = (axis == "longitude" and extreme <= 720.0
+                     and float(np.ptp(values)) <= 360.0)
+    if extreme > limit and not past_the_seam:
         raise ValueError(
             f"{label} coordinate reaches {extreme:g}, outside the valid "
             f"geographic {axis} range +/-{limit:g} degrees; the source grid is "
@@ -3331,8 +3368,16 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                 dataset, time_contract["selector"], "time", resolution
             )
             declared_time_units = str(time_contract["units"])
-            if getattr(time_variable, "units", None) != declared_time_units:
-                raise ValueError("NetCDF time units differ from mapping")
+            # The instants are decoded from the file's OWN unit and epoch, so
+            # any CF reference time does: Copernicus now writes seconds since
+            # 1970 where it wrote hours since 1900.
+            observed_time_units = getattr(time_variable, "units", None)
+            if observed_time_units != declared_time_units and not all(
+                    isinstance(units, str) and _CF_REFERENCE_TIME.match(units)
+                    for units in (observed_time_units, declared_time_units)):
+                raise ValueError(
+                    f"NetCDF time units {observed_time_units!r} differ from "
+                    f"mapping {declared_time_units!r}")
             calendar = str(time_contract.get("calendar") or getattr(time_variable, "calendar", "standard"))
             if calendar not in {"standard", "gregorian", "proleptic_gregorian"}:
                 raise ValueError(f"calendar {calendar!r} is not supported for WRF initialization")
@@ -3360,11 +3405,16 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                 lead_dimension, lead_variable = _resolve_nc_dimension(
                     dataset, lead_contract["selector"], "lead time", resolution
                 )
-                lead_units = str(lead_contract["units"])
-                if getattr(lead_variable, "units", None) != lead_units:
+                # Counted in the file's OWN unit, as the time coordinate is:
+                # one writer spells a 24-hourly axis in days and a 6-hourly
+                # one in hours.
+                declared_lead_units = str(lead_contract["units"])
+                lead_units = getattr(lead_variable, "units", None)
+                if not isinstance(lead_units, str) \
+                        or lead_units.strip().lower() not in _LEAD_UNIT_SECONDS:
                     raise ValueError(
-                        f"NetCDF lead time units {getattr(lead_variable, 'units', None)!r} "
-                        f"differ from mapping {lead_units!r}")
+                        f"NetCDF lead time units {lead_units!r} "
+                        f"differ from mapping {declared_lead_units!r}")
                 seconds = _lead_unit_seconds(lead_units)
                 if len(times) != 1:
                     raise ValueError(
@@ -3538,7 +3588,8 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                 reference_dimensions = None
                 reference_shape = None
                 for variable, selector in resolved:
-                    if getattr(variable, "units", None) != declared_source_units:
+                    if not _same_nc_units(
+                            getattr(variable, "units", None), declared_source_units):
                         raise ValueError(
                             f"{field_name} source units "
                             f"{getattr(variable, 'units', None)!r} differ from mapping "
@@ -3587,10 +3638,12 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
                             raise ValueError(
                                 f"{field_name} time axis does not use the declared dimension"
                             )
-                    elif len(times) != 1 and lead_dimension is None:
+                    elif len(times) != 1 and lead_dimension is None \
+                            and field.get("time_binding") != "cycle_invariant":
                         raise ValueError(
                             f"static field {field_name} is ambiguous across a "
-                            "multi-time NetCDF file"
+                            "multi-time NetCDF file; declare its time_binding "
+                            "'cycle_invariant' if it does not change"
                         )
                     if "member" in variable_axes:
                         if member_dimension is None:
@@ -3747,6 +3800,9 @@ def _decode_netcdf(mapping: Mapping[str, object], files: Sequence[Path]) -> _Dec
             int(reference_vertical.size),
             record_pv=(),
         )
+    direct, cycles = _broadcast_invariant_fields(
+        mapping, direct, cycles,
+        one_cycle=mapping["coordinates"]["time"].get("lead") is not None)
     # The missing policy belongs to the mapping, not to the byte format: a
     # NetCDF producer that writes soil over water (ERA5 does) declares
     # landmask_water exactly as a GRIB one does, and gets the same mask.
@@ -3844,7 +3900,7 @@ def _grib1_records(
         dump = Path(temporary) / "dump"
         completed = subprocess.run(
             [os.fspath(bridge), os.fspath(source), os.fspath(dump)],
-            text=True, capture_output=True, check=False,
+            text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
         )
         if completed.returncode:
             detail = (completed.stderr or completed.stdout).strip()
@@ -3999,7 +4055,7 @@ def _build_grib2_tools() -> tuple[Path, Path]:
         ]
         try:
             completed = subprocess.run(
-                command, cwd=crate, text=True, capture_output=True,
+                command, cwd=crate, text=True, encoding="utf-8", errors="replace", capture_output=True,
                 check=False
             )
         except OSError:
@@ -4805,7 +4861,7 @@ def _require_grib2_inventory_dump_parity(
 def _grib2_inventory(source: Path, executable: Path) -> list[dict[str, str]]:
     completed = subprocess.run(
         [os.fspath(executable), os.fspath(source)],
-        text=True, capture_output=True, check=False,
+        text=True, encoding="utf-8", errors="replace", capture_output=True, check=False,
     )
     if completed.returncode:
         detail = (completed.stderr or completed.stdout).strip()
@@ -4930,7 +4986,7 @@ def _grib2_records(
             *(str(int(row["index"])) for row in selected),
         ]
         completed = subprocess.run(
-            command, text=True, capture_output=True, check=False
+            command, text=True, encoding="utf-8", errors="replace", capture_output=True, check=False
         )
         if completed.returncode:
             detail = (completed.stderr or completed.stdout).strip()
@@ -5705,6 +5761,8 @@ def _broadcast_invariant_fields(
     mapping: Mapping[str, object],
     direct: dict[tuple[datetime, str | None, str], "_DirectValue"],
     cycles: dict[tuple[datetime, str | None], datetime],
+    *,
+    one_cycle: bool = True,
 ) -> tuple[
     dict[tuple[datetime, str | None, str], "_DirectValue"],
     dict[tuple[datetime, str | None], datetime],
@@ -5723,13 +5781,18 @@ def _broadcast_invariant_fields(
     object) is removed rather than materialized as a stateless frame.
     One broadcast belongs to one cycle: mixed source cycles refuse
     rather than hand one cycle's static to another that never proved it.
+    ``one_cycle=False`` is a NetCDF series without a lead axis: it says
+    only valid times, so there is no cycle to hold the broadcast to.
     """
 
     invariant = {
         name for name, field in mapping["fields"].items()
         if field.get("time_binding") == "cycle_invariant"
     }
-    if not invariant:
+    # A composition decodes terrain alone: nothing in that partition says
+    # which valid times there are, and the composition's own time_alignment
+    # carries the terrain to them.
+    if not invariant or set(mapping["fields"]) == {"terrain_height"}:
         return direct, cycles
     dependent_keys = sorted(
         {(time, member) for (time, member, name) in direct if name not in invariant},
@@ -5743,7 +5806,7 @@ def _broadcast_invariant_fields(
     dependent_cycles = {
         str(cycles[key]) for key in dependent_keys if key in cycles
     }
-    if len(dependent_cycles) > 1:
+    if one_cycle and len(dependent_cycles) > 1:
         raise ValueError(
             "cycle-invariant fields cannot broadcast across mixed source "
             f"cycles {sorted(dependent_cycles)}; one broadcast belongs to "

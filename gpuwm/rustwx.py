@@ -49,6 +49,7 @@ from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
                            legacy_bridge_candidates, lazy_build_hints,
                            rustwx_build_hint,
                            executable_name, packaged_bridge_dir)
+from gpuwm.explain import say_once
 from gpuwm.prep_output import why_it_stopped
 
 #: Environment variable naming a prebuilt renderer executable.
@@ -80,8 +81,13 @@ RENDER_THEMES = ("default", "light", "dark", "woof-light", "woof-dark", "tc", "w
 
 #: How a native renderer line opens when it tells the reader something
 #: about the pictures themselves -- a subtitle it had to cut, a record it
-#: had to start over -- rather than reporting progress.
-NATIVE_WARNING_PREFIXES = ("warning:", "WARNING ")
+#: had to start over, a map that keeps the ordinary style under ``--look``
+#: -- rather than reporting progress.
+NATIVE_WARNING_PREFIXES = ("warning:", "WARNING ", "look: ")
+
+#: The ``look: `` lines this process has passed on: the renderer says them once
+#: a start, and a render may start it once a frame.
+_LOOK_LINES_SAID: set[str] = set()
 
 SIMULATED_RADAR_ABI = (
     "rw_simradar --request REQUEST.json schema=simulated-radar.request/v1 "
@@ -148,7 +154,7 @@ def _verification_run(arguments: list[str], *, timeout: float) -> dict:
     env = renderer_env()
     env["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run([str(verification_binary()), *arguments], capture_output=True,
-                            text=True, errors="replace", env=env, timeout=timeout)
+                            text=True, encoding="utf-8", errors="replace", env=env, timeout=timeout)
     if result.returncode:
         raise RuntimeError("native observation verification: " +
                            (result.stderr.strip() or f"exit {result.returncode}"))
@@ -265,10 +271,11 @@ def verification_reference(*, cache: Path, reference: str, cycle, hour: int,
         arguments.extend(["--reference-dir", str(reference_dir)])
     if reference_file:
         arguments.extend(["--reference-file", str(reference_file)])
-    if offline:
+    from gpuwm import offline as switch
+    if offline or switch.on():
         arguments.append("--offline")
     result = subprocess.run(arguments,
-        capture_output=True, text=True, errors="replace", env=renderer_env(), timeout=timeout)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env(), timeout=timeout)
     if result.returncode:
         raise RuntimeError("reference input: " + result.stderr.strip())
     record = json.loads(result.stdout)
@@ -340,7 +347,7 @@ def require_simulated_radar_binary() -> Path:
             "a radar volume" + (f" ({failure})" if failure else "") + ".\n"
             + _simulated_radar_remedy())
     try:
-        probe = subprocess.run([str(binary), "--abi"], capture_output=True, text=True,
+        probe = subprocess.run([str(binary), "--abi"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                timeout=60, env=renderer_env())
     except (OSError, subprocess.SubprocessError) as error:
         raise SimulatedRadarRefusal(
@@ -360,7 +367,7 @@ def canonical_radar_binary() -> Path:
     """Require native column and temperature support before a conversion."""
     binary = require_simulated_radar_binary()
     probe = subprocess.run([str(binary), "--canonical-abi"], capture_output=True,
-                           text=True, timeout=60, env=renderer_env())
+                           text=True, encoding="utf-8", errors="replace", timeout=60, env=renderer_env())
     if probe.returncode or probe.stdout.strip() != CANONICAL_RADAR_ABI:
         raise SimulatedRadarRefusal(
             "the simulated radar binary lacks the native atmosphere and "
@@ -383,7 +390,7 @@ def canonical_radar_scene(source_path: Path, *, outdir: Path) -> Path:
     # validates its timestamp; orchestration never decodes the field transport.
     target = outdir / ("wrfout_d01_" + source_path.stem + ".nc")
     result = subprocess.run([str(binary), "--canonical-atmosphere", str(source_path),
-                             "--out", str(target)], capture_output=True, text=True,
+                             "--out", str(target)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                             env=renderer_env())
     if result.returncode:
         raise SimulatedRadarRefusal(
@@ -489,7 +496,7 @@ def simulate_radar(history_paths, *, outdir: Path, config: dict, volume_paths=No
         request_path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
         process = subprocess.Popen([str(binary), "--request", str(request_path)],
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, env=renderer_env())
+                                   text=True, encoding="utf-8", errors="replace", env=renderer_env())
         try:
             if started is not None:
                 started(process)
@@ -541,7 +548,7 @@ def estimate_simulated_radar(history_paths=(), *, outdir: Path, config: dict,
         path = Path(tmp) / "request.json"
         path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
         result = subprocess.run([str(binary), "--estimate", str(path)],
-                                capture_output=True, text=True, timeout=60,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
                                 env=renderer_env())
     if result.returncode:
         raise SimulatedRadarRefusal(
@@ -566,10 +573,14 @@ def relay_native_warnings(stderr: str | None) -> list[str]:
     ``gpuwm render``.  Returns the lines relayed, in the engine's order.
     """
 
-    lines = [line for line in (stderr or "").splitlines()
-             if line.startswith(NATIVE_WARNING_PREFIXES)]
-    for line in lines:
+    lines = []
+    for line in (stderr or "").splitlines():
+        if not line.startswith(NATIVE_WARNING_PREFIXES) or line in _LOOK_LINES_SAID:
+            continue
+        if line.startswith("look: "):
+            _LOOK_LINES_SAID.add(line)
         print(line, file=sys.stderr)
+        lines.append(line)
     return lines
 
 #: ``CARGO_BUILD_HINT``: the one-liner that builds the renderer, from a
@@ -626,7 +637,9 @@ RENDERER_ABI_MARKER = (
     "difference-composite-fill\t"
     "gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t"
     "gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
-    "obs_radar_lowest_tilt\tobs_radar_composite")
+    "obs_radar_lowest_tilt\tobs_radar_composite\t"
+    "gpuwm-rw-wrfbatch-one-launch-v1\t--scratch-store\t"
+    "--leave-out-unavailable\tUNAVAILABLE\tslug\tdetail\tcode")
 
 #: Speed-scaled wind arrows a map can draw at its barb points in place of
 #: barbs, by the renderer flag that asks for them: straight, or bent along
@@ -796,6 +809,47 @@ def basemap_dir() -> Path:
     """The vendored basemap assets (Natural Earth + US counties)."""
 
     return crate_dir() / "assets" / "basemap"
+
+
+#: The shapefiles the renderer draws a map's geography from, under a
+#: basemap folder, and what each one draws.  ``rustwx-render``'s
+#: ``features.rs`` opens them by these names and draws on without one it
+#: cannot open, so a folder that lacks some of them gives a picture that
+#: lacks those lines, and nothing else tells.
+BASEMAP_FILES = {
+    "natural_earth_10m/ne_10m_coastline.shp": "coastlines",
+    "natural_earth_10m/ne_10m_admin_0_boundary_lines_land.shp": "country borders",
+    "natural_earth_10m/ne_10m_admin_1_states_provinces_lines.shp": "state lines",
+    "us_counties_5m/cb_2023_us_county_5m.shp": "county lines",
+    "natural_earth_10m/ne_10m_lakes.shp": "lakes",
+    "natural_earth_10m/ne_10m_land.shp": "land and sea",
+    "natural_earth_10m/ne_10m_ocean.shp": "land and sea",
+    "natural_earth_110m/ne_110m_coastline.shp": "coastlines",
+    "natural_earth_110m/ne_110m_admin_0_boundary_lines_land.shp": "country borders",
+    "natural_earth_110m/ne_110m_admin_1_states_provinces_lines.shp": "state lines",
+    "natural_earth_110m/ne_110m_admin_0_countries.shp": "land and sea",
+}
+
+#: The header of a shapefile.  A file no longer than that holds no line.
+_SHAPEFILE_HEADER_BYTES = 100
+
+
+def _holds_lines(path: Path) -> bool:
+    try:
+        return path.stat().st_size > _SHAPEFILE_HEADER_BYTES
+    except OSError:
+        return False
+
+
+def missing_basemap_files(folder: Path) -> tuple[str, ...]:
+    """Which of :data:`BASEMAP_FILES` ``folder`` lacks; all of them when it
+    does not exist.  A folder that exists proves nothing: a copy of the
+    source tree made without its largest files kept ``assets/basemap`` with
+    the small world files alone, was taken because it was there, and every
+    map came without borders and without a word (29 Dec 2026)."""
+
+    return tuple(name for name in BASEMAP_FILES
+                 if not _holds_lines(folder / name))
 
 
 #: What to tell a caller whose install cannot read the basemap
@@ -993,27 +1047,120 @@ def _basemap_overridden(env) -> bool:
     return "RUSTWX_BASEMAP_DIR" in env or "RUSTWX_ASSETS_DIR" in env
 
 
+def pinned_basemap_dir(env=None) -> Path | None:
+    """The folder :func:`renderer_env` hands the renderer, or None.
+
+    The first of :func:`wrapper_basemap_candidates` that holds every file
+    of :data:`BASEMAP_FILES`, then the first such folder the renderer
+    would find by itself.  Where no folder holds them all, the one that
+    lacks the fewest, so what is there is still drawn, and
+    :func:`basemap_shortfall` says what is not.
+    """
+
+    env = os.environ if env is None else env
+    named = env.get(RENDERER_ENV)
+    seen: dict[Path, int] = {}
+    for search in (wrapper_basemap_candidates,
+                   lambda: basemap_candidates(Path(named) if named else None)):
+        for folder in search():
+            if folder not in seen:
+                seen[folder] = len(missing_basemap_files(folder))
+                if not seen[folder]:
+                    return folder
+    fullest = min(seen, key=seen.__getitem__, default=None)
+    if fullest is None or seen[fullest] == len(BASEMAP_FILES):
+        return None
+    return fullest
+
+
+def _renderer_lacks(folders) -> tuple[str, ...]:
+    """The files the renderer will not find in ``folders``.
+
+    It resolves each of the three sets (``natural_earth_10m``,
+    ``natural_earth_110m``, ``us_counties_5m``) on its own and takes the
+    first folder that lacks the fewest of the set's files.
+    """
+
+    lacks: list[str] = []
+    for part in dict.fromkeys(name.split("/")[0] for name in BASEMAP_FILES):
+        names = [name for name in BASEMAP_FILES if name.startswith(part + "/")]
+        lacks += min(([name for name in names if not _holds_lines(folder / name)]
+                      for folder in folders if (folder / part).is_dir()), key=len, default=names)
+    return tuple(name for name in BASEMAP_FILES if name in lacks)
+
+
 def resolve_basemap_dir(renderer: Path | None = None) -> Path | None:
-    """The first candidate that exists, or None if the renderer has none.
+    """The folder the renderer draws a whole map from, or None.
 
-    The renderer resolves each asset SUBDIRECTORY independently, so a
-    root that exists is evidence rather than proof; a root that exists
-    nowhere is proof, and that is the only case worth warning about.
+    None also where a folder exists and lacks files: the picture then
+    lacks those lines, and :func:`basemap_shortfall` names them.
 
-    After the renderer's own search come the roots :func:`renderer_env`
-    hands it (:func:`wrapper_basemap_candidates`): an installed
+    After the renderer's own search comes the folder :func:`renderer_env`
+    hands it (:func:`pinned_basemap_dir`): an installed
     renderer finds nothing above itself, and a report that
     ignored what the wrapper passes would call a drawn map missing.
     """
 
-    for candidate in basemap_candidates(renderer):
-        if candidate.is_dir():
-            return candidate
+    own = basemap_candidates(renderer)
+    searches = [own]
     if not _basemap_overridden(os.environ):
-        for candidate in wrapper_basemap_candidates():
-            if candidate.is_dir():
-                return candidate
+        pinned = pinned_basemap_dir()
+        if pinned is not None:
+            searches.append((pinned, *own))
+    for folders in searches:
+        if not _renderer_lacks(folders):
+            return next(folder for folder in folders
+                        if missing_basemap_files(folder)
+                        != tuple(BASEMAP_FILES))
     return None
+
+
+def basemap_shortfall(renderer: Path | None = None
+                      ) -> tuple[Path | None, tuple[str, ...]]:
+    """``(folder, files)``: what the renderer's pictures will lack.
+
+    ``folder`` is the first one it finds anything in, None where it finds
+    nothing at all; ``files`` are the names of :data:`BASEMAP_FILES` it
+    will not find, empty where :func:`resolve_basemap_dir` answers.
+    """
+
+    if resolve_basemap_dir(renderer) is not None:
+        return resolve_basemap_dir(renderer), ()
+    folders = list(basemap_candidates(renderer))
+    if not _basemap_overridden(os.environ):
+        pinned = pinned_basemap_dir()
+        if pinned is not None:
+            folders.insert(0, pinned)
+    lacks = _renderer_lacks(folders)
+    if len(lacks) == len(BASEMAP_FILES):
+        return None, lacks
+    return next(folder for folder in folders if missing_basemap_files(folder)
+                != tuple(BASEMAP_FILES)), lacks
+
+
+def basemap_shortfall_text(folder: Path, lacks) -> str:
+    """``... lacks 7 of its 11 files (ne_10m_coastline.shp and 6 more), so
+    pictures are drawn without county lines, lakes; coastlines, country
+    borders, state lines come from the coarse world files``.
+
+    The renderer draws from the fine set only when it is whole, else from
+    the coarse one where that is whole.
+    """
+
+    first, more = lacks[0].split("/")[-1], len(lacks) - 1
+    named = f"{first} and {more} more" if more else first
+    fine, world = ([name for name in BASEMAP_FILES if name.startswith(f"natural_earth_{size}/")]
+                   for size in ("10m", "110m"))
+    gone, coarse = list(lacks), []
+    if any(name in lacks for name in fine) and not any(name in lacks for name in world):
+        coarse = [BASEMAP_FILES[name] for name in world if name.replace("110m", "10m") in fine]
+        gone = [name for name in BASEMAP_FILES
+                if (name in fine or name in lacks) and BASEMAP_FILES[name] not in coarse]
+    lines = ", ".join(dict.fromkeys(BASEMAP_FILES[name] for name in gone))
+    return (f"the map folder {folder} lacks {len(lacks)} of its "
+            f"{len(BASEMAP_FILES)} files ({named}), so pictures are drawn "
+            f"without {lines}"
+            + (f"; {', '.join(coarse)} come from the coarse world files" if coarse else ""))
 
 
 def basemap_remedy() -> str:
@@ -1054,9 +1201,6 @@ def renderer_candidates() -> tuple[Path, ...]:
     return _candidates(RENDERER_ENV, RENDERER_NAME)
 
 
-_ANNOUNCED_RENDERERS: set[Path] = set()
-
-
 def find_renderer() -> Path | None:
     """First existing candidate, or None.
 
@@ -1075,9 +1219,7 @@ def find_renderer() -> Path | None:
     for candidate in renderer_candidates():
         if candidate.is_file():
             selected = bridges.accept_resolved(candidate.resolve())
-            if selected not in _ANNOUNCED_RENDERERS:
-                print(f"renderer: selected {selected}", file=sys.stderr)
-                _ANNOUNCED_RENDERERS.add(selected)
+            say_once(f"renderer: selected {selected}")
             return selected
         if override and candidate == Path(override):
             raise FileNotFoundError(
@@ -1109,17 +1251,16 @@ def renderer_env() -> dict[str, str]:
 
     An explicit ``RUSTWX_BASEMAP_DIR``/``RUSTWX_ASSETS_DIR`` is the
     user's to keep; otherwise the first of the checkout assets, the
-    ``gpuwm-data`` companion's and the ones fetch-bridges staged
-    (:func:`wrapper_basemap_candidates`) is pinned, so the installed
-    binary draws its basemaps on a bare install.
+    ``gpuwm-data`` companion's and the ones fetch-bridges staged that
+    holds every file a map needs (:func:`pinned_basemap_dir`) is pinned,
+    so the installed binary draws its basemaps on a bare install.
     """
 
     env = dict(os.environ)
     if not _basemap_overridden(env):
-        for assets in wrapper_basemap_candidates():
-            if assets.is_dir():
-                env["RUSTWX_BASEMAP_DIR"] = str(assets)
-                break
+        assets = pinned_basemap_dir(env)
+        if assets is not None:
+            env["RUSTWX_BASEMAP_DIR"] = str(assets)
     # The renderer's default map label ("WOOF <version>") is read at run time,
     # so a version-only release reuses the native renderer unchanged. The
     # executing package is the authority: a value left in the caller's
@@ -1136,6 +1277,19 @@ def renderer_env() -> dict[str, str]:
         # Unknown here: the bare WOOF label, never another install's number.
         env.pop("GPUWM_ENGINE_VERSION", None)
     return env
+
+
+def _canvas_arguments(width: int | None, height: int | None) -> list[str]:
+    """The canvas asked for: both sides fixed, a width alone for the
+    domain-shaped canvas that wide, nothing for its standard size."""
+
+    if width is None:
+        if height is not None:
+            raise ValueError("a render size is a width, a width and a height, or neither for the domain-shaped canvas")
+        return []
+    if height is None:
+        return ["--layout", "auto", "--width", str(width)]
+    return ["--layout", "fixed", "--width", str(width), "--height", str(height)]
 
 
 def raster_device_env(env: dict[str, str]) -> tuple[dict[str, str], str]:
@@ -1181,6 +1335,11 @@ def raster_device_env(env: dict[str, str]) -> tuple[dict[str, str], str]:
                  f"{ordinal} of CUDA_VISIBLE_DEVICES={visible})" + tail)
 
 
+#: What starts the renderer in place of :func:`subprocess.run`; set only inside the warm process that draws a running
+#: forecast's frames (:mod:`gpuwm.live_renderer`).
+RUN = None
+
+
 def probe_renderer(path: Path) -> tuple[bool, str]:
     """``--help`` then ``--abi``: is this binary runnable, and is it ours?
 
@@ -1219,7 +1378,7 @@ def probe_renderer(path: Path) -> tuple[bool, str]:
     try:
         with bridges.quiet_loader_errors():
             probe = subprocess.run(
-                [str(path), "--help"], capture_output=True, text=True,
+                [str(path), "--help"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except OSError as error:
         return False, f"it {DOES_NOT_LOAD}: {error}"
@@ -1237,7 +1396,7 @@ def probe_renderer(path: Path) -> tuple[bool, str]:
     try:
         with bridges.quiet_loader_errors():
             abi = subprocess.run(
-                [str(path), "--abi"], capture_output=True, text=True,
+                [str(path), "--abi"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except OSError as error:
         return False, f"--abi did not run: {error}"
@@ -1258,17 +1417,16 @@ def probe_renderer(path: Path) -> tuple[bool, str]:
                 else f"exit {abi.returncode}: {observed[:120]!r}")
         return False, (
             "launches, but --abi does not match the render contract this "
-            f"gpuwm expects ({seen}) -- it is a build from another "
-            "checkout, so its product catalog is not this tree's; REBUILD "
-            f"it, do not re-point {RENDERER_ENV} at another copy: "
-            f"{rustwx_build_hint()}")
+            f"gpuwm expects ({seen}) -- it is a build of another "
+            "version, so its product catalog is not this one's; "
+            f"{bridges.replace_program_hint(RENDERER_NAME, RENDERER_ENV)}")
     if revision is not None:
         refusal = provenance_gate.abi_revision_refusal(
             path, revision, env_var=RENDERER_ENV)
         if refusal is not None:
             return False, (
                 f"launches and --abi matches the render contract, but "
-                f"{refusal}; REBUILD it: {rustwx_build_hint()}")
+                f"{refusal}; {bridges.replace_program_hint(RENDERER_NAME)}")
     return True, ("probe --help exited 0 with its usage line; --abi matches "
                   "the render contract")
 
@@ -1535,8 +1693,8 @@ def _catalog_listing(renderer: Path, wrfouts, *, store_root: Path,
     try:
         with _series_command(command, len(inputs), renderer_env()) as fitted:
             command, cwd, env = fitted
-            result = subprocess.run(
-                command, capture_output=True, text=True, errors="replace",
+            result = (RUN or subprocess.run)(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=env, cwd=cwd)
     except (OSError, ValueError) as error:
         raise RuntimeError(
@@ -2174,9 +2332,12 @@ def run_cf_renderer(renderer: Path, source: Path, *, variable: str,
                     observation: Path | None = None,
                     observation_variable: str | None = None,
                     overlays: Path | None = None, size: tuple[int, int] | None = None,
-                    receipt: Path | None = None, theme: str | None = None, quiet: bool = False) -> int:
+                    receipt: Path | None = None, theme: str | None = None, quiet: bool = False,
+                    ranges=None, ladders=None, scales=None) -> int:
     """Native CF planes, overlays and observation sheets. All data work is Rust.
 
+    ``ranges``, ``ladders`` and ``scales`` are the values of ``--range``, ``--ladder`` and ``--scale``; a row names the
+    product or the file's own variable.
     ``quiet`` drops the renderer's own lines for each picture; what it reports as an error is still shown.
     """
     command = [str(renderer), "--cf", str(source), "--variable", variable,
@@ -2191,7 +2352,10 @@ def run_cf_renderer(renderer: Path, source: Path, *, variable: str,
             command.extend((flag, str(value)))
     if size is not None:
         command.extend(("--width", str(size[0]), "--height", str(size[1])))
-    env = renderer_env()
+    from gpuwm import colour_scales
+
+    env = colour_scales.environment(renderer_env(), scales=scales)
+    env.update(scale_override_env(ranges, ladders))
     if theme is not None:
         env["RUSTWX_THEME"] = theme
     return subprocess.run(command, env=env, check=False, stdout=subprocess.DEVNULL if quiet else None).returncode
@@ -2219,6 +2383,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
                  layout_scale: float | None = None,
                  quivers: str | None = None,
                  quiver_reference: float | None = None,
+                 scratch: bool = False,
+                 unavailable: list | None = None,
                  ) -> tuple[list[Path], list[str],
                             list[tuple[str, str]]]:
     """Render one wrfout file into ``out_dir``; (written, failures, skipped).
@@ -2255,7 +2421,8 @@ def run_renderer(renderer: Path, wrfout: Path, *, store_root: Path,
         section_top_km=section_top_km, fills=fills, from_import=from_import,
         bounds=bounds, scales=scales, scale_hold=scale_hold,
         layout_scale=layout_scale,
-        quivers=quivers, quiver_reference=quiver_reference)
+        quivers=quivers, quiver_reference=quiver_reference,
+        scratch=scratch, unavailable=unavailable)
 
 
 RESIDENT_ENSEMBLE_ABI = (
@@ -2293,7 +2460,7 @@ def ensemble_percentile_unavailable(renderer: Path | None = None) -> str | None:
         return f"rw_ensbatch {resolved} cannot be read: {error}"
     if key not in _PERCENTILE_PROBES:
         try:
-            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True,
+            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=_PROBE_TIMEOUT_S, env=renderer_env())
         except (OSError, subprocess.SubprocessError) as error:
             return f"rw_ensbatch {resolved} did not answer --ensemble-products-abi: {error}"
@@ -2317,7 +2484,7 @@ def ensemble_neighbourhood_native(renderer: Path | None = None) -> bool:
         stat = Path(resolved).stat()
         key = (str(resolved), stat.st_mtime_ns, stat.st_size)
         if key not in _NEIGHBOURHOOD_PROBES:
-            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True,
+            probe = subprocess.run([str(resolved), "--ensemble-products-abi"], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                    timeout=_PROBE_TIMEOUT_S, env=renderer_env())
             _NEIGHBOURHOOD_PROBES[key] = (probe.returncode == 0 and ENSEMBLE_NEIGHBOURHOOD_TOKEN
                                           in probe.stdout.strip().split("\t")[1:])
@@ -2382,7 +2549,7 @@ def require_matched_renderer_pair(renderer: Path) -> None:
     Breakage it prevents: ``gpuwm ensemble-products`` reduced the first frame on the
     GPU and wrote its product files before the first map draw met the refusal."""
     probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
-                           capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_PROBE_TIMEOUT_S,
                            env=renderer_env())
     _sibling_refusal(probe)
 
@@ -2395,7 +2562,7 @@ def require_ensemble_diagnostic_reducer(renderer: Path | None = None) -> Path:
     environment = renderer_env()
     environment["CUDA_VISIBLE_DEVICES"] = ""
     result = subprocess.run([str(renderer), "--ensemble-diagnostic-reduce-abi"],
-        capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S, env=environment)
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_PROBE_TIMEOUT_S, env=environment)
     _sibling_refusal(result)
     if result.returncode or result.stdout.strip() != CPU_ENSEMBLE_REDUCTION_ABI:
         raise RuntimeError("the native artifact lacks the Rust CPU ensemble reduction contract; "
@@ -2447,7 +2614,7 @@ def run_cyclone_product_renderer(renderer: Path, manifest: Path):
     schema = json.loads(Path(manifest).read_text()).get("schema")
     mode = "--tc-accumulator" if schema == "gpuwm.tc-accumulator.v1" else "--cyclone-products"
     result = subprocess.run([str(renderer), mode, str(manifest)],
-                            capture_output=True, text=True, env=renderer_env())
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or 'Rust cyclone products failed')
     written = [line.split('\t', 1)[1] for line in result.stdout.splitlines() if line.startswith('RENDERED\t')]
@@ -2475,7 +2642,7 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     if source_label is None:
         source_label = product_source_label()
     probe = subprocess.run([str(renderer), "--ensemble-products-abi"],
-                           capture_output=True, text=True, timeout=_PROBE_TIMEOUT_S,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=_PROBE_TIMEOUT_S,
                            env=renderer_env())
     _sibling_refusal(probe)
     advertised = probe.stdout.strip().split("\t")
@@ -2498,7 +2665,7 @@ def run_ensemble_product_renderer(renderer: Path, product_frame: Path, *,
     if fields:
         command.extend(("--fields", ",".join(fields)))
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, env=renderer_env())
+                             text=True, encoding="utf-8", errors="replace", env=renderer_env())
     try:
         stdout, stderr = child.communicate()
         result = subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
@@ -2562,7 +2729,7 @@ def compose_ensemble_sheet(renderer: Path, rows, output: Path, *, title, valid_t
         request = Path(scratch) / "request.json"
         request.write_text(json.dumps(descriptor))
         result = subprocess.run([str(renderer), "--ensemble-sheet", str(request)],
-                                capture_output=True, text=True, env=renderer_env())
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
     if result.returncode or not output.is_file():
         raise RuntimeError(result.stderr.strip() or "Rust ensemble sheet produced no image")
     return output
@@ -2584,7 +2751,7 @@ def read_ensemble_diagnostic_rows(renderer: Path, path: Path, field: str, *, row
         command = [str(renderer), "--ensemble-diagnostic-dump", str(path),
                    "--field", str(field), "--row", str(row), "--rows", str(rows),
                    "--output", str(output)]
-        result = subprocess.run(command, capture_output=True, text=True,
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                                 timeout=900, env=renderer_env())
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "Rust ensemble diagnostic read failed")
@@ -2642,7 +2809,7 @@ def reduce_ensemble_diagnostics(renderer: Path, *, packs, member_order, shape,
         environment["CUDA_VISIBLE_DEVICES"] = ""
         command = [str(renderer), "--ensemble-diagnostic-reduce", str(request_path),
             "--out-dir", str(buffers)]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=900, env=environment)
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=900, env=environment)
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "Rust CPU ensemble diagnostic reduction failed")
         receipt = json.loads(result.stdout)
@@ -2716,6 +2883,8 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
                         layout_scale: float | None = None,
                         quivers: str | None = None,
                         quiver_reference: float | None = None,
+                        scratch: bool = False,
+                        unavailable: list | None = None,
                         ) -> tuple[list[Path], list[str],
                                    list[tuple[str, str]]]:
     """One invocation over a whole wrfout SERIES, into ONE store.
@@ -2724,6 +2893,11 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     ``colour-scales``) reach the renderer by environment
     (:func:`gpuwm.colour_scales.environment`): the user's fixed scales, and
     the folder where the run holds each map's scale from its first frame.
+
+    ``scratch``: ``store_root`` is the caller's own and goes when this
+    launch is over.  ``unavailable``: a list that receives ``(slug, detail,
+    code)`` of every named product these frames cannot draw, which the
+    launch then leaves out instead of failing on.
 
     ``rw_wrfbatch``'s CLI has always taken ``wrfout...``; what this adds
     is a Python caller that uses it.  :func:`run_renderer` renders one
@@ -2771,19 +2945,21 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
     ]
     if from_import is not None:
         command.extend(("--from-import", str(from_import)))
+    # The store is this launch's own scratch: its planes stay in memory, and
+    # nothing only a later launch would read is written.
+    if scratch:
+        command.append("--scratch-store")
+    # A named product these frames cannot draw is left out and said, in this
+    # one launch, instead of being listed by a launch of its own first.
+    if unavailable is not None:
+        command.append("--leave-out-unavailable")
     # The default canvas follows the domain's shape. Pixel dimensions
     # request a canvas that wide and that tall for callers that tile
     # panels; a header the canvas would cut is laid out whole on more rows,
     # and the tilers (postage pages, comparison sheets) place such a
     # taller panel with its map at the others' height.
-    if (width is None) != (height is None):
-        raise ValueError(
-            "a render size is a width AND a height, or neither for the "
-            "domain-shaped canvas; half a size would be filled with a guess")
-    if width is not None:
-        command.extend(("--layout", "fixed", "--width", str(width),
-                        "--height", str(height)))
-    elif layout_scale is not None:
+    command.extend(_canvas_arguments(width, height))
+    if width is None and layout_scale is not None:
         # The domain-shaped canvas, this many times its standard size.
         command.extend(("--scale", repr(float(layout_scale))))
     if heavy:
@@ -2857,8 +3033,8 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
             environment['RAYON_NUM_THREADS'] = str(threads)
         with _series_command(command, len(inputs), environment) as fitted:
             command, cwd, env = fitted
-            result = subprocess.run(
-                command, capture_output=True, text=True, errors="replace",
+            result = (RUN or subprocess.run)(
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 env=env, cwd=cwd)
     except (OSError, ValueError) as error:
         return [], [f"{subject}: renderer failed to launch: {error}"], []
@@ -2880,6 +3056,10 @@ def run_renderer_series(renderer: Path, wrfouts, *, store_root: Path,
             slug, _, reason = line[len("SKIPPED "):].partition(" ")
             skipped.append((slug, frame_attributed(
                 reason or "no reason given", inputs)))
+        elif line.startswith("UNAVAILABLE\t") and unavailable is not None:
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                unavailable.append((parts[1], parts[2], parts[3]))
         elif fills is not None:
             row = parse_section_fill(line)
             if row is not None:
@@ -3008,13 +3188,7 @@ def run_renderer_difference(renderer: Path,
         "--diff-label-b", labels[1],
         "--frames", str(timeidx),
     ]
-    if (width is None) != (height is None):
-        raise ValueError(
-            "a render size is a width AND a height, or neither for the "
-            "domain-shaped canvas")
-    if width is not None:
-        command.extend(("--layout", "fixed", "--width", str(width),
-                        "--height", str(height)))
+    command.extend(_canvas_arguments(width, height))
     if sheet:
         command.append("--diff-sheet")
     if bounds is not None:
@@ -3040,7 +3214,7 @@ def run_renderer_difference(renderer: Path,
                                  env) as fitted:
             command, env = fitted
             result = subprocess.run(
-                command, capture_output=True, text=True, errors="replace", env=env)
+                command, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     except (OSError, ValueError) as error:
         return [], [f"{subject}: renderer failed to launch: {error}"], [], []
     written: list[Path] = []
@@ -3081,7 +3255,9 @@ __all__ = [
     "RENDERER_ENV", "fit_series_command",
     "NATIVE_WARNING_PREFIXES", "relay_native_warnings",
     "RENDERER_NAME", "basemap_dir",
-    "basemap_candidates", "basemap_remedy", "companion_basemap_dir",
+    "BASEMAP_FILES", "basemap_candidates", "basemap_remedy",
+    "basemap_shortfall", "basemap_shortfall_text", "companion_basemap_dir",
+    "missing_basemap_files", "pinned_basemap_dir",
     "crate_dir", "find_renderer", "list_products",
     "probe_renderer", "renderer_candidates", "renderer_env",
     "renderer_remedy", "resolve_basemap_dir", "run_renderer",
@@ -3106,8 +3282,8 @@ def run_hubwind_renderer(renderer: Path, manifest: Path, *, theme: str | None = 
     env = renderer_env()
     if theme is not None:
         env["RUSTWX_THEME"] = theme
-    result = subprocess.run([str(renderer), '--hubwind-request', str(manifest)],
-                            capture_output=True, text=True, env=env)
+    result = (RUN or subprocess.run)([str(renderer), '--hubwind-request', str(manifest)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or 'Rust hubwind products failed')
     maps = [line.split('\t', 1)[1] for line in result.stdout.splitlines()
@@ -3130,8 +3306,8 @@ def run_hubwind_renderer(renderer: Path, manifest: Path, *, theme: str | None = 
 
 def run_solar_product_renderer(renderer: Path, request: Path):
     """Native solar computation, NOAA verification and production maps."""
-    result = subprocess.run([str(renderer), "--solar-products", str(request)],
-                            capture_output=True, text=True, env=renderer_env())
+    result = (RUN or subprocess.run)([str(renderer), "--solar-products", str(request)],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", env=renderer_env())
     if result.returncode:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or 'Rust solar products failed')
     specification = __import__('json').loads(request.read_text())

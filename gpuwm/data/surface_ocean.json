@@ -13,6 +13,11 @@
     "start_woa18": "NOAA WOA18 2005-2017 monthly mixed-layer depth climatology (no ocean anomalies)",
     "start_configured_uniform_mld": "a uniform configured mixed-layer depth"
   },
+  "overwritten": {
+    "sst_update": "sst_update = 1 puts the analysis sea temperature back over open water at every step, as WRF does, before the surface fluxes read it: the ocean model's own warming and cooling is in its output fields and never reaches the surface fluxes, only the radiation (beside prognostic sea ice it lasts until the next analysis time). For the ocean model to act, set sst_update = 0",
+    "sst_skin": "sst_skin = 1 starts from the input's sea temperature over open water at every step, as WRF does, before the surface fluxes read it: the ocean model's own warming and cooling is in its output fields and never reaches the surface fluxes, only the radiation (beside prognostic sea ice it does). For the ocean model to act, set sst_skin = 0",
+    "offer": "; it acts only with {setting} = 0, which this run sets to 1"
+  },
   "long_run_offer": {
     "minimum_run_seconds": 172800,
     "option": 2,

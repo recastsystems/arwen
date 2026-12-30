@@ -21,6 +21,7 @@ import io
 import json
 import shlex
 import itertools
+import re
 import shutil
 import signal
 import subprocess
@@ -1104,6 +1105,7 @@ def test_a_failing_stage_replays_its_output_and_stops(
     memory = next(i for i, line in enumerate(lines) if line.startswith("go: memory -- "))
     # Hydro is opt-in (2.9.4 hotfix): a run that did not ask says so in the same block.
     assert lines[memory + 1].startswith("go: hydro -- off (default_off)"), lines[memory + 1]
+    assert sum(line.startswith("go: hydro -- ") for line in lines) == 1      # it was printed again after the admission
     assert f"FAILED  {failing_label}" in printed
     # Verbatim, without --explain, because this is the reason.
     assert "line one of the real diagnosis" in printed
@@ -1358,6 +1360,50 @@ def test_a_dated_dry_run_is_a_few_plain_lines_and_stages_adds_the_commands(
 
 
 @pytest.mark.usefixtures("_posted_gfs_cycle")
+def test_a_dry_run_says_whether_the_run_fits_the_card(
+        tmp_path, capsys, monkeypatch, gfs_config):
+    """docs/public/TILES.md: ``gpuwm go CONFIG --dry-run`` says whether a
+    configuration fits.  It said nothing about memory for a run that the
+    same command without --dry-run then ran in tiles or refused."""
+
+    from gpuwm.core import preflight
+    monkeypatch.setattr(go_cli, "resolve_bridge", lambda: tmp_path / "gfs_grib2_bridge")
+    monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    text = re.sub(r"(?m)^nx = .*$", "nx = 400", gfs_config.read_text(encoding="utf-8"))
+    text = re.sub(r"(?m)^ny = .*$", "ny = 360", text)
+    gfs_config.write_text(text, encoding="utf-8")
+
+    def dry_run(card_gib, *extra):
+        monkeypatch.setattr(
+            preflight, "device_memory_probe_subprocess",
+            lambda **_kwargs: {"free_bytes": int(card_gib * 0.94 * 2**30),
+                               "total_bytes": card_gib * 2**30, "profile": None})
+        code = cli_main(["go", str(gfs_config), "--dry-run",
+                         "--outdir", str(tmp_path / "go"), *extra])
+        said = capsys.readouterr()
+        return code, said.out, said.err
+
+    code, out, _ = dry_run(48)
+    assert code == 0 and "Memory: the run needs up to " in out
+    code, out, _ = dry_run(8)
+    assert code == 0 and "does not fit the card whole" in out and "in tiles by itself" in out
+    # It still says when more cards of the same kind would hold it whole.
+    monkeypatch.setattr("gpuwm.core.devices.probe_devices", lambda *_args, **_kwargs: {
+        "visible_count": 2, "cards": {str(card): {
+            "free_bytes": int(8 * 0.94 * 2**30), "total_bytes": 8 * 2**30,
+            "profile": None} for card in range(2)}})
+    code, out, _ = dry_run(8)
+    assert code == 0 and "in tiles by itself" in out and "fits on 2 cards: --devices 2" in out
+    code, out, err = dry_run(2)
+    assert code == 0 and "the run would refuse: this configuration will not fit" in err
+    # A config that says how it runs is not moved into tiles.
+    gfs_config.write_text(text + '\n[tiles]\nmode = "off"\n', encoding="utf-8")
+    code, out, err = dry_run(8)
+    assert code == 0 and "the run would refuse: this configuration will not fit" in err
+    assert not (tmp_path / "go").exists()
+
+
+@pytest.mark.usefixtures("_posted_gfs_cycle")
 def test_the_fetch_area_keeps_its_equals_form_for_a_negative_box(
         tmp_path, capsys, monkeypatch, gfs_config):
     """A leading-minus area is an option token unless it is joined.
@@ -1569,6 +1615,23 @@ def test_the_cwd_relative_fetch_out_key_is_not_trusted(tmp_path, gfs_config):
     assert plan["data"] == override
 
 
+def test_a_nudged_run_downloads_its_whole_window_before_it_prepares(
+        gfs_config, tmp_path):
+    """Its analyses bind the whole download, so the preparation refuses to
+    start on the first leads: a plain ``gpuwm go`` stopped there
+    (NUDGING_UNSEALED_ANALYSIS_IDENTITY)."""
+
+    config = tmp_path / "nudged.toml"
+    config.write_text(gfs_config.read_text(encoding="utf-8")
+                      + '\n[nudging]\nmode = "spectral"\n'
+                        'boundary_cells = 5\n', encoding="utf-8")
+    plan = go_cli.plan_from_config(config, outdir=tmp_path / "go")
+    assert not go_cli.posts_beside_preparation(plan)
+    assert "--whole-cycle" not in go_cli.fetch_command(plan)  # its leads are still taken as they post
+    plain = go_cli.plan_from_config(gfs_config, outdir=tmp_path / "plain")
+    assert go_cli.posts_beside_preparation(plain)
+
+
 def _record_cached_request(folder, request):
     """Use the fetch writer's schema so its real identity guard reads this cache."""
     from gpuwm import fetch
@@ -1669,6 +1732,118 @@ def test_a_saved_fetch_cannot_shift_the_experiment_start(
     with pytest.raises(go_cli.GoRefusal, match="download and experiment agree"):
         go_cli.plan_from_config(config, outdir=tmp_path / "runs")
     assert not (tmp_path / "runs").exists()
+
+
+def test_a_forecast_longer_than_its_download_is_said_before_the_download(tmp_path, gfs_config):
+    """run_seconds edited to 13 h over the wizard's shorter [fetch] hours."""
+
+    import re
+    import tomllib
+
+    from gpuwm import runplan
+
+    text = gfs_config.read_text(encoding="utf-8")
+    hours = tomllib.loads(text)["fetch"]["hours"]
+    assert hours < 13
+    config = tmp_path / "longer.toml"
+    config.write_text(re.sub(r"(?m)^run_seconds\s*=.*$", "run_seconds = 46800.0", text), encoding="utf-8")
+    said = rf"\[fetch\]\.hours = {hours} downloads.*write hours = 1[35] under \[fetch\]"
+    with pytest.raises(go_cli.GoRefusal, match=said):
+        go_cli.plan_from_config(config, outdir=tmp_path / "runs")
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "longer", "route": "prepared",
+         "config": {"path": str(config)}, "output_root": str(tmp_path / "runs")},
+        source="longer.json", base_dir=tmp_path, sha256="0" * 64)
+    with pytest.raises(runplan.PlanError, match=said):
+        runplan.resolve_plan(plan, require_inputs=False)
+    assert not (tmp_path / "runs").exists()
+    # A run that ends inside the download's last interval is covered by it.
+    table = {"hours": 6, "cadence": 3}
+    assert go_cli.short_download_refusal(table, 4.5 * 3600) is None
+    assert go_cli.short_download_refusal(table, 6 * 3600.0) is None
+    assert "write hours = 9 " in go_cli.short_download_refusal(table, 6.5 * 3600)
+    assert go_cli.short_download_refusal({}, 6.5 * 3600) is None
+
+
+def test_a_run_on_the_users_own_files_may_end_inside_their_last_interval():
+    """7 h of 6-hourly files are read to 12 h, so a 10 h run has its edges."""
+
+    from gpuwm.source_drivability import intent_drivability
+
+    source = next(name for name, verdict in sorted(intent_drivability().items())
+                  if verdict.get("requires_source_root"))
+    table = {"source": source, "hours": 7, "cadence": 6}
+    assert go_cli.short_download_refusal(table, 10 * 3600.0) is None
+    assert "write hours = 18 " in go_cli.short_download_refusal(table, 12.5 * 3600)
+
+
+@pytest.mark.parametrize("source", ("hrrr", "era5"))
+def test_a_forecast_longer_than_its_download_is_refused_on_every_download_route(
+        tmp_path, capsys, monkeypatch, source):
+    """run_seconds raised to 12 h over [fetch] hours = 6: an ERA5 config, whose [case_data] names the file its own
+    [fetch] downloads, passed the dry run, downloaded the 6 hours and stopped in the preparation."""
+    from datetime import datetime
+    from time import monotonic
+    from gpuwm import source_availability
+    from gpuwm.source_adapters import get_source_adapter
+    # How far the archive reaches, which the wizard otherwise asks its host.
+    monkeypatch.setattr(source_availability, "_BOUNDS", {
+        window.bounds_url: (monotonic(), datetime(2026, 8, 1, 23))
+        for window in get_source_adapter(source).archive_windows if window.bounds_url})
+    config = _emit(tmp_path, source, source=source, profile=None)
+    text = config.read_text(encoding="utf-8")
+    assert text.count("run_seconds = 21600.0") == 1 and "\nhours = 6\n" in text
+    config.write_text(text.replace("run_seconds = 21600.0", "run_seconds = 43200.0"), encoding="utf-8")
+    monkeypatch.setattr(go_cli, "_archive_dry_readiness", lambda *a, **k: None)
+    capsys.readouterr()
+    root = tmp_path / "runs"
+    assert cli_main(["go", str(config), "--dry-run", "--outdir", str(root)]) == 2
+    message = capsys.readouterr().err
+    assert "a forecast of 12 h" in message and "write hours = 12 under [fetch]" in message, message
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("ensemble", (
+    None, {"recipe": "time-lagged", "members": 2}, {"members": 3}))
+def test_members_with_their_own_downloads_are_not_held_to_the_config_s_hours(
+        tmp_path, gfs_config, ensemble):
+    """A recipe and a member count fetch each member's window, as long as the forecast."""
+    from gpuwm import runplan
+
+    config = tmp_path / "longer.toml"
+    text = gfs_config.read_text(encoding="utf-8")
+    assert text.count("run_seconds = 21600.0") == 1
+    config.write_text(text.replace("run_seconds = 21600.0", "run_seconds = 43200.0"), encoding="utf-8")
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "longer", "route": "prepared",
+         "config": {"path": str(config)}, "output_root": str(tmp_path / "runs"),
+         "run_options": {} if ensemble is None else {"ensemble": ensemble}},
+        source="longer.json", base_dir=tmp_path, sha256="0" * 64)
+    if ensemble is None:
+        with pytest.raises(runplan.PlanError, match="write hours = 12 under"):
+            runplan.resolve_plan(plan, require_inputs=False)
+    else:
+        _document, experiment, _data = runplan.resolve_plan(plan, require_inputs=False)
+        assert experiment.run_seconds == 43200.0
+
+
+def test_a_plan_s_own_fetch_arguments_do_not_lift_the_short_download_refusal(
+        tmp_path, gfs_config):
+    """The prepared chain downloads by the config's [fetch] table whatever the plan's fetch arguments took."""
+    from gpuwm import runplan
+
+    config = tmp_path / "longer.toml"
+    text = gfs_config.read_text(encoding="utf-8")
+    assert text.count("run_seconds = 21600.0") == 1
+    config.write_text(text.replace("run_seconds = 21600.0", "run_seconds = 43200.0"), encoding="utf-8")
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "longer", "route": "prepared",
+         "config": {"path": str(config)}, "output_root": str(tmp_path / "runs"),
+         "fetch": {"args": ["--source", "gfs", "--cycle", "2026-07-29T18", "--hours", "12",
+                            "--area", "20,-110,50,-70", "--out", str(tmp_path / "data")]}},
+        source="longer.json", base_dir=tmp_path, sha256="0" * 64)
+    with pytest.raises(runplan.PlanError, match="write hours = 12 under"):
+        runplan.resolve_plan(plan, require_inputs=False)
 
 
 @pytest.mark.parametrize("cycle", ["latest", "2026-07-30T00"])
@@ -2525,3 +2700,86 @@ def test_the_announced_download_cache_is_the_one_the_stages_use(
         assert announced == canonical(tmp_path / "mycache")
     else:
         assert announced.parent == canonical(tmp_path / "out" / "downloads")
+
+
+def _late_nest_config(tmp_path, start):
+    """A GFS tree with 6-hourly forcing whose nest starts at ``start``."""
+    source = (Path(__file__).resolve().parents[1] / "configs"
+              / "moving_nest_20110427_static_2km.toml").read_text(encoding="utf-8")
+    source = source.replace(
+        "start_time = 2011-04-27T06:00:00", "start_time = 2026-12-27T06:00:00")
+    source = source.replace('source = "era5"', 'source = "gfs"').replace(
+        'cycle = "2011-04-26T12"', 'cycle = "2026-12-27T06"').replace(
+        "hours = 30", "hours = 12")
+    source = source.replace(
+        "grid_id = 2\n", f"grid_id = 2\nstart_time = {start}\n")
+    source = source[:source.index("[case_data]")]
+    assert "cadence = 6" in source and 'source = "gfs"' in source
+    config = tmp_path / "late.toml"
+    config.write_text(source, encoding="utf-8")
+    return config
+
+
+def test_go_plans_a_nest_start_between_forcing_times_as_a_birth_from_its_parent(tmp_path, capsys):
+    from gpuwm.experiment import load_experiment
+    from gpuwm.go_cli import plan_from_config
+
+    config = _late_nest_config(tmp_path, "2026-12-27T09:00:00")
+    plan = plan_from_config(config, outdir=tmp_path / "out")
+    assert plan["domains"] == 2
+    assert "is born from d01 as it runs then" in capsys.readouterr().err
+    nest = load_experiment(config).domains[1]
+    assert (nest.spawn.trigger, nest.spawn.at_s) == ("time", 10800.0)
+
+
+@pytest.mark.parametrize("prepare_only", [False, True])
+@pytest.mark.parametrize("source, cadence, area, start", [
+    ("ecmwf", 6, None, "09:00:00"),
+    ("hrrr", 1, "22.5,-101,41,-76.5", "07:30:00")])
+def test_every_fetched_route_takes_a_nest_start_between_forcing_times(
+        tmp_path, capsys, source, cadence, area, start, prepare_only):
+    """ECMWF, HRRR and the staged sources are planned apart from GFS."""
+    config = _late_nest_config(tmp_path, f"2026-12-27T{start}")
+    text = config.read_text(encoding="utf-8").replace(
+        'source = "gfs"', f'source = "{source}"').replace(
+        "cadence = 6", f"cadence = {cadence}")
+    config.write_text("".join(
+        ("" if area is None else f'area = "{area}"\n')
+        if line.startswith("area = ") else line
+        for line in text.splitlines(keepends=True)), encoding="utf-8")
+    assert cli_main(["go", str(config), "--dry-run", "--outdir", str(tmp_path / "out"),
+                     *(["--prepare-only"] if prepare_only else [])]) == 0
+    said = capsys.readouterr().err
+    assert "is born from d01 as it runs then" in said
+    assert "not aligned to the boundary-forcing cadence" not in said
+
+
+@pytest.mark.parametrize("ensemble", (
+    None, {"recipe": "time-lagged", "members": 2}, {"members": 3}))
+def test_members_with_their_own_spacing_are_not_held_to_the_config_s_forcing_times(
+        tmp_path, ensemble):
+    """Three members of a GFS table with cadence = 6 come from GEFS, every 3 h: a 09 UTC nest starts on one."""
+    from gpuwm import runplan
+
+    config = _late_nest_config(tmp_path, "2026-12-27T09:00:00")
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "late", "route": "prepared",
+         "config": {"path": str(config)}, "output_root": str(tmp_path / "runs"),
+         "run_options": {} if ensemble is None else {"ensemble": ensemble}},
+        source="late.json", base_dir=tmp_path, sha256="0" * 64)
+    _document, experiment, _data = runplan.resolve_plan(plan, require_inputs=False)
+    assert len(experiment.domains) == 2
+    # Each member loads its own table: on its source's 3 h spacing that start has an analysis.
+    from gpuwm.experiment import load_experiment
+    member = tmp_path / "member.toml"
+    member.write_text(config.read_text(encoding="utf-8").replace("cadence = 6", "cadence = 3"), encoding="utf-8")
+    nest = load_experiment(member).domains[1]
+    assert nest.spawn is None and nest.start_time.hour == 9
+
+
+def test_go_plans_a_nest_that_starts_on_a_forcing_time(tmp_path):
+    from gpuwm.go_cli import plan_from_config
+
+    plan = plan_from_config(_late_nest_config(tmp_path, "2026-12-27T12:00:00"),
+                            outdir=tmp_path / "out")
+    assert plan["domains"] == 2

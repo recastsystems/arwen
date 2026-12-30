@@ -110,6 +110,24 @@ def launch_ocean_step(fields, *, dt, gamma, relaxation_time, constants_override=
         tuple(np.float32(v) for v in (dt, gamma, relaxation_time, c["rhowater"], c["cwater"], c["stbolt"], constants.G)) + (np.int32(n),))
     update_ocean_diagnostics(fields)
 
+def keep_ocean_on_sst(fields, cfg):
+    """SST takes the ocean step's water, in a run that also updates SST or its skin.
+
+    THE BREAKAGE THIS PREVENTS: ``sst_update`` and ``sst_skin`` begin every step with TSK = SST over water, and
+    without sea ice the ocean wrote TSK alone.  The water under a storm cooled in the ocean model and in the history
+    file, and every flux was made over the SST that had not.  With sea ice the ocean works on SST already
+    (gpuwm.ocean.seaice.blend_after_ocean).  Strict numerics keeps WRF's order, which has this.
+    """
+    import cupy as cp
+    if "om_tmp" in fields:
+        from gpuwm.ocean.mixed_layer import ocean_land
+        wet = ocean_land(fields) > 1.5
+    else:
+        wet = fields["xland"] > 1.5
+        if cfg.sf_lake_physics:
+            wet = wet & (fields["lakemask"] < .5)
+    cp.copyto(fields["sst"], fields["tsk"], where=wet)
+
 def initialize_ocean(fields, cfg, initial=None, *, start=True, continuing=False, latitude=None, longitude=None, rotation=None, expected_time=None):
     if cfg.sf_ocean_physics == 0:
         # An explicitly supplied analysis may also initialize a fixed-SST

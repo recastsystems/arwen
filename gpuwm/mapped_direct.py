@@ -26,6 +26,7 @@ from gpuwm.ingest.source_cloud import edge_species
 from gpuwm.config import soil_layer_count
 from gpuwm.core.grid import make_vertical_coord
 from gpuwm.explain import warn
+from gpuwm.ingest.wrfinput_startup import fill_start_vertical_velocity
 from gpuwm.vertical_adaptation import (
     adapt_experiment_for_statics,
     vertical_coordinate_receipt as _vertical_coordinate_receipt,
@@ -960,6 +961,55 @@ def _companion_lead_batches(composition, primary, supplements, input_manifest):
             for lead in held]
 
 
+def _first_grid_definition(path) -> bytes:
+    """A GRIB2 file's first grid definition section; empty where it has none
+    to read, which the decode refuses in its own words."""
+
+    with Path(path).open("rb") as stream:
+        if stream.read(16)[:4] != b"GRIB":
+            return b""
+        while len(head := stream.read(5)) == 5 and head[:4] != b"7777":
+            body = stream.read(max(0, int.from_bytes(head[:4], "big") - 5))
+            if head[4] == 3:
+                return body
+    return b""
+
+
+def _moving_grid_batches(mapping, primary, supplements):
+    """``[(ordinal, primary, supplements)]``, one a grid, or ``None``.
+
+    Only for a mapping whose files may move with a storm
+    (:func:`gpuwm.mapped_composition.grid_may_move`), and only where they
+    did.  Breakage it prevents: the engine reads one grid a decode, so every
+    HAFS start on the storm-following grid (``--source-parameters
+    STORM=09l,DOMAIN=storm``) was refused after its download, "finite
+    rectangle requires one grid per decode batch".  A supplement drawn from
+    the primary files follows them; any other (the GFS land surface) is read
+    by every batch.
+    """
+
+    from gpuwm.mapped_composition import grid_may_move
+
+    if not grid_may_move(mapping):
+        return None
+    runs: list[tuple[bytes, list[Path]]] = []
+    for path in (Path(path).resolve() for path in primary):
+        grid = _first_grid_definition(path)
+        if not runs or runs[-1][0] != grid:
+            runs.append((grid, []))
+        runs[-1][1].append(path)
+    if len(runs) < 2:
+        return None
+    whole = {path for _grid, files in runs for path in files}
+    inventory = {role: [Path(path).resolve() for path in paths]
+                 for role, paths in supplements.items()}
+    return [(ordinal, files,
+             {role: [path for path in paths if path in files]
+              if set(paths) <= whole else paths
+              for role, paths in inventory.items()})
+            for ordinal, (_grid, files) in enumerate(runs)]
+
+
 def _side_by_side(calls, concurrent: int, *, discard) -> list:
     """The results of ``calls`` in their order, ``concurrent`` at once.
 
@@ -1005,8 +1055,14 @@ def _decode_companion_by_lead(batches, *, composition, mapping, supplements,
                               provenance, contributing, decoders,
                               input_manifest, input_manifest_sha256,
                               output_root, grids, workers, source_format,
-                              concurrent=1):
+                              concurrent=1, moving_grid=False,
+                              full_initial_frame=False):
     """Compose one valid time per engine process; the bundle one decode returns.
+
+    With ``moving_grid`` a batch is one grid of a storm-following source
+    (:func:`_moving_grid_batches`) in place of one lead.
+    ``full_initial_frame`` keeps the start's whole columns, for a storm merge
+    or a vortex relocation.
 
     Each lead is composed under its own sub-manifest (the same author the
     whole window's manifest came from, with the same member binding), and
@@ -1043,7 +1099,9 @@ def _decode_companion_by_lead(batches, *, composition, mapping, supplements,
             grib2_inventory=decoders.get("grib2_inventory"),
             grib2_dump=decoders.get("grib2_dump"),
             scratch_destination=output_root,
-            atmospheric_grids=grids, workers=workers, lead_batch=True)
+            atmospheric_grids=grids, workers=workers, lead_batch=True,
+            **({"full_initial_frame": True}
+               if full_initial_frame and batch is batches[0] else {}))
 
     bundles, where, times = [], [], []
     try:
@@ -1063,7 +1121,7 @@ def _decode_companion_by_lead(batches, *, composition, mapping, supplements,
         steps = {later - earlier for earlier, later in zip(times, times[1:])}
         if len(times) < 2 or len(steps) != 1 or min(steps).total_seconds() <= 0:
             raise ValueError(
-                "the lead batches of a companion composition decoded valid "
+                "the lead batches of one window decoded valid "
                 f"times {[str(value) for value in times]}, not one series of "
                 "two or more times on one cadence")
         frames = _LeadBatchFrames(times, where, scratch)
@@ -1072,7 +1130,8 @@ def _decode_companion_by_lead(batches, *, composition, mapping, supplements,
         return posted_composition_bundle(
             bundles, frames, input_manifest_path=Path(input_manifest),
             input_manifest_sha256=str(input_manifest_sha256),
-            supplement_files=supplements, shared_primary=False)
+            supplement_files=supplements, shared_primary=False,
+            moving_grid=moving_grid)
     except BaseException:
         for bundle in bundles:
             bundle.close()
@@ -1122,13 +1181,17 @@ class _PostedMappedSource:
     (:func:`gpuwm.mapped_composition.posted_composition_bundle`).
     """
 
+    #: Whether each lead's files may lie on a grid of their own
+    #: (:func:`gpuwm.mapped_composition.grid_may_move`).
+    moving_grid = False
+
     def __init__(self, *, posting, input_manifest, composition, mapping,
                  primary, supplements, provenance, contributing, decoders,
                  grids, workers, output_root, source_format,
                  physical_members=False):
         from gpuwm.ingest.boundary_stream import (
             POSTING_SCHEDULE_NAME, PostedLeads)
-        from gpuwm.mapped_composition import PostedFrames
+        from gpuwm.mapped_composition import PostedFrames, grid_may_move
 
         self.posting = Path(posting).resolve()
         self.fetch_root = self.posting.parent
@@ -1163,6 +1226,7 @@ class _PostedMappedSource:
         self.supplements = {role: tuple(Path(path) for path in paths)
                             for role, paths in supplements.items()}
         self.companion_roles = _companion_roles(composition)
+        self.moving_grid = grid_may_move(mapping)
         self.provenance = dict(provenance)
         self.contributing = dict(contributing)
         self.decoders = dict(decoders)
@@ -1199,7 +1263,8 @@ class _PostedMappedSource:
         self.frames = PostedFrames(self.valid_times, self._locate,
                                    prefetch=self.prefetch_through,
                                    decoded=lambda: self._next,
-                                   posted=self.posted_count)
+                                   posted=self.posted_count,
+                                   grid_may_move=self.moving_grid)
 
     # -- reading ---------------------------------------------------------
 
@@ -1453,22 +1518,42 @@ class _PostedMappedSource:
             supplements[role] = paths
         return primary, supplements
 
+    def _decode_runs(self, start: int, end: int) -> list[tuple[int, int]]:
+        """``leads[start:end + 1]`` as the runs one engine process each decodes:
+        a companion's leads one by one, a storm-following source's by grid."""
+
+        if self.companion_roles:
+            return [(index, index) for index in range(start, end + 1)]
+        runs, last = [], None
+        for index in range(start, end + 1):
+            grid = tuple(
+                _first_grid_definition(path) for path in self.primary
+                if self.lead_of.get(path.resolve()) == self.leads[index]
+            ) if self.moving_grid else ()
+            if runs and grid == last:
+                runs[-1] = (runs[-1][0], index)
+            else:
+                runs.append((index, index))
+            last = grid
+        return runs
+
     def _decode_batch(self, start: int, end: int) -> None:
         started = time.perf_counter()
-        if not self.companion_roles or end == start:
+        runs = self._decode_runs(start, end)
+        if len(runs) == 1:
             parts = [self._decode_leads(start, end, len(self.batches),
                                         self._engine_workers())]
         else:
             # While a forecast holds the card the decode runs under one
             # process's reserved price (limit_future_decode), one at a time.
             concurrent, workers = companion_compose_plan(
-                end + 1 - start, self.workers, ground_km2=grids_ground_km2(self.grids))
+                len(runs), self.workers, ground_km2=grids_ground_km2(self.grids))
             if self.decode_memory_budget_bytes is not None:
                 concurrent = 1
             parts = _side_by_side(
-                [functools.partial(self._decode_leads, index, index,
-                                   len(self.batches) + index - start, workers)
-                 for index in range(start, end + 1)], concurrent,
+                [functools.partial(self._decode_leads, first, last,
+                                   len(self.batches) + ordinal, workers)
+                 for ordinal, (first, last) in enumerate(runs)], concurrent,
                 discard=lambda part: part.bundle.close())
         for part in parts:
             self._keep_batch(part)
@@ -1717,7 +1802,8 @@ class _PostedMappedSource:
         bundle = posted_composition_bundle(
             self.batches, self.frames, input_manifest_path=path,
             input_manifest_sha256=digest,
-            supplement_files=self.supplements, shared_primary=shared)
+            supplement_files=self.supplements, shared_primary=shared,
+            moving_grid=self.moving_grid)
         return path, digest, bundle
 
     def close(self) -> None:
@@ -1885,11 +1971,11 @@ def _seal_posted_mapped(posted_source, *, writer, plan, mapping_contract,
     }
 
 
-def _lake_ice_provider(met, policy, *, mapping, valid_time, where):
+def _lake_ice_provider(met, policy, *, mapping, valid_time, where, **files):
     """The lake-ice provider of one start, by its source's own rule (gpuwm.ingest.lake_ice.start_choice)."""
     from gpuwm.ingest.lake_ice import has_lake_model_ice, resolve_lake_ice_provider, start_choice
     return resolve_lake_ice_provider(
-        start_choice(policy, source_id=mapping.get("name"), own=has_lake_model_ice(met)),
+        start_choice(policy, source_id=mapping.get("name"), own=has_lake_model_ice(met, **files)),
         valid_time, where=where)
 
 
@@ -2339,6 +2425,8 @@ def prepare_mapped_wrf(
     from gpuwm.ingest.preparation_workers import configure_preparation_workers
     worker_policy = configure_preparation_workers(preprocess_workers)
     exp = load_experiment(experiment_config)
+    from gpuwm.static.corridor import completed_corridor_selection
+    statics_corridor = completed_corridor_selection(exp, statics_corridor)
     # THE FLOOR, BEFORE THE DECODE (A98).  The backend is resolved here,
     # weighed against the lower bound the domains alone set: an explicit
     # cuda they cannot fit is refused in seconds instead of after the
@@ -2616,6 +2704,11 @@ def prepare_mapped_wrf(
                 None if engine_binary is None or storm_merge is not None
                 or vortex_init is not None else _companion_lead_batches(
                     composition, primary, supplements, input_manifest))
+            grid_batches = (
+                None if engine_binary is None or lead_batches is not None
+                else _moving_grid_batches(mapping, primary, supplements))
+            if lead_batches is None:
+                lead_batches = grid_batches
             if lead_batches is not None:
                 # One valid time per engine process, as many at once and with
                 # as many workers as the host's memory holds
@@ -2630,7 +2723,10 @@ def prepare_mapped_wrf(
                     output_root=output_root, grids=grids,
                     **dict(zip(("concurrent", "workers"), companion_compose_plan(
                         len(lead_batches), preprocess_workers, ground_km2=grids_ground_km2(grids)))),
-                    source_format=str(mapping_contract["format"]))
+                    source_format=str(mapping_contract["format"]),
+                    moving_grid=grid_batches is not None,
+                    full_initial_frame=(storm_merge is not None
+                                        or vortex_init is not None))
             else:
                 bundle = decode_composed_source(
                     composition, mapping, primary, supplements, provenance,
@@ -2849,6 +2945,13 @@ def prepare_mapped_wrf(
             route=_WATER_ROUTE, policy=case_policy["water_temperature_policy"],
             landmask=static["LANDMASK"], lu_index=static["LU_INDEX"],
             landuse_attrs=selection.landuse_global_attrs())
+        # The day's ice map for the lakes this domain has, beside the start;
+        # ERA5's files bring the ice of their own lake model.
+        if start_blend is None and "era5" not in str(mapping_contract.get("name")).lower():
+            from gpuwm.ingest.lake_ice import ask_ahead as ask_for_lake_ice, start_choice
+            ask_for_lake_ice(
+                start_choice(lake_ice_policy, source_id=mapping_contract.get("name")),
+                exp.start_time, lat=grid.latlon_mass()[0], lake_mask=water_statics.lake)
         # Inland water the source does not resolve takes the forcing's
         # daily-mean 2 m air temperature (WRF use_tavg_for_tsk).
         water_statics = with_inland_air_temperature(
@@ -2963,7 +3066,12 @@ def prepare_mapped_wrf(
         nudging_writer = None
         if getattr(exp, "nudging", None) is not None:
             from gpuwm.spectral_nudging.prepared import analysis_writer
-            nudging_writer = analysis_writer(output_root, exp, times, source_manifest_sha256)
+            # The digest the cache identity carries (published_manifest_sha256,
+            # below): the forecast holds the series to it.
+            nudging_writer = analysis_writer(
+                output_root, exp, times,
+                bundle.input_manifest_sha256 if source_manifest_sha256 is None
+                else source_manifest_sha256)
 
         def build_forcing_time(index, *, source_override=None, aerosol_snapshot=None,
                                backend=None, map_grid=None):
@@ -3129,6 +3237,8 @@ def prepare_mapped_wrf(
                 mapfac_m, mapfac_u, mapfac_v, coriolis_f, coriolis_e,
                 sina=rotation_sin, cosa=rotation_cos,
             )
+            if index == 0:
+                fill_start_vertical_velocity(initialized, cfg)
             timing["column_stages_seconds"] = column_timing
             timing["total_seconds"] = time.perf_counter() - build_started
             forcing_timings.append(timing)
@@ -3142,7 +3252,7 @@ def prepare_mapped_wrf(
                 if index == 0 and initial_request is None:
                     initialized, _start_air_receipt = correct_route_start(
                         initialized, grid=grid, cfg=cfg, valid_time=times[0],
-                        source=start_mapping.get("name"))
+                        source=start_mapping.get("name"), exp=exp)
                 forcing.add_state(initialized.state, index=index)
                 if index == 0:
                     initial_met = met
@@ -3172,7 +3282,7 @@ def prepare_mapped_wrf(
                 # first boundary record is made from the start.
                 initial_result, _start_air_receipt = correct_route_start(
                     initial_result, grid=grid, cfg=cfg, valid_time=times[0],
-                    source=start_mapping.get("name"))
+                    source=start_mapping.get("name"), exp=exp)
                 root_steps.mark("start_air")
             forcing.add_state(initial_result.state, index=0)
             root_steps.mark("start_time_build")
@@ -3318,7 +3428,8 @@ def prepare_mapped_wrf(
         # lat/lon), before the head is published; nothing on a chem-off
         # state (gpuwm/core/chem_statics.py).
         from gpuwm.core.chem_statics import attach_chem_statics
-        attach_chem_statics(initial_result.state, grid, geog_root, selection)
+        attach_chem_statics(initial_result.state, grid, geog_root, selection,
+                            dust_opt=int(cfg.dust_opt))
         root_steps.mark("chem_statics")
         if start_blend is None:
             initial_met = _with_ice_share(initial_met, grid, cfg, water_statics)
@@ -3330,7 +3441,9 @@ def prepare_mapped_wrf(
         from gpuwm.ingest.lake_ice import freeze_start
         lake_ice_provider = _lake_ice_provider(
             initial_met, lake_ice_policy, mapping=start_mapping, valid_time=times[0],
-            where=f"the start {times[0]:%Y-%m-%d %H} UTC")
+            where=f"the start {times[0]:%Y-%m-%d %H} UTC",
+            **({} if initial_request is not None else
+               {"statics": water_statics, "source": lambda: snapshots[0]}))
         lake_ice_binding = {}
         if lake_ice_provider.wants_analysis and start_blend is None:
             initial_met, lake_ice_receipt = freeze_start(
@@ -3354,6 +3467,7 @@ def prepare_mapped_wrf(
         # (ENG-009).
         from gpuwm.core.landuse import (
             ruc_fractional_seaice as _ruc_fractional_seaice,
+            ice_fraction_floor_of as _ice_fraction_floor_of,
             seaice_threshold_of as _seaice_threshold_of)
         def soil_from(initial_met, initial_soil_contract, soil_mesh):
             with root_steps.part("soil_router"):
@@ -3368,6 +3482,7 @@ def prepare_mapped_wrf(
                 # v4.1.21 fork).
                 fractional_seaice=_ruc_fractional_seaice(cfg),
                 seaice_threshold=_seaice_threshold_of(cfg),
+                ice_fraction_floor=_ice_fraction_floor_of(cfg),
                 sf_surface_physics=int(cfg.sf_surface_physics),
                 # Resolved, not defaulted: see gpuwm/ingest/hrrr_physics.py.
                 num_soil_layers=soil_layer_count(cfg),
@@ -4722,12 +4837,10 @@ def _parser() -> argparse.ArgumentParser:
         metavar="GRID_IDS",
         help="seal child-resolution statics over the ground each child "
              "can reach, for every child (bare flag) or for a "
-             "comma-separated list of child grid ids.  REQUIRED when "
-             "the experiment configures "
-             "[relocation]: a prepared bundle runs without WPS_GEOG, so "
-             "a nest that moves onto ground it has not visited has no "
-             "other source of terrain, landuse and soil category.  Costs "
-             "host RAM and disk only, never VRAM",
+             "comma-separated list of child grid ids.  Added by itself "
+             "where the experiment moves a nest or starts one during the "
+             "run: such a nest takes its terrain, landuse and soil category "
+             "from there.  Costs host RAM and disk only, never VRAM",
     )
     parser.add_argument(
         "--prepared-forecast-source", default=None, metavar="ID",

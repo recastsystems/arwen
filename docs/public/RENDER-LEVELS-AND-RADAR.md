@@ -21,6 +21,7 @@ Write the field, `@`, and the level:
 | `var:REFL_10CM@700hPa` | reflectivity on the 700 hPa surface |
 | `var:QVAPOR@k1` | water vapour on the lowest model level (`k1` is the lowest) |
 | `var:temperature@850hPa` | air temperature (K) on 850 hPa |
+| `var:Total_zdr@1km` | differential reflectivity 1 km above the ground, from a Fast SBM run with [its radar rows](FAST-SBM-RADAR.md) |
 
 ```bash
 gpuwm render wrfout_d04_2012-03-02_22_00_00 \

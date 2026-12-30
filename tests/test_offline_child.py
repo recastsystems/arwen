@@ -37,9 +37,12 @@ from gpuwm.physics_registry import implemented_selector_values as _intake_select
 from gpuwm.physics_registry import consumer_rows_by_selector as _intake_rows
 _INTAKE_MP = tuple(sorted(_intake_selectors("microphysics")))
 _INTAKE_REFL = tuple(mp for mp in _INTAKE_MP if mp)
+# The pairs of the online edge whose both ends the archive reader reads:
+# UDM (27) has the edge and no reader of its archive yet.
 _INTAKE_EDGES = tuple(sorted(mp for mp, row in
     _intake_rows("microphysics", "nest_transition").items()
-    if (row or {}).get("mixed_edge_ported")))
+    if (row or {}).get("mixed_edge_ported")
+    and (_intake_rows("microphysics", "offline_child").get(mp) or {}).get("same_scheme")))
 _INTAKE_PRODUCERS = tuple(sorted(mp for mp, row in
     _intake_rows("microphysics", "reflectivity_input_species").items()
     if row is not None))
@@ -93,12 +96,14 @@ def test_offline_child_capabilities_are_warning_only_and_exact(capsys):
     # and kernel on the parent archive, for every ordered pair of the
     # schemes that edge ports; the one edge without a contract is mp=0.
     # 2.8.9 pinned [0, 1, 6, 8, 9, 10, 16, 18, 28, 50]; the ports add 2, 3,
-    # 4, 24 and 106.  Ferrier-Aligo (5) and FAST_SBM (30) are refused by
-    # name in their registry rows (rime factor, bin spectra), so neither is
-    # a same-scheme offline parent.  Thompson graupel-hail (38) and TEMPO
-    # (900) joined when the map learned their graupel volume.
+    # 4, 24 and 106.  Thompson graupel-hail (38) and TEMPO (900) joined when
+    # the map learned their graupel volume, and 5, 11, 27, 29, 30, 52, 95
+    # and 96 when it learned the total condensate with its rime factor, the
+    # hail class, the CCN number, the second and third ice category and the
+    # spectra a bin scheme's child starts with.
     assert capability["same_scheme_mp_physics"] == [
-        0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 13, 14, 15, 16, 18, 24, 26, 28, 38, 40, 50, 51, 53, 55, 56, 97, 106, 900]
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15, 16, 18, 24, 26, 27, 28, 29, 30, 38, 40, 50, 51, 52, 53, 55,
+        56, 95, 96, 97, 106, 900]
     assert capability["cross_scheme_transitions"]["mp_physics"] == list(_INTAKE_EDGES)
     assert capability["cross_scheme_transitions"]["order"] == (
         "diagnose-parent-then-spatially-interpolate")
@@ -120,6 +125,15 @@ def _physics_binding(tmp_path, *, mp=8, morr_rimed_ice=1):
         f"&physics\n mp_physics = {mp},\n{rimed}/\n",
         encoding="utf-8")
     return bind_parent_physics_from_wrf_namelist(path)
+
+
+@pytest.mark.parametrize("selector", [" mp_physics = -1, -1,\n", ""])
+def test_a_parent_run_with_a_physics_suite_is_bound_by_the_suites_scheme(tmp_path, selector):
+    path = tmp_path / "namelist.input"
+    path.write_text("&domains\n max_dom = 2,\n/\n&physics\n physics_suite = 'CONUS',\n"
+                    + selector + "/\n", encoding="utf-8")
+    for domain_id in (1, 2):
+        assert bind_parent_physics_from_wrf_namelist(path, domain_id=domain_id).mp_physics == 8
 
 
 def _history(path, valid_time, *, mp=8, hgt_offset=0.0, signal=0.0,
@@ -253,16 +267,31 @@ def test_parent_history_contract_checks_geometry_cadence_and_scheme(tmp_path):
         validate_parent_history(paths, max_boundary_interval_seconds=299)
 
 
-def test_offline_child_refuses_feedback_modified_parent_provenance(tmp_path):
-    path = tmp_path / "feedback-parent.nc"
-    _history(path, datetime(1974, 4, 3, 12))
-    with netCDF4.Dataset(path, "a") as dataset:
-        dataset.GPUWM_FEEDBACK = "experimental"
-        dataset.GPUWM_FEEDBACK_VALUE = 1
-    with pytest.raises(
-            OfflineChildContractError,
-            match="two-way feedback provenance.*one-way parent"):
-        inspect_parent_history_frame(path)
+def test_a_parent_with_two_way_nests_is_read_like_any_other_and_said_once(tmp_path, capsys):
+    """WRF's ndown does not ask either whether its input came from a feedback = 1 run."""
+    start = datetime(1974, 4, 3, 12)
+    contracts = {}
+    for run, feedback in (("one-way", None), ("two-way", "experimental")):
+        (tmp_path / run).mkdir()
+        paths = [tmp_path / run / f"{k}.nc" for k in range(2)]
+        for k, path in enumerate(paths):
+            _history(path, start + timedelta(minutes=5 * k), signal=float(k))
+            if feedback:
+                with netCDF4.Dataset(path, "a") as dataset:
+                    dataset.GPUWM_FEEDBACK = feedback
+                    dataset.GPUWM_FEEDBACK_VALUE = 1
+        capsys.readouterr()
+        contracts[run] = [validate_parent_history(paths, max_boundary_interval_seconds=900, source_mp_physics=8)
+                          for _ in range(2)]
+        said = capsys.readouterr()
+        assert (said.out + said.err).count("the parent ran with feedback = 1") == (1 if feedback else 0)
+    one, two = contracts["one-way"][0], contracts["two-way"][0]
+    assert [frame.two_way for frame in one.frames + two.frames] == [False, False, True, True]
+    assert one.geometry_sha256 == two.geometry_sha256
+    for ours, theirs in zip(one.frames, two.frames):
+        a = read_parent_microphysics(ours.path, source_mp_physics=8)
+        b = read_parent_microphysics(theirs.path, source_mp_physics=8)
+        assert a.keys() == b.keys() and all(np.array_equal(a[name], b[name]) for name in a)
 
 
 def test_wrf_namelist_binding_is_authoritative_and_digested(tmp_path):
@@ -318,11 +347,12 @@ def test_a_refused_scheme_is_never_called_supported_in_the_same_message():
     assert offline_child_refusal(900) is None
     assert offline_cross_scheme_refusal(900, 28) is None
     assert offline_cross_scheme_refusal(900, 900) is None
-    # A scheme still refused same-scheme is never called supported.
-    refused = offline_child_refusal(30)
+    # A scheme refused same-scheme is never called supported.  Every one the
+    # engine runs is read now, so the refused one is no scheme at all.
+    refused = offline_child_refusal(12)
     assert refused is not None
-    fast_sbm = offline_cross_scheme_refusal(30, 28)
-    assert "IS supported" not in fast_sbm and refused in fast_sbm
+    unknown = offline_cross_scheme_refusal(12, 28)
+    assert "IS supported" not in unknown and refused in unknown
     assert "IS supported" in offline_cross_scheme_refusal(0, 28)
 
 
@@ -1089,12 +1119,16 @@ def test_offline_transport_inventory_derives_from_the_online_forcing_table():
         OFFLINE_CHILD_MP_PHYSICS,
         _transported_source_fields,
     )
+    from gpuwm.offline_child_bins import made_species
 
     dynamics = {"u", "v", "w", "t", "ph", "mu"}
     for mp in sorted(OFFLINE_CHILD_MP_PHYSICS):
         online = set(nest_field_kinds(
             SimpleNamespace(moist=True, mp_physics=mp))) - dynamics
-        assert set(_transported_source_fields(mp)) == online, (
+        # What no history holds is made by the child, and only there.
+        made = set(made_species(mp))
+        assert made <= online and (mp == 30) == bool(made)
+        assert set(_transported_source_fields(mp)) == online - made, (
             f"mp_physics={mp}: offline transport inventory drifted from "
             "the online forcing table")
 

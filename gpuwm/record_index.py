@@ -26,6 +26,7 @@ import http.client
 import json
 from pathlib import Path
 import re
+from dataclasses import dataclass
 from http.client import IncompleteRead
 import threading
 import time
@@ -34,7 +35,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, getproxies
 
-from gpuwm import fetch_pool
+from gpuwm import fetch_pool, offline
+from gpuwm.fetch_guard import whole
 from gpuwm.fetch_ranges import RangeRefused
 from gpuwm.nomads_governor import is_nomads_url, paced_urlopen
 
@@ -74,7 +76,7 @@ def _reusable(url: str, opener) -> bool:
 def _transient(error: BaseException) -> bool:
     """A fault a fresh request for the same range can repair."""
 
-    if isinstance(error, HTTPError):
+    if isinstance(error, HTTPError) or offline.on():
         return False
     if isinstance(error, URLError):
         return isinstance(error.reason, (OSError, TimeoutError))
@@ -122,6 +124,10 @@ class IndexStale(IndexAbsent, ValueError):
 
 _CHUNK = 1024 * 1024
 _USER_AGENT = "gpuwm-fetch/2.5 (+https://github.com/arwenweather)"
+
+
+class _HeldIsOlder(Exception):
+    """The object is not the one the file here was cut from."""
 
 
 def validate_declaration(declaration: Mapping[str, object], label: str) -> dict:
@@ -311,24 +317,67 @@ def count_ncep(index: bytes, select) -> int:
     return len(ranges)
 
 
-def _pieces(ranges: Sequence[tuple[int, int]]) -> list[tuple[int, int, int]]:
-    """Coalesce adjacent records, cut long spans: ``(source, length, dest)``."""
+def _pieces(ranges: Sequence[tuple[int, int]], here=()) -> list[tuple[int, int, int]]:
+    """Coalesce adjacent records, cut long spans: ``(source, length, dest)``.
+
+    A record in ``here`` keeps its place in the file and is not asked for.
+    """
     spans: list[list[int]] = []
-    for offset, length in ranges:
-        if spans and spans[-1][0] + spans[-1][1] == offset:
-            spans[-1][1] += length
-        else:
-            spans.append([offset, length])
-    pieces = []
     written = 0
-    for offset, length in spans:
+    for offset, length in ranges:
+        if (offset, length) not in here:
+            if (spans and spans[-1][0] + spans[-1][1] == offset
+                    and spans[-1][2] + spans[-1][1] == written):
+                spans[-1][1] += length
+            else:
+                spans.append([offset, length, written])
+        written += length
+    pieces = []
+    for offset, length, dest in spans:
         done = 0
         while done < length:
             size = min(MAX_PIECE, length - done)
-            pieces.append((offset + done, size, written + done))
+            pieces.append((offset + done, size, dest + done))
             done += size
-        written += length
     return pieces
+
+
+@dataclass(frozen=True)
+class HeldRecords:
+    """A file cut from the same object by a selection that took fewer records.
+
+    ``selects`` are the selections it may have been cut with; the one whose
+    records have the lengths of the file's messages, one for one, says which
+    record each message is.  With none, the file is not used.
+    """
+
+    path: Path
+    selects: tuple
+    index_sha256: str | None = None
+    url: str | None = None
+    object_etag: str | None = None
+
+    def places(self, index: bytes, object_size) -> dict[tuple[int, int], int]:
+        """``{(offset, length) in the object: offset in this file}``."""
+        if self.index_sha256 not in (None, hashlib.sha256(index).hexdigest()):
+            return {}  # cut from another version of the object
+        from gpuwm.fetch_adoption import _grib_offsets
+        try:
+            size = Path(self.path).stat().st_size
+            starts = _grib_offsets(Path(self.path), size)
+        except (OSError, ValueError):
+            return {}
+        lengths = [after - start for start, after in zip(starts, starts[1:] + [size])]
+        for select in self.selects:
+            try:
+                ranges, needs_size = select_ncep(index, select, None)
+                if needs_size:
+                    ranges, _ = select_ncep(index, select, object_size())
+            except (LookupError, ValueError):
+                continue
+            if [length for _offset, length in ranges] == lengths:
+                return dict(zip(ranges, starts))
+        return {}
 
 
 #: The smallest piece :func:`_spread` cuts a span to.
@@ -477,7 +526,7 @@ def _cut_whole(url: str, part: Path, ranges: Sequence[tuple[int, int]], *,
 def download_records(url: str, index_url: str, dest: Path, *,
                      declaration: Mapping[str, object], opener=None,
                      timeout: float = 300.0, streams: int = STREAMS,
-                     progress=None) -> dict:
+                     progress=None, held: HeldRecords | None = None) -> dict:
     """Range-fetch the selected records of ``url``, verify, publish ``dest``.
 
     Every reply must be a 206 for exactly the bytes asked, from one object
@@ -489,6 +538,9 @@ def download_records(url: str, index_url: str, dest: Path, *,
     offsets do not land on the object's messages is :class:`IndexStale`,
     which callers answer by moving the object whole.  Anything else is a
     ``ValueError`` the ladder treats as a payload that did not verify.
+
+    ``held`` is a file with some of these records: they are copied from it and
+    only the others are asked for.  ``dest`` may be that file itself.
     """
     from gpuwm.filesystem_paths import io_path
 
@@ -499,6 +551,8 @@ def download_records(url: str, index_url: str, dest: Path, *,
     try:
         with paced_urlopen(request, timeout=timeout, **options) as response:
             index = response.read(_MAX_INDEX_BYTES + 1)
+            if len(index) <= _MAX_INDEX_BYTES:
+                whole(response)     # a cut index names fewer records, and the file of those would be taken for all
     except HTTPError as error:
         if error.code in _ABSENT_INDEX:
             raise IndexAbsent(f"{index_url}: HTTP {error.code}") from None
@@ -519,7 +573,13 @@ def download_records(url: str, index_url: str, dest: Path, *,
         raise ValueError(f"the index {index_url} has no record the selection keeps; "
                          "an empty file would decode to a missing field")
     total = sum(length for _offset, length in ranges)
-    pieces = _pieces(ranges)
+    here = {} if held is None or form == "ecmwf-jsonl" else held.places(
+        index, lambda: object_size or _object_size(url, opener=opener, timeout=timeout))
+    kept = [record for record in ranges if record in here]
+    if progress is not None and kept:
+        progress(f"{len(kept)} of {len(ranges)} records are in {held.path}; asking for the other "
+                 f"{len(ranges) - len(kept)} ({total - sum(length for _offset, length in kept):,} B)")
+    pieces = _pieces(ranges, here)
     if not is_nomads_url(url):
         pieces = _spread(pieces, streams)
     dest = io_path(Path(dest))
@@ -527,6 +587,15 @@ def download_records(url: str, index_url: str, dest: Path, *,
     part = dest.with_name(dest.name + ".part")
     with part.open("wb") as output:
         output.truncate(total)
+        if kept:
+            with io_path(Path(held.path)).open("rb") as source_file:
+                written = 0
+                for record in ranges:
+                    if record in here:
+                        source_file.seek(here[record])
+                        output.seek(written)
+                        output.write(source_file.read(record[1]))
+                    written += record[1]
     job = fetch_pool.current_job()
     failed = threading.Event()
     seen: dict[str, object] = {}
@@ -690,6 +759,10 @@ def download_records(url: str, index_url: str, dest: Path, *,
         finally:
             for connection in opened:
                 connection.close()
+        if kept and held.url == url and held.object_etag and not fallback:
+            now = (seen.get("version") or (None, None, None))[1]
+            if now and now != held.object_etag:
+                raise _HeldIsOlder
         try:
             messages = grib_messages(part)
         except ValueError as error:
@@ -705,10 +778,18 @@ def download_records(url: str, index_url: str, dest: Path, *,
             for chunk in iter(lambda: payload.read(_CHUNK), b""):
                 digest.update(chunk)
         part.replace(dest)
+    except _HeldIsOlder:
+        part.unlink(missing_ok=True)
+        if progress is not None:
+            progress(f"{held.path} was cut from an earlier version of this object; asking for every record")
+        return download_records(url, index_url, dest, declaration=declaration, opener=opener,
+                                timeout=timeout, streams=streams, progress=progress)
     except BaseException:
         part.unlink(missing_ok=True)
         raise
     version = seen.get("version") or (object_size, None, None)
+    if kept and version[1] is None and held.url == url:
+        version = (version[0], held.object_etag, None)
     if fallback:
         version = (fallback["object_bytes"], None, None)
     entry = {
@@ -718,6 +799,8 @@ def download_records(url: str, index_url: str, dest: Path, *,
         "requests": fallback.get("requests", len(pieces)),
         "object_bytes": version[0], "object_etag": version[1],
     }
+    if kept and not fallback:
+        entry["records_already_here"] = len(kept)
     if fallback:
         entry["range_fallback"] = fallback["range_fallback"]
     return entry

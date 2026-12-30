@@ -102,9 +102,6 @@ class TslistSampler:
 
     def _allocate(self):
         import cupy as cp
-        from gpuwm import perf_timing
-        self.measure = perf_timing.enabled()
-        self.timings = [[], []]
         self.slots = []
         for _ in range(2):
             shape = (self.buffer_size, self.points, self.stride)
@@ -112,17 +109,21 @@ class TslistSampler:
             pinned = cp.cuda.alloc_pinned_memory(device_array.nbytes)
             host_array = np.ndarray(shape, dtype=np.float32, buffer=pinned)
             self.slots.append((device_array, host_array, pinned))
+        self._begin_output()
+
+    def _begin_output(self):
+        from gpuwm import perf_timing
+        self.measure = perf_timing.enabled()
+        self.timings = [[], []]
         self.pending = [None, None]
         self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tslist-output")
         self.slot = 0
         self.count = 0
         self.closed = False
 
-    def _write(self, slot, count, ready):
+    def _fetch(self, slot, count, ready):
+        """The samples of one slot, copied to the host by the output worker."""
         import cupy as cp
-        from gpuwm import perf_timing
-        import time
-        began = time.perf_counter()
         with cp.cuda.Device(self.device):
             device_array, host_array, _pinned = self.slots[slot]
             stream = cp.cuda.Stream(non_blocking=True)
@@ -134,7 +135,15 @@ class TslistSampler:
             # This wait belongs to the worker. sample() can enqueue the next
             # batch while Rust formats and writes the preceding one.
             stream.synchronize()
-            self.writer.write_batch(host_array[:count], count)
+            return host_array[:count]
+
+    def _write(self, slot, count, ready):
+        import cupy as cp
+        from gpuwm import perf_timing
+        import time
+        began = time.perf_counter()
+        with cp.cuda.Device(self.device):
+            self.writer.write_batch(self._fetch(slot, count, ready), count)
             if self.measure:
                 gpu_seconds = sum(cp.cuda.get_elapsed_time(a, b)
                                   for a, b in self.timings[slot]) / 1000
@@ -143,13 +152,17 @@ class TslistSampler:
                 perf_timing.record("tslist.copy_write", time.perf_counter()-began,
                     samples=count, bytes=count*self.points*self.stride*4)
 
-    def _submit(self):
-        if not self.count:
-            return
+    def _sampled(self):
+        """What the output worker waits for before it copies a slot."""
         import cupy as cp
         ready = cp.cuda.Event(disable_timing=True)
         ready.record()
-        self.pending[self.slot] = self.pool.submit(self._write, self.slot, self.count, ready)
+        return ready
+
+    def _submit(self):
+        if not self.count:
+            return
+        self.pending[self.slot] = self.pool.submit(self._write, self.slot, self.count, self._sampled())
         self.slot = 1 - self.slot
         self.count = 0
 
@@ -232,3 +245,89 @@ class TslistSampler:
             self.ij = self.surface_ptrs = self.moisture_ptrs = None
             self.slots.clear()
             self.closed = True
+
+
+class JoinedSampler(TslistSampler):
+    """The stations of one domain that lies on several cards.
+
+    ``shares`` names for each card the stream that orders its samples and the stations (places in the plan) whose cells
+    it owns. Each card samples its own into its own two slots; the one output worker joins them in plan order, so the
+    writer gets the batch it gets from a domain on one card.
+
+    On a domain split over several machines ``hosts_stations`` names the stations of each machine. Every machine's
+    output worker sends its samples to the others over the ``session``, so each writes all the files, as it writes
+    all the history.
+    """
+    session = hosts_stations = None
+
+    def __init__(self, *, shares, shape, levels, buffer_size, writer, session=None, hosts_stations=None):
+        import cupy as cp
+        self.nz, self.ny, self.nx = shape
+        self.levels, self.buffer_size, self.writer = levels, buffer_size, writer
+        self.stride = 15 + 7 * levels
+        self.slots, self.shares = [], []
+        for card, stream, stations in shares:
+            with cp.cuda.Device(card), stream:
+                part = TslistSampler.output_only(shape=shape, points=len(stations), levels=levels,
+                                                 buffer_size=buffer_size, writer=None)
+            self.shares.append((part, stream, np.asarray(stations, dtype=np.int64)))
+        self.session, self.hosts_stations = session, hosts_stations
+        self.points = sum(len(stations) for stations in (
+            [stations for _part, _stream, stations in self.shares] if session is None else hosts_stations))
+        self.rows = np.empty((buffer_size, self.points, self.stride), dtype=np.float32)
+        self._begin_output()
+
+    def begin_sample(self):
+        super().begin_sample()
+        for part, _stream, _stations in self.shares:
+            part.slot, part.count = self.slot, self.count
+            if self.count == 0:
+                part.timings[self.slot].clear()
+
+    def _sampled(self):
+        import cupy as cp
+        ready = []
+        for part, stream, _stations in self.shares:
+            with cp.cuda.Device(part.device), stream:
+                ready.append(super()._sampled())
+        return ready
+
+    def _write(self, slot, count, ready):
+        from gpuwm import perf_timing
+        import time
+        began = time.perf_counter()
+        for (part, _stream, stations), event in zip(self.shares, ready, strict=True):
+            if part.points:
+                self.rows[:count, stations] = part._fetch(slot, count, event)
+        if self.session is not None:
+            self._join_hosts(count)
+        self.writer.write_batch(self.rows[:count], count)
+        if self.measure:
+            import cupy as cp
+            for part, _stream, _stations in self.shares:
+                with cp.cuda.Device(part.device):
+                    gpu_seconds = sum(cp.cuda.get_elapsed_time(a, b) for a, b in part.timings[slot]) / 1000
+                perf_timing.record("tslist.gather", gpu_seconds, samples=count, stations=count*part.points)
+            perf_timing.record("tslist.copy_write", time.perf_counter()-began, samples=count,
+                               bytes=count*self.points*self.stride*4)
+
+    def _join_hosts(self, count):
+        """Every machine's samples of these steps in every machine's rows."""
+        mine = self.rows[:count, self.hosts_stations[self.session.host_index]]
+        rows = self.session.allgather("stations", "tslist samples", mine.tobytes())
+        for host, stations in enumerate(self.hosts_stations):
+            if host != self.session.host_index and len(stations):
+                self.rows[:count, stations] = np.frombuffer(rows[host][1], dtype=np.float32).reshape(
+                    count, len(stations), self.stride)
+
+    def close(self):
+        if self.closed:
+            return
+        try:
+            super().close()
+        finally:
+            for part, _stream, _stations in self.shares:
+                part.slots.clear()
+                part.pool.shutdown(wait=False)
+                part.closed = True
+            self.shares.clear()

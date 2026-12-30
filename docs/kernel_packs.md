@@ -59,6 +59,19 @@ Engines before 3.0.16 refuse a v2 file by its schema name and compile; they ask 
 version exactly, so `pip` does not give them one. `tools/build_firstrun_pack.py --grouped` writes the form and
 `--regroup` converts a finished v1 pack.
 
+The release page holds one first-run file for each compiler, and small ones for the older cards. A first start with a
+network downloads its file once, beside the start: one line names it with its size, and the run goes on with the
+images of the wheels. Only a kernel the wheels do not hold waits for the file, while its speed says that it comes
+within 20 seconds of its beginning; otherwise it compiles at once. A file that comes later serves the kernels asked for
+after it and every later run. `GPUWM_OFFLINE=1` downloads nothing.
+
+The wheels hold the GFDL eta radiation (`ra_physics = 99`) for sm_89 and sm_120. For sm_90 and sm_100 it is in the
+release's first-run file, which a first start fetches by itself; without a network such a run compiles it once, in
+about a minute, and says so. The same file holds the
+images of a first start on sm_90 and sm_100 with NVRTC 13.2.86 (the one PyTorch 2.15 brings for CUDA 13); without a
+network that start compiles them once, 14 to 45 minutes of processor time shared by its cores, and says so. For sm_89
+and sm_120 with that compiler, and for all four with the other compilers, the wheels hold them.
+
 ## Build and stage
 
 Record the actual selected forecast or `warm-kernels` requests in each pinned
@@ -103,6 +116,27 @@ and name the new sources' calls in `tools/kernel_pack_sources.json`:
 python tools/kernel_pack_sources.py --check
 python tools/kernel_pack_sources.py --prune [--pack WHOLE_FIRST_RUN_PACK...]
 python tools/kernel_pack_sources.py --write [--recordings "$scratch"/fast-*.json]
+```
+
+The kernels of a storm nest (`gpuwm downscale`) go in as a step of their own, in the environment of each compiler,
+after the default starts' rows and before the page files. It takes recordings of whole nest starts, one folder for each
+compiler and card, and leaves out the texts that carry the nest's own size, but for nine usual sizes at 64 levels. The
+wheel then takes, while it stays below 104,000,000 bytes, the schemes that run WRF 4.8.1's form by default, TEMPO at 49
+levels and `mp_physics = 30`;
+what does not fit goes into the whole first-run file, which a first start fetches. TEMPO names its header folder in its
+options: record it from an installed engine. `tools/storm_nest_rows.json` keeps what was added and from which recordings:
+
+```sh
+python tools/add_storm_nest_rows.py --recordings DIR --work WORK [--also WHOLE_FIRST_RUN_PACK...]
+python tools/add_storm_nest_rows.py --recordings DIR --check
+```
+
+`tools/kernel_pack_sources.py --check` also compares every sm_120 image with the CUDA 13.4 one of the same text and
+names a kernel that adds a whole number as a double, which the CUDA 12 compilers can do
+on that card (`tools/kernel_image_scan.py` says how). For the page files:
+
+```sh
+python tools/kernel_image_scan.py --pages FOLDER
 ```
 
 Every pack passes this check before it ships. It names a kernel whose columns can part
@@ -235,6 +269,12 @@ recompile; damaged packs are refused explicitly, leaving ordinary compilation
 available. Compiler metadata is packed too, avoiding empty NVRTC probes on a
 new box. `GPUWM_KERNEL_PLAN_DIR` can still relocate replay plans independently;
 it no longer partitions images or compiler metadata.
+
+The store also keeps the digests of the header folders and of the NVRTC library that name an image (`digests/`), each
+with the device, inode, size and times of every file it was read from. A start asks the files' states and reads a folder
+again when a file in it changed, was added or went. On Windows, and with `GPUWM_KEPT_DIGESTS=off`, every start reads the
+bytes. `tables/` holds the Thompson rain-snow table the card made (33 to 44 MB), taken again only when its SHA-256 is the
+known one. Both can be deleted; the next start makes them.
 
 The parallel pre-warm inventory includes selected physics generations and both
 the declared domain and synthetic-column addressing shapes. Independent CuPy

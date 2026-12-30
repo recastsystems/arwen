@@ -198,6 +198,14 @@ def resident_retry_waits() -> tuple:
     return ()
 
 
+def lease_below(need_bytes) -> int | None:
+    """The memory lease of this run where it is less than ``need_bytes``: no waiting makes it larger, as another
+    program that ends does with the free memory of a shared card."""
+    from gpuwm.core.device_probe import pool_lease_budget_bytes
+    lease = pool_lease_budget_bytes()
+    return lease if lease is not None and int(need_bytes or 0) > lease else None
+
+
 def _sleep(seconds):
     import time
     time.sleep(seconds)
@@ -231,7 +239,7 @@ def admit_resident_retrying(admit_on, machine, reread, *, what, log=print,
                           "free_bytes": (None if refusal.free_bytes is None
                                          else int(refusal.free_bytes)),
                           "waited_s": waited})
-            if index == len(waits):
+            if index == len(waits) or lease_below(refusal.need_bytes) is not None:
                 refusal.admission_tries = tries
                 raise
             wait = float(waits[index])
@@ -263,13 +271,15 @@ def resident_fallback_receipt(refusal, *, road, tile_budget_bytes):
     """
     tries = list(getattr(refusal, "admission_tries", None) or [])
     waited = max((t["waited_s"] for t in tries), default=0.0)
+    lease = lease_below(refusal.need_bytes)
     over = (f" after {len(tries)} tries over {waited:g} s" if len(tries) > 1
             else "")
     line = (f"WARNING: this forecast left the resident GPU road and runs "
             f"{road} for the whole run, several times slower a step: its "
-            f"priced peak envelope is {_gib(refusal.need_bytes or 0)} and the "
-            f"card had {_gib(refusal.free_bytes or 0)} free{over}.  Free the "
-            f"card, or run with --no-memory-gate when its true peak fits")
+            f"priced peak envelope is {_gib(refusal.need_bytes or 0)} and "
+            + (f"its memory lease from the card queue {_gib(lease)}.  A larger lease holds it whole" if lease is not None else
+               f"the card had {_gib(refusal.free_bytes or 0)} free{over}.  Free the "
+               f"card, or run with --no-memory-gate when its true peak fits"))
     receipt = {
         "road": road,
         "reason": "resident envelope above the card's free memory",
@@ -335,7 +345,11 @@ def device_free_bytes() -> int | None:
         if limit > 0:
             return max(0, limit - int(private.used_bytes()))
         free, _total = cp.cuda.runtime.memGetInfo()
-        return int(free) + int(cp.get_default_memory_pool().free_bytes())
+        from gpuwm.core.device_probe import leased_free_bytes
+        pool = cp.get_default_memory_pool()
+        free = leased_free_bytes(free, device=lambda: cp.cuda.runtime.getDevice(),
+                                 held=lambda: pool.total_bytes())
+        return free + int(pool.free_bytes())
     except Exception:                         # noqa: BLE001 - unread card
         return None
 
@@ -464,16 +478,15 @@ def slab_device_peak_bytes(cfg, rows: int, *, p_top: float,
     with no boundary tables, because the store road keeps every forcing
     interval on the host.
     """
-    from dataclasses import replace
     from types import SimpleNamespace
 
-    from gpuwm.config import DEFAULT_COLUMN_CHUNK
+    from gpuwm.config import DEFAULT_COLUMN_CHUNK, piece_of
     from gpuwm.core.preflight import estimate_domain
 
-    run = replace(cfg, ny=int(rows))
+    run = piece_of(cfg, ny=int(rows))
     estimate = estimate_domain(
         SimpleNamespace(run=run, grid_id=int(cfg.grid_id), parent_id=0),
-        n_lbc_intervals=0, p_top=float(p_top),
+        n_lbc_intervals=0, p_top=float(p_top), store_slab=True,
         column_chunk=int(column_chunk or DEFAULT_COLUMN_CHUNK))
     return int(estimate.resident_bytes + estimate.transient_bytes)
 

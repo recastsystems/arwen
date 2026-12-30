@@ -19,11 +19,11 @@ from gpuwm.core.preflight import (
 
 
 def _exp(*cu_physics):
-    """The smallest thing the workspace terms actually read."""
+    """Domains with nothing but their cumulus scheme."""
+    from gpuwm.config import RunConfig
     return SimpleNamespace(domains=[
-        SimpleNamespace(run=SimpleNamespace(
-            cu_physics=c, bl_pbl_physics=0, mp_physics=0, shcu_physics=0, grav_settling=0,
-            kfeta_trigger=1, nx=372, ny=284, nz=49))
+        SimpleNamespace(grid_id=1, run=RunConfig(cu_physics=c, nx=372, ny=284, nz=49, dx=12000.0, dy=12000.0, ztop=20000.0,
+                                                 dt=60.0, run_seconds=60.0))
         for c in cu_physics])
 
 
@@ -492,9 +492,11 @@ def test_the_prepared_cache_identity_needs_no_scheme_entry():
     for name, default in neutral.items():
         assert asdict(run)[name] == default
         assert expected_run.pop(name, default) == default
-    # 2.9.7 tc/nest: the fixed-frame archive is read only on a nested domain;
-    # this root leaves it out by the document's rule.
-    assert expected_run.pop("nest_accumulation_archive") is True
+    # nssl_snow_number is read under NSSL microphysics only.
+    assert expected_run.pop("nssl_snow_number", "edge") == "edge"
+    # 2.9.7 tc/nest: the nest-only rain totals are read only on a nested domain,
+    # and off by default: this root leaves the key out by the document's rule.
+    assert expected_run.pop("nest_accumulation_archive") is False
     # 2.9.0 correct mode (gpuwm/correct_mode.py): a key leaves the document
     # where no selected scheme reads it (and WB1's output-only key always),
     # as in the checkpoint echo; this domain runs Morrison and Grell-Freitas.
@@ -636,6 +638,8 @@ def test_no_scheme_whitelist_restates_the_scheme_set():
         ("core/dycore.py", "if cfg.cu_physics in (3, 6) or cfg.do_avgflx_em:"),
         # WB4: which schemes' tendencies the driver puts on dry mass; New Tiedtke (16) does it in its own unit.
         ("core/physics.py", "and cfg.cu_physics in (*CUMULUS_DRY_MASS_POWER, *CUMULUS_SUPPLY_SCHEMES)):"),
+        # SASE hands its level to the schemes that start at KPBL: the two Grell schemes. New Tiedtke looks for its own.
+        ("core/physics.py", "if cfg.cu_physics in (3, 5):"),
         ("core/moist.py", 'if name == "qv" and WRF_EXACT and cfg.cu_physics in (3, 6):'),
         ("core/moist.py", 'if name == "qv" and (export_advective_forcing or (WRF_EXACT and cfg.cu_physics in (3, 6))):'),
         # shcu_physics, not cu_physics (the pattern matches the suffix): the
@@ -644,6 +648,8 @@ def test_no_scheme_whitelist_restates_the_scheme_set():
         ("config.py", "if cfg.shcu_physics in (3, 4, 5, 6) and not cfg.moist:"),
         # The KF device lookup table is priced only for the schemes that load it.
         ("core/preflight.py", "if cfg.cu_physics in (1, 10):  # kf.py:174, WRF Registry r-flagged"),
+        # The suites whose price has a reading on a card; every other suite keeps the general price.
+        ("core/root_tile_price.py", "and run.cu_physics in (0, 3) and not run.shcu_physics and radiation_scheme_ids(run) == (4, 4)"),
     }
     root = pathlib.Path(__file__).resolve().parents[1] / "gpuwm"
     offenders = []

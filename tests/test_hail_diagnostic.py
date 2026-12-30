@@ -182,6 +182,66 @@ def test_wrf_s_diagnostics_switch_leaves_no_scheme_without_a_hail_size(monkeypat
     assert hail._native_owns_psd(on, SimpleNamespace(mp_physics=50))
 
 
+def test_the_first_step_of_an_interval_counts_for_the_hail_sizes(monkeypatch):
+    """``nwp_diagnostics = 1`` with NSSL, P3, NTU or WDM7, whose stones gpuwm.core.hail sizes.
+
+    The step end sized them and then let the hourly-maxima package start the interval again (its first step zeroes
+    HAIL_MAXK1 and HAIL_MAX2D, nwp_windows.cu), so that step's hail was in no file: a third of a file every minute
+    at an 18 s step.
+    """
+    import importlib
+    from gpuwm.core import dycore, nwp_diagnostics
+
+    passive = [("ntiedtke", ("finish_advective_forcing",)), ("madwrf_runtime", ("nudge",)),
+               ("gsd_diagnostics", ("reset_interval", "update")), ("output_diagnostics", ("update_precipitation",)),
+               *((name, ("prepare_microphysics",)) for name in (
+                   "misc_diag_print", "afwa_diagnostics", "physics_tendency_output")),
+               *((name, ("update",)) for name in (
+                   "climate_diagnostics", "rasm", "solar_diagnostics", "noahmp_output"))]
+    for module, names in passive:
+        for name in names:
+            monkeypatch.setattr(importlib.import_module(f"gpuwm.core.{module}"), name, lambda *a, **k: None)
+    for name in ("apply_state_boundary_values", "set_w_surface", "update_diagnostics", "update_up_heli_max"):
+        monkeypatch.setattr(dycore, name, lambda *a, **k: None)
+
+    largest = np.full((2, 3), 0.05, "f4")            # of the interval before
+    stones = iter((0.03, 0.01, 0.02))                # hail that falls out on the first step
+    first = iter((True, False, False))
+    monkeypatch.setattr(hail, "update", lambda state, cfg: np.maximum(largest, next(stones), out=largest))
+    monkeypatch.setattr(nwp_diagnostics, "update",
+                        lambda state, cfg, held=None: largest.fill(0.0) if next(first) else None)
+    state = SimpleNamespace(physics=SimpleNamespace(), elapsed_seconds=0.0, _tslist_output=None,
+                            existing_scratch=lambda slot: None)
+    cfg = SimpleNamespace(hypsometric_opt=2, mp_physics=0, cu_physics=0, lightning_option=0, use_theta_m=0, dt=18.0,
+                          nwp_diagnostics=1, gsd_diagnostics=0, specified=True, nested=False)
+    for _ in range(3):
+        dycore._step_epilogue(state, cfg, False)
+    np.testing.assert_array_equal(largest, np.float32(0.03))
+
+
+@pytest.mark.parametrize("mp", [8, 18, 28])
+def test_diag_print_leaves_the_hail_sizes_to_this_module(mp, monkeypatch):
+    """``diag_print = 1`` with ``nwp_diagnostics = 0``: prepare marked the state as WRF's hourly-maxima package's.
+
+    That package was off, so HAIL_MAXK1 and HAIL_MAX2D were zero in every frame with Thompson, and with NSSL
+    they kept the largest hail since the start of the run instead of since the last frame.
+    """
+    from gpuwm import numerics, wrf_exact
+    from gpuwm.core import kernels, nwp_diagnostics
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    monkeypatch.setattr(wrf_exact, "ENABLED", False)
+    monkeypatch.setattr(kernels, "get_kernel", lambda module, name: lambda *launch: None)
+    for nwp in (0, 1):
+        cfg = _cfg(mp_physics=mp, moist=True, diag_print=1, nwp_diagnostics=nwp)
+        state = _shim_state(cfg, monkeypatch)
+        nwp_diagnostics.prepare(state, cfg)
+        assert hail._native_owns_psd(state, cfg) == (bool(nwp) and mp != 18)
+        state.existing_scratch("hail_max2d")[...] = 0.03
+        hail.reset_window(state)
+        # The package, when it runs, opens its own window at the next step.
+        assert bool(state.existing_scratch("hail_max2d").any()) == bool(nwp)
+
+
 @requires_gpu
 def test_a_scheme_s_own_moments_give_its_hail_size():
     import cupy as cp
@@ -260,7 +320,8 @@ def test_hrrr_generation_is_reproducible_and_selected_by_version():
     spec=importlib.util.spec_from_file_location('hail_translate_hrrr',root/'tools/hail_wrf461/translate.py')
     mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
     assert mod.generate('wrf_39_noaa')==(root/'gpuwm/core/kernels/hailcast_wrf39.cuh').read_text()
-    assert hail.HAILCAST_KERNELS=={'wrf_39_noaa':'hailcast_columns_wrf39','wrf_461':'hailcast_columns'}
+    assert hail.HAILCAST_KERNELS=={'wrf_39_noaa':'hailcast_columns_wrf39','wrf_461':'hailcast_columns',
+                                   'wrf_481':'hailcast_columns'}
     from gpuwm.config import validate_run_config, ConfigurationRefused
     cfg=_cfg(mp_physics=8, moist=True, dx=3000, dy=3000)
     assert cfg.hailcast_version=='wrf_39_noaa'
@@ -268,8 +329,25 @@ def test_hrrr_generation_is_reproducible_and_selected_by_version():
         validate_run_config(replace(cfg,hailcast_version='wrf_99'))
 
 
+def test_wrf_481_is_the_closed_translation_of_its_own_file():
+    """The unit composed for hailcast_version = "wrf_481" holds the stone model translated from WRF v4.8.1's own
+    module_diag_hailcast.F (pinned by its SHA-256); the kept unit and the HRRR model beside it keep every byte."""
+    from gpuwm.core import wrf_later
+    root=Path(__file__).resolve().parents[1]
+    spec=importlib.util.spec_from_file_location('hail_translate_481',root/'tools/hail_wrf461/translate.py')
+    mod=importlib.util.module_from_spec(spec);sys.modules[spec.name]=mod;spec.loader.exec_module(mod)
+    def model(text, end):
+        return text[text.index('struct HailColumn {'):end]
+    held, later = wrf_later.source('hail'), wrf_later.source('hail_wrf481')
+    want = mod.generate('wrf_481'); want = model(want, len(want))
+    assert want in later and want not in held
+    assert model(mod.generate('wrf_461'), None) in held
+    assert later.replace('(((242.155f-tca(k))),7.f)', '(((242.155f-tca(k))),5.f)') == held
+    assert wrf_later.unit('hail', 'wrf_461') == wrf_later.unit('hail', 'wrf_39_noaa') == 'hail'
+
+
 @requires_gpu
-@pytest.mark.parametrize("version", ["wrf_461", "wrf_39_noaa"])
+@pytest.mark.parametrize("version", ["wrf_461", "wrf_481", "wrf_39_noaa"])
 def test_both_generations_match_their_fortran_on_real_storm_columns(version):
     """fix/hailcast: 94 real updraft columns from ArWen HRRR-configuration
     hail days (2023-03-31, 2023-06-11, 2025-03-14) through each forecast
@@ -287,7 +365,12 @@ def test_both_generations_match_their_fortran_on_real_storm_columns(version):
     hail.launch_hailcast(version, profiles, cp.asarray(fx['ht']), cp.asarray(fx['wdur']),
                          outputs, n, 1, nz, workspace)
     actual = np.stack([o.get() for o in outputs[:5]], 1)
-    want = fx[version]
+    # WRF v4.8.1's stones on the same columns: its own Fortran, built as the others were.
+    fx481 = np.load(Path(__file__).parent / 'data/oracles/hailcast/real_columns_wrf481.npz')
+    want = (fx481 if version == 'wrf_481' else fx)[version]
+    if version == 'wrf_481':
+        moved = np.abs(want - fx['wrf_461']).max(1) > .5
+        assert moved.sum() >= 5 and not np.allclose(actual[moved], fx['wrf_461'][moved], rtol=.005, atol=.1)
     np.testing.assert_allclose(actual, want, rtol=.005, atol=.1)
     assert np.array_equal(actual.max(1) > 0, want.max(1) > 0)
     landed = (want.max(1) > 0).sum()
@@ -425,14 +508,15 @@ def test_members_that_share_a_card_count_their_own_columns():
     import cupy as cp
     from gpuwm.core import hail_fast
     fx = np.load(Path(__file__).parent / 'data/oracles/hailcast/real_columns.npz')
-    prof = fx['profiles']; n0, nz = prof.shape[1], prof.shape[2]; n = 20000
+    prof, wdur, height = fx['profiles'], fx['wdur'], fx['ht']   # read here: threads must not share an open npz
+    n0, nz = prof.shape[1], prof.shape[2]; n = 20000
 
     def member(active, out, gate):
         with cp.cuda.Stream():
             pick = np.arange(n) % n0
             profiles = [cp.asarray(np.ascontiguousarray(prof[v][pick].T.astype(np.float32))) for v in range(11)]
-            dur = np.zeros(n, np.float32); dur[:active] = fx['wdur'][pick][:active]
-            ht, dur = cp.asarray(fx['ht'][pick].astype(np.float32)), cp.asarray(dur)
+            dur = np.zeros(n, np.float32); dur[:active] = wdur[pick][:active]
+            ht, dur = cp.asarray(height[pick].astype(np.float32)), cp.asarray(dur)
             work = cp.zeros(hail.workspace_shape(nz, n), dtype=cp.float32)
             planes = [cp.zeros(n, dtype=cp.float32) for _ in range(9)]
             for _ in range(6):
@@ -452,3 +536,50 @@ def test_members_that_share_a_card_count_their_own_columns():
         assert float(np.nanmax(alone[size][8])) > 0
         for a, b in zip(alone[size], together[size]):
             np.testing.assert_array_equal(a, b)
+
+
+def _stone_model_steps(monkeypatch, step, den, hours, *, strict=False, first_hour=0):
+    """The steps (counted from ``first_hour``) on which a run at ``step/den`` s launches HAILCAST."""
+    import gpuwm.core.kernels as kernels
+    from gpuwm import numerics, wrf_exact
+    from gpuwm.core import clock as clocks
+    from gpuwm.core.state import refresh_model_time
+    if wrf_exact.ENABLED and not strict:
+        pytest.skip("GPUWM_WRF_EXACT=1 counts steps as WRF does")
+    monkeypatch.setattr(numerics, "strict_promised", lambda: strict)
+    launched = []
+    monkeypatch.setattr(kernels, "get_kernel", lambda module, name: lambda *args: launched.append(name))
+    cfg = _cfg(mp_physics=6, moist=True, dt=float(np.float32(step / den)))
+    state = _shim_state(cfg, monkeypatch)
+    spec = clocks.DomainTicks(
+        grid_id=1, parent_id=0, parent_time_step_ratio=1, step_ticks=step, dt_fp32=np.float32(step / den),
+        history_ticks=3600 * den, restart_ticks=None, radt_ticks=None, stepra=None, cudt_ticks=None,
+        stepcu=None, bldt_ticks=None, stepbl=None)
+    clock = clocks.DomainClock(spec=spec, tick_den=den, run_ticks=10**9)
+    clock.ticks = first_hour * 3600 * den
+    due = []
+    for n in range(hours * 3600 * den // step):
+        refresh_model_time(state, clock, kernel_launch=True)
+        launched.clear()
+        hail.update(state, cfg)
+        if any(name.startswith("hailcast_columns") for name in launched):
+            due.append(n)
+        clock.advance()
+    return due
+
+
+@pytest.mark.parametrize("step,den,every", [(5, 1, 12), (20, 3, 9), (18, 1, 3), (40, 3, 5)])
+def test_strict_numerics_counts_the_stone_models_steps_as_wrf_does(monkeypatch, step, den, every):
+    """MOD(itimestep-1, NINT(haildt/dt)): 60 s at 40/3 s is 4.5 steps in REAL, so every fifth."""
+    due = _stone_model_steps(monkeypatch, step, den, 1, strict=True)
+    assert due == list(range(0, 3600 * den // step, every))
+
+
+@pytest.mark.parametrize("first_hour", [0, 3, 12, 240])
+@pytest.mark.parametrize("step,den", [(5, 1), (6, 1), (15, 2), (20, 3), (20, 9), (10, 3), (5, 3), (40, 3), (50, 7)])
+def test_the_stone_model_runs_once_a_haildt_at_any_step(monkeypatch, step, den, first_hour):
+    """A 1 km nest under a 20 s root (20/3 s) ran it 23 times in the first hour and never in the fourth."""
+    due = _stone_model_steps(monkeypatch, step, den, 1, first_hour=first_hour)
+    # The step that reaches a mark, and the domain's first step.
+    marks = [-(-60 * den * k // step) - 1 for k in range(1, 61)]
+    assert due == sorted({*marks, *([0] if first_hour == 0 else [])})

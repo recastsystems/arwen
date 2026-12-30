@@ -229,3 +229,78 @@ def test_missing_composition_names_acquisition_access_and_unpopulated_state(tmp_
         # CC-BY-4.0 (CAMS) and CC0 (NASA) both permit commercial use, so no
         # remedy asks for a research opt-in.
         assert "--licence" not in message
+
+
+def test_a_wrong_import_ends_in_one_sentence_not_a_traceback(tmp_path, monkeypatch, capsys):
+    import subprocess
+
+    present = tmp_path / "asm.nc4"
+    present.write_bytes(b"not a NetCDF file")
+    files = [f"aerosol={present}", f"meteorology={tmp_path / 'absent.nc4'}"]
+    command = ["--source", "merra2", "--cache", str(tmp_path / "cache"), "--files"]
+    assert source.main([*command, *files]) == 1
+    said = capsys.readouterr().err
+    assert "missing or unreadable composition input" in said and "absent.nc4" in said
+    # One group left out.
+    assert source.main([*command, files[0]]) == 1
+    assert "exactly these groups" in capsys.readouterr().err
+    # A name that is no published-file source: the message lists the ones that are.
+    with pytest.raises(SystemExit) as stopped:
+        source.main(["--source", "merra-2", "--files", files[0]])
+    assert stopped.value.code == 2
+    assert "merra2" in capsys.readouterr().err
+    # A file the decoder refuses.
+    other = tmp_path / "aer.nc4"
+    other.write_bytes(b"not a NetCDF file either")
+    monkeypatch.setattr(source, "_decoder", lambda: present)
+
+    def refuse(command, **_kwargs):
+        raise subprocess.CalledProcessError(3, command)
+
+    monkeypatch.setattr(source.subprocess, "run", refuse)
+    assert source.main([*command, f"aerosol={other}", f"meteorology={present}"]) == 1
+    assert "nothing was registered" in capsys.readouterr().err
+
+
+def _while_hashed(monkeypatch, module, act):
+    """``act()`` once, after the first block that a checksum in ``module`` has read."""
+    real = module.hashlib.sha256
+
+    class Hash:
+        def __init__(self, *data):
+            self.hash, self.done = real(*data), False
+
+        def update(self, block):
+            self.hash.update(block)
+            if not self.done:
+                self.done = True
+                act()
+
+        def __getattr__(self, name):
+            return getattr(self.hash, name)
+    monkeypatch.setattr(module.hashlib, "sha256", Hash)
+
+
+def test_a_hard_link_while_a_file_is_hashed_is_no_change(tmp_path, monkeypatch):
+    import hashlib
+    import os
+    raw = tmp_path / "original.nc"
+    raw.write_bytes(b"original content")
+    expected = hashlib.sha256(b"original content").hexdigest()
+    before = raw.stat().st_ctime_ns
+
+    def link():
+        while raw.stat().st_ctime_ns == before:
+            os.link(raw, tmp_path / "backup.nc")
+            (tmp_path / "backup.nc").unlink()
+    _while_hashed(monkeypatch, source, link)
+    assert source._hash(raw) == expected
+    assert raw.stat().st_ctime_ns != before
+
+
+def test_a_write_while_a_file_is_hashed_is_refused(tmp_path, monkeypatch):
+    raw = tmp_path / "original.nc"
+    raw.write_bytes(b"original content")
+    _while_hashed(monkeypatch, source, lambda: raw.write_bytes(b"longer than the original"))
+    with pytest.raises(BoundaryRemapError, match="changed while hashing"):
+        source._hash(raw)

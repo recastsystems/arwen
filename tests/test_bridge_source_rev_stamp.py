@@ -174,7 +174,7 @@ def test_grib2_export_abi_marker_matches_binary_bytes(tmp_path):
     marker = bridges.BRIDGE_ABI_MARKERS["rw_grib2export"]
     assert isinstance(marker, bytes)
     binary = tmp_path / "rw_grib2export"
-    binary.write_bytes(b"\x7fELF\x00" + marker + b"\x00")
+    binary.write_bytes(b"\x7fELF\x00" + marker + b"\x00ISICE")
     matched, reason = bridges.bridge_abi_matches("rw_grib2export", binary)
     assert matched, reason
     binary.write_bytes(b"\x7fELF\x00older contract\x00")

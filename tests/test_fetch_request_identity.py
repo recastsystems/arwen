@@ -362,9 +362,8 @@ def test_latest_hrrr_pinned_to_s3_takes_the_newest_cycle_s3_holds(
 
 def test_latest_gfs_fullfile_pinned_to_s3_takes_the_newest_cycle_s3_holds(
         tmp_path, monkeypatch, python_engine):
-    _with_probe(monkeypatch, "resolve_latest_cycle",
-                _hosts(datetime(2026, 2, 1, 6), datetime(2026, 2, 1, 0)),
-                now=_NOW)
+    for name in ("resolve_latest_cycle", "require_published_cycle"):
+        _with_probe(monkeypatch, name, _hosts(datetime(2026, 2, 1, 6), datetime(2026, 2, 1, 0)), now=_NOW)
     handed = []
 
     def fetch_gfs_fullfile(**kwargs):

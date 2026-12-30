@@ -169,14 +169,17 @@ def test_output_edit_rejects_subsecond_file_aliasing_even_on_a_legal_model_step(
     assert not (source.parent / "candidate.toml").exists()
 
 
-def test_output_edit_preserves_existing_weather_tracker_cadence_admission(tmp_path, monkeypatch):
+def test_an_output_edit_leaves_the_cadence_of_a_weather_tracker(tmp_path, monkeypatch):
+    """A tracker looks at its own times, also between two files, so the files may come more seldom than its looks."""
     original = Path(__file__).resolve().parents[1] / "configs/moving_nest_20110427_follow_2km.toml"
     source = tmp_path / "following.toml"
     monkeypatch.setenv("GPUWM_DEMO_20110427_ROOT", str(tmp_path))
     source.write_bytes(original.read_bytes())
-    with pytest.raises(ValueError, match="whole multiple of history_interval_s"):
-        edit_action(source, {"kind": "set_output", "grid_id": 1, "history_interval_s": 1800.})
-    assert not (source.parent / "candidate.toml").exists()
+    before = tomllib.loads(original.read_text(encoding="utf-8"))
+    _result, candidate = edit_action(source, {"kind": "set_output", "grid_id": 1, "history_interval_s": 1800.})
+    assert candidate["domain"][0]["history_interval_s"] == 1800.
+    assert candidate["domain"][1] == before["domain"][1]
+    assert candidate["experiment"].get("relocation") == before["experiment"].get("relocation")
 
 
 @pytest.mark.parametrize("mode", ["off", "auto", "on"])
@@ -212,18 +215,30 @@ def test_tile_query_exposes_engine_off_default_and_invalid_mode_is_not_published
     assert not (source.parent / "candidate.toml").exists()
 
 
-@pytest.mark.parametrize("mode", ["off", "auto"])
-def test_changing_explicit_tile_pins_keeps_engine_refusal_and_original_settings(tmp_path, mode):
+def test_turning_off_explicit_tile_pins_keeps_engine_refusal_and_original_settings(tmp_path):
     source, raw = configured_case(tmp_path)
     raw["tiles"] = {"mode": "on", "tile_nx": 32, "tile_ny": 32}
     source.write_text(emit_experiment_toml(raw))
     before = source.read_bytes()
     request = request_for(source, 1)
-    request["action"] = {"kind": "set_tiles", "mode": mode}
-    with pytest.raises(ValueError, match="surface that is off must be empty|while mode = 'auto'"):
+    request["action"] = {"kind": "set_tiles", "mode": "off"}
+    with pytest.raises(ValueError, match="surface that is off must be empty"):
         editor.edit_configuration(request)
     assert source.read_bytes() == before
     assert not (source.parent / "candidate.toml").exists()
+
+
+def test_explicit_tile_pins_stay_for_the_automatic_choice(tmp_path):
+    """A tiling written beside ``auto`` is the one used where the domain does not fit whole."""
+    source, raw = configured_case(tmp_path)
+    raw["tiles"] = {"mode": "on", "tile_nx": 32, "tile_ny": 32}
+    source.write_text(emit_experiment_toml(raw))
+    before = source.read_bytes()
+    request = request_for(source, 1)
+    request["action"] = {"kind": "set_tiles", "mode": "auto"}
+    result = editor.edit_configuration(request)
+    assert tomllib.loads(Path(result["config_path"]).read_text())["tiles"] == {"mode": "auto", "tile_nx": 32, "tile_ny": 32}
+    assert source.read_bytes() == before
 
 
 def test_move_nested_grid_clamps_to_parent_and_keeps_descendants(tmp_path):

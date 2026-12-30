@@ -55,6 +55,7 @@ from gpuwm.core.thompson_contract import (
 )
 from gpuwm.table_assets import (
     TableAssetError, classify_assets, classify_for_staging, fetch_asset_from_url, hold_tables, install_table,
+    scheme_command,
 )
 
 HAIL_TABLE_SOURCE_ROOT_ENV = "GPUWM_THOMPSON_HAIL_TABLE_SOURCE_ROOT"
@@ -276,7 +277,8 @@ def prepare_reference_runtime(work: Path) -> Path:
     sources = work / "sources"
     sources.mkdir(exist_ok=True)
     for asset, base_url in REFERENCE_RUNTIME_ASSETS:
-        fetch_asset_from_url(sources, asset, base_url + asset.filename)
+        fetch_asset_from_url(sources, asset, base_url + asset.filename,
+                             offline_command=scheme_command(HAIL_TABLE_FAMILY))
     script = work / "prepare-reference-runtime.sh"
     script.write_text(REFERENCE_RUNTIME_SCRIPT, encoding="utf-8", newline="\n")
     done = subprocess.run(_command(script, work, 1), capture_output=True,
@@ -305,8 +307,8 @@ def build_hail_table(work: Path, classic_root: Path, *, log_path: Path,
     sources = work / "sources"
     sources.mkdir()
     for asset in PUBLIC_SOURCES:
-        fetch_asset_from_url(sources, asset,
-                             SOURCE_BASE + "/" + asset.filename)
+        fetch_asset_from_url(sources, asset, SOURCE_BASE + "/" + asset.filename,
+                             offline_command=scheme_command(HAIL_TABLE_FAMILY))
     harness = _harness_dir()
     for name, expected in _harness_pins().items():
         original = harness / name

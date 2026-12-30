@@ -212,6 +212,11 @@ def test_card_id_and_flag_refusals(capsys):
     validate_device_count(options, 2)
     with pytest.raises(DevicesRefused, match=r"ids = \[0, 1\].*visible card count = 1"):
         validate_device_count(options, 1)
+    # A run stopped on two cards and resumed on a machine with one: the refusal says what goes on.
+    with pytest.raises(DevicesRefused, match=r"\. --devices 1 runs it on what is here$"):
+        validate_device_count(options, 1)
+    with pytest.raises(DevicesRefused, match=r"nonexistent card$"):     # beside named cards the flag is refused
+        validate_device_count(DeviceOptions(count=2, ids=(0, 1)), 1)
     assert override_device_count(options, 1) == DEVICES_OFF
     assert "replaces [devices] count = 2" in capsys.readouterr().out
     for options in (DeviceOptions(count=2, grid="1x2"), DeviceOptions(count=2, ids=(0, 0))):
@@ -605,7 +610,9 @@ def test_default_authority_and_fingerprint_base_golden(name, authority, fingerpr
                             gf_closed_column=False, tiedtke_closed_budget=False,
                             kf_closed_heat=False, sas_closed_budget=False,
                             nscv_closed_budget=False, shallow_dry_mass_coupling=False,
-                            uwshcu_surface_rain=False))
+                            uwshcu_surface_rain=False,
+                            # 3.1.4: WRF 4.8.1's pull of the column mass in the edge rows.
+                            mu_relax_version="wrf_480"))
         for domain in exp.domains))
     historical = replace(old_sun, domains=tuple(replace(
         domain, run=replace(domain.run, terrain_clock="measured"))
@@ -631,6 +638,37 @@ def test_host_staging_and_prepared_store_products(exp, rank_api):
     assert actual["host_store_bytes"] == arrays["state/thp"].nbytes + geography["setup/msfu"].nbytes
     repeated = estimate_devices(replace(split, devices=DeviceOptions(count=2, ids=(0, 0), transport="host")))
     assert repeated["host_staging_bytes"] == 0
+
+
+def test_a_total_of_the_domain_is_no_part_of_a_seam(exp, rank_api):
+    """The sums of the TKE budget have a row and a level axis; the price took them for a field and stopped the run."""
+    from gpuwm.core.devices_memory import estimate_devices
+    cfg = exp.root.run
+    split = replace(exp, devices=DeviceOptions(count=2, ids=(0, 1)))
+    fields = {"state/thp": np.zeros((cfg.nz, cfg.ny, cfg.nx), np.float32)}
+    plain = estimate_devices(split, inventory=fields)
+    price = estimate_devices(split, inventory={**fields, "scratch/tke_budget_sums": np.zeros((4, 11, cfg.nz), np.int64)})
+    for key in ("seam_bytes", "frame_snapshot_bytes"):
+        assert [row[key] for row in price["cards"]] == [row[key] for row in plain["cards"]]
+
+
+def test_a_fires_finer_planes_are_priced_on_the_cards_and_not_on_the_seam(exp, rank_api):
+    """Red before: the price read a plane of the fire grid as a field of the atmosphere, and every divided fire stopped."""
+    from gpuwm.core import streaming
+    from gpuwm.core.devices_memory import estimate_devices
+    cfg = exp.root.run
+    options = DeviceOptions(count=2, ids=(0, 1))
+    split = replace(exp, devices=options)
+    fields = {"state/thp": np.zeros((cfg.nz, cfg.ny, cfg.nx), np.float32)}
+    fire = {"fire/grid.lfn": np.zeros((cfg.ny * 3 + 2, cfg.nx * 4 + 2), np.float32),
+            "fire/uah": np.zeros((cfg.ny, cfg.nx + 1), np.float32)}
+    points = {"state/traj_coordinates": np.zeros((5, 25), np.float32)}      # of the domain, on no grid at all
+    plain, price = (estimate_devices(split, inventory=held) for held in (fields, {**fields, **fire, **points}))
+    assert [row["seam_bytes"] for row in price["cards"]] == [row["seam_bytes"] for row in plain["cards"]]
+    specs = streaming.ranked_specs(cfg, options, halo=price["halo"])
+    more = [4 * ((s.cny * 3 + 2) * (s.cnx * 4 + 2) + s.cny * (s.cnx + 1)) for s in specs]
+    assert [now["frame_snapshot_bytes"] - then["frame_snapshot_bytes"]
+            for now, then in zip(price["rank_shapes"], plain["rank_shapes"])] == more
 
 
 def test_frame_snapshots_price_halos_and_repeated_cards(exp, rank_api):
@@ -936,9 +974,25 @@ def test_a_moving_split_nest_is_priced_with_the_arena_it_is_rebuilt_in(rank_api)
     arena = rows[1][2]["move_arena_bytes"]
     assert arena > 0 and "move_arena_bytes" not in rows[1][1] and "move_arena_bytes" not in rows[0][2]
     grown = [{card["card"]: moved[name] - card[name] for card, moved in zip(still["cards"], moves["cards"])}
-             for name in ("total_bytes", "minimum_bytes", "template_bytes")]
-    assert grown == [{0: arena, 1: 0}] * 3
+             for name in ("total_bytes", "template_bytes", "minimum_bytes")]
+    least = moves["cards"][0]["moves"][2]
+    # A card short of the whole price still runs: the move then builds thinner slabs, and the least counts the thinnest.
+    assert grown == [{0: arena, 1: 0}] * 2 + [{0: least, 1: 0}] and 0 < least <= arena
     assert moves["host_store_bytes"] > still["host_store_bytes"]
+
+
+def test_a_card_without_room_for_the_thinnest_slab_of_a_move_is_refused_before_the_start(rank_api):
+    from gpuwm.core.devices_memory import devices_gate, estimate_devices_tree
+    from gpuwm.experiment import RelocationConfig, ScheduledRelocationMove
+    split = replace(_tree(), devices=DeviceOptions(count=2, ids=(0, 1)))
+    moving = replace(split, relocation=RelocationConfig(
+        enabled=True, grid_id=2, moves=(ScheduledRelocationMove(3600.0, di_parent_cells=1),)))
+    least = [int(row["minimum_bytes"]) for row in estimate_devices_tree(moving, forcing_intervals=1)["cards"]]
+    gates = [devices_gate(estimate_devices_tree(moving, forcing_intervals=1), budgets={0: least[0] - short, 1: least[1]})
+             for short in (0, 1)]
+    assert [gate["refuse"] for gate in gates] == [False, True]
+    refused = next(line for line in gates[1]["verdict"].splitlines() if "REFUSED" in line)
+    assert refused.startswith("card 0") and "is for the moves of d02, built in the thinnest slabs" in refused
 
 
 def test_tree_runner_reads_the_split_beside_the_bound_config():
@@ -979,6 +1033,32 @@ def test_ranked_time_spawn_requires_explicit_grid_and_resident_parent():
     both = replace(explicit, domains=(1, 2))
     with pytest.raises(DevicesRefused, match="d02.*resident parent d01"):
         validate_tree_devices(replace(tree, devices=both))
+
+
+def test_a_tree_with_storm_nests_is_told_which_split_it_can_run():
+    """``--devices 2`` with storm nests said "name the nest in domains", and refused it once it was named."""
+    from gpuwm.core.nest_spawn import SpawnConfig
+    from gpuwm.runplan import PlanError, streaming_decision
+
+    tree = _tree()
+    root, nest = tree.domains
+    storm = replace(nest, spawn=SpawnConfig(trigger="uh", threshold=50.0, earliest_s=0.0, latest_s=3600.0),
+                    run=replace(nest.run, mp_physics=root.run.mp_physics))
+    alone = replace(tree, domains=(root, storm), feedback=0)
+    for table in (DeviceOptions(count=2), DeviceOptions(count=2, domains=(2,)),
+                  DeviceOptions(count=2, domains=(1, 2))):
+        with pytest.raises(PlanError, match="d02 .*one card") as refusal:
+            streaming_decision(replace(alone, devices=table), chain="prepared:go")
+        assert "explicit selection" not in str(refusal.value)
+    with pytest.raises(PlanError, match="leave the parent whole") as refusal:
+        streaming_decision(replace(alone, devices=DeviceOptions(count=2, domains=(1,))), chain="prepared:go")
+    assert "split the nest too" not in str(refusal.value)
+    beside = replace(tree, domains=(root, nest, replace(
+        storm, grid_id=3, run=replace(storm.run, grid_id=3))), feedback=0)
+    with pytest.raises(PlanError, match=r"domains = \[2\]"):
+        streaming_decision(replace(beside, devices=DeviceOptions(count=2)), chain="prepared:go")
+    named = replace(beside, devices=DeviceOptions(count=2, domains=(2,)))
+    assert streaming_decision(named, chain="prepared:go") is None
 
 
 def test_check_devices_flag_prices_every_card(rank_api, tmp_path, monkeypatch, capsys):
@@ -1039,40 +1119,90 @@ def _sized(exp, sizes, **table):
     return replace(exp, domains=tuple(grids), devices=DeviceOptions(**table))
 
 
-@pytest.mark.parametrize("sizes, count, cards", [
-    (((252, 202), (378, 300)), 2, 1), (((500, 450), (900, 840)), 2, 2),
-    (((120, 120),), 4, 1), (((300, 300),), 2, 2), (((300, 300),), 4, 2), (((1000, 900),), 4, 4)])
-def test_a_run_given_only_a_count_takes_the_fastest_number_of_cards(sizes, count, cards):
+@pytest.mark.parametrize("sizes, count", [
+    (((252, 202), (378, 300)), 2), (((500, 450), (900, 840)), 2), (((120, 120),), 4), (((1000, 900),), 4)])
+def test_a_run_given_only_a_count_takes_that_count_and_names_the_faster_one(sizes, count):
     """The host's share of a split step does not shrink with the grid, so a small run is slower on many cards."""
     from gpuwm.core.devices import choose_cards, step_estimates
     tree = _tree()
     exp = _sized(tree if len(sizes) == 2 else replace(tree, domains=tree.domains[:1]), sizes, count=count)
     times = step_estimates(exp)
-    assert sorted(times) == list(range(1, count + 1)) and min(times, key=times.get) == cards
-    lines, asked = [], []
-    chosen = choose_cards(exp, fits=lambda fewer: asked.append(fewer.devices.count) or True, log=lines.append)
-    assert chosen.devices.count == cards and chosen.devices.enabled == (cards > 1) and len(lines) == 1
-    assert all(f"{ms:.0f}" in lines[0] for ms in times.values())
-    if cards == count:
-        assert chosen is exp and not asked and "the fastest at its size" in lines[0]
-    else:
-        assert asked == [cards] and f"ids = {list(range(count))}" in lines[0]
+    best = min(times, key=times.get)
+    assert sorted(times) == list(range(1, count + 1))
+    lines = []
+    assert choose_cards(exp, fits=lambda run: True, log=lines.append) is exp and len(lines) == 1
+    assert f"{times[count]:.0f} ms" in lines[0] and ("would be faster" in lines[0]) == (best < count)
 
 
 def test_cards_too_small_for_the_run_are_passed_over_and_named_cards_are_used():
     from gpuwm.core.devices import choose_cards
     one = replace(_tree(), domains=_tree().domains[:1])
     lines, bare = [], _sized(one, ((300, 300),), count=4)
-    chosen = choose_cards(bare, fits=lambda fewer: fewer.devices.count > 2, log=lines.append)
-    assert chosen.devices.count == 3 and "does not fit on 2)" in lines[-1]
-    assert choose_cards(bare, fits=lambda fewer: False, log=lines.append) is bare
-    assert "takes all 4 cards" in lines[-1] and "does not fit on 1 or 2 or 3" in lines[-1]
+    chosen = choose_cards(bare, fits=lambda run: run.devices.count == 3, log=lines.append)
+    assert chosen.devices.count == 3 and "3 cards and not on all 4 cards" in lines[-1]
+    assert choose_cards(bare, fits=lambda run: False, log=lines.append) is bare
+    assert "do not fit on all 4 cards, nor on fewer" in lines[-1]
     for table in ({"ids": (0, 1, 2, 3)}, {"grid": (1, 4)}):
-        named = _sized(one, ((300, 300),), count=4, **table)
-        assert choose_cards(named, fits=lambda fewer: True, log=lines.append) is named
-        assert "2 cards would be faster" in lines[-1] and "as [devices] names them" in lines[-1]
+        named = _sized(one, ((120, 120),), count=4, **table)
+        assert choose_cards(named, fits=lambda run: False, log=lines.append) is named
+        assert "as [devices] names them" in lines[-1] and "would be faster" in lines[-1]
     shared = _sized(one, ((300, 300),), count=2, ids=(0, 0))
-    assert choose_cards(shared, fits=lambda fewer: True, log=lines.append) is shared and len(lines) == 4
+    assert choose_cards(shared, fits=lambda run: True, log=lines.append) is shared and len(lines) == 4
+
+
+@pytest.mark.parametrize("door", ["go", "check"])
+@pytest.mark.parametrize("free, table, refuse", [
+    ((24, 1), "", False), ((1, 1), "", True), ((24, 1), "ids = [0, 1]\n", True)])
+def test_the_gates_admit_a_count_the_forecast_puts_on_one_card(
+        rank_api, tmp_path, monkeypatch, capsys, door, free, table, refuse):
+    """``--devices 2`` with a second card too small was refused, on a run that goes whole on the first card."""
+    from gpuwm import cli, doctor, go_cli
+    from gpuwm.core import devices, preflight as pf
+    GIB = 2**30
+    monkeypatch.setattr(pf, "host_available_bytes", lambda: 512 * GIB)
+    monkeypatch.setattr(doctor, "_cuda_headers_check", lambda **_kw: SimpleNamespace(
+        status="verified", detail="CUDA compilation is available", action=None))
+    monkeypatch.setattr(devices, "probe_devices", lambda: {"visible_count": 2, "cards": {
+        card: {"free_bytes": size * GIB, "total_bytes": size * GIB, "profile": None}
+        for card, size in enumerate(free)}})
+    path = tmp_path / "small.toml"
+    path.write_text((ROOT / "configs" / "gfs_12km_quickstart.toml").read_text(encoding="utf-8")
+                    + "\n[devices]\ncount = 2\n" + table, encoding="utf-8")
+    if door == "go":
+        gate = go_cli.memory_gate({"config": path, "source": "gfs", "cadence": None})
+        said = gate["verdict"]
+        assert gate["refuse"] is refuse, said
+    else:
+        code = pf.check_main(cli.build_parser().parse_args(["check", str(path)]))
+        said = capsys.readouterr().out
+        assert (code == 4) is refuse, said
+    assert "card 1: REFUSED" in said
+    assert ("fewer cards: ADMITTED" in said and "goes on one card" in said) is not refuse
+
+
+@pytest.mark.parametrize("door", ["go", "check"])
+def test_named_cards_without_card_0_are_refused_at_a_declared_memory(rank_api, tmp_path, monkeypatch, capsys, door):
+    """``ids = [1, 2]`` with ``--vram-gib`` or ``--free-gib`` ended in ``KeyError: 0`` instead of the refusal."""
+    from gpuwm import cli, doctor, go_cli
+    from gpuwm.core import devices, preflight as pf
+    GIB = 2**30
+    monkeypatch.setattr(pf, "host_available_bytes", lambda: 512 * GIB)
+    monkeypatch.setattr(doctor, "_cuda_headers_check", lambda **_kw: SimpleNamespace(
+        status="verified", detail="CUDA compilation is available", action=None))
+    monkeypatch.setattr(devices, "probe_devices", lambda: {"visible_count": 3, "cards": {
+        card: {"free_bytes": 24 * GIB, "total_bytes": 24 * GIB, "profile": None} for card in range(3)}})
+    path = tmp_path / "small.toml"
+    path.write_text((ROOT / "configs" / "gfs_12km_quickstart.toml").read_text(encoding="utf-8")
+                    + "\n[devices]\ncount = 2\nids = [1, 2]\n", encoding="utf-8")
+    if door == "go":
+        gate = go_cli.memory_gate({"config": path, "source": "gfs", "cadence": None}, vram_gib=1.0)
+        said = gate["verdict"]
+        assert gate["refuse"], said
+    else:
+        code = pf.check_main(cli.build_parser().parse_args(["check", str(path), "--free-gib", "1"]))
+        said = capsys.readouterr().out
+        assert code == 4, said
+    assert "card 1: REFUSED" in said and "fewer cards" not in said
 
 
 def test_a_split_tree_is_priced_per_card_by_one_function(rank_api):
@@ -1388,30 +1518,42 @@ def test_split_accepts_noah_mosaic(exp, rank_api, door):
         streaming.ranked_decision(cfg, requested.devices)
 
 
-@pytest.mark.parametrize("selector,reason", [("cloud_shadow_3d", "sun")])
-@pytest.mark.parametrize("door", ["source", "tree", "price", "ranked"])
-def test_split_refuses_physics_without_its_domain_setup(exp, rank_api, selector, reason, door):
-    """Every split door must refuse before building a partial physics state."""
+@pytest.mark.parametrize("door", ["source", "tree", "ranked"])
+def test_split_accepts_the_cloud_shadow_ray(exp, rank_api, door):
+    """cloud_shadow_3d splits: the ranks put the whole domain's cloud together
+    at each radiation call (tilestream.cloud_shadow_gather), so no split door
+    refuses it."""
     from gpuwm.core import streaming
-    from gpuwm.core.devices import validate_device_road, validate_tree_devices
-    from gpuwm.core.devices_memory import estimate_devices
+    from gpuwm.core.devices import validate_tree_devices
 
-    cfg = replace(exp.root.run, **{selector: 1})
+    cfg = replace(exp.root.run, cloud_shadow_3d=1)
     domain = replace(exp.root, run=cfg)
     options = DeviceOptions(count=2, ids=(0, 0))
-    # Prepared admission may receive an already resolved experiment, so its
-    # entry points must repeat the guard rather than rely on construction.
     requested = SimpleNamespace(domains=(domain,), root=domain, devices=options)
-    with pytest.raises(DevicesRefused, match=selector) as refused:
-        if door == "source":
-            replace(exp, domains=(domain,), devices=options)
-        elif door == "tree":
-            validate_tree_devices(requested)
-        elif door == "price":
-            estimate_devices(requested)
-        else:
-            streaming.ranked_decision(cfg, requested.devices)
-    assert reason.lower() in str(refused.value).lower()
+    if door == "source":
+        replace(exp, domains=(domain,), devices=options)
+    elif door == "tree":
+        validate_tree_devices(requested)
+    else:
+        streaming.ranked_decision(cfg, requested.devices)
+
+
+def test_a_split_prices_the_cloud_shadow_meeting(exp, rank_api):
+    """Each rank holds a radiation call's whole-domain shadow arrays and the
+    host one copy of them; a split that left them out could be admitted onto
+    a card they do not fit."""
+    from gpuwm.core.cloud_shadow3d import domain_gather_bytes
+    from gpuwm.core.devices_memory import estimate_devices
+
+    options = DeviceOptions(count=2, ids=(0, 0))
+    plain = estimate_devices(replace(exp, devices=options))
+    cfg = replace(exp.root.run, cloud_shadow_3d=1)
+    shaded = estimate_devices(replace(exp, domains=(replace(exp.root, run=cfg),),
+                                      devices=options))
+    whole = domain_gather_bytes(cfg.nz, cfg.ny, cfg.nx)
+    assert shaded["cards"][0]["seam_bytes"] - plain["cards"][0]["seam_bytes"] == 2 * whole
+    assert (shaded["host_staging_bytes"] - plain["host_staging_bytes"]
+            == whole - 8 * cfg.ny * cfg.nx)
 
 
 @pytest.mark.parametrize("selector", ["sf_surface_mosaic", "slope_rad"])
@@ -1488,18 +1630,23 @@ def test_a_split_grid_runs_slope_radiation_with_a_halo_that_holds_the_shadow(exp
     assert shadow_reach(replace(shading, sf_surface_physics=0)) == 0
 
 
-@pytest.mark.parametrize("selector", ["cloud_shadow_3d"])
-def test_ranked_constructor_refuses_unbuilt_physics_before_cuda_import(exp, monkeypatch, selector):
+@pytest.mark.parametrize("step_mode,hosts", [("sequential", None), ("threads", ("a", "b"))])
+def test_ranked_constructor_refuses_a_shadow_split_whose_ranks_cannot_meet(
+        exp, monkeypatch, step_mode, hosts):
+    """cloud_shadow_3d's ranks meet at a host barrier at each radiation call:
+    ranks stepped one after another, or on several machines, never meet, so
+    the constructor refuses them before importing CUDA or allocating."""
     import sys
     from tilestream.ranks import RankedRun
 
-    # A CUDA import would fail. The named physics refusal must happen first,
-    # without looking at dummy store or geography inputs or allocating.
     monkeypatch.setitem(sys.modules, "cupy", None)
-    cfg = replace(exp.root.run, **{selector: 1})
-    with pytest.raises(DevicesRefused, match=selector):
-        RankedRun(None, cfg, options=DeviceOptions(count=2, ids=(0, 0)),
-                  scalars=None, geography=None, template=None)
+    cfg = replace(exp.root.run, cloud_shadow_3d=1)
+    options = DeviceOptions(count=2, ids=(0, 0))
+    if hosts:
+        options = SimpleNamespace(device_ids=options.device_ids, hosts=hosts)
+    with pytest.raises(DevicesRefused, match="cloud_shadow_3d"):
+        RankedRun(None, cfg, options=options, scalars=None, geography=None,
+                  template=None, step_mode=step_mode)
 
 
 def test_a_split_tree_that_does_not_fit_is_refused_by_name(rank_api, monkeypatch, capsys):
@@ -1550,5 +1697,20 @@ def test_a_nest_starts_where_the_case_says_as_its_parent_does():
     assert backends(SimpleNamespace(preprocess_backend=None), split=False) == {}
     assert backends(SimpleNamespace(preprocess_backend="cpu"), split=False) == {"preprocess_backend": "cpu"}
     assert backends(SimpleNamespace(preprocess_backend=None), split=True) == {
-        "state_backend": "cpu", "preprocess_backend": "cpu"}
+        "state_backend": "store", "thermal_on_card": True, "preprocess_backend": "cpu"}
     assert backends(SimpleNamespace(preprocess_backend="cuda"), split=True)["preprocess_backend"] == "cuda"
+
+
+def test_a_split_carries_station_time_series(exp, tmp_path):
+    """The split was refused, or a run given only a card count went on one card for them: the stations were sampled on
+    one card.  Each card samples its own now, on several machines too (tests/test_tslist_cards.py)."""
+    from gpuwm.core.devices import describe_split, refuse_split_readers
+    stations = tmp_path / "tslist"
+    stations.write_text("station\n")
+    run = replace(exp.root.run, tslist=str(stations), max_ts_locs=5)
+    exp = replace(exp, domains=(replace(exp.root, run=run),),
+                  devices=DeviceOptions(count=2, ids=(0, 1)))
+    describe_split(exp)
+    refuse_split_readers(exp, chosen=True)
+    machines = replace(exp, devices=DeviceOptions(count=2, hosts="a:0,b:0"))
+    refuse_split_readers(machines, chosen=True)

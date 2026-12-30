@@ -1077,6 +1077,34 @@ def _configured_machine(exp):
         pinned_fraction=1.0, host_source="explicit")
 
 
+#: Wall seconds of one forecast hour of a domain held whole: the card, and the domains timed on it as (columns,
+#: seconds), smallest first. The key is what sets the work of a column: microphysics, cumulus, spacing in metres and
+#: mass levels, beside MYNN, RUC and legacy RRTMG. Timed on one storm day from the first step to the last, radiation,
+#: history frames and a checkpoint counted; the start of the run (reading, first compile) is not in it. Empty: nothing
+#: was timed on this version, and then no time is said.
+MEASURED_FORECAST_HOUR: dict = {}
+
+
+def measured_forecast_hour(exp) -> tuple[float, str] | None:
+    """Seconds of one forecast hour and the card that was measured, or None where nothing was measured.
+
+    Never for another suite, spacing or level count, nor for a domain smaller or larger than those that were timed.
+    """
+    if len(exp.domains) != 1:
+        return None
+    run = exp.domains[0].run
+    row = MEASURED_FORECAST_HOUR.get((int(run.mp_physics), int(run.cu_physics), float(run.dx), int(run.nz)))
+    if (row is None or (run.bl_pbl_physics, run.sf_surface_physics) != (5, 3)
+            or getattr(run, "ra_rrtmg_variant", "") != "rrtmg_legacy" or not run.use_adaptive_time_step):
+        return None
+    card, timed = row
+    columns = int(run.nx) * int(run.ny)
+    for (low, first), (high, last) in zip(timed, timed[1:]):
+        if low <= columns <= high:
+            return first + (last - first) * (columns - low) / (high - low), card
+    return None
+
+
 def pace_advisory(exp, *, streamed=UNPRICED, machine=None) -> str | None:
     """The pace sentence for ``gpuwm check``'s text surface.
 
@@ -1102,7 +1130,7 @@ __all__ = [
     "PaceEstimate", "REFERENCE_NZ", "STEP_RATES", "STREAMED_REFERENCE_REDUNDANCY",
     "STREAMED_REFERENCE_TILES",
     "StepRate", "TILE_SECONDS_HIGH", "TILE_SECONDS_LOW", "estimate_pace",
-    "format_span", "measured_pinned_bytes_per_second", "pace_advisory",
+    "format_span", "measured_forecast_hour", "measured_pinned_bytes_per_second", "pace_advisory",
     "resident_column_limit", "resident_step_seconds",
     "slowest_recorded_rate", "step_rate", "streamed_tiling",
     "streamed_transfer_bytes_per_step", "tile_overhead_seconds",

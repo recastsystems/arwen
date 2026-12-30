@@ -14,6 +14,7 @@ from gpuwm import geog_area, geog_assets
 from gpuwm.doctor import _short_geog_datasets
 from gpuwm.geog_assets import (GEOG_CONSUMER_WRF, parse_children, parse_datasets, part_sizes,
                                validate_dataset_dir)
+from test_go_dry_run_geography import REAL_GEOGRAPHY_REFUSAL   # read before tests/conftest.py's pin replaces it
 
 WRF = ("texture_top", "texture_bot")
 
@@ -76,3 +77,26 @@ def test_fetch_geog_wrf_stages_the_two_folders_with_a_receipt(tmp_path, monkeypa
     assert not fetched
     # gpuwm doctor does not call the two folders a short soil tree.
     assert not [line for line in _short_geog_datasets(root) if line.startswith("soilgrids")]
+
+
+def test_an_era5_run_starts_on_what_the_wrf_set_stages(tmp_path, monkeypatch):
+    """`gpuwm fetch-geog --datasets wrf`, then `gpuwm go` on an ERA5 configuration, was refused for five soil
+    folders no forecast reads, and the command it named downloaded the whole soil archive for them."""
+    from gpuwm import cli
+    config, root = tmp_path / "era5.toml", tmp_path / "geog"
+    assert cli.main(["domain", "--point=37.5,-90", "--point-extent-km", "720", "--root-dx", "12", "--card", "32gb",
+                     "--source", "era5", "--cycle", "2024-05-21T00", "--hours", "3", "--out", str(config)]) == 0
+    assert "[case_data]" in config.read_text()
+    parts = parse_children("wrf")
+    for dataset in (*parse_datasets("wrf"), "lake_depth", "orogwd3_10m"):    # the suite's lakes and terrain drag
+        for child in parts.get(dataset) or geog_assets.archive_for(dataset).index_subdirs or ("",):
+            (root / dataset / child).mkdir(parents=True, exist_ok=True)
+            (root / dataset / child / "index").write_text("type=continuous\n")
+    assert REAL_GEOGRAPHY_REFUSAL(root, config=config) is None
+    (root / "soilgrids" / "texture_bot" / "index").unlink()
+    told = REAL_GEOGRAPHY_REFUSAL(root, config=config)
+    assert "soilgrids/texture_bot/index" in told and "soilcomp" not in told
+    asked = {}
+    monkeypatch.setattr(geog_assets, "fetch_geog", lambda **options: asked.update(options))
+    assert cli.main(["fetch-geog", "--config", str(config), "--root", str(root)]) == 0
+    assert "soilgrids" in asked["datasets"] and asked["children"] == {"soilgrids": WRF}

@@ -61,15 +61,26 @@ def with_default_phase(run, chosen: bool):
 
 
 def call_on_the_first_step(driver, cfg, written_phase: int) -> bool:
-    """Ask a resumed driver for radiation at once when its last call was of the earlier phase.
+    """Settle whether a resumed driver calls radiation on its first step; ``True`` only after an earlier phase.
 
-    That run's next call was the step after the interval ended, which this
-    one takes on the step that ends the next: without a call here the held
-    radiation would be used for two intervals.  Returns whether it was asked.
+    A nest that was born or has moved is rebuilt before it takes its arrays,
+    and a rebuilt driver asks for radiation on its first step.  Every domain
+    of a checkpoint has made that step: it goes on with the restored heating
+    and fluxes, and its next call is due when the run that wrote them had it.
+    With the request left standing a nest that had moved got its radiation
+    early after every restart, and all its later files differed from those of
+    the run that was never stopped.
+
+    A run whose last call was of the earlier phase made its next call on the
+    step after the interval ended, which this one takes on the step that ends
+    the next: without a call here the held radiation would be used for two
+    intervals.
     """
 
     from gpuwm import correct_mode
 
+    if getattr(driver, "force_radiation_next_step", False):
+        driver.force_radiation_next_step = False
     if (correct_mode.STRICT or driver is None or not getattr(driver, "radiation_active", False)
             or int(getattr(cfg, "ra_call_offset", 0) or 0) != LANDS_ON_OUTPUT
             or int(written_phase or 0) == LANDS_ON_OUTPUT):

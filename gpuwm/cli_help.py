@@ -45,7 +45,7 @@ GROUPS = (
     ("Make and run a forecast", (
         "gui", "tui", "assistant", "domain", "domain-fit", "domain-tiles", "research", "case-catalog", "cyclone-setup",
         "preset", "companion-setups", "import-namelist", "go", "ensemble", "run", "resume", "branch", "downscale",
-        "standby", "race", "suite", "multi-run", "stream", "cycle")),
+        "nests", "standby", "race", "suite", "multi-run", "stream", "cycle")),
     ("Input data and geography", (
         "sources", "fetch", "fetch-geog", "cds-credentials", "adapt", "prep", "sim")),
     ("Maps and output", (

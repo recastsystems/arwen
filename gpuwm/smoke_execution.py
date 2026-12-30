@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 
-from gpuwm.smoke_receipts import message, receipt, config_receipt
+from gpuwm.config_authority import read_config_tables
+from gpuwm.smoke_receipts import NOR_IN_TILES, message, receipt, config_receipt
 
 
 #: HRRR-Smoke's whole chem key set (HRRR v4 hrrr_wrf.nl &chem, &dynamics), the
@@ -54,13 +55,16 @@ def smoke_declared(payload: dict) -> bool:
 def _restate(args, config, payload, raw, subdir, *, source):
     """Write the per-run config (and its route companions) under the outdir."""
     from pathlib import Path
-    import tomllib
     from gpuwm.companion_domains import _build, _wps_text
     from gpuwm.hrrr_route_inputs import candidate_companions
     from gpuwm.toml_document import emit_experiment_toml
     if getattr(args, "outdir", None) is None:
         args.outdir = config.parent / f"{config.stem}-go"
-    out = Path(args.outdir) / subdir / config.name
+    folder = Path(args.outdir)
+    if raw.get("nudging") or raw.get("spectral_nudging") or getattr(args, "nudging", None):
+        from gpuwm.spectral_nudging.cli import inputs_folder
+        folder = inputs_folder(args, folder)
+    out = folder / subdir / config.name
     built = _build(raw, out)
     beside = config.with_suffix(".namelist.wps")
     wps = _wps_text(built, beside if beside.is_file() else None,
@@ -74,7 +78,18 @@ def _restate(args, config, payload, raw, subdir, *, source):
     args.config = out
     if getattr(args, "wps_namelist", None) is not None:
         args.wps_namelist = out.with_suffix(".namelist.wps")
-    return out, tomllib.loads(out.read_text(encoding="utf-8"))
+    return out, read_config_tables(out)
+
+
+def _resolved(config, payload, source):
+    """The document with its declared paths absolute, so it can be written in another folder."""
+    from copy import deepcopy
+    from gpuwm.case_data import config_fetch_out
+    from gpuwm.companion_setups import _resolve_declared_paths
+    raw = _resolve_declared_paths(deepcopy(payload), base_dir=config.parent, source=source)
+    if raw.get("fetch"):
+        raw["fetch"]["out"] = str(config_fetch_out(payload, base_dir=config.parent))
+    return raw
 
 
 def at_flag_smoke(args, config, payload):
@@ -84,16 +99,11 @@ def at_flag_smoke(args, config, payload):
     runs after this on the returned config, so a card that cannot hold the
     smoke envelope still drops it visibly.
     """
-    from copy import deepcopy
     if not getattr(args, "smoke", False) or smoke_declared(payload):
         return config, payload
-    from gpuwm.companion_setups import _resolve_declared_paths
-    from gpuwm.case_data import config_fetch_out
     from gpuwm.core.preflight import config_forcing_source
     source = config_forcing_source(config, priced_only=False)
-    raw = _resolve_declared_paths(deepcopy(payload), base_dir=config.parent, source=source)
-    if raw.get("fetch"):
-        raw["fetch"]["out"] = str(config_fetch_out(payload, base_dir=config.parent))
+    raw = _resolved(config, payload, source)
     apply_smoke_settings(raw)
     out, loaded = _restate(args, config, payload, raw, "smoke-on", source=source)
     print(f"go: --smoke: HRRR-Smoke on for this run ({out}); {SMOKE_FLAG_HELP.split('; ', 1)[1]}",
@@ -118,9 +128,7 @@ def capacity_reason(exp, *, probe=None, forcing_intervals=1, source=None):
     from gpuwm.chem_table import chem_names
     if chem_names(exp.root.run.chem_sets) != ("smoke",):
         return None
-    if exp.tiles.mode == "on":
-        return "tiled streaming cannot own post-step smoke process ledgers"
-    if exp.devices.enabled or probe is None:
+    if exp.tiles.mode == "on" or exp.devices.enabled or probe is None:
         return None
     required = _resident_bytes(exp, probe, forcing_intervals=forcing_intervals, source=source)
     free = int(probe["free_bytes"])
@@ -130,12 +138,18 @@ def capacity_reason(exp, *, probe=None, forcing_intervals=1, source=None):
     return None
 
 
+def _runs_in_tiles(exp, config):
+    """Whether `gpuwm go`'s own admission takes this smoke run once the planner may choose tiles."""
+    from dataclasses import replace
+    from gpuwm.go_cli import memory_gate
+    tiled = exp if exp.tiles.mode == "auto" else replace(exp, tiles=replace(exp.tiles, mode="auto"))
+    return not memory_gate({"config": str(config)}, experiment=tiled)["refuse"]
+
+
 def at_launch(args, config, payload):
     """Resolve before fetching; the recipe is never edited by this decision."""
-    from copy import deepcopy
     from pathlib import Path
     from dataclasses import replace
-    import tomllib
     from gpuwm.chem_table import chem_names
     from gpuwm.experiment import load_experiment
     from gpuwm.core.devices import override_device_count
@@ -156,18 +170,26 @@ def at_launch(args, config, payload):
     reason = capacity_reason(exp, probe=probe, source=source)
     if reason is None:
         return config, payload
+    # Smoke runs in tiles. Taking it out because it does not fit whole gave a run without the smoke that was asked
+    # for on a card that holds it in tiles; only a file or a command that says `off` keeps the run whole.
+    said_off = exp.tiles.mode == "off" and (payload.get("tiles") or any("tiles" in d for d in payload.get("domain", [])))
+    if not said_off:
+        if _runs_in_tiles(exp, config):
+            if exp.tiles.mode == "off":
+                raw = _resolved(config, payload, source)
+                raw["tiles"] = {"mode": "auto"}
+                config, payload = _restate(args, config, payload, raw, "smoke-tiles", source=source)
+            print(f"go: {reason}: the run keeps its smoke, in tiles unless its forecast fits whole", flush=True)
+            return config, payload
+        reason += NOR_IN_TILES
     if getattr(args, "smoke_radiation", None) == "on":
         from gpuwm.go_cli import GoRefusal
         raise GoRefusal(
             "smoke-radiation-capacity: the requested live aerosol feedback "
             "cannot run after removing its transported smoke. " + reason +
             ". Use a smaller domain or sufficient resident GPU memory.")
-    from gpuwm.companion_setups import _resolve_declared_paths
     from gpuwm.companion_domains import _build
-    from gpuwm.case_data import config_fetch_out
-    raw = _resolve_declared_paths(deepcopy(payload), base_dir=config.parent, source=source)
-    if raw.get("fetch"):
-        raw["fetch"]["out"] = str(config_fetch_out(payload, base_dir=config.parent))
+    raw = _resolved(config, payload, source)
     shared = raw.setdefault("shared", {})
     # Smoke off is chemistry off: every chem switch the recipe set (the
     # transport/filter controls chem_adv_opt and chem_mix6_off among them)

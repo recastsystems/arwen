@@ -11,6 +11,8 @@ Licence: GFL is NOAA code (US government); WRF's public-domain statement.
 from functools import lru_cache
 from pathlib import Path
 
+from gpuwm.core.device_cache import cuda_cache
+
 SCHEME = "cu_grell_freitas_li"
 WRF_PIN = "06d4240ae989"
 GFL_PIN = "873b414670323ae766ec4fe1f4b6b5ab891358ed"
@@ -43670,7 +43672,7 @@ def _spill_heap():
               'column deeper than its scratch share uses it', file=sys.stderr)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _saved_fct_error(device):
     """fct1d3's SAVE error flag (module_cu_gfl_deep.F90:2641-2705), one per card for the run."""
     import cupy as cp
@@ -43826,7 +43828,7 @@ def release_gfl_stream_scratch(*, device_id, stream):
 _NEXT = {}
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _vertical_words(device, vertical):
     import cupy as cp
     with cp.cuda.Device(device):
@@ -43842,10 +43844,9 @@ CHARACTER_BYTES = 256
 #: more than its share continues in its slab's spill block of SPILL_SHARES shares
 #: per lane, so it stays exact and running.
 from gpuwm.core.gfl_lanes import (SCRATCH_CAP_BYTES, SHARE_BYTES_PER_LEVEL, SHARE_BYTES_FIXED,  # noqa: E402,F401
+                                  SPILL_HEAP_BYTES,
                                   scratch_blocks as _scratch_blocks, share_bytes as _lane_share_bytes)
 SPILL_SHARES = 2
-#: The device heap the spill blocks come from.
-SPILL_HEAP_BYTES = 256 << 20
 _SCRATCH = {}
 
 
@@ -43873,6 +43874,9 @@ def _column_scratch(device, kernel, slabs, capacity):
         resident = cp.cuda.driver.occupancyMaxActiveBlocksPerMultiprocessor(kernel.ptr, LANES, 0)
         sms = cp.cuda.runtime.getDeviceProperties(device)['multiProcessorCount']
         free, _ = cp.cuda.runtime.memGetInfo()
+        pool = cp.get_default_memory_pool()
+        if pool.get_limit():        # A lease or a user's limit leaves less than the card has free (card_room.keep_to_lease).
+            free = min(free, max(0, int(pool.get_limit()) - int(pool.used_bytes())))
         if held is not None:
             free += held[2].nbytes  # the held block is given back before the new one is taken
         _SCRATCH.pop(key, None)

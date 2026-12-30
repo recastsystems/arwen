@@ -417,9 +417,9 @@ def test_refl_stash_has_no_trajectory_or_restart_reader():
             assert ast.unparse(readers[0]) == "state.physics.refl_10cm"
             continue
         if path == gpuwm / "core" / "dycore.py":
-            # Only the two step epilogues may inspect the held reference.
-            # Their branch discards it through the public consume API.
-            assert len(readers) == 2
+            # Only the step epilogues' one helper may inspect the held
+            # reference; it discards it through the public consume API.
+            assert len(readers) == 1
             for reader in readers:
                 guards = [n for n in ast.walk(tree) if isinstance(n, ast.If)
                           and reader in list(ast.walk(n.test))]

@@ -249,6 +249,12 @@ def plan(settings, *, context):
     return result
 
 
+def land_interval(cfg):
+    """Seconds between two calls of the land surface of ``cfg``."""
+    dt, minutes = float(cfg.dt), float(cfg.bldt)
+    return max(math.floor(minutes * 60 / dt + 0.5), 1) * dt if minutes > 0 else dt
+
+
 def forecast_plan(exp):
     """The current forecast scope's plan, or None for an inactive hydro door."""
     from .runtime import beside_pending, current_settings, resolve_settings
@@ -262,11 +268,15 @@ def forecast_plan(exp):
     settings = current_settings()
     if not settings or settings.get("enabled") is not True:
         return None
+    from .runtime import parent_grid
     settings = resolve_settings(settings)
-    cfg = exp.root.run
-    dt, minutes = float(cfg.dt), float(cfg.bldt)
-    interval = max(math.floor(minutes * 60 / dt + 0.5), 1) * dt if minutes > 0 else dt
-    value = plan(settings, context=MemoryContext("coupled", settings["numerics"], interval,
+    grid = parent_grid(settings)
+    # A tree over several cards is priced grid by grid; the rivers belong to one of them.
+    cfg = (exp.root.run if int(getattr(exp.root, "grid_id", grid)) == grid else
+           next((domain.run for domain in exp.domains if int(domain.grid_id) == grid), None))
+    if cfg is None:
+        return None
+    value = plan(settings, context=MemoryContext("coupled", settings["numerics"], land_interval(cfg),
                  (int(cfg.nz), int(cfg.ny), int(cfg.nx)), float(exp.run_seconds)))
     # Collectors live outside stage/checkpoint arrays. No bound is inferred
     # from stage completeness or from a private product-pool capacity.

@@ -18,6 +18,10 @@ ATMOSPHERIC_FIELDS = frozenset({
     "T", "PRES", "SPFH", "U", "V", "GHT", "QC", "QR", "QI", "QS", "QG", "WW", "OMEGA",
     *CANONICAL_NUMBER_FIELDS.values(),
 })
+#: ATMOSPHERIC_FIELDS and the relative humidity a pressure-level GRIB source
+#: carries in place of specific humidity.  Its conversion reads each point's
+#: own temperature, so the two are cut alike (gpuwm.gfs_direct).
+PRESSURE_LEVEL_FIELDS = ATMOSPHERIC_FIELDS | {"RH"}
 #: The canonical names of exactly the fields ATMOSPHERIC_FIELDS lists under
 #: their legacy names: the six thermodynamic and wind fields and the five
 #: hydrometeor masses (gpuwm.mapped_source.HYDROMETEOR_LEGACY_NAMES).  The
@@ -115,6 +119,8 @@ class WindowedAtmosphericField:
 class WindowedAtmosphericSnapshot(Era5Snapshot):
     window: AtmosphericWindow = field(kw_only=True)
     full_factory: Callable[[], Era5Snapshot] = field(kw_only=True, repr=False, compare=False)
+    #: The fields that hold the window alone; every other one is whole.
+    windowed_names: frozenset[str] = field(kw_only=True, default=ATMOSPHERIC_FIELDS)
 
     def __post_init__(self):
         if not isinstance(self.window, AtmosphericWindow) or not callable(self.full_factory):
@@ -123,15 +129,15 @@ class WindowedAtmosphericSnapshot(Era5Snapshot):
             raise ValueError("windowed snapshot must retain the original full source axes")
         super().__post_init__()
         if any(values.ndim != 3 for name, values in self.fields.items()
-               if name in ATMOSPHERIC_FIELDS):
+               if name in self.windowed_names):
             raise ValueError("windowed atmospheric fields must retain a vertical dimension")
 
     def _field_horizontal_shape(self, name, horizontal):
-        return self.window.shape if name in ATMOSPHERIC_FIELDS else horizontal
+        return self.window.shape if name in self.windowed_names else horizontal
 
     def operand(self, name, values):
         return (WindowedAtmosphericField(values, self.window)
-                if name in ATMOSPHERIC_FIELDS else values)
+                if name in self.windowed_names else values)
 
     def full_snapshot(self):
         """Reload original atmospheric fields, preserving any surface overlays."""
@@ -142,7 +148,7 @@ class WindowedAtmosphericSnapshot(Era5Snapshot):
                        for name in ("latitude", "longitude", "levels_hpa"))):
             raise ValueError("full atmospheric provider changed its source geometry, clock, or ladder")
         return full.with_fields({name: values for name, values in self.fields.items()
-                                 if name not in ATMOSPHERIC_FIELDS})
+                                 if name not in self.windowed_names})
 
     def save_npz(self, path):
         # The old archive codec has no window descriptor. Its unchanged full

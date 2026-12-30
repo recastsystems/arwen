@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 from .config import SpectralNumericsConfig, from_mapping
 from .runtime import apply_spectral_step
+from gpuwm.config_authority import read_config_tables
 
 
 @dataclass
@@ -29,8 +29,7 @@ class SpectralLargeStepHook:
     @classmethod
     def from_toml(cls, path: str | Path, *, dx_m: float, dy_m: float,
                   dt_s: float, domain: str) -> "SpectralLargeStepHook":
-        with Path(path).open("rb") as stream:
-            document = tomllib.load(stream)
+        document = read_config_tables(path)
         mapping = document.get("spectral_numerics")
         return cls(from_mapping(mapping), float(dx_m), float(dy_m),
                    float(dt_s), str(domain))

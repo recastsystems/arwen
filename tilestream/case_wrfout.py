@@ -233,6 +233,7 @@ class CaseFrameWriter:
     def capture(cls, state, cfg, grid, static, *, landuse_attrs, start_time,
                 title: str = "ArWen") -> "CaseFrameWriter":
         from gpuwm.io.wrfout import wrf_global_attrs
+        from gpuwm.ingest.ice_snow import with_start_ice
         from gpuwm.runtime import _metadata_frame
 
         nz, ny, nx = int(cfg.nz), int(cfg.ny), int(cfg.nx)
@@ -259,7 +260,8 @@ class CaseFrameWriter:
                                 dtype=np.float32),
         }
         metadata = {k: np.ascontiguousarray(np.asarray(v, dtype=np.float32))
-                    for k, v in _metadata_frame(grid, static).items()}
+                    for k, v in with_start_ice(_metadata_frame(grid, static), state,
+                                               identity=landuse_attrs).items()}
         # LU_INDEX is WRF's land-use category and is declared REAL in the
         # Registry, so it is written as one -- but it must not be rounded
         # here: geogrid's dominant category is already integral.

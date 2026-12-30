@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from gpuwm.config_authority import read_config_tables
 
 
 SCHEMA = "gpuwm-tuning-preparation.v1"
@@ -88,7 +89,7 @@ def materialize_config(source_config, output, *, cache_root):
     """Write the sole allowed location edit before the native input hashes."""
     from gpuwm.toml_document import emit_experiment_toml
     source_config, output = Path(source_config).resolve(), Path(output).resolve()
-    raw = tomllib.loads(source_config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(source_config)
     if "ensemble" in raw or "physics_params" in raw:
         raise ValueError("prepare a selector group without a forecast-time ensemble or parameter set")
     if not isinstance(raw.get("fetch"), dict) or not raw["fetch"].get("source"):
@@ -165,7 +166,7 @@ def prepare_group(config, *, shared_raw, geog_root, output, cache_root,
             from gpuwm.prepared_domain_tree_forecast import preflight_prepared_tree
 
             config, materialization = materialize_config(config, output / "authority", cache_root=cache_root)
-            raw = tomllib.loads(config.read_text(encoding="utf-8"))
+            raw = read_config_tables(config)
             experiment = load_experiment(config)
             hints = config_fetch_request(raw)
             pinned, _ = pinned_transport(hints)

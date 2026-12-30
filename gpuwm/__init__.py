@@ -86,6 +86,21 @@ def _no_numpy_huge_page_advice() -> None:
 _no_numpy_huge_page_advice()
 
 
+def _ask_no_other_computer() -> None:
+    """``GPUWM_OFFLINE=1`` holds for every connection this process opens (:mod:`gpuwm.offline`)."""
+    import os
+
+    if os.environ.get("GPUWM_OFFLINE", "").strip():
+        try:
+            from gpuwm.offline import install
+        except ImportError:
+            return
+        install()
+
+
+_ask_no_other_computer()
+
+
 def _die_with_launcher() -> None:
     """Arm the parent-pid watchdog a launching gpuwm process asked for.
 
@@ -339,6 +354,22 @@ import os as _os  # noqa: E402
 # public-CI rehearsal, routes B and C, 2026-10-16).
 import importlib.util as _importlib_util  # noqa: E402
 import sys as _sys  # noqa: E402
+
+# The readers of these on/off switches compare the text with "0" or "1", so the words for on and off, and the space
+# "set NAME=1 && gpuwm" leaves behind on Windows, become the number once, here, for all of them and for every child
+# process.  Breakage: GPUWM_WRF_EXACT=true ran fast arithmetic without a word, "1 " was exact for some readers only,
+# and GPUWM_FAST_DEFAULTS=off left half of what it names on.
+for _name in ("GPUWM_WRF_EXACT", "GPUWM_WRF_EXACT_DIAGNOSTICS", "GPUWM_WRF_EXACT_ADVECTION",
+              "GPUWM_WRF_EXACT_DIFFUSION", "GPUWM_WRF_EXACT_BIGSTEP", "GPUWM_FAST_DEFAULTS",
+              "GPUWM_NO_LOCAL_GPU", "GPUWM_DEFER_SWEEP_CHECKS", "GPUWM_SHARE_TILE_WORKSPACE",
+              "GPUWM_RESTART_COMPRESS", "GPUWM_KEEP_DECODED_SOURCE", "GPUWM_FWD_SPEED",
+              "GPUWM_GFS_V17_AD_F32", "GPUWM_GFS_V17_ANALYTICAL_AD", "GPUWM_AD_REGIONAL_SPILL",
+              "GPUWM_AD_REGIONAL_SWEEP", "GPUWM_AD_REGIONAL_SLOTS_ON_HOST", "GPUWM_AD_REGIONAL_RTE_LAYERS_EXACT"):
+    _word = _os.environ.get(_name, "").strip().lower()
+    if _word in ("1", "true", "yes", "on"):
+        _os.environ[_name] = "1"
+    elif _word in ("0", "false", "no", "off"):
+        _os.environ[_name] = "0"
 
 if (any(_name.startswith("GPUWM_WRF_EXACT") for _name in _os.environ)
         and ("cupy" in _sys.modules or _importlib_util.find_spec("cupy") is not None)):

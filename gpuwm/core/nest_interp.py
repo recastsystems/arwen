@@ -778,6 +778,30 @@ def adjust_tempqv(mub, save_mub, c3, c4, p_top, th, pp, qv, *,
     return th, qv
 
 
+#: The most card memory :func:`adjust_tempqv_by_rows` takes for its three fields at once.
+ADJUST_ROWS_BYTES = 256 << 20
+
+
+def adjust_tempqv_by_rows(mub, save_mub, c3, c4, p_top, th, pp, qv, *, use_theta_m=0):
+    """:func:`adjust_tempqv` of fields in host memory by the card's kernel, a few rows at a time, in place.
+
+    The processors' form does not give the kernel's words, so a nest started in host memory was another one than the
+    same nest started on the card. Every column is worked out by itself, so the rows may be cut anywhere.
+    """
+    import cupy as cp
+
+    nz, ny, nx = th.shape
+    rows = max(1, ADJUST_ROWS_BYTES // (3 * nz * nx * th.itemsize))
+    levels = cp.asarray(c3), cp.asarray(c4)
+    for first in range(0, ny, rows):
+        cut = slice(first, min(ny, first + rows))
+        mass = cp.asarray(mub[cut]), cp.asarray(save_mub[cut])
+        heat, pressure, vapour = (cp.asarray(field[:, cut]) for field in (th, pp, qv))
+        adjust_tempqv(*mass, *levels, p_top, heat, pressure, vapour, use_theta_m=use_theta_m)
+        th[:, cut], qv[:, cut] = cp.asnumpy(heat), cp.asnumpy(vapour)
+    return th, qv
+
+
 def feedback_parent_bounds(reg: NestRegistration, *, spec_zone=1
                            ) -> tuple[int, int, int, int]:
     """Return the 0-based inclusive parent rectangle written by feedback.

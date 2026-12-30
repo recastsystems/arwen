@@ -12,7 +12,7 @@ Windows. On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.4'
 gpuwm doctor
 ```
 
@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.4'
 gpuwm doctor
 ```
 
@@ -78,8 +78,7 @@ a forecast run on another machine.
 RW-WPS ships inside the gpuwm package: `pip install gpuwm` installs the
 `rw-wps` command and the preparation library it runs. A developer checkout
 (below) is for reading the code, building the native programs and running the
-tests. RW-WPS is also built as sealed Linux and Windows x86-64 archives, for
-preprocessing on its own: [RW-WPS sealed archives](dev/rw-wps-sealed-archives.md).
+tests.
 
 ## Developer checkout
 
@@ -88,7 +87,7 @@ preprocessing on its own: [RW-WPS sealed archives](dev/rw-wps-sealed-archives.md
 `install.sh` (POSIX) and `install.ps1` (PowerShell) at the repository root
 perform the whole developer install: create `.venv` if absent, on
 free-threaded CPython 3.14t (see "Interpreter" below), install
-the matching data companion with `pip install -e gpuwm-data`, then install
+the checkout's four companions (`gpuwm-data`, `gpuwm-kernels`, `gpuwm-kernels-startup` and `gpuwm-native`), then install
 `-e '.[gpu-cu12,render]'` (or `gpu-cu13`) into it, stage the externalized Thompson tables
 with `gpuwm fetch-tables` (downloads only what is absent -- ~243 MiB
 from a checkout -- SHA-256-verified against the packaged pins before
@@ -165,20 +164,16 @@ Use Python 3.11 or newer and Rust 1.94 or newer (`rustc --version`). The
 terminal and Zarr reader workspaces refuse an older compiler, and a
 distribution's packaged Rust can be older; `rustup update stable` brings a
 rustup install up to date. An editable developer checkout still installs the
-monorepo metadata and its forecast/plot dependencies. The sealed release
-builder instead creates a dedicated `rw-wps` wheel containing the source
-adapters, initialization/export state, required setup kernels, and HRRR
-preprocessing helpers; forecast executors and forecast-only physics data are
-absent.
+monorepo metadata and its forecast/plot dependencies.
 
 POSIX:
 
 ```bash
 git clone https://github.com/recastsystems/arwen gpuwm && cd gpuwm
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -e gpuwm-data
+python -m pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables
 for workspace in tools/grib1_bridge tools/rustwx tools/arwen-tui tools/zarr_bridge tools/rw_wps tools/region_global_dealias tools/nextgen_hydrofabric tools/nextgen_forcing tools/nextgen_verify tools/hydro_world tools/hydro_world_params tools/nextgen_reservoir_prepare tools/hydro_world_init tools/ocean_prepare tools/rw-bathy tools/wind-table tools/nextgen_output tools/rw_icechunk tools/cam_tables tools/waves_data tools/dfi-runtime tools/tslist_bridge tools/aerosol_grid tools/storm_merge tools/tc_vitals tools/tc_frames_io tools/tc-verify; do
@@ -195,7 +190,7 @@ python -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install -e gpuwm-data
+python -m pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native
 python -m pip install -e '.[gpu-cu12,render]'   # or gpu-cu13
 gpuwm fetch-tables
 foreach ($workspace in 'tools\grib1_bridge', 'tools\rustwx', 'tools\arwen-tui', 'tools\zarr_bridge', 'tools\rw_wps', 'tools\region_global_dealias', 'tools\nextgen_hydrofabric', 'tools\nextgen_forcing', 'tools\nextgen_verify', 'tools\hydro_world', 'tools\hydro_world_params', 'tools\nextgen_reservoir_prepare', 'tools\hydro_world_init', 'tools\ocean_prepare', 'tools\rw-bathy', 'tools\wind-table', 'tools\nextgen_output', 'tools\rw_icechunk', 'tools\cam_tables', 'tools\waves_data', 'tools\dfi-runtime', 'tools\tslist_bridge', 'tools\aerosol_grid', 'tools\storm_merge', 'tools\tc_vitals', 'tools\tc_frames_io', 'tools\tc-verify') {
@@ -409,9 +404,14 @@ directory with identical verification, for air-gapped installs.
 `--dest DIR` stages elsewhere; `GPUWM_BRIDGE_ASSET_URL_BASE` points it
 at a mirror.
 
-`gpuwm-native` leaves a few tools out, and gpuwm stages each the first time a
-run needs it (`rw_soundings`, the column and sounding renderer, is one),
-reading only that file from this release's bundle on GitHub. A site that
+`gpuwm-native` holds every program a forecast, its nests, wind farms, ocean,
+waves and maps call, so those need no network for a program. It leaves out
+simulated radar (`rw_simradar`) and the Icechunk writer (`rw_icechunk`), which
+would make the package larger than PyPI takes, and programs that need the
+network or come after a run: observations and scores against them, the
+preparation of a river network, HREF, SREF and HiResW products and probability
+maps. gpuwm stages each the first time it is needed, reading only that file
+from this release's bundle on GitHub. A site that
 cannot reach the release, because it is offline or the release's assets
 are not published yet, copies the bundle zip
 (`gpuwm-bridges-v<version>-<platform>.zip`, an asset of the GitHub release) into a folder and sets `GPUWM_BRIDGE_ASSET_URL_BASE` to that folder.
@@ -553,7 +553,7 @@ observation battery and the demo gallery's basemaps.
 | `gpuwm[gpu-cu12]` | `cupy-cuda12x[ctk]` | running the model on a CUDA 12.x box. The toolkit packages (runtime headers, NVRTC, nvJitLink, cuBLAS, cuFFT, cuRAND, cuSOLVER, cuSPARSE) let a box that has only a driver compile a kernel and load cuBLAS |
 | `gpuwm[gpu-cu13]` | `cupy-cuda13x[ctk]` | running the model on a CUDA-13-only box |
 | `gpuwm[gpu]` | alias of `gpu-cu12` | kept so existing install lines keep working |
-| `gpuwm[render]` | `wrf-rust>=0.2.39` | `gpuwm render`'s matplotlib engine, `gpuwm enprod`, and derived quantities. The default rust engine needs none of it. The floor is 0.2.39 because that is the oldest release with wheels for every supported interpreter (cp310-cp314); no environment marker, nothing skipped |
+| `gpuwm[render]` | `wrf-rust>=0.2.52` | `gpuwm render`'s matplotlib engine, `gpuwm enprod`, and derived quantities. The default rust engine needs none of it. The floor is 0.2.39 because that is the oldest release with wheels for every supported interpreter (cp310-cp314); no environment marker, nothing skipped |
 | `gpuwm[dev]` | `pytest`, `pyyaml`, `setuptools`, `netCDF4` | running the test battery (netCDF4 as an outside witness of our files, setuptools because the wheel-gate tests run `setup.py` with the battery's interpreter) |
 | `gpuwm[publish]` | `huggingface_hub` | maintainers only: publishing the WPS_GEOG mirror snapshot. Needs write credentials nobody else has, so it is deliberately outside `[all]` |
 | `gpuwm[all-cu12]` | `gpu-cu12` + `render` | one line for a CUDA 12.x forecasting box |

@@ -18,6 +18,7 @@ import cupy as cp
 import numpy as np
 
 from gpuwm.core import arwen_plus
+from gpuwm.core.settled import by_card
 
 ACOUSTIC = "ARWEN_PLUS_ACOUSTIC"
 RADIATION = "ARWEN_PLUS_RADIATION"
@@ -53,13 +54,13 @@ def _kernel(unit: str, source, name: str):
 # acoustic.cu
 # ---------------------------------------------------------------------------
 
-def acoustic_source() -> str:
+def acoustic_source(unit: str = "acoustic") -> str:
     """acoustic.cu with ``advance_mu_th_msf`` at two blocks a multiprocessor (its registers spilled at four) and
-    its bare constants and the Rayleigh profile's sine in binary32."""
-    from gpuwm.core.kernels import module_source
+    its bare constants and the Rayleigh profile's sine in binary32.  ``unit``: gpuwm.core.wrf_later.acoustic."""
+    from gpuwm.core.wrf_later import source as unit_source
     source, found = re.subn(
         r"__launch_bounds__\(\s*256\s*,\s*4\s*\)(\s*#endif\s*\n\s*void\s+advance_mu_th_msf\b)",
-        r"__launch_bounds__(256, 2)\1", module_source("acoustic"), count=1)
+        r"__launch_bounds__(256, 2)\1", unit_source(unit), count=1)
     if found != 1:
         raise RuntimeError("ArWen+: the launch bounds of advance_mu_th_msf in kernels/acoustic.cu moved")
     # The two-pass Thomas sweep needs no local column.  Allow five
@@ -73,8 +74,9 @@ def acoustic_source() -> str:
     return re.sub(r"\bsinf\s*\(", "__sinf(", _promote_fp64_literals_to_f32(source))
 
 
-def get_acoustic_kernel(name: str):
-    return _kernel("acoustic", acoustic_source, name)
+@by_card()
+def get_acoustic_kernel(name: str, unit: str = "acoustic"):
+    return _kernel(unit, lambda: acoustic_source(unit), name)
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +193,7 @@ void accum_finish_sumflux_vec4(
 """
 
 
+@by_card()
 def get_sumflux_kernel(name: str):
     return _kernel("sumflux", lambda: _SUMFLUX, name)
 
@@ -265,11 +268,11 @@ def _promote_fp64_literals_to_f32(src: str) -> str:
     return "\n".join(out_lines) + "\n"
 
 
-def hail_f32_source() -> str:
+def hail_f32_source(unit: str = "hail") -> str:
     """hail.cu with its working precision and math library in binary32.  The shared overloads before
     ``struct HailColumn`` are left as they are: they hold both precisions."""
-    from gpuwm.core.kernels import module_source
-    src = module_source("hail")
+    from gpuwm.core.wrf_later import source
+    src = source(unit)
     split_idx = src.find("struct HailColumn")
     if split_idx < 0:
         raise RuntimeError("ArWen+: struct HailColumn of kernels/hail.cu moved")
@@ -287,8 +290,9 @@ def hail_f32_source() -> str:
     return preamble + body
 
 
-def get_hail_f32_kernel(name: str):
-    return _kernel("hail", hail_f32_source, name)
+@by_card()
+def get_hail_f32_kernel(name: str, unit: str = "hail"):
+    return _kernel(unit, lambda: hail_f32_source(unit), name)
 
 
 _RRTMG_LW_F32_BLOCK = r"""

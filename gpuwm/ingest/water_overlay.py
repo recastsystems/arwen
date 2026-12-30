@@ -21,10 +21,8 @@ Documented v1 seams:
 * Coverage ends at the overlay's bounding box and at cells whose four
   bilinear corners are all invalid; those water cells keep their ERA5
   values (ERA5-cell-granularity edge between overlay and fallback).
-* A global overlay's longitude ring is treated as a finite ascending
-  axis with one artificial cut; there is no periodic wrap across the
-  cut, matching the stance ``orient_global_source_longitudes`` takes for
-  the ERA5 ring.  Water cells in that one-cell gap fall back to ERA5.
+* A global overlay's longitude ring is read as a ring: its last column's
+  east neighbour is its first (:func:`_beside_the_cut`).
 """
 
 from __future__ import annotations
@@ -69,6 +67,8 @@ _CELSIUS_UNITS = frozenset({
 _MEDIAN_WINDOW_K = (250.0, 340.0)
 #: Per-cell hard window on valid cells, K (catches undeclared sentinels).
 _CELL_WINDOW_K = (230.0, 350.0)
+#: The ice fraction from which a source cell's skin is taken for the ice's.
+_ICE_CELL = 0.5
 #: WMO GRIB2 (discipline, category, parameter) for water temperature, K.
 _GRIB2_WATER_TEMPERATURE = (10, 3, 0)
 
@@ -408,6 +408,17 @@ def cached_water_temperature_overlay(
         os.fspath(resolved), content_key, variable)
 
 
+def _beside_the_cut(overlay):
+    """The last and first columns of a whole-globe overlay, side by side, or ``None``."""
+
+    longitude = overlay.longitude
+    step = float(longitude[1] - longitude[0])
+    if abs(float(longitude[-1] - longitude[0]) + step - 360.0) > 0.1 * step:
+        return None
+    return replace(overlay, longitude=np.array([longitude[-1], longitude[0] + 360.0]),
+                   temperature_k=overlay.temperature_k[:, [-1, 0]], valid=overlay.valid[:, [-1, 0]])
+
+
 def masked_bilinear_sample(
         overlay: WaterTemperatureOverlay, target_lat, target_lon, *,
         workers: int | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -421,29 +432,38 @@ def masked_bilinear_sample(
 
     latitude = overlay.latitude
     longitude = overlay.longitude
-    target_lat = np.asarray(target_lat, dtype=np.float64)
-    target_lon = np.asarray(target_lon, dtype=np.float64)
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import axis_places, compare, contiguous, every, flagged, neither, put_flagged, take_flagged
+
+    target_lat, target_lon = contiguous(target_lat), contiguous(target_lon)
     # The horiz.py midpoint convention: unwrap targets into the frame
     # the overlay's finite axis occupies.
-    lon_mid = 0.5 * (longitude[0] + longitude[-1])
-    unwrapped = target_lon + 360.0 * np.round(
-        (lon_mid - target_lon) / 360.0)
-    inside = ((target_lat >= latitude[0]) & (target_lat <= latitude[-1])
-              & (unwrapped >= longitude[0]) & (unwrapped <= longitude[-1]))
-    y = np.interp(target_lat, latitude, np.arange(latitude.size))
-    x = np.interp(unwrapped, longitude, np.arange(longitude.size))
-    y0 = np.clip(np.floor(y).astype(np.intp), 0, latitude.size - 2)
-    x0 = np.clip(np.floor(x).astype(np.intp), 0, longitude.size - 2)
-    fy = np.clip(y - y0, 0.0, 1.0)
-    fx = np.clip(x - x0, 0.0, 1.0)
+    unwrapped = compute("lon + 360.0 * round((middle - lon) / 360.0)", lon=target_lon,
+                        middle=float(0.5 * (longitude[0] + longitude[-1])))
+    across = compare(unwrapped, "within", longitude[0], longitude[-1])
+    inside = every(compare(target_lat, "within", latitude[0], latitude[-1]), across)
+    y0, fy = axis_places(latitude, target_lat, workers=workers)
+    x0, fx = axis_places(longitude, unwrapped, workers=workers)
     # The corner blend runs in the Rust preprocessing library
     # (gpuwm_overlay_bilinear_sample_f64), byte-identical to the NumPy
     # loop kept as its test oracle (gpuwm/verify/water_blend_oracle.py).
     from gpuwm.ingest.cpu_backend import water_blend_backend
 
-    return water_blend_backend().overlay_bilinear_sample(
+    values, covered = water_blend_backend().overlay_bilinear_sample(
         overlay.temperature_k, overlay.valid, y0, x0, fy, fx, inside,
         workers=workers)
+    beside = _beside_the_cut(overlay)
+    if beside is not None:
+        # The breakage this prevents: the source column on a whole globe's own
+        # cut (0 E on one stored from 0 to 360, 180 E on one stored from -180
+        # to 180) kept the forcing's temperature, a strip from north to south.
+        gap = neither(across)
+        if flagged(gap):
+            found = masked_bilinear_sample(beside, take_flagged(target_lat, gap), take_flagged(target_lon, gap),
+                                           workers=workers)
+            for field, new in zip((values, covered), found):
+                put_flagged(field, gap, new)
+    return values, covered
 
 
 def _source_cell_coordinates(snapshot, rows, cols):
@@ -465,7 +485,9 @@ def _source_cell_coordinates(snapshot, rows, cols):
 
     projection = declared_source_projection(snapshot)
     if projection is None:
-        return snapshot.latitude[rows], snapshot.longitude[cols]
+        from gpuwm.ingest.host_arrays import take_columns
+
+        return take_columns(snapshot.latitude, rows), take_columns(snapshot.longitude, cols)
     from gpuwm.mapped_source import declared_projected_source_grid
 
     parameters = projection["parameters"]
@@ -484,6 +506,7 @@ def _source_cell_coordinates(snapshot, rows, cols):
 def apply_water_temperature_overlay(snapshot, overlay, *, workers=None):
     """Replace SST/SKINTEMP over covered WATER source cells.
 
+    A cell the source has under sea ice keeps its SKINTEMP, the ice's own.
     Returns ``(new_snapshot, receipt)``.  Land cells, uncovered water
     cells, and every other field are value-identical.  The snapshot must
     carry LANDSEA (the water mask authority) and at least one of
@@ -501,26 +524,40 @@ def apply_water_temperature_overlay(snapshot, overlay, *, workers=None):
         raise WaterOverlayError(
             "the water-temperature overlay found neither SST nor SKINTEMP "
             "in the source snapshot")
-    water = np.asarray(fields["LANDSEA"], dtype=np.float64) < 0.5
-    rows, cols = np.nonzero(water)
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import cells_of, flagged, owned, put_flagged, take_flagged, without
+
+    water = compute("float64(land) < 0.5", land=np.asarray(fields["LANDSEA"]))
+    rows, cols = cells_of(water)
     values, covered = masked_bilinear_sample(
         overlay, *_source_cell_coordinates(snapshot, rows, cols),
         workers=workers)
+    # The skin of an ice cell is the ice's, tens of degrees colder than the
+    # water under it, and the soil route starts sea ice from it.  An analysis
+    # that goes on under the ice (OSTIA, OISST) gives that water alone.
+    ice = next((np.asarray(fields[name]) for name in ("SEAICE", "XICE") if name in fields), None)
+    iced = (np.zeros(rows.size, dtype=bool) if ice is None
+            else take_flagged(compute("(float64(ice) >= least) & (float64(ice) <= 1.01)", ice=ice, least=_ICE_CELL),
+                              water))  # 1.01: a packed 1 can decode a little above it
+    bare = without(covered, iced)
+    kept_cold = flagged(covered) - flagged(bare)
     replacements = {}
     for name in replaced_names:
-        updated = np.array(fields[name], dtype=np.float64)
-        updated[rows[covered], cols[covered]] = values[covered]
-        replacements[name] = updated
+        take = bare if name == "SKINTEMP" else covered
+        onto = put_flagged(np.zeros(water.shape, dtype=bool), water, take)
+        replacements[name] = put_flagged(owned(np.asarray(fields[name])), onto, take_flagged(values, take))
     receipt = {
         "path": str(overlay.path),
         "source_format": overlay.source_format,
         "variable": overlay.variable,
         "declared_units": overlay.declared_units,
         "fields": list(replaced_names),
-        "water_cells": int(water.sum()),
-        "replaced_cells": int(np.count_nonzero(covered)),
-        "fallback_cells": int(np.count_nonzero(~covered)),
+        "water_cells": int(rows.size),
+        "replaced_cells": flagged(covered),
+        "fallback_cells": int(rows.size) - flagged(covered),
     }
+    if kept_cold and "SKINTEMP" in replaced_names:
+        receipt["ice_cells_keeping_their_skin"] = kept_cold
     # Replace only the surface fields. Coordinates, projection, vertical
     # metadata, source-window offsets and native adapter type all survive.
     with_fields = getattr(snapshot, "with_fields", None)

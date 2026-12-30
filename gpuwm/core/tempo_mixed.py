@@ -843,7 +843,13 @@ def kernel_source(directory: Path, snow_moments: str = "upstream") -> str:
 
 
 def upload_constant_banks(module, blob_f64, layout: list[tuple[str, int]]) -> None:
-    """Populate __constant__ tempo_kf (float32) and tempo_kd (float64) once at init."""
+    """Populate __constant__ tempo_kf (float32) and tempo_kd (float64) once at init.
+
+    Upload and copy go on the caller's stream, one behind the other.  A copy
+    without a stream runs on the default one, which waits for no stream of a
+    window: it could copy the upload's memory before the words are there, and
+    the constants are written only once.
+    """
     import cupy as cp
     import numpy as np
 
@@ -851,11 +857,8 @@ def upload_constant_banks(module, blob_f64, layout: list[tuple[str, int]]) -> No
     arr_f64 = np.ascontiguousarray(np.asarray(blob_f64, dtype=np.float64)[offsets], dtype=np.float64)
     arr_f32 = np.ascontiguousarray(arr_f64.astype(np.float32), dtype=np.float32)
 
-    sym_f = module.get_global("tempo_kf")
-    sym_d = module.get_global("tempo_kd")
-    d_f = cp.asarray(arr_f32)
-    d_d = cp.asarray(arr_f64)
-    ptr_f = int(getattr(sym_f, "ptr", sym_f))
-    ptr_d = int(getattr(sym_d, "ptr", sym_d))
-    cp.cuda.runtime.memcpy(ptr_f, d_f.data.ptr, d_f.nbytes, cp.cuda.runtime.memcpyDeviceToDevice)
-    cp.cuda.runtime.memcpy(ptr_d, d_d.data.ptr, d_d.nbytes, cp.cuda.runtime.memcpyDeviceToDevice)
+    stream = cp.cuda.get_current_stream()
+    for name, words in (("tempo_kf", arr_f32), ("tempo_kd", arr_f64)):
+        symbol = module.get_global(name)
+        cp.cuda.runtime.memcpyAsync(int(getattr(symbol, "ptr", symbol)), cp.asarray(words).data.ptr, words.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToDevice, stream.ptr)

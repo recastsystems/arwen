@@ -154,10 +154,15 @@ class GFDLEtaRadiation:
         scalar.update({'ide':2,'jde':2,'kde':nz+1,'kme':nz+1,'kte':nz})
         for name,value in scalar.items():put(name,value)
         chunk=min(ncol,self.column_chunk)
-        work=cp.empty((chunk,_LAYOUT['scratch_bytes']),cp.uint8)
         kernel=get_kernel('gfdleta_column','gd_radiation_columns_pooled')
-        kernel(((chunk+31)//32,),(32,),
-               (self.tables.words,f,ints,work,np.int32(ncol),np.int32(chunk),np.int32(self.longwave),np.int32(self.shortwave)))
+        def columns(width):
+            # One block for all columns that are worked on at a time: 234 kB each, 732 MB for 3,125.
+            work=cp.empty((width,_LAYOUT['scratch_bytes']),cp.uint8)
+            kernel(((width+31)//32,),(32,),
+                   (self.tables.words,f,ints,work,np.int32(ncol),np.int32(width),np.int32(self.longwave),np.int32(self.shortwave)))
+        from gpuwm.core.radiation_width import in_a_width_that_fits
+        _,took=in_a_width_that_fits(columns,chunk,least=32,cp=cp)
+        if took<chunk:self.column_chunk=took
         def take(name):
             d=descriptors[name];a=f if d['kind']=='real' else ints
             if d['count']>1:return cp.ascontiguousarray(a[:,d['offset']:d['offset']+nz].T.reshape(nz,ny,nx))

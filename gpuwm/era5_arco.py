@@ -18,6 +18,7 @@ import numpy as np
 from gpuwm.era5_acquisition import _another_request, _clear_attempts, _request_difference
 from gpuwm.filesystem_paths import publish_new
 
+from gpuwm.ingest.host_arrays import all_finite
 from gpuwm.ingest.regular_netcdf import REGULAR_FIELD_UNITS
 
 ARCO_STORE = ("https://storage.googleapis.com/gcp-public-data-arco-era5/ar/"
@@ -104,7 +105,7 @@ def _validate(path, *, times, area):
                      or west + area.longitude_span_degrees > snapshot.longitude[-1] + 0.251)):
             raise ValueError("ARCO output does not cover the requested longitude range")
         for name in (*_PRESSURE.values(), "PRES", "Q2", "T2", "D2", "U10", "V10", "PSFC", "PMSL", "SOILGEO", "LANDSEA", "SKINTEMP"):
-            if not np.isfinite(snapshot.fields[name]).all():
+            if not all_finite(snapshot.fields[name]):
                 raise ValueError(f"ARCO output field {name} contains unavailable values at {snapshot.valid_time}")
     return {"checks": ["exact selected times", "all 37 pressure levels", "complete forcing inventory",
                        "native missing-mask provenance", "coordinate coverage", "required finite fields"],

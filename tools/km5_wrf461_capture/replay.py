@@ -36,9 +36,9 @@ def read_capture(path):
     return result
 
 
-def replay(path):
+def replay(path, unit='km5'):
     import cupy as cp
-    from gpuwm.core.kernels import get_kernel
+    from gpuwm.core.wrf_later import get_kernel
     raw=read_capture(path)
     expected=read_capture(str(path).replace('_in_','_out_'))
     a={k:cp.asarray(v) if isinstance(v,np.ndarray) else v for k,v in raw.items()}
@@ -60,7 +60,7 @@ def replay(path):
         return tuple(np.int32(v) for v in (nz,ny,nx,ib-int(a['ims']),ie-int(a['ims'])+1,jb-int(a['jms']),je-int(a['jms'])+1))
     def call(name,args,*,cells=False,stag=''):
         args=[a[x] if isinstance(x,str) else x for x in args]
-        get_kernel('km5',name)(((nx+127)//128,ny,nz if cells else 1),(128,1,1),tuple(args)+bounds(stag))
+        get_kernel(unit,name)(((nx+127)//128,ny,nz if cells else 1),(128,1,1),tuple(args)+bounds(stag))
     def f(x):return np.float32(x)
     def i(x):return np.int32(x)
     a['zfull']=cp.zeros_like(dummy);a['grad']=cp.zeros_like(dummy)
@@ -114,11 +114,11 @@ def replay(path):
     return {'capture':str(path),'fields':fields,'different':sum(x['different'] for x in fields.values())}
 
 if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('directory',type=Path);p.add_argument('--json',type=Path,required=True);p.add_argument('--routine');args=p.parse_args()
+    p=argparse.ArgumentParser();p.add_argument('directory',type=Path);p.add_argument('--json',type=Path,required=True);p.add_argument('--routine');p.add_argument('--unit',default='km5');args=p.parse_args()
     receipts=[]
     for path in sorted(p for p in args.directory.glob((args.routine or '*')+'_in_*')
                        if p.suffix in ('.bin', '.npz')):
-        row=replay(path);receipts.append(row)
+        row=replay(path,args.unit);receipts.append(row)
         print(path.name,row['different'],{k:v for k,v in row['fields'].items() if v['different']},flush=True)
         args.json.write_text(json.dumps(receipts,indent=2)+'\n')
     if not receipts:raise SystemExit('no captures')

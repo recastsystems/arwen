@@ -356,7 +356,7 @@ def test_run_plan_products_none_reaches_the_ensemble_session_on_the_experiment_r
 
     monkeypatch.setattr(production, "PreparedEnsembleSession", Session)
 
-    def run_experiment(exp, data, outdir, *, restart=None, progress_callback=None, health_debug=False, source=None):
+    def run_experiment(exp, data, outdir, *, restart=None, progress_callback=None, health_debug=False, source=None, named=None):
         session = current_session()
         seen.append(None if session is None else production.ensemble_maps_off(session.render_products))
         Path(outdir).mkdir(parents=True, exist_ok=True)

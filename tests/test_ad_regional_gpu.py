@@ -140,7 +140,8 @@ def test_regional_g1_in_the_numerics_a_user_gets(tmp_path):
 
 
 @requires_gpu
-def test_regional_gates_map_factors(tmp_path):
+@pytest.mark.parametrize("case", ["storm32-msf", "storm32-relax480"])
+def test_regional_gates_map_factors(tmp_path, case):
     """storm32 on a map projection: the map-factor kernels a real regional domain runs.
 
     Breakage this prevents: every other case here has map factor 1, which never
@@ -154,7 +155,7 @@ def test_regional_gates_map_factors(tmp_path):
     gradient equal to the stored one.
     """
     import cupy  # noqa: F401  (device-bound: conftest's detector reads this import)
-    r = _door(tmp_path, "storm32-msf", "--steps", "1,2", "--directions", "white-dyn", verdict_must_pass=False)
+    r = _door(tmp_path, case, "--steps", "1,2", "--directions", "white-dyn", verdict_must_pass=False)
     for win in r["windows"].values():
         assert all(v["bytes_differing"] == 0 for v in win["g1"].values())
         assert win["g4"]["repeat"]["holds"] and win["g4"]["zero_seed"]["holds"]

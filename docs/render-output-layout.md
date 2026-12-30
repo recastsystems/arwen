@@ -125,6 +125,10 @@ product=...)` rebuilds the v2.4.1 filename exactly if a consumer of
 yours wants it. `--layout flat` — where there are no folders to carry
 anything — writes the v2.4.1 name byte for byte.
 
+* A map drawn in another look (`--look next`) is filed as
+  `<product>_look-next`, in the folder's name and in the file's, and so
+  lies beside the ordinary map of the same time.
+  `gpuwm.render_layout.ordinary_product` gives the product alone.
 * The `<domain>` folder is spelled exactly as the domain token the
   frames in it were rendered for, so the folder and the files agree.
 

@@ -13,6 +13,7 @@ that added a row rewrote the census and two such branches conflicted in it.
 """
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
 import sys
@@ -42,6 +43,10 @@ def receipt() -> dict:
     return json.loads(RECEIPT.read_text(encoding="utf-8"))
 
 
+def test_census_covers_the_public_tree(census, receipt):
+    skip_if_export_drops("RELEASE-EXCLUDE.txt")  # the census' scope: without it, files that were never in it are read
+    assert census["schema"] == cc.SCHEMA_ID
+    assert cc.check_census(ROOT, census, receipt) == []
 
 
 @pytest.mark.parametrize("name, claim", [
@@ -62,6 +67,50 @@ def test_the_lists_of_compiler_options_a_tool_writes_are_no_claims(tmp_path, nam
     assert (len(faults) == 1 and faults[0].startswith(f"unregistered claim {name}:")) if claim else faults == [], faults
 
 
+def _given_to_cupy(path: Path):
+    """``(line, options)`` of every RawModule and RawKernel of a file whose options are written out or a constant."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    constants = {target.id: node.value for node in tree.body if isinstance(node, ast.Assign)
+                 for target in node.targets if isinstance(target, ast.Name)}
+    for node in ast.walk(tree):
+        name = getattr(node, "func", None)
+        if getattr(name, "attr", getattr(name, "id", None)) not in ("RawModule", "RawKernel"):
+            continue
+        for given in (k.value for k in node.keywords if k.arg == "options"):
+            if isinstance(given, ast.Name):
+                given = constants.get(given.id, given)
+            yield node.lineno, [part.value for part in ast.walk(given) if isinstance(part, ast.Constant)]
+
+
+def test_no_kernel_given_to_cupy_names_the_switch_cupy_adds():
+    """MYNN's walk over the number concentrations did, and NVRTC 12.8 refused it: "defined more than once"."""
+    switch = "f" + "tz=true"
+    seen, named = 0, []
+    for path in sorted((ROOT / "gpuwm").rglob("*.py")):
+        if "RawModule(" not in path.read_text(encoding="utf-8") and "RawKernel(" not in path.read_text(encoding="utf-8"):
+            continue
+        for line, options in _given_to_cupy(path):
+            seen += 1
+            if any(str(option).lstrip("-") == switch for option in options):
+                named.append(f"{path.relative_to(ROOT).as_posix()}:{line}")
+    assert seen > 20 and named == []
+
+
+def test_scope_excludes_vendor_and_release_excluded_paths(census):
+    skip_if_export_drops("RELEASE-EXCLUDE.txt")
+    globs = cc.release_exclusions(ROOT)
+    assert globs, "RELEASE-EXCLUDE.txt did not parse"
+    for record in census["sites"]:
+        assert not cc.is_excluded(record["file"], globs), record["file"]
+    assert cc.is_excluded("tools/rustwx/vendor/x.rs", globs)
+    assert cc.is_excluded("handoffs/anything.md", globs)
+    # The mapped-engine port vendored a fourth tree.  Its crates-io mirror
+    # and donor snapshot are read-only, so a record pinned inside one would
+    # fail on the next re-vendor with no fix available short of editing
+    # somebody else's source.  The workspace's OWN crates stay in scope.
+    assert cc.is_excluded("tools/rw_wps/vendor/crates-io/x/src/lib.rs", globs)
+    assert not cc.is_excluded(
+        "tools/rw_wps/crates/mapped-engine/src/main.rs", globs)
 
 
 def test_tests_are_in_scope(census):

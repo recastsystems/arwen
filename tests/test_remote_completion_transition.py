@@ -517,6 +517,37 @@ def test_changed_evidence_never_retries_or_mutates_queue(transition, monkeypatch
         assert not viewer._queue(viewer._root(c.workspace), c.record["id"])
 
 
+@pytest.mark.parametrize("named", [True, False], ids=["with-the-writers-checksum", "older-job-without-one"])
+def test_a_hard_link_to_every_file_of_the_run_while_the_wrapper_settles(transition, monkeypatch, named):
+    """A backup or a runner that publishes by links renews status times and writes nothing.
+
+    An event without the writer's checksum gives nothing to hold a committed file against, so there it stays a change.
+    """
+    c = transition.launch()
+    if named:
+        rows = [json.loads(line) for line in c.events.read_bytes().splitlines()]
+        rows[1]["sha256"] = rw._file_sha(c.frame)
+        c.events.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        entry = viewer._entry_path(viewer._root(c.workspace), c.record["id"], 2, viewer._selection())
+        commit = ra._sha(c.events.read_bytes().splitlines(keepends=True)[1])
+        rw._write(entry, {**rw._json(entry), "commit_sha256": commit})
+    with watching(c, monkeypatch) as w:
+        expect_wait(w)
+        for path in (c.frame, c.manifest_path, c.events, c.plan, c.config, c.directory / "job.json"):
+            before, other = path.stat().st_ctime_ns, c.workspace / "another-name"
+            while path.stat().st_ctime_ns == before:
+                os.link(path, other)
+                other.unlink()
+        w.resume()
+        if not named:
+            assert expect_done(w, 2)["state"] == "failed"
+            return
+        expect_wait(w)
+        c.publish()
+        w.resume()
+        assert expect_done(w, 0)["state"] == "complete"
+
+
 def test_wrapper_failure_overrides_native_completion(transition, monkeypatch):
     c = transition.launch(exit_code=1)
     with watching(c, monkeypatch) as w:

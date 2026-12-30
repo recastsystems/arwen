@@ -3,6 +3,8 @@ from datetime import datetime
 import json
 from pathlib import Path
 
+from gpuwm.prep_output import shell_word
+
 ARMS = {
     "stock": dict(isftcflx=2),
     "green-zhang": dict(isftcflx=2, tc_flux_curve="gz-option2"),
@@ -189,5 +191,5 @@ def initialize(args):
     args.out.parent.mkdir(parents=True,exist_ok=True)
     with args.out.open("x") as f:
         f.write(text)
-    print(f"Wrote {args.out}; prepare and run with gpuwm go {args.out}")
+    print(f"Wrote {args.out}; prepare and run with gpuwm go {shell_word(args.out)}")
     return 0

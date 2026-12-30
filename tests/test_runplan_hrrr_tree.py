@@ -314,6 +314,81 @@ def test_a_dormant_nest_puts_its_own_corridor_on_the_hierarchy_stage(
     assert parsed.lifecycle_config is not None
 
 
+def test_a_nest_that_starts_later_is_prepared_from_the_analysis_of_its_hour(
+        tmp_path, monkeypatch):
+    """The namelists the stage reads start every domain with the run.
+
+    The nest was prepared from the run's first analysis, and the forecast,
+    which reads the config, refused it after the fetch and the whole
+    preparation ("d02 prepared cache ... these identity fields differ:
+    start_time").
+    """
+    from datetime import timedelta
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.hrrr_hierarchy_direct import (_native_experiment, _parser, copy_stock_namelist, start_leads,
+                                             with_config_lifecycle)
+    from gpuwm.runplan import native_whole_window_reason
+
+    def late(text, exp):
+        head, last = text.split("grid_id = 2", 1)
+        return f"{head}grid_id = 2\nstart_time = {exp.start_time + timedelta(hours=1):%Y-%m-%dT%H:%M:%S}{last}"
+
+    staged, _captured, _tree, _config = _drive(tmp_path, monkeypatch, grow=late)
+    parsed = _parser().parse_args(_stage(staged, "hierarchy")[3:])
+    native, _resolved, _report = _native_experiment(
+        parsed.wps_namelist, parsed.namelist_input, acknowledgements=tuple(parsed.ack or ()))
+    assert start_leads(native, (6, 7, 8)) == (6,)
+    lifecycle = with_config_lifecycle(native, parsed.lifecycle_config)
+    assert lifecycle.domain_start_time(2) == load_experiment(parsed.lifecycle_config).domain_start_time(2)
+    assert lifecycle.domain_start_offset_exact(2) == 3600 and lifecycle.domain_start_offset_exact(1) == 0
+    assert start_leads(lifecycle, (6, 7, 8)) == (6, 7)
+    with pytest.raises(ValueError, match="starts 1 h into the run, and the prepared HRRR times .* up to 0 h"):
+        start_leads(lifecycle, (6,))
+    # The files for unchanged WRF start it at the same time.
+    for tree, starts in ((native, native), (lifecycle, lifecycle)):
+        copy_stock_namelist(parsed.stock_wrf_namelist_input, tmp_path / "namelist.input", tree)
+        stock, _resolved, _report = _native_experiment(
+            parsed.wps_namelist, tmp_path / "namelist.input", acknowledgements=tuple(parsed.ack or ()))
+        assert stock.domain_start_time(2) == starts.domain_start_time(2)
+        assert stock.domain_start_time(1) == native.start_time
+    # Its analysis is there before the nests are built: the whole window is fetched first.
+    assert "a nest that starts later" in native_whole_window_reason(domains=2, donors=False, late=True)
+
+
+def test_a_nudged_tree_hands_its_nudging_to_the_hierarchy_stage(
+        tmp_path, monkeypatch):
+    """The namelists the stage reads carry an empty ``&fdda``.
+
+    Without the config the stage wrote no analyses for the tree, and the
+    forecast, which reads the config, stopped on the missing series after the
+    fetch, the root preparation and the hierarchy.
+    """
+    import tomllib
+
+    from gpuwm.experiment import load_experiment
+    from gpuwm.experiment_document import publish_experiment_document
+    from gpuwm.hrrr_hierarchy_direct import _native_experiment, _parser
+
+    table = ('\n[nudging]\nmode = "spectral"\nboundary_cells = 5\n'
+             '[nudging.domain.2]\nrelaxation_seconds = 6000.0\n')
+    staged, _captured, _tree, _config = _drive(
+        tmp_path, monkeypatch, grow=lambda text, exp: text + table)
+    parsed = _parser().parse_args(_stage(staged, "hierarchy")[3:])
+    assert parsed.lifecycle_config is not None
+    from gpuwm.hrrr_hierarchy_direct import with_config_nudging
+    native, resolved, _report = _native_experiment(
+        parsed.wps_namelist, parsed.namelist_input, acknowledgements=tuple(parsed.ack or ()))
+    assert native.nudging is None
+    asked = load_experiment(parsed.lifecycle_config).nudging
+    nudged, tables = with_config_nudging(native, resolved, parsed.lifecycle_config)
+    assert nudged.nudging == asked and [gid for gid, _ in asked.domains] == [1, 2]
+    # The published companion reloads to the same controls.
+    published = publish_experiment_document(
+        tmp_path / "experiment.toml", tomllib.loads(tables), nudged)
+    assert load_experiment(published).nudging == asked
+
+
 def test_a_still_nested_hrrr_plan_composes_exactly_what_it_always_did(
         chain_cases):
     """Token for token, the two arms differ by the follow flags and nothing else.

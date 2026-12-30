@@ -96,6 +96,44 @@ def test_wdm7_matches_stock_fixture(tmp_path, config):
 
 @pytest.mark.gpu
 @requires_gpu
+@pytest.mark.parametrize("version,reference", (("wrf_481", "dt20.v481.out.gz"), ("wrf_480", "dt20.stock.out.gz")))
+def test_wdm7_481_is_wrf_481_and_480_is_not(tmp_path, version, reference):
+    """WRF 4.8.1's module, its wet-growth factors worked out in every cell (provenance.json); 8,653 of 91,080 words move."""
+    import gzip
+    from gpuwm.numerics import is_strict
+    if not is_strict():
+        pytest.skip("bitwise native replay requires GPUWM_NUMERICS=strict")
+    data = ROOT / "tests/data/oracles/wdm7"
+    inp, out = tmp_path / "in", tmp_path / "out"
+    inp.write_bytes(gzip.decompress((data / "dt20.in.gz").read_bytes()))
+    tool("run_woof").run(inp, out, version)
+    io = tool("oracle_io")
+    case = io.read_input(inp)
+    got = io.read_output(out, case.ncol, case.nz, 1)[0]
+
+    def differ(name):
+        path = tmp_path / name
+        path.write_bytes(gzip.decompress((data / name).read_bytes()))
+        want = io.read_output(path, case.ncol, case.nz, 1)[0]
+        count = 0
+        for level, other in zip(got, want):
+            for key, value in level.items():
+                expected = other[key]
+                if key in ("re_cloud", "re_ice", "re_snow"):
+                    expected = (expected * np.float32(1e6)).astype(np.float32)
+                # Rain without drops: WRF's echo is not a number, ArWen's its floor.
+                floor = (key == "refl_10cm") & np.isnan(expected) & (value == -35.0)
+                count += int(np.sum((value.view(np.uint32) != expected.view(np.uint32))
+                                    & ~(np.isnan(value) & np.isnan(expected)) & ~floor))
+        return count
+
+    assert differ(reference) == 0
+    other = {"dt20.v481.out.gz": "dt20.stock.out.gz", "dt20.stock.out.gz": "dt20.v481.out.gz"}[reference]
+    assert differ(other) > 8000
+
+
+@pytest.mark.gpu
+@requires_gpu
 def test_refreshed_rain_fall_speed_cannot_create_column_water(tmp_path, monkeypatch):
     """Real GFS step 283 created 23--24 kg/m2 under the native CFL schedule."""
     import functools

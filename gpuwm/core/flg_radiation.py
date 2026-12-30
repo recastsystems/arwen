@@ -22,8 +22,9 @@ class FLGRadiation:
         from gpuwm.core.flg import load_tables
         from gpuwm.core.kernels import load_module
         self.start_time = start_time
-        self.latitude_deg = cp.ascontiguousarray(cp.asarray(latitude_deg,dtype=cp.float32)).ravel()
-        self.longitude_deg = cp.ascontiguousarray(cp.asarray(longitude_deg,dtype=cp.float32)).ravel()
+        # Kept in the shape they come in: a tile's part of them is gathered by row and column.
+        self.latitude_deg = cp.ascontiguousarray(cp.asarray(latitude_deg,dtype=cp.float32))
+        self.longitude_deg = cp.ascontiguousarray(cp.asarray(longitude_deg,dtype=cp.float32))
         if self.latitude_deg.shape != self.longitude_deg.shape:
             raise ValueError('FLG latitude and longitude shapes differ')
         table = load_tables()
@@ -67,6 +68,7 @@ class FLGRadiation:
         from gpuwm.core.rrtm_lw import _t8w_columns
         from gpuwm.core.rrtmg_legacy import legacy_cloud_fraction_flags, _DEGRAD, _DPD
         from gpuwm.core.flg_cloud_fraction import cal_cldfra1
+        from gpuwm.core.cloud_fraction import settled_cloud_fraction
         from gpuwm.core.swint import calendar_scalars
         from gpuwm.core.mynn_radiation import merge_mynn_bl_clouds, mynn_bl_cloud_active, resolved_cloud_kept, wrf_itimestep, phase_elapsed
         nz,ny,nx = atmosphere['pressure'].shape
@@ -82,17 +84,20 @@ class FLGRadiation:
                  for name in ('qv','qc','qr','qi','qs','qg')}
         temp,pres = columns(atmosphere['temperature']),columns(atmosphere['pressure'])
         fqi,fqs = ((True,True) if int(cfg.mp_physics)==7 else legacy_cloud_fraction_flags(int(cfg.mp_physics)))
-        cf = (cal_cldfra1(moist['qv'],moist['qc'],moist['qi'],moist['qs'],temp,pres,
+        cf = settled_cloud_fraction(fields,moist['qc'],moist['qi'],icloud=cfg.icloud,mp_physics=cfg.mp_physics,f_qi=fqi,columns=columns)
+        if cf is None:
+            cf = (cal_cldfra1(moist['qv'],moist['qc'],moist['qi'],moist['qs'],temp,pres,
                          f_qc=True,f_qi=fqi,f_qs=fqs,
                          f_ice_phy=columns(state.f_ice_phy) if int(cfg.mp_physics)==95 else None) if cfg.icloud else self.zeros)
-        active = mynn_bl_cloud_active(getattr(cfg,'bl_pbl_physics',0),getattr(cfg,'icloud_bl',0))
+        # The driver merges MYNN's clouds with icloud = 1 only.
+        active = int(cfg.icloud) not in (2,3) and mynn_bl_cloud_active(getattr(cfg,'bl_pbl_physics',0),getattr(cfg,'icloud_bl',0))
         if active:
             moist['qc']=moist['qc'].copy();moist['qi']=moist['qi'].copy()
         moist['qc'],moist['qi'],cf = merge_mynn_bl_clouds(moist['qc'],moist['qi'],cf,
             qc_bl=columns(fields['qc_bl']) if active else None,
             qi_bl=columns(fields['qi_bl']) if active else None,
             cldfra_bl=columns(fields['cldfra_bl']) if active else None,
-            bl_pbl_physics=getattr(cfg,'bl_pbl_physics',0),icloud_bl=getattr(cfg,'icloud_bl',0),
+            bl_pbl_physics=getattr(cfg,'bl_pbl_physics',0),icloud_bl=getattr(cfg,'icloud_bl',0) if active else 0,
             itimestep=wrf_itimestep(phase_elapsed(state),cfg.dt) if active else 1,
             bl_mynn_version=getattr(cfg,'bl_mynn_version','wrf_461'),temperature=temp if active else None, keep_resolved=resolved_cloud_kept(cfg))
         if cfg.shcu_physics == 5:

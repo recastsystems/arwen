@@ -69,7 +69,7 @@ def test_synchronous_flag_poll_preserves_child_step(monkeypatch, stream, site):
     from tilestream.driver import TiledRun, TiledRunError
     from tilestream.overlap import SweepChecks
 
-    runtime = SimpleNamespace(getDevice=lambda: 0)
+    runtime = SimpleNamespace(getDevice=lambda: 0, deviceSynchronize=lambda: None)
     cuda = SimpleNamespace(Device=nullcontext, runtime=runtime, get_current_stream=nullcontext)
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
         cuda=cuda, zeros=np.zeros, uint32=np.uint32, asnumpy=np.copy))

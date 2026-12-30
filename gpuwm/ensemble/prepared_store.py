@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import shutil
 import time
+from gpuwm.config_authority import read_config_tables
 
 ENTRY_SCHEMA = "gpuwm.prepared-store-entry.v1"
 KEY_SCHEMA = "gpuwm.prepared-store-key.v1"
@@ -93,9 +94,8 @@ def _portable_document(document: dict) -> dict:
 
 def store_key(trajectory_identity: str, member_config: Path, experiment, context_sha256: str) -> str:
     """The key one prepared member is published and found under (see the module text)."""
-    import tomllib
     from gpuwm.ensemble.member_variants import preparation_binding_parts
-    document = tomllib.loads(Path(member_config).read_text(encoding="utf-8"))
+    document = read_config_tables(member_config)
     binding = preparation_binding_parts(trajectory_identity, _portable_document(document),
                                         experiment=experiment)
     return hashlib.sha256(_canonical({"schema": KEY_SCHEMA, "binding": binding.key,

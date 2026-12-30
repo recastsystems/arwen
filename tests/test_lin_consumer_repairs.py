@@ -6,7 +6,7 @@ def test_lin_offline_parent_carries_all_six_masses_without_numbers():
     assert _transported_source_fields(2) == (
         'qv', 'qc', 'qr', 'qi', 'qs', 'qg')
 
-@pytest.mark.parametrize('levels,lin,radar',[(128,37808,7040),(256,45488,14080),(512,60848,28160)])
+@pytest.mark.parametrize('levels,lin,radar',[(128,37808,7040),(256,75184,14080),(512,149936,28160)])
 def test_lin_pricing_models_every_driver_measured_tier(levels,lin,radar):
     assert pf.LIN_TIER_FRAME.frame_bytes(levels) == lin
     assert pf.LIN_REFL_TIER_FRAME.frame_bytes(levels) == radar

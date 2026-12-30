@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import numpy as np
 
@@ -32,7 +33,8 @@ def _hash_version(path, fingerprint):
     with Path(path).open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(block)
-    if _fingerprint(path) != fingerprint:
+    # A hard link or a backup meanwhile renews the status time (the last) and writes nothing.
+    if _fingerprint(path)[:4] != fingerprint[:4]:
         raise BoundaryRemapError(f"composition file changed while hashing: {path}")
     return h.hexdigest()
 
@@ -248,17 +250,33 @@ def main(argv=None):
     from gpuwm.chem_source_init import data_store_cache_root
     if not 1 <= args.workers <= 64:
         parser.error("workers must be 1..64")
+    sources = catalog().sources
+    names = sorted(name for name, row in sources.items()
+                   if (row.acquisition or {}).get("kind") == "published_files")
+    if args.source not in names:
+        parser.error(f"--source {args.source} has no published files to import; "
+                     f"choose one of {', '.join(names)}")
     try:
         files = [item.split("=", 1) for item in args.files]
         if any(len(item) != 2 for item in files):
             raise ValueError
     except ValueError:
         parser.error("each file must be GROUP=FILE")
-    receipt = import_files(catalog().sources[args.source], files,
-                           args.cache or data_store_cache_root(),
-                           licence=args.licence, workers=args.workers)
+    try:
+        receipt = import_files(sources[args.source], files,
+                               args.cache or data_store_cache_root(),
+                               licence=args.licence, workers=args.workers)
+    except subprocess.CalledProcessError as error:
+        # The decoder has said on stderr which file or variable is wrong.
+        print(f"composition import: {args.source}: the decoder refused these files "
+              f"(exit {error.returncode}); nothing was registered", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        print(f"composition import: {error}", file=sys.stderr)
+        return 1
     print(json.dumps(receipt, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

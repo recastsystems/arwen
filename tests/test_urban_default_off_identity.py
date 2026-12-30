@@ -250,29 +250,24 @@ def test_the_health_gate_classifies_every_urban_field(option):
 @pytest.mark.gpu
 @requires_gpu
 @pytest.mark.parametrize("option", [1, 2, 3])
-def test_a_tiled_run_refuses_the_urban_models_rather_than_misplacing_the_sun(
-        option):
-    """Tile streaming does not carry the urban models yet, and must say so.
+def test_a_tiled_run_gathers_the_urban_models_own_geography(option):
+    """The urban coupler's latitude and longitude are gathered per tile.
 
-    A tile buffer is built on tilestream's neutral POISON geography and
-    serves many tiles, so an urban coupler inside it would compute its
-    solar geometry at the buffer's latitudes (not the tile's) and keep a
-    column plan made for the first tile it saw.  The tile road's own
-    geography check is what refuses that today: it walks the driver, finds
-    ``urban_coupler.latitude_deg``, and the gather does not reach it
-    (tilestream/driver.py _SCHEME_GEOGRAPHY lists radiation, Noah-MP and
-    CAM ozone only).  Adding the coupler to that table without also making
-    the column plan per-tile would turn this refusal into a silently wrong
-    forecast, which is what this test is here to stop.
+    A tile buffer is built on tilestream's neutral geography and serves many
+    tiles.  The gather reaches ``urban_coupler`` (tilestream/driver.py
+    _SCHEME_GEOGRAPHY) and ``UrbanCoupler.follow_tile`` binds the sun, the
+    city mask and the column plan to the tile; without either, a streamed
+    city stops or runs at the buffer's latitudes on the first tile's plan.
     """
     from tilestream.driver import (GeographyNotGatherable,
-                                   assert_geography_gathered)
+                                   assert_geography_gathered,
+                                   geography_inventory)
 
     state, cfg, driver = _small_driver(sf_urban_physics=option, mp_physics=8)
     driver.compute(state, cfg)
-    with pytest.raises(GeographyNotGatherable,
-                       match=r"driver\.urban_coupler\.latitude_deg"):
-        assert_geography_gathered(state)
+    assert_geography_gathered(state)
+    assert {"urban/latitude_deg", "urban/longitude_deg"} <= set(
+        geography_inventory(state))
 
     state0, cfg0, driver0 = _small_driver(mp_physics=8)
     driver0.compute(state0, cfg0)

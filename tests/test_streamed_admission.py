@@ -30,7 +30,7 @@ import textwrap
 import pytest
 
 from gpuwm import go_cli
-from gpuwm.core import preflight
+from gpuwm.core import preflight, streaming
 
 
 GIB = 1024 ** 3
@@ -155,7 +155,9 @@ def _total_from_terms(env, *, radiation_storage=True):
     per_buffer = int(terms["buffer/total_bytes"])
     if not radiation_storage:
         per_buffer -= int(terms["buffer/radiation_named_storage_bytes"])
+    # What one window hands the next on the card stands once beside the buffers.
     pool = (int(env.nbuffers) * per_buffer
+            + int(terms.get("fixed/window_bands_bytes", 0))
             + int(terms["fixed/template_resident_bytes"])
             + int(terms["fixed/k_tables_bytes"]))
     pool = max(pool, int(terms["fixed/loader_pool_peak_bytes"])
@@ -322,6 +324,23 @@ def test_the_check_advisory_no_longer_claims_there_is_no_streamed_model(
     assert "wire no streamed-domain builder" not in advisory
     assert "has no model of a streamed domain" not in advisory
     assert "streams this domain" in advisory
+
+
+def test_the_check_warns_of_very_small_tiles_on_a_line_of_its_own(tmp_path):
+    """Red before: the words stood at the end of the 700 characters about the memory."""
+    small = textwrap.dedent("""
+        [tiles]
+        mode = "on"
+        tile_nx = 16
+        tile_ny = 16
+        """)
+    exp = preflight._load_experiment_any(_config(tmp_path, tiles=small, name="small"))
+    lines = preflight.check_advisories(exp, machine=streaming.planner_machine(vram_bytes=30 * GIB, name="a card"))
+    (said,) = [line for line in lines if "small tiles" in line]
+    assert said.startswith("d01 runs in ") and "expect it to take many times as long as in one piece" in said
+    assert "tile buffer(s)" not in said and not any(line.endswith("..") for line in lines)
+    larger = preflight._load_experiment_any(_config(tmp_path, name="larger"))
+    assert not [line for line in preflight.check_advisories(larger) if "small tiles" in line]
 
 
 # ---------------------------------------------------------------------------
@@ -1107,10 +1126,11 @@ _A44_FREE_BYTES = int(30.08 * GIB)
 #: The frame that straddles today. A44's own 1158x928 measured 14.20 GiB
 #: against 14.13; since the NWP diagnostics port priced its output windows
 #: (fix/seal4-fit) that frame's planner store alone is over the budget, so
-#: it is refused before the boundary series is counted. 1148x920 is the
-#: frame with the same straddle (measured: store and arena 14.11 GiB, with
-#: the boundary series 14.19 GiB; 1144x917 and 1152x923 fit outright).
-_A44_STRADDLE = (1148, 920)
+#: it is refused before the boundary series is counted.  1148x920 took its
+#: place, and is planned now: the planner counts the series too and goes on
+#: to a tiling that leaves room for it.  1160x928 has none: 13.96 GiB of store
+#: and smallest arena, 14.20 GiB with the boundary series.
+_A44_STRADDLE = (1160, 928)
 
 _A44_FRAME = """\
 [experiment]
@@ -1223,21 +1243,29 @@ def _a44_phases(path):
 
 def test_the_host_admission_counts_the_boundary_series_the_planner_leaves_out(
         tmp_path, a44_worker):
-    """The A44 straddle, at today's priced figures: 14.35 GiB against 14.13."""
+    """The A44 straddle, at today's priced figures: 14.20 GiB against 14.13."""
     _exp, phases = _a44_phases(_a44_config(tmp_path, *_A44_STRADDLE))
     env = phases.streamed
     assert env is not None, "the A44 frame no longer streams"
     # The straddle: the planner's store and arena fit the budget, the
     # whole claim with the boundary series does not.
     assert env.pinned_bytes <= env.host_budget_bytes < env.host_bytes
-    assert f"{env.host_bytes / GIB:.2f}" == "14.35"
+    assert f"{env.host_bytes / GIB:.2f}" == "14.20"
     assert f"{env.host_budget_bytes / GIB:.2f}" == "14.13"
 
     refusal = phases.streamed_host_refusal()
     assert refusal is not None
-    assert "14.35 GiB of host RAM" in refusal
+    assert "14.20 GiB of host RAM" in refusal
     assert "14.13 GiB host budget" in refusal
     assert "lateral-boundary tables" in refusal
+
+
+def test_a_tiling_that_leaves_room_for_the_boundary_series_is_planned(tmp_path, a44_worker):
+    """1148x920 was refused at 14.35 GiB, two buffers' rows in it, where 13.94 GiB hold it in one."""
+    _exp, phases = _a44_phases(_a44_config(tmp_path, 1148, 920))
+    env = phases.streamed
+    assert env.boundary_table_bytes > 0.2 * GIB
+    assert env.host_bytes <= env.host_budget_bytes and phases.streamed_host_refusal() is None
 
 
 def test_go_check_and_domain_refuse_the_a44_frame_on_one_admission(

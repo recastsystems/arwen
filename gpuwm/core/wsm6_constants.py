@@ -687,17 +687,19 @@ WSM5_SHALLOW_KMAX = WSM6_SHALLOW_KMAX
 WSM5_DEEP_KMAX = WSM6_DEEP_KMAX
 WSM5_KERNEL_LEVEL_TIERS = WSM6_KERNEL_LEVEL_TIERS
 #: ``(minimum, maximum)`` levels WSM5 admits: 2 (nislfv_rain_plm needs an
-#: interface above and below) up to the deepest compiled tier.
-WSM5_VERTICAL_LEVEL_BOUNDS = (2, WSM5_DEEP_KMAX)
+#: interface above and below) and no maximum: a column above the deepest
+#: tier runs from a workspace (gpuwm.core.column_lanes).
+WSM5_VERTICAL_LEVEL_BOUNDS = (2, None)
 
 
 def wsm5_level_tier(nz: int) -> int:
     """Return the ``WSM5_KMAX`` tier ``wsm5.cu`` compiles for ``nz``."""
     nz = int(nz)
-    minimum, maximum = WSM5_VERTICAL_LEVEL_BOUNDS
-    if not minimum <= nz <= maximum:
-        raise ValueError(
-            f"WSM5 requires {minimum} <= nz <= {maximum}, got {nz}")
+    if nz < WSM5_VERTICAL_LEVEL_BOUNDS[0]:
+        raise ValueError(f"WSM5 requires nz >= {WSM5_VERTICAL_LEVEL_BOUNDS[0]}, got {nz}")
+    if nz > WSM5_KERNEL_LEVEL_TIERS[-1]:
+        from gpuwm.core.column_lanes import capacity
+        return capacity("wsm5", nz)
     return next(tier for tier in WSM5_KERNEL_LEVEL_TIERS if nz <= tier)
 
 

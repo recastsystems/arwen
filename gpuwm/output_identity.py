@@ -292,16 +292,21 @@ def publication_revision(path, *, expected=None) -> FileRevision:
 
 
 def completed_file_record(path, *, published=None, cancel_event=None,
-                          handle=None) -> CompletedFileRecord:
-    """Hash a closed output on its completion thread, bound to its writer."""
+                          handle=None, taken=None) -> CompletedFileRecord:
+    """Hash a closed output on its completion thread, bound to its writer.
+
+    ``taken`` is a digest of ``handle``'s file that began after ``published``
+    was observed (:class:`gpuwm.io.file_digest.FileDigest`): its bytes count
+    as read since then.
+    """
     address = os.path.abspath(path)
     path = Path(path).resolve(strict=True)
     with (path.open("rb") if handle is None else nullcontext(handle)) as stream:
         before = _revision(stream)
         if published is not None and not _same_content(before, published):
             raise _changed(path)
-        return _hash_open_file(path, stream, before, address=address,
-                               cancel_event=cancel_event)
+        return _hash_open_file(path, stream, before if taken is None else published,
+                               address=address, cancel_event=cancel_event, taken=taken)
 
 
 def _check_cancel(cancel_event):
@@ -310,6 +315,17 @@ def _check_cancel(cancel_event):
 
 
 def _read_digest(handle, cancel_event):
+    # In one call of the library: read here a MiB at a time, each of the
+    # two calls a block took and gave back the interpreter's lock beside
+    # the thread that steps.
+    try:
+        from gpuwm.io import npfiles
+        npfiles._library()
+        handle.fileno()
+    except (ImportError, OSError, RuntimeError, AttributeError):
+        pass
+    else:
+        return npfiles.sha256_stream(handle, lambda: _check_cancel(cancel_event))
     digest = hashlib.sha256()
     count = 0
     _check_cancel(cancel_event)
@@ -321,8 +337,13 @@ def _read_digest(handle, cancel_event):
     return count, digest.hexdigest()
 
 
-def _hash_open_file(path, handle, before, *, address=None, cancel_event=None):
-    count, sha256 = _read_digest(handle, cancel_event)
+def _hash_open_file(path, handle, before, *, address=None, cancel_event=None, taken=None):
+    if taken is None:
+        count, sha256 = _read_digest(handle, cancel_event)
+    else:
+        _check_cancel(cancel_event)
+        count, sha256 = taken.result(cancel_event)
+        _check_cancel(cancel_event)
     after = _revision(handle)
     if (not _same_content(before, after) or not _address_matches(path, after)
             or count != after.size):

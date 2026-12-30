@@ -597,7 +597,9 @@ float edge_plain_or_moment_field(
     // qir/qib=20/21 (mp_physics=50), nc=22, nh=23 (mp_physics=9),
     // nn=24 (mp_physics=16), nwfa=25, nifa=26 (mp_physics=28),
     // rimi=27 (mp_physics=13, its own kernel), volg=28 (mp_physics=900;
-    // mp=38 reuses ng=9 and qvolg=18).
+    // mp=38 reuses ng=9 and qvolg=18), f_rimef=29 (mp_physics=5),
+    // qrimef=30 (15), qt/f_ice_phy/f_rain_phy/f_rimef_phy=31..34 (95),
+    // these six written by ferrier_edge_field.
     if (field == 0) return qv;
     if (field == 1) return qc;
     if (field == 2) return qr;
@@ -653,6 +655,127 @@ float edge_plain_or_moment_field(
     }
     return 0.0f;
 }
+
+#ifdef GPUWM_EDGE_WSM3
+// WSM3 (mp_physics=3) at either end of a mixed edge.  Its two condensate
+// masses change phase at 0 C: below it qc is cloud ice and qr is snow, at or
+// above it they are cloud water and rain (module_mp_wsm3.F:172-180, the split
+// the scheme hands its own radii).  Leaving WSM3 this is that split; the
+// scheme has no graupel and no hail to give.  Compiled only for an edge that
+// has WSM3 at one end, so every other edge is the unit it was.
+static __device__ __forceinline__
+void wsm3_edge_split(float t, float* qc, float* qr, float* qi, float* qs,
+                     float* qg, float* qh)
+{
+    *qi = 0.0f;
+    *qs = 0.0f;
+    *qg = 0.0f;
+    *qh = 0.0f;
+    if (t < 273.15f) {
+        *qi = *qc;
+        *qs = *qr;
+        *qc = 0.0f;
+        *qr = 0.0f;
+    }
+}
+
+// Entering WSM3: cloud water and cloud ice are its one cloud mass, and rain,
+// snow, graupel and hail its one precipitation mass.  Nothing is dropped, and
+// no temperature is asked: the child reads the phase off its own.
+static __device__ __forceinline__
+float wsm3_edge_join(int field, float qv, float qc, float qr, float qi,
+                     float qs, float qg, float qh)
+{
+    if (field == 0) return qv;
+    if (field == 1) return __fadd_rn(qc, qi);
+    return __fadd_rn(__fadd_rn(qr, qs), __fadd_rn(qg, qh));
+}
+#endif
+
+#ifdef GPUWM_EDGE_FERRIER
+// Ferrier-Aligo (mp_physics=5), its advected-rime form (15) or old Eta Ferrier
+// (95) at an end of a mixed edge.  They hold ONE ice mass and a rime factor,
+// and read the density of that ice off the factor: 22.5*max(1, min(RimeF, 40))
+// kg m-3 (module_mp_fer_hires.F:1693).  By that relation graupel of 400 kg m-3
+// has factor 17.8 and hail of 900 factor 40; cloud ice and snow have 1.
+// GPUWM_EDGE_FERRIER_RIMED names the rimed classes of the other end:
+// 0 none, 1 graupel, 2 one class that means hail, 3 both.  Compiled only for an
+// edge with one of the three at an end, so every other edge is the unit it was.
+#define FERRIER_EDGE_GRAUPEL 17.777778f
+#define FERRIER_EDGE_HAIL 40.0f
+#define FERRIER_EDGE_EPSQ 1.0e-12f
+static __device__ __forceinline__ bool ferrier_edge_mp(int mp)
+{
+    return mp == 5 || mp == 15 || mp == 95;
+}
+
+// Leaving: the scheme's own small ice is cloud ice (module_mp_fer_hires.F:
+// 1518-1542: crystals of 50 um, the lower of Fletcher's and Cooper's number,
+// none at or above 0 C), the rest is snow, and the rime factor above 1 is as
+// much graupel (or hail) of the density above as carries it.  Mass is kept.
+static __device__ __forceinline__
+void ferrier_edge_split(float t, float rho, float ice, float rime,
+                        float* qi, float* qs, float* qg, float* qh)
+{
+    const float crystal = 7.501972e-11f;                 // MASSI(50), kg
+    const float tc = __fsub_rn(t, 273.15f);
+    float small_ice = 0.0f;
+    if (tc < 0.0f && ice > FERRIER_EDGE_EPSQ) {
+        const float most = fmaxf(250.0e3f,
+            __fdiv_rn(__fmul_rn(__fmul_rn(0.1f, rho), ice), crystal));
+        float number = fminf(__fmul_rn(0.01f, expf(__fmul_rn(-0.6f, tc))), most);
+        number = fminf(__fmul_rn(5.0f, expf(__fmul_rn(-0.304f, tc))), number);
+        small_ice = fminf(__fdiv_rn(__fmul_rn(number, crystal), rho), ice);
+    }
+    const float large = __fsub_rn(ice, small_ice);
+    const float excess = __fmul_rn(ice, __fsub_rn(rime, 1.0f));
+    float graupel = 0.0f;
+    float hail = 0.0f;
+#if GPUWM_EDGE_FERRIER_RIMED == 3
+    const float full = __fmul_rn(large, FERRIER_EDGE_GRAUPEL - 1.0f);
+    if (excess <= full) {
+        graupel = fminf(__fdiv_rn(excess, FERRIER_EDGE_GRAUPEL - 1.0f), large);
+    } else {
+        hail = fminf(__fdiv_rn(__fsub_rn(excess, full),
+                               FERRIER_EDGE_HAIL - FERRIER_EDGE_GRAUPEL), large);
+        graupel = __fsub_rn(large, hail);
+    }
+#elif GPUWM_EDGE_FERRIER_RIMED == 2
+    graupel = fminf(__fdiv_rn(excess, FERRIER_EDGE_HAIL - 1.0f), large);
+#elif GPUWM_EDGE_FERRIER_RIMED == 1
+    graupel = fminf(__fdiv_rn(excess, FERRIER_EDGE_GRAUPEL - 1.0f), large);
+#endif
+    *qi = small_ice;
+    *qg = graupel;
+    *qh = hail;
+    *qs = fmaxf(__fsub_rn(__fsub_rn(large, graupel), hail), 0.0f);
+}
+
+// Entering: all frozen mass is the one ice mass, and its rime factor is the
+// mean of the classes' own by mass, as the scheme averages it where ice falls
+// into ice (:1576).  Eta Ferrier carries its fractions from call to call; they
+// start as WRF's driver builds them from the masses (module_mp_etanew.F:233-256).
+static __device__ __forceinline__
+float ferrier_edge_field(int field, float t, float qv, float qc, float qr,
+                         float ice, float rime)
+{
+    if (field == 0) return qv;
+    if (field == 1) return qc;
+    if (field == 2) return qr;
+    if (field == 3 || field == 4) return ice;
+    if (field == 29 || field == 34) return rime;                 // f_rimef
+    if (field == 30) return __fmul_rn(ice, rime);                // qrimef
+    const float water = __fadd_rn(qc, qr);
+    const float total = __fadd_rn(water, ice);
+    if (field == 31) return total;                               // qt
+    if (field == 32) {                                           // f_ice_phy
+        if (!(ice > FERRIER_EDGE_EPSQ)) return t < 233.15f ? 1.0f : 0.0f;
+        return fminf(__fdiv_rn(ice, total), 1.0f);
+    }
+    if (!(qr > FERRIER_EDGE_EPSQ)) return 0.0f;                  // f_rain_phy
+    return fminf(__fdiv_rn(qr, water), 1.0f);
+}
+#endif
 
 extern "C" __global__
 void microphysics_edge_field(
@@ -712,10 +835,10 @@ void microphysics_edge_field(
     const float qv = edge_source_mass(
         qv_source, idx, source_qv, source_qc, source_qr, source_qi,
         source_qs, source_qg, source_qh);
-    const float qc = edge_source_mass(
+    float qc = edge_source_mass(
         qc_source, idx, source_qv, source_qc, source_qr, source_qi,
         source_qs, source_qg, source_qh);
-    const float qr = edge_source_mass(
+    float qr = edge_source_mass(
         qr_source, idx, source_qv, source_qc, source_qr, source_qi,
         source_qs, source_qg, source_qh);
     float qi = edge_source_mass(
@@ -757,8 +880,77 @@ void microphysics_edge_field(
         qi = __fsub_rn(qitot, qirim);
         qh = 0.0f;
     }
+#ifdef GPUWM_EDGE_WSM3
+    if (source_mp == 3) {
+        // T = (thb + thp) * (p/p0)^(R/cp), as the Milbrandt-Yau arm forms it.
+        float theta = __fadd_rn(target_thb[thb_columnar != 0 ? k : idx],
+                                target_thp[idx]);
+#ifdef GPUWM_USE_THETA_M
+        theta = __fdiv_rn(theta, __fadd_rn(1.0f,
+            __fmul_rn(__fdiv_rn(461.6f, 287.0f), source_qv[idx])));
+#endif
+        wsm3_edge_split(
+            __fmul_rn(theta, powf(__fdiv_rn(target_pres[idx], my2_p0),
+                                  my2_rcp)),
+            &qc, &qr, &qi, &qs, &qg, &qh);
+    }
+#endif
+#ifdef GPUWM_EDGE_FERRIER
+    float ferrier_t = 0.0f, ferrier_ice = 0.0f, ferrier_rime = 1.0f;
+    {
+        float theta = __fadd_rn(target_thb[thb_columnar != 0 ? k : idx],
+                                target_thp[idx]);
+#ifdef GPUWM_USE_THETA_M
+        theta = __fdiv_rn(theta, __fadd_rn(1.0f,
+            __fmul_rn(__fdiv_rn(461.6f, 287.0f), source_qv[idx])));
+#endif
+        ferrier_t = __fmul_rn(
+            theta, powf(__fdiv_rn(target_pres[idx], my2_p0), my2_rcp));
+    }
+    if (ferrier_edge_mp(source_mp)) {
+        // The ice is qi in 5 and 15 and qs in 95, the rime factor stands in
+        // the plane the P3 rime mass uses; 15 carries it times the ice.
+        ferrier_ice = fmaxf(__fadd_rn(qi, qs), 0.0f);
+        ferrier_rime = source_qir[idx];
+        if (source_mp == 15)
+            ferrier_rime = ferrier_ice > FERRIER_EDGE_EPSQ
+                ? __fdiv_rn(ferrier_rime, ferrier_ice) : 1.0f;
+        ferrier_rime = fmaxf(ferrier_rime, 1.0f);
+        if (!ferrier_edge_mp(target_mp))
+            ferrier_edge_split(ferrier_t, rho, ferrier_ice, ferrier_rime,
+                               &qi, &qs, &qg, &qh);
+    } else {
+        qi = fmaxf(qi, 0.0f);
+        qs = fmaxf(qs, 0.0f);
+        qg = fmaxf(qg, 0.0f);
+        qh = fmaxf(qh, 0.0f);
+        ferrier_ice = __fadd_rn(__fadd_rn(qi, qs), __fadd_rn(qg, qh));
+        if (ferrier_ice > FERRIER_EDGE_EPSQ) {
+#if GPUWM_EDGE_FERRIER_RIMED == 2
+            const float graupel_factor = FERRIER_EDGE_HAIL;
+#else
+            const float graupel_factor = FERRIER_EDGE_GRAUPEL;
+#endif
+            const float carried = __fadd_rn(
+                __fmul_rn(graupel_factor - 1.0f, qg),
+                __fmul_rn(FERRIER_EDGE_HAIL - 1.0f, qh));
+            ferrier_rime = __fadd_rn(1.0f, __fdiv_rn(carried, ferrier_ice));
+        }
+    }
+#endif
 
     float value;
+#ifdef GPUWM_EDGE_FERRIER
+    if (ferrier_edge_mp(target_mp)) {
+        value = ferrier_edge_field(field, ferrier_t, qv, qc, qr,
+                                   ferrier_ice, ferrier_rime);
+    } else
+#endif
+#ifdef GPUWM_EDGE_WSM3
+    if (target_mp == 3) {
+        value = wsm3_edge_join(field, qv, qc, qr, qi, qs, qg, qh);
+    } else
+#endif
     if (target_mp == 18) {
         const NsslTransitionState diagnosed =
             diagnose_edge_mass_as_mp18(rho, qv, qc, qr, qi, qs, qg, qh

@@ -175,13 +175,15 @@ def gfs_funcphys_tables(module_name: str):
     """Build (once per card) and verify the gfuncphys tables on the device."""
     import cupy as cp
 
+    from gpuwm.core.device_cache import cached_ready
+    return cached_ready(cp, _TABLE_CACHE, (module_name, cp.cuda.Device().id), lambda: _build_tables(module_name))
+
+
+def _build_tables(module_name):
+    import cupy as cp
+
     from gpuwm.fp32 import table_builder
 
-    device = cp.cuda.Device().id
-    key = (module_name, device)
-    cached = _TABLE_CACHE.get(key)
-    if cached is not None:
-        return cached
     module = table_builder(module_name, (("OSAS_TABLE_BUILD", 1),))
     tb = cp.zeros(GFS_FUNCPHYS_WORDS, dtype=cp.float64)
     limits = gfs_funcphys_limits()
@@ -205,7 +207,6 @@ def gfs_funcphys_tables(module_name: str):
             "every saturation, dewpoint, theta-e and moist-adiabat value the "
             "scheme reads would differ from WRF's, so the scheme is refused "
             "on this card rather than run on moved tables")
-    _TABLE_CACHE[key] = tb
     return tb
 
 

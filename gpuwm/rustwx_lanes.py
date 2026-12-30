@@ -327,7 +327,7 @@ def _probe(path: Path, marker: str, name: str,
         return False, why
     try:
         probe = subprocess.run([str(path), "--abi"], capture_output=True,
-                               text=True, errors="replace",
+                               text=True, encoding="utf-8", errors="replace",
                                timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as error:
         return False, f"{name} --abi did not run: {error}"
@@ -339,15 +339,15 @@ def _probe(path: Path, marker: str, name: str,
         detail = answer or f"exit {probe.returncode} with no --abi line"
         return False, (
             f"launches, but --abi does not match the contract this gpuwm "
-            f"expects ({detail}) -- it is a build from another checkout.  "
-            f"REBUILD it from this one: {rustwx_build_hint()}")
+            f"expects ({detail}) -- it is a build of another version.  "
+            f"{bridges.replace_program_hint(name)}")
     if revision is not None:
         refusal = provenance_gate.abi_revision_refusal(
             path, revision, env_var=env_var)
         if refusal is not None:
             return False, (
                 f"launches and --abi matches the contract, but {refusal}.  "
-                f"REBUILD it from this one: {rustwx_build_hint()}")
+                f"{bridges.replace_program_hint(name)}")
     return True, "--abi matches the contract"
 
 
@@ -427,7 +427,7 @@ def list_ensemble_fields(engine: Path) -> dict[str, dict]:
 
     try:
         result = subprocess.run(
-            [str(engine), "--list-fields"], capture_output=True, text=True,
+            [str(engine), "--list-fields"], capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
         return {}
@@ -613,7 +613,7 @@ def run_ensemble_renderer(
         command.extend(("--member", f"{number}={path}"))
 
     try:
-        result = subprocess.run(command, capture_output=True, text=True,
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", env=_renderer_env())
     except OSError as error:
         return [], [f"{manifest}: {ENSEMBLE_NAME} failed to launch: {error}"], \
@@ -701,7 +701,7 @@ def run_obsgrid_renderer(
         command.extend(("--annotate", str(annotate)))
 
     try:
-        result = subprocess.run(command, capture_output=True, text=True,
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                 errors="replace", env=_renderer_env())
     except OSError as error:
         return [], [f"{obs}: {OBSGRID_NAME} failed to launch: {error}"], [], []

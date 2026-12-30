@@ -305,6 +305,8 @@ def test_a_run_plan_restart_ends_its_renders_and_arms_new_ones(
         record = supervisor.read_heartbeat(heartbeat.path)
         assert record.status == supervisor.RESTART_STATUS
         assert record.restart == {"attempt": 2, "reason": "the clock moved"}
+        from gpuwm.io import beside
+        beside.settle_all()             # a log is written beside the run, a moment after the event
         warnings = [json.loads(line) for line in (
             tmp_path / "events.jsonl").read_text(
                 encoding="utf-8").splitlines()]

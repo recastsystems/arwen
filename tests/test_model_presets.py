@@ -119,7 +119,7 @@ def test_check_and_list_count_a_missing_runner_package_as_a_blocker(monkeypatch,
     assert document["launchable"] is False
     assert {r["id"] for r in document["blockers"]} == {
         "prepare-runner-importable", "run-runner-importable"}
-    assert all(r["remedy"] == 'pip install "gpuwm-hex>=0.4.0,<0.5"'
+    assert all(r["remedy"] == 'pip install "gpuwm-hex>=0.4.0"'
                for r in document["blockers"])
     assert document["paired_package"]["installed"] is None
     assert model_presets.main(parser.parse_args(["preset", "list"])) == 0

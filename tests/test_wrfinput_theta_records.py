@@ -310,3 +310,21 @@ def test_the_wrf_input_doors_carry_every_field_the_tree_runner_reads():
             and node.value.id == "inputs"}
     fields = {field.name for field in dataclasses.fields(WrfTreeInputs)}
     assert read <= fields, sorted(read - fields)
+
+
+def test_boundary_of_a_chained_restart_starts_at_the_simulation_start(tmp_path):
+    """A restarted run stamps its own start as START_DATE in the restart it writes."""
+    from dataclasses import replace
+    cfg = _cfg()
+    initial = _read(_input(tmp_path / "input", cfg), cfg)
+    boundary = _boundary(tmp_path / "boundary", initial, cfg)
+    chained = replace(initial, global_attributes=dict(
+        initial.global_attributes, FLAG_RESTART=1, START_DATE="2026-08-25_18:01:00",
+        SIMULATION_START_DATE="2026-08-25_18:00:00"))
+    result = wi.read_wrfbdy(boundary, restored=chained, run_seconds=60,
+                            forcing_interval_seconds=60, cfg=cfg)
+    assert result.intervals[0].start_seconds == 0
+    with pytest.raises(ValueError, match="simulation start"):
+        wi.read_wrfbdy(boundary, restored=replace(initial, global_attributes=dict(
+            initial.global_attributes, START_DATE="2026-08-25_18:01:00")), run_seconds=60,
+            forcing_interval_seconds=60, cfg=cfg)

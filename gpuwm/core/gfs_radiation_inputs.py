@@ -502,6 +502,8 @@ class GfsRadiationInputs:
         if cp is None:
             raise RuntimeError("gfs_v17 radiation inputs run on the GPU: CuPy is not importable")
         from gpuwm.core.gfs_radiation_fix import ensure_radiation_data_dir
+        from gpuwm.ingest.field_formula import compute
+        from gpuwm.ingest.host_arrays import contiguous
         self.fast = fast
         self.dt = cp.float32 if fast else cp.float64
         self.fix_dir = ensure_radiation_data_dir(fix_dir)
@@ -511,13 +513,13 @@ class GfsRadiationInputs:
         self.lat = cp.asarray(lat_rad, dtype=cp.float64)
         # GFS's host hands its schemes longitude in [0, 2 pi): setindxaer has no wrap below the MERRA-2 grid's
         # first longitude, and getgases adds pi (not 2 pi) to a negative longitude. Normalise once here.
-        lon_rad = np.mod(np.asarray(lon_rad, dtype=np.float64), 2.0 * math.pi)
+        lon_rad = compute("angle % turn", angle=contiguous(lon_rad), turn=2.0 * math.pi)
         self.lon = cp.asarray(lon_rad, dtype=cp.float64)
         self.ncol = int(self.lat.size)
         # the host's sin/cos of latitude (libm, once per mesh), as GFS's host hands sinlat/coslat to coszmn
-        lat_h = np.asarray(lat_rad, dtype=np.float64)
-        self.sinlat = cp.asarray(np.array([math.sin(v) for v in lat_h]))
-        self.coslat = cp.asarray(np.array([math.cos(v) for v in lat_h]))
+        lat_h = contiguous(lat_rad)
+        self.sinlat = cp.asarray(compute("sine(angle)", angle=lat_h))
+        self.coslat = cp.asarray(compute("cosine(angle)", angle=lat_h))
         t = gocart_tables(self.fix_dir)
         if t["nv_aod"] != 9:
             raise RuntimeError("550 nm band is not RRTMG SW band 10; the kernel's NV_AOD is fixed at 9")

@@ -304,8 +304,10 @@ def _apply_urban(state, member, domain_id):
     after = {"fraction_sha256": _device_sha(fraction), "table_sha256": _device_sha(table)}
     # The original loader verified table hashes. Separate parameter identities
     # keep another domain's cache and the untouched original buffers intact.
+    # The host words are the tuned ones too: another card of a split run makes its copy from them.
+    private_packed = replace(private_packed, table=cp.asnumpy(table).reshape(source.table.shape))
     urban_ucm._PACKED[id(private_params)] = (private_params, private_packed)
-    urban_ucm._DEVICE_PARAMS[id(private_packed)] = (private_packed, buffers)
+    urban_ucm._DEVICE_PARAMS[cp.cuda.runtime.getDevice(), id(private_packed)] = (private_packed, buffers)
     urban.params = private_params
     receipt = {"domain_id": domain_id, "controls": controls, "before": before, "after": after,
                "base_table_sha256": original_params.sha256, "fraction_mask": "initialized urban mask",

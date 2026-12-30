@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import time
+from gpuwm.config_authority import read_config_tables, read_config_text
 
 
 def _hash(path):
@@ -98,18 +99,17 @@ def covers_area(available, wanted):
 
 def check_domain_coverage(receipt, config):
     """Check the authored parent and moving corridor before allocating prep work."""
-    import tomllib
     coverage = receipt.get("cache_reuse", {}).get("coverage")
     if coverage is None or coverage["available_area"] is None:
         return
-    planned = tomllib.loads(Path(config).read_text())
+    planned = read_config_tables(config)
     area = planned.get("fetch", {}).get("area")
     if area is None:
         # Cyclone configurations whose acquisition owner is global omit a
         # fetch hint. Reuse the wizard's projected root envelope and margin;
         # the following nest is already constrained to that parent corridor.
         from gpuwm.domain_wizard import experiment_from_text, fetch_area_hint
-        experiment = experiment_from_text(Path(config).read_text(), source=str(config))
+        experiment = experiment_from_text(read_config_text(config), source=str(config))
         parent = experiment.domains[0].run
         area = fetch_area_hint(planned["projection"], parent.nx, parent.ny,
                                source=receipt["source"], root_dx_m=parent.dx)

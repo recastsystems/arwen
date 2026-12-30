@@ -51,6 +51,13 @@ def nest_lives(outdir, run_end_s=None) -> list[dict]:
                     stop_evidence={k: life[k] for k in (
                         "max_value", "threshold", "quiet_for_s", "merged_into",
                         "overlap_fraction") if k in life})
+        # A nest that ended with the one around it took no decision of its
+        # own: the row names it among the ended ones only.
+        for gid in row.get("retired_grid_ids") or ():
+            key = current.pop(int(gid), None)
+            if key is not None and key in lives:
+                lives[key].update(stop_s=float(t or 0.0),
+                                  stop_reason="parent-ended")
         for born in row.get("born") or ():
             gid, episode = int(born["grid_id"]), int(born.get("episode", 1))
             spawn = born.get("spawn_receipt") or {}

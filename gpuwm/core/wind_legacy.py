@@ -10,7 +10,7 @@ from gpuwm.wind_legacy import read_spec, DEFAULTS
 class LegacyFarm:
     scheme='fitch_legacy'
 
-    def __init__(self,cfg,shape,*,static=None,phb=None,**kwargs):
+    def __init__(self,cfg,shape,*,static=None,phb=None,grids=True,**kwargs):
         self.shape=tuple(shape);nz,ny,nx=self.shape;self.nc=nx*ny
         self.dx=np.float32(cfg.dx);self.dt=np.float32(cfg.dt)
         self.advect=np.int32(cfg.bl_mynn_tkeadvect)
@@ -57,12 +57,22 @@ class LegacyFarm:
         self.active_columns=cp.ascontiguousarray(cp.flatnonzero(counts),cp.int32)
         self.grid=(int(self.active_columns.size),);self.block=(max(32,1<<(nz-1).bit_length()),)
         if self.block[0]>1024:raise ValueError('legacy turbine CUDA supports at most 1024 mass levels')
-        if phb is None:raise ValueError('legacy turbine physics requires the native base geopotential PHB')
-        self.phb=cp.ascontiguousarray(cp.broadcast_to(cp.asarray(phb,cp.float32), (nz+1,ny,nx)))
-        self.tke_rate=cp.zeros(shape,cp.float32);self.tke_increment=cp.zeros_like(self.tke_rate)
-        self.kernel=get_kernel('wind_legacy','legacy_drag')
+        if grids and phb is None:raise ValueError('legacy turbine physics requires the native base geopotential PHB')
+        # Without ``grids`` the farm is the table of a domain that comes up in parts (gpuwm.core.wind_windows).
+        if grids:self.phb=cp.ascontiguousarray(cp.broadcast_to(cp.asarray(phb,cp.float32), (nz+1,ny,nx)))
+        self.tke_rate=cp.zeros(shape if grids else (1,1,1),cp.float32);self.tke_increment=cp.zeros_like(self.tke_rate)
+        self.get_kernels()
         self.prefix=(self.active_columns,self.ptr,self.members,self.params)
         self.calls=0
+
+    def get_kernels(self):self.kernel=get_kernel('wind_legacy','legacy_drag')
+
+    def take(self,ids):
+        """These turbines alone, on a copy that works a part of the domain."""
+        self.params=self.params[ids];self.grid=(int(self.active_columns.size),)
+        self.prefix=(self.active_columns,self.ptr,self.members,self.params)
+
+    def turbine_rows(self):return {}
 
     def apply_mynn(self,atmosphere,fields,rates,*,step_seconds=None):
         self.calls+=1

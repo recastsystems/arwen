@@ -42,6 +42,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+from gpuwm.fetch_guard import whole
+
 TABLE_SCHEMA = "gpuwm-obs.radar-archives.v1"
 FETCH_SCHEMA = "gpuwm-obs.radar-archive-fetch.v1"
 TABLE_PATH = Path(__file__).with_name("data") / "radar_archives_world.json"
@@ -123,6 +125,7 @@ def _download(url: str, target: Path, *, opener: Callable) -> int:
         target.parent.mkdir(parents=True, exist_ok=True)
         with open(partial, "wb") as handle:
             shutil.copyfileobj(response, handle, length=1 << 20)
+        whole(response)
     partial.replace(target)
     return target.stat().st_size
 
@@ -305,8 +308,11 @@ def fetch(archive_id: str, *, site: str, valid_time: datetime, out_dir: Path,
             remote, archive_zip = handles[url]
             target = out_dir / member.rsplit("/", 1)[-1]
             target.parent.mkdir(parents=True, exist_ok=True)
-            with archive_zip.open(member) as source, open(target, "wb") as handle:
+            # Under its own name only once the zip's checksum has passed: a broken connection left half a volume there.
+            partial = target.with_name(target.name + ".part")
+            with archive_zip.open(member) as source, open(partial, "wb") as handle:
                 shutil.copyfileobj(source, handle, length=1 << 20)
+            partial.replace(target)
             files.append(target)
             sources.append(name)
         total = sum(remote.bytes_read for remote, _ in handles.values())

@@ -37,7 +37,11 @@ void microphysics_validate_outputs(
     // Its native finite SR can be negative after cancellation; the other
     // schemes retain their established [0, sr_upper] fraction contract.
     if (!(active & (1u << 31))) {
-        if (sr[index] < 0.0f) invalid |= 1u << 16;
+        // A subnormal ratio counts as zero, and the bound says so itself: minus
+        // the smallest normal number. Written as `< 0.0f`, the answer for a
+        // negative subnormal hung on the compiler: NVRTC 12.9.86 let it pass,
+        // 13.4.92 ended the forecast on it (read on an sm_120 card).
+        if (sr[index] <= -1.17549435e-38f) invalid |= 1u << 16;
         if (sr[index] > sr_upper) invalid |= 1u << 17;
     }
     if (invalid != 0) atomicOr(status, invalid);

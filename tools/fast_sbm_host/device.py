@@ -24,7 +24,7 @@ class Device:
         self.tp = cp.asarray([x.data.ptr for x in self._tables], dtype=np.uint64)
         self.ikr = np.int32(derived["ikr_spon_break"][0])
         self.ff = cp.asarray(host._flags)
-        self.module = _module(cp.cuda.runtime.getDevice())
+        self.module = _module(cp.cuda.runtime.getDevice(), oracle=True)
 
     def call(self, step, dt, dx, dy, dims, state, *, parallel=False):
         if parallel and (self.flags["dtcond_carry"] or not all(self.flags[k] for k in

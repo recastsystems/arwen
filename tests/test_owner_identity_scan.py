@@ -136,6 +136,23 @@ def test_other_users_homes_are_not_the_owner(tmp_path):
     assert scan.scan_asset(sdist) == []
 
 
+HOME = b"/ho" b"me/"      # in two pieces: the release refuses a file with a home directory in it
+
+
+@pytest.mark.parametrize("name, body, found", [
+    ("pkg/libx.so", b"\x7fELF..." + HOME + b"builder/.cargo/registry/src/x.rs", 1),
+    ("pkg/x.pyd", b"MZ...C:" + BS.encode() + b"Users" + BS.encode() + b"builder" + BS.encode() + b"src/x.rs", 1),
+    ("pkg/tool", b"\x7fELF..." + HOME + b"builder/a.rs " + HOME + b"builder/b.rs " + HOME + b"other/c.rs", 2),
+    ("pkg/libx.so", b"\x7fELF.../usr/src/gpuwm/x.rs /cargo/registry/y.rs /home/%s/", 0),
+    ("pkg/guide.md", b"the folder " + HOME + b"you/runs holds them", 0)])
+def test_a_native_member_names_no_home_of_any_builder(tmp_path, name, body, found):
+    """Four libraries built outside the remapped roots carried 76, 67 and 63 paths of the machine that made them."""
+    wheel = tmp_path / "x.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(name, body)
+    assert len(_scanner().scan_asset(wheel)) == found
+
+
 def test_archives_inside_members_are_opened(tmp_path):
     """A wheel inside a tarball, an .npz and a .gz inside a wheel: their members are read."""
 

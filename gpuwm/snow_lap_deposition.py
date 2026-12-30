@@ -26,6 +26,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.fetch_guard import whole
+
 SPECIES = ("bc_hydrophilic", "bc_hydrophobic", "oc_hydrophilic", "oc_hydrophobic",
            "dust1", "dust2", "dust3", "dust4", "dust5")
 TABLE = Path(__file__).resolve().parent/"data"/"snow_papers"/"lap_sources.json"
@@ -119,6 +121,7 @@ def fetch(url: str, cache: Path) -> Path:
     with urllib.request.urlopen(url, timeout=600) as r, open(part, "wb") as f:
         while chunk := r.read(1 << 22):
             f.write(chunk)
+        whole(r)
     part.rename(path)
     return path
 

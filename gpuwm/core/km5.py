@@ -6,6 +6,7 @@ device. Native capture replay is in tools/km5_wrf461_capture.
 import numpy as np
 
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
+from gpuwm.core.wrf_later import get_kernel as get_generation, unit
 
 
 def compute(state, cfg, km, kh, specs, *, time_t, physics_tendencies=None):
@@ -95,10 +96,12 @@ def compute(state, cfg, km, kh, specs, *, time_t, physics_tendencies=None):
             if slot not in seed:
                 seed[slot] = physics_tendencies.scalar_for(slot[len("smag_r"):])
 
+    column_unit = unit("km5", cfg.km5_version)
+
     def call(name, args, *, cells=False, stagger=""):
         bounds = [nz, ny, nx, int(bx), nx - int(bx and stagger != "x"),
                   int(by), ny - int(by and stagger != "y")]
-        get_kernel("km5", name)((grid[0], ny, nz if cells else 1), (128, 1, 1),
+        get_generation(column_unit, name)((grid[0], ny, nz if cells else 1), (128, 1, 1),
             tuple(a[x] if isinstance(x, str) else x for x in args)
             + tuple(integer(x) for x in bounds))
 

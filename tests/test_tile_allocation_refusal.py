@@ -260,12 +260,12 @@ def test_forcing_bank_is_all_or_nothing(fake, monkeypatch, stage):
 
     class Rows:
         def __getitem__(self, index):
-            if stage == "view" and index == 1:
+            if stage == "view" and index.start:
                 raise MemoryError()
             return index
 
     def allocate(shape, dtype):
-        assert shape == (2, 7) and dtype == np.float32
+        assert shape == 14 and dtype == np.float32
         if stage == "allocate":
             refuse()
         if stage == "delayed":
@@ -280,7 +280,7 @@ def test_forcing_bank_is_all_or_nothing(fake, monkeypatch, stage):
             _tile_forcing_bank([0, 1])
         assert exc.value.status == 700
     else:
-        expected = [[i, None, None, None] for i in range(2)] if stage == "ok" else None
+        expected = [[slice(7 * i, 7 * i + 7), None, None, None] for i in range(2)] if stage == "ok" else None
         assert _tile_forcing_bank([0, 1]) == expected
 
 

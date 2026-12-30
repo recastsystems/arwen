@@ -53,6 +53,21 @@ def test_auto_that_fits_resident_also_returns_the_dycore_step(monkeypatch):
         is step
 
 
+@pytest.mark.parametrize("table", [
+    {"max_redundancy": False}, {"vram_budget_bytes": 8 * 2**30},
+    {"host_budget_bytes": 40 * 2**30}, {"store": "device"}])
+def test_a_tiles_table_that_names_no_mode_is_read_by_the_planner(table):
+    """The refusal of a run that streams by itself says "set [tiles]
+    max_redundancy = false".  Written alone it was dropped as mode = "off",
+    and it also ended the streaming: the run was refused for memory."""
+    options = StreamingOptions.from_mapping(table)
+    assert options.mode == "auto"
+    assert all(getattr(options, key) == value for key, value in table.items())
+    assert StreamingOptions.from_mapping({"mode": "off", **table}).mode == "off"
+    with pytest.raises(ValueError, match="carries a tiling while mode"):
+        StreamingOptions.from_mapping({"tile_nx": 64, "tile_ny": 64, **table})
+
+
 def test_absent_streaming_block_is_the_shared_off_object():
     assert StreamingOptions.from_mapping(None) is OFF
     assert OFF.enabled is False
@@ -362,15 +377,38 @@ def test_a_pinned_tiling_consults_no_planner(monkeypatch):
     _hide_the_planner(monkeypatch)
     got = decide(_cfg(), StreamingOptions(mode="on", tile_nx=512,
                                           tile_ny=256, nbuffers=3))
+    # One tile covers this 256 x 192 domain, so a third buffer would never be filled: two are built.
     assert (got.stream, got.tile_nx, got.tile_ny, got.nbuffers) == \
-        (True, 512, 256, 3)
+        (True, 512, 256, 2)
     # The halo is taken from harness.halo_radius and NEVER configured: it is
-    # 10 + 3*time_step_sound//2 and a smaller one is silent and faster.
-    assert got.halo == 10 + 3 * _cfg().time_step_sound // 2
+    # 10 + 3*time_step_sound//2, one more for the limiter of the default
+    # transport, and a smaller one is silent and faster.
+    assert got.halo == 10 + 3 * _cfg().time_step_sound // 2 + 1
     # The pinned road still states its tile count and redundancy, from the
     # tile geometry rather than the planner.
     assert got.ntiles == 1
     assert got.redundancy == spec.redundancy(256, 192, 512, 256, got.halo)
+
+
+def test_buffers_and_pipeline_count_where_the_planner_picks_the_tile(monkeypatch):
+    """``nbuffers = 1`` without a tile size ran two or three, ``pipeline = "naive"`` ran prefetch, and nothing said so."""
+    from tilestream import driver
+
+    class Built(Exception):
+        pass
+
+    def run(store, cfg, tile_nx, tile_ny, halo, nbuffers, **kwargs):
+        raise Built(nbuffers, kwargs.get("pipeline", "prefetch"))
+
+    monkeypatch.setattr(driver, "TiledRun", run)
+    cfg = dataclasses.replace(_cfg(), nx=1024, ny=768)
+    card = dataclasses.replace(_fitting_machine(), vram_bytes=3 << 30)
+    for table, wanted in (({}, None), ({"nbuffers": 1}, 1), ({"nbuffers": 2, "pipeline": "naive"}, 2)):
+        got = decide(cfg, StreamingOptions(mode="on", **table), machine=card)
+        assert got.nbuffers == wanted or (wanted is None and got.nbuffers > 1)
+        with pytest.raises(Built) as built:
+            streaming.attach(None, cfg, got, store={}, scalars=None, tile_state_factory=None)
+        assert built.value.args == (got.nbuffers, table.get("pipeline", "prefetch"))
 
 
 def test_explicit_nssl_windows_do_not_import_the_planner(monkeypatch):
@@ -395,10 +433,80 @@ def test_the_planner_and_a_pinned_tiling_share_one_redundancy():
     assert autoplan.redundancy is spec.redundancy
 
 
-def test_a_short_halo_warns_loudly():
-    with pytest.warns(RuntimeWarning, match="how this defect hides"):
-        decide(_cfg(), StreamingOptions(mode="on", tile_nx=64, tile_ny=64,
-                                        halo=4))
+def test_a_halo_below_the_reach_of_a_step_is_refused_with_the_number_needed():
+    """It was a warning that the forecast is wrong, and the run went on."""
+    need = streaming._halo_for(_cfg())
+    pin = dict(mode="on", tile_nx=64, tile_ny=64)
+    for halo in (4, need - 2):
+        with pytest.raises(StreamingRefused, match=f"halo = {halo} is too narrow") as stop:
+            decide(_cfg(), StreamingOptions(**pin, halo=halo))
+        assert f"write {need} or more" in str(stop.value)
+    # Enough is enough, and more is only slower.
+    assert decide(_cfg(), StreamingOptions(**pin)).halo == need
+    assert decide(_cfg(), StreamingOptions(**pin, halo=need)).halo == need
+    assert decide(_cfg(), StreamingOptions(**pin, halo=need + 6)).halo == need + 6
+
+
+@pytest.mark.parametrize("extra, short, runs", [
+    ({}, 1, True), ({}, 2, False), (dict(enable_severe_diagnostics=True), 1, True),
+    # The room for updraft helicity held the limiter's cell already, and an unlimited transport reads none.
+    (dict(nwp_diagnostics=1), 1, False), (dict(moist_adv_opt=0, scalar_adv_opt=0), 1, False)])
+def test_a_halo_that_lacks_only_the_limiters_cell_runs_with_the_right_number(extra, short, runs):
+    """A file of 3.1.3 or earlier may name the number that version took by itself, and be carried on with it."""
+    cfg = dataclasses.replace(_cfg(), **extra)
+    need = streaming._halo_for(cfg)
+    options = StreamingOptions(mode="on", tile_nx=64, tile_ny=64, halo=need - short)
+    if runs:
+        assert decide(cfg, options).halo == need
+    else:
+        with pytest.raises(StreamingRefused, match=f"halo = {need - short} is too narrow"):
+            decide(cfg, options)
+
+
+def test_a_file_with_a_narrow_halo_stops_when_it_is_read(tmp_path, capsys):
+    """gpuwm check gave another reason: that no tile fits this card."""
+    from gpuwm.experiment import load_experiment
+    from test_experiment import _write
+
+    def load(halo):
+        return load_experiment(_write(tmp_path, d01=(
+            f'tiles = {{ mode = "on", tile_nx = 32, tile_ny = 32, halo = {halo} }}')))
+
+    with pytest.raises(StreamingRefused, match="halo = 2 is too narrow for d01"):
+        load(2)
+    assert load(40).root.tiles.halo == 40
+    assert not capsys.readouterr().err
+    need = streaming._halo_for(load(40).root.run)
+    load(need - 1)
+    said = capsys.readouterr().err
+    assert said.count("\n") == 1 and f"d01 takes halo = {need}, not the {need - 1} of the [tiles] table" in said
+    # The flag replaces the file's mode, and then nothing is cut.
+    with streaming.tiles_flag("off"):
+        load(2)
+
+
+def test_a_narrow_halo_beside_auto_stops_where_the_domain_is_cut():
+    """Beside auto the tiling of the file waits; a domain that fits runs whole."""
+    from tilestream.autoplan import Machine
+
+    cfg = dataclasses.replace(_cfg(), nx=1024, ny=768, nz=49)
+    options = StreamingOptions.from_mapping({"mode": "auto", "tile_nx": 256, "tile_ny": 192, "halo": 4})
+    roomy = Machine(vram_bytes=80 << 30, host_bytes=512 << 30, vram_headroom=0.0)
+    assert not decide(cfg, options, machine=roomy).stream
+    whole = decide(cfg, StreamingOptions(mode="auto"), machine=roomy).resident_bytes
+    small = Machine(vram_bytes=int(whole * 0.8), host_bytes=512 << 30, vram_headroom=0.0)
+    with pytest.raises(StreamingRefused, match="halo = 4 is too narrow"):
+        decide(cfg, options, machine=small)
+
+
+def test_only_a_test_can_starve_the_halo():
+    """The control run that has to come out wrong keeps its switch; no table does."""
+    options = StreamingOptions(mode="on", tile_nx=64, tile_ny=64, halo=4, starved_halo=True)
+    assert decide(_cfg(), options).halo == 4
+    assert "starved_halo" not in options.to_mapping()
+    with pytest.raises(ValueError, match="starved_halo"):
+        StreamingOptions.from_mapping({"mode": "on", "tile_nx": 64, "tile_ny": 64,
+                                       "halo": 4, "starved_halo": True})
 
 
 # --------------------------------------------------------------------------
@@ -643,6 +751,62 @@ def test_auto_that_declines_is_recorded_rather_than_merely_absent():
     assert "fits resident" in decisions[1].reason
 
 
+@pytest.mark.parametrize("streams", [False, True])
+def test_a_single_domain_keeps_the_decision_it_was_loaded_for(monkeypatch, streams):
+    """``auto`` was asked again after the load, with whatever memory was free by then.
+
+    A domain already in main memory could then be told to run whole on the card, and stopped.
+    """
+    import types
+
+    def asked_again(*args, **kwargs):
+        raise AssertionError("the decision was taken a second time")
+
+    monkeypatch.setattr(streaming, "decide_tree", asked_again)
+    monkeypatch.setattr(streaming, "decide", asked_again)
+    first = types.SimpleNamespace(stream=streams, store="host" if streams else None, detail={})
+    built = types.SimpleNamespace(name="stepper")
+    given = []
+    monkeypatch.setattr(streaming, "reconstruction_reservation", lambda decision: None)
+    monkeypatch.setattr(streaming, "make_stepper", lambda *a, decision, **k: given.append(decision) or built)
+    monkeypatch.setattr(streaming, "is_streaming", lambda stepper: streams)
+    decisions: dict = {}
+    steppers = streaming.steppers_for_tree(
+        _one_grid_model(), StreamingOptions(mode="auto"), lone_decision=first, decisions=decisions)
+    assert given == [first] and decisions == {1: first}
+    assert steppers == ({1: built} if streams else {})
+
+
+def test_the_prepared_single_domain_door_hands_its_first_decision_on():
+    from pathlib import Path
+
+    door = Path(streaming.__file__).parents[1] / "prepared_single_domain_forecast.py"
+    call = door.read_text(encoding="utf-8").split("steppers = streaming.steppers_for_tree(", 1)[1][:400]
+    assert "lone_decision=stream_decision" in call
+
+
+def test_an_adaptive_halo_is_planned_at_the_largest_map_factor_of_the_whole_domain():
+    """The slab a domain is loaded through has a smaller one than the domain, and its halo was too narrow."""
+    import types
+
+    import numpy as np
+
+    from gpuwm.prepared_single_domain_forecast import _whole_domain_map_factor
+
+    rows = np.linspace(1.0, 1.25, 12, dtype=np.float64)[:, None] * np.ones((12, 9))
+    grid = types.SimpleNamespace(mapfac_u=lambda: rows, mapfac_v=lambda: rows * 0.5)
+    options = StreamingOptions(mode="auto")
+    adaptive, fixed = (types.SimpleNamespace(use_adaptive_time_step=value) for value in (True, False))
+    inputs, first_rows = (types.SimpleNamespace(grid=grid) for grid in (grid, types.SimpleNamespace(
+        mapfac_u=lambda: rows[:4], mapfac_v=lambda: rows[:4] * 0.5)))
+    whole = _whole_domain_map_factor(options, adaptive, inputs).acoustic_map_factor
+    slab = _whole_domain_map_factor(options, adaptive, first_rows).acoustic_map_factor
+    assert whole >= 1.25 > slab
+    # A step of fixed length asks nothing of the grid.
+    assert _whole_domain_map_factor(options, fixed, types.SimpleNamespace()) is options
+    assert _whole_domain_map_factor(OFF, adaptive, types.SimpleNamespace()) is OFF
+
+
 def test_the_receipt_tells_a_declined_auto_apart_from_an_unconfigured_run():
     """THE CONTROL, and it is the whole point of the receipt.
 
@@ -706,7 +870,7 @@ def test_a_receipt_for_a_domain_that_did_stream_says_so_and_names_the_tiling():
     # The tile count and the redundancy ride beside the tiling (measured
     # 2026-09-26): the two numbers a streamed step's pace follows.
     cfg = _cfg()
-    halo = 10 + 3 * cfg.time_step_sound // 2
+    halo = 10 + 3 * cfg.time_step_sound // 2 + 1
     ntiles, redundancy = streaming.tiling_shape(cfg, 64, 64, halo)
     assert receipt["domains"]["1"] == {
         "streamed": True, "reason": "[tiles] pins the tiling",
@@ -1164,11 +1328,11 @@ def test_a_nested_config_preserves_the_requested_pinned_tiling():
         assert (options.mode, options.tile_nx, options.tile_ny) == ("on", 32, 32)
 
 
-def test_the_moving_domain_is_named_because_a_domain_that_moves_is_a_nest():
-    """A [relocation] reader is thinking about the follow domain.
+def test_the_moving_domain_is_named_because_a_domain_that_moves_is_a_nest(capsys):
+    """A [relocation] reader is thinking about the domain that moves, d02.
 
-    Without this clause the refusal quotes a parent_id they never typed,
-    and reads as being about some other grid.
+    One table for the whole tree: only the nest that moves takes its store
+    into main memory, and the line names it and not d01.
     """
     raw = _raw_nested_experiment()
     raw["tiles"] = {"mode": "on", "store": "device"}
@@ -1176,11 +1340,11 @@ def test_the_moving_domain_is_named_because_a_domain_that_moves_is_a_nest():
         "enabled": True, "grid_id": 2,
         "move": [{"at_seconds": 120.0, "di_parent_cells": 1,
                   "dj_parent_cells": 0}]}
-    with pytest.raises(StreamingRefused) as refusal:
-        _build(raw)
-    text = str(refusal.value)
-    assert "[relocation] follow domain" in text
-    assert "d02" in text and "host store" in text
+    exp = _build(raw)
+    assert exp.domain(2).tiles.store == "host"
+    assert (exp.domain(1).tiles or exp.tiles).store == "device"
+    said = capsys.readouterr().err
+    assert "d02 moves, so its tiles keep their store" in said and "d01" not in said
 
 
 #: A valid storm-tracking table, the shape ``[[domain]].follow`` wraps.
@@ -1189,41 +1353,35 @@ _DOMAIN_FOLLOW = dict(field="pressure", threshold=30.0, level_hpa=850.0,
                       max_shift_cells=4, cooldown_seconds=0.0)
 
 
-def test_device_store_follower_is_refused_at_config_load():
-    """A per-domain follower with a device store dies at the first move.
+def test_device_store_follower_keeps_its_store_in_main_memory(capsys):
+    """A nest that follows a storm in tiles, with ``store = "device"`` in its own row.
 
-    The move captures the OUTGOING child's arrays and closes its tile
-    owner; the reconstruction road publishes a pinned HOST store, so a
-    device store frees the donor the overlap transplant still has to
-    read, and keeping it alive holds two whole domain stores on the card.
-    A device store saves no VRAM, so neither remedy costs capability.
-    Today this configuration loads and crashes mid-run instead.
+    The move reads the outgoing nest's arrays while the new one is built, so a
+    device store would hold two whole domains on the card.  This configuration
+    once loaded and crashed at the first move, then it was refused; now the
+    store lies in main memory and one line says so.
     """
     raw = _raw_nested_experiment()
     raw["domain"][1]["follow"] = dict(_DOMAIN_FOLLOW, cadence_seconds=600.0)
     raw["domain"][1]["tiles"] = {"mode": "on", "store": "device"}
-    with pytest.raises(StreamingRefused) as refusal:
-        _build(raw)
-    text = str(refusal.value)
-    assert "d02" in text
-    assert "tiles.store = 'host'" in text
-    assert "tiles.mode = 'off'" in text
+    nest = _build(raw).domain(2)
+    assert (nest.tiles.mode, nest.tiles.store) == ("on", "host")
+    said = capsys.readouterr().err
+    assert "d02 moves, so its tiles keep their store in the computer's memory" in said
+    assert "store = 'host'" in said
 
 
-def test_auto_follower_with_its_own_device_store_is_refused_at_config_load():
-    """Under auto, a device store the follower's own row declares is refused.
+def test_auto_follower_with_its_own_device_store_keeps_it_in_main_memory(capsys):
+    """Under auto, a device store the follower's own row declares: the nest runs, with its store in main memory.
 
-    auto never picks a device store, so one written on the moving domain's
-    own row is a contradiction the first move would end the run on.
+    auto never picks a device store itself, so this one was written by the user.  It was refused here.
     """
     raw = _raw_nested_experiment()
     raw["domain"][1]["follow"] = dict(_DOMAIN_FOLLOW, cadence_seconds=600.0)
     raw["domain"][1]["tiles"] = {"mode": "auto", "store": "device"}
-    with pytest.raises(StreamingRefused) as refusal:
-        _build(raw)
-    text = str(refusal.value)
-    assert "[[domain]].follow domain d02" in text
-    assert "tiles.store = 'host'" in text and "tiles.mode = 'off'" in text
+    nest = _build(raw).domain(2)
+    assert (nest.tiles.mode, nest.tiles.store) == ("auto", "host")
+    assert "d02 moves, so its tiles keep their store in the computer's memory" in capsys.readouterr().err
 
 
 def test_auto_follower_inheriting_the_tree_device_store_loads():
@@ -1413,13 +1571,14 @@ def test_the_per_domain_receipt_says_the_tree_wide_mode_was_overridden():
     -- so pinning it moves no shipped byte.
     """
     raw = _raw_nested_experiment()
-    raw["domain"][1]["tiles"] = {"mode": "on", "tile_nx": 13, "tile_ny": 13}
+    # 7 and the 16 cells on both sides of it are the 39 cells of the nest: the widest tile it has.
+    raw["domain"][1]["tiles"] = {"mode": "on", "tile_nx": 7, "tile_ny": 7}
     exp = _build(raw)
     receipt = streaming.streaming_receipt(exp.tiles, _decisions_for(exp))
     assert receipt["summary"] == (
         "[tiles] mode='off' tree-wide, overridden per domain "
-        "(d02 mode='on'): grid(s) [2] streamed (d02 tile 13x13 + halo 16, "
-        "9 tiles at 11.98x redundancy), [1] ran resident")
+        "(d02 mode='on'): grid(s) [2] streamed (d02 tile 5x5 + halo 17, "
+        "64 tiles at 64.00x redundancy), [1] ran resident")
 
 
 def test_the_per_domain_receipt_fix_moves_no_shipped_receipt_byte():
@@ -1445,14 +1604,14 @@ def test_the_per_domain_receipt_fix_moves_no_shipped_receipt_byte():
     exp = _build(raw)
     receipt = streaming.streaming_receipt(exp.tiles, _decisions_for(exp))
     assert receipt["summary"] == (
-        "[tiles] mode='on': grid(s) [1] streamed (d01 tile 13x13 + halo 16, "
-        "25 tiles at 12.36x redundancy), [2] ran resident")
+        "[tiles] mode='on': grid(s) [1] streamed (d01 tile 13x13 + halo 17, "
+        "25 tiles at 13.48x redundancy), [2] ran resident")
     assert receipt["configured_mode"] == "on"
     assert receipt["streamed_any"] is True
     assert receipt["domains"] == {
         "1": {"streamed": True, "reason": "[tiles] pins the tiling",
-              "tile_nx": 13, "tile_ny": 13, "nbuffers": 2, "halo": 16,
-              "store": "host", "ntiles": 25, "redundancy": 12.3596},
+              "tile_nx": 13, "tile_ny": 13, "nbuffers": 2, "halo": 17,
+              "store": "host", "ntiles": 25, "redundancy": 13.4827},
         "2": {"streamed": False, "reason": "[tiles] mode = 'off'",
               "configured_mode": "off"}}
 
@@ -2398,33 +2557,6 @@ def test_the_prepared_factory_builds_buffers_on_the_domains_coordinate():
         "hand it to make_physics_state, which rebuilds the DEFAULT stretch")
 
 
-def test_the_routes_that_stream_do_not_refuse_the_mode_that_asks_for_it():
-    """mode = 'on' was refused at admission BY THE ROUTES THAT SUPPORT IT.
-
-    refuse_unrouted_streaming was written when the prepared routes passed no
-    builders.  They pass them now -- the test above is the proof -- but the
-    admission refusal outlived the wiring, so the explicit form was rejected
-    with a message asserting the route wired no builder while mode = 'auto'
-    streamed through that very builder.  `gpuwm go` mirrored the refusal
-    before the download, making the front door most users type the last
-    place that rejected streaming.
-    """
-    import inspect
-
-    import gpuwm.go_cli as go
-    import gpuwm.prepared_domain_tree_forecast as tree
-    import gpuwm.prepared_single_domain_forecast as single
-
-    for module in (single, tree, go):
-        src = inspect.getsource(module)
-        calls = [line for line in src.splitlines()
-                 if "refuse_unrouted_streaming(" in line
-                 and not line.strip().startswith("#")]
-        assert not calls, (
-            f"{module.__name__} refuses [tiles] mode='on' at admission but "
-            f"wires a streamed-domain builder: {calls}")
-
-
 def test_the_run_route_reads_tiles_instead_of_refusing_it():
     """``gpuwm run`` streams now, so its front-door refusal is GONE.
 
@@ -2446,7 +2578,6 @@ def test_the_run_route_reads_tiles_instead_of_refusing_it():
     scheduled = inspect.getsource(runtime._run_built_experiment)
     assert "builders=_streaming.builders_for_tree(model, exp.tiles)" in scheduled
     assert "_run_built_experiment(" in src
-    assert "refuse_unrouted_streaming(exp, \"gpuwm run\"" not in src
     # The single-domain arm is wired too, through the same builder the
     # offline child uses -- a root with no tree.
     assert "standalone_domain_builder(" in src
@@ -2765,7 +2896,13 @@ def test_the_prepared_route_refreshes_before_the_final_health_and_digest():
     # too, and that earlier call is not the one this is about: at entry the
     # state IS the domain, because nothing has streamed off it yet.
     health = src.index('validate(phase="final.d01")')
-    digest = src.index("final_digest = canonical_state_digest(")
+    # A whole domain, with no stepper to read back, takes its digest while the
+    # writers finish; every other domain takes it after the refresh.
+    whole = src.index("resident_end = (bundle is None and steppers.get(int(node.cfg.grid_id)) is None")
+    early = src.index("final_digest = canonical_state_digest(")
+    assert whole < early < refresh and "if resident_end:" in src[whole:early]
+    digest = src.index("final_digest = canonical_state_digest(", refresh)
+    assert "if not resident_end:" in src[health:digest]
     assert refresh < health < digest, (
         "the streamed domain must be copied back BEFORE the final health "
         "gate and the canonical digest read node.state")
@@ -3402,58 +3539,40 @@ def test_a_decided_off_domain_is_priced_resident_not_at_the_streamed_floor():
     assert streaming._decision_claim_bytes(node, off) == resident
 
 
-# --- Defect B: a mode that is AUTO must not carry the planner's answers --
+# --- A tiling written beside auto counts where the domain streams ---------
 
 
-@pytest.mark.parametrize("table,named", [
-    ({"mode": "auto", "nbuffers": 2}, "nbuffers"),
-    ({"mode": "auto", "tile_nx": 256, "tile_ny": 256}, "tile_nx"),
-    ({"mode": "auto", "halo": 4}, "halo"),
-])
-def test_auto_with_a_pinned_key_is_refused(table, named):
-    """A surface that is SET and silently overridden is a defect.
+@pytest.mark.parametrize("pins", [dict(nbuffers=1), dict(tile_nx=256, tile_ny=192), dict(tile_nx=256, tile_ny=192, nbuffers=1)])
+def test_a_tiling_beside_auto_never_streams_a_domain_that_fits_and_cuts_one_that_does_not(pins):
+    """THE BREAKAGE: beside auto a pinned tile streamed a domain that fits, and ``nbuffers = 2`` planned 3."""
+    from tilestream.autoplan import Machine
 
-    MEASURED on this tip before the refusal: ``mode = "auto"`` with
-    ``nbuffers = 1`` planned 2 buffers and warned about nothing -- the key
-    reaches no callee, because ``decide`` reads ``options.nbuffers`` only
-    inside the pinned short-circuit and hands ``autoplan.plan`` neither it
-    nor ``max_nbuffers``.  On the four-domain tree this was found on,
-    ``nbuffers = 2`` planned 3.  The receipt then records the request
-    beside the outcome and reconciles nothing.
-
-    ``tile_nx`` is the worse half: it does not merely constrain the plan,
-    it overrides the VERDICT.  The pinned short-circuit returns before
-    the planner is consulted at all, so ``mode = "auto"`` with a tiling
-    streams a domain that FITS -- measured, 256x192x49 against a 32 GiB
-    card: ``auto`` alone answers "the domain fits resident on this card",
-    ``auto`` plus a 32x32 tiling streams it.  ``docs/public/TILES.md``
-    says in as many words that "auto does not stream a domain that fits".
-
-    REFUSED rather than honoured, because the doc already decides it:
-    auto's documented product IS the planner's tiling, and the optional
-    keys are documented under ``mode = "on"``.  The remedy that actually
-    binds under auto is a smaller budget, and the message says so.
-    """
-    with pytest.raises(ValueError, match=named):
-        StreamingOptions.from_mapping(table)
+    cfg = dataclasses.replace(_cfg(), nx=1024, ny=768, nz=49)
+    options = StreamingOptions.from_mapping({"mode": "auto", **pins})
+    assert options.tile_nx is None and options.nbuffers is None and dict(options.tiled_pins) == pins
+    # The same answer as auto's own where the domain fits whole, and the written tiling where it does not.
+    roomy = Machine(vram_bytes=80 << 30, host_bytes=512 << 30, vram_headroom=0.0)
+    assert not streaming.decide(cfg, options, machine=roomy).stream
+    whole = streaming.decide(cfg, StreamingOptions(mode="auto"), machine=roomy).resident_bytes
+    small = Machine(vram_bytes=int(whole * 0.8), host_bytes=512 << 30, vram_headroom=0.0)
+    assert streaming.decide(cfg, StreamingOptions(mode="auto"), machine=small).stream
+    decision = streaming.decide(cfg, options, machine=small)
+    asked = streaming.decide(cfg, StreamingOptions(mode="on", **pins), machine=small)
+    assert decision.stream and (decision.tile_nx, decision.tile_ny, decision.nbuffers) == (
+        asked.tile_nx, asked.tile_ny, asked.nbuffers)
+    assert all(getattr(decision, name) == value for name, value in pins.items())
+    assert "does not fit" in decision.reason and all(f"{name} = {value}" in decision.reason for name, value in pins.items())
 
 
-def test_the_auto_refusal_names_the_breakage_and_a_way_out():
-    """The gate law: a refusal that names no breakage does not exist."""
-    with pytest.raises(ValueError) as refusal:
-        StreamingOptions.from_mapping({"mode": "auto", "nbuffers": 2})
-    text = str(refusal.value)
-
-    # The breakage, named.
-    assert "SILENTLY IGNORE" in text and "nbuffers" in text
-    # ...and named concretely enough to be checkable: the measurement, and
-    # the promise auto breaks.
-    assert "planning 3" in text
-    assert "stream a domain that FITS" in text
-    # The three ways out, so the refusal is actionable.
-    assert "mode = 'on'" in text
-    assert "vram_budget_bytes" in text
-    assert "delete nbuffers" in text
+def test_a_tiling_beside_auto_is_written_back_as_it_was_read_and_follows_the_mode():
+    table = {"mode": "auto", "tile_nx": 256, "tile_ny": 128, "nbuffers": 2}
+    options = StreamingOptions.from_mapping(table)
+    written = {key: value for key, value in options.to_mapping().items() if value is not None}
+    assert StreamingOptions.from_mapping(written) == options and written.items() >= table.items()
+    assert dataclasses.replace(options, mode="on") == StreamingOptions(mode="on", tile_nx=256, tile_ny=128, nbuffers=2)
+    assert dataclasses.replace(options, mode="off") == StreamingOptions(mode="off")
+    with pytest.raises(ValueError, match="given together"):
+        StreamingOptions(mode="auto", tile_nx=64)
 
 
 # --------------------------------------------------------------------------

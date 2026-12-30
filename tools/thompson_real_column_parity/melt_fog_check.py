@@ -26,6 +26,7 @@ CARD = "--card" in sys.argv
 for _name in [n for n in os.environ if n.startswith(("GPUWM_FAST_DEFAULTS", "GPUWM_THOMPSON_", "GPUWM_FWD_SPEED", "ARWEN_"))]:
     if "TABLE" not in _name:
         del os.environ[_name]
+os.environ.setdefault("GPUWM_OFFLINE", "1")         # a check reads the tables on this machine and asks no other for them
 os.environ.update(GPUWM_NUMERICS="fast", GPUWM_WRF_EXACT="0", **({"GPUWM_FAST_DEFAULTS": "1"} if CARD else {"GPUWM_THOMPSON_CLOSED": "1"}))
 
 import numpy as np  # noqa: E402
@@ -35,6 +36,7 @@ if not CARD:
     host_backend.install()
 import cupy as cp  # noqa: E402
 from gpuwm.core import microphysics as M, microphysics_aerosol as A, rcon, thompson_column, thompson_runtime  # noqa: E402
+from gpuwm import thompson_density_tables as density  # noqa: E402
 from gpuwm.core import thompson_aerosol_launch as launch  # noqa: E402
 from tools.thompson_aerosol_column_oracle.column_state import ColumnState  # noqa: E402
 
@@ -105,6 +107,15 @@ def _tables_rcon(root, device):
     return owner, np.asarray([owner[n].ctypes.data for n in sorted(owner)], np.uint64).view(np.float64)   # the shim's table type
 
 
+def _hail_table_that_lies_here(root, *, force_read=False):
+    """A plain run fetches this 643 MiB table on its first use; a check asks no other computer and leaves the form out."""
+    table = Path(root) / density.HAIL_MP38_TABLE_FILE
+    if not table.is_file():
+        raise FileNotFoundError(f"{table} is not there")
+    return Path(root)
+
+
+density.stage_hail_table_for_run = _hail_table_that_lies_here
 thompson_column.tables, thompson_column.table_identity = _tables44, lambda cfg: None
 if not CARD:
     thompson_runtime.snow_moment_table = lambda axis: None                          # the files' table: neither question reads it

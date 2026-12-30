@@ -74,6 +74,14 @@ def test_inner_core_controls_the_carried_nest_placement():
     assert exp.domains[1].follow.tracker.refine_grid_id == 3
 
 
+def test_the_inner_nest_of_an_hrrr_storm_keeps_the_lake_model_its_file_asks_for():
+    """The HRRR suite sets sf_lake_physics = 1 in [shared]; both nests keep it."""
+    text, exp = tc.configuration_text(cycle="2024100912", point=(38.5, -97.5), forcing_source="hrrr",
+                                      inner_nest=(3, 120.))
+    assert tomllib.loads(text)["shared"]["sf_lake_physics"] == 1
+    assert [d.run.sf_lake_physics for d in exp.domains] == [1, 1, 1]
+
+
 def test_target_machine_reaches_pricing_and_memory_refusal_keeps_config_unpublished(monkeypatch):
     seen = []
     machine = object()

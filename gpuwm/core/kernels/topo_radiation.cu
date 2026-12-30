@@ -317,10 +317,15 @@ extern "C" __global__ void topo_shadow_init(
 
 // One quarter's scan (module_radiation_driver.F:4681-4755).  `along_j`
 // scans rows (north/south quarters), otherwise columns (east/west).
+// ri and rj are formed from the column's number in the WHOLE domain
+// (i + i0, j + j0; WRF's patches carry the same global i and j): their
+// single-precision rounding depends on the size of that number, and a
+// window that counted from its own corner put the last bits of the
+// interpolation weight, and so of the shadow, elsewhere.
 __device__ __forceinline__ void tr_scan(
     const float* __restrict__ ht_loc, int nx, int ny, int i, int j,
     int step, bool along_j, float t, float dx, float dy, float csza,
-    int gpshad, int* mask, float* shad)
+    int gpshad, int i0, int j0, int* mask, float* shad)
 {
     const float h0 = ht_loc[TR_W(i, j)];
     for (int n = 1; n <= gpshad; ++n) {
@@ -330,21 +335,21 @@ __device__ __forceinline__ void tr_scan(
         float dxabs;
         if (along_j) {
             // ri = i + (jj-j)*tan(sol_azi)
-            r = __fadd_rn((float)i, __fmul_rn((float)(k - j), t));
-            c1 = (int)r;
+            r = __fadd_rn((float)(i + i0), __fmul_rn((float)(k - j), t));
+            c1 = (int)r - i0;
             const float a = __fmul_rn(dy, (float)(k - j));
-            const float b = __fmul_rn(dx, __fsub_rn(r, (float)i));
+            const float b = __fmul_rn(dx, __fsub_rn(r, (float)(i + i0)));
             dxabs = __fsqrt_rn(__fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b)));
         } else {
             // rj = j - (ii-i)*tan(pi/2.+sol_azi)
-            r = __fsub_rn((float)j, __fmul_rn((float)(k - i), t));
-            c1 = (int)r;
+            r = __fsub_rn((float)(j + j0), __fmul_rn((float)(k - i), t));
+            c1 = (int)r - j0;
             const float a = __fmul_rn(dx, (float)(k - i));
-            const float b = __fmul_rn(dy, __fsub_rn(r, (float)j));
+            const float b = __fmul_rn(dy, __fsub_rn(r, (float)(j + j0)));
             dxabs = __fsqrt_rn(__fadd_rn(__fmul_rn(a, a), __fmul_rn(b, b)));
         }
         const int c2 = c1 + 1;
-        const float wgt = __fsub_rn(r, (float)c1);
+        const float wgt = __fsub_rn(r, (float)(c1 + (along_j ? i0 : j0)));
         // Iteration-1 bounds on one patch: ips = jps = 1, ipe = nx,
         // jpe = ny (pre_radiation_driver passes min(ipe,ide-1)).
         bool stop;
@@ -378,6 +383,7 @@ extern "C" __global__ void topo_shadow_scan(
     const float* __restrict__ xlong, const float* __restrict__ sina,
     const float* __restrict__ cosa, float xtime, float gmt, float radfrq,
     float declin, float dx, float dy, float shadlen, int nx, int ny,
+    const int* __restrict__ columns,
     int* __restrict__ shadowmask, float* __restrict__ ht_shad)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -390,6 +396,9 @@ extern "C" __global__ void topo_shadow_scan(
                              1440.0f);
     const float pi = tr_pi();
     const int gpshad = (int)__fadd_rn(__fdiv_rn(shadlen, dx), 1.0f);
+    // columns = row * (width of the whole domain) + column, from 0
+    const int wide = ny > 1 ? columns[nx] - columns[0] : nx;
+    const int i0 = columns[0] % wide, j0 = columns[0] / wide;
 
     int mask = shadowmask[TR_M(i, j)];
     float shad = ht_shad[TR_M(i, j)];
@@ -429,21 +438,21 @@ extern "C" __global__ void topo_shadow_scan(
     if (sol_azi > __fmul_rn(1.75f, pi) || sol_azi < pi_quarter) {
         // sun is in the northern quarter
         tr_scan(ht_loc, nx, ny, i, j, +1, true, tr_tan(sol_azi), dx, dy,
-                csza, gpshad, &mask, &shad);
+                csza, gpshad, i0, j0, &mask, &shad);
     } else if (sol_azi < __fmul_rn(0.75f, pi)) {
         // sun is in the eastern quarter
         tr_scan(ht_loc, nx, ny, i, j, +1, false,
                 tr_tan(__fadd_rn(__fdiv_rn(pi, 2.0f), sol_azi)), dx, dy,
-                csza, gpshad, &mask, &shad);
+                csza, gpshad, i0, j0, &mask, &shad);
     } else if (sol_azi < __fmul_rn(1.25f, pi)) {
         // sun is in the southern quarter
         tr_scan(ht_loc, nx, ny, i, j, -1, true, tr_tan(sol_azi), dx, dy,
-                csza, gpshad, &mask, &shad);
+                csza, gpshad, i0, j0, &mask, &shad);
     } else {
         // sun is in the western quarter
         tr_scan(ht_loc, nx, ny, i, j, -1, false,
                 tr_tan(__fadd_rn(__fdiv_rn(pi, 2.0f), sol_azi)), dx, dy,
-                csza, gpshad, &mask, &shad);
+                csza, gpshad, i0, j0, &mask, &shad);
     }
     shadowmask[TR_M(i, j)] = mask;
     ht_shad[TR_M(i, j)] = shad;
@@ -505,12 +514,13 @@ extern "C" __global__ void topo_rad_adjust(
     const int* __restrict__ shadowmask,
     const float* __restrict__ diffuse_frac, const float* __restrict__ hrang,
     const float* __restrict__ slope, const float* __restrict__ slp_azi,
-    float declin, int n,
+    const float* __restrict__ declination, int n,
     float* __restrict__ swdown, float* __restrict__ gsw,
     float* __restrict__ swnorm, float* __restrict__ gswsave)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n) return;
+    const float declin = declination[0];               // one number of the domain, kept on the card
     // pi = 4.*atan(1.); degrad=pi/180.
     const float degrad = __fdiv_rn(tr_pi(), 180.0f);
     const float sw = swdown[idx];

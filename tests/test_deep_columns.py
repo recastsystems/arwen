@@ -175,15 +175,15 @@ def test_a_256_level_thompson_column_prices_what_it_priced_before():
 
 
 # ---------------------------------------------------------------------------
-# generated column units: the workspace route above 256 levels
+# generated column units: the workspace route above 64 levels
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("nz,cap", [(1, 64), (64, 64), (65, 128), (256, 256),
+@pytest.mark.parametrize("nz,cap", [(1, 64), (64, 64), (65, 96), (128, 128), (256, 256),
                                     (257, 288), (300, 320), (1024, 1024)])
 def test_the_generated_unit_capacity_steps(nz, cap):
     from gpuwm.core import column_workspace as cw
     assert cw.capacity(nz) == cap
-    assert cw.uses_workspace(nz) == (cap > 256)
+    assert cw.uses_workspace(nz) == (cap > 64)
     with pytest.raises(ValueError, match="at most 1024"):
         cw.capacity(1025)
 
@@ -195,18 +195,29 @@ def test_the_workspace_route_moves_every_column_array_and_nothing_else(unit):
     macro = cw.UNITS[unit]
     shipped = module_source_int_defines(unit, ((macro, 256),))
     deep = module_source_int_defines(unit, cw.unit_defines(unit, 300))
-    assert "gpuwm_cws" not in shipped
+    assert "gpuwm_cws" not in shipped and "GpuwmLane" not in shipped
     declared = shipped.count(f"{macro}]") + shipped.count(f"{macro}+1]")
-    assert deep.count("gpuwm_cws(") - 1 >= declared > 0  # one use in the helper itself
+    assert deep.count("= gpuwm_cws<") >= declared > 0
     assert "gpuwm_cws_param" in deep and "gpuwm_col0+blockIdx.x" in deep
-    # Outside the moved declarations, the entry kernel's two seams and the
-    # helper, every line of the unit is the shipped line, in order.
+    # Outside the moved declarations, the parameter lists that take them, the
+    # entry kernel's two seams and the helper, every line of the unit is the
+    # shipped line, in order; an address inside an array is written by name.
     import difflib
+    import re
+
+    def as_shipped(line):
+        while (at := line.find("gpuwm_at(")) >= 0:
+            comma, end, depth = line.index(",", at), at + len("gpuwm_at("), 1
+            while depth:
+                depth += {"(": 1, ")": -1}.get(line[end], 0)
+                end += 1
+            line = f"{line[:at]}(&{line[at + len('gpuwm_at('):comma]}[{line[comma + 1:end - 1]}]){line[end:]}"
+        return line
     shipped_lines = shipped.splitlines()
     deep_lines = deep.splitlines()
     helper = deep_lines.index("__shared__ char* gpuwm_cws_shared;")
-    helper_end = deep_lines.index("}", helper)
-    deep_lines = deep_lines[:helper - 2] + deep_lines[helper_end + 1:]
+    helper_end = max(i for i, line in enumerate(deep_lines) if "gpuwm_at(T* a" in line)
+    deep_lines = [as_shipped(line) for line in deep_lines[:helper - 2] + deep_lines[helper_end + 1:]]
     removed, added = [], []
     for line in difflib.unified_diff(shipped_lines, deep_lines, lineterm="", n=0):
         if line.startswith(("---", "+++", "@@")):
@@ -215,9 +226,9 @@ def test_the_workspace_route_moves_every_column_array_and_nothing_else(unit):
     assert removed and added
     def seam(line):
         return (macro in line or "blockIdx.x*blockDim.x+threadIdx.x" in line
-                or line.rstrip().endswith((")", ") {")))
+                or re.search(r"\b(?:float|double|bool)\s*\*", line) or line.rstrip().endswith((")", ") {")))
     assert [line for line in removed if not seam(line)] == []
-    assert [line for line in added if "gpuwm_c" not in line
+    assert [line for line in added if "gpuwm_c" not in line and "GpuwmP" not in line
             and line != f"#define {cw.WORKSPACE_DEFINE} 1"
             and not line.startswith(f"#define {macro} ")] == []
 
@@ -235,8 +246,24 @@ def test_a_deep_generated_unit_is_priced_by_its_workspace():
     shallow = experiment_from_run_config(
         RunConfig(nx=200, ny=160, nz=200, dx=3000.0, dy=3000.0, ztop=20000.0,
                   dt=10.0, run_seconds=10.0, mp_physics=27), datetime(2026, 11, 18, 6))
-    assert pf.generated_column_workspace_bytes(shallow) == 0
-    assert pf.kernel_local_frame_bytes(shallow)["udm"] == 38896 * 4
+    assert pf.generated_column_workspace_bytes(shallow) == cw.workspace_bytes("udm", 200, 32000) > 0
+    assert pf.kernel_local_frame_bytes(shallow)["udm"] == pf.GENERATED_WORKSPACE_FRAMES["udm"]
+
+
+@pytest.mark.parametrize("selected", [dict(mp_physics=27), dict(mp_physics=29), dict(mp_physics=8, thompson_version="wrf_44")])
+def test_80_levels_take_a_fraction_of_a_16_gb_card(selected):
+    """At 80 levels the kernel stack of these schemes alone was 8 to 14 GB on a 16 GB card."""
+    from gpuwm.config import RunConfig
+    from gpuwm.core import preflight as pf
+    from gpuwm.experiment import experiment_from_run_config
+    def held(nz):
+        exp = experiment_from_run_config(RunConfig(nx=200, ny=160, nz=nz, dx=3000.0, dy=3000.0, ztop=20000.0, dt=10.0,
+                                                   run_seconds=10.0, **selected), datetime(2026, 11, 18, 6))
+        unit = {27: "udm", 29: "rcon"}.get(exp.domains[0].run.mp_physics, "thompson_column")
+        return pf.kernel_local_frame_bytes(exp)[unit], pf.generated_column_workspace_bytes(exp)
+    assert held(64) == (pf.GENERATED_COLUMN_FRAMES[{27: "udm", 29: "rcon"}.get(selected["mp_physics"], "thompson_column")], 0)
+    frame, workspace = held(80)
+    assert frame < 512 and 0 < workspace <= 2 << 30
 
 
 # ---------------------------------------------------------------------------
@@ -261,10 +288,11 @@ def test_the_widened_option_is_the_old_option_with_only_its_ceiling_raised(optio
     assert bounds["maximum"] == 1024
     prior = {**option, "consumers": {**option["consumers"],
                                      "vertical_level_bounds": {**bounds, "maximum": 256}}}
-    if option_id == "thompson-graupel-hail-mp38":
-        # 3.1.2: it takes nest edges with other schemes (registry_before_nest_edges).
+    if option_id in ("thompson-graupel-hail-mp38", "udm-mp27"):
+        # 3.1.2, 3.1.4: they take nest edges with other schemes (registry_before_nest_edges).
         del prior["physics_identity_extension"]
-        prior["consumers"].update(option["compatible_previous_nest_edges"][0])
+    # 3.1.2 and 3.1.4 opened nest edges and downscaled children (registry_before_nest_edges).
+    prior["consumers"].update((option.get("compatible_previous_nest_edges") or [{}])[0])
     if option_id == "rcon-mp29":
         # 8a077fd095 (3.0.20): the first run builds RCON's table from WRF's source, where 3.0.15 had the operator
         # supply it; the same size and SHA-256 either way (physics_compat.only_a_table_became_buildable).
@@ -293,8 +321,10 @@ def test_an_rcon_preparation_an_earlier_release_made_still_resolves(prepared_by)
     expected = single_domain_physics_selection(config)
     assert name in expected["registry_physics"]["parts"]
     option = registry.physics_registry()["components"]["microphysics"]["options"]["rcon-mp29"]
-    supplied = {**option, "asset_requirements": [{**row, "regenerable": False}
-                                                 for row in option["asset_requirements"]]}
+    # Up to 3.1.3 its downscaled child was refused as well (registry_before_nest_edges).
+    earlier = {**option, "consumers": {**option["consumers"], **option["compatible_previous_nest_edges"][0]}}
+    supplied = {**earlier, "asset_requirements": [{**row, "regenerable": False}
+                                                  for row in option["asset_requirements"]]}
     recorded = deepcopy(dict(expected))
     recorded["registry_physics"]["parts"][name] = (
         registry.recorded_registry_physics_parts({"registry_sha256": DOCUMENT_3015})[name]

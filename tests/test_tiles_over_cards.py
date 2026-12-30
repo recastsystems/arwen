@@ -139,21 +139,33 @@ def test_the_gate_before_the_download_admits_what_the_forecast_streams(mode, sho
         assert gate["tiles_over_cards"]["card_budget_bytes"] <= 20 * 2**30
 
 
-@pytest.mark.parametrize("change, said", [
-    (dict(store="device"), "one store in host memory"),
-    (dict(tile_nx=4096, tile_ny=4096), "for 2 cards")])
-def test_a_table_the_cards_cannot_share_is_refused_by_name(change, said):
+@pytest.mark.parametrize("change, cards, said", [
+    (dict(store="device"), (0, 1), "one store in host memory"),
+    (dict(tile_nx=900, tile_ny=530), (0, 1, 2, 3, 4), "4 tiles for 5 cards")])
+def test_a_table_the_cards_cannot_share_is_refused_by_name(change, cards, said):
     from types import SimpleNamespace
     from gpuwm.core import streaming
     exp = _experiment("on", **change)
     machine = streaming.planner_machine(vram_bytes=4000 * 2**30, name="test")
     with pytest.raises(DevicesRefused, match=said):
-        streaming.decide_over_cards(exp, tiles_set_aside(exp.tiles, exp.domains), (0, 1),
+        streaming.decide_over_cards(exp, tiles_set_aside(exp.tiles, exp.domains), cards,
                                     machine=machine, reason="test")
-    chem = SimpleNamespace(grid_id=1, chem_sets="dust", ifire=0)
-    with pytest.raises(CardsRefused, match="chemistry"):
+    chem = SimpleNamespace(grid_id=1, chem_sets="sfire_smoke", ifire=0)
+    with pytest.raises(CardsRefused, match="chem_sets = 'sfire_smoke'.*count = 1"):
         streaming.decide_over_cards(_experiment("on"), StreamingOptions(mode="on"), (0, 1),
                                     machine=machine, reason="test", cfg=chem)
+
+
+@pytest.mark.parametrize("change, cards", [
+    (dict(chem_sets="smoke"), (0, 1)), (dict(chem_sets="dust"), (0, 1)), (dict(chem_sets="gocart_primary"), (0, 1)),
+    (dict(chem_sets="cams_aq"), (0, 1)), (dict(chem_sets="smoke,dust"), (0,)), (dict(chem_sets="sfire_smoke"), (0,)),
+    (dict(ifire=2), (0, 1)), (dict(ifire=2, fs_firebrand_gen_lim=7), (0,))])
+def test_chemistry_and_fire_go_over_the_cards_where_they_were_compared(change, cards):
+    from types import SimpleNamespace
+
+    from tilestream.cards import cards_that_share
+    cfg = SimpleNamespace(**{"grid_id": 1, "chem_sets": "", "chem_sources": "", "ifire": 0, **change})
+    assert cards_that_share(cfg, (0, 1)) == cards
 
 
 def test_a_split_that_names_one_card_twice_still_writes_its_receipt():
@@ -168,6 +180,20 @@ def test_a_split_that_names_one_card_twice_still_writes_its_receipt():
     receipt = _devices_receipt(SimpleNamespace(devices=DeviceOptions(count=2, ids=(0, 0))), stepper,
                                SimpleNamespace(halo=24, detail={}), {"road": "tiles over cards"}, [], {})
     assert json.loads(json.dumps(receipt))["step_report"]["tiles"] == 20
+
+
+def test_one_distinct_card_streams_in_the_table_s_own_write_mode():
+    """``ids = [0, 0]`` streams with one worker, and was planned with the two
+    stores several cards need."""
+    from gpuwm.core import streaming
+    machine = streaming.planner_machine(vram_bytes=24 * 2**30, name="test")
+    exp = _experiment("on")
+    def road(cards):
+        found = streaming.decide_over_cards(exp, tiles_set_aside(exp.tiles, exp.domains), cards,
+                                            machine=machine, reason="test")
+        return found.write_mode, found.cards
+    assert road((0, 0)) == ("ring", ())
+    assert road((0, 1)) == ("shadow", (0, 1))
 
 
 @pytest.mark.parametrize("mode", ["auto", "on", "off"])
@@ -201,14 +227,18 @@ def test_a_chained_hrrr_forecast_is_handed_both_tables(monkeypatch, tmp_path, mo
 def test_a_prepared_bundle_s_forecast_is_handed_the_set_aside_table(tmp_path):
     """`gpuwm go --prepare-only` recorded, and `--prepared-root` read, only an
     enabled [tiles] table: beside [devices] neither step named it."""
+    from dataclasses import replace
     from types import SimpleNamespace
     from gpuwm import go_cli, runplan
+    from gpuwm.core.streaming import OFF
     bundle = {"layout": "single", "document": tmp_path / "proof.json"}
     plan = SimpleNamespace(run_options={"forecast_tiles": None})
     assert runplan._prepared_launch_tiles(plan, _experiment("on"), bundle).mode == "on"
     assert runplan._prepared_launch_tiles(plan, _experiment("off"), bundle) is None
     go_cli._record_launch_tiles(tmp_path, _experiment("auto"), tmp_path / "run.toml")
-    assert runplan._prepared_launch_tiles(plan, _experiment("off"), bundle).mode == "auto"
+    # The copy the bundle publishes names no [tiles] table.
+    published = replace(_experiment("off"), tiles=OFF)
+    assert runplan._prepared_launch_tiles(plan, published, bundle).mode == "auto"
 
 
 @pytest.mark.parametrize("mode", ["auto", "on"])
@@ -248,3 +278,79 @@ def test_a_chained_hrrr_forecast_without_devices_gets_its_own_tiles_table_only(m
     want = [] if mode is None else stage_cli.streaming_flags("single", tiles=exp.tiles)
     at = argv.index(want[0]) if want else 0
     assert argv[at:at + len(want)] == want if want else "--tiles" not in argv
+
+
+@pytest.mark.parametrize("mode", ["on", "auto"])
+def test_gpuwm_run_streams_the_domain_over_the_cards_as_it_says(mode, tmp_path, monkeypatch):
+    """`gpuwm run` printed that the domain streams over the cards and then
+    split it whatever [tiles] said, or refused a split `gpuwm check` had
+    admitted as a stream."""
+    from dataclasses import replace
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from gpuwm import prepared_single_domain_forecast as route
+    from gpuwm import runtime
+    from gpuwm.core import streaming
+    from gpuwm.ingest import case_store
+    from test_runtime import _fixture_pair
+
+    exp, data = _fixture_pair(tmp_path)
+    exp = replace(exp, devices=_devices(), tiles=StreamingOptions(mode=mode))
+    monkeypatch.setattr(runtime, "experiment_grid", lambda *_a: None)
+    monkeypatch.setattr(runtime, "_terrain_acoustics_for_case",
+                        lambda exp, *_a, **_k: (exp, (), None, None, None))
+    monkeypatch.setattr(runtime, "_terrain_clock_for_case", lambda exp, *_a: (exp, ()))
+    monkeypatch.setattr(runtime, "_runtime_input_catalog", lambda _d: SimpleNamespace())
+    monkeypatch.setattr(runtime, "forcing_snapshots", lambda *_a: {})
+    monkeypatch.setattr(runtime, "forcing_schedule", lambda *_a: tuple(
+        exp.start_time + timedelta(hours=i) for i in range(2)))
+    monkeypatch.setattr(runtime, "resolved_config_report", lambda *_a, **_k: "")
+    monkeypatch.setattr(runtime, "release_backend_memory", lambda *_a: None)
+    monkeypatch.setattr(runtime, "CudaPreprocessBackend", lambda: None)
+    decision = streaming.StreamingDecision(True, "test", 8, 8, 2, 16, store="host",
+                                           cards=(0, 1))
+    monkeypatch.setattr(route, "_cards_stream_decision", lambda *_a, **_k: decision)
+    monkeypatch.setattr(case_store, "initialization_resources", lambda *_a, **_k: {})
+    prepared = SimpleNamespace(initial_result=SimpleNamespace(state=object()), cfg=exp.root.run)
+    monkeypatch.setattr(runtime, "prepare_experiment_case", lambda *_a, **_k: prepared)
+    monkeypatch.setattr(case_store, "build_case_store", lambda *_a, **_k: (prepared, "bundle"))
+
+    def too_small(*_a):
+        raise route.DevicesCardsTooSmall("card 0 REFUSED")
+    ranks = SimpleNamespace(
+        decision=lambda *_a, **_k: SimpleNamespace(stream=True, store="host"),
+        admit_single=too_small, case_request=lambda *_a, **_k: None,
+        build_single=lambda *_a, **_k: pytest.fail("the domain was split, not streamed"))
+
+    class Reached(Exception):
+        pass
+
+    def make_stepper(_state, _cfg, options, *, decision, build):
+        raise Reached(options.mode, decision.cards)
+    monkeypatch.setattr(streaming, "make_stepper", make_stepper)
+    with pytest.raises(Reached) as reached:
+        runtime._run_experiment(exp, data, tmp_path / "out", ranks=ranks)
+    assert reached.value.args == (mode, (0, 1))
+
+
+def test_an_adaptive_clock_streams_over_the_cards_with_the_halo_it_grows_into():
+    """The halo was priced at a map factor of 1, so the run stopped where the clock had grown:
+    "live time_step_sound=8 needs halo ..., but these tile buffers allocated halo ..."."""
+    from dataclasses import replace
+    import numpy as np
+    from gpuwm.core import streaming
+    from gpuwm.core.adaptive_clock import acoustic_step_ceiling
+    from gpuwm.static.projection import grids_from_projection_config
+    from tilestream.harness import halo_radius
+    exp = _experiment("on")
+    dx = float(exp.root.run.dx)
+    run = replace(exp.root.run, use_adaptive_time_step=True, max_time_step=int(dx / 100.0))
+    exp = replace(exp, domains=(replace(exp.root, run=run),))
+    (grid,) = grids_from_projection_config(exp)
+    factor = float(max(np.max(grid.mapfac_u()), np.max(grid.mapfac_v())))
+    reached = acoustic_step_ceiling(run, factor)
+    assert reached > acoustic_step_ceiling(run, 1.0), factor
+    decision = streaming.decide_over_cards(
+        exp, tiles_set_aside(exp.tiles, exp.domains), (0, 1), reason="test",
+        machine=streaming.planner_machine(vram_bytes=24 * 2**30, name="test"))
+    assert decision.halo >= halo_radius(replace(run, time_step_sound=reached))

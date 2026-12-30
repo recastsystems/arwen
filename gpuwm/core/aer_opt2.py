@@ -15,6 +15,7 @@ from pathlib import Path
 import hashlib
 import json
 import math
+import threading
 import numpy as np
 
 TABLES_SHA256 = "d37fb560e9238af21848417a6474e1a444ca809706ae31ed5226266fca5ea8e9"
@@ -132,6 +133,34 @@ def optics_device(p, t, qv, dz8w, ht, *, aer_type=1, options=DEFAULT_OPTIONS,
     if int(bad.item()):
         raise ValueError("aer_opt=2 produces a subnormal aerosol asymmetry numerator; legacy SW hardware division can flush this operand, so this column is refused instead of changing its radiation")
     return (*out,aod,diag)
+
+
+def window_planes(cfg, start_time, elapsed_seconds, spec):
+    """:func:`auxiliary_inputs` of one window or slab: its columns of the domain's planes.
+
+    The file is the domain's.  It is read once for all the windows of a radiation call; a window that reaches over a
+    periodic edge takes the columns of the other side."""
+    key = (cfg.aer_auxinput15, int(cfg.grid_id), int(cfg.aer_auxinput15_interval),
+           tuple(getattr(cfg, k) for k in OPTION_KEYS), start_time, float(elapsed_seconds), int(spec.ny), int(spec.nx))
+    with _WHOLE_LOCK:
+        if _WHOLE.get("key") != key:
+            _WHOLE.clear()
+            planes = auxiliary_inputs(cfg, start_time, elapsed_seconds, (int(spec.ny), int(spec.nx)))
+            _WHOLE.update(key=key, planes=planes)
+        planes = _WHOLE["planes"]
+    rows = np.arange(int(spec.cj0), int(spec.cj0) + int(spec.cny)) % int(spec.ny)
+    columns = np.arange(int(spec.ci0), int(spec.ci0) + int(spec.cnx)) % int(spec.nx)
+    return {name: np.ascontiguousarray(value[np.ix_(rows, columns)], dtype=np.float32) for name, value in planes.items()}
+
+
+def window_inputs(cfg, start_time, elapsed_seconds, spec):
+    """:func:`window_planes` on the card."""
+    import cupy as cp
+    return {name: cp.asarray(value) for name, value in window_planes(cfg, start_time, elapsed_seconds, spec).items()}
+
+
+#: The planes of the last radiation call that windows asked for.
+_WHOLE, _WHOLE_LOCK = {}, threading.Lock()
 
 
 def auxiliary_inputs(cfg, start_time, elapsed_seconds, shape):

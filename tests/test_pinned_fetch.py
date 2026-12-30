@@ -67,6 +67,36 @@ def test_a_refusing_source_is_passed_over_and_the_next_one_serves(tmp_path):
     assert "403" in result.attempts[0].outcome
 
 
+def test_the_whole_file_is_asked_of_the_fast_mirror_before_the_publisher(tmp_path):
+    payload = b"pinned bytes " * 100
+    row = _row(payload, [])
+    row = dataclasses.replace(row, sources=(
+        pinned_fetch.Source(url="https://publisher.invalid/f"),
+        pinned_fetch.Source(url="https://publisher.invalid/api/f"),
+        pinned_fetch.Source(url="https://mirror.invalid/f", whole_first=True)))
+    asked = []
+
+    def transport(source, pinned, dest):
+        asked.append(source.url)
+        if len(asked) < 3:
+            raise RuntimeError("HTTP status 503")
+        dest.write_bytes(payload)
+        return {"bytes": len(payload), "sha256": pinned.sha256}
+
+    pinned_fetch.fetch_pinned(
+        row, tmp_path / "file.bin", transport=transport, progress=lambda _: None,
+        environ={pinned_fetch.MIRRORS_ENV: ""})
+    assert asked == ["https://mirror.invalid/f", "https://publisher.invalid/f",
+                     "https://publisher.invalid/api/f"]
+    # The shipped row: the publisher stays its first line, the mirror is asked
+    # first for the whole file.
+    shipped = pinned_fetch.pinned_file("cglc-modis-lcz").sources
+    assert not shipped[0].whole_first
+    assert [s.url for s in shipped if s.whole_first] == [
+        "https://huggingface.co/datasets/deepguess/wps-geog-arwen/resolve/main/"
+        "cglc_modis_lcz/CGLC_MODIS_LCZ.tif"]
+
+
 def test_when_every_source_fails_the_refusal_names_each_and_the_hand_fix(tmp_path):
     payload = b"x" * 1000
     row = _row(payload, ["https://a.invalid/f", "https://b.invalid/f"])

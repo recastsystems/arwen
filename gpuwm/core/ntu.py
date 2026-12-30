@@ -4,8 +4,9 @@ The column transcription follows the pinned public WRF 4.7.1 module without
 its recovered prototype's F1-F6 physics changes. Native INIT_AEROSOL's
 unfilled top density is completed analytically in the cold-start driver.
 A real native capture witnesses LARGE_DT's undefined DNGRM read at v4.7.1;
-WRF v4.8.0 sets DNGRM before that read, and ``ntu_version = "wrf_480"`` (the
-default) composes that statement order (gpuwm.mp_generations).
+WRF v4.8.0 sets DNGRM before that read, and ``ntu_version = "wrf_480"``
+composes that statement order (gpuwm.mp_generations).  ``"wrf_481"`` (the
+default) is WRF v4.8.1, whose NTU computes REFL_10CM itself.
 
 CUDA runs each column, including native substeps, activation, all moments,
 ice shape/density, and sedimentation. The default uses CUDA transcendental
@@ -17,6 +18,8 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
+
+from gpuwm.core.device_cache import cuda_cache
 
 #: Registry.EM_COMMON ntu package, scalar order after the moist masses.
 #: (WRF name, engine attribute).  ``as`` is a Python keyword, so the snow
@@ -45,9 +48,10 @@ _FIELD2 = ("rainnc", "rainncv", "snownc", "snowncv", "graupelnc",
            "graupelncv", "hailnc", "hailncv", "sr")
 
 #: Column array tiers: the kernel's per-column work arrays are sized at
-#: compile time.  A deeper column would overrun them, so it is refused.
+#: compile time; above 256 levels gpuwm.core.thompson_deep names the length.
+from gpuwm.core.thompson_deep import MAX_LEVELS, capacity
 KMAX_TIERS = (64, 128, 256)
-VERTICAL_LEVEL_BOUNDS = (2, KMAX_TIERS[-1])
+VERTICAL_LEVEL_BOUNDS = (2, MAX_LEVELS)
 #: WRF Registry rconfig CCNTY default (Registry.EM_COMMON:2429).
 CCNTY_DEFAULT = 2
 CCNTY_CHOICES = (1, 2, 3, 4)
@@ -57,28 +61,31 @@ CCNTY_CHOICES = (1, 2, 3, 4)
 MODULE_OPTIONS = ("-std=c++17", "--ftz=false")
 _TPB = 64
 #: WRF source generation (gpuwm.mp_generations); RunConfig.ntu_version.
-DEFAULT_GENERATION = "wrf_480"
+DEFAULT_GENERATION = "wrf_481"
 
 
 def kmax_for(nz: int) -> int:
     for tier in KMAX_TIERS:
         if nz <= tier:
             return tier
-    raise ValueError(
-        f"mp_physics=56: nz={nz} exceeds the NTU column arrays "
-        f"({KMAX_TIERS[-1]} levels); a deeper column would overrun them")
+    if nz > MAX_LEVELS:
+        raise ValueError(
+            f"mp_physics=56: nz={nz} exceeds the NTU column arrays "
+            f"({MAX_LEVELS} levels); a deeper column would overrun them")
+    return capacity(nz)
 
 
 def module_source(kmax: int, kernel_dir=None, version: str = DEFAULT_GENERATION) -> str:
     from gpuwm.core.kernels import module_source_int_defines
-    from gpuwm.mp_generations import ntu_source
+    from gpuwm.mp_generations import ntu_parallel_source, ntu_source
     from pathlib import Path
     kw = {} if kernel_dir is None else {"kernel_dir": kernel_dir}
     source = ntu_source(
-        module_source_int_defines("ntu", (("NTU_KMAX", int(kmax)),), **kw), version)
+        module_source_int_defines("ntu", (("NTU_KMAX", int(kmax)),), **kw), version, kernel_dir)
     directory = Path(kernel_dir) if kernel_dir is not None else Path(__file__).with_name("kernels")
     from gpuwm.core.pass_bound import bounded
-    source += "\n" + bounded((directory / "ntu_parallel.cuh").read_text(encoding="utf-8"))
+    source += "\n" + bounded(ntu_parallel_source(
+        (directory / "ntu_parallel.cuh").read_text(encoding="utf-8"), version, kernel_dir))
     # This is an NVRTC-only source. Remove its dead host include so the
     # direct image cache can key a self-contained compilation.
     source = source.replace("#if !defined(__CUDACC_RTC__)\n#include <stdint.h>\n#else\n", "").replace(
@@ -86,7 +93,7 @@ def module_source(kmax: int, kernel_dir=None, version: str = DEFAULT_GENERATION)
     from gpuwm import numerics
     if numerics.mode() != "strict":
         from gpuwm.core.ntu_corrections import corrected
-        source = corrected(source)
+        source = corrected(source, version=version)
         source = source.replace("#define NTU_EXPF(x)  gfk_exp(x)", "#define NTU_EXPF(x) expf(x)")
         source = source.replace("#define NTU_LOGF(x)  gfk_log(x)", "#define NTU_LOGF(x) logf(x)")
         # Hail and cloud held at a size limit (1 mm, 0.1 mm) get the number that puts them exactly there, and further on
@@ -105,6 +112,8 @@ def module_source(kmax: int, kernel_dir=None, version: str = DEFAULT_GENERATION)
         source = source.replace("#define NTU_LOG10F(x) ntu_log10(x)", "#define NTU_LOG10F(x) log10f(x)")
         source = source.replace("#define NTU_COSF(x)   glibc_cosf(x)", "#define NTU_COSF(x) cosf(x)")
         source = source.replace("#define NTU_SINF(x)   glibc_sinf(x)", "#define NTU_SINF(x) sinf(x)")
+        source = source.replace("#define NTU_LGAMMAF(x) ntu_log_gamma(x)", "#define NTU_LGAMMAF(x) lgammaf(x)")
+        source = source.replace("#define NTU_ATANF(x)  ((float)atan((double)(x)))", "#define NTU_ATANF(x) atanf(x)")
     return source
 
 
@@ -124,7 +133,7 @@ def compile_options() -> tuple[str, ...]:
 
 def module_key(kmax: int, version: str = DEFAULT_GENERATION) -> str:
     """The manifest key; the v4.7.1 tier keeps the key it always had."""
-    tier = f"NTU_KMAX={kmax}" + ("" if version == "wrf_471" else ",NTU_WRF=480")
+    tier = f"NTU_KMAX={kmax}" + ("" if version == "wrf_471" else f",NTU_WRF={version.removeprefix('wrf_')}")
     return f"gpuwm.core.ntu:ntu[{tier}]"
 
 
@@ -155,7 +164,7 @@ def _kernel(name: str, kmax: int, version: str = DEFAULT_GENERATION):
     return _module(cp.cuda.Device().id, kmax, version).get_function(name)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def aero_constants(device: int, ccnty: int):
     """Upload the pinned native AERO_CONST state once for this device/CCNTY."""
     import cupy as cp
@@ -175,7 +184,7 @@ def aero_constants(device: int, ccnty: int):
     return buf
 
 
-@lru_cache(maxsize=256)
+@cuda_cache(maxsize=256, ready=True)
 def _pointer_table(device, pointers):
     import cupy as cp
     with cp.cuda.Device(device):
@@ -223,13 +232,16 @@ def launch_init(phb, ph, p, pb, alt, qv, aerosol, *, ccnty: int,
 
 
 def launch(fields: dict, surface: dict, dt: float, *, ccnty: int, workspace=None,
-           version: str = DEFAULT_GENERATION) -> None:
+           version: str = DEFAULT_GENERATION, refl=None, radii=(None, None, None)) -> None:
     """One MP_NTU call over every column, fields updated in place.
 
     ``fields`` maps the names in ``_FIELD3`` to (nz, ny, nx) arrays (``w``
     is (nz+1, ny, nx)); ``surface`` maps ``_FIELD2`` to (ny, nx) arrays.
     ``theta`` and every moment are INOUT; p, dz, pii, w and rho_dry (the
     dry air's density, 1/alt) are read-only.
+
+    WRF v4.8.1 only: ``refl`` takes the scheme's own REFL_10CM (dBZ) and
+    ``radii`` its effective radii of cloud, ice and snow (m).
     """
     import cupy as cp
     nz, ny, nx = fields["theta"].shape
@@ -251,25 +263,43 @@ def launch(fields: dict, surface: dict, dt: float, *, ccnty: int, workspace=None
     ac = aero_constants(cp.cuda.Device().id, int(ccnty))
     t3, t2 = _ptr_table(arrays), _ptr_table(sarrays)
     ncol = ny * nx
+    volumes = work_volumes(version)
     if workspace is None:
-        workspace = cp.empty((WORK_VOLUMES, nz, ny, nx), dtype=cp.float32)
-    _require("workspace", workspace, (WORK_VOLUMES, nz, ny, nx))
+        workspace = cp.empty((volumes, nz, ny, nx), dtype=cp.float32)
+    _require("workspace", workspace, (volumes, nz, ny, nx))
+    outputs = (refl, *radii)
+    for a in outputs:
+        if a is not None:
+            _require("reflectivity or effective radius", a, (nz, ny, nx))
+    if version != "wrf_481" and any(a is not None for a in outputs):
+        raise ValueError(f"ntu_version = {version!r}: NTU computes reflectivity and effective radii itself from wrf_481 on")
     launch_stages(_module(cp.cuda.Device().id, kmax, version), ac, t3, t2,
-                  workspace, ncol, nz, dt)
+                  workspace, ncol, nz, dt, outputs if version == "wrf_481" else None)
 
 
+#: Volumes the three stages hand one another; WRF v4.8.1's reflectivity takes the melted fractions of snow, graupel and hail too.
 WORK_VOLUMES = 28
 
 
-def launch_stages(module, constants, fields, surface, workspace, ncol, nz, dt):
-    """The production layout; also used by the native word replay."""
+def work_volumes(version: str) -> int:
+    return WORK_VOLUMES + (3 if version == "wrf_481" else 0)
+
+
+def _output_args(outputs, look: bool) -> tuple:
+    """The last stage's own arguments at WRF v4.8.1; an output nobody asked for is a null pointer."""
+    return (*(np.uint64(0) if a is None else a for a in outputs), np.int32(look))
+
+
+def launch_stages(module, constants, fields, surface, workspace, ncol, nz, dt, outputs=None):
+    """The production layout; also used by the native word replay.  ``outputs``: WRF v4.8.1's reflectivity and three radii."""
     cell_args = (constants, fields, workspace, np.int64(ncol), np.int32(nz), np.float32(dt))
     cell_grid = ((ncol*nz+127)//128,)
     module.get_function("ntu_level_pre_kernel")(cell_grid, (128,), cell_args)
     module.get_function("ntu_column_flux_kernel")(
         ((ncol+127)//128,), (128,),
         (fields, surface, workspace, np.int64(ncol), np.int32(nz), np.float32(dt)))
-    module.get_function("ntu_level_post_kernel")(cell_grid, (128,), cell_args)
+    module.get_function("ntu_level_post_kernel")(
+        cell_grid, (128,), cell_args if outputs is None else cell_args + _output_args(outputs, False))
 
 
 #: The precipitation accumulators WRF's NTU driver arm binds
@@ -297,9 +327,12 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False):
     module_microphysics_driver.F:1301-1316 hands MP_NTU the full potential
     temperature, the full pressure, dz8w, the staggered w, pi_phy and every
     moment; the scheme returns theta and the moments and accumulates the
-    rain, snow, graupel and hail totals.  WRF's NTU arm writes no
-    REFL_10CM; the reflectivity diagnostic (:func:`reflectivity`) is
-    WOOF's, from the scheme's own size distributions.
+    rain, snow, graupel and hail totals.  Up to v4.8.0 WRF's NTU arm writes
+    no REFL_10CM and the reflectivity (:func:`reflectivity`) is WOOF's, from
+    the scheme's own size distributions; from v4.8.1 on the scheme writes it
+    on output steps.  v4.8.1 hands no effective radii to the radiation:
+    physics_init's use_mp_re list does not name NTU and the Registry's ntu
+    package has no re_cloud, re_ice or re_snow.
     """
     import cupy as cp
     from gpuwm.core import constants as c
@@ -334,6 +367,8 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False):
     for name in ("qv", "qc", "qr") + NTU_SPECIES:
         fields[name] = getattr(state, name)
     save_pre_mp_theta(state)
+    version = version_of(cfg)
+    own = state.scratch((nz, ny, nx), "refl_10cm") if refl_10cm_due and version == "wrf_481" else None
     launch(fields,
            {"rainnc": slots["mp_rainnc"], "rainncv": slots["mp_rainncv"],
             "snownc": slots["mp_snownc"], "snowncv": slots["mp_snowncv"],
@@ -342,12 +377,11 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False):
             "hailnc": slots["mp_hailnc"], "hailncv": slots["mp_hailncv"],
             "sr": slots["mp_sr"]},
            dt, ccnty=ccnty_of(cfg),
-           workspace=state.scratch((WORK_VOLUMES, nz, ny, nx), "ntu_workspace"),
-           version=version_of(cfg))
+           workspace=state.scratch((work_volumes(version), nz, ny, nx), "ntu_workspace"),
+           version=version, refl=own)
     if refl_10cm_due:
         from gpuwm.core.refl import stash_refl_10cm
-        refl = reflectivity(state, theta=theta, pii=pii, cfg=cfg)
-        stash_refl_10cm(state, refl)
+        stash_refl_10cm(state, own if own is not None else reflectivity(state, theta=theta, pii=pii, cfg=cfg))
     moist_physics_finish(state, cfg, theta, dt)
     return MicrophysicsDiagnostics(
         rainnc=slots["mp_rainnc"], rainncv=slots["mp_rainncv"],
@@ -361,10 +395,14 @@ def reflectivity(state, *, temperature=None, pressure=None, theta=None,
                  pii=None, cfg=None):
     """10 cm reflectivity (dBZ) from NTU's own predicted distributions.
 
-    WOOF's diagnostic: WRF's NTU arm writes no REFL_10CM.  Each category's
-    gamma distribution is rebuilt by the scheme's own SOLVE_AFA* routines on
-    copies of the moments and contributes its Rayleigh sixth moment; frozen
-    categories carry the ice dielectric factor and their predicted density.
+    Up to WRF v4.8.0 the NTU arm writes no REFL_10CM and this is WOOF's
+    diagnostic: each category's gamma distribution is rebuilt by the scheme's
+    own SOLVE_AFA* routines on copies of the moments and contributes its
+    Rayleigh sixth moment; frozen categories carry the ice dielectric factor
+    and their predicted density.  With ``ntu_version = "wrf_481"`` it is
+    v4.8.1's own reflectivity of the state as it stands (a first frame, a
+    radar comparison): the melted fractions belong to a step, so here all ice
+    counts as dry.  The state is not changed.
     Returns the state's ``refl_10cm`` scratch slot.
     """
     import cupy as cp
@@ -378,17 +416,33 @@ def reflectivity(state, *, temperature=None, pressure=None, theta=None,
         theta[...] = state.total_theta() if getattr(state, "use_theta_m", 0) else thb + state.thp
         pii[...] = cp.power(state.p / DTYPE(c.P0), DTYPE(c.RCP))
     refl = state.scratch((nz, ny, nx), "refl_10cm")
+    # The slabs a tiled run's first frame is made on carry no w; the kernel loads its nz + 1 levels all the same.
+    w = getattr(state, "w", None)
+    if w is None:
+        w = state.scratch((nz + 1, ny, nx), "ntu_z8w")
     arrays = {"theta": theta, "p": state.p, "dz": theta, "pii": pii,
-              "w": state.w, "rho_dry": theta}  # dz and rho_dry are not read
+              "w": w, "rho_dry": theta}  # no output takes dz, w or rho_dry
     for name in ("qv", "qc", "qr") + NTU_SPECIES:
         arrays[name] = getattr(state, name)
     table = _ptr_table([arrays[name] for name in _FIELD3])
     ccnty = ccnty_of(cfg) if cfg is not None else CCNTY_DEFAULT
     ac = aero_constants(cp.cuda.Device().id, ccnty)
     ncell = nz * ny * nx
+    if version_of(cfg) == "wrf_481":
+        _kernel("ntu_level_post_kernel", kmax_for(nz), "wrf_481")(
+            ((ncell + 127) // 128,), (128,),
+            (ac, table, np.uint64(0), np.int64(ny * nx), np.int32(nz), np.float32(1.0), *_output_args((refl, None, None, None), True)))
+        return refl
     _kernel("ntu_refl_kernel", kmax_for(nz), version_of(cfg))(
         ((ncell + 127) // 128,), (128,), (ac, table, np.int64(ncell), refl))
     return refl
+
+
+def observed_reflectivity(state, **kwargs):
+    """:func:`reflectivity` for a comparison with radar: -35 dBZ in clear air at every ``ntu_version``."""
+    import cupy as cp
+    refl = reflectivity(state, **kwargs)
+    return cp.maximum(refl, np.float32(-35.0), out=refl)
 
 
 def init_state(state, cfg, *, restart: bool) -> dict:
@@ -415,7 +469,8 @@ def frame_module():
 
     Production selects 64, 128 or 256 levels. The current-platform depth
     sweep reads 2344, 4648 and 9256 bytes in both modes on sm_120. Measuring
-    the deepest tier avoids recording only the inactive column wrapper.
+    the deepest tier avoids recording only the inactive column wrapper. A
+    deeper column is priced from this row (preflight.DEEP_COLUMN_UNITS).
     """
     import cupy as cp
     kmax = KMAX_TIERS[-1]
@@ -426,5 +481,5 @@ __all__ = ["NTU_SCALARS", "NTU_SPECIES", "NTU_MASS_SPECIES",
            "NTU_SCALAR_ATTRS", "NTU_AEROSOL", "KMAX_TIERS",
            "VERTICAL_LEVEL_BOUNDS", "CCNTY_DEFAULT", "kmax_for",
            "launch", "launch_init", "aero_constants", "module_source",
-           "apply", "init_state", "reflectivity", "PRECIPITATION_SLOTS",
+           "apply", "init_state", "reflectivity", "observed_reflectivity", "work_volumes", "PRECIPITATION_SLOTS",
            "PREP_SLOTS"]

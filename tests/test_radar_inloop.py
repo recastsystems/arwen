@@ -240,7 +240,7 @@ class InloopTest(unittest.TestCase):
         function = next(n for n in owner.body if isinstance(n, ast.FunctionDef) and n.name == "_capture_radar")
         scope = {}
         exec(compile(ast.Module(body=[function], type_ignores=[]), "writer-hook", "exec"), scope)
-        worker = SimpleNamespace(_simulated_radar=SimpleNamespace(capture=mock.Mock()), _writers={1: self.template}, _metadata_by_grid_id={1: {}}, _write_beat=lambda *args: nullcontext())
+        worker = SimpleNamespace(_simulated_radar=SimpleNamespace(capture=mock.Mock()), _writers={1: self.template}, _metadata_by_grid_id={1: {}}, _fixed_words=lambda node: {}, _write_beat=lambda *args: nullcontext())
         with mock.patch.dict("os.environ", {"GPUWM_RADAR_INLOOP": "1"}):
             scope["_capture_radar"](worker, self.node, self.when, None)
         worker._simulated_radar.capture.assert_called_once()

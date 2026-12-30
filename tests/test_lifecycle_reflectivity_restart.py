@@ -169,6 +169,36 @@ def test_old_lifecycle_without_declared_reflectivity_refuses_before_mutation(
         assert {k: v.tobytes() for k, v in actual.items()} == before[node.cfg.grid_id]
 
 
+@pytest.mark.parametrize("written_s, refused", [(7200.0, False), (3600.0, True)])
+def test_a_shorter_history_interval_at_the_resume_is_not_an_old_checkpoint(
+        tmp_path, monkeypatch, written_s, refused):
+    """``history_interval_s`` may change at a resume.
+
+    A checkpoint between two frames, before the first one after the start,
+    holds no reflectivity because none was due.  With a shorter interval at
+    the resume it was refused as a file of an older build.
+    """
+    from dataclasses import replace
+    source, start, _, _ = _with_held_reflectivity(monkeypatch, streamed=False)
+    for node in source.walk_parent_first():
+        node.clock.spec.history_ticks = int(written_s)
+        node.cfg.run = replace(node.cfg.run, output_interval_s=written_s)
+        del node.state._scratch["refl_10cm"]
+    path = restart.write_tree_restart(
+        tmp_path / "source", source, start + timedelta(seconds=3600))
+    resumed, _, _, _ = _with_held_reflectivity(monkeypatch, streamed=False)
+    for node in resumed.walk_parent_first():
+        node.cfg.run = replace(node.cfg.run, output_interval_s=300.0)
+        del node.state._scratch["refl_10cm"]
+    if refused:
+        with pytest.raises(restart.RestartMismatchError,
+                           match="predates held lifecycle reflectivity"):
+            restart.restore_tree_restart(path, resumed)
+    else:
+        restart.restore_tree_restart(path, resumed)
+        assert resumed.root.state.elapsed_seconds == 3600.0
+
+
 @pytest.mark.parametrize("direction", ["publish", "adopt"])
 def test_held_reflectivity_exchange_uses_canonical_host_view(direction):
     from types import SimpleNamespace

@@ -1,6 +1,6 @@
 """Run WOOF's WDM7 GPU kernel on an oracle input file.
 
-usage: python3 run_woof.py INPUT OUTPUT [INPUT OUTPUT ...]
+usage: python3 run_woof.py [--version V] INPUT OUTPUT [INPUT OUTPUT ...]
 
 Drives the production launcher ``gpuwm.core.wdm6.launch_wdm7`` (the call
 ``gpuwm.core.wdm6.apply`` makes every microphysics step at mp_physics = 26)
@@ -38,7 +38,8 @@ _io_spec.loader.exec_module(_io)
 read_input, write_output = _io.read_input, _io.write_output
 
 
-def run(inp: Path, out: Path) -> dict:
+def run(inp: Path, out: Path, version: str = "wrf_480") -> dict:
+    """``version`` is RunConfig.wdm7_version."""
     import cupy as cp
     from gpuwm.wrf_exact import ENABLED, install
     install()
@@ -80,7 +81,8 @@ def run(inp: Path, out: Path) -> dict:
         launch_wdm7(theta, qv, qc, qr, qi, qs, qg, qh, nn, nc, nr, rho, pii,
                     p, dz, xland, rainnc, rainncv, snownc, snowncv,
                     graupelnc, graupelncv, hailnc, hailncv, sr,
-                    float(case.delt), effc=effc, effi=effi, effs=effs)
+                    float(case.delt), effc=effc, effi=effi, effs=effs,
+                    version=version)
         # The WRF driver's t1d = th*pii (module_mp_wdm7.F:566), as
         # gpuwm.core.wdm6.apply forms refl_t.
         t[...] = theta * pii
@@ -117,10 +119,13 @@ def run(inp: Path, out: Path) -> dict:
 
 
 def main(argv):
+    version = "wrf_480"
+    if argv[1:2] == ["--version"]:
+        version, argv = argv[2], argv[:1] + argv[3:]
     if len(argv) < 3 or len(argv) % 2 != 1:
         print(__doc__, file=sys.stderr)
         return 2
-    receipts = [run(Path(argv[i]), Path(argv[i + 1]))
+    receipts = [run(Path(argv[i]), Path(argv[i + 1]), version)
                 for i in range(1, len(argv), 2)]
     print(json.dumps(receipts, indent=1))
     return 0

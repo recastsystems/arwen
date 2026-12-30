@@ -20,10 +20,13 @@ KERNELS = Path(__file__).resolve().parents[1] / "gpuwm" / "core" / "kernels"
 
 def test_legacy_rrtmg_call_defers_its_device_guards():
     from gpuwm.core import rrtmg_legacy
-    call = rrtmg_legacy.RRTMGLegacyRadiation.__call__
-    assert getattr(call, "__wrapped__", None) is not None, (
+    # One scope for each attempt: a call without room is made again from outside it (_with_a_width_that_fits).
+    call, wrappers = rrtmg_legacy.RRTMGLegacyRadiation.__call__, []
+    while hasattr(call, "__wrapped__"):
+        wrappers.append(call.__code__.co_qualname.split(".")[0])
+        call = call.__wrapped__
+    assert "_with_deferred_device_checks" in wrappers, (
         "RRTMGLegacyRadiation.__call__ lost @_with_deferred_device_checks")
-    assert call.__code__.co_name == "wrapper"
 
 
 def test_nwp_hail_skips_the_power_for_zero_shape():

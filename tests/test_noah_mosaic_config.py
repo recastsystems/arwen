@@ -65,7 +65,8 @@ _FIELDS_ADDED_BEFORE_THE_ANCHOR = frozenset((
     "snicar_fresh_grain_opt",
     # 3.0.0 fold: WRF 4.8.0 NTU/UDM generations (L11) beside ntu_ccnty, and
     # the Noah-MP clean lanes' keyword-only selectors.
-    "ntu_version", "udm_version",
+    "ntu_version", "udm_version", "wdm7_version",
+    "fogdes_version", "km5_version", "diff_opt1_version", "mu_relax_version",
     "snicar_lap_opt", "snicar_lap_table", "snicar_lap_series",
     "snicar_ice_ri_opt", "snicar_dust_optics_opt", "opt_tksno", "noahmp_snow_tinit",
     "snicar_solarspec_opt", "snicar_bandnumber_opt", "snicar_solver_opt", "noahmp_wetland",

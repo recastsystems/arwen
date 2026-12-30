@@ -975,3 +975,20 @@ def test_both_thompson_schemes_select_the_complete_fetched_cache(tmp_path, monke
     explicit = tmp_path / "explicit"
     assert resolve_aerosol_table_root(explicit, env={}) == explicit
     assert resolve_aerosol_table_root(env={AEROSOL_TABLE_ROOT_ENV: str(explicit)}) == explicit
+
+
+def test_the_packaged_activation_table_is_found_when_the_home_directory_is_a_link(tmp_path, monkeypatch):
+    """THE BREAKAGE: an mp=8 run left the card's own classic tables in the home directory. The next mp=28 run asked with
+    that folder's real path, the comparison used the linked one, and the run was refused for a table the package holds."""
+    from gpuwm import physics_compat
+
+    real, linked, packaged = tmp_path / "disk", tmp_path / "home", tmp_path / "packaged"
+    (real / "tables" / "thompson-wrf461-card").mkdir(parents=True)
+    linked.symlink_to(real)
+    packaged.mkdir()
+    (packaged / AEROSOL_TABLE_FILE).write_bytes(b"x")
+    monkeypatch.setattr(physics_compat, "packaged_thompson_table_root", lambda: packaged)
+    monkeypatch.setattr(physics_compat, "user_thompson_table_root", lambda: linked / "tables" / "thompson")
+    for root in (linked, real):
+        assert resolve_ccn_activation_path(
+            None, root / "tables" / "thompson-wrf461-card", env={}) == packaged / AEROSOL_TABLE_FILE

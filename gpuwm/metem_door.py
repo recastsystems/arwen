@@ -107,27 +107,6 @@ def _metadata(path):
             variables={name:tuple(var.shape) for name,var in ds.variables.items()})
 
 
-#: Why a domain with ``sst_update`` is not streamed: the prepared SST planes
-#: cover the whole domain, and a tile binds them at its own shape ("surface
-#: analysis grid shape differs from the model", after the preparation).
-STREAMED_SST_UPDATE = (
-    'sst_update = 1 reads its sea-surface temperature fields for the whole domain at once, which a '
-    'domain streamed tile by tile does not hold. Run it on a card that holds the domain, without '
-    '--tiles on, or set sst_update = 0')
-
-
-def refuse_unstreamable(exp) -> None:
-    """``--tiles on`` for a namelist no tile can run, at plan review."""
-    for domain in exp.domains:
-        if domain.run.dfi_opt:
-            raise ValueError(
-                f'--tiles on: dfi_opt = {int(domain.run.dfi_opt)} runs the digital filter with every '
-                'domain held whole on the card, so nothing would stream; drop --tiles on, or set '
-                'dfi_opt = 0')
-        if domain.run.sst_update:
-            raise ValueError(f'--tiles on: d{domain.grid_id:02d} has {STREAMED_SST_UPDATE}')
-
-
 #: ``--tiles`` on the met_em door: the modes ``gpuwm downscale --tiles``
 #: takes.  Absent means no ``[tiles]`` table, which is the run as before.
 METEM_TILES_MODES = ("off", "auto", "on")
@@ -142,35 +121,36 @@ def with_tiles_table(text: str, mode: str | None, *, vram_gib: float | None = No
     the tiling itself is :mod:`tilestream.autoplan`'s.  ``vram_gib``
     (``--tiles-vram-gib``) adds the table's ``vram_budget_bytes``: the card
     memory the planner may use in place of all the card's free memory, for a
-    card shared with other work.  ``None`` mode returns the text unchanged.
+    card shared with other work; alone it means ``mode = "on"``.  With neither
+    the text is returned unchanged.
     A text that already carries a ``[tiles]`` table is refused rather than
     given a second one.
     """
+    from gpuwm.tiles_flags import budget_bytes, effective_mode
+    mode, budget = effective_mode(mode, vram_gib), budget_bytes(vram_gib)
     if mode is None:
-        if vram_gib is not None:
-            raise ValueError('--tiles-vram-gib sizes the [tiles] table --tiles writes; give --tiles too')
         return text
     if mode not in METEM_TILES_MODES:
         raise ValueError(f"--tiles must be one of {list(METEM_TILES_MODES)}, got {mode!r}")
-    import math
     import re
-    if vram_gib is not None and (not math.isfinite(float(vram_gib)) or float(vram_gib) <= 0):
-        raise ValueError(f'--tiles-vram-gib must be a positive number of GiB, got {vram_gib!r}')
     if re.search(r'(?m)^\s*\[tiles\]\s*$', text):
         raise ValueError('the translated configuration already carries a [tiles] table; '
                          '--tiles would be a second statement of it')
     lines = ['', '[tiles]', f'mode = "{mode}"']
-    if vram_gib is not None:
-        lines.append(f'vram_budget_bytes = {int(float(vram_gib) * 2**30)}')
+    if budget is not None:
+        lines.append(f'vram_budget_bytes = {budget}')
     return text.rstrip('\n') + '\n' + '\n'.join(lines) + '\n'
 
 
 def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_state_path=None,
-                      tiles=None, tiles_vram_gib=None):
+                      tiles=None, tiles_vram_gib=None, wrf_version=None):
     from gpuwm.experiment import build_experiment
     from gpuwm.namelist_import import import_namelists, parse_namelist
-    from gpuwm.wrfinput_door import (refuse_latlon_files, synthesize_wps_namelist,
+    from gpuwm.ingest.start_maps import missing_start_maps
+    from gpuwm.wrfinput_door import (refuse_latlon_files,
+                                     refuse_unread_analysis_nudging, synthesize_wps_namelist,
                                      require_preserved_wrf_selectors)
+    from gpuwm.static.orographic import elvmax_missing_note, required_static_fields_for
     import tomllib
 
     directory = Path(directory).resolve()
@@ -181,6 +161,9 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
     for path in directory.glob('met_em.d*'):
         domain, _ = parse_met_em_name(path)
         ids.add(int(domain[1:]))
+    # metgrid may have made files for nests this namelist does not run.
+    from gpuwm.wrfinput_door import files_of_running_domains
+    ids = set(files_of_running_domains(dict.fromkeys(ids), namelist, name='met_em.d{:02d}'))
     if not ids or ids != set(range(1, max(ids)+1)):
         raise ValueError('met_em domain files must include d01 and every consecutive child domain')
     paths = {gid:met_em_series(directory, f'd{gid:02d}') for gid in sorted(ids)}
@@ -201,7 +184,13 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
         wps_path.write_text(synthesize_wps_namelist(metadata, start_dates=False), encoding='utf-8')
         text, report = import_namelists(wps_path, namelist, rrtmg_variant=rrtmg_variant,
             landuse_identity={key:root_attrs[key] for key in ('MMINLU', 'NUM_LAND_CAT')},
-            metgrid_initialization=True, delayed_nest_parent_birth=True)
+            metgrid_initialization=True, delayed_nest_parent_birth=True,
+            # The namelist's own mixing, as at the wrfinput door: the engine runs either value.
+            preserve_wrf_mixing=True,
+            layout_source='the met_em files',
+            # --wrf-version, as at the wrfinput door; met_em files name no release of the model.
+            **({} if wrf_version is None else {'wrf_version': wrf_version,
+                                               'wrf_version_source': f'--wrf-version {wrf_version}'}))
     require_preserved_wrf_selectors(report)
     # --lake-state, through the one function the wrfinput door calls too.
     from gpuwm.ingest.lake_state import select_lake_state
@@ -210,26 +199,30 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
     # function import-namelist --tiles writes it with.  Absent: no table.
     text = with_tiles_table(text, tiles, vram_gib=tiles_vram_gib)
     exp = build_experiment(tomllib.loads(text), source=str(namelist))
-    if tiles == 'on':
-        refuse_unstreamable(exp)
+    from gpuwm.static.wrf_ground import born_where_the_parent_stands, planned_start
+    exp, text = born_where_the_parent_stands(exp, text, 'met_em')
     if tuple(domain.grid_id for domain in exp.domains) != tuple(paths):
         raise ValueError('namelist max_dom differs from the met_em domain inventory')
+    refuse_unread_analysis_nudging(exp, namelist, surface_beside=False)
     parsed = parse_namelist(namelist)
     interval = parsed['time_control'].get('interval_seconds', [10800])[0]
     if isinstance(interval, bool) or not np.isfinite(interval) or interval <= 0 or int(interval) != interval:
         raise ValueError('interval_seconds must be a positive integer')
+    paths[1] = root_forcing_files(paths[1], start=exp.start_time, interval=int(interval),
+                                  seconds=exp.run_seconds, directory=directory)
     # WRF's delayed nest: a child whose start_* is later than its parent's
     # starts then, from the met_em file valid at ITS start (real.exe makes
     # that child's wrfinput from exactly that file).  The series is cut to
-    # begin there; a child only ever reads its first file.
+    # begin there; a child only ever reads its first file.  Files between
+    # its forcing times are left out, as d01's are.
     for domain in exp.domains:
         if domain.parent_id == 0:
             continue
         files = paths[domain.grid_id]
         times = [parse_met_em_name(path)[1] for path in files]
-        start = exp.domain_start_time(domain.grid_id)
+        start = planned_start(exp, domain.grid_id)
         if start not in times:
-            wanted = f'met_em.d{domain.grid_id:02d}.{start:%Y-%m-%d_%H:%M:%S}.nc'
+            wanted = met_em_name(files[0], start)
             raise ValueError(
                 f'd{domain.grid_id:02d}: namelist.input starts this domain at '
                 f'{start:%Y-%m-%d_%H:%M:%S}, so it needs {directory/wanted}, which is not there; '
@@ -237,16 +230,14 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
                 f'{[f"{time:%Y-%m-%d_%H:%M:%S}" for time in times]}. Run metgrid with this '
                 f"domain's namelist.wps start_date = '{start:%Y-%m-%d_%H:%M:%S}', or set its "
                 'start_* to a time one of these files is valid at')
-        paths[domain.grid_id] = files[times.index(start):]
+        paths[domain.grid_id] = tuple(
+            path for path, time in zip(files, times)
+            if time >= start and (time - start).total_seconds() % interval == 0)
     for domain in exp.domains:
         files = paths[domain.grid_id]
         times = [parse_met_em_name(path)[1] for path in files]
-        if not times or times[0] != exp.domain_start_time(domain.grid_id) or (domain.parent_id == 0 and len(times) < 2):
-            raise ValueError(f'd{domain.grid_id:02d}: met_em must start at the namelist start and include a later boundary time')
         if any((b-a).total_seconds() != interval for a,b in zip(times,times[1:])):
             raise ValueError(f'd{domain.grid_id:02d}: met_em times must follow interval_seconds={interval}')
-        if domain.parent_id == 0 and times[-1] < exp.start_time + timedelta(seconds=exp.run_seconds):
-            raise ValueError(f'd{domain.grid_id:02d}: met_em stops at {times[-1]:%Y-%m-%d_%H:%M:%S}, the last valid time in the series, but the namelist asks for {exp.run_seconds:.0f} s ending {exp.start_time+timedelta(seconds=exp.run_seconds):%Y-%m-%d_%H:%M:%S}; supply forcing through the requested end, or shorten the namelist duration')
         item = metadata[domain.grid_id]
         if (domain.run.nx, domain.run.ny) != (item.nx, item.ny):
             raise ValueError(f'd{domain.grid_id:02d}: namelist dimensions differ from met_em')
@@ -258,6 +249,19 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
                 raise ValueError(f'{item.path.name}: sf_surface_physics = 7 (Pleim-Xiu) needs {missing}, the '
                                  'land-use and soil category fractions geogrid writes; retain them through '
                                  'metgrid, or select another land surface')
+        # Terrain drag stops without these at the physics start, after the
+        # whole preparation; the first file's inventory answers it here.
+        missing = [name for name in required_static_fields_for(domain.run) if name not in item.variables]
+        if missing:
+            raise ValueError(
+                f'{item.path.name}: topo_wind = {domain.run.topo_wind}, gwd_opt = {domain.run.gwd_opt}, '
+                f'kim_tofd = {domain.run.kim_tofd} needs {missing}, which geogrid writes; '
+                'run geogrid with a GEOGRID.TBL that has them and then metgrid, or turn the option off'+elvmax_missing_note(missing))
+        # Likewise the maps irrigation and the Noah-MP soil, crop and
+        # groundwater options read.
+        lacking = missing_start_maps(domain.run, item.variables)
+        if lacking:
+            raise ValueError(f'{item.path.name}: {lacking}')
         # At plan review, so `gpuwm check --met-em` and `gpuwm run --met-em`
         # give one answer: the run's land model reads LAI12M only with
         # rdlai2d (gpuwm.metem_forecast.metgrid_soil takes VEGPARM.TBL leaf
@@ -272,6 +276,43 @@ def resolve_metem_run(directory, *, rrtmg_variant=None, lake_state=None, lake_st
                     metem_coverage_seconds(paths, exp.start_time),
                     met_em_source_top_pressure_pa(paths[1][0]), lake_state_note,
                     delayed, tiles)
+
+
+def met_em_name(beside, time):
+    """The name metgrid gives ``time``, spelled as the file ``beside`` it is.
+
+    With nocolons = .true., and on Windows always, the clock has underscores.
+    """
+    form = '%Y-%m-%d_%H:%M:%S' if ':' in beside.name else '%Y-%m-%d_%H_%M_%S'
+    return f'met_em.{parse_met_em_name(beside)[0]}.{time:{form}}.nc'
+
+
+def root_forcing_files(files, *, start, interval, seconds, directory):
+    """d01's met_em files at ``start`` and every ``interval`` seconds after it.
+
+    real.exe opens exactly these, by name (main/real_em.F, med_sidata_input),
+    and never looks at another file of the directory.  Named breakages: a
+    run that starts inside the metgrid series, and hourly files under a
+    3-hourly ``interval_seconds``, were refused; and a missing time was
+    refused without saying which.
+    """
+    by_time = {parse_met_em_name(path)[1]: path for path in files}
+    end, step = start + timedelta(seconds=seconds), timedelta(seconds=interval)
+    chosen, time = [], start
+    while time in by_time:
+        chosen.append(by_time[time])
+        time += step
+    if len(chosen) < 2 or time - step < end:
+        held = [f'{when:%Y-%m-%d_%H:%M:%S}' for when in sorted(by_time)]
+        if len(held) > 6:
+            held = [f'{len(held)} times from {held[0]} to {held[-1]}']
+        raise ValueError(
+            f'd01: the run starts at {start:%Y-%m-%d_%H:%M:%S}, lasts {seconds:.0f} s and reads a file '
+            f'every interval_seconds = {interval}, so it needs '
+            f'{directory/met_em_name(files[0], time)}, which is not there; the d01 files '
+            f'there are valid at {", ".join(held)}. Run metgrid.exe for that time, or change start_*, '
+            'run_* or interval_seconds in namelist.input to times these files have')
+    return tuple(chosen)
 
 
 def metem_delayed_nests(exp, parsed, paths, interval):
@@ -445,8 +486,11 @@ def check_analyzed_scalar_capability(attributes, cfg):
     for name in (*METGRID_NUMBER_FIELDS, 'QNBCA'):
         if attributes.get('FLAG_'+name, 0) not in (0, 1):
             raise ValueError(f'FLAG_{name} must be 0 or 1')
-    if attributes.get('FLAG_QNBCA', 0) == 1 and int(cfg.mp_physics) == 28:
-        raise ValueError('FLAG_QNBCA=1 supplies an analyzed black-carbon number, and this build\'s mp=28 package carries no qnbca species (Registry/registry.new3d_wif:82; absent from core/moist.py:119 and core/state.py), so the field would be silently dropped. Regenerate met_em without QNBCA, or run mp=28 with the water/ice-friendly pair alone')
+    # Every aerosol-aware Thompson package of WRF declares qnbca; under mp 29 and 38 the field was dropped without a word.
+    from gpuwm.config import thompson_aerosol_aware
+    if attributes.get('FLAG_QNBCA', 0) == 1 and thompson_aerosol_aware(cfg.mp_physics):
+        mp = int(cfg.mp_physics)
+        raise ValueError(f'FLAG_QNBCA=1 supplies an analyzed black-carbon number, and this build\'s mp={mp} package carries no qnbca species (Registry/registry.new3d_wif:82; absent from core/moist.py:119 and core/state.py), so the field would be silently dropped. Regenerate met_em without QNBCA, or run mp={mp} with the water/ice-friendly pair alone')
 
 
 def check_analyzed_scalar_capabilities(run, exp=None):
@@ -531,10 +575,9 @@ def metgrid_memory_admission(run, exp, *, preprocess_backend=None):
     profile = profile_from_device_probe(probe)
     from gpuwm.core.streaming import planner_machine
     from gpuwm.preprocess_policy import resolve_preprocess_backend
-    road = resolve_preprocess_backend(source='met_em', experiment=exp,
-                                     requested=preprocess_backend)
+    road = resolve_preprocess_backend(preprocess_backend)
     machine = planner_machine(vram_bytes=free, name='met_em estimate probe',
-                              device_profile=profile)
+                              device_profile=profile, measured=probe is not None)
     phases = estimate_phases(exp,source='met_em',forcing_interval_seconds=run.interval_seconds,
         ingest_forcing_interval_seconds=run.interval_seconds,forcing_intervals=len(run.paths[1])-1,
         analysis_shapes_by_domain=inventory,sequential_domains=True,

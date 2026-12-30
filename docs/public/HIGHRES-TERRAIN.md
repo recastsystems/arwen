@@ -17,8 +17,8 @@ GLO-30, terrain only. Coarser domains keep the 30-arc-second baseline, so
 a 2.25 km parent over a 750 m child keeps its terrain and the child takes
 GLO-30. Copernicus is the default source because 3DEP stages no tile over
 the sea or outside the United States, and one source serves every sub-km
-domain of the tree. Land use and soil stay on the baseline down to 600 m
-(the default land-cover file alone is 2.28 GB). A domain at 600 m or
+domain of the tree. Land use and soil stay on the baseline down to 600 m.
+A domain at 600 m or
 finer also takes land cover and soil at source resolution (CGLC-MODIS-LCZ
 100 m and SoilGrids 250 m), as a downscaled child that fine does: a
 30-arc-second cell covers 1.5 or more of its cells, and its land use, and
@@ -251,12 +251,36 @@ Zonato 2023), the 100 m global land cover WRF and WPS ship from version
 with the urban areas drawn as Local Climate Zones from the global LCZ map.
 It is published from 60 S to 78 N at every longitude.
 
-It is one 2.28 GB GeoTIFF. The first preparation with a given
-`cache_root` downloads it and says so on the console; every later one
-reads it from there. Each domain reads only the window it covers, one
-byte per pixel.
+It is one 2.28 GB GeoTIFF, and a domain loads only its own part of it
+(since 3.1.4): the 256 x 256 cell blocks under the domain and the rows of
+the file's index that say where they lie. That is 2.1 MB for a domain of
+207 x 270 km and 0.24 MB for a 45 km nest. The blocks stay in
+`<cache_root>/cglc_modis_lcz/blocks`; a second or moved nest loads only
+what is still missing. The land cover in the model is the same, value for
+value, as from the whole file.
 
-How the download works (3.0.10):
+The whole file is used, as before 3.1.4, when
+
+- it is in the cache already, or `GPUWM_STATIC_MIRRORS` names a copy;
+- `gpuwm fetch --prefetch CONFIG` loads it. This command still leaves the
+  published file in the cache, as `cglc_modis_lcz/CGLC_MODIS_LCZ.tif`, and
+  every road reads it from there afterwards. **Run it once on a computer that
+  will later prepare new regions without a connection**: with the whole file
+  in the cache every region works offline. Without it, only the regions
+  prepared or prefetched before do;
+- `GPUWM_LANDCOVER_WHOLE=1` is set, which does the same for a preparation;
+- the publisher does not serve parts of the pinned file at that moment.
+  One line on the console says why.
+
+A domain read by blocks is not checked against the SHA-256 of the whole
+file, because the whole file is not there. Checked are the index rows and
+every block (two bytes of its SHA-256) against sums that ship with gpuwm
+and were taken from the pinned file, the length and place of every answer,
+and the classes of every cell. The receipt says `"whole_file_checked":
+false` and lists each part with its address and SHA-256
+(`read_by_blocks`).
+
+How the download of the whole file works (3.0.10):
 
 - **Several sources.** The file's row in
   `gpuwm/data/static_sources/pinned-files.v1.toml` lists every place that
@@ -279,9 +303,18 @@ How the download works (3.0.10):
   answered (for example `HTTP status 403`) and names the exact path and
   checksum the file must have, so it can be copied in by hand.
 
-On a new machine, `gpuwm fetch --prefetch CONFIG` downloads this file,
-the terrain tiles and the soil for every domain, and the geography and
-tables, all at once, before the card is needed.
+On a new machine, `gpuwm fetch --prefetch CONFIG` downloads the land
+cover (the whole file, 2.28 GB), the terrain tiles and the soil for every
+domain, and the geography and tables, all at once, before the card is
+needed. `gpuwm fetch --prefetch CONFIG --only terrain,landcover,soil`
+downloads just what a first fine nest needs, one after the other in the
+order named, and of the land cover only the blocks under the domains.
+
+The soil comes from ISRIC's window service, which cuts each layer to the
+domain: 15 requests, 0.9 MB for a 45 km nest and 16 MB for 207 x
+270 km. If the service refuses, answers wrongly or does not open a
+connection within 8 seconds, one line says so and ISRIC's file server
+gives the soil for the rest of the run. The values are the same from both.
 
 What the engine does with it:
 
@@ -309,10 +342,43 @@ What the engine does with it:
 
 Annual NLCD stays available inside the United States with
 `landcover_source = "annual-nlcd"`: 30 m and matched to the case year
-(1985 to 2024). It has one open-water class, so its water is split
+(1985 to 2025). It has one open-water class, so its water is split
 against the domain's own 30-arc-second water field, sea to category 17
 and inland water to 21, with both counts in the receipt. A domain wholly
 outside the United States asking for it is refused by name.
+`landcover_year = 2021` takes the map of that year instead of the one
+nearest the case; the year is in the `[static.highres] ... APPLIED` line
+(`annual-nlcd-2021`) and in the receipt.
+
+A domain loads only its own window of it, from the map service of the
+publisher, the MRLC consortium (U.S. Geological Survey and others; WCS,
+`www.mrlc.gov/geoserver`, no account). One line says before the request how
+large the window is:
+
+- About 1 MB for every 1,000 square km: 15 MB for a 100 km nest. Requests
+  of 14 to 100 MB took 15 to 40 s each on 29 Dec 2026.
+- One request takes 300 x 300 km. A larger domain is asked for in several,
+  one after the other with a pause of 2 s, and joined. A preparation that was
+  stopped goes on with the windows it has.
+- The windows stay in `<cache_root>/annual_nlcd/windows` and serve every
+  domain that lies in them, alone or together; a child that follows a storm
+  asks once for the ground of its whole path.
+- The land cover in the model is the same, value for value, as from the whole
+  map of the year: the request lies on the map's own 30 m cells, and an answer
+  of another size, another place or with other classes is not used. The
+  service states no checksum, so the receipt gives the request, the SHA-256
+  of the answer and `"whole_file_checked": false`.
+- If the service refuses or stalls, it is asked up to five times, for half an
+  hour a window at most. Then the preparation stops and says what the service answered.
+  No other land cover is put in its place.
+- The whole map of the year (a zip of about 1.4 GB, and as much again
+  unpacked) is loaded where the windows would come to more than it, which is
+  from about 1,200 x 1,200 km; one line says so. `GPUWM_LANDCOVER_WHOLE=1`
+  asks for it, for a computer that will prepare new regions without a
+  connection. A zip in the cache is always used first: put a copy you have
+  into `<cache_root>/annual_nlcd/` under the publisher's name
+  (`Annual_NLCD_LndCov_2024_CU_C1V1.zip`; 2025 ends in `C1V2`), and it is
+  checked and used.
 
 The receipt's `landcover` entry names the source and year, the pixel
 count of every raw class in the domain's window, how many pixels were
@@ -330,9 +396,12 @@ cache_root = "D:/gpuwm-cache/highres"
 # Optional. Defaults shown.
 terrain_source   = "auto"   # auto | copernicus-dem-glo30 | srtm-gl1 | usgs-3dep-13as
 landcover_source = "auto"   # auto | cglc-modis-lcz | annual-nlcd
+# landcover_year = 2021     # annual-nlcd only; absent: the year nearest the case
 fields           = "auto"   # auto | all | terrain
 on_refuse        = "error"  # required coverage failures stop the run
 max_dx_m         = 1000.0   # absent: every domain; else domains at or finer
+# min_dx_m       = 1000.0   # leaves out the domains finer than this
+# except_domains = [3, 4]   # leaves out these grid ids
 ```
 
 `terrain_source = "auto"` uses 3DEP inside the conterminous United States
@@ -341,6 +410,13 @@ domain wholly outside that source's published coverage refuses with the
 source id, the footprint and how far past the edge it lies, and a domain
 that only partly leaves it is built, the cells beyond taking the baseline
 terrain.
+
+Storm nests (`[storm_nests]`, `gpuwm go --storm-nests`) take the 30-arc-second
+terrain, because one can start anywhere in its parent and the fine terrain for
+all of that is a large download. A `[static.highres]` table of your own reaches
+them too: the preparation then builds the fine ground for the whole parent, and
+`gpuwm fetch --prefetch CONFIG` loads its tiles beforehand. Your other domains
+keep the terrain they have without storm nests, either way.
 
 `landcover_source = "auto"` uses CGLC-MODIS-LCZ everywhere;
 `"annual-nlcd"` pins the United States collection.
@@ -387,7 +463,7 @@ to sea, with the default sources:
 
 ```
 [static.highres] d01: APPLIED (terrain usgs-3dep-13as, land use cglc-modis-lcz-2018, soil soilgrids-v2; cells replaced: 39072 of 51076; receipt .../static_highres_..._d01_auto_lc-auto.json)
-[static.highres] d01: WARNING: part of this domain lies outside the high-resolution sources and takes the 30-arc-second baseline there: terrain (usgs-3dep-13as) 10035 of 51076 cells, lat 39.68..40.71 lon -74.07..-72.73; soil 0-30 cm (soilgrids-v2) 1792 of 51076 cells, ...
+WARNING [static.highres] d01: part of this domain lies outside the high-resolution sources and takes the 30-arc-second baseline there: terrain (usgs-3dep-13as) 10035 of 51076 cells, lat 39.68..40.71 lon -74.07..-72.73; soil 0-30 cm (soilgrids-v2) 1792 of 51076 cells, ...
 ```
 
 CGLC-MODIS-LCZ classifies the sea over this whole domain, so land use has

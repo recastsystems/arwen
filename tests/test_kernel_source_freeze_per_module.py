@@ -161,10 +161,17 @@ MP28_ACCUMULATOR_REWORK = "lane/cut286-mp28-g3 (2.8.6)"
 # Compiler request strings: batch007-compiled-pin-preview-review.json.
 # Numerical qualification remains in the lane and integration gates.
 BASELINE_PINNED: dict[str, str] = {
+    # Packs a history frame on the card (io/history_deflate.py): every chunk of it is unpacked with zlib
+    # and compared in tests/test_history_deflate_gpu.py.  It computes no forecast value.
+    "history_deflate": "a16ee389824e35b76a79fe0bbabfd7f616b1cfc574f28d396c25c673afe62593",
     # The simulated radar's receiver and the severe weather fields (both opt-in, 3.1.3): each entry is held
     # against its own source compiled for the processor (tests/test_radar_receiver.py, test_severe_kernel.py).
-    "radar_receiver": "3e9bad2e3a975f6559ee0391e7db627e64beca819e3c00f73f7a933f509c72ed",
-    "severe_diagnostics": "e9f38e7dbdd7fcdd89a4f4bcdebef509520a3ff9fdc70243655f920ed3b948d7",
+    # RE-PINNED 2026-12-30: the search for a gate's cell leaves its loop by one way only, so that the threads of a
+    # warp meet again after it; every word as before (tests/test_radar_receiver.py).
+    "radar_receiver": "fc152f97a9821c72e499c3b03b6ac3e92a381334b220081f174c654c8a161671",
+    # RE-PINNED 2026-12-30: the walk for rotation also gives the 0-1 km layer, and severe_helicity_maxima folds every maximum
+    # in one launch; every word as before (tests/test_severe_kernel.py, and nests of 333, 167 and 111 m).
+    "severe_diagnostics": "62ffc54930b3c8c488cb180d1ba201a5813e632e5ebae25dc23ed161a805f13d",
     # The GFS v17 group's translation units (experimental, opt-in suite gfs_v17; 3.0.8): each graded
     # against NOAA's Fortran, built unchanged, by the gfs_v17 end-to-end harness and its own tests.
     "gfs_mp_post": '1c4fca6c237414865680ebba1e369c4f07cc55ec7e70169954056babaca93cdc',
@@ -352,10 +359,13 @@ BASELINE_PINNED: dict[str, str] = {
     # (real_init); bitwise gates on sm_89 and sm_120.
     "real_init_math": "96f03423e9d753e84ee64370bc60a9089e8df6600418386db7a13690fb1761e4",
     "real_init": "d730af022f5411b04c81ea52ec916254747bafe8677af6393321eb9654aa87e7",
+    # The base state of a nest born or moved, in the words of the host route
+    # (tests/test_nest_base_card.py).
+    "nest_base": "9e2d39718176ac7abc2808dc05d8c91103e84fac0590229d04a7a4518d77d501",
     # Fused horizontal arithmetic and portable binary64 RH conversion.
     "horizontal": "efdc0a502dc05d8f55cafca5efce380d23a845a06d3dfb077d00a389d8282ddf",
     # gp-closure: gathered seeding with explicit subnormal rounding.
-    "thompson_cold_start": "900fa9a0c368943ade7edcb7ed0ffebc80823ed9136824c235365dd161731548",
+    "thompson_cold_start": "8b2bd7336b1bf448a607c43c1c3b5a75a2093065935b87e641ec328cfe1f0eeb",
     # 679a5f5fe: WRF v4.7.1 coordinate-surface horizontal diffusion.
     # Re-measured after the merged diffusion oracle's boundary-donor fix:
     # the coordinate translation unit is unchanged. Both exports' driver
@@ -475,8 +485,12 @@ BASELINE_PINNED: dict[str, str] = {
     # speed lane's one-launch ring guard (mp_ring_copy joins the unit: word
     # copies only, frame 0 B measured on sm_120 at NVRTC 13.4.92; every
     # two-moment and Thompson forecast byte-identical to d6929cb8d)
+    # RE-PINNED 2026-12-30: the lower bound of the snow ratio counts a
+    # subnormal value as zero in its own text, so that both compilers give
+    # the same word; the kernel writes only its status word
+    # (tests/test_microphysics_validation_subnormal_gpu.py).
     "microphysics_validation":
-        "cec73e6ca86f20d29ed85480cfc5f4d8a3ea207c4271f08b0e93e5e609836b36",
+        "fbad5dcafe2670660fefb10e4046f6756eac275c409832e09083720c662a78ce",
     # d0c23dad0 feat(cumulus): New Tiedtke joins as cu_physics = 16 -- the scheme's
     # translation unit, bitwise against WRF v4.6.1 at every stage (tests/test_ntiedtke_*)
     # RE-PINNED 2026-09-30 by the default-pieces speed lane (5310e64b2):
@@ -638,8 +652,10 @@ BASELINE_PINNED: dict[str, str] = {
     # 9c57c4ee9 feat(sase): CUDA mirror of the S3-12 additive e^{3/2} dissipation channel, p
     # Re-pinned for A146 (a98f2482e): constant-divisor float divisions
     # spelled __fdiv_rn.  Previously 9c49c1d0.
+    # Re-pinned: the two block sums take the cell their first block begins at, and sase_rim lends a part of a domain the
+    # opposite edge (tilestream/closure_sums.py).  An undivided run compiles every other kernel as before.
     "sase":
-        "af8c732fbc4945c517a965a7dc4c2e931667400064d01072f27728f4a67d7ae8",
+        "3fa5a53fe6bd8d83b835a5ac385c157701339950bedbaadf2e4e627d5c71d65c",
     # a084e0aeb fix(shinhong): the ULP table moved because the kernel compiler did, so it is
     # RE-PINNED 2026-09-30 by the default-pieces speed lane (878435c39):
     # the column arrays move from a 17,160 B per-thread local frame into a
@@ -951,8 +967,10 @@ BASELINE_PINNED: dict[str, str] = {
     "thompson_aerosol_warm":
         '935e4b5182b60ec0222415d42261d83dd65061d394cff0b58fd51c1ae2efc9bb',
     # 02cfd5301 feat(les): km_opt=2 restart carrier, lateral-boundary arm, TKE budget
+    # RE-PINNED 2026-12-29: whole-number sums over the window's own cells, so that a domain in tiles or over several
+    # cards adds up to the undivided run's words (tests/test_tke_budget.py). Previously c7f6dc37f15b25fc.
     "tke_budget":
-        "c7f6dc37f15b25fccbea50deef0c6d595c08b2ee4762f14eef169b654d54fccb",
+        "7ca468d3a6aa3c24baba68f696da763fcfabcf2e242cf331f963bf144a9bb7aa",
     # The UW moist-turbulence PBL (bl_pbl_physics = 9, development branch):
     # every output word of the product launcher equals WRF v4.7.1's on the
     # packaged oracle fixtures (tests/test_uwpbl_launcher_wrf471_parity.py).
@@ -1223,7 +1241,7 @@ BASELINE_PINNED: dict[str, str] = {
     # ieva_solve_s can solve a scalar its explicit update has already moved (tests/test_ieva_flux_form.py,
     # tests/test_dycore_fast_kernels_gpu.py); ``flux = 0`` is unchanged.
     "ieva":
-        "b87c5b72054626ea4bea026dd7b643e7e66e88154fb8b6039b0b4bbe33b8f35a",
+        "d08ddcfc9c3b678d34cd6483daba997fac98618e4bf3eee37a7c43f4bd10b8a6",
     # Lane 281-namelist-gaps: WRF v4.7.1 slope_rad / topo_shading
     # (module_radiation_driver.F toposhad/topo_rad_adj), held bit for bit
     # to WRF's Fortran by tests/test_topo_radiation.py on a card.
@@ -1234,8 +1252,13 @@ BASELINE_PINNED: dict[str, str] = {
     # became correctly rounded.  Measured on W1 (RTX PRO 6000, NVRTC
     # 12.9.86): 0 of 425,468 chain values differ from WRF v4.6.1 on glibc
     # 2.43, strict and default arithmetic.
+    # 3.1.4: topo_rad_adjust takes the declination by its address on the card,
+    # not by value, so a window of a domain in tiles waits for no read-back;
+    # no operation changed (tests/test_topo_radiation.py, bit for bit).
+    # Re-pinned: a window counts its columns from the domain's corner, so its
+    # shadow has the domain's words (tests/test_topo_radiation.py).
     "topo_radiation":
-        'eed766ccaa9cd8e856423c407750cffb829a9e8e01c0b28c5ef91b9d16861de8',
+        'cbc837ba4bedad9be21a393f4f3dbdce90f4b2cd3c38e038088a1f01f7c52767',
     # Noah mosaic (sf_surface_mosaic = 1): WRF v4.7.1 lsm_mosaic and its
     # ordinary and glacial SFLX subtrees, bitwise against the byte-unmodified
     # WRF column oracle at every non-FTZ word
@@ -1355,9 +1378,11 @@ BASELINE_PINNED: dict[str, str] = {
     #   Mie fits, aer_opt_out's EXTCOF55 and its column integral, and RRTMG
     #   SW's aerosol band conversion, 0 ULP and zero word mismatches on 33
     #   cases plus the RRTMG edge column; each output store optional
-    #   (test_chem_optics_wrf471_parity.py).
+    #   (test_chem_optics_wrf471_parity.py). The band conversion may start
+    #   from another aerosol, which stays where the chemistry has none
+    #   (test_chem_over_aer_opt.py).
     "chem_optics":
-        "6b832bcd076af6b67c96a019d5f1db00206f6d75398f2aff2dc5b2b61263da87",
+        "946d42f6621fecd0494c9819d24f32a919690dbc79f7441a907ef11b054b9cf2",
     # development branch.  chem_drydep_wesely: WRF-Chem v4.7.1's Wesely gas dry
     # deposition (rc, landusevg, depvel, cellvg), 0 ULP to the unmodified
     # Fortran on 11 cases / 4,752 columns on sm_89 and sm_120
@@ -1454,7 +1479,8 @@ BASELINE_PINNED: dict[str, str] = {
     # Re-pinned: the actuator disk's pitch lowers the angle of attack (tests/test_wind_farm_gpu.py).
     # Re-pinned: a waked Jensen rotor takes the thrust of its own wind (tests/test_wind_farm_gpu.py).
     # Re-pinned: power curves are read at the wind of equal power in the model's air (tests/test_wind_farm_gpu.py).
-    "wind_farm": "4a40858d5ae2e4b9a8142cdf8aaa8cc6cdb1738659e88c9b4ee1239492cdd9f9",
+    # Re-pinned: the actuator disk writes the cells of a part of its domain (tests/test_whole_values_windows.py).
+    "wind_farm": "21873ae7fe0aa2137107722bb0dd48b3f3cdc8bfe19791ee1541004ca331f257",
     # r290 exact-chain intake: source identity, numerical gates separate.
     'afwa_buoyancy': '723bf51131ebde5a89fb8b3b98603181b72a5fb6e13786f84ff11c5fe616fd3d',
     'afwa_severe': 'a6261f1227d03fd27ad2a598362d6349fc2d99b05d480e4b32f54b63159a7747',
@@ -1687,7 +1713,9 @@ PINNED_HEADERS = {
     # And three lines of GPUWM_RUC_HEAT_BOOKS for the ground's own snow cover (snfr).  Previously 11402eb1.
     # And GPUWM_RUC_GROUND_COVER puts the plants, by land class, into the soil's first diffusivity before anything reads it
     # (tests/test_ruc_ground_cover.py); absent, the unit is the one pinned before.  Previously d25729e8.
-    "ruc_fused_sfctmp.cuh": "f0ee731157be743b67d4bbc22da34e086e93e824f99d007c96bc98847730cf4f",
+    # GPUWM_RUC_HAIL_MELT, gated dense-ice balance and step-independent snow limit.
+    # Original file f0ee7311. The disabled translation unit is unchanged.
+    "ruc_fused_sfctmp.cuh": "2938e32972a26f1ade79c388fba55a6c0d2b2e2169c76e55b33e628f1082642a",
     # 2.8.4: mosaic mixtures and irrigation match WRF column words; mixed
     # 5,917-column calls match the resident reference for all selector pairs.
     # Prevent omitting irrigation or bypassing a lake when its model is off.
@@ -1752,7 +1780,7 @@ PINNED_HEADERS = {
     'flg_workspace_generated.cuh': '148b2495ba260e47202913976219f13ad4743bd2519b2aa6107fa2eb540e14f7',
     'flt32_log10_tanh.cuh': 'd2f5ba8b49577e28a97f80816373aed05da64fd26e561b24aa455d7f71d84cf2',
     'gfdleta_co2_init.cuh': 'b6568fbc35ca2c5332aa80520dd109fa63cb56334ed3f55d4fc93424f8b6e66c',
-    'gfdleta_column.cuh': '5bbb62d7c4d53a730935f154395d78ac34e60acee2ef28f5938e45e04fccd881',
+    'gfdleta_column.cuh': '6a3a9d7257c100619c2d30ca70c226de664d5e67ec95dda106a35266fbc4f1ba',
     'gfdleta_support.cuh': '62f0b09cefadc90d301cb73d9fd822d358a75268edc4ea903383259ea1be44dd',
     'gfdleta_table_coefficients.cuh': '71b943d0c3ca596a3764cf6e64a7c6ca6e82406bac1b9255629aa20809b37c7e',
     'gsd_hail_bins.cuh': '55646c988bc37b59911385010843d1f48b1644e659390876f3f0581c923c9bed',
@@ -1809,7 +1837,7 @@ PINNED_HEADERS = {
     'rrtmg_aer3.cu': '0ab8dab99a9b49c93699c0e3ce6778d63a6e8e1eb39966a1db49d4847db10dd3',
     'scalar_atan.cuh': '47e93ec8e1f6aa039191962a2add455dec0508f45cf715ec33cc9b65ae97f804',
     # port/wrf-480 L07: kim_tofd under #ifdef GPUWM_SFCLAY_TOFD (previously 2110f93e).
-    'sfclay.cu': '408e9e6e19329bd2b4d4ca39e0411ff6fefed9e5cd39dfc7eef6a3ca0c9206d4',
+    'sfclay.cu': 'b9cc64e87d2f7df27e6dae3834bfca846d0f848aeee0dafa2c0cbf9e63ffc860',
     'sfclay_tofd.cuh': '91ff0cd9e40eca8f14303bec92e469e1acf9f94ea00c4573ef5b8f49ce9acc73',
     'sfclay_dx2d.cuh': '23210fb4a5482098c8e7c51ad89bdb0cbc086cff54780e29def306d73bd96cc1',
     'thompson_collision_constants.cuh': '01225b95f51e08a3127cd7703ce6915529ac0df7863d104af6193eeb20014e98',
@@ -1833,6 +1861,19 @@ PINNED_HEADERS = {
 #: tools/transcribe_urban_bem.py and compiled by gpuwm/core/urban_bem.py
 #: (04118fa24) into the BEP+BEM unit.
 COMPOSED_HEADERS = {
+    # Ordered horizontal mixing in the dry MP28 child. The assembled
+    # source and compiler options match the six-window word comparison
+    # (493,240,230 words) and the saved 40-step child run.
+    "mixing_ordered.cuh": "f77805a0f8a0f5f45c65c98d18f8a21f8b619e8e4c03d75b747819e1480c7a43",
+    # NTU of WRF 4.8.1 (mp_physics 56, ntu_version wrf_481): its own echo,
+    # word for word against module_mp_ntu.F (tests/test_ntu_wrf481.py).
+    "ntu_wrf481.cuh": "022555029c27cb45a0e7288d38ae13241ab28772c5974e1f333c319b0c4bdc80",
+    "mixing_uv.cuh": "96a576bd0e0a88a275d5c2a3d8558e78e603cdd822089cbdf5de5c5f2e561922",
+    "mixing_w_faces.cuh": "cb253155723d0488e48a9f94140b510d8364c5acfbe736c73fe34f6babf54166",
+    "mixing_w.cuh": "924233122b4fbc580eb107c1a00c11149050848ac4b91d0905804348108e6469",
+    # Optional pressure-level humidity setup. Combined with real_init_math
+    # this is the unit checked against the original split on GFS inputs.
+    "real_rh_balance.cuh": "d6ddd6d09232d71342372011d691cc7cce744df7eaccd1abb2957863f3bbe01e",
     # The heat step of RUC's soil, snow and sea ice (ruc_tier.heat_books): one text in both engines, and the same pin in
     # gpuwm-hex (tests/test_ruc_heat.py).
     "ruc_heat.cuh": "0b7ae48d1429fb5f4461fad2b2e7d6422465c485481c50028343f635a2687ea2",
@@ -1859,6 +1900,12 @@ COMPOSED_HEADERS = {
     # FAST_SBM's direct NVRTC composition (gpuwm/core/fast_sbm_cuda.py
     # compiles fast_sbm.cu with this directory on its include path).
     "fast_sbm_aux.cuh": "b271ebf1b4f82b24178f1c503fc05ffbf73c38d4f05bd0f1cf1c3be93826bd6f",
+    # The scheme in parts, one thread a cell, outside strict numerics: the words of the walk over columns (tests/test_fast_sbm_cells.py).
+    "fast_sbm_cells.cuh": "30a6a5fa122a0e3f4c419343ea8a3b3a5c70aa616cd433f9a03113893a783937",
+    # Growth and nucleation in rounds, outside strict numerics (kernels/fast_sbm_cells.cuh takes them in).
+    "fast_sbm_condense.cuh": "26478fb8c11e2eeb542acc475d6f4e767255500c50d5a16184bbbc69d4bf3aac",
+    "fast_sbm_condense_fast.cuh": "4c7a9c8a28656729731b779e15ea62ec2525004a981e378a959244e604c3b83a",
+    "fast_sbm_nucl_fast.cuh": "a137ea2742de8063e85cf73a0e25b12a8b4b71196a6570e2bb80c46ac3e909df",
     "fast_sbm_coll.cuh": "25bd6fb8721722cab1b2b08a6706e8725e80ab3b14c86a4095e0466a43b2526a",
     "fast_sbm_column.cuh": "57884373b33a166c5d99c62f92bf8a4f7d380bef84bd1d7627c48abcaf19c998",
     "fast_sbm_common.cuh": "40b390032f6fcace433ccdd5d2043a4fabf63e4682b9faf31f6acf0ddb55d5a2",
@@ -1866,6 +1913,8 @@ COMPOSED_HEADERS = {
     "fast_sbm_driver.cuh": "492f0a9530bf899b74ae935dd028bffee8f32a7177067dc8b54334fa98cc083e",
     "fast_sbm_init.cuh": "5f3e2136b6afba94edd2fc36145880eb3dc6ebd902a16b3ddc938d715991fa30",
     "fast_sbm_nucl.cuh": "8cd18b15d7deb2087320e935ef767470dabd801f4e61faeeeaa3bea3c67a05ac",
+    # The collisions of two spectra in pairs of 32-bit numbers with a bound on their error, tried before the 64-bit ones.
+    "fast_sbm_sure.cuh": "02afa6758f4c627a727596e11923bfcbea6de9d326a3be9c290320cb50795627",
     # Retained base headers composed by their dedicated runtime loaders.
     'f64cr.cuh': '1a05d7f3d99fc77d9a475dcce6559429b473cd952f9c4829a405fff614d69459',
     'nssl2_wrf_math.cuh': '15578ff62956b321b6145d1eff2bfff88a22576ff24dc4b9d4200f9ca1b7fcb0',

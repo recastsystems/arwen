@@ -39,9 +39,9 @@ def test_balanced_windows_respect_ownership_and_footprint(child):
     assert d.store == "device" and d.nbuffers == 1
     spec.validate_plan(windows, cfg.ny, cfg.nx)
     h = harness.halo_radius(cfg)
-    assert d.halo == h == 16
+    assert d.halo == h == 10 + 6 + 1        # 4 substeps, and the cell the limited transport reads
     assert (d.ntiles, d.tile_nx, d.tile_ny) == (6, 233, 315)
-    assert (windows[0].cnx, windows[0].cny) == (255, 331)
+    assert (windows[0].cnx, windows[0].cny) == (256, 332)      # (699 + 4 * 17) / 3 rounded up, (630 + 2 * 17) / 2
     for w in windows:
         assert w.ci0 == 0 or w.halo_left >= h
         assert w.cj0 == 0 or w.halo_south >= h
@@ -89,6 +89,42 @@ def test_balanced_search_rejects_unowned_relaxation_band():
             assert w.cj0 + wy == cfg.ny or w.j1 + h <= cfg.ny - cfg.relax_zone
         seen += 1
     assert seen
+
+
+@pytest.mark.parametrize("halo", (9, 15, 18, 24))
+@pytest.mark.parametrize("zone", (4, 10, 20))
+@pytest.mark.parametrize("aligned", (False, True))
+def test_the_sentence_names_the_smallest_window_the_searches_offer(halo, zone, aligned):
+    """A refusal named 76 x 76 where windows of 57 are offered, cut and run. The run's own guard is the judge."""
+    from types import SimpleNamespace
+    from gpuwm.core.streaming import tile_seam_sides
+
+    edges, offered = SimpleNamespace(spec_zone=1, relax_zone=zone), 0
+    for nx, ny in ((200, 200), (118, 118), (119, 160), (136, 136), (181, 133), (260, 97), (75, 420)):
+        cfg = SimpleNamespace(nx=nx, ny=ny, specified=True, relax_zone=zone)
+        named, counts = ap.smallest_legal_window(cfg, halo, balanced=True, aligned=aligned)
+        sizes = []
+        for tx, ty, ax, ay, wx, wy, h, _ in ap._window_shapes(cfg, halo, False, aligned):
+            cuts = spec.plan_tiles(nx, ny, tx, ty, h, False, balance_edges=True, align_writeback=aligned)
+            assert len(cuts) == ax * ay
+            for w in cuts:
+                tile_seam_sides(edges, w)               # refuses a window whose seam lies in reach of the zone
+                assert w.cnx <= wx and w.cny <= wy
+            sizes.append(wx * wy)
+        equal, none = ap.smallest_legal_window(cfg, halo, balanced=False, aligned=aligned)
+        assert none is None and named[0] * named[1] == min([*sizes, equal[0] * equal[1]])
+        assert counts is None or named[0] * named[1] in sizes
+        offered += len(sizes)
+    assert offered
+
+
+def test_the_refused_nest_of_the_report():
+    from types import SimpleNamespace
+    cfg = SimpleNamespace(nx=200, ny=200, specified=True, relax_zone=20)
+    assert ap.smallest_legal_window(cfg, 18, balanced=False) == ((76, 76), None)
+    assert min(w for _, _, w in ap._balanced_axes(200, 18, 20, 32)) == 57
+    (x, y), (across, up) = ap.smallest_legal_window(cfg, 18, balanced=True)
+    assert x * y < 76 * 76 and min(x, y) >= 57 and across * up <= 32
 
 
 @pytest.mark.parametrize("flag,value", [
@@ -148,8 +184,9 @@ def test_transfer_rates_move_the_choice(child):
     assert fast.detail['predicted_ms'] < slow.detail['predicted_ms']
 
 
-@pytest.mark.parametrize("height,nb,rows", [(158, 2, 182), (126, 2, 152),
-                                            (105, 2, 132), (79, 3, 107)])
+# n = 4, 5, 6 and 8 windows of (630 + 2 * (n - 1) * 17) / n rows, rounded up.
+@pytest.mark.parametrize("height,nb,rows", [(158, 2, 183), (126, 2, 154),
+                                            (105, 2, 134), (79, 3, 109)])
 def test_full_span_pins_use_actual_windows(child, height, nb, rows):
     from gpuwm.core import streaming as st
 
@@ -216,16 +253,22 @@ def test_no_probe_when_rates_are_supplied_or_no_live_card(monkeypatch):
         replace(rates, h2d=0)
 
 
-def test_pitched_rows_can_win_over_full_width_and_avoid_a_spare_buffer(child):
+# Two windows: a tile of 350 columns, or of 22 * 16 = 352 where its edge is aligned, and one halo of 17.
+@pytest.mark.parametrize("alignment,width", [(False, 367), (True, 369)])
+def test_pitched_rows_can_win_over_full_width_and_avoid_a_spare_buffer(
+        child, monkeypatch, alignment, width):
     from gpuwm.core import streaming as st
 
     cfg, card, p = child
+    if not alignment:
+        monkeypatch.setattr(ap, "align_host_rows", lambda cfg, options: False)
     rates = ap.TransferRates(11.95, 37.23, 36.81, 32.47, 5.96, 4.93, 18.01)
     m = replace(card, transfer_rates=rates)
     opts = replace(p.options, mode="on")
     d = st.decide(cfg, opts, machine=m, resident_estimate=p.estimate)
     assert (d.tile_nx, d.tile_ny, d.nbuffers) == (350, 630, 1)
-    assert d.detail["balanced_window"] == (366, 630)
+    assert d.detail["align_writeback"] is alignment
+    assert d.detail["balanced_window"] == (width, 630)
     assert d.detail["host_claim_bytes"] <= m.host_budget_bytes
     assert d.resident_bytes <= d.budget_bytes
     assert st.decide(cfg, p.options, machine=m, resident_estimate=p.estimate).store == "device"

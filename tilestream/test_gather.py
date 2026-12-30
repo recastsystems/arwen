@@ -340,17 +340,16 @@ acphys_tot efcg efig efsg wact ccn1_gs ccn2_gs ccn3_gs ccn4_gs ccn5_gs ccn6_gs
 ccn7_gs""".split())
 
 # Resident-only carriers have no horizontal tile window. Never invent one.
-# Observation pack/weights/clock: fddaobs/forecast.py:74-85. Trajectories:
+# Observation reports and their clock: fddaobs/forecast.py, Reports (their weights
+# and surface ratios are fields of the domain). Trajectories:
 # core/state.py:998-1003; forecast admission already refuses a streamed gather.
 # Eta setup/restart vectors: core/state.py:760-763. Their resident restart tests
 # own continuation; this file must show spatial transport rejects these shapes.
 NONSPATIAL = {
     "fddaobs_rko": (13,), "fddaobs_varobs": (6 * 13,),
-    "fddaobs_errf": (10 * 13,), "fddaobs_savwt": (6 * 6 * 49 * 49,),
+    "fddaobs_errf": (10 * 13,),
     "fddaobs_clock": (1,), "fddaobs_frame": (32,),
-    "fddaobs_uratx": (49 * 49,), "fddaobs_vratx": (49 * 49,),
-    "fddaobs_tratx": (49 * 49,), "traj_coordinates": (5, 7),
-    "traj_status": (2,), "etanew_restart_state": (43,),
+    "traj_coordinates": (5, 7), "traj_status": (2,), "etanew_restart_state": (43,),
     "etanew_tbpvs": (7501,), "etanew_tbpvs0": (7501,),
     "etanew_restart_dt": (1,),
 }
@@ -367,6 +366,7 @@ V_FACES = {"v", "nudging_tendency_v", "surface_fdda_v"}
 W_LEVELS = {"w", "php", "nudging_tendency_geopotential"}
 SURFACE_PLANES = {"mup", "nwfa2d", "nifa2d", "sda_hfx", "sda_qfx",
                   "qnorm", "hfx_both", "qfx_both",
+                  "fddaobs_uratx", "fddaobs_vratx", "fddaobs_tratx",
                   "lpos", "lneg", "lneu", "lpi2d"}
 
 
@@ -376,13 +376,14 @@ def _synthetic_shapes(nz, ny, nx):
                 + GFS_V17_OZONE)
     assert len(names) == 345 and names == set(G.serialized_attrs())
     mass = names - (U_FACES | V_FACES | W_LEVELS | SURFACE_PLANES
-                    | set(NONSPATIAL) | {"aerocu"})
+                    | set(NONSPATIAL) | {"aerocu", "fddaobs_savwt"})
     shapes = {name: (nz, ny, nx) for name in sorted(mass)}
     shapes.update({name: (nz, ny, nx + 1) for name in U_FACES})
     shapes.update({name: (nz, ny + 1, nx) for name in V_FACES})
     shapes.update({name: (nz + 1, ny, nx) for name in W_LEVELS})
     shapes.update({name: (ny, nx) for name in SURFACE_PLANES})
     shapes["aerocu"] = (10, nz, ny, nx)
+    shapes["fddaobs_savwt"] = (6, nz, ny, nx)
     return shapes
 
 def _device_dict(shapes, dtype=np.float32):

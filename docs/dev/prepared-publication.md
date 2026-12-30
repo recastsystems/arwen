@@ -125,21 +125,26 @@ the private PyPI configuration. See the
 
 ## Promotion and recovery
 
-Before its first public write, the workflow verifies the captured manifest,
-every declared asset, the tag commit, package metadata, native bundle pins,
-fresh Windows and Linux installations, and both PyPI file inventories. It
-rechecks source and asset identity at the publication boundaries.
+Nothing is pushed before the owner's go for the release. From there the order is
+the go, the push, the test on both systems, and only then PyPI:
 
-The publication order is:
+1. The owner says yes to this tag. The commit is pushed and its CI passes.
+2. The workflow verifies the captured manifest, every declared asset, the tag
+   commit, package metadata, native bundle pins and the PyPI inventories.
+3. **The files that will be uploaded are installed fresh on GitHub's Windows
+   machine and on Linux**, all wheels together (`tools/release/package_gate.py`
+   runs there after `pip check`: versions, every library and program, three maps
+   drawn from a small file). Both systems must be green. Until then nothing has
+   been written to PyPI, so a red test costs no file name.
+4. The verified GitHub assets are made public.
+5. PyPI takes the companions first: the Windows and Linux files of
+   `gpuwm-native`, `gpuwm-kernels-startup` and `gpuwm-kernels`. The engine
+   `gpuwm` goes last, when the index shows all of them. A user who installs in
+   between gets the version before, never an engine without its companions.
+6. The release ID, tag commit, manifest hash, GitHub assets and exact PyPI file
+   sets go into the final workflow receipt.
 
-1. Make the verified GitHub native and data assets public.
-2. Upload missing matching-version `gpuwm-data` files and verify both index
-   entries.
-3. Upload missing Windows and Linux engine wheels and verify their index entries.
-4. Upload the universal engine wheel and source distribution, then verify the
-   complete four-file engine inventory.
-5. Record the release ID, tag commit, manifest hash, GitHub assets, and exact
-   PyPI file sets in the final workflow receipt.
+The workflow rechecks source and asset identity at the publication boundaries.
 
 GitHub and PyPI do not support a shared atomic transaction. There can be a short
 interval in which the GitHub release is public but pip publication is incomplete.

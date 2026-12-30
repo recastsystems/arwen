@@ -66,17 +66,21 @@ class ColumnKernel:
     def capacity(self, nz: int) -> int:
         """The smallest compiled level tier holding ``nz`` levels.
 
-        Refused above the largest tier: the kernel keeps per-level working
-        arrays in a fixed local frame, and a deeper column would index past
-        it (the kernel itself also returns untouched rather than write out
-        of bounds, which would leave the column silently unadvanced).
+        The kernel keeps per-level working arrays in a fixed local frame.
+        Above the row's tiers :func:`gpuwm.core.thompson_deep.capacity` names
+        the length; a column deeper than its last one is refused (the kernel
+        itself also returns untouched rather than write out of bounds, which
+        would leave the column silently unadvanced).
         """
         for tier in self.level_tiers:
             if nz <= tier:
                 return tier
-        raise ValueError(
-            f"mp_physics={self.selector} ({self.module}) is compiled for at "
-            f"most {self.level_tiers[-1]} mass levels; this domain has {nz}")
+        from gpuwm.core.thompson_deep import MAX_LEVELS, capacity
+        if nz > MAX_LEVELS:
+            raise ValueError(
+                f"mp_physics={self.selector} ({self.module}) is compiled for at "
+                f"most {MAX_LEVELS} mass levels; this domain has {nz}")
+        return capacity(nz)
 
 
 def _parse_row(selector: int, row: dict) -> ColumnKernel:

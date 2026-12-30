@@ -10,12 +10,13 @@ SOURCE_TRANSITION_SHA256="e77eb3f8f3ce1c483a53b4e89c9784824df37b305a2f1b0da57837
 
 
 def configuration(**choices):
-    """The oracle's configuration under the rigid lid its fixtures were recorded with, the default until 3.0.20.
+    """The oracle's configuration under the rigid lid and the code its fixtures were recorded with, the defaults until
+    3.0.20 and until 3.1.4.
 
     Set here and not in model_case.py, whose bytes the retained proofs below are sealed to.
     """
     from tools.wrf_diffopt1_oracle import model_case
-    return replace(model_case.configuration(**choices),top_lid=True)
+    return replace(model_case.configuration(**choices),top_lid=True,diff_opt1_version="wrf_480")
 
 
 def _pins_3020(kind):
@@ -81,6 +82,75 @@ def test_coordinate_flux_every_compiled_wrf_output_word():
                 boundary_x=case["bx"],boundary_y=case["by"],
                 theta_initial=dev("base") if case["perturb"] else None)
             np.testing.assert_array_equal(cp.asnumpy(result).view("u4"),get("expected").view("u4"),err_msg=case["name"])
+
+
+@pytest.mark.gpu
+@requires_gpu
+@pytest.mark.parametrize("route",["adding","writing","bounded"])
+def test_wrf_481_coordinate_flux_every_compiled_wrf_output_word(route):
+    """diff_opt1_version = "wrf_481" against WRF v4.8.1's own horizontal_diffusion (release_481.py): the south-north
+    wind's mixing through the faces of its rows carries the column's mass, and the other fluxes keep every word.
+
+    The unit's three texts: the kernel that adds, the one that writes a row whole, and that with fixed boundaries."""
+    import cupy as cp
+    from gpuwm.core import wrf_later
+    from gpuwm.core.arwen_plus_rk3_slow import bounded_coordinate_kernel
+    from gpuwm.core.dycore import launch_coordinate_horizontal
+    unit=wrf_later.unit("diff_opt1","wrf_481")
+    write={"writing":lambda: wrf_later.get_kernel(unit,"wrf_diff_opt1_horizontal_set"),
+           "bounded":lambda: bounded_coordinate_kernel(int(cp.cuda.Device().id),unit)}.get(route,lambda: None)()
+    cases=json.loads((DATA/"wrf471.json").read_text())["cases"];checked=moved=0
+    with np.load(DATA/"wrf471.npz") as values,np.load(DATA/"wrf481-v.npz") as later:
+        for case in cases:
+            if case["family"]!="horizontal" or (route=="bounded" and not (case["bx"] and case["by"])):continue
+            get=lambda key: values[case["name"]+"_"+key]
+            dev=lambda key: cp.asarray(get(key))
+            fields=[dev(k) for k in ("field","km","mu","c1","c2")];maps=[dev(k) for k in ("mt","mfu","mfv")]
+            want=later[case["name"]+"_expected"] if case["stag"]==2 else get("expected")
+            base=dev("base") if case["perturb"] else None
+            result=dev("seed")
+            args=dict(stagger=("","x","y","z")[case["stag"]],boundary_x=case["bx"],boundary_y=case["by"],theta_initial=base)
+            if write is None:
+                launch_coordinate_horizontal(*fields,*maps,case["dx"],case["dy"],result,unit=unit,**args)
+            else:
+                # Against the adding kernel on a zero row, which is what this one replaces.
+                nz,ny,nx=fields[1].shape;want=cp.zeros_like(result)
+                launch_coordinate_horizontal(*fields,*maps,case["dx"],case["dy"],want,unit=unit,**args)
+                want=cp.asnumpy(want)
+                write(((nx+1+31)//32,(ny+1+7)//8,result.shape[0]),(32,8,1),
+                      (*fields,base if base is not None else fields[0],*maps,np.float32(1./case["dx"]),np.float32(1./case["dy"]),
+                       result,*map(np.int32,(nz,ny,nx,case["stag"],case["bx"],case["by"],case["perturb"]))))
+            np.testing.assert_array_equal(cp.asnumpy(result).view("u4"),want.view("u4"),err_msg=case["name"])
+            checked+=1;moved+=int(case["stag"]==2 and not np.array_equal(want,get("expected")))
+    assert (checked,moved)==((40,8) if route!="bounded" else (10,2))
+
+
+@pytest.mark.gpu
+@requires_gpu
+@pytest.mark.parametrize("version",["wrf_480","wrf_481"])
+def test_the_filter_joined_to_the_flux_carries_the_same_generation(version):
+    """coordinate_filter's own text around the unit: with the sixth-order part at zero it is the row kernel, word for word."""
+    from types import SimpleNamespace
+    import cupy as cp
+    from gpuwm.core import coordinate_filter,wrf_later
+    from gpuwm.core.dycore import launch_coordinate_horizontal
+    unit=wrf_later.unit("diff_opt1",version)
+    nz,ny,nx=6,19,23;rng=np.random.default_rng(481)
+    draw=lambda shape,low,high: cp.asarray(rng.uniform(low,high,shape).astype("f4"))
+    state=SimpleNamespace(p=draw((nz,ny,nx),0,1),thb=draw((nz,),290,310),
+        msft=draw((ny,nx),.96,1.04),msfu=draw((ny,nx+1),.96,1.04),msfv=draw((ny+1,nx),.96,1.04))
+    cfg=SimpleNamespace(dx=3000.,dy=3000.,diff_opt1_version=version)
+    xk,mu=draw((nz,ny,nx),10,900),draw((ny,nx),8e4,9.5e4);moved={}
+    for stag,name,shape in ((1,"x",(nz,ny,nx+1)),(2,"y",(nz,ny+1,nx)),(3,"z",(nz+1,ny,nx))):
+        c1,c2=draw((nz+1,),0,1),draw((nz+1,),0,900)
+        field=draw(shape,-30,30);joined=cp.zeros(shape,"f4");row=cp.zeros(shape,"f4");kept=cp.zeros(shape,"f4")
+        coordinate_filter.launch_dry(state,cfg,field,xk,mu,c1,c2,field,field,joined,stag,False,0.,15.,False)
+        maps=(state.msft,state.msfu,state.msfv,3000.,3000.)
+        launch_coordinate_horizontal(field,xk,mu,c1,c2,*maps,row,stagger=name,boundary_x=True,boundary_y=True,unit=unit)
+        launch_coordinate_horizontal(field,xk,mu,c1,c2,*maps,kept,stagger=name,boundary_x=True,boundary_y=True)
+        np.testing.assert_array_equal(cp.asnumpy(joined).view("u4"),cp.asnumpy(row).view("u4"),err_msg=name)
+        moved[name]=bool((row!=kept).any())
+    assert moved=={"x":False,"y":version=="wrf_481","z":False}
 
 
 @pytest.mark.gpu

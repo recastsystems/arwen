@@ -191,13 +191,14 @@ def test_every_boundary_the_cycle_keeps_is_drawn(tmp_path, renderer):
     frames = sorted(path.name for path in (root / "wrfout").iterdir())
     assert frames == [_frame_name(k) for k in (1, 2, 3)], frames
     ready = _events(root, "live_products_ready")
-    assert [Path(event["frame"]).name for event in ready] == frames
+    # Up to three frames are drawn at a time, so a later one can be ready first.
+    assert sorted(Path(event["frame"]).name for event in ready) == frames
     assert all(event["pictures"] == 1 and event["domain"] == 1
                for event in ready)
     # Each drawn as it landed, headline maps first: the finalize stage had
     # nothing left.
-    assert renderer.frames == frames
-    assert renderer.priority == frames
+    assert sorted(renderer.frames) == frames
+    assert sorted(renderer.priority) == frames
     pngs = sorted((root / "png").rglob("*.png"))
     assert len(pngs) == 3
 

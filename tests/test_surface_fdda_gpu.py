@@ -71,7 +71,7 @@ def test_restart_between_cadence_calls_and_member_isolation(monkeypatch, tmp_pat
     create, attach = fixture(monkeypatch, tmp_path, zero=zero, fasdas=fasdas)
     state = create(); live = attach(state)
     member = create(); independent = attach(member)
-    for _ in range(2): live.fold(None)
+    for _ in range(2): live.fold(None); live.finish()
     cp.cuda.get_current_stream().synchronize()
     assert np.any(state.surface_fdda_theta.get() != 0.)
     resumed = create(30.)
@@ -83,6 +83,7 @@ def test_restart_between_cadence_calls_and_member_isolation(monkeypatch, tmp_pat
         cp.cuda.get_current_stream().synchronize()
         for name in ('ru', 'rv', 'rtheta', 'rqv'):
             np.testing.assert_array_equal(getattr(a, name).view(cp.uint32).get(), getattr(b, name).view(cp.uint32).get())
+        live.finish(); continued.finish()
         for name in carried:
             np.testing.assert_array_equal(getattr(state, name).view(cp.uint32).get(), getattr(resumed, name).view(cp.uint32).get())
     np.testing.assert_array_equal(member.surface_fdda_theta.get(), before)
@@ -92,6 +93,27 @@ def test_restart_between_cadence_calls_and_member_isolation(monkeypatch, tmp_pat
         np.testing.assert_array_equal(state.surface_fdda_theta.get(), 0.)
     else:
         assert np.any(state.surface_fdda_theta.get() != 0.)
+
+
+@pytest.mark.parametrize('adaptive', [False, True])
+def test_a_held_rate_keeps_its_size_between_two_calls(monkeypatch, tmp_path, adaptive):
+    """WRF couples the held rates with the mass on every step and divides them by it at the end of each. gpuwm 3.1.2 left the
+    division out: with fgdt = 0.75 and steps of 15 s a rate grew 90000 times on every step without a call, and the
+    forecast ended in non-finite numbers. The files say m s-2 and K s-1, so the rate they hold has no mass in it."""
+    create, attach = fixture(monkeypatch, tmp_path, adaptive=adaptive)
+    state = create(); owner = attach(state)
+    called = None
+    for step in range(8):
+        rates = owner.fold(None)
+        now = {name: getattr(rates, name).get() for name in ('ru', 'rv', 'rtheta', 'rqv')}
+        owner.finish()
+        called = now if called is None else called
+        for name, value in now.items():
+            np.testing.assert_allclose(value, called[name], rtol=1.e-4, err_msg=f'{name}, step {step + 1}')
+        state.elapsed_seconds += 15.
+    assert abs(called['rtheta']).max() > 1.
+    mass = (state.mup + state.mub2d).get().max()
+    np.testing.assert_allclose(abs(state.surface_fdda_theta.get()).max() * mass, abs(called['rtheta']).max(), rtol=1.e-4)
 
 
 def test_stock_upper_and_surface_share_native_mass_coupling(monkeypatch, tmp_path):

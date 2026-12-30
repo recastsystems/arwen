@@ -96,3 +96,44 @@ def test_stock_namelist_embeds_points_and_per_domain_tracking(tmp_path):
  assert experiment.root.run.dm_has_traj
  assert parse_points(experiment.root.run.trajectory_input)==parse_points(POINTS)
  assert experiment.domains[1].run.traj_opt==1 and not experiment.domains[1].run.dm_has_traj
+
+
+def _forecast(tracked, points=POINTS):
+ import json
+ from gpuwm.experiment import build_experiment
+ import tomllib
+ domain = lambda n: ("[[domain]]\n" f"grid_id = {n}\nparent_id = {n-1}\ni_parent_start = {1 if n==1 else 11}\n"
+     f"j_parent_start = {1 if n==1 else 11}\nparent_grid_ratio = {1 if n==1 else 3}\nparent_time_step_ratio = {1 if n==1 else 3}\n"
+     "history_interval_s = 3600.0\n" f"nx = {40 if n==1 else 30}\nny = {40 if n==1 else 30}\n" f"dx = {12000.0 if n==1 else 4000.0}\ndy = {12000.0 if n==1 else 4000.0}\n"
+     + ("time_step = 60\n" if n==1 else "specified = false\nnested = true\n")
+     + (f"dm_has_traj = true\ntrajectory_input = {json.dumps(points)}\n" if n in tracked else ""))
+ text = ("[experiment]\nname = \"traj\"\nstart_time = 2019-09-04T12:00:00\nrun_seconds = 3600.0\nrestart_interval_s = 0.0\n"
+         "[shared]\nnz = 30\nztop = 20000.0\ntraj_opt = 1\nnum_traj = 5\n" + domain(1) + domain(2))
+ return build_experiment(tomllib.loads(text), source="traj.toml")
+
+
+def test_a_door_that_prepares_its_own_start_says_before_the_download_that_it_follows_no_points():
+ """One domain wrote zero coordinates and no wrfout_traj file; a nested run stopped after its preparation."""
+ from gpuwm.config import experiment_preparation_refusals
+ refusals = experiment_preparation_refusals(_forecast({2}))
+ assert [label for label, _ in refusals] == ["d02"]
+ assert "gpuwm run --wrfinput" in refusals[0][1] and "dm_has_traj = false" in refusals[0][1]
+ # WRF permits a tracked domain with no point file, and an untracked one.
+ assert experiment_preparation_refusals(_forecast({1, 2}, points="")) == ()
+ assert experiment_preparation_refusals(_forecast(())) == ()
+
+
+def test_the_met_em_door_says_it_before_the_card(monkeypatch, tmp_path):
+ """The run stopped with an AttributeError after its preparation: a met_em bundle holds no wrfinput file."""
+ import subprocess
+ from test_metem_forecast import _fail_if_reached, _launcher_stub_run
+ from gpuwm import metem_door, metem_forecast, supervisor
+ run = _launcher_stub_run()
+ vars(run.experiment.root.run).update(traj_opt=1, dm_has_traj=True, trajectory_input=POINTS)
+ monkeypatch.setattr(metem_door, 'resolve_metem_run', lambda *a, **kw: run)
+ for name in ('select_gpu', 'GPUFileLock', 'preflight_exclusive_gpu'):
+  monkeypatch.setattr(supervisor, name, _fail_if_reached(name))
+ monkeypatch.setattr(subprocess, 'run', _fail_if_reached('the forecast worker'))
+ with pytest.raises(ValueError, match='d01: traj_opt = 1 follows points only'):
+  metem_forecast.run_metem_forecast(tmp_path, tmp_path / 'forecast')
+ assert not (tmp_path / 'forecast').exists()

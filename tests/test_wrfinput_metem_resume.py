@@ -76,6 +76,13 @@ def test_a_non_empty_outdir_is_refused_before_the_card(tmp_path, monkeypatch, ca
     assert '--outdir' in said and 'remove the old directory' in said
 
 
+def _written_configuration(prepared):
+    """The configuration a preparation leaves beside its fields; the door reads the run's random patterns from it."""
+
+    prepared.mkdir(parents=True, exist_ok=True)
+    (prepared / 'experiment.toml').write_text('schema_version = 1\n', encoding='utf-8')
+
+
 def _adoption_door(monkeypatch, recorded):
     """The wrfinput worker body with everything but the claim replaced."""
 
@@ -94,6 +101,7 @@ def _adoption_door(monkeypatch, recorded):
         start_time=datetime.datetime(2026, 5, 17, 18, tzinfo=datetime.timezone.utc)))
     def prepare(run, directory, **kwargs):
         inputs.prepared_root = Path(directory)
+        _written_configuration(inputs.prepared_root)
         return inputs
 
     monkeypatch.setattr(wrfinput_forecast, 'prepare_wrf_run', prepare)
@@ -162,6 +170,7 @@ def test_a_metem_resume_adopts_its_own_directory(tmp_path, monkeypatch):
         start_time=datetime.datetime(2026, 5, 17, 18, tzinfo=datetime.timezone.utc)))
     def prepare(run, directory, **kwargs):
         inputs.prepared_root = Path(directory)
+        _written_configuration(inputs.prepared_root)
         return inputs
 
     monkeypatch.setattr(metem_forecast, 'prepare_metem_run', prepare)

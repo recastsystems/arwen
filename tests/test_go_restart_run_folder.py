@@ -108,6 +108,18 @@ def test_edited_authority_files_are_refused_by_name(tmp_path):
             _args(restart=run["checkpoint"]), run["config"])
 
 
+def test_the_last_checkpoint_of_a_custom_domain_is_refused_as_finished(tmp_path, monkeypatch):
+    """It was restored with nothing left to forecast and ended "the requested pictures were not produced"."""
+    run = _run_folder(tmp_path)
+    monkeypatch.setattr(go_cli, "_checkpoint_header", lambda path: {
+        "elapsed_seconds": 7200.0, "config": {"run_seconds": 7200.0}})
+    with pytest.raises(go_cli.GoRefusal, match="nothing is left to forecast"):
+        go_cli._checkpoint_run_bindings(_args(restart=run["checkpoint"]), run["config"])
+    # A branch from it may run longer.
+    assert go_cli._checkpoint_run_bindings(
+        _args(restart=run["checkpoint"]), run["config"], finished_ok=True) == run["generated"]
+
+
 def test_a_checkpoint_outside_a_go_run_folder_is_left_to_the_run_plan(tmp_path):
     run = _run_folder(tmp_path)
     loose = tmp_path / "gpuwmrst_d01_2026-10-08_13_00_00__abc.npz"

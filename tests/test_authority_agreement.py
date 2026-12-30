@@ -1306,6 +1306,19 @@ def test_every_reachable_plan_the_registry_calls_launchable_actually_validates(
     whole = list(_reachable_plans(registry))
     reachable = _part_of(whole, part)
 
+    # More than half of a plan's time went to reading the same two tables
+    # again (the registry 7 ms of 17, the lake sources 2.5).  One reading of
+    # each serves the walk; what the validator was handed is compared after
+    # every slice, so a plan that changed it for the next one is seen.
+    from gpuwm import physics_registry as module
+    from gpuwm.ingest import lake_state
+
+    handed, lakes = physics_registry(), lake_state.source_rows()
+    lakes_as_read = deepcopy(lakes)
+    monkeypatch.setattr(module, "physics_registry", lambda: handed)
+    monkeypatch.setattr(module, "_PHYSICS_REGISTRY_AS_DEFINED", module.physics_registry)
+    monkeypatch.setattr(lake_state, "source_rows", lambda path=lake_state.TABLE: lakes)
+
     def walk(start: int, stop: int) -> tuple[int, list]:
         found: list = []
         for runner_id, source_id, template_id, plan in reachable[start:stop]:
@@ -1319,6 +1332,8 @@ def test_every_reachable_plan_the_registry_calls_launchable_actually_validates(
                      report, messages, registry=registry,
                      monkeypatch=monkeypatch)
             found.extend(messages)
+        assert original_hash(handed) == fixed_hash, "a plan changed the registry it was validated against"
+        assert lakes == lakes_as_read, "a plan changed the table of lake sources"
         return stop - start, found
 
     plans, results = _walk_across_cores(walk, len(reachable))
@@ -1953,21 +1968,25 @@ def test_every_published_cross_edge_has_two_ported_endpoints():
 def test_the_menu_citations_are_named_through_the_registry():
     """The R-068 omissions are keyed by the templates' composition and by
     the door's own menu, never by a source-named id literal, and the
-    resolved keys are exactly the templates without a runtime-switch
-    row."""
+    resolved keys are exactly the templates the single-domain menu does
+    not offer."""
 
     from gpuwm.physics_compat import (
-        _SINGLE_DOMAIN_RUNTIME_SWITCHES, _TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
+        SINGLE_DOMAIN_PHYSICS_PROFILES, _SINGLE_DOMAIN_RUNTIME_SWITCHES,
+        _TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
     from gpuwm.physics_menu import (
         _TEMPLATES_OUTSIDE_THE_WIZARD_MENU, WIZARD_PHYSICS_PROFILES)
     from gpuwm.physics_registry import (
         DEFAULT_TEMPLATE_ID, template_ids_with_components)
 
     templates = set(physics_registry()["templates"])
-    without_switch_row = templates - set(_SINGLE_DOMAIN_RUNTIME_SWITCHES)
-    assert set(_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU) == without_switch_row
-    assert without_switch_row <= set(_TEMPLATES_OUTSIDE_THE_WIZARD_MENU)
-    assert DEFAULT_TEMPLATE_ID in without_switch_row
+    outside = templates - set(SINGLE_DOMAIN_PHYSICS_PROFILES)
+    assert set(_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU) == outside
+    assert outside <= set(_TEMPLATES_OUTSIDE_THE_WIZARD_MENU)
+    assert DEFAULT_TEMPLATE_ID in outside
+    # Offered or not, a declared suite has its settings: the menu's rows and
+    # the nested route's come out of one derivation.
+    assert set(_SINGLE_DOMAIN_RUNTIME_SWITCHES) == templates
     # RETIRED, with the citation it guarded: this asserted that the one
     # WSM6 + KF template on the aggregate RTE+RRTMGP option had no
     # runtime-switch row.  It has one now -- the menu is derived from
@@ -1981,7 +2000,7 @@ def test_the_menu_citations_are_named_through_the_registry():
         microphysics="wsm6-mp6", cumulus="kain-fritsch",
         radiation="rte-rrtmgp")
     assert len(aggregate_kf) == 1
-    assert aggregate_kf[0] not in without_switch_row
+    assert aggregate_kf[0] not in outside
     assert _SINGLE_DOMAIN_RUNTIME_SWITCHES[aggregate_kf[0]]["mp_physics"] == 6
     # The SAME retirement, on the wizard's side of the pair.  It was the
     # half that did not get swept: gpuwm/physics_menu.py went on excluding
@@ -1993,8 +2012,42 @@ def test_the_menu_citations_are_named_through_the_registry():
     assert aggregate_kf[0] in WIZARD_PHYSICS_PROFILES
     assert template_ids_with_components(microphysics="no-such-option") == ()
     source = (_ROOT / "gpuwm" / "physics_compat.py").read_text(encoding="utf-8")
-    for template_id in without_switch_row:
+    for template_id in outside:
         assert template_id not in source, template_id
+
+
+def test_every_suite_a_route_declares_has_its_settings():
+    """THE BREAKAGE: the settings were derived for the single-domain menu alone, so three Kain-Fritsch suites that the
+    nested route declares were refused by name, "unsupported single-domain physics profile", with no reason in the physics."""
+
+    from gpuwm.config import RunConfig, validate_run_config
+    from gpuwm.physics_compat import route_physics_profiles, single_domain_runtime_switches
+
+    registry = physics_registry()
+    declared = {name: route_id for route_id in registry["runner_routes"] for name in route_physics_profiles(route_id)}
+    nested = route_physics_profiles("tools.prepared_domain_tree_forecast")
+    assert len(nested) >= 51 and set(nested) <= set(declared)
+    known = {field.name for field in dataclasses.fields(RunConfig)}
+    for name in declared:
+        switches = single_domain_runtime_switches(name)
+        for component, option in registry["templates"][name]["components"].items():
+            selectors = registry["components"][component]["options"][option].get("selectors") or {}
+            assert {key: switches[key] for key in selectors} == selectors, (name, component)
+        validate_run_config(RunConfig(nx=60, ny=60, nz=49, dx=3000.0, dy=3000.0, ztop=20000.0, dt=15.0, run_seconds=60.0,
+                                      **{key: value for key, value in switches.items() if key in known and key != "terrain_opt"}))
+
+
+def test_the_single_domain_doors_take_what_only_another_route_declares():
+    """Having settings is enough for a door: the menus are the fixed-template routes'."""
+
+    from gpuwm import physics_compat
+    from gpuwm.prepared_single_domain_forecast import _profile_runtime_switches
+
+    beside = set(physics_compat._SINGLE_DOMAIN_RUNTIME_SWITCHES) - set(physics_compat.SINGLE_DOMAIN_PHYSICS_PROFILES)
+    assert len(beside) >= 3
+    for name in beside:
+        assert physics_compat.validate_single_domain_physics_profile(name)
+        assert _profile_runtime_switches("gfs", name) == physics_compat.single_domain_runtime_switches(name)
 
 
 def test_a_cross_edge_touching_an_unported_endpoint_is_refused_at_plan_review():
@@ -2028,8 +2081,7 @@ def test_the_two_profile_menus_agree_with_the_templates():
         "SINGLE_DOMAIN_PHYSICS_PROFILES", SINGLE_DOMAIN_PHYSICS_PROFILES,
         cited_absences=_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
     require_template_menu_agreement(
-        "_SINGLE_DOMAIN_RUNTIME_SWITCHES", tuple(_SINGLE_DOMAIN_RUNTIME_SWITCHES),
-        cited_absences=_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
+        "_SINGLE_DOMAIN_RUNTIME_SWITCHES", tuple(_SINGLE_DOMAIN_RUNTIME_SWITCHES))
     require_template_menu_agreement(
         "WIZARD_PHYSICS_PROFILES", WIZARD_PHYSICS_PROFILES,
         cited_absences=_TEMPLATES_OUTSIDE_THE_WIZARD_MENU)

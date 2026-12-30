@@ -91,6 +91,7 @@ def library(folder, text, options=("-O2",)):
     subprocess.run([compiler, *options, "-ffp-contract=off", "-fno-strict-aliasing", "-shared", "-fPIC", "-w",
                     str(folder / "ruc.cc"), "-o", str(folder / "ruc.so")], check=True)
     made = ctypes.CDLL(str(folder / "ruc.so"))
+    made.takes_hail = "const real* hail_columns," in text
     made.takes_snow_mass = "double* mass" in text       # the closed snow step's one argument more (gpuwm.core.ruc_gpu)
     return made
 
@@ -142,6 +143,7 @@ class Columns:
         self.flags = np.zeros(40, np.uint32)
         self.sflags = np.zeros(layout.SFCTMP_FLAGS_SIZE, np.uint64)
         self.alive = np.zeros(n, np.bool_)
+        self.hail_columns = np.zeros(n, np.float32)
         offsets, units = layout.sfctmp_scratch_layout(n, levels)
         self.scratch = np.zeros(units, np.float32)
         self.out = {name: np.zeros((levels, n) if _SFCTMP_ARRAYS[index][2] else n, _SFCTMP_ARRAYS[index][1])
@@ -209,7 +211,9 @@ class Columns:
         words = layout.SFCTMP_FLAG_WORDS
         self.sflags[:words], self.sflags[words:] = 0, np.iinfo(np.uint64).max
         for stage in range(3):
-            self._call(f"ruc_sfctmp_stage{stage}", self.slots, self.run, self.sflags, self.alive, *(spp or ()), f32(dt), f32(0.026),
+            self._call(f"ruc_sfctmp_stage{stage}", self.slots, self.run, self.sflags, self.alive,
+                       *((self.hail_columns,) if getattr(self.lib, "takes_hail", False) else ()),
+                       *(spp or ()), f32(dt), f32(0.026),
                        f32(21.0), f32(scalars["RSMAX_DATA"]), i(self.ice), i(int(scalars["URBAN"])), i(self.nv),
                        i(10 ** 6), i(n), *((ctypes.c_void_p(),) if stage == 1 and self.lib.takes_snow_mass else ()))
         outputs = np.asarray([self.out[name].ctypes.data for name in layout.SFCTMP_OUTPUT_NAMES], np.uint64)

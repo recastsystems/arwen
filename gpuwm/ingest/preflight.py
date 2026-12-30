@@ -21,6 +21,7 @@ from typing import Mapping, Sequence
 
 import numpy as np
 
+from gpuwm.config_authority import config_tables
 from gpuwm.ingest.backend_contract import _sha256
 
 from gpuwm.ingest.grib import (Era5DecodeResult, Era5Snapshot,
@@ -216,6 +217,10 @@ class InputCatalog:
     #: it.  ``None`` -- the default for every adapter that does not set
     #: it -- is the identity 30-arc-second path.
     static_highres: object | None = None
+    #: The nests that stand in the configuration and not in its WPS namelist
+    #: (``CaseDataConfig.unlisted_nests``): a child's static build reads the
+    #: namelist through the catalog and takes the datasets around it.
+    unlisted_nests: tuple[tuple[int, int], ...] = ()
     #: The resolved water-temperature policy, carried for the same reason
     #: as ``static_highres``: nested-child initialization sees the catalog
     #: and not the case data, and a child that assembled its lakes under a
@@ -231,9 +236,15 @@ class InputCatalog:
     #: The observed lake ice of the start (gpuwm.ingest.lake_ice), for the
     #: root and every nest; ``None`` keeps the forcing's ice.
     lake_ice_provider: object | None = None
+    #: The run's start where the forcing files begin before it
+    #: (:func:`catalog_at_start`); ``None`` when they begin with it.
+    run_start: datetime | None = None
     #: Keep supplemental lake statics in the declared root even when the
     #: baseline dataset indices resolve through links to a shared donor tree.
     geog_root: Path | None = None
+    #: The ground of each nest that starts on a corridor this run built itself
+    #: (gpuwm.static.run_corridor.CaseGround); no part of ``run_provenance``.
+    statics_corridor_births: Mapping[int, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provenance",
@@ -991,6 +1002,9 @@ def build_input_catalog(case_data) -> InputCatalog:
     highres = getattr(case_data, "static_highres", None)
     if highres is not None:
         catalog = replace(catalog, static_highres=highres)
+    unlisted = tuple(getattr(case_data, "unlisted_nests", ()) or ())
+    if unlisted:
+        catalog = replace(catalog, unlisted_nests=unlisted)
     from gpuwm.ingest.water_temperature import (
         resolve_water_temperature_policy)
     from gpuwm.ingest.soil_downscale import declared_soil_texture_downscale
@@ -1002,7 +1016,69 @@ def build_input_catalog(case_data) -> InputCatalog:
     return catalog
 
 
-def _lake_ice_provider(case_data, catalog):
+def catalog_at_start(catalog, case_data, start_time):
+    """``catalog`` for a run that starts at ``start_time``.
+
+    The files decide the catalog's times, and they may begin days before the
+    run.  THE BREAKAGE THIS PREVENTS: the daily-mean air temperature of a nest's
+    inland water and the observed lake ice were then those of the files' first
+    day, not of the start's.
+    """
+
+    times = tuple(getattr(catalog, "valid_times", ()))
+    if not times or times[0] >= start_time or start_time not in times:
+        return catalog
+    if getattr(catalog, "run_start", None) == start_time:
+        return catalog
+    return replace(catalog, run_start=start_time, lake_ice_provider=_lake_ice_provider(
+        case_data, catalog, first=catalog.snapshots[times.index(start_time)]))
+
+
+def turn_forcing_ring(exp, catalog, snapshots):
+    """``(catalog, snapshots)`` of a whole-globe file, re-cut clear of ``exp``'s root domain.
+
+    The root reads ``snapshots`` (by valid time) and the nests, which lie
+    inside it, read ``catalog.snapshots``.  THE BREAKAGE THIS PREVENTS: a file
+    stored from 0 E refused every domain over Greenwich as outside the source
+    grid, and one stored from 180 W every domain over the date line.  A
+    regional file, and a cut the domain does not reach, come back as the same
+    objects.
+    """
+
+    from gpuwm.ingest.horiz import global_longitude_period_columns, orient_forcing_times
+
+    held = tuple(getattr(catalog, "snapshots", None) or ())
+    axes = [getattr(value, "longitude", None) for value in (*held, *snapshots.values())]
+    if all(axis is None or global_longitude_period_columns(axis) is None for axis in axes):
+        return catalog, snapshots
+    from gpuwm.static.lambert import grids_from_projection_config
+    grids = grids_from_projection_config(exp)[:1]
+    turned = orient_forcing_times(held, grids)
+    if any(new is not old for new, old in zip(turned, held)):
+        catalog = replace(catalog, snapshots=turned)
+    # The two hold the same decode: one turned copy serves both, not two of a
+    # whole globe.
+    shared = {old.valid_time: (old, new) for old, new in zip(held, turned)}
+
+    def turn(time, value):
+        old, new = shared.get(time, (None, None))
+        if old is not None and _same_source_fields(old, value):
+            return value if new is old else new
+        return orient_forcing_times((value,), grids)[0]
+
+    return catalog, {time: turn(time, value) for time, value in snapshots.items()}
+
+
+def _same_source_fields(one, other) -> bool:
+    from gpuwm.ingest.host_arrays import same_or_both_lost
+
+    return (np.array_equal(one.longitude, other.longitude)
+            and one.fields.keys() == other.fields.keys()
+            and all(value is other.fields[name] or same_or_both_lost(value, other.fields[name])
+                    for name, value in one.fields.items()))
+
+
+def _lake_ice_provider(case_data, catalog, first=None):
     """The observed lake ice this case's domains start from; nothing is fetched here."""
 
     from gpuwm.case_data import lake_ice_choice
@@ -1010,7 +1086,7 @@ def _lake_ice_provider(case_data, catalog):
 
     if not catalog.snapshots:
         return None
-    first = catalog.snapshots[0]
+    first = catalog.snapshots[0] if first is None else first
     return resolve_lake_ice_provider(
         start_choice(lake_ice_choice(case_data), own="LAKE_ICE_DEPTH" in first.fields),
         first.valid_time, where=f"the ERA5 start {first.valid_time:%Y-%m-%d %H} UTC")
@@ -1303,13 +1379,15 @@ def _check_temporal(exp, case_data, catalog: InputCatalog
         # authority), never the chained-FP32 kernel value: 900 / (5/3 s)
         # is exactly 540 while 900 / float32(5/3) aliases to 540.0000129.
         # A longer interval that is not a whole number of steps is written
-        # on the first step at or after it (gpuwm.core.clock).
+        # on the first step at or after it (gpuwm.core.clock).  An adaptive
+        # clock shortens its step to land on each frame, so a frame every
+        # 30 s under a 72 s step is a run the forecast door takes.
         dt_exact = exp.dt_exact(dc.grid_id)
         cadence_exact = Fraction(dc.history_interval_s).limit_denominator(
             10**9)
         ratio_exact = cadence_exact / dt_exact
         cadence = float(dc.history_interval_s)
-        if ratio_exact < 1:
+        if ratio_exact < 1 and not dc.run.use_adaptive_time_step:
             issues.append(PreflightIssue(
                 "output-cadence",
                 f"domain d{dc.grid_id:02d} history_interval_s={cadence:g} "
@@ -1331,12 +1409,12 @@ def output_records(exp, domain_id: int) -> tuple[tuple[int, datetime, str], ...]
     """Resolved output step/time/name records for cadence fixture gates."""
 
     dc = exp.domain(domain_id)
-    start = exp.domain_start_time(domain_id)
-    offset = float(exp.domain_start_offset_exact(domain_id))
     from gpuwm.core.clock import resolve_clock
 
     clock = resolve_clock(exp)
     spec = next(spec for spec in clock.domains if spec.grid_id == int(domain_id))
+    offset = float(Fraction(spec.start_ticks, clock.tick_den))
+    start = exp.start_time + timedelta(seconds=offset)
     records = []
     for ticks in spec.history_offsets(
             int((Fraction(exp.run_seconds) - Fraction(offset)) * clock.tick_den)):
@@ -1389,22 +1467,29 @@ def _check_spatial(exp, case_data, catalog: InputCatalog
     transform, projected = source_coordinate_transform(coverage)
     axis_space = source_axis_space(coverage)
     target_y, target_x = transform(lat, lon)
-    target_y = np.asarray(target_y, dtype=np.float64)
-    target_x = np.asarray(target_x, dtype=np.float64)
-    lat_bad = ((target_y < coverage.latitude_min - 1.0e-9)
-               | (target_y > coverage.latitude_max + 1.0e-9))
+    from gpuwm.ingest.field_formula import compute
+    from gpuwm.ingest.host_arrays import contiguous, either, first_flagged
+
+    target_y, target_x = contiguous(target_y), contiguous(target_x)
+    beyond = "(at < least - 1.0e-9) | (at > most + 1.0e-9)"
+    bad = compute(beyond, at=target_y, least=float(coverage.latitude_min), most=float(coverage.latitude_max))
     if projected:
         # A projection plane is not periodic; wrapping an x axis by 360
         # of ITS units would move a point 36,000 km sideways.
         mapped_x = target_x
     else:
         center = 0.5 * (coverage.longitude_min + coverage.longitude_max)
-        mapped_x = center + np.mod(target_x - center + 180.0, 360.0) - 180.0
-    lon_bad = ((mapped_x < coverage.longitude_min - 1.0e-9)
-               | (mapped_x > coverage.longitude_max + 1.0e-9))
-    bad = lat_bad | lon_bad
-    if np.any(bad):
-        index = _first_index(bad)
+        mapped_x = compute("center + (x - center + 180.0) % 360.0 - 180.0", x=target_x, center=float(center))
+    from gpuwm.ingest.horiz import global_longitude_period_columns
+    # A whole globe has no east or west edge: the run turns its cut away
+    # from the domain (turn_forcing_ring).
+    if (projected or not catalog.snapshots
+            or global_longitude_period_columns(catalog.snapshots[0].longitude) is None):
+        bad = either(bad, compute(beyond, at=mapped_x, least=float(coverage.longitude_min),
+                                  most=float(coverage.longitude_max)))
+    first = first_flagged(bad, 1)
+    if first:
+        index = tuple(first[0])
         if projected:
             detail = (
                 f"domain point lat/lon=({lat[index]:g}, {lon[index]:g}), "
@@ -2040,11 +2125,9 @@ def _failure_document(config, *, failures=(), warnings=(), report=None,
 
 
 def _check_command(args) -> int:
-    import io
     import json
     import os
     import sys
-    import tomllib
 
     from gpuwm.case_data import load_experiment_case
     from gpuwm.config_authority import read_config_authority
@@ -2096,7 +2179,7 @@ def _check_command(args) -> int:
     # Their preparation route validates its inputs; the shared check can
     # still size the experiment geometry and configured physics.
     if authority is not None:
-        if "case_data" not in tomllib.load(io.BytesIO(authority.payload)):
+        if "case_data" not in config_tables(authority.payload):
             print(
                 "input preflight: not applicable -- no [case_data] "
                 "table. The preparation route validates its own "

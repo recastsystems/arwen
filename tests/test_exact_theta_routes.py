@@ -483,7 +483,7 @@ def test_a_child_that_ran_wrong_is_refused_by_both_doors(header, folder, tmp_pat
     from gpuwm.offline_child import OfflineChildContractError
     path = _child_folder(tmp_path / "child", **folder)
     monkeypatch.setattr(restart, "read_restart_header", lambda _: header)
-    monkeypatch.setattr(restart, "_require_config_match", lambda *a: None)
+    monkeypatch.setattr(restart, "_require_config_match", lambda *a, **_: None)
     with pytest.raises(OfflineChildContractError, match="wrong temperature.*without --restart and with a new --out"):
         offline_child_resume.admit_child_checkpoint(path, SimpleNamespace(dt=15.0), steps=240, requested="latest")
     monkeypatch.setattr(offline_child_warm, "_load", lambda _: (header, {}))

@@ -153,6 +153,15 @@ RAWMODULE_CONSTRUCTORS_OUTSIDE_THE_MANIFEST = {
         "default options and no defines; it does no floating arithmetic and computes no forecast field (the "
         "radiation guards read it instead of a CUB reduction that CuPy compiles per array-length class; "
         "tests/test_radiation_guard_any_set.py)"),
+    "gpuwm/core/state_tree_digest.py": (
+        "SHA-256 leaves over the serialised state for a nest move's receipt: "
+        "integers only, default options, no defines; it reads forecast fields "
+        "and writes none (tests/test_nest_move_card_checks.py grades it "
+        "against hashlib)"),
+    "gpuwm/core/card_compare.py": (
+        "the count of differing 32-bit words between two windows for a nest "
+        "move's checks: integers only, default options, no defines; it "
+        "writes no forecast field (tests/test_nest_move_card_checks.py)"),
     "gpuwm/ensemble/device_digest.py": (
         "an integer XXH64 tree checksum over an ensemble member bank's bytes "
         "for integrity receipts; it does no floating arithmetic, computes no "

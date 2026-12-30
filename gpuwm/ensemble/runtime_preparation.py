@@ -298,7 +298,7 @@ class RuntimePreparationSource:
         from gpuwm import runtime
         static = runtime.case_static_fields(grid, data.geog_root, selection=selection,
             static_highres=getattr(data, "static_highres", None), domain_id=exp.root.grid_id,
-            case_date=exp.start_time.date())
+            case_date=exp.start_time.date(), run=exp.root.run)
         binding = _binding_identity(_MEMBER_INPUT.get())
         projection = _grid_identity(grid)
         static_sha256 = _digest(static)

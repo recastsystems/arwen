@@ -44,8 +44,9 @@ def case():
 class _CountingCoupler:
     """The one-way coupler surface the executor drives, counted."""
 
-    def __init__(self, child, feedback=0):
+    def __init__(self, child, feedback=0, smooth_option=0):
         self.child = child
+        self.feedback, self.smooth_option = feedback, smooth_option
         self.valid = False
         self.forces = 0
 

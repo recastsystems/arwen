@@ -298,7 +298,8 @@ def configuration_text(*, cycle: str, point: tuple[float, float], hours: int = 6
                        nest_km: float = 3., track_selection: dict | None = None,
                        model: str | None = None,
                        inner_nest: tuple[int, float] | None = None,
-                       quicklook_interval_s: float | None = None) -> tuple[str, object]:
+                       quicklook_interval_s: float | None = None,
+                       tiles_vram_gib: float | None = None) -> tuple[str, object]:
     from gpuwm import domain_wizard as dw
     from gpuwm.companion_domains import VORTEX_PRESET_SOURCE
     from gpuwm.cyclone_sources import (declared_case_data, fetch_hints,
@@ -325,6 +326,9 @@ def configuration_text(*, cycle: str, point: tuple[float, float], hours: int = 6
     start_time = moment + timedelta(hours=start_hour)
     if tiles not in ("off", "auto", "on"):
         raise ValueError("Tile mode must be off, auto or on")
+    from gpuwm.tiles_flags import stated_table
+    # A layout priced whole ("off") beside the asked one has no tiles to limit.
+    tiles_table = stated_table(tiles, vram_gib=None if tiles == "off" else tiles_vram_gib)
     lat, lon = point
     # The finiteness bound and the source's own coverage window in ONE
     # call, so this door and the seeder cannot disagree about whether a
@@ -367,7 +371,7 @@ def configuration_text(*, cycle: str, point: tuple[float, float], hours: int = 6
         name=_config_name(adapter, name, nest_km),
         start_time=start_time, hours=hours, projection=projection,
         dims=dims, ratios=ratios, root_dx_m=root_dx_m,
-        profile=profile, cumulus_requested=False, tiles=tiles,
+        profile=profile, cumulus_requested=False, tiles=tiles_table,
         fetch_hints=hints,
         case_data=declared_case_data(forcing_source, hints, source),
         history_interval_s=3600. if history_interval_s is None else float(history_interval_s),
@@ -1316,7 +1320,8 @@ def plan_cyclone(*, cycle: str, point: tuple[float, float], sizing, target_machi
                  model: str | None = None,
                  inner_nest: tuple[int, float] | None = None,
                  nest_cells: int | None = None,
-                 quicklook_interval_s: float | None = None) -> dict:
+                 quicklook_interval_s: float | None = None,
+                 tiles_vram_gib: float | None = None) -> dict:
     from gpuwm import domain_wizard as dw
     from gpuwm.companion_domains import VORTEX_PRESET_SOURCE
     from gpuwm.configuration_recovery import MemoryAdmissionError
@@ -1343,7 +1348,8 @@ def plan_cyclone(*, cycle: str, point: tuple[float, float], sizing, target_machi
                   history_interval_s=history_interval_s,
                   nest_history_interval_s=nest_history_interval_s,
                   nest_km=nest_km, track_selection=track_selection, model=model,
-                  inner_nest=inner_nest, quicklook_interval_s=quicklook_interval_s)
+                  inner_nest=inner_nest, quicklook_interval_s=quicklook_interval_s,
+                  tiles_vram_gib=tiles_vram_gib)
     if nest_budget_gib is not None and (
             not isinstance(nest_budget_gib, (int, float))
             or isinstance(nest_budget_gib, bool)
@@ -1752,6 +1758,7 @@ def plan_cyclone(*, cycle: str, point: tuple[float, float], sizing, target_machi
         "start_time": (_cycle(cycle, forcing_source=forcing_source)
                        + timedelta(hours=start_hour)).isoformat(sep=" "),
         "hours": hours, "point": list(point), "tiles": tiles,
+        **({} if tiles_vram_gib is None else {"tiles_vram_gib": float(tiles_vram_gib)}),
         "domains": [{"grid_id": d.grid_id, "parent_id": d.parent_id,
                      "nx": d.run.nx, "ny": d.run.ny, "nz": d.run.nz,
                      "dx_m": d.run.dx, "dy_m": d.run.dy,
@@ -1948,8 +1955,11 @@ def _main(args) -> int:
                     raise ValueError("; ".join(seed.messages))
                 sizing, machine, _ = dw._domain_target_hardware(args)
                 out = args.out.expanduser().resolve() if args.out else None
+                from gpuwm.tiles_flags import effective_mode
                 result = plan_cyclone(cycle=args.cycle, point=seed.point,
-                    hours=args.hours, name=args.name, tiles=args.tiles, sizing=sizing,
+                    hours=args.hours, name=args.name, sizing=sizing,
+                    tiles=effective_mode(args.tiles, getattr(args, "tiles_vram_gib", None)) or "auto",
+                    tiles_vram_gib=getattr(args, "tiles_vram_gib", None),
                     target_machine=machine, source=str(out or "cyclone-setup.toml"),
                     forcing_source=forcing_source, member=member,
                     start_hour=start_hour,
@@ -2131,9 +2141,11 @@ def register_cli(subparsers):
                         help="how often the following nest writes a wrfout (default 900); a "
                              "longer interval is how a multi-day run fits its disk")
     parser.add_argument("--name", help="configuration name (default: the selected source's own title)")
-    parser.add_argument("--tiles", choices=("off", "auto", "on"), default="auto",
+    parser.add_argument("--tiles", choices=("off", "auto", "on"),
                         help="[tiles] mode of the configuration (default auto: stream a domain the card "
                              "cannot hold)")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(parser)
     parser.add_argument("--hardware-json", type=Path,
                         help="target hardware snapshot with measured card capacity, as on gpuwm domain; "
                              "no local probe")

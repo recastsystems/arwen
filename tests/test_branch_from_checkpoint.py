@@ -530,7 +530,7 @@ def test_cli_branch_dispatches_as_run_into_the_new_outdir(
         seen["config"] = Path(path)
         return SimpleNamespace(name="stub-exp", domains=()), object()
 
-    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None):
+    def fake_run(exp, data, outdir, *, restart=None, health_debug=False, source=None, named=None):
         from types import SimpleNamespace
         seen["restart"] = restart
         seen["outdir"] = Path(outdir)

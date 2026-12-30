@@ -8,7 +8,7 @@ of whether a particular run has already written a valid checkpoint.
 
 from __future__ import annotations
 
-from pathlib import Path
+from gpuwm.config_authority import read_config_tables
 
 #: The one-sentence advisory.  Detail belongs behind ``--explain``.
 CHECKPOINTLESS_ROUTE_ADVISORY = (
@@ -20,11 +20,8 @@ CHECKPOINTLESS_ROUTE_ADVISORY = (
 def config_has_case_data(path) -> bool:
     """True when the config declares the ``[case_data]`` input table."""
 
-    import tomllib
-
     try:
-        with open(Path(path), "rb") as stream:
-            raw = tomllib.load(stream)
+        raw = read_config_tables(path)
     except (OSError, ValueError):
         # An unreadable config is somebody else's refusal to make; this
         # module only ever adds a sentence, so it declines to guess.

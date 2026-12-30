@@ -101,7 +101,7 @@ def test_retained_payload_refuses_changed_array_before_store_use(sealed, change)
     filename = path / reader.arrays["state/u"]["file"]
     if change == "replace":
         replacement = path.parent / "replacement.npy"
-        np.save(replacement, reader.read_array("state/u"), allow_pickle=False)
+        np.save(replacement, reader.read_array("state/u") + 1, allow_pickle=False)
         try:
             replacement.replace(filename)
         except PermissionError:

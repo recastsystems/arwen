@@ -96,6 +96,23 @@ RECEIPTS_SUFFIX = ".jsonl"
 _LOG = logging.getLogger(__name__)
 
 
+def _rows_before(path: Path, elapsed) -> str:
+    """The lines of an earlier part of this run that are older than ``elapsed``; none of a file that is not there."""
+    kept = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    for line in lines:
+        try:
+            at = json.loads(line).get("elapsed_seconds")
+        except (json.JSONDecodeError, AttributeError):
+            break                                   # the row a stopped process was writing
+        if at is not None and (elapsed is None or float(at) < float(elapsed)):
+            kept.append(line + "\n")
+    return "".join(kept)
+
+
 class SpawnRunnerRefusal(RuntimeError):
     """A spawn runner was asked for something it must not invent."""
 
@@ -237,11 +254,49 @@ class SpawnRunner:
     def needs_boundaries(self) -> bool:
         """Whether later leg boundaries can still change the active tree."""
         active_retire = any(gid in self.spawned for gid in self._retirement)
-        can_rearm = any(
-            getattr(self.experiment.domain(gid), "rearm", None) is not None
-            and self.episodes.get(gid, 0) < int(self.experiment.domain(gid).rearm.max_firings)
-            for gid in self.retired)
-        return bool(self.controller.pending or active_retire or can_rearm)
+        return bool(active_retire or any(
+            gid not in self.spawned and self._can_open(gid)
+            for gid in self.controller.watches))
+
+    def _parent_absent(self, gid: int) -> bool:
+        """Is the parent of this slot a slot itself, and not there now?"""
+        parent = int(self.controller.parent_of[gid])
+        return parent in self.controller.watches and parent not in self.spawned
+
+    def _can_open(self, gid: int) -> bool:
+        """Is this slot open, or can it still open?  Not when its parent is
+        a slot that never comes back."""
+        gid = int(gid)
+        if gid not in self.controller.watches or gid in self.spawned:
+            return True
+        if not self._can_open(self.controller.parent_of[gid]):
+            return False
+        if gid in self.retired:
+            rearm = getattr(self.experiment.domain(gid), "rearm", None)
+            return (rearm is not None
+                    and self.episodes.get(gid, 0) < int(rearm.max_firings))
+        return gid in self.controller.pending
+
+    def echo_watched_parents(self) -> set[int]:
+        """The grids whose echo or rotation a boundary to come may read: the
+        parent of every nest that waits or may come again (its birth trigger)
+        and of every live one that retires on a field."""
+        from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
+
+        parents: set[int] = set()
+        for gid, watch in self.controller.watches.items():
+            if gid in self.spawned:
+                policy = self._retirement.get(gid)
+                trigger = None if policy is None else policy.config.trigger
+            elif gid in self.retired:
+                rearm = getattr(self.experiment.domain(gid), "rearm", None)
+                trigger = (watch.config.trigger if rearm is not None
+                           and self.episodes.get(gid, 0) < int(rearm.max_firings) else None)
+            else:
+                trigger = None if watch.fired or watch.closed else watch.config.trigger
+            if trigger in STASH_BACKED_FIELDS:
+                parents.add(int(self.controller.parent_of[gid]))
+        return parents
 
     def next_decision_time(self, t: float) -> float | None:
         """The earliest model time a leg boundary could change the tree.
@@ -280,6 +335,11 @@ class SpawnRunner:
         still act reads one of those planes, every boundary is taken.
         Pressure is exempt because it is reduced from the live column and
         carries no window at all (STASH_BACKED_FIELDS).
+
+        Two live nests that overlap by ``merge_overlap`` merge at the next
+        boundary, so that one is taken.  THE BREAKAGE THIS PREVENTS: with
+        nests of set times alone the walk ran past it, and the merger waited
+        for the next birth or end, or never came.
         """
         from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
 
@@ -289,7 +349,7 @@ class SpawnRunner:
             watch = self.controller.watches[gid]
             spent = (watch.closed and gid not in self.spawned
                      and gid not in self.retired)
-            if spent:
+            if spent or self._parent_absent(gid):
                 continue
             triggers = [watch.config.trigger]
             retire = self._retirement.get(gid)
@@ -297,10 +357,16 @@ class SpawnRunner:
                 triggers.append(retire.config.trigger)
             if any(name in STASH_BACKED_FIELDS for name in triggers):
                 return None
+        if self._merger_due(t):
+            return t
         for gid in sorted(self.controller.watches):
             watch = self.controller.watches[gid]
+            if self._parent_absent(gid):
+                # The parent's own next instant is on this list, and nothing
+                # can happen here before it.
+                continue
             if gid in self.spawned:
-                # LIVE.  Only a retirement policy can end it.
+                # LIVE.  Only a retirement policy or a merger can end it.
                 retire = self._retirement.get(gid)
                 if retire is None:
                     continue
@@ -344,6 +410,22 @@ class SpawnRunner:
             return None
         return min(horizons)
 
+    def _merger_due(self, t: float) -> bool:
+        """Whether two live nests overlap enough for one to retire at the next boundary.
+
+        Asked of the placements they were born at: a run whose nests move takes every tick anyway.
+        """
+        from dataclasses import replace
+
+        from gpuwm.core.nest_lifecycle import merged_retirements
+
+        policies = {gid: self._retirement[gid].config for gid in self.spawned if gid in self._retirement}
+        if len(self.spawned) < 2 or all(p.merge_overlap is None for p in policies.values()):
+            return False
+        live = {gid: (replace(self.experiment.domain(gid), i_parent_start=int(i), j_parent_start=int(j)),
+                      policies.get(gid)) for gid, (i, j) in self.spawned.items()}
+        return bool(merged_retirements(live, birth_times=self.birth_times, t=t))
+
     def _root_step(self) -> Fraction:
         """The root's declared step, exactly."""
         root = self.experiment.root
@@ -355,8 +437,7 @@ class SpawnRunner:
         """The first whole root step at or after ``seconds``.
 
         A leg ends on a whole root step (the schedule builder refuses any
-        other end), and ``at_s`` is validated on the PARENT's step, which is
-        finer than the root's below d01.
+        other end), and ``at_s`` may be any time; the load says the one used.
         """
         step = self._root_step()
         count = Fraction(str(float(seconds))) / step
@@ -375,8 +456,10 @@ class SpawnRunner:
         (``retire.at_s`` after its birth, once ``min_lifetime_s`` is over)
         and the next episode of a retired slot (its cooldown).  A slot whose
         parent is a retired or unfired slot has none, and no nest is born
-        before its parent has integrated a step.
+        before its parent has integrated a step of the forecast: behind a
+        digital filter with ``dfi_opt = 1`` that begins later than the run.
         """
+        from gpuwm.dfi_control import forecast_begin
         watches = self.controller.watches
         instants: dict[int, float] = {}
         for gid in sorted(watches):
@@ -400,7 +483,7 @@ class SpawnRunner:
                     parent_start = float(self.birth_times.get(parent, 0.0))
                 else:
                     parent_start = float(
-                        self.experiment.domain_start_offset_exact(parent))
+                        self.experiment.domain_first_step_offset_exact(parent))
                 if gid in self.retired:
                     rearm = getattr(self.experiment.domain(gid), "rearm", None)
                     retired_t = self.retired_times.get(gid)
@@ -412,6 +495,7 @@ class SpawnRunner:
                     continue
                 else:
                     at = float(watch.config.at_s)
+                parent_start = max(parent_start, float(forecast_begin(self.experiment.root.run)))
                 if at <= parent_start:
                     at = parent_start + float(self._root_step())
             instants[gid] = self._root_step_at_or_after(at)
@@ -732,21 +816,24 @@ class SpawnRunner:
             return
         if self._receipt_stream is None:
             self.receipts_path.parent.mkdir(parents=True, exist_ok=True)
-            # Truncate ONCE, on this runner's first record, and append
-            # for the rest of its life -- one file per run segment, never
-            # renamed.  Each segment owns its own ledger
-            # (docs/nest-lifecycle.md), and the runner already refuses an
-            # --outdir that holds a previous run, so a fresh directory is
-            # a fresh file.
+            # One file per run folder, begun by this runner's first record
+            # and appended to for the rest of its life, never renamed.  A
+            # run that goes on in its own folder (a resume, or shorter
+            # steps after a lost stability) keeps the rows before its first
+            # one, as its track files do: beginning anew lost the births
+            # before the checkpoint from the file and from
+            # evidence/nest-lives.json.
             #
-            # The mode is latched because close_receipt() closes the
-            # handle: a caller that records anything after it -- a second
-            # close, a driver that summarises twice -- would otherwise
-            # truncate the whole ledger to that one line.
+            # Latched because close_receipt() closes the handle: a caller
+            # that records anything after it -- a second close, a driver
+            # that summarises twice -- only appends.
+            held = "" if self._receipts_opened else _rows_before(
+                self.receipts_path, entry.get("elapsed_seconds"))
             mode = "a" if self._receipts_opened else "w"
             self._receipts_opened = True
             self._receipt_stream = self.receipts_path.open(
                 mode, encoding="utf-8", newline="\n")
+            self._receipt_stream.write(held)
         self._receipt_stream.write(
             json.dumps(entry, sort_keys=True, default=str) + "\n")
         # Flushed per record: a killed process loses nothing, because the
@@ -808,6 +895,13 @@ class SpawnRunner:
                 static_fields=None, horizontal=None, soil=None,
                 domain=node.cfg)
 
+    def forget(self, grid_id: int) -> None:
+        """Let go of a retired nest's fields: the next birth needs their room on the card."""
+        self._child_results.pop(int(grid_id), None)
+        prepared = getattr(self.on_child_built, "prepared_by_grid_id", None)
+        if prepared is not None:
+            prepared.pop(int(grid_id), None)
+
     def on_leg_boundary(self, model, *, t=None,
                         timed_only: bool = False) -> dict | None:
         """One spawn opportunity; the activation record, or ``None``.
@@ -826,7 +920,8 @@ class SpawnRunner:
         from dataclasses import replace
 
         from gpuwm.core.storm_tracking import NestFootprint
-        from gpuwm.ingest.nest_spawn_init import spawn_child_from_parent
+        from gpuwm.ingest.nest_spawn_init import (
+            SpawnMemoryShort, spawn_child_from_parent)
 
         self.refresh_from_model(model)
         if t is None:
@@ -908,7 +1003,7 @@ class SpawnRunner:
         # the decision rather than paraphrasing it; a descendant retired
         # by cascade took no decision of its own and says which.
         decisions = {int(row["grid_id"]): str(row.get("decision"))
-                     for row in lifecycle_rows}
+                     for row in lifecycle_rows if row.get("retire")}
         # Only declared spawn slots participate in the active-experiment map;
         # runtime detachment below also receives static descendants.
         for gid in sorted(retired_grid_ids):
@@ -960,7 +1055,7 @@ class SpawnRunner:
         # A timed-only boundary asked no field watch, so it spends none.
         for parent_state in (() if timed_only else parent_states.values()):
             reset_tracker_window(parent_state, UH_SPAWN_WINDOW_SLOT)
-        if not events:
+        def nothing_born():
             recorded = self._record({
                 "event": "lifecycle" if (retired_grid_ids or rearmed) else "held",
                 "elapsed_seconds": t, "pending": list(self.controller.pending),
@@ -973,6 +1068,9 @@ class SpawnRunner:
                 record["experiment"] = self.active
                 return record
             return None
+
+        if not events:
+            return nothing_born()
 
         # active_experiment FIRST: it is what carries the fired placement
         # onto the DomainConfig (a field trigger's placement is nothing
@@ -1000,7 +1098,7 @@ class SpawnRunner:
         active = active_experiment(self.experiment, candidate,
                                    birth_times=candidate_births)
 
-        born = []
+        born, waiting = [], set()
         for event in events:
             gid = int(event.grid_id)
             child_dc = active.domain(gid)
@@ -1008,17 +1106,25 @@ class SpawnRunner:
             statics = (None if self.statics_provider is None
                        else self.statics_provider(child_dc, parent_node))
             materialize = self.child_materializer or spawn_child_from_parent
-            receipt = materialize(
-                child_dc, parent_node,
-                static_fields=statics,
-                blend_width=int(getattr(self.experiment, "blend_width", 5)),
-                scratch_arena=getattr(model, "_scratch_arena", None),
-                dycore_state_workspace=getattr(
-                    model, "_dycore_state_workspace", None),
-                array_module=self.array_module,
-                on_child_built=self.on_child_built,
-                trigger_receipt=event.receipt,
-                vertical=getattr(self.experiment, "vertical", None))
+            try:
+                receipt = materialize(
+                    child_dc, parent_node,
+                    static_fields=statics,
+                    blend_width=int(getattr(self.experiment, "blend_width", 5)),
+                    scratch_arena=getattr(model, "_scratch_arena", None),
+                    dycore_state_workspace=getattr(
+                        model, "_dycore_state_workspace", None),
+                    array_module=self.array_module,
+                    on_child_built=self.on_child_built,
+                    trigger_receipt=event.receipt,
+                    vertical=getattr(self.experiment, "vertical", None))
+            except SpawnMemoryShort as short:
+                # The parents run on: this one nest waits for room.
+                waiting.add(gid)
+                self.controller.watches[gid].wait(t=t, reason=str(short))
+                print(f"d{gid:02d} waits at {t:.0f} s: {short.plain}. The run goes on without "
+                      "this nest and looks again at the next check for storms.", flush=True)
+                continue
             self._child_results[gid] = receipt["child_result"]
             self.spawned[gid] = candidate[gid]
             self.retired.discard(gid)
@@ -1049,6 +1155,12 @@ class SpawnRunner:
                                 "trigger", None),
                 grid=getattr(receipt["child_result"], "grid", None))
 
+        if waiting:
+            events = tuple(e for e in events if int(e.grid_id) not in waiting)
+            if not events:
+                return nothing_born()
+            active = active_experiment(
+                self.experiment, dict(self.spawned), birth_times=dict(self.birth_times))
         recorded = self._record({
             "event": "spawned",
             "elapsed_seconds": t,
@@ -1172,3 +1284,4 @@ def _touches_parent_edge(node, *, slack_cells: int = 2) -> bool:
     j1 = j0 + int(cfg.run.ny) // ratio
     return (i0 <= clear or j0 <= clear
             or i1 >= int(prun.nx) - clear or j1 >= int(prun.ny) - clear)
+

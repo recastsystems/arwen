@@ -1,7 +1,7 @@
 """``GPUWM_NO_LOCAL_GPU``: the one definition of the local-device opt-out.
 
-Setting the variable to anything but empty or ``0`` means **no gpuwm
-process may open or read the local CUDA device**: no context stood up,
+Setting the variable to anything but empty, ``0``, ``false``, ``no`` or
+``off`` means **no gpuwm process may open or read the local CUDA device**: no context stood up,
 no ``memGetInfo``, no device-properties read, no kernel compiled -- not
 in-process and not through a spawned probe.  It is the rented-GPU
 workflow's switch: runs execute on another machine's card while this
@@ -40,7 +40,8 @@ NO_LOCAL_GPU_ENV = "GPUWM_NO_LOCAL_GPU"
 def no_local_gpu() -> bool:
     """Whether this process is forbidden to touch the local CUDA device."""
 
-    return os.environ.get(NO_LOCAL_GPU_ENV, "") not in ("", "0")
+    return (os.environ.get(NO_LOCAL_GPU_ENV, "").strip().lower()
+            not in ("", "0", "false", "no", "off"))
 
 
 __all__ = ["NO_LOCAL_GPU_ENV", "no_local_gpu"]

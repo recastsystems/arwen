@@ -347,6 +347,37 @@ def test_streamed_stochastic_admission_prices_local_windows_not_resident_rate_vo
     assert any("buffer1:shape1:" in array["name"] for array in rates["arrays"])
 
 
+def test_a_nest_too_small_to_tile_stays_whole_beside_its_tiled_parent_with_sppt_on(monkeypatch):
+    """THE BREAKAGE THIS PREVENTS (29 Dec 2026): a member too large for the card with a 60 x 60 nest ran in tiles, the nest
+    whole on the card; with SPPT or SKEBS on it stopped: "the domain is too small to tile efficiently"."""
+    from gpuwm.core import streaming
+    from gpuwm.ensemble.production_memory import ordinary_stochastic_streamed_inputs
+    from tilestream import autoplan
+    inputs = prepared()
+    root = inputs.experiment.root
+    outer = replace(root, run=replace(root.run, nx=300, ny=300, nz=50))
+    nest = replace(root, grid_id=2, parent_id=1, run=replace(root.run, nx=60, ny=60, nz=50, nested=True, specified=False))
+    inputs = replace(inputs, experiment=replace(inputs.experiment, domains=(outer, nest)))
+    original = streaming.decide
+    def decide(cfg, options, **kwargs):
+        if cfg.nx == 300:
+            return streaming.StreamingDecision(True, "fixture: the parent is tiled", tile_nx=100, tile_ny=100, halo=18, nbuffers=2)
+        return original(cfg, options, **kwargs)
+    monkeypatch.setattr(streaming, "decide", decide)
+    machine = autoplan.Machine(vram_bytes=10 * 2**30, host_bytes=64 * 2**30)
+    monkeypatch.setattr(streaming, "planner_machine", lambda **kwargs: replace(machine, vram_bytes=kwargs["vram_bytes"]))
+    with pytest.raises(autoplan.CannotPlan, match="too small to tile"):
+        original(nest.run, streaming.StreamingOptions(mode="auto"), machine=machine, allow_resident=False)
+    provider = StochasticModelProvider.from_mapping({"sppt": True, "skebs": True})
+    batch = MemberBatch(0, 0, (0,), "ordinary_streamed_member", None, 10 * 2**30)
+    _, receipt = ordinary_stochastic_streamed_inputs(inputs, batch=batch,
+        external_components=ordinary_output_memory_components(inputs.experiment, Collector(4)),
+        allocator_margin=AllocatorMargin(evidence="fixture margin"), stochastic_provider=provider, fft_workspace_bytes=1024)
+    rows = receipt["stochastic_window_admission"]["decisions"]
+    assert [(row["grid_id"], row["tile_nx"]) for row in rows] == [(1, 100), (2, None)]
+    assert rows[1]["window_shapes"] == ((60, 60),) and rows[1]["nbuffers"] == 1
+
+
 def test_session_progress_combines_members_and_retains_checkpoint_owners(tmp_path, monkeypatch):
     preflight(monkeypatch)
     events, inputs = [], prepared()

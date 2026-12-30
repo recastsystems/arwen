@@ -15,6 +15,7 @@ from pathlib import Path
 import shlex
 import tomllib
 
+from gpuwm.config_authority import config_tables
 from gpuwm.configuration_recovery import MemoryAdmissionError
 
 
@@ -109,7 +110,7 @@ class Starter:
         self.path = authority.source
         self.sha256 = authority.sha256
         self.out = out.resolve()
-        self.original = tomllib.loads(authority.payload.decode("utf-8"))
+        self.original = config_tables(authority.payload)
         self.exp = build_experiment_from_config_tables(
             self.original, source=str(self.path), base_dir=authority.base_dir)
         self.raw = copy.deepcopy(self.original)
@@ -135,8 +136,9 @@ class Starter:
             from gpuwm.namelist_import import read_namelist_role
             self.wps_base = Path(self.raw["case_data"]["wps_namelist"])
             self.wps_original = read_namelist_role(self.wps_base, "starter WPS")
+            from gpuwm.fortran_namelist import read_namelist_text
             from gpuwm.wps_domain_ids import domain_ids_from_wps_text
-            original_ids = domain_ids_from_wps_text(self.wps_base.read_text(encoding="utf-8-sig"),
+            original_ids = domain_ids_from_wps_text(read_namelist_text(self.wps_base),
                 int(self.wps_original.get("share", {}).get("max_dom", [1])[0]))
             if original_ids != self.domain_ids:
                 raise ValueError("Starter WPS domain identity differs from the configuration; reconcile its domain IDs before fitting")
@@ -388,7 +390,14 @@ def fit_main(args):
                 raise ValueError("The fetch cycle must fall on an exact UTC hour; "
                                  "keep the original input window or choose an hourly start.")
             fetch["cycle"] = cycle.strftime("%Y-%m-%dT%H")
-        if args.hours is not None:
+        coarser = False
+        if "cadence" in fetch and "case_data" not in raw and (args.start_time or args.hours is not None):
+            from gpuwm.companion_setups import _published_cadence
+            cadence = _published_cadence({**fetch, "hours": math.ceil(hours)}, source)
+            coarser = cadence != fetch["cadence"]
+            if coarser:
+                fetch["cadence"], interval = cadence, float(cadence) * 3600
+        if args.hours is not None or coarser:
             fetch["hours"] = math.ceil(max(1, math.ceil(hours / (interval / 3600)) * (interval / 3600)))
         # A relative fetch.out is relative to the starter's folder (D-11);
         # the new file sits elsewhere, so it carries that meaning absolute.
@@ -559,7 +568,7 @@ def _tiles_pinned_grids(tables):
 def _tiles_tables(authority, mode):
     """Change only the requested tile mode and schema-owned path spellings."""
     from gpuwm.experiment import build_experiment_from_config_tables
-    original = tomllib.loads(authority.payload.decode("utf-8"))
+    original = config_tables(authority.payload)
     build_experiment_from_config_tables(
         original, source=str(authority.source), base_dir=authority.base_dir)
     raw = copy.deepcopy(original)
@@ -777,9 +786,10 @@ def tiles_main(args):
     text = emit_experiment_toml(raw)
     experiment = build_experiment_from_config_tables(
         tomllib.loads(text), source=str(out), base_dir=out.parent)
+    from gpuwm.fortran_namelist import namelist_text
     source_wps = authority.source.with_suffix(".namelist.wps")
     wps_payload = source_wps.read_bytes() if source_wps.is_file() else None
-    wps_text = (_tiles_wps(source_wps, wps, text=wps_payload.decode("utf-8"))
+    wps_text = (_tiles_wps(source_wps, wps, text=namelist_text(wps_payload))
                 if wps_payload is not None else None)
     if raw.get("fetch") and "case_data" not in raw:
         from gpuwm.runplan import prepared_chain_for_source

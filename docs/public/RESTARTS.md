@@ -85,16 +85,51 @@ step. Its checkpoints store the step it had reached and its step count, and
 its controller settings (target CFL, step limits) may be changed at a
 restart; the change is reported in the log.
 
+## A run that loses stability
+
+With fast numerics a forecast whose state leaves its bounds goes back by
+itself, in the same process: to its newest checkpoint before the failure (to
+its start when it has none) and on with steps half as long, once more with a
+quarter. At the first checkpoint more than 30 min past the place that failed it
+takes its own step again. The run's last lines, `evidence/step-retry.json` and
+`step_retry` in the run's receipt say from which checkpoint it went on, from
+when to when it was made with shorter steps, and how long those were
+(`shorter_steps`; `to_seconds` is `null` where they held to the end).
+`GPUWM_STABILITY_RECOVERY=off` ends the run at the first failure instead, and
+strict numerics always does.
+
+This serves nests that move, that wait for a storm, that end with it or that
+start late (they stand where the checkpoint had them, and are born, moved and
+ended again from there), and runs from `wrfinput` and `met_em` files. A member of
+an ensemble ends at its first failure, and the others go on. The frames a nest of its own storm wrote after the
+checkpoint are moved to `evidence/frames-before-step-back-N`, because the storm
+may be found at another time now; every other frame is written again under its
+own name. A run with `--analysis` that goes back inside the
+analysis window forces only the part that is still missing.
+
 ## May not change
 
 Geometry, physics, nesting and the prepared inputs must be those of the run
 that wrote the checkpoint. A changed setting is refused before anything is
-restored, and the refusal names each one. The release may differ
-(PREPARED-RESTART.md, "After an upgrade"); a setting whose default moved
-between two releases is named with both values, and writing the earlier value
-into the configuration resumes the run. For another physics scheme or grid
+restored, and the refusal names each one. For another physics scheme or grid
 start a new run, or run a nest alone from its parent's saved history or
 checkpoint with `gpuwm downscale` (DOWNSCALE.md).
+
+## After an upgrade
+
+A run goes on under a newer release (PREPARED-RESTART.md, "After an upgrade")
+with the settings it began with. What its configuration names counts, and what
+it does not name is taken from the checkpoint, not from the newer release's
+defaults. One line says so: "It goes on with the settings it began with
+(3.1.2)". The same holds for `gpuwm go`, `resume`, `run` from WRF's own files,
+the nests inside a run, `gpuwm downscale --restart` and `--follow --carry-on`.
+
+* To run on with a newer default, write it into the configuration
+  (`mu_relax_version = "wrf_481"`). The log then names the setting with both
+  values.
+* Errors mended in the program since then are mended in the rest of the run.
+* A prepared folder without a checkpoint is a new run: it takes the newer
+  release's defaults, and one line names those that matter.
 
 ## Disk
 

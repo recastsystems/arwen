@@ -9,8 +9,10 @@ import sys
 from threading import BrokenBarrierError, Thread
 from time import perf_counter
 
-from tilestream import driver, gather, harness, multigpu, radiation_halo, spec
+from tilestream import (closure_sums, cloud_shadow_gather, driver, gather, harness, multigpu, observation_windows,
+                        radiation_halo, spec)
 from tilestream import physics_inventory as physics
+from tilestream.nudging_windows import MeetingAborted
 
 
 def _clock_only_change(current, incoming) -> bool:
@@ -309,6 +311,10 @@ class RankedRun(multigpu.MultiGPUDomain):
     _crosshost = None
     #: Set by :meth:`setup_changed`; the next sweep gathers the setup again.
     _setup_stale = False
+    #: The station series' reader of each rank's own cells (gpuwm.core.tslist), beside :attr:`post_step_hook`: it writes
+    #: nothing on the rank, so the last halo exchange need not wait for it (tilestream.stage_exchange.can_send_early).
+    station_hook = None
+    _observations = None
 
     def __init__(self, store, cfg, *, options, scalars, geography, template,
                  clock=None, seam="zeros", boundaries=None,
@@ -317,6 +323,9 @@ class RankedRun(multigpu.MultiGPUDomain):
                  _unsafe_short_halo=False, global_keys=(), ready_ranks=None):
         from gpuwm.core.devices import validate_ranked_physics
         validate_ranked_physics(cfg)
+        cloud_shadow_gather.refuse_unmet(cfg, options, step_mode)
+        observation_windows.refuse_unmet(cfg, options, step_mode)
+        closure_sums.refuse_unmet(cfg, options, step_mode)
         import cupy as cp
         from gpuwm.core import streaming
         from gpuwm.core.adaptive_clock import maximum_map_factor
@@ -459,11 +468,12 @@ class RankedRun(multigpu.MultiGPUDomain):
         original_inventory = streaming.streamed_store_inventory()
         self.global_keys = tuple(global_keys)
         if not self.global_keys:
-            # The 0-d domain-owned carriers when the caller names none
+            # The words of the domain when the caller names none
             # (see tilestream.driver.TiledRun).
+            from tilestream.domain_words import KEYS as _domain_words
             from tilestream.global_inventory import global_keys as _owned
-            self.global_keys = tuple(key for key in _owned(store)
-                                     if getattr(store[key], "ndim", 1) == 0)
+            self.global_keys = tuple(key for key in _owned(store) if key in _domain_words
+                                     or getattr(store[key], "ndim", 1) == 0)
         if self.global_keys:
             from tilestream.global_inventory import global_keys as domain_global_keys
             if set(self.global_keys) != set(domain_global_keys(store)):
@@ -498,6 +508,14 @@ class RankedRun(multigpu.MultiGPUDomain):
         # launch-time reload keeps the slab current, as on the [tiles] road.
         self._nest_hook = nest_hook
         self._nest_attached = [False] * len(self.devices)
+        #: The coupled ocean under the whole domain, on the first card: every slab gives and takes, and it steps once.
+        from gpuwm.ocean.windows import domain_of as ocean_domain
+        self.ocean = ocean_domain(getattr(template, "physics", None))
+        if self.ocean is not None and self.ocean.carried and self.hosts:
+            raise RankedRunError(
+                "[devices] hosts: the coupled ocean (ocean_config, waves) takes the wind of the whole domain on one "
+                "card each step, and the slabs of another machine cannot send theirs there yet. Run this domain on "
+                "the cards of one machine ([devices] count without hosts).")
         flags = driver.geography_scalars(geography)
         # Where the time before step 1 goes, per rank: the buffer build and
         # the two gathers.  The startup profile had 84-92 s of
@@ -518,6 +536,9 @@ class RankedRun(multigpu.MultiGPUDomain):
                             raise RankedRunError(
                                 f"spawn slab must have mass shape {expected} on card {dev}")
                     self.tiles.append(tile)
+                    if self.ocean is not None:
+                        from gpuwm.core.wind_windows import Place
+                        tile.physics.ocean.stand(Place.window(self.specs[rank]))
                     t_build = time.perf_counter() - t_build
                     if int(cfg.bl_pbl_physics) == 5:
                         from gpuwm.core.mynn_pbl_scratch import (
@@ -535,6 +556,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                     cp.cuda.runtime.deviceSynchronize()
                     t_gather = time.perf_counter()
                     driver._pin_scheme_geography(tile)
+                    from gpuwm.core import sea_windows
+                    sea_windows.stand(tile, self.specs[rank])
                     with compute:
                         if ready_ranks is None:
                             gather.gather_tile(geography, tile, self.specs[rank], compute,
@@ -562,6 +585,14 @@ class RankedRun(multigpu.MultiGPUDomain):
                 self._drain_after_error()
                 raise RankedRunError(
                     f"rank {rank} card {dev} build failed: {exc}") from exc
+        if getattr(cfg, "cycling", False):
+            from gpuwm.core.mynn_pbl_runtime import bind_cycled_start
+            agree = None
+            if self.hosts:
+                from gpuwm.core import multihost
+                agree = lambda calm: multihost.session().agree("start", "mynn-cycled", calm)
+            bind_cycled_start(cfg, self.tiles, [
+                tile.physics.fields["qke"][0] for tile in self.tiles if "qke" in tile.physics.fields], agree=agree)
         # Each rank's inventory is taken on that rank's card: an inventory
         # member may launch work (chem history diagnostics refresh their
         # buffers), and card 0 is current here.  Without this, fire smoke
@@ -601,6 +632,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         from tilestream.sfire_smoke import accepts, ranked_accepts, RankedSmokeLedger
         if cfg.chem_sets and not accepts(cfg) and ranked_accepts(cfg):
             self.smoke_ledger = RankedSmokeLedger(self)
+            from tilestream.chem_windows import tell_extent
+            tell_extent(self.tiles, store, geography)
         self.fire_names = tuple(name for name in self.names
                                if name.startswith(("fire/", "driver/fire_tendencies/")))
         # diag/chem/... are output-only buffers (aliases of state carriers,
@@ -608,8 +641,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         # window and reads interior-only), so no seam carries them.
         self.exchange_names = [name for name in self.names if name not in self.fire_names
                                and not name.startswith("diag/chem/")]
-        # Carriers no rank reads in its halo before rewriting them there stay
-        # off the seam (tilestream.seam_carriers says which, and why).
+        # Leave out carriers whose halo copies are already exact or never
+        # read (tilestream.seam_carriers says which, and why).
         from tilestream.seam_carriers import seam_carriers
         kept = seam_carriers(cfg, self.exchange_names)
         self._seam_left_out = len(self.exchange_names) - len(kept)
@@ -619,8 +652,24 @@ class RankedRun(multigpu.MultiGPUDomain):
             self._stage = _stage_exchange.StageExchange(self)
         self._streams = self.compute_streams
         self.observer = None
-        self.post_step_hook = streaming.refl_handoff_hook(dry_history_temperature=True)
+        self._history_hook = streaming.refl_handoff_hook(dry_history_temperature=True)
+        self.post_step_hook = self._history_hook
         self._closed = self._ahead = self._exposed = False
+        from tilestream.domain_words import DomainWords
+        self._domain_words = DomainWords.of(store, self.tiles)
+        if self._domain_words is not None:
+            self._domain_words.split_over_hosts = bool(self.hosts)
+        if self._domain_words is not None and ready_ranks is not None:
+            # A nest that was born on its cards: they hold the words, its store does not yet.
+            self._domain_words.adopt()
+        #: obs_nudge_opt = 1: the reports on every card, and where the cards hand their errors round.
+        self._observations = observation_windows.for_cards(self, store, template)
+        if self._observations is not None and ready_ranks is not None:
+            self._observations.adopt()
+        if int(getattr(cfg, "cu_physics", 0) or 0) == 5 and (self.periodic_x or self.periodic_y):
+            from gpuwm.core.g3 import bind_window
+            for tile, window in zip(self.tiles, self.specs):
+                bind_window(tile, window)
         # The output road (see download()): which store keys already hold
         # this generation, the in-flight frame download, the per-rank
         # streams it runs on, the callables that release borrowed views of
@@ -660,11 +709,18 @@ class RankedRun(multigpu.MultiGPUDomain):
         # the halo from its neighbours (tilestream.radiation_halo); None
         # where that does not apply (sequential steps, other adapters).
         self._radiation_halo = radiation_halo.for_run(self)
+        # cloud_shadow_3d = 1: the ranks put the whole domain's optical depth
+        # together at each radiation call (tilestream.cloud_shadow_gather).
+        self._cloud_shadow = cloud_shadow_gather.for_run(self)
+        # And SASE's constants over the domain, inside its call.
+        self._closure = closure_sums.for_run(self)
         self._jobs = [Queue() for _ in self.tiles]
         self._done = Queue()
         # id(caller's step ledger) -> (that ledger, one ledger per rank);
         # see _rank_health_ledgers.
         self._health = {}
+        # The driver holds the kernels' stack once a card, for all its threads.
+        streaming.place_kernel_stack((cfg,), self.devices)
         self._workers = [Thread(target=self._worker, args=(rank,),
                                 name=f"rank-{rank}-card-{dev}", daemon=True)
                          for rank, dev in enumerate(self.devices)]
@@ -685,6 +741,7 @@ class RankedRun(multigpu.MultiGPUDomain):
                 f"rank {rank} card {self.devices[rank]} worker startup failed: {exc}") from exc
 
     def _build_channels(self):
+        self._early = None
         self.channels = []
         for seam in self.seams:
             src, dst = seam.src_gpu, seam.dst_gpu
@@ -694,20 +751,45 @@ class RankedRun(multigpu.MultiGPUDomain):
                 self.devices[dst], bands, size, self._paths[(self.devices[src], self.devices[dst])]))
         # On several hosts the rounds are the domain's, so a host whose own
         # slabs share no seam still takes part in every round in order.
-        phases = (self.phase_ids if self.hosts
-                  else sorted({c.seam.phase for c in self.channels}))
-        self.channel_phases = [[(k, ch) for k, ch in enumerate(self.channels)
-                                if ch.seam.phase == phase]
-                               for phase in phases]
+        self.channel_phases = multigpu._channel_phases(
+            self.channels, self.phase_ids if self.hosts else None)
         self._events = None
         self._seam_bytes = sum(ch.nbytes for ch in self.channels)
         self._transfers_per_exchange = sum(ch.n_transfers_packed for ch in self.channels)
+        self._whole_transfers = self._transfers_per_exchange
         if self.hosts:
             from tilestream.crosshost import CrossHostSeams
             self._crosshost = CrossHostSeams(self, "step")
             self._crosshost.build(self.arrays, self.exchange_names, "ctl")
             self._seam_bytes += sum(h.nbytes for h in self._crosshost.halves
                                     if h.role == "send")
+
+    def _prepare_exchange(self, kwargs, step_function, *, whole, sample):
+        """Choose one schedule before any rank can enter the dycore hooks."""
+        from gpuwm import numerics
+        from gpuwm.core import dycore
+        from tilestream import stage_exchange
+
+        early = None
+        if self._stage is not None:
+            overlap = (kwargs.get("acoustic", True)
+                       and (step_function is None or step_function is dycore.step)
+                       and numerics.mode() != "strict")
+            names = stage_exchange.EARLY.intersection(self.exchange_names)
+            if (overlap and not whole and names and self.channels
+                    and stage_exchange.can_send_early(self, strict=dycore.WRF_EXACT)):
+                if self._early is None:
+                    self._early = multigpu._EarlyExchange(self, names)
+                    multigpu.settle_new_buffers(self.devices)
+                early = self._early
+            self._stage.reset(strict=dycore.WRF_EXACT, overlap=overlap,
+                              early=early, timing=sample)
+        self._transfers_per_exchange = (self._whole_transfers if early is None
+                                        else early.transfers)
+        if whole:
+            return None
+        return self.exchange_schedule() if early is None else multigpu._ExchangeSchedule(
+            self, early=early)
 
     def transport_report(self):
         across = self.transport == "auto" and spans_numa_nodes(self._card_nodes)
@@ -772,9 +854,13 @@ class RankedRun(multigpu.MultiGPUDomain):
             except OSError as exc:
                 placement["reason"] = f"binding refused by the kernel: {exc}"
         from gpuwm.core import health_ledger
+        from gpuwm.core.cloud_shadow3d import rank_side as shadow_side
         from gpuwm.core.radiation_columns import rank_halo
+        from gpuwm.core.sase import part_of_domain
         from gpuwm.ingest.lateral_bc import recording_hydrometeor_ring
         halos = getattr(self, "_radiation_halo", None)
+        shadows = getattr(self, "_cloud_shadow", None)
+        closure = getattr(self, "_closure", None)
         while True:
             job = self._jobs[rank].get()
             if job is None:
@@ -786,8 +872,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                 # rank's own ledger travels with each job.  So does the
                 # forecast's record of what its edges served (ring).
                 halo = None if halos is None else halos.ranks[rank]
+                shadow = None if shadows is None else shadows.ranks[rank]
                 with health_ledger.deferring(ledger), rank_halo(halo), \
-                        recording_hydrometeor_ring(ring):
+                        recording_hydrometeor_ring(ring), shadow_side(shadow), \
+                        part_of_domain(None if closure is None else closure.ranks[rank]):
                     self._step_rank(rank, *job)
             except BaseException as exc:
                 if self._stage is not None:
@@ -798,6 +886,16 @@ class RankedRun(multigpu.MultiGPUDomain):
                     # Ranks waiting at the radiation exchange would wait
                     # for this one forever.
                     halos.abort()
+                if shadows is not None:
+                    # So would ranks waiting at the cloud-shadow meeting.
+                    shadows.abort()
+                if closure is not None:
+                    closure.abort()
+                nudging = getattr(self, "_nudging_lease", None)
+                if nudging is not None:
+                    nudging.windows.abort()
+                if self._observations is not None:
+                    self._observations.abort()
                 self._done.put((rank, exc))
             else:
                 self._done.put((rank, None))
@@ -855,16 +953,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         """Drain every attached rank health ledger before exposing host state."""
         if not self._health:
             return
-        failure = None
-        for _parent, ledgers in self._health.values():
-            for ledger in ledgers:
-                try:
-                    ledger.drain()
-                except BaseException as error:  # noqa: BLE001 - re-raised below
-                    if failure is None:
-                        failure = error
-        if failure is not None:
-            raise failure
+        from gpuwm.core.health_ledger import drain_all
+        drain_all(ledger for _parent, ledgers in self._health.values() for ledger in ledgers)
 
     def _forget_rank_health(self):
         """Detach every rank ledger from its caller ledger and release it.
@@ -894,7 +984,7 @@ class RankedRun(multigpu.MultiGPUDomain):
 
     def _step_rank(self, rank, kwargs, control, step_function=None, timing=None):
         import cupy as cp
-        from gpuwm.core import dycore
+        from gpuwm.core import dycore, health_ledger
         with cp.cuda.Device(self.devices[rank]), self.compute_streams[rank]:
             if timing is not None:
                 started = perf_counter()
@@ -902,6 +992,16 @@ class RankedRun(multigpu.MultiGPUDomain):
                 timing["start"] = _RankStepTiming.mark(self.compute_streams[rank])
             tile = self.tiles[rank]
             physics.set_carrier_scalars(tile, self._clock)
+            if self._domain_words is not None:
+                self._domain_words.before(rank)
+            if self._observations is not None:
+                self._observations.before(rank)
+            nudging = getattr(self, "_nudging_lease", None)
+            if nudging is not None:
+                nudging.windows.before(rank, rank, self.specs[rank], self.compute_streams[rank])
+            surface = getattr(self, "_surface_nudging_lease", None)
+            if surface is not None:
+                surface.before(rank, rank, self.specs[rank], self.compute_streams[rank])
             if getattr(self.cfg, "diag_print", 0):
                 from gpuwm.core.misc_diag_print import begin_rank
                 begin_rank(tile, self.specs[rank])
@@ -914,13 +1014,18 @@ class RankedRun(multigpu.MultiGPUDomain):
             if stochastic is not None:
                 stochastic.bind_window(tile, self.sub_cfgs[rank], self.specs[rank], rank,
                                        stream=self.compute_streams[rank])
+            iau = getattr(self, "_iau_sweep_lease", None)
+            if iau is not None:
+                iau.bind_window(tile, self.specs[rank], rank)
+            elif "_iau_forcing" in vars(tile):
+                del tile._iau_forcing            # a released lease's last forcing
             dycore.set_wrf_cfl_tile_window(self.cfg.grid_id, self.specs[rank])
+            health_ledger.window_at(self.specs[rank])
             function = dycore.step if step_function is None else step_function
             if self._stage is None:
                 function(tile, self.sub_cfgs[rank], **kwargs)
             else:
-                stage = self._stage
-                with dycore.stage_boundaries(lambda state, istage: stage.exchange(rank)):
+                with dycore.stage_boundaries(self._stage.for_rank(rank)):
                     function(tile, self.sub_cfgs[rank], **kwargs)
             dycore.finish_wrf_cfl_tile(self.cfg.grid_id)
             if self.observer is not None:
@@ -928,7 +1033,11 @@ class RankedRun(multigpu.MultiGPUDomain):
                 self.observer(tile, self.specs[rank],
                               self.global_ranks[rank] if self.hosts else rank,
                               self.compute_streams[rank])
+            if iau is not None:
+                iau.after_window(tile, self.specs[rank], rank, stream=self.compute_streams[rank])
             self.post_step_hook(tile, self.specs[rank], rank, self.compute_streams[rank])
+            if self.station_hook is not None:
+                self.station_hook(tile, self.specs[rank], rank, self.compute_streams[rank])
             if timing is not None:
                 timing["end"] = _RankStepTiming.mark(self.compute_streams[rank])
                 timing["launch_cpu_seconds"] = time.thread_time() - cpu_started
@@ -1102,6 +1211,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                     plans.append(plan)
                     store_of.append(index)
         self.sync_compute()
+        if self._domain_words is not None:
+            self._domain_words.write_back()
+        if self._observations is not None:
+            self._observations.write_back()
         if self.hosts:
             self._share_store(f"checkpoint-{self._generation}", plans,
                               [self._home, side], store_of)
@@ -1212,6 +1325,7 @@ class RankedRun(multigpu.MultiGPUDomain):
         import cupy as cp
         self._require_open()
         start = perf_counter()
+        summed = self._domain_words is not None and self._domain_words.sums(names)
         names = [n for n in dict.fromkeys(names)
                  if n in self._home and n not in self.global_keys]
         if self._exposed or not self._ahead:
@@ -1221,7 +1335,7 @@ class RankedRun(multigpu.MultiGPUDomain):
             # slabs over it would discard that write.
             return []
         names = [n for n in names if n not in self._fresh]
-        if not names:
+        if not names and not summed:
             return []
         if self._guarded_generation != self._generation:
             # The first download of a generation: any frame the writer still
@@ -1229,6 +1343,12 @@ class RankedRun(multigpu.MultiGPUDomain):
             # downloads of the same generation write other members only.
             self._guard_store()
             self._guarded_generation = self._generation
+        if summed:
+            # The frame reads a sum over the domain (tke_budget = 1): the parts of the cards are added up here.
+            self.sync_compute()
+            self._domain_words.write_back()
+            if not names:
+                return []
         if self.hosts:
             # [devices] hosts: a frame share still sending this host's
             # windows of one of these members would send these bytes.
@@ -1425,6 +1545,11 @@ class RankedRun(multigpu.MultiGPUDomain):
         """A nest's feedback or a checkpoint wrote this domain's base state or geography."""
         self._setup_stale = True
 
+    def ground_changed(self, *, every_step):
+        """A nest that moved or was born has written this domain's ground: every slab lists its land columns again."""
+        from gpuwm.core.noahmp_surface_device import list_the_ground_of_buffers_again
+        list_the_ground_of_buffers_again(self.tiles, every_step=every_step)
+
     def _gather_setup(self):
         """Give every slab the domain's setup again, as its constructor did."""
         import cupy as cp
@@ -1447,6 +1572,8 @@ class RankedRun(multigpu.MultiGPUDomain):
         self._gather_setup()
         if not self._exposed:
             return
+        if self._observations is not None:
+            self._observations.store_written()
         self._finish_gather_timing()
         issued = perf_counter()
         clocks = []
@@ -1602,6 +1729,10 @@ class RankedRun(multigpu.MultiGPUDomain):
             start = perf_counter()
             self.refresh_arrays()
             self._scatter_to_host()
+            if self._domain_words is not None:
+                self._domain_words.write_back()
+            if self._observations is not None:
+                self._observations.write_back()
             self._ahead = False
             self.output_report["full_drains"] += 1
             self.output_report["full_drain_seconds"] += perf_counter() - start
@@ -1737,10 +1868,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                 pass
 
     def _set_live_config(self, incoming):
-        from gpuwm.core.adaptive_clock import ADAPTIVE_DERIVED_RUN_FIELDS
-        changed = {f.name for f in fields(self.cfg)
-                   if getattr(self.cfg, f.name) != getattr(incoming, f.name)}
-        structural = changed - ADAPTIVE_DERIVED_RUN_FIELDS
+        from gpuwm.core.adaptive_clock import live_changes
+        changed, structural = live_changes(self.cfg, incoming)
         if structural:
             raise RankedRunError(f"a ranked domain cannot change {sorted(structural)} "
                                  "between steps; rebuild its ranks to prevent stale setup")
@@ -1796,8 +1925,24 @@ class RankedRun(multigpu.MultiGPUDomain):
             # After the interval is sealed: a source failure still reaches
             # the controller before anything is built for the ranks.
             ledgers = self._rank_health_ledgers()
+            if self._domain_words is not None:
+                self._domain_words.begin()
+            if self._observations is not None:
+                self._observations.begin()
+            nudging = getattr(self, "_nudging_lease", None)
+            if nudging is not None:
+                # The analyses this domain is drawn to (tilestream.nudging_windows).
+                nudging.windows.begin()
+                nudging.windows.asks(self._clock["elapsed_seconds"], self.cfg.dt)
+            surface = getattr(self, "_surface_nudging_lease", None)
+            if surface is not None:
+                # So are its surface analyses (tilestream.surface_windows).
+                surface.begin(self._clock["elapsed_seconds"], self.cfg.dt)
             if stochastic is not None:
                 stochastic.begin(self.cfg, windows=len(self.tiles))
+            iau = getattr(self, "_iau_sweep_lease", None)
+            if iau is not None:
+                iau.begin(windows=len(self.tiles))
             dycore.begin_wrf_cfl_domain_step(self.cfg, devices=self.devices)
             try:
                 if timing:
@@ -1805,11 +1950,13 @@ class RankedRun(multigpu.MultiGPUDomain):
                     start = perf_counter()
                 schedule = None
                 sample = None
-                if self._stage is not None:
-                    self._stage.reset()
                 if self.step_mode == "threads":
                     if self._radiation_halo is not None:
                         self._radiation_halo.reset()
+                    if getattr(self, "_cloud_shadow", None) is not None:
+                        self._cloud_shadow.reset()
+                    if getattr(self, "_closure", None) is not None:
+                        self._closure.reset()
                     # A timed sweep keeps the whole exchange after the step
                     # so the two durations stay separable.  So does a run
                     # whose exchange_events was replaced on the instance: the
@@ -1821,6 +1968,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                             and len(self._step_timings) < 128:
                         sample = _RankStepTiming(self._generation + 1, self.ngpu)
                         dispatch_started = perf_counter()
+                    schedule = self._prepare_exchange(
+                        kwargs, step_function, whole=timing or replaced, sample=sample)
                     ring = hydrometeor_ring_ledger()
                     if sample is None:
                         for jobs, ledger in zip(self._jobs, ledgers):
@@ -1829,7 +1978,6 @@ class RankedRun(multigpu.MultiGPUDomain):
                         for jobs, ledger, rank_timing in zip(self._jobs, ledgers, sample.ranks):
                             jobs.put((ledger, ring, (kwargs, physics_control, step_function,
                                                      rank_timing)))
-                    schedule = None if timing or replaced else self.exchange_schedule()
                     if sample is not None:
                         schedule.timing = sample
                         sample.dispatch_seconds = perf_counter() - dispatch_started
@@ -1857,7 +2005,10 @@ class RankedRun(multigpu.MultiGPUDomain):
                     # is raised.
                     errors.sort(key=lambda row: (
                         isinstance(row[1], (BrokenBarrierError,
-                                            radiation_halo.RadiationHaloAborted)),
+                                            radiation_halo.RadiationHaloAborted,
+                                            cloud_shadow_gather.CloudShadowGatherAborted,
+                                            closure_sums.ClosureAborted,
+                                            MeetingAborted)),
                         row[0]))
                     if errors:
                         rank, exc = errors[0]
@@ -1874,6 +2025,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                         except BaseException as exc:
                             self._drain_after_error()
                             raise RankedRunError(f"rank {rank} card {self.devices[rank]} failed: {exc}") from exc
+                if self.ocean is not None:
+                    self.ocean.step()
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id)
                 if getattr(self.cfg, "diag_print", 0):
                     from gpuwm.core.misc_diag_print import finish_ranks
@@ -1881,6 +2034,8 @@ class RankedRun(multigpu.MultiGPUDomain):
                 if stochastic is not None:
                     self.sync_all()
                     stochastic.finish()
+                if iau is not None:
+                    iau.finish()
                 if timing:
                     self.sync_all()
                     middle = perf_counter()
@@ -1921,6 +2076,7 @@ class RankedRun(multigpu.MultiGPUDomain):
                     for rank, window in enumerate(self.specs):
                         progress(index, rank, window)
             finally:
+                health_ledger.window_at(None)
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id, commit=False)
         if report is not None:
             report.update(self.devices_report(), steps=steps, dt=float(self.cfg.dt),
@@ -1970,7 +2126,14 @@ class RankedRun(multigpu.MultiGPUDomain):
         self.arrays = []
         self.channels = []
         self.channel_phases = []
+        self._early = None
         self._events = None
+        import cupy as cp
+        from gpuwm.core.kept_on_card import retire_stream
+        for group in (self.compute_streams, self.copy_streams, self.unpack_streams):
+            for device, stream in zip(self.devices, group):
+                with cp.cuda.Device(device):
+                    retire_stream(device, stream)
         self.compute_streams = self.copy_streams = self.unpack_streams = []
         self._streams = []
         self._caller_events = {}
@@ -1985,8 +2148,9 @@ class RankedRun(multigpu.MultiGPUDomain):
                     batch.done.synchronize()
         self._window_batches = {}
         self._home = None
-        self.observer = self.post_step_hook = None
+        self.observer = self.post_step_hook = self._history_hook = self.station_hook = None
         self._radiation_halo = None
+        self._cloud_shadow = self._closure = self._observations = None
         import gc
         gc.collect()
 

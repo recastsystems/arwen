@@ -556,7 +556,49 @@ PRODUCT_IN_NAME_MAX = 40
 
 
 def _names_its_product(product: str) -> bool:
-    return len(product) <= PRODUCT_IN_NAME_MAX and not product.startswith("var_")
+    return len(ordinary_product(product)) <= PRODUCT_IN_NAME_MAX and not product.startswith("var_")
+
+
+#: A map drawn in another look (``--look next``, :mod:`gpuwm.map_look`) is a product of its own to everything that files,
+#: lists or shows pictures: ``composite_reflectivity_look-next``, or with a style ``sbcape_look-next-contours``.
+#: THE BREAKAGE: ``--look next`` into the folder of an ordinary render overwrote the ordinary pictures without a word.
+LOOK_MARK = "_look-"
+_LOOK = re.compile(rf"{LOOK_MARK}(?P<look>[a-z0-9]+(?:-[a-z0-9]+)*)$")
+
+
+def ordinary_product(product: str) -> str:
+    """The product a map shows, whatever look it was drawn in: what a request, a scale or a priority list names."""
+
+    return _LOOK.sub("", product)
+
+
+def look_of(png) -> str | None:
+    """The look a picture was drawn in, or ``None`` for an ordinary one.
+
+    The renderer writes it into the head of the file (``atlas_hook::signed``), because a command with ``--look`` leaves
+    some maps to the ordinary style and only the drawing knows which.
+    """
+
+    try:
+        with open(fs_path(png), "rb") as stream:
+            head = stream.read(128)
+    except OSError:
+        return None
+    if head[37:46] != b"tEXtLook\0":
+        return None
+    word = head[46:41 + int.from_bytes(head[33:37], "big")].decode("ascii", "replace")
+    return word if _LOOK.fullmatch(LOOK_MARK + word) else None
+
+
+def with_look(name: str, look: str | None) -> str:
+    """An engine output name with the look behind its product, before the frame's exact time."""
+
+    if not look:
+        return name
+    stem, suffix = Path(name).stem, Path(name).suffix
+    exact = _EXACT_TIME.match(stem)
+    at = len(stem) if exact is None else exact.end("product")
+    return f"{stem[:at]}{LOOK_MARK}{look}{stem[at:]}{suffix}"
 
 
 def delivered_name(name: str, *, domain: str | None,
@@ -720,7 +762,8 @@ def parse_engine_output(name: str, *, domain: str | None = None
     return (domain or NATIVE_GRID), product, valid.date().isoformat()
 
 
-def engine_output_time(name: str) -> datetime.datetime | None:
+def engine_output_time(name: str, *, past_hour: datetime.timedelta = datetime.timedelta()
+                       ) -> datetime.datetime | None:
     """The instant one engine output filename names, or ``None``.
 
     A TOTAL function: every name the grammar cannot read answers
@@ -739,6 +782,10 @@ def engine_output_time(name: str) -> datetime.datetime | None:
     and cycle date plus cycle hour plus lead otherwise.  A lead past
     999 h is read in full (``f1000`` is 1000 hours, not 100), which is
     the same three-or-more-digit grammar ``_HEAD`` pins.
+
+    ``past_hour`` is how far past the hour the run started. The engine
+    writes only the hour of that start, so a name without the exact-time
+    suffix says nothing of it and the caller adds it.
 
     The instant is naive UTC, as the engine writes it.  A native SFIRE
     panel (:data:`NATIVE_PANEL`) carries its valid time as
@@ -771,7 +818,7 @@ def engine_output_time(name: str) -> datetime.datetime | None:
             "%Y%m%d%H")
     except ValueError:
         return None
-    return cycle + datetime.timedelta(hours=int(head.group("lead")))
+    return cycle + datetime.timedelta(hours=int(head.group("lead"))) + past_hour
 
 
 def probe_delivery_root(root) -> str | None:

@@ -19,6 +19,44 @@ def test_extended_and_standard_cycles_have_explicit_public_horizons():
         assert hrrr_cycle_horizon(datetime(2026, 7, 18, hour)) == 18
 
 
+@pytest.mark.parametrize("cycle, longest", [
+    (datetime(2018, 7, 12, 0), 36), (datetime(2018, 7, 12, 6), 36), (datetime(2020, 8, 10, 12), 36), (datetime(2020, 8, 10, 13), 18),
+    (datetime(2020, 12, 1, 18), 36), (datetime(2020, 12, 2, 12), 48)])
+def test_an_older_hrrr_run_ends_where_its_version_ended(cycle, longest):
+    """A run past the last published hour stops there, a day's forecast later."""
+
+    from gpuwm import fetch, fetch_routes
+    from gpuwm.source_adapters import get_source_adapter
+
+    assert hrrr_cycle_horizon(cycle) == longest
+    assert get_source_adapter("hrrr").cycle_grid.horizon(cycle) == longest
+    assert fetch.hrrr_forecast_hours(longest, cycle)[-1] == longest
+    with pytest.raises(ValueError, match=f"horizon f{longest}"):
+        fetch.hrrr_forecast_hours(longest + 1, cycle)
+    for source in ("hrrr-prs", "hrrr-native"):
+        route = fetch_routes.route_for(source)
+        assert fetch_routes.ladder_for(route, cycle)[-1] == longest
+        with pytest.raises(ValueError, match=f"through f{longest:03d}"):
+            fetch_routes.resolve_leads(route, cycle, longest + 1)
+
+
+@pytest.mark.parametrize("cycle, longest", [
+    (datetime(2018, 7, 13, 12), 36), (datetime(2020, 12, 1, 18), 36), (datetime(2020, 12, 1, 21), 18),
+    (datetime(2020, 12, 2, 0), 48), (datetime(2026, 7, 18, 12), 48), (datetime(2026, 7, 18, 15), 18)])
+def test_an_older_alaska_run_ends_where_its_version_ended(cycle, longest):
+    """The 03/09/15/21Z runs end at hour 18 in every version."""
+
+    from gpuwm import domain_wizard, fetch_routes
+
+    assert domain_wizard.forecast_start_hour_refusal("hrrr-ak", 0, longest, cycle) is None
+    assert f"f{longest:03d} horizon" in domain_wizard.forecast_start_hour_refusal(
+        "hrrr-ak", 0, longest + 1, cycle)
+    route = fetch_routes.route_for("hrrr-ak")
+    assert fetch_routes.resolve_leads(route, cycle, longest)[-1] == longest
+    with pytest.raises(ValueError, match=f"through f{longest:03d}"):
+        fetch_routes.resolve_leads(route, cycle, longest + 1)
+
+
 @pytest.mark.parametrize(
     ("cycle", "start", "duration", "expected"),
     [

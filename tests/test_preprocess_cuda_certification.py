@@ -130,6 +130,7 @@ class _FakeNative:
 
 
 def _fake_cuda(monkeypatch, *, cupy="14.2.0", runtime=13_020, devices=1):
+    monkeypatch.setattr("gpuwm.core.device_probe._card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr("gpuwm.core.device_probe.device_memory_probe_subprocess",
                         lambda **_: None)
     class Runtime:
@@ -290,84 +291,8 @@ def test_an_explicit_backend_records_that_the_caller_named_it(
 
 
 def test_a_policy_reason_replaces_named_by_the_caller(monkeypatch, fresh):
-    from gpuwm.preprocess_policy import HOST_TILED_CPU_REASON
-
     _real_cpu(monkeypatch)
-    chosen = resolve_preprocess_backend("cpu", reason=HOST_TILED_CPU_REASON)
-    assert chosen.receipt()["selection"]["reason"] == HOST_TILED_CPU_REASON
+    chosen = resolve_preprocess_backend("cpu", reason="the card is kept free")
+    assert chosen.receipt()["selection"]["reason"] == "the card is kept free"
     with pytest.raises(ValueError, match="sentence"):
         resolve_preprocess_backend("cpu", reason="  ")
-
-
-# ---------------------------------------------------------------------------
-# A host-tiled configuration: go -> prep -> the GFS preparation's receipt
-# ---------------------------------------------------------------------------
-
-def _tiled_config(tmp_path):
-    path = tmp_path / "forecast.toml"
-    path.write_text('[tiles]\nmode = "on"\nstore = "host"\n'
-                    '[[domain]]\ngrid_id = 1\nparent_id = 0\n',
-                    encoding="utf-8")
-    return path
-
-
-def test_go_carries_the_tiled_reason_and_says_it_in_one_line(tmp_path, capsys):
-    from gpuwm import go_cli
-    from gpuwm.preprocess_policy import HOST_TILED_CPU_REASON
-
-    plan = {"source": "gfs", "config": _tiled_config(tmp_path),
-            "data": tmp_path / "data", "authority": tmp_path / "authority",
-            "prepared": tmp_path / "prepared"}
-    argv = go_cli.prepare_command(
-        plan, tmp_path / "bridge", manifest=tmp_path / "manifest.json",
-        manifest_sha256="a" * 64, cycle_stamp="2026-09-08_18:00:00",
-        geog_root=tmp_path / "geog")
-    assert argv[argv.index("--preprocess-backend") + 1] == "cpu"
-    assert argv[argv.index("--preprocess-backend-reason") + 1] \
-        == HOST_TILED_CPU_REASON
-    go_cli.announce_policy_backend(argv)
-    out = capsys.readouterr().out
-    assert out.count("\n") == 1
-    assert HOST_TILED_CPU_REASON in out
-
-
-def test_prep_forwards_the_tiled_reason_to_the_gfs_preparation(tmp_path):
-    from gpuwm import gfs_direct, source_cli
-    from gpuwm.preprocess_policy import HOST_TILED_CPU_REASON
-
-    config = _tiled_config(tmp_path)
-    args = source_cli._parser().parse_args([
-        "--source", "gfs", "--gfs-series", str(tmp_path / "series.tsv"),
-        "--cycle", "2026-09-08_18:00:00", "--bridge", str(tmp_path / "b"),
-        "--wps-namelist", str(tmp_path / "namelist.wps"),
-        "--experiment-config", str(config),
-        "--source-manifest", str(tmp_path / "manifest.json"),
-        "--source-manifest-sha256", "a" * 64,
-        "--output-root", str(tmp_path / "out")])
-    source_cli._apply_configuration_preprocess_default(args)
-    command = source_cli._gfs_command(args)
-    assert command[command.index("--preprocess-backend") + 1] == "cpu"
-    assert command[command.index("--preprocess-backend-reason") + 1] \
-        == HOST_TILED_CPU_REASON
-    # The GFS preparation's own parser takes what prep forwards.
-    parsed = gfs_direct._parser().parse_args(command[3:])
-    assert parsed.preprocess_backend == "cpu"
-    assert parsed.preprocess_backend_reason == HOST_TILED_CPU_REASON
-
-
-def test_a_reason_without_a_named_backend_is_refused(monkeypatch, fresh):
-    """auto finds its own reason; a caller's beside it would be dropped."""
-
-    with pytest.raises(ValueError, match="named backend"):
-        resolve_preprocess_backend("auto", reason="a policy sentence")
-
-
-def test_prep_refuses_a_reason_it_would_not_forward(tmp_path, capsys):
-    from gpuwm import source_cli
-
-    code = source_cli.main([
-        "--source", "era5", "--preprocess-backend", "cpu",
-        "--preprocess-backend-reason", "a policy sentence",
-        "--output-root", str(tmp_path / "out")])
-    assert code != 0
-    assert "--preprocess-backend-reason" in capsys.readouterr().err

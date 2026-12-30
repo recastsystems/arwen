@@ -1066,7 +1066,9 @@ def test_spec_bdy_cuda_matches_mirror_in_specified_and_relaxation_zones():
 
 @requires_gpu
 @pytest.mark.gpu
-def test_state_lbc_holds_dry_relaxation_across_rk_stages_but_not_mu():
+@pytest.mark.parametrize("version", ["wrf_480", "wrf_481"])
+def test_state_lbc_holds_dry_relaxation_across_rk_stages_and_mu_as_the_version_says(version):
+    """WRF 4.8.0 pulls the column mass in the first stage alone; 4.8.1 holds that pull like the others'."""
     import cupy as cp
 
     from gpuwm.config import RunConfig
@@ -1075,7 +1077,7 @@ def test_state_lbc_holds_dry_relaxation_across_rk_stages_but_not_mu():
 
     cfg = RunConfig(nx=12, ny=10, nz=6, dx=12000.0, dy=12000.0,
                     ztop=12000.0, dt=60.0, run_seconds=60.0,
-                    specified=True)
+                    specified=True, mu_relax_version=version)
     coord = make_vertical_coord(cfg.nz)
     base = make_base_state(coord, lambda z: np.full_like(z, 300.0),
                            cfg.p_surf, cfg.ztop)
@@ -1118,10 +1120,18 @@ def test_state_lbc_holds_dry_relaxation_across_rk_stages_but_not_mu():
     for name in ("u", "v", "theta", "phi", "mu"):
         expected = np_rk_specified_relaxation(
             current[name], inputs[name], interval.fields[name], dtbc=0.0,
-            dt=cfg.dt, hold_relaxation=(name != "mu"),
+            dt=cfg.dt, hold_relaxation=(name != "mu" or version == "wrf_481"),
             spec_zone=cfg.spec_zone, relax_zone=cfg.relax_zone,
             spec_exp=cfg.spec_exp)
-        if name == "theta":
+        if name == "theta" and version == "wrf_481":
+            # add_relaxed_mass_heat: in every stage each layer's new mass has its 300 K, in the relaxation zone.
+            zone = np.zeros(mass_source.shape, bool)
+            zone[cfg.spec_zone:-cfg.spec_zone, cfg.spec_zone:-cfg.spec_zone] = True
+            zone[cfg.relax_zone:-cfg.relax_zone, cfg.relax_zone:-cfg.relax_zone] = False
+            expected = [np.array(row, dtype=np.float64) for row in expected]
+            for row, mass in zip(expected, actual["mu"]):
+                row += np.where(zone, 300.0 * cp.asnumpy(state.c1h)[:, None, None] * mass[0].astype(np.float64), 0.0)
+        elif name == "theta":
             # carry_relaxed_mass_heat: the stage-1 mass source enters through the model top with the top
             # layer's theta (tests/test_relaxed_mass_heat_gpu.py), inside the specified ring.
             inner = (slice(cfg.spec_zone, -cfg.spec_zone),) * 2

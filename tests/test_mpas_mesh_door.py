@@ -754,6 +754,21 @@ def test_doctor_emits_a_line_per_mpas_binary():
             f"gpuwm doctor prints no line for {name}")
 
 
+@pytest.mark.parametrize("sources, offer, action", [
+    (False, "a bundle", "gpuwm fetch-bridges"), (False, None, "build the MPAS binaries"), (True, "a bundle", "build the MPAS")])
+def test_doctor_names_the_download_for_an_old_mpas_program(tmp_path, monkeypatch, sources, offer, action):
+    """Breakage this prevents (3.1.0): programs of an earlier release made doctor say to build from a clone."""
+    from gpuwm import bridges, doctor
+    old = tmp_path / "old"
+    old.write_bytes(b"\x7fELF of an earlier release")
+    monkeypatch.setattr(type(mpas_mesh.BRIDGES["rw_mpas_mesh"]), "find", lambda self: old)
+    monkeypatch.setattr(bridges, "install_aware_build_hint", lambda *_: "the long remedy")
+    monkeypatch.setattr(bridges, "sources_present", lambda *_: sources)
+    monkeypatch.setattr(bridges, "_offer_for", lambda *_: offer)
+    rows = [row for row in doctor._mpas_bridge_checks() if row.status == "missing" and str(old) in row.detail]
+    assert rows and all(row.action.startswith(action) for row in rows)
+
+
 # ---------------------------------------------------------------------------
 # 9. the generated CLI reference
 # ---------------------------------------------------------------------------

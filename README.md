@@ -5,11 +5,11 @@ the MPAS mesh model in gpuwm-hex. The `gpuwm` command runs a regional WRF grid a
 `gpuwm-hex` runs an MPAS mesh. CUDA is the default forecast backend for both. Rust tools read
 weather inputs and write forecast files and maps.
 
-A regional forecast with nothing set runs in single precision with every fast part on ([what that means](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/regional-fast.md)). The setting `GPUWM_WRF_EXACT=1` requests WRF's arithmetic and physics choices. In the A071 and A195 one-hour
+A regional forecast with nothing set runs in single precision with every fast part on ([what that means](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/regional-fast.md)). The setting `GPUWM_WRF_EXACT=1` requests WRF's arithmetic and physics choices. In the A071 and A195 one-hour
 3 km tests of gpuwm 3.0.3 (40 × 40 columns, 50 levels, 15 s steps, single
 precision, one GPU and one process), every compared value matched stock scalar WRF 4.8.0. The recorded engine revisions were `1a4028d1f74` for A071 and `e8e6f5588d6` for A195. The
 verification guide gives the inputs, scheme versions, output fields and
-exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/README-EVIDENCE.md#wrf-comparison)
+exclusions. [WRF comparison](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/README-EVIDENCE.md#wrf-comparison)
 
 ## Install
 
@@ -23,7 +23,7 @@ On Linux:
 ```bash
 python3 -m venv .venv   # on Debian and Ubuntu, first: sudo apt install python3-venv
 . .venv/bin/activate
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.4'
 gpuwm doctor
 ```
 
@@ -33,7 +33,7 @@ On Windows, in PowerShell:
 py -m venv .venv
 Set-ExecutionPolicy -Scope Process RemoteSigned -Force   # Windows runs no scripts until told; this window only
 .\.venv\Scripts\Activate.ps1
-python -m pip install 'gpuwm[all-cu13]==3.1.2'
+python -m pip install 'gpuwm[all-cu13]==3.1.4'
 gpuwm doctor
 ```
 
@@ -43,7 +43,7 @@ Before its first forecast of an area, `gpuwm go` downloads the land, terrain and
 and keeps them: 73 MB, 241 MB on disk, for the forecast below. `gpuwm fetch-geog` stages the whole world instead, which
 `gpuwm mesh` and a computer without a network connection need. It downloads about 2.2 GB and takes about 32 GB of disk
 once unpacked, including the land-use datasets `gpuwm mesh` builds MPAS statics from. `--datasets wrf` stages only what
-regional forecasts read (about 1.3 GB, about 17 GB unpacked), and `--list` shows each dataset and its size without
+regional forecasts read (about 1.3 GB, about 19 GB unpacked), and `--list` shows each dataset and its size without
 downloading.
 
 `gpuwm doctor` opens with `READY` or with the one command that is still missing.
@@ -70,38 +70,51 @@ The largest grid `gpuwm domain` writes for a card at 3 km, started from the HRRR
 
 | Card | Grid cells | Area | Card memory set aside for the suite's kernels |
 |---|---:|---:|---:|
-| 8 GB | 236 x 188 | 708 x 564 km | 2.23 GiB |
-| 10 GB | 316 x 252 | 948 x 756 km | 2.29 GiB |
-| 12 GB | 378 x 302 | 1134 x 906 km | 2.36 GiB |
-| 16 GB | 476 x 380 | 1428 x 1140 km | 2.48 GiB |
-| 24 GB | 592 x 472 | 1776 x 1416 km | 2.71 GiB |
-| 32 GB | 732 x 584 | 2196 x 1752 km | 2.95 GiB |
-| 48 GB | 954 x 762 | 2862 x 2286 km | 3.58 GiB |
-| 96 GB | 1038 x 830 | 3114 x 2490 km | 3.79 GiB |
+| 8 GB | 438 x 350 | 1314 x 1050 km | 1.25 GiB |
+| 10 GB | 512 x 408 | 1536 x 1224 km | 1.47 GiB |
+| 12 GB | 584 x 466 | 1752 x 1398 km | 1.62 GiB |
+| 16 GB | 694 x 556 | 2082 x 1668 km | 1.76 GiB |
+| 24 GB | 868 x 694 | 2604 x 2082 km | 2.35 GiB |
+| 32 GB | 1012 x 810 | 3036 x 2430 km | 2.89 GiB |
+| 48 GB | 1038 x 830 | 3114 x 2490 km | 2.70 GiB |
+| 96 GB | 1038 x 830 | 3114 x 2490 km | 3.08 GiB |
 
-At 96 GB the HRRR's own grid, not the card, stops the domain at this point: the wizard says so, and sizes the forecast at
-54 GiB of a 90 GiB budget. The memory set aside depends on the physics suite and grows with the card; `gpuwm domain`
+At 48 and 96 GB the HRRR's own grid, not the card, ends the domain at this point, and the wizard says so: the forecast
+needs 30 GiB there. Started from the GFS (`--source gfs`) the same cards take 1280 x 1024 and 1838 x 1470 cells. The memory set aside depends on the physics suite and grows with the card; `gpuwm domain`
 prints it ("Reserved from free VRAM") for the card and suite it sizes.
 
 Host RAM does not follow the card. It is set by the forcing, which is decoded in float64 on the source's own grid for
 every valid time in the files, so the same card needs about 1.4 GiB of RAM for a 40 x 50 degree ERA5 box and 44 GiB for
 the global field over the same 8 times. Budget 8 to 16 times the forcing GRIB's size on disk; `gpuwm run` prints what
-the decode holds. [Host memory](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/HARDWARE.md#host-memory-ram-which-nothing-above-prices) gives the sum.
+the decode holds. [Host memory](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/HARDWARE.md#host-memory-ram-which-nothing-above-prices) gives the sum.
 
 Coarser grids and nests cover more ground on the same card. A grid larger than the card runs in tiles from the computer's
 own memory, by itself and with the same result, more slowly.
-[Sizes in tiles](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/TILES.md#how-large-a-domain-can-be-in-tiles)
+[Sizes in tiles](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/TILES.md#how-large-a-domain-can-be-in-tiles)
 
 Forecast kernels come ready-made for cards of compute capability 7.5, 8.0, 8.6, 8.9, 9.0, 10.0 and 12.0, on Linux and
 Windows and under any NVRTC build of CUDA 12 or 13: the first forecast downloads the ones for the card in the computer. The
 files for 7.5 (Turing) and 8.0 (Ampere data-centre) cards are built from the same sources and have not been run on such a
 card. A kernel no file holds, for example under another physics selection, is compiled at first use and kept. On a 10 GB
 card of compute capability 8.6 a short first run took 43 s with ready-made kernels and 128 s when it compiled all of
-them. [Hardware and memory](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/HARDWARE.md)
+them. [Hardware and memory](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/HARDWARE.md)
 
 ## What is new
 
-In 3.1.2:
+In 3.1.4:
+
+- A 300 m storm nest of 700 x 630 x 49 points with NSSL microphysics runs whole on a 16 GB card, where 3.1.2 ran it in tiles, and
+  storm nests without a boundary-layer scheme take their fast parts by themselves.
+- On Linux `gpuwm domain` fits larger domains on the same card: 694 x 556 points at 3 km on 16 GB, 584 x 466 on 12 GB.
+- Forecasts larger than the card run in tiles with the usual sets of schemes and give the fields of the whole domain;
+  [Tiles](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/TILES.md) names the options that need the whole domain.
+- Every microphysics scheme takes up to 1,024 levels.
+- Nests that follow a storm carry their clock, turbulence and totals through every move, and a stopped chain goes on.
+- Maps are drawn in about half the time of 3.1.2.
+- Runs, nests and starts of 3.1.2 go on.
+  [Change list](https://github.com/recastsystems/arwen/blob/v3.1.4/CHANGELOG.md)
+
+New with 3.1.2, 28 December 2026:
 
 - `gpuwm downscale` makes larger children on the same card: a streamed child is built through host memory. It downloads the
   terrain, land use and soil under the child itself.
@@ -130,7 +143,7 @@ New with 3.1.0, 24 December 2026:
   that one member alone has is on the chance map.
 - Experimental, off by default: WRF's fifth-order WENO transport for moisture and scalars (`moist_adv_opt` and
   `scalar_adv_opt` 3 and 4) beside momentum, from Python, a TOML or a WRF namelist.
-  [How to turn it on](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/dynamics-options.md#fifth-order-weno-everywhere)
+  [How to turn it on](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/dynamics-options.md#fifth-order-weno-everywhere)
 - `gpuwm doctor` says in its first line whether a forecast will run here and what to type next.
 
 Starts prepared by 3.0.19 or older are prepared again: `gpuwm go CONFIG.toml --prepare-only`. A stopped forecast with
@@ -149,7 +162,7 @@ Forecasts to run again:
   with 2.9.12 to 3.0.18: those schemes heated the air on every step.
 - Starts from ECMWF on Noah or Noah-MP made with 3.0.19: their soil water was dried.
 
-[Changes in each release](https://github.com/recastsystems/arwen/blob/v3.1.2/CHANGELOG.md) · [Release notes and checksums](https://github.com/recastsystems/arwen/releases/tag/v3.1.2)
+[Changes in each release](https://github.com/recastsystems/arwen/blob/v3.1.4/CHANGELOG.md) · [Release notes and checksums](https://github.com/recastsystems/arwen/releases/tag/v3.1.4)
 
 ## More about installing
 
@@ -157,7 +170,7 @@ Pip installs four matching companions. `gpuwm-data` supplies physics tables, `gp
 prebuilt kernels, and `gpuwm-native` the native programs for decoding, preprocessing and rendering. A few programs and the
 two large Thompson tables are fetched from the release on first use. The smaller `gpu-cu13` and `gpu-cu12` extras install
 just the GPU runtime. The setup guide covers staging everything ahead of time, computers without a network, and source
-builds. [Setup guide](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/SETUP.md)
+builds. [Setup guide](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/SETUP.md)
 
 `gpuwm fetch-tables forecast.toml` stages the physics tables and WRF's monthly aerosol climatology that forecast reads, and
 nothing else: for the default suite finer than 4 km (HRRR's aerosol-aware Thompson, `mp_physics = 28`) that is HRRR's own
@@ -171,7 +184,7 @@ ordinary Python the split runs, but its card threads take turns: two cards ran a
 cards took 289 s per forecast hour against 130 s on 3.14t. For several cards, on Linux:
 
 ```bash
-uv venv --python 3.14t .venv-t && uv pip install --python .venv-t/bin/python 'gpuwm[gpu-cu13]==3.1.2'
+uv venv --python 3.14t .venv-t && uv pip install --python .venv-t/bin/python 'gpuwm[gpu-cu13]==3.1.4'
 .venv-t/bin/gpuwm doctor   # it runs itself with PYTHON_GIL=0
 ```
 
@@ -180,24 +193,24 @@ uv venv --python 3.14t .venv-t && uv pip install --python .venv-t/bin/python 'gp
 The MPAS forecast commands also need gpuwm-hex 0.7.5 or newer in the same environment, on Linux, with the extra that matches:
 `gpuwm-hex[gpu-cu13]` beside `all-cu13` or `gpu-cu13`, and `gpuwm-hex[gpu-cu12]` beside `all-cu12` or `gpu-cu12` (its plain
 `gpu` extra is CUDA 12, and in a CUDA 13 environment it would replace the toolkit and add a second CuPy).
-[ArWen with gpuwm-hex](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/WITH-GPUWM-HEX.md)
+[ArWen with gpuwm-hex](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/WITH-GPUWM-HEX.md)
 
-The [integration kit](https://github.com/recastsystems/arwen/releases/download/v3.1.2/ArWen-3.1.2-Integration-Kit.zip) has
-the developer guide, command and plan examples, catalogs and client design notes.
+The integration kit of 3.1.0, with the developer guide, command and plan examples, catalogs and client design notes, is on the
+[release pages](https://github.com/recastsystems/arwen/releases).
 
 ### Without an NVIDIA GPU
 
-On a CPU, `python -m pip install gpuwm==3.1.2` installs the base package.
+On a CPU, `python -m pip install gpuwm==3.1.4` installs the base package.
 It can fetch data, prepare inputs with `gpuwm prep --preprocess-backend cpu`,
 run `gpuwm doctor`, render existing output and extract soundings. Forecast
 stepping requires a GPU, including through `gpuwm.core.dycore.step`. NumPy states support preparation and export.
 For a CUDA installation, `gpuwm check` sizes the forecast and `gpuwm doctor` identifies the runtime and matching extra.
-[CPU preparation walkthrough](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/WITHOUT-A-GPU.md)
+[CPU preparation walkthrough](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/WITHOUT-A-GPU.md)
 
 On supported AMD hardware, the experimental backend is opt-in with
 `--backend amd` or `GPUWM_BACKEND=amd`. The backend guide lists the ROCm
 installation steps, single-card measurements and numerical limits.
-[AMD backend](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/amd-backend.md)
+[AMD backend](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/amd-backend.md)
 
 ## Forecast timings
 
@@ -210,7 +223,7 @@ Regional, seconds of wall time per forecast hour at 3 km with full physics and h
 | 3600 x 3600 km, 1200 x 1200 x 50 | 228 | 132 | 77 | 54 |
 | CONUS, 1799 x 1059 x 50, 20 s step | | 164 | 86 | 60 |
 
-With nothing set, a 300 x 300 x 49 forecast at 3 km from HRRR on a 16 GB GPU took 20.5 s of model steps per forecast hour with the 3.1 line as it stood on 21 December 2026; 3.0.18 took 30.5 s. [Commands and statistic of each row](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/benchmarks.md) · [More timings](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/HARDWARE.md#throughput-reference-points)
+With nothing set, a 300 x 300 x 49 forecast at 3 km from HRRR on a 16 GB GPU took 20.5 s of model steps per forecast hour with the 3.1 line as it stood on 21 December 2026; 3.0.18 took 30.5 s. [Commands and statistic of each row](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/benchmarks.md) · [More timings](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/HARDWARE.md#throughput-reference-points)
 
 ### MPAS global
 
@@ -218,25 +231,25 @@ With the `gfs_v17` suite at 60 km, the 24-hour binary64 forecast from 21 May 202
 
 ## Guides
 
-- Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/SMOKE-AND-AIR-QUALITY.md)
-- WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/MULTIGPU.md)
-- Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/ad-torch.md)
-- Speed benchmarks: case, commands and statistic of each row. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/benchmarks.md)
-- Storm surge and coastal flooding from a finished forecast. [Storm surge](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/SURGE.md)
-- Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/CLI-USER-MANUAL.md) · [Fire danger](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/FIRE-DANGER.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/grib2-export.md)
+- Forcing, nests and physics. [Configuration](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/CONFIGURATION.md) · [Sources](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/SOURCES.md) · [Physics](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/PHYSICS.md) · [Smoke and air quality](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/SMOKE-AND-AIR-QUALITY.md)
+- WRF inputs, forecast restarts and multi-GPU runs. [Pipeline stages](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/PIPELINE-STAGES.md) · [WRF inputs](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/WRF-INPUTS.md) · [Multi-GPU guide](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/MULTIGPU.md)
+- Sensitivity to the starting state. [Adjoints and their checks](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/adjoint.md) · [PyTorch interface](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/ad-torch.md)
+- Speed benchmarks: case, commands and statistic of each row. [Benchmark recipe](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/benchmarks.md)
+- Storm surge and coastal flooding from a finished forecast. [Storm surge](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/SURGE.md)
+- Commands, output fields and products. [CLI manual](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/CLI-USER-MANUAL.md) · [Fire danger](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/FIRE-DANGER.md) · [Output variables](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/OUTPUT-VARIABLES.md) · [GRIB2 export](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/grib2-export.md)
 
 Sub-kilometer storm diagnostics are not resolved tornado dynamics;
-the [scale note](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/RESOLVED-SCALE.md) explains their interpretation.
+the [scale note](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/RESOLVED-SCALE.md) explains their interpretation.
 
-The provenance index identifies the upstream sources and verification records for individual physics ports. [Source provenance](https://github.com/recastsystems/arwen/blob/v3.1.2/PROVENANCE.md)
+The provenance index identifies the upstream sources and verification records for individual physics ports. [Source provenance](https://github.com/recastsystems/arwen/blob/v3.1.4/PROVENANCE.md)
 
 ## Report a problem
 
 A problem report includes the gpuwm version, platform, command and error text.
 `gpuwm report RUN --output diagnostics.zip` collects diagnostics for a run.
 The reporting guide lists the contents to review for private information before
-sharing the archive. [Reporting guide](https://github.com/recastsystems/arwen/blob/v3.1.2/docs/public/REPORTING-A-PROBLEM.md) · [GitHub issues](https://github.com/recastsystems/arwen/issues)
+sharing the archive. [Reporting guide](https://github.com/recastsystems/arwen/blob/v3.1.4/docs/public/REPORTING-A-PROBLEM.md) · [GitHub issues](https://github.com/recastsystems/arwen/issues)
 
 ArWen is research software. Use official meteorological services for safety
 warnings. The engine uses the Apache 2.0 license. Third-party components
-retain their terms. [License](https://github.com/recastsystems/arwen/blob/v3.1.2/LICENSE) · [Notices](https://github.com/recastsystems/arwen/blob/v3.1.2/NOTICE)
+retain their terms. [License](https://github.com/recastsystems/arwen/blob/v3.1.4/LICENSE) · [Notices](https://github.com/recastsystems/arwen/blob/v3.1.4/NOTICE)

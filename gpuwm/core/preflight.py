@@ -95,6 +95,7 @@ from collections.abc import Iterable, Mapping
 import functools
 import json
 import math
+import os
 import sys
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
     # streaming module is imported where the envelope is computed.
     from gpuwm.core.streaming import StreamedEnvelope
 
+from gpuwm.config_authority import config_tables, read_config_tables
 from gpuwm.config import p3_variant
 from gpuwm.config import (KF_FAMILY_CU_SCHEMES, ACM2_PBL_SCHEME, BOULAC_PBL_SCHEME, consumes_advective_forcing, P3_MP_PHYSICS,
                           is_p3, p3_predicts_nc,
@@ -118,6 +120,7 @@ from gpuwm.config import (KF_FAMILY_CU_SCHEMES, ACM2_PBL_SCHEME, BOULAC_PBL_SCHE
                           mynn_mixscalars_active,
                           radiation_enabled, radiation_scheme_ids,
                           soil_layer_count)
+from gpuwm.core.child_price_terms import asked_once, one_question
 from gpuwm.core.ntu import NTU_SCALAR_ATTRS
 from gpuwm.core import kernel_frame_recordings as _kernel_frame_recordings
 from gpuwm.core.mp_column_schemes import (MP_COLUMN_SCHEMES,
@@ -125,15 +128,16 @@ from gpuwm.core.mp_column_schemes import (MP_COLUMN_SCHEMES,
                                          TABLE_SCHEMES)
 from gpuwm.core.noahmp_kernel_sources import NOAHMP_PRICING_MODULES
 from gpuwm.experiment import DomainConfig, ExperimentConfig
+from gpuwm.fast_sbm_radar_contract import active as fast_sbm_radar_active
 from gpuwm.wrf_exact import ENABLED as WRF_EXACT
 # The preparation price's inventories, in the leaf the RW-WPS wheel
 # stages; re-exported here under their historical names.
 from gpuwm.core.device_inventory import (  # noqa: F401
     CONTEXT_RUNTIME_GROWTH_BYTES, MEASURED_LOCAL_MEMORY_PROFILE,
-    LARGE_CARD_LOCAL_MEMORY_PROFILE, LARGE_CARD_MIN_GIB, ABSENT_CARD_PROFILES,
+    LARGE_CARD_LOCAL_MEMORY_PROFILE, ABSENT_CARD_PROFILES, largest_card_profile,
     MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD,
     DeviceLocalMemoryProfile, _lbc_field_dims, lbc_interval_values,
-    state_array_shapes)
+    profile_from_device_probe, state_array_shapes)
 
 # ---------------------------------------------------------------------------
 # Calibration fixture (n0-preflight-baseline.log,
@@ -873,7 +877,12 @@ def host_available_bytes() -> int | None:
     (:func:`tilestream.autoplan._cgroup_memory_headroom`), the same reading
     the renderer's ``rusty_weather::host_memory`` makes. Unknown stays
     unknown; zero means no available RAM rather than a skipped comparison.
+    Read once for one question (:func:`gpuwm.core.child_price_terms.one_question`).
     """
+    return asked_once("free memory", _host_available_bytes)
+
+
+def _host_available_bytes() -> int | None:
     from tilestream.autoplan import _cgroup_memory_headroom, _host_memavailable
 
     available = _host_memavailable()
@@ -940,6 +949,8 @@ def check_advisories(exp, config_path=None, *, machine=None,
                                          envelope=streamed,
                                          tree_road=tree_road,
                                          source=source))
+    # The run's own warning of tiles so small that a step does the domain's work many times, on a line of its own.
+    advisories.append(getattr(streamed, "slow", "") or getattr(tree_road, "slow", ""))
     # THE PACE, immediately after the sentence that says which road this
     # config takes -- the two belong together, because "this domain
     # streams" is only actionable next to what streaming costs and what
@@ -1860,6 +1871,18 @@ def mynn_width_adjustable(exp) -> bool:
     return bool(runs) and len(mynn_rank_chunk_candidates(int(runs[0].nz))) > 1
 
 
+def run_narrows_mynn(exp) -> bool:
+    """Does the run of ``exp`` take narrower MYNN pieces where its own width does not fit the card?
+
+    A run held whole on one card does, of one domain or of several
+    (:func:`gpuwm.core.streaming.admit_resident_road`).  Every door that offers or judges a size asks here:
+    ``gpuwm domain --card 48gb --ladder 12-3-1-0.5`` counted on the pieces, and its own ``gpuwm check`` refused the
+    file.
+    """
+    return (not getattr(getattr(exp, "devices", None), "enabled", False)
+            and mynn_width_adjustable(exp))
+
+
 @contextmanager
 def required_mynn_pricing(exp, width: int | None = None, *,
                           only_given: bool = False):
@@ -2159,6 +2182,9 @@ def non_pool_basis(profile: "DeviceLocalMemoryProfile",
         if GODDARD_LEVEL_FRAME.module in modules:
             frame = kernel_local_frame_bytes(exp, profile=profile)["goddard"]
             sentence = (
+                f"{sentence}; Goddard local frame {frame} B per thread, the "
+                "binary32 form of a fast run (widest of NVRTC 13.4.92 and "
+                "12.9.86 on sm_120 and sm_89)") if _goddard_in_binary32() else (
                 f"{sentence}; Goddard local frame {frame} B per thread "
                 "priced from a provisional depth envelope covering the "
                 "recovered NVRTC 12.8.93 readings and the current standalone "
@@ -2259,55 +2285,24 @@ def _non_pool_profile_basis(profile: "DeviceLocalMemoryProfile") -> str:
         f"thread, plus the local-memory backing store of its kernel set")
 
 
-#: RETIRED 2026-08-03 -- the per-class SM discount for cards not in this
-#: machine.  Each row claimed the LARGEST SM count sold at that capacity
-#: ("(frame - default stack) x SMs x threads per SM" is a property of the
-#: DEVICE), so a 12 GiB tier was priced at 70 SMs instead of the 170-SM
-#: reference.  Two things killed it, both from the first user-zero
-#: cross-architecture stress run (RTX 4090, sm_89):
-#:
-#: * IT WAS NOT A BOUND.  The rows were a market survey, not a
-#:   measurement: a 12 GiB RTX 3080 Ti ships 80 SMs against the row's
-#:   70, so the "upper bound" under-priced real cards in the class.
-#: * IT MADE THE ABSENT-CARD PATH MORE OPTIMISTIC THAN THE PRESENT-CARD
-#:   PATH.  Sizing for a card not in the machine used a 1.45 GiB
-#:   non-pool intercept where the same code on the real 4090 measured
-#:   2.30 GiB; a config certified "fits with 0.27 GiB to spare" landed
-#:   0.015 GiB from the budget -- a margin 18x smaller than advertised,
-#:   on exactly the sizing-for-a-card-you-intend-to-buy path, where the
-#:   number cannot be checked until the money is spent.
-#:
-#: Kept because three sizing receipts are written in its terms.  No
-#: caller consults it: :func:`card_local_memory_profile` prices every
-#: absent card against the measured reference profile.
-CARD_CLASS_MULTIPROCESSORS = ((12.0, 70), (16.0, 84), (24.0, 128),
-                              (32.0, 170))
-
-
 def card_local_memory_profile(
         vram_gib: float | None) -> DeviceLocalMemoryProfile:
     """The device profile for a card that is NOT in this machine.
 
-    The measured reference profile -- the max of known-device intercepts
-    at 32 GiB and below -- whatever capacity up to that is declared, and
-    for a declared card larger than 32 GiB the RTX PRO 6000's census
-    (:data:`LARGE_CARD_LOCAL_MEMORY_PROFILE`), the largest census of the
-    cards this project runs above 32 GiB.  An absent card's SM count is
-    unknown, and the retired per-class discount above priced a certified
-    margin 18x too generous on the one machine that could check it;
-    hardware that cannot be measured gets the conservative intercept,
-    never a discount.  A live device always overrides this (see
-    :func:`live_device_local_memory_profile`): the absent-card path can
-    over-price relative to the card eventually bought, but it can never
-    be MORE optimistic than a present card's own census.  A declared
-    96 GB card priced on the 170-SM reference was: the HRRR suite at
-    316 x 306 x 49 priced 20.61 GiB and held 21.31 GiB on the RTX PRO 6000
-    (26 Nov 2026).
-    """
+    The context, the kernels' stack and the pieces of a radiation call grow
+    with a card's processors, and a memory size does not say how many it has.
+    So the most that any card of that size has are taken
+    (:func:`gpuwm.core.device_inventory.most_processors`): the run prices
+    again on the card it starts on, and finds as many or fewer. With no size
+    given, the 170 of the RTX 5090.
 
-    if vram_gib is not None and float(vram_gib) > LARGE_CARD_MIN_GIB:
-        return LARGE_CARD_LOCAL_MEMORY_PROFILE
-    return MEASURED_LOCAL_MEMORY_PROFILE
+    The table this replaces (retired 2026-08-03) named a usual card of each
+    size and not the largest, so a 12 GiB RTX 3080 Ti with 80 processors was
+    priced at 70. Then every size up to 32 GiB took the RTX 5090's 170, and
+    an 8 GiB card, which has 48 at the most, was offered 354 x 284 cells of
+    3 km where it holds 438 x 350, and none at 80 levels.
+    """
+    return largest_card_profile(vram_gib)
 
 
 def local_memory_profile_from_device(cp, *, device_id: int = 0) -> DeviceLocalMemoryProfile:
@@ -2460,9 +2455,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     "morrison_aero": 3104,
     "morrison_aero_refl": 18432,
 
-    # Production loaders, sm_120 / NVRTC 12.9.86, fast/strict maxima,
-    # 2026-11-01 (tools.cam5_wrf471_oracle.measure_frames).
-    "cammgmp": 2832, "camzm": 64, "uwshcu": 2416,
+    # Read from the compiled code for sm_86 and sm_89 (NVRTC 12.9.86 and
+    # 13.4.92, fast and strict); on sm_120 the three need 2832, 72 and 2440.
+    "cammgmp": 4736, "camzm": 1560, "uwshcu": 4328,
     "grims": 0, "shcu_nscv": 0, "deng": 208,
 
     "fddaobs": 0,  # Production unit, sm_120 / NVRTC 12.9.86, all nine entries.
@@ -2481,17 +2476,18 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # stone model's column arrays were per-thread locals; 112 B since they live
     # in the launcher's workspace (gpuwm.core.hail.HAILCAST_WORKSPACE_ARRAYS).
     "hail": 112,
-    # 27,408 B on test host B (RTX 5090, sm_120, NVRTC 13.4.92, 2026-10-17);
-    # the G2 reading under NVRTC 12.9.86 was 26,736 B (kernel_frame_recordings).
-    # Ceiling: 28,576 B, test host A (RTX 4090, sm_89, NVRTC 13.4.92, fast
-    # numerics, 2026-10-22).
-    "fast_sbm": 28576,
+    # The three entries a forecast launches, 2026-12-29: 20,016 B fast and 20,304 B
+    # strict on sm_120 / NVRTC 13.4.92 (kernel_frame_recordings, FAST_SBM_FORECAST_ENTRIES).
+    # 28,576 B until then: the 64-bit whole-tile entry of the oracle tools.
+    "fast_sbm": 20304,
+    "fast_sbm_radar": 40,
     "thompson_column": 50016,
     "rcon": 65136,
-    "udm": 38896,
+    "udm": 40864,  # sm_86 and sm_89; 38896 on sm_120
     # 512 B: widest driver-read G3 ensemble variant on sm_120 / NVRTC 13.2.86;
-    # 2,272 B on sm_89 / NVRTC 13.4.92 (2026-10-22), the ceiling.
-    "g3": 2272,
+    # sm_86 and sm_89 in strict numerics: 2,304 B / NVRTC 13.4.92, and 2,336 B
+    # with gf_closed_column / NVRTC 12.9.86, the ceiling.
+    "g3": 2336,
     # New port units: measured production-composed driver frames, V12 12.8.93.
     'fer_hires': 0,
 
@@ -2513,8 +2509,8 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     "rrtmg_aer1": 0,
     # Both TEMF column exports read 0 local bytes on sm_120/NVRTC 12.9.86.
     "temf": 0,
-    # RTX 5090 / NVRTC 13.4.92, strict production loader, 2026-11-01.
-    "sbu_ylin": 2688,
+    # Read from the compiled code for sm_86 and sm_89; sm_120 needs 2688.
+    "sbu_ylin": 2816,
     "sbu_ylin_edge": 0,
 
     # SST skin, driver-read in both modes on sm_120 / NVRTC 12.8.93.
@@ -2534,7 +2530,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     'cumulus_aerosol': 176,
     'cumulus_feedback': 0,
     'mskf_aerosol_replay': 984,
-    "ssib": 1648, "ssib_records": 0, "soil_points": 0, "record_select": 0,
+    # ssib as a run launches it, from its resident fields, in full strict:
+    # 2,288 B on sm_86 and sm_89, 2,080 B on sm_120 / NVRTC 12.9.86.
+    "ssib": 2288, "ssib_records": 0, "soil_points": 0, "record_select": 0,
     # Three units the 2.8.6 staging line shipped without a row, read
     # 2026-10-05 with tools/vram_reserve_probe.py frames on RTX 5090 /
     # NVRTC 13.4.92 through the production loader: 0 B each.  The fork's
@@ -2574,7 +2572,8 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # 40,800-column step fell from 3,288 MiB to 58 MiB.  The same source
     # reads 4,496 B on an RTX 4090 (sm_89, NVRTC 13.4.92, 2026-10-22), the
     # ceiling: priced at 1,240 B a 4090 lake run was under-charged 0.6 GiB.
-    "lake": 4496,
+    # NVRTC 12.9.86 makes it 4,528 B for sm_86 and sm_89.
+    "lake": 4528,
     # Test-only math grading unit, read on sm_89 and sm_120, NVRTC 13.4.59.
     "portable_libm64_grade": 48,
     # Added with this box's recording at 0 B. 'ntiedtke' is what
@@ -2706,7 +2705,8 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # still reserves nothing on any card.
     # The workspace itself is priced by :func:`kf_column_workspace_bytes`.
     "kf": 512,
-    "kfcup": 0,
+    # 1,448 B in the compiled code for sm_86 and sm_89, 56 B for sm_120.
+    "kfcup": 1448,
 
     # Old KF: global column workspace, measured local frame 240 B on
     # RTX PRO 6000 Blackwell (sm_120, NVRTC 12.9.86). Diagnostic probe 0 B.
@@ -2737,9 +2737,8 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # so a shallow configuration is priced 1,536 B per thread over what it
     # reserves.  It is NOT a LEVEL_SPECIALIZED_KERNEL_FRAMES case -- both
     # tiers are compiled into the shipped unit at fixed bounds rather than
-    # recompiled at the configuration's nz -- and it needs no tiered entry
-    # above the row, because milbrandt2's VERTICAL_LEVEL_BOUNDS = (3, 256)
-    # refuses anything deeper than the 256 tier this 2,048 B measures.
+    # recompiled at the configuration's nz.  A column above 256 levels
+    # compiles longer arrays and is priced by DEEP_COLUMN_UNITS.
     "milbrandt2": 2048,
     # The pure Z block lifted out of milbrandt2.cu so the radar
     # observation operator can launch it without the scheme's state
@@ -3015,6 +3014,9 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # 0 B on sm_120 and 48 B on sm_89 (real_thermo), NVRTC 13.4.92.
     "real_init": 0,
     "real_init_math": 48,
+    # The base state of a nest born or moved: the same libm twins, one column
+    # a thread, no array on the frame.
+    "nest_base": 48,
     "vert_interp": 768,
     # The original cu6 kernel (cu_physics = 6): 24 B on sm_120, NVRTC
     # 12.9.86 (RTX 5090, 2026-10-09). Under the default stack, so it
@@ -3123,7 +3125,7 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     'cam3_paths': 0,
     'cam3_prepare': 0,
     'gfdleta_co2_init': 26912,
-    'gfdleta_column': 14320,
+    'gfdleta_column': 18288,  # 12.9.86 and 13.4.92, fast and strict: on a card for sm_120, from the images for sm_75 to sm_100.
     'gfdleta_init': 0,
     'gfdleta_lw_helpers': 0,
     'gfdleta_math_probe': 0,
@@ -3154,7 +3156,7 @@ KERNEL_MAX_LOCAL_SIZE_BYTES: dict[str, int] = {
     # 2026-12-12, fast and strict identical: modules that left
     # UNMEASURED_KERNEL_MODULES (kernel_frame_recordings.E3_STANDALONE_FRAMES).
     "dycore_slow_fast": 0, "eos_fast": 0, "gfs_mp_post": 0, "gfs_photochem": 0,
-    "gfs_rrtmgp": 13760, "gfs_rrtmgp_fast": 2560, "gfs_sice_ocean": 0,
+    "gfs_rrtmgp": 13760, "gfs_rrtmgp_fast": 2592, "gfs_sice_ocean": 0,
     "gfs_surface": 0, "samf_post": 144, "samf_shal": 0, "smag2d_wfaces": 0,
     "ugwpv1_gsldrag": 160,
 }
@@ -3404,6 +3406,11 @@ class TieredKernelFrame:
         return raw if remainder == 0 else raw + self.alignment_bytes - remainder
 
 
+#: Units with a kernel no run launches, and the widest frame of those one does launch. The stack is reserved for what is
+#: launched. ``gd_initialize_co2`` of GFDL's start-up unit keeps an 82 x 82 table in its frame (26,912 B); the run starts
+#: ``gd_initialize_co2_profiles`` instead: 1,920 B (NVRTC 12.9.86), 1,584 B (13.4.92) on sm_120, 1,600 B on sm_89.
+LAUNCHED_KERNEL_FRAMES = {"gfdleta_co2_init": 1920}
+
 #: ``acoustic.cu``'s ``WPHI_MAX_LEV`` sizes one FP32 column per thread.
 ACOUSTIC_TIER_FRAME = TieredKernelFrame("acoustic", "WPHI_MAX_LEV", 129, 4)
 
@@ -3419,10 +3426,20 @@ ACOUSTIC_TIER_FRAME = TieredKernelFrame("acoustic", "WPHI_MAX_LEV", 129, 4)
 # compile platforms still require their own depth verification.
 GODDARD_LEVEL_FRAME = TieredKernelFrame("goddard", "GDD_MAX_LEVELS", 32, 1544)
 GODDARD_RECOVERED_REFERENCE_BYTES = 50112
+#: The binary32 form every plain fast forecast compiles (:mod:`gpuwm.fp32` takes ``goddard_bands_columns``): this many
+#: bytes and this many a level. Not under any of 40 readings, RTX 5080, 2026-12-30: NVRTC 13.4.92 and 12.9.86, sm_120 and
+#: sm_89, ten depths from 32 to 256 levels. At 49 levels 33,932 B where the binary64 envelope says 76,360 B.
+GODDARD_BINARY32_FRAME = (416, 684)
+
+
+def _goddard_in_binary32() -> bool:
+    from gpuwm import fp32
+    return fp32.takes("goddard_bands_columns")
 
 #: ``ieva.cu``'s ``IEVA_KMAX`` sizes two FP64 columns per thread, 16 B per
-#: level: 1,040 / 2,064 / 4,112 B at the 65 / 129 / 257 tiers
-#: (:data:`gpuwm.core.ieva_constants.IEVA_LEVEL_TIERS`), read exactly so.
+#: level: 1,040 / 2,064 / 4,112 / 8,208 / 12,304 / 16,400 B at the 65 / 129 /
+#: 257 / 513 / 769 / 1,025 tiers (:data:`gpuwm.core.ieva_constants.IEVA_LEVEL_TIERS`),
+#: each as the compiled code reads.
 IEVA_TIER_FRAME = TieredKernelFrame("ieva", "IEVA_KMAX", 65, 16)
 
 #: ``wdm6.cu``'s ``WDM6_KMAX`` sizes the whole per-thread column stack, and
@@ -3444,8 +3461,10 @@ IEVA_TIER_FRAME = TieredKernelFrame("ieva", "IEVA_KMAX", 65, 16)
 #: which is the safe direction.)
 WDM6_TIER_FRAME = TieredKernelFrame("wdm6", "WDM6_KMAX", 64, 144)
 
-LIN_TIER_FRAME = TieredKernelFrame("lin", "LIN_KMAX", 128, 60)
-# The linear frame is evaluated at the launcher's 128/256/512 tiers.
+# Seventy-three float arrays: 37808, 75184 and 149936 bytes at 128, 256 and 512 levels (sm_120, NVRTC 13.4.92).
+LIN_TIER_FRAME = TieredKernelFrame("lin", "LIN_KMAX", 128, 292)
+# The linear frame is evaluated at the launcher's tiers (gpuwm.core.lin.LEVEL_TIERS; that module needs CuPy).
+LIN_LEVEL_TIERS = (128, 256, 512, 768, 1024)
 LIN_REFL_TIER_FRAME = TieredKernelFrame(
     "lin_refl", "REFL_KMAX", 128, 55, reference_tier=256)
 # KMAX64: 9248 B; KMAX80: 11552 B, measured through the CUDA driver.
@@ -3480,9 +3499,12 @@ WSM6_TIER_FRAME = TieredKernelFrame("wsm6", "WSM6_KMAX", 64, 112)
 
 # Additional column families declare their measured compile tiers here.
 # WSM3 reads 5664 B at 64 and 7072 B at 80 in both arithmetic arms.
+from gpuwm.core.sase_limits import level_tier as _sase_level_tier
 from gpuwm.core.wsm3_constants import wsm3_level_tier as _wsm3_level_tier
 CONDITIONAL_COLUMN_TIERED_FRAMES = {
     "wsm3": (TieredKernelFrame("wsm3", "WSM3_KMAX", 64, 88), _wsm3_level_tier),
+    # sase_plume_vent_flux holds six FP64 columns and one of bytes, 49 B a level: 6,272 B at the shipped 128.
+    "sase": (TieredKernelFrame("sase", "SASE_KMAX", 128, 49), _sase_level_tier),
 }
 
 
@@ -3518,6 +3540,10 @@ UNMEASURED_KERNEL_MODULES = frozenset({
     # LAP unit is appended to snow_papers.cu (snow_papers._lap_module); read
     # through it at 1,360 B, snow_lap_albedo.
     "mynnsfc_b66187f", "snow_lap",
+    # Packs history frames on the card (io/history_deflate.py) with its own
+    # compile option, between steps and never beside a physics call.  Read
+    # through that loader (sm_120, NVRTC 13.4.92): 0 B in all four functions.
+    "history_deflate",
     # smag2d_wfaces (3.0.8 opt-in) is composed after smag2d by kernels.module_source,
     # so the generic loader compiles the launched image; it left this set on
     # 2026-12-12 with its 0 B row.
@@ -4089,8 +4115,9 @@ _MICROPHYSICS_KERNEL_MODULES.update({
 _MICROPHYSICS_KERNEL_MODULES[15] = _MICROPHYSICS_KERNEL_MODULES[5]
 
 # Named schemes compile their column kernel through their own runtime
-# module (gpuwm/core/tempo_runtime.py, state in global work arrays, no large
-# local frame) and take the native validation path.
+# module (gpuwm/core/tempo_runtime.py, state in global work arrays; the
+# frame that is left is priced by tempo_frame_bytes) and take the native
+# validation path.
 from gpuwm.microphysics_schemes import NAMED_SCHEMES as _NAMED_MP_SCHEMES_K
 from gpuwm.microphysics_schemes import SCHEMES_BY_ID as _NAMED_MP_ROWS_BY_ID
 _MICROPHYSICS_KERNEL_MODULES.update({
@@ -4575,7 +4602,7 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.discard("ysu")
         modules.add(ysu_kernel_selection(dc.run.ysu_version, strict=ENABLED)[0])
     if (int(dc.run.bl_pbl_physics) == 11
-            and getattr(dc.run, "shinhong_version", "wrf_461") == "wrf_480"):
+            and getattr(dc.run, "shinhong_version", "wrf_461") != "wrf_461"):
         # The 4.8.0 unit carries its own output census.
         modules.difference_update(("shinhong", "shinhong_validation"))
         modules.add("shinhong_480")
@@ -4614,7 +4641,7 @@ def domain_kernel_modules(dc: DomainConfig, *,
             or int(getattr(dc.run, "gwd_opt", 0) or 0)):
         modules.add("terrain_drag_composed")
     if (int(getattr(dc.run, "gwd_opt", 0) or 0) == 1
-            and getattr(dc.run, "gwdo_version", "wrf_480") == "wrf_480"):
+            and getattr(dc.run, "gwdo_version", "wrf_480") != "wrf_471"):
         modules.add("terrain_drag_gwdo480_composed")
     if dc.run.cu_physics == 1 and dc.run.kfeta_trigger != 1:
         modules.add(f"kf_trigger{dc.run.kfeta_trigger}")
@@ -4653,6 +4680,9 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.add("wrf_stock_aer3" if dc.run.rrtmg_aer3_source == "wrf_461" else "rrtmg_aer3")
     if int(getattr(dc.run,"aer_opt",0) or 0) == 2:
         modules.add("aer_opt2")
+    if int(getattr(dc.run, "aer_opt", 0) or 0) and dc.run.ra_rrtmg_variant == "rte-rrtmgp":
+        # Mixes the aerosol in where the fast shortwave kernel does not run.
+        modules.add("chem_radiation")
     from gpuwm.core.hail import enabled as hail_enabled
     if hail_enabled(dc.run):
         modules.add("hail")
@@ -4665,6 +4695,8 @@ def domain_kernel_modules(dc: DomainConfig, *,
         modules.add("output_diagnostics")
     if dc.run.do_avgflx_em:
         modules.add("avgflx")
+    if fast_sbm_radar_active(dc.run):
+        modules.add("fast_sbm_radar")
     if int(getattr(dc.run, "output_diagnostics", 0)):
         modules.add("clwrf" if dc.run.auxhist3_interval else "climate_diagnostics")
     if dc.run.mean_diag or dc.run.diurnal_diag or dc.run.solar_diagnostics:
@@ -4853,7 +4885,7 @@ def kernel_local_frame_bytes(
                   noahmp_frames[module] if module in noahmp_frames else
                   CHAINED_TRANSLATION_UNIT_FRAMES[module].frame_bytes(profile)
                   if module in CHAINED_TRANSLATION_UNIT_FRAMES
-                  else KERNEL_MAX_LOCAL_SIZE_BYTES[module])
+                  else LAUNCHED_KERNEL_FRAMES.get(module, KERNEL_MAX_LOCAL_SIZE_BYTES[module]))
               for module in modules
               if module not in LEVEL_SPECIALIZED_KERNEL_FRAMES}
     from gpuwm.core.noahmp_selected_frames import selected_experiment, selected_frames
@@ -4903,6 +4935,8 @@ def kernel_local_frame_bytes(
     # that compiles the tier) and imports no CuPy at module scope, so this
     # still prices a configuration on a host with no device.
     from gpuwm.core.acoustic import wphi_level_tier
+    # A column deeper than its unit's own arrays keeps none in the frame (the last pass below).
+    from gpuwm.core import column_lanes as _column_lanes
 
     # The legacy longwave march compiles to a layer tier: four FP32 columns
     # a thread, 16 B a layer past the 128 layers its row was read at.
@@ -4927,13 +4961,22 @@ def kernel_local_frame_bytes(
             recovered = (GODDARD_RECOVERED_REFERENCE_BYTES
                          + GODDARD_LEVEL_FRAME.bytes_per_level
                          * (tier - GODDARD_LEVEL_FRAME.shipped_tier))
-            frames[GODDARD_LEVEL_FRAME.module] = max(
-                frames[GODDARD_LEVEL_FRAME.module], recovered,
-                GODDARD_LEVEL_FRAME.frame_bytes(tier))
+            if _goddard_in_binary32():
+                deepest = max(int(d.run.nz) for d in exp.domains
+                              if GODDARD_LEVEL_FRAME.module in domain_kernel_modules(d, prices_refl=prices_refl))
+                fixed, each = GODDARD_BINARY32_FRAME
+                frames[GODDARD_LEVEL_FRAME.module] = -(-(fixed + each * deepest) // 16) * 16
+            else:
+                frames[GODDARD_LEVEL_FRAME.module] = max(
+                    frames[GODDARD_LEVEL_FRAME.module], recovered,
+                    GODDARD_LEVEL_FRAME.frame_bytes(tier))
         for module, (frame_row, select_tier) in CONDITIONAL_COLUMN_TIERED_FRAMES.items():
             if module not in selected:
                 continue
-            frame = frame_row.frame_bytes(select_tier(int(dc.run.nz)))
+            tier = select_tier(int(dc.run.nz))
+            if module in _column_lanes.UNITS:
+                tier = min(tier, _column_lanes.shipped(module))
+            frame = frame_row.frame_bytes(tier)
             if frame > frames.get(module, -1):
                 frames[module] = frame
     # ``wdm6`` and ``wsm6`` are the CONDITIONAL tiered modules, so
@@ -4954,14 +4997,17 @@ def kernel_local_frame_bytes(
         for spec, level_tier in wdm_tiers:
             if spec.module not in modules:
                 continue
-            frame = spec.frame_bytes(level_tier(int(dc.run.nz)))
+            frame = spec.frame_bytes(min(level_tier(int(dc.run.nz)), _column_lanes.shipped(spec.module)))
             if frame > frames.get(spec.module, -1):
                 frames[spec.module] = frame
     for dc in exp.domains:
         modules = domain_kernel_modules(dc, prices_refl=prices_refl)
         for declaration in (LIN_TIER_FRAME, LIN_REFL_TIER_FRAME):
             if declaration.module in modules:
-                tier = next(t for t in (128, 256, 512) if t >= dc.run.nz)
+                nz = int(dc.run.nz)
+                if declaration.module in _column_lanes.UNITS:       # deeper runs from the workspace
+                    nz = min(nz, _column_lanes.shipped(declaration.module))
+                tier = next(t for t in LIN_LEVEL_TIERS if t >= nz)
                 frames[declaration.module] = max(
                     frames.get(declaration.module, 0), declaration.frame_bytes(tier))
     # ``wsm6`` prices the same way, and the same two halves matter: a
@@ -4994,9 +5040,11 @@ def kernel_local_frame_bytes(
     # Driver-read strict frames on sm_120 / NVRTC 13.4.92, 2026-11-01.
     for dc in exp.domains:
         if int(dc.run.mp_physics) == 13:
-            tier = next(t for t in (64, 128, 256) if int(dc.run.nz) <= t)
-            frames["sbu_ylin"] = max(frames.get("sbu_ylin", 0),
-                                     {64: 2688, 128: 5248, 256: 10368}[tier])
+            from gpuwm.core.thompson_deep import capacity as deep_capacity
+            tier = next((t for t in (64, 128, 256) if int(dc.run.nz) <= t), None) or deep_capacity(int(dc.run.nz))
+            # 2816, 5376 and 10496 bytes at 64, 128 and 256 on sm_86 and
+            # sm_89, 128 fewer on sm_120.
+            frames["sbu_ylin"] = max(frames.get("sbu_ylin", 0), 256 + 40 * tier)
     # ``ieva`` prices per domain that turns zadvect_implicit on, at that
     # domain's own tier, exactly as wdm6/wsm6 do.
     from gpuwm.core.ieva_constants import level_tier as ieva_level_tier
@@ -5027,30 +5075,23 @@ def kernel_local_frame_bytes(
         frame = shallow_frame if shallow else deep_frame
         if frame > frames.get(module, -1):
             frames[module] = frame
-    # Full-column statement generations compile to one of these three
-    # capacities, not to nz. All three are driver readings on V12,
-    # sm_120 / NVRTC 12.8.93, tools/thompson_generation_oracle/frame.py.
-    # Above 256 levels the three generated units keep their column arrays
-    # in a device workspace (gpuwm.core.column_workspace, 3.0.18): the frame
-    # is what is left on the stack, priced from GENERATED_WORKSPACE_FRAMES,
+    # Full-column statement generations compile to a capacity of 64 levels,
+    # not to nz: driver readings on V12, sm_120 / NVRTC 12.8.93,
+    # tools/thompson_generation_oracle/frame.py (rcon: NVRTC 13.4.92,
+    # rcon-frames.json).  Above 64 levels the three generated units keep
+    # their column arrays in a device workspace
+    # (gpuwm.core.column_workspace): the frame is what is left on the
+    # stack, priced from GENERATED_WORKSPACE_FRAMES,
     # and the workspace itself is priced in generated_column_workspace_bytes.
     from gpuwm.core import column_workspace as _cw
     generated: dict[str, list[int]] = {}
     for dc in exp.domains:
-        capacity = _cw.capacity(int(dc.run.nz))
+        column_frames = GENERATED_WORKSPACE_FRAMES if _cw.uses_workspace(int(dc.run.nz)) else GENERATED_COLUMN_FRAMES
         if "thompson_column" in domain_kernel_modules(dc, prices_refl=prices_refl):
-            generated.setdefault("thompson_column", []).append(
-                {64: 50016, 128: 100000, 256: 199968}[capacity]
-                if capacity <= 256 else GENERATED_WORKSPACE_FRAMES["thompson_column"])
-        if int(dc.run.mp_physics) == 27:
-            generated.setdefault("udm", []).append(
-                38896 * (capacity // 64) if capacity <= 256
-                else GENERATED_WORKSPACE_FRAMES["udm"])
-        if int(dc.run.mp_physics) == 29:
-            # Actual driver readings: sm_120, NVRTC 13.4.92, rcon-frames.json.
-            generated.setdefault("rcon", []).append(
-                {64: 65136, 128: 130224, 256: 260400}[capacity]
-                if capacity <= 256 else GENERATED_WORKSPACE_FRAMES["rcon"])
+            generated.setdefault("thompson_column", []).append(column_frames["thompson_column"])
+        for selector, unit in ((27, "udm"), (29, "rcon")):
+            if int(dc.run.mp_physics) == selector:
+                generated.setdefault(unit, []).append(column_frames[unit])
     for unit, unit_frames in generated.items():
         # The launching domains' own frames, not the module's 64-level row:
         # a workspace-route domain keeps only its fixed scratch on the stack.
@@ -5087,7 +5128,75 @@ def kernel_local_frame_bytes(
                        else "plain")
             frames[module] = max(frames.get(module, 0), thompson_deep_frame_bytes(
                 module, _thompson_deep.capacity(nz), variant))
+    # The NSSL fallout above 256 levels, in the same way.
+    from gpuwm.core.nssl2_contract import FALLOUT_CAPACITY, fallout_capacity
+    for dc in exp.domains:
+        nz = int(dc.run.nz)
+        if nz <= FALLOUT_CAPACITY or int(dc.run.mp_physics) != 18:
+            continue
+        modules = domain_kernel_modules(dc, prices_refl=prices_refl)
+        for module in NSSL_FALLOUT_MODULES:
+            if module in modules:
+                frames[module] = max(frames.get(module, 0), nssl_deep_frame_bytes(module, fallout_capacity(nz)))
+    # And the other schemes whose arrays have the column's length.
+    for dc in exp.domains:
+        nz, units = int(dc.run.nz), DEEP_COLUMN_UNITS.get(int(dc.run.mp_physics), ())
+        if nz <= _thompson_deep.SHIPPED_CAPACITY or not units:
+            continue
+        modules = domain_kernel_modules(dc, prices_refl=prices_refl)
+        for module in units:
+            if module in modules:
+                # The reflectivity units compile the column's own depth, the fallout the next capacity.
+                levels = nz if module.endswith("_refl") else _thompson_deep.capacity(nz)
+                frames[module] = max(frames.get(module, 0), deep_column_frame_bytes(module, levels))
+    for dc in exp.domains:
+        if int(dc.run.mp_physics) == _NAMED_MP_SCHEMES_K["tempo"].mp_id:
+            frames["tempo"] = max(frames.get("tempo", 0), tempo_frame_bytes(dc.run))
+    # A column deeper than its unit's own arrays runs from a workspace
+    # (generated_column_workspace_bytes prices it) and leaves only the
+    # spills in the frame, unless a shallower domain launches the unit too.
+    for unit in frames.keys() & _column_lanes.UNITS.keys():
+        levels = [int(dc.run.nz) for dc in exp.domains
+                  if unit in domain_kernel_modules(dc, prices_refl=prices_refl)]
+        if levels and _column_lanes.deep(unit, min(levels)):
+            frames[unit] = _column_lanes.FRAME_BYTES
     return frames
+
+
+#: The modules that compile the NSSL fallout. Every fallout array has the
+#: capacity as its length, so the frame grows with it as Thompson's does.
+NSSL_FALLOUT_MODULES = ("nssl2", "nssl2_driver_support", "nssl2_shape_driver")
+
+
+def nssl_deep_frame_bytes(module: str, capacity: int) -> int:
+    """Per-thread frame of an NSSL ``module``, or one of :data:`DEEP_COLUMN_UNITS`, compiled at ``capacity`` levels."""
+    return -(-KERNEL_MAX_LOCAL_SIZE_BYTES[module] * int(capacity) // 256)
+
+
+def tempo_frame_bytes(cfg) -> int:
+    """Per-thread frame of TEMPO's column kernels, which compile to the domain's own depth.
+
+    One float column a thread in fast numerics, two double columns where TEMPO runs in binary64. Read from the compiled
+    code (sm_120, NVRTC 13.4.92) at 80, 300 and 1024 levels.
+    """
+    import os
+    from gpuwm.numerics import is_strict
+    double = (is_strict() or str(getattr(cfg, "tempo_version", "v3.2.5")) != "v3.2.5"
+              or os.environ.get("GPUWM_TEMPO_FAST_FLOAT", "1").strip() == "0")
+    raw = 736 + 16 * int(cfg.nz) if double else 288 + 4 * int(cfg.nz)
+    return -(-raw // 16) * 16
+
+
+def deep_column_frame_bytes(module: str, levels: int) -> int:
+    """Per-thread frame of one of :data:`DEEP_COLUMN_UNITS` compiled at ``levels``: a multiple of 16 bytes."""
+    return -(-nssl_deep_frame_bytes(module, levels) // 16) * 16
+
+
+#: ``mp_physics`` to the units whose arrays have the column's length, each with its frame at 256 levels in
+#: :data:`KERNEL_MAX_LOCAL_SIZE_BYTES`. Above that the frame grows with the depth it is compiled for.
+DEEP_COLUMN_UNITS = {
+    1: ("kessler",), 9: ("milbrandt2",), 10: ("morrison",), 40: ("morrison_aero", "morrison_aero_refl"),
+    56: ("ntu",), 97: ("gsfcgce_refl",)}
 
 
 #: The fallout frame at the shipped 256 capacity, per unit and arithmetic
@@ -5130,8 +5239,8 @@ def _noahmp_pricing_profile(
     * ``profile`` given: it is used as given.  Its own row prices the
       frames when its platform has one; otherwise the ceiling over the
       recorded platforms does, and the basis says so.  The requested card
-      is never swapped for a recorded one -- that is the retired
-      CARD_CLASS_MULTIPROCESSORS defect in a new coat.
+      is never swapped for a recorded one: the price would be another
+      card's.
     * ``profile`` is ``None`` and the caller declared a card
       (``--vram-gib``): the estimate is for a machine that is elsewhere,
       so this machine's card is NOT read on its behalf; ``None`` is
@@ -5168,8 +5277,9 @@ def kernel_local_memory_bytes(
     """
     profile = _noahmp_pricing_profile(exp, profile)
     profile = MEASURED_LOCAL_MEMORY_PROFILE if profile is None else profile
-    widest = max(kernel_local_frame_bytes(exp, profile=profile).values(),
-                 default=0)
+    from gpuwm.core.child_price_terms import launched_nssl
+    frames = launched_nssl(kernel_local_frame_bytes(exp, profile=profile), (dc.run for dc in exp.domains), profile)
+    widest = max(frames.values(), default=0)
     if profile.backend == 'hip':
         from gpuwm.hip_backend import cached_private_frame_bound
         widest=max(widest,cached_private_frame_bound())
@@ -5256,6 +5366,7 @@ def column_workspace_bytes(
     fog_bytes = max((4 * int(dc.run.nz) * int(dc.run.ny) * int(dc.run.nx)
                      for dc in exp.domains if dc.run.grav_settling), default=0)
     return (fog_bytes + gf_column_workspace_bytes(exp, profile=profile)
+            + cumulus_fields_bytes(exp)
             + kf_column_workspace_bytes(exp, profile=profile)
             + kfcup_column_workspace_bytes(exp, profile=profile)
 
@@ -5283,31 +5394,45 @@ def column_workspace_bytes(
             + generated_column_workspace_bytes(exp))
 
 
+#: Local frames of the three generated column units at up to 64 levels.
+GENERATED_COLUMN_FRAMES = {
+    "thompson_column": 50016,
+    "udm": 40864,  # sm_86 and sm_89; 38896 on sm_120
+    "rcon": 65136,
+}
+
 #: Local frames of the three generated column units on the workspace route
-#: (deeper than 256 levels), where only their fixed-size scratch stays on
-#: the stack.  Driver readings, RTX 5070 Ti, sm_120, NVRTC 13.4.92, 17 Dec
-#: 2026, read back by tests/test_deep_columns_gpu.py.  rcon reads 128 there
-#: and 152 on an RTX 3080 and 4090 in strict numerics (NVRTC 13, 22 Dec 2026).
+#: (deeper than 64 levels), where only their fixed-size scratch stays on
+#: the stack.  The widest of sm_75, sm_86, sm_89 and sm_120, of NVRTC 12.9.86
+#: and 13.4.92 and of the numerics modes, compiled at 100 and 300 levels
+#: (30 Dec 2026); tests/test_deep_columns_gpu.py reads them back on a card.
+#: rcon needs 272 on sm_120 in fast numerics with 12.9.86 (232 with 13.4.92),
+#: and at most 160 in the strict modes and 128 on the older cards.
 GENERATED_WORKSPACE_FRAMES = {
     "thompson_column": 64,
     "udm": 344,
-    "rcon": 152,
+    "rcon": 272,
 }
 
 
 def generated_column_workspace_bytes(exp: ExperimentConfig) -> int:
     """Device bytes of the generated units' column workspace, or zero.
 
-    Only a domain deeper than 256 levels running the generated Thompson
+    Only a domain deeper than 64 levels running the generated Thompson
     column, UDM or RCON allocates one (gpuwm.core.column_workspace): one
-    chunk of columns at a time, sized near its 2 GiB budget.  The domains
-    run one at a time, so the widest chunk prices it.
+    chunk of columns at a time, sized near its 1 GiB budget.  The units of
+    gpuwm.core.column_lanes allocate theirs above their own shipped depth,
+    in the same way.  The domains and the schemes run one at a time, so the
+    widest chunk prices them.
     """
+    from gpuwm.core import column_lanes
     from gpuwm.core import column_workspace as cw
     from gpuwm.thompson_generations import CLASSIC_GENERATIONS
     worst = 0
     for dc in exp.domains:
         nz = int(dc.run.nz)
+        for unit in domain_kernel_modules(dc, prices_refl=True) & column_lanes.UNITS.keys():
+            worst = max(worst, column_lanes.workspace_bytes(unit, nz, int(dc.run.nx) * int(dc.run.ny)))
         if not cw.uses_workspace(nz):
             continue
         mp = int(dc.run.mp_physics)
@@ -5715,6 +5840,99 @@ def gf_column_workspace_bytes(
         columns = min(int(dc.run.nx) * int(dc.run.ny), tile_cap)
         worst = max(worst, gf_workspace_floats(int(dc.run.nz), columns) * 4)
     return int(worst)
+
+
+def _gfl_domains(exp) -> tuple:
+    return tuple(dc.run for dc in exp.domains if int(dc.run.cu_physics) == 3
+                 and getattr(dc.run, "cu_gf_version", "wrf_461") == "gfl_873b414")
+
+
+def _cumulus_call_fields(run) -> tuple[int, int]:
+    """``(level fields, rows of one word a column)`` in device bytes that a call of a Grell scheme makes, else zeros."""
+    nz, columns, scheme = int(run.nz), int(run.nx) * int(run.ny), int(run.cu_physics)
+    if scheme == 3 and getattr(run, "cu_gf_version", "wrf_461") == "gfl_873b414":
+        from gpuwm.core.gfl_lanes import level_bytes, surface_bytes
+        return level_bytes(nz, columns), surface_bytes(columns)
+    if scheme == 5:
+        from gpuwm.core.g3 import LAUNCH_FIELDS as fields, LAUNCH_WORDS as words
+    elif scheme == 93:
+        from gpuwm.core.gf import GD_LAUNCH_FIELDS as fields, GD_LAUNCH_WORDS as words
+    elif scheme == 3:
+        from gpuwm.core.gf import LAUNCH_FIELDS as fields, LAUNCH_WORDS as words
+    else:
+        return 0, 0
+    return 4 * fields * nz * columns, 4 * words * columns
+
+
+def cumulus_fields_bytes(exp) -> int:
+    """Device bytes of the arrays one call of a Grell scheme hands its columns and takes back, or zero.
+
+    For the largest domain that has the scheme. The call makes them beside its column workspace and gives them back.
+
+    THE BREAKAGE: only the workspace had a price. 394 x 316 x 49 whole with Grell-Freitas-Li was let in at 10.83 and at
+    11.31 GiB with just that much free, and stopped in its first cumulus call at the 522 MiB of its 23 level fields.
+    """
+    return max((sum(_cumulus_call_fields(dc.run)) for dc in exp.domains), default=0)
+
+
+def gf_lent_bytes(exp, *, profile: DeviceLocalMemoryProfile | None = None) -> int:
+    """What of Grell-Freitas-Li's arrays lies in the physics block of a domain kept whole without a storage plan.
+
+    The run's own rule (gpuwm.core.gfl._lend_spare): MYNN's split solver keeps the block for the run, and nobody works
+    there when cumulus does. The level fields lie in it where they fit, the scratch of the columns too where the rest
+    is wide enough. With mp 8 and mp 18 the step's own arrays are cut from the block, and nothing of it is lent.
+    """
+    from gpuwm.core.gfl_lanes import SPARE_LEAST_PRICED, level_bytes, spare_is_enough, spare_slabs
+    from gpuwm.core.rrtmg_legacy import deep_column
+    profile = MEASURED_LOCAL_MEMORY_PROFILE if profile is None else profile
+    runs = _gfl_domains(exp)
+    if len(exp.domains) != 1 or not runs or int(runs[0].mp_physics) in (8, 18):
+        return 0
+    parts = _transient_block_parts(exp, resident_threads=profile.resident_thread_capacity)
+    if parts is None:
+        return 0
+    _declared, held, take, column_work, _zeros = parts
+    run, columns = runs[0], int(runs[0].nx) * int(runs[0].ny)
+    # The radiation of a deep column gives the block back where it finds no room beside it.
+    spare = spare_slabs(held if deep_column(int(run.nz)) else max(held, take, column_work), int(run.nz), columns)
+    if spare is None:
+        return 0
+    lanes = spare_is_enough(spare, columns, profile.multiprocessor_count, least=SPARE_LEAST_PRICED)
+    return level_bytes(int(run.nz), columns) + (gf_column_workspace_bytes(exp, profile=profile) if lanes else 0)
+
+
+def cumulus_whole_bytes(exp, *, profile: DeviceLocalMemoryProfile | None = None) -> int:
+    """What a Grell scheme adds to domains kept whole, beside the physics block and outside the pool.
+
+    Its fields, and for Grell-Freitas its scratch, less what the block holds of them (:func:`gf_lent_bytes`). For
+    Grell-Freitas-Li the heap a deep column spills to as well, and the stack its columns need beyond the kernels already
+    counted: 256 and 297 MiB on an RTX 5090 under NVRTC 13.4.
+
+    THE RADIATION'S OWN ARRAYS ARE GONE WHEN CUMULUS RUNS. Without the block the older RRTMG takes them from the pool
+    and gives them back, and up to 107 levels they are larger than the level fields. RTE is priced as the ordinary solver
+    where the fused one runs: 394 x 316 x 49 with Thompson was priced at 12,073 MiB on an RTX 5080 and held 9,301, all of
+    this included. So there the price keeps the scratch alone, as it was.
+    """
+    from gpuwm.config import radiation_scheme_ids
+    from gpuwm.core.gfl_lanes import SPILL_HEAP_BYTES, stack_bytes
+    from gpuwm.core.rrtmg_legacy import deep_column
+    from gpuwm.core.transient_block import radiation_borrows_config
+    from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+    scratch, fields = gf_column_workspace_bytes(exp, profile=profile), cumulus_fields_bytes(exp)
+    if not fields:
+        return scratch
+    card = MEASURED_LOCAL_MEMORY_PROFILE if profile is None else profile
+    lent = gf_lent_bytes(exp, profile=card)
+    level = max(_cumulus_call_fields(dc.run)[0] for dc in exp.domains)
+    radiation = [dc.run for dc in exp.domains if 4 in radiation_scheme_ids(dc.run)]
+    if any(rrtmg_variant(run) != RRTMG_VARIANT_LEGACY for run in radiation):
+        return scratch - max(0, lent - level)
+    if not lent and radiation and not deep_column(int(radiation[0].nz)) and not radiation_borrows_config(
+            exp.domains[0].run, domains=len(exp.domains)):
+        lent = level
+    beside = SPILL_HEAP_BYTES + max(0, card.reservation_bytes(stack_bytes(card)) - kernel_local_memory_bytes(
+        exp, profile=card)) if _gfl_domains(exp) else 0
+    return scratch + fields - lent + beside
 
 
 def gd_column_workspace_bytes(
@@ -6439,6 +6657,10 @@ def physics_field_names_2d(cfg: RunConfig | None = None) -> tuple[str, ...]:
         from gpuwm.core.surface_forcing import SURFACE_PRECIPITATION_FIELDS
         union.update(dict.fromkeys(RUC_STATE_2D))
         union.update(dict.fromkeys(RUC_DIAGNOSTICS_2D))
+        if cfg.ruc_hail_melt:
+            union["ruc_hail_pack"] = None
+        if int(cfg.mp_physics) == 7 and cfg.ruc_hail_melt:
+            union["ruc_frozen_ncv"] = None
         union.update(dict.fromkeys(RUC_FRACTIONAL_SEAICE_FIELDS))
         if int(cfg.sf_sfclay_physics) == 5:
             # MYNN_SEAICE_WRAPPER performs a full second surface call.  WRF
@@ -6566,6 +6788,7 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
                                               microphysics_scratch_slots,
                                               physics_driver_required,
                                               physics_retains_ysu_output,
+                                              physics_composes_tendencies,
                                               physics_reuses_pbl_composition)
 
     if not physics_driver_required(cfg) and not cam_ozone:
@@ -6838,7 +7061,7 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
 
     stacks = ["pbl_tendencies", "radiation_tendencies", "cumulus_tendencies"]
     reuse_pbl = physics_reuses_pbl_composition(cfg)
-    if (radiation_enabled(cfg) or cfg.cu_physics) and not reuse_pbl:
+    if physics_composes_tendencies(cfg) and not reuse_pbl:
         stacks.append("tendencies")  # composed target, physics.py:426-428
     for stack in stacks:
         shapes[f"{stack}/ru"] = (nz, ny, nx + 1)
@@ -6861,7 +7084,7 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
                     shapes.pop(f"{stack}/{comp}")
     for component in PBL_OPTIONAL_TENDENCIES.get(cfg.bl_pbl_physics, ()):
         shapes[f"pbl_tendencies/{component}"] = m
-        if (radiation_enabled(cfg) or cfg.cu_physics) and not reuse_pbl:
+        if physics_composes_tendencies(cfg) and not reuse_pbl:
             shapes[f"tendencies/{component}"] = m
     from gpuwm.core.passive_tracer_contract import mixed_tracers
     for name in mixed_tracers(cfg):
@@ -6878,6 +7101,13 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
         for comp in ("rqr", "rqi", "rqs"):
             shapes[f"cumulus_tendencies/{comp}"] = m
             shapes[f"{target}/{comp}"] = m
+    from gpuwm.core.cam5_coupling import held_number_rates
+    for name, _rate in held_number_rates(cfg):
+        shapes[f"cumulus_tendencies/extra_scalars/{name}"] = m
+    if getattr(cfg, "shcu_physics", 0) == 5:
+        # Deng's rain rate joins the composed target.
+        target = "tendencies" if "tendencies" in stacks else "pbl_tendencies"
+        shapes[f"{target}/rqr"] = m
     if cfg.bl_pbl_physics and cfg.mp_physics in PBL_RQI_MICROPHYSICS:
         # Mixed-phase states carry qi; YSU returns dqi and rqi survives
         # composition (physics.py:263-264, :681-692).  mp=28 belongs by
@@ -6888,7 +7118,7 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
         # mirrors physics._pbl_optional_tendency_components; the two sets
         # must stay identical, so they are now ONE constant.
         shapes["pbl_tendencies/rqi"] = m
-        if (radiation_enabled(cfg) or cfg.cu_physics) and not reuse_pbl:
+        if physics_composes_tendencies(cfg) and not reuse_pbl:
             shapes["tendencies/rqi"] = m
 
     if cfg.bl_pbl_physics == SASE_PBL_SCHEME:
@@ -7024,7 +7254,10 @@ def physics_array_shapes(cfg: RunConfig, *, cam_ozone: bool = False,
         shapes["olr"] = s2
     if int(getattr(cfg, "aer_opt", 0) or 0) == 1:
         shapes["aodtot"] = s2
-        shapes["radiation/aerodm"] = (int(cfg.ny)*int(cfg.nx), 12, 12, 6)
+        from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+        if rrtmg_variant(cfg) == RRTMG_VARIANT_LEGACY:
+            # The default radiation makes its columns' months piece by piece.
+            shapes["radiation/aerodm"] = (int(cfg.ny)*int(cfg.nx), 12, 12, 6)
         # Classic LW call/packing arrays are priced as transients below.
     if int(cfg.aer_opt) == 2 or (int(cfg.aer_opt) == 3 and cfg.rrtmg_aer3_source == "wrf_461"):
         shapes["aod5503d"] = m
@@ -7288,14 +7521,27 @@ def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
     that does not borrow (several domains, another PBL, the generated MYNN
     solvers), so their estimates are unchanged.
     """
+    parts = _transient_block_parts(exp, resident_threads=resident_threads)
+    if parts is None:
+        return 0
+    declared, held, take, column_work, zeros = parts
+    # ARWEN_PLUS: TEMPO borrows the same block for its column work, which is wider than the other two on a
+    # large domain; the credit then turns into a charge.
+    if column_work:
+        return declared + take - max(held, take, column_work) + zeros
+    return max(0, declared + take - max(held, take)) + zeros
+
+
+def _transient_block_parts(exp, *, resident_threads=None):
+    """``(declared, held, take, column work, zeros)`` of the block of a lone domain; None where nobody borrows one."""
     from gpuwm.core.transient_block import radiation_borrows_config
     domains = tuple(exp.domains)
     if len(domains) != 1:
-        return 0
+        return None
     cfg = domains[0].run
     version = getattr(cfg, "bl_mynn_version", "wrf_461")
     if not radiation_borrows_config(cfg, domains=1):
-        return 0
+        return None
     from gpuwm.core.mynn_pbl_scratch import (
         mynn_pbl_borrowed_bytes, mynn_pbl_shared_zero_saving)
     from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
@@ -7312,13 +7558,94 @@ def transient_block_credit_bytes(exp, *, resident_threads=None) -> int:
             ncol=int(cfg.nx) * int(cfg.ny), nz=int(cfg.nz),
             p_top=float(exp.vertical.p_top), resident_threads=resident_threads,
             longwave=ids[0] == 4, shortwave=ids[1] == 4)
-    # ARWEN_PLUS: TEMPO borrows the same block for its column work, which is wider than the other two on a
-    # large domain; the credit then turns into a charge.
     from gpuwm.core import arwen_plus
-    column_work = arwen_plus.tempo_work_bytes(cfg)
-    if column_work:
-        return declared + take - max(held, take, column_work) + zeros
-    return max(0, declared + take - max(held, take)) + zeros
+    return declared, held, take, arwen_plus.tempo_work_bytes(cfg), zeros
+
+
+def aerosol_radiation_domains(exp) -> tuple:
+    """The domains whose radiation has the chemistry's aerosols in the ordinary RTE solver at a width of our choice."""
+    from gpuwm.core import rrtmg_fast
+    from gpuwm.core.chem_radiation import feedback_row_count
+    from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+    if (int(getattr(exp, "column_chunk", 0) or 0) != DEFAULT_COLUMN_CHUNK or not rrtmg_fast.enabled(rrtmgp=True)
+            or os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip()):
+        return ()
+    return tuple(dc for dc in exp.domains if feedback_row_count(dc.run) and 4 in radiation_scheme_ids(dc.run)
+                 and rrtmg_variant(dc.run) != RRTMG_VARIANT_LEGACY)
+
+
+def fit_aerosol_radiation(estimate, exp, card_free_bytes: int, *, alloc_budget_bytes: int | None = None):
+    """``estimate`` with the widest pieces of the radiation with the chemistry's aerosols that the card has room for.
+
+    Such a call runs in the ordinary solver, which holds about 0.31 MiB for each column of a piece at 49 levels. Wide
+    pieces are three times as fast (30,240 columns on an RTX 5090: 201 ms a call in one piece, 575 ms in 3,125), and
+    their words are the same. So the width is the plan's to pick: the widest of rrtmgp.ORDINARY_COLUMN_CHUNKS whose
+    price fits, the same on every domain, named in ``aerosol_radiation_widths`` and taken by the run from there
+    (rrtmgp.plan_ordinary_columns). Where this process has such a plan already, its widths are the ones priced.
+
+    Asked only once the domain is known to stay whole, and with the smaller of the card's room and the user's limit.
+    :func:`estimate_experiment` prices the narrowest pieces, so the choice between whole and windows never sees a wide
+    one: with a limit below the card's size, pieces fitted to the card would have sent a domain into windows that the
+    limit holds whole.
+
+    The history frame's copy on the card only takes the room that is left (:func:`fit_history_snapshot`).
+    """
+    chosen = aerosol_radiation_domains(exp)
+    if not chosen or estimate.aerosol_radiation_widths:
+        return estimate
+    from gpuwm.core.chem_radiation import wider_piece_bytes
+    from gpuwm.core.rrtmgp import ORDINARY_COLUMN_CHUNKS, planned_ordinary_columns
+
+    def at(widths):
+        runs = {dc.grid_id: dc.run for dc in exp.domains}
+        return replace(estimate, aerosol_radiation_widths=tuple(widths), wider_radiation_bytes=max(
+            wider_piece_bytes(runs[domain.grid_id], exp.vertical.p_top, width) if width else 0
+            for domain, width in zip(estimate.domains, widths)))
+
+    ids = {dc.grid_id for dc in chosen}
+    planned = {dc.grid_id: planned_ordinary_columns(dc.run) for dc in chosen}
+    if all(planned.values()):
+        return at([planned.get(domain.grid_id) for domain in estimate.domains])
+    def picked(width):
+        return at([width if domain.grid_id in ids else None for domain in estimate.domains])
+
+    width = recommend_column_chunk(
+        exp, 0, start_chunk=ORDINARY_COLUMN_CHUNKS[0], floor=ORDINARY_COLUMN_CHUNKS[-1], fits=lambda width: not
+        _over_the_card(replace(picked(width), history_snapshot_bytes=0), card_free_bytes, alloc_budget_bytes))
+    priced = picked(width or ORDINARY_COLUMN_CHUNKS[-1])
+    return (fit_history_snapshot(priced, card_free_bytes, alloc_budget_bytes=alloc_budget_bytes)
+            if priced.history_snapshot_bytes else priced)
+
+
+def _over_the_card(candidate, card_free_bytes: int, alloc_budget_bytes: int | None) -> int:
+    """Bytes by which ``candidate`` misses the tighter of the two legs a door checks, 0 where it fits.
+
+    The whole-process envelope, and the allocation estimate against the door's own allocation budget
+    (``alloc_budget_bytes``, free less its n0 reserve), or against free less the n0 reserve's terms where no door
+    handed one in.
+    """
+    alloc = int(candidate.alloc_estimate_bytes)
+    alloc_budget = (int(alloc_budget_bytes) if alloc_budget_bytes is not None
+                    else int(card_free_bytes) - int(candidate.non_pool_device_bytes)
+                    - EXTERNAL_MARGIN_BYTES
+                    - math.ceil(POOL_RESERVED_OVER_ESTIMATE_FRACTION * alloc))
+    return max(0, int(candidate.peak_envelope_bytes) - (int(card_free_bytes) - EXTERNAL_MARGIN_BYTES),
+               alloc - alloc_budget)
+
+
+def aerosol_radiation_words(estimate) -> str | None:
+    """One line on the pieces the plan gave the radiation with the chemistry's aerosols, else ``None``."""
+    from gpuwm.core.rrtmgp import ORDINARY_COLUMN_CHUNKS
+    widths = [(d.grid_id, w) for d, w in zip(estimate.domains, getattr(estimate, "aerosol_radiation_widths", ())) if w]
+    if not widths:
+        return None
+    wider = estimate.wider_radiation_bytes
+    return ("radiation with the chemistry's aerosols in pieces of "
+            + ", ".join(f"{w:,} columns (d{g:02d})" for g, w in widths)
+            + (f", {wider / GIB:.2f} GiB more than the narrowest" if wider else "")
+            + f"; planned peak {estimate.peak_envelope_bytes / GIB:.2f} GiB"
+            + ("" if widths[0][1] == ORDINARY_COLUMN_CHUNKS[0] else
+               ": the widest this card has room for; a wider piece is faster, the forecast is the same"))
 
 
 def fit_history_snapshot(estimate, card_free_bytes: int, *,
@@ -7358,7 +7685,20 @@ def fit_history_snapshot(estimate, card_free_bytes: int, *,
     return fitted
 
 
-def fit_convection_scratch(estimate, exp, card_free_bytes: int):
+def _cumulus_whole_change(exp, profile) -> int:
+    """:func:`cumulus_whole_bytes` less what :func:`column_workspace_bytes` counts for any window."""
+    return (cumulus_whole_bytes(exp, profile=profile) - gf_column_workspace_bytes(exp, profile=profile)
+            - cumulus_fields_bytes(exp))
+
+
+def price_cumulus_whole(estimate, exp):
+    """``estimate`` with what Grell-Freitas-Li holds where the domains are kept whole (:func:`cumulus_whole_bytes`)."""
+    change = _cumulus_whole_change(exp, estimate.local_memory_profile)
+    return replace(estimate, non_pool_device_bytes=estimate.non_pool_device_bytes + change,
+                   column_workspace_bytes=estimate.column_workspace_bytes + change) if change else estimate
+
+
+def fit_convection_scratch(estimate, exp, card_free_bytes: int, *, tile_buffer: bool = False):
     """Grell-Freitas-Li's column scratch priced at what its launch takes here.
 
     The launch takes no more than a quarter of the bytes free at its first call
@@ -7372,16 +7712,23 @@ def fit_convection_scratch(estimate, exp, card_free_bytes: int):
 
     if not any(int(dc.run.cu_physics) == 3
                and getattr(dc.run, "cu_gf_version", "wrf_461") == "gfl_873b414"
-               for dc in exp.domains):
-        return estimate
+               for dc in exp.domains) or getattr(estimate, "mynn_layout", None) is not None:
+        return estimate                 # with the storage plan the scratch is part of the physics block
     profile = estimate.local_memory_profile
     whole = gf_column_workspace_bytes(exp, profile=profile)
+    if not tile_buffer and gf_lent_bytes(exp, profile=profile) >= whole:
+        return estimate                 # the scratch lies in the physics block (cumulus_whole_bytes)
     beside = estimate.envelope_intercept_bytes - whole + estimate.resident_bytes
     # A door's free figure is short by its own CUDA context.
     free = max(0, int(card_free_bytes) + profile.cuda_context_bytes - beside)
     cut = whole - gf_column_workspace_bytes(exp, profile=profile, free=free)
+    # THE BREAKAGE: the price that counts each block once (root_tile_price.whole_estimate) has the scratch in its pool and
+    # kept all of it here. 300 x 240 x 49 with Thompson was let in with 6,400 MiB free on an RTX 5080 by the general
+    # price, and only with 8,279 where this one was the smaller of the two.
+    counted = {name: getattr(estimate, name) - cut for name in ("whole_pool_bytes", "whole_given_out_bytes")
+               if getattr(estimate, name, 0)}
     return replace(
-        estimate,
+        estimate, **counted,
         non_pool_device_bytes=estimate.non_pool_device_bytes - cut,
         column_workspace_bytes=max(0, estimate.column_workspace_bytes - cut))
 
@@ -7431,7 +7778,7 @@ def _wsm_family_preparation_slots() -> tuple[str, ...]:
                  for slot in preparation_slots(mp))
 
 
-_DTYPE_ITEMSIZE = {"float32": 4, "int32": 4, "uint64": 8, "float64": 8,
+_DTYPE_ITEMSIZE = {"float32": 4, "int32": 4, "uint64": 8, "int64": 8, "float64": 8,
                    "complex128": 16}
 
 
@@ -7545,6 +7892,8 @@ def scratch_slot_registry(cfg: RunConfig, *,
     slots.update(output_shapes(cfg))
     from gpuwm.core.avgflx import scratch_shapes as avgflx_shapes
     slots.update(avgflx_shapes(cfg))
+    from gpuwm.fast_sbm_radar_contract import scratch_shapes as fast_sbm_radar_shapes
+    slots.update(fast_sbm_radar_shapes(cfg))
 
     from gpuwm.core.level_output import scratch_shapes as level_shapes
     slots.update(level_shapes(cfg))
@@ -7883,12 +8232,19 @@ def scratch_slot_registry(cfg: RunConfig, *,
             mp_graupelnc=s2,mp_graupelncv=s2,mp_sr=s2)
         ni,nk,nj=nx+2,nz+1,ny+2
         columns=(nx-2*max(int(cfg.spec_zone),0))*(ny-2*max(int(cfg.spec_zone),0)) if cfg.specified or cfg.nested else nx*ny
-        n=ni*nk*nj
+        from gpuwm.core.fast_sbm_cuda import by_cells,hold_size
+        # Strict numerics copies every field into the layout of WRF; any other run works on the state itself.
+        n=nx*ny*nz if by_cells() else ni*nk*nj
         slots.update(fsbm_dims=(18,),fsbm_pointers=(len(STATE_FIELDS),),
             fsbm_work=(7*n+2*columns*(nz+2),),fsbm_cloud_base=(columns,),
             fsbm_tally=(columns,17),fsbm_status=(columns,))
+        if by_cells():      # the scheme in parts keeps a cell's temperature and vapour between them (fast_sbm_cuda._cells)
+            cells=columns*nz
+            from gpuwm.core.fast_sbm_condense import slots as growth_slots
+            slots.update(fsbm_hold=(hold_size(columns,nz),),fsbm_stage=(cells,),fsbm_listed=(2,),fsbm_doubt=((cells+3)//4,))
+            slots.update({name:shape for name,(shape,_kind) in growth_slots(cells).items()})
         surfaces={"xland","rainnc","rainncv","snownc","snowncv","graupelnc","graupelncv"}
-        for name in STATE_FIELDS:
+        for name in () if by_cells() else STATE_FIELDS:
             slots["fsbm_frame_"+name]=((143,nj,nk,ni) if name=="chem" else
                 ((nj,ni) if name in surfaces else (nj,nk,ni)))
     if cfg.mp_physics == 95:
@@ -7988,7 +8344,7 @@ def scratch_slot_registry(cfg: RunConfig, *,
         slots.update(udm_theta=m, udm_rho=m, udm_pii=m, udm_dz=m, udm_z8w=fl,
                      mp_rainnc=s2, mp_rainncv=s2, mp_snownc=s2, mp_snowncv=s2,
                      mp_graupelnc=s2, mp_graupelncv=s2, mp_hailnc=s2, mp_hailncv=s2,
-                     mp_sr=s2, udm_re_cloud=m, udm_re_ice=m, udm_re_snow=m, udm_refl_10cm=m)
+                     mp_sr=s2, udm_re_cloud=m, udm_re_ice=m, udm_re_snow=m, refl_10cm=m)
     elif cfg.mp_physics == 29:
         slots.update(mp_th=m, mp_pii=m, mp_dz8w=m, mp_z8w=fl,
                      mp_rainnc=s2, mp_rainncv=s2, mp_cloudnc=s2,
@@ -8117,9 +8473,9 @@ def scratch_slot_registry(cfg: RunConfig, *,
                 mp_thompson_aero_ngten=m,
             )
     if cfg.mp_physics == 56:
-        from gpuwm.core.ntu import PRECIPITATION_SLOTS, WORK_VOLUMES
+        from gpuwm.core.ntu import PRECIPITATION_SLOTS, version_of, work_volumes
         slots.update(ntu_theta=m, ntu_pii=m, ntu_dz=m, ntu_z8w=fl, ntu_rho_dry=m,
-                     ntu_workspace=(WORK_VOLUMES, *m), refl_10cm=m)
+                     ntu_workspace=(work_volumes(version_of(cfg)), *m), refl_10cm=m)
         slots.update({name: s2 for name in PRECIPITATION_SLOTS})
     if cfg.mp_physics == 9:
         # milbrandt2.py::apply -- the WRF prep pair, the thirteen scratch
@@ -8271,15 +8627,15 @@ def scratch_slot_registry(cfg: RunConfig, *,
         if getattr(cfg, "tke_budget", 0):
             # gpuwm/core/tke_budget.py: the packed per-term field buffer,
             # the pre-bound_tke carrier snapshot, the two coupled-mass
-            # planes the reduction reads, the FP64 slab accumulator, and
-            # its step counter.  Priced only when the diagnostic is on --
+            # planes the reduction reads, the whole-number slab sums, and
+            # their step counter.  Priced only when the diagnostic is on --
             # it is a report-only toggle, not part of any trajectory.
-            from gpuwm.core.tke_budget import TERM_FIELDS, TERMS
+            from gpuwm.core.tke_budget import LIMBS, ROWS, TERM_FIELDS
             slots.update(
                 tke_budget_terms=(len(TERM_FIELDS), nz, ny, nx),
                 tke_budget_raw=m,
                 tke_budget_mu0=s2, tke_budget_mu=s2,
-                tke_budget_acc=(len(TERMS), nz),
+                tke_budget_sums=(LIMBS, len(ROWS), nz),
                 tke_budget_steps=(1,))
     if cfg.km_opt == 5:
         for name in ("theta", "rho", "up", "vp", "rdz", "rdzw", "d33",
@@ -8852,6 +9208,9 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
     ScratchSlotLifetime(("avgflx_*",), "carrying",
         "gpuwm/core/avgflx.py",
         "History means and integer counts survive output and restart"),
+    ScratchSlotLifetime(("sbmradar_*",), "carrying",
+        "gpuwm/core/fast_sbm_radar.py:stash",
+        "Written on a step whose history frame is due and read by the writer after the step"),
     ScratchSlotLifetime(
         ("morr_aero_work",), "write_before_read",
         "gpuwm/core/kernels/morrison_aero.cu::morrison_aero_process",
@@ -9081,6 +9440,9 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
          # Chem rows' held tendencies (gpuwm/core/chem_transport.py), one
          # per transported row, named by the chem table.  Same
          # construction, same lifetime.
+         # The three MAD-WRF cloud tracers (madwrf_opt = 2).  Without them every nested run that carries them stopped
+         # in its memory estimate.
+         "smag_rtr_qc", "smag_rtr_qi", "smag_rtr_qs",
          "smag_rtr17_*", "smag_rchem_*", "smag_rff1i*", "smag_rff5i*", "smag_rff6i*", "smag_rff8i*") + tuple(f"smag_r{name}" for name in NTU_SCALAR_ATTRS[6:]),
         "write_before_read",
         "gpuwm/core/dycore.py:prepare_fixed_tendencies",
@@ -9117,11 +9479,12 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         "two coupled-mass planes into the accumulator before the same "
         "step() returns"),
     ScratchSlotLifetime(
-        ("tke_budget_acc", "tke_budget_steps"), "carrying",
-        "gpuwm/core/tke_budget.py:accumulator,reset,accumulate,drain",
-        "the window accumulator and its step counter are read many steps "
-        "after the step that wrote them (drain ends the window), and both "
-        "are float64 while ScratchArena is float32-only"),
+        ("tke_budget_sums", "tke_budget_steps"), "carrying",
+        "gpuwm/core/tke_budget.py:initialize,accumulate,history_rows,drain; "
+        "gpuwm/io/restart.py:SERIALIZED_SCRATCH_SLOTS",
+        "the sums and their step counter are read many steps after the "
+        "step that wrote them (a history frame, a checkpoint, drain), and "
+        "are int64 and float64 while ScratchArena is float32-only"),
     ScratchSlotLifetime(
         ("diff6_x", "diff6_y", "diff6_z", "diff6_m"),
         "write_before_read", "gpuwm/core/dycore.py:prepare_fixed_tendencies; "
@@ -9181,11 +9544,6 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         "write_before_read", "gpuwm/core/udm.py:apply; gpuwm/core/rcon.py:apply",
         "UDM and RCON column work is rewritten by every scheme call before "
         "the native driver reads it and is dead when the call returns"),
-    # UDM's reflectivity plane is handed to stash_refl_10cm as a view, the
-    # same one-frame output hand-off as the shared refl_10cm slot.
-    ScratchSlotLifetime(
-        ("udm_refl_10cm",), "carrying", "gpuwm/core/udm.py:apply; gpuwm/core/refl.py:stash_refl_10cm",
-        "one-frame output handoff can outlive the producing domain step"),
     ScratchSlotLifetime(
         ("mp_theta_m_qv_before",), "carrying",
         "gpuwm/core/theta_m_physics.py:save_vapour,finish_microphysics",
@@ -9633,6 +9991,12 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
         "gpuwm/io/restart.py:CARRIED_SCRATCH_SLOTS",
         "per-consumer running-max windows, reset at every evaluation of "
         "the consumer that owns them and never emitted"),
+    # Strict numerics, a run whose storm trackers look between two files: one plane (ny, nx).
+    ScratchSlotLifetime(
+        ("refl_of_last_file",), "carrying",
+        "gpuwm/core/nwp_diagnostics.py:keep_file_reflectivity; "
+        "gpuwm/io/restart.py:CARRIED_SCRATCH_SLOTS",
+        "the lowest echo level of the last file, read by REFD_MAX up to the next one"),
     ScratchSlotLifetime(
         ("uh_diag_col", "uh_diag_use"), "write_before_read",
         "gpuwm/core/kernels/uh_diag.cu:uh_columns,uh_smooth_max; "
@@ -9822,10 +10186,17 @@ SCRATCH_SLOT_LIFETIME_AUDIT = (
                # rrfs-v1 suite, HRRR's MYNN settings) died at preflight
                # with `KeyError: scratch slot 'nest_qke_adv_bxs' has no
                # lifetime audit row` (LA 750 m, gpuwm 2.9.9, 2026-10-29).
-               "qke_adv"))
+               "qke_adv",
+               # The EEPS and K-epsilon schemes' transported turbulence
+               # (bl_pbl_physics 16 and 17).  Without them every nested run
+               # on either stopped the same way, at 'nest_pek_adv_bxs' and
+               # 'nest_keps_tke_adv_bxs'.
+               "pek_adv", "pep_adv", "keps_tke_adv", "keps_diss_adv", "keps_tpe_adv",
+               # The TKE of the CCPP TKE-EDMF scheme (bl_pbl_physics 901).
+               "tke_edmf"))
         # Chem rows' rolling frames, one per transported row a nest carries
         # (gpuwm/core/nest_fields.py), named by the chem table.
-        + ("nest_tr17_*", "nest_chem_*", "nest_ff1i*", "nest_ff5i*", "nest_ff6i*", "nest_ff8i*"),
+        + ("nest_tr17_*", "nest_tr_qc_*", "nest_tr_qi_*", "nest_tr_qs_*", "nest_chem_*", "nest_ff1i*", "nest_ff5i*", "nest_ff6i*", "nest_ff8i*"),
         "carrying", "gpuwm/core/nest.py:force; "
         "gpuwm/ingest/lateral_bc.py:attach_nest_boundaries",
         "rolling value/tendency frames are consumed through the complete "
@@ -10717,7 +11088,7 @@ def shinhong_output_transient_shapes(
         return {}
     m = (cfg.nz, cfg.ny, cfg.nx)
     s2 = (cfg.ny, cfg.nx)
-    if getattr(cfg, "shinhong_version", "wrf_461") == "wrf_480":
+    if getattr(cfg, "shinhong_version", "wrf_461") != "wrf_461":
         names3, names2 = _SHINHONG480_3D, _SHINHONG480_2D
     else:
         names3, names2 = _SHINHONG_3D, _SHINHONG_2D
@@ -11098,9 +11469,11 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
                     column_chunk: int = DEFAULT_COLUMN_CHUNK,
                     boundary_species=(),
                     tile_buffer: bool = False,
+                    store_slab: bool = False,
                     urban_columns: int | None = None,
                     lake_columns: int | None = None,
                     dfi_step_seconds: float | None = None,
+                    filtered: bool = True,
                     eclipse_window: bool | None = None,
                     ) -> DomainMemoryEstimate:
     """Itemized :class:`DomainMemoryEstimate` for one domain.
@@ -11110,18 +11483,26 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
     default from the domain's own RunConfig / to zero intervals for a
     bare single-domain estimate.  ``tile_buffer`` prices ``dc`` as one
     streamed tile buffer, whose MYNN workspace is its own
-    (:func:`mynn_pbl_column_chunk`).  ``urban_columns`` is the domain's
+    (:func:`mynn_pbl_column_chunk`).  ``store_slab`` prices it as one row
+    slab of a domain built in main memory, on which a digital filter works
+    between its passes.  ``urban_columns`` is the domain's
     urban column count read off its prepared land cover
     (:func:`gpuwm.core.urban_state.prepared_urban_columns`); ``None``, the
     configuration door, prices BEP+BEM's column workspace at every
-    column urban (A176).
+    column urban (A176).  ``filtered`` is false for a nest that starts after
+    the digital filter and takes no part in it.
     """
     run = dc.run
     width = run.spec_bdy_width if spec_bdy_width is None else spec_bdy_width
     items: list[MemoryItem] = []
-    if run.dfi_opt:
+    if not filtered:
+        pass
+    elif run.dfi_opt and tile_buffer:
+        from gpuwm.core.dfi_memory import window_shapes
+        items += _items("dfi", window_shapes(run))
+    elif run.dfi_opt:
         from gpuwm.core.dfi_memory import startup_shapes
-        items += _items("dfi", startup_shapes(dc,step_seconds=dfi_step_seconds))
+        items += _items("dfi", startup_shapes(dc,step_seconds=dfi_step_seconds,store_slab=store_slab))
         # start_domain/phy_init replaces the original driver at a phase
         # boundary. Its original owner remains alive through initialization.
         items += _items("dfi", {"original_physics/"+name:shape
@@ -11143,6 +11524,10 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
     if wrf_cfl_recording_requested(run, adaptive=cfl_recording):
         items.append(MemoryItem("wrf_cfl_ring", "diagnostic",
                                 WRF_CFL_SHAPE, 4, "uint32"))
+    if not tile_buffer:     # a tile holds nothing of it; the plan of the tiles counts it beside them
+        from gpuwm.ocean.windows import card_bytes as coupled_ocean_bytes
+        if ocean := coupled_ocean_bytes(run):
+            items.append(MemoryItem("coupled_ocean", "physics", (ocean // 4,), 4))
     registry = scratch_slot_registry(
         run, n_lbc_intervals=(n_lbc_intervals if run.specified else 0),
         tile_buffer=tile_buffer)
@@ -11171,7 +11556,8 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
     # their own itemization category (architecture section E contract).
     items += _items("lbc", {slot: shape for slot, shape in registry.items()
                             if slot.startswith("lbc_")})
-    wide_fsbm={"fsbm_pointers":"uint64","fsbm_tally":"float64",
+    wide_fsbm={"fsbm_pointers":"uint64","fsbm_tally":"float64","fsbm_hold":"float64","fsbm_sup":"float64",
+               "tke_budget_sums":"int64","tke_budget_steps":"float64",
                **global_scratch_dtypes(run)}
     items += tuple(MemoryItem(slot,"scratch",tuple(shape),
                     _DTYPE_ITEMSIZE[wide_fsbm.get(slot,"float32")],
@@ -11183,6 +11569,8 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
     items += _items("transient", madwrf_initialization_shapes(run))
     items += _items("transient", atmosphere_transient_shapes(run, cam_ozone=cam_ozone))
     items += _items("transient", ksas_output_transient_shapes(run))
+    if "fsbm_hold" in registry:      # the sort of the list of colliding cells, 8 bytes a cell
+        items += _items("transient", {"fast_sbm/sort": (2,*registry["fsbm_stage"])})
 
     items += _items("transient", cloud_farms_transient_shapes(run))
     items += _items("transient", ysu_output_transient_shapes(run))
@@ -11212,6 +11600,10 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
                 int(run.nx) * int(run.ny), soil_layer_count(run)).items():
             category = "transient" if name == "sfctmp_outputs" else "physics"
             items.append(MemoryItem("ruc/" + name, category, (size,), 1))
+        if run.ruc_hail_melt:
+            from gpuwm.core.ruc_memory import allocation_bytes
+            size = allocation_bytes({"hail": ((int(run.ny), int(run.nx)), "float32")})
+            items.append(MemoryItem("ruc/pending_hail", "transient", (size,), 1))
     items += tuple(MemoryItem(name, "transient", shape, size)
                    for name, (shape, size)
                    in rrtmgp_column_shapes(
@@ -11221,10 +11613,11 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
                        run, p_top, column_chunk=column_chunk).items())
     items += _items("transient", dudhia_column_shapes(run))
     if 3 in radiation_scheme_ids(run):
-        from gpuwm.core.cam3_memory import allocation_shapes
+        from gpuwm.core.cam3_memory import TILE_WORKERS, allocation_shapes
+        limit = {"limit": TILE_WORKERS} if tile_buffer else {}
         items += tuple(MemoryItem(name, category, shape, width)
                        for name, (category, shape, width)
-                       in allocation_shapes(run.nz, run.ny, run.nx).items())
+                       in allocation_shapes(run.nz, run.ny, run.nx, **limit).items())
     if getattr(run, "chem_sets", ""):
         from gpuwm.core.chem_radiation import memory_shapes
         from gpuwm.core.device_inventory import chem_process_memory_shapes
@@ -11234,6 +11627,10 @@ def estimate_domain(dc: DomainConfig, *, spec_bdy_width: int | None = None,
         optics_held, optics_transient = memory_shapes(run, p_top, column_chunk)
         items += _items("physics", optics_held)
         items += _items("transient", optics_transient)
+    from gpuwm.core.shortwave_aerosol import memory_shapes as aerosol_shapes
+    aerosol_held, aerosol_transient = aerosol_shapes(run, p_top, column_chunk)
+    items += _items("physics", aerosol_held)
+    items += _items("transient", aerosol_transient)
     items += tuple(MemoryItem(name,"transient",shape,size) for name,(shape,size)
                    in gfdleta_column_shapes(run,column_chunk=column_chunk).items())
     # The SASE closure's step working set gets its OWN category rather
@@ -11329,6 +11726,15 @@ class ExperimentMemoryEstimate:
     # come to hold, because the call widens into the room that is free.
     legacy_radiation_take_widths: tuple = ()
     legacy_radiation_take_envelope_bytes: int = 0
+    #: This estimate with narrower and narrower legacy calls (:func:`estimate_within`).
+    legacy_radiation_narrower: tuple = field(default=(), repr=False, compare=False)
+    # Columns a piece of the RTE radiation with the chemistry's aerosols has on each domain, None on one without them
+    # (fit_aerosol_radiation); () = none has them, or the width is not picked yet and the narrowest piece is priced.
+    aerosol_radiation_widths: tuple = ()
+    #: What those pieces hold beyond the narrowest (chem_radiation.wider_piece_bytes), on the domain with the most of it:
+    #: one domain's radiation runs at a time. Read from what the pool held, blocks it keeps from the longwave included,
+    #: so the pool's margin does not multiply it again (17,014 MiB planned for 13,347 with 180 x 168 x 49, RTX 5090).
+    wider_radiation_bytes: int = 0
 
     @property
     def fixed_envelope_bytes(self) -> int:
@@ -11412,7 +11818,7 @@ class ExperimentMemoryEstimate:
         return forecast_pool_estimate_bytes(
             self.subtotal_bytes, held_exact_bytes=self.held_exact_bytes,
             headroom=self.headroom,
-            residue_cap_bytes=self.pool_residue_cap_bytes)
+            residue_cap_bytes=self.pool_residue_cap_bytes) + self.wider_radiation_bytes
 
     @property
     def pool_residue_cap_active(self) -> bool:
@@ -11463,7 +11869,7 @@ class ExperimentMemoryEstimate:
         """The envelope's nest term as this estimate evaluates it."""
         return nest_envelope_term_bytes(
             pooled_bytes=max(0, self.alloc_estimate_bytes
-                             - self.held_exact_bytes),
+                             - self.held_exact_bytes - self.wider_radiation_bytes),
             domains=len(self.domains),
             other_domains_share=self.other_domains_share)
 
@@ -11476,7 +11882,7 @@ class ExperimentMemoryEstimate:
             domains=len(self.domains),
             family=self.envelope_family,
             legacy_radiation=self.uses_legacy_radiation,
-            held_exact_bytes=self.held_exact_bytes,
+            held_exact_bytes=self.held_exact_bytes + self.wider_radiation_bytes,
             other_domains_share=self.other_domains_share)
 
     @property
@@ -11504,7 +11910,8 @@ class ExperimentMemoryEstimate:
         """
         nests = max(0, len(self.domains) - 1)
         held = self.held_exact_bytes
-        pooled = max(0, self.alloc_estimate_bytes - held)
+        wider = self.wider_radiation_bytes
+        pooled = max(0, self.alloc_estimate_bytes - held - wider)
         per_nest = math.ceil(ENVELOPE_PER_NEST_FRACTION * nests * pooled)
         less_held = ' less the held arrays' if held else ''
         if nests and self.nest_envelope_bytes < per_nest:
@@ -11531,6 +11938,8 @@ class ExperimentMemoryEstimate:
                 f"{(self.subtotal_bytes - held) / GIB:.2f} {margin}, + "
                 f"urban arrays held at their allocated size "
                 f"{held / GIB:.2f}")
+        if wider:
+            pool += f", + wider pieces of the aerosols' radiation {wider / GIB:.2f}"
         return (f"estimate {self.alloc_estimate_bytes / GIB:.2f} ({pool}) + "
                 f"non-pool {self.envelope_intercept_bytes / GIB:.2f} (CUDA "
                 f"context + local-memory backing store + GF, KF and "
@@ -11635,7 +12044,7 @@ def door_priced_analysis_shapes(exp, door) -> dict:
     return result
 
 
-def door_priced_ingest(ingest, exp, door):
+def door_priced_ingest(ingest, exp, door, *, free_bytes=None):
     """``ingest`` carrying the card price its own door admits it on.
 
     The door's call: the root, the nominal inventory, and
@@ -11644,11 +12053,21 @@ def door_priced_ingest(ingest, exp, door):
 
     import dataclasses
 
-    from gpuwm.ingest.preparation_price import price_preparation
+    from gpuwm.ingest.preparation_price import price_preparation, prices_native_batches
 
     workers = max(0, min(int(door.boundary_workers), int(ingest.n_forcing_times) - 1))
     price = price_preparation(door.route, [exp.root.run], door.inventory,
                               boundary_workers=workers)
+    if prices_native_batches(door.route) and free_bytes is not None:
+        from gpuwm.ingest.preparation_price import native_batch_price
+        from gpuwm.ingest.boundary_stream import chained_enabled
+        batches = native_batch_price(
+            exp.root.run, price, workers=workers, forcing_times=ingest.n_forcing_times,
+            chained=chained_enabled() and getattr(exp, "nudging", None) is None).native_batches
+        if batches.needed(price, free_bytes):
+            return dataclasses.replace(
+                ingest, door_price_bytes=batches.device_bytes,
+                door_host_bytes=batches.host_bytes)
     return dataclasses.replace(ingest, door_price_bytes=int(price.need_bytes))
 
 #: Cadence each PRICED product is fetched at.  The ingest phase's time
@@ -11812,6 +12231,10 @@ INGEST_PEAK_ENVELOPE_BASIS = (
     "residual and x1.20 pool headroom, measured on four CUDA preparations "
     "(1792x1024x55 to a 3:1 nest, H100, 2026-09-28), + CUDA context")
 
+#: A preparation priced in batches (:attr:`IngestMemoryEstimate.in_batches`).
+INGEST_BATCHES_BASIS = ("the card takes the preparation in batches of at most 1 GiB, beside its CUDA context; "
+                        "the prepared arrays stay in host memory")
+
 #: What the CPU preparation holds beyond
 #: :attr:`IngestMemoryEstimate.host_preprocess_floor_bytes`: the
 #: interpolation and initialization scratch built at the SOURCE's levels
@@ -11971,6 +12394,9 @@ class IngestMemoryEstimate:
     device_overhead_bytes: int = field(
         default_factory=lambda: platform_projection_constants()[1])
     preprocess_backend: str = "cuda"
+    #: The card takes the build a batch at a time and its arrays stay in host
+    #: memory (:mod:`gpuwm.ingest.bounded_cuda`), priced there as on the CPU.
+    in_batches: bool = False
     #: HOST bytes of the root's float64 lateral-forcing series
     #: (:func:`lbc_host_series_bytes`).  The CPU preparation keeps it on
     #: the state beside the float32 tables converted from it and the
@@ -11991,6 +12417,9 @@ class IngestMemoryEstimate:
     #: where that door prices before any decode (:func:`door_priced_ingest`);
     #: ``None`` on every other road.
     door_price_bytes: int | None = None
+    # Host arrays retained between device batches, independent of the
+    # subsequent forecast store (the producer can finish before launch).
+    door_host_bytes: int = 0
 
     def category_bytes(self, category: str) -> int:
         return sum(item.nbytes for item in self.items
@@ -12055,6 +12484,11 @@ class IngestMemoryEstimate:
                 * int(self.host_retained_copies))
 
     @property
+    def held_on_host(self) -> bool:
+        """Whether this preparation's arrays are host memory."""
+        return self.preprocess_backend == "cpu" or self.in_batches
+
+    @property
     def host_preprocess_floor_bytes(self) -> int:
         """HOST arrays the CPU preparation certainly holds at one moment.
 
@@ -12070,7 +12504,7 @@ class IngestMemoryEstimate:
         length and level count; :data:`CPU_PREPARATION_PEAK_BASIS` says
         where that was measured.  Zero on the device road.
         """
-        if self.preprocess_backend != "cpu":
+        if not self.held_on_host:
             return 0
         tables = sum(item.nbytes for item in self.items
                      if item.name == "lbc_forcing_tables")
@@ -12105,7 +12539,7 @@ class IngestMemoryEstimate:
         footprint can still be unknown; this term must never be
         presented as all host RAM.
         """
-        if self.preprocess_backend != "cpu":
+        if not self.held_on_host:
             return 0
         intervals = max(0, int(self.n_forcing_times) - 1)
         root_analysis = self.category_bytes("analysis")
@@ -12170,7 +12604,11 @@ class IngestMemoryEstimate:
             return 0
         if self.door_price_bytes is not None:
             return int(self.door_price_bytes)
-        return (self.alloc_estimate_bytes + self.context_bytes
+        pool = self.alloc_estimate_bytes
+        if self.in_batches:
+            from gpuwm.ingest.preparation_price import BATCH_POOL_BYTES
+            pool = min(pool, BATCH_POOL_BYTES)
+        return (pool + self.context_bytes
                 + self.device_overhead_bytes)
 
 
@@ -12185,7 +12623,7 @@ def estimate_ingest(exp: ExperimentConfig, *, source: str,
                     source_fields_per_time: int | None = None,
                     analysis_shapes_by_domain: Mapping[int, Mapping[str, tuple[int, ...]]] | None = None,
                     sequential_domains: bool = False,
-                    preprocess_backend: str = "cuda",
+                    preprocess_backend: str = "cuda", in_batches: bool = False,
                     route: str | None = None,
                     ) -> IngestMemoryEstimate:
     """Itemize the preprocessing phase of ``exp``'s WHOLE DOMAIN TREE.
@@ -12306,7 +12744,7 @@ def estimate_ingest(exp: ExperimentConfig, *, source: str,
                         else profile).cuda_context_bytes),
         device_overhead_bytes=(0 if preprocess_backend == "cpu" else
                                platform_projection_constants(vram_gib=vram_gib)[1]),
-        preprocess_backend=preprocess_backend,
+        preprocess_backend=preprocess_backend, in_batches=in_batches,
         host_boundary_series_bytes=lbc_host_series_bytes(
             run, n_intervals, source=source),
         nest_analysis_bytes=nest_analysis,
@@ -12416,6 +12854,7 @@ class PhaseMemoryEstimate:
     #: ``Machine.host_bytes``), or ``None`` when no machine was given.  What
     #: :meth:`host_preparation_refusal` weighs the CPU preparation against.
     host_ram_bytes: int | None = None
+    host_available_bytes: int | None = None
     #: The source whose published hydrometeors the forecast terms' root
     #: boundary tables carry (:func:`estimate_phases`' ``boundary_source``),
     #: so a surface re-taking a decision from these phases prices the same
@@ -12473,7 +12912,7 @@ class PhaseMemoryEstimate:
 
     @property
     def host_preparation_bytes(self) -> int:
-        """HOST RAM the preparation phase holds when it runs on the CPU.
+        """Host RAM for CPU preparation or the host-returning native CUDA build.
 
         The CPU preparation road (:mod:`gpuwm.preprocess_policy`) takes
         the whole ingest working set off the card, which is why
@@ -12491,7 +12930,9 @@ class PhaseMemoryEstimate:
         (:attr:`IngestMemoryEstimate.host_peak_estimate_bytes`); where they
         are not it is the working set alone.
         """
-        if self.ingest is None or self.ingest.preprocess_backend != "cpu":
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            return self.ingest.door_host_bytes
+        if self.ingest is None or not self.ingest.held_on_host:
             return 0
         peak = self.ingest.host_peak_estimate_bytes
         if peak is not None:
@@ -12500,14 +12941,16 @@ class PhaseMemoryEstimate:
 
     @property
     def host_preparation_floor_bytes(self) -> int:
-        """HOST RAM the CPU preparation certainly holds at one moment.
+        """Admission amount for CPU or bounded host-returning CUDA preparation.
 
         :attr:`IngestMemoryEstimate.host_preprocess_floor_bytes`, plus the
         decoded forcing where the files are visible (itself a floor).  No
         temporaries and no headroom, so a preparation refused on it could
         not have completed.  Zero on the device road.
         """
-        if self.ingest is None or self.ingest.preprocess_backend != "cpu":
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            return self.ingest.door_host_bytes
+        if self.ingest is None or not self.ingest.held_on_host:
             return 0
         floor = self.ingest.host_floor_with_forcing_bytes
         if floor is not None:
@@ -12540,6 +12983,13 @@ class PhaseMemoryEstimate:
         """
         host_bytes = self._weighed_host(host_bytes)
         floor = self.host_preparation_floor_bytes
+        if self.ingest is not None and self.ingest.door_host_bytes:
+            from tilestream.hostroom import host_room
+            available = self.host_available_bytes
+            if host_bytes is not None:
+                available = host_bytes if available is None else min(host_bytes, available)
+            room = host_room(total_bytes=self.host_ram_bytes, available_bytes=available)
+            return room.refusal(preparation_bytes=floor)
         if not floor or host_bytes is None or floor <= host_bytes:
             return None
         held = ("the decoded forcing, the start time's analysis and state "
@@ -12548,7 +12998,7 @@ class PhaseMemoryEstimate:
                 "the start time's analysis and state and the "
                 "lateral-boundary tables, series and frames; the forcing "
                 "decode is held on top of it")
-        return (f"preparing this configuration on the CPU holds at least "
+        return (f"preparing this configuration {self._prepared_where()} holds at least "
                 f"{floor / GIB:.2f} GiB of host RAM at once ({held}), and "
                 f"about {self.host_preparation_bytes / GIB:.2f} GiB at its "
                 f"peak, more than the {host_bytes / GIB:.2f} GiB this "
@@ -12563,11 +13013,10 @@ class PhaseMemoryEstimate:
         THE ONE HOST ADMISSION FOR A STREAMED FORECAST.  ``gpuwm go``
         refuses on it before the download, ``gpuwm check`` fails on it and
         ``gpuwm domain`` sizes against it, so a configuration one of them
-        admits is never one another refuses.  Weighed is everything the
-        streamed run holds in host RAM for the whole run
-        (:attr:`StreamedEnvelope.host_bytes`: the pinned store and its
-        arena plus the lateral-boundary series) against the page-locking
-        budget of the machine it was priced for.
+        admits is never one another refuses.  The peak includes
+        the transfer inventory, lateral tables and, on a measured mixed
+        store, process, setup and history allocations. The independent
+        page-lock limit applies only to transfers and mapped build pages.
 
         The tile planner weighs the store and arena alone, so a domain
         whose store fits and whose boundary series does not was sized by
@@ -12583,9 +13032,18 @@ class PhaseMemoryEstimate:
         if env is None:
             return None
         budget = getattr(env, "host_budget_bytes", None)
-        if budget is None or int(env.host_bytes) <= int(budget):
+        need = int(getattr(env, "peak_host_bytes", env.host_bytes))
+        if budget is None or need <= int(budget):
             return None
         boundary = int(getattr(env, "boundary_table_bytes", 0) or 0)
+        available = getattr(env, "host_available_bytes", None)
+        if available is not None:
+            return (f"the streamed forecast needs {need / GIB:.2f} "
+                    f"GiB of host RAM, including {boundary / GIB:.2f} GiB of "
+                    f"lateral-boundary tables. Of {available / GIB:.2f} GiB "
+                    f"available, {env.host_reserve_bytes / GIB:.2f} GiB is "
+                    f"reserved for the system, leaving a "
+                    f"{budget / GIB:.2f} GiB host budget")
         if boundary:
             return (f"the streamed forecast holds "
                     f"{env.host_bytes / GIB:.2f} GiB of host RAM "
@@ -12613,13 +13071,16 @@ class PhaseMemoryEstimate:
         if (not need or host_bytes is None or need <= host_bytes
                 or self.host_preparation_refusal(host_bytes) is not None):
             return None
-        return (f"preparing this configuration on the CPU is estimated to "
+        return (f"preparing this configuration {self._prepared_where()} is estimated to "
                 f"peak at {need / GIB:.2f} GiB of host RAM, above the "
                 f"{host_bytes / GIB:.2f} GiB this machine has, so it may run "
                 "out of memory after the download; it is not refused "
                 f"because the {self.host_preparation_floor_bytes / GIB:.2f} "
                 "GiB it certainly holds at once fits; a smaller domain, "
                 "fewer vertical levels or a shorter forecast makes room")
+
+    def _prepared_where(self) -> str:
+        return "in batches on the card" if self.ingest.in_batches else "on the CPU"
 
     def _ingest_clause(self) -> str:
         """The ingest term inside a verdict's parenthesis.
@@ -12631,8 +13092,8 @@ class PhaseMemoryEstimate:
         text = f", ingest {self.ingest_envelope_bytes / GIB:.2f} GiB"
         host = self.host_preparation_bytes
         if host:
-            text += (f" of card and about {host / GIB:.2f} GiB of host RAM "
-                     "on the CPU")
+            text += f" of card and about {host / GIB:.2f} GiB of host RAM"
+            text += (" for CUDA batches" if self.ingest.door_host_bytes or self.ingest.in_batches else " on the CPU")
         return text
 
     def fits(self, budget_bytes: int) -> bool:
@@ -12751,7 +13212,9 @@ class PhaseMemoryEstimate:
                      f"{env.radiation_transient_bytes / GIB:.2f} GiB "
                      f"transient on top of them, which is the peak the card "
                      "has to hold")
-        if getattr(env, "boundary_table_bytes", 0):
+        if getattr(env, "pageable_bytes", 0) > getattr(env, "boundary_table_bytes", 0):
+            text += f", with the forecast itself in {env.host_summary()}"
+        elif getattr(env, "boundary_table_bytes", 0):
             text += (f", with the forecast itself in "
                      f"{env.pinned_bytes / GIB:.2f} GiB of pinned host RAM "
                      f"plus {env.boundary_table_bytes / GIB:.2f} GiB of "
@@ -12818,10 +13281,41 @@ def streamed_forecast_envelope(exp: ExperimentConfig, *, machine=None, resident_
     if not options.enabled:
         return None
     try:
-        return streaming.streamed_envelope(
-            exp.domains[0].run, options, machine=machine, resident_estimate=resident_estimate,
-            forcing_interval_seconds=forcing_interval_seconds,
-            forcing_intervals=forcing_intervals, source=source)
+        from dataclasses import replace
+        from tilestream import autoplan
+
+        cfg = exp.domains[0].run
+        def price(decision=None):
+            if decision is None and len(exp.domains) == 1:
+                # As the run door decides and prices it, in the main memory this source's store may take.
+                decision = streaming.cold_single_domain_decision(
+                    exp, machine=streaming._store_machine(machine, options, source=source), options=options,
+                    estimate=resident_estimate,
+                    boundary_bytes=streaming._boundary_series_host_bytes(
+                        cfg, forcing_interval_seconds, forcing_intervals, source=source))
+            return (streaming.streamed_envelope if decision is None else streaming.lone_tiles_price)(
+                cfg, options, decision, machine=machine, resident_estimate=resident_estimate,
+                forcing_interval_seconds=forcing_interval_seconds,
+                forcing_intervals=forcing_intervals, source=source)
+        try:
+            return price()
+        except autoplan.CannotPlan as error:
+            target = streaming._store_machine(machine, options, source=source)
+            if (error.resource != "host" or target is None
+                    or not target.pageable_store or target.phase_room is None):
+                return None
+            # Report the rejected geometry against the real host. Without
+            # a tile shape a host refusal became a resident VRAM error.
+            # Only the size query gets unlimited RAM, never an admission.
+            trial = replace(target, host_bytes=1 << 60, host_available_bytes=None,
+                            host_limit_bytes=None, pinned_fraction=1.0)
+            shape = streaming.decide(
+                cfg, replace(options, host_budget_bytes=None), machine=trial,
+                resident_estimate=resident_estimate)
+            env = price(shape)
+            if env is not None and env.peak_host_bytes > target.host_budget_bytes:
+                return env
+            return None
     except Exception:                    # a gate never dies on its estimate
         return None
 
@@ -12830,6 +13324,44 @@ def streamed_forecast_envelope(exp: ExperimentConfig, *, machine=None, resident_
 #: prices the ingest phase for.  A sentinel rather than ``None``, because
 #: ``None`` is itself a boundary source (one that publishes nothing).
 _SAME_AS_SOURCE = object()
+
+
+def _whole_as_the_run_stores_it(exp, forecast, machine, source, urban_columns, headroom_bytes=0):
+    """The price of the storage a run takes for this main domain on this card, where that is not ``forecast``; else None.
+
+    ``forecast`` is the least the domain runs in, its arrays sharing memory
+    in the widest walk of MYNN. The run narrows that walk before it takes
+    windows (:func:`gpuwm.core.resident_main.fit_auto`): 354 x 284 x 49 on
+    7.25 GiB was reported in 4 tiles where the run holds it whole. And on a
+    card with room it takes the ordinary storage, which is larger: this
+    page named 11.3 GiB for a run that starts with "needs 16.3". Asked of
+    the run's own admission and decision. A sizing search that leaves
+    ``headroom_bytes`` free keeps the least where the larger one is over it.
+    """
+    from gpuwm.core.resident_main import MainEstimate, storage_price
+    if (not isinstance(forecast, MainEstimate) or len(exp.domains) != 1
+            or getattr(machine, "vram_bytes", None) is None):
+        return None
+    from gpuwm.core import streaming
+    from tilestream.autoplan import CannotPlan
+    options = streaming.options_for_domain(exp.domains[0], getattr(exp, "tiles", None) or streaming.OFF)
+    if options.enabled and (options.mode != "auto" or options.tile_nx is not None):
+        return None
+    try:
+        if not options.enabled:
+            estimate = storage_price(exp, machine, source, urban_columns=urban_columns)
+        else:
+            estimate = streaming.cold_single_domain_admission(
+                exp, machine=machine, options=options, source=source, urban_columns=urban_columns)
+            if streaming.cold_single_domain_decision(
+                    exp, machine=machine, options=options, estimate=estimate).stream:
+                return None
+    except (streaming.StreamingRefused, CannotPlan):
+        return None
+    if estimate is None or isinstance(estimate, MainEstimate):
+        return estimate if options.enabled else None
+    return (estimate if estimate.peak_envelope_bytes + EXTERNAL_MARGIN_BYTES + int(headroom_bytes)
+            <= int(machine.vram_bytes) else None)
 
 
 @_priced_as_run
@@ -12920,9 +13452,8 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
     """
     if boundary_source is _SAME_AS_SOURCE:
         boundary_source = source
-    from gpuwm.preprocess_policy import resolve_preprocess_backend
-    preprocess_backend = resolve_preprocess_backend(
-        source=source, experiment=exp, requested=preprocess_backend)
+    from gpuwm.preprocess_policy import resolve_preprocess_backend, tiles_in_host_memory
+    preprocess_backend = resolve_preprocess_backend(preprocess_backend)
     from gpuwm.boundary_fields import source_boundary_species
     forecast = estimate_experiment(
         exp, column_chunk=column_chunk,
@@ -12939,6 +13470,7 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
         card_free_bytes=(_machine_vram_bytes(machine)
                          if _machine_vram_bytes(machine) is not None
                          else card_free_bytes),
+        **card_reading(machine),
         # ...and a door with an allocation leg hands its budget over, so
         # the width priced never fails a leg that one wave passes.
         alloc_budget_bytes=alloc_budget_bytes,
@@ -12969,9 +13501,16 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
             decoded_valid_times=decoded_valid_times,
             source_fields_per_time=source_fields_per_time,
             analysis_shapes_by_domain=analysis_shapes_by_domain, sequential_domains=sequential_domains,
-            preprocess_backend=preprocess_backend, route=preparation_route)
+            preprocess_backend=preprocess_backend, route=preparation_route,
+            in_batches=(preprocess_backend != "cpu" and own_door is None
+                        and tiles_in_host_memory(experiment=exp)))
         if own_door is not None:
-            ingest = door_priced_ingest(ingest, exp, own_door)
+            ingest = door_priced_ingest(
+                ingest, exp, own_door,
+                free_bytes=_machine_vram_bytes(machine) or card_free_bytes)
+    whole = _whole_as_the_run_stores_it(exp, forecast, machine, boundary_source, urban_columns, headroom_bytes)
+    if whole is not None:
+        forecast = whole
     resident_forecast = forecast.peak_envelope_bytes
     tree_road = None
     if len(getattr(exp, "domains", ()) or ()) > 1:
@@ -13008,10 +13547,19 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
         # The forecast's own LBC schedule, the one ``estimate_experiment``
         # sized the resident device tables with above: the streamed domain
         # keeps that series on the host, and it is part of its host claim.
-        streamed = streamed_forecast_envelope(
+        streamed = None if whole is not None else streamed_forecast_envelope(
             exp, machine=machine, resident_estimate=forecast,
             forcing_interval_seconds=forcing_interval_seconds,
             forcing_intervals=forcing_intervals, source=boundary_source)
+    if streamed is None and tree_road is None:
+        # Whole on this card or within the user's limit: now the radiation with aerosols takes the room that is left.
+        room = _machine_vram_bytes(machine)
+        room = card_free_bytes if room is None else room
+        limit = getattr(getattr(exp, "tiles", None), "vram_budget_bytes", None)
+        if room is not None:
+            room = min(int(room) - int(headroom_bytes), int(limit or room))
+            forecast = fit_aerosol_radiation(forecast, exp, room, alloc_budget_bytes=alloc_budget_bytes)
+            resident_forecast = forecast.peak_envelope_bytes
     return PhaseMemoryEstimate(
         forecast=forecast, ingest=ingest,
         # THE PEAK, NOT THE HOLD.  ``vram_bytes`` is what a streamed
@@ -13028,8 +13576,15 @@ def estimate_phases(exp: ExperimentConfig, *, source: str,
         resident_forecast_envelope_bytes=resident_forecast,
         preprocess_backend=preprocess_backend,
         host_ram_bytes=_machine_host_bytes(machine),
+        host_available_bytes=getattr(machine, "host_available_bytes", None),
         boundary_source=boundary_source,
     )
+
+
+def card_reading(machine) -> dict:
+    """What the run reads beside its own CUDA context, for :func:`estimate_experiment`; nothing for a named card."""
+    beside = getattr(machine, "vram_beside_context_bytes", None)
+    return {} if beside is None else {"card_read_bytes": int(beside)}
 
 
 def _machine_vram_bytes(machine) -> int | None:
@@ -13151,7 +13706,9 @@ def thompson_generation_coefficient_bytes(cfg) -> int:
         return thompson_coefficient_bytes(aerosol=True, hail=True)
     if int(cfg.mp_physics) not in (8, 28):
         return 0
-    if int(cfg.mp_physics) == 28 or CLASSIC_GENERATIONS[cfg.thompson_version].backend != "column":
+    # A plan may ask with a pair the configuration refuses (mp 8 with the WRF 3.9 generation): that has mp 8's tables.
+    generation = CLASSIC_GENERATIONS.get(cfg.thompson_version)
+    if int(cfg.mp_physics) == 28 or generation is None or generation.backend != "column":
         return thompson_coefficient_bytes(int(cfg.mp_physics) == 28)
     from gpuwm.core.thompson_column import TABLE_ARGUMENTS
     from gpuwm.core.thompson_contract import AUXILIARY_TABLE_RECORDS, GENERATED_TABLE_FILES, TableRecord
@@ -13192,8 +13749,10 @@ def estimate_experiment(
         lake_columns=None,
         pool_residue_cap_bytes: int | None = None,
         card_free_bytes: int | None = None,
+        card_read_bytes: int | None = None,
         alloc_budget_bytes: int | None = None,
         headroom_bytes: int = 0,
+        allow_main_workspace: bool = True,
 ) -> ExperimentMemoryEstimate:
     """Sum the per-domain itemizations; count the lru_cache-shared
     k-distribution tables ONCE (rrtmgp.py:324/:436 -- baseline behavior,
@@ -13231,6 +13790,9 @@ def estimate_experiment(
     (:func:`gpuwm.core.rrtmg_legacy.legacy_wide_chunk_width`, asked with
     those bytes less the non-pool and resident terms the forecast holds
     beside the call); ``None`` prices the one-wave width, as before.
+    ``card_read_bytes`` is what the run reads beside its own CUDA context,
+    where the door knows it (``vram_beside_context_bytes``): that width and
+    the scratch of Grell-Freitas follow the reading.
 
     ``alloc_budget_bytes`` is the budget of a door's allocation leg (``gpuwm
     check``: the free bytes less its reserve).  Given, the legacy width is
@@ -13250,8 +13812,10 @@ def estimate_experiment(
     by_id = {dc.grid_id: dc for dc in exp.domains}
     from gpuwm.core.cam_ozone import cam_ozone_domain_ids
     ozone_domains = cam_ozone_domain_ids(exp)
-    from gpuwm.core.uh_diag import declared_follower_slots
-    follower_slots = declared_follower_slots(exp.domains)
+    from gpuwm.core.uh_diag import declared_tracker_slots
+    follower_slots = declared_tracker_slots(exp)
+    from gpuwm.experiment import late_starts
+    later = late_starts(exp)
     domains = tuple(
         estimate_domain(
             dc, spec_bdy_width=exp.spec_bdy_width,
@@ -13270,6 +13834,7 @@ def estimate_experiment(
                   float(dc.run.clock_dt or dc.run.dt) /
                   float(exp.root.run.clock_dt or exp.root.run.dt))}
                if exp.root.run.dfi_opt and exp.root.run.time_step_dfi > 0 else {}),
+            filtered=getattr(dc, "spawn", None) is None and dc.grid_id not in later,
             urban_columns=(urban_columns or {}).get(int(dc.grid_id)),
             lake_columns=(lake_columns or {}).get(int(dc.grid_id)),
             eclipse_window=eclipse_window_of(exp, dc))
@@ -13426,8 +13991,20 @@ def estimate_experiment(
             exp, resident_threads=device_profile.resident_thread_capacity),
         history_snapshot_bytes=borrowed_history_snapshot_bytes(exp),
     )
+    if not tile_buffer:
+        estimate = price_cumulus_whole(estimate, exp)
+    if (allow_main_workspace and not tile_buffer and len(exp.domains) == 1
+            and (exp.domains[0].run.mp_physics == 28 if uses_legacy
+                 else exp.domains[0].run.mp_physics in (8, 18))):
+        from gpuwm.core import resident_main
+        estimate = resident_main.price(exp, estimate)
+    if allow_main_workspace and not tile_buffer and len(exp.domains) == 1:
+        from gpuwm.core.root_tile_price import whole_estimate
+        estimate = whole_estimate(exp, estimate)
     if card_free_bytes is not None:
-        estimate = fit_convection_scratch(estimate, exp, int(card_free_bytes))
+        # The two rules that put the reader's context back themselves ask for the figure without it.
+        as_read = int(card_free_bytes) if card_read_bytes is None else min(int(card_free_bytes), int(card_read_bytes))
+        estimate = fit_convection_scratch(estimate, exp, as_read, tile_buffer=tile_buffer)
     if estimate.history_snapshot_bytes and card_free_bytes is not None:
         estimate = fit_history_snapshot(estimate, int(card_free_bytes) - int(headroom_bytes),
                                         alloc_budget_bytes=alloc_budget_bytes)
@@ -13482,8 +14059,7 @@ def estimate_experiment(
     take_widths = tuple(
         legacy_wide_chunk_width(
             base=base, ncol_day=None,
-            free_bytes=max(0, int(card_free_bytes)
-                           + device_profile.cuda_context_bytes - beside),
+            free_bytes=max(0, as_read + device_profile.cuda_context_bytes - beside),
             **legacy_terms(dc))
         if is_legacy(dc) and not radiation_borrows_config(
             dc.run, domains=len(exp.domains)) else None
@@ -13505,8 +14081,6 @@ def estimate_experiment(
             **(wide_legacy_pool_margin(exp.domains, estimate)
                if any(widths) else {}))
 
-    if not any(take_widths):
-        return estimate
     budget -= int(headroom_bytes)
 
     def over(priced):
@@ -13514,20 +14088,64 @@ def estimate_experiment(
                 or (alloc_budget_bytes is not None
                     and priced.alloc_estimate_bytes > int(alloc_budget_bytes)))
 
-    take = at(take_widths)
-    widths, priced = take_widths, take
-    while any(widths) and over(priced):
-        # One factor narrower on every widened domain: 4 -> 2 -> one wave.
-        widths = tuple(
-            None if not width or width // 2 <= base else width // 2
-            for width in widths)
-        priced = at(widths)
-    if widths == take_widths or over(priced):
-        # The take is the price, or one wave does not fit either and the
-        # door refuses the one-wave price, as before.
-        return priced
-    return replace(priced, legacy_radiation_take_widths=take_widths,
-                   legacy_radiation_take_envelope_bytes=take.peak_envelope_bytes)
+    def pieces(priced):
+        """``priced`` with one wave, then half a wave, a quarter, and so on, for a deep column.
+
+        Above 107 levels the ordinary shortwave runs, one wave of it is 4.0 GB at 200 levels, and the call cuts it to
+        the card by itself (rrtmg_legacy.legacy_narrow_chunk_width). Charged the whole wave, 150 x 130 x 300 was
+        refused at 16.01 GiB. The same run went through three radiation calls with 10.90 GiB free.
+        """
+        from gpuwm.core import rrtmg_fast as _fast, rrtmg_lw as _lw
+        cuts = [is_legacy(dc) and not _fast.sw_fused_fits(dc.run.nz + 1, limit=_fast.SW_FUSED_SMEM_LIMIT)
+                for dc in exp.domains]
+        width, found = base, [priced]
+        while any(cuts) and width > _lw.BATCH_CHUNK_QUANTUM:
+            width = max(int(_lw.BATCH_CHUNK_QUANTUM), width // 2)
+            calls = tuple(min(call, legacy_radiation_vram_bytes(column_chunk=width, fast=None, **legacy_terms(dc)))
+                          if cut else call for dc, cut, call in zip(exp.domains, cuts, legacy_calls))
+            priced = replace(
+                priced, workspace_bytes=(priced.workspace_bytes if uses_rrtmgp else max(calls) + flg_storage),
+                legacy_call_peak_by_domain=calls if uses_rrtmgp else ())
+            found.append(priced)
+        return found
+
+    # One factor narrower on every widened domain, 4 -> 2 -> one wave, and then its pieces.
+    widths, ladder = take_widths, [at(take_widths) if any(take_widths) else estimate]
+    while any(widths):
+        widths = tuple(None if not width or width // 2 <= base else width // 2 for width in widths)
+        ladder.append(at(widths))
+    waves = len(ladder)
+    ladder += pieces(ladder[-1])[1:]
+    fits = next((k for k, one in enumerate(ladder) if not over(one)), None)
+    if fits is None:
+        return ladder[-1]
+    if fits:
+        # Down to one wave the price names the width the call can take instead.
+        took = dict(legacy_radiation_take_widths=take_widths,
+                    legacy_radiation_take_envelope_bytes=ladder[0].peak_envelope_bytes)
+        ladder[1:waves] = [replace(one, **took) for one in ladder[1:waves]]
+    return replace(ladder[fits], legacy_radiation_narrower=tuple(ladder[fits + 1:]))
+
+
+def estimate_within(estimate, budget_bytes: int):
+    """``estimate`` with the widest legacy radiation call that keeps it inside ``budget_bytes``, else with the narrowest.
+
+    The width is a choice of speed: the call takes the room it finds, and one wave or a piece of it where there is no more.
+    The history frame on the card gives way before it, as in :func:`fit_history_snapshot`. Both were fitted to the card's
+    free bytes. What a run holds back beside that (the rebuild of a nest that moves, a limit of the user) is known later.
+
+    THE BREAKAGE: a card with more memory got a slower run. A main domain with a moving nest of 300 x 300 ran whole on
+    9.5 GB, with radiation calls of 2,048 columns. On 10 GB it was priced with calls of 4,096, which fit the card and not
+    the card less the rebuild, 9.15 against 8.61 GB, and it went into windows, by the plan's own estimate five times slower.
+    """
+    if estimate.peak_envelope_bytes <= int(budget_bytes):
+        return estimate
+    for one in (estimate, *getattr(estimate, "legacy_radiation_narrower", ())):
+        if getattr(one, "history_snapshot_bytes", 0):
+            one = fit_history_snapshot(one, int(budget_bytes) + EXTERNAL_MARGIN_BYTES)
+        if one.peak_envelope_bytes <= int(budget_bytes):
+            break
+    return one
 
 
 @_priced_as_run
@@ -13614,6 +14232,7 @@ def admission_estimate(exp: ExperimentConfig, *, machine=None, source=None,
             boundary_species=source_boundary_species(source),
             urban_columns=urban_columns,
             card_free_bytes=_machine_vram_bytes(machine),
+            **card_reading(machine),
             **single_card_residue_terms(exp))
 
 
@@ -13658,7 +14277,7 @@ class ReservePolicy:
         between what the pool hands out and what it holds onto.
         """
         overhead = (PROBE_DEVICE_OVERHEAD_BYTES if exp is None
-                    else non_pool_device_bytes(exp, profile=profile))
+                    else non_pool_device_bytes(exp, profile=profile) + _cumulus_whole_change(exp, profile))
         retention = (0 if estimate_bytes is None else math.ceil(
             POOL_RESERVED_OVER_ESTIMATE_FRACTION * int(estimate_bytes)))
         return cls(retention_residual_bytes=retention,
@@ -13669,7 +14288,7 @@ class ReservePolicy:
                  profile: DeviceLocalMemoryProfile | None = None
                  ) -> "ReservePolicy":
         overhead = (PROBE_DEVICE_OVERHEAD_BYTES if exp is None
-                    else non_pool_device_bytes(exp, profile=profile))
+                    else non_pool_device_bytes(exp, profile=profile) + _cumulus_whole_change(exp, profile))
         return cls(retention_residual_bytes=pool_retention_residual_bytes(),
                    device_overhead_bytes=overhead)
 
@@ -13709,6 +14328,27 @@ def evaluate_alloc_gates(*, measured_used_bytes: int | None,
     }
 
 
+def chosen_card_uuid() -> str | None:
+    """The first card ``CUDA_VISIBLE_DEVICES`` names, as its uuid, or None without a mask.
+
+    THE BREAKAGE (3.1.3): nvidia-smi lists every card whatever the mask says,
+    so ``CUDA_VISIBLE_DEVICES=GPU-<second card> gpuwm domain`` sized the area
+    for the first card.  A mask that names no single card of this machine
+    raises the supervisor's refusal, as the run itself does.
+    """
+
+    first = (os.environ.get("CUDA_VISIBLE_DEVICES") or "").split(",")[0].strip()
+    if first in ("", "-1"):
+        return None
+    from gpuwm.supervisor import GPUPreflightError, _visible_single_gpu, query_gpus
+    cards = query_gpus()
+    try:
+        return _visible_single_gpu(cards, first).uuid
+    except GPUPreflightError as refusal:
+        # --gpu-uuid belongs to `gpuwm run`; the doors that ask here have no such option.
+        raise GPUPreflightError(str(refusal).replace(" or --gpu-uuid)", ")")) from None
+
+
 def device_wide_used_bytes(*, device_id: str | None = None) -> int:
     """Device memory held by EVERY process on the card, from NVML.
 
@@ -13723,8 +14363,14 @@ def device_wide_used_bytes(*, device_id: str | None = None) -> int:
     Fails closed through ``supervisor.GPUPreflightError`` when nvidia-smi is
     unavailable: a rail that cannot be measured must never read as headroom.
     """
+    from gpuwm import cards, supervisor
     from gpuwm.supervisor import _run_nvidia_smi
 
+    device_id = device_id or chosen_card_uuid()
+    if _run_nvidia_smi is supervisor.ASK_NVIDIA_SMI:
+        read = cards.reading_of(device_id)
+        if read is not None:
+            return read.used_mib * 1024 ** 2
     arguments = ["--query-gpu=memory.used", "--format=csv,noheader,nounits"]
     if device_id is not None:
         arguments.append(f"--id={device_id}")
@@ -13747,6 +14393,7 @@ def device_physical_total_bytes(*, device_id: str | None = None) -> int | None:
     try:
         from gpuwm.supervisor import _run_nvidia_smi
 
+        device_id = device_id or chosen_card_uuid()
         arguments = ["--query-gpu=memory.total", "--format=csv,noheader,nounits"]
         if device_id is not None:
             arguments.append(f"--id={device_id}")
@@ -13755,6 +14402,41 @@ def device_physical_total_bytes(*, device_id: str | None = None) -> int | None:
     except Exception:
         return None
     return total if total > 0 else None
+
+
+def device_unused_bytes(*, device_id: str | None = None) -> int | None:
+    """What NVML calls free on the card, or None if unreadable.
+
+    Less than total minus used where the driver keeps memory for itself: 436 MiB on an RTX 5090, in neither figure.
+    """
+    try:
+        from gpuwm.supervisor import _run_nvidia_smi
+
+        device_id = device_id or chosen_card_uuid()
+        arguments = ["--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+        if device_id is not None:
+            arguments.append(f"--id={device_id}")
+        return int(_run_nvidia_smi(arguments).strip().splitlines()[0]) * 1024 ** 2
+    except Exception:
+        return None
+
+
+_physical_totals: dict = {}
+
+
+def _physical_total(arguments: dict) -> int | None:
+    """The size of one named card, asked once a process: it cannot change under a running one.
+
+    What is used on the card is asked every time."""
+    from gpuwm import supervisor
+
+    key = (arguments.get("device_id"), device_physical_total_bytes, supervisor._run_nvidia_smi)
+    total = _physical_totals.get(key)
+    if total is None:
+        total = device_physical_total_bytes(**arguments)
+        if total is not None and key[0] is not None:
+            _physical_totals[key] = total
+    return total
 
 
 def cap_free_to_device_wide(free_bytes: int, *, device_id: str | None = None
@@ -13768,7 +14450,7 @@ def cap_free_to_device_wide(free_bytes: int, *, device_id: str | None = None
     free = int(free_bytes)
     arguments = {} if device_id is None else {"device_id": device_id}
     try:
-        total = device_physical_total_bytes(**arguments)
+        total = _physical_total(arguments)
         used = device_wide_used_bytes(**arguments)
     except Exception:
         return free, False
@@ -13838,7 +14520,8 @@ def device_free_and_total_bytes(device: int | None = None) -> tuple[int, int]:
     agree and the cap is a no-op.
 
     The reading is taken after :func:`release_unreachable_device_memory`,
-    so it does not depend on what this process ran before.
+    so it does not depend on what this process ran before. A run under a
+    memory lease reads what the lease leaves it, where that is less.
 
     ``device`` None reads the current device, as ``cupy.cuda.Device()``
     does.
@@ -13851,7 +14534,25 @@ def device_free_and_total_bytes(device: int | None = None) -> tuple[int, int]:
         release_unreachable_device_memory(cp)
         free, total = cp.cuda.runtime.memGetInfo()
     free, _ = cap_free_to_device_wide(free, device_id=selected.pci_bus_id)
-    return int(free), int(total)
+    return leased_on_card(free, device), int(total)
+
+
+def leased_on_card(free_bytes: int, device=None) -> int:
+    """``free_bytes`` of a card, or, where that is less, what this run's memory lease leaves beside its own pool there.
+
+    THE BREAKAGE THIS PREVENTS: once the CUDA context is added back to a reading, the lease has to bound it again, and the
+    whole lease is too much for a run that holds a part of it: a nest that starts later was planned past the lease.
+    ``device`` None is the current card.
+    """
+    import cupy as cp
+
+    selected = cp.cuda.Device() if device is None else cp.cuda.Device(device)
+
+    def held():
+        with selected:
+            return cp.get_default_memory_pool().total_bytes()
+
+    return leased_free_bytes(free_bytes, device=lambda: selected.id, held=held)
 
 
 def cap_free_to_physical(free_bytes: int, *,
@@ -13897,14 +14598,18 @@ def device_rail_free_bytes(rail_bytes: int, *,
 
 def recommend_column_chunk(exp: ExperimentConfig, budget_bytes: int, *,
                            start_chunk: int | None = None,
-                           floor: int = 1) -> int | None:
+                           floor: int = 1, fits=None) -> int | None:
     """FIRST over-budget lever (robust-5 / architecture section E): the
     largest halving of ``start_chunk`` (down to ``floor``) whose estimate
-    fits the budget, or None if none fits."""
+    fits the budget, or None if none fits.  ``fits`` (chunk -> bool) replaces
+    that test where the caller has more to satisfy than the estimate."""
+    if fits is None:
+        def fits(chunk):
+            return estimate_experiment(
+                exp, column_chunk=chunk).alloc_estimate_bytes <= budget_bytes
     chunk = int(exp.column_chunk if start_chunk is None else start_chunk)
     while chunk >= floor:
-        estimate = estimate_experiment(exp, column_chunk=chunk)
-        if estimate.alloc_estimate_bytes <= budget_bytes:
+        if fits(chunk):
             return chunk
         chunk //= 2
     return None
@@ -14109,6 +14814,7 @@ def _materialize_physics(state, cfg: RunConfig, start_time: datetime,
     import numpy as np
     from gpuwm.core.physics import (PBL_RQI_MICROPHYSICS, initialize_physics,
                                     physics_retains_ysu_output,
+                                    physics_composes_tendencies,
                                     physics_reuses_pbl_composition)
     from gpuwm.core.state import DTYPE
 
@@ -14151,7 +14857,7 @@ def _materialize_physics(state, cfg: RunConfig, start_time: datetime,
         # _and_physics_name_one_set.
         if driver.pbl_tendencies.rqi is None:
             driver.pbl_tendencies.rqi = zero_m()
-        if ((radiation_enabled(cfg) or cfg.cu_physics)
+        if (physics_composes_tendencies(cfg)
                 and not physics_reuses_pbl_composition(cfg)):
             if driver.tendencies.rqi is None:
                 driver.tendencies.rqi = zero_m()
@@ -14435,9 +15141,6 @@ def run_alloc_preflight(
 # ---------------------------------------------------------------------------
 
 def _load_experiment_any(path: Path) -> ExperimentConfig:
-    import io
-    import tomllib
-
     from gpuwm.case_data import load_experiment_case
     from gpuwm.config import load_config
     from gpuwm.config_authority import read_config_authority
@@ -14447,7 +15150,7 @@ def _load_experiment_any(path: Path) -> ExperimentConfig:
 
     authority = read_config_authority(path)
     if is_experiment_toml_bytes(authority.payload):
-        raw = tomllib.load(io.BytesIO(authority.payload))
+        raw = config_tables(authority.payload)
         if "case_data" not in raw:
             # `gpuwm domain --source gfs|hrrr` deliberately emits no
             # [case_data]: those tables feed the native front door.  The
@@ -14608,75 +15311,34 @@ def _check_bem_basis(estimate, prepared, *, alloc: bool = False) -> str | None:
     return urban_columns_line(prepared.urban_columns)
 
 
-def _recorded_source_forcing_interval(raw: dict) -> float | None:
-    """The boundary cadence a config with no staged case still states.
+from gpuwm.source_drivability import (_recorded_source_forcing_interval,
+                                      recorded_forcing_interval_seconds)  # noqa: E402
 
-    An emitted ``[fetch]`` table carries ``cadence`` only for the
-    producers whose fetch takes the flag.  Every other one -- the ones
-    retrieved as a whole window in a single call -- gets a table that
-    names the producer and no cadence at all, and this read answered
-    ``None`` for it.  The callers then priced the file at
-    :data:`DEFAULT_FORCING_INTERVAL_SECONDS`, 21,600 s, while the
-    ``namelist.wps`` emitted BESIDE that very file says
-    ``interval_seconds = 3600``.
 
-    MEASURED, at a declared 16 GiB card on the 12/3 km ladder: the
-    wizard sized the ladder at the producer's own 3,600 s and printed
-    ``peak envelope 13.74 GiB``, and the memory check it then ran on its
-    own output priced the same file at 21,600 s and printed ``forecast
-    needs 13.69 GiB``.  One command, one file, two prices, and the lower
-    of the two was the one that described a run that is not going to
-    happen: the boundaries this file will be prepared with are hourly,
-    which is the number its own namelist carries.
+def nest_start_refusal(exp: ExperimentConfig, raw: dict) -> str | None:
+    """Why a nest's own ``start_time`` cannot start from this ``[fetch]``.
 
-    The cadence is the PRODUCER's published fact, so it is read from the
-    registry row rather than from a second table here, and a newly
-    registered producer reaches this answer without an edit.  A row that
-    declares no cadence, and a table naming nothing registered, still
-    answer ``None``: a guessed cadence would ask the preparation for
-    valid times the producer never published, which is the breakage
-    :func:`gpuwm.source_adapters.source_forcing_interval_seconds`
-    refuses outright.
+    A nest that starts later reads the forcing of its start time. The
+    preparation refuses a start between two forcing times only once the
+    forcing is fetched, so every fetched route asks here first. Local files
+    keep their own spacing, which nothing has read yet: no answer for them.
     """
-    from gpuwm.source_adapters import (default_edge_interval_seconds,
-                                       source_forcing_interval_seconds)
+    from gpuwm.experiment import delayed_domain_ids, validate_boundary_timing
+    from gpuwm.source_drivability import local_input_requested
 
     fetch = raw.get("fetch")
-    if not isinstance(fetch, dict):
+    if ("case_data" in raw or not isinstance(fetch, dict)
+            or local_input_requested(fetch) or not delayed_domain_ids(exp)):
         return None
-    recorded = fetch.get("source")
-    if not isinstance(recorded, str):
+    interval = recorded_forcing_interval_seconds(raw)
+    if not interval:
         return None
     try:
-        source_forcing_interval_seconds(recorded)
-        # The spacing this table's own fetch takes when it names none.
-        return default_edge_interval_seconds(
-            recorded, start_hour=fetch.get("forecast_start_hour") or 0,
-            hours=fetch.get("hours"), product=fetch.get("era5_product"),
-            cycle=fetch.get("cycle"), transport=fetch.get("transport"))
-    except (TypeError, ValueError):
-        return None
-
-
-def recorded_forcing_interval_seconds(raw: dict) -> float | None:
-    """The boundary cadence a configuration with no staged case states,
-    for every surface that prices one: a declared ``[fetch] cadence`` in
-    hours, else the recorded producer's published cadence
-    (:func:`_recorded_source_forcing_interval`), else ``None``.
-
-    ONE read for ``gpuwm check``, ``gpuwm go`` and ``run-plan
-    --estimate``.  The plan review used to read only the declared
-    cadence and price a producer with none at
-    :data:`DEFAULT_FORCING_INTERVAL_SECONDS`, while the check priced the
-    same file at the producer's own cadence -- the same one-file-two-prices
-    defect :func:`_recorded_source_forcing_interval` closed on the check,
-    left open on the document a front end renders.
-    """
-
-    cadence = (raw.get("fetch") or {}).get("cadence")
-    if cadence is not None:
-        return float(cadence) * 3600.0
-    return _recorded_source_forcing_interval(raw)
+        validate_boundary_timing(exp, int(interval),
+                                 source=f"[fetch] source = {fetch.get('source')}")
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 def config_forcing_schedule(
@@ -14696,8 +15358,6 @@ def config_forcing_schedule(
     used to be ``None`` there, and ``None`` is what every caller turns
     into :data:`DEFAULT_FORCING_INTERVAL_SECONDS`.
     """
-    import io
-    import tomllib
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import is_experiment_toml_bytes
@@ -14706,7 +15366,7 @@ def config_forcing_schedule(
     authority = read_config_authority(path)
     if not is_experiment_toml_bytes(authority.payload):
         return None, None
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     table = raw.get("case_data")
     if not isinstance(table, dict):
         if fetch_cadence_hours is not None:
@@ -14777,8 +15437,6 @@ def config_forcing_source(path: Path, *,
     they typed themselves.  Pass ``priced_only=False`` to get the
     recorded name back so the note can say which source it was.
     """
-    import io
-    import tomllib
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import is_experiment_toml_bytes
@@ -14788,20 +15446,19 @@ def config_forcing_source(path: Path, *,
     if not is_experiment_toml_bytes(authority.payload):
         return None
     return recorded_forcing_source(
-        tomllib.load(io.BytesIO(authority.payload)), priced_only=priced_only)
+        config_tables(authority.payload), priced_only=priced_only)
 
 
 def payload_forcing_source(payload) -> str | None:
     """:func:`recorded_forcing_source` of a configuration's bytes (or text), the
     name ``gpuwm check`` prices; ``None`` when they are not an experiment."""
-    import tomllib
 
     from gpuwm.experiment import is_experiment_toml_bytes
 
     data = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload or b"")
     if not data or not is_experiment_toml_bytes(data):
         return None
-    return recorded_forcing_source(tomllib.loads(data.decode("utf-8")))
+    return recorded_forcing_source(config_tables(data))
 
 
 def recorded_forcing_source(raw: dict, *,
@@ -14841,8 +15498,6 @@ def config_preparation_route(path: Path) -> str | None:
     priced here at the ``experiment`` row's higher headroom on purpose,
     at or above what that door charges.
     """
-    import io
-    import tomllib
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import is_experiment_toml_bytes
@@ -14850,7 +15505,7 @@ def config_preparation_route(path: Path) -> str | None:
     authority = read_config_authority(Path(path))
     if not is_experiment_toml_bytes(authority.payload):
         return None
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     table = raw.get("fetch")
     if isinstance(table, dict) and isinstance(table.get("source"), str):
         return None
@@ -15012,8 +15667,14 @@ def memory_gate_verdict(gates: dict[str, bool | None]) -> str:
     return "pass"
 
 
-def _note_unstaged_fork_tables(config=None) -> None:
-    """One note when the HRRR fork's Thompson tables are not on this machine yet.
+#: The schemes whose tables `gpuwm check` names in a note: the first run makes or fetches them.
+#: THE BREAKAGE THIS CLOSES: check and domain said nothing at all for mp_physics = 29, 38, 55 and
+#: TEMPO, though a first run of the hail-aware scheme brings 980 MB.
+_NOTED_TABLE_FAMILIES = ("thompson-fork", "thompson38", "tempo", "rcon", "ishmael")
+
+
+def _note_unstaged_tables(exp, config=None) -> None:
+    """One note a scheme whose tables are not on this machine yet.
 
     The run makes or fetches them before its forecast starts
     (gpuwm.preparation_assets.stage_tables_for_run), so this is a note, as
@@ -15021,18 +15682,44 @@ def _note_unstaged_fork_tables(config=None) -> None:
     """
 
     from gpuwm import tables
+    from gpuwm.config import microphysics_lookup_table_precondition
+    from gpuwm.prep_output import shell_word
     from gpuwm.preparation_assets import TABLE_SCHEME_NAMES
 
-    missing = tables.not_yet_here(["thompson-fork"])
-    if not missing:
+    absent = tables.not_yet_here(exp)
+    if not absent:
         return
-    target = str(config) if config else "CONFIG.toml"
-    print(f"note: the {TABLE_SCHEME_NAMES['thompson-fork']} scheme (thompson_version = "
-          f"\"wrf_39_noaa\") reads {', '.join(item.path.name for item in missing)} "
-          f"({sum(item.bytes for item in missing) / 1e6:.0f} MB on disk), not on this machine "
-          "yet; the run makes or fetches them before the forecast starts, and "
-          f"`gpuwm fetch-tables {target}` stages everything this forecast reads now",
-          file=sys.stderr)
+    target = shell_word(config) if config else "CONFIG.toml"
+    # Where this machine cannot make or fetch a set (RCON without a build, a named ISHMAEL root),
+    # _warn_unmet_run_preparation says the run is refused; a note that it stages them would contradict it.
+    own_sets = {29: "rcon", **tables.SELF_STAGED_FAMILIES}
+    refused = {own_sets[int(domain.run.mp_physics)] for domain in exp.domains
+               if int(domain.run.mp_physics) in own_sets
+               and microphysics_lookup_table_precondition(domain.run) is not None}
+    for family in _NOTED_TABLE_FAMILIES:
+        missing = [item for item in absent if item.scheme == family]
+        if not missing or family in refused:
+            continue
+        setting = ' (thompson_version = "wrf_39_noaa")' if family == "thompson-fork" else ""
+        print(f"note: the {TABLE_SCHEME_NAMES[family]} scheme{setting} reads "
+              f"{', '.join(item.path.name for item in missing)} "
+              f"({sum(item.bytes for item in missing) / 1e6:.0f} MB on disk), not on this machine "
+              "yet; the run makes or fetches them before the forecast starts, and "
+              f"`gpuwm fetch-tables {target}` stages everything this forecast reads now",
+              file=sys.stderr)
+
+
+def _note_ordinary_radiation(exp) -> None:
+    """One note for each domain whose radiation is too deep for the paired kernels."""
+    from gpuwm.core.rrtmgp import ordinary_solver_line
+
+    top = float(getattr(getattr(exp, "vertical", None), "p_top", 0.0) or 0.0)
+    if top <= 0.0:
+        return  # an ideal case whose top is only known at its start
+    for domain in exp.domains:
+        line = ordinary_solver_line(domain.run, top)
+        if line:
+            print(f"note: d{int(domain.run.grid_id):02d}: {line}", file=sys.stderr)
 
 
 def _warn_unstaged_physics_tables(exp, config=None) -> None:
@@ -15059,8 +15746,7 @@ def _warn_unstaged_physics_tables(exp, config=None) -> None:
         fork = [domain for domain in exp.domains
                 if int(domain.run.mp_physics) == 28
                 and getattr(domain.run, "thompson_version", "wrf_461") == "wrf_39_noaa"]
-        if fork:
-            _note_unstaged_fork_tables(config)
+        _note_unstaged_tables(exp, config)
         selected = {int(domain.run.mp_physics) for domain in exp.domains
                     if domain not in fork}
         if not selected & {8, 28}:
@@ -15161,12 +15847,11 @@ def _run_acquired_wif_domains(exp, config) -> tuple[int, ...]:
 
     if config is None:
         return ()
-    import tomllib
 
     from gpuwm.preparation_assets import run_acquired_wif_domains
 
     try:
-        fetch = tomllib.loads(Path(config).read_text(encoding="utf-8-sig")).get("fetch")
+        fetch = read_config_tables(config).get("fetch")
     except (OSError, ValueError):
         return ()
     if not isinstance(fetch, dict):
@@ -15220,6 +15905,7 @@ def live_device_local_memory_profile() -> DeviceLocalMemoryProfile | None:
 #: preparation backend reads the same card load gpuwm does.  Every name is
 #: re-exported here for the callers and tests that read it from preflight.
 from gpuwm.core.device_probe import (  # noqa: E402,F401
+    leased_free_bytes,
     DEVICE_MEMORY_PROBE_TIMEOUT_SECONDS,
     PROBE_EXIT_CARD_UNREAD,
     PROBE_EXIT_NO_RUNTIME,
@@ -15232,54 +15918,6 @@ from gpuwm.core.device_probe import (  # noqa: E402,F401
     device_memory_probe_reason,
     device_memory_probe_subprocess,
 )
-
-
-def profile_from_device_probe(payload) -> DeviceLocalMemoryProfile | None:
-    """The probe payload's device-profile half, typed, or ``None``.
-
-    ``None`` falls back exactly like :func:`live_device_local_memory_profile`
-    returning ``None``: the callers price against the reference profile,
-    which over-prices rather than under-prices.
-
-    This build's own probe ships no ``bare_context_bytes``; the context is
-    priced from the census (see
-    :data:`MODELLED_BARE_CONTEXT_BYTES_PER_RESIDENT_THREAD`).  A payload
-    that STATES one -- a target-hardware sizing document, an older node's
-    probe -- is priced as stated, because a stated number reads the same
-    every time.
-    """
-
-    profile = payload.get("profile") if isinstance(payload, dict) else None
-    if not isinstance(profile, dict):
-        return None
-    bare = profile.get("bare_context_bytes")
-    if isinstance(bare, bool) or not isinstance(bare, int) or bare <= 0:
-        # Absent or unusable prices from the census, never from zero: a
-        # zero-byte CUDA context is not a thing this could mean.
-        bare = None
-    platform = profile.get("compile_platform")
-    # Both halves as non-empty strings, or the platform is unread: an
-    # older probe does not carry the field, and "unavailable" is not a
-    # platform anyone measured.
-    if (not isinstance(platform, (list, tuple)) or len(platform) != 2
-            or any(not isinstance(v, str) or not v or v == "unavailable"
-                   for v in platform)):
-        platform = None
-    else:
-        platform = (str(platform[0]), str(platform[1]))
-    try:
-        return DeviceLocalMemoryProfile(
-            name=str(profile["name"]),
-            multiprocessor_count=int(profile["multiprocessor_count"]),
-            max_threads_per_multiprocessor=int(
-                profile["max_threads_per_multiprocessor"]),
-            default_stack_limit_bytes=int(
-                profile["default_stack_limit_bytes"]),
-            bare_context_bytes=bare,
-            compile_platform=platform,
-        )
-    except (KeyError, TypeError, ValueError):
-        return None
 
 
 #: How close a declared card size has to be to the local card's measured
@@ -15493,11 +16131,8 @@ def config_declares_case_data(config) -> bool:
     """Whether ``config`` declares ``[case_data]``: the config-driven route
     ``gpuwm run`` executes with no chained preparation (``gpuwm go`` refuses
     it), whose forecast holds every forcing interval it supplies."""
-    import tomllib
-
     from gpuwm.config_authority import read_config_authority
-    payload = read_config_authority(config).payload.decode("utf-8")
-    return "case_data" in tomllib.loads(payload)
+    return "case_data" in config_tables(read_config_authority(config).payload)
 
 
 def target_capacity_source(sampled, target_hardware) -> str:
@@ -15570,9 +16205,7 @@ def narrow_mynn_fits(exp, phase_terms, envelope_budget) -> bool:
     """Would this one-card resident forecast fit at the narrowest MYNN
     width, where the width it would walk does not?  The test ``gpuwm go``'s
     gate and :func:`gpuwm.core.streaming.admit_resident_road` apply."""
-    if (envelope_budget is None or len(getattr(exp, "domains", ()) or ()) != 1
-            or getattr(getattr(exp, "devices", None), "enabled", False)
-            or not mynn_width_adjustable(exp)):
+    if envelope_budget is None or not run_narrows_mynn(exp):
         return False
     with required_mynn_pricing(exp):
         narrow = estimate_phases(exp, **phase_terms)
@@ -15596,6 +16229,57 @@ def _check_main_at_narrow_mynn(args, exp) -> int:
             return _check_main(args)
     finally:
         args._mynn_narrowed = None
+
+
+#: Exit codes of a check whose card is too small: a gate, the envelope, the [tiles] plan.
+_CARD_REFUSALS = (1, _EXIT_ENVELOPE_OVER_BUDGET, _EXIT_EXECUTION_PLAN_REFUSED)
+
+
+def _budget_of_the_tiles(phases, budget: int, free: int) -> int:
+    """``budget``, or all of ``free`` for a plan in tiles that it holds.
+
+    The planner is given the whole of ``free``, keeps a reserve of its own, and the run starts on its plan. Judged
+    with the general reserve as well, a forecast that the same card runs in tiles was reported as one that needs the
+    whole domain. A tiling that was declared has no such plan.
+    """
+    planned = getattr(phases.streamed, "plan_budget_bytes", None) is not None
+    return free if planned and phases.peak_envelope_bytes <= free else budget
+
+
+def _check_main_on_a_card_not_read(args, free_bytes: int, profile=None, vram_gib=None) -> int | None:
+    """The whole report on the first card that a named size can turn out to be and that holds the forecast.
+
+    A size is priced on the largest card of it.  What grows with the processors, or what only some compilers save,
+    then refused a forecast that other cards of that size run.  2, "could not be decided", when one holds it.
+    ``None`` when none does, and the refusal stands.
+    """
+    import contextlib
+    import io
+
+    from gpuwm.downscale_pricing import cards_not_read
+
+    for card in cards_not_read(profile, vram_gib, main=True):
+        text, notes = io.StringIO(), io.StringIO()
+        args._card_not_read = {
+            "processors": int(card.multiprocessor_count), "profile": card,
+            "note": (f"the largest card of that memory, which this plan is priced on, does not hold this forecast in "
+                     f"{free_bytes / GIB:.2f} GiB, and a card with {int(card.multiprocessor_count)} processors does; "
+                     "the figures above are for that one. This is an estimate, no card was read. The run plans again on "
+                     "the card it starts on, and only that plan can refuse.")}
+        try:
+            with contextlib.redirect_stdout(text), contextlib.redirect_stderr(notes):
+                code = _check_main(args)
+        finally:
+            args._card_not_read = None
+        if code not in _CARD_REFUSALS:
+            print(text.getvalue(), end="")
+            print(notes.getvalue(), end="", file=sys.stderr)
+            if code != 0:
+                return code         # the computer's memory, or nothing that can be judged
+            print("gpuwm check: UNDECIDED (exit 2): some cards of this size hold this forecast and others do not",
+                  file=sys.stderr)
+            return 2
+    return None
 
 
 def check_subject_tokens(args) -> list[str]:
@@ -15681,6 +16365,7 @@ def what_fits_lines(exp, phases, envelope_budget, phase_terms) -> list[str]:
     return lines
 
 
+@one_question()
 def _check_main(args) -> int:
     """``gpuwm check CONFIG [--alloc]``: memory section of the preflight.
 
@@ -15752,6 +16437,9 @@ def _check_main(args) -> int:
     prepared = _prepared_check_inputs(args)
     exp = (prepared.experiment if prepared is not None
            else _load_experiment_any(args.config))
+    if getattr(args, "met_em", None) is None:   # that door wrote the options into the file it checks
+        from gpuwm.core.streaming import with_tiles_mode
+        exp = with_tiles_mode(exp, getattr(args, "tiles", None), getattr(args, "tiles_vram_gib", None))
     urban_columns = (None if prepared is None or args.alloc
                      else prepared.urban_columns)
     from gpuwm.output_disk import forecast_projection
@@ -15776,10 +16464,9 @@ def _check_main(args) -> int:
     except RuntimeError as refusal:
         raise ValueError(str(refusal)) from None
     output_disk = forecast_projection(exp)
-    import tomllib
     from gpuwm.config_authority import read_config_authority
     from gpuwm.runplan import drivability_for
-    hints = tomllib.loads(read_config_authority(args.config).payload.decode("utf-8")).get("fetch") or {}
+    hints = config_tables(read_config_authority(args.config).payload).get("fetch") or {}
     if (prepared is None and
             drivability_for(hints.get("source")).get("requires_source_root")):
         from gpuwm.local_preparation import review_local_inputs
@@ -15795,9 +16482,10 @@ def _check_main(args) -> int:
     from gpuwm.data_assets import companion_root
 
     companion_root()
-    if getattr(args, "_mynn_narrowed", None) is None:
-        # Said once: a narrowed re-price (below) walks this far again.
+    if getattr(args, "_mynn_narrowed", None) is None and getattr(args, "_card_not_read", None) is None:
+        # Said once: a second price (below) walks this far again.
         _warn_unstaged_physics_tables(exp, getattr(args, "config", None))
+        _note_ordinary_radiation(exp)
         if prepared is None:
             _warn_unmet_run_preparation(exp, getattr(args, "config", None))
     # Declared-budget sizing is deliberately portable and needs no GPU.
@@ -15805,7 +16493,8 @@ def _check_main(args) -> int:
     # a forecast or claiming its measured memory budget is usable.
     readiness = {"status": "not_checked", "detail": (
         "estimate using the shared measured sizing sample; no allocation attempted"
-        if sampled is not None else "declared-budget estimate")}
+        if sampled is not None else
+        "declared-budget estimate; the run plans again on the card it starts on")}
     if not declared_memory:
         from gpuwm.doctor import _cuda_headers_check
 
@@ -15859,10 +16548,19 @@ def _check_main(args) -> int:
                     # card because none was read.
                     priced = (f"on {required['local_memory_profile']} as read "
                               "here, kernels not compiled" if required["device_read"]
-                              else "on the reference card, none read here")
+                              else f"for {required['local_memory_profile']}, none read here")
+                    # Without a card the price is the wide MYNN one: an area `gpuwm domain --card 12gb` had just
+                    # sized to 10.75 GiB read 13.68 here, as if it were too large for that card.  An area with
+                    # no more columns than the narrowest width takes them all at once on every card.
+                    from gpuwm.core.mynn_pbl_scratch import MYNN_PBL_COLUMN_CHUNK_MINIMUM
+                    narrower = mynn_width_adjustable(exp) and any(
+                        int(getattr(dc.run, "bl_pbl_physics", 0) or 0) == 5
+                        and int(dc.run.nx) * int(dc.run.ny) > MYNN_PBL_COLUMN_CHUNK_MINIMUM for dc in exp.domains)
+                    smaller = ("  A smaller card can need less: it takes narrower MYNN columns (slower, same forecast)."
+                               if not required["device_read"] and narrower else "")
                     print("  CPU required-memory estimate (resident alternative): "
                           f"{required['alloc_estimate_bytes'] / GIB:.2f} GiB allocations; "
-                          f"{required['resident_forecast_peak_envelope_bytes'] / GIB:.2f} GiB forecast envelope; {priced}.")
+                          f"{required['resident_forecast_peak_envelope_bytes'] / GIB:.2f} GiB forecast envelope; {priced}.{smaller}")
                     print("  Budget and fit judgment: unavailable. No GPU allocation or streaming decision was attempted.")
                     if required["device_read"] or selects_noahmp(exp):
                         # The basis where the number is: the card's census
@@ -15955,7 +16653,8 @@ def _check_main(args) -> int:
         # Noah-MP configuration on it prices its frames from the ceiling
         # over the recorded platforms and the NON-POOL BASIS line says
         # so, naming that the card was not read (non_pool_basis).
-        profile = card_local_memory_profile(card_total_gib)
+        profile = (args._card_not_read["profile"] if getattr(args, "_card_not_read", None) is not None
+                   else card_local_memory_profile(card_total_gib))
     #: What the config RECORDS, priceable or not.  A report that is about
     #: to tell the reader their ingest phase is unpriced has to name the
     #: source it could not price; folding it into the same ``None`` as
@@ -15990,7 +16689,7 @@ def _check_main(args) -> int:
         from gpuwm.core.devices import probe_devices, validate_device_count
         from gpuwm.core.devices_memory import (devices_fit_advice, devices_gate,
                                                include_preparation,
-                                               include_streaming_over_cards)
+                                               include_fewer_cards, include_streaming_over_cards)
         from gpuwm.free_threading import refuse_multi_card_under_gil
         refuse_multi_card_under_gil(exp.devices.count, "gpuwm preflight")
         if args.alloc:
@@ -16027,6 +16726,7 @@ def _check_main(args) -> int:
         host_budget = host_available_bytes()
         gate = devices_gate(estimate, budgets=budgets, host_budget=host_budget)
         include_streaming_over_cards(gate, exp, budgets=budgets, profiles=profiles)
+        include_fewer_cards(gate, exp, budgets=budgets)
         if prepared is None:
             include_preparation(
                 gate, exp, source=ingest_source, budgets=budgets, host_budget=host_budget,
@@ -16047,16 +16747,24 @@ def _check_main(args) -> int:
                 "not their distribution among rank halos")
         unmeasured = [int(row["card"]) for row in estimate["cards"]
                       if budgets is None or budgets.get(row["card"]) is None]
+        card_note = getattr(args, "_card_not_read", None)
         exit_code = 4 if gate["refuse"] else 2 if unmeasured else 0
         gate["evaluable"] = not unmeasured
         gate["unmeasured_cards"] = unmeasured
-        gate["check_exit_code"] = exit_code
+        gate["check_exit_code"] = 2 if card_note is not None and exit_code == 0 else exit_code
         if unmeasured:
             gate["refuse"] = True
             gate["verdict"] += (
                 f"\nREFUSED: no declared or measured VRAM budget for card(s) "
                 f"{unmeasured}; the split estimate cannot be verified.")
         elif gate["refuse"]:
+            from gpuwm.core.child_price_terms import card_not_asked
+            if (declared_memory and declared_budget is not None and getattr(args, "_card_not_read", None) is None
+                    and card_not_asked(profile)):
+                # The rule of the one-card report below.
+                code = _check_main_on_a_card_not_read(args, int(declared_budget * GIB), profile, card_total_gib)
+                if code is not None:
+                    return code
             advice = devices_fit_advice(
                 exp, budgets=budgets, measured=measured, host_budget=host_budget,
                 source=priced_boundary_source, preparation_source=ingest_source,
@@ -16073,10 +16781,13 @@ def _check_main(args) -> int:
         if args.json:
             print(json.dumps({**gate, "plan": sentence,
                               "output_disk": output_disk,
-                              "prepared_urban_columns": urban_columns}, indent=2))
+                              "prepared_urban_columns": urban_columns,
+                              **({} if card_note is None else {"estimate": card_note["note"]})}, indent=2))
         else:
             print(sentence)
             print(gate["verdict"])
+            if card_note is not None:
+                print(f"gpuwm check: {card_note['note']}")
             print(f"Forecast output disk: {output_disk['total_bytes'] / GIB:.2f} GiB "
                   "for configured history and checkpoints; "
                   "source downloads and preparation excluded.")
@@ -16202,6 +16913,9 @@ def _check_main(args) -> int:
                                    "runtime reported more, counting "
                                    "memory the driver would have to "
                                    "evict from other processes)")
+                if profile is not None:
+                    # Read as the run reads it (tilestream.autoplan.Machine.detect).
+                    free = profile.free_before_own_context(free, physical_total_bytes)
             except Exception:
                 free = None
             if free is not None and card_total_gib is not None:
@@ -16249,6 +16963,10 @@ def _check_main(args) -> int:
         # 12 km run on a 10 GB card that the envelope and the run fit.
         fitted = fit_convection_scratch(estimate, exp, free)
         cut = estimate.non_pool_device_bytes - fitted.non_pool_device_bytes
+        if getattr(estimate, "mynn_layout", None) is not None:
+            # With the storage plan that scratch lies in the physics
+            # block, which the allocation estimate holds.
+            cut = cumulus_whole_bytes(exp, profile=profile)
         if cut:
             estimate = fitted
             if args.reserve_gib is None:
@@ -16317,17 +17035,28 @@ def _check_main(args) -> int:
         # profile when a declared budget names another box; either way it
         # is the one every other number on this page was priced against.
         machine=(target_machine if target_hardware else
-                 planner_machine(vram_bytes=free, name="gpuwm check budget",
-                                 device_profile=profile)))
+                 planner_machine(vram_bytes=free, name="gpuwm check budget", device_profile=profile,
+                                 measured=sampled is not None or not declared_memory)))
     if report is None and free is not None:
         # THE ALLOCATION LEG'S BUDGET GOES IN TOO: the legacy RRTMG width
         # priced below never fails that leg where one wave passes it (see
         # estimate_experiment).
         phase_terms["alloc_budget_bytes"] = reserve.budget_bytes(free)
     phases = estimate_phases(exp, **phase_terms)
+    # WHICH STORAGE THE RUN WILL TAKE, asked of the function the run asks.
+    # The peak of this page is that storage's. ``estimate``, the itemized
+    # one, stays the least the domain runs in: the allocation gate reads
+    # it, and a run on a card with room is not refused for the more it takes.
+    from gpuwm.core.resident_main import MainEstimate, said
+    roomy = isinstance(estimate, MainEstimate) and not isinstance(phases.forecast, MainEstimate)
+    try:
+        storage_line = said(exp, phase_terms["machine"], priced_boundary_source,
+                            urban_columns=urban_columns)
+    except (ValueError, RuntimeError):            # the gate below says what is wrong with this file
+        storage_line = None
     widths = getattr(phases.forecast, "legacy_radiation_widths", ()) or ()
     take_widths = getattr(phases.forecast, "legacy_radiation_take_widths", ()) or ()
-    if (report is None and free is not None
+    if (report is None and free is not None and not roomy
             and getattr(estimate, "history_snapshot_bytes", 0)
             != getattr(phases.forecast, "history_snapshot_bytes", 0)):
         # ONE HISTORY SNAPSHOT ON THE PAGE.  The estimate above priced the
@@ -16341,7 +17070,17 @@ def _check_main(args) -> int:
             measured_used_bytes=measured_used,
             estimate_bytes=estimate.alloc_estimate_bytes,
             measured_free_bytes=free, reserve=reserve)
-    if report is None and (any(widths) or any(take_widths)):
+    pieces = getattr(phases.forecast, "aerosol_radiation_widths", ()) or ()
+    if report is None and not roomy and any(pieces):
+        # One width of the aerosols' radiation on the page, the envelope's: the estimate above was priced at the
+        # narrowest before the card was read.
+        estimate = replace(estimate, aerosol_radiation_widths=pieces,
+                           wider_radiation_bytes=phases.forecast.wider_radiation_bytes)
+        gates = evaluate_alloc_gates(
+            measured_used_bytes=measured_used,
+            estimate_bytes=estimate.alloc_estimate_bytes,
+            measured_free_bytes=free, reserve=reserve)
+    if report is None and not roomy and (any(widths) or any(take_widths)):
         # ONE LEGACY WIDTH ON THE PAGE.  The estimate above was priced
         # before this card's free bytes were read, at the one-wave legacy
         # RRTMG width; the envelope was priced at the width the call takes
@@ -16397,6 +17136,8 @@ def _check_main(args) -> int:
     #: that emits a config and the door that verifies it cannot disagree.
     envelope_budget = (None if free is None
                        else max(0, int(free) - EXTERNAL_MARGIN_BYTES))
+    if envelope_budget is not None:
+        envelope_budget = _budget_of_the_tiles(phases, envelope_budget, int(free))
     phase_verdict = (
         phases._budget_tail(
             f"the verified prepared forecast needs {envelope / GIB:.2f} "
@@ -16422,6 +17163,25 @@ def _check_main(args) -> int:
         # a check that also narrowed on the allocation-estimate leg priced a
         # width the run would not walk and passed it (item 3 review).
         return _check_main_at_narrow_mynn(args, exp)
+    # The allocation leg above is the resident one; a streamed forecast is judged on its envelope alone.
+    card_refuses = bool(
+        envelope_over_budget or phases.tree_road is not None and phases.tree_road.refusal
+        or any(leg is False for name, leg in gates.items()
+               if not (phases.streamed_forecast and name == "alloc_estimate_le_wddm_budget")))
+    if (card_refuses and declared_memory and sampled is None and not args.alloc and free is not None
+            and getattr(args, "_card_not_read", None) is None
+            # The arrays a whole forecast holds are the same on every card.
+            and (phases.streamed_forecast or phases.tree_road is not None or estimate.held_exact_bytes <= free)):
+        from gpuwm.core.child_price_terms import card_not_asked
+        if card_not_asked(profile):
+            code = _check_main_on_a_card_not_read(args, free, profile, card_total_gib)
+            if code is not None:
+                return code
+    from gpuwm.core.child_price_terms import card_not_asked
+    from gpuwm.downscale_pricing import ESTIMATE
+    #: A card that was named and not read, as in ``--vram-gib 10``. What no card of that size holds is no estimate.
+    only_named = (not card_refuses and declared_memory and sampled is None and not args.alloc
+                  and card_not_asked(profile))
     if getattr(args, "_mynn_narrowed", None) is not None:
         phase_verdict += "; " + MYNN_NARROWED_NOTE
     #: THE OTHER MEMORY.  Every figure above this line is device memory;
@@ -16600,6 +17360,8 @@ def _check_main(args) -> int:
             **({"fit_advice": fit_advice} if fit_advice else {}),
             "legacy_radiation_widths": list(
                 getattr(estimate, "legacy_radiation_widths", ()) or ()),
+            **({"aerosol_radiation_widths": list(estimate.aerosol_radiation_widths)}
+               if any(getattr(estimate, "aerosol_radiation_widths", ()) or ()) else {}),
             # Present only where the call can take a wider width on this
             # card than the one priced: the forecast needs the envelope,
             # and the process can come to hold this much.
@@ -16715,7 +17477,8 @@ def _check_main(args) -> int:
             # something a reader has to reconstruct from three legs and an
             # exit code.  "incomplete" is the state the reduction used to
             # have no name for.
-            "memory_verdict": memory_gate_verdict(gates),
+            "memory_verdict": ("incomplete" if getattr(args, "_card_not_read", None) is not None
+                               else memory_gate_verdict(gates)),
             # The geography leg's refusal (exit 6), apart from the memory
             # verdict: a wrapper that read every non-zero exit as "does
             # not fit" reported a forecast that fits as one that does not
@@ -16763,6 +17526,12 @@ def _check_main(args) -> int:
                 "resident_forecast_envelope_bytes":
                     phases.resident_forecast_envelope_bytes,
                 "host_bytes": int(env.host_bytes),
+                "peak_host_bytes": int(getattr(env, "peak_host_bytes", env.host_bytes)),
+                # What the run will be seen to hold: peak_host_bytes and the
+                # copies its files are written from, taken only while memory is free.
+                "expected_host_bytes": int(getattr(env, "expected_host_bytes", env.host_bytes)),
+                "history_copy_bytes": int(getattr(env, "history_copy_bytes", 0) or 0),
+                "checkpoint_copy_bytes": int(getattr(env, "checkpoint_copy_bytes", 0) or 0),
                 # host_bytes' lateral forcing series (ordinary host RAM,
                 # beside the pinned store); on a tree's mixed road, the
                 # root's, and zero when the root is resident.
@@ -16803,6 +17572,10 @@ def _check_main(args) -> int:
         payload["phase_verdict"] = phase_verdict
         if getattr(args, "_mynn_narrowed", None) is not None:
             payload["mynn_column_width"] = dict(args._mynn_narrowed)
+        if getattr(args, "_card_not_read", None) is not None:
+            payload["estimate"] = args._card_not_read["note"]
+        elif only_named:
+            payload["estimate"] = ESTIMATE
         if not ingest_priced:
             payload["ingest"] = None
             payload["ingest_not_priced_reason"] = ingest_note
@@ -16811,7 +17584,7 @@ def _check_main(args) -> int:
             payload["ingest"] = {
                 "source": ingest_source,
                 "preprocess_backend": ingest.preprocess_backend,
-                "allocation_memory": "host" if ingest.preprocess_backend == "cpu" else "device",
+                "allocation_memory": "host" if ingest.held_on_host else "device",
                 "forcing_times": ingest.n_forcing_times,
                 "resident_forcing_times": ingest.resident_times,
                 "per_forcing_time_bytes": ingest.per_time_bytes,
@@ -16846,7 +17619,8 @@ def _check_main(args) -> int:
                 "context_bytes": ingest.context_bytes,
                 "peak_envelope_basis": (
                     "CPU preprocessing: no device allocations; host working set and decoder reported separately"
-                    if ingest.preprocess_backend == "cpu" else INGEST_PEAK_ENVELOPE_BASIS),
+                    if ingest.preprocess_backend == "cpu" else INGEST_BATCHES_BASIS if ingest.in_batches
+                    else INGEST_PEAK_ENVELOPE_BASIS),
             }
         # The same document ``run-plan --estimate`` publishes, on the
         # surface that has actually measured the card: a machine-facing
@@ -16887,7 +17661,8 @@ def _check_main(args) -> int:
         if readiness["status"] == "verified":
             print("gpuwm GPU readiness: PASS (cold compile and execution).")
         else:
-            print("gpuwm GPU readiness: NOT CHECKED (declared-budget estimate).")
+            print("gpuwm GPU readiness: NOT CHECKED (declared-budget estimate; "
+                  "the run plans again on the card it starts on).")
         print(f"gpuwm check: memory preflight for {exp.name!r} "
               f"({len(exp.domains)} domain(s); column_chunk "
               f"{estimate.column_chunk})")
@@ -16909,6 +17684,8 @@ def _check_main(args) -> int:
                 exp, args.config, streamed=phases.streamed,
                 tree_road=phases.tree_road):
             print(f"  {advisory}")
+        if storage_line is not None:
+            print(f"  {storage_line}")
         # THE PLAN, PER DOMAIN, because the sentence above states the road
         # and this states its arithmetic.  Printed for every nested tree
         # the walk could price -- including one it refuses, where the
@@ -16972,6 +17749,8 @@ def _check_main(args) -> int:
                          "call can take)" if steps_down else
                          "the wide width the call takes when this card has "
                          "the room"))
+        if aerosol_radiation_words(estimate):
+            print(f"  {aerosol_radiation_words(estimate)}")
         print(f"  TIER 1  resident: {_format_bytes(estimate.resident_bytes)}"
               f"   subtotal (+workspace+transient peak): "
               f"{_format_bytes(estimate.subtotal_bytes)}")
@@ -16986,6 +17765,8 @@ def _check_main(args) -> int:
                  f"{_format_bytes(estimate.held_exact_bytes)} of urban "
                  f"arrays held at their allocated size"
                  if estimate.held_exact_bytes else "")
+              + (f", + {_format_bytes(estimate.wider_radiation_bytes)} of wider pieces of the aerosols' radiation"
+                 if estimate.wider_radiation_bytes else "")
               + f"): {_format_bytes(estimate.alloc_estimate_bytes)}")
         bem_note = _check_bem_basis(estimate, prepared, alloc=args.alloc)
         if bem_note is not None:
@@ -16999,7 +17780,7 @@ def _check_main(args) -> int:
         # re-measured footprint projection, so pricing it against a
         # card that is not in the machine inflates the envelope.
         widest = kernel_local_memory_bytes(exp, profile=profile)
-        gf_ws = gf_column_workspace_bytes(exp, profile=profile) - cut
+        gf_ws = cumulus_whole_bytes(exp, profile=profile) - cut
         kf_ws = kf_column_workspace_bytes(exp, profile=profile)
         ysu_ws = ysu_column_workspace_bytes(exp, profile=profile)
         eeps_ws = eeps_column_workspace_bytes(exp, profile=profile)
@@ -17019,7 +17800,8 @@ def _check_main(args) -> int:
                             + gf_ws + kf_ws + ysu_ws + eeps_ws + shinhong_ws + fork_ws + initial_refl_ws
                             + context_bytes
                             + reserve.retention_residual_bytes)
-        gf_ws_term = (f" + GF column workspace {_format_bytes(gf_ws)}"
+        gf_ws_term = (f" + GF column workspace {_format_bytes(gf_ws)}" if gf_column_workspace_bytes(exp, profile=profile)
+                      else f" + cumulus fields {_format_bytes(gf_ws)}"
                       if gf_ws else "")
         gf_ws_term += (f" + KF column workspace {_format_bytes(kf_ws)}"
                        if kf_ws else "")
@@ -17072,6 +17854,8 @@ def _check_main(args) -> int:
         forecast_label = ("RESIDENT FORECAST PEAK ENVELOPE (replaced by the "
                           "streamed term below)"
                           if phases.streamed_forecast
+                          else "LEAST THIS DOMAIN RUNS IN, ARRAYS SHARING MEMORY (this card has room for the "
+                               f"ordinary storage, {_format_bytes(phases.forecast.peak_envelope_bytes).strip()})" if roomy
                           else "FORECAST PEAK ENVELOPE")
         print(f"  {forecast_label} ({estimate.peak_envelope_terms()}"
               f"; {estimate.envelope_basis}): "
@@ -17080,7 +17864,8 @@ def _check_main(args) -> int:
             print("  " + ingest_note)
         else:
             ingest = phases.ingest
-            backend_label = ", backend cpu, host RAM" if ingest.preprocess_backend == "cpu" else ""
+            backend_label = (", backend cpu, host RAM" if ingest.preprocess_backend == "cpu"
+                             else ", in batches on the card, host RAM" if ingest.in_batches else "")
             print(f"  INGEST (preprocessing, --source {ingest_source}{backend_label}): "
                   f"root {ingest.n_forcing_times} forcing times x "
                   f"{_format_bytes(ingest.per_time_bytes)} each "
@@ -17096,8 +17881,9 @@ def _check_main(args) -> int:
                       f"one initial state each, all resident for the single "
                       f"export transaction): {nested} = "
                       f"{_format_bytes(ingest.nest_state_bytes)}")
-            if ingest.preprocess_backend == "cpu":
-                print(f"    INGEST GPU PEAK ENVELOPE: 0.00 GiB (CPU preparation); "
+            if ingest.held_on_host:
+                print(f"    INGEST GPU PEAK ENVELOPE: {ingest.peak_envelope_bytes / GIB:.2f} GiB "
+                      f"({INGEST_BATCHES_BASIS if ingest.in_batches else 'CPU preparation'}); "
                       f"HOST preprocessing working set {_format_bytes(ingest.host_preprocess_bytes)} "
                       f"estimated at its peak, at least "
                       f"{_format_bytes(ingest.host_preprocess_floor_bytes).strip()} "
@@ -17181,6 +17967,9 @@ def _check_main(args) -> int:
         # produced it -- was withheld from exactly the configs whose
         # envelope the streaming replaced.
         print(f"  BINDING PHASE: {phase_verdict}.")
+        from tilestream.nudging_windows import price_lines
+        for line in price_lines(exp, phases):
+            print(f"  NUDGING: {line}.")
         if legacy_take_note(estimate, free):
             print(f"  NOTE: {legacy_take_note(estimate, free)}.")
         if streamed_alloc_gate:
@@ -17437,11 +18226,36 @@ def _check_main(args) -> int:
                       "nbuffers = 1 to trade overlap for room, or free "
                       "VRAM and re-run")
         elif budget is not None and estimate.alloc_estimate_bytes > budget:
-            lever = recommend_column_chunk(exp, budget)
+            # THE LEVER IS WEIGHED AS THIS REPORT WEIGHS THE RUN: the same
+            # terms, and both budgets.  Weighed by a bare estimate against
+            # the allocation budget alone it named --column-chunk 1562 to a
+            # run whose envelope was still over at that width, and the
+            # check that took the advice refused again (exit 4).
+            @lru_cache(maxsize=None)
+            def at_width(width):
+                return estimate_phases(
+                    exp, **{**phase_terms, "column_chunk": width})
+
+            def allocation_fits(width):
+                return at_width(width).forecast.alloc_estimate_bytes <= budget
+
+            def run_fits(width):
+                return (allocation_fits(width)
+                        and at_width(width).peak_envelope_bytes <= envelope_budget)
+
+            def widest(fits):
+                # One column is the least any width asks for.
+                return (recommend_column_chunk(
+                    exp, budget, start_chunk=chunk // 2, fits=fits)
+                    if fits(1) else None)
+
+            lever = widest(run_fits)
             if lever:
                 print("  OVER BUDGET; first lever (radiation column_chunk): "
-                      f"--column-chunk {lever}")
+                      f"--column-chunk {lever} (for the run: column_chunk = "
+                      f"{lever} under [experiment])")
             else:
+                partly = widest(allocation_fits)
                 # It used to end "staged residency (DESIGN REOPEN) per
                 # section E".  No pip user has a section E, and the
                 # sentence names no action; the actionable one already
@@ -17451,9 +18265,14 @@ def _check_main(args) -> int:
                 # a CARD, and on the 3080 walk that recursion refused at
                 # every grid size.  The bare wizard measures the card
                 # itself, which is the number this remedy actually means.
+                why = ("no chunk halving fits after the shared-scratch arena"
+                       if partly is None else
+                       f"--column-chunk {partly} passes the allocation gate, "
+                       "but the peak envelope is then still "
+                       f"{at_width(partly).peak_envelope_bytes / GIB:.2f} GiB against "
+                       f"{envelope_budget / GIB:.2f} GiB, and no halving closes that")
                 print("  OVER BUDGET, and the radiation column_chunk lever "
-                      "cannot close it: no chunk halving fits after the "
-                      "shared-scratch arena, so the grid itself is what "
+                      f"cannot close it: {why}, so the grid itself is what "
                       "has to come down.")
                 print("  remedy: re-size against this machine -- gpuwm "
                       "domain ... (bare, it measures this card) -- or "
@@ -17481,8 +18300,9 @@ def _check_main(args) -> int:
             print(f"Configured allocation budget: {args.budget_gib:g} GiB requested")
         print(f"Effective allocation budget: {_format_bytes(budget).strip()}; "
               f"whole-process budget: {_format_bytes(envelope_budget).strip()}")
-        print(f"Reserved from free VRAM: {reserve.reserve_bytes / GIB:.2f} GiB for allocations; "
-              f"{EXTERNAL_MARGIN_BYTES / GIB:.2f} GiB for the whole-process estimate")
+        if free is not None:
+            print(f"Reserved from free VRAM: {reserve.reserve_bytes / GIB:.2f} GiB for allocations; "
+                  f"{(int(free) - envelope_budget) / GIB:.2f} GiB for the whole-process estimate")
         road = "mixed resident/streamed" if phases.mixed_road else "streamed" if phases.streamed_forecast else "resident"
         mode = getattr(getattr(exp, "tiles", None), "mode", "off")
         print(f"Forecast execution: {road} ([tiles] mode={mode})")
@@ -17496,12 +18316,30 @@ def _check_main(args) -> int:
             parts = ("" if not boundary else
                      f" ({_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
                      f"{_format_bytes(boundary).strip()} lateral-boundary tables)")
-            print(f"Streaming host memory: {_format_bytes(phases.streamed.host_bytes).strip()} needed{parts}; "
+            if getattr(phases.streamed, "pageable_bytes", 0) > boundary:
+                parts = (f" (up to {_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
+                         f"at least {_format_bytes(phases.streamed.pageable_bytes).strip()} "
+                         f"pageable including {_format_bytes(boundary).strip()} lateral-boundary tables)")
+            peak = getattr(phases.streamed, "peak_host_bytes", phases.streamed.host_bytes)
+            if peak > phases.streamed.host_bytes:
+                parts = (f" (up to {_format_bytes(phases.streamed.pinned_bytes).strip()} pinned, "
+                         f"at least {_format_bytes(peak - phases.streamed.pinned_bytes).strip()} pageable "
+                         f"including {_format_bytes(boundary).strip()} lateral-boundary tables)")
+            print(f"Streaming host memory: {_format_bytes(peak).strip()} needed{parts}; "
                   f"budget {_format_bytes(getattr(phases.streamed, 'host_budget_bytes', None)).strip()}")
+            copied = int(getattr(phases.streamed, "file_copy_bytes", 0) or 0)
+            if copied:
+                print(f"Host memory the run will hold: up to "
+                      f"{_format_bytes(phases.streamed.expected_host_bytes).strip()}, "
+                      f"{_format_bytes(copied).strip()} of it the copy a history file is written "
+                      f"from{' and the copy a checkpoint is' if phases.streamed.checkpoint_copy_bytes else ''}, "
+                      "taken only while that much is free")
         print(f"BINDING PHASE: {binding_phase} needs {envelope / GIB:.2f} GiB; "
               f"whole-process budget {_format_bytes(envelope_budget).strip()}")
         if legacy_take_note(estimate, free):
             print(f"NOTE: {legacy_take_note(estimate, free)}.")
+        if aerosol_radiation_words(estimate):
+            print(f"NOTE: {aerosol_radiation_words(estimate)}.")
         if getattr(args, "_mynn_narrowed", None) is not None:
             print(f"MYNN column width: {MYNN_NARROWED_NOTE}")
         if envelope_over_budget:
@@ -17513,6 +18351,8 @@ def _check_main(args) -> int:
             print(f"GPU fit estimate: fits with {(envelope_budget - envelope) / GIB:.2f} GiB headroom")
         else:
             print("GPU fit estimate: unavailable without a measured or declared budget")
+        if storage_line is not None and not envelope_over_budget:
+            print(f"{storage_line[0].upper()}{storage_line[1:]}")
         if selects_noahmp(exp):
             # THE BASIS BESIDE THE VERDICT.  A Noah-MP price is either a
             # reading of this card's compile platform or the ceiling over
@@ -17541,6 +18381,10 @@ def _check_main(args) -> int:
         for advisory in check_advisories(exp, args.config, streamed=phases.streamed, tree_road=phases.tree_road):
             print(f"Note: {advisory}")
         print("Use --explain for the full memory breakdown and remedies; --alloc measures allocations on the target GPU.")
+    if not args.json and getattr(args, "_card_not_read", None) is not None:
+        print(f"gpuwm check: {args._card_not_read['note']}")
+    elif not args.json and only_named:
+        print(f"gpuwm check: {ESTIMATE}")
     if not args.json:
         if getattr(args, "devices", None) == 1 or envelope_over_budget:
             budget_text = ("unknown" if envelope_budget is None else
@@ -17680,8 +18524,11 @@ def _check_main(args) -> int:
         # The run door refuses this [tiles] plan; the figures above price
         # the resident road the run will not take, so this is a refusal,
         # not a pass, and the sentence is the run door's own.
+        from gpuwm.core.child_price_terms import card_not_asked
+        who = ("on the largest card of this memory this [tiles] plan is refused" if card_not_asked(profile)
+               else "the run door refuses this [tiles] plan")
         print(f"gpuwm check: REFUSED (exit {_EXIT_EXECUTION_PLAN_REFUSED}): "
-              f"the run door refuses this [tiles] plan, so the figures above "
+              f"{who}, so the figures above "
               f"price a road the run will not take. {phases.tree_road.refusal}",
               file=sys.stderr)
         return _EXIT_EXECUTION_PLAN_REFUSED
@@ -17711,16 +18558,24 @@ def register_cli(subparsers) -> None:
                         "omit only with "
                         "--met-em DIR, or for gpuwm check --json context-free "
                         "box inventory")
+    from gpuwm.namelist_import import wrf_version_argument
+    p.add_argument("--wrf-version", type=wrf_version_argument, default=None, metavar="VERSION",
+                   dest="input_wrf_version",
+                   help="with --met-em: price the run with the scheme versions of this WRF release, "
+                        "as gpuwm run --met-em --wrf-version makes it")
+    p.add_argument("--rrtmg-variant", choices=("rrtmg_legacy", "rte-rrtmgp"), default=None,
+                   help="with --met-em: price the run with this radiation where the namelist asks for radiation 4, "
+                        "as gpuwm run --met-em --rrtmg-variant makes it")
     p.add_argument("--met-em", type=Path, default=None, metavar="DIR",
                    dest="met_em",
                    help="price a WPS metgrid directory (met_em.d0*.nc and "
                         "the producing namelist.input), the input of `gpuwm "
                         "run --met-em`, in place of CONFIG.  Reads no "
                         "WPS_GEOG: the met_em files carry the static fields")
-    p.add_argument("--tiles", choices=("on", "auto"), default=None,
-                   help="with --met-em: price the run that gpuwm run --met-em DIR --tiles MODE makes, with its [tiles] table")
-    p.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
-                   help="with --met-em --tiles: the [tiles] vram_budget_bytes the run is given")
+    p.add_argument("--tiles", choices=("off", "auto", "on"), default=None,
+                   help="price the run that gpuwm run or gpuwm go makes with --tiles MODE")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(p, prefix="price the run with this limit: ")
     p.add_argument("--prepared-root", type=Path, default=None, metavar="DIR",
                    help="verify prepared forecast inputs and price their "
                         "land cover and retained boundary tables; "
@@ -17795,8 +18650,8 @@ __all__ = [
     "CHAINED_TRANSLATION_UNIT_FRAMES", "ChainedTranslationUnitFrame",
     "UNMEASURED_KERNEL_MODULES", "local_memory_profile_from_device",
     "cap_free_to_physical", "cap_free_to_device_wide", "device_physical_total_bytes",
-    "device_rail_free_bytes", "device_wide_used_bytes",
-    "column_workspace_bytes", "gf_column_workspace_bytes",
+    "chosen_card_uuid", "device_rail_free_bytes", "device_wide_used_bytes",
+    "column_workspace_bytes", "gf_column_workspace_bytes", "cumulus_fields_bytes",
     "kf_column_workspace_bytes", "ysu_column_workspace_bytes", "eeps_column_workspace_bytes",
     "shinhong_column_workspace_bytes", "thompson_fork_column_workspace_bytes",
     "gsd_initial_reflectivity_workspace_bytes",
@@ -17854,13 +18709,13 @@ __all__ = [
     "rank_pool_residue_cap_bytes", "rank_pool_residue_suite",
     "WIDE_LEGACY_POOL_GAP_ROWS", "wide_legacy_pool_margin",
     "single_card_pool_residue_cap_bytes", "single_card_residue_terms",
-    "mynn_width_adjustable", "required_mynn_pricing",
+    "mynn_width_adjustable", "required_mynn_pricing", "run_narrows_mynn",
     "rank_pool_residue_basis",
     "HeldMemoryItem", "bem_workspace_bound_note",
     "forecast_pool_estimate_bytes", "urban_held_bytes",
     "urban_held_item_names",
     "ENVELOPE_UNMODELLED_BYTES", "ENVELOPE_WDDM_BASIS",
-    "WDDM_POOL_SLACK_FRACTION", "CARD_CLASS_MULTIPROCESSORS",
+    "WDDM_POOL_SLACK_FRACTION",
     "card_local_memory_profile", "live_device_local_memory_profile",
     "machine_peak_envelope_bytes", "observed_peak_envelope_bytes",
     "peak_envelope_factor", "PEAK_ENVELOPE_FACTORS",

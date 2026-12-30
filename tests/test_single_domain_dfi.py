@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import ast
 import dataclasses
-from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -33,9 +32,6 @@ ROOT = Path(__file__).resolve().parents[1]
 SINGLE = ROOT / "gpuwm" / "prepared_single_domain_forecast.py"
 TREE = ROOT / "gpuwm" / "prepared_domain_tree_forecast.py"
 CASE_DATA = ROOT / "gpuwm" / "runtime.py"
-
-POINT = (16.38581807563628, -123.76623740203063)
-CYCLE = "2026091112"
 
 
 def _read_names(path: Path, function: str | None = None) -> set[str]:
@@ -85,6 +81,29 @@ def test_every_forecast_route_that_accepts_dfi_opt_runs_the_filter(path, functio
         f"{path.name}:{function} reads dfi_opt but never runs the digital filter")
 
 
+def test_the_run_reports_the_physics_the_filter_left():
+    """Red before: hydro/restart.nc held the rivers of the start and hydro/history stayed empty after a filter."""
+    from types import SimpleNamespace
+    from gpuwm.prepared_single_domain_forecast import _driver_after_the_filter
+    first = SimpleNamespace(lake_initialization_receipt={"status": "analysis"}, hydro="the start")
+    second = SimpleNamespace(lake_initialization_receipt={"status": "carried"}, hydro="the forecast")
+    driver = _driver_after_the_filter(first, SimpleNamespace(physics=second))
+    assert driver is second and driver.lake_initialization_receipt == {"status": "analysis"}
+    second.lake_initialization_receipt = first.lake_initialization_receipt = None
+    assert _driver_after_the_filter(first, SimpleNamespace(physics=second)).lake_initialization_receipt is None
+    # And the runner takes it, between the filter and the report.
+    tree = ast.parse(SINGLE.read_text(encoding="utf-8"))
+    body = next(node for node in ast.walk(tree)
+                if isinstance(node, ast.FunctionDef) and node.name == "run_prepared_forecast")
+    called = {name: [node.lineno for node in ast.walk(body) if isinstance(node, ast.Call)
+                     and getattr(node.func, "id", None) == name] for name in ("initialize_tree", "_hydro_products")}
+    bound = [node.lineno for node in ast.walk(body) if isinstance(node, ast.Assign)
+             and getattr(node.targets[0], "id", None) == "driver"
+             and getattr(getattr(node.value, "func", None), "id", None) == "_driver_after_the_filter"]
+    (filtered,), (reported,), (taken,) = called["initialize_tree"], called["_hydro_products"], bound
+    assert filtered < taken < reported
+
+
 # Options that a forecast runner reads by name (gpuwm/prepared_domain_tree_
 # forecast.py, gpuwm/runtime.py) and the single-domain runner does not, each
 # with the module that acts on it for a one-domain run.  The tree runner's
@@ -94,7 +113,8 @@ ACTED_ON_IN_SHARED_CODE = {
     "bldt": ("gpuwm/core/physics.py", "PhysicsDriver's STEPBL calendar; runtime's read is the retired compatibility integrator"),
     "diff_opt": ("gpuwm/core/dycore.py", "the diffusion option; the tree runner's read is a nest born mid-run"),
     "polar": ("gpuwm/core/dycore.py", "the polar boundary; the tree runner's read is a nest born mid-run"),
-    "sst_update": ("gpuwm/core/physics.py", "the surface update; the tree runner's read is its WRF-file door's choice of tiles"),
+    "sst_update": ("gpuwm/core/physics.py", "the surface update; the tree runner's read binds each domain's records"),
+    "surface_analysis": ("gpuwm/core/physics.py", "the records of the surface update; the tree runner's read is a nest that brings its own"),
     "do_avgflx_em": ("gpuwm/core/model.py", "execute_experiment's history alarm; runtime's read is the retired compatibility integrator"),
     "ifire": ("gpuwm/core/model.py", "execute_experiment's fire history; runtime's read is the retired compatibility integrator"),
     "dfi_write_filtered_input": ("gpuwm/core/dfi_output.py", "DfiOutput.initialized, reached through initialize_tree"),
@@ -113,13 +133,19 @@ ACTED_ON_IN_SHARED_CODE = {
     "map_proj": ("gpuwm/ingest/hrrr_target.py", "projection is fixed by the preparation; runtime's reads are its static build and config report"),
     "physics_mode": ("gpuwm/experiment.py", "resolved into the governed keys when the experiment loads; the tree runner's read is its receipt"),
     "flag_sm_adj": ("gpuwm/gfs_direct.py", "RUC's soil start (gpuwm/ingest/ruc_soil.py), written by each source's preparation; runtime's read is the case-data start"),
+    "dust_opt": ("gpuwm/core/chem_dust.py", "the dust emission; runtime's read is whether the case-data start needs the dust statics"),
+    "trajectory_input": ("gpuwm/core/trajectory_contract.py", "door_refusals: points are refused by name before the download, on every door that prepares its own start"),
+    "time_step": ("gpuwm/experiment.py", "the exact step, resolved into dt when the experiment loads; runtime's read ends a leg on a nest's birth"),
+    "time_step_fract_num": ("gpuwm/experiment.py", "the exact step's fraction, as time_step"),
+    "time_step_fract_den": ("gpuwm/experiment.py", "the exact step's fraction, as time_step"),
     "terrain_clock": ("gpuwm/terrain_clock.py", "the single route reads the seal's physics_receipt['terrain_clock']"),
 }
 # Options with no meaning on a one-domain run: nests, their birth, motion,
 # feedback and smoothing.
 NEST_ONLY = {
     "nest_microphysics_transition", "relocation", "smooth_option", "follow",
-    "spawn", "chem_sets", "blend_width", "smooth_cg_topo",
+    "spawn", "retire", "chem_sets", "blend_width", "smooth_cg_topo",
+    "end_time",         # refused by name on the main domain (gpuwm/experiment.py): the run ends with it
 }
 
 
@@ -150,59 +176,6 @@ def test_the_single_route_acts_on_every_option_a_forecast_runner_reads():
     # A table row that is no longer a difference is stale.
     stale = (set(ACTED_ON_IN_SHARED_CODE) | NEST_ONLY) - dropped
     assert not stale, sorted(stale)
-
-
-def _experiment(tiles="off"):
-    from gpuwm import cyclone_setup as tc
-    from gpuwm.experiment import RelocationConfig
-
-    _text, exp = tc.configuration_text(cycle=CYCLE, point=POINT, hours=6,
-                                       tiles=tiles)
-    exp = replace(exp, domains=exp.domains[:1], relocation=RelocationConfig())
-    root = exp.domains[0]
-    return replace(exp, domains=(replace(root, run=replace(
-        root.run, dfi_opt=1, dfi_fwdstop_seconds=600)),))
-
-
-def test_dfi_with_devices_is_refused_by_name_before_the_restore():
-    from gpuwm import prepared_single_domain_forecast as psdf
-
-    exp = SimpleNamespace(root=SimpleNamespace(run=SimpleNamespace(dfi_opt=1)),
-                          devices=SimpleNamespace(enabled=True), tiles=None,
-                          domains=())
-    with pytest.raises(ValueError, match=r"dfi_opt = 1 .*\[devices\]") as refused:
-        psdf._dfi_resident_experiment(exp)
-    assert "runs on one card" in str(refused.value)
-
-
-def test_dfi_with_a_forced_store_road_is_refused_by_name():
-    from gpuwm import prepared_single_domain_forecast as psdf
-
-    exp = SimpleNamespace(root=SimpleNamespace(run=SimpleNamespace(dfi_opt=3)),
-                          devices=None, tiles=None, domains=())
-    with pytest.raises(ValueError, match=r"--stream-init store.*dfi_opt = 3"):
-        psdf._dfi_resident_experiment(exp, stream_init="store")
-
-
-def test_dfi_sets_tiles_aside_and_says_so(capsys):
-    from gpuwm import prepared_single_domain_forecast as psdf
-    from gpuwm.core import streaming
-
-    exp = _experiment(tiles="auto")
-    assert exp.tiles.enabled
-    resident = psdf._dfi_resident_experiment(exp)
-    assert resident.tiles == streaming.OFF
-    assert all(dc.tiles is None for dc in resident.domains)
-    assert resident.root.run == exp.root.run
-    assert "[tiles] is set aside for this run" in capsys.readouterr().out
-
-
-def test_dfi_without_tiles_keeps_the_experiment(capsys):
-    from gpuwm import prepared_single_domain_forecast as psdf
-
-    exp = _experiment(tiles="off")
-    assert psdf._dfi_resident_experiment(exp) is exp
-    assert capsys.readouterr().out == ""
 
 
 def test_the_ensemble_member_loop_refuses_dfi_by_name():
@@ -286,6 +259,104 @@ def test_the_filtered_input_reads_a_prepared_cache_reader(monkeypatch, tmp_path)
     with pytest.raises(Seen):
         out._initialized_prepared(node, 225.0, {}, tmp_path / "wrfinput",
                                   SimpleNamespace(dfi_prepared_bundle=bundle))
+
+
+@pytest.mark.parametrize("use_theta_m", (0, 1))
+def test_the_filtered_inputs_inverse_density_fits_its_own_pressure(use_theta_m):
+    """AL of wrfinput_initialized is the filtered state's, not the analysis's (no frame carries AL)."""
+    import numpy as np
+    from gpuwm.wrf_direct import filtered_inverse_density
+
+    rng = np.random.default_rng(7)
+    shape = (4, 3, 5)
+    base = np.linspace(9.5e4, 2.0e4, 4)[:, None, None] * np.ones(shape)
+    values = {"P": rng.uniform(-300, 300, shape), "PB": base, "THM": rng.uniform(-20, 60, shape),
+              "QVAPOR": rng.uniform(0, 0.02, shape), "ALB": 287.0 * 290.0 / base,
+              "AL": np.full(shape, 99.0)}
+    values = {name: value.astype(np.float32) for name, value in values.items()}
+    al = filtered_inverse_density(values, use_theta_m=bool(use_theta_m))
+    assert al.dtype == np.float32 and al.shape == shape
+    # Back through the equation of state: the file's own pressure.
+    theta = values["THM"].astype("f8") + 300.0
+    if not use_theta_m:
+        theta *= 1.0 + 461.6 / 287.0 * values["QVAPOR"].astype("f8")
+    alt = al.astype("f8") + values["ALB"].astype("f8")
+    pressure = 1.0e5 * (287.0 * theta / (1.0e5 * alt)) ** 1.4
+    assert np.abs(pressure - values["P"].astype("f8") - values["PB"].astype("f8")).max() < 0.05
+
+
+def test_the_filtered_input_takes_its_inverse_density_from_the_filtered_fields(monkeypatch, tmp_path):
+    """Both ways the file is made: from the start's own fields, and from the input file it began with."""
+    import datetime
+    import sys
+    import numpy as np
+    import gpuwm.config as config
+    from gpuwm import wrf_direct
+    from gpuwm.core import dfi_output
+    from gpuwm.io import nc_writer_bridge, wrfout
+
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(asnumpy=np.asarray))
+    monkeypatch.setattr(wrfout, "wrf_axis_array", lambda name, array, **_: np.asarray(array, dtype=np.float32))
+    shape = (3, 2, 2)
+    fields = {"P": np.full(shape, 150.0), "PB": np.full(shape, 8.0e4), "THM": np.full(shape, 5.0),
+              "QVAPOR": np.full(shape, 0.01)}
+    base = np.full(shape, 1.0, dtype=np.float32)
+    want = wrf_direct.filtered_inverse_density({**fields, "ALB": base}, use_theta_m=False)
+    run = SimpleNamespace(nx=2, ny=2, nz=3, mp_physics=28, dx=1.0, dy=1.0, dt=1.0, use_theta_m=0,
+                          dfi_write_filtered_input=True)
+    node = SimpleNamespace(cfg=SimpleNamespace(run=run, grid_id=2, parent_id=1, i_parent_start=1, j_parent_start=1,
+                                               parent_grid_ratio=3),
+                           state=SimpleNamespace(p_top=5000.0, _dfi_input_snapshot=(
+                               {}, {**{name: np.zeros(shape) for name in fields}, "AL": np.full(shape, -9.0), "ALB": base})))
+    out = object.__new__(dfi_output.DfiOutput)
+    out.start_time, out.directory = datetime.datetime(2026, 12, 8, 6), tmp_path
+    written = {}
+    monkeypatch.setattr(config, "soil_layer_count", lambda cfg: 4)
+    monkeypatch.setattr("dataclasses.asdict", lambda cfg: {})
+    for name, value in (("_load_contract", {}), ("_physics_contract_bundle", {"wrfinput": {}}),
+                        ("_land_category_contract", ({}, {})), ("_dimensions", {}), ("_global_updates", {})):
+        monkeypatch.setattr(wrf_direct, name, lambda *a, _value=value, **k: dict(_value)
+                            if isinstance(_value, dict) else _value)
+    monkeypatch.setattr(wrf_direct, "_write_wrfinput", lambda *a, **k: written.update(a[4]))
+    out._initialized_prepared(node, 225.0, fields, tmp_path / "a", SimpleNamespace())
+    assert np.array_equal(written["AL"], want)
+
+    # A start from an input file: the file's own copy, with the fields replaced.
+    put = {}
+
+    class Patch:
+        variables = {name: SimpleNamespace(is_record=True, dtype=np.float32) for name in ("AL", "ALB", "P")}
+
+        def __init__(self, template, target):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def put(self, name, value, record=None):
+            put[name] = value
+
+    class Input:
+        def __init__(self, path):
+            self.variables = {"ALB": base[None]}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(nc_writer_bridge, "ClassicPatch", Patch)
+    monkeypatch.setattr("gpuwm.netcdf_bridge.Dataset", Input)
+    template = tmp_path / "wrfinput_d02"
+    template.write_bytes(b"CDF\x05")
+    out.model = SimpleNamespace(walk_parent_first=lambda: [node],
+                                _prepared_by_grid_id={2: SimpleNamespace(dfi_input_template=template)})
+    out.initialized(225.0, frames={2: fields})
+    assert np.array_equal(put["AL"], want) and "ALB" not in put
 
 
 class _Stream:
@@ -519,3 +590,23 @@ def test_a_filter_pass_that_blows_up_is_named(monkeypatch):
     bad.thp = np.array([0.0, np.nan, 1.0])
     with pytest.raises(FloatingPointError, match=r"backward pass \(0 s to -1200 s, dfi_opt = 3\).*\(thp\).*dfi_opt = 1 \(DFL\)"):
         dfi._require_finite_pass(bad, phase, 3)
+
+
+def test_a_nest_has_a_weight_for_every_step_of_its_filter():
+    """Red before for 24/9 s, the third of three domains: "native DFI filter construction failed (-1, 0/270)"."""
+    import numpy as np
+    from gpuwm.core import dfi_runtime
+    try:
+        dfi_runtime.resolve()
+    except FileNotFoundError:
+        pytest.skip("the native library of the filter is not built here")
+    for root, ratio, duration, last in ((24, 1, 720, 1), (24, 3, 720, 1), (24, 9, 720, 1), (20, 9, 600, 1), (12, 9, 360, 1),
+                                        (15, 9, 450, 1), (48, 9, 960, 1), (60, 27, 600, 1), (20, 3, 400, 1),
+                                        # REAL makes 124.99999 steps of these 125: WRF's last weight is zero
+                                        (24, 5, 600, 0)):
+        for sign in (1, -1):
+            weights = dfi_runtime.weights(duration, sign*float(np.float32(root)/np.float32(ratio)), 3600., 7)
+            assert weights.size == duration*ratio//root+1, (root, ratio, duration)
+            assert np.isfinite(weights).all() and (weights[-1] > 0) == bool(last)
+            if last:
+                assert np.array_equal(weights, weights[::-1])

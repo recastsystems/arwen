@@ -38,6 +38,7 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+from gpuwm.core.device_cache import cuda_cache
 
 # physcons.F90 (ccpp-physics 8b1a00854f), kind_phys
 CON_G = 9.80665e+0
@@ -135,7 +136,7 @@ def _module(dtype_name: str, device_id: int):
     return _mod
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _table(dtype_name: str, device_id: int):
     import cupy as cp
     tb, c1, c2 = fpvs_table_host()

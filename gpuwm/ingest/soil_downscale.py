@@ -138,6 +138,7 @@ about a fifth of it -- the regime where the imprint is large enough to see.
 """
 from __future__ import annotations
 
+import os
 import sys
 from dataclasses import dataclass
 from collections.abc import Mapping
@@ -145,6 +146,7 @@ from pathlib import PurePath
 
 import numpy as np
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.config_keys import KeyRow, key_rows
 
 
@@ -212,6 +214,9 @@ class SoilMeshPlan:
     #: (gpuwm/ingest/land_state.py, a source with a soil class map), so the
     #: moisture step leaves it as it is; the deep temperature step still runs.
     moisture_on_target_texture: bool = False
+    #: The ``(latitude, longitude)`` step of a latitude/longitude source whose
+    #: spacings above were measured along the axes of a turned grid.
+    source_axes_deg: tuple | None = None
 
     def __post_init__(self) -> None:
         for name in ("source_spacing_deg_lat", "source_spacing_deg_lon",
@@ -234,6 +239,8 @@ class SoilMeshPlan:
     def source_axis_spacing_deg(self) -> tuple[float, float] | None:
         """The source's ``(latitude, longitude)`` step on its own axes, for a
         latitude/longitude source; ``None`` for a projected one."""
+        if self.source_axes_deg is not None:
+            return self.source_axes_deg
         if self.spacing_metric != "coordinate-components":
             return None
         return self.source_spacing_deg_lat, self.source_spacing_deg_lon
@@ -279,15 +286,31 @@ class SoilMeshPlan:
         if lat.shape[0] < 3 or lat.shape[1] < 3:
             raise ValueError("target grid is too small to measure spacing")
         jc, ic = lat.shape[0] // 2, lat.shape[1] // 2
+
+        def turned(step):
+            # Two longitudes on either side of 180 degrees are neighbours.
+            return np.where(np.abs(step) > 180.0, 360.0 - np.abs(step),
+                            np.abs(step))
+
+        source_step = (float(np.abs(np.diff(source_lat)).mean()),
+                       float(turned(np.diff(source_lon)).mean()))
+        along_axes = _source_cell_along_turned_axes(lat, lon, *source_step)
+        if along_axes is not None:
+            (source_y, source_x), (target_y, target_x) = along_axes
+            return cls(
+                source_spacing_deg_lat=source_y,
+                source_spacing_deg_lon=source_x,
+                target_spacing_deg_lat=target_y,
+                target_spacing_deg_lon=target_x, enabled=enabled,
+                spacing_metric="great-circle-angle",
+                source_axes_deg=source_step)
         return cls(
-            source_spacing_deg_lat=float(
-                np.abs(np.diff(source_lat)).mean()),
-            source_spacing_deg_lon=float(
-                np.abs(np.diff(source_lon)).mean()),
+            source_spacing_deg_lat=source_step[0],
+            source_spacing_deg_lon=source_step[1],
             target_spacing_deg_lat=float(
                 abs(lat[jc + 1, ic] - lat[jc - 1, ic]) / 2.0),
             target_spacing_deg_lon=float(
-                abs(lon[jc, ic + 1] - lon[jc, ic - 1]) / 2.0),
+                turned(lon[jc, ic + 1] - lon[jc, ic - 1]) / 2.0),
             enabled=enabled)
 
 
@@ -368,6 +391,44 @@ class SoilMeshPlan:
             enabled=enabled, spacing_metric="nominal-grid-spacing",
             nominal_spacing_m=((source_dx, source_dy, source_radius),
                                (target_dx, target_dy, target_radius)))
+
+
+def _source_cell_along_turned_axes(lat, lon, step_lat, step_lon):
+    """One source cell and one grid cell along the rows and columns of a turned grid.
+
+    ``((source y, source x), (target y, target x))`` in degrees of arc at the
+    domain centre, or ``None`` for a grid whose columns run within 30 degrees
+    of the meridians: there the latitude step along a column and the longitude
+    step along a row are the spacing.  THE BREAKAGE THIS PREVENTS: on a grid
+    turned 90 degrees (a polar stereographic domain far from its STAND_LON)
+    both steps go to zero, and one source cell came out many times wider than
+    the domain; on a domain centred on the pole they are zero, and the
+    preparation stopped on "must be a positive finite spacing".  Within two
+    cells of the pole every direction occurs, and the source's latitude step
+    is the width both ways.
+    """
+    jc, ic = lat.shape[0] // 2, lat.shape[1] // 2
+    rows, columns = np.array([jc, jc + 1, jc - 1, jc, jc]), np.array(
+        [ic, ic, ic, ic + 1, ic - 1])
+    phi, lam = np.deg2rad(lat[rows, columns]), np.deg2rad(lon[rows, columns])
+    points = np.stack([np.cos(phi) * np.cos(lam), np.cos(phi) * np.sin(lam),
+                       np.sin(phi)], axis=1)
+    along_y, along_x = ((points[1] - points[2]) / 2.0,
+                        (points[3] - points[4]) / 2.0)
+    target = tuple(float(np.rad2deg(np.linalg.norm(step)))
+                   for step in (along_y, along_x))
+    if not np.isfinite(target).all() or min(target) <= 0.0:
+        return None
+    if 90.0 - abs(float(lat[jc, ic])) < 2.0 * max(target):
+        return (step_lat, step_lat), target
+    east = np.array([-np.sin(lam[0]), np.cos(lam[0]), 0.0])
+    sine = min(abs(float(along_y @ east)) / float(np.linalg.norm(along_y)), 1.0)
+    if sine <= 0.5:
+        return None
+    cosine = float(np.sqrt(1.0 - sine * sine))
+    step_east = step_lon * float(np.cos(phi[0]))
+    return (float(np.hypot(step_lat * cosine, step_east * sine)),
+            float(np.hypot(step_lat * sine, step_east * cosine))), target
 
 
 def _declared_metric_spacing_m(grid):
@@ -472,15 +533,15 @@ def soil_texture_bounds(soil_type, params):
     """
     from gpuwm.core.noah import SOIL_COLS
 
-    categories = np.asarray(soil_type)
-    in_table = (np.isfinite(categories)
-                & (categories == np.floor(categories))
-                & (categories >= 1) & (categories <= params.slcats))
-    rows = np.where(in_table, categories, 1).astype(np.int64) - 1
-    smcdry = params.soil[rows, SOIL_COLS.index("smcdry")]
-    smcmax = params.soil[rows, SOIL_COLS.index("smcmax")]
-    usable = in_table & (smcdry > 0.0) & (smcmax > smcdry)
-    return smcdry, smcmax, usable
+    from gpuwm.ingest.field_formula import compute
+
+    categories = compute("float64(category)", category=soil_type)
+    in_table = compute("isfinite(category) & (category == floor(category)) & (category >= 1) & (category <= most)",
+                       category=categories, most=int(params.slcats))
+    rows = compute("where(known, category, 1.0) - 1", known=in_table, category=categories, dtype=np.int64)
+    smcdry, smcmax = (compute("take(table, row)", table=params.soil[:, SOIL_COLS.index(name)], row=rows)
+                      for name in ("smcdry", "smcmax"))
+    return smcdry, smcmax, compute("known & (dry > 0.0) & (full > dry)", known=in_table, dry=smcdry, full=smcmax)
 
 
 def downscale_soil_moisture(soil_moisture, *, soil_type, terrestrial,
@@ -851,9 +912,8 @@ def declared_soil_texture_downscale(source=None) -> bool:
         import tomllib
 
         try:
-            with open(source, "rb") as handle:
-                raw = tomllib.load(handle)
-        except (OSError, tomllib.TOMLDecodeError):
+            raw = read_config_tables(os.fsdecode(source))
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
             return True
         table = raw.get("ingest")
         if table is not None:

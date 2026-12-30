@@ -145,7 +145,9 @@ def test_the_run_flag_parses_and_defaults_to_the_config():
 
 @pytest.mark.parametrize("route", ["--met-em", "--wrfinput"])
 def test_the_flag_is_refused_where_it_would_be_dropped(tmp_path, route, capsys):
-    with pytest.raises(SystemExit) as caught:
+    from gpuwm.resume import retention_restored
+    # The command settles how many checkpoints its run keeps before it reads the route, and main() takes that back.
+    with retention_restored(), pytest.raises(SystemExit) as caught:
         cli._dispatch_argv(["run", route, str(tmp_path),
                             "--preprocess-backend", "cpu"])
     assert caught.value.code == 2

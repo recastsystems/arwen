@@ -40,11 +40,18 @@ def _during_hash(monkeypatch, path, action):
         def seek(self, *args):
             return self.stream.seek(*args)
 
-        def read(self, size=-1):
-            value = self.stream.read(size)
+        def _act(self):
             if not self.fired:
                 self.fired = True
                 action()
+
+        def tell(self):   # asked right before the library reads the descriptor
+            self._act()
+            return self.stream.tell()
+
+        def read(self, size=-1):
+            value = self.stream.read(size)
+            self._act()
             return value
 
     def open_file(candidate, mode="r", *args, **kwargs):
@@ -115,10 +122,18 @@ def test_a_same_length_rewrite_that_restores_the_write_time_is_still_refused(tmp
 
     def rewrite():
         with open(path, "r+b") as stream:
-            stream.write(b"REWRITE!")             # in the block already read
+            stream.write(b"REWRITE!")             # in what is already read
         os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns))
 
-    _during_hash(monkeypatch, path, rewrite)
+    read, done = output_identity._read_digest, []
+
+    def read_and_rewrite(*args):
+        value = read(*args)
+        if not done:
+            done.append(True)
+            rewrite()
+        return value
+    monkeypatch.setattr(output_identity, "_read_digest", read_and_rewrite)
     with pytest.raises(output_identity.OutputChangedError, match="changed"):
         output_identity.completed_file_record(path)
 

@@ -68,15 +68,14 @@ def _experiment(config):
                                 source=str(config))
 
 
-def _relax_w_the_namelists_cannot_state(raw):
-    """The nest-style boundary relaxation of w has no WRF namelist spelling.
+def _sst_update_the_route_cannot_prepare(raw):
+    """The HRRR preparation writes no sea-temperature series, so its namelists say sst_update = 0.
 
-    (moist_cq = false was this example until the forecast read it from
-    the TOML: it joined ROUTE_FORECAST_TOML_FIELDS, so it no longer
-    refuses.)
+    (relax_w = true was this example until the namelists carried it in
+    their comment, so it no longer refuses.)
     """
 
-    raw["shared"]["relax_w"] = True
+    raw["shared"]["sst_update"] = 1
 
 
 def _drive_chain(plan, config, exp, monkeypatch, observer=None):
@@ -172,7 +171,7 @@ def _front_door_sees_the_gpu_runtime(monkeypatch):
 def test_the_dry_run_and_the_real_run_refuse_what_the_namelists_cannot_carry(
         tmp_path, monkeypatch, capsys, authored):
     plan, config = authored
-    _bare(config, keep_wps=True, edit=_relax_w_the_namelists_cannot_state)
+    _bare(config, keep_wps=True, edit=_sst_update_the_route_cannot_prepare)
     exp = _experiment(config)
     capsys.readouterr()
 
@@ -195,7 +194,7 @@ def test_the_dry_run_and_the_real_run_refuse_what_the_namelists_cannot_carry(
 
     assert len(dry) == 1
     for said in (dry[0], real[0], str(chain.value)):
-        assert "relax_w" in said
+        assert "sst_update" in said
         assert "namelist.input" in said or "namelist_input" in said
         assert '[fetch] source = "hrrr-prs"' in said
     # The same sentence at both doors, and the real run refused before it

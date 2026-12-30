@@ -974,3 +974,61 @@ def test_child_catalog_retains_selected_lake_geography_with_shared_baseline(
     assert selection.root == selected
     assert (selection.root / "lake_depth" / "index").is_file()
     assert not (case.data.geog_root / "lake_depth").exists()
+
+
+@pytest.mark.parametrize("first,centre", [(0.0, -0.1), (-180.0, 179.9)])
+def test_a_whole_globe_file_starts_and_checks_a_domain_over_its_cut(
+        synthetic_case, monkeypatch, first, centre):
+    """London in a file stored from 0 E, the date line in one stored from 180 W."""
+    from gpuwm import runtime
+    from gpuwm.experiment import ProjectionConfig
+    from gpuwm.ingest import preflight
+    from gpuwm.ingest.horiz import _regular_coordinates
+
+    case = synthetic_case
+    data = replace(case.data, source_orography=None)
+    exp = replace(case.exp, projection=ProjectionConfig(
+        "lambert", 50.0, centre, 40.0, 60.0, centre))
+    monkeypatch.setattr(preflight, "_grid_for", runtime.experiment_grid)
+    levels, start = np.array([100.0, 1000.0]), exp.start_time
+    latitude, longitude = np.arange(-90.0, 91.0), first + np.arange(360.0)
+    snapshots = []
+    for hours in (0, 1.5):
+        fields = _fields(levels, shape=(181, 360))
+        fields["SKINTEMP"] = np.tile(longitude, (181, 1))
+        fields["SOILGEO"] = np.tile(longitude, (181, 1))
+        snapshots.append(Era5Snapshot(
+            valid_time=start + timedelta(hours=hours), levels_hpa=levels,
+            latitude=latitude, longitude=longitude, fields=fields))
+    decoded = Era5DecodeResult(tuple(snapshots), {
+        (value.valid_time, name): (case.forcing.resolve(),)
+        for value in snapshots for name in value.fields}, {})
+    for owner in (preflight, runtime):
+        monkeypatch.setattr(owner, "cached_era5_forcing", lambda *a, **k: decoded)
+    seen = {}
+    monkeypatch.setattr(runtime, "prepare_real_case",
+                        lambda cfg, **kwargs: seen.update(kwargs))
+    runtime._prepare_root_experiment_case(exp, data)
+    grid, catalog = seen["grid"], seen["forcing_catalog"]
+    root = [seen["snapshot_for"](time) for time in seen["forcing_times"]]
+    assert len(root) == 2
+    for snapshot in (*root, *catalog.snapshots):
+        _, x = _regular_coordinates(snapshot.latitude, snapshot.longitude, *grid.latlon_mass())
+        assert x.min() >= 1.0 and x.max() < 180.0
+        for name in ("SKINTEMP", "SOILGEO"):
+            off = (snapshot.fields[name][0] - snapshot.longitude + 180.0) % 360.0 - 180.0
+            assert np.abs(off).max() < 1.0e-6
+    # One turned copy of the globe serves the root and its nests.
+    assert root[1] is catalog.snapshots[1]
+    issues, _, _ = preflight._check_spatial(exp, data, build_input_catalog(data))
+    assert issues == []
+
+
+def test_the_nests_of_a_run_read_the_turned_catalog():
+    import inspect
+
+    from gpuwm.core import model
+    source = inspect.getsource(model)
+    turned = source.index("catalog, snapshots = turn_forcing_ring(exp, catalog, snapshots)")
+    assert turned < source.index("built._input_catalog = catalog")
+    assert turned < source.index("initialized = initialize_child(")

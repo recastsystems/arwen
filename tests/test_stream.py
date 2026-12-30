@@ -2410,6 +2410,9 @@ def test_stream_prices_its_card_from_the_function_gpuwm_run_prices_from(
         backend.run_command(["fixture-worker"], stage="two")
 
     assert [call["reservation_bytes"] for call in calls] == [priced] * 3
+    # A stream too big for the free memory is asked once more in tiles, by the same first call.
+    assert calls[0]["in_tiles"].args == (plan.experiment,)
+    assert calls[0]["in_tiles"].keywords == {"source": "hrrr"}
     # The admission decides once, before the first stage command.
     assert calls[0].get("decide", True) is True
     assert [call["decide"] for call in calls[1:]] == [False, False]

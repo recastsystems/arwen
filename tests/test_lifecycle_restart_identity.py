@@ -54,6 +54,12 @@ LEG = 120.0
 START = datetime(1974, 4, 3, 12, 0, 0)
 
 
+@pytest.fixture(autouse=True)
+def _every_checkpoint_is_kept(monkeypatch):
+    """The cases read each checkpoint again; a command called earlier in this process may have asked for the newest one."""
+    monkeypatch.delenv("GPUWM_KEEP_CHECKPOINTS", raising=False)
+
+
 class _RestorableCoupler(_CountingCoupler):
     """The executor's coupler surface plus the two RESTORE seams.
 
@@ -684,3 +690,159 @@ def test_the_feedback_equality_is_not_vacuous(integrator, tmp_path):
         retire_arm.frames[_RETIREMENT_FRAME], (
             "removing the feedback transfer changed nothing, so this "
             "fixture cannot tell a fed-back parent from a starved one")
+
+
+def _numpy_relocation_runner(dexp, model, on_child_built):
+    """The ``[relocation]`` table's own runner, rebuilding on NumPy."""
+    from functools import partial
+
+    from gpuwm.core.nest_relocation import (
+        PARENT_INTERPOLATED_STATICS_FALLBACK)
+    from gpuwm.core.relocation_runner import RelocationRunner
+    from gpuwm.ingest.nest_init import parent_only_init
+
+    return RelocationRunner.from_experiment(
+        dexp, schedule=model.schedule, on_child_built=on_child_built,
+        initializer=partial(parent_only_init, array_module=np),
+        static_provenance=PARENT_INTERPOLATED_STATICS_FALLBACK)
+
+
+@pytest.mark.parametrize("rearm", [False, True])
+def test_a_retired_nest_the_relocation_table_moved_leaves_checkpoints_writable(
+        integrator, tmp_path, rearm):
+    """``[relocation]`` names one spawned nest; it moves and then retires.
+
+    The table's own runner is a bare :class:`RelocationRunner`, not the
+    collection a ``[[domain]] follow`` gets, and it stayed bound to the tree
+    after its nest was gone: the first checkpoint after the retirement
+    stopped the run ("reports a move history, but that domain is not in this
+    checkpoint's member set").  A second episode starts with a tracker of its
+    own, as it does under ``[[domain]] follow``.
+    """
+    from gpuwm.core.model import publish_declared_experiment
+    from gpuwm.experiment import RelocationConfig, ScheduledRelocationMove
+    from gpuwm.runtime import walk_spawn_legs
+
+    dexp = replace(
+        _case(retire=EPISODIC["retire"],
+              rearm=EPISODIC["rearm"] if rearm else None),
+        relocation=RelocationConfig(
+            enabled=True, grid_id=2, max_move_parent_cells=8,
+            min_overlap_fraction=0.1, cadence_seconds=None,
+            moves=(ScheduledRelocationMove(180.0, 1, 0),)))
+    model, runner, preparer = _build(dexp)
+    publish_declared_experiment(model, dexp)
+    built = []
+
+    def factory():
+        # build_prepared_tree_relocation_runner / build_real_relocation_runner:
+        # no runner while the nest is not in the tree.
+        if 2 not in model.nodes_by_grid_id:
+            return None
+        built.append(_numpy_relocation_runner(dexp, model, preparer))
+        return built[-1]
+
+    checkpoints = {}
+
+    def restart_handler(tree, ticks):
+        checkpoints[int(ticks)] = restart_io.write_tree_restart(
+            tmp_path, tree, START + timedelta(
+                seconds=ticks / tree.schedule.clock.tick_den))
+
+    walk_spawn_legs(
+        model, dexp, None, spawn_runner=runner, writers=None,
+        lbc_interval_s=None, coupler_factory=_RestorableCoupler,
+        relocation_runner_factory=factory, validate_state=False,
+        history_handler=lambda *_: None, restart_handler=restart_handler)
+
+    assert built[0].moves_executed == 1
+    seconds = {ticks // int(model.schedule.clock.tick_den): path
+               for ticks, path in checkpoints.items()}
+    assert sorted(seconds) == list(range(60, 721, 60))
+    followers = {t: restart_io.read_tree_lifecycle_header(path).followers
+                 for t, path in seconds.items()}
+    assert followers[240]["2"]["moves_executed"] == 1
+    assert followers[300] == {}
+    if rearm:
+        assert followers[420]["2"]["moves_executed"] == 0
+    else:
+        assert followers[720] == {}
+
+
+def test_a_nest_the_config_starts_and_the_run_has_moved_resumes(
+        integrator, tmp_path):
+    """No dormant slot: d02 runs from the start and follows its itinerary.
+
+    ``gpuwm run --restart`` built the tree from the config, seeded the
+    follower and restored, with the nest still on its first ground: "was
+    written on a different model setup".  The prepared route put it back.
+    """
+    from functools import partial
+    from types import SimpleNamespace
+
+    from gpuwm.core.model import (execute_experiment,
+                                  publish_declared_experiment)
+    from gpuwm.experiment import RelocationConfig, ScheduledRelocationMove
+    from gpuwm.ingest.nest_init import parent_only_init
+    from gpuwm.runtime import (publish_lifecycle_runners,
+                               remark_relocation_fingerprint,
+                               restore_nest_followers)
+    from gpuwm.verify.cases.nest_ideal_common import assemble_idealized_tree
+    from test_nest_spawn_init import _live_parent
+
+    case = _case(run_seconds=360.0)
+    dexp = replace(
+        case, domains=(case.domains[0], replace(case.domains[1], spawn=None)),
+        relocation=RelocationConfig(
+            enabled=True, grid_id=2, max_move_parent_cells=8,
+            min_overlap_fraction=0.1, cadence_seconds=None,
+            moves=(ScheduledRelocationMove(120.0, 1, 0),
+                   ScheduledRelocationMove(240.0, 0, 1))))
+
+    def build():
+        parent, grids = _live_parent(dexp)
+        model = assemble_idealized_tree(
+            dexp, parent.state, grids=grids,
+            child_initializer=partial(parent_only_init, array_module=np),
+            coupler_factory=_RestorableCoupler,
+            domain_preparer=lambda *_a, **_k: None)
+        model._activation_context = {"experiment": dexp}
+        publish_declared_experiment(model, dexp)
+        runner = _numpy_relocation_runner(
+            dexp, model, lambda *_a, **_k: None)
+        publish_lifecycle_runners(model, relocation_runner=runner)
+        return model, runner
+
+    def forecast(model, runner, folder):
+        frames, files = {}, {}
+
+        def restart_handler(tree, ticks):
+            files[int(ticks)] = restart_io.write_tree_restart(
+                tmp_path / folder, tree, START + timedelta(
+                    seconds=ticks / tree.schedule.clock.tick_den))
+
+        execute_experiment(
+            model, output_directory=tmp_path, relocation_runner=runner,
+            experiment=dexp, validate_state=False,
+            history_handler=lambda tree, node, ticks: frames.__setitem__(
+                (int(node.cfg.grid_id), int(ticks)), _state_digest(node.state)),
+            restart_handler=restart_handler)
+        return SimpleNamespace(frames=frames, files=files)
+
+    model, runner = build()
+    first = (model.node(2).cfg.i_parent_start, model.node(2).cfg.j_parent_start)
+    straight = forecast(model, runner, "straight")
+    assert runner.moves_executed == 2
+    at = 180 * int(model.schedule.clock.tick_den)
+
+    again, follower = build()
+    peek = restart_io.read_tree_lifecycle_header(straight.files[at], again)
+    restore_nest_followers(again, peek)
+    remark_relocation_fingerprint(again, peek)
+    restart_io.restore_tree_restart(peek.root_path, again)
+    cfg = again.node(2).cfg
+    assert (cfg.i_parent_start, cfg.j_parent_start) == (first[0] + 1, first[1])
+    resumed = forecast(again, follower, "resumed")
+    assert follower.moves_executed == 2
+    assert resumed.frames == {key: value for key, value
+                              in straight.frames.items() if key[1] > at}

@@ -162,6 +162,115 @@ def test_the_native_source_route_ends_in_the_same_place(tmp_path, monkeypatch, c
     assert launched.plan_config == config.resolve()
 
 
+def test_a_native_preparation_named_by_its_folder_is_bound_as_it_was_prepared(tmp_path, monkeypatch, capsys):
+    """--prepared-root of an HRRR --prepare-only run asked for the namelist the run
+    names, then refused the very configuration that prepared it."""
+
+    monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
+    config = _hrrr_config(tmp_path)
+
+    def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
+        prepared = run_dir / "chain" / "hrrr-root-prep"
+        prepared.mkdir(parents=True)
+        # The bundle binds a published copy, not the user's own bytes.
+        published = prepared / "experiment.toml"
+        published.write_text("# published\n" + config.read_text(encoding="utf-8"), encoding="utf-8")
+        (prepared / "namelist.wps").write_text("&share\n/\n", encoding="utf-8")
+        return {"prepared_root": str(prepared), "experiment_config": str(published),
+                "wps_namelist": str(prepared / "namelist.wps"), "forecast_started": False}
+
+    monkeypatch.setattr(runplan, "_hrrr_chain", chain)
+    out = tmp_path / "out"
+    assert main(["go", str(config), "--prepare-only", "--outdir", str(out), "--run-stamp", "off"]) == 0
+    prepared = (out / "chain" / "hrrr-root-prep").resolve()
+    _capture_launch(monkeypatch)
+    again = [str(config), "--prepared-root", str(prepared), "--outdir", str(tmp_path / "forecast")]
+    launched = _second_step(again)
+    assert launched.plan_config == prepared / "experiment.toml"
+    assert Path(launched.launch.wps_namelist) == prepared / "namelist.wps"
+
+    # A setting only the forecast reads is taken; the bundle stays bound to its own copy.
+    text = config.read_text(encoding="utf-8")
+    monkeypatch.setattr("gpuwm.branch.is_branch_of", lambda new, bound: "# longer" in Path(new).read_text())
+    config.write_text(text + "# longer\n", encoding="utf-8")
+    launched = _second_step(again)
+    assert launched.plan_config == config.resolve()
+    assert Path(launched.launch.bound_config) == prepared / "experiment.toml"
+    # Any other edit is refused by name.
+    config.write_text(text + "# another\n", encoding="utf-8")
+    capsys.readouterr()
+    assert main(["go", *again]) != 0
+    assert "is not that configuration" in " ".join(capsys.readouterr().err.split())
+
+
+NEST = """
+[[domain]]
+grid_id = 2
+parent_id = 1
+parent_grid_ratio = 3
+parent_time_step_ratio = 3
+history_interval_s = 3600.0
+i_parent_start = 800
+j_parent_start = 500
+nx = 150
+ny = 150
+"""
+
+
+def _prepare_with_its_own_file(tmp_path, monkeypatch, *, namelist=True, nest=""):
+    """A --prepare-only run that records the launched file itself (RRFS, RAP; an HRRR tree names no namelist)."""
+
+    monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
+    config = _hrrr_config(tmp_path)
+    if nest:
+        config.write_text(config.read_text(encoding="utf-8") + nest, encoding="utf-8")
+
+    def chain(plan, *, config_path, exp, observer, run_dir, prepare_only):
+        prepared = run_dir / "chain" / "prep"
+        prepared.mkdir(parents=True)
+        wps = run_dir / "chain" / "namelist.wps"
+        wps.write_text("&share\n/\n", encoding="utf-8")
+        return {"prepared_root": str(prepared), "experiment_config": str(config_path),
+                "wps_namelist": str(wps) if namelist else None, "forecast_started": False}
+
+    monkeypatch.setattr(runplan, "_hrrr_chain", chain)
+    out = tmp_path / "out"
+    assert main(["go", str(config), "--prepare-only", "--outdir", str(out), "--run-stamp", "off"]) == 0
+    _capture_launch(monkeypatch)
+    prepared = (out / "chain" / "prep").resolve()
+    return config, out, [str(config), "--prepared-root", str(prepared), "--outdir", str(tmp_path / "forecast")]
+
+
+def test_a_preparation_that_binds_the_launched_file_is_bound_to_it_as_it_was(tmp_path, monkeypatch, capsys):
+    config, out, again = _prepare_with_its_own_file(tmp_path, monkeypatch)
+    launched = _second_step(again)
+    assert launched.plan_config == config.resolve()
+    assert Path(launched.launch.wps_namelist) == out.resolve() / "chain" / "namelist.wps"
+
+    before = config.read_bytes()
+    monkeypatch.setattr("gpuwm.branch.is_branch_of", lambda new, bound: (
+        "# longer" in Path(new).read_text() and Path(bound).read_bytes() == before))
+    config.write_bytes(before + b"# longer\n")
+    launched = _second_step(again)
+    assert launched.plan_config == config.resolve()
+    assert Path(launched.launch.bound_config).read_bytes() == before
+    config.write_bytes(before + b"# another\n")
+    capsys.readouterr()
+    assert main(["go", *again]) != 0
+    assert "is not that configuration" in " ".join(capsys.readouterr().err.split())
+
+
+@pytest.mark.parametrize("namelist", [True, False], ids=["staged", "hrrr"])
+def test_a_prepared_tree_still_runs_the_configuration_it_is_handed(tmp_path, monkeypatch, namelist):
+    """The tree runner reads any configuration its caches fit; no digest binds one to the bundle."""
+
+    config, _out, again = _prepare_with_its_own_file(tmp_path, monkeypatch, namelist=namelist, nest=NEST)
+    config.write_text(config.read_text(encoding="utf-8") + "# another\n", encoding="utf-8")
+    launched = _second_step(again)
+    assert launched.plan_config is None
+    assert getattr(launched.launch, "bound_config", None) is None
+
+
 def test_a_preparation_a_chain_hosts_names_no_second_next_step(tmp_path, monkeypatch, capsys):
     """Under `gpuwm go --prepare-only` the staged route's preparer printed its own
     `gpuwm sim` handoff beside the chain's; the chain names the one next command."""

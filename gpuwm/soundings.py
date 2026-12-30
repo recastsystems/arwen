@@ -64,7 +64,6 @@ def find_binary() -> Path | None:
     for candidate in candidates:
         if candidate.is_file():
             return accept_resolved(candidate.resolve())
-    # On demand since 2.9.3 (not in gpuwm-native): staged from this release's bundle on first use.
     from gpuwm.bridges import fetch_on_demand
     if fetch_on_demand("rw_soundings") and (default_bridge_dir() / filename).is_file():
         return accept_resolved((default_bridge_dir() / filename).resolve())
@@ -74,7 +73,7 @@ def find_binary() -> Path | None:
 def probe(path) -> tuple[bool, str]:
     """Does this build answer the ``--abi`` line ``gpuwm soundings`` refuses by?"""
     try:
-        result = subprocess.run([str(path), "--abi"], capture_output=True, text=True, timeout=30)
+        result = subprocess.run([str(path), "--abi"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
     except OSError as error:
         return False, f"it {DOES_NOT_LOAD}: {error}"
     needs = loader_words(result.stderr) if result.returncode else None
@@ -94,7 +93,7 @@ def device(path) -> tuple[bool, str]:
     one) or the build predates the probe.
     """
     try:
-        result = subprocess.run([str(path), "--probe-device"], capture_output=True, text=True, timeout=120)
+        result = subprocess.run([str(path), "--probe-device"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
     except subprocess.TimeoutExpired:
         return False, "--probe-device did not answer in 120 s"
     line = next((row for row in result.stdout.splitlines() if row.startswith("render device: ")), None)
@@ -449,7 +448,7 @@ def _draw(exe, sources, resolved, output, modes, interval_minutes, settings, thr
         # stderr is relayed line by line and its cause line kept, so a failure
         # names what broke instead of a bare exit status.
         from gpuwm.map_units import environment
-        process = subprocess.Popen([str(exe), str(path)], stderr=subprocess.PIPE, text=True,
+        process = subprocess.Popen([str(exe), str(path)], stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
                                    env=environment(dict(os.environ), [row["path"] for row in sources if "path" in row]))
         tail = []
         for row in process.stderr:
@@ -483,7 +482,7 @@ def write_columns(run, out, *, domain=None, threads=None, tile=16, every_minutes
     writer that has not finished and raises, so a hung or stalled ``rw_soundings`` never holds its caller (the live
     store passes :func:`gpuwm.live_columns.frame_timeout_seconds`)."""
     exe = binary()
-    abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, timeout=30).stdout
+    abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
     if COLUMNS_ABI not in abi:
         raise RuntimeError(f"{exe} cannot write a column store (--abi: {abi.strip()!r}); rebuild rw-soundings")
     sources = inventory(Path(run), domain=domain)
@@ -503,7 +502,7 @@ def write_columns(run, out, *, domain=None, threads=None, tile=16, every_minutes
         path = Path(temporary) / "request.json"
         path.write_text(json.dumps(request), encoding="utf-8")
         try:
-            result = subprocess.run([str(exe), "--columns", str(path)], capture_output=True, text=True,
+            result = subprocess.run([str(exe), "--columns", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace",
                                     timeout=timeout)
         except subprocess.TimeoutExpired:  # subprocess.run has killed and reaped the writer
             raise RuntimeError(f"column store not written: rw_soundings --columns did not finish in {timeout:g} s; "
@@ -549,7 +548,7 @@ def write_series(store, *, domains=None, threads=None, timeout=None) -> list[dic
     section has nothing to fold). ``[]`` with a ``skipped`` row when the engine's rw_soundings predates ``series-v1``.
     ``timeout`` (seconds) kills a writer that has not finished and raises."""
     exe = binary()
-    abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, timeout=30).stdout
+    abi = subprocess.run([str(exe), "--abi"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30).stdout
     if SERIES_ABI not in abi:
         return [{"domain": "*", "skipped": f"{exe} writes no series file (--abi: {abi.strip()!r})"}]
     argv = [str(exe), "--series", str(Path(store).resolve())]
@@ -557,7 +556,7 @@ def write_series(store, *, domains=None, threads=None, timeout=None) -> list[dic
         argv += ["--threads", str(int(threads))]
     argv += [str(d) for d in (domains or ())]
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        result = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"series not written: rw_soundings --series did not finish in {timeout:g} s; "
                            "it was stopped") from None

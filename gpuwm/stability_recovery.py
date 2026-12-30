@@ -5,8 +5,9 @@ validator's :class:`~gpuwm.core.health.HealthCheckError` or the per-step
 stability gate's :class:`~gpuwm.core.health.StepStabilityError`. Every
 such failure is recorded in the receipt. The original gate
 and complete restart identity checks remain unchanged. Fixed clocks, moving
-topologies and ensemble capture fail closed because their rollback has not
-been qualified here.
+topologies, a run with no checkpoint yet and the members of an ensemble are
+left to the runner, which starts the forecast again on shorter steps
+(:mod:`gpuwm.stability_retry`): it builds the tree of the checkpoint anew.
 """
 from __future__ import annotations
 
@@ -274,6 +275,9 @@ class NestedHealthRecovery:
                 if not self._raised and self._retries_spent() >= MAX_HEALTH_RETRIES:
                     self.receipt["status"] = "EXHAUSTED"
                     self._publish()
+                    # The runner's own way back is not a third retry.
+                    from gpuwm.stability_retry import SPENT_ATTRIBUTE
+                    setattr(error, SPENT_ATTRIBUTE, True)
                     error.add_note("nested health recovery exhausted its two "
                                    f"retries; receipt: {self.receipt_path}")
                     raise
@@ -334,11 +338,11 @@ class NestedHealthRecovery:
                 or (getattr(dc, "start_time", None) is not None
                     and dc.start_time != exp.start_time)
                 for dc in exp.domains)):
-            raise RecoveryRefused("automatic rollback of moving, spawned or "
-                                  "delayed domain topology is not qualified")
+            raise RecoveryRefused("a run with moving, spawned or delayed nests goes back in "
+                                  "its runner, which builds the tree of the checkpoint anew")
         if current_capture() is not None:
-            raise RecoveryRefused("automatic rollback of an ensemble capture "
-                                  "would retain failed-leg aggregates")
+            raise RecoveryRefused("the runner takes what the ensemble holds of "
+                                  "this member back with its forecast")
         checkpoint = getattr(self.model, "_last_checkpoint", None)
         if checkpoint is None:
             raise RecoveryRefused("no last committed checkpoint; hourly "

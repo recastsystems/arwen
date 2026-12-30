@@ -145,7 +145,7 @@ def test_the_fit_gate_is_never_looser_than_the_allocation_gate():
 # ---------------------------------------------------------------------------
 
 def test_a_measured_local_card_is_priced_on_its_own_shader_count():
-    """68 SMs cost 68 SMs, not the reference card's 170.
+    """68 SMs cost 68 SMs, not the 170 of an RTX 5090.
 
     The reservation law is a product over the DEVICE's resident-thread
     capacity, so pricing a present 3080 against the 5090 reference
@@ -154,8 +154,8 @@ def test_a_measured_local_card_is_priced_on_its_own_shader_count():
 
     exp = _single_domain(60, 48)
     live = _profile("NVIDIA GeForce RTX 3080")
-    reference = pf.card_local_memory_profile(10.0)
-    assert reference.multiprocessor_count == 170  # the absent-card bound
+    assert pf.card_local_memory_profile(10.0).multiprocessor_count == 68  # the absent-card bound of its size
+    reference = pf.card_local_memory_profile(32.0)
     on_live = pf.kernel_local_memory_bytes(exp, profile=live)
     on_reference = pf.kernel_local_memory_bytes(exp, profile=reference)
     assert on_live * 2 < on_reference

@@ -1018,6 +1018,10 @@ def mynn_pricing_total_bytes(vram_gib: float, *, measured: bool = False) -> int:
     return _pricing_card_memory_rows().get(float(vram_gib), total)
 
 
+#: The smallest card whose boundary layer takes a whole domain of up to 147,456 columns in one launch.
+MYNN_ONE_LAUNCH_CARD_BYTES = 23 << 30
+
+
 def mynn_column_chunk_for_memory(nz: int, *, total_bytes: int,
                                  free_bytes: int,
                                  environ: Mapping[str, str] | None = None
@@ -1027,7 +1031,7 @@ def mynn_column_chunk_for_memory(nz: int, *, total_bytes: int,
     if override is not None:
         return _chunk_choice(override, "override", nz)
     from gpuwm.core import arwen_plus
-    if (arwen_plus.on("ARWEN_PLUS_MYNN") and int(total_bytes) >= (23 << 30)
+    if (arwen_plus.on("ARWEN_PLUS_MYNN") and int(total_bytes) >= MYNN_ONE_LAUNCH_CARD_BYTES
             and int(free_bytes) >= (14 << 30)):
         # ARWEN_PLUS (experimental, opt-in): without plume work rows a whole domain of up to this many
         # columns fits one launch, which then reads and writes the state in place.
@@ -1092,6 +1096,11 @@ def mynn_pricing_resident_chunk(chunk: int | None):
         yield
     finally:
         _PRICING_RESIDENT_CHUNK.reset(token)
+
+
+def mynn_pricing_context() -> tuple:
+    """What this context prices the width of MYNN with; prices taken under two answers are not the same."""
+    return _PRICING_MEMORY.get(), _PRICING_RANK_CHUNK.get(), _PRICING_RESIDENT_CHUNK.get(), _PINNED
 
 
 def mynn_target_fit_active() -> bool:
@@ -1464,6 +1473,8 @@ class MynnPblScratch:
                     count = prod(shapes[slot])
                     buffers[slot] = base[offset:offset + 4 * count].view(
                         DTYPE).reshape(shapes[slot])
+        #: The slots that came from the state's own scratch.
+        kept = [SLOT_ZERO_FACE] if borrowed else []
         shared_zero = None
         if borrowed:
             # The constant-zero feeds are read-only zeros: on a borrowing
@@ -1479,12 +1490,15 @@ class MynnPblScratch:
                 buffers[slot] = shared_zero
             else:
                 buffers[slot] = state.scratch(shape, slot)
+                kept.append(slot)
         for slot, shape in mynn_pbl_index_shapes(chunk, nz).items():
             buffers[slot] = state.scratch(shape, slot, dtype=cp.int32)
         for slot, shape in mynn_pbl_flag_shapes().items():
             buffers[slot] = state.scratch(shape, slot, dtype=cp.int32)
         work = cls(buffers, chunk=chunk, nz=nz)
         work._lease = lease
+        work._lease_need = need if borrowed else 0
+        work._kept_slots = (*kept, *mynn_pbl_index_shapes(chunk, nz), *mynn_pbl_flag_shapes())
         if shared_zero is not None:
             work._shared_zero_slots = frozenset(MYNN_PBL_CONSTANT_ZERO_SLOTS)
         return work
@@ -1517,7 +1531,8 @@ class MynnPblScratch:
         return self._nz
 
     def _backing(self, slot: str, values: int, dtype) -> cp.ndarray:
-        import cupy as cp
+        if self._lazy:
+            import cupy as cp
 
         buf = self._buffers.get(slot)
         if buf is None:
@@ -1660,7 +1675,7 @@ __all__ = [
     "SLOT_ZERO_FACE",
     "SLOT_ZERO_LAYER",
     "derive_mynn_column_chunk",
-    "mynn_column_chunk_for_memory",
+    "mynn_column_chunk_for_memory", "MYNN_ONE_LAUNCH_CARD_BYTES",
     "mynn_pricing_memory",
     "mynn_pricing_rank_chunk",
     "mynn_rank_chunk_candidates",
@@ -1674,7 +1689,7 @@ __all__ = [
     "mynn_pbl_vram_chunk_ceiling",
     "observe_dmp_registers_per_thread",
     "pin_mynn_column_chunk",
-    "mynn_pricing_resident_chunk", "mynn_target_fit_active",
+    "mynn_pricing_resident_chunk", "mynn_target_fit_active", "mynn_pricing_context",
     "probe_mynn_card", "card_supplied", "card_from_device_probe",
     "resolve_mynn_column_chunk",
     "resolve_mynn_tile_column_chunk",

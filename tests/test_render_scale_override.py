@@ -42,12 +42,45 @@ def test_rows_reach_the_environment_and_a_ladder_file_is_made_absolute(tmp_path,
         rustwx.scale_override_env(["5:75"], None)
 
 
+def test_a_cf_render_hands_its_bars_to_the_renderer(tmp_path, monkeypatch):
+    """THE BREAKAGE: ``gpuwm render --cf`` took ``--range``, ``--ladder`` and ``--scale`` and passed none of them on."""
+    from types import SimpleNamespace
+
+    from gpuwm import colour_scales
+
+    seen = {}
+
+    def run(command, env=None, **options):
+        seen.update(env)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(rustwx.subprocess, "run", run)
+    monkeypatch.setattr(render, "require_renderer", lambda: tmp_path / "rw_wrfbatch")
+    for name in (rustwx.RANGES_ENV, rustwx.LADDERS_ENV, colour_scales.SCALES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    parser = argparse.ArgumentParser()
+    render.register_cli(parser.add_subparsers(dest="command"))
+    asked = ["render", "--cf", "field.nc", "--variable", "refc", "--out", str(tmp_path)]
+    args = parser.parse_args([*asked, "--range", "refc=0:70:5", "--ladder", "refc=nws-reflectivity",
+                              "--scale", "composite_reflectivity=0:60"])
+    assert render._cf_main(args) == 0
+    assert seen[rustwx.RANGES_ENV] == "refc=0:70:5"
+    assert seen[rustwx.LADDERS_ENV] == "refc=nws-reflectivity"
+    assert seen[colour_scales.SCALES_ENV] == "composite_reflectivity=0:60"
+    seen.clear()
+    assert render._cf_main(parser.parse_args(asked)) == 0
+    assert not {rustwx.RANGES_ENV, rustwx.LADDERS_ENV, colour_scales.SCALES_ENV} & set(seen)
+
+
 def test_the_renderer_contract_names_the_new_flags():
     assert ("\tgpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t"
             in rustwx.RENDERER_ABI_MARKER)
+    assert ("\tgpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
+            "obs_radar_lowest_tilt\tobs_radar_composite\t"
+            in rustwx.RENDERER_ABI_MARKER)
     assert rustwx.RENDERER_ABI_MARKER.endswith(
-        "\tgpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\t"
-        "obs_radar_lowest_tilt\tobs_radar_composite")
+        "\tgpuwm-rw-wrfbatch-one-launch-v1\t--scratch-store\t"
+        "--leave-out-unavailable\tUNAVAILABLE\tslug\tdetail\tcode")
 
 
 def test_radar_volumes_reach_the_environment_as_absolute_paths(tmp_path, monkeypatch):

@@ -245,6 +245,68 @@ def test_a_track_at_the_mover_cadence_reuses_the_mover_s_own_fix(tmp_path):
     assert _seconds(rows) == provider.consultations
 
 
+@pytest.mark.parametrize("interval, times", [
+    (None, [60.0, 120.0, 180.0, 240.0, 300.0, 360.0]),
+    (120.0, [60.0, 180.0, 300.0, 360.0])])
+def test_the_track_goes_on_after_a_leg_of_a_run_with_a_nest_to_be_born(tmp_path, interval, times):
+    """Breakage: a run with a dormant nest is walked in legs and the executor
+    closes the runner after each, so the track file ended at the first leg."""
+    parent_plane, parent, child = _cpu_tree()
+    _dress(parent, child)
+    model = _model(parent, child)
+    writer = _writer(tmp_path, TrackConfig("t.csv", interval_seconds=interval))
+    runner = _runner(parent_plane, _config(cadence=60.0), _Provider(),
+                     track_writer=writer)
+    model._leg_before_run_end = True         # as walk_spawn_legs says it
+    _run(runner, model, parent, child, range(60, 121, 60))
+    parent.clock, child.clock = _clock(180), _clock(180)
+    runner.close_receipt(model)
+    # The next leg opens on the instant the last one closed on.
+    model._leg_before_run_end = False
+    _run(runner, model, parent, child, range(180, 361, 60))
+    summary = runner.close_receipt(model)
+    rows = (tmp_path / "t.csv").read_text(encoding="utf-8").splitlines()[1:]
+    assert _seconds(rows) == times
+    assert summary["track"]["records"] == len(times)
+    assert "faults" not in summary["track"]
+
+
+def test_a_birth_does_not_erase_the_track_of_the_live_follower(tmp_path):
+    """Breakage: every birth builds the followers' runners anew, and the
+    second writer on the live follower's file began it again."""
+    from gpuwm.runtime import build_real_relocation_runner
+    from gpuwm.static.lambert import LambertGrid
+    from gpuwm.static.sampling_contract import current_sampling_contract
+    from test_nest_relocation_staging import _scaffold
+
+    _plane, parent, child = _cpu_tree()
+    _dress(parent, child)
+    exp = SimpleNamespace(
+        relocation=RelocationConfig(
+            enabled=True, grid_id=2, cadence_seconds=60.0,
+            follow=SimpleNamespace(
+                refine_grid_id=None, field="uh", max_shift_cells=4,
+                levels=(), level_hpa=None, report_level_hpa=()),
+            track=TrackConfig("t.csv")),
+        domains=_scaffold().domains, vertical=object(), start_time=INIT)
+    child.grid = LambertGrid(
+        ref_lat=35.0, ref_lon=-97.0, truelat1=30.0, truelat2=60.0,
+        stand_lon=-97.0, dx=1000.0, dy=1000.0, e_we=13, e_sn=13)
+    model = _model(parent, child)
+    model._input_catalog = object()
+    model._prepared_by_grid_id = {2: SimpleNamespace(
+        static_sampling_contract=current_sampling_contract())}
+    model.schedule = SimpleNamespace(period_ticks=60, clock=SimpleNamespace(tick_den=1))
+    model._relocation_runner = build_real_relocation_runner(
+        exp, None, model, tmp_path, provider=_Provider())
+    live = model._relocation_runner.track_writer
+    live.emit(None, t=60.0, parent_state=None, mover_grid=_Grid())
+    build_real_relocation_runner(exp, None, model, tmp_path, provider=_Provider())
+    live.emit(None, t=120.0, parent_state=None, mover_grid=_Grid())
+    rows = (tmp_path / "t.csv").read_text(encoding="utf-8").splitlines()[1:]
+    assert _seconds(rows) == [60.0, 120.0]
+
+
 def test_a_held_cadence_still_writes_a_track_row(tmp_path):
     """The storm was there whether or not the nest was allowed to follow
     it, so a hold is a row -- otherwise the track would be a record of
@@ -590,3 +652,22 @@ def test_a_run_without_a_track_block_emits_no_fixes(tmp_path):
     runner = _runner(parent_plane, _config(cadence=60.0), _Provider())
     _run(runner, model, parent, child, range(0, 241, 60))
     assert _fixes(tmp_path, log) == []
+
+
+def test_a_resume_after_the_storm_was_lost_does_not_restart_its_track(tmp_path):
+    """The checkpoint carries the end of the track; the resumed leg's file
+    holds no rows of whatever low the search box contains afterwards."""
+    parent_plane, parent, child = _cpu_tree()
+    _dress(parent, child)
+    model = _model(parent, child)
+    provider = _Provider()
+    provider._parked = {"t": 120.0, "reason": "no closed low for 10800 s"}
+    writer = _writer(tmp_path, TrackConfig("t.csv"))
+    runner = _runner(parent_plane, _config(cadence=60.0), provider,
+                     track_writer=writer)
+    _run(runner, model, parent, child, range(180, 361, 60))
+    runner.close_receipt(model)
+    rows = (tmp_path / "t.csv").read_text(encoding="utf-8").splitlines()[1:]
+    assert rows == []
+    assert runner.receipts[-1]["track"]["termination"] == {
+        "status": "ended", "reason": "no closed low for 10800 s", "t": 120.0}

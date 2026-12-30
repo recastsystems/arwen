@@ -85,6 +85,9 @@ from dataclasses import dataclass, field as _field
 
 import numpy as np
 
+from gpuwm.ingest.field_formula import compute
+from gpuwm.ingest.host_arrays import contiguous
+
 #: Gravity as WRF's share/module_model_constants.F g (real.exe uses it for
 #: the phb -> z1 conversion feeding qnwfa2d).
 _G = 9.81
@@ -676,6 +679,12 @@ def wif_surface_emission(w_wif_now_level1, phb):
     return qnwfa2d, np.zeros_like(qnwfa2d)
 
 
+def _one_block(value):
+    """A field as one block of memory, itself when it is one."""
+    value = np.asarray(value)
+    return value if value.flags.c_contiguous else contiguous(value, value.dtype)
+
+
 def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
                         date_str, pb, phb, *, backend="rust",
                         above_top="refuse"):
@@ -702,14 +711,14 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
     # The 12 monthly levels interpolated onto this grid do not depend on the
     # date: one climatology object on one grid is interpolated once
     # (:data:`_HORIZONTAL`), keyed by the object and the grid's bytes.
-    target_lat_host = np.ascontiguousarray(target_lat)
-    target_lon_host = np.ascontiguousarray(target_lon)
+    target_lat_host = _one_block(target_lat)
+    target_lon_host = _one_block(target_lon)
     horizontal_key = (
         id(climatology), engine,
         target_lat_host.dtype.str, target_lat_host.shape,
-        hashlib.sha256(target_lat_host.tobytes()).hexdigest(),
+        hashlib.sha256(target_lat_host).hexdigest(),
         target_lon_host.dtype.str, target_lon_host.shape,
-        hashlib.sha256(target_lon_host.tobytes()).hexdigest())
+        hashlib.sha256(target_lon_host).hexdigest())
     held = _HORIZONTAL.get(horizontal_key)
     if held is not None and held[0] is climatology:
         horiz = _remember(_HORIZONTAL, horizontal_key, held)[1]
@@ -739,8 +748,7 @@ def wif_fields_for_grid(climatology: WifClimatology, target_lat, target_lon,
     p_now, (w_now, i_now) = orient_bottom_up(
         now["pressure"], now["qnwfa"], now["qnifa"])
     if above_top == "constant":
-        pb = np.maximum(np.asarray(pb, dtype=np.float32),
-                        np.asarray(p_now[-1], dtype=np.float32)[None])
+        pb = compute("maximum(float32(pb), float32(top))", pb=pb, top=p_now[-1])
     elif above_top != "refuse":
         raise WifClimatologyError(
             f"above_top must be 'refuse' or 'constant', not {above_top!r}")
@@ -980,12 +988,12 @@ def resolve_wif_climatology(path=None, *, env=None, cwd=None,
     chosen = None
     origin = ""
     if path:
-        chosen, origin = Path(path), "[shared] wif_climatology_path"
+        chosen, origin = Path(path).expanduser(), "[shared] wif_climatology_path"
     elif environ.get(WIF_CLIMATOLOGY_PATH_ENV):
-        chosen = Path(environ[WIF_CLIMATOLOGY_PATH_ENV])
+        chosen = Path(environ[WIF_CLIMATOLOGY_PATH_ENV]).expanduser()
         origin = "$" + WIF_CLIMATOLOGY_PATH_ENV
     elif environ.get(WIF_CLIMATOLOGY_ROOT_ENV):
-        chosen = Path(environ[WIF_CLIMATOLOGY_ROOT_ENV]) / WIF_CLIMATOLOGY_FILE
+        chosen = Path(environ[WIF_CLIMATOLOGY_ROOT_ENV]).expanduser() / WIF_CLIMATOLOGY_FILE
         origin = "$" + WIF_CLIMATOLOGY_ROOT_ENV + "/" + WIF_CLIMATOLOGY_FILE
     if chosen is not None:
         tried.append(str(chosen))
@@ -1109,7 +1117,7 @@ def acquire_wif_climatology(path=None, *, env=None, cwd=None,
         "(its reason is printed above). Without the dataset the aerosol "
         "would start from thompson_init's synthetic CCN/IN profile, a "
         "different forecast from WRF's, so the run stops here. Stage it "
-        "with `gpuwm fetch-tables --wif` (or `--wif --from DIR` offline), "
+        "with `gpuwm fetch-tables --wif` (or `--wif --wif-only --from DIR` offline), "
         "set [shared] wif_climatology_path or $" + WIF_CLIMATOLOGY_PATH_ENV
         + ", point $" + _asset_url_base_env() + " at a mirror that holds the "
         "raw file, or select [shared] mp28_aerosol_source='synthetic' to take "
@@ -1136,7 +1144,7 @@ def _not_found_sentence(staged: str, probe: str) -> str:
         "here. ArWen does not "
         "redistribute this 225 MB dataset; it is WRF's own, downloaded with "
         "WRF, taken from a WRF run/ directory (" + WIF_REFERENCE_SOURCE
-        + "), or staged with `gpuwm fetch-tables --wif --from DIR`.")
+        + "), or staged with `gpuwm fetch-tables --wif --wif-only --from DIR`.")
 
 
 def _file_sha256(path) -> str:

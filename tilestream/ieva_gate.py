@@ -404,6 +404,7 @@ def _analytic_stream_state(cfg, geo, row, full_ny, *, p_top=None):
 def _stream_start(cfg, *, slab_rows=64, device=0, projection=None, p_top=None):
     """Build the global host state a bounded GPU row slab at a time."""
     import cupy as cp
+    from gpuwm.config import piece_of
     from tilestream import bigdomain, driver, gather, hoststore
 
     geo = harness.make_geography(cfg, terrain=True, periodic_faces=True,
@@ -413,7 +414,7 @@ def _stream_start(cfg, *, slab_rows=64, device=0, projection=None, p_top=None):
     with cp.cuda.Device(device):
         for row in range(0, cfg.ny, slab_rows):
             rows = min(slab_rows, cfg.ny - row)
-            slab_cfg = replace(cfg, ny=rows)
+            slab_cfg = piece_of(cfg, ny=rows)
             slab_geo = bigdomain.window_geography(geo, row, rows)
             state = _analytic_stream_state(slab_cfg, slab_geo, row, cfg.ny,
                                            p_top=p_top)

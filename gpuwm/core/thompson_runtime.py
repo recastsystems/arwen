@@ -13,6 +13,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 import hashlib
+import sys
 import threading
 import json
 from pathlib import Path
@@ -31,6 +32,7 @@ from gpuwm.core.thompson_contract import (
     ClassicTableSet,
     TableAsset,
     TableRecord,
+    begin_classic_tables,
     load_validated_classic_tables,
 )
 
@@ -262,11 +264,14 @@ def _upload_table_set(
                 f"Thompson host table {name} has {value.nbytes} bytes; "
                 f"expected {record.payload_bytes}")
         payload_bytes += value.nbytes
-    # hashlib releases the GIL while it hashes, so the arrays hash in parallel.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        host_hashes = dict(zip(expected, pool.map(
-            _payload_sha256,
-            (table_set.arrays[name] for name in expected))))
+    # A set read ahead brings the digests of the bytes its arrays look at.
+    host_hashes = {name: table_set.array_sha256[name] for name in expected if name in table_set.array_sha256}
+    if len(host_hashes) != len(expected):
+        # hashlib releases the GIL while it hashes, so the arrays hash in parallel.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            host_hashes = dict(zip(expected, pool.map(
+                _payload_sha256,
+                (table_set.arrays[name] for name in expected))))
 
     upload_start = perf_counter()
     device_arrays = {
@@ -406,6 +411,67 @@ def _own_snow_moment(result, backend):
                    upload_seconds=result.upload_seconds + perf_counter() - start)
 
 
+#: Host sets being read ahead of the first call: (root, version) -> (states of the files, the reading).
+_READ_AHEAD: dict[tuple[Path, str], tuple] = {}
+
+
+def _asset_states(root: Path, version: str) -> tuple:
+    """The state of every file a set is read from, the marker of a card-made set included."""
+    from gpuwm.core.thompson_contract import CARD_TABLE_MARKER
+    from gpuwm.kept_digests import path_state
+    return tuple((name, path_state(root / name)) for name in (
+        CARD_TABLE_MARKER, *(asset.filename for asset in TABLE_SETS_BY_VERSION[version][1])))
+
+
+def read_ahead(path: str | Path, version: str = "wrf_461") -> None:
+    """Start reading and checking a table set beside the caller for the first :func:`load_classic_device_tables` of it.
+
+    That call takes this reading only while every file is still in the state it was read in, and reads the files itself
+    otherwise.  A set with a file missing is left to that call, which names it.
+    """
+    root = Path(path).resolve()
+    states = _asset_states(root, version)
+    if any(state is None for _name, state in states[1:]):
+        return
+    with _READ_AHEAD_LOCK:
+        if (root, version) in _READ_AHEAD:
+            return
+        begun = begin_classic_tables(root, version)
+        _READ_AHEAD[(root, version)] = (states, begun)
+    # The physics set-up asks for the same files' digests: those of this one reading.
+    from gpuwm import file_digest
+    file_digest.expect(begun, [(tuple(state), root / name) for name, state in states[1:]])
+
+
+def _host_tables(root: Path, version: str) -> ClassicTableSet:
+    """The checked host set: the one read ahead if its files are untouched, else read here."""
+    with _READ_AHEAD_LOCK:
+        held = _READ_AHEAD.pop((root, version), None)
+    if held is not None:
+        try:
+            table_set = load_validated_classic_tables(root, version, begun=held[1])
+            if _asset_states(root, version) == held[0]:
+                return table_set
+        except (OSError, ValueError, RuntimeError):
+            pass    # read below, where the error is met by name
+    return load_validated_classic_tables(root, version)
+
+
+_READ_AHEAD_LOCK = threading.Lock()
+_SAID: set[tuple[Path, str]] = set()
+
+
+def _say_which(root: Path, version: str) -> None:
+    """One line a process for the set it reads: the card's and WRF's own differ in their last digits."""
+    from gpuwm.core.thompson_contract import CARD_TABLE_MARKER
+    if (root, version) in _SAID:
+        return
+    _SAID.add((root, version))
+    which = ("the HRRR set (WRF 3.9)" if version == "wrf_39_noaa" else
+             "made on this machine's card" if (root / CARD_TABLE_MARKER).is_file() else "WRF's own files")
+    print(f"note: Thompson lookup tables: {which}, {root}", file=sys.stderr, flush=True)
+
+
 _DEVICE_CACHE: dict[tuple[Path, int, int | None], DeviceClassicTableSet] = {}
 _DEVICE_CACHE_LOCK = threading.RLock()
 
@@ -453,15 +519,16 @@ def load_classic_device_tables(
     # read it -- the defect measured on RRTMGP's tables (rrtmgp._upload_once).
     # So the load is serialized, the upload is waited on its own stream, and
     # a published copy is never replaced while it can be read.
-    with _DEVICE_CACHE_LOCK:
+    from gpuwm.core.kept_on_card import for_the_run
+    with _DEVICE_CACHE_LOCK, for_the_run():
         existing = _DEVICE_CACHE.get(key) if cache else None
         if existing is not None and (
                 existing.roundtrip_verified or not verify_roundtrip):
             return existing
 
-        # This re-reads from canonical, content-addressed files.  A caller cannot
+        # Read from canonical, content-addressed files (here or in read_ahead).  A caller cannot
         # smuggle a manually constructed ClassicTableSet across the trust boundary.
-        table_set = load_validated_classic_tables(root, version)
+        table_set = _host_tables(root, version)
         result = _upload_table_set(
             table_set, backend,
             records=_classic_records(version),
@@ -480,6 +547,7 @@ def load_classic_device_tables(
                 # an unverified one) may still be read on another stream.
                 _synchronize_device(backend)
             _DEVICE_CACHE[key] = result
+        _say_which(root, version)
         return result
 
 
@@ -490,4 +558,5 @@ __all__ = [
     "RAIN_GRAUPEL_TABLE_NAMES",
     "RAIN_SNOW_TABLE_NAMES",
     "load_classic_device_tables",
+    "read_ahead",
 ]

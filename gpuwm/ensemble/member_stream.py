@@ -16,15 +16,7 @@ import time
 from types import ModuleType
 
 from gpuwm.core.cfl_member import member_cfl_scope
-
-
-_STREAM_LOCAL_RELEASERS = (
-    ("gpuwm.core.ruc_fused", "release_ruc_driver_stream_scratch"),
-    ("gpuwm.core.ruc_gpu", "release_ruc_stream_scratch"),
-    ("gpuwm.core.rrtmgp", "release_rrtmgp_stream_scratch"),
-    ("gpuwm.core.mynn_pbl_runtime", "release_mynn_stream_scratch"),
-    ("gpuwm.core.gfl_873b414", "release_gfl_stream_scratch"),
-)
+from gpuwm.core.kept_on_card import RELEASERS as _STREAM_LOCAL_RELEASERS
 
 
 #: The members running now, by device.

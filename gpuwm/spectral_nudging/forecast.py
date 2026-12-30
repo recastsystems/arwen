@@ -10,12 +10,16 @@ from .config import NudgingConfig
 
 
 def attach(state, run_config, config: NudgingConfig, analyses, *,
-           interval_start, interval_end, pbl_height=None):
+           interval_start, interval_end, pbl_height=None, elapsed_seconds=None, keep=None,
+           given=False):
     """Attach at initialization or a synchronized forcing/restart seam.
 
     Off returns before importing CUDA or accessing state/analysis. Enabled
-    supports a resident domain and fast numerics, on a fixed or an adaptive
-    time step (live_clock.py).
+    supports fast numerics, on a fixed or an adaptive time step
+    (live_clock.py). ``keep``: this state is a window of a domain in tiles
+    (tilestream.nudging_windows), which steps from ``elapsed_seconds``; the
+    planes ``{field: (ny, nx)}`` are 0 in the strip along the domain's edge.
+    ``given``: its first analysis is the long waves of the whole domain's difference.
     A restart must reconstruct the graph from the restored state clock and
     the same analysis endpoints; this object is not serialized.
     """
@@ -23,7 +27,7 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
         return None
     import cupy as cp
     from gpuwm.wrf_exact import DIAGNOSTICS_ENABLED
-    from .gpu import FieldBinding, SpectralNudger
+    from .gpu import FieldBinding, SpectralNudger, beyond_reach, zero_outside
     if DIAGNOSTICS_ENABLED:
         raise ValueError('spectral nudging requires fast numerics')
     live = bool(run_config.use_adaptive_time_step)
@@ -34,8 +38,7 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
         raise ValueError('nudging already attached; replace its forcing interval at a seam')
     if not (run_config.specified or run_config.nested):
         raise ValueError('NUDGING_REGIONAL_GEOMETRY: nudging needs a specified root or a fixed regional nest')
-    if config.convention == "regional" and config.boundary_cells < run_config.spec_zone + run_config.relax_zone:
-        raise ValueError('nudging boundary_cells must protect the full lateral relaxation zone')
+    config.check_zone(run_config)
     nz, ny, nx = state.thp.shape
     if pbl_height is None:
         fields = getattr(getattr(state, 'physics', None), 'fields', {})
@@ -82,6 +85,9 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
              physical['geopotential'], previous['geopotential'],
              *(heights[k] for k in ('u','v','temperature','geopotential')),
              *(pbl[k] for k in ('u','v','temperature','geopotential')), *theta_args, *ints, potential))
+        if keep is not None and not potential:
+            for name in keep:
+                beyond_reach()(keep[name], pbl[name])
         for name, w in weights.items():
             field = ('u', 'v', 'temperature', 'geopotential', 'qv').index(name)
             suffix = {'u':'uv', 'v':'uv', 'temperature':'t', 'geopotential':'ph', 'qv':'q'}[name]
@@ -91,6 +97,8 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
                 getattr(config, 'dk_zfac_'+suffix)))
             weight_kernel(((w.shape[-2]*w.shape[-1]+255)//256,), block,
                 (state.php, state.phb, state.ht, pbl_height, w, *ints, *controls))
+            if keep is not None and name in keep:
+                zero_outside()(keep[name], w)
     def after():
         unpack(grid, block, (state.thp, state.php, state.p,
                physical['temperature'], previous['temperature'],
@@ -102,13 +110,17 @@ def attach(state, run_config, config: NudgingConfig, analyses, *,
         a,b = analyses[name]
         if a.shape != value.shape or b.shape != value.shape:
             raise ValueError(f'{name} analysis must match its model grid')
-        bindings[name] = FieldBinding(value, cp.array(a,dtype=cp.float32,order='C'),
-             cp.array(b,dtype=cp.float32,order='C'), heights[name], pbl[name],
+        first = cp.array(a,dtype=cp.float32,order='C')
+        bindings[name] = FieldBinding(value, first,
+             first if given else cp.array(b,dtype=cp.float32,order='C'), heights[name], pbl[name],
              weights.get(name), getattr(state, 'nudging_tendency_'+name, None))
-    plan = SpectralNudger(config, bindings, elapsed_seconds=state.elapsed_seconds,
+    plan = SpectralNudger(config, bindings,
+             elapsed_seconds=state.elapsed_seconds if elapsed_seconds is None else elapsed_seconds,
              dt_seconds=run_config.dt, interval_start=interval_start,
-             interval_end=interval_end, record_before=before, record_after=after, live=live)
-    plan.forecast_storage = (module, physical, previous, heights, pbl, pbl_height, weights)
+             interval_end=interval_end, record_before=before, record_after=after, live=live, keep=keep, given=given)
+    plan.pack = before
+    # The graph holds addresses alone: every array it names is kept here.
+    plan.forecast_storage = (module, physical, previous, heights, pbl, pbl_height, weights, theta_args)
     # Store the native graph directly. The published dispatcher performs one
     # Cython graph.launch; there is no Python scheme callback in the step path.
     state._spectral_nudging_graph = plan.graph

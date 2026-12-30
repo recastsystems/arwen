@@ -40,11 +40,14 @@ pairing contract and the rationale).
 from __future__ import annotations
 
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 
 import numpy as np
 
 from gpuwm.core.kernels import get_kernel_int_defines
-from gpuwm.core.sase_limits import THREADS_PER_BLOCK
+from gpuwm.core.sase_limits import THREADS_PER_BLOCK, level_tier
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
 # touches no card, so CuPy is needed only where the card is used.
 from gpuwm.core.state import DTYPE, cp
@@ -83,7 +86,8 @@ from gpuwm.verify.sase_ref import (BL89_MIX_EXP, BLACKADAR_LAMBDA, C_E,
 #: constants live with the closure and no scheme name reaches the
 #: generic loader.  Values must stay positive powers of two: SASE_TPB
 #: sizes shared-memory tree reductions (``for s = blockDim.x / 2``),
-#: which silently drop lanes on a non-power-of-two block.
+#: which silently drop lanes on a non-power-of-two block.  A column deeper
+#: than SASE_KMAX replaces that one value, which sizes storage alone.
 _INT_DEFINES: tuple[tuple[str, int], ...] = (
     ("SASE_KMAX", MAX_COLUMN_LEVELS),
     ("SASE_TPB", THREADS_PER_BLOCK),
@@ -100,9 +104,111 @@ _TPB = _DEFINE_VALUES["SASE_TPB"]
 _KMAX = _DEFINE_VALUES["SASE_KMAX"]
 
 
-def _kern(func: str):
-    """One stable wrapper per SASE device symbol, compiled at the tier."""
+#: While a part of a domain steps (a window of its tiles, a card's slab): who puts
+#: together what the scheme takes from the whole domain (:mod:`tilestream.closure_sums`).
+#: None: the fields are the whole domain.
+PART: ContextVar = ContextVar("gpuwm_sase_part", default=None)
+
+
+@contextmanager
+def part_of_domain(part):
+    token = PART.set(part)
+    try:
+        yield
+    finally:
+        PART.reset(token)
+
+
+def of_its_domain(update):
+    """A driver's SASE update with the constants and the edges of its own domain."""
+    @wraps(update)
+    def bound(driver, atmosphere, cfg):
+        part = PART.get()
+        if part is None or not part.owns(driver):
+            with part_of_domain(None):
+                return update(driver, atmosphere, cfg)
+        with part.beyond(driver, atmosphere):
+            return update(driver, atmosphere, cfg)
+    return bound
+
+
+def domain_mean_depth(dz_col) -> float:
+    """The mean layer thickness the solve strains the air with.  A part solves
+    nothing with its own columns (:meth:`tilestream.closure_sums.Domain.solve`)."""
+    return (float(dz_col.mean(dtype=cp.float64)) if PART.get() is None
+            else math.nan)
+
+
+def floor_outer_rows(e, width: int) -> None:
+    """``e`` at its floor in the domain's outer ``width`` rows.
+
+    A part floors the ones it holds: a side of its array that lies inside
+    the domain is no edge.
+    """
+    part = PART.get()
+    south, north, west, east = (
+        (width,) * 4 if part is None else part.outer_rows(width))
+    floor = DTYPE(E_MIN)
+    if south:
+        e[:, :south, :] = floor
+    if north:
+        e[:, -north:, :] = floor
+    if west:
+        e[:, :, :west] = floor
+    if east:
+        e[:, :, -east:] = floor
+
+
+def _kern(func: str, nz: int = 0):
+    """One stable wrapper per SASE device symbol, compiled at the tier.
+
+    ``nz`` is named by the kernels that hold a whole column: above the
+    shipped ``SASE_KMAX`` they compile the depth of their own.
+    """
+    if nz > _KMAX:
+        return get_kernel_int_defines(
+            "sase", func, (("SASE_KMAX", level_tier(nz)), ("SASE_TPB", _TPB)))
     return get_kernel_int_defines("sase", func, _INT_DEFINES)
+
+
+def rim_fields(driver, atmosphere):
+    """What the scheme reads of a column beside its own: the winds, the layers
+    and the mixed scalars, and what makes the column's subgrid energy (its own
+    and the source at the ground).  The rest is read in the column itself."""
+    state, f = driver.state, driver.fields
+    return [state.w, atmosphere["u"], atmosphere["v"], atmosphere["dz"],
+            atmosphere["theta"], atmosphere["qv"], atmosphere["qc"],
+            atmosphere["qi"], state.e_sgs, f["ust"], f["hfx"], f["qfx"],
+            atmosphere["p_interface"], atmosphere["temperature"]]
+
+
+def rim_levels(nz: int) -> int:
+    """Values one column of :func:`rim_fields` has: the last two give level 0."""
+    return 9 * nz + 6
+
+
+#: What ``sase_rim`` does: a part's own columns to the domain's rim; the rim to a
+#: part, which keeps what stood there; and that back.
+RIM_GIVE, RIM_TAKE, RIM_BACK = 0, 1, 2
+
+
+def launch_rim(fields, rim, kept, cells, places, mode: int) -> None:
+    """Columns of the domain's rim, to or from the arrays of a part.
+
+    ``cells`` are flat columns of the part, ``places`` their numbers in
+    ``rim`` (values, columns).
+    """
+    nz, ny, nx = fields[1].shape
+    for arr in fields:
+        if arr.dtype != DTYPE or not arr.flags.c_contiguous or arr.shape[-2:] != (ny, nx):
+            raise ValueError("SASE's rim needs C-contiguous float32 fields of "
+                             f"{ny} x {nx} columns")
+    count = int(cells.size)
+    grid, block = _flat(count * rim_levels(nz))
+    _kern("sase_rim")(grid, block, (
+        *fields, rim, rim if kept is None else kept, cells, places,
+        np.int32(count), np.int32(rim.shape[1]), np.int32(mode),
+        np.int32(nz), np.int32(ny * nx)))
 
 
 def _check_field(name: str, arr, shape) -> None:
@@ -437,9 +543,23 @@ def launch_dynamic_solve(u, v, w, e, *, dx: float, dy: float, dz: float,
                                  f"components, got {len(lift)}")
             for k, comp in enumerate(lift):
                 _check_field(f"manufactured_lifts[{width}][{k}]", comp, shape)
+    return _solved(_solve_partials(
+        u, v, w, e, dx=dx, dy=dy, dz=dz, delta=delta, bw=bw,
+        manufactured_lifts=manufactured_lifts))
+
+
+def _solve_partials(u, v, w, e, *, dx, dy, dz, delta, bw,
+                    manufactured_lifts=None, cells=None):
+    """The solve's five sums of every block of cells, for each test width.
+
+    ``cells``: the first and the last (exclusive) flat cell to sum, for a
+    range of levels of a larger domain; None is all of them.
+    """
+    shape = u.shape
     nz, ny, nx = shape
     ncell = nz * ny * nx
-    nblocks = (ncell + _TPB - 1) // _TPB
+    first, last = (0, ncell) if cells is None else cells
+    nblocks = (last - first + _TPB - 1) // _TPB
     grid, block = _flat(ncell)
     # Width-independent pieces: fine strain and the refilter integrand
     # -2*delta*root_e*S_fine^dev (authority s_fine/refilt construction).
@@ -449,7 +569,7 @@ def launch_dynamic_solve(u, v, w, e, *, dx: float, dy: float, dz: float,
         grid, block, (e, *s_fine, *premul,
                       DTYPE(delta), DTYPE(E_MIN), np.int64(ncell)))
     kern = _kern("sase_solve_partial")
-    moments = np.zeros(5, dtype=np.float64)
+    sums = []
     for width in (2, 4):
         filt = [launch_box_filter(a, width) for a in (u, v, w)]
         s_coarse = launch_strain(*filt, dx=dx, dy=dy, dz=dz)
@@ -462,8 +582,8 @@ def launch_dynamic_solve(u, v, w, e, *, dx: float, dy: float, dz: float,
              (e, *s_coarse, *refilt, *lift, partials,
               DTYPE(width * delta), DTYPE(delta), DTYPE(E_MIN),
               np.int32(ny), np.int32(nx), np.int32(bw),
-              np.int32(nblocks), np.int64(ncell)))
-        moments += cp.asnumpy(partials).sum(axis=1)
+              np.int32(nblocks), np.int64(first), np.int64(last)))
+        sums.append(cp.asnumpy(partials))
         # Drop the six-field lift binding before the next width's
         # allocations: left bound, the width-2 lifts stay live through
         # the width-4 basis/lift construction and raise the solve's
@@ -474,6 +594,14 @@ def launch_dynamic_solve(u, v, w, e, *, dx: float, dy: float, dz: float,
         # reference drop: no arithmetic is reordered, device results are
         # bitwise unchanged.
         lift = None
+    return sums
+
+
+def _solved(partials):
+    """``(c_nu, f)`` from the blocks of both test widths."""
+    moments = np.zeros(5, dtype=np.float64)
+    for each in partials:
+        moments += each.sum(axis=1)
     aa, ab, bb, ar, br = (float(x) for x in moments)
     # Host tail: the authority's ``_solve_tail`` on the device-accumulated
     # moments (S3-6b extraction; formerly a verbatim copy of the
@@ -534,6 +662,39 @@ def launch_bulk_richardson_zi(u, v, theta, *, dz: float | None = None,
     return out
 
 
+def history_depth(u, v, thb, thp, qv, phb, php, *, into, umove=0.0, vmove=0.0):
+    """The history's PBLH of a domain that lives in host memory: the words of
+    ``PhysicsDriver._sase_output_pblh``, a few rows on the card at a time.
+
+    ``qv`` turns the moist potential temperature into the dry one; None where
+    the state holds the dry one.
+    """
+    from gpuwm.core import constants as c
+    nz, (ny, nx) = thp.shape[0], into.shape
+    rows = max(1, (1 << 18) // (nz * nx))
+    with cp.cuda.Stream():
+        for first in range(0, ny, rows):
+            part = slice(first, min(first + rows, ny))
+            faces = slice(first, part.stop + 1)
+            take = lambda a, at=part: cp.asarray(np.ascontiguousarray(a[:, at]))
+            base = lambda a: cp.asarray(a)[:, None, None] if a.ndim == 1 else take(a)
+            theta = base(thb) + take(thp)
+            if qv is not None:
+                theta = theta / (np.float32(1.0) + np.float32(c.RVOVRD) * take(qv))
+            wide, tall = take(u), take(v, faces)
+            wide = 0.5 * (wide[:, :, :-1] + wide[:, :, 1:])
+            tall = 0.5 * (tall[:, :-1, :] + tall[:, 1:, :])
+            if umove:
+                wide = wide + np.float32(umove)
+            if vmove:
+                tall = tall + np.float32(vmove)
+            z = (base(phb) + take(php)) / DTYPE(c.G)
+            into[part] = cp.asnumpy(launch_bulk_richardson_zi(
+                *map(cp.ascontiguousarray, (wide, tall, theta)),
+                dz_col=cp.ascontiguousarray(z[1:] - z[:-1])))
+    return into
+
+
 def launch_w_sensor_moments(w, e, n2=None, *,
                             exclude_boundary_width: int = 0):
     """S3-6f w-sensor device moments: ``(d2w, count, e_mean)``.
@@ -559,8 +720,16 @@ def launch_w_sensor_moments(w, e, n2=None, *,
         raise ValueError(
             f"exclude_boundary_width={exclude_boundary_width} must be "
             f">= 0 and leave a non-empty interior for {ny} x {nx}")
-    ncell = nz * ny * nx
-    nblocks = (ncell + _TPB - 1) // _TPB
+    return _sensed(_w_sensor_partials(w, e, n2, bw=bw),
+                   nz * (ny - 2 * bw) * (nx - 2 * bw))
+
+
+def _w_sensor_partials(w, e, n2, *, bw, cells=None):
+    """The w sensor's five sums of every block (``cells`` as
+    :func:`_solve_partials` takes them)."""
+    nz, ny, nx = w.shape
+    first, last = (0, nz * ny * nx) if cells is None else cells
+    nblocks = (last - first + _TPB - 1) // _TPB
     # Restrict-alias idiom (see launch_sase_step): with n2 absent the
     # kernel receives ``e`` as a stand-in pointer gated hard off by
     # has_n2 == 0 -- never dereferenced through the n2 slot.
@@ -571,12 +740,16 @@ def launch_w_sensor_moments(w, e, n2=None, *,
         (w, e, n2_arg, np.int32(0 if n2 is None else 1),
          DTYPE(N2_SCREEN), DTYPE(E_MIN), partials,
          np.int32(ny), np.int32(nx), np.int32(bw),
-         np.int32(nblocks), np.int64(ncell)))
-    sums = cp.asnumpy(partials).sum(axis=1)
+         np.int32(nblocks), np.int64(first), np.int64(last)))
+    return cp.asnumpy(partials)
+
+
+def _sensed(partials, n_int):
+    """``(d2w, count, e_mean)`` from the blocks over ``n_int`` interior cells."""
+    sums = partials.sum(axis=1)
     count = int(round(sums[3]))
     d2w = {r: (0.5 * float(sums[t]) / count if count else 0.0)
            for t, r in enumerate((1, 2, 4))}
-    n_int = nz * (ny - 2 * bw) * (nx - 2 * bw)
     e_mean = float(sums[4]) / n_int
     return d2w, count, e_mean
 
@@ -668,9 +841,6 @@ def launch_implicit_vertical_diffusion(phi, kv, *, dt: float,
         if nz == 1:
             raise ValueError("sfc_flux is not supported on the faceless "
                              "nz == 1 identity path")
-    if nz > _KMAX:
-        raise ValueError(f"nz={nz} exceeds the Thomas column bound "
-                         f"SASE_KMAX={_KMAX}")
     if nz == 1:
         return phi                             # no faces: identity solve
     t_arr, dz_s, t_mode = _thickness_args(shape, dz=dz, dz_col=dz_col)
@@ -681,7 +851,7 @@ def launch_implicit_vertical_diffusion(phi, kv, *, dt: float,
     has_sfc = sfc_flux is not None
     flux_arg = sfc_flux if has_sfc else kv
     rho_arg = sfc_rho1 if has_sfc else kv
-    _kern("sase_thomas_scalar")(
+    _kern("sase_thomas_scalar", nz)(
         grid, block,
         (phi, kv, flux_arg, np.int32(1 if has_sfc else 0), rho_arg,
          np.float64(fac), t_arr, dz_s, t_mode, DTYPE(dt), DTYPE(kfac),
@@ -746,9 +916,6 @@ def launch_vertical_channel(e, theta, *, f: float, n2=None,
                 "from the (n2_eff, dry) pair")
         _check_field("n2_dry", n2_dry, shape)
     nz, ny, nx = shape
-    if nz > _KMAX:
-        raise ValueError(f"nz={nz} exceeds the BL89 column bound "
-                         f"SASE_KMAX={_KMAX}")
     t_arr, t_dz, t_mode = _thickness_args(shape, dz=dz, dz_col=dz_col)
     if kv is None:
         kv = cp.empty(shape, dtype=DTYPE)
@@ -761,7 +928,7 @@ def launch_vertical_channel(e, theta, *, f: float, n2=None,
     n2_arg = e if n2 is None else n2           # dummy pointer, gated off
     n2d_arg = e if n2_dry is None else n2_dry  # dummy pointer, gated off
     grid, block = _flat(ny * nx)
-    _kern("sase_vertical_channel")(
+    _kern("sase_vertical_channel", nz)(
         grid, block,
         (e, n2_arg, np.int32(0 if n2 is None else 1),
          n2d_arg, np.int32(0 if n2_dry is None else 1), theta,
@@ -840,6 +1007,12 @@ def _taper_weights(shape, dz=None, dz_col=None, zdamp: float = 0.0):
     g = (1.0 - np.sin(0.5 * np.pi * arg) ** 2).astype(np.float32)
     return cp.ascontiguousarray(
         cp.broadcast_to(cp.asarray(g)[:, None, None], (nz, ny, nx)))
+
+
+def _mean_zi(zi_col, bw: int) -> float:
+    """The mean boundary-layer depth inside the outer ``bw`` rows."""
+    zi_int = zi_col[bw:-bw, bw:-bw] if bw else zi_col
+    return float(zi_int.mean(dtype=cp.float64))
 
 
 def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
@@ -1073,9 +1246,6 @@ def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
             or not wspd_sfc.flags.c_contiguous):
         raise ValueError(f"wspd_sfc must be a C-contiguous float32 CuPy "
                          f"array with shape {(ny, nx)}")
-    if nz > _KMAX:
-        raise ValueError(f"nz={nz} exceeds the Thomas column bound "
-                         f"SASE_KMAX={_KMAX}")
     uniform = dz_col is None
     zcm, zc0, zcp, dz_s, two_dz, h_lo, h_hi, z_mode = _z_stencil(
         shape, dz=dz if uniform else None, dz_col=dz_col)
@@ -1087,9 +1257,16 @@ def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
     # specified-boundary adjudication); the field updates stay
     # everywhere -- the driver owns the post-step e_sgs boundary floor
     # and the coupled-tendency masks.
-    c_nu, f_solved = launch_dynamic_solve(
-        u, v, w, e, dx=dx, dy=dy, dz=dz, delta=delta,
-        exclude_boundary_width=exclude_boundary_width)
+    # A part of a domain (PART) takes what the domain's own fields give.
+    bw = int(exclude_boundary_width)
+    part = PART.get()
+    if part is None:
+        c_nu, f_solved = launch_dynamic_solve(
+            u, v, w, e, dx=dx, dy=dy, dz=dz, delta=delta,
+            exclude_boundary_width=exclude_boundary_width)
+    else:
+        c_nu, f_solved, zi, d2w, w_count, e_mean, n_int = part.constants(
+            u, v, w, theta, e, n2, dz_col, dx=dx, dy=dy, delta=delta, bw=bw)
     # 1b. S3-6f partition bounds (authority sase_split_step step 1b /
     # module docstring S3-6f section): the Delta/z_i cap and the
     # N^2-screened w-based resolved-fraction bound cap the SOLVED f
@@ -1097,17 +1274,17 @@ def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
     # interior exclusion.  The zi field and the FP64 partials release
     # before the step's field allocations (preflight covering
     # superset).
-    bw = int(exclude_boundary_width)
-    zi_col = launch_bulk_richardson_zi(
-        u, v, theta, dz=dz if uniform else None, dz_col=dz_col)
-    zi_int = zi_col[bw:-bw, bw:-bw] if bw else zi_col
-    zi = float(zi_int.mean(dtype=cp.float64))
+    if part is None:
+        zi_col = launch_bulk_richardson_zi(
+            u, v, theta, dz=dz if uniform else None, dz_col=dz_col)
+        zi = _mean_zi(zi_col, bw)
     f_cap = partition_cap(delta, zi)
     # SASE-M1: the w-sensor screen KEEPS the dry n2 -- deliberately NOT
     # n2_eff (the authority's non-substitution point; docstring).
-    d2w, w_count, e_mean = launch_w_sensor_moments(
-        w, e, n2=n2, exclude_boundary_width=bw)
-    n_int = nz * (ny - 2 * bw) * (nx - 2 * bw)
+    if part is None:
+        d2w, w_count, e_mean = launch_w_sensor_moments(
+            w, e, n2=n2, exclude_boundary_width=bw)
+        n_int = nz * (ny - 2 * bw) * (nx - 2 * bw)
     wsens = _w_bound_tail(d2w[2], w_count, n_int, e_mean)
     f = min(f_solved, f_cap, wsens.f_w)
     # 1c. S3-6g regime-consistent Prandtl number at the used f
@@ -1117,7 +1294,7 @@ def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
     # at f = 0.  The driver's scalar channels recompute the identical
     # value from the retained ledger f.
     pr_t = prandtl_blend(f)
-    zi_col = zi_int = None
+    zi_col = None
     ncol = ny * nx
     dims = (np.int32(nz), np.int32(ny), np.int32(nx))
     # INVARIANT (restrict-alias landmine, Task-6 carry-forward): with
@@ -1220,7 +1397,7 @@ def launch_sase_step(u, v, w, theta, e, *, dx: float, dy: float, dz: float,
     # idiom (kv is a const input of this kernel; the alias sees only
     # const reads and none through the wspd slot when has_wspd == 0).
     wspd_arg = kv if wspd_sfc is None else wspd_sfc
-    _kern("sase_thomas_momentum")(
+    _kern("sase_thomas_momentum", nz)(
         col_grid, col_block,
         (u, v, w, tend[0], tend[1], tend[2], kv_solve,
          ust_arg, np.int32(0 if ust is None else 1),
@@ -1395,16 +1572,13 @@ def launch_moist_n2(theta, qv, qc, pressure, n2_dry, *, dz_col=None,
     if dz_col is None:
         raise ValueError("dz_col is required: the authority moist_n2 "
                          "has no uniform-dz mode")
-    if nz > _KMAX:
-        raise ValueError(f"nz={nz} exceeds the moist-n2 column bound "
-                         f"SASE_KMAX={_KMAX}")
     t_arr, t_dz, t_mode = _thickness_args(shape, dz_col=dz_col)
     if out is None:
         out = cp.empty(shape, dtype=DTYPE)
     else:
         _check_field("out", out, shape)
     grid, block = _flat(ny * nx)
-    _kern("sase_moist_n2")(
+    _kern("sase_moist_n2", nz)(
         grid, block,
         (theta, qv, qc, pressure, n2_dry, out, t_arr, t_dz, t_mode,
          np.float64(RD_AIR / CP_AIR), np.float64(P0_REF),
@@ -1485,9 +1659,6 @@ def launch_plume_vent_flux(theta, qv, qc, pressure, e_sgs, n2_moist,
     if dz_col is None:
         raise ValueError("dz_col is required: the authority "
                          "plume_vent_flux has no uniform-dz mode")
-    if nz > _KMAX:
-        raise ValueError(f"nz={nz} exceeds the vent column bound "
-                         f"SASE_KMAX={_KMAX}")
     t_arr, t_dz, t_mode = _thickness_args(shape, dz_col=dz_col)
     fshape = (nz + 1, ny, nx)
     if out is None:
@@ -1501,7 +1672,7 @@ def launch_plume_vent_flux(theta, qv, qc, pressure, e_sgs, n2_moist,
     idx = (cp.empty((7, ny, nx), dtype=np.int32) if indices
            else cp.empty(1, dtype=np.int32))
     grid, block = _flat(ny * nx)
-    _kern("sase_plume_vent_flux")(
+    _kern("sase_plume_vent_flux", nz)(
         grid, block,
         (theta, qv, qc, pressure, e_sgs, n2_moist, n2_dry, rho1,
          out[0], out[1], out[2], idx, np.int32(1 if indices else 0),

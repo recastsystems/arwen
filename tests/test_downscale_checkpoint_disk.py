@@ -27,6 +27,7 @@ from gpuwm.offline_child_run import (
     checkpoint_schedule,
     child_cadence,
     child_checkpoint_retention,
+    chain_disk_projection,
     child_disk_projection,
     child_history_frames,
 )
@@ -219,6 +220,46 @@ def test_a_projection_past_the_free_space_is_a_refusal(tmp_path, monkeypatch):
     assert "10.0 GiB free" in disk["refusal"] and "--child-size" in disk["refusal"]
 
 
+def test_a_following_child_is_refused_on_the_disk_all_its_segments_need(tmp_path, monkeypatch):
+    """THE BREAKAGE: each segment fitted by itself, so a chain began and stopped where the disk was full."""
+    from dataclasses import replace
+
+    cfg = _the_long_child()
+    how = dict(keep_checkpoints=1, render_products="none", outdir=tmp_path)
+    monkeypatch.setattr(disk_budget, "free_bytes", lambda path: None)
+    long, short = (child_disk_projection(run, child_cadence(run), **how) for run in (
+        replace(cfg, run_seconds=7200.0), replace(cfg, run_seconds=3600.0)))
+    chain = {"segment_seconds": [7200.0, 7200.0, 3600.0], "parent_window_bytes": 5 * GIB}
+    whole = chain_disk_projection(cfg, chain, **how)
+    for key in ("history_bytes", "checkpoint_bytes"):
+        assert whole[key] == 2 * long[key] + short[key] == whole["domains"][0][key]
+    assert whole["total_bytes"] == 2 * long["total_bytes"] + short["total_bytes"] + 5 * GIB
+    assert (whole["fits"], whole["refusal"], whole["segments"]) == (None, None, 3)
+
+    monkeypatch.setattr(disk_budget, "free_bytes", lambda path: long["total_bytes"] + GIB)
+    own = replace(cfg, run_seconds=7200.0)
+    assert child_disk_projection(own, child_cadence(own), **how)["fits"]
+    whole = chain_disk_projection(cfg, chain, **how)
+    assert whole["fits"] is False and whole["refusal"].startswith("this following child would write about")
+    assert "5.0 GiB of preparation" in whole["refusal"] and "--hours" in whole["refusal"]
+    # What the unfinished segments of a --carry-on give back counts as free.
+    again = chain_disk_projection(cfg, {**chain, "freed_bytes": whole["total_bytes"]}, **how)
+    assert again["fits"] and again["free_bytes"] == whole["free_bytes"] + whole["total_bytes"]
+
+
+def test_a_chain_is_priced_on_its_own_disk_and_a_carry_on_told_what_it_may_change(tmp_path, monkeypatch):
+    """The segment that asks may write elsewhere; --carry-on refuses another size, output or checkpoint count."""
+    asked, cfg = [], _the_long_child()
+    monkeypatch.setattr(disk_budget, "free_bytes", lambda path: asked.append(Path(path)) or GIB)
+    chain = {"segment_seconds": [3600.0, 3600.0], "parent_window_bytes": GIB, "outdir": str(tmp_path / "run"),
+             "carry_on": True}
+    whole = chain_disk_projection(cfg, chain, keep_checkpoints=0, render_products="all", outdir=tmp_path / "elsewhere")
+    assert set(asked) == {tmp_path / "run"}
+    assert "shorter --hours" in whole["refusal"] and "move the run folder" in whole["refusal"]
+    for refused in ("--child-size", "--output-interval-seconds", "--render-products", "--keep-checkpoints"):
+        assert refused not in whole["refusal"]
+
+
 #: The renderer's list as ``rw_wrfbatch --list-products`` gives it, with
 #: the block of what a local run can draw, each with its kind and the first
 #: forecast hour it can exist at.
@@ -306,7 +347,8 @@ def test_the_picture_price_covers_every_frame_it_was_read_from():
         projected = disk_budget.projected_picture_bytes(
             *run["columns"], run["run_hours"] * 3600,
             run["history_interval_s"], run["render_products"])
-        ceiling = 1.6 if run["mean_bytes_per_picture"] == largest_mean else 2.5
+        # 2.59 measured on the 250 m child's three maps: 2 m temperature is priced at the 858 kB a 3 km storm takes.
+        ceiling = 1.6 if run["mean_bytes_per_picture"] == largest_mean else 2.6
         # The price is per picture: a product group that has grown since the
         # measurement (8688072afe5 added the nine winter products to the
         # table, so "all" prices 83 pictures a frame where the measured run

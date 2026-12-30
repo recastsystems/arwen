@@ -14,7 +14,7 @@ from test_offline_child import _history, _mp28_child_config, _physics_binding
 from _strip_stop_writer import stop_writer, write_history
 
 
-def _archive(tmp_path):
+def _archive(tmp_path, *, vapour=False):
     start = datetime(2023, 3, 31, 21)
     paths = [tmp_path / f"parent-{i}.nc" for i in range(5)]
     cfg = replace(_mp28_child_config(mp=8), nx=36, ny=30, run_seconds=1200.)
@@ -23,6 +23,11 @@ def _archive(tmp_path):
     for i, path in enumerate(paths):
         _history(path, start + timedelta(seconds=i * 300),
                  ny=26, nx=28, signal=float(i), qnrain=1e6 + 100 * i)
+        if vapour:
+            import netCDF4
+            with netCDF4.Dataset(path, "a") as data:
+                field = data.variables["QVAPOR"]
+                field[...] = np.random.default_rng(i).uniform(0.002, 0.014, field.shape).astype(np.float32)
         with oc._ParentHistory(path) as data:
             fields = {n: oc._read_record(data, n) for n, *_ in writer.layout}
         writer.capture(fields, i * 60)
@@ -33,10 +38,14 @@ def _archive(tmp_path):
     return cfg, placement, contract
 
 
-def test_strip_matches_every_frame_and_exact_restart_hash(tmp_path):
+@pytest.mark.parametrize("moist", [0, 1])
+def test_strip_matches_every_frame_and_exact_restart_hash(tmp_path, moist):
+    """With ``moist`` the child carries the moist temperature and neither the strip nor the files hold it."""
     from gpuwm.state_serialization_contract import _lateral_fingerprint_interval
 
-    cfg, placement, contract = _archive(tmp_path)
+    cfg, placement, contract = _archive(tmp_path, vapour=bool(moist))
+    assert not cfg.use_theta_m
+    cfg = replace(cfg, use_theta_m=moist)
     strip = ps.select_strip("auto", contract, placement, cfg)
     assert strip.interval == 300 and strip.count == 4
     opts = dict(child_cfg=ps.use_strip(strip, cfg, announce=False), backend="cpu",
@@ -66,6 +75,12 @@ def test_strip_matches_every_frame_and_exact_restart_hash(tmp_path):
         assert walked.hexdigest() == expected.hexdigest()
         named = lazy.setup_digest(hashlib.sha256())
         assert named == lazy.setup_digest(hashlib.sha256())
+        if moist:                               # The moist temperature is not the dry one under another name.
+            dry = oc.build_offline_lateral_boundaries(contract, placement, **dict(opts, child_cfg=replace(
+                opts["child_cfg"], use_theta_m=0))).boundaries.intervals[0]
+            for side in ("west", "south", "east", "north"):
+                wet, plain = (getattr(iv.fields["theta"], side).value for iv in (frames.boundaries.intervals[0], dry))
+                assert wet.shape == plain.shape and (wet > plain).all()
         assert named != lazy.setup_digest(hashlib.sha256(b"changed"))
         assert report["served_fraction_of_source_by_side"]["nr"]["west"] == 1.
         assert report["served_fraction_of_source_by_side"]["qr"]["east"] is None
@@ -101,8 +116,10 @@ def test_lazy_strip_does_not_retain_the_initial_device_snapshot(tmp_path, monkey
         series.validate(replace(later, fields={**later.fields, "extra": later.fields["u"]}))
 
 
-def test_strip_switches_to_host_store_after_initial_snapshot(tmp_path):
+@pytest.mark.parametrize("state_is", ["a view of the store", "one row"])
+def test_strip_switches_to_host_store_after_initial_snapshot(tmp_path, monkeypatch, state_is):
     from types import SimpleNamespace
+    from gpuwm.core import streaming
     from gpuwm.core.streamed_state import CanonicalStoreState
 
     cfg, placement, contract = _archive(tmp_path)
@@ -112,6 +129,9 @@ def test_strip_switches_to_host_store_after_initial_snapshot(tmp_path):
     output.writers = {placement: writer}
     state = CanonicalStoreState(SimpleNamespace(), cfg, store={}, geography={},
                                 scalars={}, inventory={}, geography_inventory={})
+    if state_is == "one row":           # a single domain in tiles: its state keeps one row of every field
+        state = SimpleNamespace(ny=1)
+        monkeypatch.setattr(streaming, "is_streaming", lambda stepper: True)
     for i, frame in enumerate(contract.frames):
         with oc._ParentHistory(frame.path) as data:
             fields = {n: oc._read_record(data, n) for n, *_ in writer.layout}
@@ -120,7 +140,7 @@ def test_strip_switches_to_host_store_after_initial_snapshot(tmp_path):
             # A device index cannot be used to gather from host memory.
             writer.device_indices = None
         else:
-            output.capture(i * 60, state, SimpleNamespace(history_fields=lambda: fields))
+            output.capture(i * 60, state, SimpleNamespace(history_fields=lambda: fields, host_store=True))
     output.close()
     assert writer.path.read_bytes() == expected
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,8 @@ import pytest
 from gpuwm.ingest import field_formula as ff, host_arrays
 
 NUMPY = {"where": np.where, "minimum": np.minimum, "maximum": np.maximum, "clip": np.clip, "abs": np.abs, "sqrt": np.sqrt,
-         "floor": np.floor, "nan_to_num": np.nan_to_num, "isfinite": np.isfinite, "isnan": np.isnan,
+         "floor": np.floor, "round": np.round, "nan_to_num": np.nan_to_num, "isfinite": np.isfinite, "isnan": np.isnan,
+         "spacing": np.spacing,
          "take": lambda table, place: table[place], "cosine_of_degrees": lambda x: np.cos(np.radians(x)),
          "int64": lambda x: np.asarray(x).astype(np.int64),
          "float32": lambda x: np.asarray(x).astype(np.float32), "float64": lambda x: np.asarray(x).astype(np.float64)}
@@ -108,6 +110,10 @@ def test_whole_numbers_of_real_ones_and_the_cosine():
     ours, theirs = ff.compute("cosine_of_degrees(v)", v=values), np.cos(np.radians(values))
     assert np.abs(ours - theirs).max() <= 2.3e-16
     assert np.allclose(ff.compute("cube_root(v)", v=values), np.cbrt(values), rtol=9e-16, atol=0.0)
+    base, exponent = np.abs(values).ravel(), np.linspace(-3.0, 3.0, values.size)
+    ours = ff.compute("power(base, exponent)", base=base, exponent=exponent)
+    assert ours.tolist() == [math.pow(*pair) for pair in zip(base.tolist(), exponent.tolist())]
+    assert np.isnan(ff.compute("power(base, -1.0 / b)", base=np.array([-2.0, np.nan]), b=np.array([4.0, 4.0]))).all()
 
 
 def test_the_type_asked_for():
@@ -221,6 +227,7 @@ def _formulas():
         for node in ast.walk(ast.parse(text)):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr in ("compute", "greatest", "smallest", "count", "total") and node.args
+                    and node.keywords           # the fields; text.count(",") has none
                     and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
                 yield pytest.param(node.args[0].value, id=f"{path.name}:{node.lineno}")
 
@@ -239,7 +246,7 @@ def test_every_formula_of_the_package_is_numpys(formula):
             lists.update({name.id: rng.integers(0, 100, (60, 70)) for name in ast.walk(node.args[1])
                           if isinstance(name, ast.Name) and name.id not in NUMPY})
     names = sorted(names - set(lists))
-    if "cosine_of_degrees(" in formula or "cube_root(" in formula:
+    if any(name in formula for name in ("cosine_of_degrees(", "cube_root(", "power(")):
         pytest.skip("the C library's functions, compared above")
     for kind, *kinds in itertools.product((np.float64, np.bool_)[:1 + bool(tables)],
                                           *[(np.float32, np.float64, np.bool_)] * len(names)):

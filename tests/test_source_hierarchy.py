@@ -10,7 +10,6 @@ import pytest
 
 from gpuwm.case_data import PerDomainSourceOrography, SourceOrography
 import gpuwm.source_hierarchy as source_hierarchy
-from gpuwm.preprocess_policy import HOST_TILED_CPU_REASON
 
 
 def _stub_child_preparation(monkeypatch, nest_init, preprocess_backend):
@@ -33,7 +32,7 @@ def _stub_child_preparation(monkeypatch, nest_init, preprocess_backend):
 
 @pytest.mark.parametrize("requested,backend,reason", [
     ("auto", "cpu", "no CUDA device is visible here"),
-    ("cpu", "cpu", HOST_TILED_CPU_REASON),
+    ("cpu", "cpu", "the card is kept free"),
     ("auto", "cuda", "the CUDA preparation backend is certified"),
 ])
 def test_each_child_preserves_root_backend_selection(

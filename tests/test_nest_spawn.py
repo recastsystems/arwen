@@ -207,10 +207,11 @@ def test_spawn_beside_start_time_refuses(tmp_path):
         load_experiment(_write(tmp_path, d02=d02))
 
 
-def test_at_s_off_the_parent_step_lattice_refuses(tmp_path):
-    with pytest.raises(ValueError, match="whole number of parent"):
-        load_experiment(_write(
-            tmp_path, d02='spawn = { trigger = "time", at_s = 61.0 }'))
+def test_at_s_inside_a_step_is_taken_at_the_end_of_it(tmp_path, capsys):
+    exp = load_experiment(_write(
+        tmp_path, d02='spawn = { trigger = "time", at_s = 61.0 }'))
+    assert exp.domain(2).spawn.at_s == 61.0
+    assert "the nest is born at the next one, 120 s" in capsys.readouterr().err
 
 
 def test_at_s_past_the_run_end_refuses(tmp_path):
@@ -224,23 +225,6 @@ def test_window_opening_past_the_run_end_refuses(tmp_path):
            'earliest_s = 3600.0, latest_s = 7200.0 }')
     with pytest.raises(ValueError, match="window can never open"):
         load_experiment(_write(tmp_path, d02=d02))
-
-
-def test_a_child_under_a_dormant_parent_refuses(tmp_path):
-    text = BASE.format(d02=FIELD_SPAWN) + textwrap.dedent("""
-        [[domain]]
-        grid_id = 3
-        parent_id = 2
-        i_parent_start = 20
-        j_parent_start = 20
-        parent_grid_ratio = 3
-        parent_time_step_ratio = 3
-        e_we = 31
-        e_sn = 31
-        history_interval_s = 900.0
-        """)
-    with pytest.raises(ValueError, match="cascading activation"):
-        load_experiment(_write(tmp_path, text=text))
 
 
 def test_two_dormant_nests_load_as_first_class(tmp_path):
@@ -296,6 +280,7 @@ def test_spawned_placement_re_passes_the_clearance_rule(tmp_path):
     exp = load_experiment(_write(tmp_path, d02=FIELD_SPAWN))
     with pytest.raises(ValueError, match="parent-row clearance"):
         active_experiment(exp, {2: (3, 30)})
+    validate_spawn_placement(exp, 2, 4, 30)       # poorer rows, but there are parent cells to read
     # Control: the loader-admitted declared placement passes.
     validate_spawn_placement(exp, 2, 40, 30)
 

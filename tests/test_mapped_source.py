@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import hashlib
 import json
+import os
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1139,24 +1140,22 @@ def _cycle_invariant_collection(
     )
 
 
-def test_cycle_invariant_refuses_netcdf_mappings_where_it_would_be_inert(tmp_path):
-    """The broadcast lives in GRIB frame assembly; NetCDF refuses at load.
+def test_a_netcdf_field_that_changes_is_not_cycle_invariant(tmp_path, monkeypatch):
+    """What the declaration promises is checked on NetCDF as on GRIB."""
 
-    This fixture's mapping is NetCDF-format.  Frame materialization no
-    longer carries a broadcast of its own, so a NetCDF field declared
-    ``time_binding: cycle_invariant`` would silently do nothing -- the
-    grammar refuses the declaration at load instead.  The broadcast and
-    its changed-record refusal are covered on the GRIB path by
-    ``test_mapped_time_invariants`` and
-    ``test_mapped_invariant_and_landmask``.
-    """
-
+    monkeypatch.setenv("GPUWM_MAPPED_ENGINE", os.environ.get("GPUWM_MAPPED_ENGINE", "python"))
     mapping = _mapping()
+    path, source = tmp_path / "mapping.json", tmp_path / "source.nc"
+    _write_source(source)
     mapping["fields"]["land_fraction"]["time_binding"] = "cycle_invariant"
-    path = tmp_path / "mapping.json"
     _write_mapping(path, mapping)
-    with pytest.raises(ValueError, match="NetCDF.*silently do nothing"):
-        load_mapping(path)
+    with netCDF4.Dataset(source, "a") as dataset:
+        dataset.variables["land_fraction"][:] = 0.75
+    assert len(decode_mapped_source(path, [source])) == 2
+    with netCDF4.Dataset(source, "a") as dataset:
+        dataset.variables["land_fraction"][-1] = 0.5
+    with pytest.raises(ValueError, match="land_fraction changes across"):
+        decode_mapped_source(path, [source])
 
 
 def test_without_cycle_invariant_a_missing_time_still_refuses(tmp_path):

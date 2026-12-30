@@ -155,10 +155,11 @@ def test_every_preparation_road_hands_the_soil_ingest_the_switch():
                     == "preprocess_land_surface_soil"):
                 keys = {k.arg for k in node.keywords}
                 # and real.exe's seaice_threshold, or the HRRR recipe's
-                # 271.4 K open-water-to-ice rule silently does not run there
+                # 271.4 K open-water-to-ice rule silently does not run there,
+                # and WRF's least fraction, which depends on the line of the code
                 calls.append((path.relative_to(ROOT).as_posix(), node.lineno,
-                              {"fractional_seaice",
-                               "seaice_threshold"} <= keys))
+                              {"fractional_seaice", "seaice_threshold",
+                               "ice_fraction_floor"} <= keys))
     assert len(calls) >= 10, calls
     missing = [c for c in calls if not c[2]]
     assert not missing, missing
@@ -182,3 +183,121 @@ def test_preparation_keeps_the_real_002_boundary():
         np.asarray(actual.xice, np.float32).view(np.uint32),
         want.view(np.uint32))
     np.testing.assert_array_equal(actual.landmask, [[0, 1, 1, 1]])
+
+
+#: SKINTEMP, SST and SEAICE of eleven water cells planted into a met_em file, and the SEAICE and TSK that real.exe of
+#: WRF 4.6.1 wrote for them (sf_surface_physics = 3, fractional_seaice = 1, seaice_threshold = 271.4).
+REAL_EXE = np.array([
+    (271.00, 271.9, 0.00, 0.25, 271.67498779296875), (271.39, 271.9, 0.00, 0.25, 271.7724914550781),
+    (271.41, 271.9, 0.00, 0.00, 271.8999938964844), (271.50, 271.2, 0.00, 0.00, 271.20001220703125),
+    (265.00, 272.0, 0.00, 0.25, 270.25), (271.00, 271.9, 0.01, 0.25, 271.67498779296875),
+    (271.00, 271.9, 0.10, 0.25, 271.67498779296875), (271.00, 271.9, 0.30, 0.30, 271.6300048828125),
+    (271.00, 271.9, 0.60, 0.60, 271.3599853515625), (273.00, 274.0, 0.10, 0.25, 273.3500061035156),
+    (273.00, 274.0, 0.60, 0.60, 272.44000244140625)], np.float32).T[:, None, :]
+
+
+def test_an_ice_cell_of_wrfs_ruc_holds_a_quarter_of_ice_at_least():
+    """WRF raises the fraction before it blends the skin; without that a start had other ice and up to 1.8 K other skin."""
+    from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
+    skin, sst, given, fraction, blended = REAL_EXE
+    shape = skin.shape
+    fields = {**_fields(shape, given, sst=sst), "SKINTEMP": skin.astype(np.float64)}
+    start = lambda **kw: preprocess_land_surface_soil(fields, fractional_seaice=True, seaice_threshold=271.4, **kw, **_kw(shape))
+    wrf, hrrr = start(ice_fraction_floor=0.25), start()
+    np.testing.assert_array_equal(np.asarray(wrf.xice, np.float32), fraction)
+    np.testing.assert_array_equal(np.asarray(wrf.tsk, np.float32), blended)
+    np.testing.assert_array_equal(np.asarray(wrf.soil_temperature[0], np.float32)[fraction > 0], blended[fraction > 0])
+    # HRRR's own real.exe has the line commented out: the fractions stay, and so does what is ice.
+    np.testing.assert_array_equal(np.asarray(hrrr.xice, np.float32), np.where(fraction > 0, given, 0))
+    np.testing.assert_array_equal(hrrr.landmask, wrf.landmask)
+
+
+def test_the_least_fraction_goes_with_wrfs_line_of_the_code():
+    from types import SimpleNamespace
+    from gpuwm.core.landuse import ice_fraction_floor_of
+    run = lambda **kw: SimpleNamespace(**{**dict(sf_surface_physics=3, fractional_seaice=1, ruc_qvg_cold_start="wrf"), **kw})
+    assert ice_fraction_floor_of(run()) == 0.25
+    for other in (dict(ruc_qvg_cold_start="air"), dict(fractional_seaice=0), dict(sf_surface_physics=2), dict(sf_surface_physics=4)):
+        assert ice_fraction_floor_of(run(**other)) == 0.0, other
+
+
+def test_later_ice_records_hold_the_same_least_fraction():
+    from gpuwm.surface_series import snapped_ice
+    land = np.array([[False, False, False, True]])
+    ice = np.array([[0.01, 0.1, 0.6, 0.9]], np.float32)
+    got = lambda **kw: np.asarray(snapped_ice(ice, land, fractional=True, **kw), np.float32)[0, :3]
+    np.testing.assert_array_equal(got(floor=0.25), np.float32([0, 0.25, 0.6]))
+    np.testing.assert_array_equal(got(), np.float32([0, 0.1, 0.6]))
+
+
+def _sealed(start):
+    from gpuwm.native_wrf_contract import canonical_noah_surface
+    return {name: np.asarray(value) for name, value in canonical_noah_surface(start).items()}
+
+
+def test_a_start_prepared_before_314_gets_the_least_fraction_as_it_is_read():
+    """It was refused. The eleven cells real.exe wrote, sealed with the analysed fractions, against a new preparation."""
+    from types import SimpleNamespace
+    from gpuwm.ingest.prepared_cache import surface_as_read
+    from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
+    skin, sst, given, fraction, _ = REAL_EXE
+    shape = skin.shape
+    fields = {**_fields(shape, given, sst=sst), "SKINTEMP": skin.astype(np.float64)}
+    start = lambda **kw: _sealed(preprocess_land_surface_soil(
+        fields, fractional_seaice=True, seaice_threshold=271.4, **kw, **_kw(shape)))
+    old, new, static = start(), start(ice_fraction_floor=0.25), {"LANDMASK": np.zeros(shape)}
+    run = lambda **kw: SimpleNamespace(**{**dict(sf_surface_physics=3, fractional_seaice=1, ruc_qvg_cold_start="wrf"), **kw})
+    met = {"SKINTEMP": fields["SKINTEMP"], "LANDSEA": np.zeros(shape)}
+    read = lambda surface, cfg=run(), part=slice(None), **domain: surface_as_read(
+        {name: value[..., part] for name, value in surface.items()}, identity={"domain_config": domain}, cfg=cfg,
+        met_fields={name: value[..., part] for name, value in met.items()}, static={"LANDMASK": static["LANDMASK"][..., part]})
+    got = read(old)
+    assert set(got) == set(new) and (old["SEAICE"] != new["SEAICE"]).sum() == 6
+    for name, value in new.items():
+        assert got[name].dtype == value.dtype, name
+        if name in ("TSK", "TSLB"):  # the water's temperature is worked out of the blend: to the last place
+            np.testing.assert_array_max_ulp(np.float32(got[name]), np.float32(value), maxulp=1)
+        else:
+            np.testing.assert_array_equal(got[name], value, err_msg=name)
+    # A part of the domain reads the words of the whole; a new start and HRRR's line of the code are left alone.
+    parts = [read(old, part=slice(i, i + 4)) for i in range(0, shape[1], 4)]
+    for name, value in got.items():
+        np.testing.assert_array_equal(np.concatenate([part[name] for part in parts], axis=-1), value)
+    for same in (read(new), read(old, ice_fraction_floor=0.25), read(old, run(ruc_qvg_cold_start="air")), read(old, run(fractional_seaice=0))):
+        want = new if np.array_equal(same["SEAICE"], new["SEAICE"]) else old
+        assert all(np.array_equal(same[name], want[name]) for name in want)
+
+
+def test_an_older_ice_series_gets_the_least_fraction_as_it_is_read():
+    from types import SimpleNamespace
+    from gpuwm.surface_series import KIND, least_ice
+    run = lambda form: SimpleNamespace(sf_surface_physics=3, fractional_seaice=1, ruc_qvg_cold_start=form)
+    ice, own = np.array([[0, 0.1, 0.6, np.nan]], np.float32), {"producer": {"kind": KIND}}
+    np.testing.assert_array_equal(least_ice(ice, own, run("wrf")), np.float32([[0, 0.25, 0.6, np.nan]]))
+    # HRRR's line of the code, and a file of the user's own, stay as given.
+    assert least_ice(ice, own, run("air")) is ice and least_ice(ice, {}, run("wrf")) is ice
+
+
+def test_a_start_with_the_fractions_as_analysed_goes_on_and_one_with_wrfs_serves_no_other():
+    from dataclasses import replace
+    from datetime import datetime
+    from gpuwm.config import RunConfig
+    from gpuwm.experiment import experiment_from_run_config
+    from gpuwm.ingest.prepared_cache import (compare_prepared_domain_config, effective_prepared_domain_config,
+                                             prepared_domain_config_identity)
+    run = replace(RunConfig(nx=28, ny=28, nz=12, dx=3000., dy=3000., ztop=16000., dt=3., run_seconds=30.),
+                  sf_surface_physics=3, num_soil_layers=9)
+    said = lambda **kw: prepared_domain_config_identity(
+        experiment_from_run_config(replace(run, **kw), datetime(2024, 2, 3)).root)
+    wrf, air = said(fractional_seaice=1), said(fractional_seaice=1, ruc_qvg_cold_start="air")
+    assert compare_prepared_domain_config(air, wrf) == (["ice_fraction_floor"], [])
+    assert compare_prepared_domain_config(wrf, air) == ([], ["ice_fraction_floor"])
+    from gpuwm.prepared_single_domain_forecast import _resolve_cache_identity_compatibility
+    taken, how = _resolve_cache_identity_compatibility(
+        source="gfs", observed={"domain_config": air}, expected={"domain_config": wrf}, not_in_use={})
+    assert taken == {"domain_config": air}
+    assert [row["field"] for row in how["compatibility_overrides"]] [-1:] == ["domain_config.ice_fraction_floor"]
+    assert effective_prepared_domain_config(air) != effective_prepared_domain_config(wrf)
+    # Without fractional ice the setting leaves the start alone, and one tree serves both.
+    assert compare_prepared_domain_config(said(ruc_qvg_cold_start="air"), said())[1] == []
+    assert "ice_fraction_floor" not in said()

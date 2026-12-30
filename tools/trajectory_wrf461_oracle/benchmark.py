@@ -4,6 +4,7 @@ import json,sys
 import numpy as np
 import cupy as cp
 from gpuwm.core.kernels import get_kernel
+from gpuwm.core.trajectory import whole_fields
 from gpuwm.wrf_exact import ENABLED
 from replay_sampler import load_capture
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tracer_wrf461_oracle'))
@@ -38,7 +39,7 @@ def main(root,output,sampler_root):
   face=lambda:launch('trajectory_face_mass',max(fields[4].size,fields[5].size),(fields[3],fields[4],fields[5],*dims[:2]))
   # dt=0 holds the captured particles fixed across timing repetitions;
   # interpolation, projection and eta searches still run normally.
-  advance=lambda:launch('trajectory_advance',n,(coords,np.int32(1000),np.int32(n),moving,np.int32(code),proj,np.float32(0.),rdx,rdy,*fields,*vert,*dims))
+  advance=lambda:launch('trajectory_advance',n,(coords,np.int32(1000),np.int32(n),moving,np.int32(code),proj,np.float32(0.),rdx,rdy,*fields,*vert,*dims,*whole_fields(*dims[:2])))
   sample9=lambda:launch('trajectory_sample',14*n,(coords,np.int32(1000),np.int32(n),ptrs,desc,requested,enabled,out,np.int32(0),np.int32(9),*dims))
   values={key:timed(call,100) for key,call in [('clock',clock),('face_mass',face),('advance',advance),('sample_nine_variables',sample9)]}
   values['total']=sum(values[k] for k in ('clock','face_mass','advance','sample_nine_variables'))

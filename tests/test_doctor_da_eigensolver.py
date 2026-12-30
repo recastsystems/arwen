@@ -28,6 +28,7 @@ def _check(monkeypatch, payload, *, box_major=12):
     """
     monkeypatch.setattr(doctor, "_eigensolver_probe", lambda: payload)
     monkeypatch.setattr(doctor, "_driver_cuda_major", lambda: box_major)
+    monkeypatch.setattr(doctor, "_installed_cupy_wheels", lambda: [])
     return doctor._matrix_eigensolver_check()
 
 

@@ -400,6 +400,16 @@ def test_prefetched_ring_keeps_only_bands_with_readers():
     rings.assert_ring_covers_reads(plan)
 
 
+def test_a_field_with_two_leading_axes_keeps_every_plane():
+    """The aerosol is (kinds, levels, y, x): the first axis alone kept 10 of its 490 planes."""
+    nz, ny, nx = 49, 80, 96
+    shapes = {"setup/aeromcu": (10, 12, 30, ny, nx), "state/aerocu": (10, nz, ny, nx), "state/p": (nz, ny, nx),
+              "fields/tslb": (9, ny, nx), "fields/tsk": (ny, nx)}
+    home = {name: np.broadcast_to(np.float32(0), shape) for name, shape in shapes.items()}
+    depth = {name: layers for name, _kind, layers, _size in rings.field_geometry(home, nz=nz)}
+    assert depth == {"setup/aeromcu": 3600, "state/aerocu": 490, "state/p": 49, "fields/tslb": 9, "fields/tsk": 1}
+
+
 def test_single_tile_plan_needs_no_ring_at_all():
     specs = tspec.plan_tiles(192, 192, 192, 192, 16, True)
     plan = rings.build_ring_plan(specs)

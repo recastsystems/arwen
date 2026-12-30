@@ -11,6 +11,8 @@ refused.
 """
 from __future__ import annotations
 
+import os
+
 import pytest
 
 from gpuwm import go_cli
@@ -94,3 +96,42 @@ def test_the_dry_run_says_what_it_will_fetch_for_an_absent_default_root(
     assert rc == 0, captured.out + captured.err
     assert "fetches this run's own tiles first" in captured.out
     assert str(tmp_path / "case-data" / "WPS_GEOG") in captured.out
+
+
+def _read_only(folder):
+    folder.mkdir()
+    folder.chmod(0o555)
+    if os.name == "nt" or os.access(folder, os.W_OK):
+        pytest.skip("this account writes every folder")
+    return folder
+
+
+@pytest.mark.parametrize("launch", ["--dry-run", "--prepare-only"])
+def test_a_geography_folder_that_cannot_be_written_names_the_setting_that_moves_it(
+        tmp_path, capsys, monkeypatch, launch):
+    """It said to run `gpuwm fetch-geog`, which writes the same folder and stopped the same way (3.1.3)."""
+    config = _emit(tmp_path, "gfs")
+    monkeypatch.setattr(go_cli, "geography_refusal", REAL_GEOGRAPHY_REFUSAL)
+    home = _read_only(tmp_path / "home")
+    monkeypatch.setenv("GPUWM_WPS_GEOG", str(home / "share" / "WPS_GEOG"))
+    capsys.readouterr()
+    assert main(["go", str(config), launch, "--outdir", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert f"cannot write in {home}: this account has no permission to write there" in err
+    assert "GPUWM_WPS_GEOG=DIR" in err and "gpuwm fetch-geog" not in err
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("source", ["gfs", "hrrr"])
+@pytest.mark.parametrize("launch", ["--dry-run", "--prepare-only"])
+def test_a_run_folder_that_cannot_be_made_is_refused_before_any_download(
+        tmp_path, capsys, monkeypatch, launch, source):
+    """The land data, the aerosol file and the tables were downloaded first, then a traceback (3.1.3)."""
+    config = _emit(tmp_path, source)
+    locked = _read_only(tmp_path / "locked")
+    monkeypatch.setattr(go_cli, "geography_or_refuse",
+                        lambda *a, **k: pytest.fail("the geography was asked first"))
+    capsys.readouterr()
+    assert main(["go", str(config), launch, "--outdir", str(locked / "out")]) == 2
+    err = capsys.readouterr().err
+    assert f"cannot write in {locked}" in err and "--outdir DIR" in err

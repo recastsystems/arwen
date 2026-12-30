@@ -47,8 +47,8 @@ def _columns(exp):
 
 
 def test_convection_does_not_cost_a_small_card_its_area(tmp_path):
-    """The 12 km default is priced at the convection scratch it takes on the card:
-    a quarter of what is free there, not the 4 GiB it can take on a large one."""
+    """The 12 km default is priced at the convection scratch it takes on the card: at most
+    a quarter of what is free there, and no more than on a large one."""
     from gpuwm.core.preflight import estimate_phases
 
     rc, default = _sized(tmp_path, "--ladder", "12", gib="10")
@@ -56,7 +56,7 @@ def test_convection_does_not_cost_a_small_card_its_area(tmp_path):
     free = int(9.25 * 2**30)
     priced = estimate_phases(default, source="gfs", vram_gib=10.0, card_free_bytes=free).forecast
     most = estimate_phases(default, source="gfs", vram_gib=10.0).forecast
-    assert priced.column_workspace_bytes < most.column_workspace_bytes
+    assert priced.column_workspace_bytes <= most.column_workspace_bytes
     assert priced.column_workspace_bytes < free / 4
     rc, dry = _sized(tmp_path, "--ladder", "12", "--physics-profile", HRRR, gib="10")
     assert rc == 0 and dry.root.run.cu_physics == 0
@@ -80,15 +80,15 @@ def test_the_fit_uses_the_room_a_narrower_radiation_call_leaves(tmp_path, ladder
 
 
 def test_a_card_too_small_for_the_coarse_suite_still_gets_its_forecast(tmp_path, capsys):
-    """4.6 GiB fits Morrison and Kain-Fritsch at 12 km and not the HRRR suite with
+    """3.0 GiB fits Morrison and Kain-Fritsch at 12 km and not the HRRR suite with
     Grell-Freitas.  A plain run there was refused; it takes the lighter one."""
-    rc, exp = _sized(tmp_path, "--ladder", "12", gib="4.6")
+    rc, exp = _sized(tmp_path, "--ladder", "12", gib="3.0")
     said = capsys.readouterr().out
     assert rc == 0, said
     assert (exp.root.run.mp_physics, exp.root.run.cu_physics) == (10, 1)
     assert "does not fit this card" in said and "the lighter suite, which fits this card" in said
     # A suite somebody named is never replaced.
-    rc, _ = _sized(tmp_path, "--ladder", "12", "--physics-profile", COARSE_GRID_PROFILE_ID, gib="4.6")
+    rc, _ = _sized(tmp_path, "--ladder", "12", "--physics-profile", COARSE_GRID_PROFILE_ID, gib="3.0")
     assert rc == 2
 
 

@@ -114,8 +114,11 @@ def lake_history_fields(fields, xp=None) -> dict:
     device fields, numpy for a split run's host store
     (``tilestream.output.StoreFrame``), which publishes the same bytes.
     """
+    import numpy as np
     if xp is None:
         import cupy as xp
+    if xp is np:
+        return lake_history_on_host(fields)
 
     state = _layout_offsets(LAKE_STATE_LAYOUT)
     static = _layout_offsets(LAKE_STATIC_LAYOUT)
@@ -150,14 +153,52 @@ def lake_history_fields(fields, xp=None) -> dict:
     return {name: xp.where(lake, value, outside[name]).astype(xp.float32)
             for name, value in values.items()}
 
+
+class _Sum(str):
+    """A sum written down: :func:`layer_sum` over these gives the text of its additions."""
+
+    float32 = staticmethod(lambda value: _Sum(repr(float(value))))
+
+    def __add__(self, other):
+        return _Sum(f"({self} + {other})")
+
+
+def lake_history_on_host(fields, into=None) -> dict:
+    """:func:`lake_history_fields` from a host store, computed in the preparation library: the same additions in the
+    same order, into the arrays of ``into`` when they are given."""
+    import numpy as np
+    from gpuwm.ingest import field_formula
+
+    state, static = _layout_offsets(LAKE_STATE_LAYOUT), _layout_offsets(LAKE_STATIC_LAYOUT)
+    columns, geometry = fields["lake_columns"], fields["lake_static"]
+    (ice, levels), (depth, _) = state["lake_icefrac3d"], static["dz_lake3d"]
+    ice_depth = layer_sum(_Sum, [_Sum(f"ice{k} * depth{k}") for k in range(levels)])
+    plane = lambda store, offsets, name: ("value", {"value": store[offsets[name][0]]})
+    rows = {
+        "LAKE_ICEFRAC": plane(columns, state, "lake_icefrac3d"),
+        "LAKE_ICE_THICKNESS": (ice_depth, {**{f"ice{k}": columns[ice + k] for k in range(levels)},
+                                           **{f"depth{k}": geometry[depth + k] for k in range(levels)}}),
+        "T_LAKE_SFC": plane(columns, state, "t_lake3d"),
+        "T_GRND2D": plane(columns, state, "t_grnd2d"),
+        "LAKEDEPTH2D": plane(geometry, static, "lakedepth2d"),
+        "H2OSNO2D": plane(columns, state, "h2osno2d"),
+        "SNOWDP2D": plane(columns, state, "snowdp2d"),
+    }
+    return {name: field_formula.compute(f"where(lake == 1, {formula}, outside)", lake=fields["lakemask"], dtype=np.float32,
+                                        outside=float(LAKE_MISSING.get(name, 0.0)),
+                                        into=None if into is None else into[name], **given)
+            for name, (formula, given) in rows.items()}
+
+
 #: 8-byte arena slots one lake column thread holds at most; must equal
 #: ``LAKE_ARENA_SLOTS`` in kernels/lake_support.cuh (tests/test_lake_contract.py).
 LAKE_ARENA_SLOTS = 1283
 #: Columns one lake launch steps at once, and so the arena's width.  The
 #: arena replaced a per-thread local frame that CUDA backed for every
 #: resident thread of the card (3.3 GiB on an RTX 5090); at this width it
-#: holds 0.31 GiB, and a domain with fewer lake columns holds less.
-LAKE_LAUNCH_COLUMNS = 32768
+#: holds 0.08 GiB, and a domain with fewer lake columns holds less.
+#: 32,768 of them take 12 percent more time than in one launch (5.1 against 4.5 ms on an RTX 5070 Ti).
+LAKE_LAUNCH_COLUMNS = 8192
 
 
 def lake_arena_bytes(columns: int) -> int:
@@ -225,6 +266,8 @@ class LakeModel:
     errors: Any
     _step_kernel: Any = None
     _needs_refresh: bool = False
+    #: The next window's lake cells, where its caller has them in host memory.
+    _known_cells: Any = None
     _arena: Any = None
     #: WRF's xice_threshold as module_surface_driver.F:1365-1368 selects it
     #: (0.5, or 0.02 under fractional_seaice = 1); lakeini and lake read
@@ -241,7 +284,10 @@ class LakeModel:
         """Rebuild sparse work after a horizontal tile or rank gather."""
         import cupy as cp
 
-        indices = cp.flatnonzero(fields["lakemask"].reshape(-1) == 1).astype(cp.int32)
+        known, self._known_cells = self._known_cells, None
+        # Counting the cells on the card makes the host wait for all the work it has queued.
+        indices = (cp.flatnonzero(fields["lakemask"].reshape(-1) == 1).astype(cp.int32)
+                   if known is None else cp.asarray(known))
         n = int(indices.size)
         if self.columns is None or self.columns.shape[1] != n:
             # Drop the old tile's work before allocating a changed occupancy.
@@ -265,9 +311,16 @@ class LakeModel:
         self.errors.fill(0)
         self._needs_refresh = False
 
-    def invalidate_columns(self) -> None:
-        """Defer sparse gathering until prior carrier copies have completed."""
+    def invalidate_columns(self, cells=None) -> None:
+        """Defer sparse gathering until prior carrier copies have completed.
+
+        ``cells``: the flat int32 numbers of the window's lake cells (:func:`lake_cells`), when the caller
+        reads the mask from host memory.  A tiled run then never waits for the card to count them.  It hands
+        them over on the card, brought up with the window: sent from inside the step they stood behind the
+        other window's fields, 15 to 22 ms of a 3 km step.
+        """
         self._needs_refresh = True
+        self._known_cells = cells
 
     def step(self, fields, atmosphere, *, dt: float, precipitation) -> None:
         """Advance the complete lake model and replace its surface outputs.
@@ -313,13 +366,40 @@ class LakeModel:
             fields[name].reshape(-1)[self.indices] = self.output[row]
 
     def check_errors(self) -> None:
-        """Raise the WRF fatal condition before committing surface fluxes."""
+        """Raise the WRF fatal condition: at once, or where the step's ledger is read."""
         if self.column_count:
-            code = int(self.errors.max().item())
+            from gpuwm.core.health_ledger import read_status
+            code = read_status(self.errors.max().reshape(1), site="lake", describe=_refuse_columns)
             if code:
                 raise RuntimeError(
                     f"WRF CLM lake rejected a column at module_sf_lake.F:{code}; "
                     "its state and fluxes were not committed")
+
+
+#: The lines of module_sf_lake.F where WRF stops, as ``error`` in kernels/lake_wrf.cuh.
+LAKE_STOP_LINES = (798, 1624, 5094)
+
+
+def _refuse_columns(word: int) -> None:
+    """The ledger ORs the line numbers of several windows into ``word``."""
+    from gpuwm.core.health_ledger import deferred_note
+    if word:
+        lines = [word] if word in LAKE_STOP_LINES else [n for n in LAKE_STOP_LINES if word & n == n] or [word]
+        raise FloatingPointError(
+            f"WRF CLM lake rejected a column at module_sf_lake.F:{', '.join(map(str, lines))}" + deferred_note())
+
+
+def lake_cells(fields, spec):
+    """The flat int32 numbers of a window's lake cells from a host store, or None where the mask is on the card."""
+    import numpy as np
+
+    from gpuwm.ingest.host_arrays import cells_that_hold
+
+    mask = fields.get("fields/lakemask") if hasattr(fields, "get") else None
+    if not isinstance(mask, np.ndarray):
+        return None
+    return cells_that_hold(mask, 1.0, [(part.full_y.start, part.full_x.start, part.tile_y.start, part.tile_x.start, *part.shape)
+                                    for part in spec.gather("mass")], (spec.cny, spec.cnx))
 
 
 def runs_as_ice(fields, indices, share, threshold):
@@ -404,6 +484,7 @@ def initialize_lake(
             "everywhere) or 1 (the LAKE_DEPTH bathymetry): WRF's lakeini "
             "defines no other depth rule, so another value would start the "
             "lake columns at depths the run did not name")
+    from gpuwm.ingest.host_arrays import on_card
     if lake_depth is None:
         lake_depth = fields.get("lake_depth")
     has_depth = lake_depth is not None
@@ -418,7 +499,7 @@ def initialize_lake(
             raise ValueError("Lake columns require latitude for the latitude-dependent eddy diffusivity")
         lat = cp.zeros(shape, cp.float32)
     else:
-        lat = cp.asarray(latitude, dtype=cp.float32)
+        lat = on_card(latitude)
         if lat.ndim == 0:
             lat = cp.full(shape, lat, cp.float32)
         elif lat.shape == shape:
@@ -466,7 +547,7 @@ def initialize_lake(
         if bool(cp.any((seed[0] < 1) | (seed[0] > 19)).item()):
             raise ValueError("Lake soil categories must be in WRF's 1..19 table to avoid out-of-bounds sediment properties")
         if has_depth:
-            depth = cp.asarray(lake_depth, dtype=cp.float32)
+            depth = on_card(lake_depth)
             if depth.shape != shape:
                 raise ValueError("LAKE_DEPTH must cover the surface grid to avoid assigning bathymetry to the wrong lake")
             seed[1] = depth.reshape(-1)[indices]

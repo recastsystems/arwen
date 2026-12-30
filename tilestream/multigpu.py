@@ -154,8 +154,8 @@ one contiguous staging buffer per band with device-local ``cudaMemcpy2DAsync``
 the same way.
 
 
-ORDERING: why the exchange cannot be moved
-------------------------------------------
+ORDERING: when a field can move
+-------------------------------
 After a step, a sub-domain's interior is exact and its halo is garbage (it is
 the sub-domain's own periodic wrap-around, not the neighbour).  The refresh
 must therefore read the neighbour's interior AT THE SAME TIME LEVEL -- i.e.
@@ -165,9 +165,8 @@ verbatim.  What CAN overlap is pack/transfer/unpack against the other GPU's
 remaining compute, and the two directions against each other; see
 ``exchange_mode="events"``.
 
-There is no interior/halo split of the step itself, so "exchange while the
-interiors compute" is NOT available without carving up ``dycore.step``.  This
-module does not pretend otherwise.
+On ranked runs a field can reach that time level before the end of the
+step. See _EarlyExchange for the four fields sent during microphysics.
 
 
 MEASURED ON THIS BOX (2x RTX 4090, driver 580.95.05, CUDA 13.0, cupy 14.1.1).
@@ -705,9 +704,9 @@ def seam_plan(specs, halo: int, nx: int | None = None,
                   made exact -- so the corner is now the diagonal neighbour's
                   interior, arrived in two hops.
 
-    Phase 1 must therefore not start packing until phase 0 has finished
-    UNPACKING on the source device.  Every exchange mode enforces that; the
-    event pipeline does it with a per-device phase barrier rather than a sync.
+    Phase 1 must therefore take corners from completed phase 0 receives.
+    Normally it waits for the live unpack. EARLY copies those intersections
+    straight from the receive buffers before sending the second packet.
     A 1-D split has only one phase and none of this applies.
     """
     halo = int(halo)
@@ -1168,7 +1167,7 @@ class _SeamChannel:
     """Staging buffers plus the pack/transfer/unpack for one seam band."""
 
     def __init__(self, seam: SeamCopy, src_dev: int, dst_dev: int,
-                 bands: list[_Band], nbytes: int, transport: str):
+                 bands: list[_Band], nbytes: int, transport: str, *, storage=None):
         import cupy as cp
 
         self.seam = seam
@@ -1177,15 +1176,23 @@ class _SeamChannel:
         self.bands = bands
         self.nbytes = int(nbytes)
         self.transport = transport
-        with cp.cuda.Device(self.src_dev):
-            self.send = cp.empty(self.nbytes, dtype=cp.uint8)
-            self.send_ptr = int(self.send.data.ptr)
-        with cp.cuda.Device(self.dst_dev):
-            self.recv = cp.empty(self.nbytes, dtype=cp.uint8)
-            self.recv_ptr = int(self.recv.data.ptr)
-        self.host = None
-        if transport == "host":
-            self.host = _gather.pinned_empty(self.nbytes, np.uint8, require_pinned=True)
+        if storage is None:
+            with cp.cuda.Device(self.src_dev):
+                self.send = cp.empty(self.nbytes, dtype=cp.uint8)
+            with cp.cuda.Device(self.dst_dev):
+                self.recv = cp.empty(self.nbytes, dtype=cp.uint8)
+            self.host = (_gather.pinned_empty(self.nbytes, np.uint8, require_pinned=True)
+                         if transport == "host" else None)
+        else:
+            parent, span = storage
+            with cp.cuda.Device(self.src_dev):
+                self.send = parent.send[span]
+            with cp.cuda.Device(self.dst_dev):
+                self.recv = parent.recv[span]
+            self.host = None if parent.host is None else parent.host[span]
+        self.send_ptr = int(self.send.data.ptr)
+        self.recv_ptr = int(self.recv.data.ptr)
+        if self.host is not None:
             self.host_ptr = int(self.host.ctypes.data)
         names = [b.name for b in bands]
         widths = [b.width for b in bands]
@@ -1316,6 +1323,38 @@ class _SeamChannel:
         return len(self.bands) * (2 if self.transport == "host" else 1)
 
 
+def _split_channels(channels, *groups):
+    """Disjoint packets over the full channels' storage, with independent tables.
+
+    The unsplit schedule can still use the original layout. Its final waits
+    fence reuse in either layout, even when the choice changes between steps.
+    """
+    packets = [[] for _ in groups]
+    for ch in channels:
+        offset = 0
+        for names, packet in zip(groups, packets):
+            bands, size = [], 0
+            for band in ch.bands:
+                if band.name in names:
+                    bands.append(_dc_replace(band, buf_off=size))
+                    size += band.nbytes
+            if bands:
+                packet.append(_SeamChannel(
+                    ch.seam, ch.src_dev, ch.dst_dev, bands, size, ch.transport,
+                    storage=(ch, slice(offset, offset + size))))
+            offset += size
+        if offset != ch.nbytes:
+            raise MultiGPUError("seam groups do not cover the channel")
+    return packets
+
+
+def _channel_phases(channels, phase_ids=None):
+    if phase_ids is None:
+        phase_ids = sorted({ch.seam.phase for ch in channels})
+    return [[(k, ch) for k, ch in enumerate(channels) if ch.seam.phase == p]
+            for p in phase_ids]
+
+
 # ==========================================================================
 # host-side helpers (setup, assembly, comparison)
 # ==========================================================================
@@ -1383,6 +1422,124 @@ def compare_hosts(a: dict, b: dict, nx: int) -> dict:
 # the decomposition
 # ==========================================================================
 
+def _exchange_events(devices, channels, phases):
+    import cupy as cp
+
+    def events(on):
+        result = []
+        for dev in on:
+            with cp.cuda.Device(dev):
+                result.append(cp.cuda.Event(block=False, disable_timing=True))
+        return result
+
+    return dict(stepped=events(devices), unpacked=events(devices), packed=events(devices),
+                arrived=events(ch.src_dev for ch in channels),
+                round_done=[events(devices) for _ in phases[1:]])
+
+
+def _corner_table(y, incoming):
+    """Patch a packed y message from the x receives, without touching state.
+
+    An x packet has one narrow run per (level, row). A y packet has a
+    contiguous strip of full rows per level. For each row in that strip
+    copy the intersection at all levels with the respective level pitches.
+    Use the actual band offsets so staggered closing faces travel too.
+    """
+    sources, rows = {}, []
+    for i, x in enumerate(incoming):
+        sources[i] = x.recv
+        xb = {b.name: b for b in x.bands}
+        for b in y.bands:
+            a = xb[b.name]
+            pitch = a.dst_pitch
+            first = b.src_off // pitch
+            for j in range(b.width // pitch):
+                rows.append((i, a.buf_off + (first + j) * a.width,
+                             b.src_pitch // pitch * a.width,
+                             b.buf_off + j * pitch + a.dst_off, b.width,
+                             a.width, b.rows))
+    return _BandTable(y.src_dev, *zip(*rows), live_is_source=True), sources
+
+
+class _EarlyExchange:
+    """EARLY sends final u, v, w and php after surface w is installed.
+
+    EOS, helicity, microphysics and diagnostics may still read these arrays.
+    Even if the nearest two wind cells agree, the outer halo used for
+    column heights and vertical velocity need not. Only read live arrays
+    here. Complete both transfers (including host receive legs) into private
+    buffers. The y pack waits for x receives and patches its corners there.
+    rank_ready installs x then y on the same receive stream after the last
+    reader, including the observer and history hook. finish fences all of
+    these copies before the next step or reuse of either packet.
+    """
+
+    def __init__(self, dom, names):
+        self.names = names
+        early, rest = _split_channels(dom.channels, names, set(dom.exchange_names) - names)
+        self.phases = _channel_phases(early)
+        self.remaining = _channel_phases(rest)
+        self.events = _exchange_events(dom.devices, early, self.phases)
+        self.arrays = [None] * len(dom.devices)
+        self.corners = {}
+        if len(self.phases) == 2:
+            for k, y in self.phases[1]:
+                incoming = [x for _, x in self.phases[0] if x.seam.dst_gpu == y.seam.src_gpu]
+                if incoming:
+                    self.corners[k] = _corner_table(y, incoming)
+        self.transfers = sum(ch.n_transfers_packed for ch in early + rest)
+
+    def record(self, dom, rank, state):
+        # The full inventory walk belongs after the step. Resolve only
+        # the live prognostics here, independent of any previous refresh.
+        live = {}
+        for name in self.names:
+            a = getattr(state, name.removeprefix("state/"))
+            ref = dom.arrays[rank][name]
+            if a is not ref and (a.shape != ref.shape or a.dtype != ref.dtype
+                                 or not a.flags.c_contiguous):
+                raise MultiGPUError(f"rank {rank} early carrier {name} changed layout")
+            live[name] = a
+        self.arrays[rank] = live
+        self.events["stepped"][rank].record(dom.compute_streams[rank])
+
+    def issue(self, dom, timing):
+        import cupy as cp
+
+        sends = _ExchangeSchedule(dom, sending=self)
+        sends.timing = timing
+        sends.ready.update(range(sends.n))
+        sends._advance()
+        if len(sends.received) != sum(map(len, self.phases)):
+            raise MultiGPUError("incomplete early transfers")
+        for g, dev in enumerate(dom.devices):
+            with cp.cuda.Device(dev):
+                self.events["packed"][g].record(dom.copy_streams[g])
+
+    def unpack(self, dom, g, gate, timing):
+        stream = dom.unpack_streams[g]
+        stream.wait_event(gate)
+        # The local y pack reads full rows before patching their ends.
+        # Finish those reads before overwriting even the x halo.
+        stream.wait_event(self.events["packed"][g])
+        for phase in self.phases:
+            for _, ch in phase:
+                if ch.seam.dst_gpu == g:
+                    _unpack(dom, ch, g, stream, timing)
+
+
+def _unpack(dom, ch, g, stream, timing):
+    if timing is not None:
+        start = timing.mark(stream)
+    if dom.batched_seam_copies:
+        ch.unpack_batched(dom.arrays[g], stream)
+    else:
+        ch.unpack(dom.arrays[g], stream.ptr)
+    if timing is not None:
+        timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
+                             ch.dst_dev, "unpack", start, timing.mark(stream)))
+
+
 class _ExchangeSchedule:
     """One halo exchange, issued as each sub-domain's step finishes issuing.
 
@@ -1404,11 +1561,16 @@ class _ExchangeSchedule:
     been fully issued (its thread returned).
     """
 
-    def __init__(self, dom):
+    def __init__(self, dom, *, early=None, sending=None):
         self.dom = dom
-        self.ev = dom._ensure_events()
+        # sending issues only the early transfers. early is the matching
+        # post-step schedule's obligation to install those receives.
+        self.sending = sending
+        self.early = early
+        self.ev = dom._ensure_events() if sending is None else sending.events
         self.n = len(dom.devices)
-        self.phases = dom.channel_phases
+        self.phases = (sending.phases if sending is not None else
+                       early.remaining if early is not None else dom.channel_phases)
         self.last = len(self.phases) - 1
         self.ready = set()
         self.sent = set()
@@ -1446,6 +1608,8 @@ class _ExchangeSchedule:
             dom.refresh_rank(g)
         with cp.cuda.Device(dom.devices[g]):
             self.ev["stepped"][g].record(dom.compute_streams[g])
+            if self.early is not None:
+                self.early.unpack(dom, g, self.ev["stepped"][g], self.timing)
         self.ready.add(g)
         self._advance()
 
@@ -1466,12 +1630,16 @@ class _ExchangeSchedule:
                             continue
                         with cp.cuda.Device(ch.src_dev):
                             dom.copy_streams[s].wait_event(gate)
+                            arrays = dom.arrays if self.sending is None else self.sending.arrays
                             if timing is not None:
                                 pack_started = timing.mark(dom.copy_streams[s])
                             if dom.batched_seam_copies:
-                                ch.pack_batched(dom.arrays[s], dom.copy_streams[s])
+                                ch.pack_batched(arrays[s], dom.copy_streams[s])
                             else:
-                                ch.pack(dom.arrays[s], dom.copy_streams[s].ptr)
+                                ch.pack(arrays[s], dom.copy_streams[s].ptr)
+                            if self.sending is not None and k in self.sending.corners:
+                                table, sources = self.sending.corners[k]
+                                table.launch(sources, ch.send_ptr, dom.copy_streams[s])
                             if timing is not None:
                                 copy_started = timing.mark(dom.copy_streams[s])
                                 timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
@@ -1495,19 +1663,12 @@ class _ExchangeSchedule:
                             if trace_receive:
                                 copy_started = timing.mark(dom.unpack_streams[d])
                             ch.transfer_finish(dom.unpack_streams[d].ptr)
-                            if timing is not None:
-                                unpack_started = timing.mark(dom.unpack_streams[d])
-                                if trace_receive:
-                                    timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
-                                        ch.dst_dev, "receive", copy_started, unpack_started))
-                            if dom.batched_seam_copies:
-                                ch.unpack_batched(dom.arrays[d], dom.unpack_streams[d])
-                            else:
-                                ch.unpack(dom.arrays[d], dom.unpack_streams[d].ptr)
-                            if timing is not None:
+                            if trace_receive:
                                 timing.seams.append((ch.src_dev, ch.dst_dev, ch.transport,
-                                    ch.dst_dev, "unpack", unpack_started,
+                                    ch.dst_dev, "receive", copy_started,
                                     timing.mark(dom.unpack_streams[d])))
+                            if self.sending is None:
+                                _unpack(dom, ch, d, dom.unpack_streams[d], timing)
                         self.received.add(k)
                         progress = True
                 if p < self.last:
@@ -2262,38 +2423,8 @@ class MultiGPUDomain:
         return "\n".join(out)
 
     def _ensure_events(self):
-        import cupy as cp
-
-        if self._events is not None:
-            return self._events
-        arrived = []
-        stepped = []
-        unpacked = []
-        packed = []
-        for g, dev in enumerate(self.devices):
-            with cp.cuda.Device(dev):
-                stepped.append(cp.cuda.Event(block=False, disable_timing=True))
-                unpacked.append(cp.cuda.Event(block=False,
-                                              disable_timing=True))
-                packed.append(cp.cuda.Event(block=False, disable_timing=True))
-        for ch in self.channels:
-            # An event is created on the device that RECORDS it; the waiter may
-            # live on the other device (cudaStreamWaitEvent is cross-device).
-            with cp.cuda.Device(ch.src_dev):
-                arrived.append(cp.cuda.Event(block=False, disable_timing=True))
-        # One per-device event per round BOUNDARY: round p+1's pack reads what
-        # round p's unpack wrote, on the same device but a different stream.
-        round_done = []
-        for _p in range(max(len(self.channel_phases) - 1, 0)):
-            evs = []
-            for dev in self.devices:
-                with cp.cuda.Device(dev):
-                    evs.append(cp.cuda.Event(block=False,
-                                             disable_timing=True))
-            round_done.append(evs)
-        self._events = dict(stepped=stepped, unpacked=unpacked,
-                            packed=packed, arrived=arrived,
-                            round_done=round_done)
+        if self._events is None:
+            self._events = _exchange_events(self.devices, self.channels, self.channel_phases)
         return self._events
 
     def step_events(self) -> None:

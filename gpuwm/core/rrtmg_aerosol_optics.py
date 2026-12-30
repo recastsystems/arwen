@@ -568,15 +568,11 @@ def sw_engine_layout(tau, ssa, asy, nlayers):
 # Device entry.
 # ---------------------------------------------------------------------------
 
-_MODULE = None
-
 
 def _module():
-    global _MODULE
-    if _MODULE is None:
-        from gpuwm.core.kernels import load_module
-        _MODULE = load_module("rrtmg_aer3")
-    return _MODULE
+    # load_module keeps the module, one for each card.
+    from gpuwm.core.kernels import load_module
+    return load_module("rrtmg_aer3")
 
 
 def _smoke_array_device(name, value, shape, *, positive=False, upper=None):

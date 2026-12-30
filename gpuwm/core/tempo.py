@@ -38,6 +38,7 @@ from gpuwm.core.microphysics import (
     save_pre_mp_theta,
 )
 from gpuwm.core.state import DTYPE
+from gpuwm.wrf_exact import ENABLED as _WRF_EXACT
 
 #: State fields a TEMPO call needs (the scheme's prognostic set).
 REQUIRED_STATE_FIELDS = ("qc", "qr", "qi", "qs", "qg", "nc", "nr", "ni", "ng",
@@ -107,6 +108,42 @@ def keep_checkpoint_boundary(experiment, restart):
     return replace(experiment, domains=tuple(domains))
 
 
+def held_as_checkpoint(exp, restart):
+    """``exp`` with the start's sea temperature and ice held, when the run that wrote ``restart`` held them.
+
+    THE BREAKAGE THIS PREVENTS: up to version 3.1.3 a run in tiles or over several cards held them and wrote its
+    checkpoints with ``sst_update = 0``.  Resumed, its own unchanged configuration was refused as another run.
+    It goes on as it ran, and says so.
+    """
+    from gpuwm.surface_series import wanted
+    if restart is None or not any(wanted(domain.run) for domain in exp.domains):
+        return exp
+    from dataclasses import replace
+    from pathlib import Path
+    from gpuwm.io.restart import read_restart_header
+    try:
+        header = read_restart_header(Path(restart))
+    except (OSError, ValueError, KeyError):
+        # The restart guard reads the same file and names what is wrong.
+        return exp
+    tree = ((header.get("experiment_fingerprint_components") or {}).get("experiment_identity") or {}).get("domains") or ()
+    followed = {int(row["grid_id"]): bool(row["run"].get("sst_update", 0)) for row in tree}
+    whole = bool((header.get("config") or {}).get("sst_update", 0))
+    held = {int(domain.grid_id) for domain in exp.domains
+            if wanted(domain.run) and not (whole and followed.get(int(domain.grid_id), True))}
+    if not held:
+        return exp
+    from gpuwm.explain import warn
+    where = "" if not whole else " on " + ", ".join(f"d{grid:02d}" for grid in sorted(held))
+    warn(f"SEA TEMPERATURE AND ICE KEPT AS IN THE CHECKPOINT{where}: the run that wrote {restart} held them as at the start "
+         "(up to version 3.1.3 a run in tiles or over several cards did, and a nest born during the run; or it had "
+         "sst_update = 0), and the resumed run holds them too; start a new forecast to follow the forcing's "
+         "(sst_update = 1).")
+    return replace(exp, domains=tuple(
+        replace(domain, run=replace(domain.run, sst_update=0)) if int(domain.grid_id) in held else domain
+        for domain in exp.domains))
+
+
 def adopt_checkpoint_generation(experiment, restart):
     """The experiment a resume runs: TEMPO keeps its checkpoint's generation.
 
@@ -123,9 +160,13 @@ def adopt_checkpoint_generation(experiment, restart):
     so the prepared inputs stay bound.
 
     The boundary the checkpoint ran on is kept as well, for every scheme it
-    concerns (:func:`keep_checkpoint_boundary`).
+    concerns (:func:`keep_checkpoint_boundary`), and so are the start's sea
+    temperature and ice (:func:`held_as_checkpoint`) and a moving or newborn
+    nest without the lake model (:func:`gpuwm.ingest.moved_lakes.lakes_as_checkpoint`).
     """
-    experiment = keep_checkpoint_boundary(experiment, restart)
+    from gpuwm.ingest.moved_lakes import lakes_as_checkpoint
+    experiment = lakes_as_checkpoint(
+        held_as_checkpoint(keep_checkpoint_boundary(experiment, restart), restart), restart)
     if restart is None or not any(
             int(getattr(dc.run, "mp_physics", 0) or 0) == 900
             for dc in experiment.domains):
@@ -497,6 +538,30 @@ def apply(state, cfg, dt: float, *, refl_10cm_due: bool = False) -> Microphysics
         rainnc=rainnc, rainncv=rainncv, sr=sr,
         snownc=snownc, snowncv=snowncv,
         graupelnc=graupelnc, graupelncv=graupelncv)
+
+
+def _first_call_of_its_domain(call):
+    """v3.0.3 seeds the first column of a domain in the domain's first call.
+
+    TEMPO main keeps that flag in its module (SAVE): the first domain a process calls has it, and no other.  Strict numerics
+    keeps that.  THE BREAKAGE elsewhere: whether a nest's first column was seeded hung on another domain of the process
+    having been called before it.  v3.2.5 asks the domain's own count by itself, as here, so a restart continues it."""
+    @functools.wraps(call)
+    def counted(state, cfg, *args, **kwargs):
+        updates = getattr(getattr(state, "physics", None), "microphysics_updates", None)
+        if (_WRF_EXACT or updates is None or tempo_version(cfg) != "v3.0.3"
+                or hasattr(state, "tempo_first_call")):
+            return call(state, cfg, *args, **kwargs)
+        state.tempo_first_call = int(updates) == 0
+        try:
+            return call(state, cfg, *args, **kwargs)
+        finally:
+            del state.tempo_first_call
+    return counted
+
+
+#: Wrapped here and not above it: the text of ``apply`` is what the GFS v17 derivative is pinned to.
+apply = _first_call_of_its_domain(apply)
 
 
 #: ``0`` gives the cloud over sea the land droplet number, as NOAA's TEMPO driver does.

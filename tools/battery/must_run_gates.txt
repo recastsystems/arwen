@@ -293,3 +293,10 @@ tests/test_tempo_fusion_heat.py  needs a C++ compiler on PATH: it compiles TEMPO
 tests/test_tempo_graupel_volume.py  needs a C++ compiler on PATH: it compiles TEMPO's own graupel volume text for the CPU; every Linux leg with g++ runs it.
 tests/test_tempo_melting_balance.py  needs a C++ compiler on PATH: it compiles TEMPO's own melting text for the CPU; every Linux leg with g++ runs it.
 tests/test_child_buffer_gpu.py  Needs Linux, CUDA and CuPy for host registration. GPU shard 1 runs both the accepted pin and the refused pin on every Linux CUDA cut. HIP does not provide this CUDA path.
+tests/test_history_deflate_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_table_upload_is_waited_for_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_trajectories_windows.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.
+tests/test_kept_digests.py  needs a POSIX file system: Windows does not tell the change time of a file, and nothing is kept there; every Linux leg runs it.
+tests/test_frame_box.py  needs the project's map library with the frame reader; every battery leg builds it first.
+tests/test_strip_finished_beside.py  needs the project's strip library; every battery leg builds it first.
+tests/test_microphysics_validation_subnormal_gpu.py  needs a CUDA device and CuPy; it is skipped without them, and the GPU shard leg (tools/battery/gpu_shard_files.txt) runs it.

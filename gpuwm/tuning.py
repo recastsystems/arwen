@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+from gpuwm.config_authority import read_config_text
 
 SCHEMA = "gpuwm.tuning-round/v1"
 PRODUCTS = {"city", "research"}
@@ -110,7 +111,7 @@ def plan(spec_path, binary, output):
         raise ValueError("round directory already has artifacts; create a new round to preserve its receipt")
     output.mkdir(parents=True, exist_ok=True)
     base_path = (spec_path.parent / spec["base_config"]).resolve()
-    base = base_path.read_text(encoding="utf-8-sig").replace("\r\n", "\n")
+    base = read_config_text(base_path)
     if "[ensemble]" in base or "[physics_params]" in base:
         raise ValueError("base must be an ordinary product experiment without a second ensemble or parameter set")
     rows = spec["parameter_space"]

@@ -105,20 +105,55 @@ CORRECTIONS = {
           "    SNOWNCV = (ICENCV + SNOWNCV);\n", 2),)),
 }
 
+def _keeps_number(category: str, name: str) -> tuple:
+    dry = (f"                    }} else {{\n                        ORA0{_AT} = 40.0f;\n"
+           f"                        ORAR{_AT} = NTU_EXPF((-(2.0f * ntu_sq(((ORA0{_AT} * NTU_PI) / 1.8E2f)))));\n"
+           f"                        LLM{category}{_AT} = ")
+    melting = f"                    if (({category}MLF{_AT} >= NTU_MLIMIT)) {{\n"
+    return ((melting, melting + f"                        const float {name} = N{category}3D{_AT};\n", 2),
+            (dry, f"                        N{category}3D{_AT} = {name};\n" + dry, 2))
+
+
+_HAIL = f"                        ZZHH{_AT} = ntu_fmax(NTU_ZXMIN, ((RADH{_AT} * "
+
+#: The same for the reflectivity WRF 4.8.1 added to NTU (``ntu_version = "wrf_481"``).
+ECHO_CORRECTIONS = {
+    "NTU_ECHO_LEAVES_THE_FORECAST_ALONE": (
+        "writing a reflectivity changes nothing in the forecast.  WRF puts the number of melting snow and graupel particles that "
+        "the reflectivity works with back into the forecast where it has to bound their size, so a run with more output times can "
+        "be another forecast",
+        _keeps_number("S", "SNOW_NUMBER") + _keeps_number("G", "GRAUPEL_NUMBER")),
+    "NTU_MELTING_HAIL_HAS_AN_ECHO": (
+        "melting hail is seen by the radar.  WRF multiplies its echo by a sixth moment that is set to zero and never computed, so "
+        "hail with meltwater on it vanishes from the reflectivity",
+        ((_HAIL, f"                        RADH{_AT} = (NH3D{_AT} * NTU_EXPF(((NTU_LGAMMAF((AFAH{_AT} + 7.0f)) - "
+                 f"NTU_LGAMMAF((AFAH{_AT} + 1.0f))) - (6.0f * NTU_LOGF(LAMH{_AT})))));\n" + _HAIL, 2),)),
+    "NTU_ECHO_PER_CUBIC_METRE": (
+        "reflectivity is a sum over the particles in a cubic metre of air.  WRF sums the particles of a kilogram: right where air "
+        "weighs 1 kg/m3, 5 dB too much where it weighs 0.3",
+        ((f"NTU_LOG10F((1.0E18f * ((((ZZHR{_AT}", f"NTU_LOG10F(((1.0E18f * RHO{_AT}) * ((((ZZHR{_AT}", 2),)),
+}
+
 WITHOUT_ENV = "GPUWM_NTU_WITHOUT"
 
 
 def left_out() -> frozenset[str]:
     names = frozenset(n.strip() for n in os.environ.get(WITHOUT_ENV, "").split(",") if n.strip())
-    if names - CORRECTIONS.keys():
-        raise ValueError(f"{WITHOUT_ENV} names {sorted(names - CORRECTIONS.keys())}; NTU's corrections are {', '.join(CORRECTIONS)}")
+    known = CORRECTIONS | ECHO_CORRECTIONS
+    if names - known.keys():
+        raise ValueError(f"{WITHOUT_ENV} names {sorted(names - known.keys())}; NTU's corrections are {', '.join(known)}")
     return names
 
 
-def corrected(source: str, without: frozenset[str] | None = None) -> str:
+def corrections(version: str) -> dict:
+    """What a default run of ``ntu_version`` corrects."""
+    return CORRECTIONS | ECHO_CORRECTIONS if version == "wrf_481" else CORRECTIONS
+
+
+def corrected(source: str, without: frozenset[str] | None = None, version: str = "wrf_480") -> str:
     """The composed CUDA source with every correction not named in ``without`` (default: the environment's)."""
     without = left_out() if without is None else without
-    for name, (_, edits) in CORRECTIONS.items():
+    for name, (_, edits) in corrections(version).items():
         if name in without:
             continue
         for old, new, *often in edits:
@@ -133,4 +168,4 @@ def corrected(source: str, without: frozenset[str] | None = None) -> str:
     return source
 
 
-__all__ = ["CORRECTIONS", "WITHOUT_ENV", "corrected", "left_out"]
+__all__ = ["CORRECTIONS", "ECHO_CORRECTIONS", "WITHOUT_ENV", "corrected", "corrections", "left_out"]

@@ -45,13 +45,10 @@ def test_hrrr_recipe_expands_to_one_km_dormant_slots_that_load():
     for slot in slots:
         assert slot["follow"]["field"] == "uh"
         assert slot["retire"]["merge_overlap"] == 0.5
-        # The lake model it runs without; the suite's terrain drag it keeps.
-        assert slot["sf_lake_physics"] == 0 and "gwd_opt" not in slot
-    # The follower's echo fallback needs the parent's history at its cadence.
-    history = float(doc["domain"][0]["history_interval_s"])
-    assert 900.0 % history == 0.0
-    changed = receipt["parent_history_interval"]
-    assert changed is None or changed["to_s"] == 900.0
+        # The suite's lake model and terrain drag it keeps.
+        assert "sf_lake_physics" not in slot and "gwd_opt" not in slot
+    # How often the nests look leaves the parent's history as asked.
+    assert doc["domain"][0]["history_interval_s"] == raw["domain"][0]["history_interval_s"]
 
     from gpuwm.domain_wizard import _render_table, experiment_from_text
     from gpuwm.experiment import dormant_domain_ids
@@ -105,6 +102,29 @@ def _nine_three(*, nests=1):
     return raw
 
 
+@pytest.mark.parametrize("detector", ["uh", "reflectivity"])
+def test_both_detectors_load(detector):
+    """``detector = "reflectivity"`` was refused by the loader: the expansion gave it the echo fallback of rotation."""
+    from gpuwm.domain_wizard import _render_table, experiment_from_text
+    doc, _ = storm_nests.expand(_recipe(f'[storm_nests]\nslots = 1\ndetector = "{detector}"\n'))
+    tracker = experiment_from_text(storm_nests._emit(doc, _render_table), source="detector.toml").domains[1].follow.tracker
+    assert tracker.field == detector and (tracker.fallback_threshold is None) == (detector == "reflectivity")
+
+
+def test_the_parents_history_interval_stands_as_asked():
+    """Breakage: the root of a table with followers wrote a file at every look, and its own interval was gone."""
+    raw = _recipe("[storm_nests]\nslots = 1\nfollow_cadence_s = 300.0\n")
+    raw["domain"][0]["history_interval_s"] = 3600.0
+    doc, receipt = storm_nests.expand(raw)
+    assert doc["domain"][0]["history_interval_s"] == 3600.0
+    assert not [line for line in receipt["notes"] if "history" in line]
+
+
+def test_a_follow_cadence_between_two_root_steps_stays_as_asked():
+    raw = _recipe("[storm_nests]\nslots = 1\nfollow_cadence_s = 301.0\n")
+    assert storm_nests.expand(raw)[0]["domain"][1]["follow"]["cadence_seconds"] == 301.0
+
+
 def test_storm_nests_hang_off_a_fixed_nest():
     """12-3 km with 1 km storm chasers was refused outright (item 156)."""
     raw = _nine_three()
@@ -122,8 +142,8 @@ def test_storm_nests_hang_off_a_fixed_nest():
     # The point's slot is centred where it was asked, on the 3 km grid.
     assert abs(point["i_parent_start"] + 20 - 300) <= 1
     assert abs(point["j_parent_start"] + 20 - 240) <= 1
-    # The 3 km grid is the one the nests look at, so it writes history at their cadence.
-    assert 900.0 % float(doc["domain"][1]["history_interval_s"]) == 0.0
+    # The host of the nests keeps the history it was asked for.
+    assert doc["domain"][1]["history_interval_s"] == raw["domain"][1]["history_interval_s"]
 
     from gpuwm.domain_wizard import _render_table, experiment_from_text
     from gpuwm.experiment import dormant_domain_ids
@@ -155,6 +175,42 @@ def test_point_lands_on_its_parent_cell():
     assert abs(centre_i - int(root["nx"]) / 2) <= 2
     assert abs(centre_j - int(root["ny"]) / 2) <= 2
     assert slot["spawn"] == {"trigger": "time", "at_s": 1200.0}
+
+
+@pytest.mark.parametrize("lat, lon, side", [
+    (38.5, -150.0, "west"), (5.0, -97.5, "south"), (60.0, -97.5, "north"),
+    (51.5, 0.0, "east"), (-33.9, 151.2, "edge")])
+def test_a_point_outside_the_domain_stops_by_name(lat, lon, side):
+    """A nest asked for outside the domain was born at the domain's edge
+    instead, without a word."""
+    raw = _recipe(f'[storm_nests]\nslots = 0\npoints = [{{lat = {lat}, lon = {lon}}}]\n')
+    with pytest.raises(storm_nests.StormNestsRefusal, match="outside grid 1") as stop:
+        storm_nests.expand(raw)
+    assert f"{lat:g},{lon:g}" in str(stop.value) and side in str(stop.value)
+
+
+def test_a_point_near_the_edge_says_how_far_its_nest_is_moved(capsys):
+    """The 240 km nest was moved into the domain and nothing said so."""
+    shape = storm_nests.slot_shape(_recipe(), storm_nests.resolve_options({}))
+    grid = storm_nests._host_grid(_recipe(), storm_nests._chain(_recipe()))
+    # Ten cells from the west edge, half way up: a nest of 80 cells keeps
+    # its clearance and starts there.
+    lat, lon = (float(v) for v in grid.ij_to_latlon(10.0, shape["root_ny"] / 2.0))
+    doc, receipt = storm_nests.expand({**_recipe(), "storm_nests": {
+        "slots": 0, "points": [{"lat": lat, "lon": lon}]}})
+    assert doc["domain"][1]["i_parent_start"] == shape["clear"]
+    asked = int(round(10.0 - shape["parent_cells"] / 2.0))
+    km = (shape["clear"] - asked) * shape["root_dx_km"]
+    (row,) = receipt["point_shifts"]
+    assert row["grid_id"] == 2 and row["shift_km"] == row["east_km"] == pytest.approx(km)
+    assert row["north_km"] == 0.0
+    said = capsys.readouterr().err
+    assert f"is born {km:g} km east of that point" in said
+    # The placement that needs no shift says nothing, in the receipt too.
+    _doc, receipt = storm_nests.expand(
+        _recipe('[storm_nests]\nslots = 1\npoints = [{lat = 38.5, lon = -97.5}]\n'))
+    assert receipt["point_shifts"] == []
+    assert "of that point" not in capsys.readouterr().err
 
 
 def test_unknown_keys_and_bad_values_refuse_by_name():
@@ -401,14 +457,16 @@ def test_a_rearmed_slot_keeps_its_earlier_lifes_move_receipts(tmp_path):
     import json
     from types import SimpleNamespace
 
-    from gpuwm.core.relocation_runner import RelocationRunner, RelocationRunnerCollection
+    from gpuwm.core.relocation_runner import (
+        RelocationRunner, RelocationRunnerCollection, _GrowingReceipts)
 
     path = tmp_path / "relocation_receipts.d03.json"
 
     def runner(rows):
         return SimpleNamespace(
             config=SimpleNamespace(grid_id=3, receipt=lambda: {"grid_id": 3}),
-            receipts=list(rows), receipts_path=path, provider=None)
+            receipts=list(rows), receipts_path=path, provider=None,
+            _receipts_file=_GrowingReceipts())
 
     first = runner([{"event": "relocated", "elapsed_seconds": 2700.0}])
     collection = RelocationRunnerCollection()
@@ -421,3 +479,311 @@ def test_a_rearmed_slot_keeps_its_earlier_lifes_move_receipts(tmp_path):
                              {"event": "relocated", "elapsed_seconds": 9900.0})
     rows = json.loads(path.read_text(encoding="utf-8"))["receipts"]
     assert [row["elapsed_seconds"] for row in rows] == [2700.0, 9900.0]
+
+
+def _tree_12_3(extra: str = "", *, nest: str = "") -> dict:
+    """The packaged 3 km recipe with a fixed nest of a third its spacing (1 km)."""
+    raw = _recipe(extra)
+    root = raw["domain"][0]
+    raw["domain"].append({"grid_id": 2, "parent_id": 1, "parent_grid_ratio": 3, "nx": 240, "ny": 240,
+                          "i_parent_start": 60, "j_parent_start": 60, "e_we": 241, "e_sn": 241,
+                          "history_interval_s": root.get("history_interval_s", 3600.0)})
+    for key in ("e_we", "e_sn") if "nx" in root else ("nx", "ny"):
+        raw["domain"][1].pop(key)
+    return raw
+
+
+def test_storm_nests_leave_a_fixed_nest_its_fine_terrain():
+    """THE BREAKAGE: storm nests switched the default fine terrain off for the whole tree, and only a file said so."""
+    from gpuwm.static.highres_production import default_row_of, overlay_active, resolve_static_highres
+    from types import SimpleNamespace
+
+    raw = _tree_12_3("[storm_nests]\nslots = 2\ndx_km = 0.25\nsize_km = 40.0\n")
+    doc, receipt = storm_nests.expand(raw)
+    config = resolve_static_highres(doc, source="tree", base_dir=".")
+    assert default_row_of(config) is not None and config.min_dx_m == 1000.0
+    reached = [overlay_active(config, SimpleNamespace(dx=dx)) for dx in (3000.0, 1000.0, 250.0)]
+    assert reached == [False, True, False]
+    note = next(line for line in receipt["notes"] if "terrain" in line)
+    assert "own domains of 1000 m to 1000 m keep their fine terrain" in note and "enabled = true" in note
+    assert receipt["nest_terrain"] == note
+
+
+def test_a_fixed_nest_as_fine_as_the_storm_nests_keeps_its_terrain_too():
+    """THE BREAKAGE: the two were told apart by their spacing, so a fixed 1 km nest beside 1 km storm nests stood on
+    other ground than without them."""
+    from types import SimpleNamespace
+
+    from gpuwm.static.highres_production import default_row_of, overlay_active, resolve_static_highres
+
+    for size, reached in (("dx_km = 1.0\n", [(1, 3000.0, False), (2, 1000.0, True), (3, 1000.0, False), (4, 1000.0, False)]),
+                          ("dx_km = 0.25\n", [(1, 3000.0, False), (2, 1000.0, True), (3, 250.0, False), (4, 250.0, False)])):
+        doc, receipt = storm_nests.expand(_tree_12_3("[storm_nests]\nslots = 2\nparent = 1\nsize_km = 48.0\n" + size))
+        assert receipt["slot_grid_ids"] == [3, 4]
+        config = resolve_static_highres(doc, source="tree", base_dir=".")
+        assert default_row_of(config) is not None
+        for gid, dx, wanted in reached:
+            assert overlay_active(config, SimpleNamespace(dx=dx), gid) is wanted, (size, gid)
+        assert "own domains of 1000 m to 1000 m keep their fine terrain" in receipt["nest_terrain"]
+
+
+def test_the_way_to_fine_ground_for_storm_nests_works_as_printed():
+    """THE BREAKAGE: the line named `enabled = true` alone, and that table was refused for its missing cache_root."""
+    import re
+    from types import SimpleNamespace
+
+    from gpuwm.static.highres_production import overlay_active, resolve_static_highres
+
+    raw = _tree_12_3("[storm_nests]\nslots = 2\nparent = 1\ndx_km = 1.0\nsize_km = 48.0\n")
+    line = storm_nests.expand(raw)[1]["nest_terrain"]
+    enabled, cache = re.search(r"enabled = (\w+) and cache_root = '([^']+)'", line).groups()
+    raw["static"] = {"highres": {"enabled": enabled == "true", "cache_root": cache.replace("\\\\", "\\")}}
+    doc, receipt = storm_nests.expand(raw)
+    assert receipt["nest_terrain"] is None and doc["static"] == raw["static"]
+    config = resolve_static_highres(doc, source="tree", base_dir=".")
+    assert all(overlay_active(config, SimpleNamespace(dx=dx), gid) for gid, dx in ((2, 1000.0), (3, 1000.0), (4, 1000.0)))
+
+
+def test_ground_beyond_the_fine_data_is_said_on_the_terminal_of_go():
+    """THE BREAKAGE: the line did not open as an advisory, so `gpuwm go` kept it in the stage's log."""
+    from gpuwm.command_output import AdvisoryLines
+    from gpuwm.static.highres import coverage_warning
+
+    line = coverage_warning(3, {"HGT_M": {"cells_outside_coverage": 5, "cell_count": 10, "source": "x"}})
+    assert "d03" in line and "5 of 10 cells" in line
+    assert AdvisoryLines().shown("    " + line) == line
+
+
+def test_storm_nests_that_watch_the_echo_load():
+    """THE BREAKAGE: every such table was written with the echo a rotation tracker falls back on, and refused for it."""
+    from gpuwm.domain_wizard import _render_table, experiment_from_text
+
+    table = '[storm_nests]\nslots = 1\ndetector = "reflectivity"\nspawn_threshold = 45.0\nfollow_threshold = 40.0\nretire_threshold = 30.0\n'
+    for more, said in (("", 0), ("fallback_threshold = 20.0\n", 1)):
+        doc, receipt = storm_nests.expand(_recipe(table + more))
+        nest = experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains[1]
+        tracker = nest.follow.tracker
+        assert (nest.spawn.trigger, tracker.field, tracker.threshold) == ("reflectivity", "reflectivity", 40.0)
+        assert tracker.fallback_threshold is None
+        assert sum(line.startswith("fallback_threshold is not used") for line in receipt["notes"]) == said
+
+
+@pytest.mark.parametrize("size_km, moves", [(30.0, (1, 1)), (48.0, (2, 2)), (240.0, (2, 8))])
+def test_a_small_storm_nest_loads_and_moves_a_cell_at_a_time(size_km, moves):
+    """THE BREAKAGE: it was written with a dead band of two cells and a largest move of one, and refused for that."""
+    from gpuwm.domain_wizard import _render_table, experiment_from_text
+
+    doc, _receipt = storm_nests.expand(_recipe(f"[storm_nests]\nslots = 1\nsize_km = {size_km}\n"))
+    tracker = experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains[1].follow.tracker
+    assert (tracker.min_shift_cells, tracker.max_shift_cells) == moves
+
+
+def test_the_domains_the_fine_terrain_leaves_out_are_checked():
+    from types import SimpleNamespace
+
+    from gpuwm.static.highres_production import (overlay_active, parse_sealed_static_highres, parse_static_table,
+                                                 static_highres_identity)
+
+    def parsed(**more):
+        return parse_static_table({"highres": {"enabled": True, "cache_root": "tiles", **more}}, source="x", base_dir=".")
+
+    config = parsed(except_domains=[4, 3])
+    assert [overlay_active(config, SimpleNamespace(dx=500.0), gid) for gid in (1, 3, 4, None)] == [True, False, False, True]
+    assert "except_domains" not in parsed().echo()
+    sealed = parse_sealed_static_highres(static_highres_identity(config), source="x", base_dir=".")
+    assert sealed.except_domains == (3, 4)
+    for wrong in (3, [0], [True], ["3"], [3, 3]):
+        with pytest.raises(ValueError, match="except_domains"):
+            parsed(except_domains=wrong)
+
+
+def test_storm_nests_say_which_terrain_they_take():
+    raw = _recipe("[storm_nests]\nslots = 2\n")
+    raw["shared"]["nwp_diagnostics"] = 1
+    raw["domain"][0]["history_interval_s"] = 3600.0
+    doc, receipt = storm_nests.expand(raw)
+    assert doc["static"]["highres"]["enabled"] is False
+    terrain, = receipt["notes"]
+    assert terrain.startswith("storm nests (1000 m) take the WPS 30-arc-second terrain")
+    assert doc["domain"][0]["history_interval_s"] == 3600.0
+    # Nothing to say where nothing was changed.
+    raw["domain"][0]["history_interval_s"] = 300.0
+    raw["static"] = {"highres": {"enabled": True, "cache_root": "tiles"}}
+    assert storm_nests.expand(raw)[1]["notes"] == []
+
+
+def test_the_lower_limit_of_the_fine_terrain_is_checked():
+    from gpuwm.static.highres_production import parse_static_table
+
+    table = {"enabled": True, "cache_root": "tiles", "max_dx_m": 1000.0}
+    assert parse_static_table({"highres": {**table, "min_dx_m": 300}}, source="x", base_dir=".").echo()["min_dx_m"] == 300.0
+    assert "min_dx_m" not in parse_static_table({"highres": table}, source="x", base_dir=".").echo()
+    for wrong in (0, -5.0, True, 1500.0, "1 km"):
+        with pytest.raises(ValueError, match="min_dx_m"):
+            parse_static_table({"highres": {**table, "min_dx_m": wrong}}, source="x", base_dir=".")
+
+
+@pytest.mark.parametrize("asked", [9, 12])
+def test_the_asked_number_of_slots_runs(asked, tmp_path, capsys):
+    """12 asked storm nests became 8 (the limit of slots = "auto"), and the
+    start line and the receipt went on to say 12."""
+    from gpuwm.domain_wizard import _render_table, experiment_from_text
+    from gpuwm.experiment import dormant_domain_ids
+    from gpuwm.go_cli import _at_flag_storm_nests
+
+    ids = tuple(range(2, 2 + asked))
+    doc, receipt = storm_nests.expand(_recipe(), slots_override=asked)
+    assert receipt["automatic_slots"] == asked
+    assert tuple(receipt["slot_grid_ids"]) == ids
+    exp = experiment_from_text(storm_nests._emit(doc, _render_table), source="many-slots.toml")
+    assert dormant_domain_ids(exp) == ids
+
+    config = tmp_path / "hrrr.toml"
+    config.write_text(RECIPE.read_text(encoding="utf-8").replace(
+        "start_time = 2026-10-02T21:00:00", "start_time = 2024-04-27T18:00:00"), encoding="utf-8")
+    args = SimpleNamespace(config=config, storm_nests=str(asked), nest_at=None,
+                           outdir=tmp_path / "out")
+    _at_flag_storm_nests(args)
+    raw = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    assert [d["grid_id"] for d in raw["domain"]] == [1, *ids]
+    assert f"{asked} automatic slot(s) and 0 on-command" in capsys.readouterr().out
+
+
+def test_a_max_slots_in_the_table_holds_the_asked_number_and_says_so():
+    raw = _recipe("[storm_nests]\nslots = 6\nmax_slots = 4\n")
+    doc, receipt = storm_nests.expand(raw)
+    assert receipt["automatic_slots"] == len(doc["domain"]) - 1 == 4
+    assert "6 asked for; max_slots = 4" in storm_nests.slots_held_back(receipt)
+    _doc, receipt = storm_nests.expand(raw, slots_override=3)
+    assert receipt["automatic_slots"] == 3
+    assert storm_nests.slots_held_back(receipt) == ""
+
+
+def test_automatic_slots_say_when_the_limit_and_not_the_card_decides():
+    raw = _recipe('[storm_nests]\nslots = "auto"\n')
+    _doc, receipt = storm_nests.expand(raw, free_bytes=4096 * 2**30)
+    fits = receipt["pricing"]["slots_that_fit"]
+    assert receipt["automatic_slots"] == 8 < fits
+    assert f"room for {fits}; max_slots = 8" in storm_nests.slots_held_back(receipt)
+    # One slot at most: the price of a slot is still asked, so none runs
+    # where none fits.  It was priced as nothing, and one always "fitted".
+    _doc, receipt = storm_nests.expand(
+        _recipe('[storm_nests]\nslots = "auto"\nmax_slots = 1\n'), free_bytes=2**30)
+    assert receipt["pricing"]["slot_bytes"] > 0
+    assert receipt["automatic_slots"] == 0
+
+
+def test_a_run_left_without_storm_nests_still_starts(tmp_path, capsys):
+    """``--storm-nests off`` stopped with a TypeError in the start line."""
+    from gpuwm.go_cli import _at_flag_storm_nests
+
+    config = tmp_path / "hrrr.toml"
+    config.write_text(RECIPE.read_text(encoding="utf-8"), encoding="utf-8")
+    args = SimpleNamespace(config=config, storm_nests="off", nest_at=None, outdir=tmp_path / "out")
+    _at_flag_storm_nests(args)
+    raw = tomllib.loads(Path(args.config).read_text(encoding="utf-8"))
+    assert len(raw["domain"]) == 1
+    assert "0 automatic slot(s) and 0 on-command nest(s); config" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("dx_km,lines", [(1.0, 0), (0.25, 3)])
+def test_a_nest_at_large_eddy_spacing_says_which_boundary_layer_it_runs_with(dx_km, lines):
+    """gpuwm domain writes a large-eddy closure at 250 m and finer; a storm nest keeps the configuration's scheme, and says so."""
+    raw = _recipe(f"[storm_nests]\nslots = 2\ndx_km = {dx_km}\nsize_km = 60.0\n")
+    doc, receipt = storm_nests.expand(raw)
+    said = [note for note in receipt["notes"] if "boundary layer" in note or "large-eddy" in note]
+    assert len(said) == lines, receipt["notes"]
+    slots = doc["domain"][1:]
+    assert not any("km_opt" in slot or "bl_pbl_physics" in slot for slot in slots)     # no default changes
+    if not lines:
+        return
+    assert said[:2] == [f"d{gid:02d} at 250 m runs with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) "
+                        "and km_opt = 4" for gid in (2, 3)]
+    assert "has no option here" in said[2]
+    # The advice, followed as it stands: the keys it lists go under each nest, and the configuration loads with them.
+    from gpuwm.domain_wizard import LES_CLOSURE, _render_table, experiment_from_text
+    keys = tomllib.loads(said[2].split("write ", 1)[1].split(" under the", 1)[0].replace(", ", "\n"))
+    assert set(dict(LES_CLOSURE)) <= set(keys) and keys["bl_pbl_physics"] == 0 and keys["km_opt"] == 3
+    for slot in slots:
+        slot.update(keys)
+    nests = experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains[1:]
+    assert [(nest.run.bl_pbl_physics, nest.run.km_opt, nest.run.gwd_opt) for nest in nests] == [(0, 3, 0)] * 2
+    assert storm_nests._boundary_layer_words(doc, slots, 250.0) == [
+        f"d{gid:02d} at 250 m runs without a boundary layer scheme (bl_pbl_physics = 0) and km_opt = 3" for gid in (2, 3)]
+
+
+@pytest.mark.parametrize("size_km,steps", [(30.0, (1, 1)), (45.0, (2, 2)), (240.0, (2, 8))])
+def test_a_small_storm_nest_follows_one_parent_cell_at_a_time(size_km, steps):
+    raw = _recipe(f"[storm_nests]\nslots = 1\nsize_km = {size_km}\n")
+    doc, _receipt = storm_nests.expand(raw)
+    follow = doc["domain"][1]["follow"]
+    assert (follow["min_shift_cells"], follow["max_shift_cells"]) == steps
+    from gpuwm.domain_wizard import _render_table, experiment_from_text
+    assert len(experiment_from_text(storm_nests._emit(doc, _render_table), source="storm-nests-test.toml").domains) == 2
+
+
+def test_the_grid_the_nests_look_at_computes_its_rotation():
+    """A run from WRF's namelist (nwp_diagnostics = 0) ended at the first look: no 'uh_spawn_window' plane."""
+    raw = _recipe("[storm_nests]\nslots = 1\n")
+    raw["shared"]["nwp_diagnostics"] = 0
+    doc, receipt = storm_nests.expand(raw)
+    assert doc["shared"]["nwp_diagnostics"] == 1 and raw["shared"]["nwp_diagnostics"] == 0
+    assert any(note.startswith("the run takes nwp_diagnostics = 1 (0 asked for)") for note in receipt["notes"])
+    from gpuwm.domain_wizard import experiment_from_text
+    exp = experiment_from_text(storm_nests._emit(doc), source="rotation.toml")
+    assert [domain.run.nwp_diagnostics for domain in exp.domains] == [1, 1]
+    # The echo needs no rotation, a grid that has it is left alone, and so is a run without a nest.
+    for table, given in (('[storm_nests]\nslots = 1\ndetector = "reflectivity"\n', 0), ("[storm_nests]\nslots = 1\n", 1),
+                         ("[storm_nests]\nslots = 0\n", 0)):
+        raw = _recipe(table)
+        raw["shared"]["nwp_diagnostics"] = given
+        doc, receipt = storm_nests.expand(raw)
+        assert doc["shared"]["nwp_diagnostics"] == given
+        assert not any("nwp_diagnostics" in note for note in receipt["notes"])
+
+
+@pytest.mark.parametrize("route", ["PreparedTreeSpawnChildPreparer", "RealSpawnChildPreparer"])
+def test_a_nest_born_whole_takes_its_thermal_reference(monkeypatch, route):
+    """diff_opt = 1: a nest born in the run stopped at its first step, "missing its original thermal reference"."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from gpuwm import native_wrf_contract, runtime
+    from gpuwm.core import physics_continuation, radiation_composition
+    from gpuwm.ingest import moved_lakes, nest_spawn_init
+
+    taken = []
+    monkeypatch.setattr(physics_continuation, "prime_coordinate_reference", lambda state, cfg: taken.append((state, cfg)))
+    monkeypatch.setattr(physics_continuation, "seed_birth_accumulations", lambda *a, **k: {})
+    monkeypatch.setattr(nest_spawn_init, "spawn_land_state_from_parent", lambda *a, **k: {"fields": {}, "receipt": {}})
+    monkeypatch.setattr(native_wrf_contract, "native_landuse_identity", lambda static: {})
+    monkeypatch.setattr(radiation_composition, "attach_modern_workspace", lambda *a: None)
+    monkeypatch.setattr(moved_lakes, "carry_lakes", lambda *a, **k: None)
+    for name, answer in (("_ground_in_force", {}), ("_birth_window", nullcontext()), ("rebuild_child_driver_from_land_state", 0.0)):
+        monkeypatch.setattr(runtime, name, lambda *a, _answer=answer, **k: _answer)
+    monkeypatch.setattr(runtime, "GeogSelection", SimpleNamespace(
+        from_case_data=lambda *a, **k: SimpleNamespace(landuse_global_attrs=dict)), raising=False)
+    preparer = object.__new__(getattr(runtime, route))
+    preparer.exp = preparer.data = preparer._radiation_workspace = None
+    preparer.model = SimpleNamespace(_prepared_by_grid_id={1: SimpleNamespace(static_fields={"HGT_M": 0})})
+    preparer._landuse, preparer._slab_snow = {}, {}
+    monkeypatch.setattr(preparer, "_publish", lambda *a: None, raising=False)
+    state, run = SimpleNamespace(physics=None), SimpleNamespace(diff_opt=1)
+    born = SimpleNamespace(state=state, static_fields={"HGT_M": 0})
+    child, parent = SimpleNamespace(grid_id=2, run=run), SimpleNamespace(cfg=SimpleNamespace(grid_id=1))
+    prepare = getattr(preparer, "_prepare", None) or preparer.prepare
+    prepare(born, child, parent)
+    assert taken == [(state, run)]
+    prepare(born, child, parent, window=(slice(0, 4), slice(0, 4)))
+    assert taken == [(state, run)]
+
+
+def test_the_packaged_hrrr_recipe_with_storm_nests_computes_their_rotation(tmp_path):
+    """``gpuwm go`` with ``--storm-nests`` writes this recipe out; it has nwp_diagnostics = 0 and stopped at the first look."""
+    from gpuwm.config_authority import read_config_tables
+    recipe = Path(storm_nests.__file__).parent / "data" / "recipes" / "hrrr_v4_gsd41.toml"
+    assert read_config_tables(recipe)["shared"]["nwp_diagnostics"] == 0
+    out, receipt = storm_nests.expand_config_file(recipe, tmp_path / "recipe.toml", slots_override=2)
+    written = read_config_tables(out)
+    assert written["shared"]["nwp_diagnostics"] == 1 and len(written["domain"]) == 3
+    assert any(note.startswith("the run takes nwp_diagnostics = 1 (0 asked for)") for note in receipt["notes"])

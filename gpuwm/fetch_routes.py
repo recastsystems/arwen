@@ -53,6 +53,7 @@ import re
 import shlex
 import threading
 import time
+import uuid
 from time import perf_counter
 from types import MappingProxyType
 from typing import Mapping, Sequence
@@ -61,6 +62,7 @@ from gpuwm import fetch_endpoints, fetch_pool, fetch_store, source_adapters
 from gpuwm.fetch_endpoints import Endpoint
 from gpuwm.filesystem_paths import io_path as _io_path
 from gpuwm.filesystem_paths import replace_file_with_retry
+from gpuwm.hrrr_forecast import hrrr_horizon_limit
 # Imported as a NAME, not as the module: `run_plan` takes a parameter
 # called ``progress`` (the route's status-line sink), which would shadow
 # a module of that name inside exactly the function that needs it.
@@ -1594,13 +1596,26 @@ def _publication_redirect_floor(source: str) -> datetime:
     return max(ends, default=datetime(2001, 1, 1))
 
 
+#: Routes whose older runs were shorter than their ladder rows say, with the
+#: longest lead of a cycle's date.
+LADDER_LIMITS = {
+    "hrrr-prs": hrrr_horizon_limit,
+    "hrrr-native": hrrr_horizon_limit,
+    "hrrr-ak": hrrr_horizon_limit,
+}
+
+
 def _lead_steps(route: Route, cycle: datetime) -> tuple[tuple[int, int], ...]:
     era = publication_era(route, cycle)
     if era is not None and era.steps:
         return era.steps
     for cycle_hours, steps in route.ladders:
         if cycle_hours is None or cycle.hour in cycle_hours:
-            return steps
+            limit = LADDER_LIMITS.get(route.source_id)
+            if limit is None:
+                return steps
+            longest = limit(cycle)
+            return tuple((min(through, longest), step) for through, step in steps)
     raise ValueError(f"--source {route.source_id}: no lead ladder for the {cycle:%H}Z cycle")
 
 
@@ -1804,10 +1819,15 @@ def resolve_leads(route: Route, cycle: datetime, hours: int, *,
             extended_last = max(
                 steps[-1][0] for cycle_hours, steps in route.ladders
                 if cycle_hours == extended)
-            reach = (f"  the {', '.join(f'{h:02d}' for h in extended)}Z "
-                     f"cycles reach f{extended_last:03d}.")
+            if route.source_id in LADDER_LIMITS:
+                extended_last = min(extended_last, LADDER_LIMITS[route.source_id](cycle))
+            if extended_last > ladder[-1]:
+                reach = (f"  the {', '.join(f'{h:02d}' for h in extended)}Z "
+                         f"cycles reach f{extended_last:03d}.")
         raise ValueError(
-            f"--source {route.source_id}: the {cycle:%H}Z cycle forecasts "
+            f"--source {route.source_id}: the "
+            + (f"{cycle:%Y-%m-%d} " if route.source_id in LADDER_LIMITS else "")
+            + f"{cycle:%H}Z cycle forecasts "
             f"through f{ladder[-1]:03d}; this window ends at f{last:03d}.\n"
             f"{reach}".rstrip())
     wanted = [lead for lead in ladder
@@ -3987,9 +4007,14 @@ def _write_route_manifest(out: Path, payload: Mapping[str, object]) -> None:
 def _write_json(path: Path, payload: Mapping[str, object]) -> None:
     path = _io_path(path)
     text = json.dumps(payload, indent=2, sort_keys=False) + "\n"
-    temporary = path.with_name(path.name + ".partial")
-    temporary.write_text(text, encoding="utf-8", newline="\n")
-    replace_file_with_retry(temporary, path)
+    # A name of its own for every writer.  Two transfer workers that both find their lead late write posting/failed.json;
+    # with one name between them the second lost its file to the first and died of FileNotFoundError, not of the late lead.
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.partial")
+    try:
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        replace_file_with_retry(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _write_sha256sums(out: Path, entries: Sequence[Mapping[str, object]],

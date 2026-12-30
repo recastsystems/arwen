@@ -91,13 +91,14 @@ def test_namelist_import_full_mp40_pair(tmp_path):
 #: source adds the conditional theta_m preparation; MP40 must preserve that exact
 #: qualified source and both old kernels. morrison.py is pinned at the 3.0.8
 #: reflectivity rule (REFL_10CM leaves out the melting-snow term outside exact
-#: mode; no prognostic change), which is its only change since 35232daceb. The
-#: hashes are those of the files at 4123f1916e (morrison.cu, refl.cu) and
-#: 502e26f2c4 (morrison.py); 3.0.12 pinned them as hashes because a public
+#: mode; no prognostic change) and at the columns above 256 levels, where the
+#: fallout is compiled with longer arrays; up to 256 levels it calls the same
+#: kernels as before. Nothing else changed since 35232daceb. The hashes of the
+#: kernel files are those at 4123f1916e; 3.0.12 pinned them as hashes because a public
 #: checkout does not carry those commits, and the git read failed there.
 MP10_SOURCE_SHA256 = {
     "gpuwm/core/kernels/morrison.cu": "8012dea1283096e4f97540100cc993d3a8a0b1e126a0fcbde3ce943234038e9e",
-    "gpuwm/core/morrison.py": "eae0afa75f2a153fc31ebf6f215c7e3a44c753ddc0221fa797cee85fce8dfa19",
+    "gpuwm/core/morrison.py": "32257438ca85098fb4f062ef598714f561ce0c6e576206edee1b941b26520338",
     "gpuwm/core/kernels/refl.cu": "1e2c45699a721b4b042769f9f868d85d8a6eb4960fc547ce9affb59b69f43f66",
 }
 

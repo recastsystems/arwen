@@ -23,7 +23,7 @@ import threading
 from gpuwm.core.thompson_contract import TableAsset, validate_table_assets
 from gpuwm.table_assets import (
     TableAssetError, classify_assets, classify_for_staging, fetch_asset_from_dir, fetch_asset_from_url,
-    hold_tables,
+    hold_tables, scheme_command,
 )
 from gpuwm.tables import table_errors
 
@@ -155,7 +155,7 @@ def ensure_tempo_tables(root=None, *, source_dir=None) -> Path:
             if source is not None:
                 fetch_asset_from_dir(root, asset, Path(source))
             else:
-                fetch_asset_from_url(root, asset, base + "/" + asset.filename)
+                fetch_asset_from_url(root, asset, base + "/" + asset.filename, offline_command=scheme_command("tempo"))
         validate_table_assets(root, TEMPO_TABLE_ASSETS)
         after = _signature(root)
         if after is not None:
@@ -176,7 +176,23 @@ def _corrected_signature(folder: Path) -> tuple | None:
         return None
 
 
-def corrected_snow_tables(root) -> Path | None:
+def corrected_missing() -> tuple[Path, TableAsset] | None:
+    """Where the corrected rain-snow table goes and its pin, while this run reads it and does not have it.
+
+    THE BREAKAGE THIS CLOSES (29 Dec 2026): nothing asked for it before the first step, so a machine that had the
+    four released tables loaded these 44 MB with the card held, and one without a connection ran the released snow
+    moments although `gpuwm fetch-tables` had called everything staged.
+    """
+    from gpuwm import numerics
+
+    if os.environ.get(TEMPO_SNOW_MOMENTS_ENV, "").strip().lower() == "upstream" or numerics.peek() == "strict":
+        return None
+    folder = tempo_table_root() / TEMPO_SNOW_MOMENTS_DIR
+    asset = TEMPO_SNOW_MOMENTS_ASSET
+    return None if (folder / asset.filename).is_file() else (folder / asset.filename, asset)
+
+
+def corrected_snow_tables(root, *, source_dir=None) -> Path | None:
     """The folder holding TEMPO's tables with the corrected rain-snow table, staged under ``root`` at first use.
 
     None when ``GPUWM_TEMPO_SNOW_MOMENTS=upstream``, and when the table cannot be staged (no network, a
@@ -194,7 +210,7 @@ def corrected_snow_tables(root) -> Path | None:
     found, reasons = None, []
     for home in dict.fromkeys((root, tempo_table_root())):
         try:
-            found = _stage_corrected(root, home / TEMPO_SNOW_MOMENTS_DIR)
+            found = _stage_corrected(root, home / TEMPO_SNOW_MOMENTS_DIR, source_dir=source_dir)
             break
         except (OSError, TableAssetError, RuntimeError, ValueError) as reason:
             reasons.append(f"{home}: {reason}")
@@ -207,7 +223,15 @@ def corrected_snow_tables(root) -> Path | None:
     return found
 
 
-def _stage_corrected(root: Path, folder: Path) -> Path:
+def stage_corrected(*, source_dir=None) -> None:
+    """Bring the corrected table before the forecast; one that could not be had now is asked for again at its start."""
+    root = tempo_table_root()
+    if corrected_missing() is not None and corrected_snow_tables(root, source_dir=source_dir) is None:
+        with _VERIFIED_LOCK:
+            _CORRECTED.pop(str(root.resolve()), None)
+
+
+def _stage_corrected(root: Path, folder: Path, *, source_dir=None) -> Path:
     asset = TEMPO_SNOW_MOMENTS_ASSET
     others = [a for a in TEMPO_TABLE_ASSETS if a.filename != asset.filename]
 
@@ -230,14 +254,17 @@ def _stage_corrected(root: Path, folder: Path) -> Path:
             (folder / asset.filename).unlink()
             absent = [asset]
         if absent:
-            source = os.environ.get(TEMPO_TABLE_SOURCE_ROOT_ENV, "").strip()
+            source = source_dir or os.environ.get(TEMPO_TABLE_SOURCE_ROOT_ENV, "").strip()
             local = Path(source) / TEMPO_SNOW_MOMENTS_DIR if source else None
             print(f"gpuwm: TEMPO first use: staging the corrected {asset.filename} (44 MB) into {folder} "
                   "(size + SHA-256 verified before install)", file=sys.stderr, flush=True)
             if local is not None and (local / asset.filename).is_file():
                 fetch_asset_from_dir(folder, asset, local)
+            elif source_dir is not None:
+                raise TableAssetError(f"{local} does not hold {asset.filename}")
             else:
-                fetch_asset_from_url(folder, asset, TEMPO_SNOW_MOMENTS_URL_BASE + "/" + asset.filename)
+                fetch_asset_from_url(folder, asset, TEMPO_SNOW_MOMENTS_URL_BASE + "/" + asset.filename,
+                                     offline_command=scheme_command("tempo"))
         for other in others:
             target, origin = folder / other.filename, (root / other.filename).resolve()
             if target.exists() or target.is_symlink():

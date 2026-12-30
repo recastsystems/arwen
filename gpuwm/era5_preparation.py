@@ -7,7 +7,7 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
-import tomllib
+from gpuwm.config_authority import read_config_tables
 
 
 def configure_member(raw, *, target, original):
@@ -55,7 +55,7 @@ def prepare(plan, *, config_path, exp, observer, run_dir, prepare_only):
     from gpuwm.bridges import find_bridge
     from gpuwm.fetch import era5_combined_name
     from gpuwm.toml_document import emit_experiment_toml
-    raw = tomllib.loads(Path(config_path).read_text())
+    raw = read_config_tables(config_path)
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     if raw.get('fetch'):

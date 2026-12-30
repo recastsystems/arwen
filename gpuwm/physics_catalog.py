@@ -36,6 +36,7 @@ import json
 import re
 from pathlib import Path
 from typing import Any, Mapping
+from gpuwm.config_authority import read_config_text
 
 TABLE_PATH = Path(__file__).with_name("physics_catalog_v1.json")
 TABLE_SCHEMA = "gpuwm.physics-catalog-table.v1"
@@ -847,23 +848,11 @@ def _reads_namelists(source: Any) -> bool:
 
 
 def wrf_forces_scalar_pblmix(settings: Mapping[str, Any]) -> bool:
-    """Whether WRF runs ``scalar_pblmix = 1`` for ``settings`` whatever it states.
+    """Whether WRF runs ``scalar_pblmix = 1`` for ``settings`` whatever it states (:func:`gpuwm.scheme_settings.wrf_scalar_pblmix`)."""
 
-    share/module_check_a_mundo.F:2477-2495 (v4.6.1) resets it to 1 for the
-    aerosol-aware Thompson scheme (mp_physics = 28) with aerosol IC/BCs,
-    which the namelist states as ``use_aero_icbc = .true.`` and real.exe
-    carries as ``aer_init_opt = 1``; :2497-2511 then turns it off again when
-    MYNN mixes the scalars itself (``bl_mynn_mixscalars = 1``).  The same
-    rule as the namelist importer's (gpuwm.namelist_import).
-    """
+    from gpuwm.scheme_settings import wrf_scalar_pblmix
 
-    from gpuwm.config import thompson_aerosol_aware
-
-    if not thompson_aerosol_aware(settings.get("mp_physics")):
-        return False
-    if int(settings.get("aer_init_opt") or 0) != 1:
-        return False
-    return not (int(settings.get("bl_pbl_physics") or 0) == 5 and int(settings.get("bl_mynn_mixscalars") or 0) == 1)
+    return wrf_scalar_pblmix({**settings, "scalar_pblmix": 0})[0] == 1
 
 
 def _same_value(stated: Any, value: Any) -> bool:
@@ -1294,6 +1283,7 @@ def _route_companions(text: str, into: Path, out: Path) -> list[tuple[Path, byte
 
     import tomllib
 
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.experiment import load_experiment
     from gpuwm.hrrr_route_inputs import candidate_companions, route_input_paths
     from gpuwm.source_drivability import candidate_route_chain
@@ -1326,7 +1316,7 @@ def _route_companions(text: str, into: Path, out: Path) -> list[tuple[Path, byte
         trial.unlink(missing_ok=True)
     try:
         rendered = candidate_companions(
-            out, experiment, wps_text=present["wps_namelist"].read_text(encoding="utf-8"), source=source)
+            out, experiment, wps_text=read_namelist_text(present["wps_namelist"]), source=source)
     except ValueError as error:
         raise CatalogError(f"The HRRR route cannot run this mix: its namelists are written from the "
                            f"experiment file and cannot carry it: {error}") from error
@@ -1343,7 +1333,7 @@ def write_experiment(into: Path, out: Path, request: Mapping[str, Any]) -> list[
     into, out = Path(into), Path(out)
     if into.resolve() == out.resolve():
         raise CatalogError("--out must name a new file; the experiment the mix goes into is kept as it is.")
-    text = apply_to_experiment(into.read_text(encoding="utf-8"), request)
+    text = apply_to_experiment(read_config_text(into), request)
     files = _route_companions(text, into, out)
     taken = [path for path in [out, *(target for target, _ in files)] if path.exists()]
     if taken:
@@ -1948,13 +1938,13 @@ def main(args) -> int:
             if getattr(args, "into", None) and getattr(args, "out", None):
                 for path in write_experiment(Path(args.into), Path(args.out), request):
                     print(f"wrote {path}")
-                change = cumulus_change(Path(args.into).read_text(encoding="utf-8"),
-                                        Path(args.out).read_text(encoding="utf-8"))
+                change = cumulus_change(read_config_text(args.into),
+                                        read_config_text(args.out))
                 if change:
                     print(change)
                 return 0
             if getattr(args, "into", None):
-                before = Path(args.into).read_text(encoding="utf-8")
+                before = read_config_text(args.into)
                 after = apply_to_experiment(before, request)
                 print(after, end="")
                 change = cumulus_change(before, after)
@@ -1989,6 +1979,23 @@ def main(args) -> int:
     return 0
 
 
+def _spacing_words(row: Mapping[str, Any]) -> str:
+    coarse = float(row.get("finest_dx_at_or_above_m") or 0.0)
+    if coarse:
+        return f"at {coarse / 1000.0:g} km and coarser"
+    return f"below {float(row['finest_dx_below_m']) / 1000.0:g} km"
+
+
+def _spacing_suites(document: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """``(spacing, suite)`` for each default ``gpuwm domain`` writes, finest first."""
+
+    return [(_spacing_words(row) + ("" if row["admitted"] and row["admitted_nested"] else
+                                    ", one domain" if row["admitted"] else ", with nests"),
+             row["profile_id"])
+            for row in document.get("spacing_defaults") or []
+            if row["admitted"] or row["admitted_nested"]]
+
+
 def _print_human(document: Mapping[str, Any]) -> None:
     if document.get("schema") == CHECK_SCHEMA:
         print(document["words"])
@@ -2002,16 +2009,33 @@ def _print_human(document: Mapping[str, Any]) -> None:
     if "families" not in document:
         print(json.dumps(document, indent=1))
         return
-    print(f"Default suite: {document['default_suite']}")
+    # THE BREAKAGE: this named the suite the costs are measured against as the
+    # default, and `gpuwm domain` writes another one at every spacing.
+    defaults = _spacing_suites(document)
+    reference = document["default_suite"]
+    if defaults:
+        print("Default suite, by the finest grid spacing:")
+        for spacing, suite in defaults:
+            print(f"  {spacing}: {suite}")
+        print(f"Costs are per model step against {reference}")
+    else:
+        defaults = [("", reference)]
+        print(f"Default suite: {reference}")
+    components = {row["id"]: row["components"] for row in document["suites"]}
     for family in document["families"]:
         print(f"\n{family['name']}: {family['what']}")
         for scheme in family["schemes"]:
-            mark = "*" if scheme["is_default"] else " "
+            where = [spacing for spacing, suite in defaults
+                     if components.get(suite, {}).get(family["id"]) == scheme["id"]]
+            mark = "*" if where else " "
             cost = scheme["cost"]
-            short = ("default" if scheme["is_default"] else
+            short = ("cost reference" if scheme["is_default"] and reference not in dict(defaults).values() else
+                     "1x" if scheme["is_default"] else
                      "not runnable" if not scheme["implemented"] else
                      f"{cost['relative']:g}x, measured" if cost.get("measured") and cost.get("relative") not in (None, 1.0)
                      else "cost unmeasured")
+            if where:
+                short = ("default" if len(where) == len(defaults) else "default " + " and ".join(where)) + "; " + short
             print(f" {mark} {scheme['id']:<24} {scheme['description']}  [{short}]")
     print("\nPresets:")
     for row in document["presets"]:

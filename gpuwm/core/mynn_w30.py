@@ -126,7 +126,9 @@ def check_step(tendencies, fields, bl_mynn_version: str) -> None:
     device = int(cp.cuda.runtime.getDevice())
     count = _HELD.get(device)
     if count is None:
-        count = _HELD[device] = cp.zeros(3, dtype=cp.uint64)
+        from gpuwm.core.kept_on_card import for_the_run
+        with for_the_run():
+            count = _HELD[device] = cp.zeros(3, dtype=cp.uint64)
     count[0] += held(qke, floor)
     if ceiling is not None:
         count[1] += held(qke, ceiling)

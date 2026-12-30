@@ -44,7 +44,8 @@ def _pack_physical(members, *, moist=False, mapped=False, boundary="periodic",
                       top_lid=top_lid, damp_opt=3, dampcoef=0.05,
                       specified=boundary == "specified", nested=boundary == "nested",
                       open_x=boundary == "open", open_y=boundary == "open",
-                      spec_zone=spec_zone, relax_w=relax_w)
+                      spec_zone=spec_zone, relax_w=relax_w,
+                      mu_relax_version="wrf_480")       # the packed step's form (gpuwm.ensemble.prepared_batch)
         state.set_map_coriolis(msft=msft, msfu=msfu, msfv=msfv)
         if moist:
             rng = np.random.default_rng(191 + member)

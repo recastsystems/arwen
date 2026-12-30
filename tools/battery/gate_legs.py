@@ -97,6 +97,15 @@ def tree_revision(tree: Path) -> str:
     return found.stdout.strip()
 
 
+def changed(tree: Path) -> int:
+    """How many tracked files differ from the commit; a tree without git carries its stamp and counts as unchanged."""
+    if (tree / ".r6-rev").is_file():
+        return 0
+    found = subprocess.run(["git", "-C", str(tree), "status", "--porcelain", "--untracked-files=no"],
+                           capture_output=True, text=True)
+    return len(found.stdout.splitlines())
+
+
 def _ask(python: str, code: str, env: dict, tree: Path) -> dict:
     found = subprocess.run([python, "-c", code], cwd=tree, env=env, capture_output=True, text=True)
     if found.returncode:
@@ -159,10 +168,11 @@ def run_leg(args) -> int:
     named = {line.partition("#")[0].strip() for line in listed(tree / WHOLE_FILE_SKIPS)}
     unnamed = [name for name in silent if name not in named]
     record = {
-        "schema": LEG_SCHEMA, "leg": args.leg, "revision": tree_revision(tree), "manifest": leg["manifest"],
+        "schema": LEG_SCHEMA, "leg": args.leg, "revision": tree_revision(tree), "changed_files": changed(tree),
+        "manifest": leg["manifest"],
         "manifest_sha256": sha256(tree / leg["manifest"]), "whole_list": args.files is None, "process": process,
         "card": card, "hostname": socket.gethostname(), "started_utc": started, "ended_utc": utc(),
-        "process_exit": code, "counts": counts, "files_that_ran_no_test": silent,
+        "process_exit": code, "counts": counts, "files": rows, "files_that_ran_no_test": silent,
         "report": {"path": junit.name, "sha256": sha256(junit)},
     }
     verdict.write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")

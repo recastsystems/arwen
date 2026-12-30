@@ -89,8 +89,7 @@ REF_LON = -97.0
 #: nz=40 is not a round number, it is the INTERSECTION of every vertical
 #: bound in :mod:`gpuwm.physics_vertical_contract`: at or above the
 #: Grell-Freitas floor of 12 and the Kain-Fritsch floor of 8, at or below
-#: the WSM6 ceiling of 80 -- the tightest ceiling of any admitted scheme --
-#: and inside :data:`gpuwm.config.SASE_MAX_NZ`.  A column outside that
+#: the tightest ceiling of any admitted scheme.  A column outside that
 #: intersection would make a VERTICAL refusal look like a composition
 #: refusal; the first draft of this walk ran nz=8 and reported cu_physics=3
 #: as never admitted, which was the harness talking, not the loader.  The
@@ -829,6 +828,10 @@ def attempt(combination: dict[str, object]) -> Outcome:
             experiment = build_experiment(
                 tomllib.loads(text), source="physics-composition-walk.toml")
     except Exception as error:  # noqa: BLE001 -- the verdict IS the exception
+        # THE BREAKAGE (30 Dec 2026): in an environment without the CPU preprocessing library 5,563 combinations were
+        # recorded as refused.  What the machine lacks is no verdict about a combination: the walk ends on it.
+        if type(error) in (RuntimeError, ImportError, ModuleNotFoundError, OSError, FileNotFoundError):
+            raise SystemExit(f"this environment cannot judge the physics ({type(error).__name__}): {error}") from error
         return Outcome("REFUSED", type(error).__name__, str(error))
     run = experiment.root.run
     rewritten = tuple(

@@ -90,12 +90,11 @@ AEROSOL_SOURCE_SCHEMA = "gpuwm-run-aerosol-source-v1"
 AEROSOL_SOURCES_FROM_INPUT = ("wif-climatology", "metgrid-analyzed", "composition-chemistry")
 
 #: The schemes that HAVE water-friendly/ice-friendly aerosol number
-#: fields.  Aerosol-aware Thompson and nothing else: ``thompsonaero`` is
-#: the only Registry package declaring qnwfa/qnifa/qnwfa2d/qnifa2d
-#: (``Registry.EM_COMMON:3036``, ``Registry/registry.new3d_wif``).  A
-#: frozenset rather than ``== 28`` at six call sites, so that a second
-#: aerosol-aware scheme is one edit here and not a hunt.
-AEROSOL_AWARE_MP_PHYSICS = frozenset({28})
+#: fields and an initializer that writes this receipt: the aerosol-aware
+#: Thompson family (gpuwm.config.THOMPSON_AEROSOL_FAMILY: Thompson, RCON
+#: and Thompson graupel-hail).  TEMPO carries the numbers but its start
+#: writes no such receipt.
+AEROSOL_AWARE_MP_PHYSICS = frozenset({28, 29, 38})
 
 
 def scheme_has_aerosol_number_fields(mp_physics) -> bool:

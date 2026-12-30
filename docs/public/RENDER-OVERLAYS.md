@@ -63,6 +63,19 @@ value keeps the colour the product's own bar gives it, so 40 dBZ is the same
 colour on both bars. A value past the ends of the product's own bar takes its
 end colour.
 
+One range gives one value one colour on every map, so two maps with the same
+`--range` can be compared, whatever their largest values are:
+
+- A field drawn from its own lowest to its highest value (most `var:` fields)
+  has its colours laid over the range instead. Its numbers are in the field's
+  plain unit, the one the map then shows.
+- A bar that follows the field in another way (2 m temperature on a small grid,
+  an ensemble spread, a difference about zero) takes its colours from the full
+  table it is cut from.
+
+`--range` and `--ladder` work on `gpuwm render --cf` too, under the product's
+name or the variable's name in the file.
+
 `--range PRODUCT=LOW:HIGH:STEP` also puts a band edge every STEP, for example
 `1km_reflectivity=5:75:5`.
 

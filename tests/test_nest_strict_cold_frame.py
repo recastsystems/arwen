@@ -168,3 +168,45 @@ def test_canonical_digest_keeps_checkpointed_mass_and_omits_history_snapshot():
     assert canonical_store_digest(arrays, {'elapsed_seconds': 18.}, clock) == first
     arrays['scratch/wrf_exact_muts'][0, 0] = np.float32(.125)
     assert canonical_store_digest(arrays, {'elapsed_seconds': 18.}, clock)['sha256'] != first['sha256']
+
+
+@requires_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize('coupled', [False, True])
+@pytest.mark.parametrize('ready', [False, True])
+def test_a_domain_that_lives_in_its_store_writes_the_whole_runs_heating(ready, coupled, monkeypatch):
+    # A nest in tiles has no state of its whole size. Its files took the last radiation call's total for RTHRATEN,
+    # where the whole run divides the held total by today's column mass: 1.4 % apart on a real 333 m nest.
+    import cupy as cp
+    import gpuwm.core.dycore as dycore
+    import gpuwm.wrf_exact as wrf_exact
+    from gpuwm.core.physics import PhysicsDriver
+    from gpuwm.core.streaming import StreamedDomain
+    monkeypatch.setattr(dycore, 'WRF_EXACT', True)
+    monkeypatch.setattr(wrf_exact, 'ENABLED', True)
+    state = _state()
+    state._wrf_mass_carriers_ready = ready
+    muts = state.mub2d + state.mup + cp.float32(8.125)
+    state.existing_scratch = lambda _slot: muts
+    state.total_mu = lambda: state.mub2d + state.mup
+    heating = cp.arange(state.thp.size, dtype=cp.float32).reshape(state.thp.shape) * cp.float32(.00013)
+    state.physics = SimpleNamespace(state=state, _wrf_rthraten=heating, _wrf_rthraten_coupled=coupled)
+    expected = PhysicsDriver.radiation_theta_forcing(state.physics)
+    store = {'state/mup': cp.asnumpy(state.mup), 'diag/_wrf_rthraten': cp.asnumpy(heating),
+             'diag/rthraten': np.full(heating.shape, -9.5, dtype=np.float32),
+             'scratch/wrf_exact_muts': cp.asnumpy(muts)}
+    before = {k: v.copy() for k, v in store.items()}
+    fields = {'RTHRATEN': store['diag/rthraten'], 'MU': store['state/mup']}
+    domain = SimpleNamespace(
+        store=store, _geography={'setup/mub2d': cp.asnumpy(state.mub2d)}, template_state=state, _state=None, steps=5,
+        scalars={'wrf_mass_carriers_ready': ready, 'wrf_rthraten_coupled': coupled},
+        decision=SimpleNamespace(tile_ny=2, tile_nx=3), _run=SimpleNamespace(),
+        _frame=SimpleNamespace(fields=lambda: fields), _planned_frame=lambda: None, _ranked_road=lambda: False,
+        complete_store=lambda reader: None, _chemistry_behind_feedback=lambda: None,
+        _store_keys=lambda: tuple(store), _start_rows=lambda rows: rows, _ocean_rows=lambda: None)
+    domain._strict_rows = StreamedDomain._strict_rows.__get__(domain)
+    written = StreamedDomain.history_fields(domain)
+    _words_equal(written['RTHRATEN'], expected)
+    assert written['MU'] is fields['MU']
+    for k in store:
+        np.testing.assert_array_equal(store[k].view(np.uint32), before[k].view(np.uint32))

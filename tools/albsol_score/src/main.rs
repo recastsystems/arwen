@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 mod checkpoint;
+#[path = "../../rustwx/crates/rw-mlexport/src/ice_land.rs"]
+mod ice_land;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -181,7 +183,9 @@ fn main() -> Result<()> {
     let lat=first.read_array_f64_first_record_or_all("XLAT")?;
     let shape=lat.shape();let ny=shape[shape.len()-2];let nx=shape[shape.len()-1];let count=nx*ny;
     let lat=lat.into_values();let lon=plane(&first,"XLONG",count)?;
-    let land=plane(&first,"LANDMASK",count)?;
+    let mut land=plane(&first,"LANDMASK",count)?;
+    let isice=first.attribute("ISICE").and_then(|a|a.as_f64());
+    ice_land::without_ice(&mut land,isice,|name|{first.variable(name)?;plane(&first,name,count).ok()});
     let (hland,grid,_)=read_grib(&raw.join(format!("{cycle:02}z/hrrr.t{cycle:02}z.f00.land.grib2")),(2,0,0,1,0.0),0,cycle)?;
     let (hlat,hlon)=grid_latlon(&grid)?;let hnx=grid.nx as usize;let hny=grid.ny as usize;
     let normalize=|x:f64| if x>180.0{x-360.0}else{x};

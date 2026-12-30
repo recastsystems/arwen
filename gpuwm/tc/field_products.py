@@ -68,6 +68,26 @@ def atcf_rows(fix, *, storm_id, initial_time, valid_time, aid='ARWN'):
     return rows
 
 
+def keep_before(path, lead_hours):
+    """Drop the rows at or after ``lead_hours`` from the files beside a track.
+
+    :func:`publish` only appends, so a run resumed from an earlier checkpoint
+    wrote the same fixes a second time; the track file is cut at the same row.
+    """
+    path = Path(path)
+    for suffix, encoding, lead in (
+            ('.fixes.jsonl', 'utf-8', lambda row: json.loads(row)['lead_hours']),
+            ('.atcf', 'ascii', lambda row: float(row.split(',')[5]))):
+        held = path.with_suffix(suffix)
+        if not held.exists():
+            continue
+        rows = held.read_text(encoding=encoding).splitlines(keepends=True)
+        kept = [row for row in rows
+                if row.endswith('\n') and lead(row) < lead_hours - 1e-6]
+        if len(kept) < len(rows):
+            held.write_text(''.join(kept), encoding=encoding)
+
+
 def publish(path, fix, *, storm_id, initial_time, valid_time, aid='ARWN'):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

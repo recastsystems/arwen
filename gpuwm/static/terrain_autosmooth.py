@@ -153,6 +153,28 @@ def prepare_fields(fields, grid, *, domain_id, run=None, announce=print):
     return SmoothedFields(merged, receipt)
 
 
+def is_refused(terrain, grid, *, domain_id):
+    """Whether the forecast refuses this ground: at or past every measured slope."""
+    return steepest_slope(
+        terrain, grid.dx, grid.dy, msfu=grid.mapfac_u(), msfv=grid.mapfac_v(),
+        label=f"d{int(domain_id):02d}").slope >= STABLE_SLOPE_BY_OFFCENTERING[-1][2]
+
+
+def smooth_refused(fields, grid, *, domain_id, run=None, announce=None):
+    """``fields`` smoothed where the forecast would refuse their terrain, else as they are.
+
+    For the route that prepares inside the forecast (gpuwm/runtime.py), which
+    did not smooth its outer domain and read a nest's ground unsmoothed.  THE
+    BREAKAGE THIS PREVENTS: an ERA5 run over ground steeper than any measured
+    slope was refused with "Prepare again to apply default terrain
+    auto-smoothing", which no preparation on that route applied.  Ground the
+    forecast accepts is left alone, so no run that started before changes.
+    """
+    if not is_refused(fields["HGT_M"], grid, domain_id=domain_id):
+        return fields
+    return prepare_fields(fields, grid, domain_id=domain_id, run=run, announce=announce)
+
+
 def bind_receipt(fields, receipt):
     """Add the applied derivation only; leave every unchanged receipt alone."""
     applied = receipt_of(fields)

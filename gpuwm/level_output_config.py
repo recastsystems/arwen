@@ -23,6 +23,12 @@ def active(cfg):
     return bool(cfg.p_lev_diags or cfg.z_lev_diags)
 
 
+def alarm_rings(previous, elapsed, begin, interval):
+    """Whether a stream's alarm (``begin`` + k ``interval``) falls in the step from ``previous`` to ``elapsed``."""
+    return elapsed >= begin and (
+        math.floor((elapsed-begin)/interval) > math.floor((previous-begin)/interval))
+
+
 def drop_inert(values):
     """Default-off documents/checkpoints retain their earlier bytes."""
     if not values.get('p_lev_diags', 0) and not values.get('z_lev_diags', 0):

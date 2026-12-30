@@ -70,6 +70,8 @@ import ast
 import inspect
 from copy import deepcopy
 from dataclasses import replace
+from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -182,7 +184,11 @@ def _only(nodes, description):
 
 def _body_call(body, name):
     # A direct statement: the bare call, or the call bound to one name (the
-    # spawn walk keeps each leg's executor report).
+    # spawn walk keeps each leg's executor report). The mark of a failed step
+    # (_failure_marked) may stand around it: the way back reads that mark.
+    marked = [statement for statement in body if isinstance(statement, ast.With)
+              and [ast.unparse(item.context_expr) for item in statement.items] == ["_failure_marked(model)"]]
+    body = [*body, *(inner for statement in marked for inner in statement.body)]
     return _only([
         statement.value for statement in body
         if isinstance(statement, (ast.Expr, ast.Assign))
@@ -221,7 +227,9 @@ def _assert_spawn_streaming_ownership(tree):
                    if isinstance(statement, ast.Assign)
                    and any(isinstance(target, ast.Name) and target.id == "model"
                            for target in statement.targets)], "tree model owner")
-    assert _same_expression(model.value, "build_experiment(exp, data)")
+    # The domains in tiles go along: each leaves the card once it is built.
+    assert _same_expression(
+        model.value, "build_experiment(exp, data, **({} if tiles is None else {'tiles': tiles}), **ground)")
     assert any(isinstance(statement, ast.ImportFrom)
                and statement.module == "gpuwm.core.model"
                and any(alias.name == "build_experiment" and alias.asname is None
@@ -382,6 +390,108 @@ def test_a_newborn_inside_a_streamed_run_is_refused_not_silently_resident(
                         coupler_factory=_CountingCoupler,
                         validate_state=False,
                         steppers={1: _FakeStreamed(1)})
+
+
+def _planned(**streams):
+    return {int(name[1:]): SimpleNamespace(stream=stream) for name, stream in streams.items()}
+
+
+def test_gpuwm_run_hands_every_birth_the_road_the_plan_chose(monkeypatch):
+    """``gpuwm run`` passed a factory only for a nest split over cards, so any other domain in tiles stopped it at the
+    birth of a nest that fits whole; a nest the plan put in tiles was refused before the fetch."""
+    from gpuwm import runtime
+    from gpuwm.ingest import streamed_spawn
+
+    source = inspect.getsource(runtime._run_built_experiment)
+    assert "spawned_stepper_factory=newborn_stepper_by_plan(" in source
+    assert "decisions=tree_decisions)" in source
+    newborn = runtime.newborn_stepper_by_plan(_planned(d1=True, d2=False))
+    assert newborn(2, object()) is None and newborn(3, object()) is None
+    stepper = object()
+    monkeypatch.setattr(streamed_spawn, "attach_newborn", lambda node: stepper)
+    assert runtime.newborn_stepper_by_plan(_planned(d1=True, d2=True))(2, object()) is stepper
+    # One that the plan kept whole and that came in tiles, because the memory was gone at its birth.
+    short = SimpleNamespace(state=SimpleNamespace(**{streamed_spawn.BIRTH_ATTR: "its windows"}))
+    assert newborn(2, short) is stepper
+    monkeypatch.setattr(streamed_spawn, "attach_newborn", lambda node: None)
+    with pytest.raises(RuntimeError, match="d02 was planned to run in tiles and was built whole"):
+        runtime.newborn_stepper_by_plan(_planned(d1=False, d2=True))(2, object())
+
+
+def _births(monkeypatch, plan, *, full=()):
+    """A materializer over ``plan`` and the list of what it built; the roads in ``full`` find no room."""
+    from gpuwm.ingest import nest_spawn_init, streamed_spawn
+
+    built, now = [], SimpleNamespace(stream=True, tile_nx=30, tile_ny=20, detail={
+        "reconstruction_default_allocator_bytes": 1 << 30})
+
+    def road(name):
+        def build(dc, parent, **words):
+            if name in full:
+                raise nest_spawn_init.SpawnMemoryShort(f"no room {name}")
+            built.append((name, int(dc.grid_id), words))
+            return name
+        return build
+
+    monkeypatch.setattr(streamed_spawn, "birth_decision",
+                        lambda exp, dc, parent, planned: SimpleNamespace(stream=True, was=planned))
+    monkeypatch.setattr(streamed_spawn, "plan_birth_windows", lambda exp, dc, parent, room_bytes: now)
+    monkeypatch.setattr(streamed_spawn, "birth_that_fits", partial(
+        streamed_spawn.birth_that_fits, give_back=lambda: None,
+        short=lambda error: isinstance(error, nest_spawn_init.SpawnMemoryShort)))
+    monkeypatch.setattr(streamed_spawn, "birth_room_bytes", lambda keep: 2 << 30)
+    monkeypatch.setattr(streamed_spawn, "step_work_on_the_card", lambda exp, nodes: 7)
+    monkeypatch.setattr(streamed_spawn, "materialize_streamed_spawn", road("in windows"))
+    monkeypatch.setattr(nest_spawn_init, "spawn_child_from_parent", road("whole"))
+    exp = _case()
+    build = streamed_spawn.birth_materializer(exp, plan, nodes=lambda: ())
+    words = dict(static_fields={}, on_child_built="preparer", blend_width=5, vertical=None, scratch_arena=None,
+                 dycore_state_workspace=None, array_module=None, trigger_receipt={"trigger": "time"})
+    return (lambda: build(exp.domain(2), SimpleNamespace(state=None), **words)), built, now
+
+
+def test_a_nest_the_plan_puts_in_tiles_is_built_window_by_window(monkeypatch):
+    plan = _planned(d1=True, d2=True)
+    first = plan[2]
+    birth, built, _now = _births(monkeypatch, plan)
+    assert birth() == "in windows"
+    (_road, grid_id, given), = built
+    assert grid_id == 2 and plan[2].was is first and given["decision"] is plan[2]
+    assert given["preparer"] == "preparer" and given["trigger_receipt"] == {"trigger": "time"}
+    assert given["keep_bytes"] == 7
+
+
+def test_a_birth_that_finds_no_room_goes_into_tiles_and_the_next_one_is_whole_again(monkeypatch, capsys):
+    """Before: ``gpuwm run`` knew only the plan of the start, so such a nest waited for the whole room."""
+    plan, full = {}, {"whole"}
+    birth, built, now = _births(monkeypatch, plan, full=full)
+    assert birth() == "in windows" and plan[2] is now
+    assert "d02: no room whole. It is born in windows from main memory instead" in capsys.readouterr().out
+    full.clear()
+    assert birth() == "whole" and 2 not in plan
+    assert [road for road, _gid, _words in built] == ["in windows", "whole"]
+    assert built[-1][2]["tree_work_bytes"] == 7
+
+
+@pytest.mark.gpu  # execute_experiment's default-on pool trim opens a context
+def test_a_nest_the_plan_keeps_whole_is_born_beside_a_parent_in_tiles(monkeypatch):
+    from gpuwm.runtime import newborn_stepper_by_plan, walk_spawn_legs
+
+    dexp = _case()
+    dycore_calls: list[int] = []
+    monkeypatch.setattr("gpuwm.core.dycore.step",
+                        lambda state, cfg, **_k: dycore_calls.append(int(cfg.grid_id)))
+    runner = SpawnRunner.from_experiment(
+        dexp, on_child_built=_CountingPreparer(), array_module=np)
+    model = _model_for(dexp, runner)
+    parent = _FakeStreamed(1)
+    walk_spawn_legs(model, dexp, None, spawn_runner=runner,
+                    writers=None, lbc_interval_s=None,
+                    coupler_factory=_CountingCoupler,
+                    spawned_stepper_factory=newborn_stepper_by_plan(_planned(d1=True, d2=False)),
+                    validate_state=False, steppers={1: parent})
+    assert runner.spawns_executed == 1
+    assert parent.calls == 4 and dycore_calls == [2] * 6
 
 
 @pytest.mark.gpu  # execute_experiment's default-on pool trim opens a context
@@ -619,21 +729,3 @@ def test_the_streaming_inventory_carries_what_restart_deliberately_does_not():
     # already carried, which is what makes the omission a classification
     # accident rather than a physics decision.
     assert restart.classify_scratch_slot("up_heli_max") == "serialize"
-
-
-def test_a_waiting_nest_the_plan_streams_is_refused_before_the_first_step():
-    from types import SimpleNamespace
-    """The run stopped when the storm formed, hours in (item 384)."""
-    from gpuwm.prepared_domain_tree_forecast import refuse_streamed_dormant_nests
-
-    def domain(gid, spawn):
-        return SimpleNamespace(grid_id=gid, spawn=spawn,
-                               run=SimpleNamespace(nx=600, ny=600))
-
-    exp = SimpleNamespace(domains=(domain(1, None), domain(2, object())))
-    streams = {1: SimpleNamespace(stream=True), 2: SimpleNamespace(stream=True)}
-    with pytest.raises(RuntimeError, match=r"d02 \(600 x 600\).*size_km"):
-        refuse_streamed_dormant_nests(exp, streams)
-    refuse_streamed_dormant_nests(exp, streams, split_ids={2})
-    refuse_streamed_dormant_nests(exp, {1: SimpleNamespace(stream=True),
-                                        2: SimpleNamespace(stream=False)})

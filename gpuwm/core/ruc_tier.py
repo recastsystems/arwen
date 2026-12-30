@@ -26,6 +26,7 @@ import contextvars
 
 from gpuwm.core.kernels import (get_kernel, get_kernel_int_defines,
                                 module_source, module_source_int_defines)
+from gpuwm.core.settled import by_card, by_switches
 from gpuwm.core.ruc_contract import (NUM_SOIL_LAYERS,
                                      WRF_SUPPORTED_NUM_SOIL_LAYERS)
 
@@ -243,6 +244,25 @@ def ruc_snow_closure_scope(on: bool):
         _RUC_SNOW_CLOSURE.reset(token)
 
 
+# Independent of the experimental snow closure. Both the processor and
+# NVRTC select the melt law for the duration of one land step.
+_RUC_HAIL_MELT = contextvars.ContextVar("gpuwm_ruc_hail_melt", default=False)
+
+
+def ruc_hail_melt_active() -> bool:
+    return _RUC_HAIL_MELT.get()
+
+
+@contextlib.contextmanager
+def ruc_hail_melt_scope(on: bool):
+    token = _RUC_HAIL_MELT.set(bool(on))
+    try:
+        yield
+    finally:
+        _RUC_HAIL_MELT.reset(token)
+
+
+@by_switches
 def _land_fix_on(name: str) -> bool:
     """A land fix by name: ``0`` or ``1``, else on in a fast run through an ArWen door."""
     import os
@@ -486,6 +506,8 @@ def ruc_module_defines(nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
                else (("GPUWM_SOILPROP_WRF461", 1),))
     lineage += (() if ruc_snow_form(snow) == "wrf_45"
                 else (("GPUWM_SNOW_WRF461", 1),))
+    if ruc_hail_melt_active():
+        lineage += (("GPUWM_RUC_HAIL_MELT", 1),)
     if _RUC_SNOW_CLOSURE.get():
         lineage += (("GPUWM_RUC_SNOW_CLOSURE", 1),)
     if canopy_drip_closed():
@@ -529,7 +551,8 @@ def resolve_ruc_guards(text: str, *, fused: bool = False, spp: bool = False) -> 
     them by matching braces.  Every ``#else`` and ``#endif`` of theirs names
     its guard; any other conditional passes through.
     """
-    for guard, on in (("GPUWM_RUC_CANOPY_DRIP", canopy_drip_closed()),
+    for guard, on in (("GPUWM_RUC_HAIL_MELT", ruc_hail_melt_active()),
+                      ("GPUWM_RUC_CANOPY_DRIP", canopy_drip_closed()),
                       ("GPUWM_RUC_GROUND_COVER", ground_cover()),
                       ("GPUWM_RUC_SNOW_BOOKS", snow_books()),
                       ("GPUWM_RUC_SOIL_BOOKS", soil_books()),
@@ -706,6 +729,18 @@ def _private_sfctmp_scalars(source: str) -> str:
     return source[:starts[0]] + "".join(stages) + source[end:]
 
 
+def _specialized(nzs, soilprop, snow, fast_libm, spp):
+    return (fast_libm and nzs == 9 and not spp and not heat_books()
+            and not ruc_snow_closure_active() and soilprop == RUC_SOILPROP_DEFAULT
+            and snow in RUC_SNOW_FORMS)
+
+
+def _short_walk_enabled():
+    import os
+
+    return os.environ.get("GPUWM_RUC_SHORT_WALK", "1").strip() != "0"
+
+
 def ruc_fused_source(nzs: int, *, kernel_dir=None,
                      soilprop: str = RUC_SOILPROP_DEFAULT,
                      snow: str = RUC_SNOW_DEFAULT,
@@ -752,12 +787,15 @@ def ruc_fused_source(nzs: int, *, kernel_dir=None,
     parts += [resolve_ruc_guards((kdir / name).read_text(encoding=_ENCODING), fused=True, spp=spp)
               for name in RUC_FUSED_SOURCES]
     source = "".join(parts)
-    # Specialize the tested nine-level fused form only. The generated
+    # Specialize the tested nine-level fused forms only. The snow forms
+    # differ inside the leaves, not in the stages. The generated
     # headers and the ordinary, closure and ensemble units stay intact.
-    if (fast_libm and nzs == 9 and not spp and not heat_books()
-            and not ruc_snow_closure_active() and soilprop == RUC_SOILPROP_DEFAULT
-            and snow == RUC_SNOW_DEFAULT):
-        return _private_sfctmp_scalars(_skip_snow_work(source))
+    if _specialized(nzs, soilprop, snow, fast_libm, spp):
+        source = _private_sfctmp_scalars(_skip_snow_work(source))
+        if _short_walk_enabled():
+            from gpuwm.core.ruc_short_walk import short_walk
+
+            return short_walk(source)
     return source
 
 
@@ -772,12 +810,15 @@ def _ruc_fused_module_key(nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
         key += "[" + ",".join(f"{k}={v}" for k, v in defines) + "]"
     if fast_libm:
         key += ":fwd_speed_libm"
+    if _specialized(nzs, soilprop, snow, fast_libm, spp) and _short_walk_enabled():
+        key += ":short_walk"
     return key
 
 
-_RUC_FUSED_MODULES: dict[tuple[int, int, str, str, bool, bool, bool, bool], object] = {}
+_RUC_FUSED_MODULES: dict[tuple, object] = {}
 
 
+@by_card(rests_on=lambda: (_RUC_HAIL_MELT.get(), _RUC_SNOW_CLOSURE.get()))
 def ruc_fused_kernel(func: str, nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
                      snow: str = RUC_SNOW_DEFAULT, *, spp: bool = False):
     """A kernel of the fused RUC unit at this soil geometry.
@@ -797,8 +838,9 @@ def ruc_fused_kernel(func: str, nzs: int, soilprop: str = RUC_SOILPROP_DEFAULT,
     narrow = arwen_plus.on("ARWEN_PLUS_LAND")
     options = ("-std=c++17", *(("--maxrregcount=128",) if narrow else ()))
     owner = (int(cp.cuda.Device().id), nzs, soilprop, snow, fast_libm,
-             ruc_snow_closure_active(), canopy_drip_closed(), ground_cover(), snow_books(), soil_books(), heat_books(),
-             drainage_counted(), leaf_transpiration(), ground_vapour(), level_heat(), narrow, spp)
+             ruc_hail_melt_active(), ruc_snow_closure_active(), canopy_drip_closed(), ground_cover(), snow_books(), soil_books(), heat_books(),
+             drainage_counted(), leaf_transpiration(), ground_vapour(), level_heat(), narrow, spp,
+             _specialized(nzs, soilprop, snow, fast_libm, spp) and _short_walk_enabled())
     module = _RUC_FUSED_MODULES.get(owner)
     if module is None:
         import cupy as cp

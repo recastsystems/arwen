@@ -34,6 +34,9 @@ REDUCERS = {"mean", "average", "sum", "max", "min", "amax", "amin", "any", "all"
             "argmax", "argmin", "count_nonzero", "nonzero", "flatnonzero", "unique", "sort", "argsort", "cumsum",
             "norm", "ptp", "percentile", "quantile", "nanmean", "nanmax", "nanmin", "nansum", "dot"}
 
+#: The same done by the field library, called by name: gpuwm.ingest.field_formula and host_arrays.
+FIELD_REDUCERS = {"mean", "total", "greatest", "smallest", "first_smallest", "count", "all_finite"}
+
 #: Every reduction in the host's three modules: (file, function, call) -> the whole-mesh reader its operand must
 #: come from. Each feeds a value every column of the forecast reads (the drag's coordinate and resolution row),
 #: so a rank must form it from the whole mesh's columns.
@@ -43,6 +46,9 @@ WHOLE_MESH_REDUCTIONS = {
     ("core/gfs_v17_bind.py", "GfsV17Bindings._drag_from_pool", "mean"): "cell_area",
     ("core/gfs_v17_pool_f32.py", "GfsV17BindingsF32.ugwpv1_gsldrag", "mean"): "cell_area",
 }
+
+#: Counts over a list that is each rank's own: the places of its columns in the start file.
+OWN_COUNTS = {("core/gfs_v17_pool_f32.py", "GfsV17HostF32._load_start", "count"): {"own": "idx"}}
 
 #: Functions that write the pool under a name computed at run time, and where the names come from. The names of
 #: "template" and "payload" are the pool's own; "metadata" names are scheme arguments, the surface map's fields and
@@ -332,7 +338,15 @@ def test_every_reduction_over_columns_reads_the_whole_mesh():
         where = _functions(tree)
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in REDUCERS:
-                found.setdefault((rel, where.get(id(node), ""), node.func.attr), []).append(node)
+                found.setdefault((rel, where.get(id(node), ""), node.func.attr), []).append((node, node.func.value))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in FIELD_REDUCERS:
+                at = (rel, where.get(id(node), ""), node.func.id)
+                fields = {word.arg: word.value for word in node.keywords}
+                own = OWN_COUNTS.get(at, {})
+                if own and all(getattr(fields.get(word), "id", None) == name for word, name in own.items()):
+                    continue
+                given = node.args[0] if not isinstance(node.args[0], ast.Constant) else next(iter(fields.values()))
+                found.setdefault(at, []).append((node, given))
     assert set(found) == set(WHOLE_MESH_REDUCTIONS), (
         "a reduction over the host's columns is a value each rank would form from its own columns: declare it in "
         f"WHOLE_MESH_REDUCTIONS and read the whole mesh (new {sorted(set(found) - set(WHOLE_MESH_REDUCTIONS))}, "
@@ -340,8 +354,8 @@ def test_every_reduction_over_columns_reads_the_whole_mesh():
     for (rel, qualname, _call), nodes in found.items():
         reader = WHOLE_MESH_REDUCTIONS[(rel, qualname, _call)]
         function = _function(_tree(rel), qualname)
-        for node in nodes:
-            operand = _root_name(node.func.value)
+        for node, given in nodes:
+            operand = _root_name(given)
             assert operand is not None, (rel, qualname, ast.unparse(node))
             sources = [a.value for a in ast.walk(function) if isinstance(a, ast.Assign)
                        and any(isinstance(t, ast.Name) and t.id == operand for t in a.targets)]

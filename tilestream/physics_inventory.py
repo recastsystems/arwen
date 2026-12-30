@@ -143,6 +143,8 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.core import storm_scale_fast
+from tilestream.nudging_windows import leased
 from gpuwm.core import streaming as _streaming
 
 
@@ -291,7 +293,9 @@ def carrier_manifest(state) -> dict[str, object]:
                 if not (k.startswith('scratch/') and is_archive_slot(k[8:]))}
     driver = getattr(state, "physics", None)
     if driver is not None:
-        manifest.update(restart._driver_manifest(driver,streaming=True,state_shape=state.p.shape))
+        # The rivers are the domain's and stay in one piece; no window carries them (gpuwm.hydro.windows).
+        manifest.update({k: v for k, v in restart._driver_manifest(driver,streaming=True,state_shape=state.p.shape).items()
+                         if not k.startswith("hydro/")})
     # A standalone adapter's host ozone output is restart-only; a tree's
     # explicit device owner is a swept field under the same checkpoint key.
     for slot in restart.RESTART_ONLY_DRIVER_SLOTS:
@@ -564,7 +568,7 @@ _RADIATION_OUTPUTS = frozenset((
 _UNUSED = frozenset(("fields/tke_pbl", "fields/smcrel"))
 # 3-D fields overwritten every step and read ONLY by RRTMGP radiation (which
 # runs before MYNN PBL and before NSSL2 microphysics) or checkpoints/history.
-_NSSL_EFF_RADII = frozenset(("state/effc", "state/effi", "state/effs"))
+_MP_EFF_RADII = frozenset(("state/effc", "state/effi", "state/effs"))
 _MYNN_RAD_CLOUD = frozenset(("fields/cldfra_bl", "fields/qc_bl", "fields/qi_bl"))
 # 2-D fields neither read nor written by any active scheme under _standalone_mynn.
 _STANDALONE_UNUSED_2D = frozenset((
@@ -626,12 +630,23 @@ _HAILCAST_CADENCE_2D = frozenset((
 ))
 
 
+def _refreshes_radii(cfg):
+    return (cfg.mp_physics == 18 or
+            (cfg.mp_physics == 8 and getattr(cfg, "thompson_version", None) == "wrf_461"))
+
+
 def _standalone_mynn(cfg):
-    """Only the audited standalone MYNN/RUC path. No forecast policy changes."""
+    """The original non-NWP contract for storage, pricing and overlap."""
+    return not getattr(cfg, "nwp_diagnostics", 0) and _mynn_ruc(cfg)
+
+
+def _mynn_ruc(cfg):
+    """Conditions shared by the ordinary and severe transfer inventories."""
     from gpuwm.core import regional_speed
     from gpuwm.wrf_exact import ENABLED
     return (not ENABLED and regional_speed.fast_defaults_active()
             and not regional_speed._adjoint_attached()
+            and not storm_scale_fast.multirate_physics_requested()
             and cfg.mp_physics in (8, 18) and cfg.bl_pbl_physics == 5
             and cfg.sf_sfclay_physics == 5 and cfg.sf_surface_physics == 3
             and cfg.bl_mynn_version == "wrf_461"
@@ -641,32 +656,60 @@ def _standalone_mynn(cfg):
             and not any(getattr(cfg, key, 0) for key in (
                 "cu_physics", "shcu_physics", "sf_ocean_physics", "nested",
                 "ifire", "chem_sets", "pbl3d_opt", "swint_opt", "spp_pbl",
-                "use_adaptive_time_step", "nwp_diagnostics", "lightning_option",
+                "use_adaptive_time_step", "lightning_option",
                 "afwa_diag_opt", "gsd_diagnostics", "diag_print",
                 "solar_diagnostics", "sf_urban_physics", "sst_skin", "slope_rad",
                 "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update")))
 
 
+def _shin_severe(cfg):
+    """The NWP and UH layers requested together with the severe diagnostics."""
+    return (getattr(cfg, "nwp_diagnostics", 0) == 1
+            and getattr(cfg, "uh_layers", 0) == 1
+            and getattr(cfg, "enable_severe_diagnostics", False))
+
+
+# Assigned on every call. Keep the two lightning filter planes in the
+# complete gather and scatter because advection reads adjacent cells.
+_SEVERE_CURRENT = frozenset("scratch/" + name for name in (
+    "sv_uh25", "sv_uh03", "sv_gust10", "sv_ltg_lpi", "sv_ltg_rate", "sv_hail_diam_2d",
+))
+
+
+# These read their own previous value only. The helicity and gust stencils
+# act on the fresh model fields, never on a neighbouring window extreme.
+# The two lightning filters and the HAILCAST updraft mask are NOT local.
+_SHIN_WINDOW = frozenset("scratch/" + name for name in (
+    "wspd10max", "w_up_max", "w_dn_max", "w_mean", "grpl_max", "refd_max",
+    "hail_maxk1", "hail_max2d", "hail_maxk1_run", "hail_max2d_run",
+    "up_heli_max", "up_heli_max01", "up_heli_max02", "up_heli_max03",
+    "sv_uh25_min", "sv_uh03_min", "sv_uh02_min", "sv_max_gust10",
+    "sv_ltg_max", "sv_ltg_jump", "sv_hail_diam_max",
+))
+
+
 def _standalone_shin(cfg):
     """Fast offline NSSL, Shin-Hong 4.8 and revised MM5 over four-layer Noah."""
     if (getattr(cfg, "bl_pbl_physics", None) != 11
-            or getattr(cfg, "shinhong_version", None) != "wrf_480"):
+            or getattr(cfg, "shinhong_version", None) not in ("wrf_481", "wrf_480")):
         return False
     from gpuwm.core import regional_speed
     from gpuwm.wrf_exact import ENABLED
     return (not ENABLED and regional_speed.fast_defaults_active()
             and not regional_speed._adjoint_attached()
+            and not storm_scale_fast.multirate_physics_requested()
             and cfg.mp_physics == 18 and cfg.sf_sfclay_physics == 1
             and cfg.sf_surface_physics == 2 and cfg.num_soil_layers == 4
             and cfg.sf_surface_mosaic in (0, 1) and cfg.isfflx == 1
             and cfg.specified and cfg.bldt == 0.0 and cfg.physics_order == "wrf"
+            and (not getattr(cfg, "nwp_diagnostics", 0) or _shin_severe(cfg))
             and cfg.wind_farm_scheme == "off"
             and cfg.ra_physics == 4 and cfg.ra_rrtmg_variant == "rte-rrtmgp"
             and cfg.ra_lw_physics == cfg.ra_sw_physics == -1
             and not any(getattr(cfg, key, 0) for key in (
                 "cu_physics", "shcu_physics", "sf_ocean_physics", "nested",
                 "ifire", "chem_sets", "pbl3d_opt", "swint_opt", "spp_pbl",
-                "use_adaptive_time_step", "nwp_diagnostics", "lightning_option",
+                "use_adaptive_time_step", "lightning_option",
                 "afwa_diag_opt", "gsd_diagnostics", "diag_print",
                 "solar_diagnostics", "sf_urban_physics", "sst_skin", "slope_rad",
                 "mosaic_lu", "mosaic_soil", "sst_update", "tmn_update",
@@ -675,8 +718,35 @@ def _standalone_shin(cfg):
                 "sf_lake_physics", "spp_lsm", "topo_shading", "surface_energy_diag")))
 
 
-def _standalone_transfers(cfg):
-    return _standalone_mynn(cfg) or _standalone_shin(cfg)
+def _mynn_severe(cfg):
+    """Fixed-clock standalone MYNN/RUC with all three severe consumers."""
+    if not _shin_severe(cfg) or not _mynn_ruc(cfg):
+        return False
+    if (not cfg.specified or not cfg.moist or not cfg.use_theta_m or cfg.nz != 49
+            or cfg.mynn_sfclay_variant != "wrf_461" or cfg.num_soil_layers != 9
+            or cfg.bl_mynn_closure != 2.6 or cfg.bl_mynn_cloudpdf != 2
+            or cfg.bl_mynn_mixlength != 1 or cfg.isfflx != 1
+            or cfg.physics_order != "wrf" or cfg.bldt or cfg.km_opt != 4
+            or cfg.diff_opt != 1 or any(getattr(cfg, key, 0) for key in (
+                "bl_mynn_tkeadvect", "bl_mynn_mixscalars", "bl_mynn_output",
+                "bl_mynn_mixaerosols", "bl_mynn_mixnumcon", "hmix_k_diag",
+                "spp_lsm", "sf_surface_mosaic", "sst_update", "tslist",
+                "do_avgflx_em", "mean_diag", "diurnal_diag", "output_diagnostics",
+                "p_lev_diags", "z_lev_diags", "obs_nudge_opt", "madwrf_opt"))):
+        return False
+    if cfg.mp_physics == 8:
+        return cfg.thompson_version == "wrf_461"
+    from gpuwm.core.nssl2_contract import two_moment_hail_density_config
+    return cfg.nssl_ccn_on == 0 and two_moment_hail_density_config(cfg)
+
+
+def _standalone_transfers(cfg, *, severe=False):
+    # Pricing a forcing cache and sharing a workspace have separate lifetimes.
+    # Only the normal host sweep may opt into the severe MYNN transfer list.
+    from gpuwm.core.sea_windows import without_updates
+    cfg = without_updates(cfg)
+    return (_standalone_mynn(cfg) or _standalone_shin(cfg)
+            or (severe and _mynn_severe(cfg)))
 
 
 # The Shin-Hong TKE that evolves is state/e_sgs. Both Registry diagnostics
@@ -714,9 +784,10 @@ def _all_zero_words(store, keys):
     # Check the stored representation, including the sign of zero. Restarts
     # need not have retained the tile's aliased zero backing. Fall back for
     # the whole group on a missing or noncanonical component.
+    from tilestream.host_rows import pitched
     arrays = [store.get(key) for key in keys]
     if any(a is None or getattr(a, "dtype", None) != np.float32
-           or not a.flags.c_contiguous for a in arrays):
+           or not (a.flags.c_contiguous or pitched(a)) for a in arrays):
         return False
     if all(isinstance(a, np.ndarray) for a in arrays):
         return all(not a.view(np.uint32).any() for a in arrays)
@@ -745,6 +816,7 @@ class StepInventory:
 
     def __init__(self, inventory):
         self.inventory = inventory
+        self.interior_only = frozenset()
         self.zeros = None
         self.no_seaice_model = None
         self.inputs = self.outputs = frozenset()
@@ -761,12 +833,17 @@ class StepInventory:
     @staticmethod
     def likely_skipped_keys(cfg) -> frozenset[str]:
         """Keys skipped on ordinary steps, for duplex group byte balancing."""
+        from gpuwm.core.sea_windows import moved_by, without_updates
+        if moved_by(cfg):
+            return StepInventory.likely_skipped_keys(without_updates(cfg)) - moved_by(cfg)
         if _standalone_shin(cfg):
             from tilestream.seam_carriers import CUMULUS_TENDENCIES, SHARED_ZERO
             return (CUMULUS_TENDENCIES | SHARED_ZERO | _SHIN_UNUSED
-                    | _shin_outputs() | _EOS_OUTPUTS | _NSSL_EFF_RADII
-                    | _RADIATION_OUTPUTS | _RAD_ONLY_2D_IO | {REFL_KEY})
-        if not _standalone_mynn(cfg):
+                    | _shin_outputs() | _EOS_OUTPUTS | _MP_EFF_RADII
+                    | _RADIATION_OUTPUTS | _RAD_ONLY_2D_IO
+                    | (_SEVERE_CURRENT if _shin_severe(cfg) else {REFL_KEY}))
+        severe = _mynn_severe(cfg)
+        if not severe and not _standalone_mynn(cfg):
             return frozenset()
         from gpuwm.core.physics_inventory import MYNN_SURFACE_OUTPUTS
         from tilestream.seam_carriers import (
@@ -775,7 +852,7 @@ class StepInventory:
                    | set(_STANDALONE_UNUSED_2D) | set(_STANDALONE_STATIC_OUT)
                    | set(_EOS_OUTPUTS) | set(_RADIATION_OUTPUTS)
                    | set(_RAD_ONLY_2D_IO) | set(_RAD_HELD_2D_OUT)
-                   | {REFL_KEY} | set(PBL_EVERY_STEP)
+                   | (_SEVERE_CURRENT if severe else {REFL_KEY}) | set(PBL_EVERY_STEP)
                    | {"fields/exch_h", "fields/exch_m",
                       "fields/tsq", "fields/cov", "fields/sh3d",
                       "fields/sm3d", "fields/el_pbl", "fields/rainbl"}
@@ -783,24 +860,42 @@ class StepInventory:
                    | set(_MYNN_PBL_DIAG_2D) | set(_RUC_DIAG_2D)
                    | set(_RUC_SURFACE_PREP_2D)
                    | {"fields/" + key + "_sea" for key in MYNN_SURFACE_OUTPUTS})
-        if cfg.mp_physics == 18:
-            skipped |= _NSSL_EFF_RADII
+        if _refreshes_radii(cfg):
+            skipped |= _MP_EFF_RADII
         if float(getattr(cfg, "haildt", 60.0) or 0.0) > 0.0:
             skipped |= _HAILCAST_CADENCE_2D
         return frozenset(skipped)
+
+    @staticmethod
+    def ordinary_moves(cfg):
+        """``(never up, never down)`` between radiation steps and frames, for a plan's count of bytes; both empty for
+        a suite whose steps send everything."""
+        from gpuwm.core.sea_windows import moved_by, without_updates
+        if moved_by(cfg):
+            never_up, never_down = StepInventory.ordinary_moves(without_updates(cfg))
+            return never_up - moved_by(cfg), never_down - moved_by(cfg)
+        skipped = StepInventory.likely_skipped_keys(cfg)
+        if not skipped:
+            return frozenset(), frozenset()
+        # Inputs that no step writes, and what only a radiation step writes, go up and never come back.
+        inputs = _NOAH_STATIC if _standalone_shin(cfg) else _STANDALONE_STATIC_OUT
+        return skipped - inputs - _RAD_HELD_2D_OUT, skipped | inputs | _RAD_HELD_2D_OUT | {
+            "scratch/diff1_theta_initial", "driver/radiation_tendencies/rtheta"}
 
     @contextmanager
     def sweep(self, run, cfg, control, scalars, *, refl_due=False,
               publish_ephemeral=True):
         if (run.pre_step_hook is not None
-                or getattr(run, "_ensemble_stochastic_lease", None) is not None
-                or getattr(run, "_iau_sweep_lease", None) is not None
-                or not _standalone_transfers(cfg)
+                or leased(run)
+                or not _standalone_transfers(cfg, severe=True)
                 or any(t.physics.eclipse is not None for t in run.tiles)):
             self.invalidate()
             yield
             return
 
+        # A sea temperature update adds columns of its own to what a step moves, and changes nothing else in the lists.
+        from gpuwm.core.sea_windows import moved_by, without_updates
+        moved, cfg = moved_by(cfg), without_updates(cfg)
         from gpuwm.core.physics import (
             _physics_interval_steps, _radiation_step_due)
         from gpuwm.core.physics_inventory import (
@@ -827,7 +922,7 @@ class StepInventory:
                     and "fields/xicem" in store
                     and _all_zero_words(store, ("fields/xice", "fields/xicem"))):
                 z.update(("fields/xice", "fields/xicem"))
-            self.zeros = frozenset(z)
+            self.zeros = frozenset(z) - moved
 
         shin = _standalone_shin(cfg)
         if shin:
@@ -841,10 +936,17 @@ class StepInventory:
             static_out = _STANDALONE_STATIC_OUT
             unused = _UNUSED | _STANDALONE_UNUSED_2D
         if not self.no_seaice_model:
-            static_out -= {"fields/sst", "fields/xice", "fields/xicem"}
+            # Ice that melts through the land surface's threshold turns its
+            # column into open water, land categories included.  Left out of
+            # the scatter, the next window's gather brought the ice column's
+            # categories back and the forecast in tiles was another one.
+            from gpuwm.ocean.seaice import CROSSING_FIELDS
+            static_out -= ({"fields/sst", "fields/xice", "fields/xicem"}
+                           | {"fields/" + key for key in CROSSING_FIELDS})
         skip_in = self.zeros | unused | _EOS_OUTPUTS
         skip_out = self.zeros | unused | static_out | {"scratch/diff1_theta_initial"}
         ephemeral_out = set(_EOS_OUTPUTS)
+        interior_only = frozenset()
 
         # HAILCAST stone-model arrays are untouched on non-haildt steps.
         if scalars is not None and "elapsed_seconds" in scalars:
@@ -861,10 +963,18 @@ class StepInventory:
                         skip_in |= _HAILCAST_CADENCE_2D
                         skip_out |= _HAILCAST_CADENCE_2D
 
-        # Lightning and hourly NWP have their own reflectivity triggers
-        # (excluded above). Keep both directions on output steps because
-        # microphysics may restore the old specified-boundary ring.
-        if not refl_due:
+        if _shin_severe(cfg):
+            # Both supported PBLs reduce the same local extrema. Only
+            # window fields may discard their halos. The lightning filters
+            # and the HAILCAST updraft mask still need neighbouring cells.
+            # REFD_MAX samples level 0 on *every* diagnostic step, after
+            # restoration of the specified-edge ring. Keep REFL_10CM both
+            # ways even between frames. Current diagnostics are complete
+            # replacements. Publish them at every normal reader boundary.
+            interior_only = _SHIN_WINDOW
+            skip_in |= _SEVERE_CURRENT
+            ephemeral_out.update(_SEVERE_CURRENT)
+        elif not refl_due:
             skip_in |= {REFL_KEY}
             skip_out |= {REFL_KEY}
 
@@ -913,15 +1023,15 @@ class StepInventory:
                 rad_due_next = _radiation_step_due(
                     itimestep + 1, stepra, radt_minutes, cfg.ra_call_offset)
 
-        # NSSL2 unconditionally overwrites state/effc, effi, effs every step
+        # NSSL2 and Thompson 4.6.1 overwrite state/effc, effi, effs every step
         # (preserving only the 1-cell spec_zone ring on specified domains).
         # Only RRTMGP radiation (before MP) and checkpoints/history read them.
         # Keep gather on pre-rad/publish steps so spec_zone ring restore is exact.
-        if cfg.mp_physics == 18:
+        if _refreshes_radii(cfg):
             if not rad_due_now and not rad_due_next and not publish_ephemeral:
-                skip_in |= _NSSL_EFF_RADII
+                skip_in |= _MP_EFF_RADII
             if not rad_due_next:
-                ephemeral_out.update(_NSSL_EFF_RADII)
+                ephemeral_out.update(_MP_EFF_RADII)
 
         pbl_due = (
             physics_reuses_pbl_composition(cfg)
@@ -984,13 +1094,15 @@ class StepInventory:
             if rad_clean:
                 skip_in |= _RAD_ONLY_2D_IO
                 rad_held_out = _RAD_HELD_2D_OUT | _RAD_ONLY_2D_IO
-        self.inputs = skip_in
-        self.outputs = skip_out
+        self.interior_only = interior_only
+        self.inputs = skip_in - moved
+        self.outputs = skip_out - moved
         self.radiation_count = count
         self.rad_held_out = rad_held_out
         try:
             yield
         finally:
+            self.interior_only = frozenset()
             self.inputs = self.outputs = frozenset()
             self.radiation_count = None
             self.rad_held_out = frozenset()
@@ -1155,7 +1267,8 @@ def carrier_scalars(state) -> dict[str, object]:
         clock = host_clock(state)
         out["lightning_clock"] = {"activation": clock["activation"],
                                   "calendar": list(clock["calendar"])}
-    for name in ("_nwp_itimestep", "_history_window", "_interval_origin", "_native_nwp_prepared"):
+    for name in ("_nwp_itimestep", "_history_window", "_interval_origin", "_native_nwp_prepared",
+                 "_dfi_physics_epoch"):
         if hasattr(state, name):
             out[name] = getattr(state, name)
     for name in SCHEME_STEP_COUNTERS:
@@ -1174,6 +1287,14 @@ def carrier_scalars(state) -> dict[str, object]:
         out["ysu_nan_guard_fires"] = int(driver.ysu_nan_guard_fires)
         out["microphysics_updates"] = int(driver.microphysics_updates)
         out["swdd_from_scheme"] = bool(getattr(driver, "_swdd_from_scheme", False))
+        sea = getattr(driver, "surface_analysis", None)
+        if sea is not None and sea.held_records():
+            out["surface_analysis_held"] = sea.held_records()
+        if storm_scale_fast.multirate_physics_requested():
+            from gpuwm.core.multirate import pbl_checkpoint_payload
+            cadence, _rates = pbl_checkpoint_payload(driver)
+            if cadence is not None:
+                out["multirate_pbl"] = cadence
         fire = getattr(driver, "fire", None)
         if fire is not None:
             from tilestream.sfire import clock_values
@@ -1293,7 +1414,8 @@ def set_carrier_scalars(state, values) -> None:
     if incoming is not None or getattr(state, "_lightning_host_clock", None) is not None:
         state._lightning_host_clock = (None if incoming is None else
             {"activation": incoming["activation"], "calendar": list(incoming["calendar"])})
-    for name in ("_nwp_itimestep", "_history_window", "_interval_origin", "_native_nwp_prepared"):
+    for name in ("_nwp_itimestep", "_history_window", "_interval_origin", "_native_nwp_prepared",
+                 "_dfi_physics_epoch"):
         if name in values:
             setattr(state, name, values[name])
     for name in SCHEME_STEP_COUNTERS:
@@ -1318,6 +1440,11 @@ def set_carrier_scalars(state, values) -> None:
         driver.ysu_nan_guard_fires = int(values["ysu_nan_guard_fires"])
         driver.microphysics_updates = int(values["microphysics_updates"])
         driver._swdd_from_scheme = bool(values.get("swdd_from_scheme", False))
+        if values.get("surface_analysis_held") and getattr(driver, "surface_analysis", None) is not None:
+            driver.surface_analysis.goes_on_with(values["surface_analysis_held"], state.elapsed_seconds)
+        if storm_scale_fast.multirate_physics_requested():
+            from gpuwm.core.multirate import set_pbl_cadence
+            set_pbl_cadence(driver, values.get("multirate_pbl"))
         if "fire_clocks" in values:
             from tilestream.sfire import restore_clocks
             restore_clocks(driver.fire, values["fire_clocks"])
@@ -1631,7 +1758,7 @@ def unsupported_shapes(manifest, nz: int, ny: int, nx: int,
 
 def default_builder(cfg, seed: int = 20_260_731, *,
                     start_time=None, latitude_deg: float = 35.0,
-                    longitude_deg: float = -97.5, shared=None):
+                    longitude_deg: float = -97.5, shared=None, physics=None, prepare=None, terrain=None):
     """``(state, driver)`` -- a seeded moist state with physics attached.
 
     ``harness.make_state`` cannot serve here for two reasons and both are
@@ -1680,10 +1807,13 @@ def default_builder(cfg, seed: int = 20_260_731, *,
 
     from tilestream import harness as _harness
 
+    # ``physics`` replaces arguments of ``initialize_physics``; ``prepare`` is
+    # given the state before the physics is attached to it; ``terrain`` (m)
+    # replaces the flat ground.
     coord = make_vertical_coord(cfg.nz, hybrid_opt=cfg.hybrid_opt,
                                 etac=cfg.etac)
     base = make_base_state(coord, lambda z: wk82_sounding(z)[0],
-                           p_surf=cfg.p_surf, ztop=cfg.ztop, terrain_z=None)
+                           p_surf=cfg.p_surf, ztop=cfg.ztop, terrain_z=terrain)
     if shared is None:
         state = init_at_rest(cfg, coord, base)
     else:
@@ -1720,32 +1850,37 @@ def default_builder(cfg, seed: int = 20_260_731, *,
     if getattr(state, "qv", None) is not None:
         z = np.asarray(state.height_half(), dtype=np.float64)
         qv_col = wk82_sounding(z)[1]
+        if qv_col.ndim == 1:
+            z, qv_col = z[:, None, None], qv_col[:, None, None]
         state.qv[...] = cp.asarray(
-            np.maximum(qv_col[:, None, None]
+            np.maximum(qv_col
                        * (1.0 + 0.20 * rng.standard_normal(state.qv.shape)),
                        1e-9), dtype=state.qv.dtype)
         if getattr(state, "qc", None) is not None:
             blob = 4.0e-4 * np.exp(-((z - 4000.0) / 2500.0) ** 2)
             state.qc[...] = cp.asarray(
-                np.maximum(blob[:, None, None]
+                np.maximum(blob
                            * (1.0 + 0.3 * rng.standard_normal(
                                state.qc.shape)), 0.0),
                 dtype=state.qc.dtype)
         update_diagnostics(state)
 
+    if prepare is not None:
+        prepare(state)
     if not physics_driver_required(cfg):
         return state, None
     if start_time is None:
         start_time = datetime(2011, 4, 27, 18, 0, 0, tzinfo=timezone.utc)
     lat = np.full((cfg.ny, cfg.nx), float(latitude_deg), dtype=np.float64)
     lon = np.full((cfg.ny, cfg.nx), float(longitude_deg), dtype=np.float64)
-    driver = initialize_physics(
-        state, cfg,
-        radiation_start_time=start_time,
-        radiation_latitude=lat, radiation_longitude=lon,
-        noahmp_start_time=start_time,
-        noahmp_latitude=lat, noahmp_longitude=lon,
-        **_harness.declared_carrier_kwargs(cfg))
+    from gpuwm.hydro.windows import made_up
+    with made_up():
+        driver = initialize_physics(state, cfg, **{
+            "radiation_start_time": start_time,
+            "radiation_latitude": lat, "radiation_longitude": lon,
+            "noahmp_start_time": start_time,
+            "noahmp_latitude": lat, "noahmp_longitude": lon,
+            **_harness.declared_carrier_kwargs(cfg), **(physics or {})})
     _harness.declare_offline_gsw(driver, cfg)
     # The radiation adapter is only reachable once the driver exists, so the
     # RRTMGP half of the sharing is attached here rather than above.

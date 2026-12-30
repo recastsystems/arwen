@@ -25,7 +25,6 @@ the cloud fraction, the momentum transport).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 
 from gpuwm.core.device_cache import cuda_cache
 
@@ -143,7 +142,7 @@ def workspace_bytes(nz: int, columns: int, *, aerosol: bool) -> int:
     return int(total)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _device_table_on(_device: int):
     import cupy as cp
 
@@ -234,6 +233,21 @@ def validate_layout(inputs: dict, outputs: dict) -> tuple[int, int]:
     return nz, int(np.prod(shape[1:]))
 
 
+def _workspaces(xp, nz: int, tile: int, *, aerosol: bool):
+    """The launch's three workspaces (float32, float64, aerosol float64), asked for from the largest down.
+
+    THE BREAKAGE: a window of 84 x 66 x 50 with aerosol in tiles on 6 GiB. The workspaces went back to the pool after
+    each launch and were asked for again smallest first. Small arrays had settled in the place of the 118 MB one, so
+    it took the place of the 145 MB one, that took the place of the 1,200 MB one, and the third launch found no room
+    for the largest with 1,218 MB free in the pool. The plan had counted all three.
+    """
+    asked = {"floats": (workspace_floats(nz, tile), xp.float32), "doubles": (workspace_doubles(nz, tile), xp.float64),
+             "aerosol": (max(1, workspace_aerosol_doubles(nz, tile)) if aerosol else 1, xp.float64)}
+    held = {name: xp.empty(n, dtype=kind) for name, (n, kind) in
+            sorted(asked.items(), key=lambda item: -item[1][0] * np.dtype(item[1][1]).itemsize)}
+    return held["floats"], held["doubles"], held["aerosol"]
+
+
 def launch_mskf(inputs: dict, outputs: dict, *, dx: float, dt: float,
                 cudt_minutes: float, phase: MskfPhase, aercu_opt: int = 0,
                 aercu_fct: float = 1.0, kf_edrates: int = 1,
@@ -281,11 +295,7 @@ def launch_mskf(inputs: dict, outputs: dict, *, dx: float, dt: float,
     constants = ((_aerosol_constants(),)
                  if int(aercu_opt) > 0 and not is_strict() else ())
     tile = tile_columns(ncol, _multiprocessors(), aerosol=int(aercu_opt) > 0)
-    wsf = cp.empty(workspace_floats(nz, tile), dtype=cp.float32)
-    wsd = cp.empty(workspace_doubles(nz, tile), dtype=cp.float64)
-    wsa = (cp.empty(max(1, workspace_aerosol_doubles(nz, tile)),
-                    dtype=cp.float64) if int(aercu_opt) > 0
-           else cp.empty(1, dtype=cp.float64))
+    wsf, wsd, wsa = _workspaces(cp, nz, tile, aerosol=int(aercu_opt) > 0)
     status = cp.zeros(1, dtype=cp.int32)
     aer = (cp.ascontiguousarray(aerocu, dtype=cp.float32)
            if aerocu is not None else cp.zeros(1, dtype=cp.float32))

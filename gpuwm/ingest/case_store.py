@@ -47,6 +47,13 @@ class CasePhysicsContext:
     radiation_column_chunk: int
     cam_ozone: object = None
     single_domain_pbl_cadence: bool = True
+    #: The cells the soil ingest made sea ice.  The sealed surface does not
+    #: carry them, and XICE does not tell: ``seaice_threshold`` under
+    #: ``fractional_seaice = 1`` leaves a cell it converted at XICE 0.
+    sea_ice_cells: object = None
+    #: The forcing's skin before open water took the SST: the ice skin of a
+    #: lake the lake analysis has frozen and the forcing ran as water.
+    input_skin: object = None
 
     def __call__(self, result, cfg, met, surface, static, landuse_attrs,
                  grid, valid_time, *, row_start, domain_rows,
@@ -59,13 +66,18 @@ class CasePhysicsContext:
             raise ValueError('resolved soil categories differ from the case grid')
         rows = slice(row_start, row_start + cfg.ny)
         soil = _physics_soil(surface)
+        if self.sea_ice_cells is not None:
+            soil.sea_ice_cells = self.sea_ice_cells[rows]
+        soil_fields = {'SST': self.sst[rows]}
+        if self.input_skin is not None:
+            soil_fields['SKINTEMP'] = self.input_skin[rows]
         cam = self.cam_ozone
         if cam is not None:
             from dataclasses import replace
             lat, lon = grid.latlon_mass()
             cam = replace(cam, latitude_deg=lat, longitude_deg=lon)
         _initialize_real_case_physics(
-            result, cfg, met, soil, {'SST': self.sst[rows]}, static,
+            result, cfg, met, soil, soil_fields, static,
             landuse_attrs, grid, valid_time, vertical=self.vertical,
             reconciled_soil_type=self.reconciled_soil_type[rows],
             trace_gas_overrides=self.trace_gas_overrides,
@@ -126,12 +138,16 @@ def write_case_store_input(request, *, cfg, vertical, times, initial_result,
     identity, receipt = _write_case_cache(
         request, cfg=cfg, vertical=vertical, times=times, initial_result=initial_result,
         met=met, soil=soil, boundaries=boundaries)
+    sea_ice = getattr(soil, 'sea_ice_cells', None)
+    skin = soil_fields.get('SKINTEMP')
     context = CasePhysicsContext(
         vertical=vertical, reconciled_soil_type=_host(reconciled_soil_type),
         sst=_host(soil_fields.get('SST', soil.tsk)),
         trace_gas_overrides=trace_gas_overrides,
         radiation_column_chunk=radiation_column_chunk, cam_ozone=cam_ozone,
-        single_domain_pbl_cadence=request.single_domain_pbl_cadence)
+        single_domain_pbl_cadence=request.single_domain_pbl_cadence,
+        sea_ice_cells=None if sea_ice is None else _host(sea_ice),
+        input_skin=None if skin is None else _host(skin))
     return CaseStoreInput(request.path, identity, context,
                           dict(landuse_attrs), constant_glw_wm2, receipt,
                           tuple(request.admissions))
@@ -156,13 +172,21 @@ def seal_child_case(request, initialized, domain, *, exp, data, forcing_times,
         initial_result=real, met=initialized.horizontal, soil=initialized.soil,
         boundaries=None, domain=domain)
     sea_ice = getattr(initialized.soil, "sea_ice_cells", None)
+    # The records of a nest's sea temperature and ice are found with its whole grid; every slab reads the same ones.
+    from gpuwm.surface_series import bind_runtime_series
+    sea_records = bind_runtime_series(
+        cfg, exp.start_time, grid_id=grid_id, outer_cfg=exp.root.run, exp=exp, grid=initialized.grid,
+        static=initialized.static_fields, landuse_attrs=geog.landuse_global_attrs()).surface_analysis
 
     def initialize_slab(result, cfg, met, surface, static, landuse_attrs,
                         grid, valid_time, *, row_start, domain_rows,
                         center_lat=None, constant_glw_wm2=None):
-        slab_domain = replace(domain, run=cfg)
         slab_exp = replace(exp, domains=tuple(
-            slab_domain if dc.grid_id == grid_id else dc for dc in exp.domains))
+            replace(dc, run=replace(cfg, surface_analysis=sea_records)) if dc.grid_id == grid_id else dc
+            for dc in exp.domains))
+        # The experiment makes its domains anew where their tiles carry something of the run (the ozone of legacy
+        # RRTMG, nudging, a split): the nest prepared is the one it holds then.
+        slab_domain = slab_exp.domain(grid_id)
         soil = _physics_soil(surface)
         if sea_ice is not None:
             soil.sea_ice_cells = sea_ice[row_start:row_start + cfg.ny]
@@ -176,7 +200,12 @@ def seal_child_case(request, initialized, domain, *, exp, data, forcing_times,
     metadata = SimpleNamespace(**{
         name: getattr(real, name, None) for name in (
             "initial_perturbation", "hydrometeor_initialization",
-            "aerosol_initialization", *moisture_floor_field_names(real))})
+            "aerosol_initialization", "preparation", *moisture_floor_field_names(real))})
+    if cfg.dfi_opt and cfg.dfi_write_filtered_input:
+        from gpuwm.wrf_direct import runtime_wrfinput_fields
+        metadata.dfi_input_snapshot = runtime_wrfinput_fields(
+            real, initialized.horizontal, initialized.soil, initialized.static_fields, initialized.grid,
+            cfg, exp.domain_start_time(grid_id))
     return PreparedRealCase(
         cfg=cfg, grid=initialized.grid, static_fields=initialized.static_fields,
         initial_result=metadata, final_analysis=None,
@@ -188,25 +217,34 @@ def seal_child_case(request, initialized, domain, *, exp, data, forcing_times,
                                   receipt, tuple(request.admissions)))
 
 
-def build_case_store(prepared, *, valid_time, decision, options, log=print):
-    """Use the existing row-slab loader and its exact pinned-memory guard."""
-    from dataclasses import replace
-
-    from gpuwm.ingest.prepared_store import store_from_prepared_cache
+def case_slabs(prepared, *, valid_time, decision):
+    """The sealed cache of a case and how its row slabs are built: ``(path, options)``."""
     from gpuwm.native_wrf_contract import native_static_export_fields
 
     inputs = prepared.store_input
     if inputs is None:
         raise ValueError('case has no sealed host initialization')
-    static = native_static_export_fields(prepared.static_fields, prepared.grid)
-    bundle = store_from_prepared_cache(
-        inputs.path, expected_identity=inputs.identity, cfg=prepared.cfg,
-        static=static, landuse_attrs=inputs.landuse_attrs,
-        grid=prepared.grid, valid_time=valid_time,
+    return inputs.path, dict(
+        expected_identity=inputs.identity, cfg=prepared.cfg,
+        static=native_static_export_fields(prepared.static_fields, prepared.grid),
+        landuse_attrs=inputs.landuse_attrs, grid=prepared.grid, valid_time=valid_time,
         rows_per_slab=min(64, int(decision.tile_ny), int(prepared.cfg.ny)),
-        budget_bytes=options.host_budget_bytes,
-        physics_initializer=inputs.physics,
-        constant_glw_wm2=inputs.constant_glw_wm2, log=log)
+        physics_initializer=inputs.physics, constant_glw_wm2=inputs.constant_glw_wm2)
+
+
+def build_case_store(prepared, *, valid_time, decision, options, log=print, slabs=None):
+    """Use the existing row-slab loader and its exact pinned-memory guard.
+
+    ``slabs`` is :func:`case_slabs` of the same case, when the caller needs it afterwards too.
+    """
+    from dataclasses import replace
+
+    from gpuwm.ingest.prepared_store import store_from_prepared_cache
+
+    path, slab_options = slabs or case_slabs(prepared, valid_time=valid_time, decision=decision)
+    inputs = prepared.store_input
+    bundle = store_from_prepared_cache(
+        path, **slab_options, budget_bytes=options.host_budget_bytes, log=log)
     initial = SimpleNamespace(
         **vars(prepared.initial_result), state=bundle.template,
         coord=bundle.coord, base=bundle.base)
@@ -251,8 +289,8 @@ def admit_case_initialization(request, cfg, met, times):
     interpolation had already allocated on the card, and could only
     refuse.  ``runtime.prepare_real_case`` now prices the whole host-store
     preparation before its first device allocation and runs the
-    transforms on the CPU when the card cannot hold them (A65).  The
-    device estimate is still recorded.  An unknown price never becomes a
+    transforms in batches when the card cannot hold them whole (A65).
+    The device estimate is still recorded.  An unknown price never becomes a
     feature refusal.
     """
     from gpuwm.core.preflight import (
@@ -272,7 +310,7 @@ def admit_case_initialization(request, cfg, met, times):
     device_budget = resources.get('device_budget_bytes')
     host_budget = resources.get('host_available_bytes')
     record = {
-        'preprocess_backend': request.backend, 'state_backend': 'cpu',
+        'preprocess_backend': request.backend, 'state_backend': 'store',
         'analysis_fields': shapes, 'forcing_times': len(times),
         'device_initialization_envelope_bytes': estimate.device.peak_envelope_bytes,
         'device_budget_bytes': device_budget,

@@ -49,20 +49,21 @@ Task-2 runtime prints and the catalog consumes.
 
 from __future__ import annotations
 
-import glob as _glob
-import io
 import math
 import os
 import re
-import tomllib
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Mapping
 
+from gpuwm.config_authority import config_tables
 from gpuwm.config_keys import KeyRow, key_rows
 from gpuwm.experiment import (ExperimentConfig, build_experiment,
-                              did_you_mean, review_root_footprint)
+                              did_you_mean, review_root_footprint,
+                              with_settled_setting_types)
 from gpuwm.explain import layered, warn
+from gpuwm.filesystem_paths import matching_paths
+from gpuwm.prep_output import shell_word
 
 _GLOB_CHARS = frozenset("*?[")
 
@@ -70,6 +71,9 @@ _GLOB_CHARS = frozenset("*?[")
 #: This is the one path variable with a default, so a committed config
 #: that references it resolves on a machine that sets nothing.
 CASE_DATA_ROOT_ENV = "GPUWM_CASE_DATA_ROOT"
+
+#: The default geography folder as generated configurations spell it.
+DEFAULT_GEOG_ROOT_TEXT = "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG"
 
 _PATH_VARIABLE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -122,6 +126,13 @@ def case_data_root() -> Path:
 
 def expand_path_variables(value: str, key: str, source: str) -> str:
     """Expand ``${NAME}`` references in a declared path (fail-loud)."""
+    if value.strip().rstrip("/") == DEFAULT_GEOG_ROOT_TEXT:
+        # What `gpuwm domain` writes for "the default geography folder".
+        # THE BREAKAGE (to 3.1.3): with GPUWM_WPS_GEOG set, fetch-geog and the
+        # doctor used the archive it names, and an ERA5 config was refused for
+        # land data missing in $GPUWM_CASE_DATA_ROOT/WPS_GEOG.
+        from gpuwm.geog_assets import default_geog_root
+        return str(default_geog_root())
     def replace(match: re.Match) -> str:
         name = match.group(1)
         raw = os.environ.get(name)
@@ -165,7 +176,7 @@ CASE_DATA_KEY_ROWS = key_rows(
            "declared together with it"),
     KeyRow("preprocess_backend", "string", None,
            "where this route prepares the root domain: cuda, cpu or auto; "
-           "absent is auto, which moves to the CPU on a busy or full card"),
+           "absent is auto: on the card, or on the CPU where no card can be used"),
 )
 
 #: The backends ``[case_data] preprocess_backend`` names
@@ -259,7 +270,7 @@ def _emitting_command(source: str) -> str:
     flag = f" --source {ids[0]}" if len(ids) == 1 else (
         f" --source <{'|'.join(ids)}>" if ids else "")
     return (f"gpuwm domain{flag} --point LAT,LON "
-            f"--cycle YYYY-MM-DDTHH --out {source}")
+            f"--cycle YYYY-MM-DDTHH --out {shell_word(source)}")
 
 
 def _case_data_skeleton() -> str:
@@ -299,7 +310,7 @@ def _missing_case_data_table_refusal(source: str, raw: Mapping) -> str:
             f"its [fetch] table declares source {declared_source!r}, which "
             "the config-driven route does not decode -- this config is not "
             "missing a table, it is on the prepared route.\n"
-            f"  remedy: run it with `gpuwm go {source}`, which drives that "
+            f"  remedy: run it with `gpuwm go {shell_word(source)}`, which drives that "
             "route's chain (or names the runner for it); `gpuwm run`, "
             "`gpuwm static` and `gpuwm ingest` execute the config-driven "
             "route only.",
@@ -540,11 +551,14 @@ class CaseDataConfig:
     static_highres: object | None = None
     #: Where the root domain's preparation runs (``cuda``, ``cpu`` or
     #: ``auto``), from ``[case_data] preprocess_backend`` or ``gpuwm run
-    #: --preprocess-backend``.  ``None`` is ``auto``: the preparation moves
-    #: to the CPU when the card reads busy or cannot hold it, so two runs
-    #: of one comparison could start from different preparations; naming
-    #: it pins both.
+    #: --preprocess-backend``.  ``None`` is ``auto``: on the card, in
+    #: batches where a run in tiles finds too little free memory, and on
+    #: the CPU only where no card can be used.  The CPU's last digits
+    #: differ, so naming it pins two runs of one comparison on two machines.
     preprocess_backend: str | None = None
+    #: ``(grid_id, parent_id)`` of the nests the WPS namelist does not list
+    #: (:func:`_with_unlisted_nests`); empty where it lists every domain.
+    unlisted_nests: tuple[tuple[int, int], ...] = ()
     authority_backed: bool = field(default=False, repr=False, compare=False)
     authority_identity_forcing: tuple[Path, ...] = field(
         default=(), repr=False, compare=False)
@@ -714,14 +728,24 @@ def resolved_case_data_paths(raw: dict, *, base_dir: Path, source: str) -> dict:
 DECLARED_PATH_TABLES = ("case_data", "static", "ingest")
 
 
+#: The ``[case_data]`` strings that name no file.
+_CASE_DATA_TEXT_KEYS = frozenset({
+    "output_title", "source_orography_variable", "water_temperature_policy",
+    "preprocess_backend", "gfs_snow_convention", "gfs_lake_skin", "gfs_lake_ice",
+})
+
+
 def rebase_declared_paths(raw: dict, base_dir: Path) -> list[dict]:
-    """Make every relative declared input absolute against ``base_dir``."""
+    """Make every relative declared input absolute against ``base_dir``, patterns included."""
 
     rebased: list[dict] = []
 
     def walk(node: object, trail: tuple[str, ...]) -> None:
         if isinstance(node, dict):
             for key, value in list(node.items()):
+                if trail == ("case_data",) and key in _CASE_DATA_TEXT_KEYS:
+                    # A title that is also the name of a folder is a title.
+                    continue
                 if isinstance(value, str):
                     moved = _rebase_declared_path(value, base_dir)
                     if moved is not None:
@@ -767,7 +791,8 @@ def _rebase_declared_path(value: str, base_dir: Path) -> str | None:
     if candidate.is_absolute():
         return None
     resolved = (base_dir / candidate)
-    if not resolved.exists():
+    if not resolved.exists() and not (
+            forcing_has_glob(value) and matching_paths(resolved)):
         return None
     return str(resolved.resolve())
 
@@ -789,6 +814,8 @@ def inputs_named_in_full(raw: dict, config: Path) -> dict:
         out["case_data"] = resolved_case_data_paths(
             raw["case_data"], base_dir=config.parent, source=str(config))
     rebase_declared_paths(out, config.parent)
+    from gpuwm.config import anchor_experiment_file_paths
+    anchor_experiment_file_paths(out, config)
     return out
 
 
@@ -879,7 +906,7 @@ def _resolve_forcing(base_dir: Path, value, source: str, *,
     for entry in entries:
         path = _resolve_path(base_dir, entry, "forcing", source)
         if forcing_has_glob(str(entry)):
-            matches = sorted(Path(hit) for hit in _glob.glob(str(path)))
+            matches = sorted(Path(hit) for hit in matching_paths(path))
             if not matches:
                 # A caller that never opens the forcing (gpuwm static)
                 # must not be refused because the cycle it does not read
@@ -1189,7 +1216,7 @@ def optional_case_data_from_config(path, *, expected_sha256=None):
     if expected_sha256 is not None and authority.sha256 != expected_sha256:
         raise ValueError("case-data experiment authority digest differs from its pin")
     return optional_case_data_from_tables(
-        tomllib.loads(authority.payload.decode("utf-8")),
+        config_tables(authority.payload),
         source=str(authority.source), base_dir=authority.base_dir)
 
 
@@ -1355,7 +1382,7 @@ def gfs_preparation_policy_from_config(path, data, *, expected_sha256=None):
     authority = read_config_authority(path)
     if expected_sha256 is not None and authority.sha256 != expected_sha256:
         raise ValueError("GFS preparation experiment authority digest differs from its pin")
-    raw = tomllib.loads(authority.payload.decode("utf-8"))
+    raw = config_tables(authority.payload)
     return gfs_preparation_policy(
         data, raw.get("ingest"), case_table=raw.get("case_data"),
         source=str(authority.source))
@@ -1375,7 +1402,7 @@ def trace_gas_overrides_from_config(path, *, expected_sha256=None):
     if expected_sha256 is not None and authority.sha256 != expected_sha256:
         raise ValueError("trace-gas experiment authority digest differs from its pin")
     return trace_gas_overrides_from_tables(
-        tomllib.loads(authority.payload.decode("utf-8")),
+        config_tables(authority.payload),
         source=str(authority.source), base_dir=authority.base_dir)
 
 
@@ -1385,7 +1412,7 @@ def load_case_data(path: str | Path) -> CaseDataConfig:
 
     authority = read_config_authority(path)
     path = authority.source
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     table = raw.get("case_data")
     if table is None:
         raise ValueError(
@@ -1415,15 +1442,18 @@ def load_experiment_case_bytes(
     if not isinstance(payload, bytes):
         raise TypeError("experiment config payload must be bytes")
     base = Path(base_dir)
-    raw = tomllib.load(io.BytesIO(payload))
+    raw = config_tables(payload, source)
     from gpuwm.vertical_contract import validate_config_source_top
 
+    raw = with_settled_setting_types(raw, source)
     validate_config_source_top(raw, context=source)
     # The whole shape, read before the companion tables are split off:
     # the missing-table refusal reports which tables the file DID carry
     # and which route its [fetch] hints put it on, and neither survives
     # the pops below.
     shape = dict(raw)
+    from gpuwm.config import anchor_experiment_file_paths
+    anchor_experiment_file_paths(raw, base / "experiment.toml")
     table = raw.pop("case_data", None)
     # An advisory [fetch] hints table (emitted by `gpuwm domain`) splits
     # off the same way; its schema is owned by gpuwm.fetch and validated,
@@ -1456,6 +1486,8 @@ def load_experiment_case_bytes(
         from gpuwm.ingest.soil_downscale import parse_ingest_table
         ingest_policy = parse_ingest_table(ingest_table, source=source)
     static_table = raw.pop("static", None)
+    from gpuwm.experiment import born_between_forcing_times, declared_forcing_interval
+    born_between_forcing_times(raw, declared_forcing_interval(fetch_table, table), source)
     # Validate the experiment FIRST so an invalid experiment surfaces its
     # own error even when [case_data] is also missing.
     experiment = build_experiment(raw, source=source)
@@ -1466,6 +1498,8 @@ def load_experiment_case_bytes(
     review_root_footprint(experiment, source)
     if table is None:
         raise ValueError(_missing_case_data_table_refusal(source, shape))
+    from gpuwm.static.terrain_smoothing import refuse_moving_reach
+    refuse_moving_reach(raw.get("domain"), experiment, source=source)
     data = build_case_data(table, source=source, base_dir=base,
                            require_inputs=require_inputs,
                            require_met_inputs=require_met_inputs)
@@ -1497,7 +1531,40 @@ def load_experiment_case_bytes(
         declared_ice = declared_lake_ice(ingest_policy, source=source)
         if declared_ice is not None:
             data = replace(data, lake_ice=declared_ice)
-    return experiment, data
+    return experiment, _with_unlisted_nests(experiment, data, source)
+
+
+def _with_unlisted_nests(experiment, data, source):
+    """Note the nests that stand in the configuration and not in its WPS namelist.
+
+    THE BREAKAGE THIS PREVENTS: a nest written into a file whose namelist
+    names d01 alone stopped ``gpuwm run`` at its start with "domain_id=2 is
+    absent from namelist.wps domain IDs (1,)".  The configuration has every
+    grid; the namelist is read for ``geog_data_res`` only, and such a nest
+    takes its parent's, as ``gpuwm go`` gives it
+    (gpuwm.companion_domains.renew_imported_wps).
+    """
+    from gpuwm.explain import warn
+    from gpuwm.fortran_namelist import read_namelist_text
+    from gpuwm.static.build import _parse_wps_namelist
+    from gpuwm.wps_domain_ids import domain_ids_from_wps_text
+
+    if all(int(dc.parent_id) == 0 for dc in experiment.domains) or not Path(data.wps_namelist).is_file():
+        return data
+    try:
+        max_dom = int(_parse_wps_namelist(data.wps_namelist).get("max_dom", [1])[0])
+        listed = domain_ids_from_wps_text(read_namelist_text(data.wps_namelist), max_dom)
+    except (ValueError, OSError):
+        return data  # the first reader of the namelist says what is wrong with it
+    nests = tuple((int(dc.grid_id), int(dc.parent_id)) for dc in experiment.domains
+                  if int(dc.grid_id) not in listed and int(dc.parent_id) != 0)
+    if not nests:
+        return data
+    warn(f"{', '.join(f'd{gid:02d}' for gid, _ in nests)} of {source} "
+         f"{'is' if len(nests) == 1 else 'are'} not in {data.wps_namelist}: geography datasets "
+         "(geog_data_res) as for the domain around it",
+         why="the namelist gives the datasets only; the grids are the configuration's.", once=True)
+    return replace(data, unlisted_nests=nests)
 
 
 def load_experiment_case(path: str | Path, *,

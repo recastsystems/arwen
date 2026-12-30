@@ -871,12 +871,9 @@ def header_equivalence(mono_header: dict, st_header: dict) -> dict:
     * ``written_mode`` (``restart.WRITTEN_MODE_HEADER_KEY``) names the
       memory road that wrote the file.  It is provenance and never identity
       (``restart.written_mode_note``): the resident writer stamps
-      ``resident`` and the streamed writer does not stamp at all yet, so
-      demanding equality here reported four equivalent checkpoints as
-      different.  What IS checked is that the streamed file never claims the
-      resident road: a streamed header must name ``streamed`` or nothing,
-      because a stamp saying ``resident`` on a store-written file is the
-      one wrong answer this key can give.
+      ``resident`` and the streamed writer ``streamed``, so demanding
+      equality here would report equivalent checkpoints as different.  What
+      IS checked is that the streamed file says so.
 
     Everything else is still compared, so a key restart.py grows is still
     caught here.
@@ -895,7 +892,7 @@ def header_equivalence(mono_header: dict, st_header: dict) -> dict:
         "values_equal": not value_diff,
         "value_diff": value_diff,
         "streamed_written_mode": st_mode,
-        "written_mode_ok": st_mode in (None, restart.STREAMED_WRITTEN_MODE),
+        "written_mode_ok": st_mode == restart.STREAMED_WRITTEN_MODE,
     }
 
 

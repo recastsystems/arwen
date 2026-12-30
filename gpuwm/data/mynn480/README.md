@@ -12,6 +12,10 @@ ships it, under WRF's public-domain statement
 | `phys/MYNN-EDMF/WRF/module_bl_mynnedmf_common.F90` | `20c0e0c7c3ee0c08e4de67a6479049ef948022c11c70cff37e1a22b0bfd398ba` |
 | `phys/MYNN-EDMF/WRF/module_bl_mynnedmf_driver.F90` | `b3e0646a53ad917521cf858818897c4eed019101b77686e32c8488326cee2cd4` |
 
+WRF gives `k50`, the highest level within 50 m of the ground, no value where the middle of the lowest layer lies above
+50 m (module_bl_mynnedmf.F90:6504,6545) and reads it all the same. It starts at 1 here, the least the loop that reads it takes.
+With a lowest layer thinner than 100 m it is always set and no word changes.
+
 `model.cu`, `schema49.json` and `schema50.json` are generated offline by
 `tools/mynn_wrf480_port` with the 4.7.1 recipe: `lower.py` (native REAL
 constants dumped from the native modules, F90 lowered to fixed-form F77),

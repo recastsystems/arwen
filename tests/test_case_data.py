@@ -231,12 +231,44 @@ def test_forcing_glob_expands_sorted_and_rejects_empty(tmp_path):
         load_case_data(path)
 
 
+def test_forcing_is_found_in_a_project_folder_named_with_brackets(tmp_path):
+    """``Case [1]`` read as a pattern means ``Case 1``: nothing was found."""
+
+    folder = tmp_path / "Case [1]"
+    folder.mkdir()
+    wanted = (folder / "forcing" / "era5_a.grb", folder / "forcing" / "era5_b.grb")
+    pattern = _CASE_DATA_TOML.replace(
+        '["forcing/era5_a.grb", "forcing/era5_b.grb"]', '["forcing/*.grb"]')
+    assert load_case_data(make_case_toml(folder, case_data=pattern)).forcing == wanted
+    named = _CASE_DATA_TOML.replace(
+        '["forcing/era5_a.grb", "forcing/era5_b.grb"]',
+        "[" + ", ".join(f'"{path.as_posix()}"' for path in wanted) + "]")
+    assert load_case_data(make_case_toml(folder, case_data=named)).forcing == wanted
+
+
 def test_load_experiment_case_returns_validated_pair(tmp_path):
     path = make_case_toml(tmp_path)
     exp, data = load_experiment_case(path)
     assert exp.name == "case_data_fixture"
     assert exp.start_time == datetime(1999, 5, 3, 12)
     assert data.output_title == "fixture title"
+
+
+def test_run_door_finds_a_file_beside_the_config_from_any_folder(
+        tmp_path, monkeypatch):
+    """`gpuwm run case/my.toml` looked for tslist = "stations.txt" in the
+    caller's folder only, while [case_data] paths resolved."""
+    path = make_case_toml(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    assert text.count("[shared]\n") == 1
+    path.write_text(text.replace("[shared]\n", '[shared]\ntslist = "stations.txt"\nmax_ts_level = 8\n'),
+                    encoding="utf-8")
+    (tmp_path / "stations.txt").write_text("x", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    exp, _data = load_experiment_case(path)
+    assert exp.root.run.tslist == str((tmp_path / "stations.txt").resolve())
 
 
 def test_catalog_orography_and_dated_co2_policies_are_reachable_by_omission(
@@ -516,3 +548,119 @@ def test_real74_exp_grid_matches_the_wps_namelist_grid():
     for name in ("ref_lat", "ref_lon", "truelat1", "truelat2",
                  "stand_lon", "dx", "dy", "e_we", "e_sn"):
         assert getattr(grid, name) == getattr(legacy, name), name
+
+
+@pytest.mark.parametrize("project", ["case", "Case [1]"])
+def test_a_copied_config_keeps_its_forcing_patterns_and_its_title(tmp_path, project):
+    """``gpuwm branch`` writes the configuration into another folder."""
+    from gpuwm.case_data import rebase_declared_paths
+
+    tmp_path = tmp_path / project
+    tmp_path.mkdir()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "f00.grib").write_bytes(b"x")
+    # The run's own folder, named as the case is.
+    (tmp_path / "storm").mkdir()
+    raw = {"case_data": {"forcing": ["data/f*.grib"], "output_title": "storm"}}
+    edits = rebase_declared_paths(raw, tmp_path)
+    assert raw["case_data"]["forcing"] == [str(tmp_path / "data" / "f*.grib")]
+    assert raw["case_data"]["output_title"] == "storm"
+    assert [row["setting"] for row in edits] == ["case_data.forcing[0]"]
+
+
+_NEST = """
+[[domain]]
+grid_id = {gid}
+parent_id = {parent}
+i_parent_start = 7
+j_parent_start = 7
+parent_grid_ratio = 3
+parent_time_step_ratio = 3
+nx = {nx}
+ny = {nx}
+specified = false
+nested = true
+history_interval_s = 3600.0
+"""
+
+
+def test_a_nest_added_to_the_file_alone_takes_the_datasets_of_the_domain_around_it(tmp_path, capsys):
+    """`gpuwm run` stopped at its start: "domain_id=2 is absent from
+    namelist.wps domain IDs (1,)", for a nest the configuration describes
+    in full."""
+    from gpuwm.static.build import GeogSelection
+
+    path = make_case_toml(tmp_path, experiment=(
+        _EXPERIMENT_TOML + _NEST.format(gid=2, parent=1, nx=27) + _NEST.format(gid=3, parent=2, nx=36)))
+    wps = tmp_path / "namelist.wps"
+    wps.write_text(_WPS_NAMELIST.replace("'default'", "'modis_15s+default'"), encoding="utf-8")
+    _, data = load_experiment_case(path)
+    assert data.unlisted_nests == ((2, 1), (3, 2))
+    said = capsys.readouterr().err
+    assert "d02, d03 of " in said and "geog_data_res" in said
+    root = GeogSelection.from_case_data(data, domain_id=1)
+    assert "15s" in str(root)
+    for gid in (2, 3):
+        assert GeogSelection.from_case_data(data, domain_id=gid) == root
+    with pytest.raises(ValueError, match="domain_id=4 is absent"):
+        GeogSelection.from_case_data(data, domain_id=4)
+
+
+def test_the_input_catalog_of_a_run_knows_the_unlisted_nest_too(tmp_path, monkeypatch):
+    """A child's ground is built from the catalog, which holds the namelist's
+    file only: the same sentence stopped the run one step later."""
+    from types import SimpleNamespace
+
+    from gpuwm.ingest import preflight
+    from gpuwm.static.build import GeogSelection, geog_selection_from_catalog
+
+    path = make_case_toml(tmp_path, experiment=_EXPERIMENT_TOML + _NEST.format(gid=2, parent=1, nx=27))
+    _, data = load_experiment_case(path)
+    wps = preflight.CatalogFile(role="wps_namelist", path=Path(data.wps_namelist), sha256="00", size=1)
+    index = SimpleNamespace(role="geog_index", path=Path(data.geog_root) / "topo" / "index")
+    bare = preflight.InputCatalog(
+        files=(wps, index), product_id="era5", provenance={}, raw_valid_times=(), valid_times=(),
+        excluded_valid_times=(), levels_hpa=(), inventory=(), units={}, spatial_coverage=None,
+        masks={}, snapshots=(), field_sources={})
+    monkeypatch.setattr(preflight, "_build_input_catalog", lambda case_data: (bare, ()))
+    monkeypatch.setattr(preflight, "_missing_required_inventory", lambda catalog: [])
+    monkeypatch.setattr(preflight, "_lake_ice_provider", lambda case_data, catalog: None)
+    catalog = preflight.build_input_catalog(data)
+    assert catalog.unlisted_nests == ((2, 1),)
+    assert geog_selection_from_catalog(catalog, 2) == GeogSelection.from_case_data(data, domain_id=2)
+    with pytest.raises(ValueError, match="domain_id=2 is absent"):
+        geog_selection_from_catalog(bare, 2)
+
+
+def test_the_fine_land_cover_is_asked_for_under_the_name_of_the_nest_itself(tmp_path, monkeypatch):
+    """``except_domains`` names domains of the run.  A nest the namelist does not list was asked for under the name of
+    the one around it, and got the fine land cover it is left out of."""
+    from gpuwm.static import build
+
+    path = make_case_toml(tmp_path, experiment=_EXPERIMENT_TOML + _NEST.format(gid=2, parent=1, nx=27))
+    _, data = load_experiment_case(path)
+    asked = []
+    monkeypatch.setattr(build, "_highres_landcover_on_slot",
+                        lambda config, namelist, index, value, gid: asked.append((index, gid)))
+    for gid in (1, 2):
+        build.GeogSelection.from_case_data(data, domain_id=gid)
+    assert asked == [(0, 1), (0, 2)]
+
+
+def test_a_namelist_that_lists_every_domain_is_read_as_it_stands(tmp_path):
+    _, data = load_experiment_case(make_case_toml(tmp_path))
+    assert data.unlisted_nests == ()
+
+
+@pytest.mark.parametrize("windows, takes", [({0}, True), (set(), False)])
+def test_an_unlisted_nest_has_the_deep_ground_climate_of_the_domain_around_it(monkeypatch, windows, takes):
+    from types import SimpleNamespace
+
+    from gpuwm.static import external_source, projection
+
+    monkeypatch.setattr(projection, "grids_from_wps_namelist", lambda path: [0])
+    monkeypatch.setattr(external_source, "source_window", lambda setting, grid: grid if grid in windows else None)
+    setting = SimpleNamespace(engine_names=lambda: ("SOILTEMP",))
+    ask = external_source.parent_takes_deep_soil
+    assert ask(setting, "namelist.wps", {"parent_id": [1]}, 0) is False
+    assert ask(setting, "namelist.wps", {"parent_id": [1]}, 0, inside=True) is takes

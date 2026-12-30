@@ -52,6 +52,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 import numpy as np
+from gpuwm.config_authority import read_config_tables
 
 SCHEMA = "gpuwm.physics-params/v1"
 REGISTRY_SCHEMA = "gpuwm.physics-params-registry/v1"
@@ -416,7 +417,7 @@ def parse_table(table, *, source: str,
                 f"[physics_params] of {source}: cyclic set-file reference "
                 f"at {path}; no constants can be resolved")
         try:
-            document = tomllib.loads(path.read_text(encoding="utf-8"))
+            document = read_config_tables(path)
         except (OSError, tomllib.TOMLDecodeError) as exc:
             raise PhysicsParamsError(
                 f"[physics_params] of {source}: cannot read set file "
@@ -451,7 +452,7 @@ def environment_set() -> PhysicsParamSet | None:
         return None
     path = Path(raw)
     try:
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
+        document = read_config_tables(path)
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise PhysicsParamsError(
             f"{ENV_VAR}={raw}: cannot read the set file ({exc}); a run that "

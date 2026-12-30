@@ -122,6 +122,45 @@ def test_load_synthetic_two_domain(tmp_path):
     assert exp.column_chunk == 3125
 
 
+@pytest.mark.parametrize("key, extra", [
+    ("tslist", "max_ts_level = 8"), ("ocean_config", "sf_sfclay_physics = 1"),
+    ("wif_climatology_path", "mp_physics = 28\nmoist = true"), ("fire_static", ""),
+    ("lake_state_path", "")])
+def test_a_file_beside_the_config_is_found_from_any_folder(
+        tmp_path, monkeypatch, key, extra):
+    """`gpuwm go case/my.toml` read tslist = "stations.txt" from the
+    caller's folder and stopped after the preparation: no such file."""
+    from gpuwm.experiment import build_experiment_from_config_tables
+    import tomllib
+    case, elsewhere = tmp_path / "case", tmp_path / "elsewhere"
+    case.mkdir(), elsewhere.mkdir()
+    (case / "input.dat").write_text("x", encoding="utf-8")
+    config = _write(case, shared=f'{key} = "input.dat"\n{extra}')
+    monkeypatch.chdir(elsewhere)
+    expected = str((case / "input.dat").resolve())
+    raw = tomllib.loads(config.read_text())
+    for exp in (load_experiment(config),
+                build_experiment_from_config_tables(
+                    raw, source=str(config), base_dir=case)):
+        assert [getattr(dc.run, key) for dc in exp.domains] == [expected] * 2
+    # A file in the caller's folder still wins, spelled as written.
+    (elsewhere / "input.dat").write_text("y", encoding="utf-8")
+    assert getattr(load_experiment(config).root.run, key) == "input.dat"
+
+
+def test_a_domain_cannot_choose_the_runs_store_formats(tmp_path):
+    """output = { formats = ["netcdf", "icechunk"] } on a domain was read and
+    dropped: the run wrote no store and said nothing."""
+    from types import SimpleNamespace
+    from gpuwm.output_formats import options
+    config = _write(tmp_path, d02='output = { formats = ["netcdf", "icechunk"] }')
+    assert [row["id"] for row in options(SimpleNamespace(config=config))[0]] == ["netcdf"]
+    with pytest.raises(ValueError, match=r"grid_id = 2 .*formats.*\[output\] table"):
+        load_experiment(config)
+    config = _write(tmp_path, d02='output = { preset = "minimal", formats = ["netcdf"] }')
+    assert load_experiment(config).domain(2).output.preset == "minimal"
+
+
 def test_experiment_acknowledgements_are_a_first_class_repeatable_list(
         tmp_path):
     exp = load_experiment(_write(
@@ -391,13 +430,18 @@ def test_rejects_child_ratio_below_two(tmp_path):
         load_experiment(_write(tmp_path, text=text))
 
 
-def test_rejects_insufficient_footprint_clearance(tmp_path):
-    # west clearance 4 < spec_bdy_width + blend_width = 10
-    text = BASE.format(experiment="restart_interval_s = 0.0", shared="",
-                       d01="", d02="").replace("i_parent_start = 40",
-                                               "i_parent_start = 5")
-    with pytest.raises(ValueError, match="parent-row clearance"):
-        load_experiment(_write(tmp_path, text=text))
+def test_a_nest_near_its_parents_edge_runs_and_says_so(tmp_path, capsys):
+    """Ten cells were demanded; the interpolation at a nest's edge needs three, and WRF asks for none."""
+    def beside(start):
+        return _write(tmp_path, text=BASE.format(experiment="restart_interval_s = 0.0", shared="", d01="", d02="")
+                      .replace("i_parent_start = 40", f"i_parent_start = {start}"))
+    assert load_experiment(beside(4)).domains[1].i_parent_start == 4
+    said = capsys.readouterr().err
+    assert "d02 begins 3 parent cells from the west-east low side of its parent" in said and "With 10 cells or more" in said
+    load_experiment(beside(11))
+    assert "parent cells from" not in capsys.readouterr().err
+    with pytest.raises(ValueError, match="parent-row clearance rule: 2 parent cells"):
+        load_experiment(beside(3))
     # a footprint running off the parent edge is negative clearance
     text = BASE.format(experiment="restart_interval_s = 0.0", shared="",
                        d01="", d02="").replace("i_parent_start = 40",
@@ -574,6 +618,37 @@ def test_wrf_cudt_5_at_a_45_s_step_runs_kf_every_7_steps(tmp_path, capsys):
         "requested_minutes": 5.0, "step_seconds": 45.0, "steps": 7,
         "effective_minutes": 5.25}}
     assert "physics_cadences" not in rows[1]
+
+
+@pytest.mark.parametrize("time_step,ratio,radt,steps", [(16, 3, 10, 113), (8, 3, 5, 113), (24, 5, 1, 12)])
+def test_an_interval_of_a_whole_number_and_a_half_steps_loads(tmp_path, time_step, ratio, radt, steps):
+    """``radt = 10`` on a nest of 16/3 s is 112.5 steps.  The clock counted 113
+    and the physics driver, in double precision on the REAL step, 112, so a
+    3 km run at 16 s with a 1 km nest was refused.  Both now divide as
+    wrf.exe does, REAL by REAL: 113, and 12 of
+    12.5 where the REAL step of 24/5 s sits far enough above the exact one."""
+    from gpuwm.core.clock import resolve_clock
+    from gpuwm.core.physics import _physics_interval_steps
+    from gpuwm.experiment import wrf_physics_cadences
+
+    shared = f"moist = true\nmp_physics = 6\nra_lw_physics = 4\nra_sw_physics = 4\nradt = {radt}.0"
+    text = (BASE.format(experiment="restart_interval_s = 0.0", shared=shared, d01="", d02="")
+            .replace("time_step = 60", f"time_step = {time_step}").replace("dx = 12000.0", "dx = 3000.0")
+            .replace("ratio = 3", f"ratio = {ratio}"))
+    exp = load_experiment(_write(tmp_path, text=text))
+    nest = exp.domain(2)
+    spec = resolve_clock(exp).spec(2)
+    assert spec.stepra == _physics_interval_steps(nest.run.radt, nest.run.dt) == steps
+    assert spec.radt_ticks == steps * spec.step_ticks
+    assert wrf_physics_cadences(nest.run, exp.dt_exact(2))["radt"]["steps"] == steps
+
+
+def test_a_fraction_of_a_minute_keeps_its_count():
+    """2.1 minutes are 10.5 steps of 12 s and ran every 11; REAL minutes times 60 is 125.99999 s, which gives 10."""
+    from gpuwm.core.physics import _physics_interval_steps
+    from gpuwm.ingest.wrfrst import wrf_interval_steps
+
+    assert _physics_interval_steps(2.1, 12.0) == wrf_interval_steps(2.1, 12.0) == 11
 
 
 @pytest.mark.parametrize("shared,setting", [
@@ -1232,16 +1307,14 @@ def test_rejects_non_datetime_start_time(tmp_path):
         load_experiment(_write(tmp_path, text=text))
 
 
-def test_rejects_delayed_start_between_parent_steps_with_exact_ratio(
-        tmp_path):
-    path = _write(
-        tmp_path,
-        d02="start_time = 1974-04-03T12:00:50")
-    with pytest.raises(
-            ValueError,
-            match=(r"d02.*parent step boundary.*d01 dt = 60 s exactly.*"
-                   r"child-parent start offset.*5/6")):
-        load_experiment(path)
+def test_a_delayed_start_between_parent_steps_opens_on_the_next_one(
+        tmp_path, capsys):
+    exp = load_experiment(_write(
+        tmp_path, d02="start_time = 1974-04-03T12:00:50"))
+    # The input is dated at the start_time; the clock starts at the step.
+    assert exp.domain_start_offset_exact(2) == 50
+    assert exp.domain_first_step_offset_exact(2) == 60
+    assert "the nest starts at the next one, 60 s into the run" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -1308,7 +1381,7 @@ def test_cli_single_domain_summary_needs_no_transition_fields(
 
     path = tmp_path / "single-experiment.toml"
     path.write_text("[experiment]\nname = \"single\"\n", encoding="utf-8")
-    exp = SimpleNamespace(name="single")
+    exp = SimpleNamespace(name="single", domains=())
     monkeypatch.setattr(
         case_data, "load_experiment_case",
         lambda _path, **_kwargs: (exp, object()))

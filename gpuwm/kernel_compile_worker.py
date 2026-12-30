@@ -40,7 +40,7 @@ def bind_to_parent(parent: int) -> None:
       on Windows, a getppid poll elsewhere) and ends this process.
 
     SIGTERM is also put back to its default and unblocked: 21 of the 89 had inherited it ignored
-    or blocked and outlived SIGTERM, which is what the exit drop's ``terminate()`` sends.
+    or blocked and outlived the exit drop, which sent SIGTERM then.
     Ending at once loses nothing: a worker returns its image to the parent and writes nothing
     itself.  Never raises, because a failing initializer marks the whole pool broken.
     """

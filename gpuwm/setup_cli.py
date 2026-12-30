@@ -163,6 +163,43 @@ def _geog_skipped_notice() -> str:
             "--with-geog.")
 
 
+def _land_data_not_here() -> tuple[list[str], int]:
+    """``(datasets not whole here, how many --with-geog stages)``, judged dataset by dataset as the geog step judges them.
+
+    Asked of the folders and not of the doctor's report: the report says nothing of a dataset that only some
+    configurations read (``lake_depth``, ``orogwd_10m``, ``varsso_10m``), and its lines are sentences for people.
+
+    THE BREAKAGE (3.0.20 to 3.1.2): setup looked for "does not exist" at the end of a report line.  The line was
+    reworded, so a land data download that failed was closed with "the estate is already complete ... nothing was
+    missing" and exit 0.
+    """
+
+    from gpuwm.geog_assets import default_geog_root, parse_datasets, validate_dataset_dir
+
+    root = default_geog_root()
+    wanted = parse_datasets(step_namespace("gpuwm.geog_assets").datasets)
+    return [name for name in wanted if not validate_dataset_dir(root, name)[0]], len(wanted)
+
+
+def _did_not_arrive(checks) -> tuple[list[str], list[str]]:
+    """``(what the first run that needs it fetches, what no run fetches)`` of the things the bridges and tables steps bring.
+
+    Read off the rows' names, states and groups, never off their words.
+
+    THE BREAKAGE (3.1.2): setup without a network closed with "nothing was missing" while 60 programs, a cloud physics
+    table and the ocean climatology had not arrived.
+    """
+
+    from gpuwm.doctor import _GROUP_BRIDGES, _GROUP_ENGINES, _GROUP_ON_DEMAND
+
+    programs = sum(check.group == _GROUP_ON_DEMAND and check.status == "info" for check in checks)
+    later = [f"{programs} program{'' if programs == 1 else 's'}"] if programs else []
+    later += [check.name for check in checks
+              if check.name in ("thompson tables", "ocean climatology") and check.status in ("info", "missing")]
+    return later, [check.name for check in checks
+                   if check.group in (_GROUP_BRIDGES, _GROUP_ENGINES) and check.status == "missing"]
+
+
 GEOG_SIZE_NOTICE = _geog_size_notice()
 GEOG_SKIPPED_NOTICE = _geog_skipped_notice()
 
@@ -184,6 +221,7 @@ def setup_main(args) -> int:
 
     failed = 0
     asked_failed = False
+    geog_code = 0
     for label, module_name in steps:
         overrides = {}
         if getattr(args, "from_dir", None) is not None and label != "geog":
@@ -211,6 +249,8 @@ def setup_main(args) -> int:
             print(f"  FAILED  {label} (exit {code})")
             _replay(output)
             failed = failed or code
+            if label == "geog":
+                geog_code = code
 
     # Every step still runs.  They are independent -- staging tables
     # does not need the decoders, and both are idempotent -- so
@@ -259,6 +299,17 @@ def setup_main(args) -> int:
         return blocking_gaps(found) + [check for check in found
                                        if not skipped_geog and unfetched_geography(check)]
 
+    if geog_code:
+        # A download that failed over a tree that is whole all the same is the note below, as for the other steps.
+        lacking, wanted = _land_data_not_here()
+        if lacking:
+            # Asked for by name, so no otherwise complete estate excuses it.
+            asked_failed = True
+            print(f"setup: the land data download failed (exit {geog_code}; its own output is quoted above).  "
+                  f"{len(lacking)} of {wanted} datasets are not here: {', '.join(lacking)}.\n"
+                  "  What has arrived is kept.  Repeat it with:\n"
+                  "  gpuwm fetch-geog")
+
     if failed:
         if not asked_failed and not blocking(checks):
             # Field case: a checkout install has no published bundle
@@ -267,9 +318,17 @@ def setup_main(args) -> int:
             # doctor brief above says so).  A step that could not run
             # against an estate that is already complete is a note,
             # not a failure.
-            print("setup: a step above refused, but the estate is "
-                  "already complete (no blocking gaps); nothing was "
-                  "missing.")
+            later, away = _did_not_arrive(checks)
+            if not later and not away:
+                print("setup: a step above refused, but the estate is "
+                      "already complete (no blocking gaps); nothing was "
+                      "missing.")
+                return 0
+            print("setup: a step above refused; no gap blocks a forecast.")
+            if later:
+                print(f"  Not here yet: {', '.join(later)}.  The first run that needs one of them fetches it.")
+            if away:
+                print(f"  Not here, and no run fetches them: {', '.join(away)}.  No forecast needs them.")
             return 0
         print("setup: a step above refused; its own output is quoted "
               "under it.  The remaining steps still ran.")

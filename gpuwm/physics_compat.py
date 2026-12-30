@@ -872,6 +872,13 @@ def _derive_single_domain_profiles():
     MEASURED before the hand-written table was deleted: this derivation
     reproduces all nineteen shipped rows exactly, key for key and value
     for value, on the registry as built.
+
+    The products are derived for EVERY template any route declares, and
+    the menu names those of the fixed-template routes.  THE BREAKAGE:
+    products came for the menu alone, so the three Kain-Fritsch suites
+    that only the nested route declares had none, and naming one of them
+    was answered with "not a shipped runner profile" although the engine
+    runs it.
     """
 
     from gpuwm.physics_registry import physics_registry
@@ -880,16 +887,19 @@ def _derive_single_domain_profiles():
     components = registry["components"]
     parameters = registry["parameters"]
     menu: tuple[str, ...] = ()
+    beside: tuple[str, ...] = ()
     for route_id in sorted(registry["runner_routes"]):
         route = registry["runner_routes"][route_id]
+        declared = _route_declared_templates(route)
         if route.get("mode") != "fixed-template":
+            beside += declared
             continue
         menu += tuple(
-            template_id for template_id in _route_declared_templates(route)
+            template_id for template_id in declared
             if template_id not in menu)
 
     products = {}
-    for template_id in menu:
+    for template_id in dict.fromkeys((*menu, *beside)):
         template = registry["templates"][template_id]
         switches: dict[str, object] = {}
         for component_id, option_id in sorted(
@@ -2324,12 +2334,18 @@ def conditional_refusals_for(
 def validate_resolved_physics_vertical_levels(
         settings: Mapping[str, object] | object, *,
         p_top: float | None = None,
+        column_chunk: int | None = None,
 ) -> dict[str, object]:
     """Aggregate component-owned first-call vertical bounds.
 
     ``p_top=None`` performs the RunConfig-only checks.  Experiment
     preparation calls again with its authoritative model-top pressure so the
     radiation adapters can include their WRF above-model cap layers.
+
+    ``column_chunk`` is the radiation width of the experiment. With it, a
+    width set by hand, there or in the environment, that the solver would
+    refuse at the first radiation step is refused here. ``None`` leaves that
+    to the solver, for a domain that runs in smaller windows or over several cards.
     """
 
     resolved, options_by_component = _resolve_physics_component_options(
@@ -2396,6 +2412,16 @@ def validate_resolved_physics_vertical_levels(
             bounded(str(window["label"]),
                     (window.get("minimum"), window.get("maximum")))
 
+    # The drag is a setting of the run beside its schemes, so it has no
+    # component row above: 140 levels with gwd_opt = 1 passed `gpuwm check`
+    # and the whole preparation, and stopped at the first drag call.
+    drag = _selection_value(settings, "gwd_opt")
+    if drag:
+        from gpuwm.physics_vertical_contract import (
+            TERRAIN_DRAG_VERTICAL_LEVEL_BOUNDS)
+        bounded(f"gwd_opt = {drag} orographic drag",
+                TERRAIN_DRAG_VERTICAL_LEVEL_BOUNDS)
+
     from types import SimpleNamespace
     from gpuwm.config import radiation_scheme_ids
     radiation_settings = (SimpleNamespace(**settings) if isinstance(settings, Mapping) else settings)
@@ -2430,6 +2456,20 @@ def validate_resolved_physics_vertical_levels(
             # both by name before any device allocation
             # (gpuwm.core.rrtmgp.RRTMGPRadiation.__call__).
             lw_upper, sw_upper = rrtmgp_above_model_layer_counts(top_pressure)
+            if p_top is not None and column_chunk is not None:
+                from gpuwm.config import DEFAULT_COLUMN_CHUNK
+                from gpuwm.physics_vertical_contract import widest_rrtmgp_chunk
+                widest = widest_rrtmgp_chunk(nz, top_pressure, longwave=pair[0] == 4, shortwave=pair[1] == 4)
+                columns = int(_selection_value(settings, "nx")) * int(_selection_value(settings, "ny"))
+                name = "GPUWM_RRTMGP_COLUMN_CHUNK"
+                word = os.environ.get(name, "").strip()
+                for said, width in ((name, int(word) if word.isdigit() else None),
+                                    ("column_chunk", column_chunk if column_chunk != DEFAULT_COLUMN_CHUNK else None)):
+                    # The automatic width is cut to the bound by the solver itself.
+                    if width is not None and min(width, columns) > widest:
+                        violations.append(
+                            f"{said} = {width} radiation columns at a time are too many for {nz} levels: "
+                            f"the largest width that fits is {widest}. Without the setting the program chooses it")
             for index, kind, upper in ((0, "longwave", lw_upper), (1, "shortwave", sw_upper)):
                 if pair[index] != 4:
                     continue
@@ -3067,27 +3107,25 @@ SELECTION_RECEIPT_SETTING_MAPS = frozenset({"selectors", "resolved"})
 SELECTION_RECEIPT_COMPONENT_MAPS = frozenset({"components"})
 
 
-#: Knobs whose default moved to a corrected generation read only by the
-#: forecast (nothing a preparation writes depends on them), each with its
-#: earlier declaration in the registry's ``compatible_previous_defaults``.
-#: solar_generation: the almanac sun and 1361 W m-2 from 3.0.20.
-FORECAST_ONLY_CORRECTED_DEFAULTS = frozenset({"solar_generation"})
-
 #: Knobs a ``[[domain]]`` table may state in this build and could not before,
 #: with nothing else about them changed.  Named one by one: a scope change
 #: that came with other physics (icloud_bl in 3.0.0) is not one of these.
-KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM = frozenset({
-    "time_step_sound", "cu_rad_feedback", "scalar_adv_opt"})
+KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM = frozenset({"scalar_adv_opt"})
 
-#: Knobs of the station time series, which write files and feed nothing back
-#: into the forecast (:func:`gpuwm.checkpoint_identity.drop_default_output_controls`
-#: leaves them out of the same identity).  Breakage: 3.0.20 made
-#: ``max_ts_locs`` mean every station by default, and every preparation an
-#: earlier release made was refused ("registry physics of
-#: parameters.max_ts_locs (changed). Prepare again").
-STATION_SERIES_KNOBS = frozenset({
-    "tslist", "ts_buf_size", "max_ts_locs", "max_ts_level",
-    "tslist_unstagger_winds"})
+
+def _no_preparation_reads(name: str) -> bool:
+    """Whether ``name`` is the part of a knob that acts in the forecast alone.
+
+    :mod:`gpuwm.ingest.prepared_cache` lists the settings no preparation reads and those that shape output alone; the
+    prepared fields are the same under any declaration or value of them, one the preparation did not know included.
+    Breakage: the registry rule had shorter lists of its own beside that one, so every start of a build whose declaration
+    of a key was not on record was refused ("registry physics of parameters.mu_relax_version (changed). Prepare again").
+    """
+    from gpuwm.ingest.prepared_cache import INERT_DIAGNOSTIC_IDENTITY_FIELDS, PREPARATION_INERT_RUN_FIELDS
+
+    kind, _, knob = name.partition(".")
+    return kind == "parameters" and (f"run.{knob}" in PREPARATION_INERT_RUN_FIELDS
+                                     or f"run.{knob}" in INERT_DIAGNOSTIC_IDENTITY_FIELDS)
 
 
 def _tables_as_supplied(option: Mapping[str, object]) -> dict[str, object] | None:
@@ -3239,7 +3277,8 @@ def physics_selection_differences(
             return False
         value = _selection_value_or_absent(settings, knob)
         # A configuration that omits the knob runs its off value.
-        return value is _ABSENT or same_setting_value(value, off)
+        from gpuwm.ingest.prepared_cache import AS_PREPARED
+        return value is _ABSENT or same_setting_value(value, off) or value in AS_PREPARED.get(f"run.{knob}", ())
 
     def part_added_at_off_value(name: str) -> bool:
         kind, _, rest = name.partition(".")
@@ -3312,28 +3351,6 @@ def physics_selection_differences(
                 admitted = True
         return admitted and recorded_parts.get(name) == canonical_sha256(
             strip_registry_documentation({**spec, "implementation_rows": rows}))
-
-    def default_moved_to_a_corrected_generation(name: str) -> bool:
-        # The knob's default moved to a corrected generation that only the
-        # forecast reads; the earlier generations stay selectable by name.
-        # A preparation holds nothing the knob shapes, so it runs the
-        # correction like a case prepared today, and the complete earlier
-        # declaration must still hash exactly.  Breakage: 3.0.20's almanac
-        # sun would have told every case an earlier release prepared to
-        # prepare again ("registry physics of parameters.solar_generation
-        # (changed)").
-        kind, _, knob = name.partition(".")
-        if kind != "parameters" or knob not in FORECAST_ONLY_CORRECTED_DEFAULTS:
-            return False
-        spec = (registry.get("parameters") or {}).get(knob)
-        if not isinstance(spec, Mapping):
-            return False
-        if expected_parts.get(name) != canonical_sha256(strip_registry_documentation(spec)):
-            return False
-        return any(
-            isinstance(previous, Mapping) and recorded_parts.get(name) == canonical_sha256(
-                strip_registry_documentation({**spec, **previous}))
-            for previous in spec.get("compatible_previous_defaults", ()))
 
     def knob_gained_a_per_domain_form(name: str) -> bool:
         # A [[domain]] table may now state the knob. A preparation holds one
@@ -3460,8 +3477,12 @@ def physics_selection_differences(
                 continue
             prior = {**option, "consumers": {
                 **consumers, "vertical_level_bounds": {**bounds, "maximum": high}}}
+            # A suite may have come to name the option as well (option_gained_a_named_suite).  Breakage: 3.1.4 raised
+            # TEMPO's ceiling, and a preparation of 3.0.15, from before the RRFS v2 suite named it, was refused.
+            named = (option.get("reachability") or {}).get("state") == "template"
+            unnamed = [{**prior, "reachability": {"state": before}} for before in ("unreachable", "component-override")] if named else []
             if any(recorded_parts.get(name) == canonical_sha256(strip_registry_documentation(candidate))
-                   for candidate in (prior, _tables_as_supplied(prior)) if candidate is not None):
+                   for candidate in (prior, _tables_as_supplied(prior), *unnamed) if candidate is not None):
                 return True
         return False
 
@@ -3483,6 +3504,22 @@ def physics_selection_differences(
         supplied = _tables_as_supplied(option)
         return supplied is not None and recorded_parts.get(name) == canonical_sha256(
             strip_registry_documentation(supplied))
+
+    def only_the_echo_moved(name: str) -> bool:
+        # 3.1.4 takes Jensen-ISHMAEL's echo from the model's own field, so that tiles write the echo of the whole run.
+        # No preparation holds an echo, and the complete old option must still hash exactly.  Breakage: every
+        # preparation an earlier release made with mp_physics = 55 was refused ("registry physics of
+        # components.microphysics.options.ishmael-mp55 (changed)").
+        if name != "components.microphysics.options.ishmael-mp55":
+            return False
+        option = registry["components"]["microphysics"]["options"]["ishmael-mp55"]
+        if expected_parts.get(name) != canonical_sha256(strip_registry_documentation(option)):
+            return False
+        consumers = option["consumers"]
+        column = consumers["native_column"]
+        before = {**option, "consumers": {**consumers, "native_column": {
+            **column, "diagnostics": {**column["diagnostics"], "dbz": "native_column_dbz"}}}}
+        return recorded_parts.get(name) == canonical_sha256(strip_registry_documentation(before))
 
     def only_the_default_lid_moved(name: str) -> bool:
         # 3.0.20 opened the model top of RunConfig and of every named suite, as WRF and HRRR have it.  walk() above
@@ -3516,9 +3553,7 @@ def physics_selection_differences(
     for name in sorted(names):
         if recorded_parts.get(name) == expected_parts.get(name):
             continue
-        if (name in recorded_parts and name in expected_parts
-                and name.startswith("parameters.")
-                and name.removeprefix("parameters.") in STATION_SERIES_KNOBS):
+        if _no_preparation_reads(name):
             continue
         if (settings is not None and name.startswith("parameters.")
                 and not registry_knob_is_read(
@@ -3531,8 +3566,6 @@ def physics_selection_differences(
             continue
         if nests_were_admitted(name):
             continue
-        if default_moved_to_a_corrected_generation(name):
-            continue
         if knob_gained_a_per_domain_form(name):
             continue
         if option_gained_a_named_suite(name):
@@ -3542,6 +3575,8 @@ def physics_selection_differences(
         if forbidden_values_were_extended(name):
             continue
         if vertical_bounds_were_widened(name):
+            continue
+        if only_the_echo_moved(name):
             continue
         if only_a_table_became_buildable(name):
             continue
@@ -4312,7 +4347,8 @@ def _templates_outside_the_single_domain_menu() -> dict[str, str]:
     return {
         DEFAULT_TEMPLATE_ID: (
             "audit R-068: the registry's DEFAULT_TEMPLATE_ID, registered for "
-            "plan review, never given a _SINGLE_DOMAIN_RUNTIME_SWITCHES row"),
+            "plan review; the nested route declares it and no single-domain "
+            "menu offers it"),
         **{
             f"thompson-mp8-ysu-mm5-noah-kf-trigger{trigger}-rte-rrtmgp-v1": (
                 "Global KF trigger variant of the plan-only default template; "
@@ -4342,8 +4378,7 @@ def _require_agreement_with_the_registry() -> None:
         cited_absences=_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
     require_template_menu_agreement(
         "gpuwm.physics_compat._SINGLE_DOMAIN_RUNTIME_SWITCHES",
-        tuple(_SINGLE_DOMAIN_RUNTIME_SWITCHES),
-        cited_absences=_TEMPLATES_OUTSIDE_THE_SINGLE_DOMAIN_MENU)
+        tuple(_SINGLE_DOMAIN_RUNTIME_SWITCHES))
 
 
 _require_agreement_with_the_registry()

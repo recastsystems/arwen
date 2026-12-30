@@ -65,6 +65,14 @@ def shape_defines(shapes):
     return (*alpha, *drag)
 
 
+def snow470_kernel(module, function, shapes=DEFAULT_SHAPES, defines=()):
+    """:func:`shape_kernel` with the number WRF 4.7.0 and later give snow without one (gpuwm.core.wrf_later)."""
+    from gpuwm.core.wrf_later import get_kernel
+    if tuple(shapes) != DEFAULT_SHAPES:
+        module, defines = _MODULES[module], (*defines, *shape_defines(shapes))
+    return get_kernel(f"{module}_snow470", function, tuple(sorted(defines)))
+
+
 def shape_kernel(module, function, shapes=DEFAULT_SHAPES, defines=()):
     # Resolve the numerical mode outside the device cache. A strict call
     # must never reuse a fast handle from an earlier call on this card.

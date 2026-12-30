@@ -55,6 +55,10 @@ CLOUD_N_LAND = 1.0e8   # m-3 (100 cm-3)
 CLOUD_N_WATER = 5.0e7  # m-3 (50 cm-3)
 CLOUD_SIGMA = 1.35
 THRESHOLD = 1.0e-13    # the refusal's own "carries condensate" threshold
+#: Cells filled at a time, in whole rows; about 3 kB of temporary arrays each. THE BREAKAGE: the whole window at once took
+#: 99 bins of 8 bytes twice over, 6.6 GB for 242 x 369 x 49, which no memory plan had a row for. The pool kept it, and
+#: the scheme's first launch found no room for its stack on a 32 GB card (29 Dec 2026).
+SLAB_CELLS = 65536
 
 
 def mass_grid_kg() -> np.ndarray:
@@ -149,21 +153,29 @@ def start_bins_from_bulk(state, xland) -> dict:
     (kg/kg summed over cells) before and after, for the run log.
     """
     import cupy as cp
-    bins = state.fast_sbm_bins
     names = ("qc", "qr", "qi", "qs", "qg")
-    bulk = {n: getattr(state, n) for n in names}
-    total = sum(bulk[n] for n in names)
-    empty = cp.sum(bins[:99], axis=0) == 0
-    target = empty & (total > np.float32(THRESHOLD))
-    nfill = int(cp.count_nonzero(target))
-    receipt = {"cells_filled": nfill}
-    if nfill == 0:
-        return receipt
-    rho = (1.0 / state.alt).astype(cp.float64)
-    sel = {n: cp.where(target, bulk[n], 0).astype(cp.float64) for n in names}
-    planes = bins_from_bulk(cp, sel, rho, cp.asarray(xland)[None, :, :])
-    for n, off in (("liquid", 0), ("snow", 33), ("dense", 66)):
-        receipt[f"bin_mass_{n}"] = float(planes[off:off + NBIN].sum())
-    receipt["bulk_mass"] = {n: float(sel[n].sum()) for n in names}
-    bins[:99] = cp.where(target[None], planes.astype(bins.dtype), bins[:99])
+    nz, ny, nx = state.qc.shape
+    rows = max(1, SLAB_CELLS // (nz * nx))
+    receipt, masses = {"cells_filled": 0}, {f"bin_mass_{n}": 0.0 for n in ("liquid", "snow", "dense")}
+    bulk_mass = dict.fromkeys(names, 0.0)
+    for first in range(0, ny, rows):
+        part = np.s_[:, first:first + rows]
+        bins = state.fast_sbm_bins[:99, :, first:first + rows]
+        bulk = {n: getattr(state, n)[part] for n in names}
+        total = sum(bulk[n] for n in names)
+        target = (cp.sum(bins, axis=0) == 0) & (total > np.float32(THRESHOLD))
+        filled = int(cp.count_nonzero(target))
+        if filled == 0:
+            continue
+        receipt["cells_filled"] += filled
+        rho = (1.0 / state.alt[part]).astype(cp.float64)
+        sel = {n: cp.where(target, bulk[n], 0).astype(cp.float64) for n in names}
+        planes = bins_from_bulk(cp, sel, rho, cp.asarray(xland)[None, first:first + rows, :])
+        for n, off in (("liquid", 0), ("snow", 33), ("dense", 66)):
+            masses[f"bin_mass_{n}"] += float(planes[off:off + NBIN].sum())
+        for n in names:
+            bulk_mass[n] += float(sel[n].sum())
+        bins[:] = cp.where(target[None], planes.astype(bins.dtype), bins)
+    if receipt["cells_filled"]:
+        receipt.update(masses, bulk_mass=bulk_mass)
     return receipt

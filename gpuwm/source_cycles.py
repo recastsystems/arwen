@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from typing import Callable
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,10 @@ class CycleGrid:
     #: declares no per-cycle variation and no candidate is filtered on
     #: this ground.
     horizons: tuple[tuple[tuple[int, ...] | None, int], ...] = ()
+    #: The longest lead any run of a cycle's DATE published, where the
+    #: producer's runs were once shorter than the rows above say
+    #: (:func:`gpuwm.hrrr_forecast.hrrr_horizon_limit`).
+    horizon_limit: Callable[[datetime], int] | None = None
     #: How long after a nominal init the whole run is usually on the
     #: server, measured, where ``delay_hours`` is zero because the probe
     #: decides publication.  ``None`` reads as ``delay_hours``: a source
@@ -196,7 +201,8 @@ class CycleGrid:
 
         for hours, through in self.horizons:
             if hours is None or cycle.hour in hours:
-                return through
+                return (through if self.horizon_limit is None
+                        else min(through, self.horizon_limit(cycle)))
         return None
 
     def delay(self, cycle: datetime, lead: int = 0, *,
@@ -367,6 +373,7 @@ def route_cycle_grid(source_id: str) -> CycleGrid | None:
         horizons=tuple(
             (None if cycle_hours is None else tuple(cycle_hours), steps[-1][0])
             for cycle_hours, steps in route.ladders if steps),
+        horizon_limit=fetch_routes.LADDER_LIMITS.get(route.source_id),
         basis=f"the fetch route table's measured cycle_hours and "
               f"publication_lag rows for {source_id!r} "
               f"(measured {route.measured})")

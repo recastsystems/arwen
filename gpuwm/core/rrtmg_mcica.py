@@ -87,7 +87,7 @@ from __future__ import annotations
 
 import functools
 
-from gpuwm.core.device_cache import cuda_cache
+from gpuwm.core.device_cache import cached_ready, cuda_cache
 
 import numpy as np
 # numpy >= 2 is essential for the FP32 max_ulp-0 discipline in this
@@ -727,14 +727,17 @@ _GRAPH_BAND_TABLES = {}
 _GRAPH_DESCRIPTOR_KERNELS = {}
 
 
+def _graph_band_table(cp, device, offsets):
+    offsets = tuple(int(x) for x in offsets)
+    return cached_ready(cp, _GRAPH_BAND_TABLES, (device, offsets), lambda: cp.asarray(np.asarray(offsets, np.int32)))
+
+
 def prepare_graph_tables():
     """Prepare immutable McICA metadata before capturing an actual solve."""
     import cupy as cp
     device = cp.cuda.runtime.getDevice()
     for offsets in (_LW_NGB - 1, _SW_NGB - _SW_NGB[0]):
-        key = (device, tuple(int(x) for x in offsets))
-        if key not in _GRAPH_BAND_TABLES:
-            _GRAPH_BAND_TABLES[key] = cp.asarray(np.asarray(offsets, np.int32))
+        _graph_band_table(cp, device, offsets)
     for count in (5, 8):
         _graph_descriptor_kernel(cp, count).compile()
 
@@ -794,7 +797,7 @@ def _window_tables(cp, optrs, sptrs, kinds, clears, band_offsets):
                               np.int32(values[2]), np.float32(values[3])))
         _graph_descriptor_kernel(cp, nout)(
             ((max(nout, ngpt) + 127)//128,), (128,),
-            (dev, _GRAPH_BAND_TABLES[key], np.int32(ngpt), *arguments))
+            (dev, _graph_band_table(cp, *key), np.int32(ngpt), *arguments))
         return (dev[0:8*nout].view(cp.uint64),
                 dev[8*nout:16*nout].view(cp.uint64),
                 dev[16*nout:20*nout].view(cp.int32),

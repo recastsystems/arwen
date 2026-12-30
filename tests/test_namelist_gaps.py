@@ -89,6 +89,19 @@ def test_a_refused_required_selector_does_not_hide_the_rest(tmp_path):
     assert any("sf_lake_physics" in t for t in texts), texts
 
 
+def test_a_history_interval_of_zero_is_one_refusal_and_hides_none(tmp_path):
+    """`history_interval = 60, 0` was listed twice, and nothing after it was checked."""
+    zero = ((" history_interval = 60, 15,", " history_interval = 60, 0,"),)
+    with pytest.raises(NamelistRefusal) as caught:
+        _import(tmp_path, _with(replace=zero))
+    assert str(caught.value).startswith("&time_control history_interval = [3600.0, 0.0]")
+    problems = namelist_refusals(
+        parse_namelist_text(WPS_TEXT),
+        parse_namelist_text(_with(physics=" sf_lake_physics = 2, 2,\n", replace=zero)))
+    texts = [str(p) for p in problems]
+    assert len(texts) == 2 and "sf_lake_physics" in texts[1], texts
+
+
 def test_an_unmapped_key_names_where_wrf_declares_it(tmp_path):
     inp = _with(time_control=" gwd_opt = 0,\n")
     with pytest.raises(NamelistRefusal) as caught:
@@ -301,16 +314,129 @@ def test_the_contract_knows_the_users_namelist(contract):
 
 
 def test_the_contract_is_the_importers_vocabulary(contract, tmp_path):
-    """A key the table does not list is one the importer refuses."""
+    """Every WRF key is listed, and a key the table does not list is one the
+    importer refuses."""
+    from gpuwm.namelist_import import WRF_DEFAULT_ONLY
     from gpuwm.wrf_namelist_registry import wrf_namelist_keys
 
-    listed = contract["sections"]["physics"]["keys"]
-    unknown = sorted(key for (group, key) in wrf_namelist_keys()
-                     if group == "physics" and key not in listed)
-    assert unknown, "every WRF &physics key mapped?  then this test is moot"
-    key = unknown[0]
-    with pytest.raises(ValueError, match=rf"unmapped key\(s\) \['{key}'\]"):
-        _import(tmp_path, _with(physics=f" {key} = 0,\n"))
+    sections = contract["sections"]
+    for group in FORECAST_GROUPS:
+        patterns = [row["regex"] for row in sections[group]["key_patterns"]]
+        assert not [key for (section, key) in wrf_namelist_keys()
+                    if section == group
+                    and key not in sections[group]["keys"]
+                    and not any(re.search(p, key) for p in patterns)]
+    for (group, key), (default, why) in WRF_DEFAULT_ONLY.items():
+        row = sections[group]["keys"][key]
+        assert (row["values"], row["why"]) == ([default], why), key
+    # physics_suite chooses the schemes a namelist leaves out.
+    assert "physics_suite" in sections["physics"]["keys"]
+    assert not sections["physics"]["keys"]["mp_physics"]["required"]
+    assert "no_such_key" not in sections["physics"]["keys"]
+    with pytest.raises(ValueError, match=r"unmapped key\(s\) \['no_such_key'\]"):
+        _import(tmp_path, _with(physics=" no_such_key = 0,\n"))
+
+
+FORECAST_GROUPS = ("time_control", "domains", "physics", "dynamics",
+                   "bdy_control")
+
+
+@pytest.mark.parametrize("version", ["4.7.1", "4.8.0"])
+@pytest.mark.parametrize("group", FORECAST_GROUPS)
+def test_every_wrf_key_imports_at_wrfs_own_default(group, version):
+    """periodic_x = .false. or num_soil_cat = 16 stopped the import, though
+    the namelist without the line imports and wrf.exe runs the two alike."""
+    from gpuwm.namelist_contract import _base_pair, _registry_column
+    from gpuwm.wrf_namelist_registry import wrf_namelist_keys
+
+    wps, inp = _base_pair()
+    for (section, key), row in wrf_namelist_keys(version).items():
+        if section == group:
+            inp[group].setdefault(key, _registry_column(row, 2))
+    problems = namelist_refusals(wps, inp, wrf_version=version)
+    assert not problems, [str(p) for p in problems]
+
+
+def _baseline(label):
+    from gpuwm.namelist_contract import BASELINES, _apply, _base_pair
+
+    return _apply(_base_pair(), dict(BASELINES)[label])
+
+
+@pytest.mark.parametrize("label", ["thompson-aerosol", "rrtm-dudhia"])
+def test_the_defaults_import_beside_other_schemes(label):
+    """dust_emis = 0 stopped a Thompson-aerosol run, idcor = 0 an RRTM one."""
+    from gpuwm.namelist_contract import _registry_column
+    from gpuwm.wrf_namelist_registry import wrf_namelist_keys
+
+    wps, inp = _baseline(label)
+    for (section, key), row in wrf_namelist_keys().items():
+        if section == "physics":
+            inp["physics"].setdefault(key, _registry_column(row, 2))
+    problems = namelist_refusals(wps, inp)
+    assert not problems, [str(p) for p in problems]
+    if label == "thompson-aerosol":
+        for key, on in (("dust_emis", 1), ("qna_update", 1),
+                        ("wif_fire_emit", True), ("wif_fire_inj", 0)):
+            wps, inp = _baseline(label)
+            inp["physics"][key] = [on]
+            problem, = namelist_refusals(wps, inp)
+            assert f"&physics {key}" in str(problem)
+            assert "or leave the key out" in str(problem)
+
+
+def test_default_only_keys_leave_the_configuration_as_it_is():
+    from gpuwm.namelist_contract import _base_pair
+    from gpuwm.namelist_import import (WRF_DEFAULT_ONLY,
+                                       import_parsed_namelists)
+
+    paths = {"wps_path": "namelist.wps", "input_path": "namelist.input"}
+    wps, inp = _base_pair()
+    plain, _ = import_parsed_namelists(wps, inp, **paths)
+    for (group, key), (default, _) in WRF_DEFAULT_ONLY.items():
+        inp[group][key] = [default]
+    text, report = import_parsed_namelists(wps, inp, **paths)
+    assert text == plain
+    assert set(WRF_DEFAULT_ONLY) <= {(r.section, r.key) for r in report.fixed}
+
+
+@pytest.mark.parametrize("group, line", [
+    ("physics", "num_soil_cat = 19"), ("physics", "progn = 0, 1"),
+    ("dynamics", "iso_temp = 216.5"), ("domains", "use_sh_qv = .true."),
+    ("dynamics", "do_coriolis = .true., .false."),
+    ("physics", "nssl_ccn_is_ccna = 1")])
+def test_another_value_of_a_default_only_key_is_refused(tmp_path, group, line):
+    key = line.split(" =")[0]
+    with pytest.raises(NamelistRefusal, match=rf"{group} {key} = ") as caught:
+        _import(tmp_path, _with(**{group: f" {line},\n"}))
+    assert key == "use_sh_qv" or "or leave the key out" in str(caught.value)
+
+
+@pytest.mark.parametrize("line", [
+    # wrf.exe sets the sizes itself; the rest belong to a scheme not chosen.
+    "levsiz = 59", "paerlev = 29", "cam_abs_dim1 = 4", "cam_abs_dim2 = 45",
+    "alevsiz = 12", "no_src_types = 6", "cam_abs_freq_s = 10800.",
+    "numbins = 21", "mindeepfreq = 0.333",
+    "force_read_thompson = .true.", "write_thompson_tables = .false."])
+@pytest.mark.parametrize("scheme", [8, 10])
+def test_a_key_the_run_does_not_read_imports(tmp_path, line, scheme):
+    replace = ((" mp_physics = 10, 10,", f" mp_physics = {scheme}, {scheme},"),)
+    plain, _ = _import(tmp_path, _with(replace=replace))
+    text, report = _import(tmp_path, _with(physics=f" {line},\n",
+                                           replace=replace))
+    assert text == plain
+    assert line.split(" =")[0] in {row.key for row in report.dropped}
+
+
+def test_cam_radiation_reads_its_own_keys(tmp_path):
+    """CAM namelists carry the four sizes WRF's guide lists."""
+    text, report = _import(tmp_path, re.sub(
+        r"(ra_[ls]w_physics\s*=).*", r"\1 3, 3,", _with(physics=(
+            " levsiz = 59,\n paerlev = 29,\n cam_abs_dim1 = 4,\n"
+            " cam_abs_dim2 = 45,\n cam_abs_freq_s = 10800.,\n"))))
+    assert "cam_abs_freq_s = 10800" in text
+    assert {"levsiz", "paerlev", "cam_abs_dim1", "cam_abs_dim2"} <= {
+        row.key for row in report.dropped}
 
 
 def test_every_value_rule_is_one_the_importer_enforces(contract, tmp_path):

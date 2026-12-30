@@ -33,7 +33,7 @@ def test_gpu_window_sint_and_terrain_are_bit_exact():
 
 
 def _real_window_case(monkeypatch, target_mp=10, size=48, complete_statics=False,
-                      return_model=False, forecast_steps=2):
+                      return_model=False, forecast_steps=2, statics=None):
     from dataclasses import replace
     import cupy as cp
     from tilestream import test_moving_nest as moving, test_nest_executor as executor
@@ -55,7 +55,7 @@ def _real_window_case(monkeypatch, target_mp=10, size=48, complete_statics=False
     vertical = VerticalConfig(
         eta_levels=tuple(float(v) for v in cp.asnumpy(parent.znw)),
         p_top=float(parent.p_top), hybrid_opt=pcfg.hybrid_opt, etac=pcfg.etac)
-    def statics(grid, dc):
+    def smooth(grid, dc):
         lat, lon = grid.latlon_mass()
         shape = (dc.run.ny, dc.run.nx)
         result = {"HGT_M": 100. + 20.*np.sin(lat)*np.cos(lon),
@@ -68,7 +68,7 @@ def _real_window_case(monkeypatch, target_mp=10, size=48, complete_statics=False
     initialize = real_relocation_initializer(
         vertical=vertical, child_config=child_dc,
         reference_grid=child.grid, reference_i_parent_start=child.cfg.i_parent_start,
-        reference_j_parent_start=child.cfg.j_parent_start, statics_builder=statics)
+        reference_j_parent_start=child.cfg.j_parent_start, statics_builder=statics or smooth)
     moved = replace(child_dc, i_parent_start=child.cfg.i_parent_start+1)
     return ((initialize, moved, child.parent, model) if return_model
             else (initialize, moved, child.parent))
@@ -146,11 +146,30 @@ def test_gpu_reserved_reconstruction_store_matches_full(monkeypatch):
 @pytest.mark.gpu
 def test_gpu_reconstruction_refuses_to_exceed_reserved_budget(monkeypatch):
     import cupy as cp
-    from gpuwm.ingest.reconstruction_store import store_from_reconstruction
+    from gpuwm.ingest.reconstruction_store import ReconstructionReservation, store_from_reconstruction
     initialize, moved, parent = _real_window_case(monkeypatch)
     original = cp.asnumpy(parent.state.thp)
     with pytest.raises(cp.cuda.memory.OutOfMemoryError):
         store_from_reconstruction(
             initialize, moved, parent, rows_per_slab=12,
-            device_budget_bytes=512, host_budget_bytes=256*1024*1024)
+            device_budget_bytes=512, host_budget_bytes=256*1024*1024,
+            reservation=ReconstructionReservation(512, most_bytes=512))    # the limit the user set
     np.testing.assert_array_equal(cp.asnumpy(parent.state.thp), original)
+
+
+@pytest.mark.gpu
+def test_gpu_reconstruction_without_a_limit_goes_on_and_says_so(monkeypatch, capfd):
+    from gpuwm.ingest.reconstruction_store import ReconstructionReservation, store_from_reconstruction
+    initialize, moved, parent = _real_window_case(monkeypatch)
+    said, built = "needs more card memory than its plan has", []
+    for budget in (256*1024*1024, 512):
+        block = ReconstructionReservation(budget)
+        built.append(store_from_reconstruction(
+            initialize, moved, parent, rows_per_slab=12,
+            device_budget_bytes=budget, host_budget_bytes=256*1024*1024, reservation=block))
+        assert capfd.readouterr().err.count(said) == int(budget == 512) and bool(block.grown_bytes) == (budget == 512)
+    enough, short = built
+    for actual, reference in zip((short.store, short.geography), (enough.store, enough.geography)):
+        assert set(actual) == set(reference)
+        for name in actual:
+            np.testing.assert_array_equal(actual[name], reference[name], err_msg=name)

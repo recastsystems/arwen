@@ -5,6 +5,11 @@ from pathlib import Path
 
 
 DEFAULT_WORKERS = 8192
+#: Columns a tile's CAM call is planned and priced with; a call takes more where the card has room for them then
+#: (:meth:`gpuwm.core.cam3.Cam3Radiation._columns_at_once`). A worker's private workspace is 0.6 MB at 49 levels: 8,192 of them left
+#: 450 x 369 x 49 at 6.75 GiB tiles of 48 x 62 cells, 60 of them, and the first radiation call then found no room.
+#: With 2,048 it takes 10 or 12 tiles; a radiation call of 39,600 columns costs 0.44 s, not 0.19 s (RTX 5080).
+TILE_WORKERS = 2048
 BLOCK_THREADS = 32
 CAM_FIELDS_2D = ('swcf','lwcf','coszr')
 CAM_FIELDS_3D = ('cemiss','taucldc','taucldi','rthratenlwc','rthratenswc')
@@ -18,7 +23,7 @@ RETAINED_FIELDS = frozenset({"abstot_3d", "absnxt_3d", "emstot_3d"})
 # source before CAM's column arrays moved into the generated ABI; that source
 # compiles 9,776-14,720 B (sm_120, NVRTC 13.4.92) and the table follows it.
 # A pair absent from it is priced at :func:`local_frame_bound`.
-from gpuwm.core.cam_frame_readings import CAM_FRAME_READINGS as MEASURED_LOCAL_FRAME_BYTES
+from gpuwm.core.cam_frame_readings import CAM_FAST_FRAME_READINGS, CAM_FRAME_READINGS as MEASURED_LOCAL_FRAME_BYTES
 
 
 @lru_cache(maxsize=1)
@@ -66,8 +71,12 @@ def cam_mode_pairs(run):
 
 
 def measured_local_frame(nz, pair):
-    """The measured frame of one depth and stream pair, or ``None``."""
-    return MEASURED_LOCAL_FRAME_BYTES.get((int(nz), *map(int, pair)))
+    """The measured frame of one depth and stream pair in this process's numerics mode, or ``None``.
+
+    The mode is read without fixing it: a plan is made before the first compile."""
+    from gpuwm import numerics
+    table = MEASURED_LOCAL_FRAME_BYTES if numerics.peek() == "strict" else CAM_FAST_FRAME_READINGS
+    return table.get((int(nz), *map(int, pair)))
 
 
 def cam_priced_frame(nz, pair, assumed_bound):
@@ -92,6 +101,16 @@ def worker_count(ncol, limit=DEFAULT_WORKERS):
     cap = min(ncol, int(limit))
     rounds = -(-ncol // cap)
     return ((-(-ncol // rounds) + BLOCK_THREADS - 1) // BLOCK_THREADS) * BLOCK_THREADS
+
+
+def worker_bytes(nz, *, refresh):
+    """What one worker of :func:`gpuwm.core.cam3_launch.launch_columns` allocates; ``refresh``: absorption is worked out anew."""
+    meta, _ = layout()
+    own = expression_count(meta["workspace_expression"], nz)
+    if refresh:
+        own += 8 * (meta["absorption_operands"] + (nz+1)**2 + nz*4 + nz+1) + expression_count(
+            meta["absorption_lanes_expression"], nz) * expression_count(meta["absorption_workspace_expression"], nz)
+    return int(own)
 
 
 def allocation_shapes(nz, ny, nx, limit=DEFAULT_WORKERS):

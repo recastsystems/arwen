@@ -335,7 +335,7 @@ def _builder_to_the_first_nest(monkeypatch):
 
     d01, d02, d03 = _grid(1, 0), _grid(2, 1), _grid(3, 1)
     exp = SimpleNamespace(name="dormant-ahead", root=d01, domains=(d01, d02, d03), perturbation=None, feedback=0,
-                          vertical=None)
+                          vertical=None, start_time=None)
     data = SimpleNamespace(source_orography=None, sfcp_to_sfcp=None, preprocess_backend=None)
     active = SimpleNamespace(domains=(d01, d03))
     clocks = {gid: SimpleNamespace(spec=SimpleNamespace(grid_id=gid, start_ticks=0)) for gid in (1, 3)}
@@ -348,6 +348,7 @@ def _builder_to_the_first_nest(monkeypatch):
 
     for target, value in (
             ("gpuwm.ingest.preflight.build_input_catalog", lambda data: object()),
+            ("gpuwm.ingest.preflight.turn_forcing_ring", lambda e, catalog, snapshots: (catalog, snapshots)),
             ("gpuwm.core.model._adapt_experiment_vertical_for_case", lambda e, data, catalog: e),
             ("gpuwm.runtime.forcing_snapshots", lambda *a, **k: {}),
             ("gpuwm.runtime.forcing_schedule", lambda *a, **k: ()),

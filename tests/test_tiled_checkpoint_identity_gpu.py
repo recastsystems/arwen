@@ -108,6 +108,8 @@ class _Arms:
             if self.tiled_state is not None:
                 refresh_model_time(self.tiled_state, self.tiled_clock, kernel_launch=True)
             self.streamed.scalars["_nwp_itimestep"] = self.tiled_clock.step_count + 1
+            # As gpuwm.core.model hands it over: without it fast numerics weigh W_MEAN by the model time.
+            self.streamed.impose_history_window(*self.tiled_clock.history_window())
             self.streamed.impose_clock(float(self.tiled_clock.elapsed_seconds_fp32))
             self.streamed(self.tiled_state, live)
             for clock in (self.resident_clock, self.tiled_clock):

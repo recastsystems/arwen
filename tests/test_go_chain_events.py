@@ -302,6 +302,29 @@ def test_a_bare_go_leaves_an_events_file_nobody_asked_for(completed_chain):
     assert {record["event"] for record in events} <= set(EVENT_TAGS)
 
 
+def test_a_resumed_gfs_run_keeps_what_the_run_was_asked_for(tmp_path, monkeypatch, gfs_config, staged_geog):
+    """The GFS chain recorded no run options: its resume drew every product, uncut, and kept one checkpoint."""
+    from gpuwm import go_handoff
+    from gpuwm.cli import build_parser
+
+    line = "-33.9,151.2,-34.1,151.3"
+    rc, root = _run_a_chain(tmp_path, monkeypatch, gfs_config, staged_geog, early_render=False, extra_argv=(
+        "--products", "composite_reflectivity", f"--section={line}", "--keep-checkpoints", "3",
+        "--no-verify-visuals"))
+    assert rc == 0
+    (root / "run" / "gpuwmrst_d01_2026-07-29_19_00_00.npz").write_bytes(b"checkpoint")
+    monkeypatch.setattr("gpuwm.resume._default_validate", lambda path: None)
+    monkeypatch.setattr("gpuwm.resume._default_read_header", lambda path: {})
+    monkeypatch.setattr("gpuwm.resume._check_set", lambda *a, **k: None)
+    args = build_parser().parse_args(["resume", str(gfs_config), "--outdir", str(root)])
+    command = go_handoff.resume_command(args, Path(gfs_config))
+    for word in ("--products=composite_reflectivity", f"--section={line}", "--keep-checkpoints=3",
+                 "--no-verify-visuals"):
+        assert word in command, command
+    # `gpuwm resume RUN_FOLDER`: the run says which configuration it was.
+    assert go_handoff.recorded_config(root) == Path(gfs_config).resolve()
+
+
 def test_every_stage_of_the_chain_is_named_with_its_wall(completed_chain):
     _, root, printed = completed_chain
     walls = stage_walls(read_chain_events(root / CHAIN_EVENTS_FILENAME))

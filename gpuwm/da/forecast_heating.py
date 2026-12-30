@@ -24,7 +24,10 @@ What this module owns
   several cards (gather, build, scatter: the four background fields are
   gathered from the ranks' interiors onto the first card, each slot is
   built there with the same function, and each rank receives its slab,
-  halos included, so the slots are the one-card slots by construction);
+  halos included, so the slots are the one-card slots by construction), and
+  tiles (each slot is built a few rows at a time out of the host store and
+  stays in host memory; every window takes its part of the one in use,
+  :mod:`tilestream.radar_windows`);
 * the refusals, each naming its breakage; the resume rule; the receipt.
 
 Nothing here runs a kernel of its own.  Every number comes from
@@ -199,8 +202,11 @@ def detach_table_from_config(path, *, prepared_root=None):
     file it prepared from), the config is returned unchanged with its
     table: cutting it would break that binding.  A config without the
     table is returned as it is, with ``None``."""
+    import codecs
     import hashlib
     import os
+
+    from gpuwm.config_authority import config_text
 
     path = Path(path)
     if not path.is_file():
@@ -208,7 +214,7 @@ def detach_table_from_config(path, *, prepared_root=None):
         return path, None
     # Bytes, not text mode: the binding is byte for byte, line endings too.
     raw = path.read_bytes()
-    text = raw.decode("utf-8")
+    text = config_text(raw, path)
     base, table = split_experiment_text(text)
     if table is None:
         return path, None
@@ -223,7 +229,10 @@ def detach_table_from_config(path, *, prepared_root=None):
                                          base_dir=path.parent)
     if preparation_binds(prepared_root, hashlib.sha256(raw).hexdigest()):
         return path, config
-    data = base.encode("utf-8")
+    # A preparation of the config without the table read its bytes, so a
+    # byte order mark in front of them stays.
+    mark = codecs.BOM_UTF8 if raw.startswith(codecs.BOM_UTF8) else b""
+    data = mark + base.encode("utf-8")
     digest = hashlib.sha256(data).hexdigest()
     bound = path.with_name(f"{path.stem}.bound-{digest[:16]}.toml")
     if not (bound.is_file() and bound.read_bytes() == data):
@@ -262,7 +271,9 @@ def refuse_tree(domain_count: int, route: str) -> None:
             f"{REFUSAL_LABEL} on the {route}: the configuration carries "
             f"{int(domain_count)} domains and the forcing heats one.  A "
             "child's feedback would overwrite heated parent cells and the "
-            "child would run unheated while the record says heated")
+            "child would run unheated while the record says heated.  "
+            "mp_tend_radar = 1 heats nests that stay in place: on gpuwm run --wrfinput every "
+            "domain takes the tendency its own WRF input carries")
 
 
 def require_routed(model, experiment=None) -> None:
@@ -553,6 +564,7 @@ class ForecastHeating:
         self.windows: list[dict] = []
         self.road = None
         self._attached: list = []
+        self._windows = None
         self._receipts: list = []
         self.build: dict = {}
 
@@ -599,11 +611,15 @@ class ForecastHeating:
         elif getattr(stepper, "ranked", False):
             self._attach_ranked(node, stepper)
         else:
-            raise ForecastHeatingRefused(
-                f"{REFUSAL_LABEL}: this domain is tile-streamed ([tiles]); a "
-                "tile buffer serves a different tile every sweep and carries "
-                "no forcing, so the heating would be skipped or read at the "
-                "wrong offsets.  Run it resident or on [devices] ranks")
+            from tilestream import radar_windows
+            run = radar_windows.tiled_run(stepper)
+            if run is None:
+                raise ForecastHeatingRefused(
+                    f"{REFUSAL_LABEL}: this domain is stepped by "
+                    f"{type(stepper).__name__}, which has no place for a "
+                    "forcing: the heating would be skipped while the record "
+                    "says heated")
+            self._attach_tiles(node, stepper, run)
 
     def _attach_resident(self, node) -> None:
         from gpuwm.da import radar_tten
@@ -732,6 +748,58 @@ class ForecastHeating:
                                 "extent": [spec.cj0, spec.ci0, spec.cny, spec.cnx]}
                                for rank, (spec, dev) in enumerate(zip(specs, devices))]
 
+    def _attach_tiles(self, node, stepper, run) -> None:
+        from gpuwm.da import radar_tten
+        from tilestream import radar_windows
+
+        cp = radar_tten._require_device()
+        self.road = "tiles"
+        started = time.perf_counter()
+        config, state = radar_config(self.heating), node.state
+        store = stepper.read_store()
+        fields = {**{name: store["state/" + name] for name in ("thp", "p", "php", "qv")},
+                  **{name: radar_windows.whole_field(stepper, state, name) for name in ("thb", "phb")}}
+        moist = int(getattr(node.cfg.run, "use_theta_m", 0))
+
+        def background(j0, j1):
+            part = {name: cp.ascontiguousarray(cp.asarray(value if value.ndim == 1 else value[:, j0:j1]))
+                    for name, value in fields.items()}
+            return radar_tten.background_from_state(
+                SimpleNamespace(**part, use_theta_m=moist))
+
+        rows = self._rows_at_once(cp, node.cfg.run, radar_tten.rows_apart(config))
+        slots, receipts = [], []
+        for row in self.windows:
+            slots.append(radar_windows.pinned_empty_volume(node.cfg.run))
+            receipts.append(radar_tten.build_tendency_in_rows(
+                self._ref(row), background, config, rows=rows, out=slots[-1]))
+            receipts[-1]["observations"] = dict(row)
+        cp.get_default_memory_pool().free_all_blocks()   # the tiles were given the rest of the card
+
+        def make(kind_of, parts):
+            return kind_of(radar_tten.RadarTtenForcing)(
+                parts, self.heating.window_end_minutes(), receipts=receipts, provenance=self._provenance(),
+                mp_tend_lim=self.heating.mp_tend_lim, active_minutes=self.heating.active_minutes)
+
+        self._windows = radar_windows.attach(run, slots, make)
+        self.build["seconds"] = round(time.perf_counter() - started, 3)
+        self.build["rows_at_once"] = rows
+
+    def _rows_at_once(self, cp, cfg, apart) -> int:
+        """How many rows of a slot are built together: what the card has room for beside the tiles."""
+        pool = cp.get_default_memory_pool()
+        free = int(cp.cuda.runtime.memGetInfo()[0]) + int(pool.free_bytes())
+        if pool.get_limit():
+            free = min(free, int(pool.get_limit()) - int(pool.used_bytes()))
+        row = BUILD_TRANSIENT_VOLUMES * volume_bytes(cfg.nz, 1, cfg.nx)
+        rows = min(int(0.8 * free) // row - 2 * apart, int(cfg.ny))
+        if rows < 1:
+            raise ForecastHeatingRefused(
+                f"{REFUSAL_LABEL}: building the forcing needs {(2 * apart + 1) * row / 2**30:.2f} GiB beside the "
+                f"tiles and {free / 2**30:.2f} GiB is free on this card.  Use smaller tiles ([tiles] tile_nx, tile_ny) "
+                "or a lower --tiles-vram-gib")
+        return rows
+
     # -- detach and record -------------------------------------------------
     def detach(self) -> None:
         from gpuwm.da import radar_tten
@@ -741,11 +809,15 @@ class ForecastHeating:
             radar_tten.detach(state)
             if radar_tten.SLAB_ATTRIBUTE in vars(state):
                 delattr(state, radar_tten.SLAB_ATTRIBUTE)
-        self._attached = []
+        if self._windows is not None:
+            self._receipts.append((None, self._windows.receipt()))
+            self._windows.detach()
+        self._attached, self._windows = [], None
 
     def _forcings(self):
         return [receipt for _, receipt in self._receipts] or [
-            forcing.receipt() for _, forcing, _ in self._attached]
+            forcing.receipt() for _, forcing, _ in self._attached] or (
+            [] if self._windows is None else [self._windows.receipt()])
 
     def applied_calls(self) -> int:
         forcings = self._forcings()

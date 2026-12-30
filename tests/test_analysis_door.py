@@ -685,6 +685,32 @@ def test_a_resume_inside_the_window_rebuilds_the_forcing_and_inserts_nothing(tmp
     assert getattr(past, iau.IAU_STATE_ATTRIBUTE, None) is None
 
 
+def test_a_run_that_loses_stability_inside_the_window_goes_back_with_its_analysis(tmp_path, run, no_diagnostics, monkeypatch):
+    """Breakage: a run from WRF's files went back to its checkpoint by itself, and the same run with an analysis ended."""
+    from gpuwm import prepared_single_domain_forecast as single, stability_retry
+    from test_stability_retry import _door, _experiment, _gate
+
+    monkeypatch.setattr("gpuwm.numerics.is_strict", lambda: False)
+    resolved = door.resolve(_request(_bundle(tmp_path, run, mass=80.0)), directory=run, outdir=tmp_path / "out")
+    checkpoint = tmp_path / "ckpt.gpuwmrst"
+    checkpoint.write_bytes(b"mid-window")
+    monkeypatch.setattr(stability_retry.StepRetry, "_checkpoints", lambda self: iter([(300.0, checkpoint)]))
+    monkeypatch.setattr(stability_retry.StepRetry, "_seconds_of", staticmethod(lambda path: 300.0))
+    failed = _gate()
+    setattr(failed, single._FAILURE_CLOCK_ATTRIBUTE, 420.0)
+    begin, calls, _, _ = _door(_experiment(), tmp_path / "run", monkeypatch, [failed, None],
+                               initialization=lambda bound: _initialization(resolved["plan"], tmp_path / "run"))
+    begin()
+    assert [call.restart for call in calls] == [None, checkpoint] and calls[0].begins is not calls[1].begins
+    for call, seconds, share in zip(calls, (0.0, 300.0), (0.0, 0.5)):
+        state = _host_state(Path(resolved["directory"]) / "wrfinput_d01")
+        state.elapsed_seconds = seconds
+        model, nodes = _tree(state)
+        call.begins.after_restore(model=model, nodes=nodes, start_time=VALID, run_seconds=3600.0, restart=call.restart)
+        assert getattr(state, iau.IAU_STATE_ATTRIBUTE).applied_fraction == pytest.approx(share, abs=1e-12)
+        assert call.begins.run_report_blocks(model)["analysis_bundle"]["applied_now"]["applied"] is (seconds == 0.0)
+
+
 def test_a_cycling_restart_applies_at_its_instant_once(tmp_path, run, no_diagnostics):
     bundle = _bundle(tmp_path, run, mass=60.0)
     background = tmp_path / "member-ckpt.gpuwmrst"

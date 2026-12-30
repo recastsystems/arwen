@@ -81,6 +81,20 @@ def test_native_temperature_is_the_same_portable_theta_conversion():
     assert state.ni.tobytes() == expected.ni.tobytes()
 
 
+def test_a_trace_of_rain_that_is_zero_per_volume_starts_without_drops():
+    """Breakage this prevents: the native closure had no number for 1.4e-45 kg/kg in thin air and refused the start."""
+    state, alt, kwargs = make_state(8, (3, 7, 11))
+    state.qr.flat[:40], state.nr.flat[:40], alt.flat[:40] = np.float32(1.4e-45), 0, 20.0
+    kwargs["temperature"].flat[:3] = (247.0, 272.0, 280.0)
+    expected, cfg = deepcopy(state), SimpleNamespace(mp_physics=8)
+    with np.errstate(all="ignore"):
+        reference = real._thompson_cold_start_moment_closure_reference(expected, np, cfg, alt, **kwargs)
+        actual = real._thompson_cold_start_moment_closure(state, np, cfg, alt, **kwargs)
+    # allow_nan=False is how proof.json takes the receipt
+    assert json.dumps(actual, allow_nan=False) == json.dumps(reference, allow_nan=False)
+    assert state.nr.tobytes() == expected.nr.tobytes() and not state.nr.flat[:40].any() and state.nr.max() > 0
+
+
 @pytest.mark.parametrize("case", ["zero_alt", "nan_alt", "missing_temperature", "missing_land",
                                    "nan_aerosol", "invalid_unseeded_number", "existing_numbers", "subnormal_seed",
                                    "large_finite_temperature", "infinite_alt_cloud"])

@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm import offline
 from gpuwm.io import npfiles
 
 UA = {"User-Agent": "gpuwm-verify-ensemble/1"}
@@ -37,8 +38,8 @@ def get(url, headers=None, tries=TRIES, timeout=120):
                 return None
             if k == tries - 1:
                 raise
-        except Exception:  # noqa: BLE001
-            if k == tries - 1:
+        except Exception as e:  # noqa: BLE001
+            if k == tries - 1 or offline.refused(e):
                 raise
         time.sleep(FIRST_WAIT_S * 2 ** k)
     return None

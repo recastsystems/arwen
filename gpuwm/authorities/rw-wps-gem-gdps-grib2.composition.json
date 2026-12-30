@@ -239,7 +239,7 @@
     "level_type": 1
    },
    "cycle_hours": 6,
-   "max_lead_hours": 120,
+   "max_lead_hours": 384,
    "horizontal": {
     "kind": "land_bilinear_then_nearest",
     "search_radius_cells": 4

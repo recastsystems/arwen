@@ -512,3 +512,19 @@ def test_one_decode_and_one_horizontal_interpolation_serve_every_forcing_time(tm
     # Another grid is interpolated afresh.
     wif_fields_for_grid(clim, target_lat + 1.0, target_lon, dates[0], pd, phb, backend="numpy")
     assert len(calls) == 3 + 3 * len(dates) + 3
+
+
+def test_a_dataset_path_may_start_at_the_home_folder(tmp_path, monkeypatch):
+    """A path written with ~ was refused with "there is no such file"."""
+    from gpuwm.ingest import wif_climatology
+    from wif_intermediate_stub import write_minimal_wif_intermediate
+
+    name = wif_climatology.WIF_CLIMATOLOGY_FILE
+    write_minimal_wif_intermediate(tmp_path / name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    for path, env in ((f"~/{name}", {}),
+                      (None, {wif_climatology.WIF_CLIMATOLOGY_PATH_ENV: f"~/{name}"}),
+                      (None, {wif_climatology.WIF_CLIMATOLOGY_ROOT_ENV: "~"})):
+        found = wif_climatology.resolve_wif_climatology(path, env=env)
+        assert found.path == tmp_path / name

@@ -316,10 +316,9 @@ def _seam_disagreement(dst: np.ndarray, src: np.ndarray, j0: int,
         return 0
     if existing.dtype.kind not in ("f", "i", "u"):
         return 0
-    width = existing.dtype.itemsize
-    return int(np.count_nonzero(
-        np.ascontiguousarray(existing).view(f"u{width}")
-        != np.ascontiguousarray(incoming).view(f"u{width}")))
+    from gpuwm.ingest.field_formula import count
+    bits = f"i{existing.dtype.itemsize}"
+    return count("existing != incoming", existing=existing.view(bits), incoming=incoming.view(bits))
 
 
 def _plan_slabs(ny: int, rows_per_slab: int) -> tuple[tuple[int, int], ...]:
@@ -343,8 +342,55 @@ def _plan_slabs(ny: int, rows_per_slab: int) -> tuple[tuple[int, int], ...]:
     return tuple(out)
 
 
+def _stage_prognostics(cached, names, store, first, ny):
+    """Read subsequent state rows in parallel directly into their store slots.
+
+    The first slab supplied the exact inventory. Only untouched, non-overlap
+    rows may serve as staging. Their full mapped sources have already passed
+    the manifest check. Recheck identity after the copy. Physics and carrier
+    transforms still run on every row, and overwrite these inputs in place.
+    """
+    from gpuwm.ingest.host_arrays import put
+    from gpuwm.ingest.host_parallel import map_ordered
+    from tilestream.hoststore import owning_block
+
+    from tilestream.host_rows import pitched
+
+    def copy_field(name):
+        key = "state/" + name
+        dst = store.get(key)
+        if (dst is None or dst.ndim not in (2, 3) or dst.shape[-2] != ny
+                or not (dst.flags.c_contiguous or pitched(dst)) or owning_block(dst) is None):
+            return None
+        src = cached.verified_array(key)
+        if dst.shape != src.shape or dst.dtype != src.dtype:
+            return None
+        put(dst[..., first:, :], src[..., first:, :], workers=1)        # one type, checked above
+        cached._check_unchanged(key)
+        return name
+
+    return frozenset(name for name in map_ordered(copy_field, names) if name is not None)
+
+
+def _upload_rows(runtime, stream, dst, src):
+    """Copy the verified rows from their pinned slots to a slab on the card."""
+    width = src.shape[-2] * src.shape[-1] * src.dtype.itemsize
+    if src.strides[-2] != src.shape[-1] * src.dtype.itemsize:
+        row = src.shape[-1] * src.dtype.itemsize
+        for k in range(src.nbytes // width):
+            runtime.memcpy2DAsync(
+                dst.data.ptr + k * width, row,
+                src.ctypes.data + (k * src.strides[-3] if k else 0),
+                src.strides[-2], row, src.shape[-2],
+                runtime.memcpyHostToDevice, stream.ptr)
+        return
+    pitch = width if src.ndim == 2 else src.strides[0]
+    runtime.memcpy2DAsync(dst.data.ptr, width, src.ctypes.data, pitch, width,
+                          src.nbytes // width, runtime.memcpyHostToDevice, stream.ptr)
+
+
 def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
-                state_names):
+                state_names, *, staged=()):
     """One slab-height state, carrying the cache's own rows.
 
     The construction is ``restore_prepared_cache``'s, at slab height:
@@ -368,6 +414,8 @@ def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
     import cupy as cp
 
     from gpuwm.core.state import DomainState
+    from gpuwm.ingest.host_arrays import contiguous
+    from gpuwm.state_serialization_contract import DYNAMIC_LIGHTNING_STATE
 
     state = DomainState(cfg_slab)
     state.load_base(coord, base_slab)
@@ -376,25 +424,35 @@ def _slab_state(cfg_slab, coord, base_slab, static_slab, cache_rows,
         static_slab["MAPFAC_V"], static_slab["F"], static_slab["E"],
         sina=static_slab["SINALPHA"], cosa=static_slab["COSALPHA"],
         msfv_inv=static_slab.get("MF_VX_INV"))
-    for name in state_names:
-        target = getattr(state, name, None)
-        if target is None:
-            raise PreparedStoreError(
-                f"the cache carries state/{name} but a slab-height state has "
-                "no such array; the active config does not match the cache")
-        rows = cache_rows(name)
-        if tuple(rows.shape) != tuple(target.shape) \
-                or rows.dtype != target.dtype:
-            raise PreparedStoreError(
-                f"prepared cache state/{name} windowed to {rows.shape} "
-                f"{rows.dtype} against a slab expecting {target.shape} "
-                f"{target.dtype}")
-        # ascontiguousarray, not asarray: a row window of a memory-mapped
-        # array is a strided VIEW, and a host->device copy of one is either
-        # a silent extra copy or a refusal depending on the backend's mood.
-        # Made explicit so the cost is visible and the behaviour is not a
-        # property of which CuPy is installed.
-        target[...] = cp.asarray(np.ascontiguousarray(rows))
+    stream = cp.cuda.get_current_stream() if staged else None
+    try:
+        for name in state_names:
+            target = getattr(state, name, None)
+            if target is None and name in DYNAMIC_LIGHTNING_STATE:
+                continue  # zeros of an option this run does not use
+            if target is None:
+                raise PreparedStoreError(
+                    f"the cache carries state/{name} but a slab-height state has "
+                    "no such array; the active config does not match the cache")
+            rows = cache_rows(name)
+            if tuple(rows.shape) != tuple(target.shape) \
+                    or rows.dtype != target.dtype:
+                raise PreparedStoreError(
+                    f"prepared cache state/{name} windowed to {rows.shape} "
+                    f"{rows.dtype} against a slab expecting {target.shape} "
+                    f"{target.dtype}")
+            if name in staged and target.flags.c_contiguous:
+                _upload_rows(cp.cuda.runtime, stream, target, rows)
+                continue
+            # contiguous, not asarray: a row window of a memory-mapped
+            # array is a strided VIEW, and a host->device copy of one is either
+            # a silent extra copy or a refusal depending on the backend's mood.
+            # Made explicit so the cost is visible and the behaviour is not a
+            # property of which CuPy is installed.
+            target[...] = cp.asarray(contiguous(rows, rows.dtype))
+    finally:
+        if stream is not None:
+            stream.synchronize()
     # Match the resident cache door before any physics or inventory reads.
     # The original base remains in the immutable cache/bundle for identity.
     from gpuwm.core.state import adopt_wrf_theta_carrier
@@ -414,7 +472,9 @@ class _CachePayload:
     including when a caller keeps an array view after this payload closes.
     Published cache files must remain immutable while mapped. File identity,
     size and timestamps are checked around verification and before reuse,
-    so missing, replaced or changed payloads are refused. Those checks cannot
+    so missing or changed payloads are refused. A file whose status time
+    alone is new, or that was replaced by an equal copy, is held against its
+    manifest digest once more and stays (gpuwm.held_file). Those checks cannot
     protect a mapping against concurrent in-place truncation; cache writers
     publish private completed files by rename and never modify them in place.
     """
@@ -427,27 +487,62 @@ class _CachePayload:
         self._maps: dict = {}
         self._files: dict = {}
         self._verified: set = set()
+        self._told = False
         if verify:
             self.verify_all(log=log)
 
     def _file_identity(self, key):
         from gpuwm.ingest.prepared_cache import (
             PreparedCacheCorruptError, _raise_if_resource_limit)
+        from gpuwm.held_file import identity
         try:
-            stat = (self._reader.path / self._specs[key]["file"]).stat()
+            return identity(self._reader.path / self._specs[key]["file"])
         except OSError as exc:
             _raise_if_resource_limit(
                 exc, context=f"prepared cache array {key!r}")
             raise PreparedCacheCorruptError(
                 f"prepared cache array {key!r} is unreadable") from exc
-        return (stat.st_dev, stat.st_ino, stat.st_size,
-                stat.st_mtime_ns, stat.st_ctime_ns)
 
     def _check_unchanged(self, key):
+        from gpuwm.held_file import still_held, what_moved
         from gpuwm.ingest.prepared_cache import PreparedCacheCorruptError
-        if self._file_identity(key) != self._files[key]:
+        held = self._files[key]
+        found = still_held(held, lambda: self._file_identity(key),
+                           lambda now: self._holds_its_digest(key, now))
+        if found is None:
             raise PreparedCacheCorruptError(
                 f"prepared cache array {key!r} changed during mapped use")
+        if found != held:
+            self._files[key] = found
+            if not self._told:        # one line a payload, however many files were touched
+                self._told = True
+                print(f"    prepared cache: {self._specs[key]['file']} {what_moved(held, found)}; its checksum is "
+                      "unchanged and the run goes on. Further files are checked the same way without a line", flush=True)
+
+    def _holds_its_digest(self, key, found) -> bool:
+        """Whether the bytes of ``key`` are the ones its manifest names, read now: those that are mapped, and those of
+        another file in its place, which is mapped from here on."""
+        from gpuwm.held_file import another_file
+        from gpuwm.ingest.prepared_cache import PreparedCacheCorruptError
+        if not self._digest_is(key, self._maps[key]):
+            return False
+        if another_file(self._files[key], found):
+            try:
+                mapped = self._map_file(key)
+            except PreparedCacheCorruptError:
+                return False
+            if not self._digest_is(key, mapped):
+                return False
+            self._maps[key] = mapped
+        return True
+
+    def _digest_is(self, key, mapped) -> bool:
+        from gpuwm.ingest.prepared_cache import _array_sha256
+        from gpuwm.ingest.prepared_writer import batch_budget, hash_arrays, native_hasher
+        entry = native_hasher()
+        digest = (hash_arrays(entry, [mapped], workers=batch_budget()[0])[0]
+                  if entry is not None and mapped.flags.c_contiguous else _array_sha256(mapped))
+        return digest == self._specs[key]["sha256"]
 
     def _verify(self, keys):
         from gpuwm.ingest.prepared_cache import (
@@ -513,34 +608,35 @@ class _CachePayload:
         return self[key]
 
     def __getitem__(self, key: str):
-        mapped = self._maps.get(key)
-        if mapped is None:
-            from gpuwm.ingest.prepared_cache import (
-                PreparedCacheCorruptError, _raise_if_resource_limit)
-            from gpuwm.ingest.prepared_mmap import map_npy_readonly
-            try:
-                spec = self._specs[key]
-            except KeyError as exc:
+        if self._maps.get(key) is None:
+            if key not in self._specs:
                 raise PreparedStoreError(
-                    f"prepared cache is missing array {key!r}") from exc
+                    f"prepared cache is missing array {key!r}")
             before = self._file_identity(key)
-            try:
-                mapped = map_npy_readonly(self._reader.path / spec["file"])
-            except (OSError, EOFError, ValueError) as exc:
-                _raise_if_resource_limit(
-                    exc, context=f"prepared cache array {key!r}")
-                raise PreparedCacheCorruptError(
-                    f"prepared cache array {key!r} is unreadable") from exc
-            if list(mapped.shape) != list(spec["shape"]) \
-                    or str(mapped.dtype) != str(spec["dtype"]) \
-                    or int(mapped.nbytes) != int(spec["nbytes"]):
-                raise PreparedCacheCorruptError(
-                    f"prepared cache array {key!r} maps as {mapped.shape} "
-                    f"{mapped.dtype} against a manifest declaring "
-                    f"{spec['shape']} {spec['dtype']}")
-            self._maps[key] = mapped
+            self._maps[key] = self._map_file(key)
             self._files[key] = before
         self._check_unchanged(key)
+        return self._maps[key]
+
+    def _map_file(self, key):
+        from gpuwm.ingest.prepared_cache import (
+            PreparedCacheCorruptError, _raise_if_resource_limit)
+        from gpuwm.ingest.prepared_mmap import map_npy_readonly
+        spec = self._specs[key]
+        try:
+            mapped = map_npy_readonly(self._reader.path / spec["file"])
+        except (OSError, EOFError, ValueError) as exc:
+            _raise_if_resource_limit(
+                exc, context=f"prepared cache array {key!r}")
+            raise PreparedCacheCorruptError(
+                f"prepared cache array {key!r} is unreadable") from exc
+        if list(mapped.shape) != list(spec["shape"]) \
+                or str(mapped.dtype) != str(spec["dtype"]) \
+                or int(mapped.nbytes) != int(spec["nbytes"]):
+            raise PreparedCacheCorruptError(
+                f"prepared cache array {key!r} maps as {mapped.shape} "
+                f"{mapped.dtype} against a manifest declaring "
+                f"{spec['shape']} {spec['dtype']}")
         return mapped
 
     def close(self) -> None:
@@ -751,10 +847,75 @@ def _own_rows(host: np.ndarray, south: int, rows: int, height: int):
     return host[..., int(south):int(south) + int(rows) + staggered, :]
 
 
+def _allocate_pinned_fields(requests, allocate, *, block_limit=512 << 20):
+    """Group adjacent store fields without padding or changing their shapes.
+
+    Many fields are single planes. Allocate the exact total already admitted,
+    in bounded blocks, so a wide inventory needs far fewer hostAlloc calls.
+    Views keep their PinnedBlock alive for DMA. A single larger field still
+    occupies one allocation, as before.
+    """
+    pending = []
+    size = 0
+
+    def flush():
+        block = allocate((size,), np.uint8)
+        for offset, length, shape, dtype in pending:
+            yield block[offset:offset + length].view(dtype).reshape(shape)
+
+    for shape, dtype in requests:
+        dtype = np.dtype(dtype)
+        length = int(np.prod(shape)) * dtype.itemsize
+        if not length or dtype.hasobject:
+            raise PreparedStoreError("pinned store fields must be nonempty numeric arrays")
+        if pending and (size + length > block_limit or size % dtype.alignment
+                        or (size % 64 and length % 64 == 0)):
+            yield from flush()
+            pending.clear()
+            size = 0
+        pending.append((size, length, shape, dtype))
+        size += length
+    if pending:
+        yield from flush()
+
+
+def _download_to_store(runtime, stream, dst, src, j0, rows):
+    """Copy a contiguous slab to its final pinned rows, one pitch per plane.
+
+    Only called for a page-locked destination and a device source retained
+    through the stream fence. Shared y-faces still use the checked seam path.
+    No dtype conversion or unchecked pointer geometry is allowed here.
+    """
+    from tilestream.host_rows import pitched
+    if (src.ndim < 2 or src.shape[:-2] != dst.shape[:-2]
+            or src.shape[-1] != dst.shape[-1] or src.shape[-2] != rows
+            or src.dtype != dst.dtype or not src.flags.c_contiguous
+            or not (dst.flags.c_contiguous or pitched(dst)) or not dst.flags.writeable
+            or not src.size or j0 < 0 or rows <= 0 or j0 + rows > dst.shape[-2]):
+        return False
+    row_bytes = src.shape[-1] * src.dtype.itemsize
+    width = rows * row_bytes
+    if not dst.flags.c_contiguous:
+        stride = dst.strides[-2]
+        for k in range(src.nbytes // width):
+            runtime.memcpy2DAsync(
+                dst.ctypes.data + (k * dst.shape[-2] + j0) * stride, stride,
+                src.data.ptr + k * width, row_bytes, row_bytes, rows,
+                runtime.memcpyDeviceToHost, stream.ptr)
+        return True
+    pitch = dst.shape[-2] * row_bytes
+    runtime.memcpy2DAsync(dst.ctypes.data + j0 * row_bytes, pitch,
+                          src.data.ptr, width, width, src.nbytes // width,
+                          runtime.memcpyDeviceToHost, stream.ptr)
+    return True
+
+
 class _StoreFill:
     """Pinned full-domain host arrays, filled from slab-height states."""
 
-    def __init__(self, nz, ny, nx, *, inventory_fn, budget_bytes, log):
+    def __init__(self, nz, ny, nx, *, inventory_fn, budget_bytes, log, direct=False, padded=False):
+        self.padded = padded
+        self.direct = direct
         self.shape = (int(nz), int(ny), int(nx))
         self.inventory_fn = inventory_fn
         self.budget_bytes = budget_bytes
@@ -765,6 +926,8 @@ class _StoreFill:
         self.seen: set = set()
         self.seams: dict = {}
         self.allocated = False
+        self.planned_bytes = 0
+        self.fire_roughness = None      # of a fire that is started after the rows (gpuwm.core.fire_rows)
 
     def take(self, state, index: int, j0: int, rows: int, *, south: int = 0,
              height: int | None = None) -> None:
@@ -783,6 +946,8 @@ class _StoreFill:
         height = rows if height is None else int(height)
         store, geo_store = self.store, self.geography
         seen, seams = self.seen, self.seams
+        from gpuwm.core.fire_rows import FIRE_COMES_LATER
+        fire_rows = FIRE_COMES_LATER.get()
         # The RUN's inventory rule, not the plain carrier one: the store and
         # the tile buffers have to be built by the same rule or TiledRun
         # refuses the pair, and REFL_10CM is the key the two disagreed on.
@@ -815,46 +980,88 @@ class _StoreFill:
                           int(arr.shape[-1])))
                 for name, arr in ginv.items()}
             # THE WHOLE REQUEST, BEFORE THE FIRST BYTE OF IT IS TAKEN.
-            planned = sum(spec.nbytes(nz, ny, nx) for spec in manifest)
+            from tilestream.host_rows import backing_shape, logical
+            requests = [(spec.shape(nz, ny, nx), spec.dtype) for spec in manifest]
+            if self.padded:
+                requests = [
+                    (shape if spec.name.startswith("fire/") or spec.fixed_shape is not None
+                     else backing_shape(shape, dtype, ny, nx), dtype)
+                    for spec, (shape, dtype) in zip(manifest, requests)]
+            planned = sum(int(np.prod(shape)) * np.dtype(dtype).itemsize
+                          for shape, dtype in requests)
             planned += sum(int(np.prod(shape))
                            * np.dtype(ginv[name].dtype).itemsize
                            for name, shape in geo_shapes.items())
-            hoststore.check_allocatable(planned, budget_bytes=self.budget_bytes)
-            self.log(f"    store: {planned / hoststore.GIB:.2f} GiB pinned "
+            self.planned_bytes = planned
+            mixed = hoststore.check_allocatable(
+                planned, budget_bytes=self.budget_bytes, allow_pageable=True)
+
+            def allocate(shape, dtype):
+                if mixed:
+                    from tilestream.gather import transfer_empty
+                    return transfer_empty(shape, dtype)
+                return hoststore.alloc_pinned_array(shape, dtype)
+
+            self.log(f"    store: {planned / hoststore.GIB:.2f} GiB "
+                f"{'mixed' if mixed else 'pinned'} "
                 f"({len(manifest)} carriers + {len(geo_shapes)} geography), "
                 "budget checked")
+            requests.extend((shape, np.dtype(ginv[name].dtype))
+                            for name, shape in geo_shapes.items())
+            # Preserve per-field pin admission for mixed stores. Grouping
+            # fields there could change which transfers need blocking copies.
+            arrays = (_allocate_pinned_fields(requests, allocate)
+                      if self.direct and not mixed else
+                      (allocate(shape, dtype) for shape, dtype in requests))
             for spec in manifest:
-                store[spec.name] = hoststore.alloc_pinned_array(
-                    spec.shape(nz, ny, nx), spec.dtype)
+                store[spec.name] = logical(next(arrays), spec.shape(nz, ny, nx))
             self.domain_carriers = {spec.name for spec in manifest
                                     if spec.fixed_shape is not None}
-            for name, shape in geo_shapes.items():
-                geo_store[name] = hoststore.alloc_pinned_array(
-                    shape, np.dtype(ginv[name].dtype))
+            for name in geo_shapes:
+                geo_store[name] = next(arrays)
             self.scalars = physinv.carrier_scalars(state)
 
-        for name, arr in inv.items():
-            if name not in store:
-                raise PreparedStoreError(
-                    f"slab {index} produced carrier {name!r} that slab 0 did "
-                    "not; the manifest is not slab-invariant")
-            host = _as_host(arr)
-            if name in self.domain_carriers:
-                _hold_domain_carrier(store[name], host, name, index)
-                seen.add(name)
-                continue
-            host = _own_rows(host, south, rows, height)
-            disagreed = _seam_disagreement(store[name], host, j0, rows)
-            if disagreed:
-                seams[name] = seams.get(name, 0) + disagreed
-            _scatter_rows(store[name], host, j0)
-            seen.add(name)
-        for name, arr in ginv.items():
+        stream = None
+        if self.direct:
+            import cupy as cp
+            runtime = cp.cuda.runtime
+            if not getattr(runtime, "is_hip", False) and hasattr(runtime, "memcpy2DAsync"):
+                stream = cp.cuda.get_current_stream()
+
+        def keep(name, arr, dst):
+            if (stream is not None and isinstance(arr, cp.ndarray)
+                    and hoststore.owning_block(dst) is not None
+                    and _download_to_store(runtime, stream, dst, arr, j0, rows)):
+                return
             host = _own_rows(_as_host(arr), south, rows, height)
-            disagreed = _seam_disagreement(geo_store[name], host, j0, rows)
+            disagreed = _seam_disagreement(dst, host, j0, rows)
             if disagreed:
                 seams[name] = seams.get(name, 0) + disagreed
-            _scatter_rows(geo_store[name], host, j0)
+            _scatter_rows(dst, host, j0)
+
+        try:
+            for name, arr in inv.items():
+                if name not in store:
+                    raise PreparedStoreError(
+                        f"slab {index} produced carrier {name!r} that slab 0 did "
+                        "not; the manifest is not slab-invariant")
+                if name in self.domain_carriers:
+                    _hold_domain_carrier(store[name], arr, name, index)
+                else:
+                    keep(name, arr, store[name])
+                seen.add(name)
+            for name, arr in ginv.items():
+                keep(name, arr, geo_store[name])
+            if fire_rows:
+                if self.fire_roughness is None:
+                    self.fire_roughness = np.empty((ny, nx), dtype=np.float32)
+                _scatter_rows(self.fire_roughness, _own_rows(_as_host(fire_rows[-1]), south, rows, height), j0)
+                fire_rows.clear()
+        finally:
+            # inv and ginv own the sources until the final DMA completes,
+            # including on a validation error in a later carrier.
+            if stream is not None:
+                stream.synchronize()
 
     def require_agreeing_seams(self) -> None:
         seams = self.seams
@@ -893,13 +1100,23 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                               cache_payload=None,
                               retain_template_rows: int | None = None,
                               column_chunk: int | None = None,
+                              after_rows=None,
+                              visit=None, template=None,
                               log=print) -> PreparedStore:
     """Load a prepared cache into pinned host arrays, slab by slab.
+
+    ``after_rows(fill, template, log)`` adds what is laid over the whole
+    domain (a fire's own grid) to the store its rows were kept in.
+
+    With ``visit`` (:func:`walk_prepared_slabs`) nothing is loaded: each slab
+    is built as ever and handed over, and ``template`` stands for the last.
 
     An omitted row count uses :func:`default_slab_rows`, whose bounded
     column count keeps a wide grid's initialization within the same memory
     contract its tiles are planned against. Explicit counts remain available
     to partition/parity probes and callers with their own priced policy.
+    The last slab stays on the card as the template: one row, unless
+    ``retain_template_rows`` names more (0: whatever the partition leaves).
 
     ``physics_initializer`` optionally initializes a caller's existing
     physics contract on each row window. It receives the same inputs as
@@ -950,11 +1167,13 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
     """
     import cupy as cp
 
+    from gpuwm.config import piece_of
     from gpuwm.core.streaming import (prime_lazy_carriers,
                                       streamed_store_inventory)
     from gpuwm.ingest.hrrr_physics import initialize_prepared_physics
     from gpuwm.ingest.prepared_cache import (CachedInitialResult,
-                                             PreparedCacheReader)
+                                             PreparedCacheReader,
+                                             surface_as_read)
     from tilestream import realdata as _realdata
 
     nz, ny, nx = int(cfg.nz), int(cfg.ny), int(cfg.nx)
@@ -964,6 +1183,10 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
                          else maximum_slab_rows(nx, ny))
         if retain_template_rows is None:
             retain_template_rows = 1
+    # The template stays on the card for the whole run, and one row carries all that is read off it.  THE BREAKAGE: a
+    # caller that named its slab height and no template kept its last slab. 777 x 697 x 49 in two tiles held 295 rows
+    # of state and physics beside a plan of 12.0 GiB, and the run filled a 16 GB card.
+    template_rows = 1 if retain_template_rows is None else retain_template_rows
     if cache_payload is not None:
         if boundary_source is not None:
             raise PreparedStoreError(
@@ -1019,7 +1242,7 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         cfg, min(max(1, int(rows_per_slab)), ny), p_top=float(base.p_top),
         log=log, column_chunk=column_chunk)
 
-    slabs = _plan_loader_slabs(ny, rows_per_slab, retain_template_rows or 0)
+    slabs = _plan_loader_slabs(ny, rows_per_slab, template_rows)
     log(f"    {len(slabs)} row slabs of <= {rows_per_slab} rows, "
         f"{len(state_names)} prognostics + {len(surface_names)} surface "
         f"+ {len(met_names)} met from the cache")
@@ -1031,21 +1254,39 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
     cen_lat = (float(getattr(grid, "cen_lat", grid.ref_lat))
                if center_lat is None else float(center_lat))
 
-    fill = _StoreFill(nz, ny, nx, inventory_fn=inventory_fn,
-                      budget_bytes=budget_bytes, log=log)
-    template = None
+    from tilestream.host_rows import enabled, storage_bytes
+    fill = _StoreFill(nz, ny, nx, inventory_fn=inventory_fn, padded=enabled(cfg),
+                      budget_bytes=budget_bytes, log=log, direct=True)
+    staged = frozenset()
     lake_receipts = []
+    from gpuwm.core import sea_windows, wind_windows
+    from gpuwm.hydro.windows import rows_of
+    # The turbines are placed once, on the whole domain; every slab works those on its rows.
+    wind_farm = wind_windows.place_farm(cfg, grid)
+    from gpuwm.fddaobs import forecast as observations
+    # So are the reports of observation nudging: the first slab brings the domain's corner.
+    reports = observations.ComingInParts.of(cfg)
+    # The sea temperature and ice of every forcing time are the whole domain's; every slab gives its rows of the start.
+    sea = sea_windows.DomainSea.in_slabs(cfg)
+    # One ocean for the domain, made once every slab's fields stand in the store.
+    from gpuwm.ocean import windows as ocean_windows
+    ocean = ocean_windows.awaited(cfg, grid.latlon_mass)
 
     for index, (j0, rows) in enumerate(slabs):
         t0 = time.perf_counter()
-        cfg_slab = replace(cfg, ny=int(rows))
+        if visit is not None and index == len(slabs) - 1:
+            place = wind_windows.Place.rows(j0, int(rows), nx)
+            with wind_windows.within(wind_farm, place), sea_windows.within(sea, place):
+                visit(template, index, j0, rows)
+            break
+        cfg_slab = piece_of(cfg, ny=int(rows))
         static_slab = _window_mapping(static, j0, rows, ny)
-        surface_slab = SimpleNamespace(fields=MappingProxyType({
-            name: _row_window(cached[f"surface/{name}"], j0, rows, ny)
-            for name in surface_names}))
         met_slab = SimpleNamespace(fields=MappingProxyType({
             name: _row_window(cached[f"met/{name}"], j0, rows, ny)
-            for name in met_names}))
+            for name in met_names}), water_temperature_receipt=metadata.get("water_temperature"))
+        surface_slab = SimpleNamespace(fields=MappingProxyType(dict(surface_as_read(
+            {name: _row_window(cached[f"surface/{name}"], j0, rows, ny) for name in surface_names},
+            identity=reader.header["identity"], cfg=cfg, met_fields=met_slab.fields, static=static_slab))))
         grid_slab = _realdata.window_grid(grid, 0, j0, nx, int(rows))
 
         # The base state is windowed exactly as the statics are, and for
@@ -1058,8 +1299,9 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         if state_initializer is None:
             state = _slab_state(
                 cfg_slab, coord, base_slab, static_slab,
-                lambda name: _row_window(cached[f"state/{name}"], j0, rows, ny),
-                state_names)
+                lambda name: _row_window(
+                    (fill.store if name in staged else cached)[f"state/{name}"], j0, rows, ny),
+                state_names, staged=staged)
         else:
             state = state_initializer(cfg_slab, coord, base_slab, static_slab, row_start=j0)
         result = CachedInitialResult(
@@ -1081,12 +1323,15 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
             landuse_attrs, grid_slab, valid_time)
         physics_kwargs = dict(
             center_lat=cen_lat, constant_glw_wm2=constant_glw_wm2)
-        if physics_initializer is None:
-            initialize_prepared_physics(*physics_args, **physics_kwargs)
-        else:
-            physics_initializer(
-                *physics_args, **physics_kwargs,
-                row_start=j0, domain_rows=ny)
+        place = wind_windows.Place.rows(j0, int(rows), nx)
+        with (wind_windows.within(wind_farm, place), sea_windows.within(sea, place), observations.within(reports, place),
+              rows_of(grid), ocean_windows.within(ocean, place)):
+            if physics_initializer is None:
+                initialize_prepared_physics(*physics_args, **physics_kwargs)
+            else:
+                physics_initializer(
+                    *physics_args, **physics_kwargs,
+                    row_start=j0, domain_rows=ny)
         lake = getattr(getattr(state, "physics", None), "lake_initialization_receipt", None)
         if lake is not None:
             lake_receipts.append(lake)
@@ -1102,7 +1347,15 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         # the full-domain store carries the slot the buffers carry.
         prime_lazy_carriers(state, cfg_slab)
 
-        fill.take(state, index, j0, rows)
+        if visit is not None:
+            with wind_windows.within(wind_farm, place), sea_windows.within(sea, place):
+                visit(state, index, j0, rows)
+        else:
+            fill.take(state, index, j0, rows)
+        if (visit is None and index == 0 and len(slabs) > 1 and verify_payload
+                and state_initializer is None and not getattr(cp.cuda.runtime, "is_hip", False)
+                and hasattr(cp.cuda.runtime, "memcpy2DAsync")):
+            staged = _stage_prognostics(cached, state_names, fill.store, rows, ny)
 
         if index == len(slabs) - 1:
             # Kept, not rebuilt: the last slab already carries the scheme
@@ -1118,12 +1371,30 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         log(f"    slab {index + 1}/{len(slabs)} rows {j0}..{j0 + rows} "
             f"in {time.perf_counter() - t0:.1f}s")
 
+    if visit is not None:
+        cached.close()
+        return None
     if lake_receipts:
         template.physics.lake_initialization_receipt = _domain_lake_receipt(lake_receipts)
-    cached.close()
     fill.require_agreeing_seams()
-    boundaries = _store_boundaries(reader, metadata, boundary_source)
+    if after_rows is not None:
+        after_rows(fill, template, log)
+    # Read the same mappings verified above. SideBoundary takes a private
+    # immutable copy, so closing the mapping registry is safe. Recheck file
+    # identities after the last consumer to reject a replacement mid-copy.
+    boundaries = _store_boundaries(
+        cached.read_only_reader() if verify_payload else reader, metadata, boundary_source)
+    # A start prepared before 3.1.4 gets the numbers of its edge as it is read.
+    from gpuwm.ingest.edge_numbers import number_sealed_edge
+    boundaries = number_sealed_edge(cfg, boundaries, coord=coord, base=base)
+    if verify_payload:
+        cached.verify_all(log=lambda _: None)
+    cached.close()
     store, geo_store, scalars = fill.store, fill.geography, fill.scalars
+    if ocean is not None:
+        latitude, longitude = grid.latlon_mass()
+        ocean_windows.made_from_store(ocean, cfg, grid, store, geo_store, latitude=latitude, longitude=longitude,
+                                      start_time=valid_time)
     missing = fill.missing()
     receipt = MappingProxyType({
         "schema": "gpuwm-prepared-store-v1",
@@ -1136,7 +1407,7 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         "template_rows": int(slabs[-1][1]),
         "carriers": len(store),
         "geography": len(geo_store),
-        "store_bytes": int(sum(a.nbytes for a in store.values())),
+        "store_bytes": int(sum(storage_bytes(a) for a in store.values())),
         "geography_bytes": int(sum(a.nbytes for a in geo_store.values())),
         "missing": missing,
     })
@@ -1151,6 +1422,36 @@ def _store_from_prepared_cache_once(path, *, expected_identity, cfg, static,
         receipt=receipt)
 
 
+def walk_prepared_slabs(path, bundle, visit, **kwargs):
+    """Build the row slabs of a loaded store from its prepared cache again, one after another.
+
+    ``visit(state, index, j0, rows)`` gets each slab with its physics, as the
+    loader held it before it kept its rows; ``bundle`` is what the loader
+    returned and its template comes last, itself and not a second one.
+    ``kwargs`` are the loader's own.  The store is not touched here.  The
+    digital filter needs this: a domain in tiles has no state on the card
+    that remembers what its physics was started with.  Returns what lays the
+    domain's fire over its finished rows, as the loader's ``after_rows``;
+    ``None`` without a fire.
+    """
+    from gpuwm.core.fire_rows import fire_after_rows
+    from gpuwm.ocean.seaice import DOMAIN_OCEAN_ICE
+
+    for name in ("budget_bytes", "cache_payload", "verify_payload", "retain_template_rows"):
+        kwargs.pop(name, None)
+    kwargs.setdefault("log", lambda line: None)
+    # The payload was verified when the store was loaded; the sea ice model is on or off as it was then.
+    token = DOMAIN_OCEAN_ICE.set("fields/ice_volume" in bundle.store)
+    try:
+        with fire_after_rows(kwargs.get("cfg"), kwargs.get("grid")) as lay_fire:
+            _store_from_prepared_cache_once(
+                path, visit=visit, template=bundle.template, verify_payload=False,
+                retain_template_rows=int(bundle.receipt["template_rows"]), **kwargs)
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)
+    return lay_fire
+
+
 class _SlabIceDisagreement(PreparedStoreError):
     """Row slabs disagree on whether the sea ice model is on (see the loop)."""
 
@@ -1159,6 +1460,7 @@ def store_from_slab_states(cfg, *, coord, base, boundaries, slab_state,
                            halo_rows: int = 0, rows_per_slab: int | None = None,
                            budget_bytes: int | None = None, column_chunk=None,
                            inventory_fn=None, source: str = "",
+                           after_rows=None, plan: list | None = None,
                            log=print) -> PreparedStore:
     """A pinned host store filled from slabs any input builds for itself.
 
@@ -1170,7 +1472,9 @@ def store_from_slab_states(cfg, *, coord, base, boundaries, slab_state,
     side, where the domain has them, and keeps only its own; ``rows_per_slab``
     counts them.  A start that
     reads its neighbours (WRF's start-up vertical velocity) then gives every
-    row the word a whole-domain build gives it.
+    row the word a whole-domain build gives it.  ``after_rows`` is
+    :func:`store_from_prepared_cache`'s.  ``plan`` receives the ``(j0, rows)``
+    of the slabs, for :func:`walk_slab_states`.
     """
     from gpuwm.ocean.seaice import DOMAIN_OCEAN_ICE
 
@@ -1180,24 +1484,29 @@ def store_from_slab_states(cfg, *, coord, base, boundaries, slab_state,
             slab_state=slab_state, halo_rows=int(halo_rows),
             rows_per_slab=rows_per_slab, budget_bytes=budget_bytes,
             column_chunk=column_chunk, inventory_fn=inventory_fn,
-            source=source, log=log)
+            source=source, after_rows=after_rows, plan=plan, log=log)
 
     try:
         return build()
     except _SlabIceDisagreement:
-        # As store_from_prepared_cache: sea ice is the domain's to switch on.
-        token = DOMAIN_OCEAN_ICE.set(True)
-        try:
-            return build()
-        finally:
-            DOMAIN_OCEAN_ICE.reset(token)
+        # Leave the handler before retrying. While the exception is active,
+        # its traceback retains every slab local, including the entire pinned
+        # store whose budget the retry is about to request again.
+        pass
+    gc.collect()
+    token = DOMAIN_OCEAN_ICE.set(True)
+    try:
+        return build()
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)
 
 
 def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
                                  halo_rows, rows_per_slab, budget_bytes,
-                                 column_chunk, inventory_fn, source, log):
+                                 column_chunk, inventory_fn, source, after_rows, plan, log):
     import cupy as cp
 
+    from gpuwm.config import piece_of
     from gpuwm.core.resident_admission import admitted_slab_rows
     from gpuwm.core.streaming import (prime_lazy_carriers,
                                       streamed_store_inventory)
@@ -1210,10 +1519,13 @@ def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
         cfg, min(ny, max(asked, 1 + 2 * halo_rows)), p_top=float(base.p_top),
         log=log, column_chunk=column_chunk)
     slabs = _plan_loader_slabs(ny, max(1, admitted - 2 * halo_rows), 1)
+    if plan is not None:
+        plan[:] = slabs
     log(f"    {len(slabs)} row slabs of <= {max(rows for _, rows in slabs)} "
         f"rows{' from ' + source if source else ''}")
+    from tilestream.host_rows import enabled, storage_bytes
     fill = _StoreFill(
-        nz, ny, nx, budget_bytes=budget_bytes, log=log,
+        nz, ny, nx, budget_bytes=budget_bytes, log=log, padded=enabled(cfg),
         inventory_fn=(streamed_store_inventory() if inventory_fn is None
                       else inventory_fn))
     template = None
@@ -1223,7 +1535,7 @@ def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
         first = max(0, j0 - halo_rows)
         height = min(ny, j0 + rows + halo_rows) - first
         state = slab_state(first, height)
-        prime_lazy_carriers(state, replace(cfg, ny=height))
+        prime_lazy_carriers(state, piece_of(cfg, ny=height))
         lake = getattr(getattr(state, "physics", None),
                        "lake_initialization_receipt", None)
         if lake is not None:
@@ -1240,6 +1552,8 @@ def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
         template.physics.lake_initialization_receipt = _domain_lake_receipt(
             lake_receipts)
     fill.require_agreeing_seams()
+    if after_rows is not None:
+        after_rows(fill, template, log)
     return PreparedStore(
         store=fill.store, geography=fill.geography, scalars=fill.scalars,
         template=template, coord=coord, base=base, boundaries=boundaries,
@@ -1251,11 +1565,42 @@ def _store_from_slab_states_once(cfg, *, coord, base, boundaries, slab_state,
             "halo_rows": halo_rows,
             "carriers": len(fill.store),
             "geography": len(fill.geography),
-            "store_bytes": int(sum(a.nbytes for a in fill.store.values())),
+            "store_bytes": int(sum(storage_bytes(a) for a in fill.store.values())),
             "geography_bytes": int(sum(
                 a.nbytes for a in fill.geography.values())),
             "missing": fill.missing(),
         }))
+
+
+def walk_slab_states(cfg, bundle, visit, *, slab_state, halo_rows, plan) -> None:
+    """:func:`walk_prepared_slabs` for a store that was filled by :func:`store_from_slab_states`.
+
+    ``visit(state, index, j0, rows, south=, height=, halo=)``: the slab has
+    ``height`` rows, its own begin ``south`` rows into it, and away from the
+    domain's ends it was built with ``halo`` rows on either side.
+    """
+    import cupy as cp
+
+    from gpuwm.config import piece_of
+    from gpuwm.core.streaming import prime_lazy_carriers
+    from gpuwm.ocean.seaice import DOMAIN_OCEAN_ICE
+
+    token = DOMAIN_OCEAN_ICE.set("fields/ice_volume" in bundle.store)
+    try:
+        for index, (j0, rows) in enumerate(plan):
+            first = max(0, j0 - halo_rows)
+            height = min(int(cfg.ny), j0 + rows + halo_rows) - first
+            if index == len(plan) - 1:
+                state = bundle.template
+            else:
+                state = slab_state(first, height)
+                prime_lazy_carriers(state, piece_of(cfg, ny=height))
+            visit(state, index, j0, rows, south=j0 - first, height=height, halo=halo_rows)
+            del state
+            gc.collect()
+            cp.get_default_memory_pool().free_all_blocks()
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)
 
 
 def _domain_ocean_ice_likely(path, kwargs) -> bool:
@@ -1276,17 +1621,40 @@ def _domain_ocean_ice_likely(path, kwargs) -> bool:
         cfg = kwargs.get("cfg")
         if cfg is None or not getattr(cfg, "seaice_prognostic", False)                 or not getattr(cfg, "sf_surface_physics", 0):
             return False
+        # A sealed direct preflight has already hashed this plane. Reuse
+        # only this reader's checked mapping. verified_array checks the
+        # current file identity and the subsequent load still rebinds the
+        # whole payload before any slab is built.
+        payload = kwargs.get("cache_payload")
+        if (isinstance(payload, _CachePayload) and payload._reader is reader
+                and "met/XICE" in payload._verified):
+            reader = payload.read_only_reader()
+        from gpuwm.ingest.field_formula import count
         xice = np.asarray(reader.read_array("met/XICE"))
-        ice = xice > 0
         static, attrs = kwargs.get("static"), kwargs.get("landuse_attrs")
         if static is not None and attrs is not None and "ISLAKE" in attrs:
-            ice &= np.asarray(static["LU_INDEX"]) != int(attrs["ISLAKE"])
-        return bool(ice.any())
+            return count("(ice > 0) & (use != lake)", ice=xice, use=np.asarray(static["LU_INDEX"]), lake=int(attrs["ISLAKE"])) > 0
+        return count("ice > 0", ice=xice) > 0
     except Exception:  # the plain path below is always correct
         return False
 
 
 def store_from_prepared_cache(path, *args, **kwargs):
+    """:func:`_store_from_prepared_cache_once`, with sea ice and a fire decided for the DOMAIN.
+
+    A fire's own grid is laid over the finished rows
+    (:mod:`gpuwm.core.fire_rows`).  THE BREAKAGE: every slab made a fire of
+    its own, its terrain cut off at the slab's edges.
+    """
+    from gpuwm.core.fire_rows import fire_after_rows
+
+    with fire_after_rows(kwargs.get("cfg"), kwargs.get("grid")) as after_rows:
+        if after_rows is not None:
+            kwargs["after_rows"] = after_rows
+        return _store_with_domain_ice(path, *args, **kwargs)
+
+
+def _store_with_domain_ice(path, *args, **kwargs):
     """:func:`_store_from_prepared_cache_once`, with sea ice decided for the DOMAIN.
 
     A domain whose ocean ice lies only in some row slabs is built a second
@@ -1316,8 +1684,13 @@ def store_from_prepared_cache(path, *args, **kwargs):
     try:
         return _store_from_prepared_cache_once(path, *args, **kwargs)
     except _SlabIceDisagreement:
-        token = DOMAIN_OCEAN_ICE.set(True)
-        try:
-            return _store_from_prepared_cache_once(path, *args, **kwargs)
-        finally:
-            DOMAIN_OCEAN_ICE.reset(token)
+        # Leave the handler before retrying. While the exception is active,
+        # its traceback retains every slab local, including the entire pinned
+        # store whose budget the retry is about to request again.
+        pass
+    gc.collect()
+    token = DOMAIN_OCEAN_ICE.set(True)
+    try:
+        return _store_from_prepared_cache_once(path, *args, **kwargs)
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)

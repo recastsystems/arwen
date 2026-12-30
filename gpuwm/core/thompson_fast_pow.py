@@ -40,6 +40,8 @@ from __future__ import annotations
 
 import threading
 
+from gpuwm.core.settled import by_card
+
 ENV = "GPUWM_THOMPSON_FAST_POW"
 UNIT = "thompson_fast_pow"
 F32_UNIT = "thompson_f32_fast_pow"
@@ -166,7 +168,9 @@ def unit_source(unit: str = UNIT) -> str:
 
 def _module(unit: str):
     import cupy as cp
-    key = (unit, int(cp.cuda.Device().id))
+    from gpuwm.core.regional_speed import fast_defaults_active
+    # List and post-source entry points are only compiled with defaults.
+    key = (unit, int(cp.cuda.Device().id), unit == F32_UNIT and fast_defaults_active())
     module = _MODULES.get(key)
     if module is None:
         with _MODULES_LOCK:
@@ -186,6 +190,7 @@ def _module(unit: str):
     return module
 
 
+@by_card(rests_on=lambda: (id(_MODULES),))
 def get_kernel(func: str, unit: str = UNIT):
     """``func`` from the switch's unit (compiled once per card)."""
     return _module(unit).get_function(func)

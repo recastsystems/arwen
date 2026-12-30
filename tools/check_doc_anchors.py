@@ -32,6 +32,12 @@ saying how many there are is the useful answer.
 
     python tools/check_doc_anchors.py            # report, exit 1 on offences
     python tools/check_doc_anchors.py --quiet    # counts only
+    python tools/check_doc_anchors.py --write    # move a drifted citation to its name's definition
+
+``--write`` moves a citation only where the file defines exactly one of the
+names its sentence gives, once: a ``def``, a ``class``, an assignment at the
+margin or the key's own row of a table.  The range keeps its length and begins
+at the definition.  Every other drifted citation is left, and still fails.
 """
 
 from __future__ import annotations
@@ -315,6 +321,58 @@ def survey(root: Path = REPO_ROOT) -> dict:
             "unresolvable": unresolvable, "unanchored": unanchored}
 
 
+def _definitions(lines: list[str], name: str) -> list[int]:
+    """The lines that define ``name``, counted from 1."""
+
+    defines = re.compile(r"(?:(?:async )?def |class )" + name + r"\b|" + name
+                         + r"\s*(?::[^=]+)?=(?!=)|\| `" + name + r"` \|")
+    return [number for number, line in enumerate(lines, 1)
+            if defines.match(line)]
+
+
+def repoint(root: Path = REPO_ROOT) -> list[str]:
+    """Move each drifted one-place citation to its name's only definition."""
+
+    moved: list[str] = []
+    for doc_root in DOC_ROOTS:
+        for doc in sorted((root / doc_root).rglob("*.md")):
+            text = doc.read_bytes().decode("utf-8")
+            if revision_of(text) is not None:
+                continue
+            edits = []
+            for match in _CITATION.finditer(text):
+                path = match.group("path")
+                target = root / path
+                if (not is_in_scope(path) or match.group("rest")
+                        or not target.is_file()):
+                    continue
+                lines = target.read_text(encoding="utf-8").splitlines()
+                numbers = _line_numbers(match)
+                cited = "\n".join(lines[number - 1] for number in numbers
+                                  if 1 <= number <= len(lines))
+                names = [name for name in anchor_names(text, match)
+                         if name in "\n".join(lines)]
+                if not names or any(name in cited for name in names) or any(
+                        quote in _squeeze(cited)
+                        for quote in anchor_quotes(text, match)):
+                    continue
+                places = [place for name in names
+                          for place in _definitions(lines, name)]
+                if len(places) != 1:
+                    continue
+                last = places[0] + len(numbers) - 1
+                said = (str(places[0]) if len(numbers) == 1
+                        else f"{places[0]}-{last}")
+                edits.append((match.start("first"), match.end("first"), said))
+                moved.append(f"{doc.relative_to(root).as_posix()}: {path}:"
+                             f"{match.group('first')} is now :{said}")
+            for start, end, said in reversed(edits):
+                text = text[:start] + said + text[end:]
+            if edits:
+                doc.write_bytes(text.encode("utf-8"))
+    return moved
+
+
 def check(quiet: bool = False) -> int:
     """Print the survey.  Returns the number of offences."""
 
@@ -341,7 +399,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="check documentation anchors")
     parser.add_argument("--quiet", action="store_true",
                         help="print the counts without the rows")
+    parser.add_argument("--write", action="store_true",
+                        help="move a drifted citation to its name's only "
+                             "definition, then report")
     arguments = parser.parse_args()
+    if arguments.write:
+        for row in repoint():
+            print("MOVED       " + row)
     return 1 if check(quiet=arguments.quiet) else 0
 
 

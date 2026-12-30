@@ -21,9 +21,9 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 import uuid
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ingest import boundary_stream as stream
 
 PREFIX_SCHEMA = "gpuwm-forcing-continuation-v1"
@@ -139,7 +139,7 @@ def _copy_array(source_directory, target_directory, key, spec, *, share_existing
 def source_descriptor(config, *, transport=None, supplements=()):
     """Bind the frozen source cycle and authority bytes, without local paths."""
     config = Path(config)
-    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+    raw = read_config_tables(config)
     fetch = raw.get("fetch") or {}
     if not fetch.get("source") or not fetch.get("cycle") or fetch["cycle"] == "latest":
         raise stream.BoundaryStreamError("a continuation requires a frozen source and cycle")

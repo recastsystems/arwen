@@ -70,6 +70,12 @@ def resolve(cfg):
     return enabled == "on", result
 
 
+def couples(cfg):
+    """Whether a domain of ``cfg`` runs over a coupled ocean, its own or the one of the domain around it
+    (:func:`gpuwm.ocean.door.attach_atmosphere`)."""
+    return bool(getattr(cfg, "ocean_config", "")) or resolve(cfg)[0]
+
+
 def add_arguments(parser):
     parser.add_argument("--waves", choices=("on", "off"), default=None,
                         help="couple spectral ocean waves on the parent grid (default off)")

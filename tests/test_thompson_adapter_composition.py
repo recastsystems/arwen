@@ -282,7 +282,7 @@ def test_apply_thompson_publishes_kernel_micron_radii_exactly_once(
     import cupy as cp
 
     import gpuwm.core.microphysics as microphysics
-    import gpuwm.core.thompson as thompson
+    import gpuwm.core.thompson_classic as thompson_classic
 
     table_root = os.environ.get("GPUWM_THOMPSON_TABLE_ROOT")
     if not table_root or not Path(table_root).is_dir():
@@ -291,20 +291,20 @@ def test_apply_thompson_publishes_kernel_micron_radii_exactly_once(
 
     state, cfg = _device_adapter_state()
 
-    real_launch = thompson.launch_effective_radius
+    # The strict route is thompson_classic's own column (apply_classic), which
+    # launches its own radius kernel and not gpuwm.core.thompson's.
+    real_launch = thompson_classic.launch_classic_effective_radius
     kernel_output: dict[str, object] = {}
 
-    def capture_effective_radius(temperature, pressure, qv, qc, qi, ni, qs,
-                                 effc, effi, effs):
-        real_launch(temperature, pressure, qv, qc, qi, ni, qs,
-                    effc, effi, effs)
+    def capture_effective_radius(t1d, launched, *, size):
+        real_launch(t1d, launched, size=size)
         cp.cuda.Stream.null.synchronize()
-        kernel_output["effc"] = effc.copy()
-        kernel_output["effi"] = effi.copy()
-        kernel_output["effs"] = effs.copy()
+        kernel_output["effc"] = launched.effc.copy()
+        kernel_output["effi"] = launched.effi.copy()
+        kernel_output["effs"] = launched.effs.copy()
 
-    monkeypatch.setattr(
-        thompson, "launch_effective_radius", capture_effective_radius)
+    monkeypatch.setattr(thompson_classic, "launch_classic_effective_radius",
+                        capture_effective_radius)
 
     microphysics._apply_thompson_strict(state, cfg, float(cfg.dt))
     cp.cuda.Stream.null.synchronize()

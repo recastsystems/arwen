@@ -19,6 +19,7 @@ def here(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(fetch, "resolve_latest_cycle",
                         lambda source, last_hour, **_kw: datetime(2026, 12, 20, 12))
+    monkeypatch.setattr(fetch, "probe_cycle_window", lambda source, cycle, leads, **_kw: {"available": True})
 
 
 def _launch(*flags, command="go"):

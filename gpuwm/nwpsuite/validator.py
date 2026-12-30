@@ -10,6 +10,7 @@ import tomllib
 from .registry import DATA, Registries, SuiteRefusal
 from .overlay import apply_template, read_table
 from .overrides import effective_row, selection, validate_flags
+from gpuwm.config_authority import read_config_tables
 
 
 def merge(base, patch):
@@ -46,7 +47,7 @@ def load_suite(path, *, registry_dir=None, _seen=(), _resolve=True):
     if path in _seen:
         raise SuiteRefusal(f"extends cycle at {path}; prevents recursive suite inheritance")
     try:
-        raw = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+        raw = read_config_tables(path)
     except tomllib.TOMLDecodeError as error:
         raise SuiteRefusal(str(error)) from error
     raw = apply_template(path, raw)

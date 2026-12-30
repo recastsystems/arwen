@@ -12,8 +12,9 @@ def test_ranked_chemistry_refuses_before_any_device_allocation():
     # A split grid runs the chemistry processes a rank gate proved
     # (tilestream.sfire_smoke.RANKED_PROCESSES); a set that runs another is
     # refused before any card is touched, naming those processes.
-    with pytest.raises(DevicesRefused, match="drydep.wesely, emission.inventory: no rank gate"):
-        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="cams_aq"))
+    with pytest.raises(DevicesRefused, match="chem.sulfur: no rank gate"):
+        validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="gocart_simple"))
+    validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="cams_aq"))
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets="tracer_test"))
     validate_ranked_physics(SimpleNamespace(grid_id=3, chem_sets=""))
 

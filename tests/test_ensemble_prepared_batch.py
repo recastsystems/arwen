@@ -48,6 +48,21 @@ def test_native_route_keeps_the_original_initialized_clock_and_suite():
     assert not native_prepared_eligibility(inputs, node, members=1).eligible
 
 
+def test_members_with_sea_ice_run_on_their_own(monkeypatch):
+    """A melted column writes its member's land mask. The pack has one for all, and stopped at the first step."""
+    from gpuwm.ocean import seaice
+    inputs, node = _source()
+    node.state.physics.fields = {"xice": np.zeros((8, 8), "f4")}
+    assert native_prepared_eligibility(inputs, node, members=10).eligible
+    node.state.physics.fields["ice_volume"] = np.zeros((8, 8), "f4")
+    monkeypatch.setattr(seaice, "class_identity", lambda driver, cfg: (0.5, 17))
+    decision = native_prepared_eligibility(inputs, node, members=10)
+    assert not decision.eligible and any("share their land mask" in reason for reason in decision.reasons)
+    # A land surface without classes has nothing to change.
+    monkeypatch.setattr(seaice, "class_identity", lambda driver, cfg: None)
+    assert native_prepared_eligibility(inputs, node, members=10).eligible
+
+
 @pytest.mark.parametrize("chem_sets", ["smoke", "gocart_primary,smoke", "cams_aq"])
 def test_active_chemistry_keeps_original_members_before_native_packing(chem_sets, monkeypatch):
     from gpuwm.ensemble.suite_capabilities import plan_suite

@@ -155,8 +155,27 @@ def test_the_door_parser_takes_the_table():
 
 def test_a_tree_run_is_refused():
     fh.refuse_tree(1, "door")
-    with pytest.raises(fh.ForecastHeatingRefused, match="2 domains"):
+    with pytest.raises(fh.ForecastHeatingRefused, match="2 domains.*mp_tend_radar = 1 heats nests"):
         fh.refuse_tree(2, "door")
+
+
+NEST = (
+    "[[domain]]\n"
+    "grid_id = 2\nparent_id = 1\ni_parent_start = 11\nj_parent_start = 11\n"
+    "parent_grid_ratio = 3\nparent_time_step_ratio = 3\nspecified = false\nnested = true\n"
+    "history_interval_s = 3600.0\n"
+    "nx = 30\nny = 30\ndx = 4000.0\ndy = 4000.0\n")
+
+
+def test_a_nested_run_is_refused_before_its_download(tmp_path):
+    """The runner's refusal came at the first step, after the fetch and the preparation of every domain."""
+    from gpuwm.config import experiment_preparation_refusals
+    table = f'[radar_heating]\nwindows = "{tmp_path}"\n'
+    nested = E.build_experiment(tomllib.loads(_experiment_text(NEST + table)), source="nested")
+    (label, sentence), = experiment_preparation_refusals(nested)
+    assert label == fh.REFUSAL_LABEL and "2 domains" in sentence
+    single = E.build_experiment(tomllib.loads(_experiment_text(table)), source="single")
+    assert experiment_preparation_refusals(single) == ()
 
 
 def test_a_route_that_does_not_attach_the_table_is_refused():
@@ -214,6 +233,25 @@ def test_memory_is_priced_per_card_and_the_build_card_pays_the_build():
     build = fh.BUILD_TRANSIENT_VOLUMES * 4 * 50 * 100 * 200
     assert priced == {3: slab + build, 5: slab}
     assert fh.resident_bytes(heating, cfg) == (13 + fh.BUILD_TRANSIENT_VOLUMES) * 4 * 50 * 100 * 200
+
+
+def test_tiles_are_priced_with_the_heating_they_keep():
+    from dataclasses import replace
+
+    from gpuwm.core import streaming
+
+    table = '[radar_heating]\nwindows = "w"\nwindow_minutes = 10\nactive_minutes = 60\n'
+    exp = E.build_experiment(tomllib.loads(_experiment_text(table)), source="x.toml")
+    slots = exp.radar_heating.window_count
+    assert slots and exp.tiles.radar_slots == slots
+    plain = streaming.radiation_footprint(exp.root.run, replace(exp.tiles, radar_slots=0))
+    heated = streaming.radiation_footprint(exp.root.run, exp.tiles)
+    assert heated.bytes_per_cell - plain.bytes_per_cell == 12.0
+    assert heated.store_bytes_per_cell - plain.store_bytes_per_cell == 4.0 * slots
+    # The door of a WRF input says it of every domain; its slots come with the input.
+    without = E.build_experiment(tomllib.loads(_experiment_text()), source="x.toml")
+    assert without.tiles.radar_slots == 0
+    assert streaming.with_radar_slots(without, 4).tiles.radar_slots == 4
 
 
 # ------------------------------------------------- the prepared grid identity

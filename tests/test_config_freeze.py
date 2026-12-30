@@ -116,9 +116,15 @@ _BATCH007_DEFAULTS = {'tracer_opt': 0,
  'aitken_mode': 300000000.0,
  'coarse_mode': 200000.0,
  'ntu_ccnty': 2,
- # WRF 4.8.0 NTU/UDM generations (port/wrf-480 L11), beside ntu_ccnty.
- 'ntu_version': 'wrf_480',
- 'udm_version': 'wrf_480',
+ # WRF's source generations of a scheme, beside ntu_ccnty: WRF 4.8.1's
+ # fixes are on by default (declared default change, 29 Dec 2026).
+ 'ntu_version': 'wrf_481',
+ 'udm_version': 'wrf_481',
+ 'wdm7_version': 'wrf_481',
+ 'fogdes_version': 'wrf_481',
+ 'km5_version': 'wrf_481',
+ 'diff_opt1_version': 'wrf_481',
+ 'mu_relax_version': 'wrf_481',
  'windfarm_ij': 0,
  'windfarm_wake_model': 2,
  'windfarm_overlap_method': 4,
@@ -276,6 +282,7 @@ _BATCH007_DEFAULTS = {'tracer_opt': 0,
  'nssl_alphahl': 1.0,
  'nssl_icdx': 6,
  'nssl_icdxhl': 6,
+ 'nssl_snow_number': 'edge',
  'polar': False,
  'fft_filter_lat': 45.0,
  # 3.0 folds: AFWA buoyancy/severe diagnostics, the radiation call offset
@@ -375,6 +382,9 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert vapor.kw_only and vapor.default == "standard"
     # The RUC snow energy closure (experimental, opt-in): off, keyword-only,
     # appended last.
+    assert names.pop() == "ruc_hail_melt"
+    assert RunConfig.__dataclass_fields__["ruc_hail_melt"].default is False
+    assert RunConfig.__dataclass_fields__["ruc_hail_melt"].kw_only
     assert names.pop() == "ruc_snow_closure"
     assert RunConfig.__dataclass_fields__["ruc_snow_closure"].default is False
     assert RunConfig.__dataclass_fields__["ruc_snow_closure"].kw_only
@@ -449,6 +459,10 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert names.pop() == "enable_severe_diagnostics"
     assert RunConfig.__dataclass_fields__["enable_severe_diagnostics"].default is False
     assert RunConfig.__dataclass_fields__["enable_severe_diagnostics"].kw_only
+    # The radar rows of Fast SBM, output only and off by default, as in WRF.
+    assert names.pop() == "sbm_diagnostics"
+    assert RunConfig.__dataclass_fields__["sbm_diagnostics"].default == 0
+    assert RunConfig.__dataclass_fields__["sbm_diagnostics"].kw_only
     assert names.pop() == "uh_layers"
     assert RunConfig.__dataclass_fields__["uh_layers"].default == 0
     assert RunConfig.__dataclass_fields__["uh_layers"].kw_only
@@ -525,7 +539,7 @@ def test_new_fields_are_reviewed_defaults_appended_last():
     assert names.pop() == "ghg_input"
     assert RunConfig.__dataclass_fields__["ghg_input"].default == 0
     assert RunConfig.__dataclass_fields__["ghg_input"].kw_only
-    for name, default in (("nest_accumulation_archive", True),
+    for name, default in (("nest_accumulation_archive", False),
                           ("wind_int", 5), ("diag_int", 15),
                           ("output_diagnostics", 0),
                           ("smoke_off_reason", ""),
@@ -1040,6 +1054,7 @@ def _check_frozen_defaults(actual):
     assert actual.pop("vinterp_ground_floor") is True
     assert actual.pop("lbc_outflow") == "model"
     assert actual.pop("aercu_opt") == 0
+    assert actual.pop("ruc_hail_melt") is False
     # Derived marker (2582c065c99): whether h_sca_adv_order was left unset.
     actual.pop("_legacy_h_sca")
     """Check and remove reviewed additions for both frozen-config doors."""
@@ -1065,7 +1080,7 @@ def _check_frozen_defaults(actual):
                          # 2.9.7: the HRRR v4 climate statistics (off) and
                          # tc/nest's archive (read only on a nested domain).
                          ("output_diagnostics", 0), ("diag_int", 15),
-                         ("wind_int", 5), ("nest_accumulation_archive", True),
+                         ("wind_int", 5), ("nest_accumulation_archive", False),
                          # 2.9.10: WRF's ghg_input at the engine's fixed
                          # gases (fix/wrf461-2dom-exact).
                          ("ghg_input", 0), ("umove", 0.0), ("vmove", 0.0),
@@ -1073,6 +1088,8 @@ def _check_frozen_defaults(actual):
                          ("cldovrlp", 2), ("idcor", 0),
                          # 3.0.0: the 0-1/0-2/0-3 km UH maxima, off.
                          ("uh_layers", 0), ("enable_severe_diagnostics", False),
+                         # The radar rows of Fast SBM, off as in WRF.
+                         ("sbm_diagnostics", 0),
                          ("severe_diagnostics_start_minutes", 15.0),
                          # WRF v4.8.0 kim_tofd, off (port/wrf-480 L07).
                          ("kim_tofd", False), ("tofd_factor", 0.003),
@@ -1098,8 +1115,9 @@ def _check_frozen_defaults(actual):
     # WRF v4.8.0 cu_physics=3 generation: GFDRV stays the default until GFL
     # meets the speed bar ('gfl_873b414' is the opt-in).
     assert actual.pop("cu_gf_version") == "gfl_873b414"
-    # WRF v4.8.0 Shin-Hong (declared default change; 'wrf_461' keeps 4.7.1's).
-    assert actual.pop("shinhong_version") == "wrf_480"
+    # WRF v4.8.1 Shin-Hong (declared default change; 'wrf_480' keeps 4.8.0's,
+    # 'wrf_461' 4.7.1's).
+    assert actual.pop("shinhong_version") == "wrf_481"
     assert actual.pop("shinhong_nonlocal_flux") is True
     assert actual.pop("shinhong_scu_mixing") is False
     assert actual.pop("shinhong_ke_dissipation") is False

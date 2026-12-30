@@ -57,6 +57,27 @@ def restore_monthly_aerosol(state, raw, cfg, start_time):
     update_monthly_aerosol(state,cfg,state.p)
 
 
+def room_for_a_part(part, cfg, domain):
+    """Room on a tile buffer, or on one card's share, for the monthly maps of ``domain``, and the domain's start time.
+
+    THE BREAKAGE THIS PREVENTS: a part is built on a made-up place before its columns come from the domain, and it made
+    its maps for that place. Every tile then convected in the aerosol of that one place. The maps travel with the ground
+    now (tilestream.driver.geography_inventory); until they do they are not numbers, so a map that did not come stops the
+    run and is not taken for clean air.
+    """
+    if cfg.aercu_opt<=0 or getattr(domain,'aeromcu',None) is None:
+        return
+    import cupy as cp
+    nz,ny,nx=part.p.shape
+    for name in MONTHLY_FIELDS:
+        name=name.lower()
+        setattr(part,name,cp.full(tuple(getattr(domain,name).shape[:-2])+(ny,nx),cp.nan,cp.float32))
+    part.aerocu=cp.zeros((10,nz,ny,nx),cp.float32)
+    part.aerosol_start_time=float(domain.aerosol_start_time)
+    if getattr(domain,'aerosol_forcing',None) is not None:
+        part.aerosol_forcing=dict(domain.aerosol_forcing)
+
+
 def forcing_julian(start_epoch,elapsed_seconds):
     """WRF zero-based Julian day, matching the shared CAM calendar route."""
     time=datetime.datetime.fromtimestamp(float(start_epoch)+float(elapsed_seconds),datetime.timezone.utc)

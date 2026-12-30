@@ -875,7 +875,9 @@ class _StreamedDoorSteps:
     domain planes the balance probe reads (:class:`_PlaneSurface`).  The
     step's share is the one the resident observer computes, from the same
     integer-tick clock (``model_seconds`` of the tree runner's observer),
-    and is booked once per domain step.
+    and is booked once per domain step.  The planes lie on the domain's card;
+    a window on another card (a split domain, several streaming cards) sends
+    its part there in a queue of its own.
     """
 
     def __init__(self, door, *, clock, state):
@@ -889,6 +891,7 @@ class _StreamedDoorSteps:
         self.planes = None
         self.events = []
         self._read_done = None
+        self._queues, self._under_way = {}, []
 
     def begin_step(self, *, windows: int) -> None:
         door = self.door
@@ -912,14 +915,19 @@ class _StreamedDoorSteps:
 
             if self.planes is None:
                 root = self.state
-                with cp.cuda.Device(root.mup.device.id):
+                on = root.mup.device if isinstance(root.mup, cp.ndarray) else cp.cuda.Device()
+                with cp.cuda.Device(on.id):
                     self.planes = {"p": cp.empty(root.mup.shape, dtype=root.p.dtype),
                                    "mup": cp.empty(root.mup.shape, dtype=root.mup.dtype),
                                    "thp": cp.empty(root.mup.shape, dtype=root.thp.dtype)}
+                    if getattr(root, "use_theta_m", 0):
+                        self.planes["qv"] = cp.empty(root.mup.shape, dtype=root.qv.dtype)
             # the probe read last step's planes on the current stream: the windows write them after
             self._read_done = cp.cuda.Event(disable_timing=True)
             self._read_done.record()
             self.events = []
+            # What a card sent stays allocated there until it has arrived.
+            self._under_way = [sent for sent in self._under_way if not sent[0].done]
 
     def after_window(self, tile, spec, window_id: int, *, stream=None) -> None:
         door = self.door
@@ -935,15 +943,35 @@ class _StreamedDoorSteps:
         if self.planes is not None:
             import cupy as cp
 
+            from gpuwm.da import iau
+
             current = stream if stream is not None else cp.cuda.get_current_stream()
-            current.wait_event(self._read_done)
             ty, tx = slice(spec.j0 - spec.cj0, spec.j1 - spec.cj0), slice(spec.i0 - spec.ci0, spec.i1 - spec.ci0)
             fy, fx = slice(spec.j0, spec.j1), slice(spec.i0, spec.i1)
-            self.planes["p"][fy, fx] = tile.p[0][ty, tx]
-            self.planes["mup"][fy, fx] = tile.mup[ty, tx]
-            self.planes["thp"][fy, fx] = tile.thp[0][ty, tx]
+            lowest = {"p": tile.p[0][ty, tx], "mup": tile.mup[ty, tx], "thp": tile.thp[0][ty, tx]}
+            if "qv" in self.planes:
+                lowest["qv"] = tile.qv[0][ty, tx]
             event = cp.cuda.Event(disable_timing=True)
-            event.record(current)
+            if not iau.lies_elsewhere(cp, self.planes["mup"]):
+                current.wait_event(self._read_done)
+                for name, value in lowest.items():
+                    self.planes[name][fy, fx] = value
+                event.record(current)
+            else:
+                lowest = {name: value.copy() for name, value in lowest.items()}
+                event.record(current)
+                with self.planes["mup"].device:
+                    queue = self._queues.get(window_id)
+                    if queue is None:
+                        queue = self._queues[window_id] = cp.cuda.Stream(non_blocking=True)
+                    queue.wait_event(self._read_done)
+                    queue.wait_event(event)
+                    with queue:
+                        for name, value in lowest.items():
+                            self.planes[name][fy, fx] = cp.asarray(value)
+                    event = cp.cuda.Event(disable_timing=True)
+                    event.record(queue)
+                self._under_way.append((event, lowest))
             self.events.append(event)
 
     def finish_step(self) -> None:
@@ -957,12 +985,14 @@ class _StreamedDoorSteps:
 class _PlaneSurface:
     """The streamed root's lowest-level planes, as the balance probe reads a
     state (:meth:`gpuwm.da.maspt.MasptRecorder._surface`): ``p[0]``,
-    ``mup``, ``thp[0]`` from the window interiors of the last sweep
-    (:class:`_StreamedDoorSteps`), ``thb`` the domain's base state."""
+    ``mup``, ``thp[0]`` and, where theta is moist, ``qv[0]`` from the window
+    interiors of the last sweep (:class:`_StreamedDoorSteps`), ``thb`` the
+    domain's base state."""
 
     def __init__(self, steps: _StreamedDoorSteps, thb):
         self._steps = steps
         self.thb = thb
+        self.use_theta_m = int(getattr(steps.state, "use_theta_m", 0) or 0)
 
     def _planes(self):
         import cupy as cp
@@ -983,6 +1013,10 @@ class _PlaneSurface:
     @property
     def thp(self):
         return self._planes()["thp"][None]
+
+    @property
+    def qv(self):
+        return self._planes()["qv"][None]
 
 
 class AnalysisInitialization:
@@ -1295,8 +1329,9 @@ class AnalysisInitialization:
         # reads the attribute.
         self._streamed = _StreamedDoorSteps(self, clock=getattr(root, "clock", None), state=state)
         setattr(state, iau.IAU_AFTER_STEP_ATTRIBUTE, self._streamed)
-        self._observe_streamed = self._balance.observer(_PlaneSurface(self._streamed, state.thb),
-                                                        start_seconds=elapsed)
+        # The probe reads the lowest level only, so the whole base stays with the state.
+        self._observe_streamed = self._balance.observer(
+            _PlaneSurface(self._streamed, state.thb[:1].copy()), start_seconds=elapsed)
         _atomic_json(self.outdir / "forecast-start.json", {
             "schema": START_SCHEMA, "start": self.plan["start"], "valid_time": self.plan["valid_time"],
             "grid": self.plan["bundle"]["grid"]["id"],
@@ -1380,6 +1415,21 @@ class AnalysisInitialization:
                 self._nests.follow(elapsed=float(model_seconds))
             else:
                 self._nests.after_step(int(grid_id), float(model_seconds))
+
+    def domain_moved_to_host(self, grid_id: int, state) -> None:
+        """Domain ``grid_id`` is in tiles and left the card: ``state`` is the view of its host store.
+
+        The forcing and the per-step acts went along on it (they are the state's own
+        attributes); what this door itself holds of the domain is named again here.
+        """
+        if int(grid_id) == int(self._root_grid):
+            self._streamed.state = state
+            if self._mass is not None:
+                self._mass_state = state
+            # The whole domain's probe held the state that is gone; the windows' probe is the one read.
+            self._observe = self._observe_streamed
+        elif self._nests is not None:
+            self._nests.domain_moved_to_host(int(grid_id), state)
 
     def run_report_blocks(self, model) -> dict[str, Any]:
         """The receipt's ``analysis_bundle`` block; refuses a window the run left unfinished."""

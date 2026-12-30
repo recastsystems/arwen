@@ -44,6 +44,8 @@ RANDOM_SELECTORS = frozenset({
 #: either one marks the table as that overlay.
 OVERLAY_MARKERS = frozenset({"base_config", "n_members"})
 OVERLAY_COMMAND = "python -m tools.ensemble_forecast run --ensemble-config FILE"
+#: Said behind it: ``tools`` is in no wheel, so an installed package answers "No module named tools".
+OVERLAY_WHERE = " in a checkout of the source tree, which alone carries that command"
 TABLE_KEYS = ("members, keep_member_files, sounding_points, thresholds, comparison (ge/gt/le/lt or a field table), recipe, trajectories and "
               "member_variants (named member-roster land/surface arms), or "
               "perturbation (kind = 'surface-state', soil_moisture_scale, sst_offset_k), "
@@ -154,7 +156,7 @@ def overlay_table_refusal(keys) -> str:
     return (f"this [ensemble] table carries {', '.join(sorted(keys))}: it is the overlay "
             "file of the tools.ensemble_forecast command. This door reads none of it, "
             "so the run would not be the ensemble the file describes. "
-            f"Next: {OVERLAY_COMMAND}. An experiment config's [ensemble] table "
+            f"Next: {OVERLAY_COMMAND}{OVERLAY_WHERE}. An experiment config's [ensemble] table "
             f"takes {TABLE_KEYS}.")
 
 
@@ -163,6 +165,6 @@ def provider_name_refusal(name) -> str:
     return (f'[ensemble] perturbation = "{name}" is a provider name, and only the '
             "tools.ensemble_forecast command binds perturbation providers: this door "
             "would run every member unperturbed under that name. "
-            f"Next: {OVERLAY_COMMAND}, with an overlay file that names the base "
+            f"Next: {OVERLAY_COMMAND}{OVERLAY_WHERE}, with an overlay file that names the base "
             "config and this provider. An experiment config's [ensemble] table "
             f"takes {TABLE_KEYS}.")

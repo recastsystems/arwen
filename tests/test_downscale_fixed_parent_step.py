@@ -276,3 +276,19 @@ def test_a_restart_interval_is_one_of_the_clocks():
     assert odd["dt"] == 10.0
     assert child_cadence(RunConfig(**odd),
                          health_interval_seconds=_HEALTH).restart_steps == 145
+
+
+@pytest.mark.parametrize("parent_step,ratio,minutes,steps", [
+    (Fraction(24), 5, 5.0, 63), (Fraction(48), 5, 10.0, 63), (Fraction(40, 3), 3, 15.0, 203)])
+def test_a_child_keeps_the_count_of_its_physics_intervals(parent_step, ratio, minutes, steps):
+    """A child runs its parent's exact step over the ratio in double precision. 5 minutes are 62.5 steps of 24/5 s and
+    ran every 63; divided by the step's REAL image, which is longer, they were 62 and the child's forecast changed."""
+    from gpuwm.core.physics import _physics_interval_steps
+    from gpuwm.ingest.wrfrst import wrf_interval_steps
+
+    parent = _parent(4000.0, float(parent_step), radt=minutes)
+    child = _derive_child_run_config(
+        parent, parent={"nx": 386, "ny": 308, "dx": 4000.0, "dy": 4000.0}, ratio=ratio, child_nx=120, child_ny=120,
+        run_seconds=_HOUR, output_interval_s=_HOUR, exact_child_step=parent_step / ratio)
+    assert child["dt"] == float(parent_step / ratio)
+    assert _physics_interval_steps(minutes, child["dt"]) == wrf_interval_steps(minutes, child["dt"]) == steps

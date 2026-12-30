@@ -16,6 +16,8 @@ diameters.  Ice returns 0.224 of what water of the same melted size returns
 """
 import numpy as np
 
+from gpuwm.core.device_cache import cuda_cache
+
 SCHEMES = {11: "CAM 5.1", 30: "FAST_SBM", 95: "Eta Ferrier", 96: "MAD-WRF"}
 ICE_FACTOR = 0.224
 FLOOR_DBZ = -35.0
@@ -74,6 +76,52 @@ def _level(cp, mp, k, field, rho, celsius, massi, weights):
             + _exponential(cp, graupel, _sloped(cp, graupel, 4e6, 1000)))
 
 
+def _spectral(state, refl) -> bool:
+    """The fast spectral bin row of :func:`reflectivity` in one launch, word for word; False, with nothing done, where an
+    array is not a plain one.
+
+    THE BREAKAGE THIS PREVENTS: the hourly maxima (``nwp_diagnostics = 1``, which a prepared start carries) ask for the
+    field on every step, and the level loop is a thousand launches: 20 ms and more of each step.
+    """
+    import cupy as cp
+    from gpuwm.core import constants as c, joined_planes
+    from gpuwm.core.kernels import get_kernel
+    bins = getattr(state, "fast_sbm_bins", None)
+    if bins is None or not joined_planes.allowed():
+        return False
+    moist = bool(getattr(state, "use_theta_m", 0))
+    theta = state.total_theta() if moist else state.thp
+    base = theta if moist else state.thb
+    rows = [bins, theta, state.p, state.alt, state.qr, state.qs, state.qg, refl]
+    if any(not isinstance(a, cp.ndarray) or a.dtype != np.float32 or not a.flags.c_contiguous for a in (*rows, base)):
+        return False
+    if any(a.shape != refl.shape for a in rows[1:]) or bins.shape[1:] != refl.shape or base.ndim not in (1, 3):
+        return False
+    if refl.shape[1] * refl.shape[2] < 512:    # the library sums the bins of a smaller level in another order
+        return False
+    weights = _bin_weights()
+    any_bin = cp.zeros(1, dtype=cp.int32)
+    count = 3 * BINS * refl.size
+    get_kernel("fast_sbm_radar", "fast_sbm_bins_any")(
+        (-(-count // (256 * 64)),), (256,), (bins, np.int64(count), any_bin))
+    scale = np.array([c.P0, c.RCP, T0, ICE_FACTOR, 10 ** (FLOOR_DBZ / 10), 20 * MELTED6,
+                      8e6 ** .75, 3e6 ** .75, 4e6 ** .75, np.pi * 1000], dtype=np.float32)
+    get_kernel("fast_sbm_radar", "fast_sbm_refl")(
+        (-(-refl.size // 256),), (256,),
+        (bins, any_bin, weights, base, np.int32(0 if moist else base.ndim), theta, state.p, state.alt,
+         state.qr, state.qs, state.qg, scale.view(np.dtype(("V", scale.nbytes))),
+         np.int32(refl.shape[1] * refl.shape[2]), np.int64(refl.size), refl))
+    return True
+
+
+@cuda_cache(ready=True)    # outlives a nest's move, and a second stream reads it only once it is on the card
+def _bin_weights():
+    """The mass weights of :func:`_spectral`."""
+    import cupy as cp
+    from gpuwm.core.fast_sbm_bulk_start import mass_grid_kg
+    return cp.asarray(MELTED6 * mass_grid_kg(), dtype=cp.float32)
+
+
 def reflectivity(state, cfg):
     """Fill and return the state's ``refl_10cm`` (dBZ) from its present fields.
 
@@ -90,6 +138,8 @@ def reflectivity(state, cfg):
     from gpuwm.core import constants as c
     mp = int(cfg.mp_physics)
     refl = state.scratch(tuple(state.p.shape), "refl_10cm")
+    if mp == 30 and _spectral(state, refl):
+        return refl
     massi = weights = None
     if mp == 95:
         from gpuwm.core.etanew_tables import load_tables

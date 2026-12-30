@@ -171,6 +171,17 @@ def test_mark_rate_limited_records_a_node_wide_cooldown(monkeypatch,
     assert not isolated_state.exists()
 
 
+@pytest.mark.parametrize("set_by_ms", [sign * ms for ms in (1000, 3_600_000, 400 * 86_400_000) for sign in (-1, 1)])
+def test_a_clock_set_between_a_request_and_its_answer_does_not_change_the_pause(monkeypatch, isolated_state, set_by_ms):
+    monkeypatch.setenv(governor.COOLDOWN_ENV, "30000")
+    clock = _Clock(monkeypatch)
+    governor.pace(NOMADS, sleeper=clock)
+    clock.now_ms += set_by_ms
+    governor.mark_rate_limited(NOMADS, "over_rate_limit")
+    governor.pace(NOMADS, sleeper=clock)
+    assert sum(clock.slept) == 30.0
+
+
 # ---------------------------------------------------------------------------
 # Ambiguity resolves towards waiting (stricter than the Rust reader)
 # ---------------------------------------------------------------------------

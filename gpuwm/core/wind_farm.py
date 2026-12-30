@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections import deque
 import numpy as np
 import cupy as cp
-from gpuwm.wind_table import read_table, domain_index_turbines
+from gpuwm.wind_table import read_table, domain_index_turbines, refuse_closed_scheme
 from gpuwm.core.kernels import get_kernel
 
 
@@ -51,7 +51,7 @@ class WindCost:
 
 
 class WindFarm:
-    def __init__(self, cfg, shape, *, latitude=None, longitude=None, msf=None, z_interface=None, prepared=None, cell_layout=False, projection=None):
+    def __init__(self, cfg, shape, *, latitude=None, longitude=None, msf=None, z_interface=None, prepared=None, cell_layout=False, projection=None, grids=True):
         self.data, self.table_sha256 = prepared or read_table(
             cfg.wind_farm_table, cfg.wind_farm_scheme, windfarm_ij=getattr(cfg, "windfarm_ij", 0))
         self.scheme = "fitch" if cfg.wind_farm_scheme == "auto" else cfg.wind_farm_scheme
@@ -131,10 +131,14 @@ class WindFarm:
         self.active_columns = cp.ascontiguousarray(cp.flatnonzero(counts), dtype=cp.int32)
         self.hub = cp.zeros((self.nt, 10), cp.float32)
         self.wake = cp.zeros((self.nt, 7), cp.float32)
-        self.zero = cp.zeros(self.shape, cp.float32)
+        # Without ``grids`` the farm is the table of a domain that comes up in parts (gpuwm.core.wind_windows).
+        room = self.shape if grids else (1, 1, 1)
+        self.zero = cp.zeros(room, cp.float32)
         self.tke_rate = cp.zeros_like(self.zero)
         self.du, self.dv, self.dw = (cp.zeros_like(self.zero) for _ in range(3))
-        self.failures = cp.zeros(self.shape, cp.int32)
+        self.failures = cp.zeros(room, cp.int32)
+        self.looked = False
+        self.origin = (0, 0, nx, ny)
         if z_interface is not None:
             zi = cp.asarray(z_interface).reshape(nz+1, self.nc)
             h = self.turbines[:, 2] + zi[0, self.col]
@@ -144,19 +148,37 @@ class WindFarm:
                 raise ValueError("hub must be above the lowest mass level; refine vertical spacing")
         self.replay = None
         self.cost = WindCost()
+        self.sparse = self.scheme == "fitch" and nz <= 128
+        self.get_kernels()
+        if self.sparse:
+            self._fuse()
+            self.fused_scalars = (np.float32(self.dx*self.dy), self.dt,
+                np.float32(self.options["tke_factor"]),
+                np.int32(self.options["fitch_hub_normalization"]))
+
+    def get_kernels(self):
+        """The handles of the card in use; a copy of the farm on another card asks again (gpuwm.core.wind_windows)."""
         names = ["wind_sample", "wind_gad" if self.scheme == "gad" else "wind_source"]
         if self.scheme == "jensen":
             names.extend(("wind_wake", "wind_power"))
         self.kernels = {name: get_kernel("wind_farm", name) for name in names}
-        self.sparse = self.scheme == "fitch" and nz <= 128
         if self.sparse:
             self.fused = get_kernel("wind_farm", "wind_fitch_sparse")
-            self.fused_grid = (int(self.active_columns.size),)
-            self.fused_prefix = (np.int32(self.nc), np.int32(nz), self.active_columns,
-                self.ptr, self.members, self.turbines, self.meta, self.curves, self.curve_params)
-            self.fused_scalars = (np.float32(self.dx*self.dy), self.dt,
-                np.float32(self.options["tke_factor"]),
-                np.int32(self.options["fitch_hub_normalization"]))
+
+    def _fuse(self):
+        self.fused_grid = (int(self.active_columns.size),)
+        self.fused_prefix = (np.int32(self.nc), np.int32(self.shape[0]), self.active_columns,
+            self.ptr, self.members, self.turbines, self.meta, self.curves, self.curve_params)
+
+    def take_turbines(self, ids):
+        """These turbines' rows of the tables, on a copy that works a part of the domain."""
+        self.turbines, self.meta, self.curve_params = self.turbines[ids], self.meta[ids], self.curve_params[ids]
+
+    def take(self, ids):
+        self.take_turbines(ids)
+        self.hub = cp.zeros((int(ids.size), 10), cp.float32)
+        if self.sparse:
+            self._fuse()
 
     def launch(self, name, n, args):
         self.kernels[name](((n+127)//128,), (128,), args)
@@ -166,6 +188,15 @@ class WindFarm:
             np.int32(self.nt), np.int32(self.nc), np.int32(self.shape[0]), self.col,
             self.turbines, self.meta, self.curves, self.curve_params, atmosphere["z_interface"],
             atmosphere["u"], atmosphere["v"], atmosphere["rho"], fields.get("exch_m", self.zero), self.hub))
+
+    def wakes(self):
+        """Jensen's wakes over the whole farm, and the power each machine makes in them."""
+        o = self.options
+        self.launch("wind_wake", self.nt*7, (np.int32(self.nt), self.turbines, self.hub,
+            np.float32(o["wake_expansion"]), np.float32(o["wake_distance_diameters"]),
+            np.float32(o["direction_std_deg"]), np.int32(int(o["jensen_superposition"][1:])), self.wake))
+        self.launch("wind_power", self.nt, (np.int32(self.nt), self.turbines,
+            self.meta, self.curves, self.wake, np.float32(o["direction_std_deg"]), self.hub))
 
     def apply_mynn(self, atmosphere, fields, rates, *, step_seconds=None):
         if step_seconds is not None and step_seconds != self.dt:
@@ -188,14 +219,11 @@ class WindFarm:
             before = {name: rates[name].reshape(-1, self.nc)[:, self.col].copy()
                       for name in ("du", "dv")}
         self.cost.begin()
-        self.sample(atmosphere, fields)
         o = self.options
-        if self.scheme == "jensen":
-            self.launch("wind_wake", self.nt*7, (np.int32(self.nt), self.turbines, self.hub,
-                np.float32(o["wake_expansion"]), np.float32(o["wake_distance_diameters"]),
-                np.float32(o["direction_std_deg"]), np.int32(int(o["jensen_superposition"][1:])), self.wake))
-            self.launch("wind_power", self.nt, (np.int32(self.nt), self.turbines,
-                self.meta, self.curves, self.wake, np.float32(o["direction_std_deg"]), self.hub))
+        if not self.looked:
+            self.sample(atmosphere, fields)
+            if self.scheme == "jensen":
+                self.wakes()
         nz, ny, nx = self.shape
         self.launch("wind_source", self.nc*nz, (
             np.int32({"fitch": 1, "ewp": 2, "jensen": 3}[self.scheme]),
@@ -212,10 +240,9 @@ class WindFarm:
             self.replay["tke_rate"] = self.tke_rate.reshape(-1, self.nc)[:, self.col].copy()
 
     def apply_gad(self, atmosphere, state, cfg, tendencies):
-        from gpuwm.core.physics import couple_column_tendencies, couple_sase_w_tendency
-
         self.cost.begin()
-        self.sample(atmosphere, {})
+        if not self.looked:
+            self.sample(atmosphere, {})
         o = self.options
         self.launch("wind_gad", self.nc*self.shape[0], (
             np.int32(self.nc), np.int32(self.shape[0]), np.int32(self.shape[2]), self.dx, self.dy,
@@ -223,7 +250,14 @@ class WindFarm:
             self.meta, self.curves, self.blades, self.polars, self.pm, self.hub,
             atmosphere["z_interface"], atmosphere["u"], atmosphere["v"],
             np.float32(o["gad_induction_tolerance"]), np.int32(o["gad_induction_iterations"]),
-            self.du, self.dv, self.dw, self.failures))
+            self.du, self.dv, self.dw, self.failures, *map(np.int32, self.origin)))
+        self.push(state, cfg, tendencies)
+        self.cost.end()
+
+    def push(self, state, cfg, tendencies):
+        """The disks' forces onto the step's tendencies."""
+        from gpuwm.core.physics import couple_column_tendencies, couple_sase_w_tendency
+
         force = couple_column_tendencies(state, cfg, ru=self.du, rv=self.dv)
         tendencies.ru += force.ru
         tendencies.rv += force.rv
@@ -232,7 +266,6 @@ class WindFarm:
             tendencies.rw = vertical
         else:
             tendencies.rw += vertical
-        self.cost.end()
 
     def write_replay(self, path):
         """Publish captured inputs through the Rust writer, only at output."""
@@ -266,14 +299,17 @@ class WindFarm:
 
     def history_fields(self):
         """Output-boundary reductions only; no host transfer or step work."""
+        rows = self.turbine_rows()
+        return {"POWER": rows.pop("POWER"), "WIND_TKE_SOURCE": self.tke_rate,
+                "WIND_TKE_SOURCE_MAX": cp.max(self.tke_rate, axis=0), **rows}
+
+    def turbine_rows(self):
         power = cp.ascontiguousarray(self.hub[:, 7])
         wind = cp.ascontiguousarray(self.hub[:, 2])
         count = cp.bincount(self.farm_index, minlength=len(self.farm_ids))
         farm_power = cp.bincount(self.farm_index, weights=power, minlength=len(self.farm_ids)).astype(cp.float32)
         farm_wind = (cp.bincount(self.farm_index, weights=wind, minlength=len(self.farm_ids)) / count).astype(cp.float32)
         return {"POWER": cp.bincount(self.col, weights=power, minlength=self.nc).astype(cp.float32).reshape(self.shape[1:]),
-                "WIND_TKE_SOURCE": self.tke_rate,
-                "WIND_TKE_SOURCE_MAX": cp.max(self.tke_rate, axis=0),
                 "TURBINE_POWER": power, "TURBINE_HUB_WIND": wind,
                 "TURBINE_FARM_INDEX": (self.farm_index + 1).astype(cp.float32),
                 "TURBINE_HUB_HEIGHT": cp.ascontiguousarray(self.turbines[:, 2]),
@@ -282,8 +318,15 @@ class WindFarm:
 
 def attach_wind_farm(cfg, shape, **kwargs):
     """Setup-only detection. A rejected condition installs no step callback."""
+    refuse_closed_scheme(cfg.wind_farm_scheme)
     ij = getattr(cfg, "windfarm_ij", 0)
     data, digest = read_table(cfg.wind_farm_table, cfg.wind_farm_scheme, windfarm_ij=ij)
+    # A start from wrfinput files brings its map in host memory; turbines given by latitude and longitude find their
+    # cells on the card.  THE BREAKAGE THIS PREVENTS: such a farm stopped every start from wrfinput files, "Argument 'a'
+    # has incorrect type (expected cupy._core.core._ndarray_base, got numpy.ndarray)".
+    for name in ("latitude", "longitude"):
+        if kwargs.get(name) is not None:
+            kwargs[name] = cp.asarray(kwargs[name], dtype=cp.float32)
     if cfg.wind_farm_scheme == "mav":
         from gpuwm.core.wind_mav import MavFarm
         farm = MavFarm(cfg, shape, prepared=(data, digest), **kwargs)
@@ -292,10 +335,8 @@ def attach_wind_farm(cfg, shape, **kwargs):
                    candidate_max_dx_m=cfg.wind_farm_max_dx_m)
     reason = None
     if cfg.wind_farm_scheme == "auto":
-        if not 1000 <= min(cfg.dx, cfg.dy) <= max(cfg.dx, cfg.dy) <= cfg.wind_farm_max_dx_m:
-            reason = "outside evaluated candidate spacing range"
-        elif cfg.bl_pbl_physics != 5 or not cfg.bl_mynn_tkeadvect or cfg.bldt != 0:
-            reason = "requires every-step MYNN with advected TKE"
+        from gpuwm.wind_table import automatic_farm_stays_off
+        reason = automatic_farm_stays_off(cfg)
     rows = data["turbines"]
     if ij == 1:
         nz, ny, nx = shape
@@ -338,7 +379,7 @@ def attach_wind_farm(cfg, shape, **kwargs):
             data = dict(data, turbines=selected)
             rows = selected
     if not rows:
-        reason = reason or "no turbines in the modeled interior"
+        reason = reason or "no turbine of its table stands inside the domain"
     receipt.update(enabled=reason is None, reason=reason or "turbines in domain and compatible grid and physics",
                    turbine_count=len(rows))
     if reason:

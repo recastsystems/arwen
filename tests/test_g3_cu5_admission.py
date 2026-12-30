@@ -200,34 +200,17 @@ def test_registry_and_runtime_agree_on_inactive_diagnostics(value):
             validate_run_config(RunConfig(**dict(_G3_BASE, cu_physics=0), cu_diag=value))
 
 
-def test_a_streamed_periodic_g3_domain_is_refused_by_name():
-    """[tiles] on a periodic axis would move G3's band off the domain edges.
-
-    Measured before the refusal (RTX 5090, tilestream gate, 96x80 periodic,
-    2x2 and 3x3 tiles): rthcuten and the G3 carriers differed from the
-    resident run.  A specified-boundary domain is clamped and is not refused.
-    """
-    import dataclasses
+def test_a_periodic_g3_domain_runs_in_tiles():
+    """A window that goes across the domain's edge works each side of it for itself."""
     from types import SimpleNamespace
 
-    from gpuwm.config import RunConfig
-    from gpuwm.core.streaming import StreamingRefused, attach
+    from gpuwm.core.g3 import _sides
+    from gpuwm.core.streaming import cannot_run_in_tiles
 
-    def cfg(**over):
-        base = {f.name: f.default for f in dataclasses.fields(RunConfig) if f.default is not dataclasses.MISSING}
-        base.update(grid_id=2, nx=96, ny=80, nz=50, dt=12.0, slope_rad=0, sf_surface_mosaic=0, cu_physics=5,
-                    open_x=False, open_y=False, specified=False, nested=False)
-        base.update(over)
-        return SimpleNamespace(**base)
-
-    with pytest.raises(StreamingRefused,
-                       match=r"grid_id = 2 sets cu_physics = 5.*periodic in "
-                             r"x and y.*cannot run streamed.*mode = 'off'"):
-        attach(None, cfg(), SimpleNamespace(stream=True), tile_state_factory=None)
-    # The same scheme on a specified-boundary domain, and another scheme on
-    # the periodic one, reach attach's own checks past this refusal.
-    for passing in (cfg(specified=True),
-                    cfg(cu_physics=1)):
-        with pytest.raises(StreamingRefused, match="does not stream"):
-            attach(None, passing, SimpleNamespace(stream=False),
-                   tile_state_factory=None)
+    cfg = SimpleNamespace(grid_id=2, nx=96, ny=80, nz=50, dt=12.0, cu_physics=5, open_x=False, open_y=False,
+                          specified=False, nested=False)
+    assert cannot_run_in_tiles(cfg) is None
+    assert _sides(-2, 6, 96) == [(0, 1, [2, 0, 1]), (2, 5, [2, 3, 4, 5, 1])]
+    assert _sides(20, 6, 96) == [(0, 5, [0, 1, 2, 3, 4, 5])]
+    assert _sides(0, 6, 6) == [(0, 5, [0, 1, 2, 3, 4, 5])]
+    assert _sides(-1, 8, 6) == [(0, 0, [1, 0]), (1, 6, [1, 2, 3, 4, 5, 6]), (7, 7, [7, 6])]

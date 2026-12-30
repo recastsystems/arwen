@@ -77,8 +77,9 @@ ENV_NCCL_LIBRARY = "GPUWM_NCCL_LIBRARY"
 #: stability folds); ``sweep`` what rank threads exchange inside a step (the
 #: radiation agreement, seam band checks); ``frame`` the windows of frame
 #: downloads, moved by the frame-share thread while the model steps;
-#: ``ctl`` the start and the end.
-CHANNELS = ("ctl", "step", "sweep", "frame")
+#: ``stations`` the samples of station time series, joined by the thread that
+#: writes them; ``ctl`` the start and the end.
+CHANNELS = ("ctl", "step", "sweep", "frame", "stations")
 #: Channels one thread owns: each host walks its operations in one order,
 #: and a second thread would interleave with it in an order the other hosts
 #: need not share.
@@ -291,6 +292,8 @@ class Link:
 
 def _connect(address: str, port: int, token: str, kind: str, host: int, *,
              timeout: float) -> socket.socket:
+    from gpuwm import offline
+    offline.own_computer(address)       # nothing is fetched from it
     deadline = time.monotonic() + float(timeout)
     last = None
     while time.monotonic() < deadline:

@@ -451,13 +451,19 @@ def resume_recipe_request(request, identities):
 def _configured_tiles(args, bundle):
     """The original configuration's ``[tiles]`` for the resumed members, as the
     first run's members had it (:func:`gpuwm.ensemble.recipe_door.member_tiles`),
-    or None without a configuration file."""
+    or None without a configuration file. ``--tiles`` goes before it, as in a single run."""
     from gpuwm.ensemble.recipe_door import member_tiles
     from gpuwm.experiment import load_experiment
     config = getattr(args, "config", None)
     if config is None or not Path(config).is_file():
         return None
-    return member_tiles(load_experiment(Path(config)), bundle)
+    experiment, mode = load_experiment(Path(config)), getattr(args, "tiles", None)
+    limit = getattr(args, "tiles_vram_gib", None)
+    if mode is not None or limit is not None:
+        # Breakage it prevents: `gpuwm resume --tiles on` of an ensemble was read by nothing.
+        from gpuwm.core.streaming import with_tiles_mode
+        return with_tiles_mode(experiment, mode, limit).tiles
+    return member_tiles(experiment, bundle)
 
 
 def first_run_products(root):
@@ -568,6 +574,14 @@ def find_rosters(outdir, *, config=None) -> list[Path]:
     return sorted(found, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
+def resume_line(config, folder) -> str:
+    """The command that goes on with the ensemble in ``folder``, as typed.  THE BREAKAGE THIS PREVENTS: a case in a
+    folder with a space in its name was printed bare, and the line did not work when it was pasted."""
+    from gpuwm.go_cli import printable
+
+    return printable(["gpuwm", "resume", config, "--outdir", folder])
+
+
 def resume_run(args, rosters, *, say=print):
     """``gpuwm resume`` on an ensemble: every unfinished member continues from the sealed restart of its own run.
 
@@ -588,7 +602,7 @@ def resume_run(args, rosters, *, say=print):
     roster, left, total = open_runs[0]
     for other, waiting, of in open_runs[1:]:
         say(f"resume: also unfinished: {other.parent} ({len(waiting)} of {of} members); continue it with "
-            f"gpuwm resume CONFIG --outdir {other.parent}")
+            + resume_line("CONFIG", other.parent))
     say(f"resume: continuing {len(left)} of {total} members in {roster.parent} from {roster.name}")
     root = roster.parent
     receipts = [folder / "ensemble-recipe.json" for folder in (root, root.parent)]

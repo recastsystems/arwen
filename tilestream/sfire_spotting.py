@@ -37,7 +37,11 @@ def mapped_host_array(value):
                   else getattr(attributes, "devicePointer", 0))
     if not pointer:
         raise ValueError("pinned firebrand fields have no CUDA device address; mapped host access is required")
-    memory = cp.cuda.UnownedMemory(pointer, value.nbytes, value, device_id=cp.cuda.Device().id)
+    from tilestream.host_rows import pitched, storage_bytes
+    if not value.flags.c_contiguous and not pitched(value):
+        raise ValueError("unrecognized pitched firebrand view")
+    memory = cp.cuda.UnownedMemory(pointer, storage_bytes(value), value,
+                                   device_id=cp.cuda.Device().id)
     return cp.ndarray(value.shape, value.dtype, cp.cuda.MemoryPointer(memory, 0), strides=value.strides)
 
 
@@ -114,6 +118,7 @@ class BoundedAtmosphereColumns:
     """
     def __init__(self, sources, cfg, *, p_top, block_shape=(128, 128)):
         from tilestream.gather import _check_host
+        from tilestream.host_rows import pitched
         self.cfg = cfg
         self.sources = dict(sources)
         self.p_top = float(p_top)
@@ -135,7 +140,7 @@ class BoundedAtmosphereColumns:
                 continue
             if name in shapes and value.shape not in shapes[name]:
                 raise ValueError(f"completed firebrand atmosphere field {name} does not cover its native full-domain extent")
-            if value.dtype != np.float32 or not value.flags.c_contiguous:
+            if value.dtype != np.float32 or not (value.flags.c_contiguous or pitched(value)):
                 raise ValueError(f"firebrand atmosphere field {name} must retain contiguous native float32 bytes")
             if value.ndim > 1:
                 _check_host(value, name, "completed atmosphere", False)
@@ -145,7 +150,7 @@ class BoundedAtmosphereColumns:
 
     def _window(self, bounds):
         import cupy as cp
-        from tilestream.gather import (_FieldCopy, TilePlan, _memcpy_kind,
+        from tilestream.gather import (_FieldCopy, TilePlan, _memcpy_kind, _row_pitch,
                                       is_device_array)
         from gpuwm.core.sfire_spotting import prepare_atmosphere
         x0, x1, y0, y1 = bounds
@@ -168,7 +173,7 @@ class BoundedAtmosphereColumns:
             depth = int(value.shape[0]) if value.ndim == 3 else 1
             copies.append(_FieldCopy(name, "column", 4,
                 _memcpy_kind(is_device_array(value), True), value.shape, shape,
-                y0, x0, 0, 0, ny+dy, nx+dx, depth))
+                y0, x0, 0, 0, ny+dy, nx+dx, depth, src_pitch=_row_pitch(value)))
         copied = {key: device[key] for key in source}
         TilePlan("gather", None, copies, None, tuple(source)).execute(source, copied)
         device.update({name: cp.asarray(self.sources[name]) for name in VERTICAL_FIELDS})

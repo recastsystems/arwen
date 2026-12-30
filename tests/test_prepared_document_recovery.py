@@ -110,3 +110,61 @@ def test_wrf_preparation_reuses_documents_without_rewriting_or_changes_generatio
     assert (result.prepared_root != first.prepared_root) is changed
     assert result.experiment_config == result.prepared_root/'experiment.toml'
     assert result.artifact_paths['preparation_receipt'] == result.prepared_root/'wrf-import.json'
+
+
+def test_a_wrf_restart_without_a_wrfinput_prepares_its_sea_surface_series(tmp_path, monkeypatch):
+    """sst_update = 1 on a warm start whose folder holds no wrfinput_d01, which
+    the door does not ask for, stopped with KeyError: 1 at the surface series."""
+    from gpuwm import surface_analysis, wrfinput_forecast
+    from gpuwm.core import landuse
+    from gpuwm.ingest import wrfinput, wrfrst
+    from gpuwm.static import projection
+    text, report, exp, _, _ = _source(tmp_path, monkeypatch)
+    folder = tmp_path/'run'; folder.mkdir()
+    namelist = folder/'namelist.input'
+    namelist.write_text(" &time_control\n auxinput4_inname = 'wrflowinp_d<domain>',\n"
+                        " auxinput4_interval = 60, 60, 60,\n io_form_auxinput4 = 2,\n /\n")
+    config = text.replace('[shared]\n', '[shared]\nsst_update = 1\n', 1)
+    assert config != text
+    restarts = {}
+    for domain in exp.domains:
+        restarts[domain.grid_id] = folder/f'wrfrst_d{domain.grid_id:02d}'
+        restarts[domain.grid_id].write_bytes(b'restart state')
+        (folder/f'wrflowinp_d{domain.grid_id:02d}').write_bytes(b'surface series')
+    (folder/'wrfbdy_d01').write_bytes(b'boundary input')
+    clock = SimpleNamespace(
+        valid_time=exp.start_time + timedelta(seconds=60), simulation_start=exp.start_time,
+        itimestep=1, dt_seconds=60., last_step=None, elapsed_seconds=60., dtbc_seconds=60.)
+    run = SimpleNamespace(toml_text=config, namelist_input=namelist,
+        wrfbdy_path=folder/'wrfbdy_d01', wrfinput_paths={}, restart_paths=restarts,
+        restart_clock=clock, restart_notes=(), substitution_report=report,
+        coverage=SimpleNamespace(coverage_seconds=exp.run_seconds,
+            times=(exp.start_time,), end=exp.start_time+timedelta(seconds=exp.run_seconds),
+            forcing_interval_seconds=3600.),
+        # The innermost nest had started half a minute after d01, before the files were written.
+        delayed_nests=(SimpleNamespace(grid_id=max(restarts), start_time=exp.start_time + timedelta(seconds=30)),))
+    attrs = dict(MMINLU='MODIFIED_IGBP_MODIS_NOAH', NUM_LAND_CAT=21, ISWATER=17,
+                 ISLAKE=21, ISICE=15, ISURBAN=13, ISOILWATER=14, CEN_LAT=35., USE_THETA_M=0)
+    raw = {name: np.zeros((2,2),np.float32) for name in
+           ('LU_INDEX','ISLTYP','LANDMASK','SNOW','XICE','TSLB','SST','MAPFAC_M','MAPFAC_U','MAPFAC_V','F','E','HGT')}
+    monkeypatch.setattr(wrfrst, 'read_wrfrst', lambda path, **kw: SimpleNamespace(
+        path=path, global_attributes=attrs, raw=raw, surface_input_dispositions={},
+        soil_unit_conversions={},
+        warm_start=SimpleNamespace(use_theta_m=0, checks={}, dispositions={})))
+    monkeypatch.setattr(wrfinput, 'read_wrfbdy', lambda *a, **kw: object())
+    monkeypatch.setattr(landuse, 'initialize_landuse', lambda *a, **kw: object())
+    monkeypatch.setattr(projection, 'grids_from_projection_config', lambda exp: [object() for _ in exp.domains])
+    grids, starts = [], []
+
+    def prepare(grid, inputs, output, *, interval_seconds, domain_start):
+        grids.append(grid)
+        starts.append(domain_start)
+        output.mkdir()
+        (output/'manifest.json').write_text('{}')
+        return output/'manifest.json'
+    monkeypatch.setattr(surface_analysis, 'prepare_analysis', prepare)
+
+    inputs = wrfinput_forecast.prepare_wrf_run(run, tmp_path/'prepared')
+    assert grids == list(restarts.values())
+    assert starts == [None] * (len(restarts) - 1) + [exp.start_time + timedelta(seconds=30)]
+    assert sorted(inputs.surface_analyses) == sorted(restarts)

@@ -50,6 +50,8 @@ import gc
 import hashlib
 import os
 import sys
+import threading
+import weakref
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -214,6 +216,29 @@ def pool_rounded_bytes(nbytes: int) -> int:
 _PINNED_LEDGER = [0, 0, 0]      # [live_bytes, live_blocks, peak_bytes]
 
 
+# Hold across admission and allocation. cudaHostAlloc can release the GIL,
+# so simultaneous parent-strip prefetches would otherwise spend the same room.
+transfer_lock = threading.RLock()
+
+# Some CuPy versions do not expose byte totals on PinnedMemoryPool. Keep
+# a high-water count per bin of transfers then, including bins available
+# for reuse. An ndarray view can outlive its original transfer queue.
+_pool_bins: dict[int, list[int]] = {}
+
+
+def record_pooled_transfer(owner: np.ndarray, nbytes: int) -> None:
+    size = pool_rounded_bytes(nbytes)
+    counts = _pool_bins.setdefault(size, [0, 0])
+    counts[0] += 1
+    counts[1] = max(counts)
+
+    def released():
+        with transfer_lock:
+            counts[0] -= 1
+
+    weakref.finalize(owner, released)
+
+
 def pinned_ledger() -> dict:
     """Every page-locked byte this process holds, by allocator.
 
@@ -253,8 +278,10 @@ def pinned_ledger() -> dict:
         pool = cp.get_default_pinned_memory_pool()
         out["pool_total_bytes"] = int(pool.total_bytes())
         out["pool_used_bytes"] = int(pool.used_bytes())
-    except Exception:                          # pragma: no cover - no cupy
-        pass
+    except (ImportError, AttributeError):
+        with transfer_lock:
+            out["pool_total_bytes"] = sum(k * v[1] for k, v in _pool_bins.items())
+            out["pool_used_bytes"] = sum(k * v[0] for k, v in _pool_bins.items())
     out["total_bytes"] = out["block_bytes"] + out["pool_total_bytes"]
     return out
 
@@ -484,6 +511,7 @@ def build_manifest(cfg_like,
     Raises ``TypeError`` if ``cfg_like`` is not a dataclass config; pass an
     explicit ``manifest=`` to :class:`HostDomainStore` in that case.
     """
+    from gpuwm.config import piece_of
     from gpuwm.core.state import DomainState
 
     if not dataclasses.is_dataclass(cfg_like):
@@ -491,7 +519,7 @@ def build_manifest(cfg_like,
             "build_manifest needs a dataclass RunConfig to probe (it shrinks "
             "nx/ny/nz with dataclasses.replace); got "
             f"{type(cfg_like).__name__}.  Pass manifest=... explicitly.")
-    probe_cfg = dataclasses.replace(
+    probe_cfg = piece_of(
         cfg_like, nz=_PROBE_NZ, ny=_PROBE_NY, nx=_PROBE_NX)
     probe = DomainState(probe_cfg, array_module=np)
 
@@ -966,11 +994,84 @@ def probe_pinned_ceiling(block_bytes: int, *, limit_bytes: int = 60 * GIB,
             "limit_bytes": limit_bytes}
 
 
+def transfer_pin_room(nbytes: int = 0) -> int:
+    """Bytes still safe to lock, refusing insufficient *physical* space.
+
+    Available memory already excludes live allocations. Subtract them only
+    from the independent page-lock limit, including delayed and cached pins.
+    """
+    mem = host_memory()
+    reserve = host_reserve_bytes(mem["total"])
+    usable = max(0, mem["available"] - reserve)
+    if nbytes > usable:
+        raise HostMemoryExhausted(
+            f"Transfer needs {nbytes / GIB:.2f} GiB of host RAM, only "
+            f"{mem['available'] / GIB:.2f} GiB is available and "
+            f"{reserve / GIB:.2f} GiB is reserved for the system.")
+    # Keep the release policy for the aggregate pin allowance. A
+    # declared ceiling replaces the platform share, and the available
+    # physical memory is still checked separately above.
+    from tilestream.host_limit import host_limit
+    cap = host_limit(memory=mem).budget_bytes
+    return min(usable, max(0, cap - pinned_ledger()["total_bytes"]))
+
+
+#: What holds host memory only to save time and can give it back: objects with ``nbytes`` and ``release()``.
+_SPARE: weakref.WeakSet = weakref.WeakSet()
+
+
+def spare_memory(holder) -> None:
+    """``holder.release()`` may be called when a store or a checkpoint is short of memory."""
+    _SPARE.add(holder)
+
+
+def release_spare(short: int) -> bool:
+    """Take back the memory held to save time where that covers the ``short`` bytes missing; whether it was."""
+    holders = list(_SPARE)
+    if sum(holder.nbytes for holder in holders) < short:
+        return False
+    for holder in holders:
+        holder.release()
+    return True
+
+
+#: The main memory the user lets this run have (``[tiles] host_budget_bytes``), ``None`` where nobody said.
+_OWN_LIMIT: int | None = None
+
+
+def limit_own_memory(nbytes: int | None) -> None:
+    """Copies that only save time stay inside ``nbytes`` of this program's own memory (:func:`spare_room`)."""
+    global _OWN_LIMIT
+    _OWN_LIMIT = None if nbytes is None else int(nbytes)
+
+
+def spare_room() -> int:
+    """Main memory a copy that only saves time may take now.
+
+    What is free beside the system's share, and no more than a declared limit leaves beside what this program holds.
+    THE BREAKAGE: the limit was weighed when the tiles were chosen and forgotten afterwards.  A tiled 480 x 400 x 200
+    domain allowed 16.5 GiB held 25 GiB while it wrote its checkpoint on a computer with more memory free.
+    """
+    memory = host_memory()
+    room = memory["available"] - host_reserve_bytes(memory["total"])
+    if _OWN_LIMIT is not None:
+        from gpuwm.ingest.boundary_stream import process_memory_bytes
+
+        held = process_memory_bytes()
+        if held is not None:
+            room = min(room, _OWN_LIMIT - held[0])
+    return room
+
+
 def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
                       reserve_bytes: int | None = None,
                       max_total_fraction: float | None = None,
-                      ) -> None:
-    """Raise unless ``nbytes`` of pinned RAM can be taken safely.
+                      allow_pageable: bool = False) -> bool | None:
+    """Raise unless the entire request fits the host budget.
+
+    A store whose transfers support blocking copies may opt into pageable
+    overflow. Return True if that store needs the mixed allocation path.
+    Strict callers still enforce all three gates.
 
     Three independent gates, all of which must pass:
 
@@ -1012,6 +1113,9 @@ def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
     if reserve_bytes is None:
         reserve_bytes = host_reserve_bytes(mem["total"])
     headroom = mem["available"] - int(reserve_bytes)
+    if nbytes > headroom and release_spare(nbytes - headroom):
+        mem = host_memory()
+        headroom = mem["available"] - int(reserve_bytes)
     if nbytes > headroom:
         raise HostMemoryExhausted(
             f"store needs {nbytes / GIB:.2f} GiB; only "
@@ -1020,6 +1124,8 @@ def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
             f"{int(reserve_bytes) / GIB:.2f} GiB is reserved "
             f"(usable {headroom / GIB:.2f} GiB).  Pinned pages cannot be "
             f"swapped; refusing rather than destabilising the machine.")
+    if allow_pageable:
+        return nbytes > transfer_pin_room(nbytes)
     if max_total_fraction is None:
         from tilestream.host_limit import half_wall_system
 
@@ -1049,6 +1155,20 @@ def check_allocatable(nbytes: int, *, budget_bytes: int | None = None,
 # --------------------------------------------------------------------------
 # the store
 # --------------------------------------------------------------------------
+
+def _measure_upload(rt, dst, array, direction, stream):
+    """Benchmark only logical payload, even when a row has trailing space."""
+    src = int(array.__array_interface__["data"][0])
+    if array.flags.c_contiguous:
+        rt.memcpyAsync(dst, src, array.nbytes, direction, stream)
+        return
+    from tilestream.host_rows import pitched
+    if not pitched(array):
+        raise HostStoreError("unsupported store stride for bandwidth measurement")
+    width = array.shape[-1] * array.itemsize
+    rt.memcpy2DAsync(dst, width, src, array.strides[-2], width,
+                     array.nbytes // width, direction, stream)
+
 
 class HostDomainStore:
     """Full-domain persistent state in pinned host RAM.
@@ -1363,7 +1483,11 @@ class HostDomainStore:
             src = device[name]
             if not src.flags.c_contiguous:
                 src = cp.ascontiguousarray(src)
-            src.get(out=self.arrays[name])
+            dst = self.arrays[name]
+            if dst.flags.c_contiguous:
+                src.get(out=dst)
+            else:
+                dst[...] = src.get()
         cp.cuda.runtime.deviceSynchronize()
 
     def to_device_state(self, state) -> None:
@@ -1379,7 +1503,7 @@ class HostDomainStore:
             raise HostStoreError("store was built with allocate=False")
         device = self._check_inventory(state)
         for name in self.names:
-            device[name].set(self.arrays[name])
+            device[name].set(np.ascontiguousarray(self.arrays[name]))
         cp.cuda.runtime.deviceSynchronize()
 
     # -- identity --------------------------------------------------------
@@ -1457,10 +1581,8 @@ class HostDomainStore:
             offset = 0
             for name in selected:
                 array = self.arrays[name]
-                cp.cuda.runtime.memcpyAsync(
-                    int(buf.ptr) + offset,
-                    array.__array_interface__["data"][0],
-                    array.nbytes, h2d, stream.ptr)
+                _measure_upload(cp.cuda.runtime, int(buf.ptr) + offset,
+                                array, h2d, stream.ptr)
                 offset += array.nbytes
 
         with stream:

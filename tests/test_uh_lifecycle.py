@@ -826,9 +826,7 @@ def test_the_streamed_halo_widens_for_the_diagnostics_own_reach():
     at the one instant when a tile's halo has already been invalidated
     from the outside in by that step's own dependency cone.
 
-    ``halo_radius`` prescribes 16 against a measured carrier minimum of
-    14, so the margin is exactly 2 and the diagnostic consumes all of it.
-    Re-running that configuration at halo 18 gave bit-identity in all 75
+    Its two cells come on top of the bare cone.  Re-running that configuration at halo 18 gave bit-identity in all 75
     fields at every frame, which is the measurement this pins.
 
     Asserted as ``bare + UH_DIAGNOSTIC_HALO_CELLS`` rather than as the
@@ -840,10 +838,11 @@ def test_the_streamed_halo_widens_for_the_diagnostics_own_reach():
     from tilestream import harness
 
     for ns in (4, 6, 8):
-        off = harness.make_config(64, 64, 8, time_step_sound=ns,
-                                  nwp_diagnostics=0)
-        on = harness.make_config(64, 64, 8, time_step_sound=ns,
-                                 nwp_diagnostics=1)
+        # An unlimited transport: the limiter's cell is tests/test_stage_halo.py's.
+        off = harness.make_config(64, 64, 8, time_step_sound=ns, nwp_diagnostics=0,
+                                  moist_adv_opt=0, scalar_adv_opt=0)
+        on = harness.make_config(64, 64, 8, time_step_sound=ns, nwp_diagnostics=1,
+                                 moist_adv_opt=0, scalar_adv_opt=0)
         assert harness.halo_radius(off) == 10 + 3 * ns // 2
         assert (harness.halo_radius(on)
                 == harness.halo_radius(off) + UH_DIAGNOSTIC_HALO_CELLS)

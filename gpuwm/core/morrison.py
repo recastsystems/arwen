@@ -35,7 +35,7 @@ import cupy as cp
 
 from gpuwm.config import RunConfig
 from gpuwm.core import constants as c
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.morrison_constants import (NWORK, SCRATCH_INT_SURFACE_SLOTS,
                                            SCRATCH_VOLUME_SLOTS,
                                            SCRATCH_WORK_SLOT, WORK_T3D,
@@ -43,6 +43,7 @@ from gpuwm.core.morrison_constants import (NWORK, SCRATCH_INT_SURFACE_SLOTS,
                                            work_chunk_columns,
                                            work_slot_shape)
 from gpuwm.core.state import DTYPE, DomainState
+from gpuwm.core.thompson_deep import MAX_LEVELS, capacity_defines
 
 _CELL_TPB = 64
 _COLUMN_TPB = 32
@@ -50,8 +51,8 @@ _COLUMN_TPB = 32
 #: _COLUMN_TPB columns (kernels/morrison.cu, mo_sediment_impl).
 _SEDIMENT_TPB = 5 * _COLUMN_TPB
 _SHALLOW_KMAX = 64
-_KMAX = 256
-VERTICAL_LEVEL_BOUNDS = (2, _KMAX)
+#: Above 256 levels the fallout compiles longer arrays (gpuwm.core.thompson_deep).
+VERTICAL_LEVEL_BOUNDS = (2, MAX_LEVELS)
 # NWORK / WORK_T3D and the scratch-slot lists live in morrison_constants
 # (CPU-only) for the VRAM registry; re-exported here.
 __all__ = ["NWORK", "WORK_T3D", "SCRATCH_VOLUME_SLOTS",
@@ -215,8 +216,10 @@ def launch_morrison(theta, qv, qc, qr, qi, qs, qg,
 
     rimed = np.int32(morr_rimed_ice)
     process = get_kernel("morrison", "mo_process")
-    sediment = get_kernel("morrison", "mo_sediment_64" if nz <= _SHALLOW_KMAX
-                          else "mo_sediment_256")
+    deep = capacity_defines("MORR_KMAX_GENERIC", nz)
+    sediment = (get_kernel_int_defines("morrison", "mo_sediment_256", deep) if deep else
+                get_kernel("morrison", "mo_sediment_64" if nz <= _SHALLOW_KMAX
+                           else "mo_sediment_256"))
     finalize = get_kernel("morrison", "mo_finalize")
     for col0 in range(0, ncol, chunk):
         ccols = min(chunk, ncol - col0)

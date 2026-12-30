@@ -36,7 +36,7 @@ _MEMBERS = 4
 #: reads a shared base-state slab at each member's column itself); the
 #: coupling audit is the one every mp=8 pack still runs.
 _AUDIT_LINE = "const long long i = cell - j * nx;"
-_AUDIT_SENTENCE = (f"physics coupling indexing changed at {_AUDIT_LINE!r}; "
+_AUDIT_SENTENCE = (f"gpuwm/core/tendency_coupling.py:_SOURCE: physics coupling indexing changed at {_AUDIT_LINE!r}; "
                    "member-stripe adapter needs a new audit")
 
 
@@ -127,7 +127,7 @@ def test_a_native_source_audit_drift_declines_to_the_ordinary_runner(decline_rea
     audit, refused = batch_physics.physics_coupling_source, []
 
     def drifted(source, **options):
-        changed = source.replace(_AUDIT_LINE, "const long long i = (cell - j * nx);")
+        changed = source.replace("const RateIndex i = cell - j * nx;", "const RateIndex i = (cell - j * nx);")
         assert changed != source, "the stock kernel no longer has the line this gate drifts"
         try:
             return audit(changed, **options)

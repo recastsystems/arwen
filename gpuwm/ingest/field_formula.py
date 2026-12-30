@@ -8,8 +8,9 @@ Python's own grammar; Python works out the types once, and the cells are compute
 A formula has names (the fields and numbers given), numbers, ``+ - * / %``, ``& | ^ ~`` on flags, one comparison at a
 time, and the functions of :data:`FUNCTIONS`; ``take(table, place)`` is ``table[place]`` of a short list of values.  Types
 and values are NumPy's, bit for bit: a plain number takes the type of the field beside it, float32 stays float32, a NaN
-passes no comparison.  Fields lie on one another as NumPy broadcasts, and a field on the card is fetched first.  ``exp``,
-``log``, ``sin`` and powers are not here: NumPy's own depend on the processor.  ``cosine_of_degrees`` and ``cube_root`` are the C library's.
+passes no comparison.  Fields lie on one another as NumPy broadcasts, and a field on the card is fetched first.  ``exp``
+is not here: NumPy's own depends on the processor.  ``logarithm``, ``sine``, ``cosine``, ``cosine_of_degrees``,
+``cube_root`` and ``power(base, exponent)`` are the C library's, as Python's :mod:`math` gives them.
 """
 from __future__ import annotations
 
@@ -27,9 +28,10 @@ _TABLES = tuple(np.dtype(name) for name in ("bool", "int32", "int64", "float32",
 _BINARY = {ast.Add: 10, ast.Sub: 11, ast.Mult: 12, ast.Div: 13, ast.Mod: 14}
 _FLAGS = {ast.BitAnd: 40, ast.BitOr: 41, ast.BitXor: 42}
 _TESTS = {ast.Lt: 30, ast.LtE: 31, ast.Gt: 32, ast.GtE: 33, ast.Eq: 34, ast.NotEq: 35}
-_ONE = {"abs": 21, "sqrt": 22, "floor": 23, "nan_to_num": 24, "cosine_of_degrees": 25, "cube_root": 26, "isfinite": 50, "isnan": 51}
+_ONE = {"abs": 21, "sqrt": 22, "floor": 23, "nan_to_num": 24, "cosine_of_degrees": 25, "cube_root": 26, "round": 27,
+        "logarithm": 19, "sine": 28, "cosine": 29, "spacing": 36, "isfinite": 50, "isnan": 51}
 _CASTS = ("float32", "float64", "int64")
-FUNCTIONS = ("where", "minimum", "maximum", "clip", "take", *_CASTS, *_ONE)
+FUNCTIONS = ("where", "minimum", "maximum", "power", "clip", "take", *_CASTS, *_ONE)
 
 
 class _Plain:
@@ -166,6 +168,10 @@ class _Steps:
             to = self.pair(*given)
             self.add(15 if name == "minimum" else 16, _register(to))
             return to
+        if name == "power" and len(given) == 2:
+            to = self.pair(*given, divide=True, counts=True)
+            self.add(44, _register(to))
+            return to
         if name == "clip" and len(given) == 3:
             kinds = [self.type_of(side) for side in given]
             to, plain = _joined(*kinds), all(isinstance(kind, _Plain) for kind in kinds[1:])
@@ -216,6 +222,8 @@ def _run(formula, given, reduce, out, workers, dtype=None):
             plain[name] = value
         else:
             value = np.asarray(value.get() if hasattr(value, "get") else value)
+            if not value.flags.aligned and value.dtype.isnative and host_arrays._one_block(value):
+                value = host_arrays.duplicate(value)
             fields[name] = value if value.flags.aligned and value.dtype.isnative else np.require(
                 value, value.dtype.newbyteorder("="), ["A"])
     steps, numbers, numbered, names, tables, dtype = _compiled(formula, tuple(sorted(

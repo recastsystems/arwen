@@ -1,7 +1,7 @@
 """MP40 archived-parent identity must preserve its native selectors."""
 import pytest
 from gpuwm.offline_child import (
-    OfflineChildContractError, bind_parent_physics_from_wrf_namelist,
+    bind_parent_physics_from_wrf_namelist,
     _transported_source_fields,
 )
 
@@ -15,8 +15,9 @@ def test_mp40_offline_binding_keeps_rimed_selection(tmp_path, rimed):
         'qv', 'qc', 'qr', 'qi', 'qs', 'qg', 'nc', 'nr', 'ni', 'ns', 'ng'}
 
 @pytest.mark.parametrize('coupling', [1, 2])
-def test_mp40_offline_parent_cannot_hide_positive_coupling(tmp_path, coupling):
+def test_mp40_offline_parent_with_cumulus_aerosol_is_read_like_any_other(tmp_path, coupling):
+    """The child builds the monthly aerosol of its own columns; the parent's files need not hold it."""
     path = tmp_path / 'namelist.input'
     path.write_text(f'&physics\n mp_physics=40, cu_physics=11, aercu_opt={coupling},\n/\n')
-    with pytest.raises(OfflineChildContractError, match='CU11/aerosol coupling identity'):
-        bind_parent_physics_from_wrf_namelist(path)
+    binding = bind_parent_physics_from_wrf_namelist(path)
+    assert (binding.mp_physics, binding.morr_rimed_ice) == (40, 1)

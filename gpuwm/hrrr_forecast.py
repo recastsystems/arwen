@@ -10,6 +10,32 @@ HRRR_EXTENDED_CYCLE_HOURS = frozenset({0, 6, 12, 18})
 HRRR_STANDARD_HORIZON_HOURS = 18
 HRRR_EXTENDED_HORIZON_HOURS = 48
 
+#: The longest any HRRR run reached, by date: ``(first cycle, hours)``, newest
+#: first, for the CONUS and Alaska domains alike.  Read in the archive on both
+#: sides: the 1 Dec 2020 18Z runs end at f036, the 2 Dec 2020 00Z runs at f048.
+#: Runs before mid-2018 were shorter still; the first 36 h run is not pinned
+#: here (12 Jul 2018 00Z already is one), so those keep the 36 h limit rather
+#: than risk refusing an hour that exists.
+#:
+#: THE BREAKAGE: a 48 h window from the 10 August 2020 12Z run was accepted,
+#: and its download stopped at f037, which HRRR did not publish that day.
+HRRR_HORIZON_LIMITS = (
+    (datetime(2020, 12, 2, 0), HRRR_EXTENDED_HORIZON_HOURS),
+    (datetime(2014, 1, 1, 0), 36),
+)
+
+
+def hrrr_horizon_limit(cycle: datetime) -> int:
+    """The longest lead any HRRR run of ``cycle``'s day published.
+
+    A cycle older than HRRR itself (a table asked about no date in
+    particular) has no limit of its own and takes today's.
+    """
+
+    cycle = cycle.replace(tzinfo=None)
+    return next((hours for start, hours in HRRR_HORIZON_LIMITS if cycle >= start),
+                HRRR_EXTENDED_HORIZON_HOURS)
+
 
 def hrrr_cycle_horizon(cycle: datetime) -> int:
     """Return NOAA's public CONUS forecast horizon for one hourly cycle."""
@@ -18,11 +44,11 @@ def hrrr_cycle_horizon(cycle: datetime) -> int:
         raise TypeError("HRRR cycle must be a datetime")
     if cycle.minute or cycle.second or cycle.microsecond:
         raise ValueError("HRRR cycle must be an exact UTC hour")
-    return (
+    return min(
         HRRR_EXTENDED_HORIZON_HOURS
         if cycle.hour in HRRR_EXTENDED_CYCLE_HOURS
-        else HRRR_STANDARD_HORIZON_HOURS
-    )
+        else HRRR_STANDARD_HORIZON_HOURS,
+        hrrr_horizon_limit(cycle))
 
 
 def validate_hrrr_source_forecast_hours(
@@ -191,6 +217,7 @@ __all__ = [
     "HRRR_STANDARD_HORIZON_HOURS",
     "HRRR_TIME_FORMAT",
     "hrrr_cycle_horizon",
+    "hrrr_horizon_limit",
     "hrrr_forcing_end_hour",
     "hrrr_source_window",
     "parse_hrrr_cycle",

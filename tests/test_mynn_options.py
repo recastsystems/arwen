@@ -56,7 +56,14 @@ def test_scalar_mixing_refuses_missing_carriers_or_dropped_rates(overrides, reas
 
 
 @pytest.mark.parametrize("mp_physics, species", [
-    (8, ("ni",)), (10, ("ni",)), (18, ("qndrop", "qni", "qnn", "qvolh")), (50, ("ni", "qir", "qib")), (6, ()),
+    (8, ("ni",)), (10, ("ni",)), (18, ("qndrop", "qni", "qnn", "qvolh")),
+    (29, ("nc", "ni", "nwfa", "nifa")), (50, ("ni", "qir", "qib")), (6, ()),
+    (7, ()), (11, ("nc", "ni")), (13, ()), (14, ("nn", "nc")), (15, ("qrimef",)), (26, ("nn", "nc")),
+    (27, ("nn", "nc")), (40, ("nc", "ni")), (51, ("nc", "ni", "qir", "qib")),
+    (52, ("nc", "ni", "qir", "qib", "ni2", "qir2", "qib2")), (53, ("nc", "ni", "qir", "qib", "qzi")),
+    (55, ("ni", "qvoli", "qaoli", "ni2", "qvoli2", "qaoli2", "ni3", "qvoli3", "qaoli3")),
+    (56, ("nc", "ni", "qdcn", "qtcn", "qccn", "qrcn", "qnin", "fi", "fs", "vi", "vs", "vg", "ai", "as_", "ag",
+          "ah", "i3m")), (95, ()), (96, ()), (97, ()),
 ])
 def test_scalar_mixing_admits_every_tabled_microphysics(mp_physics, species):
     """U-E4: WRF's diff4d mixes each scheme's own scalars, so scalar_pblmix=1
@@ -65,6 +72,21 @@ def test_scalar_mixing_admits_every_tabled_microphysics(mp_physics, species):
     cfg = _config(scalar_pblmix=1, mp_physics=mp_physics)
     validate_run_config(cfg)
     assert scalar_pblmix_species(cfg) == species
+
+
+def test_every_accepted_microphysics_but_the_bin_scheme_has_its_row_and_carries_what_it_names():
+    """A scheme without a row was refused with scalar_pblmix=1, the HRRR suite's own setting: seventeen of them.
+
+    Fast-SBM (30) is the one left: WRF mixes each of its bins as a scalar of its own.  A name the state does not carry
+    would stop the run at its first PBL call."""
+    from gpuwm.config import MP_PHYSICS_ACCEPTED, SCALAR_PBLMIX_SPECIES
+    from gpuwm.core.device_inventory import state_array_shapes
+    assert set(MP_PHYSICS_ACCEPTED) - set(SCALAR_PBLMIX_SPECIES) == {30}
+    skipped = {"ns", "nr", "ng", "nh", "qns", "qnr", "qng", "qnh", "qt", "qvolg", "volg", "qke_adv"}
+    for mp, names in SCALAR_PBLMIX_SPECIES.items():
+        assert len(set(names)) == len(names) and not skipped & set(names), mp
+        shapes = state_array_shapes(_config(mp_physics=mp))
+        assert all(shapes[name] == shapes["qc"] and name + "0" in shapes for name in names), mp
 
 
 def test_mixscalars_default_is_the_ported_generation_registry_default():

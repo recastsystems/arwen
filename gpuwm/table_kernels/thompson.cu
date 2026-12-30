@@ -3,8 +3,10 @@
 #define GL_TABLE static __constant__ const
 #define GL_FN static __device__ __forceinline__
 #define GL_FMA(a, b, c) fma(a, b, c)
-GL_FN unsigned long long gl_u(double x) { return (unsigned long long)__double_as_longlong(x); }
 GL_FN double gl_d(unsigned long long u) { return __longlong_as_double((long long)u); }
+GL_FN unsigned gl_high(double x) { return (unsigned)__double2hiint(x); }
+GL_FN unsigned gl_low(double x) { return (unsigned)__double2loint(x); }
+GL_FN double gl_halves(unsigned high, unsigned low) { return __hiloint2double((int)high, (int)low); }
 GL_FN unsigned gl_uf(float x) { return (unsigned)__float_as_int(x); }
 GL_FN float gl_f(unsigned u) { return __int_as_float((int)u); }
 #include "glibc_libm64.cuh"

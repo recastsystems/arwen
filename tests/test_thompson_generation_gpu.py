@@ -30,15 +30,16 @@ def test_every_output_word_equals_the_unmodified_generation_oracle(tmp_path,bank
     assert all(r["gpu_sha256"] == r["wrf_sha256"] for r in receipt["fields"].values())
 
 
-@pytest.mark.parametrize("capacity", (64,128,256))
+@pytest.mark.parametrize("capacity", (64,96,256))
 def test_generation_frame_reservation_covers_the_production_driver(capacity):
     from datetime import datetime
     from gpuwm.config import RunConfig
     from gpuwm.experiment import experiment_from_run_config
+    from gpuwm.core import column_workspace
     from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
     from gpuwm.core.preflight import kernel_local_frame_bytes
     kernel = (get_kernel("thompson_column","thompson_column_step") if capacity == 64 else
-              get_kernel_int_defines("thompson_column","thompson_column_step",(("THOMPSON_COLUMN_KMAX",capacity),)))
+              get_kernel_int_defines("thompson_column","thompson_column_step",column_workspace.unit_defines("thompson_column",capacity)))
     cfg = RunConfig(nx=8,ny=8,nz=capacity,dx=1000.,dy=1000.,ztop=20000.,dt=1.,run_seconds=2.,mp_physics=8,thompson_version="wrf_44")
     priced = kernel_local_frame_bytes(experiment_from_run_config(cfg,datetime(2020,1,1)))
     import cupy as cp

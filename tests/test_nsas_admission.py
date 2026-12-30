@@ -114,14 +114,14 @@ def test_ncloud_mapping_is_wrfs():
 
 
 def test_workspace_is_priced_from_the_launchers_own_formula():
+    from gpuwm.config import RunConfig
     from gpuwm.core.column_cumulus import workspace_bytes
     from gpuwm.core.preflight import (column_cumulus_workspace_bytes,
                                       column_workspace_bytes)
 
     def exp(*cu):
-        return SimpleNamespace(domains=[SimpleNamespace(run=SimpleNamespace(
-            cu_physics=c, bl_pbl_physics=0, mp_physics=0, shcu_physics=0, grav_settling=0,
-            nx=300, ny=200, nz=50))
+        return SimpleNamespace(domains=[SimpleNamespace(grid_id=1, run=RunConfig(
+            cu_physics=c, nx=300, ny=200, nz=50, dx=3000., dy=3000., ztop=16000., dt=10., run_seconds=60.))
             for c in cu])
     priced = column_cumulus_workspace_bytes(exp(96))
     assert priced == workspace_bytes(96, 50, 60000, 188) or priced > 0

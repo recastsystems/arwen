@@ -35,6 +35,8 @@ import sys
 import threading
 from pathlib import Path
 
+from gpuwm import offline
+from gpuwm.filesystem_paths import matching_paths
 from gpuwm.render import default_source_label, source_label_for
 
 #: The brand a comparison sheet puts over the run's panel.
@@ -81,7 +83,7 @@ def _expand_patterns(inputs) -> list[Path]:
         if not glob.has_magic(text) or Path(text).exists():
             out.append(Path(item))
             continue
-        matched = sorted(glob.glob(text))
+        matched = matching_paths(text)
         if not matched:
             raise ValueError(
                 f"{text} matches no file or folder; the pattern is read by "
@@ -95,16 +97,22 @@ def expand_inputs(inputs) -> list[Path]:
     """Files stay files; a run folder becomes its history frames; a
     glob pattern becomes its matches (see :func:`_expand_patterns`).
 
-    A folder is searched where a run keeps its frames (itself, then
+    A store of five-minute maps (``--products quick`` draws it) stays one
+    input.  A folder is searched where a run keeps its frames (itself, then
     ``wrfout/``, ``out/wrfout/``, ``forecast/wrfout/``) and the first of
     those that holds any is taken whole, so a run folder and its
     ``wrfout`` directory name the same frames.
     """
 
+    from gpuwm.render_quick import is_store
+
     frames: list[Path] = []
     for item in _expand_patterns(inputs):
         path = Path(item)
         if not path.is_dir():
+            frames.append(path)
+            continue
+        if is_store(path):
             frames.append(path)
             continue
         found: list[Path] = []
@@ -316,7 +324,7 @@ def engine_command(engine: Path, args: argparse.Namespace, *, store: Path,
         command += ["--reference-dir", str(args.compare_reference_dir)]
     if args.compare_cycle:
         command += ["--cycle", str(args.compare_cycle)]
-    if args.compare_offline:
+    if args.compare_offline or offline.on():
         command.append("--offline")
     if args.compare_gallery is not None:
         command += ["--flat-dir", str(args.compare_gallery)]
@@ -402,7 +410,7 @@ def compare_main(args: argparse.Namespace) -> int:
         return 2
     if args.list_products:
         listing = subprocess.run(
-            [str(engine), "--list-products"], capture_output=True, text=True,
+            [str(engine), "--list-products"], capture_output=True, text=True, encoding="utf-8",
             errors="replace")
         sys.stdout.write(listing.stdout)
         return listing.returncode
@@ -412,7 +420,7 @@ def compare_main(args: argparse.Namespace) -> int:
         return 2
     try:
         listing = subprocess.run(
-            [str(engine), "--list-products"], capture_output=True, text=True,
+            [str(engine), "--list-products"], capture_output=True, text=True, encoding="utf-8",
             errors="replace", env=rustwx.renderer_env())
         if listing.returncode != 0:
             raise ValueError("native comparison catalogue failed: "
@@ -462,7 +470,7 @@ def compare_main(args: argparse.Namespace) -> int:
                         context=context, size=size)
                     process = subprocess.Popen(
                         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, errors="replace", env=engine_env)
+                        text=True, encoding="utf-8", errors="replace", env=engine_env)
                     assert process.stdout is not None
                     idle = False
                     for line in process.stdout:

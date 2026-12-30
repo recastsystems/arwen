@@ -62,7 +62,7 @@ FTZ_FALSE_SOURCES = frozenset({
     "farms.cu",
     'pxsfclay.cu', 'ssib.cu', 'trajectory.cu', 'tslist.cu', 'wrf_stock_aer3.cu',
     # New direct NVRTC ports; production routes are exercised by the gate.
-    'afwa_diagnostics.cu', 'dfi_reset.cu', 'global_advection.cu', 'global_geometry.cu', 'global_hydrostatic.cu', 'global_polar.cu', 'level_diagnostics.cu', 'nwp_windows.cu', 'nssl2_shape_gs.cu', 'clwrf.cu', 'mskf.cu', 'mskf_aerosol.cuh', 'ntu.cu', 'ntu_parallel.cuh', 'native_surface_diagnostics.cu', 'wind_legacy.cu', 'wind_mav.cu',
+    'afwa_diagnostics.cu', 'dfi_reset.cu', 'global_advection.cu', 'global_geometry.cu', 'global_hydrostatic.cu', 'global_polar.cu', 'level_diagnostics.cu', 'nwp_windows.cu', 'nssl2_shape_gs.cu', 'clwrf.cu', 'mskf.cu', 'mskf_aerosol.cuh', 'ntu.cu', 'ntu_parallel.cuh', 'ntu_wrf481.cuh', 'native_surface_diagnostics.cu', 'wind_legacy.cu', 'wind_mav.cu',
     "rrtmg_sw.cu", "rrtmg_lw_chain.cu", "rrtmg_lw_chain_coalesced.cu",
     "rrtmg_lw_taugb02_10_11_12.cu", "rrtmg_lw_taugb03_05.cu",
     "rrtmg_lw_taugb06_09.cu", "rrtmg_lw_taugb13_16.cu",

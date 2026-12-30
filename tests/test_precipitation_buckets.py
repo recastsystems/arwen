@@ -284,14 +284,17 @@ def test_a_moved_nest_keeps_what_it_had_emptied(default_numerics):
 
 
 def test_new_ground_takes_the_parents_whole_total(default_numerics):
-    from gpuwm.core.physics_continuation import parent_strip_accumulations
+    from gpuwm.core.nest_accumulation import relocate
     total = np.full((20, 20), 34.0, np.float32)
     amount, counts = emptied(total)
     scratch = {"mp_rainnc": amount, "i_rainnc": counts}
     parent = SimpleNamespace(state=SimpleNamespace(existing_scratch=scratch.get),
                              cfg=SimpleNamespace(run=nest_run(nx=20, ny=20)))
-    child = SimpleNamespace(run=nest_run(nx=12, ny=12), parent_grid_ratio=3, i_parent_start=5, j_parent_start=5)
-    strip, _ = parent_strip_accumulations(parent, child, ("mp_rainnc",))
+    run = nest_run(nx=12, ny=12)
+    del run.nest_accumulation_archive
+    child = SimpleNamespace(run=run, parent_grid_ratio=3, i_parent_start=5, j_parent_start=5)
+    archive, strip, _ = relocate({}, {"mp_rainnc": np.zeros((12, 12), np.float32)}, None, 1, parent, child)
+    assert archive == {}
     np.testing.assert_allclose(strip["mp_rainnc"], 34.0, atol=1e-4)
 
 
@@ -301,3 +304,61 @@ def test_a_moves_replaced_rain_is_counted_in_whole_totals():
     picked = _rain_totals(live_state(), jj, ii)
     np.testing.assert_allclose(picked["rainnc"], GRID_SCALE[jj, ii], atol=1e-5)
     np.testing.assert_allclose(picked["rainc"], CUMULUS[jj, ii], atol=1e-5)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_two_way_nests_buckets_reach_the_outer_domain_with_their_counters(monkeypatch, strict):
+    """The outer domain took the mean of the nest's emptied ACSWDNB and kept its own I_ACSWDNB, so its total was off
+    by whole buckets wherever nest cells had emptied a different number of times. Strict numerics lost I_RAINNC too,
+    where WRF gives the outer cell the counter of its middle nest cell (Registry.EM_COMMON, copy_fcni)."""
+    from types import SimpleNamespace
+
+    from gpuwm import numerics
+    from gpuwm.core import nest_interp
+    from gpuwm.core.nest_physics_feedback import feedback_physics
+
+    monkeypatch.setattr(numerics, "is_strict", lambda: strict)
+    reg = nest_interp.register_nest(nri=3, nrj=3, i_parent_start=5, j_parent_start=5, child_nx=36, child_ny=33,
+                                    parent_nx=24, parent_ny=23)
+    window, inside = (slice(5, 14), slice(5, 15)), (slice(1, 10), slice(1, 11))
+    assert nest_interp.feedback_parent_bounds(reg, spec_zone=1) == (5, 14, 5, 13)
+
+    def mean(plane):
+        return plane.reshape(11, 3, 12, 3).mean(axis=(1, 3))[inside]
+
+    def middle(plane):
+        return plane[1::3, 1::3][inside]
+
+    # The two kernels of the exchange, on the processor.
+    monkeypatch.setattr(nest_interp, "copy_fcn",
+                        lambda coarse, fine, reg, spec_zone: coarse.__setitem__(window, mean(fine)))
+    monkeypatch.setattr(nest_interp, "copy_fcni",
+                        lambda coarse, fine, reg, spec_zone: coarse.__setitem__(window, middle(fine)))
+
+    sizes = {"acswdnb": 1000.0, "rainnc": 10.0}
+    fell = {name: np.random.default_rng(7).uniform(0, 6 * size, (33, 36)).astype("f4")
+            for name, size in sizes.items()}
+
+    def node(totals):
+        counts = {name: np.floor(value / sizes[name]).astype("i4") for name, value in totals.items()}
+        amount = {name: value - counts[name] * np.float32(sizes[name]) for name, value in totals.items()}
+        state = SimpleNamespace(
+            physics=SimpleNamespace(fields={"acswdnb": amount["acswdnb"]}, rainc=None),
+            _scratch={"mp_rainnc": amount["rainnc"], **{"i_" + name: value for name, value in counts.items()}})
+        run = SimpleNamespace(bucket_mm=sizes["rainnc"], bucket_j=sizes["acswdnb"], spec_zone=1)
+        return SimpleNamespace(cfg=SimpleNamespace(run=run), state=state), amount, counts
+
+    own = {name: np.full((23, 24), 2.5 * size, "f4") for name, size in sizes.items()}
+    (parent, amount, counts), (child, emptied, buckets) = node(own), node(fell)
+    child.parent = parent
+    feedback_physics(SimpleNamespace(registrations={"m": reg}, feedback_sync_bytes=0), child)
+    for name, size in sizes.items():
+        if strict:
+            np.testing.assert_allclose(amount[name][window], mean(emptied[name]), rtol=1e-6)
+            np.testing.assert_array_equal(counts[name][window], middle(buckets[name]))
+        else:
+            total = amount[name] + size * counts[name]
+            np.testing.assert_allclose(total[window], mean(fell[name]), rtol=1e-5)
+            assert amount[name][window].max() < size and counts[name].dtype == np.int32
+        np.testing.assert_array_equal(counts[name][:5], 2)
+        np.testing.assert_array_equal(amount[name][:5], 0.5 * size)

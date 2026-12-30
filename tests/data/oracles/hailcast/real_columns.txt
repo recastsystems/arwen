@@ -8,3 +8,6 @@ wrf_461 / wrf_39_noaa [column, 5]: embryo stone diameters (mm) from each generat
 tools/hail_wrf461/oracle.py --form <version>, gfortran 13.3.0 -O0 -ffp-contract=off, glibc 2.39.
 Picked: 32 columns where WRF 4.6.1 lands a stone, 40 where only HRRR v4 does, 16 with an HRRR v4
 stone of 1 inch or more, 8 at random (overlaps removed).
+real_columns_wrf481.npz: wrf_481 [column, 5], the same columns through WRF v4.8.1's own stone model
+(tools/hail_wrf461/oracle.py --form wrf_481), same compiler and flags, which on them also gives wrf_461 and
+wrf_39_noaa word for word. 63 stones in 24 columns differ from v4.6.1's, the largest by 6.7 mm.

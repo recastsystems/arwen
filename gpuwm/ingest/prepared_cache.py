@@ -32,6 +32,8 @@ import os
 import re
 from pathlib import Path
 import shutil
+import sys
+import time
 from types import MappingProxyType, SimpleNamespace
 from typing import Mapping, Sequence
 import uuid
@@ -39,6 +41,7 @@ import uuid
 import numpy as np
 
 from gpuwm.checkpoint_identity import CONFIG_DIAGNOSTIC_FIELDS
+from gpuwm.prep_output import shell_word
 from gpuwm.ingest.leaf_water import FIELDS as _LEAF_WATER
 from gpuwm.vertical_contract import (
     validate_coordinate_shapes,
@@ -172,13 +175,13 @@ def _json_copy(value):
 
 
 def prepared_domain_config_identity(domain_config) -> dict[str, object]:
-    """JSON-stable domain identity, including an ISO per-domain start."""
+    """JSON-stable domain identity, including an ISO per-domain start and end."""
     from gpuwm.experiment import domain_config_document
 
     document = domain_config_document(domain_config)
-    start_time = document.get("start_time")
-    if isinstance(start_time, datetime):
-        document["start_time"] = start_time.isoformat()
+    for name in ("start_time", "end_time"):
+        if isinstance(document.get(name), datetime):
+            document[name] = document[name].isoformat()
     run = document.get("run", {})
     if int(run.get("topo_wind", 0) or 0) or int(run.get("gwd_opt", 0) or 0):
         from gpuwm.static.rust_bridge import OROGRAPHIC_MARKER
@@ -187,6 +190,14 @@ def prepared_domain_config_identity(domain_config) -> dict[str, object]:
         # scaled source words before interpolation. Those arrays remain
         # internally hash-consistent but produce different terrain drag.
         document["orographic_sampling_contract"] = OROGRAPHIC_MARKER
+    if getattr(domain_config, "run", None) is not None:
+        from gpuwm.core.landuse import ice_fraction_floor_of
+
+        # Sea ice of a start on WRF's RUC: a tree prepared with the fractions as analysed, by an earlier version or with
+        # ruc_qvg_cold_start = "air", holds other ice, other skin and other ground there. Absent where nothing is raised.
+        floor = ice_fraction_floor_of(domain_config.run)
+        if floor:
+            document["ice_fraction_floor"] = floor
     # A chem domain binds the chem table it was prepared with (schema, every
     # row/set/source file, the selection), so an edited row can never serve
     # a cache prepared under the old one.  Absent -- not null -- on a
@@ -234,9 +245,8 @@ def prepared_domain_config_identity(domain_config) -> dict[str, object]:
 #: spawn-triggered nests, gpuwm/core/nest_spawn.py).  Its not-in-use
 #: value is ``None`` -- an ordinary live domain -- which is exactly the
 #: state every header written before the field existed describes.  A
-#: domain that really is dormant holds a SpawnConfig document instead,
-#: and is refused against an older header, as it must be: the cache was
-#: prepared for a nest that is not the dormant one.
+#: domain that really is dormant holds a SpawnConfig document instead;
+#: :data:`NEST_LIFECYCLE_IDENTITY_FIELDS` says why that serves too.
 #:
 #: Five more fields joined ``DomainConfig`` after spawn WITHOUT joining
 #: this table when they landed -- ``tiles`` (df5cf42d0), ``output``
@@ -248,8 +258,7 @@ def prepared_domain_config_identity(domain_config) -> dict[str, object]:
 #: describes, on the same grounds as ``spawn``: none of them changes
 #: the prepared initial state or the boundary tables -- ``tiles`` and
 #: ``output`` say how the run writes, the lifecycle trio says what a
-#: nest does after birth.  A domain that really uses one holds a
-#: document instead of ``None`` and is refused against an older header.
+#: nest does after birth.
 #: ``run.ntiedtke_tiedtke_closure`` (cu_physics = 16) is the first
 #: NESTED member of this table.  The walk below builds dotted paths,
 #: so a ``run.`` entry has always worked here -- this is the first to
@@ -299,23 +308,6 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     "run.ghg_input",  # pre-port path at 0
     "run.umove",  # pre-port path at 0.0
     "run.vmove",  # pre-port path at 0.0
-    "run.windfarm_wake_model",  # pre-port path at 2
-    "run.windfarm_overlap_method",  # pre-port path at 4
-    "run.windfarm_induction",  # pre-port path at 0 (-1 resolves to it under wrf_471)
-    "run.windfarm_deg",  # pre-port path at 0.0
-    "run.windturbines_spec",  # pre-port path at 'none'
-    "run.td_turbgridid",  # pre-port path at -1
-    "run.td_hubheight",  # pre-port path at 100.0
-    "run.td_diameter",  # pre-port path at 60.0
-    "run.td_stdthrcoef",  # pre-port path at 0.158
-    "run.td_cutinspeed",  # pre-port path at 4.0
-    "run.td_cutoutspeed",  # pre-port path at 27.0
-    "run.td_power",  # pre-port path at 2.0
-    "run.td_turbpercell",  # pre-port path at 1.0
-    "run.td_ewfx",  # pre-port path at 0
-    "run.td_ewfy",  # pre-port path at 0
-    "run.td_pwfx",  # pre-port path at 1
-    "run.td_pwfy",  # pre-port path at 1
     "run.use_theta_m",  # pre-port path at 0
     "run.do_avgflx_em",  # pre-port path at 0
     "run.do_avgflx_cugd",  # pre-port path at 0
@@ -465,12 +457,8 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     "run.polar",  # pre-port path at False
     "run.fft_filter_lat",  # pre-port path at 45.0
 
-    # 2.9.4 lake and sea-ice capability fields. Ocean runtime controls and
-    # seaice_prognostic belong to PREPARATION_INERT_RUN_FIELDS below.
-    # Each remaining field is read by the
-    # forecast, not by the preparation that wrote an older tree, and its default is what such a tree was
-    # run with; a non-default value is refused against an older header, which re-prepares (the safe side).
-    "run.seaice_initial_thickness", "run.seaice_new_ice_thickness", "run.seaice_ocean_heat_flux",
+    # 2.9.4 lake and sea-ice capability fields: the ocean runtime controls and
+    # the sea-ice options belong to PREPARATION_INERT_RUN_FIELDS below.
     # The operational HRRR output controls (2.9.4): interval precipitation
     # buckets and the fork's gsd_diagnostics maxima (the history cadence
     # change is a non-trajectory field).  Off (their defaults) is exactly
@@ -491,7 +479,7 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     "run.nssl_cccn",
     # Native shape defaults are implicit in older prepared headers.
     "run.nssl_alphah", "run.nssl_alphahl",
-    "run.nssl_icdx", "run.nssl_icdxhl",
+    "run.nssl_icdx", "run.nssl_icdxhl", "run.nssl_snow_number",
     # 2.6.1's members: top-level DomainConfig declarations whose
     # off state is None.
     "start_time", "spawn", "tiles", "output", "retire", "rearm", "follow",
@@ -512,6 +500,8 @@ DEFAULT_TOLERANT_IDENTITY_FIELDS = frozenset({
     # through NON_TRAJECTORY_IDENTITY_FIELDS below, as "tiles" is
     # dropped there.
     "history_begin_s", "history_end_s",
+    # When a nest stops: the preparation makes its start and its forcing either way.
+    "end_time",
     # This branch's members, NESTED under run.  The walk builds dotted
     # paths, so these have always worked here.  Dropping them when
     # 2.6.1 restructured the table above would have re-refused every
@@ -889,7 +879,7 @@ def undelayed_identity_defaults(experiment) -> dict[str, object]:
             "follow.reach_speed_m_s": None,
             # The history window: DomainConfig's own defaults, read from
             # the dataclass rather than restated (the reason is below).
-            **_domain_config_defaults("history_begin_s", "history_end_s"),
+            **_domain_config_defaults("history_begin_s", "history_end_s", "end_time"),
             # READ FROM THE DATACLASS, not restated: two
             # hand-maintained copies of one default is the failure
             # this package has paid for repeatedly.  The NAMES come
@@ -899,7 +889,37 @@ def undelayed_identity_defaults(experiment) -> dict[str, object]:
             **_run_config_defaults(*sorted(
                 path[len("run."):]
                 for path in DEFAULT_TOLERANT_IDENTITY_FIELDS
-                if path.startswith("run.")))}
+                if path.startswith("run."))),
+            # A start or a run that names no such key has this number, whatever the default is.
+            "run.nssl_snow_number": "wrf_461"}
+
+
+#: What a start prepared by an earlier version lacks and its reader gives it
+#: (:func:`surface_as_read`), so such a start goes on instead of being refused.
+#: One way only: a start that holds it does not serve a run that wants it not.
+GIVEN_AS_READ_IDENTITY_FIELDS = {"ice_fraction_floor": 0.25}
+
+
+#: Values of a run that a start without the key serves, though its boundary data were made with the other one: the start
+#: keeps the edges it has, and one line says so (:func:`say_forms_moved_since`).  THE BREAKAGE: the default of the snow
+#: number moved with 3.1.4, and every start of an NSSL run prepared before it would have been refused.
+AS_PREPARED = {"run.nssl_snow_number": ("edge", "wrf_461")}
+
+
+def surface_as_read(surface, *, identity, cfg, met_fields, static):
+    """The surface of a prepared start as a run takes it up.
+
+    A start prepared before 3.1.4 holds the ice fractions of the analysis. Where the run asks for WRF's least fraction
+    (:func:`gpuwm.core.landuse.ice_fraction_floor_of`) it is given here, on every reading road, whole or by slabs of rows.
+    A checkpoint of such a run keeps the ice it holds.
+    """
+    from gpuwm.core.landuse import ice_fraction_floor_of
+    from gpuwm.ingest.ruc_soil import least_ice_of_a_sealed_start
+
+    least = ice_fraction_floor_of(cfg)
+    if not surface or not least or "ice_fraction_floor" in (identity.get("domain_config") or {}):
+        return surface
+    return least_ice_of_a_sealed_start(surface, met_fields=met_fields, static_landmask=static["LANDMASK"], least=least)
 
 
 #: Identity fields that describe when the run WRITES, not what it
@@ -951,6 +971,8 @@ NON_TRAJECTORY_IDENTITY_FIELDS = frozenset({
     # WRF's history_begin / history_end: when the forecast writes, like
     # the cadence beside them.
     "history_begin_s", "history_end_s",
+    # When a nest stops: the forecast's alone, so one preparation serves the run to the end and the shorter one.
+    "end_time",
     # Which variables reach the history tape, per domain, and the
     # quick-look stream's cadence and subset: output-only on the restart
     # identity's own terms (gpuwm.core.model drops all three).  Binding
@@ -961,6 +983,17 @@ NON_TRAJECTORY_IDENTITY_FIELDS = frozenset({
     # although preparation reads none of them.
     "output", "full_history_interval_s", "quicklook_output",
 })
+
+#: When a nest is born, moves, ends and starts again.  Preparation makes the
+#: same bundle under every value of these: a dormant nest is prepared at its
+#: declared placement like any child there from the start.  The one thing that
+#: differed was the statics corridor such a nest takes its ground from, and a
+#: run whose tree holds none builds it (:mod:`gpuwm.static.run_corridor`).
+#: Binding them refused a tree that holds everything the run reads the moment
+#: a storm nest was asked for, and the way out was the whole preparation again.
+#: They stay in the forecast's and the checkpoint's identity.
+NEST_LIFECYCLE_IDENTITY_FIELDS = frozenset(
+    {"spawn", "retire", "rearm", "follow"})
 
 #: Output-only diagnostic toggles, on the same footing as the cadences
 #: above and for the same published reason: each selects which
@@ -1053,6 +1086,7 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # The RUC snow energy closure is read by forecast physics only (its
     # start-pack consistency runs at the forecast's cold start).
     "run.ruc_snow_closure",
+    "run.ruc_hail_melt",
     "run.qv_relaxation_mass",
     # Theta relaxed on inflow cells only: read when the forecast relaxes the
     # zone (lateral_bc.outflow_free_bit), never while tables are prepared.
@@ -1072,7 +1106,10 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # initialization and boundary preparation never read these controls.
     # Runtime overrides retain the original config bytes and record changes.
     "run.wind_farm_scheme", "run.wind_farm_table", "run.wind_farm_max_dx_m", "run.wind_farms", "run.windfarm_tke_factor", "run.windfarm_ij",
-    "run.windfarm_fitch_version",
+    "run.windfarm_fitch_version", "run.windfarm_wake_model", "run.windfarm_overlap_method", "run.windfarm_deg",
+    "run.windfarm_induction", "run.windturbines_spec",
+    *(f"run.td_{key}" for key in ("turbgridid", "hubheight", "diameter", "stdthrcoef", "cutinspeed", "cutoutspeed",
+                                  "power", "turbpercell", "ewfx", "ewfy", "pwfx", "pwfy")),
     # The per-run smoke-off sentence (gpuwm/smoke_execution.py): launch
     # metadata for the receipts; chem_sets carries the physics it
     # describes, so one prepared bundle serves either value.  It rides the
@@ -1090,6 +1127,11 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # under gpuwm/ingest names it, so one prepared bundle serves either value.
     # It stays in the restart identity (checkpoint_identity.SEAICE_RUN_KEYS).
     "run.seaice_prognostic",
+    # Its three parameters are read by the same model alone.  Compared, an HRRR
+    # run that stated one would be refused after its preparation: no namelist
+    # spells the switch, their reading has it off, and a document with the
+    # switch off leaves the parameters out.
+    "run.seaice_initial_thickness", "run.seaice_new_ice_thickness", "run.seaice_ocean_heat_flux",
     # Where the lakes start from: the forecast's initialize_physics binds the
     # analysis to every domain it builds (ingest/lake_state.py
     # initialize_surface), a nest born during the run included; no preparation
@@ -1220,6 +1262,8 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.ruc_irrigation",
     # Only LSMRUC's first call reads the QVG cold start (core/ruc.py,
     # the fused prologue); preparation computes no surface humidity from it.
+    # What it says of the least ice fraction stands in the domain identity
+    # by itself (prepared_domain_config_identity).
     "run.ruc_qvg_cold_start",
     # Only SFCDIAGS_RUCLSM reads the 2 m form (the fused epilogue,
     # core/ruc_runtime.py); preparation computes no 2 m value from it.
@@ -1247,9 +1291,12 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     "run.shinhong_nonlocal_flux",
     "run.shinhong_scu_mixing",
     "run.shinhong_ke_dissipation",
-    # The NTU/UDM source generations select kernel statements alone.
+    # The NTU/UDM/WDM7 source generations select kernel statements alone.
     "run.ntu_version",
     "run.udm_version",
+    "run.wdm7_version",
+    "run.fogdes_version",
+    "run.km5_version", "run.diff_opt1_version", "run.mu_relax_version",
     "run.urban_ucm_generation",
     "run.urban_treeoption",
     "run.urban_ttscheme",
@@ -1457,10 +1504,6 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
     # array depends on.  It stays in the experiment fingerprint and the
     # restart identity.
     "run.moist_cq",
-    # Placement rain history begins at forecast initialization. Neither
-    # prepared prognostics nor parent boundary tables depend on its policy.
-    # Forecast/restart identity still binds the policy and its archive.
-    "run.nest_accumulation_archive",
     # TC closures consume live forecast fields only. Initial conditions and
     # lateral forcing are identical across arms; restart identities retain
     # these selectors because their subsequent trajectories differ.
@@ -1470,15 +1513,33 @@ PREPARATION_INERT_RUN_FIELDS = SFIRE_PREPARATION_INERT_RUN_FIELDS | frozenset({
 })
 
 
+def with_wrf_scalar_mixing(document):
+    """``document`` with the ``scalar_pblmix`` WRF runs in its ``run`` section.
+
+    A start stands for that value whatever it was prepared under: no
+    preparation reads the setting, and releases before 3.1.4 left it as the
+    file had it.  Named breakage: every start of theirs with mp_physics 28 or
+    29, aerosol from the input and scalar_pblmix = 0 was "Prepare again".
+    """
+
+    run = document.get("run")
+    if not isinstance(run, Mapping):
+        return document
+    from gpuwm.scheme_settings import settle_scalar_pblmix
+    run = dict(run)
+    settle_scalar_pblmix(run)
+    return {**document, "run": run}
+
+
 def effective_prepared_domain_config(document):
     """Canonicalize one prepared-domain identity for comparison.
 
     Two documents describe the same prepared d0N when they agree here.
     Three normalizations, each of which was a real refusal:
 
-    * cadence, inert-diagnostic and preparation-inert fields (the three
-      tables above) are dropped -- the first two say when the forecast
-      writes rather than what it integrates, and the third names run
+    * cadence, nest-lifecycle, inert-diagnostic and preparation-inert
+      fields (the four tables above) are dropped -- they say when the
+      forecast writes or what a nest does while it runs, or name run
       mechanisms preparation never reads;
     * ``cudt_minutes`` is pinned to 0 when ``cu_physics == 0``, because a
       cumulus interval with no cumulus scheme is dead namelist state and
@@ -1501,11 +1562,12 @@ def effective_prepared_domain_config(document):
 
     if not isinstance(document, Mapping):
         return document
-    normalized = _plain(document)
+    normalized = with_wrf_scalar_mixing(_plain(document))
     # Top-level (domain) entries first: the output cadence lives here as
     # well as under ``run``, and a document may carry it with no ``run``
     # section at all.
     for path in sorted(NON_TRAJECTORY_IDENTITY_FIELDS
+                       | NEST_LIFECYCLE_IDENTITY_FIELDS
                        | INERT_DIAGNOSTIC_IDENTITY_FIELDS
                        | PREPARATION_INERT_RUN_FIELDS):
         if "." not in path:
@@ -1531,6 +1593,12 @@ def effective_prepared_domain_config(document):
         run["radt"] = run["radt_minutes"]
     if run.get("cu_physics") == 0:
         run["cudt_minutes"] = 0.0
+    # scalar_pblmix diffuses on the PBL scheme's exchange coefficient, so a
+    # domain without one (an LES nest) runs the same forecast at 0 and 1.
+    # The loader and the WRF importer spell it differently beside a MYNN
+    # parent that mixes its own numbers.
+    if run.get("bl_pbl_physics") == 0 and "scalar_pblmix" in run:
+        run["scalar_pblmix"] = 0
     # The WIF selector pair is dead state outside the aerosol-aware
     # Thompson family, exactly as ``cudt_minutes`` is with no cumulus
     # scheme: preparation fills nwfa/nifa from the WIF climatology only
@@ -1623,6 +1691,128 @@ def cache_writer_version(header) -> str:
     return version if isinstance(version, str) and version else UNSTAMPED_WRITER
 
 
+_FORMS_SAID: set[tuple[str, ...]] = set()
+
+
+def _say_the_edges_snow_number(header, config, run) -> None:
+    """One line where a start without the key (:data:`AS_PREPARED`) runs with the later snow number at its edge.
+
+    A start of 3.1.3 or older holds no number there: ``edge_numbers.number_sealed_edge`` gives the run's own as it is read.
+    One of this version without the key was made with "wrf_461" and holds that number.
+    """
+
+    from gpuwm.ingest.edge_numbers import edge_rule
+
+    key = "nssl_snow_number"
+    if (config.get("mp_physics") != 18 or key in config or getattr(run, key, None) != "edge"
+            or not getattr(run, "specified", False) or "qns" not in (edge_rule(run) or {}).get("mass_of", ())
+            or (key,) in _FORMS_SAID):
+        return
+    _FORMS_SAID.add((key,))
+    writer = cache_writer_version(header)
+    by = "" if writer == UNSTAMPED_WRITER else f" by gpuwm {writer}"
+    version = re.match(r"(\d+)\.(\d+)\.(\d+)", writer)
+    if version and tuple(map(int, version.groups())) >= (3, 1, 4):
+        line = (f'note: this start was prepared{by} with {key} = "wrf_461", and its boundary data keep that number of snow '
+                "flakes; prepare it again for the newer number.")
+    else:
+        line = (f"note: this start was prepared{by}; its boundary data get the newer number of snow flakes as they are read. "
+                f'For the former one set {key} = "wrf_461" in the TOML and prepare it again.')
+    print(line, file=sys.stderr, flush=True)
+
+
+def say_forms_moved_since(prepared) -> None:
+    """One line where a start made before 3.1.4 runs on with WRF 4.8.1's form of a scheme; nothing otherwise.
+
+    ``prepared`` holds a pair for each domain: its cache header, and the RunConfig the forecast runs.
+    """
+
+    from gpuwm.core.wrf_later import KEPT, moved_since
+
+    keys, writer = {}, None
+    for header, run in prepared:
+        config = ((header.get("identity") or {}).get("domain_config") or {}).get("run") or {}
+        _say_the_edges_snow_number(header, config, run)
+        moved = moved_since(config, run)
+        if moved:
+            from gpuwm.io.restart import run_default_before_the_key
+            keys.update((key, config.get(key) or run_default_before_the_key(key, KEPT)) for key in moved)
+            writer = writer or cache_writer_version(header)
+    if not keys:
+        return
+    if tuple(keys) in _FORMS_SAID:  # a launch loads its start more than once
+        return
+    _FORMS_SAID.add(tuple(keys))
+    names, many = " and ".join(filter(None, (", ".join([*keys][:-1]), [*keys][-1]))), len(keys) > 1
+    by = "" if writer == UNSTAMPED_WRITER else f" by gpuwm {writer}"
+    print(f'note: this start was prepared{by}, before {names} = "wrf_481" '
+          f"{'were the defaults' if many else 'was the default'}. The run goes on from it with "
+          f"{'these forms' if many else 'this form'}; for the older {'ones' if many else 'one'} set "
+          f"{' and '.join(f'{key} = {chr(34)}{older}{chr(34)}' for key, older in keys.items())} in the TOML and prepare "
+          "it again.",
+          file=sys.stderr, flush=True)
+
+
+def prepare_again_command(prepared_root, config=None) -> str:
+    """The command that prepares the case of ``prepared_root`` again, in a new run folder.
+
+    The configuration is the one the folder's run recorded; ``config`` where it recorded none.
+    """
+
+    root = Path(prepared_root)
+    for folder in (root, *root.parents[:3]):
+        try:
+            config = json.loads((folder / "prepare-only.json").read_text(encoding="utf-8"))["config"]["path"]
+            break
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return f"gpuwm go {shell_word(config or 'CONFIG.toml')} --prepare-only"
+
+
+def changed_after_preparing(role: str, supplied, prepared_root, *, name: str, sha256: str) -> str:
+    """The sentence for a start that was prepared from another file than ``supplied``: what differs, and what to do.
+
+    ``name`` and ``sha256`` are what the start recorded of the file. Where the folder still holds that file, the sentence
+    names it and the settings that differ. ``gpuwm prep`` writes a file of its own into the start, so the user's own
+    file, never edited, was told here that it had been changed.
+    """
+    import tomllib
+
+    root, supplied, changed, same = Path(prepared_root), Path(supplied), [], False
+    beside = [folder / file for folder in (root, root / "authority", root.parent, root.parent / "authority")
+              for file in dict.fromkeys((name, "experiment.toml"))]
+
+    def settings(value, key=""):
+        """Every setting by the name it has in the file: [[domain]] tables counted from 1."""
+        if isinstance(value, dict):
+            return {k: v for inner, below in value.items() for k, v in settings(below, f"{key}.{inner}" if key else inner).items()}
+        if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+            return {k: v for at, below in enumerate(value, 1) for k, v in settings(below, f"{key}[{at}]").items()}
+        return {key: value}
+
+    former = next((path for path in beside if path.is_file()
+                   and hashlib.sha256(path.read_bytes()).hexdigest() == sha256), None)
+    if role == "experiment_config" and former is not None:
+        try:
+            before, now = (settings(tomllib.loads(path.read_text(encoding="utf-8"))) for path in (former, supplied))
+            absent = object()
+            changed = [f"{key} ({'not set' if key not in before else repr(before[key])} when prepared, "
+                       f"{'not set' if key not in now else repr(now[key])} now)"
+                       for key in dict.fromkeys((*before, *now)) if before.get(key, absent) != now.get(key, absent)]
+            same = not changed
+        except (OSError, ValueError):
+            pass    # said without the names
+    what = f": {', '.join(changed[:8])}" + (f" and {len(changed) - 8} more" if len(changed) > 8 else "") if changed else ""
+    config = supplied if role == "experiment_config" else None
+    if former is not None:
+        return (f"{supplied} is not the file this start was prepared from{' (every setting is the same)' if same else what}. "
+                f"To run the start as it is, give the file it was prepared from: {former}"
+                + ("" if same else f". For other settings, prepare it again with {prepare_again_command(prepared_root, config)}")
+                + f" (supplied {role} differs from the portable source manifest)")
+    return (f"{supplied} was changed after this start was prepared{what}. Prepare it again with "
+            f"{prepare_again_command(prepared_root, config)}, or put the file back as it was "
+            f"(supplied {role} differs from the portable source manifest)")
+
 def refuse_old_southern_winds(header, projection, config="CONFIG.toml") -> None:
     """Refuse a southern Lambert or polar cache that 3.0.19 or older wrote.
 
@@ -1643,7 +1833,7 @@ def refuse_old_southern_winds(header, projection, config="CONFIG.toml") -> None:
     raise PreparedCacheMismatchError(
         f"this southern grid was prepared by {writer}, which turned its winds the wrong way "
         "(corrected in 3.1.0). Prepare it again with this command, which makes a new run folder:\n"
-        f"  gpuwm go {config} --prepare-only\n"
+        f"  gpuwm go {shell_word(config)} --prepare-only\n"
         "Leave --prepare-only out to run the forecast at once.")
 
 
@@ -1668,7 +1858,7 @@ def refuse_twice_converted_theta(header, config="CONFIG.toml") -> None:
     raise PreparedCacheMismatchError(
         "this tree was prepared under GPUWM_WRF_EXACT=1 by a gpuwm that stored d01's temperature wrongly: over 100 K "
         "too warm at the model top. Prepare it again with this command, which makes a new run folder:\n"
-        f"  GPUWM_WRF_EXACT=1 gpuwm go {config} --prepare-only\n"
+        f"  GPUWM_WRF_EXACT=1 gpuwm go {shell_word(config)} --prepare-only\n"
         "Leave --prepare-only out to run the forecast at once.")
 
 
@@ -1695,6 +1885,8 @@ def compare_prepared_domain_config(cached, live, *, not_in_use=None
         # all are a legitimate shape for callers that bind something
         # else entirely.
         return [], ([] if cached == live else ["domain_config"])
+    cached, live = with_wrf_scalar_mixing(cached), with_wrf_scalar_mixing(live)
+    from gpuwm.ingest.start_classes import IDENTITY_KEY, prepared_before_the_rule
     tolerated: list[str] = []
     differing: list[str] = []
 
@@ -1712,9 +1904,15 @@ def compare_prepared_domain_config(cached, live, *, not_in_use=None
                 # that hand the walk a raw header (PreparedCacheReader).
                 continue
             if key not in cached_node:
-                if (path in DEFAULT_TOLERANT_IDENTITY_FIELDS
+                if path in GIVEN_AS_READ_IDENTITY_FIELDS and live_node[key] == GIVEN_AS_READ_IDENTITY_FIELDS[path]:
+                    tolerated.append(path)
+                elif (path in DEFAULT_TOLERANT_IDENTITY_FIELDS
                         and path in not_in_use
                         and live_node[key] == not_in_use[path]):
+                    tolerated.append(path)
+                elif live_node[key] in AS_PREPARED.get(path, ()):
+                    tolerated.append(path)
+                elif path == IDENTITY_KEY and prepared_before_the_rule(live):
                     tolerated.append(path)
                 else:
                     differing.append(path)
@@ -1836,12 +2034,9 @@ def _host(value) -> np.ndarray:
 
 def _array_sha256(array: np.ndarray) -> str:
     array = np.ascontiguousarray(array)
-    digest = hashlib.sha256()
-    digest.update(array.dtype.str.encode("ascii"))
-    digest.update(b";")
-    digest.update(_canonical(list(array.shape)).encode("ascii"))
-    digest.update(b";")
-    digest.update(memoryview(array.reshape(-1).view(np.uint8)))
+    digest = npfiles.Sha256()
+    digest.update(f"{array.dtype.str};{_canonical(list(array.shape))};".encode("ascii"))
+    digest.update(array)
     return digest.hexdigest()
 
 
@@ -2065,6 +2260,29 @@ class _BundleWriter:
         self.payload_bytes += int(spec["nbytes"])
 
 
+#: Payload files that passed their manifest row in this process: (file, size, times) to the row's content.
+_PROVEN: dict[tuple, tuple] = {}
+_PROVEN_LIMIT = 1 << 16
+#: A file's times move with the clock's tick (4 to 16 ms): one written this recently could change unseen.
+_SETTLED_NS = 100_000_000
+
+
+def _payload_state(st) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _row_content(spec) -> tuple:
+    return (spec["sha256"], tuple(spec["shape"]), spec["dtype"], int(spec["nbytes"]))
+
+
+def _is_proven(directory, spec) -> bool:
+    """Whether this payload passed this row before and its file has not been touched since."""
+    try:
+        return _PROVEN.get(_payload_state(os.stat(Path(directory) / spec["file"]))) == _row_content(spec)
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def read_manifest_array(directory, key: str, spec) -> np.ndarray:
     """Read one payload and prove it against its manifest row.
 
@@ -2073,6 +2291,19 @@ def read_manifest_array(directory, key: str, spec) -> np.ndarray:
     is held to the same shape, dtype and content digest as a sealed read.
     """
 
+    return _manifest_array(directory, key, spec)
+
+
+def prove_manifest_array(directory, key: str, spec) -> None:
+    """:func:`read_manifest_array` for a caller that wants the proof and not the array: nothing of it is held.
+
+    THE BREAKAGE: a run checks at its end that its prepared inputs are still the ones it started from, up to 32 arrays
+    at a time.  Beside the store of a tiled 480 x 400 x 200 domain that took 4 GiB more than its start had promised.
+    """
+    _manifest_array(directory, key, spec, hold=False)
+
+
+def _manifest_array(directory, key: str, spec, *, hold=True):
     try:
         filename = spec["file"]
     except (KeyError, TypeError) as exc:
@@ -2086,18 +2317,48 @@ def read_manifest_array(directory, key: str, spec) -> np.ndarray:
     path = Path(directory) / filename
     try:
         with path.open("rb") as stream:
-            array = npfiles.load(stream, allow_pickle=False)
+            before = os.fstat(stream.fileno())
+            found = None if hold else _payload_digest(stream)
+            array = npfiles.load(stream, allow_pickle=False) if found is None else None
     except (OSError, EOFError, ValueError) as exc:
         _raise_if_resource_limit(exc, context=f"prepared cache array {key!r}")
         raise PreparedCacheCorruptError(
             f"prepared cache array {key!r} is unreadable") from exc
-    if (list(array.shape) != spec["shape"]
-            or str(array.dtype) != spec["dtype"]
-            or int(array.nbytes) != int(spec["nbytes"])
-            or _array_sha256(array) != spec["sha256"]):
+    if found is None:
+        found = list(array.shape), str(array.dtype), int(array.nbytes), _array_sha256(array)
+    if found != (spec["shape"], spec["dtype"], int(spec["nbytes"]), spec["sha256"]):
         raise PreparedCacheCorruptError(
             f"prepared cache array {key!r} fails its manifest")
+    if time.time_ns() - max(before.st_mtime_ns, before.st_ctime_ns) > _SETTLED_NS:
+        try:
+            if _payload_state(os.stat(path)) == _payload_state(before):
+                while len(_PROVEN) >= _PROVEN_LIMIT:
+                    _PROVEN.pop(next(iter(_PROVEN)), None)
+                _PROVEN[_payload_state(before)] = _row_content(spec)
+        except OSError:
+            pass
     return array
+
+
+def _payload_digest(stream):
+    """``(shape, type, bytes, digest)`` of an array file as :func:`_array_sha256` has them, read past and not held.
+
+    ``None`` for a file whose bytes are not in the order that digest counts, which is then read like any other."""
+    header = npfiles.array_header(stream)
+    if header is None:
+        stream.seek(0)
+        return None
+    dtype, shape, fortran, skip = header
+    if fortran and len(shape) > 1:
+        stream.seek(0)
+        return None
+    nbytes = int(np.prod(shape, dtype=np.int64)) * dtype.itemsize
+    digest = npfiles.Sha256()
+    digest.update(f"{dtype.str};{_canonical(list(shape))};".encode("ascii"))
+    stream.seek(skip)
+    if digest.update_file(stream, nbytes) != nbytes:
+        raise ValueError(f"the file is cut off: {nbytes} bytes of values belong in it")
+    return list(shape), str(dtype), nbytes, digest.hexdigest()
 
 
 def verify_manifest_arrays(read, keys, specs) -> None:
@@ -2150,6 +2411,9 @@ def verify_manifest_arrays(read, keys, specs) -> None:
 
 class PreparedCacheReader:
     """Validated cache manifest with checked, one-array-at-a-time reads."""
+
+    #: Edges this process still holds from writing the cache (:meth:`hold_edges`).
+    _held: Mapping[str, np.ndarray] = MappingProxyType({})
 
     def __init__(self, path, *, expected_identity):
         self.path = Path(path)
@@ -2255,6 +2519,20 @@ class PreparedCacheReader:
         self.header = header
         self.arrays = arrays
 
+    def hold_edges(self, boundaries) -> None:
+        """Serve the external edges from ``boundaries``, the set this cache was written from.
+
+        THE BREAKAGE: the met_em door prepares and forecasts in one process.  It kept the edges it had made and read
+        them a second time from its own cache: 1.8 GiB twice for 24 intervals of 450 x 369 x 122 cells.
+        :meth:`read_array` still holds each table to its manifest row, and reads the file where it differs.
+        """
+        self._held = {
+            f"lbc/{index}/{name}/{side}/{part}": table
+            for index, interval in enumerate(boundaries.intervals)
+            for name, field in interval.fields.items()
+            for side in ("west", "east", "south", "north")
+            for part, table in (("value", getattr(field, side).value), ("tendency", getattr(field, side).tendency))}
+
     @property
     def metadata(self) -> Mapping[str, object]:
         return MappingProxyType(self.header["metadata"])
@@ -2273,10 +2551,19 @@ class PreparedCacheReader:
         except KeyError as exc:
             raise PreparedCacheCorruptError(
                 f"prepared cache is missing array {key!r}") from exc
+        held = self._held.get(key)
+        if held is not None and _array_sha256(held) == spec["sha256"]:
+            return held
         return read_manifest_array(self.path, key, spec)
 
+    def _prove(self, key: str) -> None:
+        prove_manifest_array(self.path, key, self.arrays[key])
+
     def verify_all(self) -> dict[str, object]:
-        verify_manifest_arrays(self.read_array, self.arrays, self.arrays)
+        """Every payload against its row: read and hashed, but for one that passed before in this process and whose
+        file has not been touched since.  A start proved its new cache, and again a second later, 0.4 s each."""
+        verify_manifest_arrays(self._prove, [key for key, spec in self.arrays.items()
+                                                 if not _is_proven(self.path, spec)], self.arrays)
         return {
             "schema": PREPARED_CACHE_SCHEMA,
             "status": "PASS",
@@ -2760,11 +3047,13 @@ class PreparedCacheStream:
             cache_metadata["aerosol_initialization"] = aerosol_initialization
         # The start state's W, by the same emptiness contract: the row is
         # written only when the source's vertical velocity was carried
-        # (policy "carried-from-source"), so a zero-W cache canonicalizes
+        # (policy "carried-from-source") or the column was filled as WRF
+        # fills it (GPUWM_START_W=wrf), so a zero-W cache canonicalizes
         # to the bytes it did before and its stored header digest stands.
         vertical_velocity_initialization = _json_copy(
             getattr(initial_result, "vertical_velocity_initialization", {}) or {})
-        if vertical_velocity_initialization.get("policy") == "carried-from-source":
+        if vertical_velocity_initialization.get("policy") in (
+                "carried-from-source", "wrf-set_w_surface-filled"):
             cache_metadata["vertical_velocity_initialization"] = (
                 vertical_velocity_initialization)
         # The start's column assembly, by the same emptiness contract: the
@@ -3203,6 +3492,39 @@ def _without_source_window(value, *, omit_model_start=False):
     return result
 
 
+#: The members of a preparation's source identity that say which code prepared it.
+#: Every other member names an input or a setting of the preparation.
+_IMPLEMENTATION_MEMBERS = (
+    "identity_source", "git_commit", "git_tree", "git_status_short",
+    "git_status_unknown_reason", "installed_wheel", "installed_editable",
+    "installed_source_content", "source_sha256")
+
+
+def _source_identity_change(before, after):
+    """What differs between two preparations' source identities, or ``None``.
+
+    Inputs and settings are equal or named.  The code is compared as the forecast
+    compares itself at its end (:func:`gpuwm.runtime_manifest.implementation_change`):
+    in a source checkout a new file that git does not track (the run's own output,
+    say) or a git that did not answer in time refused the added hours, with no
+    line of the code changed.  Two kinds of installation are the same code only
+    when both name one commit; an installed wheel is held by its RECORD.
+    """
+
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return None if before == after else "the source identity"
+    for name in sorted((set(before) | set(after)) - set(_IMPLEMENTATION_MEMBERS)):
+        if before.get(name) != after.get(name) or (name in before) != (name in after):
+            return name
+    kinds = before.get("identity_source"), after.get("identity_source")
+    commit = before.get("git_commit")
+    if kinds[0] != kinds[1] and (commit is None or commit != after.get("git_commit")):
+        return f"identity_source {kinds[0]!r} -> {kinds[1]!r}"
+    from gpuwm.runtime_manifest import implementation_change
+
+    return implementation_change(before, after)
+
+
 def _identity_time(value, *, label):
     if not isinstance(value, str):
         raise PreparedCacheMismatchError(
@@ -3368,10 +3690,14 @@ def extend_prepared_cache(path, *, predecessor, suffix, identity,
         raise PreparedCacheMismatchError(
             "prepared-cache suffix changes immutable domain config")
     suffix_source = suffix_identity.get("source_identity")
-    if (_without_source_window(suffix_source, omit_model_start=True)
-            != _without_source_window(old_source, omit_model_start=True)):
+    moved = _source_identity_change(
+        _without_source_window(old_source, omit_model_start=True),
+        _without_source_window(suffix_source, omit_model_start=True))
+    if moved is not None:
         raise PreparedCacheMismatchError(
-            "prepared-cache suffix changes executable source identity")
+            f"prepared-cache suffix changes executable source identity: {moved}. "
+            "Hours are added by the installation and the inputs that prepared the "
+            "first ones; prepare the whole window again with this one")
     suffix_source_hours = [len(old_hours) - 1, len(old_hours)]
     if (not isinstance(suffix_source, dict)
             or suffix_source.get("source_forecast_hours")
@@ -3613,17 +3939,22 @@ def reconcile_cached_state_inventory(stored_names, expected_names):
     It is mid-trajectory, the pair is genuinely non-zero there, and a
     resume that re-zeroed it would integrate a different forecast --
     ``gpuwm.io.restart`` refuses that case by name.
+
+    The dynamic lightning arrays are zero in every start as well, and the
+    prepared identity says a bundle serves ``dyn_lightning_option`` on and off:
+    switched on, the fresh zeros stand; switched off, the stored zeros are left.
     """
     from gpuwm.state_serialization_contract import (
-        ADVECTIVE_FORCING_STATE)
+        ADVECTIVE_FORCING_STATE, DYNAMIC_LIGHTNING_STATE)
 
-    stored = list(stored_names)
     expected = list(expected_names)
+    stored = [name for name in stored_names
+              if name in expected or name not in DYNAMIC_LIGHTNING_STATE]
     if stored == expected:
         return stored
     extra = [name for name in stored if name not in expected]
     missing = [name for name in expected if name not in stored]
-    tolerated = set(ADVECTIVE_FORCING_STATE)
+    tolerated = {*ADVECTIVE_FORCING_STATE, *DYNAMIC_LIGHTNING_STATE}
     if (not extra and missing and set(missing) <= tolerated
             and stored == [name for name in expected
                            if name not in set(missing)]):
@@ -3641,27 +3972,34 @@ def reconcile_cached_state_inventory(stored_names, expected_names):
           "configuration the cache was prepared for.")
 
 
-def _device_boundary_values(reader, lbc_metadata, *, lbc_mode, streamed):
+def _device_boundary_values(reader, lbc_metadata, *, lbc_mode, streamed, cfg=None):
     """Float32 values a restore attaches on the card as boundary tables.
 
     Read off the cache's own manifest -- every array under ``lbc/<i>/`` --
     so the count is the retained interval inventory the cache carries, not
     the run duration's.  A streamed restore holds one interval's slot (the
-    largest); a nest forced by its parent attaches none.
+    largest); a nest forced by its parent attaches none.  The numbers an
+    older preparation's edge is given as it is read (``cfg``'s scheme) count
+    as the masses they go with.
     """
     if (lbc_mode == "nested-parent-forced" or not isinstance(lbc_metadata, dict)
             or not isinstance(lbc_metadata.get("intervals"), list)):
         return 0
     per_interval = [0] * len(lbc_metadata["intervals"])
+    given = {}
+    if cfg is not None and per_interval:
+        from gpuwm.ingest.edge_numbers import lacking_edge_numbers
+        for mass, _ in lacking_edge_numbers(cfg, lbc_metadata["intervals"][0].get("fields", ())):
+            given[mass] = given.get(mass, 0) + 1
     for key, spec in reader.arrays.items():
         if not key.startswith("lbc/"):
             continue
-        index = key.split("/", 2)[1]
+        index, field = (key.split("/", 3) + [""])[1:3]
         if index.isdigit() and int(index) < len(per_interval):
             count = 1
             for extent in spec["shape"]:
                 count *= int(extent)
-            per_interval[int(index)] += count
+            per_interval[int(index)] += count * (1 + given.get(field, 0))
     if not per_interval:
         return 0
     return max(per_interval) if streamed else sum(per_interval)
@@ -3770,7 +4108,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
             "restoring this prepared cache onto the card", cfg,
             boundary_values=_device_boundary_values(
                 reader, metadata.get("lbc"), lbc_mode=lbc_mode,
-                streamed=boundary_source is not None))
+                streamed=boundary_source is not None, cfg=cfg))
     state = (DomainState(cfg, array_module=array_module)
              if scratch_arena is None and dycore_state_workspace is None else
              DomainState(cfg, scratch_arena=scratch_arena,
@@ -3810,6 +4148,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
 
     lbc_meta = metadata["lbc"]
     streamed = boundary_source is not None
+    from gpuwm.ingest.edge_numbers import number_sealed_edge
     if lbc_mode == "nested-parent-forced":
         boundaries = None
     elif streamed:
@@ -3828,6 +4167,8 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
                 for row in lbc_meta["intervals"]]:
             raise PreparedCacheMismatchError(
                 "streamed boundary schedule differs from the prepared cache")
+        if adopt_dynamics_carrier:
+            boundaries = number_sealed_edge(cfg, boundaries, coord=coord, base=base)
         attach_streaming_lateral_boundaries(state, boundaries)
     else:
         intervals = []
@@ -3891,6 +4232,15 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
                 raise PreparedCacheMismatchError(
                     "prepared cache reconstructed a different setup fingerprint")
 
+    # A start prepared before 3.1.4 gets the numbers of its edge here, after
+    # its seal was checked.  A preparation that reads it on passes on the
+    # tables as they were sealed.
+    if adopt_dynamics_carrier and not streamed:
+        numbered = number_sealed_edge(cfg, boundaries, coord=coord, base=base)
+        if numbered is not boundaries:
+            boundaries = numbered
+            attach_lateral_boundaries(state, boundaries)
+
     met_fields = {
         name: reader.read_array(f"met/{name}")
         for name in metadata["met_fields"]}
@@ -3898,6 +4248,9 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
     surface_fields = {
         name: reader.read_array(f"surface/{name}")
         for name in surface_names}
+    if adopt_dynamics_carrier:  # as with the edge: a preparation that reads it on passes on what was sealed
+        surface_fields = surface_as_read(surface_fields, identity=reader.header["identity"], cfg=cfg,
+                                         met_fields=met_fields, static=static)
     result = CachedInitialResult(
         state=state, coord=coord, base=base,
         surface_pressure=reader.read_array("result/surface_pressure"),
@@ -3919,7 +4272,8 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
         receipt["setup_fingerprint_compatibility"] = setup_compatibility
     return RestoredPreparedCache(
         initial_result=result,
-        met=SimpleNamespace(fields=MappingProxyType(met_fields)),
+        met=SimpleNamespace(fields=MappingProxyType(met_fields),
+                            water_temperature_receipt=metadata.get("water_temperature")),
         surface=(SimpleNamespace(fields=MappingProxyType(surface_fields))
                  if surface_fields else None),
         boundaries=boundaries,
@@ -3931,7 +4285,7 @@ def restore_prepared_cache(path, *, expected_identity, cfg, static,
 __all__ = [
     "CACHE_WRITER_KEY", "CachedInitialResult", "END_FRAME_KEY",
     "HEADER_PARTIAL_NAME",
-    "DEFAULT_TOLERANT_IDENTITY_FIELDS",
+    "DEFAULT_TOLERANT_IDENTITY_FIELDS", "GIVEN_AS_READ_IDENTITY_FIELDS",
     "INERT_DIAGNOSTIC_IDENTITY_FIELDS",
     "NON_TRAJECTORY_IDENTITY_FIELDS", "PREPARATION_INERT_RUN_FIELDS",
     "PREPARED_CACHE_SCHEMA",
@@ -3944,7 +4298,7 @@ __all__ = [
     "compare_prepared_identity", "effective_prepared_domain_config",
     "interval_built_end_frame",
     "prepared_cache_identity",
-    "prepared_domain_config_identity", "prepared_identity_refusal",
+    "prepare_again_command", "prepared_domain_config_identity", "prepared_identity_refusal", "say_forms_moved_since",
     "PreparedCacheStream", "boundary_schedule", "read_manifest_array",
     "reconcile_cached_state_inventory",
     "extend_prepared_cache", "restore_prepared_cache",

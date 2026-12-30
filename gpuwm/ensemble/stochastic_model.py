@@ -247,15 +247,15 @@ class StochasticModelProvider:
             gc.collect()
             pool.free_all_blocks()
 
-    def bind_model(self, *, model, member_id, seed, prepared_member=None):
+    def bind_model(self, *, model, member_id, seed, prepared_member=None, say=True):
         """Attach full-domain owners before validating a member restart."""
         for node in model.walk_parent_first():
             if node.state is None or not getattr(node, "_started", True):
                 continue
             self.bind_state(state=node.state, cfg=node.cfg.run, clock=node.clock,
-                            member_id=member_id, seed=seed, prepared_member=prepared_member)
+                            member_id=member_id, seed=seed, prepared_member=prepared_member, say=say)
 
-    def bind_state(self, *, state, cfg, member_id, seed, prepared_member=None, clock=None):
+    def bind_state(self, *, state, cfg, member_id, seed, prepared_member=None, clock=None, say=True):
         """The fixed single-domain door supplies its actual state and clock."""
         from gpuwm.config import soil_layer_count
         levels = {name: depth for name, depth in (
@@ -296,10 +296,11 @@ class StochasticModelProvider:
             return existing
         if self.sppt is None and self.skebs_psi is None and not levels:
             return None
-        import sys
-        from gpuwm.ensemble_admission import UNCALIBRATED_SPREAD_WARNING
-        print(f"WARNING ensemble member {member_id}: {UNCALIBRATED_SPREAD_WARNING}",
-              file=sys.stderr, flush=True)
+        if say:
+            import sys
+            from gpuwm.ensemble_admission import UNCALIBRATED_SPREAD_WARNING
+            print(f"WARNING ensemble member {member_id}: {UNCALIBRATED_SPREAD_WARNING}",
+                  file=sys.stderr, flush=True)
         explicit = {} if self.spp_configs is None else {"spp_configs": {
             name: self.spp_configs[name] for name in levels}}
         if self.wrf_seed_labels is not None:

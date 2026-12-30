@@ -451,13 +451,9 @@ def test_a_refusal_another_choice_would_clear_leaves_its_option_reachable(
     # PRECONDITION reason to aerosol-aware Thompson, which is a true
     # sentence about the machine and not the combination claim this
     # assertion is about. ISHMAEL's and RCON's tables likewise (size-checked,
-    # so staged). Hail-aware Thompson's are SHA-checked and cannot be staged
-    # without the 675 MB table: where this machine lacks them, the option
-    # carries exactly the live precondition sentence, which closes nothing.
+    # so staged). Hail-aware Thompson's are staged by the run itself.
     stage_wif(monkeypatch, tmp_path)
     stage_microphysics_tables(monkeypatch, tmp_path)
-    from types import SimpleNamespace
-    from gpuwm.config import microphysics_lookup_table_precondition
     conus = ask(shipped(tmp_path, "conus3km.toml"), 0)
     closed = [(where, option) for where, option in every_option(conus)
               if not option["available"]]
@@ -471,12 +467,6 @@ def test_a_refusal_another_choice_would_clear_leaves_its_option_reachable(
             assert "--wrfinput" in option["reasons"][0]["reason"]
             continue
         assert not any(reason["closes"] for reason in option["reasons"]), option["id"]
-        if option["id"] == "thompson-graupel-hail-mp38" and kinds_of(option) != [COMBINATION]:
-            machine = microphysics_lookup_table_precondition(SimpleNamespace(mp_physics=38))
-            assert machine is not None, option["id"]
-            assert kinds_of(option) == [PRECONDITION], option["id"]
-            assert machine in option["reasons"][0]["reason"], option["id"]
-            continue
         assert kinds_of(option) == [COMBINATION], option["id"]
 
 

@@ -113,7 +113,8 @@ def prepare(*, settings, state, physics, device_id, mode):
                                status_fatal_masks=status_fatal_masks,
                                routing_clock=settings.get("routing_clock"),
                                after_schedule=settings.get("after_schedule"),
-                               stage_clocks=stage_clocks)
+                               stage_clocks=stage_clocks, parent_grid_id=settings.get("grid_id", 1))
     driver.memory_admission = memory_admission
+    driver.stage_rows = tuple(rows)
     verify_driver(memory_admission, driver)
     return driver

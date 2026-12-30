@@ -162,7 +162,8 @@ def test_the_card_is_used_where_the_compiler_is_only_in_site_packages(tmp_path, 
     run = subprocess.run
 
     def watched(command, **options):
-        seen.append(options.get("env"))
+        if Path(command[0]).name == "rw_fire_indices":     # a reader asked for the first time in a process runs here too
+            seen.append(options.get("env"))
         done = run(command, **options)
         done.stderr = "Nelson uses Rust CPU Rayon: no card here\n"
         return done
@@ -171,6 +172,5 @@ def test_the_card_is_used_where_the_compiler_is_only_in_site_packages(tmp_path, 
     said = []
     fire_danger.fire_danger(forecast(tmp_path), say=said.append)
     name = "PATH" if os.name == "nt" else "LD_LIBRARY_PATH"
-    seen = [env for env in seen if env is not None]
     assert len(seen) == 2 and all(env[name].split(os.pathsep)[0] == str(Path("/wheels/lib")) for env in seen)
     assert any("on the processor, not the card (no card here)" in line for line in said)

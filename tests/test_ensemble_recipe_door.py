@@ -637,12 +637,13 @@ def test_nested_member_inputs_bind_its_own_sealed_tree_and_config(tmp_path, monk
 def test_dry_run_prints_the_member_plan_and_leaves_the_disk_alone(command, tmp_path, door, stages):
     config = _case(tmp_path)
     out = tmp_path / "out"
-    result = door(command, config, *RECIPE_FLAGS, "--outdir", out, "--dry-run")
+    result = door(command, config, *RECIPE_FLAGS, "--outdir", out, "--dry-run", "--stages")
     assert result.code == 0, result.text
     assert "ensemble: time-lagged recipe, 2 members, valid 2026-08-20T00:00Z to 2026-08-20T01:00Z" in result.out
     assert "ensemble: member 0: hrrr 2026-08-20T00Z" in result.out
     assert "ensemble: member 1: hrrr 2026-08-19T23Z" in result.out
     assert "dry run: nothing was fetched, prepared or run" in result.out
+    assert "fetch, prepare, forecast, render: go runs these itself" in result.out  # --stages is not dropped
     assert not out.exists()
     assert stages.prepared == [] and stages.admitted == [] and stages.forecast == []
 
@@ -1413,6 +1414,25 @@ def test_relaunch_does_not_reuse_changed_preparation_context(tmp_path, door, sta
     monkeypatch.setattr(recipe_door, "_preparation_context_sha256", lambda *args: "changed-code-or-inputs")
     stages.forecast_result = 0
     second = door("go", config, *RECIPE_FLAGS, "--outdir", out)
+    assert second.code == 0, second.text
+    assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1, 0, 1]
+
+
+def test_relaunch_prepares_again_after_the_geography_was_replaced(tmp_path, door, stages):
+    config = _case(tmp_path)
+    out, geography = tmp_path / "out", tmp_path / "WPS_GEOG"
+    data = geography / "topo_gmted2010_30s"
+    data.mkdir(parents=True)
+    (data / "index").write_text("type=continuous\n")
+    (data / "00001-01200.00001-01200").write_bytes(b"old")
+    flags = (*RECIPE_FLAGS, "--outdir", out, "--geog-root", geography)
+    stages.forecast_result = 2
+    assert door("go", config, *flags).code == 2
+    assert door("go", config, *flags).code == 2
+    assert len(stages.prepared) == 2
+    (data / "00001-01200.00001-01200").write_bytes(b"other tile")
+    stages.forecast_result = 0
+    second = door("go", config, *flags)
     assert second.code == 0, second.text
     assert [row["member"] for row in _prepared_in_roster_order(stages)] == [0, 1, 0, 1]
 

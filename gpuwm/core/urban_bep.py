@@ -155,10 +155,12 @@ def _class_for_table(cp, params, *, with_views=False):
         stream.wait_event(ready)
         _CLASS_CACHE.move_to_end(key)
         return (classes, views) if with_views else classes
-    table = cp.asarray(np.frombuffer(packed, dtype=np.uint8))
-    classes = cp.zeros(CLASS_BYTES, dtype=cp.uint8)
+    from gpuwm.core.kept_on_card import for_the_run
+    with for_the_run():
+        table = cp.asarray(np.frombuffer(packed, dtype=np.uint8))
+        classes = cp.zeros(CLASS_BYTES, dtype=cp.uint8)
+        views = cp.zeros((NURBMAX, 795), dtype=cp.float32)
     get_kernel('urban_bep', 'urban_bep_class_init')((1,), (1,), (table, classes))
-    views = cp.zeros((NURBMAX, 795), dtype=cp.float32)
     scratch = cp.empty((NURBMAX, 8192, _TPB), dtype=cp.float32)
     get_kernel('urban_bep', 'urban_bep_view_init')(
         (NURBMAX,), (1,), (classes, views, scratch))

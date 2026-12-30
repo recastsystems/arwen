@@ -83,13 +83,17 @@ def test_the_advice_names_what_the_door_s_user_can_change(monkeypatch):
         _admit(exp)
     text = str(refused.value)
     assert "vram_budget_bytes" not in text and "declared" not in text
-    assert f"Resident it needs {envelope:.2f} GiB and the card has {card:.2f} GiB free" in text
+    needs = float(re.search(rf"Resident it needs ([0-9.]+) GiB and the card has {card:.2f} GiB free", text)[1])
+    assert card < needs <= round(envelope, 2)
     # What the run needs free, never an amount to free: this card has no more.
-    assert f"run it on a card with at least {envelope:.2f} GiB free" in text
+    assert f"run it on a card with at least {needs:.2f} GiB free" in text
     more = float(re.search(r"pin at least ([0-9.]+) GiB more host memory", text)[1])
     held, allowed = map(float, re.search(
         r"store alone is ([0-9.]+) GiB .* only ([0-9.]+) GiB may be pinned", text).groups())
     assert more == pytest.approx(held - allowed, abs=0.02)
+    # And the advice is true: with that much free, the same door lets the same run in.
+    _machine(monkeypatch, card=needs + 0.01, host=0.5 * store)
+    _admit(exp)
 
 
 def test_a_budget_the_config_declares_is_still_named(monkeypatch):

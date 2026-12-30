@@ -33,6 +33,17 @@ def test_canonical_state_never_exposes_last_slab_as_domain():
         state.scratch((4,), "coupler")
 
 
+def test_the_run_of_the_template_is_not_the_run_of_the_view():
+    """A parent whose store lies on the card lends its own marked state as the template; the ground under a moving nest
+    then asked the view for its run and the forecast stopped at the first move."""
+    template = SimpleNamespace(_streamed_domain=lambda: None)
+    state = CanonicalStoreState(template, SimpleNamespace(nx=8, ny=24, nz=4),
+        store={}, geography={}, scalars={}, inventory={}, geography_inventory={})
+    assert getattr(state, "_streamed_domain", None) is None
+    state._streamed_domain = run = object()
+    assert state._streamed_domain is run
+
+
 def test_canonical_state_missing_key_refuses_before_publication():
     with pytest.raises(CanonicalStateRefused, match="missing canonical array thp"):
         CanonicalStoreState(SimpleNamespace(), SimpleNamespace(nx=8, ny=24, nz=4),

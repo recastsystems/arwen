@@ -78,7 +78,7 @@ class _VarOptions(ctypes.Structure):
                 ("chunks", ctypes.c_void_p), ("fill", ctypes.c_void_p)]
 
 
-_READ_ABI = 2
+_READ_ABI = 3
 _LIB = None
 _LIB_LOCK = threading.Lock()
 
@@ -113,6 +113,7 @@ def _bind(library):
                 ("gpuwm_ncread_text", [p, u64, size, p, p, p, p, p], i32),
                 ("gpuwm_ncread_free", [p, size], None),
                 ("gpuwm_ncread_mask", [u32, p, size, p, size, i32, p, p, p, p], i64),
+                ("gpuwm_ncread_lay", [p, p, p, p, p, size, size], i32),
                 ("gpuwm_ncedit_slabs", [p, text, size, p, size, size], i32),
                 ("gpuwm_ncbuild_new", [u32], p),
                 ("gpuwm_ncbuild_free", [p], None),
@@ -165,7 +166,7 @@ def _check(library, code: int, path=None) -> None:
     if said:                                     # the system's own number: "too many open files" is not a bad file
         number = int(said.group(1))
         error.errno = OSError(0, "", None, number).errno if os.name == "nt" else number
-        error.filename = None if path is None else str(path)
+        error.strerror, error.filename = message, None if path is None else str(path)
     raise error
 
 
@@ -643,10 +644,7 @@ class Variable(_Attributed):
                     stop = start + count * step
                     data = data[at + (slice(start, None if stop < 0 else stop, step),)]
             data = data.reshape(shape)
-            if out is None:
-                return np.array(data, order="C")
-            out[...] = data
-            return out
+            return _lay(np.empty(shape, dtype=data.dtype) if out is None else out, data)
         root = self._root()
         if self._info is None or root._handle is None:
             # Created and not written yet.
@@ -983,7 +981,7 @@ class Variable(_Attributed):
         if whole and self._data is None:
             # Every value is replaced: nothing of the old ones is needed.
             data = np.empty(self.shape, dtype=object if self._dtype is str else self._native())
-            data.reshape(shape)[...] = _fit(values, shape)
+            _lay(data.reshape(shape), _fit(values, shape))
             object.__setattr__(self, "_data", data)
         else:
             self._load()
@@ -995,8 +993,10 @@ class Variable(_Attributed):
             if len(lists) + sum(1 for s in selection if s[0] == "i") > 1 and lists:
                 full = tuple(np.arange(n)[a] if not isinstance(a, int) else np.array([a]) for a, n in zip(at, data.shape))
                 data[np.ix_(*full)] = np.reshape(values, tuple(s[2] for s in selection))
+            elif lists:
+                data[at] = values
             else:
-                data[at if at else ...] = values
+                _lay(data[(*at, ...)], values)
         object.__setattr__(self, "_dirty", True)
 
     def _packed(self, values) -> np.ndarray:
@@ -1033,9 +1033,7 @@ class Variable(_Attributed):
             wide = values.dtype.itemsize
             raw = np.frombuffer(np.ascontiguousarray(values).tobytes(), dtype="S1")
             values = raw.reshape(values.shape + (wide,)) if values.shape else raw
-        if values.dtype != dtype:
-            values = values.astype(dtype)
-        return values
+        return _as(values, dtype)
 
     def assignValue(self, value) -> None:
         if self._dims:
@@ -1056,6 +1054,30 @@ def _slot(slot, number, selection, out, keep) -> None:
     slot.var, slot.rank = number, len(selection)
     slot.start, slot.count, slot.stride = start.ctypes.data, count.ctypes.data, stride.ctypes.data
     slot.out, slot.out_bytes = out.ctypes.data, out.nbytes
+
+
+def _as(values: np.ndarray, dtype) -> np.ndarray:
+    """``values`` in another type: by the preparation library where both are a field's and there are more than a few."""
+    if values.dtype == dtype:
+        return values
+    if values.size < 1024 or not {values.dtype.str[1:], dtype.str[1:]} <= {"i4", "i8", "f4", "f8"} or not (
+            values.dtype.isnative and dtype.isnative) or (values.dtype.kind, dtype.kind) == ("f", "i"):
+        return values.astype(dtype)
+    from gpuwm.ingest.host_arrays import contiguous
+    return contiguous(values, dtype)
+
+
+def _lay(target: np.ndarray, source: np.ndarray) -> np.ndarray:
+    """``target[...] = source`` for two arrays of one shape: by the library where they are of one type and more than small."""
+    if source.size < 1024 or source.dtype != target.dtype or source.dtype.hasobject or np.may_share_memory(source, target):
+        target[...] = source
+        return target
+    library = _library()
+    steps = [np.array(value.strides, np.int64) for value in (source, target)]
+    shape = (ctypes.c_size_t * source.ndim)(*source.shape)
+    _check(library, library.gpuwm_ncread_lay(source.ctypes.data, steps[0].ctypes.data, target.ctypes.data,
+                                             steps[1].ctypes.data, shape, source.ndim, source.itemsize))
+    return target
 
 
 def _fit(values: np.ndarray, shape: tuple) -> np.ndarray:
@@ -1516,26 +1538,33 @@ class Dataset(_Container):
             object.__setattr__(self, "_handle", None)
             _library().gpuwm_ncread_close(handle)
 
-    def read_many(self, wanted, threads: int = 0) -> dict:
-        """Whole variables, as stored, in one go: ``{name: array}`` (None: make one).  Returns the arrays by name."""
+    def read_many(self, wanted, threads: int = 0, parts=None) -> dict:
+        """Variables, as stored, in one go: ``{name: array}`` (None: make one).  Returns the arrays by name.
+
+        ``parts`` gives slices for the variables that are not wanted whole: ``{name: key}``.
+        """
         wanted = dict.fromkeys(wanted) if not hasattr(wanted, "items") else dict(wanted)
+        parts = parts or {}
         library, out, keep, todo = _library(), {}, [], []
         for name, array in wanted.items():
             v = self[name]
+            chosen = _selection(parts.get(name, Ellipsis), v.shape)
+            if any(s[0] != "s" or s[3] < 0 for s in chosen):
+                raise ValueError(f"{name}: a part of a variable is given by slices that go forward")
             if v._dtype is str or v._dtype is None or v._data is not None or v._info is None:
-                out[name] = v._read_text([("s", 0, n, 1, None) for n in v.shape]) if v._dtype is str else v._read(
-                    [("s", 0, n, 1, None) for n in v.shape], array)
+                out[name] = v._read_text(chosen) if v._dtype is str else v._read(chosen, array)
                 continue
+            shape = tuple(s[2] for s in chosen)
             if array is None:
-                array = np.empty(v.shape, dtype=v._native())
-            elif array.dtype != v._native() or not array.flags.c_contiguous or array.size != v.size:
-                raise ValueError(f"{name}: a C-contiguous {v._native()} array of shape {v.shape} is needed, got "
+                array = np.empty(shape, dtype=v._native())
+            elif array.dtype != v._native() or not array.flags.c_contiguous or array.size != math.prod(shape):
+                raise ValueError(f"{name}: a C-contiguous {v._native()} array of shape {shape} is needed, got "
                                  f"{array.dtype} {array.shape}")
             out[name] = array
-            todo.append((v, array))
+            todo.append((v, chosen, array))
         table = (_Slab * len(todo))()
-        for slot, (v, array) in zip(table, todo):
-            _slot(slot, v._number, [("s", 0, n, 1, None) for n in v.shape], array, keep)
+        for slot, (v, chosen, array) in zip(table, todo):
+            _slot(slot, v._number, chosen, array, keep)
         if todo:
             _check(library, library.gpuwm_ncread_slabs(self._open_handle(), table, len(todo), threads))
         return out

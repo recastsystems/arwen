@@ -35,3 +35,18 @@ def test_deng_integer_cloud_levels_have_device_bounds():
     for row in rows:
         if row.name.startswith('surface.') and row.name[8:] in fields:
             assert row.rule.lower==0 and row.rule.upper==8
+
+
+@pytest.mark.parametrize('shcu', [2, 3])
+def test_mynn_without_its_mass_flux_runs_a_shallow_scheme(tmp_path, shcu):
+    """bl_mynn_edmf = 0 was read, and the pairing judged as if it were 1."""
+    from test_namelist_import import _import_with, _load
+
+    def mynn(text):
+        return text.replace('bl_pbl_physics = 11, 11', 'bl_pbl_physics = 5, 5')
+    text, _ = _import_with(tmp_path, extra_physics=f' shcu_physics = {shcu}, 0,\n bl_mynn_edmf = 0,\n',
+                           inp_filter=mynn)
+    runs = [dc.run for dc in _load(tmp_path, text).domains]
+    assert [(run.bl_mynn_edmf, run.shcu_physics) for run in runs] == [(0, shcu), (0, 0)]
+    with pytest.raises(ValueError, match='MYNN EDMF requires shcu_physics=0'):
+        _import_with(tmp_path, extra_physics=f' shcu_physics = {shcu}, 0,\n', inp_filter=mynn)

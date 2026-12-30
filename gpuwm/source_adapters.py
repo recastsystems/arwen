@@ -15,6 +15,7 @@ from datetime import datetime
 from enum import Enum
 import hashlib
 import math
+import sys
 from pathlib import Path
 from types import MappingProxyType
 from typing import Iterable, Mapping
@@ -27,6 +28,7 @@ from gpuwm.source_coverage import (COVERAGE_WINDOW_TYPES, CoverageWindow,
                                    LambertGridWindow, MercatorWindow,
                                    PolarStereographicWindow,
                                    RegularLatLonWindow, RotatedLatLonWindow)
+from gpuwm.hrrr_forecast import hrrr_horizon_limit
 from gpuwm.source_cycles import CycleGrid
 from gpuwm.source_availability import ArchiveWindow
 from gpuwm import fetch_endpoints, own_folders
@@ -838,6 +840,7 @@ _NAM218_GDEX_ARCHIVE = ArchiveWindow(
      "https://osdf-director.osg-htc.org/ncar/rda/d609000/2026/"
      "20261103.nam.t06z.awphys00.tm00.grib2"),
     checked_at="2026-12-15",
+    last_cycle="2026-11-03T06",
 )
 #: NARR in NCAR's data archive (dataset d608000), read anonymously through
 #: its OSDF door.  MEASURED 2026-12-03 from the archive's own listing:
@@ -853,6 +856,7 @@ _NAM_AWS_ARCHIVE = ArchiveWindow(
      "https://noaa-nam-pds.s3.amazonaws.com/nam.20261103/"
      "nam.t06z.awphys84.tm00.grib2"),
     checked_at="2026-12-03",
+    last_cycle="2026-11-03T06",
 )
 #: HRRR Alaska in NOAA's AWS Open Data bucket.  MEASURED 2026-12-03 from the
 #: bucket's own listing: hrrr.20180711/alaska/ is the first day with files.
@@ -1219,6 +1223,7 @@ _ADAPTERS = (
             # table states a horizon in; held in step with
             # gpuwm.hrrr_forecast's constants by a test.
             horizons=(((0, 6, 12, 18), 48), (None, 18)),
+            horizon_limit=hrrr_horizon_limit,
             # The measured lead-by-lead times are the hrrr row of the
             # route table's legacy_posting; this is past that row's
             # latest posting seen of every cycle's last lead
@@ -1553,6 +1558,8 @@ _ADAPTERS = (
         cycles=CycleGrid(
             hours=(0, 3, 6, 9, 12, 15, 18, 21), search_hours=48,
             delay_hours=2.0,
+            horizons=(((0, 6, 12, 18), 48), (None, 18)),
+            horizon_limit=hrrr_horizon_limit,
             basis="HRRR Alaska runs every 3 hours, to f48 at 00/06/12/18Z "
                   "and to f18 otherwise (measured 2026-12-03 on AWS)"),
         notes=(
@@ -3590,6 +3597,38 @@ def default_edge_interval_seconds(source: str, *, start_hour: int = 0,
     if not _archives_hold_spacing(adapter.source_id, fine, cycle, transport):
         return usual
     return fine
+
+
+def cadence_over_window(source: str, cadence: float, *, start_hour: int = 0,
+                        hours: float | None = None, cycle=None,
+                        product: str | None = None,
+                        transport: str | None = None) -> float:
+    """A saved spacing (hours) where its forecast is moved to, or lengthened to.
+
+    ``cadence`` itself while the source publishes it over the whole window,
+    else the next whole multiple of the spacing it does publish there, said in
+    one line.
+
+    THE BREAKAGE THIS PREVENTS (3.1.3): an hourly GFS setup moved to a cycle
+    before 2021, or stretched past f120, kept its 1 h spacing.  Both are
+    published every 3 h, so the download stopped at f001, or the longer
+    forecast was refused, where a new configuration takes 3 h by itself.
+    """
+
+    adapter = get_source_adapter(source)
+    if (adapter.edge_interval_seconds is None
+            or product not in (None, "reanalysis", adapter.default_product)):
+        return cadence
+    step = default_edge_interval_seconds(
+        source, start_hour=start_hour, hours=hours, product=product,
+        cycle=cycle, transport=transport) / 3600
+    if cadence % step == 0:
+        return cadence
+    taken = int(math.ceil(cadence / step) * step)
+    print(f"cadence: {adapter.source_id} is published every {step:g} h over this window, "
+          f"so the forecast takes new edge weather every {taken} h, not every "
+          f"{cadence:g} h as saved", file=sys.stderr)
+    return taken
 
 
 def source_coverage_window(source: str) -> CoverageWindow | None:

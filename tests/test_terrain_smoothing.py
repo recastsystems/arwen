@@ -574,8 +574,11 @@ def test_moving_domain_refuses_reach_past_the_halo(movers):
         source='synthetic')
 
 
-def test_loader_refuses_reach_past_the_halo_on_a_following_nest(tmp_path):
+def test_a_following_nest_takes_any_smoothing_but_in_a_case_data_run(tmp_path):
+    """gpuwm go takes a moving nest's ground from a corridor smoothed once;
+    a [case_data] run smooths each footprint, whose edge rows then differ."""
     from test_corridor_reach import _follow_config
+    from gpuwm.case_data import load_experiment_case
     from gpuwm.experiment import load_experiment
     path = _follow_config(tmp_path, '')
     text = path.read_text(encoding='utf-8')
@@ -589,12 +592,18 @@ def test_loader_refuses_reach_past_the_halo_on_a_following_nest(tmp_path):
         out.write_text(head + line + sep + tail, encoding='utf-8')
         out.with_suffix('.namelist.wps').write_bytes(
             path.with_suffix('.namelist.wps').read_bytes())
-        if refused:
-            with pytest.raises(ValueError,
-                               match='first relocation is refused'):
-                load_experiment(out)
-        else:
-            assert load_experiment(out).domains[1].follow is not None
+        assert load_experiment(out).domains[1].follow is not None
+        case = out.with_name(f'case-{out.name}')
+        case.write_text(out.read_text(encoding='utf-8') + (
+            '\n[case_data]\nforcing = ["a.grib2"]\nvtable = "Vtable"\n'
+            f'wps_namelist = "{out.with_suffix(".namelist.wps").name}"\n'
+            'geog_root = "geog"\nforcing_interval_s = 10800\nsfcp_to_sfcp = true\noutput_title = "t"\n'), encoding='utf-8')
+        for load in (load_experiment, lambda path: load_experiment_case(path, require_inputs=False)[0]):
+            if refused:
+                with pytest.raises(ValueError, match='first relocation is refused'):
+                    load(case)
+            else:
+                assert load(case).domains[1].follow is not None
 
 
 def test_table_reader_keeps_quoted_spaces_like_wps(tmp_path):

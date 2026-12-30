@@ -20,9 +20,10 @@ MODEL_STEP_CUMULUS = (3, 5, 6, 16)
 #: whichever schemes the file selects, so an unread one is not a setting that
 #: went astray (:func:`gpuwm.wrf_reference.reference_generations`).
 GENERATION_PINS = frozenset((
-    "cu_gf_version", "gwdo_version", "ntu_version", "ruc_soilprop",
-    "shinhong_version", "solar_generation", "udm_version",
-    "urban_water_balance", "windfarm_fitch_version", "ysu_version"))
+    "cu_gf_version", "diff_opt1_version", "fogdes_version", "gwdo_version", "km5_version",
+    "mu_relax_version", "ntu_version", "ruc_soilprop", "shinhong_version", "solar_generation",
+    "udm_version", "urban_water_balance", "wdm7_version",
+    "windfarm_fitch_version", "ysu_version"))
 
 
 def _number(value) -> bool:
@@ -140,7 +141,7 @@ WRF_DYNAMICS_DEFAULTS = {
     "hypsometric_opt": 2,     # :2283 (&domains)
     "h_sca_adv_order": 5,     # :2872
     "damp_opt": 3,            # :2848
-    "hybrid_opt": 2,          # registry.hyb_coord:62 (WRF 4.7.1); the GFS and HRRR preparations refuse any other
+    "hybrid_opt": 2,          # registry.hyb_coord:62 (WRF 4.7.1); the stock-WRF export takes no other
     # ArWen's own key, not WRF's: 1 builds the 3-D base state a domain over real terrain needs, as every
     # WRF real-data run has.  0 (idealised flat ground) stopped the GFS preparation of a hand-written file
     # with "base state thb is 3-D but the state was allocated for 1-D profiles".
@@ -456,6 +457,7 @@ def _readers() -> dict[str, tuple[object, str]]:
     add([name for name in known if name.startswith("bl_mynn_")] + ["icloud_bl"],
         _is("bl_pbl_physics", 5), "the MYNN boundary layer, bl_pbl_physics = 5")
     add(["wsm6_hail_opt"], _is("mp_physics", 6), "WSM6, mp_physics = 6")
+    add(["sbm_diagnostics"], _is("mp_physics", 30), "the fast spectral bin scheme, mp_physics = 30")
     add(["morr_rimed_ice"], _is("mp_physics", 10, 40), "Morrison, mp_physics = 10 or 40")
     add(["ntu_ccnty"], _is("mp_physics", 56), "NTU, mp_physics = 56")
     add([name for name in known if name.startswith("nssl_")],

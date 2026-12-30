@@ -113,7 +113,20 @@ terrain the way WRF's `ndown` moves it (WRF v4.7.1 `main/ndown_em.F`):
    base state is rebuilt on it, each level's potential temperature keeps its
    departure from the reference atmosphere, the column's dry-mass
    perturbation is kept, and pressure and geopotential are integrated
-   hydrostatically down and up the new column.
+   hydrostatically down and up the new column. That column weighs dry air and
+   vapour alone. Both fixed and moving children use this balance by default.
+   With `--parent-pressure`, the child carries the departure of the parent's
+   pressure from that balance onto its own terrain, at the start, at the edge
+   and at every move, and computes the heights from it: the weight of rain,
+   ice and cloud and a storm's own pressure stay. Tested on a nest at rest
+   with 64 levels under a parent of 49, and on a nest with its parent's
+   levels through one move.
+   With `--all-water-pressure`, the column also weighs rain, ice and cloud, at
+   the start, at the edge and on new ground after a move, as WRF's balance of a
+   cycled start does (`rebalance_cycl` in WRF v4.6.1 `dyn_em/start_em.F`).
+   Without it a nest under a storm or its anvil starts too low in pressure by
+   the weight of that water. A storm's own pressure is not a weight and is not
+   in either balance.
 
 The initial state and every boundary frame take the same steps. The land
 surface is the child's own land use and soil, with the parent's land state
@@ -136,6 +149,7 @@ and the derived child config carries it in a `[static]` table:
 ```toml
 [static]
 terrain = "own"            # or "parent"
+# pressure = "balanced"            or "parent": see --parent-pressure, or "all-water": see --all-water-pressure (both opt in)
 # geog_root = "/data/WPS_GEOG"     the WPS_GEOG tree (default: the staged one)
 # geog_data_res = "default"        WPS geog_data_res tokens
 # smooth_option = "1-2-1"          terrain smoothing, as [[domain]] static takes it
@@ -299,16 +313,10 @@ including ERA5 preprocessing: **51 s wall**, `status: complete`, 49
 `wrfout_d01_*` frames at 900 s, 12 `gpuwmrst_d01_*.npz`. Machine-wide peak
 4800 MiB VRAM, 1965 MiB host RSS.
 
-Do not run `gpuwm go` here. It refuses ERA5 configs by name and points at
-the right command:
-
-```
-gpuwm go: demo.toml declares a [case_data] table, which is the ERA5 config-driven route -- `gpuwm run` executes that one directly and needs no chain.
-  remedy: gpuwm check demo.toml && gpuwm run demo.toml
-```
-
-That is the POSIX spelling. In Windows PowerShell the remedy prints as
-`gpuwm check demo.toml; if ($?) { gpuwm run demo.toml }`.
+`gpuwm go demo.toml` takes this config too: it prepares the parent, runs it and
+draws its pictures in one command, and gives every run a folder of its own
+under `demo-go`. The steps below use the folder `demo-run` that the
+`gpuwm run` line above writes.
 
 ### 5. Derive and run the child
 
@@ -317,6 +325,8 @@ JSON, every domain the run wrote with its grid spacing and frame count
 (`domains: [{id, dx_m, frames}]`) and names the finest as `default_parent`.
 `gpuwm downscale` on a run with several domains still needs
 `--parent-domain`; its refusal lists the domains with their spacing.
+The folder that `gpuwm go` names at its end is a parent too; its history and
+restart files are in `run/` there.
 
 ```bash
 gpuwm downscale demo-run --parent-domain 1 \
@@ -632,11 +642,15 @@ out.
 ### A child larger than the card
 
 A child the card cannot hold whole runs in tiles, one after another, and
-the command says so in one line: how many tiles, that the steps are slower,
-and whether the fields are kept in the computer's memory or stay on the
+the command says so in one line: how many tiles and their size, the card and
+system memory they use, that the steps are slower, and whether the fields are kept in the computer's memory or stay on the
 card. The output is the same. `--tiles off`
 refuses such a child instead, with the memory it needs and the memory that
 is free, and `--tiles on` uses tiles whatever the size.
+`--tiles-vram-gib 10` runs the child in tiles in at most 10 GiB of card
+memory, whatever the card has free; beside a `[tiles]` table in a
+`--child-config` it sets the table's budget and leaves the rest. It goes
+with a moving child through all its segments, and `--carry-on` may change it.
 
 A child in tiles is first built whole: frame zero is written from it and its host store is filled from it.
 What the card cannot hold of that build goes through page-locked host
@@ -799,6 +813,79 @@ the physics evidence is the d0N member of the newest checkpoint set, so a
 multi-domain run root serves its nest's frames with that nest's own
 physics; a set with no such member is refused naming the members it has.
 
+### A child that follows a storm
+
+`--follow` moves the child along a path: a storm track, the moving parent, or
+your own timed points (`--follow-target path --follow-path FILE`). The parent
+run has finished, so every place is known before the child starts, and the
+soil under the whole path is downloaded once, and so is an Annual NLCD land cover.
+
+```
+gpuwm downscale OUTER --parent-restart latest --child-config les.toml \
+  --follow target --follow-target path --follow-path path.json \
+  --follow-every 300 --out FOLLOWING
+```
+
+`--follow-every` is a whole number of the parent's history intervals and of the
+child's own. The child file is an ordinary one: its physics, levels, step, run
+length and output. Its place comes from the path, so leave out
+`--i-parent-start` and `--j-parent-start`. Without a file, `--child-size` and
+`--ratio` derive the child from the parent as `--point` does.
+
+A move is a restart on moved ground, not a new start:
+
+* every word of the ground both places share is kept: air, turbulence energy,
+  soil, held tendencies and fluxes, running maxima, rain; and the clock of
+  radiation and of the severe weather fields goes on;
+* new ground starts from the parent at that moment, on the child's own levels
+  and terrain. What a parent file does not hold (sky radiation, fluxes, held
+  tendencies) comes from the nearest column the child had, land from land and
+  water from water;
+* a move larger than the child shares no ground and starts from the parent
+  there;
+* places that do not change are run in one piece.
+
+A child of a following child works the same way: name its folder as the parent.
+The outer rows of such a parent carry the coarser terrain of the run around it
+and go over into its own (12 of them for a parent at ratio 3). The child is
+placed so that it reads none of them. A parent with a `blend_width` above 5 may
+have no room for that; the child still runs, and every parent frame it reads is
+first put on one ground there, with the air at the height it had. A larger
+parent or a shorter `--follow-every` gives the room.
+
+A lake keeps its column on the ground both places share and starts as the
+child's first lakes did on new ground. A perimeter strip cannot
+follow. A child that follows a storm
+writes no station, level or mean files, and it keeps
+the sea temperature of its start; it says so and runs without them.
+
+### Sea, stations and level files of the child
+
+A child takes these settings over from its parent, on its fixed grid:
+
+* `sst_update = 1`: the sea temperature and sea ice change with the parent's.
+  They are read from the parent's history files, and the child adds the
+  parent's change since the child's start to its own start, as a nest of
+  `gpuwm run` does. A change that shows in one history file starts at the time
+  of the file before it, which is when the parent made it where its sea changes
+  at a history time. The child needs two or more history files with `SST`,
+  `LANDMASK` and `LU_INDEX` in them.
+* `tslist`: the child writes the station files (`.d02.TS` and the rest) for the
+  stations inside it, into its own folder.
+* `p_lev_diags`, `z_lev_diags`: the child writes its pressure- and height-level
+  files into its own folder, at the parent's levels and interval.
+* `mean_diag`, `diurnal_diag`, `output_diagnostics` with `auxhist3_interval`:
+  the child writes its files of means and extremes into its own folder.
+
+A child that is stopped and continued goes on with all of them. The sea also
+changes in a child in tiles or over several cards. A child over several cards
+writes none of these files and says so in one line. The child of a
+parent on the adaptive clock runs a fixed step of its own, 5 s for each km.
+A child file with `use_adaptive_time_step = true` runs the adaptive clock of
+`gpuwm run`, following or not: its step lands on its own history files and
+checkpoints and on every frame of the parent, and a move or a stop carries the
+clock on.
+
 ### Continuing a stopped child
 
 A child that was stopped -- Ctrl-C, a `kill`, a power cut, a lease that
@@ -842,8 +929,14 @@ What is refused, before anything in the folder changes:
   and a folder whose child is still running (its owner file names the
   process; a killed child's owner file is taken over);
 * flags that derive a different child than `child.toml` (another size,
-  point, ratio, physics profile, levels or `--tiles`): the first line
-  that differs is named. Repeat the stopped command's own flags;
+  point, ratio, physics profile, levels or terrain): the first difference
+  is named. Repeat the stopped command's own flags. Any other setting is
+  the one in `child.toml`, also where a newer release would derive
+  another; a setting an option of this command names is taken from the
+  option, and one line says so. `--tiles` and `--tiles-vram-gib` may
+  change: a child stopped whole goes on in tiles and the reverse, with
+  the same forecast. A child that followed its parent's sea temperature
+  (`sst_update`) goes on whole;
 * a checkpoint that is not this child's own file, or that does not read
   whole;
 * a checkpoint written under another configuration, grid or physics, or
@@ -863,9 +956,9 @@ What is refused, before anything in the folder changes:
   does not show it and is taken: do not go on from such a copy, start that
   child again too. Default-mode children and new checkpoints are not
   concerned;
-* `--dry-run` with `--restart` (a review plans a new child), and a
-  following child (`--follow`, a chain of separate segments), which is
-  run again from its start.
+* `--dry-run` with `--restart` (a review plans a new child), and
+  `--restart` with a following child (`--follow`, a chain of separate
+  segments), which goes on with `--carry-on` instead (next section).
 
 A child split across cards (`--devices`) continues the same way: its
 checkpoint is the whole child, restored before the slabs are cut.
@@ -888,6 +981,61 @@ one every `restart_interval_s` of its configuration (inherited from the
 parent by `--point`), and a child stopped before its first one is run
 again from its start.
 
+### Continuing or lengthening a following child
+
+A following child (`--follow`) is a chain of segments, one for each
+`--follow-every`. A chain that was stopped goes on after its last finished
+segment, into the same folder: repeat the command that started it and add
+`--carry-on`. To lengthen a chain, finished or stopped, give a larger
+`--hours` as well:
+
+```bash
+gpuwm downscale PARENT_RUN --parent-domain 1 --parent-restart latest --follow storm --follow-every 600 --ratio 3 --child-size 90,90 --hours 2 --physics-profile parent --render-products none --out CHILD --carry-on
+```
+
+Finished segments are kept as they are. The segment that was cut short is
+run again from its start. A last segment that is shorter than
+`--follow-every`, because the chain ended inside it, is run again whole when
+the new end lies later. The frames are the frames of the chain that ran
+through, bit for bit. On a chain that is whole already, no segment is run.
+In a new `--out` the switch changes nothing, so the same command serves for
+the first start and for every later one.
+
+A chain started by 3.1.3 or older goes on as well, with the settings it began
+with and by the moves it had: each segment starts again from the parent and
+takes over what the two places share. Such a chain did not note its options, so
+the child in its folder (`child.toml`) is held against the one your options
+give: repeat the command that started it, and an option that asks for another
+child is refused by name.
+
+What is taken away: the folders of the segments that are run again
+(`segments/sNN`, `sNN-parent`, `sNN-window-starts`), and the frames, maps
+and checkpoint link they put into `--out`. A later frame of the child
+that no segment there wrote is refused by name and nothing is removed.
+
+What is refused, before anything in the folder changes:
+
+* a folder without a finished segment, or one that is not a following
+  child's;
+* a chain whose moves are of the other kind: started before a move carried
+  the whole child, or with `GPUWM_CHILD_STRIPS` set in only one of the calls;
+* a longer end for a chain with a `--child-config`: the file says how long the
+  run is, and a changed file is another child;
+* another setting than the chain was started with, or another track up to
+  the last finished segment: the first one that differs is named. The
+  settings of the card may change, except `--tiles`;
+* an end before the last finished segment;
+* a parent that was run again since;
+* a chain with none of its checkpoints left. If only the newest is missing,
+  the chain goes on from the newest there is;
+* a folder another process is working in;
+* `--dry-run`.
+
+What only the start of a segment can find out, such as geography that cannot be
+built or too little main memory, is refused after the unfinished segment was
+taken away. The finished segments stay, and the same command goes on from
+them.
+
 ### The disk a child needs
 
 The plan's `disk` block is what the child will write, priced on its own
@@ -896,7 +1044,9 @@ held at once, one more than it keeps while a new set is written),
 `picture_bytes` and `total_bytes`, beside `free_bytes` on the disk that
 holds `--out`. A child and a forecast share one price per product from
 `gpuwm/data/picture-bytes.v1.json`, interpolated between its two
-horizontal-grid brackets and held outside them. A windowed product is
+horizontal-grid brackets and held outside them. The whole sets `standard`
+and `all` cost their own measured frame, which is less than the sum of
+their maps at their largest. A windowed product is
 charged only on the whole-hour frames that close its window.
 `pictures_per_frame` is still the count per frame: it
 is one for each product `--render-products` names, the maps of the standard
@@ -916,13 +1066,35 @@ warning.
 ## The contract, in order
 
 1. **Prove the parent.** Complete frame inventory, frozen geometry,
-   regular cadence, one producer -- checked before anything runs.
+   frames in order of time, one producer -- checked before anything runs.
+   Frames need not come at one interval: the child's edge runs from each
+   frame to the next at its own time, and what depends on the interval (the
+   width of the condensate envelope, the largest step) takes the longest. A parent
+   that ran with `feedback = 1` is read like any other, and one line says
+   so: where its own nests lay, its frames hold their means. The child gives
+   nothing back. Such a parent has its nest's terrain, so its ground changes
+   where a nest moved, was born or ended, and once after the start where a nest
+   has a nest of its own. The child stands on the ground of its first parent
+   frame, and later frames are put on that ground where the child reads them:
+   the air keeps its height, and the mass between the two grounds is added or
+   taken off at the foot of the column. A child that follows (`--follow`) does
+   so for each segment whose ground changes by more than 25 m. Up to 25 m the
+   segment runs as it always did: it has the height of its first parent frame
+   and takes the air of the later frames as it is. One line per segment says
+   which of the two it does. Ground that differs where
+   no nest of the parent stood means frames of two runs, and is refused.
 2. **Prove the physics.** The parent's microphysics identity must come
    from companion evidence -- a gpuwm restart file or the WRF
    `namelist.input` -- never inferred from the variable inventory.
    Cross-scheme conversion is explicit and fail-closed (active condensate
    is never paired with a fabricated zero number moment; NSSL targets
-   require the official `calcnfromq` diagnosis).
+   require the official `calcnfromq` diagnosis). A parent of any scheme
+   `gpuwm run` offers can have a child of the same scheme. The child reads
+   the masses, numbers and volumes the history holds; the Ferrier schemes
+   (`mp_physics` 5 and 95) also the rime factor `F_RIMEF_PHY`. The size bins
+   of FAST_SBM (`mp_physics = 30`) are in no history file, WRF's or this
+   engine's: the child makes its 142 bins from the parent's masses and
+   numbers, at the start and at the edge, and says so in one line.
 3. **The boundary cadence defaults to the archive's own.** With no cadence
    flag the tool uses the parent history cadence and says so in one
    warning line:
@@ -955,6 +1127,43 @@ warning.
    identity, and the outputs. A failed run writes `failure-capsule.json`
    carrying the config path and its sha256, every input hash, the GPU uuid
    and driver, the git commit, and `last_phase`.
+
+## A child that follows
+
+`--follow` runs a moving child as a chain of still ones, placed anew every `--follow-every` seconds. A move carries
+everything the child holds onto the ground both places share, and its clocks go on: subgrid energy, land and soil,
+accumulated rain, running maxima, held tendencies. Newly covered ground starts from the parent, as a first start does.
+
+`--dry-run`
+reviews the whole chain and starts nothing: no card, no download and no `--out` folder. It cuts the parent's frames
+for the longest segment into a temporary folder, reviews that one as any other child, and writes
+`<out>.downscale-plan.json` and `<out>.child.toml` beside `--out`. The plan holds:
+
+* `moving_child.segments`: start and end, the child's centre and the cells it moved, for every segment;
+* `child_grid`, `child_settings` and `memory`: the grid, the settings in force and the price of the longest segment,
+  which the others share;
+* `disk`: history, checkpoints, pictures and the cuts of the parent's frames (`preparation_bytes`) for all segments
+  together. A run asks for the same before its first segment, with `--carry-on` for the segments still to run, and
+  is refused in the same words when the disk is too small;
+* `output_fields`: every field of a history file.
+
+A child the card cannot take is refused with exit code 2 after its plan is written.
+
+Every option of `gpuwm downscale` is used by a chain or refused by name before anything is read:
+
+| Option | With `--follow` |
+|---|---|
+| `--point` | where the child starts; `--follow-target path` says that it does not use it |
+| `--hours`, `--out`, `--carry-on`, `--dry-run`, `--parent-domain`, `--parent-restart` | for the whole chain |
+| `--follow-path`, `--follow-segment`, `--follow-boundary-field`, `--follow-field`, `--follow-threshold` | with `--follow target` and a target that reads them, else refused |
+| `--output-format icechunk`, `--icechunk-store` | one store for each segment |
+| `--child-config`, `--child-config-sha256` | the child's own grid, levels, physics and run settings; its place comes from the path |
+| `--i-parent-start`, `--j-parent-start`, `--parent-namelist` | refused: the path places the child, and the parent's checkpoint binds its physics |
+| `--child-surface-from` | with `--follow fixed`, else refused: the file holds one place |
+| `--parent-strip FILE`, `--until-strip-end` | refused: a strip holds the edges of one still box |
+| `--child-strip`, `--strip-point` and the other `--strip-` options | refused: a moving parent writes no still strip |
+| `--warm-from`, `--warm-shift`, `--warm-strip`, `--restart` | refused: the chain joins its own segments, and `--carry-on` goes on after a stop |
+| all others | for every segment, as for a still child |
 
 ## Experimental storm motion between parent frames
 
@@ -1261,10 +1470,26 @@ readable in the config. The initial state and the whole lateral boundary table
 set are remapped once, at preparation, on the host; the integration loop is
 unchanged.
 
+A stretched ladder thins out toward the model top: the larger `STRETCH`, the
+closer the first levels sit to the ground and the thicker the top layers get.
+`--child-eta-levels` takes the ladder itself, so both ends can be fine at once:
+
+```bash
+gpuwm downscale parent/ --parent-restart latest --point 39.5,-84.0 --ratio 5 \
+  --child-eta-levels 1,0.9979,0.9958,...,0.0078,0 --out out/child
+```
+
+The list holds the eta values of the layer interfaces, from 1 at the ground to 0
+at the model top, one more than the child has levels. It is the list a
+`--child-config` TOML holds as `eta_levels`. A list that does not fall strictly
+from 1 to 0 is refused. The fast parts of a fine nest hold up to 320 levels: a nest
+with more runs without them, and a line at the start says so. A following child keeps its ladder over every move,
+and a child of this child starts with it.
+
 The remap conserves what it moves. Because every admissible ladder makes the
 reference dry pressure run from `p_s` at the surface to `p_top` at the model top
-identically, two ladders sharing `p_top`/`hybrid_opt`/`etac` partition the same
-column with coincident endpoints, and moving a field between them is exact
+identically, two ladders sharing `p_top`, with the same or another
+`hybrid_opt` and `etac`, partition the same column with coincident endpoints, and moving a field between them is exact
 rebinning rather than interpolation. Measured on a prepared child: water
 substance drifts 1.2e-16 relative, potential temperature 0.0, the column's dry
 mass closes to 0.0 Pa, and the child's model top lands on the parent's exactly.
@@ -1321,8 +1546,7 @@ It refuses a bare level count with no stretch, by name: a uniform ladder under a
 stretched parent is a different atmosphere, not a finer sampling of one. Depth
 is not limited by the radiation: legacy RRTMG and RRTMGP both compile to the
 run's own level count, `nz = 120` at `p_top = 5000 Pa` included. Only
-`GPUWM_WRF_EXACT=1` with RRTMGP, and the GSFC shortwave (`ra_sw_physics = 2`),
-stop at 128 layers.
+`GPUWM_WRF_EXACT=1` with RRTMGP stops at 128 layers.
 
 Those three coordinate parameters stay shared with the parent deliberately: they
 are what make the endpoints coincide, and a per-domain `p_top` would leave the
@@ -1368,20 +1592,26 @@ atmosphere, so the parent's history is not read for ozone and needs no
 - **The child's eta ladder is its own only if you ask for one.** Without
   `--child-levels` the child keeps the parent's levels, exactly as before.
   With it the child is built on its own ladder through a conservative
-  vertical remap; `p_top`, `hybrid_opt` and `etac` stay shared with the
-  parent, and a level count given without a stretch is refused rather than
-  filled in with a uniform ladder.
+  vertical remap; `p_top` stays shared with the parent, and a level count
+  given without a stretch is refused rather than filled in with a uniform
+  ladder. A child file with another `hybrid_opt` or `etac` than the parent's
+  is built through the same remap, on its own levels or on the parent's.
 - **A parent needs a checkpoint from the history domain you downscale.**
   Configurations from `gpuwm domain` checkpoint hourly; one written by
   hand with `restart_interval_s = 0.0` writes none, so set a positive
   interval before running a parent from it.
-- One fixed child per invocation; a downscaled run is itself a parent
+- One child per invocation, on a fixed place or moving with
+  [`--follow`](#a-child-that-follows-a-storm). A downscaled run is itself a parent
   (its `restart_interval_s` checkpoints are discoverable), so repeat the
   command on the child's run directory with `--parent-domain 2` for the
-  next level. A parent series whose geometry changes as
-  a nest moves is refused, and the standalone child config does not accept
+  next level. A parent series whose geometry changes as a nest moves
+  needs `--follow` too, and the standalone child config does not accept
   a relocation block. Live moving nests use the prepared-corridor route in
   [TUI task modes](TUI-TASK-MODES.md#follow-weather-without-changing-what-the-tracker-means).
+- A child with `use_theta_m = 1` reads the parent's `THM`. Where the files
+  or the perimeter strip hold none, or the parent ran with `use_theta_m = 0`,
+  it forms it from `T` and `QVAPOR` as WRF does at a start, and says so in one
+  line.
 - Stock-WRF parents work (history plus `namelist.input` as physics
   evidence) with the same explicit-cadence contract; a point-mode child of
   a WRF parent needs `--child-config`, because a WRF namelist carries no

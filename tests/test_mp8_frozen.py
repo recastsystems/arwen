@@ -926,8 +926,11 @@ FROZEN_MODULE_DIGESTS = {
         # 4febd041f supplies resolved WDM6/NSSL inflow concentrations.
         # docs/dev/qnn-specified-inflow.md records 4 CPU + 10 GPU
         # edge/corner, velocity and scalar transport controls.
-        '68a743950e30e308676fada38f96ea3139d283447028edfeb85d2d64c36441fa',
-        '233391c535605271d70b32dc5ce85321cb0ed633340dae3fe2cd3ebcf08ab6ba'),
+        # Added: flow_dependent_list, the flow rule for all scalars in one launch, one thread a field and point; the older kernels'
+        # text did not move. Reading: storm day 31 March 2023 at 3 km, 10 steps, every array of the state the same words with mp 8
+        # (84 arrays) and mp 18 (100), 12 steps with mp 30 (379).
+        'dd9e5d654320cdee0b35eeb3bd68aabc357b09a098fd88e10eb80c56ba9df60c',
+        '54734e53ac763bcb9e8ada48d9276e0ab469667df3558b59cdf9ae15cbdcd6ed'),
     # CONUS strict MF_VX_INV repair: imported inverse replaces a rebuilt reciprocal.
     # Full native history at steps1/2/3: 0/265734210 words each, no missing rows;
     # receipts conus-suite-exact/mp-rad-lsm/receipts/sol-continuation.
@@ -1273,8 +1276,13 @@ FROZEN_MODULE_DIGESTS = {
         # ties) so a moving nest's relocation carry stays on CUDA; its
         # reference is the NumPy argmin it replaced and no existing
         # kernel line moved.  Previously de9a5a8f/06055661.
-        'ab7a385526d56b306baff26ea86d8a3819f7207b01de0acd70851f337811b784',
-        '0c9fe33b15f99a530a1b1c87efaa3ee831e726b2ec1c519a05e05ef19ed4b897'),
+        # Re-pinned for 3.1.4: relocation_nearest_donor is gone again. The
+        # move's donor search runs in the preparation library
+        # (gpuwm_carry_donors) and nothing launched the kernel any more.
+        # Reading: only its own lines left the file. Previously
+        # ab7a3855/0c9fe33b.
+        '13b9667ef0b451ea9116d71d22dd8bfaae97be2937d08fb553029ab302a8009f',
+        '937d49e91ef384872f54903d453b20a17025b2adea6ede5517f88978581748d7'),
     'nest_microphysics': (
         # Re-pinned for the mp=9 (Milbrandt-Yau) mixed-edge ratification
         # (audit R-003): the generic microphysics_edge_field kernel gained
@@ -1323,8 +1331,19 @@ FROZEN_MODULE_DIGESTS = {
         # tests/test_microphysics_transition.py and
         # tests/test_wsm5_wsm6r_nest_edges.py, the bitwise ones included.
         # Previously 784e7c0e/fa42d757.
-        'd9ec55d40730f5838d76ba3bbb9bc4565fe501d7359077ce75da14ef5e5a5ad7',
-        '1c672a1ec8b6b69a59e05d7c5ed08b2a295dbffa1d20c34102155c3684a4a7b8'),
+        # Re-pinned for the nest edges of WSM3, WDM5, WDM7 and UDM (3.1.4):
+        # an ice class that stands in cloud water or rain (WSM3) is read
+        # through the sign of T - 273.15 K, and the CCN number of the WDM
+        # schemes is carried or seeded. Both under defines of their own.
+        # Reading: all fields of the 240 pairs there were before, base
+        # against new on an RTX 5080 (10,740 fields), no word differs.
+        # Previously d9ec55d4/1c672a1e.
+        # Re-pinned for the nest edges of Ferrier-Aligo (mp=5, 15) and Eta
+        # Ferrier (95) (3.1.4): the one ice mass of these schemes is divided
+        # and joined by its rime factor, under defines of their own.
+        # Previously 472f6d89/60fec9f2.
+        '813df2900ff051369c68aba520b26b56743186d1a0f32d58ac452cf942b41c16',
+        '238586651716572d1cd908bf1f1a1d456c5056326e70cde14ae5834480d82294'),
     'noah': (
         # Re-pinned by the cat6 fix, 2026-11-02: 51bb93111ee (export hygiene)
         # rewrote comments only in glibc_flt32.cuh, flt32_expf_fma.cuh, kf.cu,
@@ -2040,7 +2059,15 @@ FROZEN_MODULE_DIGESTS = {
         # (tests/test_ruc_ground_vapour_and_heat.py).  File digest previously d2577208.
         # Again: GPUWM_RUC_SNOW_CLOSURE, an option, reads the ground's vapour as GPUWM_RUC_GROUND_VAPOUR does
         # (tests/test_ruc_ground_vapour_and_heat.py).  File digest previously 9d63e47b.
-        'a3656b0d879a6740ce08d496c42e97d753a3de1c534cfaf319e5d133bd164fca',
+        # GPUWM_RUC_HAIL_MELT, gated dense-ice balance and step-independent snow limit.
+        # Original file a3656b0d. The disabled translation unit is unchanged.
+        # The hail melt divides correctly rounded (__fdiv_rn), so that both numerics forms give WRF's word there.
+        # Inside the same arm.  File digest previously 28f0512f.
+        # Again, inside the same arm: a trace of dense ice leaves the exposed ground its own moisture (tests/test_ruc_hail_melt.py).
+        # File digest previously 763de9ac.
+        # Again, inside the same arm: only a column with separately reported hail takes these steps (tests/test_ruc_hail_melt.py).
+        # File digest previously 044a103e.
+        'cc37f8f52c5cb6a0bc6fa7b4bba433a9d6c92c93455f8c5fb785c515bfd1c395',
         '9318bf85bc57a5c2c5cf324b5bd7cc8b5b0520951f3585eb4853b4e213781690'),
     'saxpy': (
         # 2.8.2: four values per thread with aligned vector loads/stores.
@@ -2129,8 +2156,18 @@ FROZEN_MODULE_DIGESTS = {
         # 267,960 words under strict numerics.  Previously 2110f93e/1cbeb1fe.
         # 3.0.0 export hygiene: a comment-only rewrite (the lane report path in
         # the dx_factor note became the lane name); previously f6932fd1.
-        '408e9e6e19329bd2b4d4ca39e0411ff6fefed9e5cd39dfc7eef6a3ca0c9206d4',
-        '4e2efb07c6703d37bc4af43ee803547bed391f54c31931e037a2c6fcc202f365'),
+        # Re-pinned for the build time: the four table readers of the revised
+        # scheme are real calls, 3 to 6 s in NVRTC for 37 to 57 s.  Reading:
+        # 1,048,576 made-up columns under twelve settings and five launches of a
+        # forecast keep every word, fast and strict, under NVRTC 12.9.86 and
+        # 13.4.92.  sfclay is not an mp=8 translation unit.  Previously
+        # 408e9e6e/4e2efb07.
+        # Re-pinned: those calls on sm_120 alone.  An RTX 4090 (sm_89) gave other
+        # last digits, so every other chip compiles the text before the change;
+        # the PTX is byte for byte that text's on sm_75 to sm_100 and sm_121 and
+        # the calls' on sm_120.  Previously bb07f28a/e6cce1a2.
+        'b9cc64e87d2f7df27e6dae3834bfca846d0f848aeee0dafa2c0cbf9e63ffc860',
+        '8c5c34e3f63ddd6146c96f5eb28285216e6be8a522880f00f09e23946a48a25b'),
     'smag2d': (
         # Re-pinned by the cat6 fix, 2026-11-02: 51bb93111ee (export hygiene)
         # rewrote comments only in glibc_flt32.cuh, flt32_expf_fma.cuh, kf.cu,

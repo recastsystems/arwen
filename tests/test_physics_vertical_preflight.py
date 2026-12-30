@@ -39,33 +39,40 @@ def _selection(nz: int, **overrides):
         # a minimum number of interior rows.  Both ends are first-call
         # rejections inside the launcher, so both belong in the preflight.
         ("YSU PBL", {"bl_pbl_physics": 1}, 4, 3),
-        ("MYJ PBL", {"bl_pbl_physics": 2}, 128, 129),
         ("MYJ PBL", {"bl_pbl_physics": 2}, 4, 3),
-        ("Shin-Hong PBL", {"bl_pbl_physics": 11}, 128, 129),
         ("Shin-Hong PBL", {"bl_pbl_physics": 11}, 4, 3),
-        ("SASE PBL", {"bl_pbl_physics": 900}, 128, 129),
         ("SASE PBL", {"bl_pbl_physics": 900}, 2, 1),
+        ("QNSE PBL", {"bl_pbl_physics": 4}, 4, 3),
+        ("BouLac PBL", {"bl_pbl_physics": 8}, 3, 2),
+        # The drag kernels hold the column at TD_KMAX: 128, and 256, 512 or 1024 for a deeper one.
+        ("gwd_opt = 1 orographic drag", {"gwd_opt": 1}, 1024, 1025),
+        ("gwd_opt = 3 orographic drag", {"gwd_opt": 3}, 1024, 1025),
         ("Kain-Fritsch cumulus", {"cu_physics": 1}, 8, 7),
+        ("KF-CuP cumulus", {"cu_physics": 10}, 8, 7),
         # GF's floor is the inversion-layer search window (kend clamps to
         # ktf-8, the stencil then reaches ktf-1); no upper bound -- the
         # kernel recompiles its level bound through the int-define tier.
         ("Grell-Freitas cumulus", {"cu_physics": 3}, 12, 11),
-        ("Kessler microphysics", {"mp_physics": 1}, 256, 257),
+        ("Kessler microphysics", {"mp_physics": 1}, 1024, 1025),
         ("WSM6 microphysics", {"mp_physics": 6}, 2, 1),
         ("Thompson microphysics", {"mp_physics": 8}, 2, 1),
         # 1024 since 3.0.18: the fallout compiles deeper capacities
         # (gpuwm.core.thompson_deep, refusal audit row 26).
         ("Thompson microphysics", {"mp_physics": 8}, 1024, 1025),
         ("Morrison microphysics", {"mp_physics": 10}, 2, 1),
-        ("Morrison microphysics", {"mp_physics": 10}, 256, 257),
+        ("Morrison microphysics", {"mp_physics": 10}, 1024, 1025),
         ("NSSL-2 microphysics", {"mp_physics": 18}, 3, 2),
-        ("NSSL-2 microphysics", {"mp_physics": 18}, 256, 257),
+        ("NSSL-2 microphysics", {"mp_physics": 18}, 1024, 1025),
         # The four rows the if/elif dispatch never had (audit R-020): each
         # scheme enforced its bound at the first call and nowhere earlier.
         ("Milbrandt-Yau microphysics", {"mp_physics": 9}, 3, 2),
-        ("Milbrandt-Yau microphysics", {"mp_physics": 9}, 256, 257),
+        ("Milbrandt-Yau microphysics", {"mp_physics": 9}, 1024, 1025),
         ("WDM6 microphysics", {"mp_physics": 16}, 2, 1),
-        ("WDM6 microphysics", {"mp_physics": 16}, 80, 81),
+        ("WDM5 microphysics", {"mp_physics": 14}, 2, 1),
+        ("WSM3 microphysics", {"mp_physics": 3}, 2, 1),
+        ("WSM5 microphysics", {"mp_physics": 4}, 2, 1),
+        ("WSM7 microphysics", {"mp_physics": 24}, 2, 1),
+        ("WDM7 microphysics", {"mp_physics": 26}, 2, 1),
         ("P3 microphysics", {"mp_physics": 50}, 1, 0),
         ("New Tiedtke cumulus", {"cu_physics": 16}, 4, 3),
     ),
@@ -179,8 +186,11 @@ def test_legacy_rrtmg_engine_bounds_inside_and_outside():
 
 
 @pytest.mark.parametrize("selector", (
-    {"bl_pbl_physics": 1}, {"cu_physics": 1}, {"mp_physics": 6}))
-def test_deep_columns_start_for_ysu_kf_and_wsm6(selector):
+    {"bl_pbl_physics": 1}, {"cu_physics": 1}, {"mp_physics": 6},
+    {"bl_pbl_physics": 11}, {"bl_pbl_physics": 2}, {"bl_pbl_physics": 4}, {"bl_pbl_physics": 8},
+    {"bl_pbl_physics": 900}, {"cu_physics": 10},
+    *({"mp_physics": mp} for mp in (3, 4, 14, 16, 24, 26))))
+def test_deep_columns_start_for_schemes_without_a_ceiling(selector):
     """Refusal audit, 3 Dec 2026: the 128/128/80 ceilings named no breakage."""
     receipt = validate_resolved_physics_vertical_levels(_selection(200, **selector))
     assert receipt["checks"]

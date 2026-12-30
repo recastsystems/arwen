@@ -60,7 +60,7 @@ def _cuda_module():
     anomalies disappear and differs from the native CPU operation.
     """
     import cupy as cp
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.kernel_compile_notice import observe_module_compile
     with observe_module_compile("gpuwm.ensemble.recentered"):
         binary, _ = compiler.compile_using_nvrtc(

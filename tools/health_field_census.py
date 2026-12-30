@@ -697,11 +697,12 @@ def selection_from_key(key: str) -> "Selection":
 #: is the run's own refusal of a scheme whose pinned tables this install does
 #: not hold (RCON's initialized table stream is not shipped since 3.0.2 made
 #: it a selectable option); the run stops on it before any step, so it is a
-#: refusal here too, not a census failure.
-from gpuwm.table_assets import MissingTableAssets  # noqa: E402
+#: refusal here too, not a census failure.  ``TableAssetError`` is the same
+#: refusal from the door that would have fetched them.
+from gpuwm.table_assets import MissingTableAssets, TableAssetError  # noqa: E402
 
 _REFUSAL_TYPES = (ValueError, NotImplementedError, KeyError, TypeError,
-                  MissingTableAssets)
+                  MissingTableAssets, TableAssetError)
 
 
 def _is_ceiling_breach(exc: BaseException) -> bool:
@@ -806,6 +807,7 @@ def experiment_census(path: Path, selections=None, *, workers=1,
 
     if workers > 1:
         from concurrent.futures import ProcessPoolExecutor
+        from multiprocessing import get_context
         selections = list(selections)
         # The admitted matrix now has over 100,000 points. Re-loading the
         # experiment and probing all scalar axes for EACH point repeated
@@ -814,7 +816,8 @@ def experiment_census(path: Path, selections=None, *, workers=1,
         # still runs its own unchanged constructors and health walk.
         batches = [selections[start:start + 64]
                    for start in range(0, len(selections), 64)]
-        with ProcessPoolExecutor(max_workers=workers) as pool:
+        # A forked worker has none of the Rust library's threads and waits for them for ever.
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
             parts = []
             completed = 0
             for batch, part in zip(batches, pool.map(
@@ -967,17 +970,23 @@ def main(argv=None) -> int:
              "neighbourhood_sample_matrix for what that does and does not "
              "cover.")
     args = parser.parse_args(argv)
-    # The ban covers this run and only this run: a caller's environment is
-    # left exactly as it was found.
-    previous = os.environ.get("GPUWM_NO_LOCAL_GPU")
-    os.environ.setdefault("GPUWM_NO_LOCAL_GPU", "1")
+    # The bans cover this run and only this run: a caller's environment is
+    # left exactly as it was found.  Offline, a scheme whose tables do not lie
+    # on this machine is refused by name.  THE BREAKAGE THIS PREVENTS: with
+    # gfortran there, the first RCON row fetched WRF's source and built 381 MB
+    # of tables, and without a connection the whole census failed.
+    bans = {"GPUWM_NO_LOCAL_GPU": "1", "GPUWM_OFFLINE": "1"}
+    previous = {name: os.environ.get(name) for name in bans}
+    for name, value in bans.items():
+        os.environ.setdefault(name, value)
     try:
         return _measure(args)
     finally:
-        if previous is None:
-            os.environ.pop("GPUWM_NO_LOCAL_GPU", None)
-        else:
-            os.environ["GPUWM_NO_LOCAL_GPU"] = previous
+        for name, value in previous.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _measure(args) -> int:

@@ -35,6 +35,7 @@ from pathlib import Path
 import subprocess
 from dataclasses import dataclass
 
+from gpuwm import offline
 from gpuwm.bridges import (RUSTWX_CRATE_RELATIVE, artifact_remedy,
                            default_bridge_dir,
                            legacy_bridge_candidates, lazy_build_hints,
@@ -142,7 +143,7 @@ class FrontDoor:
 
         try:
             version = subprocess.run(
-                [str(path), "--version"], capture_output=True, text=True,
+                [str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError) as error:
             return False, f"{path} did not run: {error}"
@@ -151,7 +152,7 @@ class FrontDoor:
         transcript = (version.stdout or "").strip()
         try:
             abi = subprocess.run(
-                [str(path), "--abi"], capture_output=True, text=True,
+                [str(path), "--abi"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
         except (OSError, subprocess.SubprocessError) as error:
             return False, f"{path} --abi did not run: {error}"
@@ -189,8 +190,9 @@ class FrontDoor:
         binary = self.require() if binary is None else Path(binary)
         command = [str(binary), subcommand, *arguments]
         try:
-            result = subprocess.run(
-                command, capture_output=True, text=True, errors="replace")
+            result = offline.run(
+                command, program=self.name, error=RuntimeError,
+                capture_output=True, text=True, encoding="utf-8", errors="replace")
         except OSError as error:
             raise RuntimeError(
                 f"{self.name} failed to launch: {error}") from error

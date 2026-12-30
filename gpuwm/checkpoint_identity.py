@@ -80,6 +80,8 @@ CAMPAIGN_IMPLICIT_RUN_KEYS = {
     "lbc_hydrometeor_envelope_km": 25.0,
     # The RUC snow energy closure (experimental): off in every earlier run.
     "ruc_snow_closure": False,
+    # Absent in earlier RUC headers, even if the default changes later.
+    "ruc_hail_melt": False,
     "qv_relaxation_mass": "standard",
     "cu_rad_feedback": False,
     "rrtmg_aer3_source": "operational_fork",
@@ -133,6 +135,8 @@ def drop_unread_mp_switches(values: dict) -> None:
         for name in row.switches:
             if name not in owned:
                 values.pop(name, None)
+    if int(values.get("mp_physics", 0) or 0) != 18:
+        values.pop("nssl_snow_number", None)        # its default moved; a run without NSSL reads neither value
 
 
 def drop_capability_campaign_keys(values: dict) -> None:
@@ -204,6 +208,8 @@ def drop_capability_campaign_keys(values: dict) -> None:
     # at wrf_471, which every earlier header ran (gpuwm.mp_generations).
     from gpuwm.mp_generations import drop_inactive as _drop_mp_generations
     _drop_mp_generations(values)
+    from gpuwm.core.wrf_later import drop_unread as _drop_later_wrf
+    _drop_later_wrf(values)
     if int(values.get("mp_physics", 0) or 0) != 40 and values.get("aercu_opt", 0) == 0:
         values.pop("aercu_opt", None)
     # The QNSE-only switch did not exist in earlier configurations.
@@ -254,6 +260,8 @@ def drop_capability_campaign_keys(values: dict) -> None:
     if (int(values.get("sf_surface_physics", 0) or 0) != 4
             or int(values.get("noahmp_snow_tinit", 1) or 1) == 1):
         values.pop("noahmp_snow_tinit", None)
+    if values.get("sf_surface_physics") != 3:
+        values.pop("ruc_hail_melt", None)
     for name, default in CAMPAIGN_IMPLICIT_RUN_KEYS.items():
         if values.get(name, default) == default:
             values.pop(name, None)
@@ -302,8 +310,9 @@ def drop_default_output_controls(values: dict) -> None:
         for key, default in (("diag_int", 15), ("wind_int", 5)):
             if values.get(key, default) == default:
                 values.pop(key, None)
-    if int(values.get("uh_layers", 0) or 0) == 0:
-        values.pop("uh_layers", None)
+    for key in ("uh_layers", "sbm_diagnostics"):
+        if int(values.get(key, 0) or 0) == 0:
+            values.pop(key, None)
     # Old headers have no flag. Preserve their exact spelling while off.
     # True is the checkpoint's guarantee that the full severe family exists.
     if not values.get("enable_severe_diagnostics", False):
@@ -404,6 +413,12 @@ def drop_default_spp_selectors(values: dict) -> None:
 #:   albedo, emissivity and GSW arrays to history and leaves the
 #:   configuration digest unchanged (tests/test_urban_history_energy.py).
 #:
+#: * ``nest_accumulation_archive`` -- which rain totals a nest starts new
+#:   ground with; no prognostic word reads them (tests/
+#:   test_nest_new_ground_rain.py).  A resumed nest keeps the rule its
+#:   checkpoint was written under
+#:   (:func:`gpuwm.io.restart_continuation.keep_settings`).
+#:
 #: A newly switched-on diagnostic that a positive PBL cadence carries
 #: between steps restores as zeros, its cold value, and is refilled by
 #: the next due step.  The physics selectors beside them
@@ -415,12 +430,16 @@ CONFIG_DIAGNOSTIC_FIELDS = frozenset(
      # The 0-1/0-2/0-3 km updraft-helicity maxima (gpuwm/core/uh_layers.py):
      # output only, they change no prognostic word.
      "uh_layers",
+     # The radar rows of Fast SBM (gpuwm/core/fast_sbm_radar.py): worked out from the bins for a frame, never read back.
+     "sbm_diagnostics",
      # Carry the planes only on an on-to-on resume. Turning them on
      # starts a fresh diagnostic window and leaves the trajectory intact.
      "enable_severe_diagnostics", "severe_diagnostics_start_minutes",
      # Correct mode WB1 (gpuwm/correct_mode.py OUTPUT_ONLY_KEYS): books the
      # settled-cloud total CLOUDNC and changes no prognostic word.
-     "thompson_cloud_surface_booking"})
+     "thompson_cloud_surface_booking",
+     # The parent's rain totals or nest-only ones on new ground: totals only.
+     "nest_accumulation_archive"})
 
 #: Versioned semantic identities.  These are deliberately explicit instead
 #: of inferred from scheme numbers: a trajectory-changing implementation or

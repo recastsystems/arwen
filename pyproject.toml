@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gpuwm"
-version = "3.1.2"
+version = "3.1.4"
 description = "Native WRF preprocessing and GPU-native limited-area weather modeling"
 readme = "README.md"
 # The SPDX expression (PEP 639), not `{ file = "LICENSE" }`: the file
@@ -151,13 +151,13 @@ requires-python = ">=3.11"
 dependencies = ["numpy>=2.0", "matplotlib>=3.8",
                 "jsonschema>=4.0", "threadpoolctl>=3.1",
                 "scipy>=1.11", "pyshp>=2.3", "cdsapi>=0.7.7", "psutil>=5.9",
-                "gpuwm-data==3.0.19", "gpuwm-kernels==3.1.2", "gpuwm-kernels-startup==3.1.2",
+                "gpuwm-data==3.0.19", "gpuwm-kernels==3.1.4", "gpuwm-kernels-startup==3.1.4",
                 # The prebuilt native programs, one wheel for each platform and
                 # one without programs for every other system, so this line needs
                 # no environment marker: with one, pip on a system the marker
                 # names and no wheel fits (musl, an old glibc) installs the last
                 # release that did not ask, in silence.
-                "gpuwm-native==3.1.2"]
+                "gpuwm-native==3.1.4"]
 keywords = ["WRF", "WPS", "GRIB", "NetCDF", "weather", "CUDA"]
 # No `License ::` classifier: PEP 639 deprecates them outright and
 # setuptools >=77 refuses to combine one with the SPDX expression above.
@@ -283,7 +283,7 @@ weathernext2-cu12 = ["gpuwm[torch-cu12]", "transformers>=5.26"]
 # the diagnostic surface.  The same window is written once in
 # gpuwm/science_core.py and enforced at runtime from there, alongside
 # SCIENCE_CORE_CERTIFIED -- the release 2.5.0's suites actually run on
-# (0.2.39, installed from the index as a plain wheel).
+# (0.2.52, installed from the index as a plain wheel).
 # This extra is ONLY that window now.  pyshp moved into the runtime
 # dependencies above: see the note there for why the shapefile reader had
 # no business riding along with a science core the default render engine
@@ -317,7 +317,8 @@ weathernext2-cu12 = ["gpuwm[torch-cu12]", "transformers>=5.26"]
 # The RUNTIME floor stays at 0.2.35 (SCIENCE_CORE_FLOOR): a 0.2.38
 # already installed on a 3.13 box renders every product it ever did, and
 # a refusal that cannot name what it prevents does not get to exist.
-render = ["wrf-rust>=0.2.39,<0.3"]
+# 3.1.4 raises it to 0.2.52, the release its products are drawn with; it has the same wheels.
+render = ["wrf-rust>=0.2.52,<0.3"]
 # The PARITY FALLBACK for the high-resolution warp, and nothing else.
 #
 # What this extra is NOT: the way to get high-resolution terrain.  That
@@ -730,7 +731,7 @@ tools = ["prepare_hrrr_*.sh", "release/*.json", "release/*.py", "release/*.cmd",
 # development record read by people out of a checkout, never by code, and
 # is deliberately not shipped.  tests/test_tiles_distribution.py pins that
 # claim by re-deriving it from the source rather than trusting this comment.
-tilestream = ["output-scaling.json"]
+tilestream = ["output-scaling.json", "step_records/*.json"]
 # The repository configs, recursively and without an enumeration, for the
 # same reason `gpuwm` above is written that way: a per-file list here would
 # drift behind the tree and the first casualty would be whichever config a

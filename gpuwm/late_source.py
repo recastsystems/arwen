@@ -13,6 +13,9 @@ restores the checkpoint and goes on.
 Breakage it closes: the same command started a new run at hour 0, and the
 command the pages named (``--prepared-root PREPARED --restart CHECKPOINT``)
 was refused, because the preparation it named had failed with the source.
+
+A forecast that ``gpuwm go`` stopped itself, because its worker hung, goes on
+the same way (:func:`watchdog_stop`).
 """
 
 from __future__ import annotations
@@ -129,6 +132,42 @@ def late_source_stop(folder) -> dict[str, Any] | None:
                 "model_valid_time")}}
 
 
+#: How ``gpuwm go`` ends a forecast its watchdog stopped (:mod:`gpuwm.forecast_supervisor`).
+WATCHDOG_EXIT = 124
+
+
+def watchdog_stop(folder) -> dict[str, Any] | None:
+    """The forecast ``gpuwm go`` stopped itself in a run folder (it hung, or went back), with the checkpoint it goes on from.
+
+    ``None`` when the run ended any other way or left no whole checkpoint before its end.  A forecast that was
+    continued before is judged by its latest continuation, as in :func:`late_source_stop`.
+    """
+
+    from gpuwm.go_handoff import _checkpoint_folder, _checkpoint_seconds
+    from gpuwm.resume import resolve_resume_checkpoint
+
+    folder = Path(folder)
+    continued = _continued_folders(folder)
+    if continued:
+        return watchdog_stop(continued[-1])
+    ended = None
+    for record in _events(folder):
+        if record.get("event") in ("failed", "completed", "cancelled"):
+            ended = record
+    if ended is None or ended.get("event") != "failed" or ended.get("exit_code") != WATCHDOG_EXIT:
+        return None
+    try:
+        found = _checkpoint_folder(folder)
+        checkpoint = None if found is None else resolve_resume_checkpoint(found[1]).checkpoint
+        elapsed, length = (None, None) if checkpoint is None else _checkpoint_seconds(checkpoint)
+    except (OSError, ValueError):
+        return None
+    if checkpoint is None or (elapsed is not None and length is not None and elapsed >= length):
+        return None
+    return {"folder": folder, "checkpoint": checkpoint.resolve(), "stopped": ended.get("message") or "it hung",
+            "model_elapsed_seconds": elapsed}
+
+
 def free_folder(path: Path) -> Path:
     if not path.exists():
         return path
@@ -213,6 +252,10 @@ class Producer:
 
 
 def say(stop: dict[str, Any]) -> str:
+    if stop.get("stopped"):
+        elapsed = stop.get("model_elapsed_seconds")
+        return (f"gpuwm go stopped the forecast in {stop['folder']} itself ({stop['stopped']})"
+                + (f"; its last checkpoint is at {float(elapsed) / 3600:g} h" if elapsed is not None else ""))
     lead = stop.get("lead")
     lead = f"f{int(lead):03d}" if isinstance(lead, (int, float)) else "a lead"
     elapsed = stop.get("model_elapsed_seconds")
@@ -224,4 +267,4 @@ def say(stop: dict[str, Any]) -> str:
 
 __all__ = ["CONTINUED_PREFIX", "LOG_NAME", "Producer", "WORK_DIRNAME",
            "continued_folder", "free_folder", "late_source_stop",
-           "producer_command", "say", "seal_stopped_prefix"]
+           "producer_command", "say", "seal_stopped_prefix", "watchdog_stop"]

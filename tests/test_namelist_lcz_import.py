@@ -428,9 +428,7 @@ def test_geog_tree_tokens_write_no_block_and_change_nothing(tmp_path, geog):
     assert "[static" not in text
     assert text == reference
     dropped = {d.key: d.reason for d in report.dropped}
-    assert dropped["geog_data_res"] == (
-        "GEOG dataset/resolution selection is static-build configuration, "
-        "not imported")
+    assert "import-namelist --output writes one" in dropped["geog_data_res"]
 
 
 def test_one_token_on_the_nest_scopes_the_block_by_spacing(tmp_path):
@@ -709,7 +707,7 @@ def test_the_root_static_build_carries_the_block(tmp_path, monkeypatch):
 
     built = []
     monkeypatch.setattr(era5_direct, "build_static_for_domain",
-                        lambda grid, catalog, grid_id: built.append(catalog)
+                        lambda grid, catalog, grid_id, **_: built.append(catalog)
                         or {})
     monkeypatch.setattr(era5_direct, "_validated_static",
                         lambda fields, *args, **kwargs: fields)
@@ -767,9 +765,10 @@ def test_the_contract_carries_both_rules():
     assert "use_wudapt_lcz = 1" in num_land_cat["why"]
     geog = sections["geogrid"]["keys"]["geog_data_res"]
     assert geog["values"] is None
-    assert geog["tokens"] == ["30s", "5m", "bnu_soil_30s", "cglc_modis_lcz", "default",
-                              "islscp_soiltemp", "modis_15s", "modis_fpar", "modis_lai",
-                              "soilgrids"]
+    assert geog["tokens"] == ["30s", "5m", "albedo_modis", "bnu_soil_30s", "cglc_modis_lcz",
+                              "default", "gmted2010_30s", "islscp_soiltemp", "lowres",
+                              "maxsnowalb_modis", "modis_15s", "modis_30s_lake", "modis_fpar",
+                              "modis_lai", "soilgrids"]
     assert geog["token_separator"] == "+"
     assert geog["reach"] == "max_dom"
     assert "also replaces terrain and soil" in geog["why"]

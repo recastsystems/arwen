@@ -775,10 +775,40 @@ def _rain_fallout_substeps(args):
     return cp.stack([cp.maximum(steps, 1.0), top.astype(cp.float64)])
 
 
-#: kernels that choose a whole number from the start (a column's substeps): a function of the launch's arguments
-#: giving the numbers per column; a column whose numbers differ between the start and a moved start is left out of
-#: the difference at that size, with every level of it
-KERNEL_SWITCHES = {"thompson_rain_sediment_levels_64_with_presence": _rain_fallout_substeps}
+def _cloud_optics_branches(args):
+    """Which side of its floor each word of ``rrtmgp_cloud_optics`` is on, and which rows of the size tables it reads.
+
+    The kernel divides by ``max(1.1920929e-7, optical depth)`` and by the same floor of the scattering depth, and
+    interpolates between two rows of a table by the particle size.  In a trace of cloud the ratio rises from 0 to its full
+    value within one floor, a slope of 8e6, and a word that crosses it bends the difference: 1 to 3 of 802816 words
+    did, and the check read 0.978, 0.974, 0.971 on an RTX 5090 where the other words give 0.9996, 1.0000 and 1.0019.
+    The numbers are per word (a cell in one band), with the kernel's own formulas, in double."""
+    import cupy as cp
+    ncell, nband, nliq, nice, nrgh = (int(v) for v in args[13:18])
+    floor, optical, scattering, rows = 1.1920928955078125e-7, 0.0, 0.0, []
+    for path, size, extinction, albedo, count, offset, step, stride, first in (
+            (0, 2, 4, 5, nliq, args[18], args[19], 1, 0), (1, 3, 7, 8, nice, args[20], args[21], nrgh, 1)):
+        water = cp.asarray(args[path]).astype(cp.float64).reshape(ncell)
+        place = (cp.asarray(args[size]).astype(cp.float64).reshape(ncell) - float(offset)) / float(step)
+        row = cp.clip(cp.floor(place), 0, count - 2)
+        part = (place - row)[:, None]
+
+        def between(table):
+            table = cp.asarray(table).astype(cp.float64).reshape(-1)
+            low = (row.astype(cp.int64)[:, None] * nband + cp.arange(nband)) * stride + first
+            return table[low] + part * (table[low + nband * stride] - table[low])
+        depth = cp.where(water > 0.0, water, 0.0)[:, None] * between(args[extinction])
+        optical, scattering = optical + depth, scattering + depth * between(args[albedo])
+        rows.append(cp.broadcast_to(cp.where(water > 0.0, row, -1.0)[:, None], (ncell, nband)))
+    return cp.stack([(optical > floor).astype(cp.float64), (scattering > floor).astype(cp.float64),
+                     *rows]).reshape(4, ncell * nband)
+
+
+#: kernels that choose a branch or a whole number from the start (a column's substeps, a table's row): a function of the
+#: launch's arguments giving the numbers per column (per word where the output is not laid out in levels); a column whose
+#: numbers differ between the start and a moved start is left out of the difference at that size, with every level of it
+KERNEL_SWITCHES = {"thompson_rain_sediment_levels_64_with_presence": _rain_fallout_substeps,
+                   "rrtmgp_cloud_optics": _cloud_optics_branches}
 
 
 def _over_words(columns, shape):
@@ -943,8 +973,8 @@ def kernel_difference_tests(captures: dict, jvp_handlers: dict, *, constants=Non
             out[name]["kinks"] = kinks          # output words at a kink, left out
             out[name]["reason"] += f" ({kinks} output words at a kink left out)"
         if at_start is not None:
-            out[name]["switched"] = switched    # columns left out at each size: their substeps changed
-            out[name]["reason"] += (f" (columns whose substeps changed left out: {max(switched)} at most, "
+            out[name]["switched"] = switched    # columns left out at each size: they changed branch
+            out[name]["reason"] += (f" (columns that changed branch left out: {max(switched)} at most, "
                                     f"{switched[-1]} at the smallest size)")
     return out
 

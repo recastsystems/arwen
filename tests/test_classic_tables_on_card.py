@@ -139,7 +139,7 @@ def test_a_card_that_makes_other_bytes_falls_back_to_the_download(fresh_machine,
 
 @pytest.mark.parametrize("version", sorted(thompson_contract.TABLE_SETS_BY_VERSION))
 @pytest.mark.parametrize("marked", [True, False])
-def test_the_upload_expects_the_set_the_folder_holds(tmp_path, monkeypatch, version, marked):
+def test_the_upload_expects_the_set_the_folder_holds(tmp_path, monkeypatch, capsys, version, marked):
     """THE BREAKAGE THIS PREVENTS (3.0.20 before release): the card made its set, the loader took it, and the upload held it to
     WRF's pins: "Thompson table-set asset identity is not canonical" at the first cloud step of every fresh install."""
     import numpy as np
@@ -154,6 +154,10 @@ def test_the_upload_expects_the_set_the_folder_holds(tmp_path, monkeypatch, vers
     names = {asset.filename: asset for asset in thompson_contract.CARD_TABLE_ASSETS}
     expect = tuple(names[a.filename] if marked and a in CLASSIC_TABLE_ASSETS else a for a in pins)
     assert seen["expected_assets"] == expect and (version != "wrf_461" or (expect != pins) == marked)
+    said = capsys.readouterr().err.splitlines()                 # and the log names the set, once
+    thompson_runtime.load_classic_device_tables(tmp_path, backend=np, cache=False, version=version)
+    which = "HRRR" if version == "wrf_39_noaa" else "card" if marked else "WRF's own"
+    assert len(said) == 1 and which in said[0] and str(tmp_path) in said[0] and capsys.readouterr().err == ""
 
 
 @requires_gpu

@@ -1,6 +1,7 @@
 """CPU metadata and orchestration checks; no synthetic forecast evidence."""
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,8 +63,17 @@ def test_production_admission_prices_weighted_replay():
     assert weighted == equal + 512
 
 
-def test_roster_completion_renders_every_grid_tracks_weights_and_retires_raw(tmp_path, monkeypatch):
+@pytest.mark.parametrize("windows", [False, True])
+def test_roster_completion_renders_every_grid_tracks_weights_and_retires_raw(tmp_path, monkeypatch, windows):
     from gpuwm.ensemble.history_ledger import EnsembleHistoryLedger
+    if windows:   # it opens no folder as a file: the members' raw files stopped there with Permission denied (3.1.0)
+        real = os.open
+
+        def refuse(path, *args, **kwargs):
+            if os.path.isdir(path):
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(os, "open", refuse)
     from gpuwm import rustwx, tc_tracks
     ledger = EnsembleHistoryLedger(tmp_path, member_order=(0, 1))
     for member in (0, 1):

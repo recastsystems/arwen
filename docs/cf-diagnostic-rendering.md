@@ -24,7 +24,9 @@ The equivalent native door is `rw_wrfbatch --cf ... --out-dir renders`.
 With no size each panel's canvas is planned from the map it shows, so a wide
 extent fills a wide picture with its colour bar underneath. `--size 1200x900`
 fixes each panel in the Python CLI; the native door accepts `--width` and
-`--height`. `--bounds W,E,S,N` requires ordered longitudes in
+`--height`. `--range`, `--ladder` and `--scale` set the colour bar as they do for
+a forecast's maps (`docs/public/RENDER-OVERLAYS.md`); they name the product or
+the file's own variable. `--bounds W,E,S,N` requires ordered longitudes in
 -180..180. An omitted extent uses the diagnostic grid's extent, including for
 both sides of an observation comparison. Each comparison draws native grids on
 the same map extent and ladder and composes the finished PNGs in Rust. It does

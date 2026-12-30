@@ -78,6 +78,25 @@ def test_the_stored_field_is_the_true_angle_and_geogrids_in_strict(name, mode):
 
 
 @pytest.mark.parametrize("name", GRIDS)
+def test_a_reader_of_a_history_turns_its_winds_by_the_true_angle(name, mode):
+    """THE BREAKAGE THIS PREVENTS: a strict run's 10 m wind, and a stock WRF file's, was scored against stations
+    turned by twice the map angle the wrong way on a southern Lambert or polar grid (gpuwm 3.1.0)."""
+    from types import SimpleNamespace
+
+    grid = _grid(name)
+    lat, lon = grid.latlon_mass()
+    want = _north_on_the_grid(grid, lat, lon)[0]
+    code = {"lambert": 1, "polar": 2, "mercator": 3}[grid.map_proj]
+    for stored in (grid.rotation_m()[0], grid.rotation(lon)[0]):     # what this mode writes, and WPS's word
+        history = SimpleNamespace(MAP_PROJ=code, TRUELAT1=grid.truelat1, STAND_LON=grid.stand_lon,
+                                  variables={"SINALPHA": stored[None], "XLONG": lon[None]})
+        np.testing.assert_allclose(projection.dataset_sinalpha(history), want, rtol=0, atol=1e-5)
+    # Earth-relative winds on such a grid (SINALPHA 0) stay unrotated, and a file without its projection is not judged.
+    history.variables["SINALPHA"] = np.zeros_like(lon)[None]
+    assert not projection.dataset_sinalpha(history).any()
+
+
+@pytest.mark.parametrize("name", GRIDS)
 def test_a_child_reads_the_angle_the_model_stores_from_a_wrf_file(name, mode):
     """THE BREAKAGE THIS PREVENTS: a child of a southern stock WRF file held +11.15 degrees where -11.15 is right."""
     from types import SimpleNamespace

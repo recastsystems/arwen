@@ -80,6 +80,7 @@ from gpuwm.native_wrf_contract import (
     _NATIVE_STATIC_CATEGORY_COUNT,
     _NATIVE_STATIC_MONTHLY,
 )
+from gpuwm.ingest import host_arrays
 from gpuwm.io import npfiles
 
 #: One corridor set per prepared hierarchy: ``receipt.json`` plus one
@@ -150,6 +151,21 @@ class CorridorRefusal(ValueError):
     silently static nest."""
 
 
+class CorridorDoesNotServe(CorridorRefusal):
+    """A sound corridor that does not serve THIS run: it covers less ground
+    than the nest can reach, or an older build disagrees with the child's own
+    ground.  The run builds another one at its start
+    (:mod:`gpuwm.static.run_corridor`); a corridor whose bytes are not the
+    sealed ones stays a plain :class:`CorridorRefusal`.
+
+    ``corridor`` is the verified one when only its reach is too small: the
+    next one gives its ground back (:class:`HeldGround`)."""
+
+    def __init__(self, message: str, corridor=None):
+        super().__init__(message)
+        self.corridor = corridor
+
+
 def _link_or_copy(source: Path, target: Path) -> bool:
     """Hard-link ``target`` to ``source``; copy where links are not
     possible (another filesystem).  True when linked."""
@@ -203,6 +219,51 @@ def configured_statics_corridor(exp) -> str | None:
     if config_declares_follow_source(exp):
         return "all"
     return ",".join(map(str, dormant_domain_ids(exp))) or None
+
+
+def required_corridor_ids(exp) -> tuple[int, ...]:
+    """Every grid whose ground the prepared-tree forecast crops from a corridor.
+
+    The dormant nests, whose birth ground is a crop, and, when something
+    moves, every mover with everything below it.  One answer for the
+    preparation that seals the corridors and the run that reads them.
+    """
+    from gpuwm.experiment import dormant_domain_ids
+
+    ids = {int(gid) for gid in dormant_domain_ids(exp)}
+    if config_declares_follow_source(exp):
+        ids.update(relocating_subtree_grid_ids(exp))
+    return tuple(sorted(ids))
+
+
+def completed_corridor_selection(exp, asked):
+    """``asked`` (``None``, ``"all"`` or grid ids) with every corridor the
+    experiment's own nests need.
+
+    THE BREAKAGE THIS PREVENTS: a preparation called without its corridor
+    option, or with a list that leaves a grid out, wrote a complete tree in
+    silence, and the forecast had no ground for its nests.  Said on stderr when
+    something is added.  An experiment whose nests neither move nor are born during the run gets back
+    exactly what was asked.
+    """
+    if asked == "all" or len(getattr(exp, "domains", ())) < 2:
+        return asked
+    needed = required_corridor_ids(exp)
+    if not needed:
+        return asked
+    if asked is None:
+        chosen = ("all" if config_declares_follow_source(exp) else needed)
+    else:
+        given = tuple(int(value) for value in asked)
+        if set(needed) <= set(given):
+            return asked
+        chosen = tuple(sorted(set(given) | set(needed)))
+    print("statics corridor: also preparing the fine ground of "
+          + ("every nest" if chosen == "all"
+             else ", ".join(f"d{gid:02d}" for gid in chosen))
+          + ": this experiment moves a nest or starts one during the run, and "
+          "its forecast takes the ground from there", file=sys.stderr)
+    return chosen
 
 
 def declared_follow_subjects(exp) -> dict[str, object]:
@@ -421,6 +482,15 @@ def relocating_subtree_grid_ids(exp, *, moving_roots=None) -> tuple[int, ...]:
     return tuple(sorted(out))
 
 
+def placed_at_birth(dc) -> bool:
+    """Is this domain's placement chosen by a trigger during the run?
+
+    A ``time`` trigger opens the nest where it is declared; the field
+    triggers centre it on what they found."""
+    spawn = getattr(dc, "spawn", None)
+    return spawn is not None and getattr(spawn, "trigger", None) != "time"
+
+
 def corridor_frame_kwargs(exp, child_dc) -> dict[str, object]:
     """Which frame this child's corridor is anchored to.
 
@@ -430,13 +500,15 @@ def corridor_frame_kwargs(exp, child_dc) -> dict[str, object]:
     every run that should have worked.
 
     The rule: anchor to the child's own parent unless a STRICT ANCESTOR
-    of the child moves, in which case anchor to the root.  A parent that
-    moves is not a frame -- its cell 1 describes different ground after
+    of the child moves or is placed by a trigger during the run
+    (:func:`placed_at_birth`), in which case anchor to the root.  A parent
+    that moves is not a frame -- its cell 1 describes different ground after
     every relocation -- so a corridor addressed against it hands back
-    terrain from wherever the parent used to be.  When nothing above the
-    child moves this returns ``{}`` and the geometry, the receipt and
-    the sealed bytes are exactly what they were before mid-tree moves
-    existed.
+    terrain from wherever the parent used to be; one that is not born yet
+    has a declared placement that nothing stands on.  When nothing above
+    the child moves or is placed later this returns ``{}`` and the
+    geometry, the receipt and the sealed bytes are exactly what they were
+    before mid-tree moves existed.
     """
     domains_by_id = {int(d.grid_id): d for d in exp.domains}
     movers = moving_grid_ids(exp)
@@ -447,7 +519,8 @@ def corridor_frame_kwargs(exp, child_dc) -> dict[str, object]:
     while gid in domains_by_id and gid != root_id:
         ancestors.append(gid)
         gid = int(domains_by_id[gid].parent_id)
-    if not (movers & set(ancestors)):
+    if not any(gid in movers or placed_at_birth(domains_by_id[gid])
+               for gid in ancestors):
         return {}
     ratio_to_frame = 1
     for dc in ancestor_chain(domains_by_id, int(child_dc.grid_id), root_id):
@@ -518,8 +591,7 @@ def corridor_reach(exp, child_dc) -> dict[str, object]:
     while int(dc.grid_id) != root_id:
         gid = int(dc.grid_id)
         scale *= int(dc.parent_grid_ratio)
-        spawn = getattr(dc, "spawn", None)
-        if spawn is not None and getattr(spawn, "trigger", None) != "time":
+        if placed_at_birth(dc):
             return whole(
                 f"d{gid:02d} is dormant: its placement is chosen when it "
                 "fires, so no declared start bounds where this footprint "
@@ -850,7 +922,7 @@ def _validate_corridor_fields(fields: Mapping[str, np.ndarray],
             raise CorridorRefusal(
                 f"statics corridor field {name} must be float64 (the "
                 f"static build's own dtype), got {value.dtype}")
-        if not np.isfinite(value).all():
+        if not host_arrays.all_finite(value):
             raise CorridorRefusal(
                 f"statics corridor field {name} contains non-finite values")
 
@@ -869,10 +941,41 @@ class CorridorBuild:
     entry: dict
 
 
+def _corridor_selection(child_dc, static_catalog, static_highres):
+    """The geography datasets one child's corridor is built from."""
+    from gpuwm.static.build import geog_selection_from_catalog
+
+    from .orographic import with_terrain_drag_statics
+    from .terrain_smoothing import catalog_with_smoothing
+    return with_terrain_drag_statics(
+        geog_selection_from_catalog(
+            catalog_with_smoothing(static_catalog, static_highres),
+            int(child_dc.grid_id)),
+        child_dc.run)
+
+
+def corridor_terrain(grid, child_dc, static_catalog, static_highres=None):
+    """``(terrain, receipt of the slope bound or None)`` of a corridor on
+    ``grid``: its HGT_M alone, the same words the whole build gives it."""
+    from gpuwm.static.build import build_terrain
+
+    from .terrain_autosmooth import run_line, smooth_to_limit
+    selection = _corridor_selection(child_dc, static_catalog, static_highres)
+    terrain, receipt = smooth_to_limit(
+        build_terrain(grid, selection.root, selection=selection), grid,
+        domain_id=child_dc.grid_id, run=child_dc.run)
+    if receipt is not None:
+        label = f"d{int(child_dc.grid_id):02d}"
+        print(run_line(receipt).replace(
+            f"terrain: {label}", f"terrain: {label} statics corridor", 1))
+    return np.array(terrain, dtype=np.float64), receipt
+
+
 def build_child_statics_corridor(*, child_dc, parent_run, reference_grid,
                                  static_catalog,
                                  frame_kwargs=None, static_highres=None,
-                                 window=None, reach=None) -> CorridorBuild:
+                                 window=None, reach=None,
+                                 finished_terrain=None) -> CorridorBuild:
     """Build one child's statics corridor from the GEOG source, through
     the same builder the domain statics come from.
 
@@ -881,18 +984,15 @@ def build_child_statics_corridor(*, child_dc, parent_run, reference_grid,
     evaluates through the child's own arithmetic.  ``window`` is the
     reach window (``None``: the whole frame) and ``reach`` the record
     that sized it, sealed into the entry so the receipt says why the
-    corridor is the size it is."""
-    from gpuwm.static.build import build_static, geog_selection_from_catalog
+    corridor is the size it is.  ``finished_terrain`` is this window of a
+    terrain that has been through the slope bound already, with the whole
+    reach (:mod:`gpuwm.static.reach_ground`): it is taken as it is."""
+    from gpuwm.static.build import build_static
 
-    from .terrain_smoothing import catalog_with_smoothing
-    static_catalog = catalog_with_smoothing(static_catalog, static_highres)
     geometry = corridor_geometry(child_dc, parent_run, **(frame_kwargs or {}),
                                  window=window)
     grid = corridor_grid(reference_grid, geometry)
-    selection = geog_selection_from_catalog(
-        static_catalog, int(child_dc.grid_id))
-    from .orographic import with_terrain_drag_statics
-    selection = with_terrain_drag_statics(selection, child_dc.run)
+    selection = _corridor_selection(child_dc, static_catalog, static_highres)
     coverage: dict[str, object] = {}
     fields = build_static(grid, selection.root, selection=selection,
                           source_coverage_report=coverage)
@@ -910,10 +1010,14 @@ def build_child_statics_corridor(*, child_dc, parent_run, reference_grid,
     # so a moving nest's terrain is the same whichever builder made it.
     from .terrain_autosmooth import prepare_fields, receipt_of
     label = f"d{int(child_dc.grid_id):02d}"
-    fields = prepare_fields(
-        fields, grid, domain_id=child_dc.grid_id, run=child_dc.run,
-        announce=lambda line: print(line.replace(
-            f"terrain: {label}", f"terrain: {label} statics corridor", 1)))
+    if finished_terrain is None:
+        fields = prepare_fields(
+            fields, grid, domain_id=child_dc.grid_id, run=child_dc.run,
+            announce=lambda line: print(line.replace(
+                f"terrain: {label}", f"terrain: {label} statics corridor", 1)))
+    elif not np.array_equal(finished_terrain, fields["HGT_M"]):
+        from .highres import merge_terrain_override
+        fields, _ = merge_terrain_override(fields, {"HGT_M": finished_terrain})
     terrain_autosmooth = receipt_of(fields)
     if _has_dust_statics(child_dc.run):
         from gpuwm.chem_table import catalog
@@ -1012,7 +1116,8 @@ def validated_corridor_selection(exp, statics_corridor) -> tuple[int, ...]:
 
 
 def emit_statics_corridor_set(*, exp, grids, static_catalog, directory,
-                              statics_corridor, static_highres=None):
+                              statics_corridor, static_highres=None,
+                              held_ground=None):
     """Build and seal the selected children's corridors, or emit nothing.
 
     THE emission.  Every preparation chain that can seal a corridor
@@ -1032,12 +1137,29 @@ def emit_statics_corridor_set(*, exp, grids, static_catalog, directory,
     to bind into its preparation document, or ``None`` when the
     selection is empty -- in which case nothing is written and the
     bundle is byte-for-byte what it would have been.
+
+    ``held_ground`` maps a grid id to :class:`HeldGround`, ground the child
+    already stands on or has already been given (a run that builds its
+    corridors itself, :mod:`gpuwm.static.run_corridor`): its corridor then
+    holds exactly that ground there (:func:`corridor_on_held_ground`).
     """
     grid_ids = validated_corridor_selection(exp, statics_corridor)
-    if not grid_ids:
-        return None
     index_by_id = {int(domain.grid_id): index
                    for index, domain in enumerate(exp.domains)}
+    from gpuwm.static.reach_ground import ground_by_window
+    later = tuple(gid for gid in grid_ids if ground_by_window(
+        exp, exp.domains[index_by_id[gid]], static_highres))
+    if later:
+        print("statics corridor: "
+              + ", ".join(f"d{gid:02d}" for gid in later)
+              + " can open anywhere on the outermost grid, too much ground to "
+              "seal; the forecast builds it around the nest when it opens, "
+              "from this geography, with the 30-arc-second terrain (a "
+              "[static.highres] table brings the fine terrain, for the whole "
+              "of that ground)")
+        grid_ids = tuple(gid for gid in grid_ids if gid not in later)
+    if not grid_ids:
+        return None
 
     def builds():
         # A GENERATOR, so the writer seals each child's corridor before
@@ -1052,7 +1174,9 @@ def emit_statics_corridor_set(*, exp, grids, static_catalog, directory,
             # the same whole frame on the same lattice, so their corridors
             # are the same ground: built once, sealed per slot.  Only the
             # last such build is held (the generator stays one-at-a-time).
-            key = _shared_ground_key(child, plan, grids[index_by_id[grid_id]])
+            held = (held_ground or {}).get(grid_id)
+            key = (None if held is not None else
+                   _shared_ground_key(child, plan, grids[index_by_id[grid_id]]))
             if key is not None and shared[0] is not None and shared[0][0] == key:
                 first = shared[0][1]
                 yield CorridorBuild(
@@ -1072,9 +1196,177 @@ def emit_statics_corridor_set(*, exp, grids, static_catalog, directory,
                    else {"static_highres": static_highres}))
             if key is not None:
                 shared[0] = (key, build)
+            if held is not None:
+                build = corridor_on_held_ground(
+                    build, held, grid=corridor_grid(
+                        grids[index_by_id[grid_id]], plan.geometry))
             yield build
     shared: list = [None]
     return write_statics_corridor_set(Path(directory), builds())
+
+
+#: Child cells beside ground that is already in use over which the corridor's terrain
+#: goes over into the ground the geography source gives.
+ANCHOR_RIM_CELLS = 10
+
+
+@dataclass(frozen=True)
+class HeldGround:
+    """Ground a new corridor has to give back bit for bit.
+
+    ``window`` is ``(x0, y0, nx, ny)`` in frame child cells, as
+    :func:`geometry_window` counts them.
+    """
+
+    fields: Mapping[str, np.ndarray]
+    window: tuple[int, int, int, int]
+    #: What holds it, for the receipt.
+    source: str = "the child's own ground"
+
+    @classmethod
+    def of_corridor(cls, corridor) -> "HeldGround":
+        """A corridor sealed or built before, for a smaller reach."""
+        return cls(corridor.fields, geometry_window(corridor.geometry),
+                   f"the statics corridor {corridor.cache_sha256}")
+
+    @classmethod
+    def of_child(cls, fields, geometry) -> "HeldGround":
+        """The footprint a child was prepared on, at its declared placement."""
+        x0, y0 = geometry["reference_origin_child_cells"]
+        return cls(fields, (int(x0), int(y0), int(geometry["child_nx"]),
+                            int(geometry["child_ny"])))
+
+
+def corridor_on_held_ground(build: CorridorBuild, held: HeldGround, *, grid
+                            ) -> CorridorBuild:
+    """``build`` giving back the ground that is already in use.
+
+    A child prepared WITHOUT a corridor stands on its own footprint build.
+    Over ground steeper than the terrain bound that build and the corridor
+    were smoothed over different extents, and a child read from another
+    file (a WRF start) need not come from this geography at all; the first
+    move then refuses, because the ground both placements share must be one
+    ground.  The same holds between a corridor and a larger one built for a
+    longer run of the same tree.  So the held fields are laid into the
+    corridor bit for bit, and every later crop reads them there.  Outside
+    them the terrain takes the difference along their edge, fading to nothing
+    over :data:`ANCHOR_RIM_CELLS` cells, with the deep-ground temperature
+    that hangs on the terrain; every other field keeps the source's own value.
+
+    A corridor that already holds that ground (to the one-ULP rule of the
+    relocation) is returned untouched, so over ground the bound never smoothed
+    the corridor a run builds is the corridor its preparation would have
+    sealed.
+    """
+    from gpuwm.ingest.host_arrays import windows_differ
+
+    entry = build.entry
+    label = f"d{int(build.grid_id):02d}"
+    wx0, wy0, wnx, wny = geometry_window(entry)
+    hx0, hy0, hnx, hny = held.window
+    # The part both cover (a held corridor may reach past a new window).
+    x0, x1 = max(wx0, hx0), min(wx0 + wnx, hx0 + hnx)
+    y0, y1 = max(wy0, hy0), min(wy0 + wny, hy0 + hny)
+    _require(x0 < x1 and y0 < y1,
+             f"{label} statics corridor {wnx}x{wny} at ({wx0}, {wy0}) shares "
+             f"no cell with {held.source}, {hnx}x{hny} at ({hx0}, {hy0})")
+    here = (slice(y0 - wy0, y1 - wy0), slice(x0 - wx0, x1 - wx0))
+    there = (slice(y0 - hy0, y1 - hy0), slice(x0 - hx0, x1 - hx0))
+    names = [name for name in build.fields if name in held.fields]
+    old = {}
+    for name in names:
+        value = np.asarray(held.fields[name], dtype=np.float64)
+        shape = np.shape(build.fields[name])[:-2] + (hny, hnx)
+        _require(value.shape == shape,
+                 f"{label} statics corridor: {name} of {held.source} has "
+                 f"shape {value.shape}, expected {shape}")
+        old[name] = value
+    counts = windows_differ([
+        (np.asarray(build.fields[name]), old[name], here, there)
+        for name in names])
+    beyond = {name: int(pair[0]) for name, pair in zip(names, counts) if pair[0]}
+    if not beyond:
+        return build
+    fields = {name: np.array(value, copy=True)
+              for name, value in build.fields.items()}
+    record: dict[str, object] = {
+        "schema": "gpuwm-corridor-held-ground-v1", "source": held.source,
+        "window_child_cells": [x0, y0, x1 - x0, y1 - y0],
+        "cells_that_differed": dict(sorted(beyond.items())),
+        "rim_child_cells": ANCHOR_RIM_CELLS,
+    }
+    if "HGT_M" in beyond:
+        from .highres import merge_terrain_override
+        terrain, record["terrain"] = _terrain_joined(
+            fields["HGT_M"], old["HGT_M"][there], here, grid, label=label)
+        merged, _ = merge_terrain_override(fields, {"HGT_M": terrain})
+        fields = {name: np.array(value, copy=True)
+                  for name, value in merged.items()}
+    for name in names:
+        fields[name][(..., *here)] = old[name][(..., *there)]
+    entry = dict(entry)
+    smoothed = entry.pop("terrain_autosmooth", None)
+    if smoothed is not None:
+        entry["terrain_autosmooth_beyond_held_ground"] = smoothed
+    entry["held_ground"] = record
+    return CorridorBuild(grid_id=build.grid_id, fields=fields, entry=entry)
+
+
+def _terrain_joined(corridor, own, window, grid, *, label):
+    """``(terrain, record)``: the corridor's terrain with the held one in
+    ``window`` and no step along its edge.
+
+    The slope bound holds where it held: when joining made a face steeper
+    than both grounds had, the cells around the held ground are smoothed
+    (WPS 1-2-1) with the held cells kept, until they do not.
+    """
+    from gpuwm.acoustic_adaptation import steepest_slope
+    from .terrain_smoothing import TerrainSmoothing, smooth_terrain
+
+    rows, cols = window
+    ny, nx = corridor.shape
+    base = np.asarray(corridor, dtype=np.float64)
+    step = own - base[window]
+    j = np.arange(ny)
+    i = np.arange(nx)
+    near_j = np.clip(j, rows.start, rows.stop - 1)
+    near_i = np.clip(i, cols.start, cols.stop - 1)
+    away = np.maximum(np.abs(j - near_j)[:, None], np.abs(i - near_i)[None, :])
+    weight = np.clip(1.0 - away / float(ANCHOR_RIM_CELLS + 1), 0.0, 1.0)
+    terrain = base + weight * step[np.ix_(near_j - rows.start,
+                                          near_i - cols.start)]
+    terrain[window] = own
+
+    factors = dict(msfu=grid.mapfac_u(), msfv=grid.mapfac_v())
+
+    def slope(field):
+        return steepest_slope(np.ascontiguousarray(field), grid.dx, grid.dy,
+                              label=label, **factors).slope
+
+    allowed = max(slope(base), _slope_inside(own, window, grid, label))
+    after, passes = slope(terrain), 0
+    rim = (away > 0) & (away <= 2 * ANCHOR_RIM_CELLS)
+    while after > allowed and passes < 32:
+        smoothed = smooth_terrain(np.pad(terrain, 1, mode="edge"),
+                                  TerrainSmoothing("1-2-1", 1))[1:-1, 1:-1]
+        terrain = np.where(rim, smoothed, terrain)
+        passes += 1
+        after = slope(terrain)
+    return terrain, {
+        "largest_step_m": float(np.max(np.abs(step))),
+        "slope_before": float(allowed), "slope_after": float(after),
+        "rim_smooth_passes": passes}
+
+
+def _slope_inside(own, window, grid, label):
+    from gpuwm.acoustic_adaptation import steepest_slope
+
+    rows, cols = window
+    return steepest_slope(
+        np.ascontiguousarray(own), grid.dx, grid.dy,
+        msfu=np.ascontiguousarray(grid.mapfac_u()[rows, cols.start:cols.stop + 1]),
+        msfv=np.ascontiguousarray(grid.mapfac_v()[rows.start:rows.stop + 1, cols]),
+        label=label).slope
 
 
 def _shared_ground_key(child, plan, reference_grid):
@@ -1273,6 +1565,13 @@ class ChildStaticsCorridor:
     fields: Mapping[str, np.ndarray]
     cache_sha256: str
     highres_applied: bool = False
+    #: The land-use identity of ground laid from WRF's files (gpuwm.static.wrf_ground), with their ISOILWATER.
+    #: ``None``: the native one, read off the footprint's own static.
+    landuse: Mapping[str, object] | None = None
+    #: What a move's receipt says of the ground.
+    provenance: str = CORRIDOR_REBUILT_STATICS
+    #: The base state of a nest from a wrfinput (gpuwm.ingest.wrfinput.wrf_base_at).  ``None``: the engine's own.
+    base_at: object | None = None
 
     @property
     def host_bytes(self) -> int:
@@ -1320,12 +1619,14 @@ class ChildStaticsCorridor:
                 "no statics exist for that footprint.  The runner keeps a "
                 "nest inside its reach, so this is a wiring defect or a "
                 "corridor prepared for a different reach")
-        result: dict[str, np.ndarray] = {}
-        for name, value in self.fields.items():
-            cropped = np.ascontiguousarray(
-                np.asarray(value)[..., ly:ly + ny, lx:lx + nx])
+        from gpuwm.ingest.host_arrays import crop_fields
+        result = crop_fields(self.fields, slice(ly, ly + ny), slice(lx, lx + nx))
+        if self.landuse is not None:
+            # Ground from a wrfinput holds the day's vegetation and no months.
+            from gpuwm.static.wrf_ground import with_months
+            result = with_months(result)
+        for cropped in result.values():
             cropped.setflags(write=False)
-            result[name] = cropped
         return result
 
 
@@ -1500,7 +1801,7 @@ def _verify_legacy_child_statics(corridor, child_dc, sealed_child_statics,
         f"--output-root <new-prepared-root> {STATICS_CORRIDOR_FLAG}")
 
     def refuse(reason):
-        raise CorridorRefusal(
+        raise CorridorDoesNotServe(
             f"{label} statics corridor cannot preserve the first relocation's "
             f"statics on shared ground: {reason}. {remedy}")
 
@@ -1560,9 +1861,9 @@ def load_child_statics_corridor(
     a longer run, or a whole-frame one sealed before reach windows
     existed, serves a run whose reach it contains, and every crop reads
     the same bytes either would (the window build is the frame build's
-    cells, bit for bit).  One that does not cover it is refused with both
-    windows named, before the run starts rather than at the move that
-    would have found no statics.
+    cells, bit for bit).  One that does not cover it raises
+    :class:`CorridorDoesNotServe` with both windows named, before the run
+    starts rather than at the move that would have found no statics.
     """
     directory = Path(directory)
     label = f"d{int(grid_id):02d}"
@@ -1589,6 +1890,14 @@ def load_child_statics_corridor(
              f"but [relocation] names {label}; re-prepare with "
              f"{STATICS_CORRIDOR_FLAG} covering {label}")
     entry = domains[label]
+    full = corridor_geometry(child_dc, parent_run, **(frame_kwargs or {}))
+    if entry.get("frame_grid_id") != full["frame_grid_id"]:
+        # Moves given to an ancestor after the preparation: the corridor is
+        # addressed on a domain that now moves itself.
+        raise CorridorDoesNotServe(
+            f"{label} statics corridor is addressed on d"
+            f"{int(entry.get('frame_grid_id', -1)):02d}, and this run needs "
+            f"it on d{int(full['frame_grid_id']):02d}")
     _require(entry.get("schema") == STATICS_CORRIDOR_SCHEMA
              and entry.get("status") == "READY",
              f"{label} statics corridor entry is not a READY "
@@ -1608,16 +1917,16 @@ def load_child_statics_corridor(
                  f"{label} statics corridor {key} = {entry.get(key)!r} "
                  f"differs from the experiment's {value!r}; the corridor "
                  "was prepared for a different tree")
-    full = corridor_geometry(child_dc, parent_run, **(frame_kwargs or {}))
     need = (tuple(int(v) for v in required_window)
             if required_window is not None else geometry_window(full))
     sx0, sy0, snx, sny = sealed_window
     rx0, ry0, rnx, rny = need
+    short = None
     if not (sx0 <= rx0 and sy0 <= ry0 and rx0 + rnx <= sx0 + snx
             and ry0 + rny <= sy0 + sny):
         bounded_by = sorted({str(m.get("bounded_by"))
                              for m in (reach or {}).get("movers", ())})
-        raise CorridorRefusal(
+        short = (
             f"{label} statics corridor covers child cells "
             f"{sx0}..{sx0 + snx - 1} x {sy0}..{sy0 + sny - 1} of frame "
             f"d{int(geometry['frame_grid_id']):02d}, but this run's nest "
@@ -1625,8 +1934,7 @@ def load_child_statics_corridor(
             + (f" (bounded by {', '.join(bounded_by)})" if bounded_by
                else "")
             + "; a move there would find no statics.  It was prepared "
-            "for a shorter run or a smaller reach: re-prepare the tree "
-            f"with {STATICS_CORRIDOR_FLAG} for this experiment")
+            "for a shorter run or a smaller reach")
     _require(entry.get("landuse") == dict(NATIVE_LANDUSE_IDENTITY),
              f"{label} statics corridor land-use identity "
              f"{entry.get('landuse')!r} differs from the native contract "
@@ -1668,7 +1976,24 @@ def load_child_statics_corridor(
     if entry.get("build_contract") != STATICS_CORRIDOR_BUILD_CONTRACT:
         _verify_legacy_child_statics(
             corridor, child_dc, sealed_child_statics, label)
+    if short is not None:
+        raise CorridorDoesNotServe(short, corridor)
     return corridor
+
+
+def crop_where_the_parent_stands(corridor: ChildStaticsCorridor, child_dc, live) -> dict[str, np.ndarray]:
+    """The ground of a nest born at ``child_dc``'s placement, in a tree whose nests stand where ``live`` has them.
+
+    THE BREAKAGE THIS PREVENTS: a placement counts cells of the parent, and the corridor of a nest inside a moving one is
+    counted from the outermost grid.  The birth read its corridor as if the parent began at that grid's first cell: with a
+    corridor of the whole outermost grid (a nest born where its storm forms) the newborn got the ground of its south-west
+    corner without a word, and with a smaller one the birth stopped the run.
+    """
+    frame = int(corridor.geometry["frame_grid_id"])
+    if frame == int(child_dc.parent_id):
+        return corridor.crop(int(child_dc.i_parent_start), int(child_dc.j_parent_start))
+    return corridor.crop_at(*origin_in_frame_cells(
+        {**live, int(child_dc.grid_id): child_dc}, int(child_dc.grid_id), frame))
 
 
 def corridor_footprint_statics_builder(corridor: ChildStaticsCorridor):
@@ -1688,11 +2013,12 @@ def corridor_footprint_statics_builder(corridor: ChildStaticsCorridor):
         return corridor.crop(int(new_dc.i_parent_start),
                              int(new_dc.j_parent_start))
 
-    build.static_provenance = CORRIDOR_REBUILT_STATICS
+    build.static_provenance = corridor.provenance
     build.source_label = (
         f"statics-corridor d{int(corridor.geometry['grid_id']):02d} "
         f"sha256:{corridor.cache_sha256[:12]}")
     build.highres_applied = corridor.highres_applied
+    build.base_at = corridor.base_at
     return build
 
 
@@ -1700,7 +2026,8 @@ __all__ = [
     "CORRIDOR_BYTES_PER_CELL", "CORRIDOR_PLANES_PER_CELL",
     "CORRIDOR_REBUILT_STATICS", "CORRIDOR_STRIP_FILL_SOURCE",
     "ChildStaticsCorridor", "CorridorBirth", "CorridorBuild",
-    "CorridorRefusal",
+    "CorridorDoesNotServe", "CorridorRefusal", "completed_corridor_selection",
+    "HeldGround", "corridor_on_held_ground", "required_corridor_ids",
     "STATICS_CORRIDOR_BUILD_CONTRACT",
     "STATICS_CORRIDOR_DIRNAME", "STATICS_CORRIDOR_FLAG",
     "STATICS_CORRIDOR_RECEIPT", "STATICS_CORRIDOR_SCHEMA",

@@ -144,3 +144,32 @@ def test_launch_gwdo_480_is_bit_identical_to_the_referee(name):
     missed = {k: (r["not_bit_identical"], r["max_ulp"])
               for k, r in table.items() if r["not_bit_identical"]}
     assert not missed, missed
+
+
+@requires_gpu
+@pytest.mark.parametrize("name", ("L50", "real-2023-12-11_06_00_00"))
+@pytest.mark.parametrize("version", ("wrf_481", "wrf_480"))
+def test_launch_gwdo_481_is_wrf_481_and_480_is_not(name, version):
+    """WRF v4.8.1's bl_gwdo.F90 (PROVENANCE.md) on the same columns.
+
+    ``columns`` leaves out the regime columns whose wind lies on the edge of
+    a direction sector, where the two C libraries' atan2f choose differently.
+    """
+    inputs, _ = go.load_fixture(name)
+    with np.load(go.FIXTURE_DIR / f"gwdo-kim480-wrf481-{name}.npz") as f:
+        columns = f["columns"]
+        wrf = {k: f[k][..., columns] for k in go.OUTPUT_FIELDS}
+    got = go.run_gpu(inputs, gwdo_version=version)
+    different = sum(int((got[k][..., columns].view(np.uint32) != wrf[k].view(np.uint32)).sum())
+                    for k in go.OUTPUT_FIELDS)
+    assert (different == 0) if version == "wrf_481" else (different > 5000), different
+
+
+def test_481_reads_elvmax_and_composes_from_the_480_text():
+    from gpuwm.core import terrain_drag
+    from gpuwm.static.orographic import GWDO_FIELDS, drag_static_fields
+
+    assert drag_static_fields(0, 1, "wrf_481") == GWDO_FIELDS + ("ELVMAX",)
+    old, new = terrain_drag.gwdo480_module_source(), terrain_drag.gwdo481_module_source()
+    assert "omax <= hmt_min" in old and "omax <= hmt_min" not in new
+    assert "nhe_fr" in new and "nhe_fr" not in old

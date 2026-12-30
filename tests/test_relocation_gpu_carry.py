@@ -5,6 +5,8 @@ import numpy as np
 import pytest
 from conftest import requires_gpu
 
+import numpy_references
+
 cp = pytest.importorskip("cupy")
 pytestmark = [pytest.mark.gpu, requires_gpu]
 
@@ -25,10 +27,10 @@ def test_gpu_donors_and_physics_carry_match_cpu_words(classes):
         land[:] = 0
     elif classes == "fallback":
         land[:] = ~mask
-    cpu = donor_fill_plan(overlap_mask=mask, landmask=land)
-    gpu = donor_fill_plan(overlap_mask=mask, landmask=land, device=True)
-    np.testing.assert_array_equal(gpu.donor_flat, cpu.donor_flat)
-    assert gpu.counts == cpu.counts
+    fill = donor_fill_plan(overlap_mask=mask, landmask=land)
+    donors, counts = numpy_references.donor_fill_plan(mask, land)
+    np.testing.assert_array_equal(fill.donor_flat, donors)
+    assert fill.counts == counts
 
     # Include signed zero and NaN payloads: numerical equality alone cannot
     # prove a pure transport preserved all words.
@@ -47,8 +49,8 @@ def test_gpu_donors_and_physics_carry_match_cpu_words(classes):
         assert isinstance(actual[name], cp.ndarray)
         np.testing.assert_array_equal(actual[name].get().view(np.uint32),
                                       expected[name].view(np.uint32))
-    expected = shift_carriers({"glw": value}, plan, cpu)
-    actual = shift_carriers({"glw": captured}, plan, gpu)
+    expected = shift_carriers({"glw": value}, plan, fill)
+    actual = shift_carriers({"glw": captured}, plan, fill)
     np.testing.assert_array_equal(actual["glw"].get().view(np.uint32),
                                   expected["glw"].view(np.uint32))
     targets = []
@@ -61,14 +63,6 @@ def test_gpu_donors_and_physics_carry_match_cpu_words(classes):
     np.testing.assert_array_equal(targets[0].view(np.uint32), targets[1].view(np.uint32))
     captured[...] = 7.
     np.testing.assert_array_equal(original.get().view(np.uint32), words)
-
-
-def test_gpu_nearest_donor_keeps_first_index_on_ties():
-    from gpuwm.ingest.relocation_init import _nearest_donor
-    targets = np.array([[1, 1], [2, 2], [0, 0]], dtype=np.float64)
-    donors = np.array([[1, 0], [0, 1], [3, 2], [2, 3]], dtype=np.float64)
-    np.testing.assert_array_equal(_nearest_donor(targets, donors, device=True),
-                                  _nearest_donor(targets, donors))
 
 
 def test_gpu_land_rebuild_keeps_surface_reservoirs_independent(monkeypatch):

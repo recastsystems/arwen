@@ -201,6 +201,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.io import checkpoint_records, nest_ground, restart_continuation
+
 
 __all__ = [
     "DomainSetup",
@@ -370,24 +372,20 @@ def capture_domain_setup(state) -> DomainSetup:
     the out-of-core case -- which never has one -- use
     :func:`domain_setup_from_stream`.
     """
-    from gpuwm.state_serialization_contract import (STATE_SETUP_ARRAYS,
+    from gpuwm.state_serialization_contract import (STATE_OPTIONAL_SETUP_ARRAYS,
+                                                    STATE_SETUP_ARRAYS,
                                                     STATE_SETUP_SCALARS)
 
     from tilestream import driver as _driver
 
     arrays = {name: _as_host(getattr(state, name))
               for name in STATE_SETUP_ARRAYS}
-    # A nest can perform its initial two-way feedback before streaming is
-    # attached.  Header identity still belongs to the prepared domain;
-    # evolved setup is carried separately in the checkpoint payload.
-    for attr in ("_setup_feedback_base", "_setup_feedback_geography"):
-        for name, value in (getattr(state, attr, None) or {}).items():
-            if name in arrays:
-                arrays[name] = _as_host(value)
+    arrays.update({name: _as_host(getattr(state, name)) for name in STATE_OPTIONAL_SETUP_ARRAYS
+                   if getattr(state, name, None) is not None})
     if getattr(state, "_setup_thb", None) is not None:
         arrays["_setup_thb"] = _as_host(state._setup_thb)
     scalars = {name: getattr(state, name) for name in STATE_SETUP_SCALARS}
-    scalars.update(getattr(state, "_setup_feedback_geography_flags", None) or {})
+    _ground_as_prepared(state, arrays, scalars)
     scheme = {key: _as_host(value)
               for key, value in _driver.geography_inventory(state).items()
               if not key.startswith("setup/")}
@@ -400,10 +398,26 @@ def capture_domain_setup(state) -> DomainSetup:
                                     None))
 
 
+def _ground_as_prepared(state, arrays, scalars) -> None:
+    """Put back the ground ``state`` was prepared with, where a nest has changed it.
+
+    A nest can perform its initial two-way feedback before the windows are
+    made, or before they are made again behind a digital filter.  Header
+    identity still belongs to the prepared domain; evolved setup is carried
+    separately in the checkpoint payload.
+    """
+    for attr in ("_setup_feedback_base", "_setup_feedback_geography"):
+        for name, value in (getattr(state, attr, None) or {}).items():
+            if name in arrays:
+                arrays[name] = _as_host(value)
+    scalars.update(getattr(state, "_setup_feedback_geography_flags", None) or {})
+
+
 def domain_setup_from_stream(geography, template_state, *,
                              lateral_boundaries=None,
                              lateral_boundary_device=None,
-                             nest_classification=None, setup_thb=None) -> DomainSetup:
+                             nest_classification=None, setup_thb=None,
+                             state=None) -> DomainSetup:
     """The same snapshot, assembled from what a STREAMED run actually has.
 
     ``geography`` is the domain geography store the tiled run gathers from
@@ -426,8 +440,12 @@ def domain_setup_from_stream(geography, template_state, *,
     geography_scalars` over the DOMAIN arrays, never from the buffer: the
     buffer derived them from its own window (state.py:799-803) and a tile
     whose window happens to be uniform reports the wrong answer.
+
+    ``state`` is what the domain's node holds.  A nest's feedback changes the
+    ground in ``geography``, and the state keeps the ground as prepared.
     """
-    from gpuwm.state_serialization_contract import (STATE_SETUP_ARRAYS,
+    from gpuwm.state_serialization_contract import (STATE_OPTIONAL_SETUP_ARRAYS,
+                                                    STATE_SETUP_ARRAYS,
                                                     STATE_SETUP_SCALARS)
 
     from tilestream import driver as _driver
@@ -438,11 +456,15 @@ def domain_setup_from_stream(geography, template_state, *,
         key = f"setup/{name}"
         source = geo[key] if key in geo else getattr(template_state, name)
         arrays[name] = _as_host(source)
+    # Left out, they would be read off the buffer: its last window's maps.
+    arrays.update({name: _as_host(geo[f"setup/{name}"]) for name in STATE_OPTIONAL_SETUP_ARRAYS
+                   if f"setup/{name}" in geo})
     if setup_thb is not None:
         arrays["_setup_thb"] = np.asarray(setup_thb, dtype=np.float32)
     flags = _driver.geography_scalars(geo)
     scalars = {name: flags.get(name, getattr(template_state, name))
                for name in STATE_SETUP_SCALARS}
+    _ground_as_prepared(state, arrays, scalars)
     scheme = {key: _as_host(value) for key, value in geo.items()
               if not key.startswith("setup/")}
     return DomainSetup(
@@ -720,7 +742,8 @@ def write_streamed_restart(path, store, cfg, *, scalars, setup,
                            tree_header: dict | None = None,
                            extra_scratch_slots=(), stochastic_binding=None,
                            archive_state=None, feedback_state=None,
-                           reproducible=False, restart_only=None) -> StreamedRestartInfo:
+                           reproducible=False, restart_only=None, trajectory=None, maxima_since=None,
+                           stepper=None, hydro=None, ocean=None) -> StreamedRestartInfo:
     """Write a gpuwm restart file from a pinned host store now.
 
     :func:`prepare_streamed_restart` followed at once by its publication;
@@ -733,7 +756,8 @@ def write_streamed_restart(path, store, cfg, *, scalars, setup,
         extra_scratch_slots=extra_scratch_slots,
         stochastic_binding=stochastic_binding, archive_state=archive_state,
         feedback_state=feedback_state, reproducible=reproducible,
-        restart_only=restart_only)()
+        restart_only=restart_only, trajectory=trajectory, maxima_since=maxima_since, stepper=stepper,
+        hydro=hydro, ocean=ocean)()
 
 
 def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
@@ -742,7 +766,8 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
                              tree_header: dict | None = None,
                              extra_scratch_slots=(), stochastic_binding=None,
                              archive_state=None, feedback_state=None, reproducible=False,
-                             restart_only=None):
+                             restart_only=None, trajectory=None, maxima_since=None, stepper=None,
+                             hydro=None, ocean=None):
     """Snapshot a gpuwm restart file of a pinned host store. No device state.
 
     Every refusal, the header and the member list are decided HERE; the
@@ -799,6 +824,11 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
     # Unknown scratch names still raise; missing serialized carriers still
     # fail the exact comparison below. The reader uses this same filter.
     arrays = _host_arrays(_checkpoint_carriers(_store_arrays(store), extra_scratch_slots))
+    if (tree_header or {}).get("domain_lifecycle") == "NOT_STARTED":
+        # A nest that waits for its start has made no reflectivity yet, and a whole run's checkpoint of it has none.
+        # The store holds zeros from the moment it is attached.
+        unmade = {f"scratch/{slot}" for slot in restart.HELD_OUTPUT_SCRATCH_SLOTS}
+        arrays = {key: value for key, value in arrays.items() if key not in unmade}
     with _as_refusal("this store cannot be checkpointed"):
         restart._require_severe_planes(
             arrays, cfg, getattr(cfg, "enable_severe_diagnostics", False))
@@ -848,6 +878,13 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
             raise RestartRefused(
                 f"{key} is both a store carrier and a restart-only member")
         arrays[key] = value
+    # ``trajectory``: the points' file so far and its record (Trajectories.checkpoint_metadata), as the resident
+    # writer keeps them. Without it a restart began a new file and the old one was lost to it.
+    if trajectory is not None:
+        arrays["trajectory/output_prefix"] = trajectory[1]
+    # ``ocean``: the domain's one coupled ocean (DomainOcean.checkpoint), under the names the resident writer gives it.
+    if ocean is not None:
+        arrays.update((f"ocean/{key}", value) for key, value in ocean[1].items())
 
     from gpuwm.core.nest_accumulation import capture as capture_nest_archive
     # The nest accumulation archive is domain-level: a streamed run holds it
@@ -862,6 +899,7 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
     # ordinary carrier inventory. Never substitute a tile's geography.
     arrays.update(_host_arrays({key: value for key, value in restart._feedback_manifest(feedback_owner).items()
                                 if key.startswith(("feedback_base/", "feedback_geography/"))}))
+    arrays.update(_host_arrays(nest_ground.members(feedback_owner, tree_header)))
     drop = tuple(drop)
     for name in drop:
         if name not in arrays:
@@ -894,23 +932,34 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
             restart._validate_nssl2_live_restart_state(view, cfg)
             restart._validate_thompson_aerosol_live_restart_state(view, cfg)
         physics_setup = restart.physics_setup_identity(view, cfg)
+        config_echo = restart.configuration_echo(cfg)
         header = {
             "format_version": restart.RESTART_FORMAT_VERSION,
             "case": cfg.case,
             "created": _utcnow(),
             "producer": restart.producer_identity(),
+            # What steps the store says its tiles and cards; a bare store says streamed.
+            restart.WRITTEN_MODE_HEADER_KEY: restart.written_mode_note(cfg=cfg, **(
+                {"mode": restart.STREAMED_WRITTEN_MODE} if stepper is None else restart.layout_of(stepper))),
             "elapsed_seconds": elapsed,
-            "config": restart.configuration_echo(cfg),
+            "config": config_echo,
+            **restart_continuation.header_defaults(cfg, config_echo),
             "setup_fingerprint": restart.setup_fingerprint(setup_view),
             "physics_setup": physics_setup,
             "physics_setup_fingerprint": restart._json_sha256(physics_setup),
-            "driver": driver_restart_header(scalars),
+            # ``hydro``: the record of the domain's hydrology, whose arrays are among ``restart_only``.
+            "driver": (driver_restart_header(scalars) if hydro is None
+                       else dict(driver_restart_header(scalars) or {}, hydro=hydro)),
             "run_trackers": (None if run_trackers is None
                              else dict(run_trackers)),
             "array_manifest": {},
         }
         from tilestream.checkpoint import strict_mass_header
         header.update(strict_mass_header(arrays, scalars))
+        if trajectory is not None:
+            header["trajectory"] = trajectory[0]
+        if ocean is not None:
+            header["driver"]["ocean"] = ocean[0]
         if cfg.tslist and cfg.max_ts_locs:
             from gpuwm.core.tslist import checkpoint as tslist_checkpoint
             header["tslist"] = tslist_checkpoint(
@@ -920,9 +969,15 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
         from gpuwm.core.hail import generation as _hail_generation
         header[restart.HAILCAST_VERSION_HEADER_KEY] = _hail_generation(
             template_state, cfg)
+        from gpuwm.core.uh_diag import maxima_header
+        header.update(maxima_header(cfg, maxima_since))
         if getattr(feedback_owner, "_setup_feedback_base", None) is not None:
             header["strict_feedback_base"] = {
                 "schema": 1, "children": dict(feedback_owner._feedback_base_children)}
+        # What a nest's moves have replaced in this domain's rain totals, and the other records of the domain, as the
+        # resident writer keeps them. Without the first the frames of a run carried on in tiles lost the record, and
+        # hourly rain across a move was wrong on the maps.
+        header.update(checkpoint_records.written(feedback_owner))
         if getattr(feedback_owner, "_setup_feedback_geography", None) is not None:
             header["surface_feedback_geography"] = {
                 "schema": 1, "names": sorted(feedback_owner._setup_feedback_geography),
@@ -936,6 +991,10 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
                 restart.BOUNDARY_STREAM_HEADER_KEY: {
                     "head_sha256": str(stream.head_sha256)},
             })
+        else:
+            each = restart_continuation.boundary_intervals(setup_view)
+            if each is not None:
+                header[restart_continuation.INTERVALS_KEY] = each
         clock = restart.root_external_lbc_clock_identity(view, cfg)
     if clock is not None:
         header["root_external_lbc_clock"] = clock
@@ -978,6 +1037,9 @@ def prepare_streamed_restart(path, store, cfg, *, scalars, setup,
             write_npz(temp, body)
             restart.fsync_file(temp)
             os.replace(temp, path)
+            if hydro is not None:
+                from gpuwm.hydro.retention import pin_current
+                pin_current(path)
         except BaseException:
             temp.unlink(missing_ok=True)
             raise
@@ -1003,11 +1065,12 @@ def _utcnow() -> str:
 # 4. reading
 # --------------------------------------------------------------------------
 
+@restart_continuation.says_the_way_out
 def validate_streamed_restart(path, store, cfg, *, setup, template_state,
                           allow_missing: bool = False,
                           scalars: dict | None = None, extra_scratch_slots=(), stochastic_binding=None,
                           archive_state=None, feedback_state=None,
-                          restart_only_slots=()) -> ValidatedStreamedRestart:
+                          restart_only_slots=(), ocean=None) -> ValidatedStreamedRestart:
     """Validate a restart without mutating the pinned host store.
 
     The mirror of :func:`write_streamed_restart`, and the same refusals in the
@@ -1033,7 +1096,7 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     sibling, without reopening any input file. The existing single-domain
     reader calls that method immediately after validation.
     """
-    from gpuwm.io import restart, restart_continuation
+    from gpuwm.io import restart
 
     from tilestream import physics_inventory as _physinv
 
@@ -1058,7 +1121,7 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         # Schemes this build computes differently first: no configuration
         # resumes such a checkpoint, so the walk's notes must not lead.
         restart._require_current_algorithm_identities(header, cfg, path)
-        restart._require_config_match(header["config"], cfg, path)
+        restart._require_config_match(header["config"], cfg, path, header=header)
         hailcast_version = restart.resume_hailcast_version(header, cfg, path)
         elapsed = restart._admissible_elapsed_seconds(
             header["elapsed_seconds"], f"restart file {path}")
@@ -1072,32 +1135,53 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         drop, zero, severe_note = restart._severe_restore(
             header, stored, arrays, cfg, path)
     longer_run = restart_continuation.longer(header, cfg)
+    # The rain archive of a moved nest belongs to the domain's owner and to no
+    # tile, so the domain's view has no slot for it: the checks of the file
+    # against the view's slots are asked without it, and the owner takes it
+    # (apply).  THE BREAKAGE THIS PREVENTS: with NSSL microphysics a nest that
+    # had moved could be saved in tiles, but not carried on in tiles.
+    from gpuwm.core.nest_accumulation import is_archive_slot
+    nest_archive = {key[8:]: value for key, value in stored.items()
+                    if key.startswith("scratch/") and is_archive_slot(key[8:])}
+    carried = {key: value for key, value in stored.items()
+               if key[8:] not in nest_archive}
     with domain_header_view(setup, template_state, arrays, elapsed) as view:
         stream_header = header.get(restart.BOUNDARY_STREAM_HEADER_KEY)
         preserved_prefix = isinstance(stream_header, dict)
         if preserved_prefix:
             live_head = getattr(getattr(view.lateral_boundaries, "intervals", None),
                                 "head_sha256", None)
-            if (live_head is not None and live_head != stream_header.get("head_sha256")
-                    and not longer_run):
-                raise RestartRefused(
-                    f"restart file {path} was written against the prepared head "
-                    f"{stream_header.get('head_sha256')}, and this run streams "
-                    f"from the prepared head {live_head}")
-            with _as_refusal(f"restart file {path} changed its forcing prefix"):
-                # A streaming resume compares the recorded intervals without
-                # waiting for future ones; a sealed twin checks its complete
-                # series against the same preserved-prefix contract.
-                restart._require_preserved_forcing_prefix(
-                    header, restart._stored_prefix_view(header, view, path=path),
-                    cfg, path=path, elapsed=elapsed)
+            try:
+                if (live_head is not None and live_head != stream_header.get("head_sha256")
+                        and not longer_run):
+                    raise RestartRefused(
+                        f"restart file {path} was written against the prepared head "
+                        f"{stream_header.get('head_sha256')}, and this run streams "
+                        f"from the prepared head {live_head}")
+                with _as_refusal(f"restart file {path} changed its forcing prefix"):
+                    # A streaming resume compares the recorded intervals without
+                    # waiting for future ones; a sealed twin checks its complete
+                    # series against the same preserved-prefix contract.
+                    restart._require_preserved_forcing_prefix(
+                        header, restart._stored_prefix_view(header, view, path=path),
+                        cfg, path=path, elapsed=elapsed)
+            except RestartRefused:
+                # As in the resident reader: another release prepares the same
+                # series with other rounding, on the same base state.
+                if not restart_continuation.prepared_again(header, stored, view):
+                    raise
         else:
             with _as_refusal(f"restart file {path} changed its forcing"):
                 same_setup = (
                     longer_run and restart_continuation.same_start_and_forcing(
                         header, view, elapsed)
                     or restart.setup_fingerprint_matches(
-                        view, header["setup_fingerprint"]))
+                        view, header["setup_fingerprint"])
+                    or restart_continuation.same_start_and_fewer_intervals(
+                        header, view, elapsed)
+                    # As the resident reader: another release rounds its
+                    # boundary data differently on the same base state.
+                    or restart_continuation.prepared_again(header, stored, view))
         with _as_refusal(f"restart file {path} was written on a different "
                          "resolved physics setup"):
             restart._require_physics_setup_match(header, view, cfg, path)
@@ -1109,9 +1193,10 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         with _as_refusal(f"restart file {path} was rejected by gpuwm's own "
                          "scheme-specific checks"):
             restart._validate_nssl2_stored_restart_state(
-                header, stored, view, cfg, path, elapsed)
+                header, carried, view, cfg, path, elapsed)
             restart._validate_thompson_aerosol_stored_restart_state(
-                stored, view, cfg, path)
+                carried, view, cfg, path)
+        older_members = restart.older_cumulus_numbers(stored, view, cfg)
     if live_clock is not None:
         stored_clock = header.get("root_external_lbc_clock",
                                   restart.ROOT_EXTERNAL_LBC_CLOCK_LEGACY)
@@ -1149,6 +1234,11 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
                 or str(stored[key].dtype) != spec["dtype"]):
             raise RestartRefused(
                 f"restart member {key} does not match its manifest entry")
+    stored.update(older_members)
+    from gpuwm.fddaobs.earlier import laid_as_now
+    laid_as_now(stored, (cfg.nz, cfg.ny, cfg.nx))
+    from gpuwm.core.cam3 import laid_as_planes
+    cam_clocks = laid_as_planes(stored, arrays)
 
     # Spectra are full-domain owner state, not ordinary streamed carriers.
     # Validate their identity and words before writing a single store value.
@@ -1159,15 +1249,14 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         restart._validate_feedback_geography(header, stored, feedback_owner, path)
     feedback_arrays = {key: value for key, value in stored.items()
                        if key.startswith(("feedback_base/", "feedback_geography/"))}
-    stored = {key: value for key, value in stored.items() if key not in feedback_arrays}
+    # A nest's own ground is on the domain already (nest_ground.lay).
+    stored = {key: value for key, value in stored.items()
+              if key not in feedback_arrays and not key.startswith(nest_ground.MEMBER)}
     with _as_refusal("stochastic checkpoint differs from this original member"):
         restart._validate_ensemble_stochastic_checkpoint(header, stored,
             SimpleNamespace(_ensemble_stochastic=stochastic_binding))
     stochastic_arrays = {key: value for key, value in stored.items() if key.startswith("stochastic/")}
     stored = {key: value for key, value in stored.items() if not key.startswith("stochastic/")}
-    from gpuwm.core.nest_accumulation import is_archive_slot
-    nest_archive = {k[8:]: v for k, v in stored.items()
-                    if k.startswith('scratch/') and is_archive_slot(k[8:])}
     stored = {k: v for k, v in stored.items()
               if not (k.startswith('scratch/') and is_archive_slot(k[8:]))}
     # Restart-only driver members the stepper restores itself
@@ -1178,11 +1267,26 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     # the shape check beside it): checked only at install, a checkpoint the
     # stepper could not take half-restored the store and the clock before it
     # was refused.
+    # The points' file goes back to who writes it (Trajectories.attach_output), not into the store.
+    from gpuwm.core.trajectory_contract import validate_checkpoint as _validate_points
+    with _as_refusal(f"restart file {path} does not carry the points of this run"):
+        _validate_points(header, stored, cfg)
+    points = stored.pop("trajectory/output_prefix", None)
+    trajectory = None if points is None else dict(header["trajectory"], prefix=points)
+    # The coupled ocean goes back to the domain's one ocean, under the resident reader's own checks.
+    with _as_refusal(f"restart file {path} does not carry the ocean of this run"):
+        restart._validate_ocean_payload(stored, header, SimpleNamespace(
+            ocean=None if ocean is None else ocean.coupler))
+    waters = {key: stored.pop(key) for key in [key for key in stored if key.startswith("ocean/")]}
+    waters = None if ocean is None else (header["driver"]["ocean"], {key[6:]: value for key, value in waters.items()})
+    from gpuwm.core.rasm import HELD_THETA
     restart_only = {}
     for key, (shape, dtype) in dict(restart_only_slots or {}).items():
         if key not in stored or key in arrays:
             continue
         value = stored[key]
+        if key == HELD_THETA and value.ndim == len(shape):
+            value = stored[key] = value[:1]  # a whole run keeps the levels above it too (rasm.ParentTheta)
         if tuple(value.shape) != tuple(shape) or value.dtype != np.dtype(dtype):
             raise RestartRefused(
                 f"restart member {key} is {tuple(value.shape)}/{value.dtype} but this "
@@ -1217,6 +1321,15 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         held_absent += zero
         notes += (severe_note,)
     extra = sorted(set(stored) - set(arrays))
+    if extra and not missing and restart_continuation.other_release(header):
+        # State this release computes without, as in the resident reader.
+        unused = [key for key in extra if key.startswith("state/")]
+        for key in unused:
+            del stored[key]
+        if unused:
+            restart_continuation.note(
+                header, "without " + ", ".join(key.partition("/")[2] for key in unused))
+        extra = sorted(set(extra) - set(unused))
     if extra:
         raise RestartRefused(
             f"restart file {path} carries {len(extra)} members this store "
@@ -1224,7 +1337,10 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     if missing:
         if not allow_missing:
             raise RestartRefused(
-                f"restart file {path} is missing {len(missing)} of the "
+                (restart_continuation.missing_arrays(
+                    header, [key.partition("/")[2] for key in missing], cfg).strip() + "  "
+                 if restart_continuation.other_release(header) else "")
+                + f"restart file {path} is missing {len(missing)} of the "
                 f"store's {len(arrays)} carriers: {missing[:8]}"
                 f"{'...' if len(missing) > 8 else ''}.  Resuming would keep "
                 "this run's PREPARATION values for them -- the silent drop "
@@ -1254,6 +1370,8 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
     from tilestream.checkpoint import restart_scalars
 
     restored_scalars = restart_scalars(header)
+    if cam_clocks:
+        restored_scalars.setdefault("radiation_owned", cam_clocks)
     for key, host in stored.items():
         target = arrays[key]
         if tuple(target.shape) != tuple(host.shape) \
@@ -1271,7 +1389,7 @@ def validate_streamed_restart(path, store, cfg, *, setup, template_state,
         nest_archive_owner=template_state if archive_state is None else archive_state,
         feedback_arrays=feedback_arrays, feedback_owner=feedback_owner,
         hailcast_version=hailcast_version, restart_only=restart_only,
-        held_absent=held_absent, notes=notes)
+        held_absent=held_absent, notes=notes, trajectory=trajectory, ocean=waters)
 
 
 @dataclasses.dataclass
@@ -1304,6 +1422,10 @@ class ValidatedStreamedRestart:
     #: lacks, zeroed on apply, and the line saying what that means.
     held_absent: tuple = ()
     notes: tuple = ()
+    #: The points' file up to the checkpoint and its record, or None.
+    trajectory: object = None
+    #: The coupled ocean's record and arrays, for the domain's one ocean to take, or None.
+    ocean: object = None
     _stochastic_applied: bool = False
 
     def apply(self) -> StreamedRestartInfo:
@@ -1316,6 +1438,8 @@ class ValidatedStreamedRestart:
             from gpuwm.io import restart
             restart._restore_feedback_setup(self.header, self.feedback_arrays,
                                             self.feedback_owner)
+        if self.feedback_owner is not None:
+            checkpoint_records.restore(self.header, self.feedback_owner)
         if "tslist" in self.header and self.nest_archive_owner is not None:
             owner = self.nest_archive_owner
             if owner._tslist_output is not None:

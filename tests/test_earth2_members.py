@@ -145,8 +145,8 @@ def test_noise_handoff_verifies_actual_metadata_and_shared_donor(tmp_path):
         earth2_run.verify_handoff(hints, handoff, out=tmp_path / "rejected")
 
 
-@pytest.mark.parametrize('package_source', ['default', 'public_hf'])
-def test_completed_batch_reuses_one_job_and_rejects_changed_identity(tmp_path, monkeypatch, package_source):
+@pytest.mark.parametrize('package_source, windows', [('default', False), ('public_hf', False), ('default', True)])
+def test_completed_batch_reuses_one_job_and_rejects_changed_identity(tmp_path, monkeypatch, package_source, windows):
     from datetime import datetime
     from gpuwm import earth2_run, era5_arco, hf_fetch
     calls = []
@@ -205,6 +205,11 @@ def test_completed_batch_reuses_one_job_and_rejects_changed_identity(tmp_path, m
     monkeypatch.setattr(era5_arco, "retrieve_era5_arco", donor)
     monkeypatch.setattr(members, "ProcessPoolExecutor", Pool)
     monkeypatch.setattr(members, "_stage_member", stage)
+    if windows:   # no fcntl there, and a one-byte msvcrt lock: a batch stopped with "No module named 'fcntl'" (3.1.0)
+        locks = []
+        monkeypatch.setitem(sys.modules, "fcntl", None)
+        monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(
+            LK_LOCK=1, LK_NBLCK=2, LK_UNLCK=0, locking=lambda handle, mode, count: locks.append(mode)))
     kwargs = dict(model="fcn3", cycle=datetime(2022, 6, 13, 18), hours=6,
         area=[40, -100, 48, -89], out=tmp_path,
         members=["n0333", "n0334", "n0335"], workers=3)

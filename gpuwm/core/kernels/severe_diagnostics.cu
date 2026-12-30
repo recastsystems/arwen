@@ -85,7 +85,7 @@ __device__ __forceinline__ float sv_gamma_tail_x(float nh) {
 
 // Updraft helicity of the three layers in one walk up the column: WRF's cal_helicity (uh_columns of uh_diag.cu), whose
 // layer is 2-5 km, with the same helpers and rounding. Planes 0-2 of `out` hold 2-5, 0-3 and 0-2 km before the
-// smoother; plane 3 holds the bands (bits 1, 2, 4) whose layers all rise.
+// smoother; plane 3 holds the bands (bits 1, 2, 4) whose layers all rise. With `low` it gets 0-1 km, bit 8.
 extern "C" __global__ void severe_helicity_columns(
     const float* __restrict__ u,       // (nz, ny, nx+1)
     const float* __restrict__ v,       // (nz, ny+1, nx)
@@ -102,14 +102,15 @@ extern "C" __global__ void severe_helicity_columns(
     const float* __restrict__ fnp,     // (nz,)
     float cf1, float cf2, float cf3, float rdx, float rdy,
     int nx, int ny, int nz,
-    float* __restrict__ out            // (4, ny, nx)
+    float* __restrict__ out,           // (4, ny, nx)
+    float* __restrict__ low            // (ny, nx) or null
 ) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int n2d = nx * ny;
     if (c >= n2d) return;
     const int cy = c / nx, cx = c - cy * nx;
-    float uh25 = 0.0f, uh03 = 0.0f, uh02 = 0.0f;
-    int bands = 7;
+    float uh25 = 0.0f, uh03 = 0.0f, uh02 = 0.0f, uh01 = 0.0f;
+    int bands = 15;
     if (cx > 0 && cy > 0) {            // corner points, as WRF stores them
         const float cft2 = -__fdiv_rn(__fmul_rn(0.5f, dnw[nz - 1]), dn[nz - 1]);
         const float cft1 = __fsub_rn(1.0f, cft2);
@@ -123,6 +124,7 @@ extern "C" __global__ void severe_helicity_columns(
             const bool in25 = zl >= 2000.0f && zu <= 5000.0f;
             const bool in03 = zl >= 0.0f && zu <= 3000.0f;
             const bool in02 = zl >= 0.0f && zu <= 2000.0f;
+            const bool in01 = zl >= 0.0f && zu <= 1000.0f;
             const int need = in25 || in03;
             if (need) {
                 if (!have) {
@@ -142,6 +144,7 @@ extern "C" __global__ void severe_helicity_columns(
                 sv_band(in25, rising, layer, 1, uh25, bands);
                 sv_band(in03, rising, layer, 2, uh03, bands);
                 sv_band(in02, rising, layer, 4, uh02, bands);
+                sv_band(in01, rising, layer, 8, uh01, bands);
                 wa = wb;
                 ra = rb;
             }
@@ -153,6 +156,42 @@ extern "C" __global__ void severe_helicity_columns(
     out[n2d + c] = uh03;
     out[2 * n2d + c] = uh02;
     out[3 * n2d + c] = (float)bands;
+    if (low) low[c] = uh01;
+}
+
+// The running maxima of one step's helicity in one launch: per target uh_smooth_max of uh_diag.cu and the two boundary
+// copies behind it. A cell of the west column or the south row takes the value of the cell inward of it, whether that
+// one is folded already or not: the maximum with the same sample twice is the same.
+__device__ __forceinline__ void sv_fold(float* t, const float* uh, bool open, bool turned, int c, int cs, int nx) {
+    if (!t) return;
+    float most = t[cs];
+    if (open) {
+        float now = sv_smooth(uh, cs, nx);
+        if (turned) now = -now;
+        if (now > most) most = now;
+    }
+    t[c] = most;
+}
+extern "C" __global__ void severe_helicity_maxima(
+    const float* __restrict__ helicity,  // (4, ny, nx) of severe_helicity_columns
+    const float* __restrict__ low,       // (ny, nx), its 0-1 km plane; null without max01
+    const float* __restrict__ f,         // Coriolis, null: WRF's own fold
+    float* max25, float* also25,         // two windows of 2-5 km, each null or (ny, nx)
+    float* max01, float* max02, float* max03,
+    int nx, int ny
+) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int n2d = nx * ny;
+    if (c >= n2d) return;
+    const int cy = c / nx, cx = c - cy * nx;
+    const int js = cy > 0 ? cy : 1, is = cx > 0 ? cx : 1, cs = js * nx + is;
+    const int bands = (is <= nx - 2 && js <= ny - 2) ? (int)helicity[3 * n2d + cs] : 0;
+    const bool turned = f && f[cs] < 0.0f;
+    sv_fold(max25, helicity, bands & 1, turned, c, cs, nx);
+    sv_fold(also25, helicity, bands & 1, turned, c, cs, nx);
+    sv_fold(max03, helicity + n2d, bands & 2, turned, c, cs, nx);
+    sv_fold(max02, helicity + 2 * n2d, bands & 4, turned, c, cs, nx);
+    sv_fold(max01, low, bands & 8, turned, c, cs, nx);
 }
 
 // The large eddies sample ground stress and buoyancy over a neighbourhood.

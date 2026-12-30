@@ -57,7 +57,7 @@ def init_fast_backend(rad) -> None:
     maxr = os.environ.get("GPUWM_RRTMGP_MAXRREG", "").strip()
     if maxr.isdigit() and int(maxr) > 0:
         opts.append(f"--maxrregcount={int(maxr)}")
-    with open(_FAST_SRC) as f:
+    with open(_FAST_SRC, encoding="utf-8") as f:
         src = f.read()
     # GPUWM_GFS_RRTMGP_W30=1 (experimental, opt-in): another cloud form, applied in memory.
     from gpuwm.core.gfs_radiation_w30 import unit_source
@@ -108,6 +108,7 @@ def init_fast_backend(rad) -> None:
         return d
 
     def build_gas(T):
+        from gpuwm.ingest.host_arrays import contiguous
         s = GasTabFast()
         s.ngpt, s.nbnd, s.ntemp, s.neta, s.npres, s.nflav = (
             T["ngpt"], T["nbnd"], T["ntemp"], T["neta"], T["npres"], T["nflav"],
@@ -118,7 +119,7 @@ def init_fast_backend(rad) -> None:
             m = T["minors"][a]
             # Transpose kminor [ncontrib, neta, ntemp] -> [neta, ntemp, ncontrib] for unit-stride warp reads
             if m["k"].size:
-                km_t = np.ascontiguousarray(np.transpose(m["k"], (1, 2, 0)), dtype=np.float32)
+                km_t = contiguous(np.transpose(m["k"], (1, 2, 0)), np.float32)
             else:
                 km_t = np.zeros(1, dtype=np.float32)
             s.kminor_T[a] = ptr(rad._arr(km_t, np.float32))
@@ -179,10 +180,13 @@ def init_fast_backend(rad) -> None:
         if T["kind"] == "lw":
             s.nplanck = T["nplanck"]
             # Interleave kmajor & pfrac as float2 [npres+1, neta, ntemp, ngpt]
-            km_t = np.transpose(T["kmajor"], (1, 2, 3, 0)).astype(np.float32, copy=False)
-            pf_t = np.transpose(T["pfrac"], (1, 2, 3, 0)).astype(np.float32, copy=False)
-            kp = np.ascontiguousarray(np.stack([km_t, pf_t], axis=-1), dtype=np.float32)
-            s.kmaj_pfrac_T = ptr(rad._arr(kp, np.float32))
+            km_t = contiguous(np.transpose(T["kmajor"], (1, 2, 3, 0)), np.float32)
+            pf_t = contiguous(np.transpose(T["pfrac"], (1, 2, 3, 0)), np.float32)
+            kp = cp.empty((*km_t.shape, 2), cp.float32)
+            for at, table in enumerate((km_t, pf_t)):
+                kp[..., at] = cp.asarray(table)
+            rad._dev.append(kp)
+            s.kmaj_pfrac_T = ptr(kp)
             s.kmajor_T = 0
             s.totplnk = ptr(rad._arr(T["totplnk"], np.float32))
             s.inv_totplnk_delta = float(1.0 / T["totplnk_delta"])
@@ -192,10 +196,10 @@ def init_fast_backend(rad) -> None:
         else:
             s.nplanck = 0
             s.kmaj_pfrac_T = 0
-            km_t = np.ascontiguousarray(np.transpose(T["kmajor"], (1, 2, 3, 0)), dtype=np.float32)
+            km_t = contiguous(np.transpose(T["kmajor"], (1, 2, 3, 0)), np.float32)
             s.kmajor_T = ptr(rad._arr(km_t, np.float32))
             # Transpose krayl [2, ngpt, neta, ntemp] -> [2, neta, ntemp, ngpt]
-            kr_t = np.ascontiguousarray(np.transpose(T["krayl"], (0, 2, 3, 1)), dtype=np.float32)
+            kr_t = contiguous(np.transpose(T["krayl"], (0, 2, 3, 1)), np.float32)
             s.krayl_T = ptr(rad._arr(kr_t, np.float32))
             rad._toa_dev = rad._arr(np.zeros(T["ngpt"], dtype=np.float32), np.float32)
             s.toa = ptr(rad._toa_dev)
@@ -1251,23 +1255,25 @@ def run_pool_radiation_v2(host, seam_state, valid) -> None:
             _check_shape_and_dev(cp, T[tname], tshp, dev_id, tname)
 
         # Host preflight for host.cells (validate bounds on CPU BEFORE any GPU upload or publication!)
+        from gpuwm.ingest.field_formula import count, greatest, smallest
+        from gpuwm.ingest.host_arrays import contiguous, duplicate
         snap = getattr(host, "_v2_cells_snap", None)
         snap_nmesh = getattr(host, "_v2_cells_nmesh", None)
         cells_unchanged = (
             snap is not None
             and snap_nmesh == nmesh
             and getattr(host, "_v2_cells_i32", None) is not None
-            and np.array_equal(cells_raw, snap)
+            and cells_raw.shape == snap.shape and not count("own != before", own=cells_raw, before=snap)
         )
         cells_i32_np = None
         cells_snap_new = None
         if not cells_unchanged:
-            c_min = int(cells_raw.min())
-            c_max = int(cells_raw.max())
+            c_min = int(smallest("cell", cell=cells_raw))
+            c_max = int(greatest("cell", cell=cells_raw))
             if c_min < 0 or c_max >= nmesh:
                 raise ValueError(f"host.cells values [{c_min}, {c_max}] out of range [0, {nmesh})")
-            cells_i32_np = np.ascontiguousarray(cells_raw, dtype=np.int32)
-            cells_snap_new = cells_i32_np.copy()
+            cells_i32_np = contiguous(cells_raw, np.int32)
+            cells_snap_new = duplicate(cells_i32_np)
             cells_snap_new.setflags(write=False)
 
         # If _idx is already populated before _load_months, validate its arity/shapes/dtypes pre-launch

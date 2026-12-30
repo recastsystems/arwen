@@ -46,6 +46,20 @@ def radiation_adapters(adapter):
     return tuple(visit(adapter))
 
 
+def share_learned_width(schemes):
+    """One width for the legacy RRTMG calls of several buffers of one domain, once a call of one of them had no room.
+
+    The windows of a domain in tiles take turns in the buffers, each with a scheme of its own: without this every
+    buffer would find out by a failed call of its own.
+    """
+    first = {}
+    for scheme in schemes:
+        for place, item in enumerate(radiation_adapters(scheme)):
+            if type(item).__name__ == "RRTMGLegacyRadiation":
+                mine = item.__dict__.setdefault("learned_width", {"most": None})
+                item.learned_width = first.setdefault(place, mine)
+
+
 def modern_radiation_adapters(adapter):
     return tuple(item for item in radiation_adapters(adapter)
                  if type(item).__module__ == "gpuwm.core.rrtmgp"
@@ -58,6 +72,14 @@ def attach_modern_workspace(adapter, workspace):
         for engine in modern_radiation_adapters(adapter):
             engine.column_chunk = workspace.column_chunk
             engine.chunk_workspace = workspace
+
+
+def at_tile_width(adapter):
+    """CAM as a tile is planned: :data:`gpuwm.core.cam3_memory.TILE_WORKERS` columns at a time and never more."""
+    from gpuwm.core.cam3_memory import TILE_WORKERS
+    for item in radiation_adapters(adapter):
+        if type(item).__name__ == "Cam3Radiation":
+            item.column_chunk = item.most_columns = min(item.column_chunk, TILE_WORKERS)
 
 
 def legacy_radiation_adapter(adapter):
@@ -502,16 +524,16 @@ class ColumnTableRadiation:
                  legacy_cloud_fraction_flags(int(cfg.mp_physics)))
         cup_active=int(getattr(cfg,'cu_physics',0)) == 10
         flags=None
-        if 'radiation_cldfra3' in fields:
-            cf = fields['radiation_cldfra3'].reshape(nz,ncol)
+        from gpuwm.core.cloud_fraction import settled_cloud_fraction
+        cf=settled_cloud_fraction(fields,moist['qc'],moist['qi'],icloud=cfg.icloud,mp_physics=cfg.mp_physics,
+                                  f_qi=fqi,columns=grid)
+        if cf is not None:
+            pass
         elif cup_active and cfg.icloud == 1:
             cf,flags=cal_cldfra1(moist['qv'],moist['qc'],moist['qi'],moist['qs'],t,p,
                 f_qc=True,f_qi=fqi,f_qs=fqs,return_flags=True,
                 mp_physics=95 if int(cfg.mp_physics)==95 else None,
                 f_ice_phy=grid(state.f_ice_phy) if int(cfg.mp_physics)==95 else None)
-        elif cup_active and cfg.icloud == 2:
-            from gpuwm.core.rrtmgp import cal_cldfra2
-            cf=cal_cldfra2(moist['qc'],moist['qi'],f_qc=True,f_qi=fqi)
         else:
             cf=(cal_cldfra1(moist['qv'],moist['qc'],moist['qi'],moist['qs'],t,p,
                            f_qc=True,f_qi=fqi,f_qs=fqs,
@@ -520,7 +542,7 @@ class ColumnTableRadiation:
             from gpuwm.core.kfcup_radiation import merge_kfcup_clouds
             moist['qc'],cf=merge_kfcup_clouds(moist['qc'].copy(),cf,flags,fields,cfg,level_major=True)
         from gpuwm.core.mynn_radiation import merge_mynn_bl_clouds, mynn_bl_cloud_active, resolved_cloud_kept, wrf_itimestep, phase_elapsed
-        active_bl=(int(cfg.icloud)!=3 and mynn_bl_cloud_active(
+        active_bl=(int(cfg.icloud) not in (2,3) and mynn_bl_cloud_active(
             getattr(cfg,'bl_pbl_physics',0),getattr(cfg,'icloud_bl',0)))
         if active_bl:
             moist['qc']=moist['qc'].copy();moist['qi']=moist['qi'].copy()
@@ -529,7 +551,7 @@ class ColumnTableRadiation:
             qi_bl=grid(fields['qi_bl']) if active_bl else None,
             cldfra_bl=grid(fields['cldfra_bl']) if active_bl else None,
             bl_pbl_physics=getattr(cfg,'bl_pbl_physics',0),
-            icloud_bl=0 if int(cfg.icloud)==3 else getattr(cfg,'icloud_bl',0),
+            icloud_bl=0 if int(cfg.icloud) in (2,3) else getattr(cfg,'icloud_bl',0),
             itimestep=wrf_itimestep(phase_elapsed(state),cfg.dt) if active_bl else 1,
             bl_mynn_version=getattr(cfg,'bl_mynn_version','wrf_461'),
             temperature=t if active_bl else None, keep_resolved=resolved_cloud_kept(cfg))

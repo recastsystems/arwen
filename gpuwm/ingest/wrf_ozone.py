@@ -397,6 +397,28 @@ _DEVICE_TABLES: dict = {}
 DEVICE_CHUNK = 262144
 
 
+def _device_climatology(climo):
+    """``(climo, latitude, table)`` on this card, or ``(climo, None, None)`` where the native route would not run.
+
+    Made once per climatology and card; a stream other than the one that uploaded the two arrays waits for them.
+    """
+    import cupy as cp
+    from gpuwm.core.device_cache import cached_ready
+
+    def upload():
+        inputs = _native_climatology(climo)
+        if inputs is None:
+            return climo, None, None
+        latitude, ozone = inputs
+        if not (np.isfinite(latitude).all() and np.all(np.diff(latitude) > 0) and np.isfinite(ozone).all()):
+            return climo, None, None
+        # (12, nlat, 59): one month is a contiguous (nlat, 59) block whose rows gather into
+        # the (columns, 59) result.
+        return climo, cp.asarray(latitude), cp.asarray(np.ascontiguousarray(np.transpose(ozone, (2, 1, 0))))
+
+    return cached_ready(cp, _DEVICE_TABLES, (id(climo), int(cp.cuda.Device().id)), upload)
+
+
 def ozn_latitude_time_int_device(julian, xlat, climo: OzoneClimatology | None = None):
     """:func:`ozn_latitude_time_int` on the card, from the live latitudes, bit for bit.
 
@@ -418,22 +440,7 @@ def ozn_latitude_time_int_device(julian, xlat, climo: OzoneClimatology | None = 
 
     if climo is None:
         climo = load_ozone_climatology()
-    device = int(cp.cuda.Device().id)
-    tables = _DEVICE_TABLES.get((id(climo), device))
-    if tables is None or tables[0] is not climo:
-        inputs = _native_climatology(climo)
-        if inputs is None:
-            tables = (climo, None, None)
-        else:
-            latitude, ozone = inputs
-            usable = (np.isfinite(latitude).all() and np.all(np.diff(latitude) > 0)
-                      and np.isfinite(ozone).all())
-            # (12, nlat, 59): one month is a contiguous (nlat, 59) block whose rows gather into
-            # the (columns, 59) result.
-            tables = ((climo, cp.asarray(latitude), cp.asarray(np.ascontiguousarray(
-                np.transpose(ozone, (2, 1, 0))))) if usable else (climo, None, None))
-        _DEVICE_TABLES[(id(climo), device)] = tables
-    _climo, latitude, table = tables
+    _climo, latitude, table = _device_climatology(climo)
     if table is None:
         return None
     y = cp.ascontiguousarray(cp.asarray(xlat, dtype=cp.float32).reshape(-1))

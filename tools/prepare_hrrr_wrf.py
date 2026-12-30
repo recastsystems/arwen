@@ -266,6 +266,39 @@ def _source_manifest_extension(*, predecessor: Path, extended: Path,
 _BRIDGE_HOUR = re.compile(r"^(atmosphere|soil)-f([0-9]{2})/")
 
 
+#: Gate rows that tell which hours a bridge holds; every other row is one for all hours.
+_BRIDGE_HOUR_LISTS = ("valid_times", "forecast_hours", "source_forecast_hours")
+
+
+def _extended_bridge_gate(prior: dict[str, str], added: dict[str, str], suffix: Path,
+                          lead: int, count: int) -> dict[str, str]:
+    """The gate of the prior bridge with one more hour: hour lists grow, the filled aerosol cells add up."""
+    gate = dict(prior)
+    for key in _BRIDGE_HOUR_LISTS:
+        if key in prior and key in added:
+            gate[key] = f"{prior[key]},{added[key].rsplit(',', 1)[-1]}"
+    if "model_forcing_hours" in prior:
+        gate["model_forcing_hours"] = ",".join(map(str, range(count)))
+    gate["series_count"] = str(count)
+    counted = [key for key in prior if _BRIDGE_AEROSOL_COUNT.match(key)]
+    if counted:
+        # A gate counts over all its hours; the inventory has a row for each hour and level.
+        header, *rows = [line.split("\t") for line in
+                         (suffix / "inventory.tsv").read_text(encoding="utf-8").splitlines()]
+        rows = [dict(zip(header, row)) for row in rows]
+        for key in counted:
+            variable, stage = _BRIDGE_AEROSOL_COUNT.match(key).groups()
+            column = {"masked": "masked_inside_crop", "zero": "fill_zero"}.get(stage, stage)
+            gate[key] = str(int(prior[key]) + sum(
+                int(row[column]) for row in rows
+                if row["role"] == f"atmosphere-f{lead:02d}" and row["variable"] == variable))
+    return gate
+
+
+_BRIDGE_AEROSOL_COUNT = re.compile(
+    r"^aerosol_(QN[A-Z]+)_(masked|nearest_neighbor|four_pt|average_4pt|zero)$")
+
+
 def _bridge_manifest_extension(*, predecessor: Path, suffix: Path,
                                output: Path, old_hours, new_hours
                                ) -> dict[str, object]:
@@ -340,15 +373,14 @@ def _bridge_manifest_extension(*, predecessor: Path, suffix: Path,
             != ",".join(map(str, [old_hours[-1], lead]))):
         raise ValueError("bridge gates do not describe the proven windows")
     for key in set(prior_gate) & set(suffix_gate) - {
-            "forecast_hours", "series_count"}:
-        if prior_gate[key] != suffix_gate[key]:
+            *_BRIDGE_HOUR_LISTS, "model_forcing_hours", "series_count"}:
+        if not _BRIDGE_AEROSOL_COUNT.match(key) and prior_gate[key] != suffix_gate[key]:
             raise ValueError(f"suffix bridge changes immutable gate field {key}")
     if gate_supplement_fields(prior_gate) != suffix_fields:
         raise ValueError("supplement inventory changes the sealed prefix; prepare the complete window to change fields")
     if gate_soil_surface_fields(prior_gate) != suffix_soil_fields:
         raise ValueError("optional soil surface inventory changes the sealed prefix; prepare the complete window to change fields")
-    prior_gate["forecast_hours"] = ",".join(map(str, new_hours))
-    prior_gate["series_count"] = str(len(new_hours))
+    prior_gate = _extended_bridge_gate(prior_gate, suffix_gate, suffix, lead, len(new_hours))
     gate_path = output / "gate.txt"
     gate_path.write_text(
         "".join(f"{key}\t{value}\n" for key, value in prior_gate.items()),
@@ -1769,7 +1801,7 @@ def _require_microphysics_tables(profile: str) -> None:
     # CCN_ACTIVATE.BIN.  Asking the classic set here made a fresh home's
     # first HRRR forecast make it on the card, then look for the
     # activation table in the card's folder, where nothing had put it:
-    # go stopped at prepare (3.0.20, cut3020/fch hrrr3).
+    # go stopped at prepare (3.0.20).
     classic = str(switches.get("thompson_version") or "wrf_461") == "wrf_461"
     needed = tuple(CLASSIC_TABLE_ASSETS) if classic and mp_physics in (THOMPSON_MP_PHYSICS, 28) else ()
     if mp_physics == 28:

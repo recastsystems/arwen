@@ -144,6 +144,7 @@ def test_terrain_of_another_account_does_not_end_a_finished_download(geog, monke
     from test_fetch_geog import _build_archive, _fake_transport, _pin
 
     root, east, _ = geog
+    _installed_by_gpuwm(root)
     before = _read(east).copy()
     data = _build_archive(("alpha_ds",))
     monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", (_pin("alpha_ds", data),))
@@ -157,6 +158,32 @@ def test_terrain_of_another_account_does_not_end_a_finished_download(geog, monke
                                   urlopen_fn=_fake_transport({"alpha_ds.tar.bz2": data})) == 1
     assert any("the east-of-180 repair is not written" in line for line in said)
     assert (_read(east) == before).all()
+
+
+def _installed_by_gpuwm(root):
+    files, size = geog_assets.dataset_corpus(root, geog_assets.GMTED_DATASET)
+    geog_assets.publish_archive_entry(root, geog_assets.archive_for(geog_assets.GMTED_DATASET).filename, {
+        "datasets": {geog_assets.GMTED_DATASET: {"files": files, "bytes": size}}})
+
+
+def test_a_persons_own_terrain_tiles_are_not_written_and_ours_are(geog, monkeypatch):
+    """A fetch of another dataset put our heights into the tiles of a WPS user's own folder."""
+    from test_fetch_geog import _build_archive, _fake_transport, _pin
+
+    root, east, _ = geog
+    data = _build_archive(("alpha_ds",))
+    pins = tuple(pin for pin in geog_assets.GEOG_ARCHIVES if pin.dataset == geog_assets.GMTED_DATASET)
+    monkeypatch.setattr(geog_assets, "GEOG_ARCHIVES", (*pins, _pin("alpha_ds", data)))
+    ask = dict(root=root, datasets=("alpha_ds",), source="hf", urlopen_fn=_fake_transport({"alpha_ds.tar.bz2": data}))
+    before, inode, said = east.read_bytes(), east.stat().st_ino, []
+    for staged in (1, 0):                                   # with a download beside it, and with none
+        assert geog_assets.fetch_geog(**ask, progress=said.append) == staged
+        assert east.read_bytes() == before and east.stat().st_ino == inode
+    assert not (root / geog_assets.GMTED_E180_MARK).exists()
+    assert sum("gpuwm did not download this folder, so its tiles stay as they are" in line for line in said) == 2
+    _installed_by_gpuwm(root)
+    assert geog_assets.fetch_geog(**ask, progress=said.append) == 0
+    assert _read(east)[8784 - 8401 + 3, 0 + 3] == 812
 
 
 def test_the_shipped_patch_carries_taveuni():

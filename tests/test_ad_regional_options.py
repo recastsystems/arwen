@@ -23,14 +23,15 @@ def test_every_option_is_off_by_default():
     r = Regularisation()
     assert r.diff6_limiter_width == 0.0
     assert r.cloud_fraction == "live"
-    assert r.trace_ice == 0.0
+    assert r.trace_ice == 0.0 and r.trace_cut == 0.0
     assert not r.active
     assert options.current() == r
 
 
 @pytest.mark.parametrize("kw", [{"diff6_limiter_width": -1.0}, {"diff6_limiter_width": float("nan")},
                                 {"diff6_limiter_width": float("inf")}, {"cloud_fraction": "frozen"},
-                                {"trace_ice": -1e-6}, {"trace_ice": float("nan")}])
+                                {"trace_ice": -1e-6}, {"trace_ice": float("nan")},
+                                {"trace_cut": -1e-6}, {"trace_cut": float("inf")}])
 def test_bad_values_are_refused_by_name(kw):
     with pytest.raises(ValueError, match=next(iter(kw))):
         Regularisation(**kw)
@@ -174,19 +175,19 @@ def test_the_trace_ice_option_says_when_it_has_nothing_to_act_on():
     assert "mp_physics = 1" in inert_options(reg, SimpleNamespace(mp_physics=1))[0]
 
 
-def test_the_sensitivity_command_takes_thompsons_traces_of_ice_at_a_finite_amount_unless_told_otherwise():
+def test_the_sensitivity_command_drops_the_derivative_to_traces_between_steps_unless_told_otherwise():
     import argparse
     from types import SimpleNamespace
     from gpuwm.ad import cli
     p = argparse.ArgumentParser(prog="gpuwm")
     cli.register_cli(p.add_subparsers(dest="command"))
     ask = ["sensitivity", "storm48-real", "--steps", "75", "--measure", "thp"]
-    assert p.parse_args(ask).trace_ice is None                              # the case decides
-    assert p.parse_args(ask + ["--trace-ice", "0"]).trace_ice == 0.0         # the exact derivative
-    assert p.parse_args(["adjoint-test", "storm48-real"]).trace_ice == 0.0   # this command tests the exact one
+    assert p.parse_args(ask).trace_cut is None and p.parse_args(ask).trace_ice is None   # the case decides
+    assert p.parse_args(ask + ["--trace-cut", "0"]).trace_cut == 0.0         # the exact derivative
+    assert p.parse_args(["adjoint-test", "storm48-real"]).trace_cut == 0.0   # this command tests the exact one
     mine = Regularisation(cloud_fraction="held")
     thompson = options.sensitivity_default(mine, SimpleNamespace(mp_physics=8))
-    assert thompson.trace_ice == options.TRACE_ICE == 1e-6 and thompson.cloud_fraction == "held"
+    assert thompson.trace_cut == options.TRACE_CUT == 1e-6 and thompson.trace_ice == 0.0 and thompson.cloud_fraction == "held"
     assert options.sensitivity_default(mine, SimpleNamespace(mp_physics=1)) is mine
     assert not options.sensitivity_default(None, SimpleNamespace(mp_physics=28)).active
 

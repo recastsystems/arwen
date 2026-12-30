@@ -405,6 +405,9 @@ def _bind_entry_points(library: ctypes.CDLL, *, u8p, u64p, f64p, size) -> None:
         library.gpuwm_static_grid_arrays.argtypes = [
             ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32, f64p, size]
         library.gpuwm_static_grid_arrays.restype = ctypes.c_int32
+    if hasattr(library, "gpuwm_static_grid_set"):
+        library.gpuwm_static_grid_set.argtypes = [ctypes.c_uint64, ctypes.POINTER(_WantedArray), size]
+        library.gpuwm_static_grid_set.restype = ctypes.c_int32
     library.gpuwm_static_grid_transform.argtypes = [
         ctypes.c_uint64, ctypes.c_uint32, f64p, f64p, size]
     library.gpuwm_static_grid_transform.restype = ctypes.c_int32
@@ -566,6 +569,28 @@ def grid_arrays(handle: int, stagger: int, kinds: tuple[int, ...],
         f"grid_arrays[{stagger},{kinds}]")
     arrays = dict(zip(ordered, out))
     return tuple(arrays[kind] for kind in kinds)
+
+
+class _WantedArray(ctypes.Structure):
+    """One row of ``gpuwm_static_grid_set`` (``WantedArray`` in capi/grid.rs)."""
+
+    _fields_ = [("stagger", ctypes.c_uint32), ("kind", ctypes.c_uint32), ("out", ctypes.c_void_p),
+                ("len", ctypes.c_size_t)]
+
+
+def grid_set(handle: int, wanted) -> dict[tuple[int, int], np.ndarray] | None:
+    """Derived arrays of several staggers in one call: ``wanted`` rows are ``(stagger, kind, (ny, nx))``.
+
+    None from a library staged before that call was in it: its callers ask for each array by itself."""
+    library = load()
+    if not hasattr(library, "gpuwm_static_grid_set"):
+        return None
+    out = {(int(stagger), int(kind)): np.empty(tuple(map(int, shape)), dtype=np.float64)
+           for stagger, kind, shape in wanted}
+    rows = (_WantedArray * max(1, len(out)))(*(
+        _WantedArray(stagger, kind, value.ctypes.data, value.size) for (stagger, kind), value in out.items()))
+    _check(library, library.gpuwm_static_grid_set(ctypes.c_uint64(handle), rows, len(out)), "grid_set")
+    return out
 
 
 def wrf_cell_geometry(dx, dy, msftx=None, msfty=None, *, shape=None):

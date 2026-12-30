@@ -600,6 +600,10 @@ def make_rain_number(q_rain_m3, temperature_k) -> np.ndarray:
     power, which Fortran evaluates as a REAL power of 10.0, and ``8. *``
     it is a REAL product widened on assignment.  ``Q_rain / 6.0`` is a
     REAL quotient formed before the left-associative product widens.
+
+    A mass of zero has the number zero.  The Fortran divides by it: a
+    trace of 1.4e-45 kg/kg times the density of thin air is zero in
+    REAL, its number was not a number, and the start was refused.
     """
     q_rain = _f32(q_rain_m3)
     temp = _f32(temperature_k)
@@ -622,8 +626,10 @@ def make_rain_number(q_rain_m3, temperature_k) -> np.ndarray:
     n0 = np.where(cold, np.float64(np.float32(8.0e8)),
                   np.where(ramp, n0_ramp, np.float64(np.float32(8.0e6))))
     # :9189  lambda = SQRT(SQRT(N0*am_r*6.0/Q_rain)), DOUBLE.
+    none = q_rain == np.float32(0.0)
     lam = np.sqrt(np.sqrt(n0 * np.float64(am_r) * np.float64(6.0)
-                          / q_rain.astype(np.float64)))
+                          / np.where(none, np.float64(1.0),
+                                     q_rain.astype(np.float64))))
     # :9190  qnr = Q_rain / 6.0 * lambda*lambda*lambda / am_r
     first = np.asarray(q_rain / np.float32(6.0), dtype=np.float32)
     qnr = first.astype(np.float64) * lam * lam * lam / np.float64(am_r)
@@ -636,12 +642,13 @@ def rain_median_volume_diameter_m(rain_mass_m3,
     """The median volume diameter of an exponential rain population, m.
 
     ``3.672 / lambda`` with ``lambda = (pi rho_w N / rr)**(1/3)``, the
-    size a reader checks a rain number against.  A diagnostic for
-    receipts and tests, not a scheme quantity.
+    size a reader checks a rain number against, and 0 where there are no
+    drops (a NaN there would stop the start's proof.json).  A diagnostic
+    for receipts and tests, not a scheme quantity.
     """
     from gpuwm.ingest import field_formula
 
-    return field_formula.compute("factor / cube_root(water * float64(number) / float64(mass))", factor=float(MVD_FACTOR),
+    return field_formula.compute("where(number > 0, factor / cube_root(water * float64(number) / float64(mass)), 0.0)", factor=float(MVD_FACTOR),
                                  water=np.pi * 1000.0, number=rain_number_m3, mass=rain_mass_m3)
 
 
@@ -653,7 +660,7 @@ def ice_mean_diameter_m(ice_mass_m3, ice_number_m3) -> np.ndarray:
     """
     from gpuwm.ingest import field_formula
 
-    return field_formula.compute("3.0 / cube_root(ice * float64(number) / float64(mass))", ice=np.pi * 890.0,
+    return field_formula.compute("where(number > 0, 3.0 / cube_root(ice * float64(number) / float64(mass)), 0.0)", ice=np.pi * 890.0,
                                  number=ice_number_m3, mass=ice_mass_m3)
 
 
@@ -666,7 +673,7 @@ def droplet_mean_diameter_m(cloud_mass_m3, cloud_number_m3) -> np.ndarray:
     """
     from gpuwm.ingest import field_formula
 
-    return field_formula.compute("cube_root(6.0 * float64(mass) / (water * float64(number)))", water=np.pi * 1000.0,
+    return field_formula.compute("where(number > 0, cube_root(6.0 * float64(mass) / (water * float64(number))), 0.0)", water=np.pi * 1000.0,
                                  number=cloud_number_m3, mass=cloud_mass_m3)
 
 

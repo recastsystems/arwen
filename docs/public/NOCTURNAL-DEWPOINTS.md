@@ -201,8 +201,8 @@ directory on the path rather than yours -- but every `python -c` and
 **1e. Check you are not talking to a second Python.**
 
 ```bash
-which gpuwm     # Windows: where gpuwm
-which pip       # Windows: where pip
+which gpuwm     # Windows: where.exe gpuwm
+which pip       # Windows: where.exe pip
 ```
 
 More than one result means more than one environment, and the first

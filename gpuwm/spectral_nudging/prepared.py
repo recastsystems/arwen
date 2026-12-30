@@ -123,6 +123,12 @@ class AnalysisWriter:
         self.seconds += time.perf_counter()-started
 
 
+def allocate_for(state,cfg,exp,grid_id=None):
+    """The held tendencies of a domain or of a slab of it, before its store takes the state's arrays."""
+    if getattr(exp,'nudging',None) is not None:
+        allocate_held_tendencies(state,cfg,selected(exp,grid_id))
+
+
 def allocate_held_tendencies(state,cfg,controls):
     """Allocate persistent cadence buffers before restoring a checkpoint."""
     if controls is not None and controls.grid_sfdda:
@@ -140,7 +146,9 @@ def allocate_held_tendencies(state,cfg,controls):
 
 class PreparedNudging:
     """Refresh endpoints only when the existing lateral forcing slot changes."""
-    def __init__(self,state,cfg,exp,prepared_root,source_sha256,*,grid_id=None):
+    #: The domain's tiled owner (gpuwm.core.streaming.StreamedDomain), None for a domain on the card.
+    streamed = None
+    def __init__(self,state,cfg,exp,prepared_root,source_sha256,*,grid_id=None,streamed=None):
         from gpuwm.ingest.lateral_bc import attach_streaming_lateral_boundaries
         from .forecast import attach
         grid_id = exp.root.grid_id if grid_id is None else grid_id
@@ -157,6 +165,12 @@ class PreparedNudging:
         self.refresh_seconds = 0.
         self.frame_digests = {}
         self.plan = None
+        self.streamed = streamed
+        if streamed is not None:
+            # A domain in tiles: its fields are in the store, its clock with them.
+            from tilestream.nudging_windows import attach_windows
+            attach_windows(self,streamed)
+            return
         elapsed = state.elapsed_seconds
         if cfg.specified:
             attach_streaming_lateral_boundaries(state,state.lateral_boundaries,allow_prestaged=False)
@@ -169,6 +183,11 @@ class PreparedNudging:
 
     def frame(self,index):
         import cupy as cp
+        host = self.host_frame(index)
+        return self.compose({name:cp.asarray(a,dtype=cp.float32) for name,a in host.items()})
+
+    def host_frame(self,index):
+        """The analysis at ``offsets[index]`` as it was written, its bytes checked."""
         from gpuwm.ingest.prepared_mmap import map_npy_readonly
         from gpuwm.ingest.prepared_writer import native_hasher,hash_arrays,batch_budget
         marker = self.root/f'{index:05d}.json'
@@ -191,11 +210,15 @@ class PreparedNudging:
         hashes = hash_arrays(hasher,list(host.values()),workers=batch_budget()[0])
         if any(sha != meta['files'][name]['sha256'] for name,sha in zip(FIELDS,hashes)):
             raise ValueError('nudging analysis checksum failed')
-        values = {name:cp.asarray(a,dtype=cp.float32) for name,a in host.items()}
+        self.frame_digests[str(index)] = digest(marker)
+        return host
+
+    def compose(self,values):
+        """The nudged quantities of these device arrays (whole columns, or the same levels of each)."""
+        import cupy as cp
         for name in ('thb','phb'):
             if values[name].ndim == 1:
                 values[name] = values[name][:,None,None]
-        self.frame_digests[str(index)] = digest(marker)
         temperature = values['thp']+values['thb']
         if self.cfg.use_theta_m:
             from gpuwm.core.constants import RVOVRD
@@ -204,7 +227,30 @@ class PreparedNudging:
             temperature *= (values['pressure']/cp.float32(100000.))**cp.float32(287./1004.5)
         return dict(u=values['u'],v=values['v'],temperature=temperature,geopotential=values['php']+values['phb'],qv=values['qv'])
 
+    def wait_prepared(self,offset):
+        """Wait for the boundary interval that ends at ``offset``.
+
+        A chained forecast starts while its later forcing times are still
+        prepared, and each time's analysis is written before the interval
+        ending on it is published.  An analysis cadence coarser than the
+        boundaries' (gfdda_interval_m) asks for a later time than the
+        interval in hand, and its files were then not there yet.
+
+        Only a series still being prepared can be waited for.  The resident
+        one of ``gpuwm standby`` has the same ``bounds`` and is complete, its
+        analyses with it.
+        """
+        intervals = getattr(getattr(self.state,'lateral_boundaries',None),'intervals',None)
+        if not hasattr(intervals,'require'):
+            return
+        for index,(_start,end) in enumerate(getattr(intervals,'bounds',None) or ()):
+            if end >= offset:
+                if offset > 0:
+                    intervals.require(index)
+                return
+
     def endpoints(self,interval):
+        self.wait_prepared(interval.end_seconds)
         a,b = self.frame(self.offsets.index(interval.start_seconds)),self.frame(self.offsets.index(interval.end_seconds))
         return {name:(a[name],b[name]) for name in a if self.controls.coefficient(name)>0}
 
@@ -217,6 +263,8 @@ class PreparedNudging:
         return SimpleNamespace(start_seconds=self.offsets[index],end_seconds=self.offsets[index+1])
 
     def replace(self,interval):
+        if self.streamed is not None:
+            return  # the tiled step asks for its own analyses
         started = time.perf_counter()
         elapsed = interval.start_seconds
         interval = self.analysis_interval(elapsed)
@@ -229,12 +277,19 @@ class PreparedNudging:
         self.refresh_seconds += time.perf_counter()-started
 
     def receipt(self):
+        if self.streamed is not None:
+            self.windows.check_at_seam()
+            return dict(enabled=True,config=self.controls.to_dict(),forcing_refreshes=self.loads,forcing_refresh_host_seconds=self.refresh_seconds,forcing_frame_sha256=self.frame_digests,pbl_mask='live production physics PBL height',timing_scope='included in forecast timing',road='tiles',operator_steps=self.windows.steps)
         self.plan.check_at_seam()
         count = int(self.plan.stage_count.get()[0])
         stages = {name:float(value)*1.e-6/max(1,count) for name,value in zip(self.plan.bindings,self.plan.stage_sums_ns.get())}
         return dict(enabled=True,config=self.controls.to_dict(),forcing_refreshes=self.loads,forcing_refresh_host_seconds=self.refresh_seconds,forcing_frame_sha256=self.frame_digests,pbl_mask='live production physics PBL height',timing_scope='included in forecast and lateral forcing boundary timings',operator_steps=count,operator_ms_per_step=stages,refresh_ms_per_step=self.refresh_seconds*1000/max(1,count))
 
     def detach(self):
+        if self.streamed is not None:
+            self.lease.release()
+            self.state._spectral_nudging_owner = None
+            return
         self.state._spectral_nudging_interval = None
         self.state._spectral_nudging_graph = None
 
@@ -243,6 +298,7 @@ def validate_fixed_domains(exp):
     """Prepared analysis grids cannot follow a relocated/replaced state."""
     if getattr(exp,'nudging',None) is None:
         return
+    from gpuwm.static.corridor import relocating_subtree_grid_ids
     for domain in exp.domains:
         if selected(exp,domain.grid_id) is None:
             continue
@@ -250,9 +306,10 @@ def validate_fixed_domains(exp):
                 getattr(domain,'follow',None) is not None or
                 (domain.start_time is not None and domain.start_time != exp.start_time)):
             raise ValueError('NUDGING_FIXED_ANALYSIS_GRID: a delayed, spawned or moving domain replaces the state and geometry bound by its prepared analyses; use a fixed domain starting with the root')
-        relocation=getattr(exp,'relocation',None)
-        if domain.parent_id and relocation is not None and relocation.enabled:
-            raise ValueError('NUDGING_FIXED_ANALYSIS_GRID: moving nests need analyses remapped at each move; fixed-grid analyses cannot follow them')
+        if domain.parent_id and int(domain.grid_id) in relocating_subtree_grid_ids(exp):
+            raise ValueError(f'NUDGING_FIXED_ANALYSIS_GRID: [nudging] draws d{int(domain.grid_id):02d}, whose ground moves; '
+                             'its analyses are prepared for one place. Take it out of [nudging]: the domains that stand '
+                             'still beside it may be nudged')
 
 
 def write_nested_analyses(root,exp,times,source_sha256,*,catalog,root_grid,root_at,
@@ -290,8 +347,13 @@ class PreparedTreeNudging:
         self.owners=[]
         chosen=[node for gid,node in nodes.items() if selected(exp,gid) is not None or
                 (node.cfg.run.sf_surface_physics == 7 and node.cfg.run.pxlsm_soil_nudge)]
-        if any(int(node.cfg.grid_id) in steppers for node in chosen):
-            raise ValueError('NUDGING_FULL_HORIZONTAL_FFT: a selected domain must be resident; tile-local FFTs change the requested wavelengths')
+        from gpuwm.core.streaming import cannot_run_in_tiles, StreamingRefused
+        from tilestream.surface_windows import attach_soil, attach_surface
+        for node in chosen:
+            if int(node.cfg.grid_id) in steppers:
+                reason=cannot_run_in_tiles(node.cfg.run,exp=exp,grid_id=node.cfg.grid_id,tile_nx=node.cfg.run.nx)
+                if reason:
+                    raise StreamingRefused(reason)
         root=model.root
         if exp.nudging is not None and selected(exp,root.cfg.grid_id) is None:
             from gpuwm.ingest.lateral_bc import attach_streaming_lateral_boundaries
@@ -301,12 +363,17 @@ class PreparedTreeNudging:
         bundles={b.grid_id:b for b in inputs.domains} if hasattr(inputs,'domains') else {exp.root.grid_id:inputs}
         for node in chosen:
             controls=selected(exp,node.cfg.grid_id)
+            streamed=steppers.get(int(node.cfg.grid_id))
             if node.cfg.run.sf_surface_physics == 7 and node.cfg.run.pxlsm_soil_nudge:
                 from .px_inputs import PxInputs
                 base=Path(inputs.artifact_paths['namelist_input']).parent if getattr(inputs,'source',None)=='wrfinput' else Path(inputs.prepared_root)
                 name=node.cfg.run.sgfdda_inname.replace('<domain>',f'{node.cfg.grid_id:02d}')
                 name=name.replace('<date>',exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
-                self.owners.append(PxInputs(node.state,node.cfg.run,base/name,exp.start_time,exp.run_seconds))
+                if streamed is None:
+                    owner=PxInputs(node.state,node.cfg.run,base/name,exp.start_time,exp.run_seconds)
+                else:
+                    owner=attach_soil(streamed,node.state,node.cfg.run,base/name,exp.start_time,exp.run_seconds)
+                self.owners.append(owner)
             if controls is None:
                 continue
             if controls.grid_sfdda:
@@ -317,14 +384,18 @@ class PreparedTreeNudging:
                 native_upper = getattr(inputs,'source',None)=='wrfinput' and upper_enabled(controls)
                 upper_name = controls.gfdda_inname.replace('<domain>',f'{node.cfg.grid_id:02d}')
                 upper_name = upper_name.replace('<date>',exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
-                owner=SurfaceForecast(node.state,node.cfg.run,controls,base/name,exp.start_time,exp.run_seconds,
-                                      upper_path=base/upper_name if native_upper else None)
+                upper_path=base/upper_name if native_upper else None
+                if streamed is None:
+                    owner=SurfaceForecast(node.state,node.cfg.run,controls,base/name,exp.start_time,exp.run_seconds,upper_path=upper_path)
+                else:
+                    owner=attach_surface(streamed,node.state,node.cfg.run,controls,base/name,exp.start_time,exp.run_seconds,upper_path=upper_path)
                 self.owners.append(owner)
             else:
                 native_upper = False
             if not native_upper and any(controls.coefficient(name)>0 for name in ('u','v','temperature','geopotential','qv')):
                 owner=PreparedNudging(node.state,node.cfg.run,exp,inputs.prepared_root,
-                    bundles[node.cfg.grid_id].cache_identity['source_manifest_sha256'],grid_id=node.cfg.grid_id)
+                    bundles[node.cfg.grid_id].cache_identity['source_manifest_sha256'],grid_id=node.cfg.grid_id,
+                    streamed=streamed)
                 self.owners.append(owner)
         self.root=root.state
         self.root._spectral_nudging_interval=self.replace
@@ -337,13 +408,8 @@ class PreparedTreeNudging:
     def receipt(self):
         rows={}
         for owner in self.owners:
-            key=str(owner.cfg.grid_id)
-            if type(owner).__name__ == 'PxInputs':
-                rows.setdefault(key,{})['px_auxinput9']=owner.receipt()
-            elif type(owner).__name__ == 'SurfaceForecast':
-                rows.setdefault(key,{})['surface']=owner.receipt()
-            else:
-                rows.setdefault(key,{}).update(owner.receipt())
+            row,part=rows.setdefault(str(owner.cfg.grid_id),{}),getattr(owner,'part',None)
+            row.update(owner.receipt() if part is None else {part:owner.receipt()})
         return rows
 
     def detach(self):

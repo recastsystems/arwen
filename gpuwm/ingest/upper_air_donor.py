@@ -208,7 +208,8 @@ def _fetch(donor, cycle, lead: int, root: Path, records) -> tuple[Path, dict]:
               "transport": {"url": donor["transport"]["url"],
                             "index_suffix": donor["transport"]["index_suffix"],
                             "records": [list(row) for row in records]}}
-    return fetch_ranges(ranged, cycle, lead, root, filename=f"upper-air-{digest}.grib2")
+    return fetch_ranges(ranged, cycle, lead, root, filename=f"upper-air-{digest}.grib2",
+                        what="air", why="the forcing ends below the model's top")
 
 
 def _decode(donor, path: Path, wanted: Mapping[str, list[float]]):

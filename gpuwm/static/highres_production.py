@@ -70,6 +70,7 @@ import json
 import math
 import os
 import re
+import sys
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -77,6 +78,7 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.config_authority import config_tables
 from gpuwm.ingest import field_formula, host_arrays
 
 from gpuwm.progress import prep_stage
@@ -99,11 +101,14 @@ from .highres_fetch import (COPERNICUS_DEM_VERTICAL_DATUM,
                             LandcoverSource,
                             SRTM_GL1_NODATA, SRTM_GL1_VERTICAL_DATUM,
                             derive_global_terrain_window,
-                            fetch_srtm_gl1_tiles,
+                            fetch_srtm_gl1_tiles, srtm_tile_ids,
+                            copernicus_dem_tile_ids, three_dep_tile_ids,
                             derive_landcover_window, derive_terrain_window,
                             domain_footprint, fetch_landcover,
                             fetch_copernicus_dem_tiles,
                             fetch_soilgrids, fetch_three_dep_tiles,
+                            soil_is_here, forecast_begun, places_to_come,
+                            HighresFetchRefusal,
                             landcover_source as _landcover_row,
                             landcover_window_audit,
                             terrain_source_coverage,
@@ -199,7 +204,8 @@ class HighresStaticConfig:
 
     ``max_dx_m`` scopes the block to domains whose grid spacing is at or
     below it; ``None`` (what a declared block gets unless it says
-    otherwise) applies it to every domain.
+    otherwise) applies it to every domain.  ``min_dx_m`` leaves out the
+    domains finer than it, ``except_domains`` the ones it names.
     """
 
     enabled: bool
@@ -209,6 +215,8 @@ class HighresStaticConfig:
     fields: str = "auto"
     landcover_source: str = "auto"
     max_dx_m: float | None = None
+    min_dx_m: float | None = None
+    except_domains: tuple[int, ...] = ()
     # (grid_id, smooth_option, smooth_passes[, smooth_precision]) per
     # non-default domain: TerrainSmoothing.row / .from_row.
     terrain_smoothing: tuple[tuple, ...] = ()
@@ -223,6 +231,9 @@ class HighresStaticConfig:
     #: canopy: "urban" (WRF's whole-pixel ISURBAN) or "split" (FRC_URB to
     #: ISURBAN, the rest to NATURAL; gpuwm.static.highres.lcz_pervious_split).
     lcz_pervious: str = "urban"
+    #: The year of a yearly land-cover collection; None is the one nearest
+    #: the case.
+    landcover_year: int | None = None
 
     def smoothing_for(self, domain_id):
         """This carrier's terrain smoothing for one domain."""
@@ -239,10 +250,16 @@ class HighresStaticConfig:
         }
         if self.max_dx_m is not None:
             echoed["max_dx_m"] = float(self.max_dx_m)
+        if self.min_dx_m is not None:
+            echoed["min_dx_m"] = float(self.min_dx_m)
+        if self.except_domains:
+            echoed["except_domains"] = [int(gid) for gid in self.except_domains]
         if self.soil_source != "soilgrids":
             echoed["soil_source"] = self.soil_source
         if self.lcz_pervious != "urban":
             echoed["lcz_pervious"] = self.lcz_pervious
+        if self.landcover_year is not None:
+            echoed["landcover_year"] = int(self.landcover_year)
         if self.terrain_smoothing:
             echoed["terrain_smoothing"] = [list(row)
                                            for row in self.terrain_smoothing]
@@ -259,9 +276,9 @@ class HighresStaticConfig:
             echoed["static_source"] = self.static_source.echo()
         return echoed
 
-    def applies_to(self, grid) -> bool:
+    def applies_to(self, grid, domain_id=None) -> bool:
         """True when this block replaces statics on ``grid``."""
-        return bool(self.enabled) and _scope_reaches(self, grid)
+        return bool(self.enabled) and _scope_reaches(self, grid, domain_id)
 
 
 #: Grid spacings are compared in metres after float and namelist round
@@ -269,22 +286,28 @@ class HighresStaticConfig:
 _DX_TOLERANCE_M = 1e-3
 
 
-def _scope_reaches(config, grid) -> bool:
-    """True when ``grid`` lies inside the block's grid-spacing scope.
+def _scope_reaches(config, grid, domain_id=None) -> bool:
+    """True when ``grid`` lies inside the block's scope.
 
     Read by attribute, so a configuration object built in code without a
     ``max_dx_m`` keeps the historical meaning: every domain.
     """
-    max_dx_m = getattr(config, "max_dx_m", None)
-    if max_dx_m is None:
-        return True
-    return float(grid.dx) <= float(max_dx_m) + _DX_TOLERANCE_M
+    return spacing_in_scope(config, grid.dx, domain_id)
 
 
-def overlay_active(config, grid) -> bool:
+def spacing_in_scope(config, dx_m, domain_id=None) -> bool:
+    """:func:`_scope_reaches` for a domain known by its grid spacing."""
+    if domain_id is not None and int(domain_id) in getattr(config, "except_domains", ()):
+        return False
+    max_dx_m, min_dx_m = getattr(config, "max_dx_m", None), getattr(config, "min_dx_m", None)
+    return ((max_dx_m is None or float(dx_m) <= float(max_dx_m) + _DX_TOLERANCE_M)
+            and (min_dx_m is None or float(dx_m) >= float(min_dx_m) - _DX_TOLERANCE_M))
+
+
+def overlay_active(config, grid, domain_id=None) -> bool:
     """True when ``config`` replaces statics on this one ``grid``."""
     return (config is not None and bool(getattr(config, "enabled", False))
-            and _scope_reaches(config, grid))
+            and _scope_reaches(config, grid, domain_id))
 
 
 @dataclass(frozen=True)
@@ -544,8 +567,8 @@ def parse_static_table(raw, *, source: str, base_dir
             f"[static.highres] of {source} must be a table, got {table!r}.")
 
     known = ("enabled", "cache_root", "on_refuse", "terrain_source",
-             "fields", "landcover_source", "soil_source", "max_dx_m",
-             "lcz_pervious")
+             "fields", "landcover_source", "soil_source", "max_dx_m", "min_dx_m",
+             "except_domains", "lcz_pervious", "landcover_year")
     unknown = sorted(set(table) - set(known))
     if unknown:
         named = ", ".join(
@@ -554,7 +577,11 @@ def parse_static_table(raw, *, source: str, base_dir
             f"[static.highres] of {source} does not have a key {named}; no "
             "key is ignored, because a dropped key runs a default under "
             f"the name of your value.  Known keys: {sorted(known)}.")
-    missing = [key for key in ("enabled", "cache_root") if key not in table]
+    # "enabled = false" alone is what this module's own line tells a user to
+    # write; it fetches nothing, so it needs no folder named.
+    needed = ("enabled",) if table.get("enabled") is False else (
+        "enabled", "cache_root")
+    missing = [key for key in needed if key not in table]
     if missing:
         raise ValueError(
             f"[static.highres] of {source} is missing required key(s) "
@@ -567,7 +594,7 @@ def parse_static_table(raw, *, source: str, base_dir
             f"enabled in [static.highres] of {source} must be a boolean, "
             f"got {enabled!r}.")
 
-    raw_root = table["cache_root"]
+    raw_root = table.get("cache_root", str(default_highres_cache_root()))
     if not isinstance(raw_root, str) or not raw_root:
         raise ValueError(
             f"cache_root in [static.highres] of {source} must be a "
@@ -636,6 +663,20 @@ def parse_static_table(raw, *, source: str, base_dir
             "urban canopy that share evaporates (its own tile under the "
             "Noah mosaic).")
 
+    landcover_year = table.get("landcover_year")
+    if landcover_year is not None:
+        row = _landcover_row(landcover)
+        if (isinstance(landcover_year, bool) or not isinstance(landcover_year, int)
+                or not row.first_year <= landcover_year <= row.last_year
+                or row.first_year == row.last_year):
+            raise ValueError(
+                f"landcover_year in [static.highres] of {source} names the year of a "
+                f"collection with a map for every year; got {landcover_year!r} with "
+                f"landcover_source = {landcover!r}, which "
+                + (f"represents {row.first_year} alone" if row.first_year == row.last_year
+                   else f"has {row.first_year} to {row.last_year}")
+                + ".  Leave it out to take the year nearest the case.")
+
     max_dx_m = table.get("max_dx_m")
     if max_dx_m is not None:
         if (isinstance(max_dx_m, bool)
@@ -647,6 +688,23 @@ def parse_static_table(raw, *, source: str, base_dir
                 "limits the block to domains at or finer than that "
                 "spacing; leave it out to apply the block to every domain.")
         max_dx_m = float(max_dx_m)
+    min_dx_m = table.get("min_dx_m")
+    if min_dx_m is not None:
+        if (isinstance(min_dx_m, bool) or not isinstance(min_dx_m, (int, float))
+                or not math.isfinite(float(min_dx_m)) or min_dx_m <= 0
+                or max_dx_m is not None and min_dx_m > max_dx_m):
+            raise ValueError(
+                f"min_dx_m in [static.highres] of {source} must be a positive grid spacing in metres"
+                f"{'' if max_dx_m is None else f', at most max_dx_m = {max_dx_m:g}'}, got {min_dx_m!r}.  It leaves "
+                "the domains finer than that spacing on the WPS terrain; leave it out to reach every fine domain.")
+        min_dx_m = float(min_dx_m)
+    except_domains = table.get("except_domains", [])
+    if (not isinstance(except_domains, (list, tuple)) or len(set(map(repr, except_domains))) != len(except_domains)
+            or any(isinstance(gid, bool) or not isinstance(gid, int) or gid < 1 for gid in except_domains)):
+        raise ValueError(
+            f"except_domains in [static.highres] of {source} must be a list of grid ids, each once, got "
+            f"{except_domains!r}.  It leaves those domains on the WPS statics; leave it out to reach every domain in "
+            "the block's scope.")
 
     return HighresStaticConfig(enabled=enabled, cache_root=cache_root,
                                on_refuse=str(on_refuse),
@@ -654,9 +712,11 @@ def parse_static_table(raw, *, source: str, base_dir
                                fields=str(fields),
                                landcover_source=str(landcover),
                                soil_source=str(soil_source),
-                               max_dx_m=max_dx_m,
+                               max_dx_m=max_dx_m, min_dx_m=min_dx_m,
+                               except_domains=tuple(sorted(except_domains)),
                                static_source=static_source,
-                               lcz_pervious=str(lcz_pervious))
+                               lcz_pervious=str(lcz_pervious),
+                               landcover_year=landcover_year)
 
 
 # ---------------------------------------------------------------------------
@@ -711,7 +771,9 @@ def _select_landcover(config) -> LandcoverSource:
     global default everywhere).  An id the parser would have refused is
     refused here by name too, for a config built in code."""
     try:
-        return _landcover_row(getattr(config, "landcover_source", "auto"))
+        row = _landcover_row(getattr(config, "landcover_source", "auto"))
+        year = getattr(config, "landcover_year", None)
+        return row if year is None else replace(row, named_year=int(year))
     except CoverageError as error:
         raise HighresRefusal("unknown-landcover-source", str(error)) \
             from error
@@ -891,6 +953,87 @@ def _fetch_terrain(bbox: FootprintBBox, cache_root: Path, coverage, *,
     return bound, manifest
 
 
+def _load_path_ahead(config: HighresStaticConfig, bbox: FootprintBBox, source: LandcoverSource,
+                     case_date: date, *, urlopen=None) -> None:
+    """The ground of a following child's other places, loaded with that of
+    the first: terrain tiles, soil, and land cover from a map service.
+
+    THE BREAKAGE (29 Dec 2026): they were loaded at the move, where a slow
+    line holds the forecast up and a broken one ends it.  Every place is
+    planned as its own segment will plan it.  :mod:`gpuwm.static.landcover_blocks`
+    has the same rule for its blocks.
+
+    What cannot be had stops here, unless only the rim of a place lacks it:
+    a segment's own cut may differ by that much, and a path whose ground was
+    prepared before needs no connection.
+    """
+    if forecast_begun():
+        return
+    from .landcover_service import load_window
+    here: dict[str, set] = {}
+    loaded = 0
+    for needed, wide in places_to_come():
+        if bbox.padded(0.001).contains(needed):
+            continue        # the place that asks
+        mode, coverage = _resolve_plan(config, needed)
+        core = needed.padded(-0.005)
+        names, fetch = {"usgs-3dep-13as": (three_dep_tile_ids, fetch_three_dep_tiles),
+                        "copernicus-dem-glo30": (copernicus_dem_tile_ids, fetch_copernicus_dem_tiles),
+                        "srtm-gl1": (srtm_tile_ids, fetch_srtm_gl1_tiles)}[coverage.source_id]
+        try:
+            tiles, known = set(names(needed)), here.setdefault(coverage.source_id, set())
+            if not tiles <= known:
+                try:
+                    items = fetch(needed, config.cache_root, urlopen=urlopen)[0]
+                except HighresFetchRefusal:
+                    if set(names(core)) == tiles:
+                        raise
+                    items = fetch(core, config.cache_root, urlopen=urlopen)[0]
+                loaded += sum(item.bytes for item in items if not item.cache_hit)
+                known |= tiles
+            if mode != "all" or dateline_rotation_deg(needed):
+                continue        # terrain alone
+            loaded += load_window(source, source.year_for(case_date)[0], needed, wide, config.cache_root,
+                                  urlopen=urlopen)
+            if config.soil_source == "soilgrids" and not soil_is_here(needed, config.cache_root):
+                try:
+                    windows = fetch_soilgrids(wide, config.cache_root, urlopen=urlopen)
+                    loaded += int(getattr(windows, "bytes_moved", 0))
+                except HighresFetchRefusal:
+                    if not soil_is_here(core, config.cache_root):
+                        raise
+        except CoverageError as error:
+            raise HighresRefusal("missing-source-coverage", str(error)) from error
+    if loaded:
+        print(f"[static.highres] the path of this nest: {loaded / 1e6:.0f} MB for the ground of its other places "
+              "loaded before its forecast begins", file=sys.stderr, flush=True)
+
+
+def _read_landcover(source: LandcoverSource, year: int, bbox: FootprintBBox,
+                    cache_root: Path, *, urlopen=None):
+    """One footprint's land-cover window: from its own blocks of the
+    published file (:mod:`gpuwm.static.landcover_blocks`) or the publisher's
+    map service (:mod:`gpuwm.static.landcover_service`), else from the whole
+    file.  All roads give the same words."""
+    from .landcover_blocks import LandcoverRead
+
+    downloaded, raster = fetch_landcover(source, year, cache_root,
+                                         urlopen=urlopen, bbox=bbox)
+    if isinstance(raster, LandcoverRead):
+        return raster
+    read = LandcoverRead(
+        None, None, downloads=[item.receipt() for item in downloaded],
+        raster=raster.receipt(),
+        bytes_moved=sum(item.bytes for item in downloaded if not item.cache_hit))
+    try:
+        read.window = derive_landcover_window(raster, bbox, cache_root)
+    except CoverageError as outside:
+        # The footprint lies wholly outside the published raster: every
+        # cell takes the baseline land use, and the receipt says why.
+        read.outside = str(outside)
+    return read
+
+
 def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
                     *, coverage, grid=None, baseline=None, urlopen=None,
                     landcover_source: LandcoverSource | None = None,
@@ -908,18 +1051,10 @@ def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
         urlopen=urlopen)
 
     year, anachronism_years = source.year_for(case_date)
-    downloaded, raster = fetch_landcover(source, year, cache_root,
-                                         urlopen=urlopen)
-    window_audit = None
-    try:
-        landcover_window = derive_landcover_window(raster, bbox, cache_root)
-    except CoverageError as outside:
-        # The footprint lies wholly outside the published raster: every
-        # cell takes the baseline land use, and the receipt says why.
-        landcover_window, landcover = None, None
-        landcover_outside = str(outside)
-    else:
-        landcover_outside = None
+    read = _read_landcover(source, year, bbox, cache_root, urlopen=urlopen)
+    landcover_window = read.window
+    landcover = window_audit = None
+    if landcover_window is not None:
         window_audit = landcover_window_audit(landcover_window)
         landcover = _bound(
             landcover_window, source_id=source.bound_id(year),
@@ -944,12 +1079,12 @@ def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
     fetch_manifest = {
         **terrain_manifest,
         "landcover_source": source.source_id,
-        "landcover_downloads": [item.receipt() for item in downloaded],
-        "landcover_raster": raster.receipt(),
+        "landcover_downloads": read.downloads,
+        "landcover_raster": read.raster,
         "landcover_window": (None if landcover_window is None
                              else landcover_window.receipt()),
         "landcover_window_audit": window_audit,
-        "landcover_window_outside_raster": landcover_outside,
+        "landcover_window_outside_raster": read.outside,
         "soilgrids_windows": {
             f"{component}_{depth}": item.receipt()
             for (component, depth), item in soil_fetched.items()
@@ -961,7 +1096,7 @@ def _fetch_and_bind(bbox: FootprintBBox, cache_root: Path, case_date: date,
                             if hasattr(soil_fetched, "receipt") else {}),
         "bytes_fetched": (
             terrain_manifest["terrain_bytes_fetched"]
-            + sum(item.bytes for item in downloaded if not item.cache_hit)
+            + int(read.bytes_moved)
             + int(getattr(soil_fetched, "bytes_moved", 0))),
         "landcover_year": year,
         "landcover_anachronism_years": anachronism_years,
@@ -1147,6 +1282,10 @@ def _write_receipt(config: HighresStaticConfig, receipt: dict) -> Path:
     domain_id = int(receipt["grid"]["domain_id"])
     path = _receipt_path(config.cache_root, identity, domain_id,
                          config.terrain_source, landcover)
+    from gpuwm.moving_publication import defer
+    if defer(_write_receipt, config, receipt):
+        receipt["receipt_path"] = str(path.resolve())
+        return path
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(payload, indent=2, sort_keys=True,
                          allow_nan=False) + "\n"
@@ -1175,7 +1314,7 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
     """
     if config is None or not getattr(config, "enabled", False):
         return baseline, None
-    if not _scope_reaches(config, grid):
+    if not _scope_reaches(config, grid, domain_id):
         return baseline, None
     config = grid_highres_config(config, grid)
 
@@ -1207,8 +1346,9 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
             "rust static-fields bridge" if workaround is None
             else f"pure-Python workaround ({workaround})"),
     }
+    from gpuwm.moving_publication import announce
     if getattr(config, "max_dx_m", None) is not None:
-        print(_scoped_plan_line(config, grid, domain_id))
+        announce(_scoped_plan_line(config, grid, domain_id))
     # A default domain calls _apply exactly as before.
     smoothing = smoothing_for(config, domain_id)
     smoothing_kw = {} if smoothing.is_default else {
@@ -1219,7 +1359,7 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
                                 landuse_attrs=landuse_attrs,
                                 urlopen=urlopen, **smoothing_kw)
         from .terrain_autosmooth import prepare_fields, bind_receipt
-        fields = prepare_fields(fields, grid, domain_id=domain_id, run=run)
+        fields = prepare_fields(fields, grid, domain_id=domain_id, run=run, announce=announce)
         detail = bind_receipt(fields, detail)
         receipt.update(detail)
         receipt["status"] = "APPLIED"
@@ -1236,7 +1376,7 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
                                            if soil_from else ""))
                         if config.soil_source == "soilgrids"
                         else "selected WPS geography"))
-        print(f"[static.highres] d{int(domain_id):02d}: APPLIED "
+        announce(f"[static.highres] d{int(domain_id):02d}: APPLIED "
               f"({scope}; cells replaced: "
               f"{detail['cells_replaced']['total']} of "
               f"{detail['cells_replaced']['cell_count']}; "
@@ -1244,14 +1384,14 @@ def apply_highres_statics(baseline, grid, *, config, domain_id: int,
         if getattr(config, "max_dx_m", None) is not None:
             fetched = int((detail.get("fetch") or {}).get(
                 "bytes_fetched") or 0)
-            print(f"[static.highres] d{int(domain_id):02d}: downloaded "
+            announce(f"[static.highres] d{int(domain_id):02d}: downloaded "
                   f"{fetched / 1e6:.0f} MB into {config.cache_root}")
         warning = coverage_warning(domain_id,
                                    detail["coverage"]["fields"])
         if warning is not None:
-            print(warning)
+            announce(warning)
         if detail.get("mode") == "terrain":
-            print("[static.highres] d%02d: land use and soil remain the "
+            announce("[static.highres] d%02d: land use and soil remain the "
                   "30-arc-second baseline (%s)"
                   % (int(domain_id), detail["terrain_only_reason"]))
         return fields, receipt
@@ -1511,6 +1651,7 @@ def _apply(baseline, grid, *, config: HighresStaticConfig,
         # The land-use leg targets one inventory: the crosswalk's category
         # numbers are only meaningful against MODIS 21.
         _require_modis21(landuse_attrs)
+    _load_path_ahead(config, bbox, landcover_row, case_date, urlopen=urlopen)
 
     if mode == "terrain":
         smoothing_kw = {} if terrain_smoothing.is_default else {
@@ -1632,11 +1773,10 @@ def load_static_highres(config_path, *, run_config=None) -> HighresStaticConfig 
     """Resolve the declared overlay against its captured source authority."""
     if config_path is None:
         return None
-    import tomllib
     from gpuwm.config_authority import read_config_authority
 
     authority = read_config_authority(config_path)
-    raw = tomllib.loads(authority.payload.decode("utf-8"))
+    raw = config_tables(authority.payload)
     if run_config is None:
         run_config = _urban_run_config(raw, source=str(authority.source))
     return resolve_static_highres(
@@ -1908,7 +2048,7 @@ def prepared_highres_settings_match(recorded, config):
 
 def require_prepared_highres(receipt, grid, *, config, domain_id, case_date):
     """Reject mismatched overlays after the caller verifies the static digest."""
-    if not overlay_active(config, grid):
+    if not overlay_active(config, grid, domain_id):
         return
     config = grid_highres_config(config, grid)
     overlay = receipt.get("highres") if isinstance(receipt, dict) else None
@@ -1935,7 +2075,7 @@ def apply_prepared_highres(baseline, grid, *, config, domain_id, case_date,
     from .external_source import require_root_static_source
     require_root_static_source(config, domain_id, baseline_receipt, grid=grid)
     from .terrain_autosmooth import prepare_fields, bind_receipt
-    if not overlay_active(config, grid):
+    if not overlay_active(config, grid, domain_id):
         fields = prepare_fields(baseline, grid, domain_id=domain_id, run=run)
         return fields, bind_receipt(fields, baseline_receipt)
     config = grid_highres_config(config, grid)

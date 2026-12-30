@@ -516,6 +516,24 @@ SEAICE_SNOWDEPTH_MIN_M = 0.001
 SEAICE_SNOWDEPTH_MAX_M = 1.0e10
 
 
+def started_entries(runs) -> tuple[str, ...]:
+    """The entries of the ``noah`` unit forecasts of these run configurations start: the land column their settings
+    choose (:func:`launch_noah`), and the sea ice that follows it on every run (:func:`launch_noah_seaice`)."""
+    entries = []
+    for run in runs:
+        if int(getattr(run, "sf_surface_physics", 2)) == 2 and not getattr(run, "ua_phys", False) \
+                and int(getattr(run, "sf_surface_mosaic", 0)) != 1:
+            if int(getattr(run, "sf_surf_irr_scheme", 0)) == 1:
+                land = "noah_column_irrigation"
+            else:
+                land = ("noah_column_urban" if int(getattr(run, "sf_urban_physics", 0)) else "noah_column") \
+                    + ("_fasdas" if int(getattr(run, "grid_sfdda", 0)) == 2 else "")
+            entries.append(land)
+        if not any(getattr(run, key, 0) for key in ("seaice_albedo_opt", "seaice_thickness_opt", "seaice_snowdepth_opt")):
+            entries.append("noah_seaice_column")
+    return tuple(dict.fromkeys(entries)) or ("noah_column", "noah_seaice_column")
+
+
 def launch_noah_seaice(dev: dict, dt: float, *, frpcpn: bool,
                        xice_threshold: float = 0.5,
                        albedo_default: float = 0.65,

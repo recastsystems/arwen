@@ -1,8 +1,7 @@
 """Opt-in controls for large-scale downscaling; no device import at load time."""
 from dataclasses import asdict, dataclass
 import math
-import tomllib
-from pathlib import Path
+from gpuwm.config_authority import read_config_tables
 
 
 @dataclass(frozen=True)
@@ -121,6 +120,14 @@ class NudgingConfig:
             raise ValueError("cutoff exceeds the grid Nyquist wavenumber")
         if 2 * self.boundary_cells >= min(nx, ny):
             raise ValueError("the protected boundary consumes the entire grid")
+
+    def check_zone(self, run):
+        """The regional convention leaves the lateral relaxation zone to the boundary forcing."""
+        zone = int(run.spec_zone) + int(run.relax_zone)
+        if self.convention == "regional" and self.boundary_cells < zone:
+            raise ValueError(
+                f"nudging boundary_cells = {self.boundary_cells} must protect the full lateral relaxation zone, "
+                f"spec_zone + relax_zone = {zone} cells here; set boundary_cells = {zone} or more, or leave it out")
 
     def to_dict(self):
         values = asdict(self)
@@ -284,8 +291,21 @@ def _table_row(row, where):
     return row
 
 
-def from_mapping(row, domain_ids=(1,)):
-    """Parse a root request and optional [nudging.domain.N] overrides."""
+def _protect_zone(settings, zone):
+    """The regional convention's unstated ``boundary_cells``: the domain's whole lateral zone."""
+    if zone and settings.get("convention", "regional") == "regional":
+        settings.setdefault("boundary_cells", int(zone))
+
+
+def from_mapping(row, domain_ids=(1,), zones=None):
+    """Parse a root request and optional [nudging.domain.N] overrides.
+
+    ``zones`` maps a domain to its spec_zone + relax_zone, which an unstated
+    ``boundary_cells`` takes in the regional convention.  Breakage: ``[nudging]
+    mode = "spectral"`` alone kept WRF's 1, and the forecast stopped after its
+    whole download and preparation (forecast.attach wants the zone protected).
+    """
+    zones = zones or {}
     row = dict(row)
     selected = row.pop("domain", {})
     row = _table_row(row, "[nudging]")
@@ -294,7 +314,9 @@ def from_mapping(row, domain_ids=(1,)):
         row.setdefault("enabled", True)
         if row.get("mode") == "grid":
             row.setdefault("convention", "wrf")
-        cfg = NudgingConfig(**row)
+        root = dict(row)
+        _protect_zone(root, zones.get(domain_ids[0]))
+        cfg = NudgingConfig(**root)
         if cfg.enabled:
             result[domain_ids[0]] = cfg
     for key, value in selected.items():
@@ -305,6 +327,7 @@ def from_mapping(row, domain_ids=(1,)):
         settings.setdefault("enabled", True)
         if settings.get("mode") == "grid":
             settings.setdefault("convention", "wrf")
+        _protect_zone(settings, zones.get(grid_id))
         cfg = NudgingConfig(**settings)
         if cfg.enabled:
             result[grid_id] = cfg
@@ -314,8 +337,7 @@ def from_mapping(row, domain_ids=(1,)):
 
 
 def load_config(path):
-    with Path(path).open("rb") as stream:
-        document = tomllib.load(stream)
+    document = read_config_tables(path)
     row = document.get("downscale", {})
     unknown = set(row) - set(NudgingConfig.__dataclass_fields__)
     if unknown:

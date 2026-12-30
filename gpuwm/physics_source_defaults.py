@@ -8,6 +8,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 import re
 import tomllib
+from gpuwm.config_authority import read_config_tables
 
 REQUEST_DEFAULTS = Path(__file__).with_name("data") / "physics_sources" / "request-defaults.v1.toml"
 
@@ -16,12 +17,17 @@ REQUEST_DEFAULTS = Path(__file__).with_name("data") / "physics_sources" / "reque
 PHYSICS_SELECTOR_VALUES = {
     "solar_generation": ("almanac", "wrf_480", "wrf_461"),
     "ysu_version": ("wrf_480", "wrf_461"),
-    "shinhong_version": ("wrf_480", "wrf_461"),
+    "shinhong_version": ("wrf_481", "wrf_480", "wrf_461"),
     "tempo_version": ("v3.2.5", "v3.0.3"),
     "noahmp_snow_age": ("wrf_470", "wrf_461"),
     "urban_water_balance": ("wrf_480", "wrf_471"),
-    "ntu_version": ("wrf_480", "wrf_471"),
-    "udm_version": ("wrf_480", "wrf_471"),
+    "ntu_version": ("wrf_481", "wrf_480", "wrf_471"),
+    "udm_version": ("wrf_481", "wrf_480", "wrf_471"),
+    "wdm7_version": ("wrf_481", "wrf_480"),
+    "fogdes_version": ("wrf_481", "wrf_480"),
+    "km5_version": ("wrf_481", "wrf_480"),
+    "diff_opt1_version": ("wrf_481", "wrf_480"),
+    "mu_relax_version": ("wrf_481", "wrf_480"),
     "thompson_version": ("wrf_461", "wrf_39_noaa"),
     "thompson_fork_snow_fall": ("blend", "wrf_39_noaa"),
     "mynn_sfclay_variant": ("wrf_461", "gsl_wrf39"),
@@ -38,6 +44,7 @@ PHYSICS_SELECTOR_VALUES = {
     "ruc_soilprop": ("wrf_45", "wrf_461"),
     "ruc_irrigation": ("wrf_461", "wrf_45"),
     "ruc_snow": ("wrf_461", "wrf_45"),
+    "ruc_hail_melt": (False, True),
     "ruc_qvg_cold_start": ("wrf", "air"),
     "ruc_2m_diagnostic": ("flux", "log_profile"),
     # The aer_opt = 3 form: the operational fork's (RunConfig default) or
@@ -51,6 +58,36 @@ PHYSICS_SELECTOR_VALUES = {
 CARRIED_SETTING_VALUES = {
     "mp28_aerosol_source": ("auto", "climatology", "synthetic", "analysis"),
 }
+#: Settings of the model with no WRF key at all, carried by the comment where the configuration leaves the value a
+#: namelist without it imports as.  One value for the tree; RunConfig checks the range when the import is built.
+#: THE BREAKAGE THIS PREVENTS: relax_w, vinterp_ground_floor, cu_gf_version, ... were refused by the HRRR route,
+#: whose preparation reads the namelists ("config True vs namelist False"), though the forecast runs them.
+CARRIED_RUN_FIELDS = (
+    "relax_w", "relax_timescale_s", "vinterp_ground_floor", "nest_microphysics_transition",
+    "opt_snow_compact", "noahmp_snow_tinit", "noahmp_wetland",
+    "snicar_bc_ppb", "snicar_dust_ppm", "snicar_ice_density", "snicar_bubble_radius_um", "snicar_fresh_grain_opt",
+    "snicar_ice_ri_opt", "snicar_dust_optics_opt", "snicar_solver_opt",
+    "snicar_snowshape_opt", "snicar_snowbc_intmix", "snicar_snowdust_intmix", "snicar_solarspec_opt",
+    "snicar_bandnumber_opt", "opt_scf", "opt_tksno",
+    "wif_climatology_path", "ntiedtke_tiedtke_closure", "hydrometeor_handover_numbers",
+    "cu_gf_version", "gwdo_version", "urban_ucm_generation",
+    "urban_treeoption", "urban_ttscheme", "urban_fvg", "urban_table_dir", "waves", "waves_options",
+    "fire_static", "fire_fuel_namelist", "trajectory_input", "aer_auxinput15", "aer_auxinput15_interval",
+    "reset_interval1",
+    # The flash rate of lightning_option 1 and 2 counts the reflectivity's storm cells; the native namelist of the
+    # HRRR route may not state WRF's key.
+    "do_radar_ref",
+    # The station list, which WRF reads by file name beside its namelist, and what is read only with one.
+    "tslist", "max_ts_locs", "max_ts_level", "ts_buf_size", "tslist_unstagger_winds",
+)
+#: Read from a comment but no longer written: the forecast takes its wind farm from its own configuration
+#: (gpuwm.hrrr_route_inputs.ROUTE_FORECAST_TOML_FIELDS), and a set written before that still reads.
+FORMERLY_CARRIED_RUN_FIELDS = (
+    "wind_farms", "wind_farm_scheme", "windturbines_spec", "windfarm_ij", "windfarm_tke_factor",
+    "windfarm_wake_model", "windfarm_overlap_method", "windfarm_deg", "windfarm_induction", "windfarm_fitch_version",
+    *(f"td_{key}" for key in ("turbgridid", "hubheight", "diameter", "stdthrcoef", "cutinspeed", "cutoutspeed",
+                              "power", "turbpercell", "ewfx", "ewfy", "pwfx", "pwfy")),
+)
 _SELECTOR_MARKER = "! gpuwm-physics-selectors-v1:"
 
 
@@ -81,10 +118,16 @@ def _validate_physics_selectors(settings: dict) -> dict:
                     f"invalid physics selector comment value for {key}: "
                     f"{value!r} (a correct-mode key takes true or false)")
             continue
+        if key in CARRIED_RUN_FIELDS or key in FORMERLY_CARRIED_RUN_FIELDS:
+            from gpuwm.config import RunConfig
+            kind = type(RunConfig.__dataclass_fields__[key].default)
+            if type(value) is not kind and not (kind is float and type(value) is int):
+                raise ValueError(f"invalid physics selector comment value for {key}: {value!r} (takes {kind.__name__})")
+            continue
         allowed = PHYSICS_SELECTOR_VALUES.get(key) or CARRIED_SETTING_VALUES.get(key)
         if allowed is None:
             raise ValueError(f"unknown physics selector comment key {key!r}")
-        if type(value) is not str or value not in allowed:
+        if type(value) is not type(allowed[0]) or value not in allowed:
             raise ValueError(f"invalid physics selector comment value for {key}: {value!r}")
     return settings
 
@@ -142,7 +185,7 @@ def _request_document(path: str, mtime_ns: int, size: int) -> dict:
     15 of the 34 s the fit page waited for one HRRR draft.  Keyed on the
     file's modification time and size, so an edited table is read again.
     """
-    return tomllib.loads(Path(path).read_text(encoding="utf-8"))
+    return read_config_tables(path)
 
 
 def _request_defaults(selector: str, value: str | None, *, scope="defaults") -> dict:
@@ -283,7 +326,7 @@ def suite_snow_note(profile: str | None, source: str | None, *, ruc_snow,
 #: (gpuwm.written_settings' readers), so a Noah, Noah-MP or slab suite on an
 #: hrrr start was handed them and told they were not used.
 RUC_LAND_SETTINGS = ("ruc_2m_diagnostic", "ruc_irrigation", "ruc_qvg_cold_start",
-                     "ruc_snow", "ruc_snow_closure", "ruc_soilprop")
+                     "ruc_snow", "ruc_snow_closure", "ruc_hail_melt", "ruc_soilprop")
 LAND_SCOPED_RECIPE_SETTINGS = {"rdlai2d": (2, 3), "usemonalb": (2, 3),
                                **dict.fromkeys(RUC_LAND_SETTINGS, (3,))}
 

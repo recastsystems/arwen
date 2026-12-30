@@ -50,6 +50,20 @@ def test_restart_context_excludes_history_written_after_the_checkpoint(tmp_path,
     assert history_before_restart(renamed) == history_before_restart(checkpoint)
 
 
+def test_a_nest_that_retires_brings_its_saved_hours_to_a_resumed_run(tmp_path, monkeypatch):
+    """[[domain]] retire/rearm: the nest's frames lie in d02/episode-001/, and a resumed run did not look there,
+    so the nest's first new hour had no 1 h rain."""
+    from gpuwm.restart_render import hour_before
+    checkpoint, start, old = _saved(tmp_path, monkeypatch)
+    folder = checkpoint.parent / "wrfout" / "d02" / "episode-001"
+    folder.mkdir(parents=True)
+    moved = {hour: old[2, hour].rename(folder / old[2, hour].name) for hour in (0, 1, 2)}
+    saved = history_before_restart(checkpoint)
+    assert set(saved) == {old[1, 0], old[1, 1], moved[0], moved[1]}
+    frame, _valid = _new(tmp_path, start, 2, 2)
+    assert hour_before(frame, saved) == [moved[1]]
+
+
 def test_first_resumed_frame_gets_saved_context_only_for_its_grid(tmp_path, monkeypatch):
     checkpoint, start, old = _saved(tmp_path, monkeypatch)
     frame, valid = _new(tmp_path, start, 1, 2)
@@ -198,6 +212,42 @@ def test_explicit_saved_context_joins_its_compatible_continuation(tmp_path):
     assert group_history_series([after, before], context_paths=[before]) == [[before, after]]
 
 
+def test_saved_context_joins_a_run_resumed_with_a_newer_release(tmp_path):
+    from gpuwm.io import ncdata as netCDF4
+    from gpuwm.render import history_series_groups
+    from test_render_rust import _write_wrfout
+    paths = []
+    for name, hour, version, defaults in (("old", 0, "3.1.2", "GPUWM_RRTMG_FAST"),
+                                          ("new", 1, "3.1.3", "GPUWM_RRTMG_FAST GPUWM_THOMPSON_F32")):
+        (tmp_path / name).mkdir()
+        path = _write_wrfout(tmp_path / name / "frame.nc", (f"2026-09-27_{hour:02d}:00:00",))
+        with netCDF4.Dataset(path, "a") as dataset:
+            dataset.setncatts({"GPUWM_VERSION": version, "GPUWM_FAST_NUMERICS_DEFAULTS": defaults})
+        paths.append(path)
+    assert history_series_groups(paths, context_paths=paths[:1]) == [(paths, paths[:1])]
+
+
+def test_the_light_frames_between_the_hours_belong_to_their_hour(tmp_path):
+    """[output] full_history_interval_s: a whole-hour frame and the light ones before it are one series,
+    or a 1 h maximum is drawn from the last interval of its hour."""
+    from gpuwm.io import ncdata as netCDF4
+    from gpuwm.io.history_selection import HistorySelection
+    from gpuwm.render import history_series_groups
+    from test_render_rust import _write_wrfout
+    selection = HistorySelection.from_mapping({"full_history_interval_s": 3600.0})
+    paths = []
+    for minute in (0, 15, 30, 45, 60):
+        stamp = f"2026-09-27_{minute // 60:02d}:{minute % 60:02d}:00"
+        path = _write_wrfout(tmp_path / f"wrfout_d02_{stamp.replace(':', '_')}", (stamp,))
+        with netCDF4.Dataset(path, "a") as dataset:
+            dataset.setncatts(selection.for_lead(60.0 * minute).wrfout_attrs(
+                ("T", "T2", "QVAPOR", "SNICE", "UP_HELI_MAX")))
+            if minute % 60 == 0:
+                dataset.createDimension("snow_layers_stag", 3)
+        paths.append(path)
+    assert history_series_groups(paths, context_paths=paths[:-1]) == [(paths, paths[:-1])]
+
+
 def test_cross_directory_context_never_bridges_another_grid_or_overlapping_time(tmp_path):
     from gpuwm.render import group_history_series
     from test_render_rust import _write_wrfout
@@ -268,3 +318,90 @@ def test_second_resume_takes_context_from_every_earlier_segment(tmp_path, monkey
     checkpoint = write_tree_restart(segment, model, start + timedelta(hours=1))
     assert checkpoint.parent == segment
     assert history_before_restart(checkpoint) == (first[0], first[1], resumed[0])
+
+
+def _stopped_run(tmp_path, monkeypatch, *, new_frames, drawn=()):
+    """A run stopped after its hour-1 checkpoint and carried on into segment-001; ``drawn`` frames have maps."""
+    checkpoint, start, old = _saved(tmp_path, monkeypatch)
+    root = checkpoint.parent
+    segment = root / "segment-001"
+    (segment / "wrfout").mkdir(parents=True)
+    fresh = []
+    for hour in new_frames:
+        fresh.append(segment / "wrfout" / f"wrfout_d01_{start + timedelta(hours=hour):%Y-%m-%d_%H_%M_%S}")
+        fresh[-1].write_bytes(b"new frame")
+    if drawn:
+        receipts = root / "png" / "run-20261229-120000Z" / ".render-receipts"
+        receipts.mkdir(parents=True)
+        (receipts / "a.json").write_text(json.dumps(
+            {"inputs": [str(old[key]) for key in drawn], "rendered": [{"path": "x.png"}]}))
+    plan = {"run": segment, "wrfout_dir": segment / "wrfout", "restart": checkpoint, "render_products": "t2",
+            "render": segment / "png" / "run-20261229-130000Z"}
+    return plan, old, fresh
+
+
+def _drawn_by_the_stage(plan, monkeypatch):
+    from gpuwm import go_cli
+    asked = []
+    monkeypatch.setattr(go_cli, "render_extra_missing", lambda: None)
+    monkeypatch.setattr(go_cli, "run_render_pass",
+                        lambda plan, frames, **options: asked.extend(Path(frame) for frame in frames))
+    monkeypatch.setattr(go_cli, "_reference_compare_stage", lambda *a, **k: None)
+    monkeypatch.setattr(go_cli, "_print_closing_notes", lambda *a, **k: None)
+    return go_cli._render_stage(plan, explain=False, windows=False), asked
+
+
+def test_frames_saved_before_a_stop_get_their_maps_when_the_run_is_carried_on(tmp_path, monkeypatch, capsys):
+    plan, old, fresh = _stopped_run(tmp_path, monkeypatch, new_frames=(2,))
+    done, asked = _drawn_by_the_stage(plan, monkeypatch)
+    assert done and sorted(asked) == sorted([old[g, h] for g in (1, 2) for h in (0, 1)] + fresh)
+    assert "4 frame(s) saved before the checkpoint have no maps yet" in capsys.readouterr().out
+
+
+def test_frames_with_maps_are_not_drawn_again(tmp_path, monkeypatch):
+    plan, old, fresh = _stopped_run(tmp_path, monkeypatch, new_frames=(2,), drawn=((1, 0), (2, 0), (2, 1)))
+    done, asked = _drawn_by_the_stage(plan, monkeypatch)
+    assert done and sorted(asked) == sorted([old[1, 1], *fresh])
+
+
+def test_a_run_stopped_while_drawing_is_finished_from_its_last_checkpoint(tmp_path, monkeypatch, capsys):
+    """Nothing is left to compute: the maps are drawn, and the printed command names frames that exist."""
+    from gpuwm import go_cli
+    plan, old, _ = _stopped_run(tmp_path, monkeypatch, new_frames=(), drawn=((1, 0), (2, 0), (2, 1)))
+    line = go_cli._drawing_line(plan)
+    assert old[1, 1].name in line and "segment-001/wrfout" not in line.replace("\\", "/")
+    done, asked = _drawn_by_the_stage(plan, monkeypatch)
+    assert done and asked == [old[1, 1]]
+
+
+def test_a_finished_run_with_all_maps_has_nothing_left_to_draw(tmp_path, monkeypatch, capsys):
+    plan, _, _ = _stopped_run(tmp_path, monkeypatch, new_frames=(),
+                              drawn=[(g, h) for g in (1, 2) for h in (0, 1)])
+    done, asked = _drawn_by_the_stage(plan, monkeypatch)
+    assert done and not asked
+    assert "maps of the frames before it are drawn" in capsys.readouterr().out
+
+
+def test_a_checkpoint_of_another_run_brings_no_frames_to_draw(tmp_path, monkeypatch):
+    from gpuwm.restart_render import undrawn_before_restart
+    plan, _, _ = _stopped_run(tmp_path, monkeypatch, new_frames=(2,))
+    plan["run"] = tmp_path / "other"
+    assert undrawn_before_restart(plan) == []
+
+
+def test_each_folder_is_a_pass_of_its_own_with_the_other_frames_as_context(tmp_path, monkeypatch):
+    """In one batch the hour across the checkpoint lost its 1 h rain and its maximum wind (3 km run, 29 Dec 2026)."""
+    from gpuwm import go_cli
+    plan, old, fresh = _stopped_run(tmp_path, monkeypatch, new_frames=(2,), drawn=((1, 0), (2, 0), (2, 1)))
+    plan["render_products"] = "t2,qpf_1h"
+    passes = []
+    monkeypatch.setattr(go_cli, "render_extra_missing", lambda: None)
+    monkeypatch.setattr(go_cli, "_reference_compare_stage", lambda *a, **k: None)
+    monkeypatch.setattr(go_cli, "_print_closing_notes", lambda *a, **k: None)
+    monkeypatch.setattr("gpuwm.live_products.catalog_windowed_slugs", lambda *a, **k: {"qpf_1h"})
+    monkeypatch.setattr("gpuwm.live_products.engine_windowed_slugs", lambda *a, **k: {"qpf_1h"})
+    monkeypatch.setattr(go_cli, "run_render_pass", lambda plan, frames, *, context_frames=(), **options:
+                        passes.append(([Path(f) for f in frames], [Path(f) for f in context_frames])))
+    assert go_cli._render_stage(plan, explain=False)
+    assert [frames for frames, _ in passes] == [[old[1, 1]], fresh]
+    assert old[1, 0] in passes[0][1] and {old[1, 0], old[1, 1]} <= set(passes[1][1])

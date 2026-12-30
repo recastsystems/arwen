@@ -1007,13 +1007,6 @@ def test_rejects_vertical_nesting(tmp_path):
         import_namelists(*_pair(tmp_path, inp=inp))
 
 
-def test_rejects_idealized_input_from_file(tmp_path):
-    inp = INPUT_TEXT.replace("input_from_file = .true., .true.,",
-                             "input_from_file = .true., .false.,")
-    with pytest.raises(ValueError, match="input_from_file"):
-        import_namelists(*_pair(tmp_path, inp=inp))
-
-
 def test_ordinary_land_use_keys_import_with_receipts(tmp_path):
     """``num_land_cat`` and ``fractional_seaice``, from the field report.
 
@@ -1598,16 +1591,6 @@ def test_root_sponge_spec_exp_imports_legally(tmp_path):
     exp = load_experiment(out)
     assert exp.root.run.spec_exp == 0.33
     assert exp.domain(2).run.spec_exp == 0.0
-
-
-def test_rejects_repetition_false_input_from_file(tmp_path):
-    """Shadow S2's silent false->true hazard: `2*.false.` now expands to
-    real booleans and trips the input_from_file rejection instead of
-    truth-testing a residual string."""
-    inp = INPUT_TEXT.replace("input_from_file = .true., .true.,",
-                             "input_from_file = 2*.false.,")
-    with pytest.raises(ValueError, match="input_from_file"):
-        import_namelists(*_pair(tmp_path, inp=inp))
 
 
 def test_rejects_non_logical_boolean_columns(tmp_path):
@@ -2926,12 +2909,16 @@ def test_input_from_file_omission_and_short_tail_start_from_files(tmp_path, repl
     assert entry.values == (True, True)
 
 
-def test_an_explicit_false_input_from_file_is_refused(tmp_path):
-    inp = INPUT_TEXT.replace(" input_from_file = .true., .true.,",
-                             " input_from_file = .true., .false.,")
-    with pytest.raises(ValueError, match="input_from_file") as refused:
-        import_namelists(*_pair(tmp_path, inp=inp))
-    assert "parent-interpolated" in str(refused.value)
+@pytest.mark.parametrize("written", [".true., .false.,", "2*.false.,"])
+def test_a_nest_written_to_start_from_its_parent_starts_from_its_own_analysis_and_the_report_says_so(tmp_path, written):
+    """It was refused, while the omitted key, WRF's .false. too, imported.
+    d01 reads its file whatever the list says (mediation_wrfmain.F)."""
+    inp = INPUT_TEXT.replace(" input_from_file = .true., .true.,", f" input_from_file = {written}")
+    text, report = import_namelists(*_pair(tmp_path, inp=inp))
+    row, = [s for s in report.substitutions if s.key == "input_from_file"]
+    assert (row.wrf_value, row.gpuwm_value) == (False, True) and row.reason.startswith("d02: ")
+    assert row.gpuwm_name in report.format()
+    assert len(_load(tmp_path, text).domains) == 2
 
 
 def test_parsed_control_inventory_does_not_claim_value_equivalence(tmp_path):
@@ -3452,19 +3439,60 @@ def test_the_aerosol_climatology_imports_with_a_nest(tmp_path, monkeypatch):
     assert all(dc.run.aer_opt == 1 for dc in domains)
 
 
-def test_aer_opt_3_refuses_the_rte_rrtmgp_mapping(tmp_path):
-    """4/4 mapped to RTE+RRTMGP has no aerosol optics input: aer_opt = 3
-    refuses by name instead of silently running zero aerosol."""
-    with pytest.raises(ValueError, match="legacy RRTMG") as refused:
-        _import_radiation_options(tmp_path, ["aer_opt = 3"], mp_physics=28,
-                                  rrtmg_variant="rte-rrtmgp")
-    # The refusal names the way through: the same namelist imported with
-    # the legacy mapping carries the aerosol.
-    assert "--rrtmg-variant rrtmg_legacy" in str(refused.value)
+@pytest.mark.parametrize("value, mp", [(1, 8), (2, 8), (3, 28)])
+def test_aer_opt_beside_another_radiation_scheme_names_the_way_out(
+        tmp_path, value, mp):
+    """RRTM/Dudhia with aer_opt = 1 was told to import with
+    --rrtmg-variant rrtmg_legacy, which ends in the same refusal."""
+    inp = INPUT_TEXT.replace(" mp_physics = 10, 10,",
+                             f" mp_physics = {mp}, {mp},\n aer_opt = {value},")
+    for key in ("ra_lw_physics", "ra_sw_physics"):
+        inp, count = re.subn(rf"(?m)^(\s*{key}\s*=).*$", r"\g<1> 1, 1,", inp)
+        assert count == 1
+    with pytest.raises(ValueError, match="aer_opt") as caught:
+        import_namelists(*_pair(tmp_path, inp=inp))
+    message = str(caught.value)
+    assert "--rrtmg-variant" not in message
+    assert "Set both to 4" in message and "set aer_opt = 0" in message
+
+
+def test_the_monthly_albedo_and_leaf_area_switches_import_beside_noahmp(
+        tmp_path):
+    """usemonalb = .true. and rdlai2d = .true. stopped the import of a
+    Noah-MP namelist that wrf.exe runs."""
+    plain = INPUT_TEXT.replace(" sf_surface_physics = 2, 2,",
+                               " sf_surface_physics = 4, 4,")
+    assert plain != INPUT_TEXT
+    text, _ = import_namelists(*_pair(tmp_path, inp=plain))
+    stated, report = import_namelists(*_pair(tmp_path, inp=plain.replace(
+        "&physics\n", "&physics\n usemonalb = .true.,\n rdlai2d = .true.,\n")))
+    assert tomllib.loads(stated) == tomllib.loads(text)
+    reasons = {row.key: row.reason for row in report.dropped}
+    assert "first land-surface step" in reasons["usemonalb"]
+    assert "Noah and RUC" in reasons["rdlai2d"]
+
+
+@pytest.mark.parametrize("lw, sw, name", [
+    (3, 3, "CAM3"), (5, 5, "New Goddard"), (7, 7, "Fu-Liou-Gu"),
+    (99, 99, "GFDL Eta"), (1, 0, "WRF RRTM ")])
+def test_the_icloud_row_names_the_radiation_that_runs(tmp_path, lw, sw, name):
+    """The report spoke of the RTE+RRTMGP driver under every one of these."""
+    inp = INPUT_TEXT.replace("&physics\n", "&physics\n icloud = 1,\n")
+    for key, value in (("ra_lw_physics", lw), ("ra_sw_physics", sw)):
+        inp = re.sub(rf"(?m)^(\s*{key}\s*=).*$", rf"\g<1> {value}, {value},",
+                     inp)
+    _, report = import_namelists(*_pair(tmp_path, inp=inp))
+    row = next(row for row in report.fixed if row.key == "icloud")
+    assert name in row.reason and "RRTMGP" not in row.reason
+
+
+@pytest.mark.parametrize("variant", ["rte-rrtmgp", "rrtmg_legacy"])
+def test_aer_opt_3_reaches_both_rrtmg_mappings(tmp_path, variant):
+    """Both forms of 4/4 take the aerosol: the option lands on every domain
+    beside the mapping that was asked for."""
     toml_text, _ = _import_radiation_options(
-        tmp_path, ["aer_opt = 3"], mp_physics=28,
-        rrtmg_variant="rrtmg_legacy")
-    assert all(dc.run.aer_opt == 3
+        tmp_path, ["aer_opt = 3"], mp_physics=28, rrtmg_variant=variant)
+    assert all(dc.run.aer_opt == 3 and dc.run.ra_rrtmg_variant == variant
                for dc in _load(tmp_path, toml_text).domains)
 
 
@@ -3551,6 +3579,24 @@ def test_fast_sbm_maps_without_substitution(tmp_path):
     target=tmp_path/"fast-sbm.toml"; target.write_text(toml_text)
     assert load_experiment(target).root.run.mp_physics==30
     assert not any(row.key=="mp_physics" for row in report.substitutions)
+
+
+def test_the_fast_sbm_radar_rows_are_imported(tmp_path):
+    text = INPUT_TEXT.replace("mp_physics = 10, 10", "mp_physics = 30, 30,\n sbm_diagnostics = 1, 0")
+    toml_text, _ = import_namelists(*_pair(tmp_path, inp=text), rrtmg_variant="rrtmg_legacy")
+    assert toml_text.count("sbm_diagnostics = 1") == 1
+    target = tmp_path / "fast-sbm.toml"
+    target.write_text(toml_text)
+    assert load_experiment(target).root.run.sbm_diagnostics == 1
+    other = tmp_path / "other"
+    other.mkdir()
+    text = INPUT_TEXT.replace("mp_physics = 10, 10", "mp_physics = 10, 10,\n sbm_diagnostics = 1, 1")
+    with pytest.raises(ValueError, match="sbm_diagnostics = 1 .* mp_physics = 30"):
+        toml_text, _ = import_namelists(*_pair(other, inp=text))
+        target.write_text(toml_text)
+        load_experiment(target)
+
+
 def _g3_input(extra_physics: str = "") -> str:
     """INPUT_TEXT selecting Grell 3D (cu_physics = 5) on d01."""
     return _gf_input(extra_physics).replace(
@@ -3757,3 +3803,55 @@ def test_wrf471_mynn_controls_reach_loaded_forecasts(tmp_path,key,value):
 # Census: test_nssl_parameters_pin_registry_defaults_under_mp18 is covered by test_nssl_shape_and_cccn_imports_keep_invalid_shape_refusal.
 # Census: test_pinned_dynamics_orders_fix_and_refuse is covered by test_dynamics_orders_preserve_defaults_and_refuse_invalid_values.
 # Census: test_unported_nssl_variants_are_refused_by_name is covered by test_one_moment_nssl_imports_and_three_moment_still_refuses.
+
+
+def test_noah_mp_leaves_the_monthly_albedo_and_leaf_area_switches_out(tmp_path):
+    """wrf.exe runs Noah-MP beside usemonalb and rdlai2d = .true.; one of them
+    refused the import, because only Noah and RUC read them."""
+    inp = INPUT_TEXT.replace(
+        "&physics\n", "&physics\n usemonalb = .true.,\n rdlai2d = .true.,\n")
+    text, report = import_namelists(*_pair(tmp_path, inp=inp), name="noah")
+    assert {(d.run.usemonalb, d.run.rdlai2d)
+            for d in _load(tmp_path, text).domains} == {(True, True)}
+    inp = re.sub(r"(?m)^ sf_surface_physics\s*=.*$",
+                 " sf_surface_physics = 4, 4,", inp)
+    text, report = import_namelists(*_pair(tmp_path, inp=inp), name="noah-mp")
+    assert {(d.run.sf_surface_physics, d.run.usemonalb, d.run.rdlai2d)
+            for d in _load(tmp_path, text).domains} == {(4, False, False)}
+    assert {row.key for row in report.dropped
+            if "Noah-MP" in row.reason} >= {"usemonalb", "rdlai2d"}
+
+
+@pytest.mark.parametrize("pbl,stated,mynn,diffused", [
+    ("5, 0", None, [1, 0], [0, 0]), ("5, 0", 1, [1, 0], [0, 0]),
+    ("5, 11", 1, [1, 0], [0, 1]), ("1, 5", 1, [0, 1], [1, 0]),
+    ("5, 5", 1, [1, 1], [0, 0])])
+def test_mynn_number_mixing_imports_beside_a_nest_on_another_pbl(
+        tmp_path, pbl, stated, mynn, diffused):
+    """bl_mynn_mixscalars = 1 was refused for every tree with a PBL-off (LES)
+    nest or another PBL; WRF reads it on the MYNN domains, and turns
+    scalar_pblmix off on those alone (module_check_a_mundo.F:2517-2528)."""
+    inp = INPUT_TEXT.replace(
+        " mp_physics = 10, 10,", " mp_physics = 28, 28,\n bl_mynn_mixscalars = 1,"
+        + ("" if stated is None else f"\n scalar_pblmix = {stated},"))
+    inp = inp.replace(" bl_pbl_physics = 11, 11,", f" bl_pbl_physics = {pbl},")
+    inp = inp.replace(" sf_sfclay_physics = 91, 91,", " sf_sfclay_physics = 1, 1,")
+    text, _ = import_namelists(*_pair(tmp_path, inp=inp), name="mixed-pbl")
+    runs = [domain.run for domain in _load(tmp_path, text).domains]
+    assert [run.bl_mynn_mixscalars for run in runs] == mynn
+    assert [run.scalar_pblmix for run in runs] == diffused
+
+
+def test_a_nest_imports_its_own_surface_layer(tmp_path):
+    """The loader runs a surface layer per domain and `gpuwm domain` writes
+    one for the LES nest of a MYJ tree; the import refused the column, and
+    with it every HRRR start of such a tree."""
+    inp = INPUT_TEXT.replace(" bl_pbl_physics = 11, 11,", " bl_pbl_physics = 2, 0,")
+    inp = inp.replace(" sf_sfclay_physics = 91, 91,", " sf_sfclay_physics = 2, 1,")
+    text, _ = import_namelists(*_pair(tmp_path, inp=inp), name="own-layer")
+    runs = [domain.run for domain in _load(tmp_path, text).domains]
+    assert [run.sf_sfclay_physics for run in runs] == [2, 1]
+    # Each domain's own pair is still judged.
+    with pytest.raises((ValueError, NotImplementedError), match="sf_sfclay_physics"):
+        import_namelists(*_pair(tmp_path, inp=inp.replace("= 2, 1,", "= 2, 97,")),
+                         name="no-such-layer")

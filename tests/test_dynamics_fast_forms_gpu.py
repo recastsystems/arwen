@@ -82,7 +82,8 @@ def start(changes, seed=None):
 def forms(monkeypatch):
     """``choose(name)`` selects a form (None: ordinary); ``launched`` names the fused kernels asked for."""
     from gpuwm import numerics
-    from gpuwm.core import arwen_plus, arwen_plus_acoustic, arwen_plus_advection, arwen_plus_mixing, arwen_plus_rk3_slow
+    from gpuwm.core import acoustic_columns, arwen_plus, arwen_plus_acoustic, arwen_plus_advection, arwen_plus_mixing
+    from gpuwm.core import arwen_plus_rk3_slow
     from gpuwm.core import dycore, dycore_fast, moist, scalar_pack
     monkeypatch.setenv("GPUWM_NUMERICS", "fast")
     monkeypatch.setattr(numerics, "_mode", "fast")
@@ -95,6 +96,7 @@ def forms(monkeypatch):
         real = getattr(owner, name)
         monkeypatch.setattr(owner, name, lambda *a, **k: launched.add(part) or real(*a, **k))
     note(arwen_plus_acoustic, "get_acoustic_kernel", "ACOUSTIC")
+    note(acoustic_columns, "_mapped", "ACOUSTIC")       # with emdiv, on a mapped domain with an edge: kernels of its own
     note(arwen_plus_advection, "_kernels", "ADVECTION")
     moist_advection = arwen_plus_advection.launch_moist
 
@@ -111,15 +113,31 @@ def forms(monkeypatch):
     kernel = dycore_fast.get_kernel
     monkeypatch.setattr(dycore_fast, "get_kernel", lambda unit, name, **tier: launched.add(name) or kernel(unit, name, **tier))
 
+    rolling, outer = scalar_pack.rolling_sources, {}
+
+    def rolling_sources(*args, **kwargs):
+        plan = rolling(*args, **kwargs)
+        if plan is not None:
+            launched.add("rolling")
+        return plan
+    monkeypatch.setattr(scalar_pack, "rolling_sources", rolling_sources)
+
     def bounded(state, cfg, *a, **k):
-        """The outer cells a real run's boundary table gives: put back after every stage, for this state has no table."""
+        """The outer cells a real run's boundary table gives: put back after every stage, for this state has no table.
+
+        The rolling transport keeps its second stage in the array of the old water, and then both names of a species are
+        that one array: the old outer cells are kept from the first stage, and both arrays get them."""
+        water = {name: (getattr(state, name), getattr(state, name + "0")) for name in _water(state)}
+        water.update((name, (new, old)) for name, new, old in getattr(k.get("fixed_tendencies"), "all_arrays", ()) if name in water)
+        edges = [edge for ring in range(cfg.spec_zone if cfg.specified or cfg.nested else 0)
+                 for edge in (np.s_[:, ring], np.s_[:, -1 - ring], np.s_[:, :, ring], np.s_[:, :, -1 - ring])]
+        if k["apply_relax"]:
+            outer.update({name: [old[edge].copy() for edge in edges] for name, (_, old) in water.items()})
         out = stage(state, cfg, *a, **k)
-        if cfg.specified or cfg.nested:
-            for name in _water(state):
-                now, then = getattr(state, name), getattr(state, name + "0")
-                for ring in range(cfg.spec_zone):
-                    for edge in (np.s_[:, ring], np.s_[:, -1 - ring], np.s_[:, :, ring], np.s_[:, :, -1 - ring]):
-                        now[edge] = then[edge]
+        for name, arrays in water.items():
+            for array in arrays:
+                for edge, then in zip(edges, outer[name]):
+                    array[edge] = then
         return out
     monkeypatch.setattr(moist, "advance_scalars_stage", bounded)
     if hasattr(dycore, "advance_scalars_stage"):
@@ -179,6 +197,8 @@ def test_the_fused_step_is_the_ordinary_step(forms, options, form):
     choose(form)
     fast = _step(options)
     assert any((fast[name] != ordinary[name]).any() for name in ("u", "thp", moved)), "both runs were one form"
+    if options == dict(use_theta_m=1, diff_opt=1):
+        assert "rolling" in launched, launched
     if form == "ArWen+":
         cfg = start(options)[1]         # the fused advection leaves these to the ordinary kernels, and says so
         advects = ((cfg.specified or cfg.nested) and cfg.h_sca_adv_order == cfg.h_mom_adv_order == 5
@@ -188,6 +208,8 @@ def test_the_fused_step_is_the_ordinary_step(forms, options, form):
             {"SLOW_FORCING"} if maps and fifth and not cfg.use_theta_m else set()) | ({"ADVECTION"} if advects else set())
         from gpuwm.core.arwen_plus import moist_coordinates
         if cfg.use_theta_m and not moist_coordinates(cfg):      # moist theta is taken with mixing on model levels only
+            expected = set()
+        if not (cfg.specified or cfg.nested):       # no forecast has such a domain, and no part takes it
             expected = set()
         assert {part for part in launched if part.isupper()} - {"MIXING", "SCALARS"} == expected, launched
     said = _judge(ordinary, fast, nudged)
@@ -216,9 +238,11 @@ def test_the_fused_mixing_is_the_ordinary_mixing(forms, options, form):
     assert len(ordinary) >= 9 and not launched
     choose(form)
     fast = held()
-    # moist theta is taken with mixing on model levels only, whose fused form is not this one
-    takes = not options.get("use_theta_m")
-    assert form != "ArWen+" or ("MIXING" in launched) == takes, "the fused mixing did not run" if takes else "it ran for moist theta"
+    if form == "ArWen+":
+        from gpuwm.core.arwen_plus import moist_coordinates
+        cfg = start({"bl_pbl_physics": 5, **options})[1]
+        takes = (cfg.specified or cfg.nested) and (not cfg.use_theta_m or moist_coordinates(cfg))
+        assert ("MIXING" in launched) == takes, "the fused mixing did not run" if takes else "it ran where it does not belong"
     said = _judge(ordinary, fast, nudged)
     assert not said, "; ".join(said)
 

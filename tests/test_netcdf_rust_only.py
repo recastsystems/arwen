@@ -331,3 +331,15 @@ def test_an_older_reader_s_unpacked_default_fill_is_found_where_the_c_library_ma
         # the current reader agrees on its own
         current, _ = dataset._decode("packed", unit_transform=transform)
         np.testing.assert_array_equal(np.isnan(current), expected)
+
+
+def test_a_start_without_the_reader_says_what_brings_it(tmp_path, monkeypatch, capsys):
+    """THE BREAKAGE THIS PREVENTS: ``gpuwm run --met-em`` beside the native package of an older version ended in a traceback
+    of 60 lines, with the pip line that repairs it at its foot."""
+    from gpuwm import cli, metem_door
+
+    monkeypatch.setattr(netcdf_bridge, "find_netcdf_bin", lambda: None)
+    monkeypatch.setattr(metem_door, "resolve_metem_run", lambda *a, **k: netcdf_bridge.resolve_netcdf_bin())
+    assert cli.main(["run", "--met-em", str(tmp_path), "--outdir", str(tmp_path / "out")]) == 2
+    said = capsys.readouterr().err
+    assert "rw_netcdf is not installed" in said and "Traceback" not in said

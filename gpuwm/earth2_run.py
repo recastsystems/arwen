@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from gpuwm.config_authority import read_config_tables
 
 
 TABLE = Path(__file__).with_name("authorities") / "earth2-models.v1.json"
@@ -734,7 +735,6 @@ def prepare_launch(args):
     """Create one ordinary regional CONFIG for the chosen generated member."""
     import argparse
     import shutil
-    import tomllib
     from gpuwm import domain_wizard
     from gpuwm.toml_document import emit_experiment_toml
     config = getattr(args, "config", None)
@@ -772,7 +772,7 @@ def prepare_launch(args):
     elif getattr(args, "history_interval", None) is not None:
         raise ValueError("CONFIG owns its history interval; edit the configuration")
     config = Path(config)
-    raw = tomllib.loads(config.read_text(encoding="utf-8"))
+    raw = read_config_tables(config)
     forcing = raw.get("fetch", {})
     declared = forcing.get("source")
     if declared in ("earth2", "earth2studio"):
@@ -791,7 +791,7 @@ def prepare_launch(args):
         members = members_from_flag(args.member)
         if len(members) != 1:
             raise ValueError("go requires one source member; use fetch for a GPU member batch")
-        raw = tomllib.loads(config.read_text(encoding="utf-8"))
+        raw = read_config_tables(config)
         raw["fetch"]["member"] = str(members[0])
         target = config.with_name(config.stem + f".member-{members[0]:04d}.toml")
         target.write_text(emit_experiment_toml(raw), encoding="utf-8")

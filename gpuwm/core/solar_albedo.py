@@ -95,8 +95,18 @@ def update_solar_albedo_cuda(fields: Mapping, coszen, *, initialize=False):
     _, _, xland, snow, xice, ivgtyp, _, _, cosine = arrays
     active = ((cosine > F(0.0)) & (xland < F(1.5))
               & (snow == F(0.0)) & (xice == F(0.0)))
-    if bool(cp.any(active & ((ivgtyp < 1) | (ivgtyp > 21)))):
-        raise ValueError("solar albedo needs MODIS IVGTYP classes 1 through 21")
+    from gpuwm.core.health_ledger import deferred_note, read_status
+
+    # The kernel gives any other class the second form, so a run that hears of
+    # it at the next drain has read nothing outside a table.
+    outside = cp.any(active & ((ivgtyp < 1) | (ivgtyp > 21))).astype(cp.uint32).reshape(1)
+    message = "solar albedo needs MODIS IVGTYP classes 1 through 21"
+
+    def refuse(_bits):
+        raise ValueError(message + deferred_note())
+
+    if read_status(outside, site="solar albedo classes", describe=refuse):
+        raise ValueError(message)
     kernel = load_module("solar_albedo").get_function("solar_albedo_update")
     kernel(((n + 255) // 256,), (256,),
            (np.int64(n), np.int32(bool(initialize)),

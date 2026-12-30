@@ -230,6 +230,22 @@ def test_discover_parent_series_directory_domains(tmp_path):
         _discover_parent_series([tmp_path], 4)
 
 
+def test_files_of_several_domains_are_chosen_by_parent_domain(tmp_path):
+    """``gpuwm downscale RUN/wrfout_d0* --parent-domain 3``: the flag was not read for named
+    files, and the two grids were refused as one moving parent."""
+    files = []
+    for dom in ("01", "03"):
+        for stamp in ("12_00_00", "13_00_00"):
+            files.append(tmp_path / f"wrfout_d{dom}_1974-04-03_{stamp}")
+            files[-1].write_bytes(b"x")
+    assert _discover_parent_series(files, 3) == files[2:]
+    assert _discover_parent_series(files[:2], None) == files[:2]
+    with pytest.raises(OfflineChildContractError, match="several domains.*--parent-domain"):
+        _discover_parent_series(files, None)
+    with pytest.raises(OfflineChildContractError, match="of domain 2.*d01, d03"):
+        _discover_parent_series(files, 2)
+
+
 def test_nearest_parent_index_and_centered_placement():
     lat = np.linspace(38.0, 41.0, 31)[:, None] * np.ones((1, 41))
     lon = np.ones((31, 1)) * np.linspace(-86.0, -82.0, 41)[None, :]
@@ -317,8 +333,7 @@ def test_the_fit_admits_the_child_the_card_measuredly_ran():
 
     from gpuwm.core.preflight import DeviceLocalMemoryProfile
 
-    # This is the measured-card route. Omitting its profile prices the
-    # declared-card 170-SM reference, not the 68-SM card that ran the child.
+    # The card that ran the child, by its own count.
     profile = DeviceLocalMemoryProfile("RTX 3080", 68, 1536, 1024)
     parent = {"nx": 386, "ny": 308, "dx": 12000.0, "dy": 12000.0}
     size, estimate = _fit_child_size(
@@ -332,7 +347,8 @@ def test_the_fit_admits_the_child_the_card_measuredly_ran():
     declared_size, _ = _fit_child_size(
         parent, dict(_MEASURED_PARENT_CONFIG), j0=154, i0=193, ratio=3,
         run_seconds=7200.0, output_interval_s=900.0, vram_gib=10.0)
-    assert declared_size < size
+    # 10 GB alone stands for the largest card of that size, which is this one.
+    assert declared_size == size
 
 
 def test_downscale_cli_dry_run_child_config_mode(tmp_path, capsys):
@@ -505,6 +521,7 @@ def test_downscale_cli_warns_and_ignores_hours_with_child_config(
         "--child-config", str(child_toml),
         "--ratio", "1", "--i-parent-start", "4", "--j-parent-start", "4",
         "--hours", "2", "--accept-parent-cadence",
+        "--child-size", "90", "--les-closure", "tke",
         "--out", str(tmp_path / "child-run"), "--dry-run"])
     captured = capsys.readouterr()
     assert rc == 0
@@ -512,7 +529,38 @@ def test_downscale_cli_warns_and_ignores_hours_with_child_config(
     assert "warning:" in captured.err
     assert "--hours" in captured.err
     assert "ignored" in captured.err
+    # The extent and the closure of a derived child were dropped in silence.
+    assert "--child-size/--les-closure are ignored with --child-config" in captured.err
     assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize("words, said", [
+    (["--follow-target", "low"], "without it the child stays where it is"),
+    (["--follow-field", "REFL_10CM", "--follow-threshold", "40"], "--follow-field, --follow-threshold: read only"),
+    (["--follow-every", "900"], "without --follow the child stays where it is"),
+])
+def test_the_words_of_a_following_child_are_not_dropped(tmp_path, capsys, words, said):
+    """`--follow-target low` alone ran a child that stays in place and did not say so."""
+    rc = cli_main(["downscale", str(tmp_path), "--point", "39,-97", "--child-size", "60", *words,
+                   "--out", str(tmp_path / "child"), "--dry-run"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert said in err and "Next: give --follow" in err
+
+
+def test_a_target_beside_another_follow_mode_gets_the_chains_own_refusal(tmp_path, capsys):
+    """One refusal, one wording: gpuwm.moving_downscale.refuse_unused_options answers whenever --follow is given."""
+    rc = cli_main(["downscale", str(tmp_path), "--parent-restart", "latest", "--child-size", "60",
+                   "--follow", "storm", "--follow-target", "low", "--out", str(tmp_path / "child"), "--dry-run"])
+    assert rc == 2
+    assert "--follow-target belongs to --follow target; --follow storm would not read it" in capsys.readouterr().err
+
+
+def test_a_following_childs_own_segments_carry_its_words():
+    from gpuwm.downscale import _refuse_follow_words_without_following
+    from gpuwm.moving_downscale import _segment_args
+    args = Namespace(follow="target", follow_target="low", follow_every=900.0)
+    _refuse_follow_words_without_following(_segment_args(args))
 
 
 def _surface_file(path, *, ny=10, nx=12, soil=4, with_identity=True,
@@ -923,6 +971,28 @@ def test_full_physics_child_needs_no_surface_flag(tmp_path, capsys):
     # The flag is still reported as the higher-fidelity route.
     assert "--child-surface-from" in captured.err
     assert "parent" in captured.err
+
+
+@pytest.mark.parametrize("option, word", [("opt_crop", "CROPTYPE"), ("opt_irr", "IRFRACT")])
+def test_a_child_of_a_parent_with_land_maps_is_told_they_stay_behind(tmp_path, capsys, option, word):
+    """opt_crop planned and then stopped after the parent's frames were read; opt_irr irrigated nothing, unsaid."""
+    args = _surface_child_args(tmp_path)
+    for index in range(3):
+        _add_parent_surface(tmp_path / f"wrfout_d03_1974-04-03_{12 + index:02d}_00_00", ny=18, nx=20,
+                            lu_water_column=8)
+    merged = _derive_child_run_config(
+        dict(_SURFACE_PARENT_CONFIG, sf_surface_physics=4, sf_sfclay_physics=1, **{option: 1}),
+        parent={"nx": 20, "ny": 18, "dx": 1000.0, "dy": 1000.0}, ratio=1, child_nx=12, child_ny=10,
+        run_seconds=600.0, output_interval_s=300.0)
+    child = tmp_path / "child.toml"
+    child.write_text(_render_child_toml(merged), encoding="utf-8")
+    code = cli_main(args + ["--dry-run"])
+    said = capsys.readouterr()
+    assert word in said.out + said.err
+    assert (code != 0) == (option == "opt_crop"), said.err
+    if option == "opt_crop":
+        assert "set opt_crop = 0 in the child's configuration" in said.err
+        assert not (tmp_path / "child-run").exists()
 
 
 # ---------------------------------------------------------------------
@@ -1519,6 +1589,165 @@ def test_the_command_reads_a_graupel_volume_parent_by_its_restart(
     assert _plan_document(tmp_path / "child")["parent"]["frames_used"] == 2
 
 
+_HRRR_SUITE = "thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1"
+_NOAH_SUITE = "thompson-mp8-ysu-mm5-noah-validation-v1"
+
+
+def _suite_parent(profile, **options):
+    """The settings a forecast on ``profile`` hands its child: the suite with what the authoring door adds to it."""
+    from gpuwm.domain_wizard import profile_switches
+    from gpuwm.physics_source_defaults import suite_physics_defaults, suite_root_defaults
+
+    merged = {**_PARENT_CONFIG, **suite_physics_defaults(profile), **suite_root_defaults(profile),
+              **profile_switches(profile), "nz": 40, "nested": False, "specified": True, "grid_id": 1,
+              **options}
+    del merged["not_a_runconfig_key"]
+    return merged
+
+
+@pytest.mark.parametrize("parent,named,left_out", [
+    (_suite_parent(_HRRR_SUITE), "morrison-mp10-ysu-mm5-noah-kf-rte-rrtmgp-v1",
+     ("aer_opt", "rrtmg_cloud_optics_form", "mosaic_lu", "mosaic_soil")),
+    (_suite_parent(_HRRR_SUITE), "thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1",
+     ("aer_opt", "rrtmg_cloud_optics_form", "thompson_version", "thompson_fork_snow_fall")),
+    (_suite_parent(_HRRR_SUITE), "wsm6-ysu-mm5-noah-no-radiation-v1", ("swint_opt", "aer_opt")),
+    (_suite_parent(_NOAH_SUITE, topo_wind=1, bldt=5.0, shcu_physics=2, icloud_bl=0), None,
+     ("topo_wind", "bldt", "shcu_physics", "icloud_bl")),
+    (_suite_parent(_NOAH_SUITE, opt_thcnd=2, rdmaxalb=False, ua_phys=True, sf_surface_mosaic=1,
+                   seaice_albedo_opt=1), None,
+     ("opt_thcnd", "rdmaxalb", "ua_phys", "sf_surface_mosaic", "seaice_albedo_opt")),
+    (_suite_parent("thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1"), None, ("clos_choice",)),
+    (_suite_parent("thompson-mp8-ysu-mm5-noah-grell-devenyi-rte-rrtmgp-v1"), None, ("cu_diag",)),
+    (_suite_parent(_HRRR_SUITE), "wdm5-mp14-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1", ("aer_opt",)),
+    (_suite_parent(_HRRR_SUITE), "morrison-mp10-ysu-mm5-slab-kf-rte-rrtmgp-v1", ("fractional_seaice",)),
+], ids=["hrrr-to-morrison", "hrrr-to-thompson", "hrrr-to-wsm6-dudhia", "ysu-options", "noah-options",
+        "grell-freitas-to-default", "grell-devenyi-to-default", "hrrr-to-wdm5", "hrrr-to-slab"])
+def test_a_child_of_another_suite_leaves_the_options_of_the_parents_schemes(parent, named, left_out):
+    """``gpuwm downscale RUN --point ... [--physics-profile ID]`` was refused over the first of them."""
+    from gpuwm.config import RunConfig, validate_run_config
+    from gpuwm.downscale import child_physics_config
+
+    validate_run_config(RunConfig(**parent))
+    merged, _, basis = child_physics_config(parent, child_dx_m=1000.0, requested=named)
+    validate_run_config(RunConfig(**merged))
+    for name in left_out:
+        assert merged[name] == RunConfig.__dataclass_fields__[name].default
+        assert name in basis
+
+
+@pytest.mark.parametrize("named,scalars", [
+    ("wdm5-mp14-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1", "nn, nc"),
+    ("ferrier-aligo-advect-mp15-ysu-mm5-noah-rrtmg-legacy-v1", "qrimef"),
+    ("wdm7-mp26-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1", "nn, nc"),
+    ("morrison-aero-mp40-ysu-mm5-noah-rrtmg-legacy-v1", "nc, ni"),
+    ("wsm6-ysu-mm5-noah-no-radiation-v1", None)])
+def test_a_child_keeps_the_scalar_mixing_of_its_parent_and_says_so(named, scalars):
+    """Until these schemes had their row of diffused scalars the child ran without the parent's scalar_pblmix = 1.  Now
+    its numbers differ from such a child of before, and one line has to name why."""
+    from gpuwm.config import RunConfig, validate_run_config
+    from gpuwm.downscale import child_physics_config
+
+    merged, _, basis = child_physics_config(_suite_parent(_HRRR_SUITE), child_dx_m=1000.0, requested=named)
+    validate_run_config(RunConfig(**merged))
+    assert merged["scalar_pblmix"] == 1
+    assert basis.count("scalar_pblmix = 1") == (scalars is not None)
+    assert scalars is None or f"({scalars})" in basis
+    quiet = child_physics_config(_suite_parent(_HRRR_SUITE, scalar_pblmix=0), child_dx_m=1000.0, requested=named)
+    assert quiet[0]["scalar_pblmix"] == 0 and "scalar_pblmix" not in quiet[2]
+
+
+def test_a_child_keeps_every_parent_option_its_suite_runs():
+    from gpuwm.downscale import child_physics_config
+
+    parent, mynn = _suite_parent(_HRRR_SUITE), "thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1"
+    for named in (None, "thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1"):
+        merged, _, basis = child_physics_config(parent, child_dx_m=1000.0, requested=named)
+        assert "parent's" not in basis
+        for name in ("aer_opt", "swint_opt", "alb_sol", "rrtmg_cloud_optics_form", "mosaic_lu", "mosaic_soil", "gwd_opt"):
+            assert merged[name] == parent[name] != 0
+    # A MYNN option off its default runs WRF 4.7.1's column on a child without a generation of its own.
+    for option in ({"icloud_bl": 0}, {"bl_mynn_edmf": 0}, {"bl_mynn_mixscalars": 1}):
+        merged, _, basis = child_physics_config(_suite_parent(_NOAH_SUITE if "icloud_bl" in option else mynn, **option),
+                                                child_dx_m=1000.0, requested=mynn)
+        assert merged.items() >= option.items() and "parent's" not in basis
+    # Tegen's aerosol climatology belongs to the shortwave, not to the microphysics.
+    legacy = "lin-mp2-ysu-mm5-noah-rrtmg-legacy-v1"
+    assert child_physics_config(_suite_parent(legacy, aer_opt=1), child_dx_m=1000.0,
+                                requested=legacy)[0]["aer_opt"] == 1
+
+
+@pytest.mark.parametrize("named", [None, "parent"])
+def test_an_exact_child_of_an_ordinary_parent_runs_wrfs_own_arithmetic(monkeypatch, named):
+    """GPUWM_WRF_EXACT=1 gpuwm downscale ORDINARY_RUN was refused over the parent's first correction ("Set it false"),
+    and a derived child has no file to set it in."""
+    from gpuwm import correct_mode
+    from gpuwm.downscale import child_physics_config
+
+    parent = _suite_parent("thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1", mynn_boulac_down_sign=True, mynn_column_mass=True)
+    ordinary, _, basis = child_physics_config(parent, child_dx_m=1000.0, requested=named)
+    assert ordinary["mynn_boulac_down_sign"] is True and "GPUWM_WRF_EXACT" not in basis
+
+    monkeypatch.setattr(correct_mode, "STRICT", True)
+    exact, _, basis = child_physics_config(parent, child_dx_m=1000.0, requested=named)
+    assert not [key for key in correct_mode.CORRECTION_KEYS if exact.get(key)]
+    assert "without" in basis and "mynn_boulac_down_sign" in basis and "GPUWM_WRF_EXACT=1" in basis
+    assert parent["mynn_boulac_down_sign"] is True
+    assert {k: v for k, v in exact.items() if k not in correct_mode.CORRECTION_KEYS} == {
+        k: v for k, v in ordinary.items() if k not in correct_mode.CORRECTION_KEYS}
+
+
+@pytest.mark.parametrize("seconds, own, kept", [(30.0, {}, 0), (60.0, {}, 1), (30.0, {"nwp_diagnostics": 1}, 1)])
+def test_an_exact_child_that_writes_between_whole_minutes_runs_without_the_maxima(monkeypatch, capsys, seconds, own, kept):
+    """Breakage: "native NWP idump requires a positive whole-minute history interval" refused the 111 m storm nest."""
+    from gpuwm import correct_mode
+    from gpuwm.config import RunConfig, validate_run_config
+    from gpuwm.downscale import _maxima_in_an_exact_process, child_physics_config
+
+    monkeypatch.setattr(correct_mode, "STRICT", True)
+    merged, _, _ = child_physics_config(_suite_parent("thompson-mp8-mynn-mynn-ruc-rte-rrtmgp-v1"), child_dx_m=111.0,
+                                        requested=None, les_below_m=250.0, les_closure="tke")
+    merged = {**dict.fromkeys(correct_mode.CORRECTION_KEYS, False), **merged, "nwp_diagnostics": 1, "uh_layers": 1,
+              "output_interval_s": seconds, "dt": 0.5}
+    monkeypatch.setattr("gpuwm.core.nwp_diagnostics.native_window", lambda: False)
+    assert _maxima_in_an_exact_process(merged, seconds, own) is merged      # an ordinary process has them at any interval
+    monkeypatch.setattr("gpuwm.core.nwp_diagnostics.native_window", lambda: True)
+    config = _maxima_in_an_exact_process(merged, seconds, own)
+    said = capsys.readouterr().err
+    assert config["nwp_diagnostics"] == config["uh_layers"] == kept
+    assert ("runs without the maxima between two files" in said) is (not kept)
+    if own:
+        with pytest.raises(ValueError, match="whole-minute history interval"):
+            validate_run_config(RunConfig(**config))
+    else:
+        validate_run_config(RunConfig(**config))
+
+
+@needs_netcdf_bridge
+def test_the_command_takes_a_named_suite_for_a_child_of_the_default_suite(tmp_path, capsys):
+    from gpuwm.config import load_config as read_config
+
+    run = tmp_path / "run"
+    run.mkdir()
+    start = datetime(1974, 4, 3, 12)
+    for index in range(3):
+        frame = run / f"wrfout_d01_1974-04-03_{12 + index:02d}_00_00"
+        _history(frame, start + timedelta(hours=index), mp=28, ny=18, nx=20)
+        _give_the_parent_a_real_projection(frame, ny=18, nx=20)
+    _restart_evidence(run / "gpuwmrst_d01_1974-04-03_14_00_00.npz",
+                      _suite_parent(_HRRR_SUITE, nx=20, ny=18, nz=2, grid_id=1, dt=3.0, run_seconds=7200.0))
+    status = cli_main([
+        "downscale", str(run), "--parent-restart", "latest", "--point", "39.5,-84.0",
+        "--physics-profile", "wsm6-ysu-mm5-noah-no-radiation-v1",
+        "--ratio", "1", "--child-size", "12,10", "--child-levels", "4,2.5", "--parent-terrain",
+        "--hours", "0.25", "--output-interval-seconds", "900",
+        "--out", str(tmp_path / "child" / "child-run"), "--dry-run"])
+    said = capsys.readouterr()
+    assert status == 0, said.err[-600:]
+    assert "it does not run the parent's" in said.out and "aer_opt" in said.out
+    child = read_config(_plan_document(tmp_path / "child")["child_config"], child_static=True)
+    assert (child.mp_physics, child.aer_opt, child.mosaic_lu) == (6, 0, 0)
+
+
 @needs_netcdf_bridge
 def test_plan_document_prices_the_child_on_both_sizing_routes(
         tmp_path, capsys):
@@ -1679,13 +1908,15 @@ def test_the_memory_block_is_judged_on_the_budget_the_decision_used(
 
     # [tiles] auto, the block the user's child inherited from its parent:
     # the decision goes through the resident admission and the memory
-    # block reports the admission's budget.
+    # block reports the admission's budget: what the run will read beside its
+    # own CUDA context, less the margin.
+    own = device_profile.own_context_bytes
     roomy = review("roomy", 7 * 1024 ** 3, "--tiles", "auto")
     memory, streaming = roomy["memory"], roomy["streaming"]
     assert streaming["mode"] == "resident"
     assert "envelope fits" in streaming["why"]
     assert memory["budget_bytes"] == streaming["budget_bytes"]
-    assert memory["budget_bytes"] == 7 * 1024 ** 3 - pf.EXTERNAL_MARGIN_BYTES
+    assert memory["budget_bytes"] == 7 * 1024 ** 3 - own - pf.EXTERNAL_MARGIN_BYTES
     assert memory["fits"] is True
     assert memory["fits"] is (
         memory["peak_envelope_bytes"] <= memory["budget_bytes"])
@@ -1694,7 +1925,7 @@ def test_the_memory_block_is_judged_on_the_budget_the_decision_used(
     # A card whose free figure puts the envelope INSIDE the window: the
     # admission (free minus 0.5 GiB) says resident, the fit ceiling (a
     # further 0.25 GiB down) would have said no.  One answer.
-    free = envelope + pf.EXTERNAL_MARGIN_BYTES + 100 * 1024 ** 2
+    free = envelope + own + pf.EXTERNAL_MARGIN_BYTES + 100 * 1024 ** 2
     narrow = review("narrow", free, "--tiles", "auto")
     memory, streaming = narrow["memory"], narrow["streaming"]
     assert memory["peak_envelope_bytes"] == envelope
@@ -2860,3 +3091,22 @@ def test_a_surface_value_the_writer_never_set_is_refused_naming_the_cell(
 def test_a_rounded_length_in_hours_is_whole_seconds():
     from gpuwm.downscale import hours_in_seconds
     assert [hours_in_seconds(h) for h in (0.0166667, 0.3333, 0.25, 6, 0.00041667)] == [60.0, 1200.0, 900.0, 21600.0, 1.5]
+
+
+def test_the_folder_that_go_names_at_its_end_is_a_parent(tmp_path):
+    """THE BREAKAGE: go ends with "Output: RUN", keeps the history in RUN/run/wrfout, and `gpuwm downscale RUN` was refused
+    for holding no history frames."""
+    from gpuwm.downscale import OfflineChildContractError, _discover_parent_series
+
+    outdir = tmp_path / "out"
+    for inner in ("run", "chain/run"):
+        run = outdir / f"run-{len(inner)}"
+        frames = [run / inner / "wrfout" / f"wrfout_d01_2025-07-29_{hour}_00_00" for hour in (18, 19)]
+        frames[0].parent.mkdir(parents=True)
+        for frame in frames:
+            frame.touch()
+        assert _discover_parent_series([run], None) == frames
+        assert _discover_parent_series([run / inner], None) == frames
+    (outdir / "latest-run.txt").write_text("run-9\n", encoding="utf-8")
+    with pytest.raises(OfflineChildContractError, match="contains no wrfout history frames; its newest run is run-9: name that folder"):
+        _discover_parent_series([outdir], None)

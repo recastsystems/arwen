@@ -64,6 +64,8 @@ _LEVEL_OUT = ("gdc", "gdc2", "rthcuten", "rqvcuten", "rqccuten", "rqicuten",
               "rucuten", "rvcuten")
 _SURF_IN = ("ht", "xland", "hfx", "qfx", "gsw")
 _SURF_OUT = ("htop", "hbot", "xmb_shallow", "raincv", "pratec")
+#: The surface words the driver takes.
+_PLANES = ("raincv", "hbot", "htop")
 _INT_OUT = ("k22_shallow", "kbcon_shallow", "ktop_shallow")
 
 
@@ -116,6 +118,7 @@ class GrellFreitasLi:
         self._driver = None
         self._scalars = {}
         self._inside = None
+        self._parts = {}
 
     def _convecting(self, cfg, ny, nx):
         """:func:`convecting_columns` on the device, built once for a grid."""
@@ -125,6 +128,19 @@ class GrellFreitasLi:
             inside = convecting_columns(cfg, ny, nx)
             self._inside = (key, None if inside is None else cp.asarray(inside))
         return self._inside[1]
+
+    def _part_index(self, active, part, ny, nx):
+        """The columns of ``active`` (None: all) in the rectangle a window still computes, listed once each."""
+        import cupy as cp
+        key = part.x, part.y, part.width, part.height, ny, nx
+        held = self._parts.get(key)
+        if held is None or held[0] is not active:
+            mask = cp.zeros((ny, nx), dtype=bool)
+            mask[part.slices] = True if active is None else active[part.slices]
+            if len(self._parts) >= 64:
+                self._parts.clear()
+            held = self._parts[key] = active, cp.flatnonzero(mask).astype(cp.int64)
+        return held[1]
 
     def _scalar(self, name, value, dtype):
         """A one-word device argument kept for the run; a new value is written on the device (no host copy)."""
@@ -143,6 +159,7 @@ class GrellFreitasLi:
     def release(self) -> int:
         """Drop the driver back-reference (the GF adapter's cycle); owns no workspace."""
         self._driver = None
+        self._parts.clear()
         return 0
 
     def _lanes(self, *, state, cfg, nz, ny, nx, cols, zeros_lev):
@@ -204,6 +221,7 @@ class GrellFreitasLi:
         from gpuwm.core import gfl_873b414 as gfl
         from gpuwm.core.gf import _native_result_type
         from gpuwm.core.gf_closed_column import closes_column, ice_heat, onto_model_layers
+        from gpuwm.core.resident_workspace import idle_block, spare_block
 
         flag = getattr(cfg, "spp_conv", 0) if spp_conv is None else spp_conv
         if flag:
@@ -216,7 +234,14 @@ class GrellFreitasLi:
                   else getattr(self._driver, "gf_active_column", None))
         if active is None:
             active = self._convecting(cfg, ny, nx)
-        index = None if active is None else _active_index(self, active, ny, nx)
+        # In a window of a domain in tiles, the columns an earlier window of this step has done come from it.
+        from gpuwm.core import window_share
+        strips = window_share.group("cumulus", state)
+        part = None if strips is None else strips.part(_itimestep(state, cfg))
+        if part is not None and not part.whole:
+            index = self._part_index(active, part, ny, nx)
+        else:
+            index = None if active is None else _active_index(self, active, ny, nx)
         n = ncol if index is None else int(index.size)
 
         def cols(a):
@@ -230,7 +255,16 @@ class GrellFreitasLi:
         kme = nz + 1
         # Level fields in the kernel's lane placement ([slab][level][lane], gfl_lanes); the
         # top mass-level word, absent lanes and the pad columns stay 0.
-        level = cp.zeros((len(_LEVEL_IN) + len(_LEVEL_OUT),) + gfl.lane_shape(n, kme), dtype=DTYPE)
+        lease = _lend_block(gfl, idle_block(state), n, kme, nz)
+        lanes_here = lease is not None
+        if lease is None:
+            lease, lanes_here = _lend_spare(gfl, spare_block(state), n, kme, nz)
+        shape = (len(_LEVEL_IN) + len(_LEVEL_OUT),) + gfl.lane_shape(n, kme)
+        if lease is None:
+            level = cp.zeros(shape, dtype=DTYPE)
+        else:
+            level = lease.array(shape, DTYPE)
+            level.fill(0)
         f = {name: level[i] for i, name in enumerate(_LEVEL_IN + _LEVEL_OUT)}
         zeros_lev = _ABSENT
         sources = {}
@@ -288,11 +322,16 @@ class GrellFreitasLi:
         for name, (value, dtype) in scalars.items():
             f[name] = self._scalar(name, value, dtype)
         closed = closes_column(cfg)
-        gfl.launch_lane_columns(f, ncol=n, nz=nz, closed_heat=closed)
+        if not lanes_here:
+            gfl.launch_lane_columns(f, ncol=n, nz=nz, closed_heat=closed)
+        else:
+            _launch_in_block(gfl, lease, f, n, kme, nz, closed)
 
         # Every level output back to WRF's [nz, ny, nx] in one fused unpack (inactive columns 0).
         lev = _unpack_lanes(level, len(_LEVEL_IN), _LEVEL_OUT, ncol=ncol, n=n, index=index,
                             nz=nz, ny=ny, nx=nx)
+        if lease is not None:
+            lease.close()
         sca = {name: f[name] for name in _SURF_OUT}
 
         def grid(values, dtype=DTYPE):
@@ -305,6 +344,10 @@ class GrellFreitasLi:
             full[index] = values
             return full.reshape(ny, nx)
 
+        planes = {name: plane(sca[name]) for name in _PLANES}
+        if strips is not None:
+            done = {**lev, **planes}
+            strips.join(done)
         rthcuten = grid(lev["rthcuten"])
         rqvcuten = grid(lev["rqvcuten"])
         rqc = grid(lev["rqccuten"])
@@ -324,7 +367,7 @@ class GrellFreitasLi:
         if closed:
             rthcuten, rqvcuten, rqc, rqi = onto_model_layers(
                 (rthcuten, rqvcuten, rqc, rqi), atmosphere["pressure"], atmosphere["p_interface"])
-        rainc = plane(sca["raincv"])
+        rainc = planes["raincv"]
         if cfg.cu_rad_feedback:
             from gpuwm.core.g3 import run_g3_diag
             from gpuwm.core.physics_inventory import cumulus_state_layout
@@ -346,15 +389,84 @@ class GrellFreitasLi:
             rthcuten=rthcuten, rqvcuten=rqvcuten, rqccuten=rqc,
             rqicuten=rqi, rainc=rainc, history_rates=history_rates,
             # GFL's bounds carry the same .001 level marker GFDRV's do.
-            cloud_base=plane(sca["hbot"]) if rrtmg else None,
-            cloud_top=plane(sca["htop"]) if rrtmg else None)
+            cloud_base=planes["hbot"] if rrtmg else None,
+            cloud_top=planes["htop"] if rrtmg else None)
+
+
+#: The fewest slabs of column scratch the block must have room for beside the level fields.
+_BLOCK_SLABS = 16
+
+
+def _slab_bytes(gfl, kme, nz):
+    return (gfl._share_bytes(kme, nz) + gfl.CHARACTER_BYTES) * gfl.LANES
+
+
+def _lend_block(gfl, block, n, kme, nz):
+    """A lease on an idle physics block, whoever owns it, or None: fresh level fields and own scratch."""
+    if block is None or n == 0:
+        return None
+    level = 4 * (len(_LEVEL_IN) + len(_LEVEL_OUT)) * int(np.prod(gfl.lane_shape(n, kme)))
+    slabs = min(-(-n // gfl.LANES), _BLOCK_SLABS)
+    room = max(block.capacity, int(block.high_water))
+    if level + slabs * _slab_bytes(gfl, kme, nz) + 1024 > room:
+        return None
+    # Without a need of its own: the block has ``room`` bytes or grows to them, and what the radiation added is not ours.
+    return block.lease("cumulus")
+
+
+def _lend_spare(gfl, block, n, kme, nz):
+    """``(a lease on a block that no plan gave cumulus, or None; whether the column scratch lies there too)``.
+
+    THE BREAKAGE: the level fields were made afresh beside a block that nobody used at that moment, and no price had
+    them. 394 x 316 x 49 whole with 11.11 and with 11.67 GB free stopped in its first cumulus call, 522 MiB short.
+
+    The block is taken as it is, so its size stays the one the boundary layer and the radiation gave it.
+    """
+    if block is None or n == 0:
+        return None, False
+    from gpuwm.core.gfl_lanes import spare_is_enough, spare_slabs
+    spare = spare_slabs(block.capacity, nz, n)
+    if spare is None:
+        return None, False
+    import cupy as cp
+    sms = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["multiProcessorCount"]
+    return block.lease("cumulus", guest=True), spare_is_enough(spare, n, sms)
+
+
+def _launch_in_block(gfl, lease, fields, n, kme, nz, closed):
+    """The launch with its column scratch in the rest of the block.
+
+    The scratch the launcher keeps for the run stands in a table per
+    queue. This call puts its own there and takes it out again, so no
+    later call finds a view of a block that holds other words by then.
+    The number of slabs changes no output word (gfl_lanes.scratch_blocks).
+    """
+    import cupy as cp
+    from gpuwm.core.gfl_lanes import MIN_BLOCKS_PER_SM
+    size = _slab_bytes(gfl, kme, nz)
+    device = cp.cuda.runtime.getDevice()
+    resident = MIN_BLOCKS_PER_SM * cp.cuda.runtime.getDeviceProperties(device)["multiProcessorCount"]
+    slabs = min(-(-n // gfl.LANES), resident, (lease.block.capacity - lease.offset - 512) // size)
+    key = gfl._stream_key(device)
+    kept = gfl._SCRATCH.pop(key, None)
+    gfl._SCRATCH[key] = (slabs, gfl._share_bytes(kme, nz), lease.take(slabs * size), True)
+    try:
+        gfl.launch_lane_columns(fields, ncol=n, nz=nz, closed_heat=closed)
+    finally:
+        del gfl._SCRATCH[key]
+        if kept is not None:
+            gfl._SCRATCH[key] = kept
 
 
 #: A forcing lane the driver does not hold: its lane-placement words stay 0.
 _ABSENT = object()
 
+#: The most level inputs one pack launch takes; its table of addresses and level counts travels as a launch argument.
+_PACK_FIELDS = 32
+
 _PACK = r"""
-extern "C" __global__ void gfl_pack_lanes(const unsigned long long* sources, const int* source_levels,
+struct GflSources { unsigned long long address[32]; int levels[32]; };
+extern "C" __global__ void gfl_pack_lanes(const GflSources sources,
     float* store, const long long* index, long long ncol, long long n, int kme, int fields, long long total){
   // store[f][slab][k][lane] <- source_f[k][column]: a level source is WRF's [k, ny, nx], column =
   // index[slab*128+lane] (the active-column list) or slab*128+lane. Exact word copies; words a
@@ -363,20 +475,21 @@ extern "C" __global__ void gfl_pack_lanes(const unsigned long long* sources, con
   for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;i<total;i+=(long long)gridDim.x*blockDim.x){
     const long long lane=i%128, k=(i/128)%kme, slab=i/(128LL*kme);
     const long long f=slab/slabs, c=(slab%slabs)*128+lane;
-    const float* source=(const float*)sources[f];
-    if(source==nullptr||c>=n||k>=source_levels[f])continue;
+    const float* source=(const float*)sources.address[f];
+    if(source==nullptr||c>=n||k>=sources.levels[f])continue;
     const long long column=index?index[c]:c;
     store[i]=source[k*ncol+column];
   }
 }
-extern "C" __global__ void gfl_unpack_lanes(const float* store, float* grid, const long long* index,
+extern "C" __global__ void gfl_unpack_lanes(const float* store, const GflSources grids, const long long* index,
     long long ncol, long long n, int kme, int nz, int fields, long long total){
-  // grid[f][k][column] <- store[f][slab][k][lane] for k < nz (the routine's kts:kte words).
+  // grid_f[k][column] <- store[f][slab][k][lane] for k < nz (the routine's kts:kte words).
   for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;i<total;i+=(long long)gridDim.x*blockDim.x){
     const long long c=i%n, k=(i/n)%nz, f=i/(n*(long long)nz);
     const long long slabs=(n+127)/128;
     const long long column=index?index[c]:c;
-    grid[(f*nz+k)*ncol+column]=store[((f*slabs+c/128)*kme+k)*128+c%128];
+    float* grid=(float*)grids.address[f];
+    grid[k*ncol+column]=store[((f*slabs+c/128)*kme+k)*128+c%128];
   }
 }
 """
@@ -402,25 +515,22 @@ def _kernels():
 
 
 _KERNELS = {}
-_TABLES = {}
 
 
-def _device_table(key, dtype):
-    """A small device table (source pointers, levels), uploaded once per distinct key ON EACH CARD.
+def _source_table(pointers, levels):
+    """The table of addresses and level counts that the pack and the unpack kernel take by value.
 
-    Keyed by the current card as _KERNELS is. Keyed by contents alone, a rank on card 1 was handed the level
-    table the rank on card 0 had uploaded (the levels are the same on both), and its pack kernel read card 0's
-    memory: cudaErrorIllegalAddress at the first GF step of a forecast split over two cards (cu_physics=3;
-    tests/test_multislab_hazards_gpu.py::test_multislab_step_identity[True-gf-91], 3.0.17 on two RTX PRO 6000).
+    It was two small device arrays kept per distinct key for the whole process.  A domain in tiles runs its windows on
+    two streams, and a window took a table another window's stream was still uploading, or one that had just been
+    dropped to make room: the forcing of a whole window was then read from other addresses.
     """
-    import cupy as cp
-    slot = (cp.cuda.runtime.getDevice(), key, dtype)
-    held = _TABLES.get(slot)
-    if held is None:
-        if len(_TABLES) > 64:
-            _TABLES.clear()
-        held = _TABLES[slot] = cp.asarray(list(key), dtype=dtype)
-    return held
+    import numpy as np
+    if len(pointers) > _PACK_FIELDS:
+        raise ValueError(f"the GFL pack takes at most {_PACK_FIELDS} level inputs, got {len(pointers)}")
+    table = np.zeros(1, np.dtype([("address", np.uint64, _PACK_FIELDS), ("levels", np.int32, _PACK_FIELDS)]))
+    table["address"][0, :len(pointers)] = pointers
+    table["levels"][0, :len(levels)] = levels
+    return table.view(np.dtype(("V", table.nbytes)))
 
 
 def _pack_lanes(store, names, sources, *, ncol, n, index, nz):
@@ -446,24 +556,29 @@ def _pack_lanes(store, names, sources, *, ncol, n, index, nz):
     total = len(names) * store.shape[1] * kme * 128
     pack, _ = _kernels()
     pack((min(65535, -(-total // 256)),), (256,),
-         (_device_table(tuple(pointers), cp.uint64), _device_table(tuple(levels), cp.int32), store,
+         (_source_table(pointers, levels), store,
           index if index is not None else np.uint64(0), np.int64(ncol), np.int64(n), np.int32(kme),
           np.int32(len(names)), np.int64(total)))
     return keep
 
 
 def _unpack_lanes(store, first, names, *, ncol, n, index, nz, ny, nx):
-    """The level outputs as WRF [nz, ny, nx] grids in one launch (inactive columns 0)."""
+    """The level outputs as WRF [nz, ny, nx] grids in one launch (inactive columns 0).
+
+    An array each: eight fields in one piece (243 MiB at 452 x 360 x 49) found no room among the fields the memory pool
+    held free, 270 MiB, and the pool took the whole piece from the card once more.
+    """
     import cupy as cp
     import numpy as np
-    grids = (cp.zeros if index is not None else cp.empty)((len(names), nz, ny, nx), dtype=DTYPE)
+    grids = [(cp.zeros if index is not None else cp.empty)((nz, ny, nx), dtype=DTYPE) for _ in names]
     total = len(names) * nz * n
     _, unpack = _kernels()
     if total:
         unpack((min(65535, -(-total // 256)),), (256,),
-               (store[first:], grids, index if index is not None else np.uint64(0), np.int64(ncol), np.int64(n),
+               (store[first:], _source_table([grid.data.ptr for grid in grids], [nz] * len(grids)),
+                index if index is not None else np.uint64(0), np.int64(ncol), np.int64(n),
                 np.int32(store.shape[2]), np.int32(nz), np.int32(len(names)), np.int64(total)))
-    return {name: grids[i] for i, name in enumerate(names)}
+    return dict(zip(names, grids))
 
 
 def _itimestep(state, cfg) -> int:

@@ -146,8 +146,21 @@ def test_the_adjoints_library_entries_run_the_plain_forecasts_thompson(monkeypat
     for name, value in reference_environment().items():          # and the G1 reference process compiles the same
         if name == rs.FAST_DEFAULTS_ENV:
             monkeypatch.setenv(name, value)
-    # but for the stores of a zero over a zero that a plain forecast leaves out (3.1.2); they change no value.
-    assert thompson_closed._avoid_zero_stores(module_source("thompson")) == forecast
+    assert module_source("thompson") == forecast
+
+
+def test_the_tape_records_the_forecasts_own_thompson_text(monkeypatch):
+    """Breakage this prevents (3.1.2): the forecast's Thompson leaves out stores of a zero over a zero, and with the
+    tape attached the text had them back, so the adjoint's forward was compiled once more from another source."""
+    from gpuwm.core import thompson_closed
+    from gpuwm.core.kernels import module_source
+    monkeypatch.delenv(thompson_closed.ENV, raising=False)
+    rs.arwen_door_scope()
+    forecast = module_source("thompson")
+    assert "__float_as_uint(qc[idx]) && !(qc[idx] > 1.0e-12f)" in forecast
+    monkeypatch.setattr(rs, "_adjoint_attached", lambda: True)
+    assert module_source("thompson") == forecast
+    assert thompson_closed.default_fix_holds() is False          # a fix no adjoint differentiates stays off under it
 
 
 def test_the_adjoints_reference_process_compiles_what_the_recorded_one_does(monkeypatch):

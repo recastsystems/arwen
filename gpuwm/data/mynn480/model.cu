@@ -8006,7 +8006,7 @@ M471Ptr<real> edmf_chem__=m471_array<real>(m471_work,(316*(MYNN471_NZ-49)+15608)
 M471Ptr<real> upscalars=m471_array<real>(m471_work,(320*(MYNN471_NZ-49)+15804),m471_n);
     
     real bb;
-    integer overshoot, ic, k50;
+    integer overshoot, ic, k50 = 1;
     real dl, cn;
     integer ip;
     real wa, pk, wb, un, vn, wn, wc, xl, pt, uk, vk;

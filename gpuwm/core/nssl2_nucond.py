@@ -215,7 +215,12 @@ def launch_nucond(
     # The production caller can supply a per-step kernel to consume the
     # final concentration values. Keep validation even with a supplied snapshot.
     kernel = _kernel
-    if (kernel is None or not concentration_space or not predicted_ccn
+    # Only the built-in exporter knows the diagnostic no-store contract.
+    if not predicted_ccn and kernel is not None:
+        from gpuwm.core.nssl2_fast import NucondScatter
+        if not isinstance(getattr(kernel, "__self__", None), NucondScatter):
+            kernel = None
+    if (kernel is None or not concentration_space
             or shapes != DEFAULT_SHAPES or ENABLED
             or defines != (("NSSL2_GRAUPEL_INTERCEPT", 1),)):
         kernel = shape_kernel(

@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 MANIFESTS = {
     "4.7.1": json.loads((HERE / "source.json").read_text()),
     "4.8.0": json.loads((HERE / "source-v4.8.0.json").read_text()),
+    "4.8.1": json.loads((HERE / "source-v4.8.1.json").read_text()),
 }
 MANIFEST = MANIFESTS["4.7.1"]
 FLAGS = (

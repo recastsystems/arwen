@@ -65,7 +65,10 @@ SCIENCE_CORE_CEILING = "0.3"
 #: install-time fact: a 0.2.38 already sitting on a 3.13 box renders
 #: every product it ever did, which is why SCIENCE_CORE_FLOOR does not
 #: follow this number up.
-SCIENCE_CORE_INSTALL_FLOOR = "0.2.39"
+#:
+#: 0.2.52 (index, 29 Dec 2026: cp310 to cp314 on the same five platforms, 25 wheels
+#: and the sdist) is the release whose products gpuwm 3.1.4 draws with.
+SCIENCE_CORE_INSTALL_FLOOR = "0.2.52"
 
 #: The release the 2.5.0 suites are actually exercised against.
 #:
@@ -76,13 +79,13 @@ SCIENCE_CORE_INSTALL_FLOOR = "0.2.39"
 #: 0.2.35" while the box served an *editable* checkout whose own
 #: ``__version__`` read 0.2.34 -- a dependency naming a state that no
 #: `pip install` could reproduce.  The environment is a plain
-#: `pip install wrf-rust==0.2.39` from the index (0.2.39 agrees with its
+#: `pip install wrf-rust==0.2.52` from the index (0.2.52 agrees with its
 #: own ``__version__``, MEASURED), and this is where that release is
 #: written down so the next reader knows which core the recorded test
 #: counts belong to.  Re-recorded from 0.2.38 when the install floor
 #: moved: certifying against a release the extra no longer installs is
 #: exactly the mismatch this constant exists to catch.
-SCIENCE_CORE_CERTIFIED = "0.2.39"
+SCIENCE_CORE_CERTIFIED = "0.2.52"
 
 #: The requirement string, identical to the one in pyproject's [render]
 #: extra -- INSTALL floor, because this string is what pip is handed.

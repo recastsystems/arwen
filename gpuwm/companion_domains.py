@@ -16,7 +16,7 @@ import math
 import os
 from pathlib import Path
 import sys
-import tomllib
+from gpuwm.config_authority import config_tables
 
 REQUEST_SCHEMA = "arwen.companion-domain-edit.v1"
 RESULT_SCHEMA = "arwen.companion-domain-result.v1"
@@ -1116,7 +1116,9 @@ def _apply(raw, action, output):
     return targeted
 
 
-def _wps_text(exp, original_path, output_path, raw, original_count, original_domain_ids=None):
+def _wps_text(exp, original_path, output_path, raw, original_count, original_domain_ids=None,
+              geog_data_res=None):
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.hrrr_prepared_bundle import render_wps_namelist
     from gpuwm.namelist_import import parse_namelist_text
     from gpuwm.starter_template import _tiles_wps
@@ -1128,7 +1130,7 @@ def _wps_text(exp, original_path, output_path, raw, original_count, original_dom
     if len(original_ids) != original_count:
         raise ValueError("The original WPS domain order is not uniquely bound to the configuration")
     if original_path is not None and original_path.is_file():
-        original = original_path.read_text(encoding="utf-8-sig")
+        original = read_namelist_text(original_path)
         tables = parse_namelist_text(_tiles_wps(original_path, output_path, text=original))
         declared_count = int(tables.get("share", {}).get("max_dom", [1])[0])
         if domain_ids_from_wps_text(original, declared_count) != original_ids:
@@ -1147,7 +1149,8 @@ def _wps_text(exp, original_path, output_path, raw, original_count, original_dom
     for key, value in generated["geogrid"].items():
         if key != "geog_data_res":
             geogrid[key] = value
-    resolutions = geogrid.get("geog_data_res", ["default"])
+    resolutions = (geogrid.get("geog_data_res", ["default"])
+                   if geog_data_res is None else list(geog_data_res))
     # Fortran initializes unspecified entries to default; a single custom
     # value belongs only to the first domain, not to every child.
     by_id = {domain_id: resolutions[index] if index < len(resolutions) else "default"
@@ -1192,7 +1195,8 @@ def candidate_route_files(raw, original_exp, exp, output, *, original_wps=None):
         source=(raw.get("fetch") or {}).get("source"))
 
 
-def candidate_wps_text(raw, original_exp, exp, output, *, original_wps=None):
+def candidate_wps_text(raw, original_exp, exp, output, *, original_wps=None,
+                       geog_data_res=None):
     """The WPS namelist this candidate publishes, on its own.
 
     Split out because it is the INPUT to the route's question rather
@@ -1204,7 +1208,139 @@ def candidate_wps_text(raw, original_exp, exp, output, *, original_wps=None):
     return _wps_text(exp, original_wps, output.with_suffix(".namelist.wps"),
                      raw, len(original_exp.domains),
                      original_domain_ids=[domain.grid_id
-                                          for domain in original_exp.domains])
+                                          for domain in original_exp.domains],
+                     geog_data_res=geog_data_res)
+
+
+def _with_edge_cadence(raw):
+    """``raw`` with the ``[fetch]`` cadence its source takes when it names none."""
+
+    fetch = raw.get("fetch") if isinstance(raw.get("fetch"), dict) else {}
+    if ((raw.get("case_data") or {}).get("forcing_interval_s") is None
+            and fetch.get("cadence") is None and fetch.get("source")):
+        from gpuwm.source_adapters import default_edge_interval_seconds
+
+        try:
+            # The spacing this table's own fetch takes when it names none.
+            interval = default_edge_interval_seconds(
+                str(fetch["source"]), start_hour=fetch.get("forecast_start_hour") or 0,
+                hours=fetch.get("hours"), product=fetch.get("era5_product"),
+                cycle=fetch.get("cycle"), transport=fetch.get("transport"))
+        except (KeyError, ValueError):
+            interval = None
+        if interval is not None and float(interval) % 3600 == 0:
+            return {**raw, "fetch": {**fetch, "cadence": int(interval) // 3600}}
+    return raw
+
+
+#: First line of the WPS namelist ``gpuwm import-namelist`` writes beside a
+#: configuration.  Only a file that starts with it is ever written again.
+IMPORTED_WPS_MARK = "! written by gpuwm import-namelist: the grids and geog_data_res of "
+
+
+def is_imported_wps(path) -> bool:
+    """Whether the importer wrote ``path``; asked of the bytes, a user's own file may be in any encoding."""
+    return Path(path).read_bytes().startswith(IMPORTED_WPS_MARK.encode())
+
+
+def imported_geog_data_res(wps_path, domains: int | None = None) -> list[str] | None:
+    """The GEOG datasets a user's namelist.wps names, or ``None`` for WPS's default.
+
+    ``domains`` is the run's count where the namelist describes more grids.
+
+    A land-cover token is left out: the importer writes it as the
+    ``[static.highres]`` block, which builds that land use by itself.
+    """
+
+    from gpuwm.fortran_namelist import parse_namelist
+    from gpuwm.static.highres_fetch import landcover_source_ids_by_wps_token
+
+    tables = parse_namelist(wps_path)
+    count = int(tables.get("share", {}).get("max_dom", [1])[0])
+    landcover = landcover_source_ids_by_wps_token()
+    values = []
+    for value in tables.get("geogrid", {}).get("geog_data_res", ())[:count][:domains]:
+        tokens = [token.strip().lower() for token in str(value).split("+") if token.strip()]
+        values.append("+".join(token for token in tokens if token not in landcover) or "default")
+    return values if set(values) - {"default"} else None
+
+
+def imported_wps_text(toml_text, label, output, geog_data_res) -> str:
+    """The WPS namelist that carries an import's ``geog_data_res`` to ``gpuwm go``.
+
+    The configuration has no key for it, and :func:`configuration_wps_namelist`
+    renders ``default`` where no namelist lies beside the configuration.
+    """
+
+    import tomllib
+
+    from gpuwm.domain_wizard import experiment_from_text
+
+    exp = experiment_from_text(toml_text, source=str(label))
+    if isinstance(geog_data_res, dict):    # by domain id: a nest it does not know takes its parent's
+        by_id = dict(geog_data_res)
+        geog_data_res = [by_id.setdefault(domain.grid_id, by_id.get(domain.parent_id, "default"))
+                         for domain in exp.domains]
+    return (f"{IMPORTED_WPS_MARK}{Path(output).name}\n"
+            + candidate_wps_text(_with_edge_cadence(tomllib.loads(toml_text)), exp, exp,
+                                 Path(output), geog_data_res=geog_data_res))
+
+
+def renew_imported_wps(config_path) -> None:
+    """Write the importer's own namelist beside a configuration anew where the configuration has changed since.
+
+    THE BREAKAGE: a grid edited in an imported storm.toml no longer matched the
+    storm.namelist.wps the import had written, so ``gpuwm go`` stopped, for a
+    file its user never made.  Its ``geog_data_res`` is kept by domain, and a
+    nest added since takes its parent's.  A user's own namelist is never touched.
+    """
+
+    from gpuwm.fortran_namelist import parse_namelist_text, read_namelist_text
+    from gpuwm.wps_domain_ids import domain_ids_from_wps_text
+
+    config_path = Path(config_path)
+    beside = config_path.with_name(f"{config_path.stem}.namelist.wps")
+    if not beside.is_file() or not is_imported_wps(beside):
+        return
+    had = read_namelist_text(beside)
+    tables = parse_namelist_text(had, source=str(beside))
+    ids = domain_ids_from_wps_text(had, int(tables.get("share", {}).get("max_dom", [1])[0]))
+    tokens = dict(zip(ids, map(str, tables.get("geogrid", {}).get("geog_data_res", ()))))
+    text = imported_wps_text(config_path.read_text(encoding="utf-8-sig"), config_path, config_path, tokens)
+    if text.partition("\n")[2] != had.partition("\n")[2]:
+        temporary = beside.with_name(f"{beside.name}.{os.getpid()}.tmp")
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(temporary, beside)
+
+
+def write_imported_wps(user_wps, output, toml_text) -> list[str]:
+    """Keep an import's ``geog_data_res`` beside the configuration; what to print.
+
+    Nothing is written for WPS's default datasets, or over a namelist the
+    importer did not write: the run reads that one as it stands.
+    """
+
+    import os
+    import tomllib
+
+    output = Path(output)
+    beside = output.with_name(f"{output.stem}.namelist.wps")
+    tokens = imported_geog_data_res(user_wps, len(tomllib.loads(toml_text).get("domain", ())) or None)
+    there = beside.is_file()
+    if there and (not is_imported_wps(beside) or beside.samefile(user_wps)):
+        return [f"import-namelist: {beside} was there already; gpuwm go takes its "
+                "geog_data_res, and stops if its grids are not this configuration's"]
+    if tokens is None:
+        if there:
+            beside.unlink()
+        return []
+    temporary = beside.with_name(beside.name + ".tmp")
+    temporary.write_text(imported_wps_text(toml_text, output, output, tokens),
+                         encoding="utf-8", newline="\n")
+    os.replace(temporary, beside)
+    return [f"import-namelist: wrote {beside} (geog_data_res = "
+            + ", ".join(f"'{value}'" for value in tokens)
+            + "; keep it beside the configuration, gpuwm go reads the geography from it)"]
 
 
 def configuration_wps_namelist(config_path, exp, *, raw, into=None):
@@ -1245,24 +1381,12 @@ def configuration_wps_namelist(config_path, exp, *, raw, into=None):
     from gpuwm.native_wrf_contract import validate_wps_geometry
 
     config_path = Path(config_path)
+    renew_imported_wps(config_path)
     beside = config_path.with_name(f"{config_path.stem}.namelist.wps")
     if beside.is_file():
         return beside
     fetch = raw.get("fetch") if isinstance(raw.get("fetch"), dict) else {}
-    if ((raw.get("case_data") or {}).get("forcing_interval_s") is None
-            and fetch.get("cadence") is None and fetch.get("source")):
-        from gpuwm.source_adapters import default_edge_interval_seconds
-
-        try:
-            # The spacing this table's own fetch takes when it names none.
-            interval = default_edge_interval_seconds(
-                str(fetch["source"]), start_hour=fetch.get("forecast_start_hour") or 0,
-                hours=fetch.get("hours"), product=fetch.get("era5_product"),
-                cycle=fetch.get("cycle"), transport=fetch.get("transport"))
-        except (KeyError, ValueError):
-            interval = None
-        if interval is not None and float(interval) % 3600 == 0:
-            raw = {**raw, "fetch": {**fetch, "cadence": int(interval) // 3600}}
+    raw = _with_edge_cadence(raw)
     text = candidate_wps_text(raw, exp, exp, config_path)
     data = text.encode("utf-8")
     source = str(fetch.get("source") or "configuration")
@@ -1410,7 +1534,7 @@ def edit_configuration(request):
     reserved = (output, wps_output, receipt_output, *route_input_paths(output).values())
     if output == authority.source or any(os.path.lexists(p) for p in reserved):
         raise FileExistsError("Choose a new candidate output path; existing configurations and companions are preserved")
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     original_exp = _build(original, authority.source)
     raw = copy.deepcopy(original)
     original_wps = None

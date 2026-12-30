@@ -67,12 +67,13 @@ def test_tile_validation_still_raises_on_refused_snapshot(monkeypatch):
     from gpuwm.core import health_ledger
 
     cp = backend(RuntimeFault(2))
+    cp.cuda.get_current_stream = nullcontext     # Nothing wrote a flag on a stream of its own.
     monkeypatch.setitem(sys.modules, "cupy", cp)
     ledger = health_ledger.HealthLedger(stream=nullcontext())
     index = ledger._slot("test")
     ledger._describe["test"] = pytest.fail
     ledger.poll()
-    assert ledger._pending is None and not ledger._describe
+    assert not ledger._pending and not ledger._describe
 
     def bad(flags):
         raise ValueError(f"weather flags {flags}")

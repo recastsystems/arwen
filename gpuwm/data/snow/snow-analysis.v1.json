@@ -15,7 +15,10 @@
       "coverage_box": {"comment": "the masked SNODAS grid edges (header: x -124.7333..-66.9417, y 24.9500..52.8750)", "lat": [24.95, 52.875], "lon": [-124.7334, -66.9416]},
       "transport": {
         "url": "https://noaadata.apps.nsidc.org/NOAA/G02158/masked/{date:%Y}/{date:%m}_{date:%b}/SNODAS_{date:%Y%m%d}.tar",
-        "file": "SNODAS_{date:%Y%m%d}.tar"
+        "file": "SNODAS_{date:%Y%m%d}.tar",
+        "what": "the SNODAS snow analysis of {date:%Y-%m-%d %H} UTC",
+        "why": "the start's snow is laid down from it, as every forcing's own is far too light",
+        "about_bytes": 23000000
       },
       "carry": {
         "id": "hrrr-hourly",
@@ -24,6 +27,9 @@
         "hosts": ["https://noaa-hrrr-bdp-pds.s3.amazonaws.com", "https://storage.googleapis.com/high-resolution-rapid-refresh"],
         "path": "hrrr.{time:%Y%m%d}/conus/hrrr.t{time:%H}z.wrfsfcf00.grib2",
         "step_hours": 3,
+        "what": "the HRRR analysis of {time:%Y-%m-%d %H} UTC",
+        "start_why": "what melted and fell since the snow analysis is read from it",
+        "about_bytes": {"whole": 3900000, "warmth": 2500000},
         "melt_mm_per_degree_day": {"air": 4.0, "dew": 2.0},
         "density_kg_m3": [50.0, 600.0],
         "edge_km": 200.0,

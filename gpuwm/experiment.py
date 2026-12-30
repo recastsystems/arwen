@@ -35,16 +35,16 @@ from __future__ import annotations
 
 import difflib
 import math
-import io
-import tomllib
 from dataclasses import dataclass, fields, replace as _dc_replace
 from datetime import datetime, timedelta
 from fractions import Fraction
+from functools import partial
 from pathlib import Path
 from typing import Mapping, NamedTuple
 
 import numpy as np
 
+from gpuwm.config_authority import config_tables
 from gpuwm import physics_mode as physics_mode_module
 from gpuwm.core.devices import (DeviceOptions, DEVICES_OFF, tiles_beside_split,
                                 validate_device_road)
@@ -58,7 +58,7 @@ from gpuwm.config import (DEFAULT_COLUMN_CHUNK, RADAR_HEATING_OFF, RadarHeatingC
                           EPSSM_AUTO,
                           GRELL_FAMILY_CU_PHYSICS, GRELL_FAMILY_DEFAULTS,
                           SAS_FAMILY_DEFAULTS, SAS_PGCON_SCHEMES,
-                          MIX_ISOTROPIC_AUTO, SASE_FAIL_CLOSED_DEFAULTS,
+                          MIX_ISOTROPIC_AUTO,
                           SASE_PBL_SCHEME, RunConfig,
                           anisotropic_w_mixing_ratio,
                           auto_mix_isotropic_selection, radiation_enabled,
@@ -276,8 +276,8 @@ _SHARED_FORBIDDEN = {
 #: reachable only by writing the TOML directly -- ``gpuwm.namelist_import``
 #: reads ``isfflx`` as the scalar WRF spells (commit a0ef9d29 reverted the
 #: column reader for inventing a spelling WRF does not have), and
-#: ``hrrr_hierarchy_direct``'s certified raw runtime contract pins
-#: ``("physics", "isfflx")`` to the scalar ``[1]`` and refuses a column.
+#: ``hrrr_hierarchy_direct``'s certified raw runtime contract takes one
+#: ``&physics isfflx`` value and refuses a column.
 #: So no namelist-driven route can produce a per-domain isfflx, and none
 #: should: a config that uses it has left WRF-expressible territory and
 #: cannot be round-tripped back to a namelist.
@@ -449,10 +449,12 @@ _DOMAIN_RUN_OVERRIDES = (
     # (Registry.EM_COMMON:2902-2903), and so is the generation they go with.
     "gwdo_version", "gwd_dx_factor", "gwd_if_nonhyd",
     "wind_farm_scheme", "wind_farm_table", "wind_farm_max_dx_m", "wind_farms", "windfarm_tke_factor", "windfarm_ij", "windfarm_wake_model", "windfarm_overlap_method", "windfarm_deg", "windfarm_induction", "windfarm_fitch_version",
+    # A sea prepared for a fixed nest's own grid; without one a nest runs over the sea of the domain around it.
+    "ocean_config",
     "windturbines_spec", "td_turbgridid", "td_hubheight", "td_diameter", "td_stdthrcoef", "td_cutinspeed", "td_cutoutspeed", "td_power", "td_turbpercell", "td_ewfx", "td_ewfy", "td_pwfx", "td_pwfy",
     "history_interval2_s", "history_interval_change_s",
     "prec_acc_dt", "prec_acc_dt1", "gsd_diagnostics", "reset_interval1",
-    "do_avgflx_em", "do_avgflx_cugd",
+    "do_avgflx_em", "do_avgflx_cugd", "sbm_diagnostics",
     "acc_phy_tend", "auxhist3_interval",
     'sf_surf_irr_scheme', 'irr_daily_amount', 'irr_start_hour', 'irr_num_hours', 'irr_start_julianday', 'irr_end_julianday', 'irr_freq', 'irr_ph',
 ) + FIRE_DOMAIN_FIELDS
@@ -472,6 +474,9 @@ _DOMAIN_KEY_ROWS = key_rows(
     KeyRow("start_time", "datetime", None,
            "when this nest starts, an offset-free TOML date-time inside "
            "the run; absent starts it with [experiment].start_time"),
+    KeyRow("end_time", "datetime", None,
+           "when this nest stops, an offset-free TOML date-time inside the "
+           "run (WRF's end_* of a nest); absent runs it to the end of the run"),
     KeyRow("e_we", "integer", None,
            "WRF's staggered west-east point count, nx + 1; give e_we or nx"),
     KeyRow("e_sn", "integer", None,
@@ -490,7 +495,7 @@ _DOMAIN_KEYS = frozenset({
     # is written at start + history_begin_s, then every
     # history_interval_s, and none after start + history_end_s.
     "history_begin_s", "history_end_s",
-    "start_time", "static",
+    "start_time", "end_time", "static",
     "e_we", "e_sn", "nx", "ny", "dx", "dy", "dt",
     "time_step", "time_step_fract_num", "time_step_fract_den",
     "specified", "nested",
@@ -1049,6 +1054,9 @@ class DomainConfig:
     time_step_fract_num: int = 0
     time_step_fract_den: int = 1
     start_time: datetime | None = None
+    #: When this nest stops, as WRF's ``end_*`` of a nest: it feeds back a last time, writes the frame due then and is
+    #: stepped no more.  ``None`` runs it to the end of the run, and leaves the restart identity as it was.
+    end_time: datetime | None = None
     #: The validated ``spawn`` table (:class:`gpuwm.core.nest_spawn
     #: .SpawnConfig`), or ``None`` for an ordinary live domain.  ``None``
     #: is the OFF contract and is omitted from the restart-identity
@@ -1691,8 +1699,8 @@ class ExperimentConfig:
                 replace(dc, tiles=replace(dc.tiles, radiation_context=context))
                 if dc.tiles is not None else dc for dc in self.domains))
 
-        from gpuwm.core.uh_diag import declared_follower_slots
-        follower_slots = declared_follower_slots(self.domains)
+        from gpuwm.core.uh_diag import declared_tracker_slots
+        follower_slots = declared_tracker_slots(self)
         context = (streaming_module.FollowerWindowMemoryContext(
             tuple(sorted(follower_slots.items())),
             follower_slots.get(int(self.root.grid_id), ())) if follower_slots else None)
@@ -1708,6 +1716,13 @@ class ExperimentConfig:
             if limit is not None:
                 object.__setattr__(self, "tiles", streaming_module.with_vram_budget(
                     self.tiles, int(limit)))
+        if self.nudging is not None or self.tiles.nudging is not None:
+            object.__setattr__(self, "tiles", replace(self.tiles, nudging=self.nudging))
+            object.__setattr__(self, "domains", tuple(
+                dc if dc.tiles is None else replace(dc, tiles=replace(dc.tiles, nudging=self.nudging))
+                for dc in self.domains))
+        if self.radar_heating.enabled and self.tiles.radar_slots != self.radar_heating.window_count:
+            object.__setattr__(self, "tiles", replace(self.tiles, radar_slots=self.radar_heating.window_count))
         if context is not None or self.tiles.follower_context is not None:
             object.__setattr__(self, "tiles", replace(self.tiles, follower_context=context))
         object.__setattr__(self, "domains", tuple(
@@ -1763,6 +1778,39 @@ class ExperimentConfig:
         delta = self.domain_start_time(grid_id) - self.start_time
         return (Fraction(delta.days * 86400 + delta.seconds)
                 + Fraction(delta.microseconds, 1_000_000))
+
+    def domain_end_offset_exact(self, grid_id: int) -> Fraction | None:
+        """Exact seconds from the run's start to where a nest stops; None at the run's end.  A nest stops with its parent."""
+        dc = self.domain(grid_id)
+        ends = [] if dc.parent_id == 0 else [self.domain_end_offset_exact(dc.parent_id)]
+        if dc.end_time is not None:
+            delta = dc.end_time - self.start_time
+            ends.append(Fraction(delta.days * 86400 + delta.seconds) + Fraction(delta.microseconds, 1_000_000))
+        return min((end for end in ends if end is not None), default=None)
+
+    def domain_first_step_offset_exact(self, grid_id: int) -> Fraction:
+        """Exact seconds from the experiment start to the step a domain opens on.
+
+        A nest opens on the first step of its parent at or after its
+        ``start_time``, as WRF opens it (``nests_to_open``,
+        frame/module_nesting.F).  :meth:`domain_start_offset_exact` is that
+        ``start_time`` itself, which is the time its input is dated; the two
+        are one number wherever the parent's step divides it.
+        """
+        dc = self.domain(grid_id)
+        offset = self.domain_start_offset_exact(grid_id)
+        if int(dc.parent_id) == 0:
+            return offset
+        parent = self.domain_first_step_offset_exact(dc.parent_id)
+        step = self.dt_exact(dc.parent_id)
+        count = (offset - parent) / step
+        whole = round(count)
+        # A start_time holds whole microseconds: 320/3 s of a 20/3 s step is
+        # the step it was rounded from, not the one after it.
+        if abs(count - whole) * step > Fraction(1, 1_000_000):
+            whole = math.ceil(count)
+        # A nest of a nest that opens late opens with it at the earliest.
+        return parent + max(0, whole) * step
 
     def dt_exact(self, grid_id: int) -> Fraction:
         """The domain's model step as an EXACT rational (seconds).
@@ -1905,7 +1953,7 @@ def is_experiment_toml(path: str | Path) -> bool:
 def is_experiment_toml_bytes(payload: bytes) -> bool:
     """Byte-oriented route detection for one already captured config."""
 
-    raw = tomllib.load(io.BytesIO(payload))
+    raw = config_tables(payload)
     return "experiment" in raw or "domain" in raw
 
 
@@ -1931,13 +1979,8 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     from gpuwm.config_authority import read_config_authority
 
     authority = read_config_authority(path)
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     source = str(authority.source)
-    from gpuwm.config import _anchor_config_file_paths
-    _anchor_config_file_paths(raw.get("shared", {}), authority.source,
-                              keys=("rrtmg_smoke_manifest", "wind_farm_table", "wind_farms", "windturbines_spec"))
-    for domain in raw.get("domain", []):
-        _anchor_config_file_paths(domain, authority.source, keys=("wind_farm_table", "wind_farms", "windturbines_spec"))
     base_dir = Path(authority.source).parent
     experiment = build_experiment_from_config_tables(
         raw, source=source, base_dir=base_dir)
@@ -1975,6 +2018,32 @@ def review_root_footprint(experiment: "ExperimentConfig", source: str) -> None:
         "(nx/ny/dx), until the footprint clears it.")
 
 
+def with_settled_setting_types(raw: dict, source: str) -> dict:
+    """``raw`` with [shared] and every [[domain]] through
+    :func:`gpuwm.config.settled_setting_types`; the caller's is untouched.
+
+    The file loaders ask before they fill in omitted physics, which reads
+    the scheme numbers; :func:`build_experiment` asks for every caller.
+    Other text on a setting that takes "auto" is left to that setting's own
+    refusal, which says so (:func:`_bad_epssm_sentinel` and its twin).
+    """
+    from gpuwm.config import AUTO_WORD_KEYS, settled_setting_types
+
+    refuse_value_lists(raw, source)
+    raw = dict(raw)
+    if isinstance(raw.get("shared"), dict):
+        raw["shared"] = settled_setting_types(
+            raw["shared"], where=f"[shared] of {source}", own_words=AUTO_WORD_KEYS)
+    if isinstance(raw.get("domain"), list):
+        raw["domain"] = [
+            settled_setting_types(
+                dom, where=f"[[domain]] grid_id={dom.get('grid_id', index)} "
+                           f"of {source}", own_words=AUTO_WORD_KEYS)
+            if isinstance(dom, dict) else dom
+            for index, dom in enumerate(raw["domain"], 1)]
+    return raw
+
+
 def build_experiment_from_config_tables(raw: dict, *, source: str,
                                        base_dir: Path) -> ExperimentConfig:
     """Validate companion owners and build the experiment from parsed authority.
@@ -1986,12 +2055,10 @@ def build_experiment_from_config_tables(raw: dict, *, source: str,
 
     from gpuwm.vertical_contract import validate_config_source_top
 
+    raw = with_settled_setting_types(copy.deepcopy(raw), source)
     validate_config_source_top(raw, context=source)
-    raw = copy.deepcopy(raw)
-    from gpuwm.config import _anchor_config_file_paths
-    for table in [raw.get("shared", {}), *raw.get("domain", [])]:
-        _anchor_config_file_paths(table, base_dir / "experiment.toml",
-                                  keys=("wind_farm_table", "wind_farms", "windturbines_spec"))
+    from gpuwm.config import anchor_experiment_file_paths
+    anchor_experiment_file_paths(raw, base_dir / "experiment.toml")
     fetch_table = raw.pop("fetch", None)
     if fetch_table is not None:
         from gpuwm.fetch import validate_fetch_hints
@@ -2026,51 +2093,132 @@ def build_experiment_from_config_tables(raw: dict, *, source: str,
     if ingest_table is not None:
         from gpuwm.ingest.soil_downscale import parse_ingest_table
         parse_ingest_table(ingest_table, source=source)
-    return build_experiment(raw, source=source)
+    born_between_forcing_times(raw, declared_forcing_interval(fetch_table, case_table), source)
+    experiment = build_experiment(raw, source=source)
+    if case_table is not None:
+        from gpuwm.static.terrain_smoothing import refuse_moving_reach
+        refuse_moving_reach(raw.get("domain"), experiment, source=source)
+    return experiment
 
 
-def drop_unreached_sase_selectors(raw: dict, kept_runs) -> None:
-    """Remove [shared] SASE selectors a cut-down tree has no domain for.
+def declared_forcing_interval(fetch_table, case_table) -> float | None:
+    """The spacing of the forcing times in seconds, as far as a configuration's own text says it.
+
+    ``None`` where only the files say it: local files, and a ``[case_data]``
+    table without ``forcing_interval_s``.
+    """
+    if isinstance(case_table, dict):
+        interval = case_table.get("forcing_interval_s")
+        return (float(interval) if isinstance(interval, (int, float))
+                and not isinstance(interval, bool) and interval > 0 else None)
+    if not isinstance(fetch_table, dict):
+        return None
+    from gpuwm.source_drivability import local_input_requested, recorded_forcing_interval_seconds
+    if local_input_requested(fetch_table):
+        return None
+    return recorded_forcing_interval_seconds({"fetch": fetch_table})
+
+
+def late_starts(exp) -> dict[int, datetime]:
+    """``{grid id: its start}`` of the nests of ``exp`` that start from the analysis of a later time than the run's."""
+    begin = getattr(exp, "start_time", None)
+    return {dc.grid_id: dc.start_time for dc in exp.domains if getattr(dc, "start_time", None) not in (None, begin)}
+
+
+def _nests_inside_moving_ones(raw: dict, rows) -> dict[int, int]:
+    """``{nest: the nearest nest around it that moves}``, read off the tables of a configuration."""
+    movers = {row.get("grid_id") for row in rows if "follow" in row or row.get("moves")}
+    table = raw.get("relocation")
+    if isinstance(table, dict) and table.get("enabled") is True and ("follow" in table or table.get("move")):
+        movers.add(table.get("grid_id"))
+        if isinstance(table.get("containment"), dict):
+            movers.add(table["containment"].get("grid_id"))
+    parents, inside = {row.get("grid_id"): row.get("parent_id") for row in rows}, {}
+    for gid in parents:
+        around, seen = parents[gid], {gid}
+        while around in parents and around not in seen and around not in movers:
+            seen.add(around)
+            around = parents[around]
+        if around in movers and around in parents and around != gid:
+            inside[gid] = around
+    return inside
+
+
+def born_between_forcing_times(raw: dict, interval_s, source: str) -> tuple[int, ...]:
+    """Let a nest whose ``start_time`` lies between two forcing times be born from its running parent.
+
+    A late nest starts from the analysis valid at its ``start_time``.  Between
+    two forcing times there is none, and the run was refused: under six-hourly
+    forcing a nest could start at four instants a day.  Its parent is running
+    then and has the weather of that very time, so the nest is born from it, as
+    a nest with ``spawn = { trigger = "time", at_s = ... }`` is.  The tables of
+    ``raw`` are changed in place, before the tree is built, so every reader sees
+    one tree.  A nest on a forcing time keeps its own analysis, unless the nest
+    around it is born this way: it is then born from that one.
+
+    A late nest inside one that moves is born from its parent at any time: its
+    place is known only when it starts, so no analysis can be prepared for it.
+    """
+    rows = [row for row in raw.get("domain") or () if isinstance(row, dict)]
+    begin = (raw.get("experiment") or {}).get("start_time")
+    if not isinstance(begin, datetime):
+        return ()
+    moving = _nests_inside_moving_ones(raw, rows)
+    born, late = {}, {}
+    for row in rows:
+        start = row.get("start_time")
+        if (isinstance(start, datetime) and start.tzinfo is None and begin.tzinfo is None
+                and row.get("parent_id") not in (None, 0) and "spawn" not in row):
+            delta = start - begin
+            offset = Fraction(delta.days * 86400 + delta.seconds) + Fraction(delta.microseconds, 1_000_000)
+            if 0 < offset < Fraction(str((raw.get("experiment") or {}).get("run_seconds", 0))):
+                late[row.get("grid_id")] = (row, offset)
+    between = [gid for gid, (_row, offset) in late.items()
+               if gid in moving or (interval_s and (offset / Fraction(str(float(interval_s)))).denominator != 1)]
+    while between:
+        gid = between.pop(0)
+        row, offset = late.pop(gid)
+        parent = row["parent_id"]
+        inside = parent in born
+        mover = moving.get(gid)
+        said = (f"inside d{parent:02d}, which is born during the run," if inside else
+                f"inside d{mover:02d}, which moves," if mover is not None else
+                f"between two forcing times ({float(interval_s):g} s apart),")
+        start = row.pop("start_time")
+        row["spawn"] = {"trigger": "time", "at_s": float(offset)}
+        born[gid] = offset
+        warn(f"d{gid:02d} of {source} starts at {start.isoformat()}, {said} so it is born from "
+             f"d{parent:02d} as it runs then, on that grid's weather, with its own terrain and land use"
+             + (f", at the earliest one step of the outermost grid after d{parent:02d}" if inside else ""),
+             why="where it starts is known only then, so no analysis can be prepared for that place."
+             if mover is not None and not inside else
+             "there is no analysis at that time to start it from. A start_time on a forcing time "
+             "starts a nest from the analysis.", once=True)
+        between = [child for child, (other, _offset) in late.items()
+                   if other["parent_id"] == gid and child not in between] + between
+    return tuple(sorted(born))
+
+
+def drop_unreached_scheme_settings(raw: dict, kept_runs) -> None:
+    """Remove [shared] settings of a scheme a cut-down tree has no domain for.
 
     ``raw`` holds a tree's tables already cut to some of its domains, and
     ``kept_runs`` are those domains' RunConfigs as the WHOLE tree resolved
-    them.  On a tree that mixes SASE with another PBL scheme the loader
-    applies the [shared] SASE selectors to the SASE domains only, so when
-    none of the kept domains runs SASE the selectors reached none of them:
-    each kept domain ran the defaults.  Left in [shared], the cut-down
-    tree would be refused for a key naming a seam it does not have -- the
-    HRRR root preparation of a YSU root under a SASE nest stopped that
-    way.  With a SASE domain kept, the selectors stay and reach it.
+    them.  On a tree that mixes schemes the loader applies a [shared] setting
+    one scheme reads (gpuwm.scheme_settings) to that scheme's domains only, so
+    when none of the kept domains runs it the setting reached none of them:
+    each kept domain ran the default.  Left in [shared], the cut-down tree
+    would be refused for a key naming a seam it does not have -- the HRRR root
+    preparation of a YSU root under a SASE nest stopped that way.  With such a
+    domain kept, the setting stays and reaches it.
     """
-    if any(run.bl_pbl_physics == SASE_PBL_SCHEME for run in kept_runs):
-        return
+    from gpuwm.scheme_settings import scheme_settings
+
     shared = raw.get("shared")
     if isinstance(shared, dict):
-        for key in SASE_FAIL_CLOSED_DEFAULTS:
-            shared.pop(key, None)
-
-
-def drop_unreached_grell_selectors(raw: dict, kept_runs) -> None:
-    """Remove [shared] Grell-family keys a cut-down tree has no domain for.
-
-    The Grell-Freitas twin of :func:`drop_unreached_sase_selectors`: on a
-    tree that mixes Grell-Freitas with another cumulus choice the loader
-    applies a [shared] ``clos_choice`` or ``ishallow`` to the
-    Grell-Freitas domains only, so a cut-down tree keeping none of them
-    ran the Registry defaults, and left in [shared] the keys would refuse
-    it.  With a Grell-Freitas domain kept, they stay and reach it.
-    """
-    shared = raw.get("shared")
-    from gpuwm.config import CUMULUS_PARAMETER_IDENTITY_RULES
-    if isinstance(shared, dict):
-        for key, (_, readers) in CUMULUS_PARAMETER_IDENTITY_RULES.items():
-            if readers and not any(run.cu_physics in readers for run in kept_runs):
+        for key, reads in scheme_settings().items():
+            if not any(reads(run) for run in kept_runs):
                 shared.pop(key, None)
-    if any(run.cu_physics in GRELL_FAMILY_CU_PHYSICS for run in kept_runs):
-        return
-    if isinstance(shared, dict):
-        for key in GRELL_FAMILY_DEFAULTS:
-            shared.pop(key, None)
 
 
 def drop_unreached_relocation(raw: dict, kept_grid_ids) -> None:
@@ -2167,9 +2315,10 @@ def _domain_moves(dom: dict, grid_id: int, source, *, is_root: bool, spawned: bo
             "list of moves, not both.  Keep one.")
     if spawned:
         raise ValueError(
-            f"{label} beside spawn: a spawned nest is placed where its storm "
+            f"{label} beside spawn: this nest is placed where its storm "
             "forms, so a list of shifts has no start to shift.  Give it follow "
-            "instead, or start the nest with the run.")
+            "instead, let it be born at a time (trigger = \"time\", which keeps "
+            "the place written here), or start the nest with the run.")
     rows = dom["moves"]
     if not isinstance(rows, list) or not rows:
         raise ValueError(
@@ -2196,6 +2345,90 @@ def _domain_moves(dom: dict, grid_id: int, source, *, is_root: bool, spawned: bo
                                   moves=tuple(moves))
     except ValueError as err:
         raise ValueError(f"{label}: {err}") from None
+
+
+def step_at_or_after(seconds, step: Fraction) -> Fraction:
+    """``seconds``, or the first whole ``step`` after it where it lies between two."""
+    count = Fraction(str(float(seconds))) / step
+    whole = round(count)
+    if abs(count - whole) > _REL_TOL * max(1.0, abs(float(count))):
+        whole = math.ceil(count)
+    return whole * step
+
+
+def say_next_step(label: str, seconds, root_dt, *, what: str,
+                  adaptive: bool = False) -> float:
+    """The model time an event asked for at ``seconds`` is taken at, said if later.
+
+    The run moves, births and starts nests between two steps of the outer
+    domain.  A time inside a step is taken at the end of it, as WRF takes
+    it (``current time >= the time asked for``), and one line names the time
+    used.  THE BREAKAGE THIS REPLACES: such a time was refused ("it can never
+    fire"), so 300 s could not be asked for at an 18 s step.  An adaptive
+    clock shortens a step to land on the time itself.
+    """
+    if adaptive:
+        return float(seconds)
+    root_dt = Fraction(root_dt)
+    used = step_at_or_after(seconds, root_dt)
+    if abs(float(used) - float(seconds)) > _REL_TOL * max(1.0, float(used)):
+        warn(f"{label} = {float(seconds):g} s lies inside a step of the outer domain "
+             f"({float(root_dt):g} s): {what} at the next one, {float(used):g} s")
+        return float(used)
+    return float(seconds)
+
+
+def say_step_cadence(label: str, seconds, root_dt, *, what: str,
+                     adaptive: bool = False) -> None:
+    """Say that a cadence acts on the first root step at or after each multiple.
+
+    The calendar :func:`_say_rounded_cadence` states for history, so a nest
+    that follows the reflectivity its parent keeps at history times is
+    moved in step with them.
+    """
+    if seconds is None or adaptive:
+        return
+    root_dt = Fraction(root_dt)
+    first, second, third = (step_at_or_after(n * float(seconds), root_dt)
+                            for n in (1, 2, 3))
+    if all(abs(float(used) - n * float(seconds)) <= _REL_TOL * max(1.0, float(used))
+           for n, used in ((1, first), (2, second), (3, third))):
+        return
+    if float(seconds) < float(root_dt):
+        warn(f"{label} = {float(seconds):g} s is shorter than a step of the outer domain "
+             f"({float(root_dt):g} s): {what} on every step of it")
+        return
+    warn(f"{label} = {float(seconds):g} s is {float(seconds) / float(root_dt):.2f} steps of "
+         f"the outer domain ({float(root_dt):g} s): {what} on the first step at or after "
+         f"each interval, at {float(first):g} s, {float(second):g} s, {float(third):g} s "
+         "and so on")
+
+
+def move_before_start(domains, grid_id, at_seconds) -> str | None:
+    """Why a scheduled move comes before its nest's own ``start_time``, or None.
+
+    Named breakage: the run passes over such a row without a word (a nest that
+    has not started is held, and the row is then behind the clock), so the nest
+    ran every later hour that many cells from where the list puts it.
+    """
+    by_id = {int(dc.grid_id): dc for dc in domains}
+    nest = by_id.get(int(grid_id)) if grid_id is not None else None
+    start = getattr(nest, "start_time", None)
+    begin = getattr(domains[0], "start_time", None)
+    birth = getattr(getattr(nest, "spawn", None), "at_s", None)
+    if birth is not None:
+        offset, written = float(birth), "its spawn table's at_s"
+    elif start is None or begin is None:
+        return None
+    else:
+        offset, written = (start - begin).total_seconds(), f"start_time = {start.isoformat()}"
+    if float(at_seconds) >= offset:
+        return None
+    return (f"at_seconds = {at_seconds} comes before d{int(grid_id):02d} starts, "
+            f"{offset:g} s into the run ({written}), so it "
+            "can never fire. at_seconds counts from the start of the run. Put the "
+            "shift into i_parent_start and j_parent_start, or move the nest at "
+            f"{offset:g} s or later")
 
 
 def _build_relocation(raw: dict, source: str, domains,
@@ -2331,55 +2564,38 @@ def _build_relocation(raw: dict, source: str, domains,
                 f"d{mover_parent:02d}); containment slides the frame the "
                 "mover moves inside, and its dead-band is measured in "
                 "that frame's cells.")
-    # The runner fires at complete cycle boundaries (root steps, where
-    # every parent-child pair is synchronized), so a cadence or a
-    # scheduled move that does not land on one can never fire.  Refused
-    # here BY NAME rather than discovered as an eternally stationary nest.
+    # The runner acts at complete cycle boundaries (root steps, where
+    # every parent-child pair is synchronized).  A cadence or a scheduled
+    # move between two of them is taken at the later one, and that is said.
     root_dc = domains[0]
     root_dt = (Fraction(root_dc.time_step)
                + Fraction(root_dc.time_step_fract_num,
                           root_dc.time_step_fract_den))
 
-    def _whole_root_steps(seconds: float) -> bool:
-        steps = float(seconds) / float(root_dt)
-        return abs(steps - round(steps)) <= _REL_TOL * max(1.0, abs(steps))
-
-    if (relocation.cadence_seconds is not None
-            and not _whole_root_steps(relocation.cadence_seconds)):
-        raise ValueError(
-            f"cadence_seconds = {relocation.cadence_seconds} in "
-            f"[relocation] of {source} is not a whole number of root "
-            f"steps (root dt = {float(root_dt)} s); relocations execute "
-            "at parent-step boundaries, and this cadence never lands on "
-            "one.")
-    if (relocation.containment is not None
-            and relocation.containment.cadence_seconds is not None
-            and not _whole_root_steps(
-                relocation.containment.cadence_seconds)):
-        raise ValueError(
-            f"cadence_seconds = "
-            f"{relocation.containment.cadence_seconds} in "
-            f"[relocation.containment] of {source} is not a whole number "
-            f"of root steps (root dt = {float(root_dt)} s); it can never "
-            "fire.")
+    adaptive = bool(getattr(getattr(root_dc, "run", None), "use_adaptive_time_step", False))
+    say_step_cadence(f"cadence_seconds in [relocation] of {source}",
+                     relocation.cadence_seconds, root_dt, adaptive=adaptive,
+                     what="the nest is looked at")
+    if relocation.containment is not None:
+        say_step_cadence(
+            f"cadence_seconds in [relocation.containment] of {source}",
+            relocation.containment.cadence_seconds, root_dt, adaptive=adaptive,
+            what="the outer nest is looked at")
     for move in relocation.moves:
-        if not _whole_root_steps(move.at_seconds):
-            raise ValueError(
-                f"[[relocation.move]] at_seconds = {move.at_seconds} in "
-                f"{source} is not a whole number of root steps (root dt "
-                f"= {float(root_dt)} s); it can never fire.")
-        if float(move.at_seconds) >= float(run_seconds):
+        used = say_next_step(f"[[relocation.move]] at_seconds in {source}",
+                             move.at_seconds, root_dt, adaptive=adaptive,
+                             what="the nest moves")
+        if used >= float(run_seconds):
             raise ValueError(
                 f"[[relocation.move]] at_seconds = {move.at_seconds} "
                 f"in {source} is at or past the end of the run "
                 f"(run_seconds = {run_seconds}); it can never fire.")
-    if relocation.follow is not None:
-        _refuse_unservable_follow_cadence(
-            relocation, domains, source, root_dt=root_dt)
+        early = move_before_start(domains, relocation.grid_id, move.at_seconds)
+        if early is not None:
+            raise ValueError(f"[[relocation.move]] of {source}: {early}.")
     if relocation.track is not None:
         _refuse_unservable_track(relocation, domains, source,
-                                 root_dt=root_dt,
-                                 whole_root_steps=_whole_root_steps)
+                                 root_dt=root_dt, adaptive=adaptive)
         relocation = _with_report_levels(relocation, source)
     return relocation
 
@@ -2433,16 +2649,13 @@ def _with_report_levels(relocation, source):
 
 
 def _refuse_unservable_track(relocation, domains, source, *, root_dt,
-                             whole_root_steps) -> None:
+                             adaptive=False) -> None:
     """A track stream that cannot produce accurate records refuses AT LOAD.
 
-    Two ways to configure one that cannot, each refused by name here
+    An interval that is not a whole number of root steps is taken on the
+    first step at or after each multiple, as ``cadence_seconds`` is, and
+    said.  One that cannot produce accurate records is refused by name here
     rather than discovered as an empty file after a twelve-hour run:
-
-    **An interval that can never fire.**  The runner only acts at
-    complete cycle boundaries, so an interval that is not a whole number
-    of root steps rounds to whichever boundary happens to follow it.
-    Same contract ``cadence_seconds`` holds, same refusal.
 
     **A finer interval on a stash-backed field THE ROW READS.**  ``uh``
     and ``reflectivity`` are not reduced on demand: they are planes
@@ -2459,12 +2672,10 @@ def _refuse_unservable_track(relocation, domains, source, *, root_dt,
     not position-only, so it comes back on its own if either set ever
     changes; today that difference is empty.
 
-    ``refl_10cm`` is stashed by the microphysics inside its
-    ``refl_10cm_due`` branch, which follows the HISTORY cadence -- so a
-    track emission off that cadence reads a plane from some earlier
-    instant, or none at all, and issue #111's refusal
-    (:func:`_refuse_unservable_follow_cadence`) is the same contract one
-    step further out.  The UH follow window is reset once per relocation
+    ``refl_10cm`` is computed at the history times and at the mover's own
+    looks (:mod:`gpuwm.core.signal_looks`), and a track emission is
+    neither, so it would read a plane from some earlier instant, or none
+    at all.  The UH follow window is reset once per relocation
     cadence by the runner, so a read between resets sees a PARTIAL
     accumulation: the track row would report a centre derived from two
     minutes of rotation while the nest was steered by six, and the file
@@ -2486,9 +2697,8 @@ def _refuse_unservable_track(relocation, domains, source, *, root_dt,
     0.00 m/s under ``sf_sfclay_physics = 0``, and a position-only row has
     no ``vmax`` column to be wrong about.  Note this is a refusal on
     :data:`gpuwm.core.storm_tracking.STASH_BACKED_FIELDS`' cousin
-    question, not on the tracker itself:
-    :func:`_refuse_unservable_follow_cadence` still applies in full,
-    because the NEST is steered by the plane whatever the file says.
+    question, not on the tracker itself: the NEST is steered by the plane
+    whatever the file says.
     """
     from gpuwm.core.storm_track_writer import POSITION_ONLY_FIELDS
     from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
@@ -2610,12 +2820,9 @@ def _refuse_unservable_track(relocation, domains, source, *, root_dt,
     cfg = relocation.track
     interval = cfg.interval_seconds
     if interval is not None:
-        if not whole_root_steps(interval):
-            raise ValueError(
-                f"[relocation.track] interval_seconds = {interval} of "
-                f"{source} is not a whole number of root steps (root dt = "
-                f"{float(root_dt)} s); the track writer emits at complete "
-                "cycle boundaries, and this interval never lands on one.")
+        say_step_cadence(f"interval_seconds in [relocation.track] of {source}",
+                         interval, root_dt, adaptive=adaptive,
+                         what="a row of the track is written")
         if interval < float(consult) - _REL_TOL:
             # Only a field that is BOTH stash-backed and actually read by
             # the row.  Written as the difference rather than as a literal
@@ -2659,6 +2866,46 @@ def _refuse_rebuilt_nest_shortwave_interpolation(domains, relocation,
     del domains, relocation, source
 
 
+def _rebuilt_mid_run(domains, relocation) -> dict[int, str]:
+    """The nests whose physics the run rebuilds, each with what happens to it.
+
+    A nest that moves takes every nest inside it along: each gets new ground
+    and the same rebuild (gpuwm.static.corridor.relocating_subtree_grid_ids),
+    and so does the ancestor ``[relocation.containment]`` slides, with the
+    nests inside that one.
+    """
+    how = {}
+    if relocation is not None and getattr(relocation, "enabled", False) \
+            and (getattr(relocation, "moves", ())
+                 or getattr(relocation, "follow", None) is not None):
+        how[int(relocation.grid_id)] = "moves"
+        containment = getattr(relocation, "containment", None)
+        if containment is not None:
+            how[int(containment.grid_id)] = "moves"
+    for dc in domains:
+        if getattr(dc, "follow", None) is not None:
+            how[int(dc.grid_id)] = "moves"
+        elif getattr(dc, "spawn", None) is not None:
+            how.setdefault(int(dc.grid_id), "is spawned mid-run")
+    return _with_nests_carried_along(
+        how, {int(dc.grid_id): int(getattr(dc, "parent_id", 0) or 0) for dc in domains})
+
+
+def _with_nests_carried_along(how: dict[int, str], parent_of: dict[int, int]) -> dict[int, str]:
+    """``how`` with the nests inside a moving one added."""
+    moving = {grid_id for grid_id, what in how.items() if what == "moves"}
+    out = dict(how)
+    for grid_id in parent_of:
+        seen, above = {grid_id}, parent_of[grid_id]
+        while type(above) is int and above in parent_of and above not in seen:
+            if above in moving:
+                out.setdefault(grid_id, f"moves with d{above:02d}, the nest around it,")
+                break
+            seen.add(above)
+            above = parent_of[above]
+    return out
+
+
 def _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source) -> None:
     """Noah mosaic on a nest whose physics is rebuilt mid-run: refused.
 
@@ -2671,16 +2918,7 @@ def _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source) -> None:
     move or the spawn and then stop on its first Noah step with no tile
     state, hours into the run; refused here, before anything is prepared.
     """
-    rebuilt = {}
-    if relocation is not None and getattr(relocation, "enabled", False) \
-            and (getattr(relocation, "moves", ())
-                 or getattr(relocation, "follow", None) is not None):
-        rebuilt[int(relocation.grid_id)] = "moves"
-    for dc in domains:
-        if getattr(dc, "follow", None) is not None:
-            rebuilt[int(dc.grid_id)] = "moves"
-        elif getattr(dc, "spawn", None) is not None:
-            rebuilt.setdefault(int(dc.grid_id), "is spawned mid-run")
+    rebuilt = _rebuilt_mid_run(domains, relocation)
     for dc in domains:
         how = rebuilt.get(int(dc.grid_id))
         if how is not None and int(getattr(dc.run, "sf_surface_mosaic", 0)) == 1:
@@ -2696,217 +2934,69 @@ def _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source) -> None:
                 "sf_surface_mosaic = 0.")
 
 
-#: What a nest that moves or is born mid-run runs without: its rebuild does
-#: not carry lake heat storage.  Its terrain drag it keeps: every rebuild
-#: builds the sub-grid orographic statistics of its new ground (the case-data
-#: footprint build and the spawn build through
-#: gpuwm.static.orographic.child_static_options, the prepared routes from
-#: the statics corridor, which builds them with the nest's own options), and
-#: the driver rebuilt on it takes them (``terrain_drag_static``).
-REBUILT_NEST_RUNS_WITHOUT = ("sf_lake_physics",)
-
-
-def _rebuilt_nest_ids(domains, relocation) -> set[int]:
-    """The nests the run rebuilds: moved by schedule or tracker, or spawned."""
-    rebuilt = set()
-    if relocation is not None and getattr(relocation, "enabled", False) \
-            and (getattr(relocation, "moves", ())
-                 or getattr(relocation, "follow", None) is not None):
-        rebuilt.add(int(relocation.grid_id))
-    rebuilt.update(int(dc.grid_id) for dc in domains
-                   if getattr(dc, "follow", None) is not None
-                   or getattr(dc, "spawn", None) is not None)
-    return rebuilt
-
-
 def _leave_unusable_tree_settings_off(raw: dict, dom: dict, grid_id: int, kw: dict,
                                       source) -> None:
     """A domain takes 0 for a tree-wide setting it cannot run, where only
     ``[shared]`` sets it.
 
-    The default suite sets the lake model and terrain drag for the whole tree.
-    A following nest cannot carry either through a rebuild, and a nest at LES
-    spacing runs no boundary-layer scheme for the drag to act through, so a
-    file ``gpuwm domain`` wrote was refused for a setting its author never
-    chose.  The domain's own table still decides: a value it states is refused
-    by name."""
+    The default suite sets the terrain drag for the whole tree, and a nest at
+    LES spacing runs no boundary-layer scheme for it to act through, so a file
+    ``gpuwm domain`` wrote was refused for a setting its author never chose.
+    The domain's own table still decides: a value it states is refused by name.
+    The lake model a nest that moves or is born mid-run keeps
+    (gpuwm.ingest.moved_lakes), and its sea temperature and ice follow the
+    forcing's as on a nest that stands (gpuwm.surface_series)."""
     from gpuwm.config import KEPS_PBL_SCHEME
-    if ("bl_pbl_physics" in dom
-            and int(dom["bl_pbl_physics"] or 0) in (0, KEPS_PBL_SCHEME)):
-        for key in ("topo_wind", "gwd_opt"):
-            if key not in dom and kw.get(key):
-                kw[key] = 0
-    table = raw.get("relocation")
-    moved = (isinstance(table, dict) and table.get("enabled") is True
-             and table.get("grid_id") == grid_id
-             and (table.get("move") or "follow" in table))
-    if moved or "follow" in dom or "moves" in dom or "spawn" in dom:
-        off = [key for key in REBUILT_NEST_RUNS_WITHOUT if key not in dom and kw.get(key)]
-        kw.update(dict.fromkeys(off, 0))
+    pbl = int(dom.get("bl_pbl_physics") or 0)
+    if "bl_pbl_physics" in dom and pbl in (0, KEPS_PBL_SCHEME):
+        off = [key for key in ("topo_wind", "gwd_opt") if key not in dom and kw.get(key)]
         if off:
-            warn(f"domain grid_id = {grid_id} of {source} moves or is spawned "
-                 f"mid-run, so it runs without {' and '.join(off)}, which "
-                 "[shared] sets for the whole tree; the fixed domains keep "
-                 "them", why="the nest rebuild does not carry the lake "
-                 "column's heat.",
+            warn(f"domain grid_id = {grid_id} of {source} runs without "
+                 f"{' and '.join(f'{key} = {kw[key]}' for key in off)} of [shared], because of its "
+                 f"bl_pbl_physics = {pbl}; the other domains keep it",
+                 why=("the K-epsilon scheme does not write the boundary layer's top level, which gwd_opt reads, "
+                      "and topo_wind acts in YSU and Shin-Hong only." if pbl else
+                      "the terrain drag acts through a boundary-layer scheme, and this domain has none."),
                  once=True)
+            kw.update(dict.fromkeys(off, 0))
 
 
-def _refuse_rebuilt_nest_lake(domains, relocation, source) -> None:
-    """A rebuilt lake nest must not silently cold-start its heat storage."""
-    rebuilt = _rebuilt_nest_ids(domains, relocation)
-    for dc in domains:
-        if int(dc.grid_id) in rebuilt and int(getattr(dc.run, "sf_lake_physics", 0)) == 1:
-            raise ValueError(
-                f"[[domain]] grid_id = {int(dc.grid_id)} of {source} moves "
-                "or is spawned mid-run with sf_lake_physics = 1: the nest "
-                "rebuild does not carry lake water, ice, snow and sediment "
-                "heat storage. Keep this lake domain fixed and present "
-                "from the start, or take sf_lake_physics out of its table; "
-                "otherwise its lake state would be reset.")
+def _refuse_moving_fire_nest(domains, relocation, source) -> None:
+    """A fire on a nest whose driver a move rebuilds would go out and start again.
 
-
-def _refuse_windowed_stash_watch(domains, source) -> None:
-    """A spawn or retire watch cannot read a parent with a history window.
-
-    The reflectivity and UH planes a lifecycle trigger reads are stashed
-    at the watched parent's HISTORY times (gpuwm.core.refl); a parent that
-    sets history_begin_s / history_end_s has no stash outside that window,
-    so the watch would read a plane that was never written and the run
-    would refuse mid-flight.
+    The rebuild makes a new fire grid (gpuwm.core.sfire_coupler.FireCoupler):
+    burnt area, fuel left and the fire's moisture are back at the start after
+    every move, and a ``fire_static`` file made for the old place stops the
+    run at the first one.  A nest born mid-run lights its own fire and is
+    left alone.
     """
-    from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
-
-    by_id = {int(dc.grid_id): dc for dc in domains}
+    rebuilt = _rebuilt_mid_run(domains, relocation)
     for dc in domains:
-        for name in ("spawn", "retire"):
-            policy = getattr(dc, name, None)
-            trigger = getattr(policy, "trigger", None)
-            if trigger not in STASH_BACKED_FIELDS:
-                continue
-            parent = by_id.get(int(dc.parent_id))
-            if parent is None:
-                continue
-            if (float(getattr(parent, "history_begin_s", 0.0) or 0.0),
-                    getattr(parent, "history_end_s", None)) == (0.0, None):
-                continue
+        how = rebuilt.get(int(dc.grid_id))
+        if how is not None and how != "is spawned mid-run" and int(getattr(dc.run, "ifire", 0)) == 2:
             raise ValueError(
-                f"[[domain]] grid_id = {int(dc.grid_id)} of {source} "
-                f"watches {trigger} on its parent grid_id = "
-                f"{int(parent.grid_id)} for its {name}, and the parent sets "
-                "history_begin_s / history_end_s: the watched plane is "
-                "stashed only at the parent's history times, so outside "
-                "that window the watch has nothing to read and the run "
-                "refuses mid-flight.  Remove the offsets from the parent.")
+                f"[[domain]] grid_id = {int(dc.grid_id)} of {source} {how} "
+                "with ifire = 2: a move does not carry the fire, so the burnt "
+                "area and the fuel would be back at their start after each "
+                "one.  Keep the nest with the fire in one place, or set "
+                "ifire = 0 in its table.")
 
 
-def _refuse_unservable_follow_cadence(relocation, domains, source,
-                                      *, root_dt,
-                                      table: str = "[relocation]",
-                                      follow_table: str = "[relocation.follow]",
-                                      ) -> None:
-    """The reflectivity stash must be able to serve every evaluation.
+def _refuse_moving_nest_with_its_own_ocean(domains, relocation, source) -> None:
+    """A sea prepared for one place cannot go along with a nest.
 
-    The tracker's composite-reflectivity plane is not a diagnostic it can
-    ask for on demand: ``refl_10cm`` is stashed by the microphysics
-    drivers inside their ``refl_10cm_due`` branch, which follows the
-    HISTORY cadence.  So an evaluation cadence that is not a whole
-    multiple of the watched domain's ``history_interval_s`` asks for a
-    plane at instants where it does not exist, and the run discovers
-    that mid-flight as a ``TrackerRefusal`` -- at the first cadence where
-    UH is under threshold and the echo fallback is consulted, which may
-    be hours in and is exactly the moment a storm-following nest is
-    supposed to be working.
-
-    This is issue #111, and the contract is not new: the shipped
-    ``moving_nest_20110427_follow_2km.toml`` states it in a comment above
-    ``cadence_seconds`` and nothing enforced it.  Refused here, at
-    admission, naming both knobs and the multiple that would work.
-
-    It applies to ``field = "uh"`` as much as to ``field =
-    "reflectivity"``: the echo handoff is automatic, not opt-in, so a
-    UH-primary tracker whose cadence the stash cannot serve is a run that
-    refuses the first time rotation is absent.
-
-    ``table`` and ``follow_table`` name the tables the knobs actually
-    live in, because this refusal serves two shapes of configuration: a
-    whole-run ``[relocation]`` and a per-domain ``[[domain]].follow``.
-    Naming the wrong one sends the reader to a table their configuration
-    does not have, and since the per-domain followers are refused at load
-    this is the message most readers meet.
-
-    The watched domain is the PARENT of ``grid_id``.  ``grid_id`` names
-    the child that MOVES; ``RelocationRunner`` hands the provider
-    ``node.parent.state``, so the stash whose cadence matters belongs to
-    the parent.
-    """
-
-    from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
-
-    # A pressure tracker reduces its plane from the live prognostic
-    # column (gpuwm.core.storm_tracking.mslp_hpa_from_state), which is
-    # valid at EVERY cycle boundary.  There is no stash to miss, so the
-    # whole contract below is inapplicable -- and enforcing it anyway
-    # would refuse a perfectly servable cadence and send the reader to a
-    # knob that has nothing to do with it.  Gated on the field rather
-    # than deleted: uh and reflectivity still depend on the stash, and
-    # the uh echo handoff is automatic, so both keep the refusal.
-    if getattr(relocation.follow, "field", None) not in STASH_BACKED_FIELDS:
-        return
-    by_id = {int(dc.grid_id): dc for dc in domains}
-    try:
-        child = by_id[int(relocation.grid_id)]
-        parent = by_id[int(child.parent_id)]
-        stash = float(parent.history_interval_s)
-    except (KeyError, TypeError, ValueError, AttributeError):
-        # A child with no resolvable parent, or a domain missing the
-        # fields this reads.  Tree integrity and per-domain schema are
-        # other validators' refusals; preempting them with a cadence
-        # message would send the reader to the wrong knob.
-        return
-    if not math.isfinite(stash) or stash <= 0.0:
-        return
-    window = (float(getattr(parent, "history_begin_s", 0.0) or 0.0),
-              getattr(parent, "history_end_s", None))
-    if window != (0.0, None):
-        raise ValueError(
-            f"{table} of {source} configures a {follow_table} tracker "
-            f"watching [[domain]] grid_id = {int(parent.grid_id)}, which "
-            f"sets history_begin_s = {window[0]:g}"
-            + ("" if window[1] is None
-               else f" / history_end_s = {float(window[1]):g}")
-            + ": the tracker's reflectivity signal is stashed only at that "
-            "domain's history times (gpuwm.core.refl), so outside the "
-            "window it has no plane to read and the run refuses "
-            "mid-flight.  Remove the begin/end offsets from the watched "
-            "domain.")
-    where = (f"history_interval_s = {stash} s on the domain the tracker "
-             f"watches ([[domain]] grid_id = {int(parent.grid_id)}, the "
-             f"parent of the relocating grid_id = "
-             f"{int(relocation.grid_id)})")
-    why = ("the tracker's composite-reflectivity signal is stashed by the "
-           "microphysics at history cadence (gpuwm.core.refl), so a "
-           "consultation off that cadence asks for a refl_10cm plane that "
-           "does not exist and the run refuses mid-flight")
-    if relocation.cadence_seconds is None:
-        raise ValueError(
-            f"{table} of {source} configures a {follow_table} "
-            f"tracker but no cadence_seconds, which means EVERY complete "
-            f"cycle boundary (root dt = {float(root_dt)} s), and {where} "
-            f"cannot serve that: {why}. Set cadence_seconds to a whole "
-            f"multiple of {stash} (the history interval itself, {stash}, "
-            f"is the usual choice).")
-    cadence = float(relocation.cadence_seconds)
-    multiples = cadence / stash
-    if abs(multiples - round(multiples)) > _REL_TOL * max(
-            1.0, abs(multiples)):
-        lower = max(1, int(multiples)) * stash
-        raise ValueError(
-            f"cadence_seconds = {cadence} in {table} of {source} is "
-            f"not a whole multiple of {where}: {why}. Use a whole multiple "
-            f"of {stash} (nearest below/above: {lower} / "
-            f"{lower + stash}), or set that domain's history_interval_s "
-            f"to a value {cadence} divides into.")
+    The sea floor, the coast and the waves of ``ocean_config`` stand on the grid they were prepared for. A nest without
+    a file of its own reads the ocean of the domain around it wherever it lies (gpuwm.ocean.windows.ParentSea)."""
+    rebuilt = _rebuilt_mid_run(domains, relocation)
+    outer = {str(getattr(dc.run, "ocean_config", "") or "") for dc in domains if not getattr(dc, "parent_id", 0)}
+    for dc in domains:
+        own = str(getattr(dc.run, "ocean_config", "") or "")
+        how = rebuilt.get(int(dc.grid_id))
+        if own and own not in outer and how is not None and how != "is spawned mid-run":
+            raise ValueError(
+                f"[[domain]] grid_id = {int(dc.grid_id)} of {source} {how} with an ocean of its own (ocean_config = "
+                f"{own}): its sea floor, coast and waves are prepared for one place. Take ocean_config out of that "
+                "domain's table and set it for the outer domain: the nest then runs over that sea wherever it lies.")
 
 
 def _require_keys(table_name: str, entries: dict, required, source: str):
@@ -2928,6 +3018,40 @@ def did_you_mean(key: str, known) -> str:
 
     close = difflib.get_close_matches(key, sorted(known), n=1, cutoff=0.7)
     return f" (did you mean {close[0]!r}?)" if close else ""
+
+
+#: WRF namelist names that this file spells otherwise, and what to write.
+_WRF_SPELLINGS = {
+    "cudt": "cudt_minutes, in minutes as in WRF",
+    "history_interval": "history_interval_s in [[domain]], in seconds "
+                        "(WRF counts minutes)",
+    "restart_interval": "restart_interval_s in [experiment], in seconds "
+                        "(WRF counts minutes)",
+    **dict.fromkeys(("run_days", "run_hours", "run_minutes"),
+                    "run_seconds in [experiment], the whole length in seconds"),
+    "max_dom": "one [[domain]] table for each grid",
+    "p_top_requested": "p_top in [shared], in Pa",
+}
+
+
+def _right_place(table_name: str, key: str, known) -> str:
+    """What to write in place of an unknown ``key``: WRF's name in this
+    file's spelling, the table that does carry the key, or the near miss."""
+
+    if key in _WRF_SPELLINGS:
+        return f" (write {_WRF_SPELLINGS[key]})"
+    home = _SHARED_FORBIDDEN.get(key, "nowhere")
+    if not home.startswith("nowhere"):
+        return f" (it belongs in {home})"
+    shared = {f.name for f in fields(RunConfig)
+              if f.name not in _SHARED_FORBIDDEN} | {"e_vert"}
+    for table, keys in (("experiment", _EXPERIMENT_KEYS),
+                        ("projection", _PROJECTION_KEYS),
+                        ("shared", shared), ("domain", _DOMAIN_KEYS)):
+        if table != table_name and key in keys:
+            named = "[[domain]]" if table == "domain" else f"[{table}]"
+            return f" (it belongs in {named})"
+    return did_you_mean(key, known)
 
 
 def _reject_axis_authored_keys(table_name: str, entries: dict,
@@ -2995,13 +3119,84 @@ def _reject_unknown_keys(table_name: str, entries: dict, known,
     unknown = sorted(set(entries) - set(known))
     if not unknown:
         return
-    named = ", ".join(
-        f"{key!r}{did_you_mean(key, known)}" for key in unknown)
+    hint = (partial(_right_place, table_name) if table_name in
+            ("experiment", "shared", "domain", "projection") else did_you_mean)
+    named = ", ".join(f"{key!r}{hint(key, known)}" for key in unknown)
     raise ValueError(layered(
         f"[{table_name}] of {source} does not have a key {named}; "
         "no key is ignored, because a dropped key runs a default "
         "under the name of your value.",
         f"Known [{table_name}] keys: {sorted(known)}."))
+
+
+#: What a :class:`RunConfig` field of one value is called in a refusal.
+_ONE_VALUE = {"int": "one number", "float": "one number", "bool": "one true or false", "str": "one text"}
+
+
+def _one_value_run_keys() -> dict[str, str]:
+    """The RunConfig keys that hold one number, switch or name, and which of the three."""
+    from gpuwm.config import CHEM_NAME_LIST_KEYS
+    kinds = {f.name: str(f.type).split(" | ")[0] for f in fields(RunConfig)}
+    return {key: _ONE_VALUE[kind] for key, kind in kinds.items()
+            if kind in _ONE_VALUE and key not in CHEM_NAME_LIST_KEYS}
+
+
+def refuse_value_lists(raw: dict, source: str) -> None:
+    """Refuse a WRF namelist column written where this file holds one value.
+
+    The breakage: ``mp_physics = [8, 8]`` or ``moist = [true, true]`` in
+    ``[shared]`` is how WRF writes one value for each domain, and the refusal
+    of its type did not say where this file takes the value of each domain.
+    """
+    import json
+
+    def text(value):
+        return json.dumps(value, default=str)
+
+    shared, domains = raw.get("shared"), raw.get("domain")
+    domains = [dom for dom in domains if isinstance(dom, dict)] if isinstance(domains, list) else []
+    # WRF's column is in grid_id order, whatever order the tables stand in.
+    by_id = {dom["grid_id"] if type(dom.get("grid_id")) is int else index: dom
+             for index, dom in enumerate(domains, start=1)}
+    one_value = _one_value_run_keys()
+    found = []
+    for key, value in (shared.items() if isinstance(shared, dict) else ()):
+        if key not in one_value or key in _SHARED_FORBIDDEN or not isinstance(value, list):
+            continue
+        said = f"{key} in [shared] of {source} must be {one_value[key]}, not a list, got {text(value)}"
+        if not value:
+            found.append(f"{said}; write one value there, or leave the key out")
+            continue
+        said += f"; write {key} = {text(value[0])} there"
+        if key not in _DOMAIN_RUN_OVERRIDES:
+            found.append(f"{said}, one value for the whole tree")
+            continue
+        own = [f"{key} = {text(item)} in the [[domain]] table of d{grid_id:02d}"
+               for grid_id, item in enumerate(value, start=1)
+               if item != value[0] and key not in by_id.get(grid_id, {key: None})]
+        found.append(" and ".join([said, *own]) if own else
+                     f"{said}, and a domain that differs states {key} in its own [[domain]] table")
+    for grid_id, dom in by_id.items():
+        for key, value in dom.items():
+            if key in one_value and key in _DOMAIN_KEYS and isinstance(value, list):
+                found.append(f"{key} in [[domain]] grid_id={grid_id} of {source} must be {one_value[key]}, "
+                             f"not a list, got {text(value)}; that table is one domain's, so write that "
+                             "domain's one value")
+    if found:
+        raise ValueError(". ".join(found) + ".")
+
+
+def _number(table_name: str, key: str, value, source: str) -> float:
+    """``value`` as a float, or a refusal that names its key: "3h" stopped
+    with "could not convert string to float" and no word on where."""
+
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        unit = " of seconds" if key.endswith(("_s", "_seconds")) else ""
+        raise ValueError(
+            f"{key} in [{table_name}] of {source} must be a number{unit}, "
+            f"without quotes or a unit, got {value!r}.") from None
 
 
 def _positive_int(table_name: str, key: str, value, source: str,
@@ -3067,6 +3262,14 @@ def _reject_misplaced_run_keys(dom: dict, grid_id, source: str) -> None:
     known = {f.name for f in fields(RunConfig)}
     misplaced = sorted(key for key in dom
                        if key in known and key not in _DOMAIN_KEYS)
+    elsewhere = [key for key in misplaced if key in _SHARED_FORBIDDEN]
+    if elsewhere:
+        # [shared] refuses these too: name the place that takes them.
+        named = "; ".join(f"{key} belongs in {_SHARED_FORBIDDEN[key]}"
+                          for key in elsewhere)
+        raise ValueError(
+            f"key(s) {elsewhere} on [[domain]] grid_id={grid_id} of "
+            f"{source} are run settings that are NOT per domain: {named}.")
     if misplaced:
         raise ValueError(
             f"key(s) {misplaced} on [[domain]] grid_id={grid_id} of "
@@ -3199,18 +3402,6 @@ def _history_window(dom: dict, *, grid_id: int, source: str,
     return begin, end
 
 
-def _check_cadence(label: str, seconds: Fraction, dt: Fraction, grid_id,
-                   source: str) -> None:
-    if seconds <= 0:
-        return  # 0 = every step (WRF convention for radt/cudt/bldt)
-    steps = seconds / dt
-    if steps.denominator != 1:
-        raise ValueError(
-            f"{label} = {float(seconds):g} s on domain grid_id={grid_id} "
-            f"of {source} is not a whole number of that domain's steps: "
-            f"dt = {dt} s exactly, {seconds}/({dt}) = {steps}.")
-
-
 def _say_rounded_cadence(label: str, seconds: float, dt: Fraction, grid_id,
                          source: str, what: str) -> None:
     """Say that a cadence rings on the first step at or after each interval.
@@ -3265,6 +3456,10 @@ def wrf_physics_cadences(run, dt: Fraction) -> dict[str, dict[str, object]]:
             continue
         # Fortran NINT rounds half away from zero; every value is positive.
         steps = max(int(exact + Fraction(1, 2)), 1)
+        if exact.denominator == 2:
+            # An exact half goes by the REAL step the run divides by.
+            from gpuwm.ingest.wrfrst import wrf_interval_steps
+            steps = wrf_interval_steps(minutes, run.dt)
         rows[label] = {
             "requested_minutes": float(minutes),
             "step_seconds": float(dt),
@@ -3366,6 +3561,26 @@ def boundary_seam_inside_a_step(interval_seconds: int, step: Fraction, *, grid: 
             "the interval, or fast numerics, which takes this one")
 
 
+def _say_first_steps(exp: ExperimentConfig, source: str) -> None:
+    """Say where a nest with a later ``start_time`` opens between two parent steps."""
+    for dc in exp.domains[1:]:
+        asked = exp.domain_start_offset_exact(dc.grid_id)
+        used = exp.domain_first_step_offset_exact(dc.grid_id)
+        if used - asked <= Fraction(1, 1_000_000):
+            continue
+        parent_dt = float(exp.dt_exact(dc.parent_id))
+        label = (f"start_time = {exp.domain_start_time(dc.grid_id).isoformat()} on "
+                 f"d{int(dc.grid_id):02d} of {source}")
+        if used >= Fraction(str(exp.run_seconds)):
+            raise ValueError(
+                f"{label} lies inside the last step of its parent d{int(dc.parent_id):02d} "
+                f"({parent_dt:g} s); the nest would open at the end of the run and "
+                "never take a step.")
+        warn(f"{label} lies inside a step of its parent d{int(dc.parent_id):02d} "
+             f"({parent_dt:g} s): the nest starts at the next one, {float(used):g} s into "
+             "the run, from the input of its start_time")
+
+
 def validate_boundary_timing(
         exp: ExperimentConfig, boundary_interval_seconds: int, *,
         source: str = "boundary forcing",
@@ -3375,9 +3590,11 @@ def validate_boundary_timing(
     There is no whole-hour requirement.  The decoded boundary cadence must
     be a positive integer number of seconds; the root's steps need not divide
     it, except in strict numerics (:func:`boundary_seam_inside_a_step`).
-    A delayed child start must additionally be an exact parent-step
-    boundary and an exact boundary-forcing seam.  History output cadence is
-    independent and is deliberately absent from this contract.
+    A delayed child start must additionally be an exact boundary-forcing
+    seam; one between two steps of its parent opens the child on the later
+    (:meth:`ExperimentConfig.domain_first_step_offset_exact`).  History
+    output cadence is independent and is deliberately absent from this
+    contract.
 
     ``live_born_children`` names the grid ids of children that are
     initialized from their LIVE parent at their start instant rather
@@ -3385,8 +3602,7 @@ def validate_boundary_timing(
     declared late start reads the forcing at that instant and so has to
     land on one, and a child that reads no snapshot has nothing to land
     on.  A spawned nest is the built-in case; a nest a cycling analysis
-    attaches to its own trajectory declares itself here.  The
-    parent-step alignment is not relaxed for either.
+    attaches to its own trajectory declares itself here.
     """
     if (isinstance(boundary_interval_seconds, bool)
             or not isinstance(boundary_interval_seconds, int)
@@ -3402,17 +3618,6 @@ def validate_boundary_timing(
     live_born = {int(grid_id) for grid_id in live_born_children}
     for dc in exp.domains[1:]:
         offset = exp.domain_start_offset_exact(dc.grid_id)
-        parent_offset = exp.domain_start_offset_exact(dc.parent_id)
-        parent_dt = exp.dt_exact(dc.parent_id)
-        parent_steps = (offset - parent_offset) / parent_dt
-        if parent_steps.denominator != 1:
-            raise ValueError(
-                f"delayed start_time for d{dc.grid_id:02d} "
-                f"({exp.domain_start_time(dc.grid_id).isoformat()}; offset "
-                f"{float(offset):g} s) is not aligned to its parent step "
-                f"boundary: d{dc.parent_id:02d} dt = {parent_dt} s "
-                f"exactly, (child-parent start offset)/dt = "
-                f"{parent_steps}.")
         if getattr(dc, "spawn", None) is not None:
             # A SPAWNED nest's epoch is its trigger's instant, and a
             # trigger fires on the weather rather than on the forcing
@@ -3425,14 +3630,13 @@ def validate_boundary_timing(
             # boundaries come from that parent afterwards.  Requiring a
             # forcing seam here would confine every spawn to the LBC
             # cadence, which for a six-hourly analysis is four instants a
-            # day.  The parent-step alignment above is NOT relaxed: it is
-            # the rule the spawn instant is already validated against.
+            # day.
             continue
         if int(dc.grid_id) in live_born:
             # The same argument, declared by the caller: this child is
             # SINT from its live parent at its start and reads no
             # forcing snapshot there, so a forcing seam has nothing to
-            # bind.  The parent-step alignment above still applies.
+            # bind.
             continue
         forcing_seams = offset / interval
         if forcing_seams.denominator != 1:
@@ -3442,7 +3646,14 @@ def validate_boundary_timing(
                 f"{float(offset):g} s) is not aligned to the "
                 f"boundary-forcing cadence: boundary_interval_seconds = "
                 f"{boundary_interval_seconds} s, offset/cadence = "
-                f"{forcing_seams}.")
+                f"{forcing_seams}. There is no analysis at that time to start it from. "
+                "Move start_time to a forcing time, or write spawn = { trigger = \"time\", at_s = "
+                f"{float(offset)} }} in its place, here and on each nest inside it: the nest is then "
+                f"born from d{dc.parent_id:02d} as it runs.")
+        from gpuwm.dfi_control import start_before_forecast_refusal
+        refusal = start_before_forecast_refusal(exp.root.run, exp.domain_first_step_offset_exact(dc.grid_id))
+        if refusal is not None:
+            raise ValueError(f"d{dc.grid_id:02d} {refusal}.")
 
 
 def _parent_before_child(domain_tables: list, source: str) -> list:
@@ -3495,6 +3706,8 @@ def _parent_before_child(domain_tables: list, source: str) -> list:
 
 def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     """Validate a parsed experiment TOML dict and build the config."""
+    if isinstance(raw, dict):
+        raw = with_settled_setting_types(raw, source)
     known_tables = ("experiment", "shared", "projection", "domain",
                     "relocation", "perturbation", "tiles", "devices", "output", "simulated_radar",
                     "spectral_numerics", "nudging", "spectral_nudging", "physics_params", "radar_heating")
@@ -3530,7 +3743,9 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     if isinstance(raw, dict) and "hydro" in raw:
         from gpuwm.hydro.runtime import validate_forecast_table
         raw = dict(raw)
-        validate_forecast_table(raw.pop("hydro"), source=source)
+        hydro_grid = validate_forecast_table(raw.pop("hydro"), source=source).get("grid_id")
+    else:
+        hydro_grid = None
     # Missing random-field/parameter consumers refuse before preparation:
     # otherwise their requested increments would silently stay absent.
     from gpuwm.ensemble_admission import refuse_configured_random
@@ -3616,7 +3831,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             f"start_time in [experiment] of {source} must be an "
             "offset-free TOML datetime (e.g. 1974-04-03T12:00:00), got "
             f"{start_time!r}.")
-    run_seconds = float(exp["run_seconds"])
+    run_seconds = _number("experiment", "run_seconds", exp["run_seconds"],
+                          source)
     if not math.isfinite(run_seconds) or run_seconds <= 0.0:
         raise ValueError(
             f"run_seconds in [experiment] of {source} must be a finite "
@@ -3643,7 +3859,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         raise ValueError(
             f"smooth_cg_topo = {smooth_cg_topo!r} in [experiment] of {source} "
             "must be true or false (WRF's &domains logical).")
-    restart_interval_s = float(exp["restart_interval_s"])
+    restart_interval_s = _number("experiment", "restart_interval_s",
+                                 exp["restart_interval_s"], source)
     if not math.isfinite(restart_interval_s) or restart_interval_s < 0.0:
         raise ValueError(
             f"restart_interval_s in [experiment] of {source} must be a "
@@ -3705,14 +3922,12 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         proj = raw["projection"]
         _reject_unknown_keys("projection", proj, _PROJECTION_KEYS, source)
         _require_keys("projection", proj, _PROJECTION_KEYS, source)
+        numbers = {key: _number("projection", key, proj[key], source)
+                   for key in _PROJECTION_KEYS if key != "map_proj"}
         try:
             projection = ProjectionConfig(
                 map_proj=str(proj["map_proj"]).lower(),
-                ref_lat=float(proj["ref_lat"]),
-                ref_lon=float(proj["ref_lon"]),
-                truelat1=float(proj["truelat1"]),
-                truelat2=float(proj["truelat2"]),
-                stand_lon=float(proj["stand_lon"]))
+                **numbers)
         except ValueError as err:
             raise ValueError(f"[projection] of {source}: {err}") from None
 
@@ -4019,23 +4234,21 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
     adaptive_bounds_by_id: dict[int, dict[str, Fraction]] = {}
     dx_by_id: dict[int, Fraction] = {}
     fp32_by_id: dict[int, np.float32] = {}
-    # A tree that mixes SASE with another PBL scheme.  The SASE selectors
-    # are [shared] keys, and validate_run_config refuses a non-default
-    # value on a domain with no SASE closure for it to change.  On such a
-    # tree a [shared] value speaks for the SASE domains: it reaches them
-    # and leaves every other domain on the default.  Without this, no
-    # spelling selected a SASE variant on a mixed tree -- [shared] was
-    # refused on the non-SASE domain and [[domain]] as a misplaced run
-    # key.  A tree with no SASE domain keeps the refusal, as a single
-    # domain does, and a value written into a non-SASE domain's own table
-    # is checked as written.
-    tree_runs_sase = any(
-        physics_mode.settings.get(
-            "bl_pbl_physics",
-            dom.get("bl_pbl_physics",
-                    shared.get("bl_pbl_physics", RunConfig.bl_pbl_physics)))
-        == SASE_PBL_SCHEME
-        for dom in domain_tables)
+    # A tree that mixes schemes.  Each of these [shared] keys is read by one
+    # scheme (gpuwm.scheme_settings), and validate_run_config refuses a
+    # non-default value on a domain that runs another.  On such a tree a
+    # [shared] value speaks for the domains whose scheme reads it: it reaches
+    # them and leaves every other domain on the default.  Without this, no
+    # spelling selected it on a mixed tree -- [shared] was refused on the
+    # other domain and, for a key that is not per domain, [[domain]] as a
+    # misplaced run key: a MYNN parent of an LES nest could have neither its
+    # number mixing nor its TKE transport.  A setting no domain of the tree
+    # reads keeps the refusal, as a single domain does, and a value written
+    # into a domain's own table is checked as written.
+    from gpuwm.scheme_settings import read_by, say_scalar_pblmix, settle_scalar_pblmix, unread_settings
+    settled_mixing: dict[str, list[int]] = {}
+    tree_reads = set().union(*(
+        read_by({**shared, **dom, **physics_mode.settings}) for dom in domain_tables))
     # The same rule for the Grell-family keys.  clos_choice and ishallow
     # are read only where cu_physics = 3, and the wizard writes them in
     # [shared]; on a tree whose cumulus-off child sits under a
@@ -4171,19 +4384,9 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                     f"d{grid_id:02d} of {source} precedes parent "
                     f"d{parent_id:02d} start_time = "
                     f"{parent_start.isoformat()}.")
-            delta = domain_start - parent_start
-            offset = (Fraction(delta.days * 86400 + delta.seconds)
-                      + Fraction(delta.microseconds, 1_000_000))
-            parent_steps = offset / dt_by_id[parent_id]
-            if parent_steps.denominator != 1:
-                raise ValueError(
-                    f"delayed start_time for d{grid_id:02d} "
-                    f"({domain_start.isoformat()}; offset "
-                    f"{float(offset):g} s) is not aligned to its parent "
-                    f"step boundary: d{parent_id:02d} dt = "
-                    f"{dt_by_id[parent_id]} s exactly, "
-                    f"(child-parent start offset)/dt = "
-                    f"{parent_steps}.")
+            # A start between two steps of the parent opens the nest on the
+            # later one (:meth:`ExperimentConfig.domain_first_step_offset_exact`),
+            # said once the whole tree is known (:func:`_say_first_steps`).
             # Task #205 RETIRED the categorical refusal that stood here.
             # It named a real breakage -- a delayed child's first history
             # frame consumed a REFL_10CM stash no step of that domain had
@@ -4193,10 +4396,36 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             # own start tick).  A delayed start is a supported shape on
             # the experiment-tree route again, proven by a bare-default
             # GPU run whose d02 activates 6 h in.  The structural
-            # refusals above (window, parent precedence, step alignment)
+            # refusals above (window, parent precedence)
             # are untouched, and the routes that still lack activation
             # machinery refuse BY ROUTE through
             # :func:`refuse_delayed_activation` rather than here.
+
+        # --- end_time: a nest that stops before the run does -------------
+        domain_end = _DOMAIN_KEY_ROWS["end_time"].get(dom, where=f"[[domain]] grid_id = {grid_id} of {source}")
+        if domain_end is not None:
+            if not isinstance(domain_end, datetime) or domain_end.tzinfo is not None:
+                raise ValueError(
+                    f"end_time on [[domain]] grid_id = {grid_id} of {source} must be an offset-free TOML datetime, got "
+                    f"{domain_end!r}.")
+            if is_root:
+                raise ValueError(
+                    f"end_time on the root [[domain]] of {source}: the run ends with the root; set [experiment] "
+                    "run_seconds.")
+            if "spawn" in dom:
+                raise ValueError(
+                    f"[[domain]] grid_id = {grid_id} of {source} declares both spawn and end_time; a spawned nest ends by "
+                    'its own table, retire = { trigger = "time", at_s = ... }.')
+            if not domain_start < domain_end <= stop_time:
+                raise ValueError(
+                    f"end_time = {domain_end.isoformat()} on d{grid_id:02d} of {source} must lie after the nest's start "
+                    f"{domain_start.isoformat()} and not after the run's end {stop_time.isoformat()}.")
+            if domain_end == stop_time:
+                domain_end = None
+        if not is_root and by_id[parent_id].end_time is not None and domain_start >= by_id[parent_id].end_time:
+            raise ValueError(
+                f"d{grid_id:02d} of {source} starts at {domain_start.isoformat()}, when its parent d{parent_id:02d} has "
+                f"ended ({by_id[parent_id].end_time.isoformat()}).")
 
         # --- spawn: the dormant-nest declaration ------------------------
         spawn_cfg = None
@@ -4222,6 +4451,28 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             from gpuwm.core.nest_spawn import build_spawn_config
             spawn_cfg = build_spawn_config(
                 dict(dom["spawn"]), source, grid_id=grid_id)
+        # A nest inside a nest that is born during the run is born during it
+        # too, after its parent.  One that says nothing about its own birth
+        # starts with its parent: at each birth of the parent, one root step
+        # later, for the parent has to hold a step of its own first.
+        # start_time on it is the earliest moment for that.  A time before the
+        # parent's birth waits for the parent, as WRF's nests_to_open does.
+        born_with_parent = False
+        under_born_nest = (not is_root
+                           and by_id[parent_id].spawn is not None)
+        if under_born_nest and spawn_cfg is None:
+            if domain_end is not None:
+                raise ValueError(
+                    f"[[domain]] grid_id = {grid_id} of {source} declares "
+                    f"end_time, and its parent d{parent_id:02d} is born "
+                    "during the run: this nest ends with its parent, or by "
+                    'its own table, retire = { trigger = "time", at_s = ... }.')
+            from gpuwm.core.nest_spawn import SpawnConfig
+            born_with_parent = True
+            spawn_cfg = SpawnConfig(
+                trigger="time",
+                at_s=(domain_start - start_time).total_seconds())
+            domain_start = start_time
 
         # --- retire/rearm/follow: per-domain lifecycle -------------------
         retire_cfg = rearm_cfg = follow_cfg = None
@@ -4236,7 +4487,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             from gpuwm.core.nest_lifecycle import build_retire_config
             retire_cfg = build_retire_config(dict(dom["retire"]), source, grid_id=grid_id)
         if "rearm" in dom:
-            if spawn_cfg is None or retire_cfg is None:
+            if spawn_cfg is None or (
+                    retire_cfg is None and not under_born_nest):
                 raise ValueError(
                     f"rearm on [[domain]] grid_id = {grid_id} of {source} "
                     "requires both spawn and retire; without retirement "
@@ -4245,10 +4497,16 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 raise ValueError(f"rearm on d{grid_id:02d} must be an inline TABLE")
             from gpuwm.core.nest_lifecycle import build_rearm_config
             rearm_cfg = build_rearm_config(dict(dom["rearm"]), source, grid_id=grid_id)
+        if born_with_parent and retire_cfg is None and rearm_cfg is None:
+            # Its parent's end is its own end, so it comes back with it.
+            firings = int(getattr(by_id[parent_id].rearm, "max_firings", 1))
+            if firings > 1:
+                from gpuwm.core.nest_lifecycle import RearmConfig
+                rearm_cfg = RearmConfig(max_firings=firings, cooldown_s=0.0)
         if "moves" in dom:
             # Before follow is read, so a nest given both hears that first.
             follow_cfg = _domain_moves(dom, grid_id, source, is_root=is_root,
-                                       spawned=spawn_cfg is not None)
+                                       spawned=spawn_cfg is not None and spawn_cfg.trigger != "time")
         if "follow" in dom:
             if is_root:
                 raise ValueError(f"follow on root d{grid_id:02d} is refused: only a child has a placement inside a parent")
@@ -4312,6 +4570,18 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 history_selection_module.HistorySelection.from_mapping(
                     dict(dom["output"]),
                     source=f"[[domain]] grid_id = {grid_id} of {source}"))
+            # The store writers follow the whole run and read the [output]
+            # table alone (gpuwm.output_formats.options), so either key here
+            # was read and dropped: the run ended without the asked store.
+            stray = [key for key in ("formats", "icechunk_store")
+                     if key in dom["output"]
+                     and getattr(domain_output, key) != getattr(output, key)]
+            if stray:
+                raise ValueError(
+                    f"output on [[domain]] grid_id = {grid_id} of {source} "
+                    f"sets {stray}, which one domain cannot choose: every "
+                    "domain's history goes to the formats of the run's one "
+                    "[output] table.  Set them there.")
 
         # Flags: root takes external specified LBCs, children are nested
         # -- WRF &bdy_control, bundle namelist.input specified=T,F,F,F /
@@ -4497,25 +4767,14 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                         f"integer multiple of parent_grid_ratio = "
                         f"{ratio} (WPS requires e_we/e_sn = "
                         "n * ratio + 1).")
-                span = size // ratio
-                near = start - 1
-                far = parent_size - (start + span - 1)
-                need = spec_bdy_width + blend_width
-                for side, clearance in ((f"{axis} low", near),
-                                        (f"{axis} high", far)):
-                    if clearance < need:
-                        raise ValueError(
-                            f"child domain grid_id = {grid_id} of "
-                            f"{source} violates the parent-row clearance "
-                            f"rule: {side} clearance is {clearance} "
-                            f"parent rows but spec_bdy_width + "
-                            f"blend_width = {spec_bdy_width} + "
-                            f"{blend_width} = {need} rows are required "
-                            "(the child boundary must clear the parent's "
-                            "own Davies and terrain-blend zones).")
+                _check_parent_rows(
+                    f"{source}: d{grid_id:02d}", axis, start, size // ratio, parent_size,
+                    spec_bdy_width, blend_width)
 
         # --- per-domain RunConfig ---------------------------------------
-        history_interval_s = float(dom["history_interval_s"])
+        history_interval_s = _number(
+            "domain", "history_interval_s",
+            dom["history_interval_s"], source)
         if not math.isfinite(history_interval_s) or history_interval_s <= 0:
             raise ValueError(
                 f"history_interval_s = {dom['history_interval_s']!r} on "
@@ -4577,10 +4836,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 and "solar_generation" not in dom):
             # Exact mode is WRF's arithmetic, its sun included.
             kw["solar_generation"] = "wrf_480"
-        if tree_runs_sase and kw.get("bl_pbl_physics") != SASE_PBL_SCHEME:
-            for key, default in SASE_FAIL_CLOSED_DEFAULTS.items():
-                if key not in dom:
-                    kw[key] = default
+        kw.update({key: default for key, default in unread_settings(kw, stated=dom).items()
+                   if key in tree_reads})
         if (tree_runs_grell and kw.get("cu_physics", RunConfig.cu_physics)
                 not in GRELL_FAMILY_CU_PHYSICS):
             for key, default in GRELL_FAMILY_DEFAULTS.items():
@@ -4650,6 +4907,10 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         # The sets' own scheme defaults (smoke: washout on, hourly plume),
         # for keys this configuration leaves unset, as load_config does.
         apply_chem_set_defaults(kw)
+        # WRF settles scalar_pblmix domain by domain, after everything else.
+        words = settle_scalar_pblmix(kw)
+        if words:
+            settled_mixing.setdefault(words, []).append(grid_id)
         # The full legacy invariant battery applies to every per-domain
         # RunConfig (p5t1 review F1): same checks, same messages as
         # load_config.
@@ -4684,11 +4945,8 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         if not run.use_adaptive_time_step:
             _warn_wrf_physics_cadences(run, dt_ex, grid_id, source)
         if is_root:
-            if run.use_adaptive_time_step:
-                _check_cadence("restart_interval_s",
-                               Fraction(restart_interval_s), dt_ex, grid_id,
-                               source)
-            else:
+            # The adaptive driver lands on a checkpoint as it does on a frame.
+            if not run.use_adaptive_time_step:
                 _say_rounded_cadence("restart_interval_s", restart_interval_s,
                                      dt_ex, grid_id, source, "a checkpoint")
             _check_whole_second_cadence(
@@ -4701,23 +4959,23 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                 Fraction(str(run_seconds)), dt_ex, grid_id, source)
 
         if spawn_cfg is not None:
-            # Timing sanity against THIS tree's clocks.  The manual
-            # trigger's instant must land on the parent's step lattice
-            # (spawning is a cycle-boundary operation); a field window
+            # Timing sanity against THIS tree's clocks.  A nest is born
+            # between two steps of the outer domain, so the manual
+            # trigger's instant is taken at the first of them at or after it
+            # (SpawnRunner._root_step_at_or_after) and said; a field window
             # opening at or after the end of the run can never fire and
             # is a disabled feature wearing an enabled name.
-            parent_dt = dt_by_id[parent_id]
+            root_dt = dt_by_id[domains[0].grid_id]
+            say_step_cadence(
+                f"spawn cadence_s on [[domain]] grid_id = {grid_id} of {source}",
+                spawn_cfg.cadence_s, root_dt, what="its trigger is asked")
             if spawn_cfg.at_s is not None:
-                steps = Fraction(str(float(spawn_cfg.at_s))) / parent_dt
-                if steps.denominator != 1:
-                    raise ValueError(
-                        f"spawn at_s = {spawn_cfg.at_s:g} s on [[domain]] "
-                        f"grid_id = {grid_id} of {source} is not a whole "
-                        f"number of parent d{parent_id:02d} steps: dt = "
-                        f"{parent_dt} s exactly. A spawn is a "
-                        "cycle-boundary operation and its manual instant "
-                        "must land on the parent step grid.")
-                if float(spawn_cfg.at_s) >= run_seconds:
+                # On the outer step with an adaptive clock too: a leg of the
+                # run ends there (gpuwm.runtime.walk_spawn_legs).
+                born = say_next_step(
+                    f"spawn at_s on [[domain]] grid_id = {grid_id} of {source}",
+                    spawn_cfg.at_s, root_dt, what="the nest is born")
+                if born >= run_seconds:
                     raise ValueError(
                         f"spawn at_s = {spawn_cfg.at_s:g} s on [[domain]] "
                         f"grid_id = {grid_id} of {source} is at or past "
@@ -4738,7 +4996,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
             parent_time_step_ratio=tratio,
             history_interval_s=history_interval_s, run=run,
             time_step=time_step, time_step_fract_num=fract_num,
-            time_step_fract_den=fract_den, start_time=domain_start,
+            time_step_fract_den=fract_den, start_time=domain_start, end_time=domain_end,
             history_begin_s=history_begin_s, history_end_s=history_end_s,
             spawn=spawn_cfg, retire=retire_cfg, rearm=rearm_cfg,
             follow=follow_cfg, tiles=domain_tiles, output=domain_output,
@@ -4803,6 +5061,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                     "km_opt=4 parent (measured 2026-08-02).")
 
     say_unused([dc.run for dc in domains], (shared, *domain_tables), str(source))
+    say_scalar_pblmix(settled_mixing)
 
     # SASE on a domain tree, uniform or per domain.  Each SASE domain runs
     # its own closure on its own state: the prognostic subgrid energy
@@ -4833,31 +5092,19 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
                     "calibration cases (GABLS1 and the real-data "
                     "confirmation runs) are single-domain.")
 
-    # A dormant nest must be a LEAF: a child declared under it would need
-    # cascading activation (its parent does not exist until a trigger
-    # fires), which no runner implements.  Refused rather than deferred,
-    # because the child's own reservation would otherwise price a domain
-    # that could never legally start.
-    dormant_ids = {dc.grid_id for dc in domains if dc.spawn is not None}
-    for dc in domains:
-        if dc.parent_id in dormant_ids:
-            raise ValueError(
-                f"[[domain]] grid_id = {dc.grid_id} of {source} declares "
-                f"dormant d{dc.parent_id:02d} as its parent; a nest under "
-                "a spawn-triggered nest would need cascading activation, "
-                "which is not implemented. Declare the spawn on the leaf, "
-                "or make the parent an ordinary domain.")
-
     if any(getattr(dc.run, "umove", 0.0) or getattr(dc.run, "vmove", 0.0) for dc in domains):
         if len(domains) != 1 or raw.get("relocation", {}).get("enabled", False):
             raise ValueError("umove/vmove with nests or moving nests needs nested ground geometry translated each step")
     relocation = _build_relocation(raw, source, domains, run_seconds)
     from gpuwm.core.nest_lifecycle import validate_follow_tracks
     domains = validate_follow_tracks(domains, relocation, source, run_seconds)
-    _refuse_windowed_stash_watch(domains, source)
     _refuse_rebuilt_nest_noah_mosaic(domains, relocation, source)
     _refuse_rebuilt_nest_shortwave_interpolation(domains, relocation, source)
-    _refuse_rebuilt_nest_lake(domains, relocation, source)
+    _refuse_moving_fire_nest(domains, relocation, source)
+    _refuse_moving_nest_with_its_own_ocean(domains, relocation, source)
+    if hydro_grid is not None:
+        from gpuwm.hydro.runtime import check_grid
+        check_grid(hydro_grid, domains, relocation, source=source)
     from gpuwm.core.attribute_tracking import validate_attribute_domains
     validate_attribute_domains(domains, relocation)
     experiment = ExperimentConfig(
@@ -4879,8 +5126,7 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         nudging=_nudging_from_tables(raw, domains),
         auto_epssm=tuple(sorted(auto_epssm_ids)),
         physics_params=physics_params)
-    from gpuwm.static.terrain_smoothing import refuse_moving_reach
-    refuse_moving_reach(domain_tables, experiment, source=source)
+    _say_first_steps(experiment, source)
     # The mixing-length auto-switch runs HERE, at the one load every
     # front door shares, so run/go/check, both prepared runners and the
     # wizard's candidate loop all execute (and announce) the same
@@ -4916,21 +5162,11 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         selection.warn_lost_products(
             history_selection_module.HISTORY_VOCABULARY,
             where=f"d{dc.grid_id:02d} of {source}")
-    # [tiles] against the TREE, and it needs the assembled experiment
-    # because neither half of the question is answerable alone: the block
-    # is parsed hundreds of lines above, the parent_id edges hundreds of
-    # lines below, and only here are both in hand.  mode = 'on' streams
-    # every grid, so on a tree every coupling edge would have BOTH ends
-    # streamed -- the one concurrent-nesting shape the coupler refuses --
-    # and the combination is refused from the config text, at the one load
-    # every front door shares, rather than at the first FORCE, which on a
-    # prepared tree is a fetch, two preparations and a whole tree
-    # downstream of a fact that was legible in the TOML.  mode = 'auto' is
-    # deliberately NOT refused: streamed children and streamed parents are
-    # both legal roads, the planner prices each domain against the budget
-    # its predecessors left, and steppers_for_tree refuses a both-streamed
-    # edge at decision time, before anything is built.
-    streaming_module.refuse_streamed_nests(experiment, source=source)
+        for block in (selection, dc.quicklook_output):
+            if block is not None:
+                block.warn_fields_not_made(lambda run=dc.run: _history_names(run), where=f"d{dc.grid_id:02d} of {source}")
+    experiment = streaming_module.moving_domains_in_host_memory(experiment, source=source)
+    streaming_module.refuse_untileable(experiment, source=source)
     # The UCM's first-level fatal (module_sf_urban.F:825), refused from the
     # config text at the one load every front door shares instead of at
     # step 1 after a fetch and a preparation.
@@ -4944,8 +5180,10 @@ def build_experiment(raw: dict, source: str) -> ExperimentConfig:
         validate_resolved_physics_vertical_levels,
     )
     for domain in experiment.domains:
+        tiles = domain.tiles if domain.tiles is not None else experiment.tiles
         validate_resolved_physics_vertical_levels(
-            domain.run, p_top=experiment.vertical.p_top)
+            domain.run, p_top=experiment.vertical.p_top,
+            column_chunk=None if tiles.mode == "on" or experiment.devices.enabled else experiment.column_chunk)
     # The nocturnal-radiation guard (2026-08-06): a real case (it has a
     # [projection], so it has a place and a clock) whose window includes
     # local night may not run shortwave with longwave OFF undeclared --
@@ -5562,6 +5800,29 @@ def dormant_domain_ids(exp: ExperimentConfig) -> tuple[int, ...]:
                  if getattr(dc, "spawn", None) is not None)
 
 
+#: Parent cells a nest leaves free on each side: its outermost points are interpolated from two parent cells further out
+#: (``gpuwm.core.nest_interp._donor_maps``), and its last wind face reads one more.
+NEST_DONOR_ROWS = 3
+
+
+def _check_parent_rows(who, axis, start, span, parent_size, spec_bdy_width, blend_width) -> None:
+    """Refuse a nest whose edge has no parent cells to be interpolated from; say it where they are of a poorer kind.
+
+    WRF asks for no distance (its moving nests stop at ``corral_dist = 8``)."""
+    wide = spec_bdy_width + blend_width
+    for side, rows in ((f"{axis} low", start - 1), (f"{axis} high", parent_size - (start + span - 1))):
+        if rows < NEST_DONOR_ROWS:
+            raise ValueError(
+                f"{who} breaks the parent-row clearance rule: {rows} parent cells lie beyond its {side} side, and its "
+                f"edge is interpolated from {NEST_DONOR_ROWS}. Next: move the nest inward (i_parent_start, "
+                "j_parent_start), or make it or its parent another size.")
+        if rows < wide:
+            warn_once(f"parent-rows-{who}-{side}",
+                      f"{who} begins {rows} parent cells from the {side} side of its parent: its edge takes values from "
+                      f"the {spec_bdy_width} rows where the parent itself is drawn to its outer data and from the "
+                      f"{blend_width} rows of blended terrain beside them. With {wide} cells or more it is clear of both")
+
+
 def validate_spawn_placement(exp: ExperimentConfig, grid_id: int,
                              i_parent_start: int,
                              j_parent_start: int) -> None:
@@ -5575,7 +5836,6 @@ def validate_spawn_placement(exp: ExperimentConfig, grid_id: int,
     """
     dc = exp.domain(grid_id)
     parent = exp.domain(dc.parent_id)
-    need = int(exp.spec_bdy_width) + int(exp.blend_width)
     for axis, size, start, parent_size in (
             ("west-east", dc.run.nx, int(i_parent_start), parent.run.nx),
             ("south-north", dc.run.ny, int(j_parent_start), parent.run.ny)):
@@ -5583,19 +5843,9 @@ def validate_spawn_placement(exp: ExperimentConfig, grid_id: int,
             raise ValueError(
                 f"spawn placement {start} on the {axis} axis of "
                 f"d{grid_id:02d} is not 1-based WRF namelist semantics")
-        span = size // dc.parent_grid_ratio
-        near = start - 1
-        far = parent_size - (start + span - 1)
-        for side, clearance in ((f"{axis} low", near),
-                                (f"{axis} high", far)):
-            if clearance < need:
-                raise ValueError(
-                    f"spawned placement ({i_parent_start}, "
-                    f"{j_parent_start}) for d{grid_id:02d} violates the "
-                    f"parent-row clearance rule: {side} clearance is "
-                    f"{clearance} parent rows but spec_bdy_width + "
-                    f"blend_width = {exp.spec_bdy_width} + "
-                    f"{exp.blend_width} = {need} rows are required.")
+        _check_parent_rows(
+            f"d{grid_id:02d}, born at ({i_parent_start}, {j_parent_start})", axis, start,
+            size // dc.parent_grid_ratio, parent_size, int(exp.spec_bdy_width), int(exp.blend_width))
 
 
 def active_experiment(exp: ExperimentConfig,
@@ -5644,9 +5894,10 @@ def active_experiment(exp: ExperimentConfig,
         raise ValueError(
             f"retired grid_id(s) {bad_retired} are not declared dormant "
             "spawn slots; lifecycle retirement only applies to spawned episodes")
-    # A retired parent cannot leave an integrated orphan.  Expand the seeds
-    # over the DECLARED tree before selecting the next leg's domain set.
-    blocked = set(retired)
+    # A retired parent cannot leave an integrated orphan, and a nest is never
+    # there before its parent is.  Expand the seeds over the DECLARED tree
+    # before selecting the next leg's domain set.
+    blocked = retired | (dormant - set(spawned))
     changed = True
     while changed:
         changed = False
@@ -5674,9 +5925,9 @@ def active_experiment(exp: ExperimentConfig,
                       "j_parent_start": int(j_start)}
             birth = birth_times.get(int(dc.grid_id))
             if birth is not None:
-                # Whole microseconds: the spawn instant is already
-                # validated as a whole number of PARENT steps, and the
-                # datetime lattice this lands on is microseconds.
+                # Whole microseconds: a nest is born on a whole step of the
+                # outer domain, and the datetime lattice this lands on is
+                # microseconds.
                 fields["start_time"] = exp.start_time + timedelta(
                     microseconds=int(round(birth * 1_000_000)))
             domains.append(_dc_replace(dc, **fields))
@@ -5823,7 +6074,7 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
         run_document.pop("fft_filter_lat", None)
     for name, default in (("nssl_cccn", 0.5e9), ("nssl_alphah", 0.0),
                           ("nssl_alphahl", 1.0), ("nssl_icdx", 6),
-                          ("nssl_icdxhl", 6)):
+                          ("nssl_icdxhl", 6), ("nssl_snow_number", "wrf_461")):
         if (run_document.get("mp_physics") != 18
                 or run_document.get(name, default) == default):
             run_document.pop(name, None)
@@ -5984,9 +6235,9 @@ def _drop_inert_public_run_keys(run_document: dict) -> None:
     drop_inert_wind_farms(run_document)
     if run_document.get("ra_sw_eclipse", 1) == 1:
         run_document.pop("ra_sw_eclipse", None)
-    # tc/nest's fixed-frame archive (2.9.7) is read only on a nested
-    # domain, and off is the historical counter every earlier
-    # document ran: absent there, by the checkpoint echo's rule
+    # Nest-only rain totals (2.9.7) are read only on a nested domain, and
+    # off, the parent's totals on new ground, is the default and what every
+    # document before 2.9.7 ran: absent there, by the checkpoint echo's rule
     # (gpuwm.io.restart._drop_inert_nest_archive).
     if (not run_document.get("nested")
             or not run_document.get("nest_accumulation_archive", False)):
@@ -6092,10 +6343,12 @@ def _public_config_value(value):
             # preserve its identity when the authority moves there.
             if document.get("quicklook_output") is not None:
                 document["quicklook_output"].pop("source", None)
+            # A nest that runs to the end of the run has no end of its own, and says nothing about it.  Breakage:
+            # with "end_time": null in it, every start an earlier release prepared was another domain's.
             # The quick-look stream (run controls, 2.9.7) stays absent while a
             # domain has none, so a default document keeps its pre-feature
             # bytes (and every experiment fingerprint read from it).
-            for name in ("full_history_interval_s", "quicklook_output"):
+            for name in ("full_history_interval_s", "quicklook_output", "end_time"):
                 if document.get(name) is None:
                     document.pop(name, None)
         run_document = (document if isinstance(value, RunConfig) else
@@ -6118,6 +6371,14 @@ def domain_config_document(domain: DomainConfig) -> dict[str, object]:
     return _public_config_value(domain)
 
 
+def _history_names(run) -> set[str]:
+    """The names a history file of ``run`` can hold; empty where they depend on more than the configuration."""
+    if run.wind_farm_scheme != "off":
+        return set()
+    from gpuwm.io.history_layout import produced_history_shapes
+    return set(produced_history_shapes(run))
+
+
 def _nudging_from_tables(raw, domains):
     if "nudging" in raw and "spectral_nudging" in raw:
         raise ValueError("choose one [nudging] table; [spectral_nudging] is its legacy alias")
@@ -6125,7 +6386,8 @@ def _nudging_from_tables(raw, domains):
     if row is None:
         return None
     from gpuwm.spectral_nudging.config import from_mapping
-    options = from_mapping(row, tuple(dc.grid_id for dc in domains))
+    options = from_mapping(row, tuple(dc.grid_id for dc in domains),
+                           {dc.grid_id: dc.run.spec_zone + dc.run.relax_zone for dc in domains})
     if options is not None:
         # NUDGING_STEP_STRENGTH: every door (TOML, --nudging, WRF &fdda import,
         # stock wrfinput) loads here, so a coefficient the explicit update
@@ -6133,6 +6395,10 @@ def _nudging_from_tables(raw, domains):
         for dc in domains:
             controls = options.for_domain(dc.grid_id)
             if controls is not None:
+                # Known here, before any download or preparation; the operator
+                # asks both again when it is attached.
+                controls.check_zone(dc.run)
+                controls.validate_grid((dc.run.nz, dc.run.ny, dc.run.nx))
                 step = float(dc.run.dt)
                 if dc.run.use_adaptive_time_step:
                     from gpuwm.spectral_nudging.live_clock import largest_step

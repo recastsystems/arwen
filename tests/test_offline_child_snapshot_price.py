@@ -281,7 +281,7 @@ def test_the_old_choice_is_priced_above_the_card_only_beside_the_snapshot(child_
     envelope = streaming.streamed_envelope(child_cfg, pricing.options, machine=machine,
                                            decision=pricing.decision,
                                            resident_estimate=pricing.estimate)
-    assert dict(envelope.terms)["window"].startswith("277x206")
+    assert dict(envelope.terms)["window"].startswith("279x208")      # 245 + 2 x 17 by 174 + 2 x 17
     assert envelope.peak_vram_bytes < 16.6e9
     kept = streaming.streamed_envelope(
         child_cfg, replace(pricing.options, snapshot_released=False), machine=machine,

@@ -232,3 +232,14 @@ def test_a_global_run_draws_each_point_from_the_finest_grid_that_covers_it(tmp_p
     _global_run(tmp_path / "second")
     with pytest.raises(ValueError, match="holds 2 forecasts"):
         soundings.render_run(tmp_path, points=places[:1])
+
+
+def test_a_missing_sounding_program_is_named_without_a_traceback(tmp_path, monkeypatch, capsys):
+    # An offline install without rw_soundings: `gpuwm soundings RUN --point KOUN` ended in a RendererUnavailable
+    # traceback with the command that stages the program at its bottom.
+    from gpuwm import cli, soundings
+    monkeypatch.setattr(soundings, "find_binary", lambda: None)
+    assert cli.main(["soundings", str(tmp_path), "--point", "KOUN"]) == 2
+    error = capsys.readouterr().err
+    assert "gpuwm soundings: the sounding renderer (rw_soundings) is not built or not found" in error
+    assert "Traceback" not in error

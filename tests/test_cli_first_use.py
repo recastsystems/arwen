@@ -1,5 +1,8 @@
 """The first terminal screen leads to real commands without starting work."""
 import argparse
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -94,3 +97,27 @@ def test_manual_acquisition_and_detailed_steps_remain_available(capsys, monkeypa
         said = capsys.readouterr().out
         assert acquisition in said and "gpuwm check CONFIG" in said
         assert "Configure your key." in said and "gpuwm go CONFIG" in said
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a closed pipe cannot be asked for there")
+@pytest.mark.parametrize("command", ["sources", "sources --json"])
+def test_a_command_piped_to_head_stops_without_a_traceback(command):
+    """`gpuwm sources | head -1` ended in a BrokenPipeError traceback."""
+    process = subprocess.Popen([sys.executable, "-m", "gpuwm", *command.split()],
+                               cwd=Path(__file__).parents[1], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+    process.stdout.close()              # head has its line and is gone
+    said = process.stderr.read()
+    process.stderr.close()
+    assert process.wait() == 141, said
+    assert "Traceback" not in said and "Exception ignored" not in said
+    assert "gpuwm sources: the program reading this output closed it" in said
+
+
+def test_another_broken_pipe_is_still_an_error(monkeypatch):
+    """A pipe to a child program that died is not our reader leaving."""
+    def child_died(tokens):
+        raise BrokenPipeError(32, "Broken pipe")
+    monkeypatch.setattr(cli, "_dispatch_argv", child_died)
+    with pytest.raises(BrokenPipeError):
+        cli.main(["sources"])

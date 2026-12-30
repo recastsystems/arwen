@@ -20,6 +20,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from gpuwm import offline
+
 API = "https://huggingface.co"
 CHUNK_BYTES = 32 * 1024**2
 MAX_CONNECTIONS = 30
@@ -196,6 +198,8 @@ def _download_range(transport, url, path, start, end, total):
                 return
         except (URLError, TimeoutError, OSError) as exc:
             have = path.stat().st_size if path.exists() else 0
+            if offline.refused(exc):
+                raise FetchError(f"{transport.repository}: {offline.words(path.name)}") from None
             if attempt == 3:
                 raise FetchError(f"{transport.repository}: transfer interrupted ({type(exc).__name__}); rerun to resume") from None
         if attempt < 3:

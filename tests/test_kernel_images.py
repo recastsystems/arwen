@@ -31,6 +31,8 @@ def staged(tmp_path, monkeypatch):
     from gpuwm.kernel_pack import digest, write
     monkeypatch.setattr(kernel_images, "_RESOLVED", {})
     monkeypatch.setattr(kernel_images, "_SAID", set())
+    monkeypatch.setattr(kernel_images, "_COMING", [])
+    monkeypatch.setattr(kernel_images, "_CAME", [])
     monkeypatch.setenv("CUPY_CACHE_DIR", str(tmp_path / "cupy"))
     monkeypatch.delenv("GPUWM_BRIDGE_ASSET_URL_BASE", raising=False)
     monkeypatch.delenv("GPUWM_AOT", raising=False)
@@ -54,6 +56,19 @@ def staged(tmp_path, monkeypatch):
     return release / name
 
 
+def _settled():
+    """The Pack a run has, once the download beside its start has ended."""
+    import time
+    from gpuwm import kernel_images
+    from gpuwm.kernel_aot import Pack
+    held = Pack()
+    held.awaits = kernel_images.when_here(held.take)
+    until = time.monotonic() + 10
+    while kernel_images._COMING and time.monotonic() < until:
+        time.sleep(0.01)
+    return held
+
+
 def test_a_local_folder_serves_the_whole_pack_in_place_of_the_trimmed_one(staged, monkeypatch, capsys):
     from gpuwm.kernel_aot import Pack
     monkeypatch.setenv("GPUWM_BRIDGE_ASSET_URL_BASE", str(staged.parent))
@@ -75,7 +90,7 @@ def test_a_download_is_verified_cached_and_read_from_the_cache_after(staged, mon
         dest.write_bytes(staged.read_bytes())
 
     monkeypatch.setattr(bridge_assets, "download_bundle", download)
-    assert Pack().select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] is None
+    assert _settled().select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] is None
     assert seen == ["https://github.com/recastsystems/arwen/releases/download/v0/" + staged.name]
     assert "fetched kernel images" in capsys.readouterr().err
     monkeypatch.setattr(kernel_images, "_RESOLVED", {})
@@ -85,25 +100,33 @@ def test_a_download_is_verified_cached_and_read_from_the_cache_after(staged, mon
     assert "using the whole first-run pack in" in capsys.readouterr().err
 
 
-def test_a_slow_download_says_how_far_it_is(staged, monkeypatch, capsys):
-    """The download names its file, then says size, share and speed while the bytes arrive."""
+def test_a_kernel_no_wheel_holds_waits_for_the_file_that_does(staged, monkeypatch):
+    """A first nest: its kernels are in the page file alone, and asked for while that file is still coming.
+
+    What the wheels hold is served meanwhile. The download is an event too, for Studio."""
     import time
-    from gpuwm import bridge_assets, progress
+    from gpuwm import bridge_assets, kernel_images, progress
     from gpuwm.kernel_aot import Pack
-    data = staged.read_bytes()
+    data, name = staged.read_bytes(), staged.name
 
     def slow(url, dest, *, expected_bytes, progress, urlopen_fn=None):
         dest.write_bytes(data[:len(data) // 2])
-        time.sleep(0.5)
+        time.sleep(1.0)
         dest.write_bytes(data)
 
+    events = []
     monkeypatch.setattr(bridge_assets, "download_bundle", slow)
-    monkeypatch.setattr(progress, "TRANSFER_LOG_INTERVAL_S", 0.1)
-    assert Pack().select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] is None
-    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith("gpuwm: ready-made GPU kernels: ")]
-    assert staged.name in lines[0]
-    half, whole = progress._size(len(data) // 2), progress._size(len(data))
-    assert any(f"{half} of {whole}" in line and "MiB/s" in line for line in lines[1:])
+    with progress.event_sink(lambda event, **fields: events.append((event, fields))):
+        held = Pack()
+        held.awaits = kernel_images.when_here(held.take)
+        began = time.monotonic()
+        assert held.select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+        assert time.monotonic() - began < 0.5
+        assert held.select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] is None
+        assert time.monotonic() - began >= 0.5
+        assert held.select("cupy.cache.nowhere", "source", ["--fmad=false"], "sm_120")[1] == "module_missing"
+        assert not held.awaits
+    assert [(event, fields["file"]) for event, fields in events if event == "fetch_started"] == [("fetch_started", name)]
 
 
 def test_offline_or_unmatched_keeps_the_shipped_images_and_says_so_once(staged, monkeypatch, capsys):
@@ -115,7 +138,7 @@ def test_offline_or_unmatched_keeps_the_shipped_images_and_says_so_once(staged, 
 
     monkeypatch.setattr(bridge_assets, "download_bundle", offline)
     for _ in range(2):
-        held = Pack()
+        held = _settled()
         assert held.select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
         assert held.select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] == "module_missing"
     err = capsys.readouterr().err
@@ -129,6 +152,33 @@ def test_offline_or_unmatched_keeps_the_shipped_images_and_says_so_once(staged, 
     monkeypatch.setenv("GPUWM_BRIDGE_ASSET_URL_BASE", str(folder))
     assert Pack().select("cupy.cache.whole", "source", ["--fmad=false"], "sm_120")[1] == "module_missing"
     assert "do not match their pin" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("compiler, family, words", [
+    ("nvidia-cuda-nvrtc==13.4.92", "gfdleta", ("ra_physics = 99", "about a minute, once")),
+    ("nvidia-cuda-nvrtc-cu12==12.9.86", "gfdleta", ("ra_physics = 99", "about a minute, once")),
+    ("nvidia-cuda-nvrtc==13.2.86", "firstrun", ("a first start compiles", "14 to 45 minutes of processor time"))])
+@pytest.mark.parametrize("card, told", [("sm_100", True), ("sm_120", False)])
+def test_a_card_whose_images_are_in_the_page_file_is_told_what_compiles_without_it(monkeypatch, tmp_path, capsys, card, told,
+                                                                                 compiler, family, words):
+    """THE BREAKAGE (3.1.4): the wheels hold the GFDL eta radiation for two of the four card architectures. A start on one of
+    the others with no network would have compiled for minutes without a word."""
+    from gpuwm import cards, kernel_images as images
+    from gpuwm.kernel_pack import binding_digest
+    identity = {"nvrtc_package": compiler, "nvrtc": [13, 4]}
+    key = binding_digest(identity)
+    pin = {"identity_sha256": key, "filename": "x.json.xz", "bytes": 1000000, "sha256": "0" * 64, "nvrtc_package": compiler,
+           "unit_families": {family: ["sm_100", "sm_90"]}}
+    monkeypatch.setattr(images, "_RESOLVED", {})
+    monkeypatch.setattr(images, "_SAID", set())
+    monkeypatch.setattr(cards, "installed_architectures", lambda: (card,))
+    monkeypatch.setenv("CUPY_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv(images.OFFLINE_ENV, "1")
+    for name in (images.IMAGE_URL_BASE_ENV, "GPUWM_BRIDGE_ASSET_URL_BASE"):
+        monkeypatch.delenv(name, raising=False)
+    assert images.bundle_path(identity, pins={"release": "v1", "bundles": {key: pin}, "cards": {}}) is None
+    said = capsys.readouterr().err
+    assert "remote fetch disabled" in said and all((word in said) == told for word in words)
 
 
 def test_a_compiler_with_no_pinned_pack_says_so_once(staged, monkeypatch, capsys):
@@ -179,12 +229,12 @@ def test_http_404_is_negatively_cached_across_processes_and_offline_env_skips_fe
     monkeypatch.delenv(kernel_images.OFFLINE_ENV, raising=False)
     monkeypatch.delenv(kernel_images.IMAGE_URL_BASE_ENV, raising=False)
 
-    assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+    assert _settled().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
     assert len(calls) == 1
 
     monkeypatch.setattr(kernel_images, "_RESOLVED", {})
     monkeypatch.setattr(kernel_images, "_SAID", set())
-    assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+    assert _settled().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
     assert len(calls) == 1
     assert "not published" in capsys.readouterr().err
 
@@ -198,7 +248,7 @@ def test_http_404_is_negatively_cached_across_processes_and_offline_env_skips_fe
     monkeypatch.setattr(kernel_images, "_SAID", set())
     monkeypatch.setenv(kernel_images.RETRY_SECONDS_ENV, "0")
     monkeypatch.setenv(kernel_images.FETCH_ENV, "0")
-    assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+    assert _settled().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
     assert len(calls) == 1
 
 
@@ -236,7 +286,7 @@ def test_another_build_under_the_pinned_name_is_neither_downloaded_nor_asked_for
         for process in range(3):
             monkeypatch.setattr(kernel_images, "_RESOLVED", {})
             monkeypatch.setattr(kernel_images, "_SAID", set())
-            assert Pack().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
+            assert _settled().select("cupy.cache.shipped", "source", ["--fmad=false"], "sm_120")[1] is None
             assert "another build of this file" in capsys.readouterr().err
     finally:
         server.shutdown()

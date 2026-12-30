@@ -135,7 +135,7 @@ def _launcher_stub_run(*, flags=(), mp_physics=28):
         coverage_seconds=21600.0,
         source_top_pressure_pa=None,
         interval_seconds=10800,
-        metadata={1: SimpleNamespace(
+        metadata={1: SimpleNamespace(variables={},
             global_attributes=dict(flags),
             path=Path('met_em.d01.2021-06-01_00_00_00.nc'))},
         paths={1: (Path('met_em.d01.2021-06-01_00_00_00.nc'),
@@ -339,7 +339,7 @@ def test_both_doors_carry_the_shared_gpu_remedy_their_own_preflight_prints(
     monkeypatch.setattr(supervisor, 'preflight_exclusive_gpu',
                         lambda uuid, **keywords: calls.append(keywords))
     monkeypatch.setattr(subprocess, 'run',
-                        lambda *a, **kw: SimpleNamespace(returncode=0))
+                        lambda *a, **kw: SimpleNamespace(returncode=0, stdout='', stderr=''))
     monkeypatch.setattr(wrfinput_door, 'resolve_wrfinput_run',
                         lambda *a, **kw: _launcher_stub_run())
     source = tmp_path/'source'
@@ -537,3 +537,90 @@ def test_metem_worker_defines_terrain_helper_before_entrypoint():
             runpy.run_module('gpuwm.metem_forecast',run_name='__main__')
         assert stopped.value.code==0
     finally:sys.settrace(previous)
+
+
+@pytest.mark.parametrize("free, most", [(None, 1), (8 * 100 - 1, 1), (8 * 100, 2), (10**12, 4)])
+def test_the_next_met_em_times_are_read_ahead_in_order_and_within_the_free_memory(free, most, monkeypatch):
+    """Each time was read when it was asked for, while the processors waited."""
+    import threading
+
+    from gpuwm.ingest import preparation_workers
+    from gpuwm.metem_forecast import read_ahead
+
+    monkeypatch.setattr(preparation_workers, "host_available_bytes", lambda: free)
+    monkeypatch.setattr(preparation_workers, "cpu_budget", lambda: {"available_cpus": 8})
+    lock, held, top, order = threading.Lock(), 0, 0, (1, 2, 3, 4, 5, 6, 0)
+
+    def read(index):
+        nonlocal held, top
+        with lock:
+            held += 1
+            top = max(top, held)
+        return f"time {index}"
+
+    seen = []
+    for index, value in read_ahead(order, read, 100):
+        seen.append((index, value))
+        for _ in range(200):                    # the readers get their time while this one works
+            if held >= min(most, len(order) - len(seen) + 1):
+                break
+            threading.Event().wait(0.01)
+        with lock:
+            held -= 1
+    assert seen == [(index, f"time {index}") for index in order]
+    assert top == most
+
+
+def test_a_met_em_time_that_cannot_be_read_stops_the_preparation_at_its_turn(monkeypatch):
+    from gpuwm.ingest import preparation_workers
+    from gpuwm.metem_forecast import read_ahead
+
+    monkeypatch.setattr(preparation_workers, "host_available_bytes", lambda: 10**12)
+    monkeypatch.setattr(preparation_workers, "cpu_budget", lambda: {"available_cpus": 8})
+
+    def read(index):
+        if index == 2:
+            raise OSError("time 2 is short")
+        return index
+
+    seen = []
+    with pytest.raises(OSError, match="time 2 is short"):
+        for index, _ in read_ahead((1, 2, 3, 0), read, 100):
+            seen.append(index)
+    assert seen == [1]
+
+
+@pytest.mark.parametrize("door", ["met-em", "wrfinput"])
+@pytest.mark.parametrize("kind", ["CannotPlan", "StreamingRefused", "ResidentMemoryRefused"])
+def test_a_full_card_ends_a_wrf_file_door_in_one_sentence(monkeypatch, capsys, tmp_path, door, kind):
+    """A card that others fill is no fault of the program: one sentence and exit 2, no traceback."""
+    from tilestream.autoplan import CannotPlan
+
+    from gpuwm import metem_forecast, wrfinput_forecast
+    from gpuwm.core.streaming import StreamingRefused
+    from gpuwm.ingest.memory_refusal import ResidentMemoryRefused
+
+    said = "Resident it needs 2.86 GiB and the card has 1.41 GiB free."
+    error = {"CannotPlan": lambda: CannotPlan(said, "vram", {}), "StreamingRefused": lambda: StreamingRefused(said),
+             "ResidentMemoryRefused": lambda: ResidentMemoryRefused(said)}[kind]()
+
+    def full(*_args, **_kwargs):
+        raise error
+
+    module, run = {"met-em": (metem_forecast, "run_metem_forecast"),
+                   "wrfinput": (wrfinput_forecast, "run_wrf_forecast")}[door]
+    monkeypatch.setattr(module, run, full)
+    assert module.main([f"--{door}", str(tmp_path), "--outdir", str(tmp_path / "out")]) == 2
+    err = capsys.readouterr().err
+    assert said in err and "Traceback" not in err
+
+
+def test_a_fault_of_a_wrf_file_door_keeps_its_traceback(monkeypatch, tmp_path):
+    from gpuwm import metem_forecast
+
+    def fault(*_args, **_kwargs):
+        raise AttributeError("a fault")
+
+    monkeypatch.setattr(metem_forecast, "run_metem_forecast", fault)
+    with pytest.raises(AttributeError, match="a fault"):
+        metem_forecast.main(["--met-em", str(tmp_path), "--outdir", str(tmp_path / "out")])

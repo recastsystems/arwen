@@ -18,6 +18,13 @@ other cards' bands.  After every card has scattered, the shadow is copied home
 once, so the store the forecast's writers and checkpoints read is the store it
 always was.
 
+What is the domain's and not a tile's (the random patterns of a stochastic
+member, the increment of an analysis, the analyses a forecast is nudged to) has
+one owner for all cards.  Its step begins before the first card and ends behind
+the last one, and every tile asks it by its plan index
+(:class:`_OneCardOf`, :mod:`tilestream.nudging_windows`,
+:mod:`tilestream.surface_windows`).
+
 Each card has its own :class:`tilestream.driver.TiledRun`: its own buffers,
 streams, geography and lateral-forcing bindings, built on that card from the
 same factory.  Every hook, observer and fold is handed the PLAN index of a
@@ -56,20 +63,36 @@ def share_tiles(ntiles: int, ncards: int) -> list[tuple[int, ...]]:
     return shares
 
 
+#: The chemistry whose windows were shared by several cards and compared with the whole domain (tests/test_ranked_smoke_gpu.py).
+CHEMISTRY = frozenset({("smoke",), ("dust",), ("gocart_primary",), ("cams_aq",)})
+
+
 def refuse_unsupported(cfg) -> None:
-    """What one card's sweep keeps on the domain and several cannot share."""
+    """What has not been compared with the whole domain when several cards stream it."""
     grid = int(getattr(cfg, "grid_id", 0) or 0)
     if getattr(cfg, "chem_sets", ""):
+        from gpuwm.chem_table import chem_names
+        if tuple(chem_names(cfg.chem_sets, "chem_sets")) not in CHEMISTRY:
+            raise CardsRefused(
+                f"grid_id = {grid} sets chem_sets = {cfg.chem_sets!r}: this chemistry runs in tiles on one card.  Stream it "
+                "there ([devices] count = 1), or give each card its own part of the domain ([tiles] mode = \"off\").")
+    if int(getattr(cfg, "ifire", 0) or 0) and int(getattr(cfg, "fs_firebrand_gen_lim", 0) or 0):
         raise CardsRefused(
-            f"grid_id = {grid} carries chemistry: its smoke ledger is closed "
-            "over the whole domain once per sweep, on one card.  Stream it on "
-            "one card ([devices] count = 1), or split it resident over the "
-            "cards ([tiles] mode = \"off\").")
-    if int(getattr(cfg, "ifire", 0) or 0):
-        raise CardsRefused(
-            f"grid_id = {grid} runs the fire model: its old-time fire plane "
-            "and spotting are kept per sweep on one card.  Stream it on one "
-            "card, or split it resident over the cards.")
+            f"grid_id = {grid} follows firebrands (fs_firebrand_gen_lim = {cfg.fs_firebrand_gen_lim}), which one card moves "
+            "for the whole domain.  Stream it on that card ([devices] count = 1), or give each card its own part of the "
+            "domain ([tiles] mode = \"off\").")
+
+
+def cards_that_share(cfg, cards) -> tuple:
+    """The cards one sweep of the domain can be shared over: the first alone where something is worked for all of it."""
+    from tilestream import whole_values
+
+    alone = any(name not in whole_values.OVER_CARDS for name in whole_values.wanted(cfg))
+    try:
+        refuse_unsupported(cfg)
+    except CardsRefused:
+        alone = True
+    return tuple(cards)[:1] if alone else tuple(cards)
 
 
 def _same_clock(a, b) -> bool:
@@ -88,6 +111,31 @@ def _same_clock(a, b) -> bool:
         return a is b
 
 
+class _OneCardOf:
+    """What one card's sweep asks of an owner that serves the tiles of all cards
+    (:class:`gpuwm.ensemble.stochastic_streaming.StochasticSweepLease`,
+    :class:`gpuwm.da.iau.IauSweepLease`): the tiles by their plan index.  The
+    domain's step is begun and ended once, by :class:`CardsTiledRun`."""
+
+    def __init__(self, owner, first: int):
+        self.owner, self.first = owner, int(first)
+
+    def begin(self, *_args, **_kwargs) -> None:
+        pass
+
+    finish = begin
+
+    def bind_window(self, *args, **kwargs) -> None:
+        *window, index = args
+        self.owner.bind_window(*window, self.first + int(index), **kwargs)
+
+    def after_window(self, state, spec, index, *, stream=None) -> None:
+        self.owner.after_window(state, spec, self.first + int(index), stream=stream)
+
+    def receipt(self):
+        return self.owner.receipt()
+
+
 class CardsTiledRun:
     """A :class:`tilestream.driver.TiledRun` spread over several cards.
 
@@ -104,9 +152,11 @@ class CardsTiledRun:
                  inventory_fn=None, nz=None, scalars=None, geography=None,
                  check_geography=True, tile_hook=None, post_step_hook=None,
                  global_keys=(), boundaries=None, boundary_clock=None,
-                 balance_edges: bool = False, poison: bool = True):
+                 balance_edges: bool = False, poison: bool = True,
+                 align_writeback: bool = False, ocean=None):
         import cupy as cp
 
+        from gpuwm.core import wind_windows
         from gpuwm.core.dycore import _wrf_cfl_recording_enabled
 
         refuse_unsupported(cfg)
@@ -125,14 +175,16 @@ class CardsTiledRun:
         self._boundaries = boundaries
         self._boundary_clock = boundary_clock
         self._closed = False
+        #: The coupled ocean under the whole domain, on one card: every card's windows give and take, and it steps here.
+        self.ocean = ocean
         nx, ny = int(cfg.nx), int(cfg.ny)
         plan = _spec.plan_tiles(nx, ny, int(tile_nx), int(tile_ny), int(halo),
                                 True, periodic_x=periodic_x, periodic_y=periodic_y,
-                                balance_edges=balance_edges)
+                                align_writeback=align_writeback, balance_edges=balance_edges)
         _spec.validate_plan(plan, ny, nx)
         self.specs = plan
         self.plan_size = len(plan)
-        shares = share_tiles(len(plan), len(devices))
+        self.shares = shares = share_tiles(len(plan), len(devices))
         #: Plan index -> the card that sweeps it.
         self.tile_devices = {}
         for dev, share in zip(devices, shares):
@@ -148,7 +200,7 @@ class CardsTiledRun:
         self.runs = []
         try:
             for dev, share in zip(devices, shares):
-                with cp.cuda.Device(dev):
+                with cp.cuda.Device(dev), wind_windows.building_on(len(self.runs)):
                     run = _driver.TiledRun(
                         store, cfg, int(tile_nx), int(tile_ny), int(halo),
                         int(nbuffers), periodic_x=periodic_x,
@@ -160,8 +212,8 @@ class CardsTiledRun:
                         check_geography=check_geography and not self.runs,
                         tile_hook=tile_hook, post_step_hook=post_step_hook,
                         global_keys=keys, tile_indices=share,
-                        balance_edges=balance_edges,
-                        copy_back=False, outer_domain_step=True)
+                        align_writeback=align_writeback, balance_edges=balance_edges,
+                        copy_back=False, outer_domain_step=True, ocean=ocean)
                 self.runs.append(run)
         except BaseException:
             for run in self.runs:
@@ -170,6 +222,19 @@ class CardsTiledRun:
                 except BaseException:
                     pass
             raise
+        # SASE's constants over the domain are put together between the cards (tilestream.closure_sums).
+        from tilestream import closure_sums
+        self._closure = closure_sums.Domain(cfg, len(self.runs)) if closure_sums.wanted(cfg) else None
+        for card, run in enumerate(self.runs):
+            if self._closure is not None:
+                run.meet_for_closure(self._closure, card)
+        # What is taken over the whole domain and put together between the cards (None without such a setting).
+        from tilestream.whole_values import OverCards
+        self._whole_values = OverCards.of(self.runs, shares)
+        #: The owner of the chemistry's mass ledger, on the first card (tilestream.chem_windows); None without chemistry.
+        self.smoke_ledger = self.runs[0].smoke_ledger
+        if self.smoke_ledger is not None:
+            self.smoke_ledger.with_others([run.smoke_ledger for run in self.runs[1:]])
         # One legacy RRTMG ozone grid for the domain, joined from every card's
         # windows: each run built its own holder sized to the whole plan.
         ozone = self.runs[0]._retained_ozone
@@ -202,12 +267,17 @@ class CardsTiledRun:
 
     @property
     def graph_steppers(self):
-        # Read by the station series (gpuwm.core.tslist) as it binds itself to
-        # the tiles; nothing else asks a run made here.
-        raise CardsRefused(
-            "station time series (tslist) are sampled on one card's stream; "
-            "several streaming cards do not carry them.  Run this domain on "
-            "one streaming card, or without tslist.")
+        """The recorded steps of every card, or None where they are launched one by one."""
+        return [graph for run in self.runs for graph in run.graph_steppers or ()] or None
+
+    @property
+    def post_step_hook(self):
+        return self.runs[0].post_step_hook
+
+    @post_step_hook.setter
+    def post_step_hook(self, value):
+        for run in self.runs:
+            run.post_step_hook = value
 
     @property
     def pre_step_hook(self):
@@ -221,6 +291,20 @@ class CardsTiledRun:
     @property
     def health(self):
         return None
+
+    @property
+    def tile_cfg(self):
+        return self.runs[0].tile_cfg
+
+    @property
+    def domain_state(self):
+        """The domain's own state, for an owner that keeps something there (the points of traj_opt = 1)."""
+        return self.runs[0].domain_state
+
+    @domain_state.setter
+    def domain_state(self, value):
+        for run in self.runs:
+            run.domain_state = value
 
     @property
     def compute_streams(self):
@@ -250,6 +334,10 @@ class CardsTiledRun:
             return
         for run in self.runs:
             run.drain()
+        if self._whole_values is not None:
+            import cupy as cp
+            with cp.cuda.Device(self.devices[0]):
+                self._whole_values.settle(self._home)
 
     def sync_compute(self) -> None:
         self._require_open()
@@ -278,6 +366,10 @@ class CardsTiledRun:
             self._shared_scalars.update(scalars)
         for run in self.runs:
             run.reseed_clock(dict(scalars))
+
+    def buffers_lent(self) -> None:
+        for run in self.runs:
+            run.buffers_lent()
 
     def restart_only_slots(self):
         return self.runs[0].restart_only_slots()
@@ -343,20 +435,29 @@ class CardsTiledRun:
 
         list(self._pool.map(copy, names))
 
+    def _owners_of_the_domain(self) -> list:
+        """The owners that serve every card's tiles, each run with its view of them."""
+        owners = []
+        for name in ("_ensemble_stochastic_lease", "_iau_sweep_lease"):
+            owner = getattr(self, name, None)
+            for run, share in zip(self.runs, self.shares):
+                if owner is None:
+                    setattr(run, name, None)
+                elif getattr(getattr(run, name, None), "owner", None) is not owner:
+                    setattr(run, name, _OneCardOf(owner, share[0]))
+            owners.append(owner)
+        return owners
+
     def sweep(self, nsteps: int = 1, *, step_kwargs=None, report=None,
               progress=None, live_config=None, physics_control=None,
               step_function=None) -> None:
         self._require_open()
         from gpuwm.core import dycore, health_ledger
 
-        for lease in ("_ensemble_stochastic_lease", "_iau_sweep_lease"):
-            if getattr(self, lease, None) is not None:
-                raise CardsRefused(
-                    "a stochastic pattern or an IAU forcing is served window by "
-                    "window from one sweep; several streaming cards do not carry "
-                    "it.  Run this domain on one streaming card.")
         if live_config is not None and live_config != self.cfg:
             self.cfg = live_config
+        stochastic, iau = self._owners_of_the_domain()
+        nudging = getattr(self, "_nudging_lease", None)
         for _ in range(int(nsteps)):
             boundaries = self._boundaries
             if (boundaries is not None
@@ -372,16 +473,37 @@ class CardsTiledRun:
                     run.scalars.clear()
                     run.scalars.update(self._shared_scalars)
             ledgers = self._run_ledgers()
+            if stochastic is not None:
+                stochastic.begin(self.cfg, windows=self.plan_size)
+            if iau is not None:
+                iau.begin(windows=self.plan_size)
+            if nudging is not None:
+                nudging.windows.step_begins()
             reports = [None if report is None else {} for _ in self.runs]
             dycore.begin_wrf_cfl_domain_step(self.cfg, devices=self.devices)
+            if self._closure is not None:
+                self._closure.reset()
+            if self._whole_values is not None:
+                self._whole_values.meeting.reset()
             try:
                 def one(index):
                     run, ledger = self.runs[index], ledgers[index]
-                    with health_ledger.deferring(ledger):
-                        run.sweep(1, step_kwargs=step_kwargs, report=reports[index],
-                                  progress=progress, live_config=live_config,
-                                  physics_control=physics_control,
-                                  step_function=step_function)
+                    try:
+                        with health_ledger.deferring(ledger):
+                            run.sweep(1, step_kwargs=step_kwargs, report=reports[index],
+                                      progress=progress, live_config=live_config,
+                                      physics_control=physics_control,
+                                      step_function=step_function)
+                    except BaseException:
+                        if nudging is not None:
+                            # The other cards may be waiting for this one's part of the waves.
+                            nudging.windows.abort()
+                        if self._closure is not None:
+                            # The other cards may wait for this one's columns.
+                            self._closure.abort()
+                        if self._whole_values is not None:
+                            self._whole_values.meeting.abort()
+                        raise
                 futures = [self._pool.submit(contextvars.copy_context().run, one, i)
                            for i in range(len(self.runs))]
                 errors = []
@@ -391,25 +513,53 @@ class CardsTiledRun:
                     except BaseException as exc:
                         errors.append((index, exc))
                 if errors:
+                    from tilestream.closure_sums import ClosureAborted
+                    # A card let go from the meeting reports that; the failure is the other's.
+                    errors.sort(key=lambda row: isinstance(row[1], ClosureAborted))
                     for run in self.runs:
                         try:
                             run.drain()
                         except BaseException:
                             pass
-                    index, exc = errors[0]
+                    # A card that waited for another reports only that; the other's error is the one to read.
+                    from tilestream.nudging_windows import MeetingAborted
+                    index, exc = min(errors, key=lambda row: (
+                        isinstance(row[1], MeetingAborted) or isinstance(row[1].__cause__, MeetingAborted), row[0]))
                     raise _driver.TiledRunError(
                         f"card {self.devices[index]} failed its share of the "
                         f"sweep: {exc}") from exc
+                if self.ocean is not None:
+                    self.ocean.step()
                 for run in self.runs:
                     run.drain()
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id)
+                if stochastic is not None:
+                    stochastic.finish()
+                if iau is not None:
+                    iau.finish()
             finally:
                 dycore.finish_wrf_cfl_domain_step(self.cfg.grid_id, commit=False)
             copy_started = _time.perf_counter()
             self._copy_home()
             copy_seconds = _time.perf_counter() - copy_started
+            if self._whole_values is not None:
+                import cupy as cp
+
+                from tilestream.whole_values import Sweep
+                with cp.cuda.Device(self.devices[0]):
+                    self._whole_values.finish(Sweep(self._home, self._shared_scalars))
+            if self.smoke_ledger is not None:
+                import cupy as cp
+                with cp.cuda.Device(self.devices[0]):
+                    self.smoke_ledger.put_together([run.smoke_ledger for run in self.runs[1:]])
             clocks = [run.scalars for run in self.runs]
             if clocks[0] is not None:
+                if int(getattr(self.cfg, "ifire", 0) or 0):
+                    # Each card has the fire's figures of its own windows: the domain's are the least, any, and the sums.
+                    from tilestream.sfire import GRID_DIAGNOSTICS, fold_diagnostics
+                    figures = [{key: clock["fire_header"]["fire"]["grid"][key] for key in GRID_DIAGNOSTICS} for clock in clocks]
+                    for clock in clocks:
+                        fold_diagnostics(figures, clock)
                 for dev, clock in zip(self.devices[1:], clocks[1:]):
                     if not _same_clock(clock, clocks[0]):
                         raise _driver.TiledRunError(
@@ -433,3 +583,5 @@ class CardsTiledRun:
                     card_sweep_seconds=[round(float(r.get("loop_seconds", 0.0)), 6)
                                         for r in reports],
                     copy_home_seconds=round(copy_seconds, 6))
+                if stochastic is not None:
+                    report["ensemble_stochastic"] = stochastic.receipt()

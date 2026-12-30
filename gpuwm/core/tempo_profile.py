@@ -58,6 +58,15 @@ def is_gfs_v17(cfg) -> bool:
     return profile(cfg) == GFS_V17
 
 
+def absent_species(cfg) -> tuple[str, ...]:
+    """The TEMPO species ``cfg``'s state does not hold (:data:`GFS_V17_ABSENT` under that profile).
+
+    THE BREAKAGE THIS PREVENTS: the start, the wrfinput inventory and the nest edges read TEMPO's species off its
+    capability row alone, so a regional gfs_v17 run was asked for a droplet number its state never allocated.
+    """
+    return GFS_V17_ABSENT if is_gfs_v17(cfg) else ()
+
+
 def fortran_nint(x: float) -> int:
     """Fortran NINT: the nearest integer, halves away from zero."""
     return int(math.floor(x + 0.5)) if x >= 0.0 else -int(math.floor(-x + 0.5))

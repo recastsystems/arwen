@@ -79,6 +79,10 @@ def test_analyzed_black_carbon_number_is_refused_by_name_at_plan_review(tmp_path
         check_analyzed_scalar_capability({'FLAG_QNBCA':1},replace(cfg,mp_physics=28))
     message=str(refused.value)
     assert 'silently dropped' in message and 'Regenerate met_em without QNBCA' in message
+    # WRF's other two aerosol-aware packages declare qnbca too; both lost it without a word.
+    for mp in (29,38):
+        with pytest.raises(ValueError,match=f'mp={mp} package carries no qnbca'):
+            check_analyzed_scalar_capability({'FLAG_QNBCA':1},replace(cfg,mp_physics=mp))
     # A package with no aerosol at all loses nothing, so it is not refused.
     check_analyzed_scalar_capability({'FLAG_QNBCA':1},replace(cfg,mp_physics=8))
 

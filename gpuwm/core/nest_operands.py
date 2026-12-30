@@ -5,6 +5,7 @@ setup. A slab template is only a source for vertical arrays and scalars.
 """
 from __future__ import annotations
 
+from copy import copy
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,6 +14,11 @@ import numpy as np
 class NestWindowSource:
     """Read exact canonical windows, preferring current owned rank slabs."""
 
+    #: The transaction's direct copies (:class:`gpuwm.core.nest_rows.Rows`), when it opened some (:func:`open_rows`).
+    rows = None
+    #: Whether the store was taken without a wait, its arrays for copies in the caller's queue alone.
+    _in_queue = False
+
     def __init__(self, state, *, read_only=False):
         self.state = state
         self.owner = getattr(state, "_streamed_domain", None)
@@ -20,10 +26,10 @@ class NestWindowSource:
         run = getattr(self.owner, 'tiled_run', None)
         self._ranked = (run if self.read_only and getattr(run, 'ranked', False)
                         else None)
-        reader = getattr(self.owner, "read_store", None)
-        self._store = ((reader() if self.read_only and callable(reader)
-                        else self.owner.store)
-                       if self.owner is not None and self._ranked is None else None)
+        # A store that can be taken so is taken at its first use, when it is known whether the transaction copies directly.
+        self._store = None
+        if self._ranked is None and not callable(getattr(run, "store_in_queue", None)):
+            self._store = self.store
         if self.owner is None:
             from gpuwm.core.streaming import domain_store
             self._store = domain_store(state)
@@ -41,10 +47,43 @@ class NestWindowSource:
     @property
     def store(self):
         if self._store is None and self.owner is not None:
-            reader = getattr(self.owner, 'read_store', None)
-            self._store = (reader() if self.read_only and callable(reader)
-                           else self.owner.store)
+            if self.rows is not None:
+                self._take_in_queue()
+            if self._store is None:
+                reader = getattr(self.owner, 'read_store', None)
+                self._store = (reader() if self.read_only and callable(reader)
+                               else self.owner.store)
         return self._store
+
+    def _take_in_queue(self):
+        from gpuwm.core.streaming import store_behind
+
+        run = getattr(self.owner, "tiled_run", None)
+        door = getattr(run, "store_in_queue", None)
+        if not callable(door) or store_behind(self.owner):
+            return
+        self._store = door(written=not self.read_only)
+        self._in_queue = self._store is not None
+
+    def at_rest(self):
+        """Wait until the processor may read the store's arrays and write to them.
+
+        THE BREAKAGE THIS PREVENTS: a store taken in the queue still waits for the last step's fields, and the copies of
+        this transaction are under way.  Whoever computes with its arrays in main memory calls this first.
+        """
+        if self._in_queue:
+            self.owner.tiled_run.drain()
+        elif self.rows is not None:
+            self.rows.finish()
+
+    def again(self):
+        """The same store for the next part of one transaction, its counts at nothing: taking the store anew would
+        wait for the copies under way."""
+        other = copy(self)
+        other._batch = {}
+        other.host_to_device_bytes = other.device_to_host_bytes = 0
+        other.max_operand_bytes = other.max_host_scratch_bytes = 0
+        return other
 
     def shape(self, name):
         """Query dimensions without reading a possibly stale host value."""
@@ -107,8 +146,13 @@ class NestWindowSource:
         if name.startswith("scratch/"):
             return self.template.existing_scratch(name.split("/", 1)[1])
         if name.startswith("fields/"):
-            driver = getattr(self.state, "physics", None)
-            return getattr(driver, "fields", {}).get(name.split("/", 1)[1])
+            from gpuwm.core.streamed_state import callable_state
+            name = name.split("/", 1)[1]
+            # Most rows of the Registry's list are of schemes that do not run: asked of the canonical view, each of
+            # them made a view of every field there is (85 ms a step of a two-way pair).
+            if name not in getattr(getattr(callable_state(self.state), "physics", None), "fields", {}):
+                return None
+            return getattr(getattr(self.state, "physics", None), "fields", {}).get(name)
         return getattr(self.template, name, None)
 
     def device_into(self, name, window, out):
@@ -117,6 +161,7 @@ class NestWindowSource:
         if value.shape != out.shape or value.dtype != out.dtype:
             raise ValueError(f"nest carrier {name} does not match its arena view")
         if isinstance(value, np.ndarray):
+            self.at_rest()
             out.set(np.ascontiguousarray(value))
             self.host_to_device_bytes += int(out.nbytes)
         else:
@@ -158,7 +203,7 @@ class NestWindowSource:
             selected = [(self._carrier_key(name), window) for name, window in requests.values()]
             ranked = self._ranked.read_windows(
                 selected, report_host_bytes=self._count_rank_host_bytes)
-        host = []
+        host, direct = [], []
         for token, (name, window) in requests.items():
             key = self._carrier_key(name)
             value = ranked.get(self.request_key(key, window))
@@ -170,13 +215,19 @@ class NestWindowSource:
             if value is None or not hasattr(value, 'ndim') or np.isscalar(value):
                 self._batch[token] = value
                 continue
+            if self.rows is not None and isinstance(value, np.ndarray) and self.rows.reaches(value):
+                direct.append((token, value, window if value.ndim >= 2 else None))
+                continue
             if window is not None and value.ndim >= 2:
                 value = value[(...,)+window]
             if isinstance(value, np.ndarray):
                 host.append((token, value))
             else:
                 self._batch[token] = self.device_array(value)
+        if direct:
+            self._bring_up(direct)
         if host:
+            self.at_rest()
             import cupy as cp
             from tilestream.gather import pinned_empty
             # One pinned arena and one upload for all canonical/setup values.
@@ -197,6 +248,26 @@ class NestWindowSource:
                 self.host_to_device_bytes += int(value.nbytes)
                 self.max_operand_bytes = max(self.max_operand_bytes, int(value.nbytes))
 
+    def _bring_up(self, direct):
+        """Windows of the store straight into one piece of card memory, in the caller's queue."""
+        import cupy as cp
+
+        offsets, size = [], 0
+        for _, value, window in direct:
+            shape = value.shape if window is None else value[(...,)+window].shape
+            offsets.append((size, shape))
+            size += -(-int(np.prod(shape))*value.dtype.itemsize//64)*64
+        arena = cp.empty((size,), np.uint8)
+        for (token, value, window), (offset, shape) in zip(direct, offsets):
+            out = self._batch[token] = cp.ndarray(shape, value.dtype, arena.data+offset)
+            self.rows.window(out, value, window)
+            self.max_operand_bytes = max(self.max_operand_bytes, int(out.nbytes))
+        self.rows.together()
+
+    def forget(self):
+        """Let go of the operands brought up by :meth:`prepare`."""
+        self._batch.clear()
+
     def device(self, name, window=None):
         token = self.request_key(name, window)
         if token in self._batch:
@@ -215,9 +286,17 @@ class NestWindowSource:
         if value is None or not hasattr(value, "ndim") or np.isscalar(value):
             return value
         import cupy as cp
+        if self.rows is not None and isinstance(value, np.ndarray) and self.rows.reaches(value):
+            window = window if value.ndim >= 2 else None
+            result = cp.empty(value.shape if window is None else value[(...,) + window].shape, value.dtype)
+            self.rows.window(result, value, window)
+            self.rows.together()
+            self.max_operand_bytes = max(self.max_operand_bytes, int(result.nbytes))
+            return result
         if window is not None and value.ndim >= 2:
             value = value[(...,) + window]
         if isinstance(value, np.ndarray):
+            self.at_rest()
             self.host_to_device_bytes += int(value.nbytes)
             result = cp.asarray(np.ascontiguousarray(value))
         else:
@@ -231,12 +310,13 @@ class NestWindowSource:
         return self.owner is not None and key not in self.store
 
     def setup_written(self):
-        """Tell slabs that stay on their cards that the base state or geography changed.
+        """Tell slabs and windows that the base state or geography they hold changed.
 
-        They gathered it once, when they were built.  Without this a split
-        two-way parent stepped under its nest on its own terrain while the
-        fed-back perturbations belonged to the nest's.  Tiles gather their
-        setup again at every visit and have no such method.
+        A slab gathered it once, when it was built; a window holds it for as
+        long as it serves the same tile, and a plan can keep the domain's on
+        the card.  Without this a two-way parent stepped under its nest on
+        its own terrain while the fed-back perturbations belonged to the
+        nest's.
         """
         changed = getattr(getattr(self.owner, "tiled_run", None), "setup_changed", None)
         if changed is not None:
@@ -247,15 +327,24 @@ class NestWindowSource:
             raise RuntimeError("a read-only nest source cannot accept feedback")
         import cupy as cp
 
-        target = self.array(name)[(...,) + window]
+        whole = self.array(name)
+        target = whole[(...,) + window]
+        if (self.rows is not None and self.owner is not None and isinstance(target, np.ndarray)
+                and not self._is_setup(name) and self.rows.reaches(whole) and value.dtype == target.dtype):
+            self.rows.copy(target, value.reshape(target.shape))
+            self.rows.together()
+            return
         if isinstance(target, np.ndarray):
             # cp.asnumpy packs only this bounded result, never a full field.
+            self.at_rest()
             packed = cp.asnumpy(value)
             if self._is_setup(name) and not np.array_equal(target, packed):
                 self.setup_written()
             target[...] = packed
             self.device_to_host_bytes += int(value.nbytes)
         else:
+            if self._is_setup(name) and bool(cp.any(target != value)):
+                self.setup_written()
             target[...] = value
         if self.store is not None and self.owner is None:
             # Legacy published-store seam also keeps its resident reader live.
@@ -313,12 +402,10 @@ class NestWindowSource:
             value -= np.float32(300.0)
         return value
 
-    def transitioned(self, contract, kind, window):
-        """Diagnose one exact donor window with the existing edge kernel."""
-        import cupy as cp
+    def transition_operands(self, window):
+        """What the edge kernel reads, for one exact donor window of this domain."""
         from gpuwm.core.microphysics_transition import (
-            edge_parent_planes, launch_microphysics_edge_field,
-            transition_source_field_shape, transition_source_window)
+            edge_parent_planes, transition_source_window)
 
         if self._ranked is not None or self._batch:
             # The same column-local kernel and packing helper, with already
@@ -331,15 +418,14 @@ class NestWindowSource:
                         or sl.start is None or sl.stop is None
                         or not 0 <= sl.start < sl.stop <= extent):
                     raise ValueError('transition window is outside the parent')
-            source = SimpleNamespace(**{
-                name: self.device(name, window) for name in
-                edge_parent_planes() + ('thb', 'c1h', 'c2h')})
-            local = transition_source_window(source, (
+            source = SimpleNamespace(
+                use_theta_m=self.array('use_theta_m'), **{
+                    name: self.device(name, window) for name in
+                    edge_parent_planes() + ('thb', 'c1h', 'c2h')})
+            return transition_source_window(source, (
                 slice(0, window[0].stop-window[0].start),
                 slice(0, window[1].stop-window[1].start)))
-            out = cp.empty(transition_source_field_shape(local, kind), dtype=cp.float32)
-            return launch_microphysics_edge_field(
-                contract, local, kind, out=out, coupled=True)
+        self.at_rest()
         source = SimpleNamespace(**{
             name: self.array(name) for name in
             edge_parent_planes() + ("thb", "c1h", "c2h", "use_theta_m")})
@@ -352,6 +438,15 @@ class NestWindowSource:
             if hasattr(prepared, "nbytes"):
                 self.max_operand_bytes = max(self.max_operand_bytes,
                                              int(prepared.nbytes))
+        return local
+
+    def transitioned(self, contract, kind, window):
+        """Diagnose one exact donor window with the existing edge kernel."""
+        import cupy as cp
+        from gpuwm.core.microphysics_transition import (
+            launch_microphysics_edge_field, transition_source_field_shape)
+
+        local = self.transition_operands(window)
         out = cp.empty(transition_source_field_shape(local, kind), dtype=cp.float32)
         return launch_microphysics_edge_field(
             contract, local, kind, out=out, coupled=True)
@@ -389,6 +484,36 @@ def refresh_canonical_base(source):
             volume = cp.add(source.device("al", window), source.device("alb", window))
             source.write("alt", window, volume)
     source.owner._statics_setup = None
+
+
+def open_rows(*sources):
+    """The copies straight between the stores and the card for one transaction, or None (:mod:`gpuwm.core.nest_rows`)."""
+    from gpuwm.core.nest_rows import Rows
+
+    rows = Rows.open(*(source.owner for source in sources))
+    if rows is None:
+        return None
+    for source in sources:
+        if source.owner is None:
+            continue
+        source.rows = rows
+        run, told = getattr(source.owner, "tiled_run", None), getattr(source.state, "read_behind", None)
+        if callable(told) and callable(getattr(run, "landed", None)):
+            told(run)                  # a reader of the state itself waits too
+        if getattr(source, "_ranked", None) is None:       # a domain split over cards hands out windows, not its store
+            source.store               # taken here, ahead of everything the transaction puts into the queue
+    return rows
+
+
+def feedback_child(state):
+    """The child of a feedback, which reads it only: its first window of the next step stays on the card.
+
+    A child split over cards is read through its host store here, as its parent is written through its own.
+    """
+    run = getattr(getattr(state, "_streamed_domain", None), "tiled_run", None)
+    if callable(getattr(run, "copies_behind", None)):
+        return NestWindowSource(state, read_only=True)
+    return NestWindowSource(state)
 
 
 def boundary_windows(reg, width, chunk_shape):
@@ -591,8 +716,11 @@ def round_tripped_canonical_frame(source, run, fields, plan, *, chunk_shape,
     return result
 
 
-def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape):
-    """Recompute changed columns using the unchanged local diagnostics kernel."""
+def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape, whole=False):
+    """Recompute changed columns using the unchanged local diagnostics kernel.
+
+    ``whole``: with the launch a domain held on the card takes for all of its columns.
+    """
     import cupy as cp
     from gpuwm.core.diagnostics import update_diagnostics
 
@@ -602,15 +730,20 @@ def diagnose_canonical_parent(source, window, *, hypsometric_opt, chunk_shape):
     nz = source.array("p").shape[0]
     for win in rectangle_windows(window, chunk_shape):
         y, x = win
+        together = getattr(source, "rows", None) is not None              # one card's window of a split parent has none
+        if together:
+            source.prepare([(name, win) for name in names])
         local = SimpleNamespace(**{name: source.device(name, win) for name in names})
+        if together:
+            source.forget()
         local.use_theta_m = int(local.use_theta_m or 0)
         for name in ("p", "al", "alt"):
             setattr(local, name, cp.empty((nz, y.stop-y.start, x.stop-x.start),
                                          dtype=cp.float32))
         # The window selects the kernel feedback_finalize launches on a resident
         # parent; without one ArWen+ takes its own launch, other in the last bits.
-        update_diagnostics(local, hypsometric_opt,
-                           window=(0, 0, y.stop-y.start, x.stop-x.start))
+        update_diagnostics(local, hypsometric_opt, window=(
+            None if whole else (0, 0, y.stop-y.start, x.stop-x.start)))
         for name in ("p", "al", "alt"):
             source.write(name, win, getattr(local, name))
         if getattr(local, "p_perturbation", None) is not None:

@@ -2441,7 +2441,7 @@ def test_rain_sedimentation_launcher_validation_and_empty_column():
     with pytest.raises(ValueError, match="shape"):
         launch_rain_sedimentation(
             *volumes, surfaces[0], cp.zeros((6,), dtype=cp.float32), 1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         too_shallow = [cp.ones((1, 2, 3), dtype=cp.float32)
                        for _ in range(4)]
         launch_rain_sedimentation(*too_shallow, *surfaces, 1.0)
@@ -2524,7 +2524,7 @@ def test_snow_sedimentation_launcher_validation_and_empty_column():
     with pytest.raises(ValueError, match="shape"):
         launch_snow_sedimentation(
             *volumes, surfaces[0], cp.zeros((6,), dtype=cp.float32), 1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         too_shallow = [cp.ones((1, 2, 3), dtype=cp.float32)
                        for _ in range(4)]
         launch_snow_sedimentation(*too_shallow, *surfaces, 1.0)
@@ -2607,7 +2607,7 @@ def test_ice_sedimentation_launcher_validation_and_empty_column():
     with pytest.raises(ValueError, match="shape"):
         launch_ice_sedimentation(
             *volumes, surfaces[0], cp.zeros((6,), dtype=cp.float32), 1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         too_shallow = [cp.ones((1, 2, 3), dtype=cp.float32)
                        for _ in range(4)]
         launch_ice_sedimentation(*too_shallow, *surfaces, 1.0)
@@ -2704,7 +2704,7 @@ def test_graupel_sedimentation_launcher_validation_and_empty_column():
     with pytest.raises(ValueError, match="shape"):
         launch_graupel_sedimentation(
             *volumes, surfaces[0], cp.zeros((6,), dtype=cp.float32), 1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         too_shallow = [cp.ones((1, 2, 3), dtype=cp.float32)
                        for _ in range(5)]
         launch_graupel_sedimentation(*too_shallow, *surfaces, 1.0)
@@ -2801,7 +2801,7 @@ def test_hail_sedimentation_launcher_validation_and_empty_column():
     with pytest.raises(ValueError, match="shape"):
         launch_hail_sedimentation(
             *volumes, surfaces[0], cp.zeros((6,), dtype=cp.float32), 1.0)
-    with pytest.raises(ValueError, match="2 <= nz <= 256"):
+    with pytest.raises(ValueError, match="2 <= nz <= 1024"):
         too_shallow = [cp.ones((1, 2, 3), dtype=cp.float32)
                        for _ in range(5)]
         launch_hail_sedimentation(*too_shallow, *surfaces, 1.0)

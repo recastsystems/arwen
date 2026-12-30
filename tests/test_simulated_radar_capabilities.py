@@ -182,14 +182,13 @@ def test_estimate_bridge_passes_paths_only_and_checks_resource_schema(monkeypatc
 def test_the_hex_route_names_no_option_gpuwm_hex_lacks():
     """Item 446 of 20 Dec 2026: this report and docs/simulated-radar.md told a consumer the
     gpuwm-hex forecast door takes --simulated-radar and --radar-window, and named a hex commit
-    in no hex history.  gpuwm-hex has neither option; its radar hook is the column stream
-    GPUWM_HEX_RADAR_MINUTES turns on."""
+    in no hex history.  gpuwm-hex has neither option."""
     route = capabilities.describe()["supports"]["live_routes"]["hex"]
     assert "--radar-window" not in route["entrypoint"]
     assert "--simulated-radar" not in route["entrypoint"]
-    assert "GPUWM_HEX_RADAR_MINUTES" in route["entrypoint"]
+    assert route["entrypoint"] == "none: gpuwm-hex forecast takes no radar option"
     assert route["qualified_source_commit"] is None
     doc = (Path(__file__).resolve().parents[1] / "docs" / "simulated-radar.md").read_text(encoding="utf-8")
     [row] = [line for line in doc.splitlines() if line.startswith("| HEX |")]
-    assert "--radar-window" not in row and "GPUWM_HEX_RADAR_MINUTES" in row
+    assert "--radar-window" not in row and "takes no radar argument" in row
     assert "edd87c72eae24187bf860f1d763874b0873bd9c8" not in doc

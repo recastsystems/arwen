@@ -72,7 +72,11 @@ def main():
     layout = json.loads((ROOT/'gpuwm/core/gfdleta_column_layout.json').read_text())
     results = []
     captures = []
-    kernel = get_kernel('gfdleta_column', 'gd_radiation_call')
+    from gpuwm.core import kernels
+    # The single-call entry is this tool's own: a forecast's unit does not carry it.
+    unit = kernels._strict_words('gfdleta_column', kernels.module_source('gfdleta_column'))
+    kernel = kernels.compile_noftz_module('gfdleta_column', unit + Path(__file__).with_name('column_call.cu').read_text(),
+                                          'tools:gfdleta_column_call').get_function('gd_radiation_call')
     for path in a.captures:
         h, table, bc, bf, bi, ac, af, ai = read_capture(path)
         captures.append((path, h, table, bf, bi, af, ai))

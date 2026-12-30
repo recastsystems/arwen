@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from gpuwm.io.netcdf_serialization import writer_session
+from gpuwm.level_output_config import alarm_rings
 from gpuwm.io.wrfout import WrfoutWriter, resolve_wrfout_engine
 
 _UNITS = dict(U='m s-1', V='m s-1', T='K', RH='%', GHT='m', S='m s-1',
@@ -50,7 +51,7 @@ class _Stream:
         self.paths = []
         self._last_tick = None
 
-    def submit(self, ticks):
+    def submit(self, ticks, *, start_levels=None):
         import cupy as cp
         from gpuwm.core.level_output import device_fields
         node, cfg = self.node, self.node.cfg.run
@@ -68,8 +69,7 @@ class _Stream:
         if elapsed < begin or (end and elapsed > end):
             return
         first = previous == elapsed
-        due = (first and math.isclose(elapsed, begin)) or (
-            math.floor((elapsed-begin)/interval) > math.floor((previous-begin)/interval))
+        due = (first and math.isclose(elapsed, begin)) or alarm_rings(previous, elapsed, begin, interval)
         if not due:
             return
         for future in self.pending:
@@ -81,7 +81,7 @@ class _Stream:
             self.pending.pop(0).result()
         device = cp.cuda.Device()
         host = {}; held = []
-        for name, array in device_fields(node.state, cfg, self.prefix).items():
+        for name, array in device_fields(node.state, cfg, self.prefix, held=start_levels).items():
             if isinstance(array, np.ndarray):
                 # The host store is advanced by the next GPU sweep. Own
                 # this frame's bytes before letting that sweep reuse it.
@@ -114,7 +114,7 @@ class _Stream:
                 name = template.replace('<domain>', f'{node.cfg.grid_id:02d}').replace('<date>', valid_string)
                 path = Path(name)
                 if not path.is_absolute():
-                    path = self.owner.parent.output_dir.parent / path
+                    path = self.owner.folder / path
                 attrs = self.owner.parent._writers[node.cfg.grid_id].global_attrs
                 self.tape = LevelTape(path, nx=cfg.nx, ny=cfg.ny, nz=cfg.nz,
                     dx=cfg.dx, dy=cfg.dy, title=self.owner.parent.title,
@@ -150,14 +150,22 @@ class LevelOutputWriters:
                 continue
             self.add_domain(node.cfg.grid_id, restored_checkpoint=restored_checkpoint)
 
+    @property
+    def folder(self) -> Path:
+        """The run's folder. The prepared runners give the history a folder of its own in it, and `gpuwm run` does
+        not: its level files went into the folder above the run's, where the next run wrote over them."""
+        history = Path(self.parent.output_dir)
+        return history.parent if history.name == "wrfout" else history
+
     def add_domain(self, grid_id, *, restored_checkpoint=False):
         from gpuwm.core.level_output import initial_diagnostics
         node = self.parent.model.node(grid_id)
         cfg = node.cfg.run
         if not (cfg.p_lev_diags or cfg.z_lev_diags):
             return
+        start_levels = None
         if not restored_checkpoint:
-            initial_diagnostics(node.state, cfg, self.parent._metadata_by_grid_id[grid_id])
+            start_levels = initial_diagnostics(node.state, cfg, self.parent._metadata_by_grid_id[grid_id])
         for prefix, number in (('p', 23), ('z', 22)):
             if getattr(cfg, prefix+'_lev_diags'):
                 stream = _Stream(self, node, prefix, number)
@@ -165,7 +173,7 @@ class LevelOutputWriters:
                 if restored_checkpoint:
                     stream._last_tick = float(node.clock.elapsed_seconds)-float(getattr(node.state, 'domain_start_offset', 0.) or 0.)
                 else:
-                    stream.submit(node.clock.ticks)
+                    stream.submit(node.clock.ticks, start_levels=start_levels)
 
     def drain(self, grid_id=None):
         for (gid, _), stream in self.streams.items():
@@ -194,7 +202,7 @@ class LevelOutputWriters:
                 if error is None:
                     error = exc
         if self.streams or self.archived:
-            path = self.parent.output_dir.parent / 'auxhist-level-output.json'
+            path = self.folder / 'auxhist-level-output.json'
             path.write_text(json.dumps({'streams': [
                 {'grid_id': s.node.cfg.grid_id, 'stream': s.stream,
                  'frames': s.count, 'paths': [str(p) for p in s.paths]}

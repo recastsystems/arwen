@@ -22,6 +22,9 @@ from gpuwm.io import ncdata
 _HEAD_BYTES = 4096
 #: From this size on, an archive carries zipfile's 64-bit records; 0 is zipfile's own limit (a test lowers it).
 ZIP64_FROM = 0
+_STRETCH = 128 << 20
+#: What the fields of an archive written in turns are copied to at a time (:func:`_turns`).
+_TURN = 256 << 20
 
 
 class _Member(ctypes.Structure):
@@ -65,6 +68,12 @@ def _library():
                     ("gpuwm_file_write", [text, size, p, size, i32, size, u64, p, p], i32),
                     ("gpuwm_sha256", [p, u64, u64, p, p], i32),
                     ("gpuwm_file_sha256", [text, size, p], i32),
+                    ("gpuwm_sha256_begin", [], p),
+                    ("gpuwm_sha256_more", [p, p, size], i32),
+                    ("gpuwm_sha256_rows", [p, p, u64, u64, u64], i32),
+                    ("gpuwm_sha256_so_far", [p, p], i32),
+                    ("gpuwm_sha256_file", [p, i64, u64, u64, p], i32),
+                    ("gpuwm_sha256_end", [p, p], i32),
             ):
                 function = getattr(library, name)
                 function.argtypes = args
@@ -133,6 +142,9 @@ def write_archive(file, arrays, *, packed: bool = False, workers: int | None = N
 
     Plain, the archive is byte for byte ``np.savez``'s; ``packed`` deflates each member where that halves it.
     """
+    turns = [] if hasattr(file, "write") else _turns(arrays)
+    if len(turns) > 1:
+        return _write_in_turns(file, arrays, turns, packed=packed, workers=workers)
     library = _library()
     kept = []                                                # what the pointers point at
     members = (_Member * len(arrays))()
@@ -159,6 +171,53 @@ def write_archive(file, arrays, *, packed: bool = False, workers: int | None = N
     if kind:
         file.seek(0, os.SEEK_END)
     return int(size.value)
+
+
+def _turns(arrays) -> list:
+    """The names of ``arrays`` in the turns their archive is written in; one turn where memory holds every copy.
+
+    The library takes contiguous fields.  A run in tiles keeps its fields with the rows apart, so each is copied first,
+    and the copies of one call are held until its file is written.  THE BREAKAGE: the checkpoint of a run in tiles took
+    the memory of its store a second time, and a 450 x 369 x 122 domain ended there on a computer with 16 GB.
+    """
+    turns, held, copies = [[]], 0, 0
+    for key, value in arrays.items():
+        flags = getattr(value, "flags", None)
+        size = 0 if flags is None or flags.c_contiguous or flags.f_contiguous else value.nbytes
+        if size and held and held + size > _TURN:
+            turns.append([])
+            held = 0
+        turns[-1].append(key)
+        held, copies = held + size, copies + size
+    if len(turns) > 1:
+        from gpuwm.core.optional_pinned import room
+
+        if copies <= room():
+            return [list(arrays)]
+    return turns
+
+
+def _write_in_turns(path, arrays, turns, *, packed: bool, workers: int | None) -> int:
+    """:func:`write_archive` with the copies of one turn in memory at a time: the same bytes.
+
+    Every turn is an archive behind the members written so far, over the directory of the turn before; the directory of
+    the whole is written at the end.
+    """
+    import zipfile
+
+    members, at = [], 0
+    with open(path, "w+b") as file:
+        for names in turns:
+            file.seek(at)
+            file.truncate()
+            write_archive(file, {name: arrays[name] for name in names}, packed=packed, workers=workers)
+            with zipfile.ZipFile(file) as written:
+                members += written.infolist()
+                at = written.start_dir
+        with zipfile.ZipFile(file, "a") as whole:
+            whole.filelist[:] = members
+            whole.comment = b""                              # its close writes the directory anew
+        return file.seek(0, os.SEEK_END)
 
 
 def _named(args, kwds) -> dict:
@@ -231,6 +290,19 @@ def _header(head: bytes, where: str):
     if dtype.hasobject:
         raise ValueError("Object arrays cannot be loaded when allow_pickle=False")
     return dtype, shape, fortran, length
+
+
+def array_header(stream):
+    """:func:`_header` of the array file open at ``stream``, which stands at its start; None for any other file."""
+    head = stream.read(_HEAD_BYTES)
+    if head[:6] != b"\x93NUMPY":
+        return None
+    found = _header(head, stream.name)
+    if found[0] is None:
+        found = _header(head + stream.read(found[3] - len(head)), stream.name)
+        if found[0] is None:
+            raise ncdata.NcFileError(f"{stream.name}: its header is cut off")
+    return found
 
 
 def _empty(dtype, shape, fortran: bool) -> np.ndarray:
@@ -438,6 +510,125 @@ def sha256_file(path) -> str:
     raw = os.fsencode(os.fspath(path)) if os.name != "nt" else os.fspath(path).encode("utf-8")
     ncdata._check(library, library.gpuwm_file_sha256(raw, len(raw), digest), path)
     return bytes(digest).hex()
+
+
+def sha256_stream(stream, between=lambda: None):
+    """(size, SHA-256) of an open file from where it stands to its end, which is where it stands afterwards.
+
+    ``between`` runs before and after and after each 128 MiB: what it raises ends the reading."""
+    library, handle, at = _library(), stream.fileno(), stream.tell()
+    if os.name == "nt":
+        import msvcrt
+
+        handle = msvcrt.get_osfhandle(handle)
+    own, begun, got = library.gpuwm_sha256_begin(), at, ctypes.c_uint64()
+    try:
+        while True:
+            between()
+            ncdata._check(library, library.gpuwm_sha256_file(own, handle, at, _STRETCH, ctypes.byref(got)))
+            at += got.value
+            if got.value < _STRETCH:
+                break
+        between()
+        digest, (own, over) = (ctypes.c_ubyte * 32)(), (None, own)
+        ncdata._check(library, library.gpuwm_sha256_end(over, digest))
+    finally:
+        if own is not None:
+            library.gpuwm_sha256_end(own, None)
+    stream.seek(at)
+    return at - begun, bytes(digest).hex()
+
+
+class Sha256:
+    """``hashlib.sha256`` for many arrays: ``update`` keeps a large piece where it lies, and the library counts what has
+    gathered in one call, with the interpreter free for the thread that steps.  A piece must stay as it is until then."""
+
+    #: Bytes gathered before the library counts them: a series that is loaded piece by piece is not held whole.
+    GATHER = 64 << 20
+
+    def __init__(self) -> None:
+        self._library = _library()
+        self._hash, self._held, self._size, self._small = self._library.gpuwm_sha256_begin(), [], 0, bytearray()
+
+    def update(self, data) -> None:
+        if isinstance(data, np.ndarray):            # any type of number, in C order
+            if data.size and self._rows(data):
+                return
+            data = np.ascontiguousarray(data).reshape(-1).view(np.uint8) if data.size else b""
+        view = memoryview(data)
+        if view.nbytes < 65536:
+            self._small += view if view.contiguous and view.format == "B" else view.tobytes()
+            return
+        self._flush()
+        self._hold(np.frombuffer(view.cast("B"), dtype=np.uint8))
+        if self._size >= self.GATHER:
+            self._count()
+
+    def update_file(self, stream, nbytes: int) -> int:
+        """Count ``nbytes`` of an open file from where it stands, none of them held; how many there were."""
+        self._count()
+        handle, at, got = stream.fileno(), stream.tell(), ctypes.c_uint64()
+        if os.name == "nt":
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(handle)
+        done = 0
+        while done < nbytes:
+            take = min(_STRETCH, nbytes - done)
+            ncdata._check(self._library, self._library.gpuwm_sha256_file(self._hash, handle, at + done, take,
+                                                                         ctypes.byref(got)))
+            done += got.value
+            if got.value < take:
+                break
+        stream.seek(at + done)
+        return done
+
+    def _rows(self, data) -> bool:
+        """Count an array whose rows alone lie apart, as a run in tiles keeps its fields, without a copy."""
+        if data.flags.c_contiguous or data.ndim < 2 or (
+                data.strides[-1] != data.itemsize or data.strides[-2] < data.shape[-1] * data.itemsize
+                or any(data.shape[at] > 1 and data.strides[at] != data.strides[at + 1] * data.shape[at + 1]
+                       for at in range(data.ndim - 2))):
+            return False
+        self._count()
+        row = data.shape[-1] * data.itemsize
+        ncdata._check(self._library, self._library.gpuwm_sha256_rows(self._hash, data.ctypes.data, data.nbytes // row, row,
+                                                                     data.strides[-2]))
+        return True
+
+    def _hold(self, piece) -> None:
+        self._held.append(piece)
+        self._size += piece.nbytes
+
+    def _flush(self) -> None:
+        if self._small:
+            self._hold(np.frombuffer(bytes(self._small), dtype=np.uint8))
+            self._small = bytearray()
+
+    def _count(self) -> None:
+        self._flush()
+        rows = (_Piece * max(1, len(self._held)))(*((a.ctypes.data, a.nbytes) for a in self._held))
+        ncdata._check(self._library, self._library.gpuwm_sha256_more(self._hash, rows, len(self._held)))
+        self._held, self._size = [], 0
+
+    def digest(self) -> bytes:
+        """The SHA-256 of everything given so far; more can be added after."""
+        self._count()
+        digest = (ctypes.c_ubyte * 32)()
+        ncdata._check(self._library, self._library.gpuwm_sha256_so_far(self._hash, digest))
+        return bytes(digest)
+
+    def hexdigest(self) -> str:
+        """The SHA-256 of everything given; nothing can be added after."""
+        self._count()
+        digest, (own, self._hash) = (ctypes.c_ubyte * 32)(), (self._hash, None)
+        ncdata._check(self._library, self._library.gpuwm_sha256_end(own, digest))
+        return bytes(digest).hex()
+
+    def __del__(self) -> None:
+        if getattr(self, "_hash", None):
+            self._library.gpuwm_sha256_end(self._hash, None)
+            self._hash = None
 
 
 def sha256_blocks(array: np.ndarray, block_bytes: int) -> list:

@@ -15,10 +15,6 @@ the drift guard is mode-blind    the three guard quantities, priced both
                                  ways, must be equal -- the guard cannot
                                  fire *because of* streaming, and equally
                                  cannot protect a streamed run
-the refusal is at admission      ``refuse_unrouted_streaming`` on a route
-                                 with NO builder must raise for ``'on'``;
-                                 ``'off'`` and ``'auto'`` must not, or the
-                                 refusal is a blanket one and proves nothing
 the routes wire the builders     ``gpuwm run`` and the prepared tree route
                                  both stream instead of refusing (read out
                                  of their source, both ends of the seam),
@@ -126,30 +122,8 @@ def test_the_drift_guard_quantities_are_identical_with_streaming_on():
 
 
 # --------------------------------------------------------------------------
-# the admission refusal, and its controls
+# the routes stream
 # --------------------------------------------------------------------------
-
-def test_mode_on_is_refused_at_admission():
-    try:
-        streaming.refuse_unrouted_streaming(_exp(448, "on"), "test route")
-    except streaming.StreamingRefused as error:
-        assert "wires no streamed-domain builder" in str(error), str(error)
-        return "mode='on' refused at admission, and the message names why"
-    raise AssertionError("mode='on' was admitted by a route with no builder")
-
-
-def test_mode_off_and_auto_are_not_refused():
-    """THE CONTROL.  A refusal that fires on everything proves nothing.
-
-    ``off`` is the default every experiment carries, and ``auto`` on a
-    route that CONSULTS the seam is a legitimate resident run wherever the
-    domain fits; refusing either would make the check above vacuous.
-    """
-    streaming.refuse_unrouted_streaming(_exp(448, "off"), "test route")
-    streaming.refuse_unrouted_streaming(_exp(448, "auto"), "test route")
-    streaming.refuse_unrouted_streaming(object(), "test route")
-    return "off, auto and a streaming-less object are all admitted"
-
 
 def test_the_run_route_streams_instead_of_refusing():
     """``gpuwm run`` reads ``[tiles]`` now, so the relay must not refuse it.
@@ -168,18 +142,12 @@ def test_the_run_route_streams_instead_of_refusing():
     which relays the core's sentence at resolve time and would otherwise
     go on refusing -- before the run directory -- a config the route runs.
 
-    ``refuse_unrouted_streaming`` is NOT deleted and is still exercised:
-    it is the right answer for any route that genuinely reads nothing,
-    and ``test_mode_on_is_refused_at_admission`` above holds its words.
     """
     import inspect
 
     from gpuwm import runplan, runtime
 
     src = inspect.getsource(runtime._run_experiment)
-    assert 'refuse_unrouted_streaming(exp, "gpuwm run"' not in src, (
-        "gpuwm run still refuses [tiles] at its front door while wiring "
-        "the builders behind it")
     # The tree arm now delegates after retaining its cold Machine. Check
     # both ends of that call, rather than requiring allocation wiring to
     # remain textually inside the public runner.
@@ -202,7 +170,7 @@ def test_the_run_route_streams_instead_of_refusing():
     # The fixed single-domain arm still binds its standalone builder.
     assert "standalone_domain_builder(" in src
     assert "stepper=single_stepper" in src
-    # And the relay agrees.  "unrouted" here would refuse at resolve time.
+    # And the relay agrees.
     assert runplan._STREAMING_DELIVERY["experiment"] == "tree", (
         runplan._STREAMING_DELIVERY)
     decision = runplan.streaming_decision(_exp(448, "auto"),
@@ -217,34 +185,17 @@ def test_the_run_route_streams_instead_of_refusing():
 def test_the_tree_route_streams_instead_of_refusing():
     """The tree route's half of the wiring, beside the run route's above.
 
-    THE TEST THIS REPLACES ASSERTED A REFUSAL THAT NO LONGER EXISTS.  It
-    read ``refuse_unrouted_streaming(exp`` out of
-    ``prepared_domain_tree_forecast.py`` and pinned its source position
-    ahead of the allocations -- true on the lane's own base, where the tree
-    route had no streamed-domain builder and the accurate thing was to refuse
-    before spending VRAM.  On the release line the route WIRES the builders
-    (``steppers_for_tree`` with ``builders_for_tree``), the file carries a
-    deliberate no-refusal comment at the old call site, and its sibling test
-    above already pins the same fact for ``gpuwm run`` -- so a surviving
-    refusal-order assertion here would be asking the route to refuse the one
-    mode it now serves.  What is pinned instead: the refusal really is GONE
-    from the route (not merely moved after the allocations, which was the
-    original defect), and the wiring that replaced it is present, on both
-    ends of the seam.
+    The route had refused ``[tiles]`` while it had no streamed-domain builder.  It wires ``steppers_for_tree`` with
+    ``builders_for_tree`` now, and a comment at the old call site says so.
     """
     text = (ROOT / "gpuwm" / "prepared_domain_tree_forecast.py").read_text(
         encoding="utf-8")
-    assert "refuse_unrouted_streaming(exp" not in text, (
-        "prepared_domain_tree_forecast.py refuses [tiles] again while also "
-        "wiring builders; one of the two is lying to the user")
     assert "NO streaming refusal for [tiles]" in text, (
         "the deliberate no-refusal comment left the tree route; if the "
         "admission design changed, update this gate with it")
-    assert "steppers = streaming.steppers_for_tree(" in text
+    assert "streaming.steppers_for_tree(" in text
     assert "builders=streaming.builders_for_tree(model, exp.tiles)" in text
-    return ("the tree route wires steppers_for_tree/builders_for_tree and "
-            "carries the deliberate no-refusal comment; "
-            "refuse_unrouted_streaming is absent from the file")
+    return "the tree route wires steppers_for_tree/builders_for_tree and carries the deliberate no-refusal comment"
 
 
 # --------------------------------------------------------------------------
@@ -440,8 +391,6 @@ def test_gpuwm_go_admits_tiles_and_gates_them_before_the_download():
 TESTS = [
     test_the_preflight_estimate_is_identical_with_streaming_on,
     test_the_drift_guard_quantities_are_identical_with_streaming_on,
-    test_mode_on_is_refused_at_admission,
-    test_mode_off_and_auto_are_not_refused,
     test_the_run_route_streams_instead_of_refusing,
     test_gpuwm_go_admits_tiles_and_gates_them_before_the_download,
     test_the_tree_route_streams_instead_of_refusing,

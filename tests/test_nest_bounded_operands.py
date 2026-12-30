@@ -102,6 +102,7 @@ def test_rank_read_store_keeps_prior_writes_and_avoids_read_only_gather(monkeypa
     monkeypatch.setitem(sys.modules, 'tilestream.sfire', SimpleNamespace(
         configure_tile=lambda *args: None))
     run = RankedRun.__new__(RankedRun)
+    run._domain_words = None
     run._closed, run._ahead, run._exposed = False, True, False
     run._health = {}          # no rank health ledgers attached (RankedRun.__init__ sets the same)
     run.hosts = None          # one machine ([devices] hosts, 3.0.15; RankedRun.__init__ sets the same)
@@ -192,6 +193,10 @@ def test_force_dispatch_and_transfer_counts_include_parent_only_owner(monkeypatc
                                                updates.append(('ranked', has_msf)))
             self.host_to_device_bytes = (11 if read_only else 7) if self.owner else 0
             self.device_to_host_bytes = 0
+            self.store = None
+
+        def at_rest(self):
+            pass
 
         def array(self, name):
             assert name == 'has_msf'
@@ -252,7 +257,8 @@ def test_force_window_uses_exact_donor_chunks_for_parent_only_owner(monkeypatch,
     output = coupler._rolling_out('t')
     coupler._force_windowed('t', output, Source(), Source())
     expected = []
-    for _, window, _ in boundary_windows(coupler.registrations['m'], 5, (7, 8)):
+    # A strip holds no more cells than a tile of 7 x 8, its one-cell halo counted.
+    for _, window, _ in boundary_windows(coupler.registrations['m'], 5, (8, 8)):
         _, donor = window_registration(coupler.registrations['m'], window)
         expected.extend([('mapped' if transition else 'coupled', donor), ('coupled', window)])
     assert calls == expected
@@ -283,6 +289,11 @@ def test_transitioned_source_copies_only_canonical_donor_windows(monkeypatch):
     monkeypatch.setattr(edge, 'launch_microphysics_edge_field', launch)
     result = source.transitioned(object(), 'qi', window)
     assert len(seen) == 1 and result.shape == (2, 3, 4) and np.all(result == 17.)
+    # Staged operands (several cards, and every FORCE) say the same of the parent's theta.
+    staged = NestWindowSource(_host_facade(parent.state))
+    staged.state.use_theta_m = staged.template.use_theta_m = 1
+    staged._batch[staged.request_key('c1h', None)] = staged.array('c1h')
+    assert staged.transition_operands(window).use_theta_m == 1
     expected_bytes = 0
     for name in edge.edge_parent_planes() + ('thb', 'c1h', 'c2h'):
         value = source.array(name)

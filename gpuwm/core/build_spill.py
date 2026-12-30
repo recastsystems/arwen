@@ -90,19 +90,26 @@ class BuildSpill:
 
     # -- the allocator -----------------------------------------------------
 
-    def open(self) -> "BuildSpill":
+    def open(self, planned: int | None = None) -> "BuildSpill":
         """Serve every thread's allocations.  ``using_allocator`` would cover
-        this thread only, and the parent-strip prefetch allocates on its own."""
+        this thread only, and the parent-strip prefetch allocates on its own.
+
+        ``planned`` is the card memory the plan gave the run, context included:
+        the build keeps to it too, so what the plan leaves free for the screen
+        or another program stays free from the first minute."""
         global _open
         cuda = self.cp.cuda
         # The last segment of a moving child left its store's blocks here.
-        self.cp.get_default_pinned_memory_pool().free_all_blocks()
+        from gpuwm.core.optional_pinned import free_idle
+        free_idle(self.cp)
         self._limit = int(self.card.get_limit())
         self._previous = cuda.get_allocator()
         cuda.set_allocator(self.malloc)
         self.active, _open = True, self
         free, _ = cuda.runtime.memGetInfo()
         room = max(int(self.card.total_bytes()) + int(free) - CARD_CONTEXT_BYTES, 1)
+        if planned:
+            room = max(min(room, int(planned) - CARD_CONTEXT_BYTES), 1)
         self.card.set_limit(size=min(self._limit or room, room))
         return self
 
@@ -161,7 +168,8 @@ class BuildSpill:
 
     def _pin(self, size):
         """One page-locked block, as the memory the private pool splits."""
-        from tilestream.hoststore import HostMemoryExhausted, PinnedBlock
+        from tilestream.hoststore import (HostMemoryExhausted, PinnedBlock,
+                                          transfer_lock, transfer_pin_room)
 
         runtime, memory = self.cp.cuda.runtime, self.cp.cuda.memory
 
@@ -173,11 +181,14 @@ class BuildSpill:
                     runtime.deviceSynchronize()
                 super().free()
 
-        room = available_host_bytes()
-        if size > room:
-            raise HostMemoryExhausted(
-                f"{size / GIB:.2f} GiB asked, {room / GIB:.2f} GiB may be taken now")
-        block = Block(size)
+        # The device dereferences these blocks, unlike a transfer store.
+        # A pageable substitute would give a kernel an invalid pointer.
+        with transfer_lock:
+            room = transfer_pin_room(size)
+            if size > room:
+                raise HostMemoryExhausted(
+                    f"{size / GIB:.2f} GiB asked, {room / GIB:.2f} GiB may be pinned now")
+            block = Block(size)
         self.blocks.add(block)
         return memory.MemoryPointer(memory.UnownedMemory(
             block.ptr, size, block, self.cp.cuda.device.get_device_id()), 0)

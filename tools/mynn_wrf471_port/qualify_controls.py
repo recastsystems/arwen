@@ -10,6 +10,7 @@ p=argparse.ArgumentParser()
 p.add_argument('work',type=Path);p.add_argument('captures',type=Path)
 p.add_argument('--out',type=Path,required=True)
 p.add_argument('--start',type=int,default=0)
+p.add_argument('--shipped',action='store_true',help="Grade the tree's own strict text and image (replay.py --shipped)")
 a=p.parse_args();a.out.mkdir(parents=True,exist_ok=True)
 rows=[('bl_mynn_edmf','0'),('icloud_bl','0'),('tke_budget','1'),
       ('bl_mynn_cloudpdf','0'),('bl_mynn_cloudpdf','1'),
@@ -22,7 +23,7 @@ for name,value in rows[a.start:]:
     out=a.out/row
     command=[sys.executable,str(Path(__file__).with_name('replay.py')),
              str(a.work),str(a.captures),'--out',str(out),
-             '--image',str(a.work/'mynn471-strict.cubin')]
+             *(['--shipped'] if a.shipped else ['--image',str(a.work/'mynn471-strict.cubin')])]
     defaults={'tke_budget':'0','bl_mynn_output':'0'}
     defaults['closure' if name=='bl_mynn_closure' else name]=value
     for key,val in defaults.items():command+=['--set',key+'='+val]

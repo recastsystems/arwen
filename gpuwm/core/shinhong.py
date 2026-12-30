@@ -24,11 +24,13 @@ launches with its own spacing.
 
 from __future__ import annotations
 
+import weakref
 from typing import Mapping
 
 import numpy as np
 
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core.device_cache import cuda_cache
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
 # touches no card, so CuPy is needed only where the card is used.
 from gpuwm.core.state import DTYPE, cp
@@ -43,12 +45,21 @@ from gpuwm.core.physics_inventory import (
 
 _TPB = SHINHONG_BLOCK
 _VALIDATE_TPB = 256
+#: Levels the shipped kernels admit (``SHINHONG_KMAX``).  It sizes no array: the
+#: column lives in a workspace of the run's own level count.
 _KMAX = 128
 
 #: The launcher's first-call vertical bound, restated for front doors by
 #: ``gpuwm.physics_vertical_contract.SHINHONG_VERTICAL_LEVEL_BOUNDS`` and
 #: bound to it by ``tests/test_pbl_vertical_bounds.py``.
-VERTICAL_LEVEL_BOUNDS = (4, _KMAX)
+#: No ceiling: a deeper column compiles its own ``SHINHONG_KMAX``.
+VERTICAL_LEVEL_BOUNDS = (4, None)
+
+
+def shinhong_level_defines(nz: int) -> tuple:
+    """The integer define a column deeper than the shipped ``SHINHONG_KMAX`` needs."""
+    return (("SHINHONG_KMAX", int(nz)),) if int(nz) > _KMAX else ()
+
 
 _SHINHONG_3D_FLOAT_OUTPUTS = (
     "du", "dv", "dtheta", "dqv", "dqc", "dqi", "exch_h", "tke", "el",
@@ -132,11 +143,8 @@ def launch_shinhong(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
         raise refuse_vertical_levels(
             "Shin-Hong PBL", VERTICAL_LEVEL_BOUNDS, nz,
             breakage=(
-                "one CUDA thread owns a whole column and holds it in "
-                f"a global column workspace bounded by SHINHONG_KMAX={_KMAX} "
-                "(kernels/shinhong.cu), and the scheme's YSU-inherited "
-                "counter-gradient and entrainment indexing needs four levels "
-                "to exist."))
+                "the scheme's YSU-inherited counter-gradient and "
+                "entrainment indexing needs four levels to exist."))
     for name, arr in columns.items():
         if not isinstance(arr, cp.ndarray) or arr.shape != shape:
             raise ValueError(f"{name} must be a CuPy array with shape {shape}")
@@ -184,8 +192,10 @@ def launch_shinhong(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                wstar=cp.empty((ny, nx), dtype=DTYPE),
                delta=cp.empty((ny, nx), dtype=DTYPE))
     ncol = ny * nx
-    kernel = get_kernel("shinhong", "shinhong_column_topo" if topo_args
-                        else "shinhong_column")
+    entry = "shinhong_column_topo" if topo_args else "shinhong_column"
+    defines = shinhong_level_defines(nz)
+    kernel = (get_kernel_int_defines("shinhong", entry, defines) if defines
+              else get_kernel("shinhong", entry))
     tile = shinhong_tile_columns(kernel, ncol)
     ws = cp.empty(shinhong_workspace_floats(nz, tile), dtype=DTYPE)
     for lo in range(0, ncol, tile):
@@ -229,14 +239,87 @@ def invalid_shinhong_outputs(
     inputs, and the kernel reproduces it; this validator exists so the
     driver can say so instead of silently advancing corrupted state.
     """
+    _flag_shinhong(out, status)
+    invalid = int(status[0].item())
+    return tuple(name for bit, name in enumerate(_SHINHONG_OUTPUTS)
+                 if invalid & (1 << bit))
+
+
+def _flag_shinhong(out, status):
     _launch_output_validation(
         out, status, scheme="Shin-Hong", names=_SHINHONG_OUTPUTS,
         level_names=_SHINHONG_3D_FLOAT_OUTPUTS,
         surface_names=_SHINHONG_2D_FLOAT_OUTPUTS,
         tpb=_VALIDATE_TPB, load_kernel=get_kernel)
-    invalid = int(status[0].item())
-    return tuple(name for bit, name in enumerate(_SHINHONG_OUTPUTS)
-                 if invalid & (1 << bit))
+
+
+def defer_shinhong_checks(ledger, out, status, *, generation="wrf_461") -> list:
+    """The checks of the outputs without a word read by the host.
+
+    A bad value in anything a tendency reads goes to ``ledger``.  The passenger
+    pair is repaired in place of the same words that
+    :func:`repair_shinhong_passenger_outputs` would replace; a finite value
+    passes through.  Returns the repaired counts, still on the card.
+    """
+    names, launch = ((_SH480_VALIDATED, _flag_shinhong480) if generation != "wrf_461"
+                     else (_SHINHONG_OUTPUTS, _flag_shinhong))
+    launch(out, status)
+    fatal = {1 << bit: name for bit, name in enumerate(names)
+             if name not in SHINHONG_PASSENGER_OUTPUTS}
+
+    def describe(flags):
+        first = next(name for bit, name in fatal.items() if flags & bit)
+        raise FloatingPointError(f"Shin-Hong returned non-finite {first} tendency")
+
+    ledger.record("shin-hong outputs", status[:1] & cp.uint32(sum(fatal)), describe)
+    counts = []
+    for name, floor in (("tke", SHINHONG_TKE_FLOOR), ("el", 0.0)):
+        value = out[name]
+        bad = ~cp.isfinite(value)
+        out[name] = cp.where(bad, value.dtype.type(floor), value)
+        counts.append(bad.sum())
+    return counts
+
+
+class LateNote:
+    """Say something once when counts made on the card turn out not to be zero.
+
+    The counts travel to the host behind the work and are looked at in a later
+    call, so nobody waits.  One copy is in flight at a time.
+    """
+
+    def __init__(self):
+        self.flying = None
+
+    def look(self, counts, say) -> bool:
+        """Queue ``counts``; ``say(numbers)`` and True once an earlier copy held any."""
+        import cupyx
+
+        if self.flying is not None:
+            done, host = self.flying
+            if not done.done:
+                return False
+            self.flying = None
+            if host.any():
+                say([int(n) for n in host])
+                return True
+        stream = cp.cuda.get_current_stream()
+        row = cp.stack(counts).astype(cp.int64)
+        host = cupyx.empty_pinned(row.shape, row.dtype)
+        cp.cuda.runtime.memcpyAsync(host.ctypes.data, row.data.ptr, row.nbytes,
+                                    cp.cuda.runtime.memcpyDeviceToHost, stream.ptr)
+        done = cp.cuda.Event(disable_timing=True)
+        done.record(stream)
+        self.flying = (done, host)
+        return False
+
+
+_LATE_NOTES = weakref.WeakKeyDictionary()
+
+
+def late_note(owner, what) -> LateNote:
+    """The note ``what`` of one physics driver; it goes with its driver."""
+    return _LATE_NOTES.setdefault(owner, {}).setdefault(what, LateNote())
 
 
 def repair_shinhong_passenger_outputs(
@@ -276,7 +359,8 @@ def repair_shinhong_passenger_outputs(
 #: Generation keys, ``RunConfig.shinhong_version``.  ``wrf_461`` is the
 #: 4.6.1/4.7.1 scheme (module_bl_shinhong.F sha256 99f44dbe, the same file in
 #: both releases) on the unchanged ``shinhong`` unit; ``wrf_480`` is WRF
-#: 4.8.0's rewrite on ``shinhong_480``.
+#: 4.8.0's rewrite on ``shinhong_480``, ``wrf_481`` the same unit with
+#: WRF 4.8.1's statements (shinhong_generations.shinhong481_source).
 from gpuwm.core.shinhong_generations import (  # noqa: E402
     SHINHONG_DEFAULT_GENERATION, SHINHONG_GENERATIONS)
 
@@ -326,6 +410,39 @@ def _column_workspace(slab, words):
     return cp.empty(words, dtype=DTYPE)
 
 
+def shinhong481_module_source() -> str:
+    """The exact source of the WRF 4.8.1 unit."""
+    from gpuwm.core.kernels import module_source
+    from gpuwm.core.shinhong_generations import shinhong481_source
+    return shinhong481_source(module_source("shinhong_480"))
+
+
+@cuda_cache(maxsize=None)
+def _shinhong481():
+    from gpuwm.core.kernels import compile_noftz_module
+    return compile_noftz_module("shinhong_480", shinhong481_module_source(),
+                                "gpuwm.core.kernels:shinhong_480[SHINHONG_WRF=481]")
+
+
+def deep_shinhong480_source(nz: int, generation: str) -> str:
+    """The WRF 4.8 unit of ``generation`` for a column of ``nz`` levels, more than the shipped ``SHINHONG_KMAX``."""
+    from gpuwm.core.kernels import module_source
+    from gpuwm.mp_generations import _once
+    source = (shinhong481_module_source() if generation == "wrf_481"
+              else module_source("shinhong_480"))
+    return _once(source, "#define SHINHONG_KMAX 128\n",
+                 f"#define SHINHONG_KMAX {int(nz)}\n", "Shin-Hong column depth")
+
+
+@cuda_cache(maxsize=None)
+def _deep_shinhong480(nz: int, generation: str):
+    # The limit stands in the 4.6.1 text this unit carries in front, which no define of the unit's own reaches.
+    from gpuwm.core.kernels import compile_noftz_module
+    wrf = ",SHINHONG_WRF=481" if generation == "wrf_481" else ""
+    return compile_noftz_module("shinhong_480", deep_shinhong480_source(nz, generation),
+                                f"gpuwm.core.kernels:shinhong_480[SHINHONG_KMAX={int(nz)}{wrf}]")
+
+
 def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                         tke, *, rthraten: cp.ndarray | None = None,
                         psfc, znt, ust, hfx, qfx, wspd, br, psim, psih, xland,
@@ -335,8 +452,10 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                         uoce: cp.ndarray | None = None,
                         voce: cp.ndarray | None = None,
                         topo: tuple[cp.ndarray, cp.ndarray] | None = None,
-                        _resident_slab=None):
+                        _resident_slab=None, generation: str = "wrf_480"):
     """Launch WRF 4.8.0 Shin-Hong on device columns; return device outputs.
+
+    ``generation = "wrf_481"`` runs WRF 4.8.1's statements in the same unit.
 
     The inputs are :func:`launch_shinhong`'s, plus ``rthraten`` (the
     radiation theta tendency, read only by the stratocumulus option) and the
@@ -363,11 +482,8 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
         raise refuse_vertical_levels(
             "Shin-Hong PBL", VERTICAL_LEVEL_BOUNDS, nz,
             breakage=(
-                "one CUDA thread owns a whole column and holds it in "
-                f"a global column workspace bounded by SHINHONG_KMAX={_KMAX} "
-                "(kernels/shinhong.cu), and the scheme's YSU-inherited "
-                "counter-gradient and entrainment indexing needs four levels "
-                "to exist."))
+                "the scheme's YSU-inherited counter-gradient and "
+                "entrainment indexing needs four levels to exist."))
     for name, arr in columns.items():
         if not isinstance(arr, cp.ndarray) or arr.shape != shape:
             raise ValueError(f"{name} must be a CuPy array with shape {shape}")
@@ -413,8 +529,16 @@ def launch_shinhong_480(u, v, theta, qv, qc, qi, p, p_interface, exner, dz,
                               scu_mixing=scu_mixing,
                               ke_dissipation=ke_dissipation)
     ncol = ny * nx
-    kernel = get_kernel("shinhong_480", "shinhong480_column_topo" if topo
-                        is not None else "shinhong480_column")
+    from gpuwm.core import shinhong_storm
+    entry = "shinhong480_column_topo" if topo is not None else "shinhong480_column"
+    if nz > _KMAX:
+        kernel = _deep_shinhong480(nz, generation).get_function(entry)
+    elif shinhong_storm.eligible(nz, flags, topo, _resident_slab):
+        kernel = shinhong_storm.kernel(generation)
+    elif generation == "wrf_481":
+        kernel = _shinhong481().get_function(entry)
+    else:
+        kernel = get_kernel("shinhong_480", entry)
     tile = shinhong_tile_columns(kernel, ncol)
     ws = _column_workspace(_resident_slab, shinhong_workspace_floats(nz, tile))
     null = np.uintp(0)
@@ -447,6 +571,13 @@ def invalid_shinhong480_outputs(
     One device census over the bundle and one scalar readback, the same
     cost as the 4.6.1 unit's :func:`invalid_shinhong_outputs`.
     """
+    _flag_shinhong480(out, status)
+    invalid = int(status[0].item())
+    return tuple(name for bit, name in enumerate(_SH480_VALIDATED)
+                 if invalid & (1 << bit))
+
+
+def _flag_shinhong480(out, status):
     if (not isinstance(status, cp.ndarray) or status.shape != (1,)
             or status.dtype != cp.uint32 or not status.flags.c_contiguous):
         raise ValueError("Shin-Hong validation status must be a C-contiguous "
@@ -459,6 +590,3 @@ def invalid_shinhong480_outputs(
     kernel((blocks,), (_VALIDATE_TPB,),
            tuple(out[name] for name in _SH480_VALIDATED)
            + (status, np.int64(count_3d), np.int64(count_2d)))
-    invalid = int(status[0].item())
-    return tuple(name for bit, name in enumerate(_SH480_VALIDATED)
-                 if invalid & (1 << bit))

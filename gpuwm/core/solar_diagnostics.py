@@ -142,7 +142,7 @@ def update(state,cfg):
     for k in ('qv','qc','qi','qs'):
         value=getattr(state,k,None)
         if value is not None:profiles[k][:cfg.nz]=value
-    radii=legacy_scheme_has_req(cfg.mp_physics,cfg.use_mp_re)
+    radii=legacy_scheme_has_req(cfg.mp_physics,cfg.use_mp_re,nssl_2moment_on=cfg.nssl_2moment_on)
     for k,source,flag in zip(('re_cloud','re_ice','re_snow'),('effc','effi','effs'),radii):
         if flag==1:
             # The stock microphysics wrapper owns the canonical microns.
@@ -162,7 +162,7 @@ def _update_bound(state,cfg):
     def mass(k):
         value=getattr(state,k,None)
         return zero if value is None else value
-    radii=legacy_scheme_has_req(cfg.mp_physics,cfg.use_mp_re)
+    radii=legacy_scheme_has_req(cfg.mp_physics,cfg.use_mp_re,nssl_2moment_on=cfg.nssl_2moment_on)
     req=tuple(getattr(state,k) if flag==1 else zero
               for k,flag in zip(('effc','effi','effs'),radii))
     fqi,fqs=legacy_cloud_fraction_flags(cfg.mp_physics)

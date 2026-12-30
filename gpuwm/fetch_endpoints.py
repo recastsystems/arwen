@@ -70,6 +70,8 @@ from typing import Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 
+from gpuwm import offline
+
 #: The packaged acquisition authority.  One document: a source's cycle
 #: and lead grammar, its file keys, and -- here -- its endpoints.
 TABLE_NAME = "rw-wps-fetch-routes.v1.json"
@@ -257,9 +259,9 @@ class Endpoint:
                             lead <= seg["through"] and lead % seg["step"] == 0
                             and (i == 0 or lead > segments[i-1]["through"])
                             for i, seg in enumerate(segments)):
-                        raise ValueError(f"{self.name}: lead {lead} is outside the archive's declared forecast ladder")
+                        raise NotKept(f"{self.name}: lead {lead} is outside the archive's declared forecast ladder")
                     return row["base"] + "/" + row["path_template"].format(**tokens) + tokens.get("SUFFIX", "")
-            raise ValueError(f"{self.name}: no declared archive layout for {stamp}")
+            raise NotKept(f"{self.name}: no declared archive layout for {stamp}")
         return f"{self.base}/{key.lstrip('/')}"
 
     def supports_cycle(self, cycle: datetime) -> bool:
@@ -284,6 +286,10 @@ class Endpoint:
     @property
     def idx_available(self) -> bool:
         return not self.layouts or bool(self.layouts[0]["idx_available"])
+
+
+class NotKept(ValueError):
+    """An archive whose declared layout holds no such file: a reason to ask the next host, said in its own words."""
 
 
 def _endpoint(raw: Mapping[str, object], position: int) -> Endpoint:
@@ -577,6 +583,7 @@ def object_available(url: str, *, opener=None, timeout: float = 60.0) -> bool:
     asks again before giving up).
     """
 
+    from urllib.error import HTTPError
     from urllib.request import Request
     from gpuwm.nomads_governor import paced_urlopen
 
@@ -587,10 +594,17 @@ def object_available(url: str, *, opener=None, timeout: float = 60.0) -> bool:
                 request, timeout=timeout,
                 **({"opener": opener} if opener is not None else {})
         ) as response:
+            _note_answer(url, int(response.status))
             return 200 <= int(response.status) < 300
     except (KeyboardInterrupt, SystemExit, MemoryError):
         raise
-    except BaseException:                     # noqa: BLE001 - see docstring
+    except HTTPError as error:
+        _note_answer(url, int(error.code))
+        return False
+    except BaseException as error:            # noqa: BLE001 - see docstring
+        # Kept for the walk that asked (gpuwm.fetch.LatestWalk): a host
+        # nobody could reach is not a host without the object.
+        _note_answer(url, str(getattr(error, "reason", None) or error.__class__.__name__))
         return False
 
 
@@ -850,7 +864,7 @@ def settled_object_answer(url: str, *, timeout: float = 60.0,
     answer = object_answer(url, timeout=timeout, opener=opener,
                            missing_path=missing_path)
     for seconds in (SETTLE_BACKOFF_S if backoff_s is None else backoff_s):
-        if answer is not None:
+        if answer is not None or offline.forbids(url):   # nobody is asked: a pause changes nothing
             break
         pause(seconds)
         answer = object_answer(url, timeout=timeout, max_wait_s=SETTLE_PACE_BUDGET_S, opener=opener,
@@ -1137,6 +1151,8 @@ def fault_reason(error: BaseException) -> str | None:
         # The Rust backbone's transfer the network cut off after its own
         # retries: the next endpoint serves the same key.
         return f"the connection failed -- {getattr(error, 'reason', error)}"
+    if isinstance(error, NotKept):
+        return "this archive keeps no file for that cycle and forecast hour"
     if isinstance(error, ValueError):
         # A payload that does not verify: an error page served with 200,
         # a truncated object, a declared length the host did not
@@ -1180,6 +1196,8 @@ def retry_delay(error: BaseException, attempt: int, *,
     them waits out is never a refusal on another.
     """
 
+    if offline.on() or offline.refused(error):
+        return None
     if isinstance(error, HTTPError):
         if error.code not in {408, 429, 500, 502, 503, 504}:
             return None
@@ -1221,6 +1239,8 @@ def ladder_refusal(label: str, attempts: Sequence[tuple[Endpoint, str]],
     how many rounds it took and how long it waited between them.
     """
 
+    if offline.on():
+        return offline.words(label)
     order: list[Endpoint] = []
     reasons: dict[Endpoint, list[str]] = {}
     for endpoint, reason in attempts:
@@ -1423,7 +1443,7 @@ __all__ = [
     "FETCH_POLICY_ENV", "FETCH_POLICY_CONTRACT", "aws_fetch_policy", "aws_transport_for_source",
     "policy_transport", "policy_uses_aws", "policy_posting_delay_minutes",
     "ABSENT_OR_REFUSED", "missing_path_statuses",
-    "Endpoint", "FALLTHROUGH_STATUSES", "PROBE_USER_AGENT", "TABLE_NAME",
+    "Endpoint", "NotKept", "FALLTHROUGH_STATUSES", "PROBE_USER_AGENT", "TABLE_NAME",
     "cycle_age_hours", "document", "endpoint_named", "fault_reason",
     "has_ladder", "host_cap_why", "host_caps", "host_worker_cap", "ladder", "object_answer",
     "ladder_refusal", "object_available", "promote", "retry_delay",

@@ -19,7 +19,6 @@ gated by events, so no rank waits for the device.
 """
 from __future__ import annotations
 
-from dataclasses import fields as dataclass_fields
 import threading
 
 import numpy as np
@@ -70,31 +69,14 @@ def for_run(run):
 def result_arrays(result, shape):
     """Every array of a RadiationResult with the rank's horizontal shape, by
     name (dict members as ``field/key``), each storage once."""
-    import cupy as cp
+    from gpuwm.core.radiation_columns import result_arrays as arrays_of
 
-    arrays, seen = {}, set()
-
-    def take(name, value):
-        if (not isinstance(value, cp.ndarray) or value.ndim < 2
-                or tuple(value.shape[-2:]) != tuple(shape)):
-            return
+    arrays = arrays_of(result, shape)
+    for name, value in arrays.items():
         if not value.flags.c_contiguous:
             raise RadiationHaloError(
                 f"radiation result {name} is not C-contiguous; its halo "
                 "columns cannot be copied by the seam bands")
-        pointer = int(value.data.ptr)
-        if pointer in seen:
-            return
-        seen.add(pointer)
-        arrays[name] = value
-
-    for item in dataclass_fields(result):
-        value = getattr(result, item.name)
-        if isinstance(value, dict):
-            for key in sorted(value):
-                take(f"{item.name}/{key}", value[key])
-        else:
-            take(item.name, value)
     return arrays
 
 

@@ -346,3 +346,88 @@ def test_an_empty_pressure_stack_names_the_breakage_and_the_way_out(tmp_path):
     said = str(refused.value)
     assert "no finite positive pressure" in said
     assert "Re-run metgrid" in said and "point --met-em at" in said
+
+
+def test_the_statics_an_option_asks_for_reach_the_domain(tmp_path):
+    """gwd_opt = 3, gwd_opt = 1 (WRF 4.8) and sf_lake_physics = 1 stopped, naming
+    fields the met_em files held: the reader had left them out."""
+    from gpuwm.static.orographic import drag_static_fields
+    wanted = {*drag_static_fields(1, 3), *drag_static_fields(2, 1, "wrf_480"), "LAKE_DEPTH"}
+    def add(ds):
+        for number, name in enumerate(sorted(wanted)):
+            field = ds.createVariable(name, "f4", ("Time", "south_north", "west_east"))
+            field[0] = number + 1.
+    statics = read_met_em(case(tmp_path, mutate=add)).statics
+    for number, name in enumerate(sorted(wanted)):
+        np.testing.assert_array_equal(statics[name], np.full((5, 5), number + 1., np.float32), err_msg=name)
+
+
+def test_the_urban_fraction_of_a_met_em_file_is_read(tmp_path):
+    """FRC_URB2D was left out without a word, so sf_urban_physics = 1, 2 and 3
+    ran every city cell on URBPARM.TBL's one fraction for its class."""
+    def add(ds):
+        ds.createVariable("FRC_URB2D", "f4", ("Time", "south_north", "west_east"))[0] = .37
+    np.testing.assert_array_equal(read_met_em(case(tmp_path, mutate=add)).statics["FRC_URB2D"],
+                                  np.full((5, 5), .37, np.float32))
+
+
+def test_the_maps_a_land_option_reads_are_read_when_asked_for(tmp_path):
+    """sf_surf_irr_scheme, opt_soil, opt_crop and opt_run = 5 stopped for maps the
+    met_em files held: the reader had left them out."""
+    def add(ds):
+        ds.createDimension("soil", 8)
+        ds.createVariable("IRRIGATION", "f4", ("Time", "south_north", "west_east"))[0] = 40.
+        ds.createVariable("SOILCOMP", "f4", ("Time", "soil", "south_north", "west_east"))[0] = 30.
+    path = case(tmp_path, mutate=add)
+    assert not {"IRRIGATION", "SOILCOMP"} & set(read_met_em(path).statics)
+    statics = read_met_em(path, maps=("IRRIGATION", "SOILCOMP", "CROPTYPE")).statics
+    np.testing.assert_array_equal(statics["IRRIGATION"], np.full((5, 5), 40., np.float32))
+    np.testing.assert_array_equal(statics["SOILCOMP"], np.full((8, 5, 5), 30., np.float32))
+    assert "CROPTYPE" not in statics
+
+
+def test_the_words_of_a_met_em_file_are_those_the_decoder_hands_over(tmp_path, monkeypatch):
+    from gpuwm import netcdf_bridge
+
+    rng = np.random.default_rng(5)
+
+    def values(ds):
+        for name in ("TT", "RH", "UU", "VV"):
+            ds[name][:] = ds[name][:] * (1.0 + 1.0e-3 * rng.random(ds[name].shape))
+        for name in ("LANDUSEF", "SKINTEMP"):
+            dims = ("Time", "num_metgrid_levels", "south_north", "west_east") if name == "LANDUSEF" else (
+                "Time", "south_north", "west_east")
+            ds.createVariable(name, "f4", dims)[0] = -0.0
+        # Packed: the words are not the values, so the decoder reads this one.
+        packed = ds.createVariable("SNOW", "f4", ("Time", "south_north", "west_east"))
+        packed.scale_factor = 2.0
+        packed.set_auto_maskandscale(False)
+        packed[0] = 3.0
+
+    path = case(tmp_path, mutate=values)
+    asked = []
+    decode = netcdf_bridge.Dataset._decode
+    monkeypatch.setattr(netcdf_bridge.Dataset, "_decode",
+                        lambda self, name, **how: asked.append(name) or decode(self, name, **how))
+    here = read_met_em(path)
+    assert set(asked) == {"Times", "SNOW"}
+    monkeypatch.setattr(netcdf_bridge.Dataset, "_stored_words", lambda self, name: None)
+    decoded = read_met_em(path)
+    assert {"TT", "SNOW", "SKINTEMP"} <= set(asked)
+    for one, other in ((here.snapshot.fields, decoded.snapshot.fields), (here.statics, decoded.statics),
+                       ({"levels": here.snapshot.levels_hpa}, {"levels": decoded.snapshot.levels_hpa})):
+        assert set(one) == set(other)
+        for name in one:
+            assert one[name].dtype == other[name].dtype and one[name].shape == other[name].shape, name
+            assert one[name].tobytes() == other[name].tobytes(), name
+    assert (here.statics["SNOW"] == 6.0).all()
+
+
+@pytest.mark.parametrize("word", (np.nan, np.float32(9.969209968386869e36)))
+def test_a_hole_in_a_met_em_field_is_refused_as_before(tmp_path, word):
+    def hole(ds):
+        ds["TT"].set_auto_mask(False)
+        ds["TT"][0, 2, 1, 1] = word
+
+    with pytest.raises(MetgridRefusal, match="'TT' carries 1 non-finite"):
+        read_met_em(case(tmp_path, mutate=hole))

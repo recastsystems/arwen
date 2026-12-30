@@ -11,8 +11,8 @@ import math
 from pathlib import Path
 import re
 import sys
-import tomllib
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.cycle.ledger import write_receipt_atomically
 from .prepare import _sha256 as _file_hash
 
@@ -424,7 +424,7 @@ def derive_config(job, source, context):
     from .run import expand, utc
     from gpuwm.toml_document import emit_experiment_toml
     from gpuwm.experiment import load_experiment
-    raw = tomllib.loads(source.read_text())
+    raw = read_config_tables(source)
     for dotted, value in job["config_edits"].items():
         keys = dotted.split(".")
         cursor = raw

@@ -306,10 +306,12 @@ def _load_locked() -> ctypes.CDLL:
 #: classic tape and the wrfinput/wrfbdy export never need it, so a library
 #: predating it still writes those, and the history writer refuses by name.
 _NETCDF4_BOUND = False
+_STORED_BOUND = False
 
 
 def _bind_netcdf4(library: ctypes.CDLL) -> None:
-    global _NETCDF4_BOUND
+    global _NETCDF4_BOUND, _STORED_BOUND
+    _STORED_BOUND = False
     void = ctypes.c_void_p
     size = ctypes.c_size_t
     u64p = ctypes.POINTER(ctypes.c_uint64)
@@ -334,6 +336,23 @@ def _bind_netcdf4(library: ctypes.CDLL) -> None:
         _NETCDF4_BOUND = False
         return
     _NETCDF4_BOUND = True
+    try:
+        function = library.gpuwm_ncwrite_nc4_write_stored
+        function.argtypes = [void, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint32, void, size, u64p, u64p, size]
+        function.restype = ctypes.c_int32
+        function = library.gpuwm_ncwrite_nc4_stored_extents
+        function.argtypes = [void, ctypes.c_uint64, u64p, size]
+        function.restype = ctypes.c_int32
+    except AttributeError:
+        return
+    _STORED_BOUND = True
+
+
+def takes_stored_chunks() -> bool:
+    """Whether the loaded library appends chunks that are compressed already."""
+    if unavailable_reason() is not None or netcdf4_unavailable_reason() is not None:
+        return False
+    return _STORED_BOUND
 
 
 #: The entry point the DEFAULT history writer (compressed frames) needs and
@@ -674,6 +693,24 @@ class Netcdf4Writer:
             self._live(), recno, varid, nc_type, array.ctypes.data,
             array.nbytes))
 
+    def write_stored(self, recno: int, varid: int, field) -> bool:
+        """Append a ``stored_field.StoredField`` as it is. False, and nothing
+        is written, where this file keeps the variable in other chunks."""
+        nc_type = self._var_types[varid]
+        if not _STORED_BOUND or nc_type != nc_type_of(field.dtype):
+            return False
+        room = (ctypes.c_uint64 * 8)()
+        count = int(self._library.gpuwm_ncwrite_nc4_stored_extents(self._live(), varid, room, 8))
+        if count < 0:
+            raise NcWriteError(_last_error(self._library))
+        if tuple(room[:count]) != field.extents:
+            return False
+        u64p = ctypes.POINTER(ctypes.c_uint64)
+        self._check(self._library.gpuwm_ncwrite_nc4_write_stored(
+            self._live(), recno, varid, nc_type, field.data.ctypes.data, field.data.nbytes,
+            field.offsets.ctypes.data_as(u64p), field.sizes.ctypes.data_as(u64p), field.sizes.size))
+        return True
+
     def num_records(self) -> int:
         return int(self._library.gpuwm_ncwrite_nc4_num_records(self._live()))
 
@@ -706,6 +743,22 @@ class Netcdf4Writer:
             return False
         self.finish()
         return False
+
+
+class _BoxField(ctypes.Structure):
+    _fields_ = [("varid", ctypes.c_uint64), ("data", ctypes.c_void_p), ("nbytes", ctypes.c_uint64)]
+
+
+def frame_box_entry():
+    """The library's frame box call, bound, or ``None`` for a library built before it."""
+    try:
+        function = load().gpuwm_ncwrite_frame_box
+    except AttributeError:
+        return None
+    function.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(_BoxField),
+                         ctypes.c_size_t, ctypes.c_size_t]
+    function.restype = ctypes.c_int64
+    return function
 
 
 class ClassicSchema:
@@ -842,6 +895,32 @@ class ClassicSchema:
             raise NcWriteError(_last_error(self._library))
         return Netcdf4Writer(self._library, writer, dict(self._var_types),
                              Path(str(path)))
+
+    def write_frame_box(self, path, fields, *, threads: int = 1) -> int:
+        """Write one record at ``path`` in one call, for :mod:`gpuwm.io.frame_box`; returns the bytes of values.
+
+        ``fields`` maps a varid to its array, or to ``None`` for a variable that is declared and left out.
+        Consumes the schema.
+        """
+        function = frame_box_entry()
+        if function is None:
+            raise NcWriteError("this netcdf-writer library was built before frame boxes")
+        rows = (_BoxField * max(len(fields), 1))()
+        kept = []
+        for row, (varid, values) in zip(rows, fields.items()):
+            row.varid = int(varid)
+            if values is not None:
+                view = _native_view(values, self._var_types[varid], f"variable {varid}")
+                kept.append(view)
+                row.data, row.nbytes = view.ctypes.data, view.nbytes
+        raw = str(path).encode("utf-8")
+        handle = self._live()
+        self._handle = None
+        written = int(function(handle, raw, len(raw), rows, len(fields), int(threads)))
+        del kept
+        if written < 0:
+            raise NcWriteError(_last_error(self._library))
+        return written
 
     def __del__(self) -> None:  # pragma: no cover - interpreter teardown
         handle, self._handle = getattr(self, "_handle", None), None

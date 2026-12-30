@@ -49,6 +49,20 @@ def validate_route(values, *, chain, source_root=None):
             "Supply donors when preparing an HRRR or mapped source bundle.")
 
 
+def validate_initial_inputs(value, *, chain, source):
+    """Refuse a separate start analysis on a route that would not start from it.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm go CONFIG --initial-inputs JSON`` on an
+    HRRR configuration prepared and ran from HRRR's own analysis without a
+    word, and on a GFS one was refused only after the whole download.
+    """
+    if value is not None and chain != "prepared:staged":
+        raise ValueError(
+            f"--initial-inputs is read where a mapped source is prepared, and {source} is prepared by a route of its "
+            "own, which starts from its own analysis. Next: leave it out, or take the boundaries from a mapped "
+            "source (gfs-pressure for GFS, hrrr-native for HRRR; gpuwm sources lists them).")
+
+
 def hrrr_source_manifest(values, *, source_root, fetched_manifest, output):
     """Snapshot fetched checksums and donor bytes for this preparation."""
     from gpuwm.fetch import sha256_file

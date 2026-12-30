@@ -8,6 +8,7 @@ from types import MappingProxyType
 import numpy as np
 
 from gpuwm.core import streaming
+from gpuwm.core.card_plane import CardPlane, on_card
 
 
 ATTRIBUTE_UNITS = MappingProxyType({
@@ -116,12 +117,13 @@ def _float64_layer(array, xp):
     return array.astype(xp.float64, copy=True)
 
 
-def attribute_plane(state, config, *, window=None):
+def attribute_plane(state, config, *, window=None, card=False):
     """Reduce one live carrier, using O(horizontal cells) temporary storage.
 
     All arithmetic stays with the carrier's backend. Device-to-host transfer
     happens after vertical reduction, never on a full prognostic volume.
     A window retains full-domain indices, with NaN outside its exact extent.
+    ``card`` leaves a whole plane reduced on the card there (CardPlane).
     """
     name = "thp" if config.attribute == "theta" else config.attribute
     value = streaming.domain_field(state, name)
@@ -178,6 +180,8 @@ def attribute_plane(state, config, *, window=None):
         reduced /= nz
     # NaN/Inf in any sampled level leaves the column ineligible; never silently
     # replace a missing scientific value with zero or a partial-column mean.
+    if card and window is None and on_card(reduced):
+        return CardPlane(reduced)
     host = reduced.get() if hasattr(reduced, "get") else reduced
     if window is None:
         return np.asarray(host, dtype=np.float64)

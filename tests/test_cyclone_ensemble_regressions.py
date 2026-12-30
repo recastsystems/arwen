@@ -91,3 +91,18 @@ def test_moving_member_maps_use_the_current_frame_and_exact_rain_endpoints():
     # Once the window can close, a missing exact start is a real defect.
     with pytest.raises(RuntimeError, match='missing exact accumulation endpoint'):
         _member_map_plan(rows, ['qpf_1h'])
+
+
+@pytest.mark.parametrize('devices, flag', [
+    ('count = 2\nids = [0, 1]', None), ('count = 2', 1), ('count = 2\ndomains = [1]', None), ('count = 2\ndomains = [2]', None)])
+def test_cyclone_products_of_a_grid_split_over_cards_reach_the_run(tmp_path, devices, flag):
+    """The door refused such a grid: the products read it whole on one card. Each card sends its ground planes now."""
+    config = tmp_path / 'storm.toml'
+    config.write_text('[experiment]\nname = "storm"\nstart_time = 2022-09-26T00:00:00\n'
+                      f'[devices]\n{devices}\n[[domain]]\ngrid_id = 1\n[[domain]]\ngrid_id = 2\n')
+    request = tmp_path / 'cyclone.json'
+    request.write_text(json.dumps({'common_grid': dict(
+        south=10., north=30., west=-90., east=-70., nx=20, ny=20)}))
+    args = SimpleNamespace(command='go', config=config, cyclone_products=request, devices=flag,
+                           tiles=None, dry_run=True)
+    assert tc_accumulator.go_scope(lambda received: 0)(args) == 0

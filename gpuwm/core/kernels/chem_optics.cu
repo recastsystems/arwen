@@ -196,8 +196,10 @@ extern "C" __global__ void chem_optics_opt_out(const float *tau,const float *dz,
 }
 
 // module_ra_rrtmg_sw.F:11355-11430, includes threshold and column rescale.
+// With `over` the outputs come in holding another aerosol, which stays where the chemistry has none
+// (:11343-11364); the rescale then takes the column of both.
 __device__ void chem_rrtmg_sw_aer_bands(const float *tau,const float *ssa,const float *asmv,
- const float *bounds,float *bt,float *bs,float *ba,int *negative,int col,int nz,int ncol) {
+ const float *bounds,float *bt,float *bs,float *ba,int *negative,int col,int nz,int ncol,int over) {
  int cells=nz*ncol;
  negative[col]=0;
  for(int b=0;b<14;++b) {
@@ -205,6 +207,7 @@ __device__ void chem_rrtmg_sw_aer_bands(const float *tau,const float *ssa,const 
   for(int k=0;k<nz;++k) {
    int i=k*ncol+col,o=(k*14+b)*ncol+col;
    float t=0.f,s=1.f,a=0.f;
+   if(over){t=bt[o];s=bs[o];a=ba[o];}
    if(tau[i]>1.e-9f && tau[3*cells+i]>1.e-9f) {
     float ang=FDIV(gfk_log(FDIV(tau[i],tau[3*cells+i])),gfk_log(999.f/300.f));
     t=FMUL(tau[cells+i],gfk_pow(FDIV(0.4f,mid),ang));
@@ -223,6 +226,6 @@ __device__ void chem_rrtmg_sw_aer_bands(const float *tau,const float *ssa,const 
  }
 }
 extern "C" __global__ void chem_optics_rrtmg_sw(const float *tau,const float *ssa,const float *asmv,
- const float *bounds,float *bt,float *bs,float *ba,int *negative,int nz,int ncol) {
- int col=blockIdx.x*blockDim.x+threadIdx.x;if(col<ncol)chem_rrtmg_sw_aer_bands(tau,ssa,asmv,bounds,bt,bs,ba,negative,col,nz,ncol);
+ const float *bounds,float *bt,float *bs,float *ba,int *negative,int nz,int ncol,int over) {
+ int col=blockIdx.x*blockDim.x+threadIdx.x;if(col<ncol)chem_rrtmg_sw_aer_bands(tau,ssa,asmv,bounds,bt,bs,ba,negative,col,nz,ncol,over);
 }

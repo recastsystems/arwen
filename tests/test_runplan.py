@@ -2875,7 +2875,7 @@ def _stub_run_experiment(fail_at=None, frames=2):
 
     def run_experiment(exp, data, outdir, *, restart=None,
                        progress_callback=None, health_debug=False,
-                       source=None):
+                       source=None, named=None):
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
         paths = []
@@ -3395,9 +3395,9 @@ def test_probe_answers_without_a_plan_and_without_touching_the_card(
                         lambda: (GPUIdentity("GPU-fixture", "999.00",
                                              "Fixture Card", 0),))
     monkeypatch.setattr(preflight, "device_physical_total_bytes",
-                        lambda: 32 * 1024 ** 3)
+                        lambda **_: 32 * 1024 ** 3)
     monkeypatch.setattr(preflight, "device_wide_used_bytes",
-                        lambda: 2 * 1024 ** 3)
+                        lambda **_: 2 * 1024 ** 3)
 
     from gpuwm.cli import build_parser
     args = build_parser().parse_args(
@@ -3840,8 +3840,9 @@ def test_a_sealed_bundle_is_not_refused_for_a_dataset_it_never_opens(
 
     Both arms are driven, because "it was admitted" alone is also what a
     machine that HAS the dataset would say: the same config with no
-    bundle is still refused in the same environment, which is the
-    positive evidence that the dataset really is absent here.
+    bundle names the dataset as one its run downloads, in the same
+    environment, which is the positive evidence that it really is absent
+    here.
     """
 
     from test_stage_seams import _tree_bundle
@@ -3858,10 +3859,17 @@ def test_a_sealed_bundle_is_not_refused_for_a_dataset_it_never_opens(
             "run_options": {"render_products": "none", **options},
         }, source="test plan", base_dir=config.parent, sha256="a" * 64)
 
-    # 1. THE CHAIN THAT PREPARES is still refused, in one sentence.
-    with pytest.raises(PlanError) as refusal:
-        resolve_plan(_plan(), require_inputs=False)
-    assert "QNWFA_QNIFA_SIGMA_MONTHLY.dat" in str(refusal.value)
+    def _pending(resolution):
+        return [entry["domains"] for entry in resolution["automatic_resolutions"]
+                if entry["key"] == "wif_climatology"]
+
+    # 1. THE CHAIN THAT PREPARES names it; its run downloads it first, or
+    #    refuses (tests/test_preparation_assets_wif.py).
+    from gpuwm import table_assets
+    monkeypatch.setattr(table_assets, "stage_wif_dataset",
+                        lambda *args, **kwargs: pytest.fail("plan review downloaded the dataset"))
+    resolution, _exp, _data = resolve_plan(_plan(), require_inputs=False)
+    assert _pending(resolution) == [[1]]
 
     # 2. THE CHAIN THAT CONSUMES A SEALED BUNDLE is admitted.
     resolution, exp, _data = resolve_plan(
@@ -3872,6 +3880,7 @@ def test_a_sealed_bundle_is_not_refused_for_a_dataset_it_never_opens(
     assert ("execution", "prepared_root") in {
         (entry["scope"], entry["key"])
         for entry in resolution["automatic_resolutions"]}
+    assert _pending(resolution) == []
 
 @pytest.mark.parametrize("stop, code", [
     ("go_interrupted", 130),   # Ctrl-C landed while waiting on the stage

@@ -177,7 +177,7 @@ def _missing_dataset_message(candidates, *, explicit: bool) -> str:
         f"  where to get it: {WIF_DATASET_SOURCE}\n"
         f"    expected {WIF_DATASET_BYTES} bytes, sha256 "
         f"{WIF_DATASET_SHA256}\n"
-        "  how to supply it: `gpuwm fetch-tables --wif --from DIR` stages "
+        "  how to supply it: `gpuwm fetch-tables --wif --wif-only --from DIR` stages "
         "it from the WRF/WPS tree that already has it into "
         f"{user_wif_data_root()} (exact size + SHA-256 verified BEFORE "
         "install), `gpuwm fetch-tables --wif` downloads and verifies the "

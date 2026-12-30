@@ -279,3 +279,43 @@ def test_another_configuration_starts_its_own_run_and_says_why(
     said = capsys.readouterr().out
     assert "is not continued" in said and "starts at hour 0" in said
     assert not _Producer.made
+
+
+@pytest.fixture
+def hung_run(stopped_run, monkeypatch):
+    """The same run folder, its forecast stopped by the watchdog of ``gpuwm go`` instead."""
+
+    from gpuwm import go_handoff, resume
+    root, checkpoint, argv = stopped_run
+    checkpoint = checkpoint.rename(checkpoint.with_name("gpuwmrst_d01_2026-09-30_15_00_00.npz"))
+    events = root / "events.jsonl"
+    events.write_text("".join(line for line in events.read_text(encoding="utf-8").splitlines(keepends=True)
+                              if '"source_behind"' not in line and '"failed"' not in line), encoding="utf-8")
+    _records(root, {"event": "failed", "status": "FAILED", "exit_code": 124, "message": "forecast stalled in integrating"})
+    monkeypatch.setattr(resume, "_check_set", lambda *a: None)
+    monkeypatch.setattr(resume, "resume_written_mode_note", lambda *a, **k: None)
+    monkeypatch.setattr(go_handoff, "_checkpoint_seconds", lambda path: (10800.0, 21600.0))
+    return root, checkpoint, argv
+
+
+@pytest.mark.parametrize("prepared", [True, False], ids=["prepared to its end", "stopped with its preparation"])
+def test_a_forecast_the_watchdog_stopped_is_continued_by_the_same_command(hung_run, monkeypatch, capsys, prepared):
+    root, checkpoint, argv = hung_run
+    monkeypatch.setattr(stream, "prepared_tree_complete", lambda folder: prepared)
+    launch = _second_step(argv).launch
+    assert Path(launch.restart) == checkpoint.resolve() and Path(launch.outdir) == root.parent
+    if prepared:                                            # nothing is copied, fetched or prepared again
+        assert Path(launch.prepared_root) == (root / "prepared").resolve()
+        assert not _Producer.made and not (root / "continuation").exists()
+    else:
+        assert Path(launch.prepared_root) == root / "continuation" / "prepared" and len(_Producer.made) == 1
+    said = " ".join(capsys.readouterr().out.split())
+    assert "stopped the forecast in" in said and "forecast stalled in integrating" in said
+    assert "last checkpoint is at 3 h" in said and "--start-over starts at hour 0 instead" in said
+
+
+def test_a_continuation_that_finished_is_not_continued_from_the_old_stop(hung_run):
+    root, _checkpoint_path, _argv = hung_run
+    assert late_source.watchdog_stop(root) is not None
+    _records(root / "continued-1", {"event": "completed"})
+    assert late_source.watchdog_stop(root) is None

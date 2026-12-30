@@ -120,6 +120,25 @@ def history_fields(state) -> dict:
         return _history_fields(state)
 
 
+def _processes(chem):
+    """The chem table's process modules, with their keys."""
+    processes = getattr(chem, "processes", None)
+    if processes is None:
+        from gpuwm.core.chem_context import chem_processes
+        processes = chem_processes(chem.table) if chem.table.processes else []
+    return processes
+
+
+def made_at_the_frame(state) -> tuple:
+    """The state's own arrays a process works out for each frame (``prepare_history``): the extinction and its column."""
+    chem = getattr(state, "chem", None)
+    if chem is None:
+        return ()
+    return tuple(dict.fromkeys(
+        attr for _key, module in _processes(chem) if getattr(module, "prepare_history", None) is not None
+        for _name, attr, *_rest in _process_output_rows(chem.table, module) if getattr(state, attr, None) is not None))
+
+
 def _history_fields(state, compute: bool = True) -> dict:
     """``compute=False`` names the current buffers without evaluating them:
     no process ``prepare_history`` and no diagnostic program runs, and a
@@ -137,11 +156,7 @@ def _history_fields(state, compute: bool = True) -> dict:
     # the row's 1-based place in the process's rows (WRF's EDUST1..5 for the
     # dust bins) and "{row}" as its name; a plain name is suffixed with the
     # row's name when the process acts on more than one row.
-    processes = getattr(chem, "processes", None)
-    if processes is None:
-        from gpuwm.core.chem_context import chem_processes
-        processes = chem_processes(chem.table) if chem.table.processes else []
-    for _key, module in processes:
+    for _key, module in _processes(chem):
         prepare = getattr(module, "prepare_history", None) if compute else None
         if prepare is not None:
             prepare(state)

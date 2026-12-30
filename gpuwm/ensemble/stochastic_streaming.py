@@ -146,7 +146,8 @@ class StochasticSweepLease:
                 stream.synchronize()
         return result
 
-    def bind_window(self, state, cfg, spec, window_id, *, stream=None):
+    def bind_window(self, state, cfg, spec, window_id, *, stream=None, counts=True):
+        """``counts``: False in a pass that looks ahead and is taken again."""
         if not self.enabled:
             return
         with self._lock:
@@ -164,7 +165,7 @@ class StochasticSweepLease:
         spp = {name: self.xp.broadcast_to(self._window("spp:" + name, self.host["spp:" + name],
             spec, "mass", buffer_id, stream), (levels, cfg.ny, cfg.nx))
             for name, levels in self.hook.spp_levels.items()}
-        state._ensemble_stochastic = StochasticWindowBinding(self, window_id, patterns, forcing, spp)
+        state._ensemble_stochastic = StochasticWindowBinding(self, window_id, patterns, forcing, spp, counts=counts)
 
     def finish(self):
         if not self.enabled:
@@ -187,10 +188,10 @@ class StochasticSweepLease:
 
 
 class StochasticWindowBinding:
-    def __init__(self, lease, window_id, patterns, forcing, spp):
+    def __init__(self, lease, window_id, patterns, forcing, spp, *, counts=True):
         self.lease, self.window_id = lease, index(window_id)
         self.patterns, self.forcing, self.spp = patterns, forcing, spp
-        self._begun = False
+        self._begun, self._counts = False, counts
 
     @property
     def enabled(self):
@@ -225,12 +226,13 @@ class StochasticWindowBinding:
             provider = self.lease.binding.mass_factor_provider or coupled_mass_factors
             factors = provider(state, cfg)
         with self.lease._lock:
-            if self.window_id in self.lease.completed:
+            if self._counts and self.window_id in self.lease.completed:
                 raise RuntimeError("stochastic compute window was already applied")
         result = self.lease.hook.transform_nonmicrophysics(rates, tendency_scope="nonmicrophysics",
             mass_factors=factors, sppt_patterns=self.patterns, skebs_forcing=self.forcing)
-        with self.lease._lock:
-            self.lease.completed.add(self.window_id)
+        if self._counts:
+            with self.lease._lock:
+                self.lease.completed.add(self.window_id)
         return replace(tendencies, ru=result["u"], rv=result["v"], rtheta=result["theta"], rqv=result["qv"])
 
 

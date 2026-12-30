@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import dataclasses
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -492,7 +493,6 @@ _WDM6_SUITE = "wdm6-mp16-ysu-mm5-noah-grell-freitas-rte-rrtmgp-v1"
 #: :data:`PHYSICS_CHANGES_SINCE_280`.
 EXPECTED_280_REFUSALS: dict[tuple[str, str], list[str]] = {
     (row["profile"], spelling): sorted([
-        "registry physics of parameters.moist_cq (changed)",
         # golden/ports-rad: icloud gains WRF's binary cloud fraction (2).
         "registry physics of parameters.icloud (changed)",
         # port/dyn-options (3.0.0): h_sca_adv_order gains WRF's orders 2, 3,
@@ -1297,13 +1297,15 @@ def test_a_legacy_receipt_resolves_knobs_added_at_their_off_value(
 
 @pytest.mark.parametrize("spelling", ["named", "unnamed"])
 @pytest.mark.parametrize("stated,named", [
-    ({"sf_surface_mosaic": 1}, ["sf_surface_mosaic"]),
-    ({"sf_surface_mosaic": 1, "mosaic_cat": 7},
-     ["mosaic_cat", "sf_surface_mosaic"]),
-], ids=["mosaic-on", "mosaic-on-with-7-tiles"])
+    ({"tracer_opt": 2}, ["tracer_opt"]),
+    ({"acc_phy_tend": 1, "tracer_opt": 2}, ["acc_phy_tend", "tracer_opt"]),
+    # Settings no preparation reads: the start is the same with them on.
+    ({"sf_surface_mosaic": 1, "mosaic_cat": 7}, []),
+    ({"slope_rad": 1, "topo_shading": 1}, []),
+], ids=["tracers", "tracers-and-sums", "mosaic", "slopes"])
 def test_a_legacy_receipt_names_an_added_knob_set_on(
         monkeypatch, spelling, stated, named):
-    """A preparation made before a knob existed never ran it on."""
+    """A preparation made before a knob existed never ran it on; it matters where a preparation reads the knob."""
     row = next(row for row in _receipts_2492999cd()
                if row["profile"] == PROFILE)
     _added_knobs(monkeypatch)
@@ -1360,17 +1362,19 @@ def test_the_read_condition_is_the_knobs_registry_row(monkeypatch):
         "sf_surface_mosaic": 1}
     assert registry["parameters"]["mosaic_urban_canopy"]["read_when"] == {
         "sf_surface_mosaic": 1, "sf_urban_physics": 1}
-    settings = _loaded_settings(row["switches"], mosaic_cat=7)
+    # lakedepth_default shapes the prepared lake, and is read with sf_lake_physics = 1 alone.
+    assert registry["parameters"]["lakedepth_default"]["read_when"] == {"sf_lake_physics": 1}
+    settings = _loaded_settings(row["switches"], lakedepth_default=20.0)
     for spelling in ("named", "unnamed"):
         assert physics_selection_differences(
             row[spelling], _expected_for(row, spelling, settings),
             settings=settings) == _legacy_expected(row, spelling)
-    registry["parameters"]["mosaic_cat"].pop("read_when")
+    registry["parameters"]["lakedepth_default"].pop("read_when")
     for spelling in ("named", "unnamed"):
         assert physics_selection_differences(
             row[spelling], _expected_for(row, spelling, settings),
             settings=settings) == _legacy_expected(row, spelling,
-            "registry physics of parameters.mosaic_cat (absent from the "
+            "registry physics of parameters.lakedepth_default (absent from the "
             "prepared registry)")
 
 
@@ -1388,10 +1392,10 @@ def test_a_read_condition_holds_only_at_its_value(settings, read):
 
 
 def test_a_knob_that_gained_a_per_domain_form_reuses_an_earlier_preparation():
-    """Breakage: 3.0.16 refused every earlier preparation for time_step_sound's new per-domain form."""
+    """Breakage: an earlier preparation was refused for scalar_adv_opt's new per-domain form."""
     from gpuwm.physics_registry import canonical_sha256, REGISTRY_PHYSICS_IDENTITY_SCHEMA
-    spec = physics_registry()["parameters"]["time_step_sound"]
-    part = "parameters.time_step_sound"
+    spec = physics_registry()["parameters"]["scalar_adv_opt"]
+    part = "parameters.scalar_adv_opt"
     assert spec["per_domain"] is True
 
     def receipt(declaration):
@@ -1401,13 +1405,13 @@ def test_a_knob_that_gained_a_per_domain_form_reuses_an_earlier_preparation():
 
     after = receipt(spec)
     before = receipt({**spec, "per_domain": False})
-    assert physics_selection_differences(before, after, settings={"time_step_sound": 6}) == []
+    assert physics_selection_differences(before, after, settings={"scalar_adv_opt": 1}) == []
     named = [f"registry physics of {part} (changed)"]
     # Another default is physics, whatever its scope; and a scope taken away is named.
     assert physics_selection_differences(
-        receipt({**spec, "per_domain": False, "default": 8}), after,
-        settings={"time_step_sound": 6}) == named
-    assert physics_selection_differences(after, before, settings={"time_step_sound": 6}) == named
+        receipt({**spec, "per_domain": False, "default": 2}), after,
+        settings={"scalar_adv_opt": 1}) == named
+    assert physics_selection_differences(after, before, settings={"scalar_adv_opt": 1}) == named
 
 
 @pytest.mark.parametrize("knob,old_value,new_value", [
@@ -1442,33 +1446,153 @@ def test_enum_extension_reuses_only_previously_admitted_values(knob, old_value, 
                                          settings={knob: old_value}) == expected
 
 
-def test_a_case_prepared_before_the_almanac_sun_still_runs():
-    """3.0.20 moved solar_generation's default from WRF 4.8's sun to the almanac's.
-
-    Breakage this prevents: every case an earlier release prepared was told
-    "registry physics of parameters.solar_generation (changed). Prepare
-    again", though nothing a preparation writes reads the sun.
-    """
+def _receipt_of(part, declaration):
     from gpuwm.physics_registry import canonical_sha256, REGISTRY_PHYSICS_IDENTITY_SCHEMA
-    spec = physics_registry()["parameters"]["solar_generation"]
-    part = "parameters.solar_generation"
-    (previous,) = spec["compatible_previous_defaults"]
-    assert previous == {"enum": ["wrf_480", "wrf_461"], "default": "wrf_480"}
+    parts = {} if declaration is None else {part: canonical_sha256(strip_registry_documentation(declaration))}
+    return {"registry_physics": {"schema": REGISTRY_PHYSICS_IDENTITY_SCHEMA, "parts": parts}}
 
-    def receipt(declaration):
-        return {"registry_physics": {
-            "schema": REGISTRY_PHYSICS_IDENTITY_SCHEMA,
-            "parts": {part: canonical_sha256(strip_registry_documentation(declaration))}}}
 
-    before, after = receipt({**spec, **previous}), receipt(spec)
-    for settings in ({}, {"solar_generation": "almanac"}, {"solar_generation": "wrf_461"}):
-        assert physics_selection_differences(before, after, settings=settings) == []
-    expected = [f"registry physics of {part} (changed)"]
-    # Any other change to the earlier declaration is still named, and so is
-    # a build older than the receipt.
-    assert physics_selection_differences(
-        receipt({**spec, **previous, "component_id": "pbl"}), after, settings={}) == expected
-    assert physics_selection_differences(after, before, settings={}) == expected
+def _knobs_no_preparation_reads():
+    from gpuwm.ingest.prepared_cache import INERT_DIAGNOSTIC_IDENTITY_FIELDS, PREPARATION_INERT_RUN_FIELDS
+    return sorted(knob for knob in physics_registry()["parameters"]
+                  if f"run.{knob}" in PREPARATION_INERT_RUN_FIELDS | INERT_DIAGNOSTIC_IDENTITY_FIELDS)
+
+
+@pytest.mark.parametrize("knob", _knobs_no_preparation_reads())
+def test_a_setting_no_preparation_reads_never_refuses_a_start(knob):
+    """Another default, other values, another form of the declaration, or none: the prepared fields are the same.
+
+    Breakage this prevents: 3.0.20 told every earlier case "registry physics of parameters.solar_generation (changed).
+    Prepare again", and a test form of 3.1.4 every start of another one the same of mu_relax_version, because only a
+    declaration on record passed.
+    """
+    spec, part = physics_registry()["parameters"][knob], f"parameters.{knob}"
+    now = _receipt_of(part, spec)
+    for earlier in ({**spec, "default": "another"}, {**spec, "enum": ["another"]},
+                    {**spec, "consuming_read": "elsewhere"}, None):
+        for settings in (None, {}, {knob: "wrf_481"}):
+            assert physics_selection_differences(_receipt_of(part, earlier), now, settings=settings) == []
+
+
+def test_a_setting_a_preparation_reads_still_refuses_a_start():
+    """num_soil_layers shapes the prepared soil."""
+    spec, part = physics_registry()["parameters"]["num_soil_layers"], "parameters.num_soil_layers"
+    assert physics_selection_differences(_receipt_of(part, {**spec, "default": 7}), _receipt_of(part, spec),
+                                         settings={"num_soil_layers": 7}) == [f"registry physics of {part} (changed)"]
+
+
+#: The registry documents of earlier builds, as gpuwm/physics_registry_history.json holds them.
+DOCUMENTS = {
+    "3.1.2": "9c1677affea1886ef857942c6ec06511b23e9c7207add9740a01db7db185686f",
+    "3.1.3": "013035a9d17f16fb028c901012cf06a81a4a6d36d694bfbedf49078cce14daa9",
+    # A test form of 3.1.4 (3297ec09e1): it has all eight keys, the older form their default.
+    "3.1.4-test": "6a578863017eb413217f992649c1e6d0c860b3d03127fca630a52abf632de75a",
+}
+
+#: 3.1.4 moved these defaults to WRF 4.8.1's form: the settings that make a run read each, and the value 3.1.3 had
+#: (None: it did not know the key, and ran what "wrf_480" is now).
+DEFAULTS_MOVED_IN_314 = {
+    "ntu_version": (dict(mp_physics=56), "wrf_480"),
+    "udm_version": (dict(mp_physics=27), "wrf_480"),
+    "wdm7_version": (dict(mp_physics=26), None),
+    "shinhong_version": (dict(bl_pbl_physics=11), "wrf_480"),
+    "fogdes_version": (dict(bl_pbl_physics=5, sf_sfclay_physics=5, grav_settling=2), None),
+    "km5_version": (dict(bl_pbl_physics=0, km_opt=5, diff_opt=2), None),
+    "diff_opt1_version": (dict(diff_opt=1, km_opt=4), None),
+    "mu_relax_version": (dict(), None),
+}
+
+
+@pytest.mark.parametrize("stated", [False, True], ids=["said-nothing", "named-the-older"])
+@pytest.mark.parametrize("key", DEFAULTS_MOVED_IN_314)
+@pytest.mark.parametrize("build", DOCUMENTS)
+def test_an_earlier_start_runs_on_with_each_moved_default(build, key, stated, capsys, monkeypatch):
+    """A start of an earlier build passes both doors, runs with the new form unless its file names the older one, and one
+    line says so.
+
+    Breakage this prevents: every NTU and UDM start of 3.1.3 or older was told "registry physics of
+    parameters.ntu_version (changed). Prepare again", and every start with an edge the same of mu_relax_version
+    ("absent from the prepared registry"), though no preparation reads any of these keys.
+    """
+    from gpuwm.experiment import experiment_from_run_config
+    from gpuwm.ingest import prepared_cache
+    from gpuwm.ingest.prepared_cache import (
+        compare_prepared_domain_config, prepared_domain_config_identity, undelayed_identity_defaults)
+    reads, older = DEFAULTS_MOVED_IN_314[key]
+    settings = {**dict(nx=60, ny=60, nz=40, dx=3000.0, dy=3000.0, ztop=20000.0, dt=12.0, run_seconds=3600.0, moist=True,
+                       specified=True, terrain_opt=1, map_proj=1, mp_physics=8, bl_pbl_physics=1, sf_sfclay_physics=1,
+                       sf_surface_physics=2, ra_lw_physics=4, ra_sw_physics=4), **reads}
+    if stated:
+        settings[key] = "wrf_480"
+    config = RunConfig(**settings)
+    assert getattr(config, key) == ("wrf_480" if stated else "wrf_481")
+
+    # The first door: the registry's physics, as that build recorded it.
+    expected = single_domain_physics_selection(config)
+    recorded = deepcopy(dict(expected))
+    before = registry_module.recorded_registry_physics_parts({"registry_sha256": DOCUMENTS[build]})
+    now = registry_module.registry_physics_parts()
+    parts = recorded["registry_physics"]["parts"]
+    # (A receipt holds the nest edges of its own schemes, the document those of all.)
+    recorded["registry_physics"]["parts"] = {
+        name: digest if name == "transitions" or before[name] == now[name] else before[name]
+        for name, digest in parts.items() if name in before}
+    recorded["registry_physics"]["parts"]["transitions"] = (
+        _transitions_before_the_nest_edges_of_312(parts))
+    assert (f"parameters.{key}" in before) is (
+        key != "shinhong_version" and (older is not None or build == "3.1.4-test"))
+    assert physics_selection_differences(recorded, expected, settings=config) == []
+
+    # The second door: the domain the prepared fields were made for.
+    exp = experiment_from_run_config(config, datetime(2026, 1, 1))
+    live = prepared_domain_config_identity(exp.root)
+    cached = deepcopy(live)
+    for name, (_, value) in DEFAULTS_MOVED_IN_314.items():
+        if value is None and build != "3.1.4-test":
+            cached["run"].pop(name, None)
+        elif name in cached["run"]:
+            cached["run"][name] = "wrf_480"
+    _, differing = compare_prepared_domain_config(cached, live, not_in_use=undelayed_identity_defaults(exp))
+    assert differing == []
+
+    # The line, once; a start of this build has none to say.
+    def said(document):
+        monkeypatch.setattr(prepared_cache, "_FORMS_SAID", set())
+        for _ in range(2):
+            prepared_cache.say_forms_moved_since([(
+                {"identity": {"domain_config": json.loads(json.dumps(document))},
+                 prepared_cache.CACHE_WRITER_KEY: {"gpuwm_version": "3.1.2"}}, config)])
+        return capsys.readouterr().err.splitlines()
+
+    assert said(live) == []
+    lines = said(cached)
+    assert len(lines) == (0 if stated and key == "mu_relax_version" else 1)
+    assert stated == (not any(key in line for line in lines))
+    assert all(line.startswith("note: this start was prepared by gpuwm 3.1.2, before ") for line in lines)
+    # The way back: the value of the older form, for the TOML, and a new preparation of it.
+    assert stated or f'{key} = "wrf_480"' in lines[0].split("for the older")[1]
+    assert all(line.endswith(" in the TOML and prepare it again.") for line in lines)
+
+
+def test_a_refused_start_names_the_command_that_prepares_it_again(tmp_path):
+    from gpuwm.ingest.prepared_cache import prepare_again_command
+    run = tmp_path / "run"
+    (run / "prepared").mkdir(parents=True)
+    assert prepare_again_command(run / "prepared", "my case.toml") == "gpuwm go 'my case.toml' --prepare-only"
+    (run / "prepare-only.json").write_text(json.dumps({"config": {"path": "/cases/storm.toml"}}), encoding="utf-8")
+    assert prepare_again_command(run / "prepared", "other.toml") == "gpuwm go /cases/storm.toml --prepare-only"
+
+
+def test_the_registry_and_the_program_name_the_same_default():
+    """Breakage this prevents: a moved default that the registry does not follow has no off value, so every start
+    prepared before the key existed was refused ("absent from the prepared registry")."""
+    program = {field.name: field.default for field in dataclasses.fields(RunConfig)}
+    rows = {name: row["default"] for name, row in physics_registry()["parameters"].items()
+            if isinstance(row, dict) and "default" in row and name in program}
+    different = {name for name, value in rows.items()
+                 if value != program[name] and not (value == [] and program[name] == ())}
+    # A strict process keeps WRF 4.8's sun; h_sca_adv_order left unsaid (None) resolves to the registry's 2.
+    assert different <= {"solar_generation", "h_sca_adv_order"}, different
 
 
 def test_added_aerosol_refusals_preserve_only_admitted_prior_options():
@@ -1529,6 +1653,8 @@ def test_without_the_configuration_an_added_knob_is_named(monkeypatch):
         "tke_budget",
         # Noah-MP ground SCF selector (sf_surface_physics=4 only).
         "opt_scf",
+        # 3.1.4: the radar rows of Fast SBM (mp_physics=30 only).
+        "sbm_diagnostics",
         "snicar_fresh_grain_opt",
     }
     # aercu_fct and ocean_mld_climatology left this set when they took their
@@ -1537,6 +1663,7 @@ def test_without_the_configuration_an_added_knob_is_named(monkeypatch):
     assert unread <= set(added)
     added = sorted(set(added) - unread)
     assert {"mosaic_cat", "use_rap_aero_icbc", "tracer_opt", "acc_phy_tend"} <= set(added)
+    added = [knob for knob in added if knob not in _knobs_no_preparation_reads()]
     assert physics_selection_differences(
         row["named"], _expected_for(row, "named")) == _legacy_expected(row, "named",
         "registry physics of components.microphysics.options.thompson-mp8 (changed)",
@@ -1670,15 +1797,13 @@ def test_a_280_receipt_resolves_where_added_physics_is_left_off(spelling):
 
 @pytest.mark.parametrize("spelling", ["named", "unnamed"])
 @pytest.mark.parametrize("knob", ["slope_rad", "topo_shading"])
-def test_a_280_receipt_names_a_knob_implemented_since_and_set_on(
+def test_a_280_receipt_serves_a_knob_no_preparation_reads(
         spelling, knob):
     row = _thompson_row()
     settings = _loaded_settings(row["switches"], **{knob: 1})
     assert physics_selection_differences(
         row[spelling], _expected_for(row, spelling, settings),
-        settings=settings) == _legacy_expected(row, spelling,
-        f"registry physics of parameters.{knob} (absent from the prepared "
-        "registry)")
+        settings=settings) == _legacy_expected(row, spelling)
 
 
 def test_a_280_receipt_names_a_component_added_since_and_selected():
@@ -1706,6 +1831,9 @@ def test_a_280_receipt_names_a_component_added_since_and_selected():
 #: The registry document 3.0.15 shipped (commit 434d4cbb73), as
 #: gpuwm/physics_registry_history.json holds it.
 DOCUMENT_3015 = "eec660a4de4b4811778b6ca611eb6cb7b0c0cebcb0a379d3a306385f4d53acc7"
+#: The last document whose rows refused the downscaled child of eight schemes.
+DOCUMENT_BEFORE_THE_LAST_CHILDREN = (
+    "ee1fbd6a97269363cda46ba162761ab64b1a92cf63b5f07da50f04bb5757f47c")
 
 
 def _single_domain_profiles():
@@ -1752,11 +1880,16 @@ def _transitions_before_the_nest_edges_of_312(parts):
 
     A receipt holds this part scoped to its options, so the whole registry's
     digest is no receipt's.  Without the rows TEMPO and Thompson graupel-hail
-    brought, today's table is the one of 3.0.15 and 3.1.1 for every
-    microphysics option (their documents compared, 28 Dec 2026).
+    brought in 3.1.2, and WSM3, WDM5, WDM7 and UDM in 3.1.4, today's table is
+    the one of 3.0.15 and 3.1.1 for every microphysics option (their documents
+    compared, 28 Dec 2026).
     """
     registry = registry_module.physics_registry()
-    for scheme in ("tempo", "thompson-graupel-hail-mp38"):
+    options = registry["components"]["microphysics"]["options"]
+    schemes = [name for name, option in options.items()
+               if option.get("compatible_previous_nest_edges")]
+    assert {"tempo", "thompson-graupel-hail-mp38", "wdm7-mp26"} <= set(schemes)
+    for scheme in schemes:
         registry = registry_module.registry_before_nest_edges(scheme, registry)
     options = {}
     for name in parts:
@@ -1796,6 +1929,47 @@ def test_a_preparation_from_before_a_schemes_nest_edges_still_runs(profile, sche
                    physics_selection_differences(other, expected, settings=config))
 
 
+@pytest.mark.parametrize("mp,scheme", [
+    (5, "ferrier-aligo-mp5"), (11, "cam-mg-mp11"), (27, "udm-mp27"), (29, "rcon-mp29"), (30, "fast-sbm-mp30"),
+    (52, "p3-mp52"), (95, "etanew-mp95"), (96, "madwrf-mp96")])
+def test_a_preparation_from_before_a_scheme_could_be_downscaled_still_runs(mp, scheme):
+    """Admitting a scheme's downscaled child moved the option's part, and what was prepared with it must still run."""
+    before = registry_module.registry_before_nest_edges(scheme)
+    recorded = registry_module.recorded_registry_physics_parts({"registry_sha256": DOCUMENT_BEFORE_THE_LAST_CHILDREN})
+    parts = registry_module.registry_physics_parts(before, options={"microphysics": scheme})
+    part = f"components.microphysics.options.{scheme}"
+    assert parts[part] != registry_module.registry_physics_parts()[part]
+
+    config = _loaded_config({**single_domain_runtime_switches(
+        "thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1"), "mp_physics": mp})
+    expected = single_domain_physics_selection(config)
+    earlier = deepcopy(dict(expected))
+    # UDM's nest edges came after that preparation too.
+    earlier["registry_physics"]["parts"]["transitions"] = _transitions_before_the_nest_edges_of_312(
+        expected["registry_physics"]["parts"])
+    # The option right before its child was admitted, and as an earlier document holds it (CAM's still had 512 levels).
+    for digest in (parts[part], recorded[part]):
+        earlier["registry_physics"]["parts"][part] = digest
+        assert physics_selection_differences(earlier, expected, settings=config) == []
+    earlier["registry_physics"]["parts"][part] = "0" * 64
+    assert physics_selection_differences(earlier, expected, settings=config)
+
+
+def test_a_preparation_from_before_ishmaels_echo_moved_still_runs():
+    """No preparation holds an echo, so one of an earlier release runs; any other change of the option is refused."""
+    part = "components.microphysics.options.ishmael-mp55"
+    recorded = registry_module.recorded_registry_physics_parts({"registry_sha256": DOCUMENT_3015})
+    assert recorded[part] != registry_module.registry_physics_parts()[part]
+    config = _loaded_config({**single_domain_runtime_switches(
+        "thompson-graupel-hail-mp38-ysu-mm5-noah-kf-rrtmg-legacy-v1"), "mp_physics": 55})
+    expected = single_domain_physics_selection(config)
+    earlier = deepcopy(dict(expected))
+    earlier["registry_physics"]["parts"][part] = recorded[part]
+    assert physics_selection_differences(earlier, expected, settings=config) == []
+    earlier["registry_physics"]["parts"][part] = "0" * 64
+    assert physics_selection_differences(earlier, expected, settings=config)
+
+
 def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for():
     """Every option and template, the ones no profile selects included.
 
@@ -1806,23 +1980,63 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         {"registry_sha256": DOCUMENT_3015})
     now = registry_module.registry_physics_parts()
     assert sorted(part for part in before if before[part] != now.get(part)) == [
+        # 3.1.4: no level ceiling, as the boundary-layer options below.
+        "components.cumulus.options.kf-cup",
         # 3.0.20: the Noah-MP suites with Thompson ice name Noah-MP, and the
         # RRFS v2 style suite names TEMPO (option_gained_a_named_suite).
         "components.land_surface.options.noah-mp",
-        # 3.0.18 raised these column ceilings from 256 to 1,024 levels
-        # (vertical_bounds_were_widened; tests/test_deep_columns.py).
+        # Microphysics takes up to 1,024 levels: Thompson's schemes, UDM and RCON
+        # since 3.0.18, the others since 3.1.4; the WSM and WDM schemes have no
+        # ceiling since 3.1.4 (vertical_bounds_were_widened;
+        # tests/test_deep_columns.py, tests/test_microphysics_depth.py).
+        # And a run with mp 5, 11, 27, 29, 30, 52, 95 or 96 can be downscaled;
+        # until 3.1.4 its child was refused (compatible_previous_nest_edges).
+        "components.microphysics.options.cam-mg-mp11",
+        "components.microphysics.options.etanew-mp95",
+        "components.microphysics.options.fast-sbm-mp30",
+        "components.microphysics.options.ferrier-aligo-advect-mp15",
+        "components.microphysics.options.ferrier-aligo-mp5",
+        "components.microphysics.options.gsfcgce-mp97",
+        # 3.1.4: the echo is the model's own field (only_the_echo_moved).
+        "components.microphysics.options.ishmael-mp55",
+        "components.microphysics.options.kessler-mp1",
+        "components.microphysics.options.lin-mp2",
+        "components.microphysics.options.madwrf-mp96",
+        "components.microphysics.options.milbrandt2mom-mp9",
+        "components.microphysics.options.morrison-aero-mp40",
+        "components.microphysics.options.morrison-mp10",
+        "components.microphysics.options.nssl2-mp18",
+        "components.microphysics.options.ntu-mp56",
+        "components.microphysics.options.p3-mp51",
+        "components.microphysics.options.p3-mp52",
+        "components.microphysics.options.p3-mp53",
         "components.microphysics.options.rcon-mp29",
+        "components.microphysics.options.sbu-ylin-mp13",
         "components.microphysics.options.tempo",
         "components.microphysics.options.thompson-aerosol-mp28",
         "components.microphysics.options.thompson-graupel-hail-mp38",
         "components.microphysics.options.thompson-mp8",
         "components.microphysics.options.udm-mp27",
+        "components.microphysics.options.wdm5-mp14",
+        "components.microphysics.options.wdm6-mp16",
+        "components.microphysics.options.wdm7-mp26",
+        "components.microphysics.options.wsm3-mp3",
+        "components.microphysics.options.wsm5-mp4",
+        "components.microphysics.options.wsm7-mp24",
+        # 3.1.4: no level ceiling (vertical_bounds_were_widened).
+        "components.pbl.options.boulac",
+        "components.pbl.options.myj",
+        "components.pbl.options.qnse",
+        "components.pbl.options.sase",
+        "components.pbl.options.shinhong",
         # 3.0.20: the city suite names the single-layer canopy
         # (option_gained_a_named_suite).
         "components.urban.options.slucm",
         # 3.0.20: the six-type aerosol climatology runs with nests
         # (5188919324); a build that refused its nest could not have
         # prepared one (physics_selection_differences nests_were_admitted).
+        # 3.1.4: it acts under RTE+RRTMGP too, and so does the aerosol type
+        # below (aerosol_reached_rte_rrtmgp).
         "parameters.aer_opt",
         # 3.0.20: a [[domain]] table states it
         # (KNOBS_THAT_GAINED_A_PER_DOMAIN_FORM).
@@ -1833,10 +2047,13 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         # 3.0.20: the whole-step sixth-order filter, a named option (its old enum is in
         # compatible_previous_enums).
         "parameters.diff_6th_form",
+        # 3.1.4: HAILCAST as WRF 4.8.1 has it (value wrf_481; the old enum is in
+        # compatible_previous_enums), and NTU and UDM below likewise.
+        "parameters.hailcast_version",
         # 3.0.20: the MYNN surface layer takes isftcflx 3 (its old enum is
         # in compatible_previous_enums).
         "parameters.isftcflx",
-        # 3.0.20: every listed station by default (STATION_SERIES_KNOBS).
+        # 3.0.20: every listed station by default (no preparation reads it).
         "parameters.max_ts_locs",
         # 3.0.20: the monotonic moisture transport (value 2; the old enums
         # are in compatible_previous_enums), the open model top
@@ -1845,9 +2062,10 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         # and the 3 km suite's filter at HRRR's strength, 0.12 for 0.08
         # (TEMPLATE_PREVIOUS_SETTINGS).
         "parameters.moist_adv_opt",
+        "parameters.ntu_version",
+        "parameters.rrtmg_aer3_type_source",
         "parameters.scalar_adv_opt",
-        # 3.0.20: the almanac sun is the default (its earlier declaration is
-        # in compatible_previous_defaults; FORECAST_ONLY_CORRECTED_DEFAULTS).
+        # 3.0.20: the almanac sun is the default (no preparation reads it).
         "parameters.solar_generation",
         "parameters.time_step_sound",
         # 3.1: the WENO transports of TKE and the tracers (values 3 and 4;
@@ -1855,6 +2073,7 @@ def test_the_registry_parts_that_moved_since_the_last_release_are_accounted_for(
         "parameters.tke_adv_opt",
         "parameters.top_lid",
         "parameters.tracer_adv_opt",
+        "parameters.udm_version",
         "templates.20crv3-wsm6-ysu-mm5-noah-kf-rte-rrtmgp-implemented-unverified-v1",
         "templates.ccpp-tke-edmf-thompson-mm5-noah-gf-rte-v1",
         "templates.ferrier-aligo-advect-mp15-ysu-mm5-noah-rrtmg-legacy-v1",

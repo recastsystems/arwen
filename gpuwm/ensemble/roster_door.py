@@ -26,6 +26,8 @@ import os
 from pathlib import Path
 import re
 
+from gpuwm.clocks import Began
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ensemble import roster as R
 
 PLAN_SCHEMA = "gpuwm.roster-plan.v1"
@@ -286,9 +288,8 @@ def _roster_argument(args, log=print):
     path, document = Path(args.roster), getattr(args, "_roster_document", None)
     if path.is_file() or path.suffix == ".json" or (document is None and _packaged_document(path.name) is None):
         return R.load(path)
-    import tomllib
     config = Path(args.config).resolve()
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     start = (raw.get("experiment") or {}).get("start_time")
     if start is None:
         raise RosterRefusal(f"--roster {path.name} is stamped at the config's start, and {config.name} names none")
@@ -677,11 +678,10 @@ def plan(roster, config, *, rows=None, donor=None, dry_run=False, log=print, car
     ``cards``, ``members_per_card`` and ``visible`` place the members (:func:`card_plan`); ``visible`` None
     is a process that sees no card.
     """
-    import tomllib
     from gpuwm.experiment import load_experiment
     from gpuwm.toml_document import emit_experiment_toml
     config = Path(config).resolve()
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     experiment = load_experiment(config)
     if not isinstance(raw.get("fetch"), dict):
         raise RosterRefusal("a roster run fetches each member's own trajectory; this config has no [fetch] table "
@@ -886,11 +886,10 @@ def answer_readiness(args, roster, rows):
 
     Several starts are several launches, and each answered for itself in its own log; a poll read nothing."""
     from types import SimpleNamespace
-    import tomllib
     from gpuwm import go_cli
     from gpuwm.experiment import load_experiment
     config = Path(args.config).resolve()
-    raw, experiment = tomllib.loads(config.read_text(encoding="utf-8-sig")), load_experiment(config)
+    raw, experiment = read_config_tables(config), load_experiment(config)
     windows = []
     for index, row in enumerate(rows):
         fetch, _, _ = _fetch(roster, row, raw["fetch"], roster.row_hours(row), None, config.parent, raw, experiment)
@@ -1037,8 +1036,7 @@ def _own_name(name: str) -> str:
 
 def _config_clock(config):
     """``(start, hours)`` of a config's [experiment] table (UTC), or None when it names neither."""
-    import tomllib
-    raw = tomllib.loads(Path(config).read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     table = raw.get("experiment") or {}
     start, seconds = table.get("start_time"), table.get("run_seconds")
     if start is None or seconds is None:
@@ -1140,10 +1138,9 @@ def run_groups(args, roster, groups, *, log=print, launch=None, visible=None, po
     """
     import subprocess
     import time
-    import tomllib
     from gpuwm.toml_document import emit_experiment_toml
     config = Path(args.config).resolve()
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     if not isinstance(raw.get("fetch"), dict):
         raise RosterRefusal("a roster run fetches each member's own trajectory; this config has no [fetch] table "
                             "(write it with gpuwm domain)")
@@ -1236,7 +1233,8 @@ def run_groups(args, roster, groups, *, log=print, launch=None, visible=None, po
         if assigned is not None:
             env["CUDA_VISIBLE_DEVICES"] = ",".join(visible[c] for c in assigned)
         plan_row["cards"] = None if assigned is None else [visible[c] for c in assigned]
-        plan_row["started"] = time.time()
+        began = _BEGAN[plan_row["log"]] = Began()
+        plan_row["started"] = began.date
         log(f"roster: {plan_row['group']} starts on cards {plan_row['cards']}: {' '.join(plan_row['argv'][2:])}")
         if launch is not None:
             return launch(plan_row["argv"], env, Path(plan_row["log"]))
@@ -1308,7 +1306,7 @@ def run_groups(args, roster, groups, *, log=print, launch=None, visible=None, po
                 if code is None:
                     continue
                 row["exit_code"] = int(code)
-                row["seconds"] = round(time.time() - row["started"], 1)
+                row["seconds"] = round(_BEGAN[row["log"]].counted_on() - row["started"], 1)
                 log(f"roster: {name} ended with exit {code} after {row['seconds']} s (log {row['log']})")
                 if dry and Path(row["log"]).is_file():
                     # The plan is what a dry run is for: each run's own is printed here, not left in its log file.
@@ -1390,12 +1388,18 @@ def _case_root(row):
     return Path(row["outdir"]) if row.get("outdir") else Path(row["config"]).with_name(Path(row["config"]).stem + "-go")
 
 
+#: When this process started a run of the set, by the run's log: its files are told from an earlier launch's by it.
+_BEGAN: dict[str, Began] = {}
+
+
 def _of_this_launch(row, pattern):
     """Files under a run's folder written since it was started, oldest first: an earlier launch's run folders stay
     beside it, and their members are not this set's."""
     if row.get("started", 0.0) is None:
         return []                                 # not started yet: whatever is there is an earlier launch's
-    since, found = float(row.get("started", 0.0)) - 5.0, []
+    began = _BEGAN.get(row.get("log"))
+    since = (float(row.get("started", 0.0)) if began is None or began.date != row["started"] else began.since()) - 5.0
+    found = []
     for path in _case_root(row).rglob(pattern):
         try:
             found.append((path.stat().st_mtime, str(path)))
@@ -1443,13 +1447,15 @@ def _members_not_finished(roster, plans, *, log=print):
 
 def _again(roster_path, plans, root, lost):
     """The commands that run the failed members again and then draw the whole set, for those whose runs can go on."""
+    from gpuwm.ensemble.restart_roster import resume_line
+    from gpuwm.go_cli import printable
     words = []
     for row in plans:
         seals = _of_this_launch(row, "ensemble-restart.json")
         if seals and any(rid in lost for rid in row["rows"]):
             folder = seals[-1].parent
             folder = folder.parent if (folder.parent / "ensemble-recipe.json").is_file() else folder
-            words.append(f"gpuwm resume {row['config']} --outdir {folder}")
+            words.append(resume_line(row["config"], folder))
     if not words:
         return []
     # The folders the members lie in once resumed. THE BREAKAGE THIS PREVENTS: with too few members left for maps
@@ -1461,8 +1467,8 @@ def _again(roster_path, plans, root, lost):
         members += [{"pool": str(filed[rid][0]), "id": rid} if rid in filed else {"id": rid, "finished": False}
                     for rid in row["rows"]]
     listing.write_text(json.dumps({"members": members}, indent=1) + "\n", encoding="utf-8")
-    return [*words, f"gpuwm ensemble-products --members {listing} --lattice {roster_path} "
-                              f"--out {root / 'pooled-again'}"]
+    return [*words, printable(["gpuwm", "ensemble-products", "--members", listing, "--lattice", roster_path,
+                               "--out", root / "pooled-again"])]
 
 
 class _HourlyPool:

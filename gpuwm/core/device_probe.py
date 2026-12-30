@@ -7,9 +7,10 @@ a CUDA context of its own.  A caller that already holds the card's context
 (the forecast worker) gets the same reading in its own interpreter instead,
 so the probe never stands a second context up beside it.
 
-A LEAF MODULE ON PURPOSE: the standard library at module scope and one
-function-local reach into :mod:`gpuwm.local_gpu`, both of which the
-standalone RW-WPS package stages.  That package does not carry the
+A LEAF MODULE ON PURPOSE: the standard library at module scope and
+function-local reaches into :mod:`gpuwm.local_gpu` and
+:mod:`gpuwm.core.device_inventory`, all of which the standalone RW-WPS
+package stages.  That package does not carry the
 forecast memory preflight (:mod:`gpuwm.core.preflight`), which
 re-exports every name here for its own callers.  While the probe lived
 inside the preflight, the package's ``--preprocess-backend auto`` had no
@@ -23,6 +24,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import json
+import os
 import sys
 
 
@@ -74,6 +76,21 @@ def sizing_free_memory(free_bytes: int, *, device: int = 0) -> tuple[int, str | 
         return int(free_bytes), None
     return budget, (f"sizing against the pool lease budget {budget / 2**20:g} MiB, "
                     f"not the card's {free_bytes / 2**30:.2f} GiB free")
+
+
+def leased_free_bytes(free_bytes: int, *, device=0, held=0) -> int:
+    """What a run may still take of a card: ``free_bytes``, or what its memory lease leaves beside the ``held`` bytes.
+
+    THE BREAKAGE: the check before a run took the lease (:func:`sizing_free_memory`), the forecast itself the whole
+    card. Under leases of 5,200 to 9,000 MiB a run stayed whole and used up to 10.4 GiB of somebody else's memory.
+
+    ``device`` and ``held`` may be functions: without a lease nobody asks the card for them.
+    """
+    from gpuwm.core.card_queue import granted_cards
+    lease = pool_lease_budget_bytes(int(device() if callable(device) else device)) if granted_cards() else None
+    if lease is None:
+        return int(free_bytes)
+    return max(0, min(int(free_bytes), lease - int(held() if callable(held) else held)))
 
 
 def cuda_device_identity(device: int) -> dict | None:
@@ -296,7 +313,13 @@ def _probe(argv, write):
                     from pathlib import Path as _Path
                     _root = _Path(argv[1])
                     _metadata = _runpy.run_path(str(_root / "compiler_metadata.py"))
-                    _platform_helpers = _runpy.run_path(str(_root / "certify" / "compile_platform.py"))
+                    # A forecast that asks about its own card has the second one
+                    # loaded, with the digest of the unchanged compiler library.
+                    _own = (sys.modules.get("gpuwm.certify.compile_platform")
+                            if globals().get("_GPUWM_PROBE_IN_PROCESS") else None)
+                    _platform_helpers = (
+                        vars(_own) if _own is not None else
+                        _runpy.run_path(str(_root / "certify" / "compile_platform.py")))
                     _nvrtc.getVersion()
                     _ptx = _metadata["nvrtc_banner"](_nvrtc, _platform_helpers["nvrtc_library"]())
                 except Exception:
@@ -322,6 +345,9 @@ def _probe(argv, write):
             _platform = None
         payload = {
             "free_bytes": _free,
+            # Whether that figure is short of the context of the program that read it: the parent adds it back.
+            "own_context_on_card": bool(globals().get("_GPUWM_PROBE_IN_PROCESS")
+                                        or _nvml_free is None or int(free) <= _nvml_free),
             "free_bytes_memgetinfo": int(free),
             "free_bytes_nvml": _nvml_free,
             "total_bytes": int(total),
@@ -390,6 +416,58 @@ PROBE_EXIT_NO_RUNTIME = 4
 #: whole: other reasons quote an error, and an error that merely mentions
 #: a cupy module is not a missing CuPy.
 PROBE_REASON_NO_RUNTIME = "the GPU runtime (CuPy) is not installed"
+
+
+#: Under this much free memory every question goes to CUDA itself: there a context may not open, and only CUDA says so.
+KEPT_ANSWER_LEAST_FREE_BYTES = 1024 ** 3
+
+#: By device: the last full answer in this process, and the bytes in use on the card while it was given.
+_KEPT_ANSWERS: dict[int, tuple[dict, int]] = {}
+
+
+def _card_in_use(device):
+    """``(bytes in use, per cent busy)`` of a CUDA device from the driver's library, or None.  Opens no context."""
+    from gpuwm.cards import in_use
+    try:
+        import cupy as cp
+        bus_id = cp.cuda.runtime.deviceGetPCIBusId(int(device))
+    except Exception:  # noqa: BLE001 - no address, no short answer
+        return None
+    return in_use(bus_id.decode("ascii") if isinstance(bus_id, bytes) else str(bus_id))
+
+
+def device_memory_reading(*, device=0) -> dict | None:
+    """:func:`device_memory_probe_subprocess` with its failure report, asked in full once in a process.
+
+    THE BREAKAGE: a preparation asks before the host decode, after it and before the first card allocation, because
+    another program may take the card in between.  Each time a new interpreter loaded CuPy, opened the card and ran
+    nvidia-smi for the same facts, 1.1 to 1.4 s a question.  Between two questions only the memory in use changes,
+    and the driver's library says that in milliseconds without a context.  So the first answer is kept, and later ones
+    are that answer less what was taken since, or plus what was given back.
+
+    The full question is asked again when the use changed while the first one was answered, when the driver's library is
+    silent, when less than :data:`KEPT_ANSWER_LEAST_FREE_BYTES` are left, and in a process with a context of its own.
+    """
+    device = int(device)
+    now = _card_in_use(device)
+    kept = _KEPT_ANSWERS.get(device)
+    if now is not None and kept is not None and not process_holds_primary_context(device):
+        answer, used = kept
+        taken = now[0] - used
+        if answer["free_bytes"] - taken >= KEPT_ANSWER_LEAST_FREE_BYTES:
+            moved = {name: min(answer["total_bytes"], answer[name] - taken)
+                     for name in ("free_bytes", "free_bytes_memgetinfo", "free_bytes_nvml")
+                     if type(answer.get(name)) is int}
+            return dict(answer, **moved, utilization_gpu_percent=now[1])
+    answer = device_memory_probe_subprocess(device=device, report_failure=True)
+    _KEPT_ANSWERS.pop(device, None)
+    if (now is not None and answer is not None and answer.get("cuda_error") is None
+            and type(answer.get("free_bytes")) is int and type(answer.get("total_bytes")) is int
+            and not process_holds_primary_context(device)):
+        after = _card_in_use(device)
+        if after is not None and after[0] == now[0]:
+            _KEPT_ANSWERS[device] = (answer, now[0])
+    return answer
 
 
 def device_memory_probe_reason(*, run=None) -> str | None:
@@ -492,6 +570,12 @@ def _probe_in_process(device, helper_root):
     namespace = {"_GPUWM_PROBE_IN_PROCESS": True, "__name__": "gpuwm_device_probe"}
     exec(compile(_DEVICE_MEMORY_PROBE_SOURCE, "<gpuwm device probe>", "exec"),
          namespace)
+    from gpuwm.cards import readings
+    read = readings() if os.environ.get("CUDA_VISIBLE_DEVICES") not in ("", "-1") else None
+    if read is not None:
+        by_address = {one.bus_id.lower().lstrip("0"): (one.used_mib * 1024 ** 2, one.busy, one.total_mib * 1024 ** 2)
+                      for one in read}
+        namespace["_nvml_load"] = lambda: (by_address, len(read))
     streams = {"out": [], "err": []}
     previous = cp.cuda.runtime.getDevice()
     try:
@@ -577,7 +661,62 @@ def _device_memory_probe(*, run=None, device=0, report_failure=False
     free = payload.get("free_bytes") if isinstance(payload, dict) else None
     if not isinstance(free, int) or isinstance(free, bool):
         return None, "the probe reported no free-memory figure"
+    if payload.get("own_context_on_card") is True:
+        from gpuwm.core.device_inventory import profile_from_device_probe
+        profile = profile_from_device_probe(payload)
+        if profile is not None:
+            payload["free_bytes"] = profile.free_before_own_context(free, payload.get("total_bytes"))
     return payload, None
+
+
+#: The question under way for this process, begun by :func:`ask_the_card_ahead`: (selected cards, when, thread, answer).
+_ASKED: list = []
+#: An answer older than this is not taken: what is free on a card changes.
+_ASKED_SECONDS = 20.0
+
+
+def ask_the_card_ahead() -> None:
+    """Begin the next :func:`device_memory_probe_subprocess` now, beside the caller.
+
+    THE COST THIS REMOVES.  Both processes of a met_em start waited for this subprocess, 0.8 and 0.6 s of a start of
+    20 s, with nothing else to do.  The next plain question takes this answer, once; one asked for other cards, or by
+    a process that has a context by then, asks for itself.
+    """
+    import threading
+    import time
+
+    answer = []
+    thread = threading.Thread(target=lambda: answer.append(_device_memory_probe()), name="ask-the-card", daemon=True)
+    _ASKED[:] = [(os.environ.get("CUDA_VISIBLE_DEVICES"), time.monotonic(), thread, answer)]
+    thread.start()
+
+
+def ask_for_downscale(tokens) -> None:
+    """Begin the question ``gpuwm downscale`` puts to the local card before the command's own imports.
+
+    THE COST THIS REMOVES.  Every nest and every plan of one (``--dry-run``) waited 0.6 to 0.75 s for the answer, after
+    0.6 s of imports.  A call that names its card or its memory, or asks for help, puts no question.
+    """
+    if any(word in ("-h", "--help") or word.startswith(("--card", "--vram")) for word in tokens):
+        return
+    try:
+        ask_the_card_ahead()
+    except (MemoryError, RuntimeError):     # no thread to be had: asked in its place, as before
+        _ASKED.clear()
+
+
+def _asked_ahead(device) -> tuple | None:
+    """The answer of :func:`ask_the_card_ahead` for ``device`` of the cards selected now, taken once."""
+    import time
+
+    if not _ASKED:
+        return None
+    cards, when, thread, answer = _ASKED.pop()
+    if (device != 0 or cards != os.environ.get("CUDA_VISIBLE_DEVICES") or time.monotonic() - when > _ASKED_SECONDS
+            or process_holds_primary_context(device)):
+        return None
+    thread.join()
+    return answer[0] if answer else None
 
 
 def device_memory_probe_subprocess(*, run=None, device=0,
@@ -627,5 +766,8 @@ def device_memory_probe_subprocess(*, run=None, device=0,
     it says the preparation's own context would fail.
     """
 
+    ahead = _asked_ahead(device) if run is None and not report_failure else None
+    if ahead is not None:
+        return ahead[0]
     return _device_memory_probe(
         run=run, device=device, report_failure=report_failure)[0]

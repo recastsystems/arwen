@@ -38,6 +38,10 @@ map review. A raw column replay alone does not qualify a forecast.
 
 Fast mode inlines native routines to avoid their large device-call frames. Strict mode keeps the native calls and libm helpers. Fast mode uses CUDA FP32 elementary functions. The cold native rmol local is read before assignment; the deterministic zero frame and its whole-native context witness are recorded in qualification.json and the retained paper evidence.
 
+WRF gives `k50`, the highest level within 50 m of the ground, no value where the middle of the lowest layer lies above
+50 m (module_bl_mynnedmf.F90:5867,5899) and reads it all the same. It starts at 1 here, the least the loop that reads it takes.
+With a lowest layer thinner than 100 m it is always set and no word changes.
+
 Fast mode splits the native driver at complete-statement boundaries and
 launches nine kernels through a cached CUDA graph. Eight independent updrafts
 run in separate workers; each level's flux additions keep native plume order.
@@ -51,8 +55,22 @@ handles, kept outside serialized forecast state.
 
 The 14 qualified changed settings pass strict single-kernel and graph
 replay against 90 retained native columns each, with 0/234270 differing
-native output words and no exclusions. Each has a real fast forecast and
-a reviewed Rust map. Interleaved same-card RTX 4090 timing gives:
+native output words and no exclusions: measured again on 29 December 2026 on
+the strict text 2a72fd3059558f63, 49 levels, RTX 5090. The lowest layer of
+these columns is 52 to 53 m thick, so they do not reach the case of `k50` above.
+
+To make it again: `referee.py` writes the native program, built from WRF's own
+module with the flags in `qualification.json` and `-finit-local-zero`, so that
+the unset `rmol` is zero in every run. It has to run on glibc 2.39 (Ubuntu
+24.04), whose functions the strict text follows; on glibc 2.43 1 to 137 of 234270
+words a row differ from the retained frames. With `GPUWM_WRF_EXACT=1`,
+`adapter_replay.py CAPTURES FRAMES --all-slabs` compares the shipped route
+(`MYNN471_PHASE_PROOF=1` for the graph), and `qualify_controls.py WORK CAPTURES
+--shipped` the shipped kernel; WORK holds `referee` and its `schema.json`.
+
+Each setting has a real fast forecast and a reviewed Rust map of 2 November 2026,
+on an earlier text (4a4cd949cb3676a6); neither they nor these times were made
+again since. Interleaved same-card RTX 4090 timing gave:
 
 | Setting | Stage/default MYNN |
 |---|---:|

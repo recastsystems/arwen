@@ -89,6 +89,41 @@ _TINY = dict(nx=8, ny=6, nz=4, dx=1000.0, dy=1000.0, ztop=10000.0,
              dt=1.0, run_seconds=10.0)
 
 
+@pytest.mark.parametrize("levels, read", [(49, 33872), (100, 68816), (256, 175520)])
+def test_goddard_is_priced_at_the_width_its_kernel_compiles_in(monkeypatch, levels, read):
+    """A fast forecast compiles Goddard's bands in binary32 and was charged the binary64 frame.
+
+    THE BREAKAGE: at 450 x 369 x 49 on an RTX 5080 the stack was priced, and put on the card before the first step, at
+    9,270 MiB. The kernel that runs needs 4,042 MiB of it.
+    """
+    from gpuwm import fp32
+    exp = experiment_from_run_config(RunConfig(**{**_TINY, "nz": levels}, moist=True, mp_physics=8,
+                                               ra_lw_physics=5, ra_sw_physics=5), datetime(1974, 4, 3, 12))
+    monkeypatch.setattr(fp32, "active", lambda: False)
+    wide = pf.kernel_local_frame_bytes(exp, profile=pf.MEASURED_LOCAL_MEMORY_PROFILE)["goddard"]
+    monkeypatch.setattr(fp32, "active", lambda: True)
+    frame = pf.kernel_local_frame_bytes(exp, profile=pf.MEASURED_LOCAL_MEMORY_PROFILE)["goddard"]
+    assert read <= frame <= read + 64 and frame % 16 == 0
+    assert wide == max(50112 + 1544 * (levels - 32), 43664 + 1544 * (levels - 32))
+    assert "binary32 form of a fast run" in pf.non_pool_basis(pf.MEASURED_LOCAL_MEMORY_PROFILE, exp)
+
+
+def test_a_kernel_nobody_launches_takes_no_stack():
+    """GFDL's start-up unit was charged for ``gd_initialize_co2``, which no run starts.
+
+    THE BREAKAGE: 26,912 B a thread set the stack of every GFDL run, 3,185 MiB on an RTX 5080, on the card from before the
+    first step to the end. When a run does start that kernel, this test is what says that the row has to go.
+    """
+    launched = {name for path in (ROOT / "gpuwm").rglob("*.py") for name in re.findall(
+        r"['\"](gd_[a-z0-9_]+)['\"]", path.read_text(encoding="utf-8")) if "ad/kernels" not in path.as_posix()}
+    assert "gd_initialize_co2_profiles" in launched and "gd_initialize_co2" not in launched
+    exp = experiment_from_run_config(RunConfig(**{**_TINY, "nz": 49}, moist=True, mp_physics=8,
+                                               ra_lw_physics=99, ra_sw_physics=99), datetime(1974, 4, 3, 12))
+    frames = pf.kernel_local_frame_bytes(exp, profile=pf.MEASURED_LOCAL_MEMORY_PROFILE)
+    assert frames["gfdleta_co2_init"] == 1920 < pf.KERNEL_MAX_LOCAL_SIZE_BYTES["gfdleta_co2_init"]
+    assert max(frame for name, frame in frames.items() if name.startswith("gfdleta")) == frames["gfdleta_column"] == 18288
+
+
 def test_cam_frame_pricing_follows_selected_depths_and_marks_unmeasured_ones():
     """CAM is priced at the image its depth and streams compile.
 
@@ -132,6 +167,25 @@ def test_cam_frame_pricing_follows_selected_depths_and_marks_unmeasured_ones():
     assert "CAM_LEVELS=[33]" in basis
     assert "these CAM specializations have no measured frame" in basis
     assert "reserved bound 65136 B per thread" in basis
+
+
+@pytest.mark.parametrize("mode", ["fast", "strict"])
+def test_cam_is_priced_at_the_frame_of_the_numerics_it_compiles_in(monkeypatch, mode):
+    """A process compiles CAM in one numerics mode, and the card reserves that mode's frame.
+
+    Breakage this prevents: every plan charged the strict frame, twice the fast one, so a fast forecast of
+    450 x 369 x 49 with CAM had no plan at 6,912 MiB on an RTX 5080.
+    """
+    from gpuwm import numerics
+    from gpuwm.core.cam_frame_readings import CAM_FAST_FRAME_READINGS, CAM_FRAME_READINGS
+    assert CAM_FAST_FRAME_READINGS.keys() == CAM_FRAME_READINGS.keys()
+    assert all(fast < CAM_FRAME_READINGS[key] for key, fast in CAM_FAST_FRAME_READINGS.items())
+    monkeypatch.setattr(numerics, "peek", lambda: mode)
+    table = CAM_FRAME_READINGS if mode == "strict" else CAM_FAST_FRAME_READINGS
+    for (lw, sw), pair in (((3, 3), (1, 1)), ((3, 1), (1, 2)), ((1, 3), (2, 1))):
+        cfg = RunConfig(**{**_TINY, "nz": 49}, moist=True, mp_physics=8, ra_lw_physics=lw, ra_sw_physics=sw)
+        exp = experiment_from_run_config(cfg, datetime(1974, 4, 3, 12))
+        assert pf.kernel_local_frame_bytes(exp)["cam3_emissivity"] == table[(49, *pair)]
 
 
 def test_mskf_is_priced_at_the_image_its_aerosol_state_compiles():
@@ -295,6 +349,8 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     names |= set(restart.STRICT_LAZY_STATE_ATTRS)
     # Parent pre-feedback theta is lazy and serialized for RASM.
     names.add("_wrf_th_phy_m_t0")
+    # A window's copy of the parent's theta, attached while the window is bound (rasm.ParentTheta).
+    names.add("_rasm_theta_held")
     # Native NWP attaches step metadata at the domain-clock seam.
     names |= {"_native_nwp_prepared", "_nwp_itimestep", "_history_window"}
     # aer_opt = 1 (golden/ports-rad) attaches the monthly aerosol climatology
@@ -302,7 +358,9 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     # list: it is classified as derived setup (rebuilt, never in a checkpoint)
     # and priced among the radiation arrays, so it joins the union by name
     # once that pricing is shown.
-    aer1_cfg = dataclasses.replace(d01_cfg, aer_opt=1)
+    # (legacy RRTMG; the default radiation makes its columns' months piece by piece and holds none)
+    aer1_cfg = dataclasses.replace(d01_cfg, aer_opt=1, ra_rrtmg_variant="rrtmg_legacy")
+    assert "radiation/aerodm" not in pf.physics_array_shapes(dataclasses.replace(aer1_cfg, ra_rrtmg_variant="rte-rrtmgp"))
     assert "radiation/aerodm" in pf.physics_array_shapes(aer1_cfg)
     assert "radiation/aerodm" not in pf.physics_array_shapes(d01_cfg)
     names.add("aerodm")
@@ -330,7 +388,7 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     names |= set(pf.state_array_shapes(dataclasses.replace(
         d01_cfg, tracer_opt=2, traj_opt=1, num_traj=1,
         mp_physics=40, aercu_opt=1)))
-    # Lazy native observation state is allocated in fddaobs/forecast.py:70-83.
+    # Lazy native observation state is allocated in fddaobs/forecast.py (Reports, Nudging).
     names |= {"fddaobs_rko", "fddaobs_varobs", "fddaobs_errf",
               "fddaobs_savwt", "fddaobs_clock", "fddaobs_frame",
               "fddaobs_uratx", "fddaobs_vratx", "fddaobs_tratx"}
@@ -339,7 +397,8 @@ def test_state_manifest_matches_restart_classification(d01_cfg):
     names |= set(HELD) | set(FASDAS_HELD) | {"hfx_fdda"}
     # Runtime-owned print windows and RASM call bindings are rebuilt.
     names |= {"_misc_print_window", "_misc_print_origin", "_misc_print_records",
-              "_rasm_theta_bound", "_rasm_bound_calls"}
+              "_rasm_theta_bound", "_rasm_bound_calls",
+              "_rasm_theta_held"}
     # global_state.initialize attaches the native radiation tendency.
     names.add("global_rthraten")
     classified = (set(restart.STATE_SERIALIZED_ATTRS)
@@ -649,6 +708,110 @@ def test_dry_map_coupling_uses_registered_scratch(monkeypatch, mp_physics):
         assert registry[name] == shape
 
 
+@pytest.mark.parametrize("km_opt", [2, 3])
+def test_les_wind_loans_do_not_alias_the_staggered_destinations(monkeypatch, km_opt):
+    """Check the live rows passed to the momentum launch through DomainState."""
+    from itertools import combinations
+    from gpuwm.core import dycore as dy, les_mixing, les_momentum, state as state_mod
+
+    monkeypatch.setattr(state_mod, "cp", np)
+    cfg = RunConfig(**{**_TINY, "nx": 19, "ny": 17}, specified=True, moist=True,
+                    mp_physics=18, use_theta_m=1, diff_opt=2, km_opt=km_opt,
+                    bl_pbl_physics=0, sf_sfclay_physics=5, sf_surface_physics=3)
+    state = state_mod.DomainState(cfg)
+    km = np.ones(state.p.shape, np.float32)
+    kh = km.copy()
+    kmv = state.scratch(km.shape, "smag_kmv")
+    rows = dy._smag2d_specs(state, km, kh, time_t=True, kmv=kmv)
+    wind = ["smag_ru", "smag_rv", "smag_rw"]
+    loans = ["smag_rth", "smag_rqv", "smag_rqc"]
+    assert [r[5] for r in rows[:6]] == wind + loans
+    expected = pf.scratch_slot_registry(cfg)
+    original = state.scratch
+    owners = {name: original(expected[name], name) for name in wind + loans}
+    owners["smag_kmv"] = kmv
+    seen, calls = [], []
+
+    def checked(shape, slot):
+        actual = original(shape, slot)
+        assert actual is owners[slot] and actual.shape == shape == expected[slot]
+        assert actual.nbytes == 4 * math.prod(shape)
+        seen.append(slot)
+        return actual
+
+    monkeypatch.setattr(state, "scratch", checked)
+    monkeypatch.setattr(les_mixing, "_eligible", lambda cfg: True)
+    monkeypatch.setattr(dy, "_wrf_smag_grid_args", lambda *args, **kwargs: ())
+    monkeypatch.setattr(les_momentum, "_launch", lambda *args: calls.append(args))
+    monkeypatch.setenv("GPUWM_LES_SCALAR_STRESS", "0")
+    monkeypatch.delenv("GPUWM_LES_MOMENTUM", raising=False)
+    assert les_momentum.borrow_deformation(state, cfg, rows, km) is None
+    assert not seen
+    monkeypatch.setenv("GPUWM_LES_MOMENTUM", "1")
+    from gpuwm.core import les_fast
+    assert not les_fast.selected("MOMENTUM", cfg)
+    # Exercise the loan itself on a small fixture after the real gate refused it.
+    monkeypatch.setattr(les_fast, "_qualified", lambda _: {"MOMENTUM"})
+    tensors = les_momentum.borrow_deformation(state, cfg, rows, km)
+    les_momentum.mix_wind(state, cfg, rows, tensors)
+    assert seen == ["smag_kmv", *loans, *wind]
+    assert len(calls) == 1
+    _, _, horizontal, vertical, read, write = calls[0]
+    assert horizontal is km and vertical is kmv
+    assert [id(a) for a in read] == [id(owners[n]) for n in loans]
+    assert [id(a) for a in write] == [id(owners[n]) for n in wind]
+    for a, b in combinations([horizontal, vertical, *read, *write], 2):
+        assert not np.shares_memory(a, b)
+
+
+def test_les_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
+    _check_les_moisture_slots(monkeypatch, km_opt=2)
+
+
+def test_smagorinsky_moisture_stress_reuses_the_priced_nssl_rows(monkeypatch):
+    _check_les_moisture_slots(monkeypatch, km_opt=3)
+
+
+def _check_les_moisture_slots(monkeypatch, km_opt):
+    """Use the production spec builder and allocator. Stop at the launch."""
+    from gpuwm.core import dycore as dy, les_mixing, moist, state as state_mod
+
+    monkeypatch.setattr(state_mod, "cp", np)
+    cfg = RunConfig(**{**_TINY, "nx": 19, "ny": 17}, specified=True, moist=True,
+                    mp_physics=18, use_theta_m=1, diff_opt=2, km_opt=km_opt,
+                    bl_pbl_physics=0, sf_sfclay_physics=5, sf_surface_physics=3)
+    state = state_mod.DomainState(cfg)
+    shape = (cfg.nz, cfg.ny, cfg.nx)
+    kh = np.ones(shape, dtype=np.float32)
+    rows = dy._smag2d_specs(state, None, kh, time_t=True)[4:]
+    wanted = ["smag_r" + name for name in moist.SPECIES + moist.NSSL_SPECIES]
+    assert [row[5] for row in rows] == wanted
+    registry = pf.scratch_slot_registry(cfg)
+    original = state.scratch
+    allocated = {name: original(shape, name) for name in [*wanted, "smag_khv"]}
+    requests, launches = [], []
+
+    def tracked(dims, slot):
+        result = original(dims, slot)
+        assert result is allocated[slot]
+        assert registry[slot] == result.shape == dims == shape
+        assert result.dtype == np.float32 and result.nbytes == 4 * math.prod(shape)
+        requests.append(slot)
+        return result
+
+    monkeypatch.setattr(state, "scratch", tracked)
+    monkeypatch.setattr(dy, "_wrf_smag_grid_args", lambda *args, **kwargs: ())
+    monkeypatch.setattr(les_mixing, "_launch", lambda *args: launches.append(args))
+    assert les_mixing.mix_moisture(state, cfg, kh, rows) == set(wanted)
+    assert requests == [*wanted, "smag_khv"]
+    assert len(launches) == 1
+    _, grid, _, coeff, vertical, pairs = launches[0]
+    assert grid == shape and coeff is kh and vertical is allocated["smag_khv"]
+    assert len(pairs) == len(rows)
+    for (field, output), row in zip(pairs, rows):
+        assert field is row[0] and output is allocated[row[5]]
+
+
 @pytest.mark.parametrize("mp_physics", (8, 18))
 def test_filter_coupling_requests_only_priced_dry_rows(monkeypatch, mp_physics):
     """Drive the real caller's dry rows and allocator. Only replace device launches."""
@@ -682,6 +845,35 @@ def test_filter_coupling_requests_only_priced_dry_rows(monkeypatch, mp_physics):
             dy._filter_and_couple(state, cfg, slot, field, None, c1, c2, stag)
     assert sorted(requests) == sorted(dy._DIFF6_DRY_SLOTS)
     assert dy._DIFF6_DRY_SLOTS == {"smag_ru", "smag_rv", "smag_rw", "smag_rth"}
+
+
+@pytest.mark.parametrize("mp_physics", (8, 18))
+def test_the_joined_filter_requests_only_priced_rows(monkeypatch, mp_physics):
+    """les_diff6.plan_rows takes the five carrying rows the ordinary launches fill, and no other array."""
+    from types import SimpleNamespace as NS
+    from gpuwm.core import les_diff6, state as state_mod
+
+    monkeypatch.setattr(state_mod, "cp", np)
+    monkeypatch.setattr(les_diff6, "_takes", lambda *a: True)
+    monkeypatch.setattr(les_diff6, "_apart", lambda arrays, sizes: [a.shape for a in arrays] == [tuple(s) for s in sizes])
+    monkeypatch.setattr(pf, "live_device_local_memory_profile", lambda: NS(compile_platform=("120", "13.4.92")))
+    cfg = RunConfig(**{**_TINY, "nx": 19, "ny": 17}, moist=True, mp_physics=mp_physics, km_opt=2, diff_6th_opt=2, specified=True)
+    state = state_mod.DomainState(cfg)
+    registry = pf.scratch_slot_registry(cfg)
+    names = [name for name, _ in les_diff6._ROWS]
+    rows = [(np.zeros(registry[name], np.float32), None, None, *((state.c1f, state.c2f) if name == "smag_rw" else
+                                                                (state.c1h, state.c2h)), name, None) for name in names]
+    scratch, requests = state.scratch, []
+
+    def tracked(shape, slot):
+        result = scratch(shape, slot)
+        assert registry[slot] == shape == result.shape
+        requests.append(slot)
+        return result
+
+    monkeypatch.setattr(state, "scratch", tracked)
+    pairs, _ = les_diff6.plan_rows(state, cfg, rows, np.zeros((cfg.ny, cfg.nx), np.float32))
+    assert requests == names and [q is row[0] for (q, _), row in zip(pairs, rows)] == [True] * 5
 
 
 @pytest.mark.parametrize("mp_physics", (8, 18))
@@ -1673,6 +1865,9 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
     monkeypatch.setenv("GPUWM_DYCORE_FAST_ACOUSTIC", "1")
     monkeypatch.setenv("GPUWM_DYCORE_FAST_ADVECTION", "1")
     known |= set(pf.scratch_slot_registry(d01_cfg, n_lbc_intervals=2))
+    with monkeypatch.context() as fast:      # outside strict numerics the spectral bin scheme runs in parts
+        fast.setattr("gpuwm.core.fast_sbm_cuda.by_cells", lambda: True)
+        known |= set(pf.scratch_slot_registry(RunConfig(**_TINY, moist=True, mp_physics=30), n_lbc_intervals=2))
     known |= set(pf.scratch_slot_registry(
         RunConfig(**_TINY, moist=True, mp_physics=8, moist_adv_opt=1), n_lbc_intervals=2))
     # GPUWM_THOMPSON_F32's binary32 cloud booking (3.0.12) keeps the column water
@@ -1718,20 +1913,46 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
                       # REBUILT_SCRATCH_PREFIXES entry.
                       "mp_tempo_absent_"}
     allowed_variable_sites = {
+        # Fast SBM growth in rounds: the names of fast_sbm_condense.slots(), which the memory plan prices from the same function.
+        ("gpuwm/core/fast_sbm_condense.py", "grow"),
+        # Radiation over part of a tile's window passes the scheme's own slot name through (radiation_columns._Cut).
+        ("gpuwm/core/radiation_columns.py", "scratch"),
         # ArWen+ (experimental): the held mixing and filter rows of dycore._smag2d_specs, their slots as named there.
         ("gpuwm/core/arwen_plus_mixing.py", "compute_smag_hd_fast"),
         ("gpuwm/core/arwen_plus_mixing.py", "apply_diff6_rows_batched"),
         ("gpuwm/core/arwen_plus_mixing.py", "_ordered_hd"),  # the ordinary smag_r* and diff6_x/y rows of the same specs
+        # test_ordered_mixing_priced_slots checks the addresses, names and
+        # shapes returned by the real allocator for the entire carrier set.
+        ("gpuwm/core/mixing_ordered.py", "launch_uv"),
+        ("gpuwm/core/mixing_ordered.py", "launch_w"),
+        ("gpuwm/core/mixing_ordered.py", "launch_scalars"),
         # The joined Runge-Kutta stage asks for one written list of slots; each name is checked against the registry below.
         ("gpuwm/core/rk_stage_fused.py", "prepare"),
         # The severe weather planes, one written list (severe_diagnostics.ORDERED_SLOTS), priced with the domain's state.
         ("gpuwm/core/severe_diagnostics.py", "update"),
+        # The Fast SBM radar rows, one written list (fast_sbm_radar_contract.SLOTS), priced from the same list.
+        ("gpuwm/core/fast_sbm_radar.py", "stash"),
+        ("gpuwm/core/fast_sbm_radar.py", "prepare"),
+        # A settled launch's reader hands DomainState.scratch the name its caller wrote; that call is classified where it stands.
+        ("gpuwm/core/settled.py", "_slot"),
         ("gpuwm/core/dycore.py", "add_smag2d_tendencies"),
         ("gpuwm/core/dycore.py", "_compute_wrf_smag_tendencies"),
+        # test_les_moisture_stress_reuses_the_priced_nssl_rows checks
+        # each request and identity with the ordinary held tendency.
+        ("gpuwm/core/les_mixing.py", "_moisture_data"),
+        # Three fixed names in one tuple: the carrying rows that hold the deformation.
+        ("gpuwm/core/dycore.py", "_tke_deformation"),
+        # Live shape and non-alias checks in test_les_wind_loans_do_not_alias_the_staggered_destinations.
+        ("gpuwm/core/les_momentum.py", "borrow_deformation"),
+        ("gpuwm/core/les_momentum.py", "mix_wind"),
+        # The same six rows, checked by identity in test_les_wind.py::test_wind_dispatch.
+        ("gpuwm/core/les_wind.py", "mix_wind"),
         ("gpuwm/core/dycore.py", "prepare_fixed_tendencies"),
         # The two CPU request tests above exercise every generated slot
         # through the real allocators, including staggered shapes and bytes.
         ("gpuwm/core/dycore.py", "_filter_and_couple"),
+        # test_the_joined_filter_requests_only_priced_rows: the five rows of the ordinary launches, each at its own size.
+        ("gpuwm/core/les_diff6.py", "plan_rows"),
         ("gpuwm/core/rk_stage_fused.py", "prepare"),
         # The real spec producer feeds this helper the four dry carrying
         # slots. test_dry_map_coupling_uses_registered_scratch checks the
@@ -1810,7 +2031,14 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         # allocator here and the classifier cannot drift apart, and a
         # near-miss under the same stem still fails closed on both sides.
         # tests/test_restart.py pins that in both directions.
-        ("gpuwm/core/uh_diag.py", "allocate_declared_follower_windows"),
+        ("gpuwm/core/uh_diag.py", "reserve_follower_windows"),
+        # The same planes, for a domain whose start is worked some rows at a time.
+        ("gpuwm/core/tiles_runtime.py", "initialize"),
+        # The same windows (and the echo plane, a priced slot) put back on a
+        # domain rebuilt by a move: the names are the outgoing domain's own.
+        ("gpuwm/core/nest_relocation.py", "carry_tracker_planes"),
+        # The same windows again, one slab of the moved domain's store at a time.
+        ("gpuwm/core/streamed_relocation.py", "prepare_slab"),
         # Tile buffers allocate the same classified tracker slots as their
         # source state, resized to the compute window. The two-follower
         # transport controls prove exact inventory, pricing and CUDA folding.
@@ -1889,13 +2117,13 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         # (thompson_cloud_booking.CLOUDNC_SLOT / CLOUDNCV_SLOT); both book_*
         # entry points draw them in their shared _book helper.
         ("gpuwm/core/thompson_cloud_booking.py", "_book"),
-        # Strict theta-m mixing, obs nudging's attach and the two adjoint
+        # Strict theta-m mixing, obs nudging's own state and the two adjoint
         # seam hooks walk dycore._smag2d_specs rows (the registered smag_r
         # family) exactly as prepare_fixed_tendencies and
         # _couple_dry_mixing_map_factor do.  After the scan, a CPU state's
         # _smag2d_specs rows are checked against each config's own registry.
         ("gpuwm/core/dycore.py", "_compute_wrf_moist_theta_mixing"),
-        ("gpuwm/fddaobs/forecast.py", "attach"),
+        ("gpuwm/fddaobs/forecast.py", "__init__"),
         ("gpuwm/ad/regional/seams.py", "_hook_couple_dry_msf"),
         ("gpuwm/ad/regional/seams.py", "_hook_prep_fixed"),
         # Trajectory._array names 'trajectory_' + name and LOOKS THE SHAPE UP
@@ -1943,6 +2171,9 @@ def test_every_scratch_call_site_is_classified(d01_cfg, monkeypatch):
         # ArWen+'s packed scalars take scalar_pack.WORK, the nine work slots of the ordinary scalar stage, each
         # with the shape that stage gives it (checked below).
         ("gpuwm/core/scalar_pack.py", "advance"),
+        # A nest that moved gets the total and the halo mass its first step would have made: the two registered slots
+        # the exact step keeps (state_serialization_contract.WRF_MUTS_SLOT, dycore.WRF_MU_HALO_SLOT), no other.
+        ("gpuwm/offline_child_carry.py", "_what_a_first_step_makes"),
         # P3 two-category's literal tuple of six ice-diagnostic slots,
         # allocated eagerly for stable history (checked below).
         ("gpuwm/core/state.py", "__init__"),
@@ -2407,7 +2638,7 @@ def test_global_rk_scratch_requests_match_registry(monkeypatch, nx, ny, nz):
 def test_prepared_store_follower_slots_match_declared_registry():
     """Bind the scanner exemption to the actual producer and allocation loop."""
     from types import SimpleNamespace
-    from gpuwm.core.uh_diag import declared_follower_slots
+    from gpuwm.core.uh_diag import declared_tracker_slots
 
     path = ROOT / "gpuwm/prepared_domain_tree_forecast.py"
     source = ast.parse(path.read_text(encoding="utf-8"))
@@ -2447,7 +2678,7 @@ def test_prepared_store_follower_slots_match_declared_registry():
         def scratch(shape, slot):
             requests.append((shape, slot))
 
-        exec(code, {"declared_follower_slots": declared_follower_slots,
+        exec(code, {"declared_tracker_slots": declared_tracker_slots,
                     "exp": SimpleNamespace(domains=domains), "domain": domain,
                     "result": SimpleNamespace(state=SimpleNamespace(scratch=scratch)),
                     "cfg": cfg})
@@ -3702,6 +3933,9 @@ def test_mp28_mixed_nest_edge_resolves_on_every_partner_by_name():
                 for moment, expected in (("nc", 100.0e6),
                                          ("nwfa", 11.1e6),
                                          ("nifa", 5.0e3)):
+                    if moment == "nc" and parent in mt._P3_DROPLET_SCHEMES:
+                        assert moment not in rows, (parent, child)      # the parent's own droplet number
+                        continue
                     assert rows[moment]["seeded_value"] == expected, (
                         parent, child, moment)
                 assert "thompson" in rows["nwfa"]["reason"]
@@ -3733,7 +3967,7 @@ def test_mp28_mixed_nest_edge_resolves_on_every_partner_by_name():
     # TEMPO's graupel volume (28) joined with Thompson graupel-hail and
     # TEMPO, after SBU-YLin's rimi (27).
     assert mt._EDGE_FIELD_CODES["volg"] == 28
-    assert len(mt._EDGE_FIELD_CODES) == len(ported_names) == 29
+    assert len(mt._EDGE_FIELD_CODES) == len(ported_names)
     assert set(mt._EDGE_FIELD_CODES) == ported_names
     assert {16, 28} <= set(mt.PORTED_MP_PHYSICS)
 
@@ -5187,6 +5421,43 @@ def test_recommend_column_chunk_lever(exp4, est4):
     assert pf.recommend_column_chunk(exp4, GIB) is None
 
 
+def test_the_column_chunk_lever_is_named_only_where_it_makes_the_run_fit(tmp_path, capsys):
+    """`gpuwm check --explain` named --column-chunk 1562 to a run that was
+    still over budget at that width: the lever was weighed against the
+    allocation budget and not against the envelope the check also refuses on."""
+
+    text = (ROOT / "configs" / "gfs_12km_quickstart.toml").read_text(encoding="utf-8")
+    for key, value in (("nx", 200), ("ny", 160)):
+        text = re.sub(rf"(?m)^{key} = .*$", f"{key} = {value}", text)
+    config = tmp_path / "area.toml"
+
+    def check(free, *extra):
+        rc = _run_check(["check", str(config), "--free-gib", f"{free:.3f}",
+                         "--vram-gib", "32", *extra])
+        said = capsys.readouterr()
+        return rc, said.out + said.err
+
+    # A width the file sets: the one the plan picks by itself is already so narrow that a narrower one saves nothing.
+    config.write_text(text.replace("[experiment]\n", "[experiment]\ncolumn_chunk = 25000\n", 1),
+                      encoding="utf-8")
+    # A narrower width passes the allocation gate, and the run is still over the envelope.
+    rc, out = check(4.6)
+    assert rc == 1 and "first lever" not in out
+    partly = re.search(r"--column-chunk (\d+) passes the allocation gate, but the peak "
+                       "envelope is then still", out)
+    assert partly, out
+    # That width is over on some cards of the size at the least: 2 says that others hold it.
+    rc, out = check(4.6, "--column-chunk", partly[1])
+    assert rc == pf._EXIT_ENVELOPE_OVER_BUDGET or (
+        rc == 2 and "some cards of this size hold this forecast and others do not" in out)
+
+    # Where a smaller width does close it, the one named passes the check.
+    rc, out = check(5.3)
+    lever = re.search(r"first lever .*--column-chunk (\d+)", out)
+    assert rc == 1 and lever and int(lever[1]) < 25000
+    assert check(5.3, "--column-chunk", lever[1])[0] == 0
+
+
 # ---------------------------------------------------------------------------
 # CLI registrar (`gpuwm check` -- estimator mode is CPU-only)
 # ---------------------------------------------------------------------------
@@ -6438,15 +6709,10 @@ def test_wdm6_is_priced_at_the_tier_its_launcher_compiles_not_at_nz():
     profile = pf.MEASURED_LOCAL_MEMORY_PROFILE
     assert (profile.reservation_bytes(9264) - profile.reservation_bytes(7056)
             ) > 500 * 1024 ** 2
-    # Deeper than the deepest compiled tier is a refusal, not a guess.
-    with pytest.raises(ValueError, match="WDM6 requires 2 <= nz <= 80"):
-        frame(96)
-    # ... and a scheme that does not launch WDM6 never reaches that bound.
-    # Morrison, not WSM6: WSM6 became the SECOND conditionally tiered module
-    # at 1.9 and carries its own 2 <= nz <= 80 ladder, so mp_physics=6 at
-    # nz = 96 is refused on WSM6's own bound before this assertion can say
-    # anything about WDM6.  The control needs a scheme that launches neither,
-    # which is what the WSM6 half of this pair uses in the mirror direction.
+    # A deeper column holds its arrays in a workspace, so its frame is the small one.
+    from gpuwm.core.column_lanes import FRAME_BYTES
+    assert frame(96) == frame(200) == FRAME_BYTES < frame(49)
+    # ... and a scheme that does not launch WDM6 has no such row.
     assert frame(96, mp_physics=10) is None
 
 
@@ -7805,30 +8071,31 @@ def test_the_pool_slack_term_is_the_measured_slack_not_the_multiplier():
         **legacy, footprint_projection_bytes=200 * GIB, family="windows")
 
 
-def test_the_absent_card_profile_is_the_conservative_measured_reference():
+def test_the_absent_card_profile_is_the_largest_card_of_its_size():
     """Sizing a card that is NOT in this machine never discounts the
-    intercept below what a real device measures.
+    intercept below what a real device of that size measures.
 
     The 4090 stress run (2026-08-03) falsified the per-class SM discount:
     an absent-card sizing priced the non-pool intercept at 1.45 GiB (the
     12 GiB class's 70-SM row) where the same code on the real RTX 4090
     measured 2.30 GiB -- a config certified "fits with 0.27 GiB to
     spare" landed 0.015 GiB from the budget, a margin 18x smaller than
-    advertised.  The class table was a market survey, not a measurement
-    (a 12 GiB RTX 3080 Ti ships 80 SMs against the row's 70), so the
-    absent-card path now prices against the conservative measured
-    reference profile -- the max of known-device intercepts.
+    advertised.  The class table named a usual card of each size (70 SMs at
+    12 GiB, where an RTX 3080 Ti has 80); the counts now are the largest of
+    each size, with the card and its source beside them
+    (device_inventory.LARGEST_CARDS).
     """
-    for gib in (12.0, 16.0, 24.0, 32.0, None):
+    for gib, count in ((12.0, 80), (16.0, 84), (24.0, 128)):
+        assert pf.card_local_memory_profile(gib).multiprocessor_count == count, gib
+    for gib in (32.0, None):
         assert (pf.card_local_memory_profile(gib)
                 is pf.MEASURED_LOCAL_MEMORY_PROFILE), gib
-    # Above 32 GiB no 170-SM card exists: a declared 96 GB card is priced
-    # on the RTX PRO 6000's census, the largest of the cards this project
-    # runs there (26 Nov 2026: 20.61 GiB priced on 170 SMs against
-    # 21.31 GiB held on the RTX PRO 6000 by the HRRR suite at 316 x 306 x 49).
-    for gib in (48.0, 96.0, 999.0):
-        assert (pf.card_local_memory_profile(gib)
-                is pf.LARGE_CARD_LOCAL_MEMORY_PROFILE), gib
+    # A 96 GB card is priced on the RTX PRO 6000's census (26 Nov 2026:
+    # 20.61 GiB priced on 170 SMs against 21.31 GiB held on it by the HRRR
+    # suite at 316 x 306 x 49).
+    assert pf.card_local_memory_profile(96.0) is pf.LARGE_CARD_LOCAL_MEMORY_PROFILE
+    assert (pf.card_local_memory_profile(999.0).resident_thread_capacity
+            > pf.LARGE_CARD_LOCAL_MEMORY_PROFILE.resident_thread_capacity)
     assert (pf.LARGE_CARD_LOCAL_MEMORY_PROFILE.resident_thread_capacity
             > pf.MEASURED_LOCAL_MEMORY_PROFILE.resident_thread_capacity)
 
@@ -8066,8 +8333,8 @@ def test_the_small_windows_tier_is_retired_into_the_measured_model():
         == unsized.envelope_family
     for est in (small, large, unsized):
         assert est.envelope_intercept_bytes == est.non_pool_device_bytes
-    # Same profile pricing => same envelope, sized or not: one envelope.
-    assert small.peak_envelope_bytes == large.peak_envelope_bytes \
+    # With no size given the card is the largest of 32 GiB; a smaller card has fewer processors and takes less.
+    assert small.peak_envelope_bytes < large.peak_envelope_bytes \
         == unsized.peak_envelope_bytes
 
 

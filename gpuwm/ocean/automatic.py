@@ -8,7 +8,12 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
+import threading
 import uuid
+
+from gpuwm import offline
+from gpuwm.ocean import wave_inputs
 
 
 def native_binary():
@@ -76,6 +81,35 @@ def _grid_file(path,grid,latitude,longitude,state,physics=None):
     return [name for name in ("water","surface_height","ice") if name in fields]
 
 
+def run_preparation(binary,request_path,log_path,*,timeout=7200.):
+    """Run the Rust preparation. Its report goes to the log; its lines about what it fetches go to the log and to
+    whoever watches the start; a failure is raised as the sentence it ended with.
+
+    The breakage this prevents: every line went to the log alone, so a start that waited for a server that did not
+    answer said "initializing domains" for half an hour, and its failure was an exit status."""
+    from gpuwm.progress import inside_stage
+    wave_inputs.hold(request_path)
+    said="";late=threading.Event()
+    with log_path.open("w",encoding="utf-8") as log:
+        process=subprocess.Popen([str(binary),str(request_path)],stdin=subprocess.DEVNULL,stdout=log,stderr=subprocess.PIPE,
+                                 text=True,encoding="utf-8",errors="replace",**offline.surroundings())
+        def stop():late.set();process.kill()
+        timer=threading.Timer(timeout,stop);timer.start()
+        try:
+            for line in process.stderr:
+                log.write(line);log.flush();said=line.strip() or said
+                if line.startswith("waves: "):
+                    print(line,end="",file=sys.stderr,flush=True);inside_stage(said.removeprefix("waves: "))
+            code=process.wait()
+        finally:
+            timer.cancel()
+            if process.poll() is None:process.kill();process.wait()
+            process.stderr.close()
+    inside_stage(None)
+    if late.is_set():raise RuntimeError(f"the wave preparation did not end within {timeout/3600:g} hours; its log is {log_path}")
+    if code:raise RuntimeError(f"waves: {said.removeprefix('waves: ') or f'the preparation ended with exit code {code}'}. Its log is {log_path}")
+
+
 def prepare_atmosphere(*,grid,latitude,longitude,state,physics,start_time,run_seconds,options):
     from .prepared import PreparedWaves
     if state is None:raise ValueError("waves preparation requires the atmosphere map factors")
@@ -129,8 +163,7 @@ def prepare_atmosphere(*,grid,latitude,longitude,state,physics,start_time,run_se
                              **{name:name for name in surface}}}
             request_path=request_dir/"prepare.json"
             request_path.write_text(json.dumps(request,indent=2)+"\n")
-            with (request_dir/"prepare.log").open("w") as log:
-                subprocess.run([str(binary),str(request_path)],stdout=log,stderr=subprocess.STDOUT,check=True,timeout=7200)
+            run_preparation(binary,request_path,request_dir/"prepare.log")
             receipt=json.loads((attempt/"receipt.json").read_text())
             receipt["identity"]=identity;receipt["request_path"]=str(request_path)
             temporary=receipt_path.with_suffix(".json.new")

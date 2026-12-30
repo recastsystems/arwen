@@ -13,6 +13,8 @@ def node():
 
 def test_ordinary_and_disabled_rebuilds_are_inert_before_any_attribute_read():
     class Unbound:
+        cfg = SimpleNamespace(run=None)     # read for random patterns of the run itself; nothing else is
+
         def __getattr__(self, name):
             pytest.fail(f"inactive reconstruction read {name}")
     bind_reconstructed_member_node(Unbound())

@@ -307,6 +307,7 @@ def test_grid_relative_winds_rotate_through_earth_basis(monkeypatch):
     monkeypatch.setattr(horiz, "_rotate_gpu_fused", lambda u, v, sina, cosa, inverse:
                         (u * cosa - v * sina, v * cosa + u * sina) if inverse else
                         (u * cosa + v * sina, v * cosa - u * sina))
+    monkeypatch.setattr(horiz, "_float32_gpu", lambda value: np.asarray(value, np.float32))
     monkeypatch.setattr(np, "asnumpy", np.asarray, raising=False)
     # The preparation receipt reads the CUDA runtime version through the
     # array module; the NumPy stand-in answers it as no runtime.

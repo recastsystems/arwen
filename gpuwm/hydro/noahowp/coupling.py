@@ -93,6 +93,12 @@ class PreparedCatchmentExchange:
                             "bits": {"1": "invalid CSR, index, weight or row normalization"}},
         }
 
+    def read_parent_from(self, planes):
+        """Launch on ``planes`` in place of the parent's own arrays, by their names in ``arrays``."""
+        order = ("runsrf", "runsub", "soldrain", "ecan", "etran", "edir")
+        self._args = (*self._args[:7], *(planes.get(name, old) for name, old in zip(order, self._args[7:13])),
+                      *self._args[13:])
+
     def launch(self, dt_seconds, *, stream=None):
         import numpy as np
         args = self._args[:3] + (np.float32(dt_seconds),) + self._args[4:]
@@ -181,6 +187,10 @@ class PreparedAccumulatedExchange(PreparedCatchmentExchange):
             "runoff_partition": "per-call differences of SFCRUNOFF + UDRUNOFF; "
                                 "ET = QFX (no canopy/transpiration split published)",
         })
+
+    def read_parent_from(self, planes):
+        super().read_parent_from({"ecan": planes["ecan"]})
+        self._step_args = (self._step_args[0], planes["sfcrunoff"], planes["udrunoff"], *self._step_args[3:])
 
     def launch(self, dt_seconds, *, stream=None):
         self._step_kernel(self._step_grid, self._step_block, self._step_args, stream=stream)

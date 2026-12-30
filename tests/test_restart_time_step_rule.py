@@ -92,7 +92,8 @@ def test_the_checkpoint_time_is_read_in_the_new_steps_ticks():
     assert header["tick_den"] == 1
     assert restart._on_live_ticks(header, 1, 1) is header
     adaptive = {**header, "adaptive_clock": {"step_ticks": 15}}
-    assert restart._on_live_ticks(adaptive, 2, 1) is adaptive
+    # An adaptive run's own step moves with its times (a run that went back and on with a shorter step).
+    assert restart._on_live_ticks(adaptive, 2, 1)["adaptive_clock"] == {"step_ticks": 30}
     with pytest.raises(RestartMismatchError, match="0.5 s"):
         restart._on_live_ticks({"elapsed_ticks": 1, "tick_den": 2}, 1, 1)
 

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from gpuwm.config import RunConfig, SASE_PBL_SCHEME, radiation_enabled, soil_layer_count
+from gpuwm.fast_sbm_radar_contract import SLOTS as FAST_SBM_RADAR_SLOTS, empty_rows as fast_sbm_radar_empty_rows
 from gpuwm.core.physics_inventory import (PHYSICS_SLOT_DISPATCH,
                                           REFL_10CM_MICROPHYSICS,
                                           physics_driver_required)
@@ -128,6 +129,21 @@ VERTICAL_GRID_ARRAYS = (
 VERTICAL_GRID_SCALARS = ("cf1", "cf2", "cf3", "cfn", "cfn1")
 
 
+def settled_cloud_fields(state) -> dict[str, object]:
+    """The settled-cloud total and its last-call amount, exactly when the run carries them.
+
+    That is a correct-mode Thompson run (finding WB1, gpuwm/core/thompson_cloud_booking.py)
+    or RCON, after the first call.  RCON in tiles holds the total's place before that call;
+    the frame of that moment leaves it out, as the whole domain's does.
+    """
+    place_made = getattr(state, "_settled_cloud_from", None)
+    if place_made is not None and float(state.elapsed_seconds) == place_made:
+        return {}
+    held = getattr(state, "_scratch", {})
+    return {name: held[slot] for name, slot in (("CLOUDNC", "mp_cloudnc"), ("CLOUDNCV", "mp_cloudncv"))
+            if held.get(slot) is not None}
+
+
 def live_state_history_fields(state) -> dict[str, object]:
     """Map live model arrays to their WRF Registry history names.
 
@@ -169,6 +185,11 @@ def live_state_history_fields(state) -> dict[str, object]:
             fields[name] = value
     if getattr(state, "etanew_restart_state", None) is not None:
         fields["CWM"] = state.qt
+    if getattr(state, "f_rimef", None) is not None:
+        # Ferrier-Aligo (mp=5): WRF's history holds the same four, and the rime
+        # factor is what a downscaled child cannot work out from the masses.
+        fields.update({"CWM": state.qt, "F_ICE_PHY": state.f_ice,
+                       "F_RAIN_PHY": state.f_rain, "F_RIMEF_PHY": state.f_rimef})
     for output_name, state_name in (
             ("F_ICE_PHY", "f_ice_phy"),
             ("F_RAIN_PHY", "f_rain_phy"), ("F_RIMEF_PHY", "f_rimef_phy"),
@@ -238,10 +259,12 @@ def live_state_history_fields(state) -> dict[str, object]:
                 fields[name] = value
     existing = getattr(state, "existing_scratch", None)
     if existing is not None:
-        for output, slot in THOMPSON_HAIL_SIZE_DIAGNOSTICS:
+        for output, slot in (*THOMPSON_HAIL_SIZE_DIAGNOSTICS, *FAST_SBM_RADAR_SLOTS):
             value = existing(slot)
             if value is not None:
                 fields[output] = value
+    from gpuwm.core.tke_budget import state_history_rows
+    fields.update(state_history_rows(state))
     from gpuwm.core.morrison_aero import AERO_DIAGNOSTIC_FIELDS
     for state_name in AERO_DIAGNOSTIC_FIELDS:
         value=getattr(state,state_name,None)
@@ -349,14 +372,7 @@ def live_state_history_fields(state) -> dict[str, object]:
         value = getattr(state, "_scratch", {}).get(slot)
         if value is not None:
             fields[output_name] = value
-    # Correct mode, finding WB1 (gpuwm/core/thompson_cloud_booking.py): the
-    # settled-cloud total and its last-call amount, present exactly when the
-    # run carries them (a correct-mode Thompson run, after its first call).
-    for output_name, slot in (("CLOUDNC", "mp_cloudnc"),
-                              ("CLOUDNCV", "mp_cloudncv")):
-        value = getattr(state, "_scratch", {}).get(slot)
-        if value is not None:
-            fields[output_name] = value
+    fields.update(settled_cloud_fields(state))
 
     # UP_HELI_MAX rides in every frame of a run that carries the
     # accumulator (allocated eagerly under nwp_diagnostics = 1), keeping
@@ -1137,6 +1153,47 @@ def run_static_history_fields(run) -> dict[str, np.ndarray]:
     return fields
 
 
+#: The maps of :func:`wrf_file_grid_history_fields` that :func:`metadata_history_fields` makes for any place.
+WRF_FILE_PROJECTION_FIELDS = (
+    "XLAT", "XLONG", "XLAT_U", "XLONG_U", "XLAT_V", "XLONG_V", "CLAT",
+    "MAPFAC_M", "MAPFAC_U", "MAPFAC_V", "MAPFAC_MX", "MAPFAC_MY", "MAPFAC_UX", "MAPFAC_UY", "MAPFAC_VX", "MAPFAC_VY",
+    "MF_VX_INV", "F", "E", "SINALPHA", "COSALPHA")
+
+
+def _on_the_files_place(file_grid, grid) -> bool:
+    """Whether ``grid`` stands where the file's XLAT and XLONG say: its middle cell lies within a quarter cell."""
+    if "XLAT" not in file_grid or "XLONG" not in file_grid:
+        return False
+    here = [np.asarray(value, dtype=np.float64) for value in grid.latlon_mass()]
+    there = [np.asarray(file_grid[name], dtype=np.float64) for name in ("XLAT", "XLONG")]
+    j, i = (count // 2 for count in here[0].shape)
+
+    def apart(a, b, row, column):
+        east = (a[1][j, i] - b[1][row, column] + 180.0) % 360.0 - 180.0
+        return np.hypot(a[0][j, i] - b[0][row, column], east * np.cos(np.deg2rad(a[0][j, i])))
+
+    return bool(apart(here, there, j, i) < 0.25 * apart(here, here, j, i - 1))
+
+
+def wrf_file_words_at(file_grid, grid, static) -> dict[str, np.ndarray]:
+    """``file_grid``, the file's words for the place a nest starts on, as they hold where a move has brought it.
+
+    THE BREAKAGE: the frames of a nest that had moved kept the coordinates, map factors and vegetation bounds of the
+    place it started on, because the file's words went over the ones made for the new place.
+
+    Back on its first place the nest has the file's words again.  Elsewhere the maps the projection gives are left to
+    :func:`metadata_history_fields`, the ground's come from ``static``, and what belongs to no place stays.
+    """
+    if _on_the_files_place(file_grid, grid):
+        return dict(file_grid)
+    words = {name: value for name, value in file_grid.items() if name not in WRF_FILE_PROJECTION_FIELDS}
+    for name, value in words.items():
+        ground = static.get(name)
+        if np.ndim(value) >= 2 and ground is not None and np.shape(ground) == np.shape(value):
+            words[name] = np.asarray(ground, dtype=np.asarray(value).dtype)
+    return words
+
+
 def metadata_history_fields(grid, static: dict, run=None) -> dict[str, object]:
     """The fixed words of a domain's frames; with ``run``, its RunConfig,
     also the ones the configuration holds."""
@@ -1166,6 +1223,8 @@ def metadata_history_fields(grid, static: dict, run=None) -> dict[str, object]:
     }
     if run is not None:
         fields.update(run_static_history_fields(run))
+        # sbm_diagnostics = 1: the radar rows of the classes Fast SBM hands WRF's operator nothing of.
+        fields.update(fast_sbm_radar_empty_rows(run, allocate=not isinstance(lat, _HistoryShape)))
     return fields
 
 
@@ -1227,9 +1286,11 @@ def produced_history_shapes(cfg, *, include_reflectivity: bool = True
     from gpuwm.core.output_diagnostics import scratch_shapes as output_shapes
     from gpuwm.core.hail import scratch_shapes as hail_shapes
     from gpuwm.core.avgflx import scratch_shapes as avgflx_shapes
+    from gpuwm.fast_sbm_radar_contract import scratch_shapes as radar_shapes
     state._scratch = dict(getattr(state, "_scratch", {}))
     state._scratch.update({slot: carrier(shape) for slot, shape in
-                          (output_shapes(cfg) | hail_shapes(cfg) | avgflx_shapes(cfg)).items()})
+                          (output_shapes(cfg) | hail_shapes(cfg) | avgflx_shapes(cfg)
+                           | radar_shapes(cfg)).items()})
     state.p_top = 0.0
     state.cf1 = state.cf2 = state.cf3 = state.cfn = state.cfn1 = 0.0
     state.physics = None

@@ -168,7 +168,7 @@ def test_the_quickstart_reads_a_few_tiles_of_two_soil_folders(missouri):
     needs = {need.archive.dataset: need for need in geog_area.needs(missouri)}
     soil = {name.split("/")[1] for name in needs["soilgrids"].names}
     assert soil == {"texture_top", "texture_bot"}
-    assert all(need.tiles is not None or (geog_area.PACKAGED / name / "index").is_file()
+    assert all(need.tiles is not None or (geog_assets.SHIPPED_GEOG / name / "index").is_file()
                for name, need in needs.items())
     size = sum(geog_area.download_bytes(need.tiles, [n for n in need.names if not n.endswith("/index")])
                for need in needs.values() if need.tiles is not None)
@@ -325,3 +325,146 @@ def test_a_child_without_a_network_is_told_the_ways_round(tmp_path, monkeypatch)
     text = str(told.value)
     assert all(word in text for word in ("could not be fetched", "Name or service not known", "--geog-root",
                                          "gpuwm fetch-geog", "--highres-cache", "--parent-terrain"))
+
+
+def _unpacked(root, datasets):
+    """Whole datasets as a WPS user has them: the published indexes and tiles (empty space), no manifest of ours."""
+    for dataset in datasets:
+        tiles = geog_area.table(geog_area._archive_of(dataset).filename)
+        (root / dataset).mkdir(parents=True)
+        if tiles is None:
+            (root / dataset / "index").write_text((geog_assets.SHIPPED_GEOG / dataset / "index").read_text())
+            continue
+        (root / dataset / "index").write_text(tiles.index_text[f"{dataset}/index"])
+        for name, (_, size, _) in tiles.members.items():
+            if name.rpartition("/")[0] == dataset and not name.endswith("/index"):
+                with open(root / name, "wb") as file:
+                    file.truncate(size)
+
+
+@pytest.fixture
+def partly_unpacked(missouri, tmp_path):
+    """A WPS_GEOG folder whose unpacking was stopped: every index is there, a terrain tile under the run is not."""
+    root = tmp_path / "wps-geog"
+    _unpacked(root, geog_assets.geography_for_run(missouri)["paths"])
+    [need] = [need for need in geog_area.needs(missouri) if need.archive.dataset == "topo_gmted2010_30s"]
+    plan, corners = geog_area._footprints(missouri)
+    under = geog_area.tiles_under("topo_gmted2010_30s", need.tiles, [corners[1]], margin_cells=0)
+    return root, root / under[0]
+
+
+def test_a_run_does_not_start_on_a_tree_whose_tiles_are_missing_under_it(missouri, partly_unpacked, fetched):
+    root, tile = partly_unpacked
+    size = tile.stat().st_size
+    far = root / "topo_gmted2010_30s" / "00001-01200.00001-01200"
+    far.unlink()                                    # the Antarctic coast: this run never reads it
+    assert REAL_GEOGRAPHY_REFUSAL(root, config=missouri) is None
+    assert geog_area.stage_for_run(root, missouri) == root and not fetched
+    for cut in (tile.unlink, lambda: tile.write_bytes(b"\0" * (size // 2))):
+        cut()
+        told = REAL_GEOGRAPHY_REFUSAL(root, config=missouri)
+        assert told is not None and tile.name in told and "gpuwm fetch-geog --config" in told
+        assert geog_area.run_tree(root, missouri) == root / "regional"
+    assert geog_area.stage_for_run(root, missouri, progress=lambda line: None) == root / "regional"
+    assert "topo_gmted2010_30s" in fetched
+
+
+def test_a_tree_of_another_tiling_or_declared_sparse_is_not_judged_by_our_tile_names(missouri, partly_unpacked):
+    root, tile = partly_unpacked
+    tile.unlink()
+    index = root / "topo_gmted2010_30s" / "index"
+    text = index.read_text()
+    index.write_text(text + "\nsparse=yes\n")
+    assert geog_area.lacking_tiles(root, "topo_gmted2010_30s") == []
+    index.write_text(text.replace("1200", "2400"))
+    assert geog_area.lacking_tiles(root, "topo_gmted2010_30s") == []
+    index.write_text(text)
+    assert geog_area.lacking_tiles(root, "topo_gmted2010_30s") == [f"topo_gmted2010_30s/{tile.name}"]
+
+
+def _as_it_stands(root):
+    return {path.relative_to(root).as_posix(): (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns)
+            for path in root.rglob("*")}
+
+
+def test_fetch_geog_names_what_a_persons_own_folder_lacks_and_completes_its_own(tmp_path, monkeypatch, capsys):
+    """A WPS user's folder with a tile missing was renamed and replaced.  Now the tiles and the way are named and
+    nothing is touched; the folder of an install of ours is loaded again."""
+    monkeypatch.setenv("GPUWM_FETCH_LOCK_ROOT", str(tmp_path / "locks"))
+    root = tmp_path / "wps-geog"
+    _unpacked(root, ["maxsnowalb_modis"])
+    asked = []
+
+    def download(url, dest, **options):
+        asked.append(url)
+        raise GeogFetchError("no network here")
+    monkeypatch.setattr(geog_assets, "download_archive", download)
+    ask = dict(root=root, datasets=("maxsnowalb_modis",), source="hf", progress=lambda line: None)
+    assert geog_assets.fetch_geog(**ask) == 0 and not asked
+    files, size = geog_assets.dataset_corpus(root, "maxsnowalb_modis")
+    lost = next(path for path in (root / "maxsnowalb_modis").iterdir() if path.name != "index")
+    lost.unlink()
+    ok, detail = geog_assets.validate_dataset_dir(root, "maxsnowalb_modis")
+    assert not ok and "lacks 1 of its tiles" in detail
+    # gpuwm fetch --prefetch sets no standing folder aside, one that was cut down on purpose included.
+    assert geog_assets.fetch_geog(**ask, leave_standing=True) == 0 and not asked
+    assert "lacks 1 of its tiles, or holds them cut short; left as it is" in capsys.readouterr().err
+    before = _as_it_stands(root / "maxsnowalb_modis")
+    # A dataset that is not there at all is asked for beside it: the call stops before any download.
+    with pytest.raises(GeogFetchError, match="gpuwm did not download this folder, so nothing in it was changed") as stop:
+        geog_assets.fetch_geog(**{**ask, "datasets": ("greenfrac_fpar_modis", "maxsnowalb_modis")})
+    told = str(stop.value)
+    assert lost.name in told and f"--root {root.as_posix()} --tiles" in told
+    assert "gpuwm fetch-geog --datasets maxsnowalb_modis --root NEW_FOLDER" in told
+    assert not asked and _as_it_stands(root / "maxsnowalb_modis") == before
+    assert sorted(path.name for path in root.iterdir() if path.is_dir() and path.name != ".fetch-geog") == [
+        "maxsnowalb_modis"]
+    # With the record of an install of ours the same folder is loaded again.
+    geog_assets.publish_archive_entry(root, geog_assets.archive_for("maxsnowalb_modis").filename, {
+        "datasets": {"maxsnowalb_modis": {"files": files, "bytes": size}}})
+    with pytest.raises(GeogFetchError, match="no network here"):
+        geog_assets.fetch_geog(**ask)
+    assert asked
+
+
+def test_the_ways_named_for_a_persons_own_folder_fit_the_configuration(missouri, partly_unpacked, monkeypatch, capsys):
+    """gpuwm go, fetch-geog --config and the folder itself: the same words, and --tiles only where it is taken."""
+    from gpuwm import cli
+
+    root, tile = partly_unpacked
+    tile.unlink()
+    monkeypatch.setattr(geog_assets, "download_archive", lambda *a, **k: pytest.fail("a download"))
+    before = _as_it_stands(root / "topo_gmted2010_30s")
+    refusal = REAL_GEOGRAPHY_REFUSAL(root, config=missouri)
+    assert "gpuwm did not download topo_gmted2010_30s and changes nothing in it" in refusal
+    assert cli.main(["fetch-geog", "--config", str(missouri), "--root", str(root)]) != 0
+    for told in (refusal, capsys.readouterr().err):
+        assert tile.name in told and "--tiles" in told and "--root NEW_FOLDER" in told
+    assert cli.main(["fetch-geog", "--config", str(missouri), "--root", str(root), "--leave-standing"]) != 0
+    told = capsys.readouterr().err
+    assert tile.name in told and "--tiles" in told and "sets it aside" not in told
+    assert _as_it_stands(root / "topo_gmted2010_30s") == before and not list(root.glob("*.rejected-*"))
+    cased = missouri.with_name("cased.toml")
+    cased.write_text(missouri.read_text() + "\n[case_data]\n")
+    said = geog_assets.own_folder_commands(root, ["topo_gmted2010_30s"], config=cased)
+    assert "--tiles" not in said and "geog_root = NEW_FOLDER" in said
+
+
+def test_a_short_tile_far_from_the_run_stops_no_prefetch(missouri, partly_unpacked, tmp_path, monkeypatch, capsys):
+    """A folder without a record of ours was refused by --leave-standing for one short tile anywhere in the world."""
+    from gpuwm import cli
+
+    monkeypatch.setenv("GPUWM_FETCH_LOCK_ROOT", str(tmp_path / "locks"))
+    monkeypatch.setattr(geog_assets, "download_archive", lambda *a, **k: pytest.fail("a download"))
+    monkeypatch.setattr(geog_assets, "_repair_standing_terrain", lambda root, **_: None)
+    root, tile = partly_unpacked
+    ask = ["fetch-geog", "--config", str(missouri), "--root", str(root), "--leave-standing"]
+    far = root / "topo_gmted2010_30s" / "00001-01200.00001-01200"
+    with open(far, "r+b") as file:
+        file.truncate(1000)
+    assert cli.main(ask) == 0
+    assert "left as it is" in capsys.readouterr().err
+    with open(tile, "r+b") as file:
+        file.truncate(1000)
+    assert cli.main(ask) != 0
+    assert tile.name in capsys.readouterr().err and far.stat().st_size == 1000

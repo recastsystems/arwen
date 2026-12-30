@@ -22,7 +22,7 @@ def test_native_rim_entry_checks_floor_without_numpy_rescue(native, name, width,
         state = SimpleNamespace(**{name: values}, _health_spec_zone=width)
         fields = health.collect_state_fields(state)
         descriptor, _, _ = health._native_health_descriptor(fields[0])
-        geometry = np.asarray([health._rim_geometry(fields[0])], np.uintp)
+        geometry = health._rim_words(native, fields[:1])
         for value in (-1.0e-7, np.nan, np.inf, fields[0].rule.upper * 2):
             values[2, j, i] = value
             result = health._HostHealthResult()
@@ -189,3 +189,97 @@ def test_custom_numpy_error_policy_keeps_requested_legacy_route(native, monkeypa
     with np.errstate(over=mode):
         assert health.validate_fields_cpu({}, phase="policy_control") is marker
     assert observed == [{"phase": "policy_control"}]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("shift", [(0, 2), (-3, 0), (2, -1), (3, 3), (0, -7), (-20, 20)])
+def test_the_rim_a_moved_nest_had_is_scanned_natively(native, monkeypatch, shift, dtype):
+    """After a move the floor is lifted on the rim's cells of the last step as well, and on no other cell."""
+    assert native.supports_moves, "build the CPU bridge that takes a moved rim"
+    masks = health._validate_fields_numpy
+    rule = health.FieldRule("moisture", lower=0.0, upper=1.0, allow_lower_rim=True, rim_width=2,
+                            rim_shift=shift)
+    ran = []
+    monkeypatch.setattr(health, "_bad_mask", lambda values, rule, scan=health._bad_mask: (
+        ran.append(1), scan(values, rule))[1])
+    allowed = 0
+    for index in np.ndindex(2, 7, 9):
+        values = np.zeros((2, 7, 9), dtype)
+        values[index] = -1.0e-7
+        fields = (health.HealthField("qr", values, rule),)
+        expected = masks(fields)
+        ran.clear()
+        report = health.validate_fields_cpu(fields)
+        same_report(expected, report)
+        assert bool(ran) == (not report.ok)     # a field that passes is never masked in NumPy
+        allowed += report.ok
+    assert 0 < allowed < 126
+    for value in (np.nan, np.inf, 2.0):          # the allowance is of the floor alone
+        values = np.zeros((2, 7, 9), dtype)
+        values[1, 0, 4] = value
+        fields = (health.HealthField("qr", values, rule),)
+        same_report(masks(fields), health.validate_fields_cpu(fields))
+
+
+def _padded(dense, extra):
+    """The same numbers with ``extra`` more after each row, which would fail every rule."""
+    whole = np.full((*dense.shape[:-1], dense.shape[-1] + extra), np.nan, dense.dtype)
+    whole[..., :dense.shape[-1]] = dense
+    return whole[..., :dense.shape[-1]]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("name, mode", [("qr", None), ("thp", "level"), ("thp", "direct"), ("mu", None)])
+def test_rows_that_lie_apart_are_scanned_natively(native, monkeypatch, name, mode, dtype):
+    """The host store of a run in tiles pads its rows; NumPy scanned every one of its fields."""
+    assert native.supports_steps, "build the CPU bridge that takes rows that lie apart"
+    reference, masks, ran = health._validate_fields_numpy, health._bad_mask, []
+    monkeypatch.setattr(health, "_bad_mask", lambda *a: (ran.append(1), masks(*a))[1])
+    rng, shape = np.random.default_rng(3), (7, 9) if name == "mu" else (3, 7, 9)
+    rule = health.FieldRule("moisture", lower=0.0, upper=5.0, allow_lower_rim=True, rim_width=1, rim_shift=(1, 0))
+    for wrong in (None, np.nan, -np.inf, -1.0e-7, 6.0):
+        for extra, beside in ((7, 7), (3, 0), (0, 5)):
+            values = rng.random(shape).astype(dtype)
+            auxiliary = {None: None, "level": rng.random(3).astype(dtype), "direct": rng.random(shape).astype(dtype)}[mode]
+            if wrong is not None:
+                values[tuple(rng.integers(n) for n in shape)] = wrong
+            given = [health.HealthField(name, v, rule, a, mode or "none", 63 if mode == "level" else 0)
+                     for v, a in ((values, auxiliary), (_padded(values, extra), _padded(auxiliary, beside) if mode == "direct" else auxiliary))]
+            expected = reference(given[:1])
+            ran.clear()
+            report = health.validate_fields_cpu(given[1:])
+            same_report(expected, report)
+            assert bool(ran) == (not report.ok)
+
+
+def test_an_older_library_leaves_rows_that_lie_apart_to_numpy(native, monkeypatch):
+    values = _padded(np.ones((3, 7, 9), np.float32), 7)
+    monkeypatch.setattr(native, "supports_steps", False)
+    monkeypatch.setattr(health, "_native_health_entry", lambda: native)
+    prepared, ran, masks = health._native_health_descriptor, [], health._bad_mask
+    monkeypatch.setattr(health, "_bad_mask", lambda *a: (ran.append(1), masks(*a))[1])
+    assert prepared(health.HealthField("qr", values, health.FieldRule("moisture"))) is not None
+    assert health.validate_fields_cpu((health.HealthField("qr", values, health.FieldRule("moisture")),)).ok and ran
+    turned = np.ones((9, 7, 3), np.float32).transpose(2, 1, 0)            # more than its rows lies apart
+    assert prepared(health.HealthField("qr", turned, health.FieldRule("moisture"))) is None
+
+
+@pytest.mark.parametrize("extra", [0, 5])
+def test_whole_numbers_are_scanned_natively(native, monkeypatch, extra):
+    """Six carriers of the HRRR suite's store are int32; NumPy scanned them beside the native batch."""
+    reference, masks, ran = health._validate_fields_numpy, health._bad_mask, []
+    monkeypatch.setattr(health, "_bad_mask", lambda *a: (ran.append(1), masks(*a))[1])
+    rng = np.random.default_rng(4)
+    for lower, upper, strict in ((None, None, False), (0, 40, False), (0.5, 39.5, False), (0, None, True), (None, 2.0**31, False)):
+        rule = health.FieldRule("moisture", lower=lower, upper=upper, strict_lower=strict)
+        for wrong in (None, 0, -1, 41, 2**31 - 1, -2**31):
+            values = rng.integers(1, 40, (7, 9), dtype=np.int32)
+            if wrong is not None:
+                values[3, 5] = wrong
+            expected = reference((health.HealthField("kpbl", values, rule),))
+            whole = np.full((7, 9 + extra), -2**31, np.int32)
+            whole[:, :9] = values
+            ran.clear()
+            report = health.validate_fields_cpu((health.HealthField("kpbl", whole[:, :9], rule),))
+            same_report(expected, report)
+            assert bool(ran) == (not report.ok)

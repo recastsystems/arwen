@@ -246,7 +246,10 @@ _AUTOMATIC_WORKERS: dict[str, tuple[float, int]] = {}
 
 def automatic_workers() -> int:
     """Threads a CPU preparation uses when no count was given."""
-    from gpuwm.ingest.preparation_workers import PREPARATION_THREADS_ENV, effective_workers
+    from gpuwm.ingest.preparation_workers import _HEAD_JOB, PREPARATION_THREADS_ENV, effective_workers
+    reserved = _HEAD_JOB.get()
+    if reserved is not None:
+        return reserved
     configured = os.environ.get(PREPARATION_THREADS_ENV, "")
     now = time.monotonic()
     cached = _AUTOMATIC_WORKERS.get(configured)
@@ -1003,19 +1006,19 @@ class CpuPreprocessBackend:
                 f"{path}: the WPS intermediate file holds no field "
                 "records; reading zero records as success would hand the "
                 "caller a silently unpopulated grid")
-        names = np.empty(records * 9, dtype=np.uint8)
+        names = ctypes.create_string_buffer(records * 9)
         meta = np.empty(records * 8, dtype=np.float64)
         data = np.empty(points, dtype=np.float32)
         code = int(self._library.gpuwm_wps_intermediate_read(
             ctypes.c_void_p(ctypes.addressof(buffer)), len(encoded),
-            ctypes.c_void_p(names.ctypes.data),
+            ctypes.c_void_p(ctypes.addressof(names)),
             ctypes.c_void_p(meta.ctypes.data),
             ctypes.c_void_p(data.ctypes.data),
             ctypes.c_uint64(records), ctypes.c_uint64(points)))
         self._raise_native(code, "WPS intermediate read")
         out = []
         offset = 0
-        raw_names = names.reshape(records, 9).tobytes()
+        raw_names = names.raw
         meta = meta.reshape(records, 8)
         for index in range(records):
             field = raw_names[index * 9:(index + 1) * 9]
@@ -1062,15 +1065,15 @@ class CpuPreprocessBackend:
         if source.ndim < 2 or min(source.shape[-2:]) < 2:
             raise ValueError(
                 "field must carry a source grid of at least 2x2")
-        latitudes = np.ascontiguousarray(
-            np.asarray(target_lat, dtype=np.float64).ravel())
-        longitudes = np.ascontiguousarray(
-            np.asarray(target_lon, dtype=np.float64).ravel())
+        from gpuwm.ingest.host_arrays import contiguous
+
+        target_shape = np.shape(target_lat)
+        latitudes = contiguous(target_lat).reshape(-1)
+        longitudes = contiguous(target_lon).reshape(-1)
         if latitudes.shape != longitudes.shape or latitudes.size == 0:
             raise ValueError(
                 "target latitude/longitude must be non-empty and "
                 "equal-shaped")
-        target_shape = np.asarray(target_lat).shape
         source_ny, source_nx = int(source.shape[-2]), int(source.shape[-1])
         leading_shape = source.shape[:-2]
         nlead = int(np.prod(leading_shape, dtype=np.int64)) or 1

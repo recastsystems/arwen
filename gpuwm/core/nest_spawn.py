@@ -183,8 +183,9 @@ class SpawnConfig:
     #: centroid from a footprint-sized window and are bounded that way.
     radius_km: float | None = None
     #: How often a field watch looks, in seconds of model time; the spawn
-    #: walk's leg length is the shortest declared one (it must be a whole
-    #: number of root steps, which the walk's schedule builder enforces).
+    #: walk's leg length is the shortest declared one.  Where the root's step
+    #: does not divide it, the look is on the first step at or after each
+    #: multiple (gpuwm.runtime._leg_end).
     cadence_s: float | None = None
 
     def __post_init__(self) -> None:
@@ -459,6 +460,12 @@ class SpawnWatch:
         self.closed = False
         self._receipt({"decision": "rearmed", "grid_id": int(self.declared.grid_id),
                        "t": float(t), "episode": int(episode)})
+
+    def wait(self, *, t: float, reason: str) -> None:
+        """Take back a fire whose nest could not be built: the watch looks again at the next boundary."""
+        self.fired = False
+        self._receipt({"decision": "waiting:no-memory", "grid_id": int(self.declared.grid_id),
+                       "t": float(t), "reason": str(reason)})
 
     # -- geometry ----------------------------------------------------------
 

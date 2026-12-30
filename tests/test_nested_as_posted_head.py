@@ -93,6 +93,11 @@ def test_the_tree_head_reads_only_decoded_times_and_its_seal_the_rest(
     with pytest.raises(ValueError, match="changes the source coverage its "
                                          "children were prepared under"):
         seal(moved)
+    # A storm-following source (HAFS DOMAIN=storm) posts every lead on a
+    # grid of its own: each is certified, and the start's is the head's.
+    moved.grid_may_move = True
+    moved.ready = 3
+    assert seal(moved).hierarchy == "native-result"
 
 
 def test_a_series_read_whole_is_still_checked_whole_at_its_head(

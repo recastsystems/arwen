@@ -6,7 +6,10 @@ No Icepack code is included. See README.md for equations and scope.
 from pathlib import Path
 import numpy as np
 from gpuwm.core.device_cache import cuda_cache
+from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
+import gc
 
 #: True while a caller builds a domain holding ocean ice in row slabs
 #: (gpuwm.ingest.prepared_store): :func:`initialize` then activates on every
@@ -21,6 +24,91 @@ DOMAIN_OCEAN_ICE = ContextVar("seaice_domain_ocean_ice", default=False)
 #: initialize() that finds ocean ice in its own columns appends True, so the
 #: build can tell a pre-scan that saw ice no slab holds.
 OCEAN_ICE_SEEN = ContextVar("seaice_ocean_ice_seen", default=None)
+#: Whether the checkpoint a nest is being built for (gpuwm.io.nest_ground.ice_as_in), or the driver that a digital
+#: filter starts again (:func:`behind_the_filter`), holds this model's arrays; None in every other build.
+CHECKPOINT_ICE = ContextVar("seaice_checkpoint_ice", default=None)
+
+
+#: The model where a digital filter has started the physics of a domain again.  A two-way nest gives its outer domain
+#: the ice of its frozen lakes, also on cells that are land there, and the model takes them for ice on the sea.
+#: "as-it-is": it goes on there, as in every version so far.  Such a run cannot go in tiles or be carried on; both say so.
+#: "as-before-the-filter": it stays on or off as the domain had it, so the run is the same in tiles and carried on.
+#: This changes the forecast of the outer domain in such runs.
+ICE_MODEL_AFTER_THE_FILTER = "as-it-is"
+
+
+@contextmanager
+def behind_the_filter(fields):
+    """While a digital filter starts the physics again of a domain whose driver held ``fields``."""
+    if ICE_MODEL_AFTER_THE_FILTER == "as-it-is":
+        yield
+        return
+    if ICE_MODEL_AFTER_THE_FILTER != "as-before-the-filter":
+        raise ValueError(f"ICE_MODEL_AFTER_THE_FILTER is {ICE_MODEL_AFTER_THE_FILTER!r}")
+    token = CHECKPOINT_ICE.set("ice_volume" in fields)
+    try:
+        yield
+    finally:
+        CHECKPOINT_ICE.reset(token)
+
+
+#: What both sentences below begin with, behind the name of the domain.
+_GIVEN = "sea ice on land cells, from the frozen lakes of its nest, and"
+
+
+def refuse_ice_from_the_filter(fields, store, grid_id):
+    """Stop a domain in tiles whose digital filter has just switched the model on, with ``fields`` a slab of it.
+
+    THE BREAKAGE THIS PREVENTS: the domain in main memory has no place for the model's arrays, and the run stopped with
+    "slab 0 produced carrier 'fields/ice_concentration_change' that slab 0 did not".
+    """
+    if "ice_volume" not in fields or "fields/ice_volume" in store:
+        return
+    from gpuwm.config import ConfigurationRefused
+    raise ConfigurationRefused(
+        f"the digital filter gave d{int(grid_id):02d} {_GIVEN} a domain in tiles cannot go on with it. "
+        "Run it whole (tiles off), or set dfi_opt = 0 or feedback = 0")
+
+
+def filtered_checkpoint_refusal(missing, extra, config):
+    """Why a checkpoint written behind a digital filter holds the model where the resuming run does not, or None."""
+    if missing or not extra or not set(extra) <= COLD_SEEDED or not int((config or {}).get("dfi_opt", 0) or 0):
+        return None
+    return (f"the digital filter gave this domain {_GIVEN} its checkpoint holds the sea-ice model for them, which a run that "
+            "is carried on starts without. Run it from its start to its end in one piece, or set dfi_opt = 0 or feedback = 0")
+
+
+class PartsDiffer(RuntimeError):
+    """Some parts of a domain have ice on the sea and others have none."""
+
+
+def same_in_every_part(first, part, where):
+    """Refuse, for :func:`built_in_parts`, a part that runs the model where the first one does not, or the reverse."""
+    if ("fields/ice_volume" in first) != ("fields/ice_volume" in part):
+        raise PartsDiffer(f"{where} differs from the first part in whether it has ice on the sea")
+
+
+def built_in_parts(build):
+    """``build`` of a nest in slabs, windows or shares of cards, with the model on in all of them when any has ice.
+
+    THE BREAKAGE THIS PREVENTS: a nest that moved in tiles, or was born over several cards, with ice on the sea in only
+    some of its parts was refused ("reconstruction carrier manifest changed between slabs", "spawn rank 1 inventory
+    differs from the birth store").
+    """
+    @wraps(build)
+    def whole(*args, **kwargs):
+        try:
+            return build(*args, **kwargs)
+        except PartsDiffer:
+            pass            # the handler is left before the second build: its traceback holds the arrays of the first
+        gc.collect()
+        token = CHECKPOINT_ICE.set(True)        # on in every part, whatever ice it has, as a checkpoint with the arrays asks
+        try:
+            return build(*args, **kwargs)
+        finally:
+            CHECKPOINT_ICE.reset(token)
+    return whole
+
 
 STATE = ("ice_volume", "ice_snow_mass", "ice_skin", "ice_ocean_mask",
          "ice_rain", "ice_snowfall", "ice_growth", "ice_melt",
@@ -111,6 +199,22 @@ def start_thickness(source, shape, cfg):
                                          cp.float32(cfg.seaice_initial_thickness))), has
 
 
+@contextmanager
+def domain_ocean_ice(xice, lakes):
+    """While a domain is built slab by slab: the ice model is on in all slabs if any column of the whole has ocean ice.
+
+    THE BREAKAGE THIS PREVENTS: a moving nest in tiles whose new place had sea ice in some of its slabs stopped at the
+    move with "reconstruction carrier manifest changed between slabs".
+    """
+    from gpuwm.ingest.field_formula import count
+    on = xice is not None and count("(ice > 0) & ~lake", ice=xice, lake=lakes) > 0
+    token = DOMAIN_OCEAN_ICE.set(on or DOMAIN_OCEAN_ICE.get())
+    try:
+        yield on
+    finally:
+        DOMAIN_OCEAN_ICE.reset(token)
+
+
 def initialize(fields, cfg, source_thickness=None):
     """Activate by default only on a domain containing ocean ice.
 
@@ -135,11 +239,12 @@ def initialize(fields, cfg, source_thickness=None):
     seen = OCEAN_ICE_SEEN.get()
     if seen is not None and has_ocean_ice:
         seen.append(True)
-    if not has_ocean_ice and not DOMAIN_OCEAN_ICE.get():
+    held = CHECKPOINT_ICE.get()
+    if not (has_ocean_ice or DOMAIN_OCEAN_ICE.get() if held is None else held):
         return
     taken = (None if "ice_thickness" in fields else
              start_thickness(source_thickness, fields["tsk"].shape, cfg))
-    if has_ocean_ice and seen is None:
+    if has_ocean_ice and seen is None and held is None:
         key = (fields["tsk"].shape, float(cfg.seaice_initial_thickness))
         if key not in _SAID:
             _SAID.add(key)
@@ -215,6 +320,32 @@ def cold_seed_in_place(fields, cfg, absent):
          "ice_ocean_mask"))
 
 
+def follow_analysis(fields, before, cfg):
+    """Ice volume and snow where an analysis has just given the ice another fraction (XICE was ``before``).
+
+    THE BREAKAGE THIS PREVENTS: ``sst_update`` wrote the fraction alone.  Ice where the model had none had no volume
+    and was gone at the next step, so an advancing ice edge never came into the run; ice taken away left its metre of
+    volume on the open water, and what froze there later stood on it.  Ice there already keeps its thickness, new ice
+    has ``seaice_new_ice_thickness``.  Columns whose fraction the analysis leaves as it is keep every word.
+    """
+    if "ice_volume" not in fields:
+        return
+    import cupy as cp
+    f, new = fields, np.float32(cfg.seaice_new_ice_thickness)
+    ice, volume, snow = f["xice"], f["ice_volume"], f["ice_snow_mass"]
+    moved = (ice != before) & (f["ice_ocean_mask"] > 0)
+    fresh = moved & (ice > 0) & (volume <= 0)
+    share = ice / cp.where(before > 0, before, np.float32(1))
+    held_volume, held_snow = volume.copy(), snow.copy()
+    volume[...] = cp.where(moved, cp.where(fresh, ice * new, volume * share), volume)
+    snow[...] = cp.where(moved, cp.where(fresh, np.float32(0), snow * share), snow)
+    # The budget's outside heat (ICEENERGY): 333700 J a kg of ice or snow, as in thermodynamics.cu.
+    f["ice_energy"] -= np.float32(333700.) * (np.float32(917.) * (volume - held_volume) + (snow - held_snow))
+    f["ice_thickness"][...] = cp.where(fresh, new, cp.where(moved & (ice <= 0), np.float32(0), f["ice_thickness"]))
+    f["ice_snow_depth"][...] = cp.where(moved & (fresh | (ice <= 0)), np.float32(0), f["ice_snow_depth"])
+    f["ice_skin"][...] = cp.where(fresh, np.float32(271.35), f["ice_skin"])
+
+
 def capture_precipitation(driver, atmosphere):
     f = driver.fields
     if "ice_volume" not in f:
@@ -256,6 +387,8 @@ def class_identity(driver, cfg):
 
 _CROSSING_2D = ("xland", "vegfra", "tmn", "snow", "snowc", "snowh",
                 "albedo", "albbck", "emiss", "embck")
+#: Every field :func:`convert_melt_crossings` writes: none of them is constant in a run with prognostic ice.
+CROSSING_FIELDS = frozenset(_CROSSING_2D + ("ivgtyp", "isltyp", "tslb", "smois", "sh2o"))
 
 
 def convert_melt_crossings(driver, identity, before):

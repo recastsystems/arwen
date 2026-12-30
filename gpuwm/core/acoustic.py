@@ -17,6 +17,7 @@ import numpy as np
 
 from gpuwm.config import RunConfig
 from gpuwm.wrf_exact import ENABLED as WRF_EXACT
+from gpuwm.core import settled, wrf_later
 from gpuwm.core.kernels import (get_kernel, get_kernel_int_defines,
                                 module_source, module_source_int_defines)
 from gpuwm.core.state import DTYPE, DomainState
@@ -370,7 +371,7 @@ def acoustic_substep_explicit(state: DomainState, cfg: RunConfig,
     # bitwise regression.
     blocks = (ny * nx + _THREADS - 1) // _THREADS
     if state.has_msf:
-        kernel = get_kernel("acoustic", "advance_mu_th_msf", (nz, ny, nx))
+        kernel = _mass_kernel(cfg, "advance_mu_th_msf", (nz, ny, nx))
         kernel((blocks,), (_THREADS,),
                (state.u_pp, state.v_pp, state.u, state.v,
                  state.mup, state.mu_pp, mu_old, state.rmu_t,
@@ -388,7 +389,7 @@ def acoustic_substep_explicit(state: DomainState, cfg: RunConfig,
                 np.int32(_mass_w_boundary_zone(cfg))))
 
     else:
-        kernel = get_kernel("acoustic", "advance_mu_th")
+        kernel = _mass_kernel(cfg, "advance_mu_th")
         kernel((blocks,), (_THREADS,),
                (state.u_pp, state.v_pp, state.u, state.v,
                  state.mup, state.mu_pp, mu_old, state.rmu_t,
@@ -534,6 +535,22 @@ def prepare_acoustic_coefficients(state: DomainState, cfg: RunConfig,
     return base + cq if use_cq else base
 
 
+def _mass_kernel(cfg, name: str, shape: tuple = ()):
+    """The mass, omega and heat update ``name`` in the text ``cfg.mu_relax_version`` asks for."""
+    unit = wrf_later.acoustic(cfg)
+    if unit != "acoustic":
+        return wrf_later.get_kernel(unit, name, shape=shape)
+    return get_kernel("acoustic", name, shape) if shape else get_kernel("acoustic", name)
+
+
+def _substep_rests_on() -> tuple:
+    """The words of this module and of the joined launches that a probe or a test replaces."""
+    from gpuwm.core import acoustic_fusion as fusion
+    return (WRF_EXACT, get_kernel, _w_phi_kernel, _prepare_joined, prepare_upper_wind_limiter, fusion.ENABLED,
+            fusion.JOIN_COLUMN, fusion.JOIN_COLUMN_FRAME, fusion.JOIN_COLUMN_SUMFLUX, fusion.kernel)
+
+
+@settled.by_domain(rests_on=_substep_rests_on)
 def prepare_acoustic_substep_launch(state: DomainState, cfg: RunConfig,
                                     dtau: float, coefficients: tuple, *,
                                     mudf=None, emdiv_args=None, sumflux=None):
@@ -607,9 +624,9 @@ def prepare_acoustic_substep_launch(state: DomainState, cfg: RunConfig,
         mu_map_args = ()
     from gpuwm.core import arwen_plus_acoustic as _arwen_plus
     if mu_name == "advance_mu_th_msf" and _arwen_plus.enabled(cfg):
-        mu_kernel = _arwen_plus.get_acoustic_kernel(mu_name)
+        mu_kernel = _arwen_plus.get_acoustic_kernel(mu_name, wrf_later.acoustic(cfg))
     else:
-        mu_kernel = get_kernel("acoustic", mu_name, (nz, ny, nx))
+        mu_kernel = _mass_kernel(cfg, mu_name, (nz, ny, nx))
     mu_args = (
         state.u_pp, state.v_pp, state.u, state.v,
         state.mup, state.mu_pp, mu_old, state.rmu_t,
@@ -712,6 +729,7 @@ def prepare_acoustic_substep_launch(state: DomainState, cfg: RunConfig,
                 emdiv_args if not (radiative_x or radiative_y) else None,
                 sumflux, upper_wind_limiter is None
                 and exact_frame_kernel is None
+                and not wrf_later.mu_relaxation_held(cfg)   # the joined column is composed from the kept text
                 and (frame_kernel is None or not _frame_takes_table_w(cfg)))
         except FusionUnsupported as refusal:
             # The separate kernels are the reference the joined text is
@@ -731,20 +749,23 @@ def prepare_acoustic_substep_launch(state: DomainState, cfg: RunConfig,
         head, tail = mu_args[:28], mu_args[28:]
         fast_grid = ((ny * nx + _FAST_COLUMN_THREADS - 1) // _FAST_COLUMN_THREADS,)
         fast_block = (_FAST_COLUMN_THREADS,)
-        fast_kernel = (_arwen_plus.get_acoustic_kernel if _arwen_plus.enabled(cfg)
-                       else lambda name: get_kernel("acoustic", name))
+        fast_kernel = ((lambda name: _arwen_plus.get_acoustic_kernel(name, wrf_later.acoustic(cfg)))
+                       if _arwen_plus.enabled(cfg) else lambda name: _mass_kernel(cfg, name))
         fast_mu = (fast_kernel("advance_mu_th_msf_fast"),
                    head + (rf_cache, np.int32(1)) + tail,
                    head + (rf_cache, np.int32(0)) + tail)
         fast_w = fast_kernel("advance_w_phi_msf_fast")
 
+    # Not ``state``: the launch is kept in the domain's settled table and would keep the domain alive.
+    u_pp, v_pp, ru_t, rv_t = state.u_pp, state.v_pp, state.ru_t, state.rv_t
+
     def launch(*, first: bool) -> None:
         if radiative_x:
-            sx[..., 0] = state.u_pp[:, :, 0]
-            sx[..., 1] = state.u_pp[:, :, -1]
+            sx[..., 0] = u_pp[:, :, 0]
+            sx[..., 1] = u_pp[:, :, -1]
         if radiative_y:
-            sy[:, 0, :] = state.v_pp[:, 0, :]
-            sy[:, 1, :] = state.v_pp[:, -1, :]
+            sy[:, 0, :] = v_pp[:, 0, :]
+            sy[:, 1, :] = v_pp[:, -1, :]
 
         if joined_uv is not None:
             joined_uv[0](uv_grid, block, joined_uv[1] if first else joined_uv[2])
@@ -753,15 +774,11 @@ def prepare_acoustic_substep_launch(state: DomainState, cfg: RunConfig,
                       uv_first_args if first else uv_later_args)
 
         if radiative_x:
-            state.u_pp[:, :, 0] = (sx[..., 0]
-                                   + dtau_arg * state.ru_t[:, :, 0])
-            state.u_pp[:, :, -1] = (sx[..., 1]
-                                    + dtau_arg * state.ru_t[:, :, -1])
+            u_pp[:, :, 0] = sx[..., 0] + dtau_arg * ru_t[:, :, 0]
+            u_pp[:, :, -1] = sx[..., 1] + dtau_arg * ru_t[:, :, -1]
         if radiative_y:
-            state.v_pp[:, 0, :] = (sy[:, 0, :]
-                                   + dtau_arg * state.rv_t[:, 0, :])
-            state.v_pp[:, -1, :] = (sy[:, 1, :]
-                                    + dtau_arg * state.rv_t[:, -1, :])
+            v_pp[:, 0, :] = sy[:, 0, :] + dtau_arg * rv_t[:, 0, :]
+            v_pp[:, -1, :] = sy[:, 1, :] + dtau_arg * rv_t[:, -1, :]
 
         if joined_column is not None:
             joined_column[0](column_grid, block,
@@ -931,8 +948,10 @@ def _prepare_joined(state, cfg, mu_name, mu_args, w_name, w_args,
         return None, None, {}, False
     unit, uv_names, column_names, receipt = fusion.joined_unit(
         source, bool(state.has_msf), frame, sumflux is not None, options)
-    if state.has_msf:
-        from gpuwm.core.kernel_shape import shape_defines, specialize_source
+    from gpuwm.core.kernel_shape import grid_at_launch, shape_defines, specialize_source
+    # Only the column entry has the grid in its text. Without it the unit is
+    # the same for every domain, and one ready image serves the wind launch.
+    if state.has_msf and (column or not grid_at_launch()):
         unit = specialize_source("acoustic", unit,
             shape_defines("acoustic", "advance_w_phi_msf", (cfg.nz, cfg.ny, cfg.nx)),
             functions=(fusion.COLUMN_ENTRY,))

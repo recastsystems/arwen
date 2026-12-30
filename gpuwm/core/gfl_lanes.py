@@ -42,8 +42,20 @@ CHARACTER_BYTES = 256
 #: The admission prices the scratch with it before any kernel is compiled.
 MIN_BLOCKS_PER_SM = 3
 
+#: Level fields of one launch, inputs and outputs (gpuwm.core.gfl: ``_LEVEL_IN`` and ``_LEVEL_OUT``).
+LEVEL_FIELDS = 23
+#: Words a column beside them: ten surface rows, four of integers, a diagnostic word and the two of its high-water mark.
+SURFACE_WORDS = 17
+
 #: The most scratch the column launch holds at once.
 SCRATCH_CAP_BYTES = 4 << 30
+#: The device heap a column deeper than its share takes its spill blocks from; the card keeps it for the run.
+SPILL_HEAP_BYTES = 256 << 20
+#: Stack of one thread of ``gfl_lane_columns`` by the card's architecture and the release of NVRTC that compiled it, read
+#: from its machine code on 30 Dec 2026, the larger of its two forms (with and without the closed column heat). An RTX
+#: 5070 Ti said 4,720 under 13.4.92 itself.
+STACK_BYTES = {("120", "13.4"): 4720, ("120", "13.2"): 5064, ("120", "12.9"): 5712,
+               ("89", "13.4"): 5352, ("89", "12.9"): 5352, ("86", "13.4"): 5352, ("86", "12.9"): 5352}
 #: A lane's scratch share: bytes per level plus a fixed part. The deepest column of the
 #: captured WRF v4.8.0 CONUS 12 km calls used 42,928 bytes at 50 storage levels; cut to 16,
 #: 26, 36 and 50 levels they need 14,784, 24,112, 30,320 and 42,736 (about 820 per level),
@@ -51,6 +63,28 @@ SCRATCH_CAP_BYTES = 4 << 30
 #: in its slab's spill block, so it stays exact and running.
 SHARE_BYTES_PER_LEVEL = 1024
 SHARE_BYTES_FIXED = 16384
+
+
+def stack_bytes(profile=None):
+    """Stack of one thread of the column launch on the card and under the compiler of ``profile``.
+
+    Without them it is the compiler installed here, and the largest reading of what is not known.
+
+    THE BREAKAGE: the price knew 4,720 bytes for every compiler. 394 x 316 x 49 whole was let in with 10,873 MiB free on
+    an RTX 5090 under NVRTC 12.9.86, which needs 5,712, and stopped 24 MiB short after its first physics.
+    """
+    card, build = getattr(profile, "compile_platform", None) or (None, _installed_nvrtc())
+    release = ".".join(str(build).split(".")[:2])
+    return max([stack for (architecture, compiler), stack in STACK_BYTES.items()
+                if card in (None, architecture) and release in ("", compiler)] or STACK_BYTES.values())
+
+
+def _installed_nvrtc():
+    """The build of the one NVRTC package installed here, from its metadata; empty for none or for several."""
+    from gpuwm.nvrtc_pairing import _version
+    found = {version for name in ("nvidia-cuda-nvrtc", "nvidia-cuda-nvrtc-cu13", "nvidia-cuda-nvrtc-cu12", "nvrtc-cu12")
+             if (version := _version(name))}
+    return found.pop() if len(found) == 1 else ""
 
 
 def share_bytes(storage_levels, compute_levels):
@@ -82,6 +116,56 @@ def scratch_bytes(nz, columns, sms, *, resident_per_sm=MIN_BLOCKS_PER_SM, free=N
     per_slab = (share_bytes(int(nz) + 1, int(nz)) + CHARACTER_BYTES) * LANES
     slabs = -(-max(int(columns), 1) // LANES)
     return scratch_blocks(slabs, per_slab, resident_per_sm=resident_per_sm, sms=sms, free=free) * per_slab
+
+
+def level_bytes(nz, columns):
+    """Device bytes of the level fields of one launch: columns by storage levels by arrays, in whole slabs."""
+    return 4 * LEVEL_FIELDS * -(-max(int(columns), 1) // LANES) * LANES * (int(nz) + 1)
+
+
+def surface_bytes(columns):
+    """Device bytes of the rows of one word a column beside the level fields."""
+    return 4 * SURFACE_WORDS * max(int(columns), 1)
+
+
+def spare_slabs(capacity, nz, columns):
+    """Slabs of scratch that a physics block of ``capacity`` bytes holds beside the level fields; None where those do
+    not fit either."""
+    rest = int(capacity) - -(-level_bytes(nz, columns) // 512) * 512
+    return None if rest < 0 else rest // ((share_bytes(int(nz) + 1, int(nz)) + CHARACTER_BYTES) * LANES)
+
+
+#: The part of one launch block a processor, or of the domain's columns, that a block nobody planned for cumulus must
+#: hold for the launch to work in it: the run's rule, and the price's, which leaves the run some slabs to miss.
+SPARE_LEAST, SPARE_LEAST_PRICED = .65, .75
+
+
+def spare_is_enough(spare, columns, sms, *, least=SPARE_LEAST):
+    """Whether the launch works in the ``spare`` slabs of the block and keeps no scratch of its own.
+
+    Decided by the block, the domain and the card, never by the memory free at the call: the price says the same, and
+    two runs of one case hold the same. On 70 processors one block each takes 0.06 ms longer a thousand columns than
+    three (tilestream.autoplan.GF_BLOCK_MS), and the scratch of three is 1.7 GB.
+    """
+    slabs = -(-max(int(columns), 1) // LANES)
+    return spare is not None and int(spare) >= least * min(slabs, int(sms))
+
+
+def block_bytes(nz, columns, sms, blocks_per_sm):
+    """What the launch and its level fields take of a window's physics block (gpuwm.core.transient_block).
+
+    The bytes the boundary layer, the land model and the radiation work in are idle while cumulus runs, so a window
+    keeps no scratch of its own for it. ``blocks_per_sm`` is the plan's choice: fewer columns in flight take longer.
+    """
+    scratch = scratch_bytes(nz, columns, sms, resident_per_sm=min(int(blocks_per_sm), MIN_BLOCKS_PER_SM))
+    return level_bytes(nz, columns) + scratch + 1024                       # Two slots, each on a boundary of 512 bytes.
+
+
+def work_in_block(state, cfg, blocks_per_sm, sms):
+    """Give ``state``, the buffer of a window, room for the launch in its physics block, before anybody took it."""
+    block = state.transient_block()
+    block.ask(block_bytes(cfg.nz, int(cfg.nx) * int(cfg.ny), sms, blocks_per_sm))
+    block.lends_cumulus = True
 
 _DEFINES = r'''#ifndef GF_LANES
 #ifdef GF_HOST_WITNESS

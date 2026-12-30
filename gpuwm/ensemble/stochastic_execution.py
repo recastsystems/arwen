@@ -140,7 +140,10 @@ def checkpoint_payload(binding, *, array_module=None):
         if value is None or isinstance(value, (str, bool, int, float)):
             return value
         raise TypeError("stochastic checkpoint metadata contains an unsupported owner")
-    return encode(binding.snapshot(), ("binding",)), arrays
+    try:
+        return encode(binding.snapshot(), ("binding",)), arrays
+    finally:
+        encode = None   # it names itself and would hold the arrays after the caller has let them go
 
 
 def restore_checkpoint_payload(binding, metadata, arrays, *, array_module=None):

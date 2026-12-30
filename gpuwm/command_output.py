@@ -7,10 +7,13 @@ import contextlib
 import contextvars
 import io
 import os
+import re
 import signal
 import subprocess
+import sys
 import threading
 import time
+import warnings
 
 
 OUTPUT_CHUNK_SIZE = 16384
@@ -145,6 +148,38 @@ def text_chunks(text):
         yield text[offset:offset + OUTPUT_CHUNK_SIZE]
 
 
+#: The commands that run or prepare a forecast: their output shows each advisory once.  A listing may repeat a note.
+FORECAST_COMMANDS = frozenset({"run", "resume", "go", "sim", "downscale", "prep"})
+#: The packages whose own warnings need no name in front.
+_OWN_PACKAGES = ("gpuwm", "tilestream")
+#: A Python warning as the interpreter writes it, from a child that is not under :func:`advisory_scope`.
+_PYTHON_WARNING = re.compile(r"(?P<file>.+\.py):\d+: \w*Warning: (?P<said>.+)")
+#: What a run says about its fused kernels.  It belongs to the run's log, not to the terminal.
+_FUSED_PARTS = re.compile(r"(?:note|warning): (?:ArWen\+|ARWEN_PLUS|[^:]* takes the ordinary (?:kernel|steps|large-eddy steps)\b)", re.I)
+
+
+def _python_warning(said: str, filename: str) -> str:
+    """One Python warning as an advisory line, with the package that gave it when that is not this one."""
+    said = re.sub(r"^warning: ", "", " ".join(str(said).split()), flags=re.I)
+    parts = re.split(r"[\\/]", str(filename))
+    package = parts[parts.index("site-packages") + 1] if "site-packages" in parts[:-1] else ""
+    package = package.removesuffix(".py")
+    return f"warning: {said}" if package in ("", *_OWN_PACKAGES) else f"warning: {package}: {said}"
+
+
+def advisory(said: str) -> str | None:
+    """``said`` as an advisory line, or None.
+
+    THE BREAKAGE THIS PREVENTS: "WARNING sea temperature and ice: held as at the start ..." and every
+    ``warnings.warn`` of the engine stayed in the log, because only lines that begin "warning:" or "note:" were shown.
+    """
+    said = said.strip()
+    if said.lower().startswith(("warning:", "note:")) or said.startswith("WARNING "):
+        return said                      # as it was written: a program that reads the output looks for that form
+    told = _PYTHON_WARNING.fullmatch(said)
+    return _python_warning(told["said"], told["file"]) if told else None
+
+
 class AdvisoryLines:
     """The ``warning:`` and ``note:`` lines of a captured output, for the terminal.
 
@@ -168,14 +203,175 @@ class AdvisoryLines:
 
         said = line.strip()
         indent = len(line) - len(line.lstrip())
-        if said.lower().startswith(("warning:", "note:")):
-            new = self.first is None or self.first(line)
+        opened = advisory(said)
+        if opened is not None:
+            new = not _FUSED_PARTS.match(opened) and (self.first is None or self.first(opened))
             self.indent = indent if new and said.endswith(":") else None
-            return said if new else None
+            return opened if new else None
         if said and self.indent is not None and indent > self.indent:
             return "  " + said
         self.indent = None
         return None
+
+
+def _remember(said: set, line: str) -> bool:
+    """Whether the advisory ``line`` is new to ``said``, which holds it from here on."""
+    text = " ".join(line.split())
+    new = text not in said
+    said.add(text)
+    return new
+
+
+class LogAdvisories:
+    """The advisories of a worker that writes to log files, shown while it runs, each one once.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm run`` and ``gpuwm resume`` send their worker's output to
+    ``worker-NN.stdout.log`` and ``worker-NN.stderr.log`` and showed none of its warnings: a run in tiles held the
+    sea temperature of its start, said so, and nobody saw it.  A worker started again after a stop says the same
+    lines again; they are not shown again.  Leaving the ``with`` block shows what came last.
+    """
+
+    def __init__(self, write):
+        self.write = write
+        self.said: set[str] = set()
+        self.logs: dict = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self(*self.logs)
+        return False
+
+    def __call__(self, *paths) -> None:
+        """Show what ``paths`` gained since the last call; a line that is not finished yet waits."""
+        for path in paths:
+            log = self.logs.setdefault(path, {"at": 0, "rest": b"", "lines": AdvisoryLines(
+                lambda line: _remember(self.said, line))})
+            try:
+                if path.stat().st_size <= log["at"]:
+                    continue
+                with path.open("rb") as stream:
+                    stream.seek(log["at"])
+                    gained = stream.read()
+            except OSError:
+                continue                         # a log that cannot be read must not end the run it describes
+            log["at"] += len(gained)
+            *lines, log["rest"] = (log["rest"] + gained).split(b"\n")
+            for line in lines:
+                said = log["lines"].shown(line.decode("utf-8", "replace"))
+                if said is not None:
+                    self.write(said)
+
+
+class AdvisoriesOnce:
+    """A text stream on which each advisory line stands once; every other word passes as it is.
+
+    ``said`` is shared by the streams that end up before the same reader.  On a terminal the lines about the fused
+    kernels are left out; in a file or a pipe, which is then the run's log, they stay.
+    """
+
+    def __init__(self, stream, said: set, *, lock=None):
+        self.stream = stream
+        self._said = said
+        self._lock = threading.RLock() if lock is None else lock
+        self._start = ""             # the start of a line that may still become an advisory
+        self._middle = False         # the start of this line has gone out already
+        self._above: tuple[int, str, bool] | None = None      # an advisory that goes on below itself: indent, text, shown
+        try:
+            self._terminal = bool(stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            self._terminal = False
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def _passes(self, line: str) -> bool:
+        indent = len(line) - len(line.lstrip())
+        opened = advisory(line)
+        if opened is None:
+            if self._above is None or indent <= self._above[0] or not line.strip():
+                self._above = None
+                return True
+            _, text, shown = self._above       # only what stood below the shown one goes with a repeated one
+            return _remember(self._said, f"{text} | {line}") or shown
+        passes = _remember(self._said, opened) and not (self._terminal and _FUSED_PARTS.match(opened))
+        self._above = (indent, opened, passes) if line.rstrip().endswith(":") else None
+        return passes
+
+    def _may_open(self, start: str) -> bool:
+        said = start.lstrip().lower()
+        return self._above is not None or any(word.startswith(said) or said.startswith(word) for word in ("warning", "note"))
+
+    def write(self, text):
+        if not isinstance(text, str):
+            return self.stream.write(text)
+        with self._lock:
+            out = []
+            *lines, rest = (self._start + text).split("\n")
+            for line in lines:
+                if self._middle or self._passes(line):
+                    out.append(line + "\n")
+                self._middle = False
+            self._start = rest
+            if rest and (self._middle or not self._may_open(rest)):
+                out.append(rest)
+                self._start, self._middle = "", True
+            if out:
+                self.stream.write("".join(out))
+        return len(text)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        with self._lock:
+            if self._start:          # a question that waits for its answer on the same line
+                start, self._start, self._middle = self._start, "", True
+                self.stream.write(start)
+            self.stream.flush()
+
+
+def under_advisories(stream):
+    """The stream below :class:`AdvisoriesOnce`, or ``stream`` itself."""
+    return stream.stream if isinstance(stream, AdvisoriesOnce) else stream
+
+
+@contextlib.contextmanager
+def advisory_scope(once: bool = True, earlier=()):
+    """Every warning of this process as one line, and with ``once`` each advisory one time on its output.
+
+    ``earlier`` are the logs of the same run up to here: what stands in them is not said again.
+
+    THE BREAKAGE THIS PREVENTS: a warning given with ``warnings.warn`` came as a path, a class name and a line of
+    Python source; a note of a run in tiles, or of a nest that follows a storm in segments, came once for every tile
+    and segment.  A scope inside another one keeps the outer one's memory.
+    """
+    shape = warnings.formatwarning
+    warnings.formatwarning = lambda message, category, filename, lineno, line=None: _python_warning(message, filename) + "\n"
+    said, lock, held = set(), threading.RLock(), {}
+    for path in earlier:
+        try:
+            AdvisoriesOnce(io.StringIO(), said).write(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass                                 # it only says the same again
+    if once and not any(isinstance(getattr(sys, name), AdvisoriesOnce) for name in ("stdout", "stderr")):
+        for name in ("stdout", "stderr"):
+            if getattr(sys, name) is not None:
+                held[name] = AdvisoriesOnce(getattr(sys, name), said, lock=lock)
+                setattr(sys, name, held[name])
+    try:
+        yield
+    finally:
+        warnings.formatwarning = shape
+        for name, stream in held.items():
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
+            if getattr(sys, name) is stream:
+                setattr(sys, name, stream.stream)
 
 
 class AdapterOutputError(RuntimeError):

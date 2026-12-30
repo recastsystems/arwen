@@ -53,6 +53,32 @@ def test_fetch_config_includes_native_sources_off_grid_child_datasets(
     assert plan["static_sources"] == ["hrrr-conus-v4"]
 
 
+def test_a_wps_namelist_with_more_domains_than_the_run_is_read(tmp_path):
+    """``gpuwm check`` stopped with ``KeyError: 3`` on a two-domain run of a four-domain namelist."""
+    from gpuwm.experiment import load_experiment
+    text = (Path(__file__).resolve().parents[1] / "configs/gfs_12km_quickstart.toml").read_text(encoding="utf-8")
+    config = tmp_path / "one.toml"
+    config.write_text(text, encoding="utf-8")
+    root = load_experiment(config).domains[0].run
+    (tmp_path / "one.namelist.wps").write_text(f"""&share
+ wrf_core = 'ARW', max_dom = 2,
+/
+&geogrid
+ parent_id = 1, 1,
+ parent_grid_ratio = 1, 3,
+ i_parent_start = 1, 10,
+ j_parent_start = 1, 10,
+ e_we = {root.nx + 1}, 61,
+ e_sn = {root.ny + 1}, 61,
+ geog_data_res = 'default', 'default',
+ dx = {root.dx}, dy = {root.dy},
+ map_proj = 'lambert', ref_lat = 40.0, ref_lon = -100.0, truelat1 = 30.0, truelat2 = 60.0, stand_lon = -100.0,
+/
+""", encoding="utf-8")
+    plan = geography_for_run(config, footprints=True)
+    assert plan["datasets"] and {number for reading in plan["domains_reading"].values() for number in reading} == {1}
+
+
 def test_a_run_stages_every_index_the_nested_catalog_binds(native_root_and_child):
     """The catalog check of a nested run binds each domain's selected indexes,
     the HRRR-served root's default leaf area included; the run's own fetch

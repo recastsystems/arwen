@@ -28,6 +28,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ensemble.physical_fields import sha256_of_file
 
 #: Versioned schema of the overlay file itself.
@@ -105,7 +106,7 @@ def load_ensemble_config(path: str | Path) -> EnsembleConfig:
     source = Path(path)
     if not source.is_file():
         raise ValueError(f"ensemble config {source} does not exist")
-    raw = tomllib.loads(source.read_text(encoding="utf-8"))
+    raw = read_config_tables(source)
     unknown_tables = [name for name in raw if name != "ensemble"]
     if unknown_tables:
         raise ValueError(
@@ -147,7 +148,7 @@ def load_ensemble_config(path: str | Path) -> EnsembleConfig:
     # members THIS file declares, and the base config's own table would
     # be read and dropped.
     try:
-        base_tables = tomllib.loads(base_config.read_text(encoding="utf-8"))
+        base_tables = read_config_tables(base_config)
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
         base_tables = {}        # the experiment loader says what is wrong with it
     if "ensemble" in base_tables:

@@ -217,6 +217,39 @@ def _mark_forwarders_executable(wheel: Path) -> None:
     packed.replace(wheel)
 
 
+_WINDOWED_FOLDER = Path("gpuwm/kernel-packs")
+_WINDOWED_PATTERN = "windowed-*.json.xz"
+
+
+def _stage_windowed_pack(wheel_root: Path) -> None:
+    """Add the selected images only to the wheel's final archive tree."""
+    folder = wheel_root / _WINDOWED_FOLDER
+    selected = os.environ.get("GPUWM_WINDOWED_PACK")
+    sources = {}
+    for entry in selected.split(os.pathsep) if selected else ():
+        source = Path(entry)
+        if not re.fullmatch(r"windowed-[a-f0-9]{64}\.json\.xz", source.name) or not source.is_file():
+            raise SystemExit(f"Invalid GPUWM_WINDOWED_PACK file: {source}")
+        if source.name in sources:
+            raise SystemExit(f"Duplicate GPUWM_WINDOWED_PACK filename: {source.name}")
+        if source.resolve().parent == folder.resolve():
+            raise SystemExit(f"GPUWM_WINDOWED_PACK must be outside wheel staging: {source}")
+        sources[source.name] = source
+    # A reused bdist directory must not leak a prior pack into an ordinary build.
+    for stale in folder.glob(_WINDOWED_PATTERN):
+        stale.unlink()
+    if sources:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, source in sources.items():
+            shutil.copyfile(source, folder / name)
+
+
+def _check_wheel_size(path: Path) -> None:
+    size = path.stat().st_size
+    if size >= 100_000_000:
+        raise SystemExit(f"{path.name} is {size} bytes. The engine wheel must be under 100000000 bytes.")
+
+
 class _EngineWheel(_BdistWheel):
     """The one wheel of the engine, for every platform."""
 
@@ -226,13 +259,15 @@ class _EngineWheel(_BdistWheel):
         # the actual wheel build, before it copies any package bytes.
         _refuse_unpinned_wheel()
         super().run()
-        if os.name == "nt":
-            for _command, _version, path in self.distribution.dist_files:
-                if path.endswith(".whl"):
+        for _command, _version, path in self.distribution.dist_files:
+            if path.endswith(".whl"):
+                if os.name == "nt":
                     _mark_forwarders_executable(Path(path))
+                _check_wheel_size(Path(path))
 
     def write_wheelfile(self, wheelfile_base, *args, **kwargs):
         super().write_wheelfile(wheelfile_base, *args, **kwargs)
+        _stage_windowed_pack(Path(wheelfile_base).parent)
         stamp = _build_provenance(self.distribution.get_version())
         (Path(wheelfile_base) / "build-provenance.json").write_text(
             json.dumps(stamp, sort_keys=True) + "\n", encoding="utf-8")
@@ -242,7 +277,8 @@ class _SourceDistribution(_Sdist):
     def make_release_tree(self, base_dir, files):
         # The private files RELEASE-EXCLUDE.txt drops from the public tree
         # (see is_release_excluded below) stay out of a source archive too.
-        files = [name for name in files if not is_release_excluded(name)]
+        files = [name for name in files if not is_release_excluded(name)
+                 and not Path(name).match(str(_WINDOWED_FOLDER / _WINDOWED_PATTERN))]
         super().make_release_tree(base_dir, files)
         (Path(base_dir) / "gpuwm-build-provenance.json").write_text(
             json.dumps(_build_provenance(self.distribution.get_version()),

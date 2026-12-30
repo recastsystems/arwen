@@ -578,7 +578,8 @@ def capture_step(state, cfg, stream, *, step_fn=None, scalars_fn=None,
     before = None if scalars_fn is None else dict(scalars_fn(state))
 
     def _one_capture():
-        with cp.cuda.using_allocator(pool.malloc):
+        from gpuwm.core.card_room import malloc_of
+        with cp.cuda.using_allocator(malloc_of(pool)):
             with stream:
                 stream.begin_capture()
                 try:

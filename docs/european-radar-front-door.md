@@ -182,8 +182,9 @@ of each of the 17 sites.
 
 ## Dealiasing
 
-`grid --dealias` unfolds radial velocity per sweep before gridding instead of
-masking every gate that might be folded. It needs scipy and says so.
+`grid` unfolds radial velocity per sweep before gridding instead of masking
+every gate that might be folded; `--no-dealias` masks them. The default engine
+is `region-global`; `--dealias-engine vad-region` needs scipy and says so.
 
 Nothing about it is European, and the proof is that the result sorts itself by
 Nyquist exactly as the physics demands. Measured on the real Den Helder volume
@@ -290,5 +291,9 @@ Fetches one site's volume from an open national archive, a row of
 | `--max-range-km` | the range authority; required, never defaulted |
 | `--max-elevation-deg` | the elevation ceiling; required, never defaulted |
 | `--clear-air-from-censor` | admit the decoder's own clear-air gate code |
-| `--dealias` | unfold velocity per sweep before gridding; needs scipy |
+| `--dealias` | unfold velocity per sweep before gridding (on by default) |
+| `--no-dealias` | mask every gate that might be folded instead |
+| `--dealias-engine` | `region-global` (default) unfolds the region network of a sweep jointly; `vad-region` holds each region to a wind profile fitted from the volume and drops every gate it cannot justify (needs scipy) |
+| `--dealias-refinement` | the second pass of `region-global` for regions that hold two Nyquist branches; on with that engine, refused with the other |
+| `--no-dealias-refinement` | leave that second pass out |
 | `--overwrite` | replace an existing `--out` |

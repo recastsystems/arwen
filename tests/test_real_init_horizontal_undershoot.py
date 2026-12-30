@@ -75,7 +75,9 @@ from gpuwm.ingest.real import (
 #: holds 79% of the tree, so its nest term fell); the measured plan below
 #: still prices 13.99 GiB against its 11.69 GiB peak.
 #: (274, 220) / (544, 440) at the 3.0.20 tip, whose price leaves out the held arrays the forecast no longer keeps.
-SIZED_16GIB_LAYOUTS = [(274, 220), (544, 440)]
+#: (290, 232) / (576, 464) since a card named by its size is priced as the largest of that size, not as an RTX 5090;
+#: the measured plan below prices 12,950 MiB against the 11,974 it held.
+SIZED_16GIB_LAYOUTS = [(290, 232), (576, 464)]
 #: The plan whose run measured MEASURED_PEAK_BYTES: the 16 GiB sizing's
 #: layouts at the plan's 1.15 margin.
 MEASURED_16GIB_LAYOUTS = [(276, 220), (552, 440)]
@@ -87,7 +89,8 @@ MEASURED_16GIB_LAYOUTS = [(276, 220), (552, 440)]
 #: after de768fc27 and not bisected one by one; 148x120 / 296x240 since
 #: e015559440, the HAILCAST frame move named above, 138x112 / 272x224 at its
 #: first parent).
-SIZED_8GIB_LAYOUTS = [(148, 120), (296, 240)]
+#: (180, 144) / (360, 288) on the largest card of 8 GB, as above.
+SIZED_8GIB_LAYOUTS = [(180, 144), (360, 288)]
 #: The source field the mapper was handed for the root's first valid time
 #: (ERA5 SPFH, 37 levels, 117x173 source cells, 748,917 values), which is
 #: also where the whole file's two extremes fall: its other valid time

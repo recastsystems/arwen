@@ -229,7 +229,7 @@ reflectivity max crosses 0 dBZ; CSI near zero; both runs make storms, in
 different places). Write parent history at 15-minute or denser cadence when you
 plan to downscale; the CLI warns whenever the archive is coarser
 [docs/public/DOWNSCALE.md]. The child can take its OWN eta ladder:
-`--child-levels N,STRETCH` remaps the initial state and every lateral-boundary
+`--child-levels N,STRETCH` (or `--child-eta-levels` with the ladder itself) remaps the initial state and every lateral-boundary
 frame onto it once, on the host, in FP64 (conservative in dry mass and water
 substance; a matched ladder is bitwise unchanged). Known limits: terrain is
 still SINT-inherited, one child per invocation, and a point-mode child of a WRF
@@ -242,9 +242,9 @@ Tile streaming runs one domain out of core on one card. Configuration is a TOML
 table, not a flag: `mode = "off" | "auto" | "on"`; `auto` sizes the resident
 domain against the card and streams only when it does not fit; optional tiling
 keys are for benchmarks; `mode = "off"` with a tile size set is a refusal, not a
-hint. The halo is computed (`10 + 3*time_step_sound//2`) and no forecast may set
-it, because a smaller one is silently wrong and faster, which is how that defect
-class hides [docs/public/TILES.md].
+hint. The halo is computed (`10 + 3*time_step_sound//2`) and need not be set;
+a smaller one would give a wrong forecast, so it is refused with the number
+needed [docs/public/TILES.md].
 
 **Bit-exactness is the defining property**: a streamed domain and a resident one
 produce identical bytes, held by a 51-case, 14-rung physics gate with negative

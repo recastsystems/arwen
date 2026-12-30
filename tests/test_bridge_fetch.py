@@ -584,6 +584,29 @@ def test_a_failed_transfer_promises_a_resume_only_with_bytes_to_resume(
         assert "nothing was downloaded" in message
 
 
+def test_fetch_bridges_without_internet_names_the_way_by_hand(tmp_path):
+    """The refusal said only that nothing was downloaded; stage_from_dir
+    takes a copy of the archive by its own path."""
+
+    archive, bundle = _synthetic_bundle(tmp_path)
+    dest = tmp_path / "dest"
+    pins = bridge_assets.BridgePins(release="v0-test",
+                                    platforms={bundle.platform: bundle})
+
+    def no_network(request):
+        raise bridge_assets.URLError("Temporary failure in name resolution")
+
+    with pytest.raises(bridge_assets.BridgeAssetError) as caught:
+        bridge_assets.fetch_bundle(pins, bundle, dest,
+                                   progress=lambda _l: None,
+                                   urlopen_fn=no_network)
+    message = str(caught.value)
+    assert "nothing was downloaded" in message
+    assert "run `gpuwm fetch-bridges --from FILE`" in message
+    assert bridge_assets.stage_from_dir(archive, bundle, dest,
+                                        progress=lambda _l: None)
+
+
 def test_a_bundle_whose_bytes_differ_never_reaches_staging(tmp_path):
     """The whole download path, against a served archive that lies."""
 

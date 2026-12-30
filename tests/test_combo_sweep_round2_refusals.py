@@ -284,9 +284,14 @@ def forget_modules_imported_under_fake_cupy():
     """
     before = set(sys.modules)
     yield
-    for name in set(sys.modules) - before:
+    for name in sorted(set(sys.modules) - before, reverse=True):
         if name.split(".")[0] in ("gpuwm", "tilestream"):
-            del sys.modules[name]
+            module = sys.modules.pop(name)
+            # The package keeps the module as an attribute, and ``from gpuwm.core import x`` would find the stand-in there:
+            # the first test of tests/test_offline_child_ozone.py was red after this file in one process.
+            package, _, attribute = name.rpartition(".")
+            if getattr(sys.modules.get(package), attribute, None) is module:
+                delattr(sys.modules[package], attribute)
 
 
 class _NumpyAsCupy:

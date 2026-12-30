@@ -346,7 +346,8 @@ def resolve_ccn_activation_path(
             table_root = resolve_aerosol_table_root(root, env=environ)
             candidates.append(table_root / AEROSOL_TABLE_FILE)
             try:
-                if table_root == card_thompson_table_root():
+                # A home directory behind a link has two names, and the doors ask with the resolved one.
+                if Path(table_root).resolve() == card_thompson_table_root().resolve():
                     candidates.append(packaged_aerosol_table_root() / AEROSOL_TABLE_FILE)
             except (ImportError, OSError, RuntimeError):  # no companion, or no home directory
                 pass

@@ -56,6 +56,8 @@ from functools import lru_cache
 
 import numpy as np
 
+from gpuwm.core.device_cache import cuda_cache
+
 __all__ = [
     "JacobiEighError",
     "MIN_K",
@@ -245,7 +247,7 @@ def supported(k: int, dtype) -> bool:
     return True
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None)
 def _kernel(defines: tuple[tuple[str, int], ...], shared_bytes: int):
     from gpuwm.core.kernels import get_kernel_int_defines
 

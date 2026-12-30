@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Mapping
 
 __all__ = ["InventoryError", "InventoryFrames", "cell_mean", "fetch",
-           "is_inventory", "parts_per_cell"]
+           "extent", "is_inventory", "parts_per_cell"]
 
 EARTH_RADIUS_M = 6370000.0
 #: A part's width, as a fraction of an inventory cell.
@@ -117,14 +117,20 @@ def read(row, field: str, path):
     return np.where(np.isfinite(values) & (values > 0), values, np.float32(0))
 
 
-def parts_per_cell(row, latitude, dx_m: float, map_factors) -> int:
-    """Parts along each side of a model cell (see the module docstring)."""
+def extent(latitude, map_factors) -> tuple:
+    """What :func:`parts_per_cell` takes of a domain: its highest latitude (degrees, either side) and least map factor."""
     import numpy as np
 
-    widest = float(np.abs(np.asarray(latitude)).max())
+    return float(np.abs(np.asarray(latitude)).max()), float(np.asarray(map_factors).min())
+
+
+def parts_per_cell(row, dx_m: float, extent) -> int:
+    """Parts along each side of a model cell (see the module docstring): one number for the whole domain, so a part of
+    it passes the domain's :func:`extent` or its emission differs from the whole one's in the last bits."""
+    widest, least = extent
     inventory_m = math.radians(row.grid["spacing_deg"]) * EARTH_RADIUS_M * max(
         math.cos(math.radians(widest)), 0.05)
-    cell_m = float(dx_m) / float(np.asarray(map_factors).min())
+    cell_m = float(dx_m) / least
     return max(1, math.ceil(cell_m / (PART_FRACTION * inventory_m)))
 
 
@@ -173,13 +179,14 @@ class InventoryFrames:
     """The inventory on one domain's mass grid, read once and held.
 
     ``at(source, field, valid_time)`` is the call of every other frame
-    provider; an annual mean is the same at every time.
+    provider; an annual mean is the same at every time.  ``whole``: the
+    :func:`extent` of the domain this grid is a part of.
     """
 
-    def __init__(self, table, *, latitude, longitude, map_factors, dx_m, cache=None):
+    def __init__(self, table, *, latitude, longitude, map_factors, dx_m, cache=None, whole=None):
         self.table = table
         self.latitude, self.longitude = latitude, longitude
-        self.map_factors, self.dx_m = map_factors, float(dx_m)
+        self.dx_m, self.extent = float(dx_m), whole or extent(latitude, map_factors)
         self.cache = cache
         self._planes: dict = {}
 
@@ -191,9 +198,30 @@ class InventoryFrames:
             if not is_inventory(row):
                 raise InventoryError(f"{source} is not an annual inventory with pinned files")
             path = fetch(row, cache=self.cache, fields=(field,))[field]
-            parts = parts_per_cell(row, self.latitude, self.dx_m, self.map_factors)
-            plane = self._planes[source, field] = cell_mean(
-                read(row, field, path), row, self.latitude, self.longitude, parts)
+            plane = self._planes[source, field] = self._mean(
+                read(row, field, path), row, parts_per_cell(row, self.dx_m, self.extent))
+        return plane
+
+    def _mean(self, flux, row, parts):
+        return cell_mean(flux, row, self.latitude, self.longitude, parts)
+
+
+class HostInventoryFrames(InventoryFrames):
+    """The same planes in host memory, made in strips of rows: a domain in tiles has no room for them on its card."""
+
+    STRIP = 128
+
+    def _mean(self, flux, row, parts):
+        import cupy as cp
+        import numpy as np
+
+        ny = self.latitude.shape[0]
+        flux, plane = cp.asarray(flux, dtype=cp.float32), np.empty(self.latitude.shape, np.float32)
+        for south in range(0, ny, self.STRIP):
+            north = min(south + self.STRIP, ny)
+            low, high = max(south - 1, 0), min(north + 1, ny)      # a cell's slope takes the rows beside it
+            strip = cell_mean(flux, row, self.latitude[low:high], self.longitude[low:high], parts)
+            plane[south:north] = cp.asnumpy(strip[south - low:north - low])
         return plane
 
 
@@ -210,5 +238,6 @@ def frames_for_context(ctx):
         frames = chem.inventory_frames = InventoryFrames(
             ctx.table, latitude=cp.asnumpy(cp.asarray(ctx.met("xlat"))),
             longitude=cp.asnumpy(cp.asarray(ctx.met("xlong"))),
-            map_factors=cp.asnumpy(cp.asarray(ctx.state.msft)), dx_m=float(ctx.cfg.dx))
+            map_factors=cp.asnumpy(cp.asarray(ctx.state.msft)), dx_m=float(ctx.cfg.dx),
+            whole=getattr(chem, "inventory_extent", None))
     return frames

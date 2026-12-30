@@ -7,7 +7,9 @@ import json
 import math
 from pathlib import Path
 import tempfile
-import tomllib
+from gpuwm.config_authority import config_tables
+
+from gpuwm.prep_output import shell_word
 
 DATA_ROOT = Path(__file__).parent / "data"
 RECIPE_TABLE = DATA_ROOT / "recipes" / "registry.v1.json"
@@ -90,8 +92,10 @@ def recipe_row_defaults(recipe, recipe_table=None):
 def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
                 recipe_table=None, region_table=None, buffer_km=0.0,
                 projection="auto", history_interval_s=None, name=None, cadence=None,
-                smoke=False, forecast_start_hour=0):
-    from datetime import timedelta
+                smoke=False, forecast_start_hour=0, geog_root=None, data_dir=None,
+                initial_source=None, boundary_cycle=None):
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
 
     from gpuwm import domain_wizard as wizard
     spacing_km = float(spacing_km)
@@ -113,7 +117,7 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
         policy = row.get("aerosol_sources", [])
         default_source = row.get("default_source")
     payload = recipe_path.read_bytes()
-    document = tomllib.loads(payload.decode("utf-8"))
+    document = config_tables(payload)
     if len(document.get("domain", [])) != 1:
         raise ValueError("recipe_geometry_ambiguous: a polygon emission requires one root recipe domain; a nested layout needs declared refinement metadata")
     local_region = Path(region)
@@ -151,7 +155,12 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
     # --forecast-start-hour K: time zero is the cycle's fK lead and the
     # boundaries come from f(K+i), as the wizard door writes it.  --recipe
     # used to refuse the lead, so a recipe run could only start at a cycle.
-    start_hour = int(forecast_start_hour or 0)
+    # --initial-source / --boundary-cycle: a separate start under this source's
+    # edges, resolved and written as the wizard door does it.
+    pairing = SimpleNamespace(source=source, cycle=cycle, forecast_start_hour=int(forecast_start_hour or 0),
+                              initial_source=initial_source, boundary_cycle=boundary_cycle)
+    wizard._paired_start(pairing)
+    cycle, start_hour = pairing.cycle, int(pairing.forecast_start_hour or 0)
     lead_refusal = wizard.forecast_start_hour_refusal(source, start_hour, hours,
                                                       cycle=cycle)
     if lead_refusal:
@@ -176,12 +185,21 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
     recipe_top = document["shared"].get("p_top")
     recipe_top = None if recipe_top is None else float(recipe_top)
     era_top = source_top_pa_for_cycle(source, cycle_time)
+    top_of = f"{source} cycle {cycle_time:%Y-%m-%dT%H}"
+    if initial_source is not None:
+        # The analysis the run starts from has a top of its own.
+        from gpuwm.initial_source import initial_source_inside
+        started = (datetime.strptime(str(pairing._paired["cycle"]), "%Y-%m-%dT%H") if pairing._paired["fixed"]
+                   else cycle_time)
+        own_top = source_top_pa_for_cycle(initial_source_inside(initial_source), started)
+        if own_top is not None and (era_top is None or own_top > era_top):
+            era_top, top_of = own_top, f"{initial_source} start {started:%Y-%m-%dT%H}"
     model_top = {"recipe_p_top_pa": recipe_top, "source_era_top_pa": era_top,
                  "emitted_p_top_pa": recipe_top, "raised": False}
     if era_top is not None and recipe_top is not None and recipe_top < era_top:
         document["shared"]["p_top"] = era_top
         model_top.update(emitted_p_top_pa=era_top, raised=True, reason=(
-            f"{source} cycle {cycle_time:%Y-%m-%dT%H} reaches only "
+            f"{top_of} reaches only "
             f"{era_top:g} Pa ({era_top / 100:g} hPa); the recipe's "
             f"{recipe_top:g} Pa top would be extrapolated past the analysis, "
             f"so p_top is {era_top:g} Pa"))
@@ -207,11 +225,23 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
         from gpuwm.smoke_execution import apply_smoke_settings
         apply_smoke_settings(document)
     # A full recipe's boundary cadence is part of its requested forcing.
-    # The ordinary fetch planner refuses a cadence unsupported by the source.
-    from gpuwm.fetch import fetch_accepts_area, fetch_accepts_cadence
+    # A cadence nobody named gives way to the finest one the source gives
+    # where the source cannot serve it; a named one is refused by the fetch
+    # planner.  Breakage: hrrr_v4_gsd41 (hourly edges) on gfs-pressure, whose
+    # preparation takes whole multiples of 3 h, stopped until --cadence 3 was
+    # typed (29 Dec 2026).
+    from gpuwm.fetch import fetch_accepts_area, fetch_accepts_cadence, validate_fetch_hints
+    asked_cadence = None
     if cadence is None and fetch_accepts_cadence(source):
-        cadence = document.get("fetch", {}).get("cadence")
+        cadence = asked_cadence = document.get("fetch", {}).get("cadence")
     spacing, length = wizard.fetch_window(source, hours, start_hour, cadence=cadence, cycle=cycle_time)
+    if asked_cadence is not None:
+        wanted = {"source": source, "cycle": cycle_time.strftime("%Y-%m-%dT%H"), "hours": length, "cadence": spacing,
+                  **({"forecast_start_hour": start_hour} if start_hour else {})}
+        try:
+            validate_fetch_hints(wanted, source="the recipe's [fetch]")
+        except ValueError:
+            spacing, length = wizard.fetch_window(source, hours, start_hour, cycle=cycle_time)
     document["fetch"] = {"source": source, "cycle": cycle_time.strftime("%Y-%m-%dT%H"),
         "hours": length}
     if start_hour:
@@ -223,6 +253,11 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
             projected, nx, ny, source=source, root_dx_m=dx, target_option="--polygon")
     if spacing is not None:
         document["fetch"]["cadence"] = spacing
+    if data_dir is not None:
+        document["fetch"]["out"] = Path(data_dir).expanduser().resolve().as_posix()
+    document["fetch"] = wizard._paired_fetch_hints(pairing, document["fetch"])
+    if geog_root is not None:
+        document["static"] = {"geog_root": Path(geog_root).expanduser().resolve().as_posix()}
     parts = []
     for key, value in document.items():
         if isinstance(value, list) and value and isinstance(value[0], dict):
@@ -232,12 +267,16 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
     text = "\n".join(parts)
     exp = wizard.experiment_from_text(text, source=str(recipe_path))
     wizard.verify_polygon_containment(exp, footprint, (float(buffer_km),))
+    blended = wizard._paired_blend_check(pairing, exp, projected, dims, dx)
     receipt = {"schema": "gpuwm.domain-recipe.v1", "recipe": str(recipe),
         "recipe_sha256": hashlib.sha256(payload).hexdigest(),
         "polygon_sha256": hashlib.sha256(json.dumps(polygon, sort_keys=True).encode()).hexdigest(),
         "region": str(region), "shape": [nx, ny, document["shared"].get("nz")],
         "spacing_km": spacing_km, "projection": projected, "forcing_source": source,
         "forecast_start_hour": start_hour,
+        "boundary_cadence_h": spacing, "recipe_cadence_h": asked_cadence,
+        **({"initial_source": initial_source} if initial_source is not None else {}),
+        **({"blended_start": blended} if blended is not None else {}),
         "model_top": model_top,
         "aerosol_candidate": selected, "aerosol_rejected": rejected,
         "aerosol_actual_use": "recorded by the preparation and forecast aerosol_initialization receipt",
@@ -246,6 +285,40 @@ def emit_recipe(*, recipe, region, spacing_km, source, cycle, hours,
                        document["shared"].get("smoke_off_reason") or None),
         "config_sha256": hashlib.sha256(text.encode()).hexdigest()}
     return text, receipt
+
+
+#: What :func:`domain_recipe_main` reads of ``gpuwm domain``'s options, or refuses in words of its own.
+_RECIPE_READS = frozenset({
+    "recipe", "recipe_table", "region", "region_table", "polygon", "point", "buffer_km", "spacing_km", "root_dx",
+    "source", "cycle", "hours", "cadence", "forecast_start_hour", "projection", "history_interval", "name", "smoke",
+    "geog_root", "data_dir", "out", "initial_source", "boundary_cycle"})
+#: The card a size is fitted to.  A recipe's size is its region's, so these fit nothing; said, not refused.
+_RECIPE_SIZING = ("card", "vram_gib", "hardware_json", "target_host_memory_json")
+
+
+def _refuse_unread_settings(args) -> None:
+    """Refuse by name each ``gpuwm domain`` option a recipe's file would not carry.
+
+    THE BREAKAGE THIS PREVENTS: ``--two-way``, ``--lake-model clm``, ``--isftcflx 1``, ``--tiles on`` and the
+    other options of the wizard were accepted beside ``--recipe`` and left out of the written file without a word.
+    """
+
+    import sys
+
+    from gpuwm import domain_wizard as wizard
+
+    given = [action for action in wizard.given_options(args) if action.dest not in _RECIPE_READS]
+    sizing = [action.option_strings[0] for action in given if action.dest in _RECIPE_SIZING]
+    unread = [action.option_strings[0] for action in given if action.dest not in _RECIPE_SIZING]
+    if unread:
+        it = "it" if len(unread) == 1 else "them"
+        raise ValueError(
+            f"--recipe does not take {', '.join(unread)}: the recipe states its whole model setup, and the written "
+            f"file would not hold {it}. Next: write the file without {it} and set the keys in it, or lay out a "
+            "domain with --point.")
+    if sizing:
+        print(f"note: {', '.join(sizing)} fits no size here: a recipe covers its whole region. gpuwm check says "
+              "whether the written file fits a card.", file=sys.stderr)
 
 
 def domain_recipe_main(args):
@@ -268,10 +341,17 @@ def domain_recipe_main(args):
         raise ValueError("--recipe requires --region or --polygon; a point alone cannot define a country extent")
     if spacing_km is None:
         raise ValueError("--recipe requires --spacing-km; the original recipe grid spacing must not silently become the requested grid")
+    if args.spacing_km is not None and args.root_dx is not None and args.spacing_km != args.root_dx:
+        raise ValueError(f"--spacing-km {args.spacing_km:g} and --root-dx {args.root_dx:g} name two spacings of one "
+                         "grid. Next: give one of them.")
+    if getattr(args, "region_table", None) is not None and (getattr(args, "polygon", None) or Path(region).is_file()):
+        raise ValueError("--region-table is read with --region ID; this request brings its own polygon. Next: run the "
+                         "command without it.")
     # Refuse competing settings rather than silently discarding a wizard request.
     for key in ("physics_profile", "physics_choices", "nz", "chain", "ladder", "member"):
         if getattr(args, key, None) is not None:
             raise ValueError(f"--recipe cannot also select --{key.replace('_', '-')}; competing metadata would change the complete recipe")
+    _refuse_unread_settings(args)
     buffers = wizard.parse_level_buffers(getattr(args, "buffer_km", None)) or (0.0,)
     if len(buffers) != 1:
         raise ValueError("a root recipe needs exactly one polygon buffer")
@@ -282,7 +362,15 @@ def domain_recipe_main(args):
         buffer_km=buffers[0], projection=args.projection,
         history_interval_s=args.history_interval, name=args.name, cadence=args.cadence,
         smoke=bool(getattr(args, "smoke", False)),
-        forecast_start_hour=getattr(args, "forecast_start_hour", None) or 0)
+        forecast_start_hour=getattr(args, "forecast_start_hour", None) or 0,
+        geog_root=getattr(args, "geog_root", None), data_dir=getattr(args, "data_dir", None),
+        initial_source=getattr(args, "initial_source", None), boundary_cycle=getattr(args, "boundary_cycle", None))
+    spacing, asked = receipt["boundary_cadence_h"], receipt["recipe_cadence_h"]
+    if asked is not None and spacing != asked:
+        print(f"--recipe {args.recipe}: new weather at the edges every {spacing} h, the finest spacing "
+              f"{receipt['forcing_source']} gives; the recipe asks for {asked} h (--cadence names another)")
+    if receipt.get("initial_source"):
+        print(f"--recipe {args.recipe}: starts from {receipt['initial_source']}, edges from {receipt['forcing_source']}")
     if row_defaults is not None:
         receipt["defaults_from_recipe_row"] = row_defaults
         print(f"--recipe {args.recipe}: no --region/--spacing-km given; using the recipe row's "
@@ -293,5 +381,5 @@ def domain_recipe_main(args):
     receipt_path = args.out.with_suffix(".recipe.json")
     wizard._write_atomic(receipt_path, json.dumps(receipt, indent=2) + "\n")
     print(f"Wrote {args.out} and {receipt_path}; complete recipe, shape {receipt['shape']}, {receipt['spacing_km']:g} km")
-    print(f"Next: gpuwm check {args.out}; gpuwm go {args.out}")
+    print(f"Next: gpuwm check {shell_word(args.out)}; gpuwm go {shell_word(args.out)}")
     return 0

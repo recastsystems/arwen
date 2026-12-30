@@ -274,6 +274,8 @@ def main(argv=None):
         found = next((p for p in (crate_dir()/"target"/"release"/name,
                                   crate_dir()/"target"/"debug"/name) if p.is_file()), None)
     found = found or bridges.find_artifact("GPUWM_ICE_VERIFY", name)
+    if found is None and not os.environ.get("GPUWM_ICE_VERIFY") and bridges.fetch_on_demand("rw_ice_verify"):
+        found = bridges.find_artifact("GPUWM_ICE_VERIFY", name)
     if found is None:
         parser.error("rw_ice_verify is missing; observation reports cannot be matched or scored. "
                      "Stage it with gpuwm fetch-bridges, or build tools/rustwx with "

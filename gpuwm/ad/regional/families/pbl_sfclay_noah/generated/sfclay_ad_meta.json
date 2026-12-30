@@ -1,6 +1,6 @@
 {
   "source": "gpuwm/core/kernels/sfclay.cu",
-  "source_sha256": "6a4bb7771ed2732419f7479f4d394dcd91f436057fe4745fee559d913544cb65",
+  "source_sha256": "50e990435328f776b6f5424e48d775095a196a8ef5e3ab226513afae61b449db",
   "scalar_type": "real",
   "kernels": [
     {

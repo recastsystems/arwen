@@ -202,6 +202,17 @@ def check_domain(row, grid, *, spec_bdy_width: int) -> BlendWeights:
     return weights
 
 
+def check_one_domain(initial: str, domains: int) -> None:
+    """A separate start covers one domain (the preparation starts a nest from its parent's own source).  Breakage it
+    prevents: `gpuwm domain --initial-source hrrr-gfs` with a nest was written without a word, and `gpuwm go` then
+    stopped with "single-domain adapter received 2 domains; use validate_native_lambert_contracts"."""
+    if domains > 1:
+        raise BlendRefusal(
+            f"--initial-source {initial}: a separate start covers one domain and this configuration has {domains}. "
+            "Next: start the nested run from its boundary source (remove --initial-source, or [fetch].initial_source "
+            "in the configuration), or make it one domain.")
+
+
 def check_initial_source_domain(initial: str, grid, *, spec_bdy_width: int):
     """The before-download check of a separate start on ``grid``: a blend row's weights (refused where they add
     nothing), or a plain source's declared grid window, which must hold every mass point (the preparation would

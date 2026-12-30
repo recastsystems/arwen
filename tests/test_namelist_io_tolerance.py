@@ -22,9 +22,7 @@ from test_namelist_compat import _write_pair
 def _synthetic_value(key):
     if "name" in key or key == "iofields_filename":
         return ["synthetic_d<domain>_<date>"]
-    if key in {"write_input", "use_netcdf_classic", "ncd_nofill",
-               "output_ready_flag", "write_hist_at_0h_rst",
-               "write_restart_at_0h", "ignore_iofields_warning"}:
+    if wrf_namelist_keys()[("time_control", key)]["type"] == "logical":
         return [True]
     return [2]
 

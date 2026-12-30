@@ -359,7 +359,7 @@ def run_mgstream(store, cfg, tile_nx, tile_ny, halo: int = 16, nsteps: int = 1,
                             f"{sorted(set(inv) - set(home))}")
                 if geo_home is not None:
                     for t in tiles:
-                        _driver._pin_scheme_geography(t)
+                        _driver._own_scheme_geography(t)
                         dst_geo = _driver.geography_inventory(
                             t, geography_names)
                         if set(dst_geo) != set(geo_home):
@@ -410,6 +410,7 @@ def run_mgstream(store, cfg, tile_nx, tile_ny, halo: int = 16, nsteps: int = 1,
                             allow_pageable=allow_pageable,
                             names=geography_names,
                             inventory_fn=_driver.geography_inventory,
+                            host_now=True,
                             nz=nz_arg).nbytes
                         geo_tile[b] = k
                         st["geo_gathers"] += 1

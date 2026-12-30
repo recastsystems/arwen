@@ -42,14 +42,85 @@ def backward_moisture_refusal(selector, moist_adv_dfi_opt):
             '(positive-definite), or dfi_opt = 1 (DFL), which integrates forward only')
 
 
+def backward_shallow_convection_refusal(selector, shcu_physics):
+    """Why a backward filter cannot run beside shallow convection; None when it can.
+
+    WRF's dfi_bck_init leaves shcu_physics on, with the boundary layer off.
+    The Deng scheme (5) then ends the run in WRF too
+    (module_shallowcu_driver.F: "PSU DENG ShCu currently does not support PBL
+    option").  The others find nothing to do in that pass
+    (gpuwm.core.dfi_model.backward_configuration).
+    """
+    if selector not in (2,3) or shcu_physics != 5:
+        return None
+    return (f'shcu_physics = 5 (Deng) with dfi_opt = {selector} ({SELECTOR_NAMES[selector]}) is not supported: the '
+            'backward integration has no boundary layer, and WRF ends such a run too, because the Deng scheme needs MYJ '
+            'or MYNN. Set dfi_opt = 1 (DFL), which integrates forward only, or another shcu_physics')
+
+
 def validate_dfi(cfg):
     """The check every configuration door shares (config.validate_run_config)."""
     if type(cfg.dfi_opt) is not int or cfg.dfi_opt not in SUPPORTED_SELECTORS:
         raise ValueError('dfi_opt must be 0 (off), 1 (DFL), 2 (DDFI) or 3 (TDFI)')
     validate_dfi_controls(cfg)
-    refusal = backward_moisture_refusal(cfg.dfi_opt, cfg.moist_adv_dfi_opt)
+    refusal = (backward_moisture_refusal(cfg.dfi_opt, cfg.moist_adv_dfi_opt)
+               or backward_shallow_convection_refusal(cfg.dfi_opt, getattr(cfg, 'shcu_physics', 0)))
     if refusal is not None:
         raise ValueError(refusal)
+
+
+def _pass_seconds(selector, backward, forward):
+    """How long the filter's passes are: the forward one, and with ``dfi_opt`` 2 and 3 the backward one."""
+    if selector == 1:
+        return [forward]
+    return [forward - (backward if selector == 2 else backward - int(backward / 2)), -backward]
+
+
+def window_refusal(cfg, dt):
+    """Why the outer domain cannot run a filter of these lengths, with the nearest that fit; None when it can.
+
+    Every pass is a whole number of the filter's steps ``dt``.  With
+    ``dfi_opt = 1`` the forecast begins in the middle of the pass, and that is
+    a whole number of the forecast's own steps, except with the adaptive step.
+    The run found the second out behind preparation and filter, and stopped
+    with "model does not start at a PERIOD_BEGIN tick".
+    """
+    selector, backward, forward = cfg.dfi_opt, cfg.dfi_bckstop_seconds, cfg.dfi_fwdstop_seconds
+    step = Fraction(cfg.clock_dt or cfg.dt).limit_denominator(10**6)      # 120/7 s is that, not its sixteen decimals
+
+    def whole(seconds, of):
+        return (Fraction(seconds) / of).denominator == 1
+
+    def begins(forward):
+        return selector != 1 or getattr(cfg, 'use_adaptive_time_step', False) or whole(forward // 2, step)
+
+    def fits(forward, backward):
+        return all(whole(length, dt) for length in _pass_seconds(selector, backward, forward)) and begins(forward)
+
+    if fits(forward, backward):
+        return None
+    reach = 7200        # seconds: a filter is minutes long
+
+    def nearest(asked, good, last):
+        if good(asked):
+            return [asked]
+        ways = (range(asked - 1, max(0, asked - reach) - 1, -1), range(asked + 1, min(last, asked + reach) + 1))
+        return [found for found in (next((n for n in way if n > 0 and good(n)), None) for way in ways)
+                if found is not None]
+
+    last = int(cfg.run_seconds)
+    if selector == 1:
+        values = [f'dfi_fwdstop_seconds = {f}' for f in nearest(forward, lambda f: fits(f, backward), last)]
+    else:
+        values = [f'dfi_bckstop_seconds = {-b} with dfi_fwdstop_seconds = {f}'
+                  for b in nearest(-backward, lambda b: whole(b, dt), -backward + reach)
+                  for f in nearest(forward, lambda f: fits(f, -b), last)]
+    length = next((n for n in _pass_seconds(selector, backward, forward) if not whole(n, dt)), None)
+    what = (f'the forecast behind the filter would begin at {forward // 2} s, which is not a whole number of the outer '
+            f"domain's steps of {float(step):g} s" if length is None else
+            f"a pass of the filter would take {length} s, which is not a whole number of its steps of {float(dt):g} s")
+    return f'dfi_opt = {selector}: {what}. ' + (
+        'The nearest that fit: ' + ', or '.join(values) if values else 'Set another time step or longer lengths')
 
 
 def validate_dfi_controls(cfg):
@@ -78,13 +149,10 @@ def validate_dfi_controls(cfg):
         raise ValueError('DFI requires a positive configured filter timestep')
     if cfg.dfi_nfilter == 8 and cfg.dfi_cutoff_seconds <= 2*dt:
         raise ValueError('RHO cutoff must exceed two timesteps (Nyquist period); '+RHO_LABEL)
-    start = (0 if cfg.dfi_opt == 1 else cfg.dfi_bckstop_seconds if cfg.dfi_opt == 2
-             else cfg.dfi_bckstop_seconds-int(cfg.dfi_bckstop_seconds/2))
-    durations = [cfg.dfi_fwdstop_seconds-start]
-    if cfg.dfi_opt != 1:
-        durations.append(-cfg.dfi_bckstop_seconds)
-    if not cfg.nested and any((Fraction(duration)/dt).denominator != 1 for duration in durations):
-        raise ValueError('DFI phase duration must contain a whole number of configured model steps')
+    durations = _pass_seconds(cfg.dfi_opt, cfg.dfi_bckstop_seconds, cfg.dfi_fwdstop_seconds)
+    refusal = None if cfg.nested else window_refusal(cfg, dt)
+    if refusal is not None:
+        raise ValueError(refusal)
     if type(cfg.dfi_time_dim) is not int or cfg.dfi_time_dim < 1:
         raise ValueError('dfi_time_dim must be positive')
     if any(int(Fraction(duration)/dt)+1 > cfg.dfi_time_dim for duration in durations):
@@ -96,6 +164,26 @@ def validate_dfi_controls(cfg):
     for key in ('dfi_write_filtered_input','dfi_write_dfi_history','dfi_constant_bc'):
         if type(getattr(cfg,key)) is not bool:
             raise ValueError(key+' must be boolean')
+
+
+def forecast_begin(run):
+    """The second of the run where the forecast behind its digital filter begins: ``dfi_opt = 1`` begins it in the
+    middle of its pass, 2 and 3 at the start of the run."""
+    return int(run.dfi_fwdstop_seconds) // 2 if int(getattr(run, 'dfi_opt', 0) or 0) == 1 else 0
+
+
+def start_before_forecast_refusal(run, start):
+    """Why a nest cannot start from the analysis ``start`` seconds into the filtered ``run``; None when it can.
+
+    Its outer grid is never at a time before the forecast begins.  The run found out behind the filter, with a message
+    about clocks.
+    """
+    begin = forecast_begin(run)
+    if not 0 < start < begin:
+        return None
+    return (f'starts {float(start):g} s into the run, and with dfi_opt = 1 the forecast begins at {begin} s, in the middle '
+            'of its filter: set its start_time to that time or later, or to the start of the run, or shorten '
+            'dfi_fwdstop_seconds')
 
 
 #: The commands whose forecast runners run the filter

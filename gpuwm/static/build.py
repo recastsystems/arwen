@@ -49,6 +49,7 @@ import time
 import numpy as np
 
 from gpuwm import perf_timing
+from gpuwm.prep_output import shell_word
 from gpuwm.ingest import field_formula, host_arrays
 from .geog import GeogDataset, GeogWindow
 from .lambert import EARTH_RADIUS_M, LambertGrid, _parse_wps_namelist
@@ -147,6 +148,15 @@ _GEOG_TOKEN_DIRECTORIES = {
     # greenfrac_fpar_modis/ with the same interp_option as default, so the
     # token selects exactly the default greenness fraction.
     "modis_fpar": {"greenfrac": "greenfrac_fpar_modis"},
+    # The same table's names for the datasets ``default`` already reads,
+    # with ``default``'s interpolation and water classes: terrain, the
+    # MODIS land use with lakes, albedo and snow albedo.
+    "gmted2010_30s": {"terrain": "topo_gmted2010_30s"},
+    "modis_30s_lake": {"landuse": "modis_landuse_20class_30s_with_lakes"},
+    "albedo_modis": {"albedo": "albedo_modis"},
+    "maxsnowalb_modis": {"snow_albedo": "maxsnowalb_modis"},
+    # WPS's own name for NCAR's low-resolution inventory.
+    "lowres": _FIVE_MINUTE_GEOG_DIRS,
 }
 _SUPPORTED_GEOG_TOKENS = frozenset(_GEOG_TOKEN_DIRECTORIES)
 #: NUM_LAND_CAT geogrid stamps for each GEOG land-use dataset a token can
@@ -230,8 +240,10 @@ class GeogSelection:
     declared by the WPS namelist path in :class:`CaseDataConfig`.  Dataset
     paths are always relative directories beneath that config's GEOG root.
     The recognized set is ``default``, ``30s``, ``soilgrids``,
-    ``bnu_soil_30s``, ``islscp_soiltemp``, ``5m``, ``modis_lai``,
-    ``modis_15s`` and ``modis_fpar``.  ``soilgrids`` selects the
+    ``bnu_soil_30s``, ``islscp_soiltemp``, ``5m``, ``lowres``,
+    ``modis_lai``, ``modis_15s``, ``modis_fpar``, and WPS's names for
+    datasets ``default`` reads: ``gmted2010_30s``, ``modis_30s_lake``,
+    ``albedo_modis`` and ``maxsnowalb_modis``.  ``soilgrids`` selects the
     SoilGrids250m soil categories ``default`` already reads;
     ``islscp_soiltemp`` selects WPS's ISLSCP-I deep-soil temperature,
     whose licence is unclear and which no default reads.  ``modis_15s`` selects
@@ -243,7 +255,8 @@ class GeogSelection:
     no ``30s`` table entry.
     ``bnu_soil_30s`` selects WPS's alternative top and bottom 30
     arc-second soil-category tiles, leaving every other field unchanged. ``5m``
-    selects NCAR's complete global low-resolution mandatory inventory;
+    selects NCAR's complete global low-resolution mandatory inventory,
+    as WPS's own name for it, ``lowres``, does;
     ``modis_lai`` is the available higher-resolution LAI override; and
     ``default`` selects the permissively licensed default inventory.  A land-cover
     token of :data:`gpuwm.static.highres_fetch.LANDCOVER_SOURCES`
@@ -284,6 +297,10 @@ class GeogSelection:
     static_source: object = None
     #: ``with_own_recipe`` put a recipe-only source's datasets here.
     recipe_applied: bool = False
+    #: A domain above this one takes its deep-ground climate from
+    #: ``static_source``'s file, so a grid at another spacing takes the same
+    #: map (:func:`gpuwm.static.external_source.overlay_parent_deep_soil`).
+    parent_deep_soil: bool = False
 
     def with_orographic(self, names) -> "GeogSelection":
         """This selection, also building the named orographic fields."""
@@ -421,11 +438,16 @@ class GeogSelection:
         namelist = _parse_wps_namelist(data.wps_namelist)
         values = namelist.get("geog_data_res", ["default"])
         max_dom = int(namelist.get("max_dom", [1])[0])
+        from gpuwm.fortran_namelist import read_namelist_text
         from gpuwm.wps_domain_ids import domain_ids_from_wps_text
         ids = domain_ids_from_wps_text(
-            Path(data.wps_namelist).read_text(encoding="utf-8-sig"), max_dom)
+            read_namelist_text(data.wps_namelist), max_dom)
         if type(domain_id) is not int or domain_id < 1:
             raise ValueError(f"domain_id must be positive, got {domain_id}")
+        asked, around = domain_id, dict(getattr(data, "unlisted_nests", ()) or ())
+        while domain_id not in ids and domain_id in around:
+            # A nest the namelist does not list takes the datasets of the domain around it.
+            domain_id = around[domain_id]
         if domain_id not in ids:
             raise ValueError(
                 f"domain_id={domain_id} is absent from namelist.wps domain IDs {ids} (max_dom={max_dom})")
@@ -439,16 +461,18 @@ class GeogSelection:
         highres = getattr(data, "static_highres", None)
         # The domain's terrain smoothing rides on the case's static policy
         # (gpuwm.static.terrain_smoothing); absent, WPS's default.
-        smoothing = smoothing_for(highres, domain_id)
+        smoothing = smoothing_for(highres, asked)
         # A configuration's static source rides on the same carrier; the
         # build decides per grid whether the source describes it.
-        from .external_source import static_source_for
+        from .external_source import parent_takes_deep_soil, static_source_for
+        source = static_source_for(highres)
         selection = replace(
             cls.from_tokens(data.geog_root, str(value),
                             highres_landcover=_highres_landcover_on_slot(
-                                highres, namelist, index, str(value))),
-            terrain_smoothing=smoothing,
-            static_source=static_source_for(highres))
+                                highres, namelist, index, str(value), asked)),
+            terrain_smoothing=smoothing, static_source=source,
+            parent_deep_soil=(index > 0 or asked != domain_id) and parent_takes_deep_soil(
+                source, data.wps_namelist, namelist, index, inside=asked != domain_id))
         return selection.with_own_recipe() if own_recipe else selection
 
     def path(self, field: str) -> Path:
@@ -529,10 +553,11 @@ def _wps_slot_spacing_m(namelist, index: int) -> float:
 
 
 def _highres_landcover_on_slot(config, namelist, index: int,
-                               value: str) -> str | None:
+                               value: str, domain_id=None) -> str | None:
     """The ``landcover_source`` id a ``[static.highres]`` block builds on
     WPS slot ``index``, or ``None`` when it builds no land cover there
-    (no block, disabled, terrain only, or scoped away by ``max_dx_m``).
+    (no block, disabled, terrain only, or scoped away by ``max_dx_m``,
+    ``min_dx_m`` or ``except_domains``).
 
     Asked only for a slot whose ``geog_data_res`` names a land-cover
     collection; every other slot resolves exactly as before.
@@ -547,11 +572,10 @@ def _highres_landcover_on_slot(config, namelist, index: int,
     if not any(token.strip().lower() in landcover_tokens
                for token in value.split("+")):
         return None
-    max_dx_m = getattr(config, "max_dx_m", None)
-    if max_dx_m is not None:
-        from .highres_production import _DX_TOLERANCE_M
-        if (_wps_slot_spacing_m(namelist, index)
-                > float(max_dx_m) + _DX_TOLERANCE_M):
+    if (getattr(config, "max_dx_m", None) is not None or getattr(config, "min_dx_m", None) is not None
+            or getattr(config, "except_domains", ())):
+        from .highres_production import spacing_in_scope
+        if not spacing_in_scope(config, _wps_slot_spacing_m(namelist, index), domain_id):
             return None
     source = getattr(config, "landcover_source", "auto")
     return DEFAULT_LANDCOVER_SOURCE if source == "auto" else source
@@ -1701,7 +1725,7 @@ def build_static(
         # lake fields it carries; the WPS_GEOG build makes only the rest.
         source = None if selection is None else selection.static_source
         served: frozenset[str] = frozenset()
-        soil_from = None
+        soil_from = deep_soil_from = None
         if source is not None:
             from .external_source import (off_grid_tokens, served_names,
                                           source_window, takes_soil_cells)
@@ -1713,6 +1737,8 @@ def build_static(
                         selection.recipe_applied
                         or selection.resolution_tokens == ("default",)):
                     soil_from = source
+                if selection.parent_deep_soil:
+                    deep_soil_from = source
                 selection = _with_off_grid_recipe(
                     selection, off_grid_tokens(source, grid), grid,
                     source_coverage_report)
@@ -1747,6 +1773,10 @@ def build_static(
             from .external_source import overlay_soil_cells
             fields = overlay_soil_cells(fields, grid, geog_root, soil_from,
                                         report=source_coverage_report)
+        if deep_soil_from is not None:
+            from .external_source import overlay_parent_deep_soil
+            fields = overlay_parent_deep_soil(fields, grid, geog_root, deep_soil_from,
+                                              report=source_coverage_report)
         if source is not None:
             from .external_source import overlay_static_source
             fields = overlay_static_source(
@@ -1959,11 +1989,11 @@ def _build_static_routed(
                       if not (Path(path) / "index").is_file()
                       and Path(path).is_relative_to(root)})
     if missing:
-        raise FileNotFoundError(
+        from gpuwm.geog_assets import MissingGeography, how_to_stage
+        raise MissingGeography(
             f"WPS_GEOG at {root} does not hold {', '.join(missing)}, which "
             f"this domain's geography ({'+'.join(selection.resolution_tokens)}) "
-            "reads.  Run: gpuwm fetch-geog --datasets "
-            f"{','.join(missing)} --root {root}")
+            f"reads.  {how_to_stage(missing, root)}")
     try:
         if selection.terrain_smoothing.is_default:
             fieldset = bridge.build_fields(handle, paths, int(halo))
@@ -2214,11 +2244,13 @@ def geog_selection_from_catalog(catalog, domain_id: int) -> GeogSelection:
     return GeogSelection.from_case_data(
         SimpleNamespace(wps_namelist=wps_paths[0], geog_root=geog_root,
                         static_highres=getattr(catalog, "static_highres",
-                                               None)),
+                                               None),
+                        unlisted_nests=getattr(catalog, "unlisted_nests", ())),
         domain_id=domain_id)
 
 
 def build_static_for_domain(grid, catalog, domain_id: int, *, cfg=None,
+                            verified_root: bool = False,
                             timing_report: MutableMapping[str, object]
                             | None = None) -> dict:
     """Build one domain's statics from the preflight catalog inventory.
@@ -2244,6 +2276,15 @@ def build_static_for_domain(grid, catalog, domain_id: int, *, cfg=None,
     from .orographic import with_terrain_drag_statics
     selection = with_terrain_drag_statics(selection, cfg)
     geog_root = selection.root
+    if verified_root:
+        # Recheck the actual source files on each direct preparation. The
+        # in-process child memo below has no tile identity in its key.
+        from .direct_cache import root_fields
+        fields = root_fields(grid, selection, timing_report=timing_report)
+        for value in fields.values():
+            if isinstance(value, np.ndarray):
+                value.setflags(write=False)
+        return fields
     # known_x/known_y are part of the projected geometry: two placements of
     # a relocating nest share every other parameter (translated grids keep
     # the reference point and move it in index space), so a key without the
@@ -2282,7 +2323,7 @@ def unstaged_recipe_line(source_id: str, missing, geog_root) -> str:
             + (" (their licence is not stated, so only their names fetch them)"
                if held else "")
             + f"; gpuwm fetch-geog --datasets {','.join(missing)} "
-            f"--root {geog_root} adds them")
+            f"--root {shell_word(geog_root)} adds them")
 
 
 def without_held_datasets(source, tokens: str | None, geog_root

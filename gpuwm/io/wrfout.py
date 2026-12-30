@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 
 import numpy as np
 from gpuwm.io import ncdata
@@ -45,6 +46,7 @@ from gpuwm.io.wrf_output_schema import (
     REGISTRY_VAR_META, SCHEME_OUTPUT_FIELDS, WRF_FIELD_TYPE_INTEGER,
     WRF_FIELD_TYPE_REAL,
 )
+from gpuwm.io.stored_field import StoredField
 from gpuwm.io.sfire_schema import (SFIRE_FINE_FIELDS, SFIRE_CLASS_FIELDS,
                                    SFIRE_REGISTRY_FIELDS, SFIRE_PARTICLE_FIELDS)
 from gpuwm.supervisor import (_fsync_directory, fsync_file, quarantine_file,
@@ -128,10 +130,27 @@ def resolve_history_compression(value: str | None = None) -> str:
     return chosen
 
 
+def _whole_number_setting(name: str, what: str, low: int, high: int | None = None) -> int | None:
+    """The whole number in environment variable ``name``, or None when it is unset or empty."""
+    text = os.environ.get(name, "").strip()
+    if not text:
+        return None
+    try:
+        value = int(text)
+    except ValueError:
+        value = None
+    if value is None or value < low or (high is not None and value > high):
+        raise ValueError(f"{name}={text!r} is not {what}")
+    return value
+
+
 def _history_netcdf4_options() -> dict:
-    level = int(os.environ.get(HISTORY_COMPRESSION_LEVEL_ENV, "4") or 4)
-    configured = os.environ.get(HISTORY_COMPRESSION_THREADS_ENV)
-    if configured is None:
+    level = _whole_number_setting(
+        HISTORY_COMPRESSION_LEVEL_ENV, "a compression level: a whole number from 1 to 9 "
+        f"({HISTORY_COMPRESSION_ENV}=none writes files without compression)", 1, 9)
+    threads = _whole_number_setting(
+        HISTORY_COMPRESSION_THREADS_ENV, "a number of processor threads: a whole number, 0 for every processor", 0)
+    if threads is None:
         from gpuwm.ingest.preparation_workers import cpu_budget
 
         # The native pool is sized by its first file. Frames a few minutes
@@ -141,10 +160,19 @@ def _history_netcdf4_options() -> dict:
         # launches, parent edges and rendering and takes up to twelve.
         available = cpu_budget()["available_cpus"]
         threads = max(min(available, 8), min(12, available - 3))
-    else:
-        threads = int(configured or 0)
-    return {"deflate": max(1, min(level, 9)), "shuffle": True,
+    if level is None:
+        # 4, or 1 while this domain's history runs late (gpuwm.io.history_pacing).
+        from gpuwm.io.history_pacing import level as default_level
+        level = default_level()
+    return {"deflate": level, "shuffle": True,
             "threads": max(0, threads)}
+
+
+def check_history_environment() -> None:
+    """Refuse a wrong ``GPUWM_HISTORY_*`` storage setting by name, before a forecast starts."""
+    if resolve_history_compression() == "deflate":
+        _history_netcdf4_options()
+    AsyncDomainWrfoutWriter._pending_budget_bytes()
 
 
 #: The classic-container spelling of an attribute value, and the
@@ -411,6 +439,10 @@ def quicklook_selection(node, ticks: int):
         return None
     spec = node.clock.spec
     tick_den = int(node.clock.tick_den)
+    # The first frame of a nest that opens on the parent step after its
+    # start_time is a full one, as the first frame of any nest is.
+    if int(spec.history_begin_ticks) < 0 and int(ticks) == int(spec.start_ticks):
+        return None
     # A digital-filter launch moves the history lattice to the filtered
     # start (DomainClock.dfi_start_ticks); the full lattice moves with it.
     elapsed = Fraction(int(ticks) - int(spec.start_ticks)
@@ -892,7 +924,9 @@ def state_frame(
     diagnosed -- run ``update_diagnostics`` first on a fresh init).
     """
     import cupy as cp  # deferred: the writer itself stays CPU-importable
+    from gpuwm.ingest import field_formula
 
+    less_300 = lambda theta: field_formula.compute("theta - 300.0", theta=theta)
     with _state_device_context(state):
         if getattr(state, "_moving_frame_velocity", None):
             from gpuwm.moving_frame import initialize_moving_frame
@@ -908,7 +942,7 @@ def state_frame(
         fields = {
             "T": (start_t if start_t is not None
                   else cp.asnumpy(state.thp) if _WRF_EXACT and not getattr(state, "use_theta_m", 0)
-                  else cp.asnumpy(state.total_theta()) - np.float32(300.0)),
+                  else less_300(cp.asnumpy(state.total_theta()))),
             **{name: cp.asnumpy(getattr(state, attribute))
                for name, attribute in CORE_DIRECT_STATE_FIELDS.items()},
             "PHB": phb,
@@ -916,7 +950,7 @@ def state_frame(
             "HGT": cp.asnumpy(state.ht),
         }
         fields["THM"] = (cp.asnumpy(state.thp) if _WRF_EXACT
-                         else cp.asnumpy(state.prognostic_theta()) - np.float32(300.0)
+                         else less_300(cp.asnumpy(state.prognostic_theta()))
                          ) if getattr(state, "use_theta_m", 0) else (
                              fields["T"] if start_t is None else cp.asnumpy(state.thp))
         if include_diagnostic_pressure:
@@ -1236,14 +1270,20 @@ class WrfoutWriter:
     ``rw_netcdf`` -- proved by the dual-write verification).
     """
 
+    #: The finished file's running SHA-256 (:meth:`begin_output_identity`).
+    _digest = None
+
     def __init__(self, path, *, nx, ny, nz, dx, dy, title="gpuwm",
                  global_attrs=None, field_schema=None, soil_layers=None,
                  engine=None, compression=None, _retain_identity_handle=False):
         self.engine = resolve_wrfout_engine(engine)
         # Compressed frames are the Rust engine's container; the netCDF4
         # workaround engine keeps writing what it always wrote.
+        from gpuwm.io import history_pacing
         self.compression = (resolve_history_compression(compression)
                             if self.engine == "rust" else "none")
+        if not any(isinstance(value, StoredField) for value in dict(field_schema or {}).values()):
+            self.compression = history_pacing.compression(path, self.compression)
         self.publication_revision = None
         self._publication_file = None
         self._retain_identity_handle = _retain_identity_handle
@@ -1681,10 +1721,17 @@ class WrfoutWriter:
         # thing HDF5's name heap is laid out by -- exactly as it was.
         arrays: dict[str, np.ndarray] = {}
         for name, arr in frame.items():
-            arr = self._wrf_array(name, np.asarray(arr))
+            if isinstance(arr, StoredField) and self.compression == "deflate":
+                self._check_integer_field_dtype(name, arr)
+            else:
+                arr = self._wrf_array(name, np.asarray(arr))
             if name not in self.ds.variables:
                 self._create_variable(name, self._dims_for(name, arr.shape))
             arrays[name] = arr
+        # The maps of a running forecast are drawn from this frame in shared memory while its file is written. Both
+        # history writers come through here, and nothing in there can fail the frame.
+        from gpuwm.io import frame_box
+        frame_box.offer(self, buf, arrays)
         self.ds.variables["Times"][t] = np.frombuffer(buf, dtype="S1")
         written = 0
         for name, arr in arrays.items():
@@ -1780,7 +1827,22 @@ class WrfoutWriter:
             self._final_path, allow_missing=allow_missing)
         record_history_written(self._final_path)
 
+    def begin_output_identity(self) -> bool:
+        """Let the native library take the finished file's SHA-256 meanwhile.
+
+        False where it cannot: complete_output_identity then reads the file.
+        """
+        from gpuwm.io import file_digest
+
+        if getattr(self, "_publication_file", None) is None:
+            return False
+        self._digest = file_digest.start(self._publication_file.handle)
+        return self._digest is not None
+
     def release_identity_handle(self, *, preserve=False):
+        digest, self._digest = self._digest, None
+        if digest is not None:
+            digest.close()
         retained, self._publication_file = self._publication_file, None
         if retained is None:
             return
@@ -1811,9 +1873,10 @@ class WrfoutWriter:
     def complete_output_identity(self, *, cancel_event=None):
         from gpuwm.output_identity import CompletedFileRecord, completed_file_record
         try:
+            taken = {} if self._digest is None else {"taken": self._digest}
             proof = completed_file_record(
                 self._temp_path, published=self.publication_revision,
-                cancel_event=cancel_event, handle=self._publication_file.handle)
+                cancel_event=cancel_event, handle=self._publication_file.handle, **taken)
             # A change-time move from here on (another program's hard link
             # to the published name) passes only with these hashed bytes.
             self._publication_file.bind_digest(proof)
@@ -1821,6 +1884,8 @@ class WrfoutWriter:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("Output publication was cancelled before completion.")
             self._publish_output(allow_missing=True)
+            from gpuwm.file_digest import written
+            written(self._final_path, proof.sha256, self.publication_revision)
             return CompletedFileRecord(
                 str(self._final_path.resolve()), proof.size, proof.sha256,
                 self.publication_revision, str(self._final_path))
@@ -1857,6 +1922,9 @@ class WrfoutWriter:
 
 #: Device memory a history frame's snapshots leave free (bytes).
 _HISTORY_SNAPSHOT_HEADROOM = 1 << 30
+#: What packing a frame between two steps leaves free (bytes). Its memory is
+#: back with the driver before the next step, so only that moment counts.
+_HISTORY_PACK_HEADROOM = 256 << 20
 
 
 def _history_snapshot_budget() -> int:
@@ -1864,12 +1932,14 @@ def _history_snapshot_budget() -> int:
 
     Only memory the driver still holds free counts: the memory pool's cached
     blocks are what the following steps allocate their transients from, and
-    the snapshots stay alive while those steps run.
+    the snapshots stay alive while those steps run. A limit of the user the
+    run was planned under holds for the frame too.
     """
     import cupy as cp
+    from gpuwm.core import card_room
 
     free, _total = cp.cuda.runtime.memGetInfo()
-    return max(0, int(free) - _HISTORY_SNAPSHOT_HEADROOM)
+    return max(0, card_room.left(int(free) - _HISTORY_SNAPSHOT_HEADROOM, cp.get_default_memory_pool().total_bytes()))
 
 def wrf_field_dtype(name):
     """The stored history type, shared by file and in-memory history."""
@@ -1890,9 +1960,7 @@ def wrf_axis_array(name, array, *, nx: int, ny: int, nz: int):
     if (name not in _Z_STAGGERED_MASS_FIELDS
             or array.shape != (nz, ny, nx)):
         return array
-    lifted = np.zeros((nz + 1, ny, nx), dtype=array.dtype)
-    lifted[:nz] = array
-    return lifted
+    return host_arrays.with_empty_top(array)
 
 
 def _wrf_start_history_t(state):
@@ -1918,7 +1986,10 @@ def _wrf_start_history_t(state):
 def _start_gust(fields, state):
     """A first frame's severe weather gusts (:func:`gpuwm.core.severe_diagnostics.fill_start`)."""
     from gpuwm.core import severe_diagnostics as severe
-    return severe.fill_start(fields) if "GUST10" in fields and severe.at_start(state) else fields
+    from gpuwm.core.start_surface import config
+    if "GUST10" not in fields or not severe.at_start(state):
+        return fields
+    return severe.fill_start(fields, config(getattr(state, "physics", None)))
 
 
 def _device_state_frame(state, *, include_diagnostic_pressure: bool = True, start_surface: bool = True):
@@ -1997,9 +2068,9 @@ class _AsyncFrame:
     #: Per-frame global-attribute override.  Carried on the ticket so a
     #: submit-time snapshot (carrier provenance, which can change at a
     #: resume or a mid-run forcing) lands on exactly the file whose frame
-    #: it describes -- without draining the async queue the way a
-    #: whole-writer ``update_global_attrs`` swap must.  ``None`` means
-    #: "use the writer's standing set".
+    #: it describes.  A frame without an override carries the writer's
+    #: standing set as it was at submission, so ``update_global_attrs``
+    #: never reaches a frame already in the queue.
     global_attrs: object = None
     #: The frame's field bytes, counted once at admission while the
     #: fields still exist, so the writer can say how much it has left to
@@ -2011,6 +2082,10 @@ class _AsyncFrame:
     #: assembles it, after its download lands.  ``None`` for every other
     #: frame, whose ``fields`` are complete at admission.
     deferred: object = None
+    #: The stepping thread waits until this frame's borrowed arrays are read
+    #: (:meth:`AsyncDomainWrfoutWriter.drain_staging`): no second copy of it
+    #: is made in between (:func:`gpuwm.io.frame_box.step_waits`).
+    step_waits: bool = False
     #: Required producer identity handoff. Unlike telemetry, failure prevents
     #: publication being treated as a safely consumable ensemble history.
     completed_observer: object = None
@@ -2067,6 +2142,14 @@ class _AsyncTicketQueue(queue.Queue):
                         and ticket.event.done):
                     ticket.device_refs = ()
 
+    def release_device_refs(self, stream) -> None:
+        """Wait for every queued frame's download and let its card copies go."""
+        with self.mutex, stream:
+            for ticket in self.queue:
+                if ticket is not None and ticket.device_refs:
+                    ticket.event.synchronize()
+                    ticket.device_refs = ()
+
     def _put(self, item) -> None:
         if item is None:
             super()._put(item)
@@ -2117,7 +2200,15 @@ class AsyncDomainWrfoutWriter:
     #: the ``__init__`` path turns every such construction into an
     #: AttributeError on the worker thread.
     history_selection = None
-    _identity_pending = False
+    _pace = None
+    _capacity_wait_s = 0.0
+    #: Set by the first frame the stepping thread had to wait with.
+    _on_card = False
+    _card_off = False            # the kernel cannot be built here: the processor keeps the frames
+    _identity_pending = 0
+    #: One written frame whose digest the native library takes, and its field
+    #: bytes. Its staging is free and it needs nothing from the next frames.
+    _apart = _apart_bytes = 0
     #: Field bytes of every admitted frame not yet written, and of the
     #: written frame whose output identity is still being hashed.  Class
     #: defaults for the same ``object.__new__`` shells as above.
@@ -2143,16 +2234,14 @@ class AsyncDomainWrfoutWriter:
     #: did.
     frame_sink = None
     write_files = True
+    #: Memory of a tiled domain's frames while they are written, made by
+    #: the first one (:class:`tilestream.output.FrameBuffers`).
+    frame_buffers = None
 
     @staticmethod
     def _new_ticket_queue() -> queue.Queue:
-        # Unbounded by count: admission is bounded by BYTES instead
-        # (_admit, _pending_budget_bytes).  A one-ticket queue blocked the
-        # step loop whenever two frames were waiting behind the one being
-        # written: on V61 (8x RTX 5090, HRRR v4 recipe, 15-minute history,
-        # 2026-10-21) an 18.7 GB frame took about 40 s to land while the
-        # model made the next 15 minutes in about 15 s, so steps stalled
-        # 10-30 s at every write and the stall grew over the run.
+        # Keep the control queue unbounded. Capacity is checked before
+        # staging on the producer, and the exact byte limit at admission.
         return _AsyncTicketQueue(maxsize=0)
 
     @staticmethod
@@ -2164,14 +2253,29 @@ class AsyncDomainWrfoutWriter:
         whatever its size, so a frame larger than the budget still runs, as
         it did with the one-ticket queue.
         """
-        override = os.environ.get("GPUWM_HISTORY_QUEUE_BYTES")
+        override = os.environ.get("GPUWM_HISTORY_QUEUE_BYTES", "").strip()
         if override:
-            return max(0, int(float(override)))
+            try:
+                return max(0, int(float(override)))
+            except (ValueError, OverflowError):
+                raise ValueError(
+                    f"GPUWM_HISTORY_QUEUE_BYTES={override!r} is not a number of bytes; "
+                    "write 8 GiB as 8589934592") from None
         try:
-            physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-        except (AttributeError, ValueError, OSError):
+            from tilestream.hoststore import host_memory
+            physical = host_memory()["total"]       # a limit this run is under counts, not the whole computer
+        except (ImportError, KeyError, RuntimeError, ValueError, OSError):
             physical = 16 * 1024 ** 3
         return int(min(64 * 1024 ** 3, physical // 4))
+
+    def _room_for(self, need: int) -> None:
+        """Wait for the frames before this one where system memory cannot hold its copy beside theirs."""
+        from gpuwm.core.optional_pinned import idle_bytes, room
+        if self._pending and need > (have := room() + idle_bytes()):
+            waiting = time.perf_counter()
+            self.wait_unread(0)
+            print(f"note: history: this frame ({need / 2**30:.1f} GiB) waited {time.perf_counter() - waiting:.1f} s for the "
+                  f"one before it to be written: system memory had {have / 2**30:.1f} GiB for it", file=sys.stderr, flush=True)
 
     def __init__(self, *, nx, ny, nz, dx, dy, title, global_attrs,
                  abort_event=None, soil_layers=None, grid_id=None,
@@ -2199,6 +2303,10 @@ class AsyncDomainWrfoutWriter:
         self._device = cp.cuda.Device(device)
         with self._device:
             self.stream = cp.cuda.Stream(non_blocking=True)
+        from gpuwm.io import history_pacing
+        if history_pacing.enabled():
+            self._pace = history_pacing.HistoryPace(
+                getattr(abort_event, "history_stop", None))
         self._queue = self._new_ticket_queue()
         self._condition = threading.Condition()
         self._pending = 0
@@ -2282,6 +2390,48 @@ class AsyncDomainWrfoutWriter:
                     f"domain's writer: {peer[1]}"), peer[0]) from peer[0]
             raise RuntimeError("per-domain wrfout writing was aborted")
 
+    def _before_history(self, next_bytes=0):
+        """Limit outstanding work before allocating another staging slab.
+
+        One producer owns submit. Count through close and SHA, even after
+        the staging views became reusable, but not the one frame whose SHA
+        the native library takes meanwhile. A changing output selection is
+        checked again at admission with the actual byte count.
+        """
+        from gpuwm.io.history_pacing import second_fits
+        self._capacity_wait_s = 0.0
+        if self._pace is None:
+            return
+        with self._condition:
+            self._pace.observe(self._pending or self._identity_pending)
+            while self._pending + self._identity_pending > self._apart:
+                size = self._pending_bytes + self._identity_bytes - self._apart_bytes
+                if (self._pending + self._identity_pending - self._apart == 1
+                        and second_fits(max(size, next_bytes),
+                                        self._pending_budget_bytes())):
+                    break
+                self._check_admission_liveness()
+                started = time.perf_counter()
+                self._condition.wait(timeout=_ASYNC_WRITER_POLL_SECONDS)
+                self._capacity_wait_s += time.perf_counter() - started
+        self._raise_failure()
+
+    @property
+    def unread(self) -> int:
+        """Admitted frames the writer still has to read."""
+        with self._condition:
+            return self._pending
+
+    def wait_unread(self, limit: int) -> None:
+        """Block until at most ``limit`` admitted frames are still to be read."""
+        with self._condition:
+            while self._pending > limit:
+                self._check_admission_liveness()
+                started = time.perf_counter()
+                self._condition.wait(timeout=_ASYNC_WRITER_POLL_SECONDS)
+                self._capacity_wait_s += time.perf_counter() - started
+        self._raise_failure()
+
     def _admit(self, ticket: _AsyncFrame) -> None:
         """Admit one staged frame with bounded, liveness-aware waits."""
         ticket.admitted_at = time.perf_counter()
@@ -2295,15 +2445,17 @@ class AsyncDomainWrfoutWriter:
             # take the backlog past the byte budget: the step loop is never
             # blocked by an ordinary write cadence, only by a backlog that
             # host memory cannot hold.
-            while (self._pending > 0
-                   and self._pending_bytes + ticket.nbytes > budget):
+            while ((self._pending > 0 and self._pending_bytes + ticket.nbytes > budget)
+                   or (self._pace is not None and self._identity_pending > self._apart
+                       and self._identity_bytes - self._apart_bytes
+                       + self._pending_bytes + ticket.nbytes > budget)):
                 self._check_admission_liveness()
                 started = time.perf_counter()
                 self._condition.wait(timeout=_ASYNC_WRITER_POLL_SECONDS)
                 waited += time.perf_counter() - started
             self._pending += 1
             self._pending_bytes += ticket.nbytes
-        ticket.admission_wait_s = round(waited, 6)
+        ticket.admission_wait_s = round(self._capacity_wait_s + waited, 6)
         try:
             while True:
                 self._check_admission_liveness()
@@ -2381,18 +2533,179 @@ class AsyncDomainWrfoutWriter:
         return frozenset(selection.select(produced)), \
             selection.wrfout_attrs(produced)
 
-    def _frame_attrs(self, global_attrs, history_attrs) -> dict | None:
-        """The ticket's global-attribute override, or ``None`` for none.
+    def _frame_attrs(self, global_attrs, history_attrs) -> dict:
+        """The global attributes this frame's file is written with.
 
         The history stamp has to reach the FILE, so it is folded onto
         whichever attribute set this frame was going to carry: the
         per-frame override when the caller supplied one (carrier
         provenance), the writer's standing set otherwise.
         """
-        if not history_attrs:
-            return None if global_attrs is None else dict(global_attrs)
         base = self.global_attrs if global_attrs is None else global_attrs
-        return {**base, **history_attrs}
+        return {**(base or {}), **(history_attrs or {})}
+
+    def _live_snapshot_bytes(self) -> int:
+        """Device bytes that earlier frames still hold until they are down."""
+        tickets = [ref() for ref in getattr(self, "_snapshot_tickets", ())]
+        self._snapshot_tickets = [
+            weakref.ref(ticket) for ticket in tickets
+            if ticket is not None and ticket.device_refs]
+        return sum(int(array.nbytes) for ticket in tickets if ticket is not None
+                   for array in ticket.device_refs)
+
+    def _note_snapshot(self, ticket) -> None:
+        live = self._live_snapshot_bytes()
+        if ticket.device_refs:
+            self._snapshot_tickets.append(weakref.ref(ticket))
+            live += sum(int(array.nbytes) for array in ticket.device_refs)
+        # The stream keeps its freed blocks for the next frame.
+        self._snapshot_held = max(getattr(self, "_snapshot_held", 0), live)
+
+    def _snapshot_budget(self, state) -> int:
+        """Device bytes this frame may freeze, decided once for the frame."""
+        from gpuwm.core import resident_main
+
+        if not resident_main.direct_history(state):
+            return _history_snapshot_budget()
+        import cupy as cp
+        free, _total = cp.cuda.runtime.memGetInfo()
+        return resident_main.snapshot_room(
+            state, free=int(free),
+            pool=int(cp.get_default_memory_pool().total_bytes()),
+            held=getattr(self, "_snapshot_held", 0),
+            live=self._live_snapshot_bytes(),
+            reserve=_HISTORY_SNAPSHOT_HEADROOM)
+
+    def _processor_packs(self, reason) -> tuple[dict, tuple]:
+        """No fields from the card for this frame; each reason stands in the log once."""
+        said = self.__dict__.setdefault("_card_reasons", set())
+        kind = reason.split(" (")[0].split(" MiB")[0].rstrip("0123456789 ")
+        if kind not in said:
+            said.add(kind)
+            print(f"gpuwm: the writer is behind and the processor compresses the history frames: {reason}.",
+                  file=sys.stderr, flush=True)
+        return {}, ()
+
+    def _store_on_card(self, state, device_fields, keep) -> tuple[dict, tuple]:
+        """Compress the frame on the card once the forecast has waited for its writer.
+
+        Returns the fields by ``id`` of their array and the device buffers
+        they are downloaded from; nothing where the writer keeps up, the
+        file is not a compressed one, or the card has no room or no kernel:
+        the processor compresses that frame, and the log says why.
+        """
+        from gpuwm.io import nc_writer_bridge
+
+        if self._capacity_wait_s > 0 and not self._card_off:
+            self._on_card = True
+        if (not self._on_card or self._pace is None or not self._pace.late or self._pace.stopping
+                or self.frame_sink is not None or not self.write_files
+                or resolve_wrfout_engine() != "rust" or resolve_history_compression() != "deflate"
+                or not nc_writer_bridge.takes_stored_chunks()):
+            return {}, ()
+        import cupy as cp
+        from gpuwm.core import resident_main
+        from gpuwm.core.optional_pinned import download_buffer
+        from gpuwm.io import history_deflate
+
+        arrays = {}
+        for name, value in device_fields.items():
+            if (name in keep and isinstance(value, cp.ndarray) and value.ndim in (2, 3)
+                    and value.size and value.flags.c_contiguous
+                    and value.dtype in (np.float32, np.int32)
+                    and value.dtype == np.dtype(wrf_field_dtype(name))
+                    and name not in _Z_STAGGERED_MASS_FIELDS):
+                arrays[id(value)] = value
+        if not arrays:
+            return {}, ()
+
+        def whole_steps(size):
+            step = history_deflate.PACKED_STEP
+            return -(-size // step) * step
+
+        def fits(block):
+            if _history_snapshot_budget() < history_deflate.SCRATCH_BYTES:
+                return False
+            if resident_main.direct_history(state):
+                free, _total = cp.cuda.runtime.memGetInfo()
+                return block + 512 <= resident_main.snapshot_room(
+                    state, free=int(free),
+                    pool=int(cp.get_default_memory_pool().total_bytes()),
+                    held=getattr(self, "_snapshot_held", 0) + history_deflate.SCRATCH_BYTES,
+                    live=self._live_snapshot_bytes() + history_deflate.SCRATCH_BYTES,
+                    reserve=_HISTORY_SNAPSHOT_HEADROOM)
+            return block <= _history_snapshot_budget()
+
+        def allocate(size):
+            """The frame's own block, from the memory the stream of the copies keeps."""
+            block = whole_steps(size)
+            if not fits(block):
+                return None
+            with self.stream:
+                return cp.empty(block, dtype=cp.uint8)[:size]
+
+        cap, borrowed = resident_main.cap_on_the_pool(state), []
+
+        def between_steps_room():
+            """Bytes this moment has beside the pool: what the card has free, and no more than the user's cap leaves."""
+            room = int(cp.cuda.runtime.memGetInfo()[0]) - _HISTORY_PACK_HEADROOM
+            if cap is not None:
+                room = min(room, cap - int(cp.get_default_memory_pool().total_bytes()) - sum(borrowed))
+            return max(0, room)
+
+        def from_driver(size):
+            """Memory outside the pool, for the time between two steps."""
+            if size > between_steps_room():
+                return None
+            borrowed.append(size)
+            return cp.ndarray((size,), dtype=cp.uint8, memptr=cp.cuda.MemoryPointer(cp.cuda.Memory(size), 0))
+
+        def pack(**memory):
+            from gpuwm.io.checkpoint_staging import allocation_refused
+            try:
+                return history_deflate.deflate_frame(list(arrays.values()), **memory)
+            except history_deflate.Unavailable:
+                raise
+            except Exception as exc:
+                if not allocation_refused(exc, cp):
+                    raise
+                return None
+
+        expected = getattr(self, "_packed_bytes", None) or sum(int(v.nbytes) for v in arrays.values()) // 3
+        try:
+            frame = pack(allocate=allocate) if fits(whole_steps(expected)) else None
+            between_steps = frame is None
+            if between_steps:
+                frame = pack(allocate=from_driver, work_memory=from_driver)
+        except history_deflate.Unavailable as exc:
+            self._on_card, self._card_off = False, True
+            return self._processor_packs(str(exc))
+        if frame is None:
+            borrowed.clear()            # given back when the packing ended
+            whose = "the card has" if cap is None else "the memory cap of this run leaves"
+            return self._processor_packs(
+                f"{whose} {between_steps_room() >> 20} MiB for a frame between two steps, too little for "
+                f"the work ({history_deflate.SCRATCH_BYTES >> 20} MiB) and the packed frame")
+        self._packed_bytes = frame.stored_bytes
+        if not getattr(self, "_card_noted", False):
+            self._card_noted = True
+            print("gpuwm: history frames are compressed on the card (lossless) while the writer is behind.",
+                  file=sys.stderr, flush=True)
+        parts = frame.data if isinstance(frame.data, list) else [frame.data]
+        starts = np.cumsum([0] + [int(part.size) for part in parts]).tolist()
+        memory, host = download_buffer(cp, (whole_steps(starts[-1]),), np.uint8, "history")
+        host = host[:starts[-1]]
+        fields = {}
+        for (key, value), chunks in zip(arrays.items(), frame.chunks):
+            fields[key] = StoredField(
+                value.shape, value.dtype, history_deflate.chunk_extents(value.shape, 4), host,
+                [starts[chunk[1]] + chunk[2] for chunk in chunks], [chunk[3] for chunk in chunks])
+        copies = tuple((part, memory, host[at:at + int(part.size)]) for part, at in zip(parts, starts))
+        if not between_steps:
+            return fields, copies
+        for part, _memory, into in copies:
+            part.get(out=into, blocking=True)
+        return fields, ((None, memory, None),)
 
     def submit(self, path, valid_time, state, *, extra_fields=None,
                refl_field=None, frame=None, global_attrs=None, completed_observer=None,
@@ -2482,6 +2795,15 @@ class AsyncDomainWrfoutWriter:
                 keep, history_attrs = self._history_plan(
                     produced, history_selection,
                     self._frame_lead_seconds(valid_time, global_attrs))
+                if self._pace is not None:
+                    selected = {**(extra_fields or {}), **device_fields}
+                    self._before_history(sum(
+                        int(getattr(selected[name], "nbytes", 0)) + 512
+                        for name in keep))
+                stored, buffers = self._store_on_card(state, device_fields, keep)
+                staged_keep = {name for name in keep if id(device_fields.get(name)) not in stored}
+                self._room_for(sum({id(v): int(v.nbytes) for name, v in device_fields.items()
+                                    if name in staged_keep}.values()))
                 ready = cp.cuda.Event()
                 ready.record(producer)
                 self.stream.wait_event(ready)
@@ -2507,19 +2829,25 @@ class AsyncDomainWrfoutWriter:
                     # first history frame, "Out of memory allocating
                     # 68,585,472 bytes (allocated so far: 99,013,528,576
                     # bytes)" at this snapshot loop, with every step fitting.
-                    snapshot_budget = _history_snapshot_budget()
+                    # A phase-priced root has no frozen frame in its price:
+                    # its budget is the room beside the whole priced peak.
+                    snapshot_budget = self._snapshot_budget(state)
                     direct = 0
                     for name, value in device_fields.items():
-                        if name not in keep:
+                        if name not in staged_keep:
                             continue
                         key = id(value)
                         if key not in aliases:
                             if isinstance(value, np.ndarray):
                                 aliases[key] = np.array(value, copy=True, order="C", subok=False)
                             elif int(value.nbytes) <= snapshot_budget:
-                                snapshot_budget -= int(value.nbytes)
-                                aliases[key] = cp.array(value, copy=True, order="C")
-                            else:
+                                try:
+                                    aliases[key] = cp.array(value, copy=True, order="C")
+                                    snapshot_budget -= int(value.nbytes)
+                                except cp.cuda.memory.OutOfMemoryError:
+                                    # Another process took the room since.
+                                    snapshot_budget = 0
+                            if key not in aliases:
                                 # The gather runs on the stream that
                                 # downloads it: made on self.stream it was
                                 # read before it was filled (zeros).
@@ -2545,7 +2873,14 @@ class AsyncDomainWrfoutWriter:
                 producer.wait_event(captured)
 
                 with self.stream:
-                    staged = {}
+                    for data, memory, host in buffers:
+                        pinned_refs.append(memory)
+                        if data is None:        # down already, packed between two steps
+                            continue
+                        data.get(out=host, stream=self.stream, blocking=memory is None)
+                        # The whole block, so that its room is counted.
+                        device_refs.append(data if data.base is None else data.base)
+                    staged = dict(stored)
                     for name, value in device_fields.items():
                         if name not in keep:
                             continue
@@ -2588,6 +2923,7 @@ class AsyncDomainWrfoutWriter:
                     pinned_refs=tuple(pinned_refs),
                     valid_time=valid_time,
                     global_attrs=self._frame_attrs(global_attrs, history_attrs))
+                self._note_snapshot(ticket)
                 self._admit(ticket)
             finally:
                 # CuPy stream contexts restore their context stack, which can
@@ -2638,6 +2974,14 @@ class AsyncDomainWrfoutWriter:
         keep, history_attrs = self._history_plan(
             produced, history_selection,
             self._frame_lead_seconds(valid_time, global_attrs))
+        if self._pace is not None:
+            size = (int(deferred.nbytes) if deferred is not None
+                    else _frame_nbytes(frame))
+            self._before_history(size + _frame_nbytes(extra_fields)
+                                 + int(getattr(refl_field, "nbytes", 0)))
+        if hasattr(deferred, "take"):
+            # A tiled domain's: into memory of its own, before the next step.
+            refl_field = deferred.take(keep, self, refl_field if "REFL_10CM" in keep else None)
         host_fields: dict[str, np.ndarray] = {}
         device_refs: list[object] = []
         pinned_refs: list[object] = []
@@ -2669,6 +3013,7 @@ class AsyncDomainWrfoutWriter:
             pinned_refs=tuple(pinned_refs),
             valid_time=valid_time,
             global_attrs=self._frame_attrs(global_attrs, history_attrs),
+            step_waits=deferred is None,
             deferred=(None if deferred is None else
                       {"frame": deferred, "keep": keep, "refl": refl,
                        "extra": extra})))
@@ -2701,13 +3046,21 @@ class AsyncDomainWrfoutWriter:
     def _worker_on_device(self) -> None:
         if not hasattr(self, "_completed_records"):
             self._completed_records = []
+        # The written frame whose identity the native library still takes.
+        waiting = None
         while True:
+            if waiting is not None and self._queue.empty():
+                previous, waiting = waiting, None
+                self._complete_frame(*previous)
             ticket = self._queue.get()
             if ticket is None:
+                if waiting is not None:
+                    self._complete_frame(*waiting)
                 self._queue.task_done()
                 return
             staging_consumed = False
             landed = False
+            handed, stopped = False, self._abort_event.is_set()
             writer = None
             ticket_bytes = int(getattr(ticket, "nbytes", 0) or 0)
             dequeued = time.perf_counter()
@@ -2719,6 +3072,8 @@ class AsyncDomainWrfoutWriter:
                           getattr(ticket, "admission_wait_s", 0.0) or 0.0),
                       "queued_s": round(dequeued - float(
                           getattr(ticket, "admitted_at", 0.0) or dequeued), 6)}
+            if any(isinstance(value, StoredField) for value in (ticket.fields or {}).values()):
+                timing["compressed_on_card"] = True
             try:
                 ticket.event.synchronize()
                 # D2H is complete.  Drop device ownership on the side stream
@@ -2737,6 +3092,7 @@ class AsyncDomainWrfoutWriter:
                          if name in held["keep"]),
                         held["refl"], held["extra"])
                     waited = getattr(held["frame"], "wait_seconds", None)
+                    held = None
                     if waited is not None:
                         timing["copy_wait_s"] = round(float(waited), 6)
                 assembled = time.perf_counter()
@@ -2764,7 +3120,9 @@ class AsyncDomainWrfoutWriter:
                         getattr(ticket, "admitted_at", 0.0) or dequeued), 6)
                     landed = True
                     continue
-                with writer_session(resolve_wrfout_engine()):
+                from gpuwm.io.frame_box import step_waits
+                with (writer_session(resolve_wrfout_engine()),
+                      self._pace or nullcontext()):
                     if self._abort_event.is_set():
                         continue
                     try:
@@ -2778,7 +3136,8 @@ class AsyncDomainWrfoutWriter:
                                 soil_layers=self.soil_layers,
                                 field_schema=ticket.fields,
                                 _retain_identity_handle=True) as writer:
-                            writer.write_frame(ticket.time_str, ticket.fields)
+                            with step_waits(getattr(ticket, "step_waits", False)):
+                                writer.write_frame(ticket.time_str, ticket.fields)
                             # write_frame synchronously consumes every host
                             # view. Native finish/fsync, validation and hashing
                             # no longer need the borrowed staging arrays: a
@@ -2786,13 +3145,14 @@ class AsyncDomainWrfoutWriter:
                             ticket.fields = {}
                             ticket.pinned_refs = ()
                             with self._condition:
-                                self._identity_pending = True
-                                self._identity_bytes = ticket_bytes
+                                self._identity_pending += 1
+                                self._identity_bytes += ticket_bytes
                                 self._pending -= 1
                                 self._pending_bytes -= ticket_bytes
                                 staging_consumed = True
                                 self._condition.notify_all()
                     except BaseException:
+                        stopped = self._abort_event.is_set()
                         # Set the experiment-wide abort while still holding
                         # the netCDF lock.  A later domain cannot slip into a
                         # file session between this failure and publication
@@ -2801,52 +3161,30 @@ class AsyncDomainWrfoutWriter:
                         raise
                 written = time.perf_counter()
                 timing["write_s"] = round(written - assembled, 6)
-                published = getattr(writer, "publication_revision", None)
-                if published is not None:
-                    proof = writer.complete_output_identity(cancel_event=self._abort_event)
-                    if ticket.completed_observer is not None:
-                        ticket.completed_observer(proof, ticket.valid_time)
+                # One more read of every byte, by a thread of the native
+                # library. The next frame is compressed meanwhile instead of
+                # behind it; frames still land one by one and in order.
+                begin = getattr(writer, "begin_output_identity", None)
+                begun = self._pace is not None and begin is not None and begin()
+                if waiting is not None:
+                    previous, waiting = waiting, None
+                    self._complete_frame(*previous)
+                handed = True
+                if begun:
+                    waiting = (ticket, writer, timing, written, dequeued, ticket_bytes)
                     with self._condition:
-                        self._completed_records.append(proof)
-                self.paths.append(ticket.path)
-                landed = True
-                done_at = time.perf_counter()
-                timing["identity_s"] = round(done_at - written, 6)
-                timing["durable_after_s"] = round(done_at - float(
-                    getattr(ticket, "admitted_at", 0.0) or dequeued), 6)
-                timing_path = str(ticket.path)
-                # The file is durable HERE and nowhere earlier: the
-                # WrfoutWriter context above has exited, so its close()
-                # completed the fsync, the self-validation and the
-                # rename onto the final name, and its output identity is
-                # ready. A failure at any of those
-                # went to the handler below instead.  An observer that
-                # raises must not take the writer thread down with it --
-                # the run's outputs matter more than its telemetry.
-                if self.landing_observer is not None:
-                    try:
-                        self.landing_observer(
-                            domain=self.grid_id, valid_time=ticket.valid_time,
-                            path=ticket.path)
-                    except Exception:  # noqa: BLE001 - telemetry never fails a run
-                        pass
+                        self._apart, self._apart_bytes = 1, ticket_bytes
+                        self._condition.notify_all()
+                else:
+                    self._complete_frame(ticket, writer, timing, written, dequeued)
             except BaseException as exc:
-                failure_traceback = _stringify_and_clear_exception_tracebacks(
-                    exc)
-                with self._condition:
-                    if self._failure is None:
-                        self._failure = exc
-                        self._failure_traceback = failure_traceback
-                # Publish the ROOT CAUSE on the shared event before (or
-                # atomically with) setting it, so every OTHER domain's
-                # liveness refusal can name it instead of the bare
-                # "writing was aborted" (see _peer_failure).
-                if getattr(self._abort_event, "first_failure", None) is None:
-                    self._abort_event.first_failure = (
-                        exc, f"{type(exc).__name__}: {exc}")
-                self._abort_event.set()
+                self._record_failure(exc)
+                if waiting is not None and not stopped:
+                    # The frame before the failed one was whole by then.
+                    previous, waiting = waiting, None
+                    self._complete_frame(*previous, whole=True)
             finally:
-                if writer is not None:
+                if writer is not None and not handed:
                     release = getattr(writer, "release_identity_handle", None)
                     if release is not None:
                         release()
@@ -2855,13 +3193,15 @@ class AsyncDomainWrfoutWriter:
                 # Clear before publishing pending == 0 and before the next
                 # blocking queue.get(), so an idle worker cannot retain the
                 # completed frame or any of its arrays.
-                ticket = None
+                ticket = writer = None
                 with self._condition:
                     if landed:
                         self._landed_total += 1
-                    if staging_consumed:
-                        self._identity_pending = False
-                        self._identity_bytes = 0
+                    if handed:
+                        pass  # counted by the frame's second stage
+                    elif staging_consumed:
+                        self._identity_pending -= 1
+                        self._identity_bytes -= ticket_bytes
                     else:
                         self._pending -= 1
                         self._pending_bytes -= ticket_bytes
@@ -2871,18 +3211,98 @@ class AsyncDomainWrfoutWriter:
                     # once the writer is drained (frame_timings).
                     self._frame_timings[timing_path] = timing
 
+    def _record_failure(self, exc) -> None:
+        """Keep the first failure of this writer and stop every domain's."""
+        failure_traceback = _stringify_and_clear_exception_tracebacks(
+            exc)
+        with self._condition:
+            if self._failure is None:
+                self._failure = exc
+                self._failure_traceback = failure_traceback
+        # Publish the ROOT CAUSE on the shared event before (or
+        # atomically with) setting it, so every OTHER domain's
+        # liveness refusal can name it instead of the bare
+        # "writing was aborted" (see _peer_failure).
+        if getattr(self._abort_event, "first_failure", None) is None:
+            self._abort_event.first_failure = (
+                exc, f"{type(exc).__name__}: {exc}")
+        self._abort_event.set()
+
+    def _complete_frame(self, ticket, writer, timing, written, dequeued,
+                        apart=None, *, whole=False) -> None:
+        """Second stage of a written frame: its identity, then its landing.
+
+        The staging arrays are gone by now. ``whole`` publishes the frame
+        although a later one has failed since. ``apart`` is its bytes where
+        the native library takes the digest.
+        """
+        landed = False
+        try:
+            published = getattr(writer, "publication_revision", None)
+            if published is not None:
+                proof = writer.complete_output_identity(
+                    cancel_event=None if whole else self._abort_event)
+                if ticket.completed_observer is not None:
+                    ticket.completed_observer(proof, ticket.valid_time)
+                with self._condition:
+                    self._completed_records.append(proof)
+            self.paths.append(ticket.path)
+            landed = True
+            done_at = time.perf_counter()
+            timing["identity_s"] = round(done_at - written, 6)
+            timing["durable_after_s"] = round(done_at - float(
+                getattr(ticket, "admitted_at", 0.0) or dequeued), 6)
+            timing_path = str(ticket.path)
+            # The file is durable HERE and nowhere earlier: the
+            # WrfoutWriter context above has exited, so its close()
+            # completed the fsync, the self-validation and the
+            # rename onto the final name, and its output identity is
+            # ready. A failure at any of those
+            # went to the handler below instead.  An observer that
+            # raises must not take the writer thread down with it --
+            # the run's outputs matter more than its telemetry.
+            if self.landing_observer is not None:
+                try:
+                    self.landing_observer(
+                        domain=self.grid_id, valid_time=ticket.valid_time,
+                        path=ticket.path)
+                except Exception:  # noqa: BLE001 - telemetry never fails a run
+                    pass
+        except BaseException as exc:
+            self._record_failure(exc)
+        finally:
+            release = getattr(writer, "release_identity_handle", None)
+            if release is not None:
+                release()
+            with self._condition:
+                if landed:
+                    self._landed_total += 1
+                self._identity_pending -= 1
+                self._identity_bytes -= int(getattr(ticket, "nbytes", 0) or 0)
+                if apart is not None:
+                    self._apart = self._apart_bytes = 0
+                self._condition.notify_all()
+            if landed:
+                # Telemetry, after the counts above are published: read
+                # once the writer is drained (frame_timings).
+                self._frame_timings[timing_path] = timing
+
     def update_global_attrs(self, global_attrs) -> None:
         """Swap the per-file global attributes for frames submitted later.
 
         A relocated domain's placement, centre and corner attributes
         change at the move; frames produced before it must keep the
-        attributes of the placement that produced them, so this drains
-        the queue first and then swaps.  The worker reads
-        ``self.global_attrs`` per file, so the swap is complete for every
-        subsequent submit.
+        attributes of the placement that produced them.  Every ticket
+        holds the set it was submitted with (:meth:`_frame_attrs`), so the
+        swap waits for no file: it used to drain the queue, and a nest
+        that moved on a history time stopped the forecast until that
+        frame was on disk.
         """
-        self.drain()
         self.global_attrs = dict(global_attrs)
+
+    def release_card_copies(self) -> None:
+        """Wait for the queued frames' downloads, not their files, and free what they hold on the card."""
+        self._queue.release_device_refs(self.stream)
 
     def durability_target(self) -> int:
         """The landed count at which every frame queued so far is durable."""
@@ -2943,6 +3363,8 @@ class AsyncDomainWrfoutWriter:
         try:
             self.drain()
         except BaseException as exc:
+            if self._pace is not None and isinstance(exc, KeyboardInterrupt):
+                self._pace.stop_event.set()
             saved = exc
         finally:
             # Sentinel and join belong in finally: no live daemon may outlive
@@ -2957,6 +3379,7 @@ class AsyncDomainWrfoutWriter:
                     continue
                 break
             self._thread.join()
+            self.frame_buffers = None
         if saved is not None:
             raise saved
         self._raise_failure()
@@ -3172,6 +3595,8 @@ class PerDomainWrfoutWriters:
         self._frame_log = []
         self._captured_paths = []
         self._abort_event = threading.Event()
+        # Stop and failure have opposite semantics for queued work.
+        self._abort_event.history_stop = threading.Event()
         self._output_observer = None
         self._simulated_radar = None
         resumed_episodes = {int(gid): int(episode) for gid, episode
@@ -3443,6 +3868,11 @@ class PerDomainWrfoutWriters:
         self._metadata_by_grid_id.pop(grid_id, None)
         self._episode_by_grid_id.pop(grid_id, None)
 
+    def release_card_copies(self) -> None:
+        """Let go of what every domain's queued frames hold on the card; waits for their downloads, for no file."""
+        for writer in self._writers.values():
+            writer.release_card_copies()
+
     def refresh_domain(self, grid_id: int, *, grid, static_fields) -> None:
         """Re-derive one domain's frame metadata after a relocation.
 
@@ -3450,10 +3880,20 @@ class PerDomainWrfoutWriters:
         global attributes were computed at construction and would otherwise
         describe the footprint the domain no longer covers.  The route's
         relocation preparer calls this with the rebuilt child's grid and
-        footprint-rebuilt statics; the writer drains first, so frames from
-        the outgoing placement keep the coordinates that produced them.
+        footprint-rebuilt statics.  Frames from the outgoing placement keep
+        the coordinates that produced them: their fields and attributes
+        are on their tickets.
+
+        Every domain's queued frames let their card copies go here, which
+        takes milliseconds.  A frame queued behind a slow file otherwise
+        keeps them until its domain's next frame: the wait for the moved
+        nest's file used to give the parent's writer time to catch up, and
+        without it a 274x218 parent's frame, 0.6 GB, was still on the card
+        when radiation asked for its workspace, and the run stopped out of
+        memory.
         """
         grid_id = int(grid_id)
+        self.release_card_copies()
         self._auxiliary.drain(grid_id)
         node = self.model.node(grid_id)
         case = self.model._prepared_by_grid_id[grid_id]
@@ -3462,10 +3902,11 @@ class PerDomainWrfoutWriters:
         configured_start = getattr(node.cfg, "start_time", None)
         domain_start_time = (self.start_time if configured_start is None
                              else configured_start)
-        metadata = _metadata_frame(grid, static_fields, node.cfg.run)
+        statics, run = dict(static_fields), node.cfg.run
         file_grid = getattr(case, "wrf_file_grid", None)
-        self._metadata_by_grid_id[grid_id] = (
-            {**metadata, **file_grid} if file_grid else metadata)
+        self._metadata_by_grid_id[grid_id] = {**_metadata_frame(grid, statics, run), **(file_grid or {})}
+        # The placement's arrays have been read for the last time.
+        getattr(grid, "release_arrays", lambda: None)()
         self._writers[grid_id].update_global_attrs(_global_wrf_attrs(
             grid, domain_start_time,
             getattr(case, "geog_selection", None),
@@ -3519,6 +3960,35 @@ class PerDomainWrfoutWriters:
                 except Exception:  # noqa: BLE001 - telemetry never fails a run
                     pass
 
+    def _fixed_words(self, node):
+        """The words of a domain that no step changes, for its next frame.
+
+        LANDMASK and LU_INDEX say from the domain's first frame on where it started with ice on water, as WRF's files do
+        (:func:`gpuwm.ingest.ice_snow.with_start_ice`), and under a two-way nest what the nest has there
+        (:func:`gpuwm.ingest.ice_snow.with_nests_ground`): made anew when a nest was born or has moved, not at every frame.
+        Asked here and not where the words are laid down: a nest that starts later or has just moved has its land surface
+        only now.
+        """
+        grid_id = node.cfg.grid_id
+        words = self._metadata_by_grid_id[grid_id]
+        if getattr(node.state, "physics", None) is None:
+            return words
+        from gpuwm.ingest.ice_snow import fed_ground, first_ground, with_nests_ground, with_start_ice
+        case = (getattr(getattr(self, "model", None), "_prepared_by_grid_id", None) or {}).get(grid_id)
+        told = self.__dict__.setdefault("_ice_told", {})
+        given, own, was = told.get(grid_id, (None, None, None))
+        if given is not words:
+            ground = first_ground(words, node, case)
+            if ground is None:
+                return words        # not kept: a domain whose ground nobody can name yet is asked again at its next frame
+            own, was = with_start_ice(words, node.state, case, ground=ground), None
+            words = own
+        fed = fed_ground(node)
+        if fed != was:
+            words = with_nests_ground(own, node, case)
+        told[grid_id], self._metadata_by_grid_id[grid_id] = (words, own, fed), words
+        return words
+
     def submit_native_auxiliary(self, node, ticks, *, initial=False):
         """Native CLWRF/RASM alarms, independent of regular history cadence.
 
@@ -3528,7 +3998,7 @@ class PerDomainWrfoutWriters:
         cfg=node.cfg.run
         if not (cfg.mean_diag or cfg.diurnal_diag or (cfg.output_diagnostics and cfg.auxhist3_interval)):
             return
-        from gpuwm.core.rasm import alarm,HISTORY as RASM_HISTORY
+        from gpuwm.core.rasm import files_due,HISTORY as RASM_HISTORY
         from gpuwm.core.clwrf import HISTORY as CL_HISTORY
         from gpuwm.io.history_selection import HistorySelection
         seconds=ticks/node.clock.tick_den
@@ -3541,11 +4011,10 @@ class PerDomainWrfoutWriters:
             period=cfg.auxhist3_interval*60
             if initial or abs(seconds/period-round(seconds/period))<1.e-8:
                 streams.append((3,tuple(row[0] for row in CL_HISTORY.values())))
-        if cfg.mean_diag and not initial:
-            interval=cfg.mean_interval*{1:1,2:60,3:3600,4:86400,5:1}[cfg.mean_freq]
-            if alarm(before,cfg.dt,interval,monthly=cfg.mean_freq==5,now=now)[1]:
-                streams.append((5,tuple(row[0] for key,row in RASM_HISTORY.items() if key.endswith('_mean'))))
-        if cfg.diurnal_diag and not initial and alarm(before,cfg.dt,1,monthly=True,now=now)[1]:
+        means,diurnal=(False,False) if initial else files_due(node.state,cfg,before,now)
+        if means:
+            streams.append((5,tuple(row[0] for key,row in RASM_HISTORY.items() if key.endswith('_mean'))))
+        if diurnal:
             streams.append((6,tuple(row[0] for key,row in RASM_HISTORY.items() if key.endswith('_diurn'))))
         writer=self._writers[node.cfg.grid_id]
         for stream,names in streams:
@@ -3555,10 +4024,10 @@ class PerDomainWrfoutWriters:
             self._published_paths.add(path)
             selection=HistorySelection(history_vars=names)
             streamed=getattr(node.state,'_streamed_domain',None)
-            frame=None if streamed is None else streamed.history_fields()
+            frame=None if streamed is None else getattr(streamed,'history_frame',streamed.history_fields)()
             writer.submit(path,valid,node.state if frame is None else None,frame=frame,
-                extra_fields=self._metadata_by_grid_id[node.cfg.grid_id],history_selection=selection)
-            if frame is not None:
+                extra_fields=self._fixed_words(node),history_selection=selection)
+            if frame is not None and not getattr(frame,'owned',False):
                 if bool(getattr(frame,'deferred',False)):
                     streamed.add_store_guard(writer.drain_staging)
                 else:writer.drain_staging()
@@ -3574,7 +4043,7 @@ class PerDomainWrfoutWriters:
                               * (len(RADAR_SNAPSHOT_FIELDS) * writer.nz + 15))
                 with self._write_beat(f"radar-snapshot-d{int(node.cfg.grid_id):02d}", work_bytes):
                     radar.capture(node, valid_time, writer,
-                                  self._metadata_by_grid_id[node.cfg.grid_id], refl_field=refl_field, quicklook=quicklook)
+                                  self._fixed_words(node), refl_field=refl_field, quicklook=quicklook)
 
     def _submit(self, node, ticks: int, *, refl_field=None,
                 submitted=None) -> None:
@@ -3645,7 +4114,7 @@ class PerDomainWrfoutWriters:
         from gpuwm.ensemble.runtime_context import current_capture
         capture = current_capture()
         if capture is not None:
-            metadata = self._metadata_by_grid_id[node.cfg.grid_id]
+            metadata = self._fixed_words(node)
             with self._write_beat(f"ensemble-history-d{int(node.cfg.grid_id):02d}",
                                   capture.work_bytes(metadata)):
                 capture.submit(
@@ -3701,7 +4170,7 @@ class PerDomainWrfoutWriters:
         if rain_carry is not None:
             frame_attrs = {**(writer.global_attrs if frame_attrs is None
                               else frame_attrs), **rain_carry}
-        extra_fields = self._metadata_by_grid_id[node.cfg.grid_id]
+        extra_fields = self._fixed_words(node)
         if valid_time.microsecond:
             extra_fields = {**extra_fields, **between_seconds_stamp(
                 valid_time, writer.global_attrs)}
@@ -3719,14 +4188,14 @@ class PerDomainWrfoutWriters:
         if streamed is not None:
             # A streamed domain's numbers live in the pinned host store;
             # the provenance snapshot applies to its frames the same way.
-            # Its frame is written HERE, between two model steps: the
-            # frame is assembled off the store, then this thread waits for
-            # the frames queued ahead of it and for its own write.  The
-            # first record covers the assembly and the second, once the
-            # frame's size is known, declares the bytes still to move:
-            # everything queued plus this frame, written and read back.
+            # Its frame is copied out of the store HERE, between two model
+            # steps, and written while the model steps on; without memory
+            # for the copy this thread waits for its write.  The first
+            # record covers the plan and the second, once the frame's size
+            # is known, declares the bytes still to move: everything queued
+            # plus this frame, written and read back.
             with self._write_beat(phase, self.pending_work_bytes):
-                frame = streamed.history_fields(state=node.state)
+                frame = getattr(streamed, "history_frame", streamed.history_fields)(state=node.state)
                 deferred = bool(getattr(frame, "deferred", False))
                 frame_bytes = (int(frame.nbytes) if deferred
                                else _frame_nbytes(frame))
@@ -3739,6 +4208,8 @@ class PerDomainWrfoutWriters:
                         global_attrs=frame_attrs,
                         completed_observer=committed,
                         history_selection=quicklook)
+                    if getattr(frame, "owned", False):
+                        return
                     # The next sweep may reuse these pinned views once the
                     # native write releases them. Identity hashing can
                     # continue on the worker; final drain/close still wait
@@ -3784,7 +4255,7 @@ class PerDomainWrfoutWriters:
         spec = node.clock.spec
         begin = int(spec.history_begin_ticks)
         first = self.start_time + timedelta(seconds=float(Fraction(
-            int(spec.first_history_ticks()) if begin else int(spec.start_ticks),
+            int(spec.first_history_ticks()) if begin > 0 else int(spec.start_ticks),
             int(node.clock.tick_den))))
         name = wrfout_filename(first.replace(microsecond=0), node.cfg.grid_id)
         return selection, {STATIC_FRAME_ATTR: f"../{name}"}
@@ -3952,6 +4423,16 @@ class PerDomainWrfoutWriters:
     def __enter__(self):
         return self
 
+    def stop_history(self) -> bool:
+        """Expedite all queues before joining a history-dependent checkpoint."""
+        active = False
+        for writer in self._writers.values():
+            pace = getattr(writer, "_pace", None)
+            if pace is not None:
+                pace.stop_event.set()
+                active = True
+        return active
+
     def __exit__(self, exc_type, exc, traceback):
         if exc_type is None:
             self.close()
@@ -3964,7 +4445,9 @@ class PerDomainWrfoutWriters:
                     self._simulated_radar.cancel()
             # D2H already in flight must complete before process teardown;
             # publication failures remain quarantined by WrfoutWriter.
-            self._abort_event.set()
+            from gpuwm.runplan import _is_interrupt
+            if not (_is_interrupt(exc) and self.stop_history()):
+                self._abort_event.set()
             with suppress(BaseException):
                 self.close()
         return False

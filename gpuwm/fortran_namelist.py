@@ -54,6 +54,10 @@ _D_EXPONENT = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)[dD][+-]?\d+")
 #: Fortran logical input: optional period, T or F, optional rest of the
 #: word and period (``.true.``, ``T``, ``.f.``, ``false``).
 _LOGICAL = re.compile(r"\.?(?:t|true|f|false)\.?", re.IGNORECASE)
+#: A name at the start of a line with a value after it and no ``=``.
+_LOST_EQUALS = re.compile(
+    r"([A-Za-z][A-Za-z0-9_]*)[ \t]*(?:[ \t]|:)[ \t]*"
+    r"(?:[+\-.'\"0-9]|(?:t|f|true|false)\b)", re.IGNORECASE)
 _BLANKS = " \t"
 _SEPARATOR_AFTER_VALUE = " \t\r\n,/!"
 
@@ -258,6 +262,19 @@ def _values(text: str, pos: int, where) -> tuple[list, int]:
     return [value], end
 
 
+def _lost_equals(text: str, pos: int) -> str | None:
+    """The name of a line ``radt 15,`` or ``radt: 15`` that lacks its ``=``.
+
+    A line of unquoted words only (``fg_name = A,`` then ``B``) is a value
+    list some files carry, and stays one.
+    """
+
+    match = _LOST_EQUALS.match(text, pos) if _at_line_start(text, pos) else None
+    if match is None or _LOGICAL.fullmatch(match.group(1)):
+        return None
+    return match.group(1)
+
+
 def _group(text: str, name: str, start: int, pos: int,
            where) -> tuple[NamelistGroup, int]:
     n = len(text)
@@ -338,6 +355,13 @@ def _group(text: str, name: str, start: int, pos: int,
             raise ValueError(
                 f"{where(pos)}: {shown!r} in &{name} is neither a 'name =' "
                 "nor a value of one; WRF's namelist read stops here")
+        lost = _lost_equals(text, pos)
+        if lost is not None:
+            # Read as values, the name and its numbers join the list above
+            # it, whose first max_dom entries are all a run looks at.
+            raise ValueError(
+                f"{where(pos)}: {lost!r} in &{name} has no '=' after it; "
+                f"WRF's namelist read stops here.  Write {lost} = ...")
         values, pos = _values(text, pos, where)
         if comment_null:
             current["values"].append(None)
@@ -507,21 +531,51 @@ def parse_namelist_text(text: str, *, allow_unset: bool = False,
     return sections
 
 
+def read_namelist_text(path: str | Path) -> str:
+    """The text of a namelist file, in the encodings WRF itself reads.
+
+    WRF reads bytes: a byte-order mark in front of the first ``&`` and a
+    Latin-1 accent or degree sign in a comment do not stop it.  A file that
+    is not UTF-8 is read as Latin-1, except one that holds NUL bytes
+    (UTF-16), which WRF cannot read either and which stays refused.
+    """
+
+    try:
+        text = namelist_text(Path(path).read_bytes())
+    except UnicodeDecodeError as error:
+        error.reason = (
+            f"{path} is not plain text (saved as UTF-16, or a binary "
+            "file), and WRF cannot read it either; save it as UTF-8")
+        raise
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def namelist_text(payload: bytes) -> str:
+    """:func:`read_namelist_text` of bytes already read, line ends kept."""
+
+    try:
+        return payload.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if b"\0" in payload:
+            raise
+        return payload.decode("latin-1")
+
+
 def parse_namelist(path: str | Path, *, allow_unset: bool = False) -> dict[str, dict[str, list]]:
     """Parse a Fortran namelist FILE into ``{group: {name: [values]}}``."""
 
-    # utf-8-sig: a byte-order mark in front of the first '&' is skipped by
-    # the Fortran runtime's search for the group, and must be here too.
     return parse_namelist_text(
-        Path(path).read_text(encoding="utf-8-sig"), allow_unset=allow_unset,
+        read_namelist_text(path), allow_unset=allow_unset,
         source=str(path))
 
 
 __all__ = [
     "NamelistAssignment",
     "NamelistGroup",
+    "namelist_text",
     "parse_namelist",
     "parse_namelist_text",
+    "read_namelist_text",
     "scan_namelist_text",
     "value_end_through_blanks",
 ]

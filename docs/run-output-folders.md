@@ -172,6 +172,10 @@ compatibility escape hatch, not a supported alternative — with it on, a
 second run of one configuration is refused against the first one's tree,
 which is the report this feature answers.
 
+A forecast that prepares its analyses first, a nudged one or one split over
+cards from ERA5, starts in an empty folder. With `--run-stamp off` its download
+and preparation are kept beside that folder, in `out/myarea-inputs`.
+
 `--run-stamp off --layout flat` together reproduce the v2.4.1 render
 directory byte for byte: every picture directly under `--out`, no
 intervening directory of any kind.

@@ -249,7 +249,7 @@ def test_check_reports_the_documents_figure_on_the_same_card(tmp_path, monkeypat
 
 
 def test_check_reports_the_documents_figure_with_no_card_read(tmp_path, monkeypatch, _cpu_check, capsys):
-    """No card readable: both surfaces price the reference profile, and
+    """No card readable: both surfaces price the largest card of 32 GiB, and
     the document is the bare direct call."""
 
     monkeypatch.setattr(pf, "device_memory_probe_subprocess", lambda **_: None)
@@ -258,7 +258,7 @@ def test_check_reports_the_documents_figure_with_no_card_read(tmp_path, monkeypa
     assert document["vram"]["device_profile"] is None
     assert document["vram"]["device_total_bytes"] is None
     code, report = _check_json(capsys, config, free_bytes=8 * GIB,
-                               total_bytes=10 * GIB, profile=None)
+                               total_bytes=32 * GIB, profile=None)
     assert code in (0, 4), report.get("memory_verdict")
     assert report["observed_peak_envelope_bytes"] == document["vram"]["peak_envelope_bytes"]
     direct = resident_estimate_on_the_documents_device(document, config)
@@ -373,7 +373,7 @@ def test_the_cpu_only_check_route_keeps_the_reference_figure_with_no_card_and_sa
     assert direct.peak_envelope_bytes == required["resident_forecast_peak_envelope_bytes"]
     code, out = _check_cpu_only(capsys, config)
     assert code == 1
-    assert "GiB forecast envelope; on the reference card, none read here." in out
+    assert f"GiB forecast envelope; for {pf.MEASURED_LOCAL_MEMORY_PROFILE.name}, none read here." in out
     assert "  Basis:" not in out
 
 
@@ -392,10 +392,9 @@ def test_the_cpu_only_check_route_prices_a_declared_card_that_is_elsewhere_on_th
     code, out = _check_cpu_only(capsys, config, "--json", "--vram-gib", "48")
     elsewhere = json.loads(out)["required_memory"]
     assert elsewhere["device_read"] is False
-    # The reference for a declared card that is not here: above 32 GiB the
-    # large-card census (pf.card_local_memory_profile, the RTX PRO 6000's).
+    # A declared card that is not here stands for the largest of its size.
     assert elsewhere["local_memory_profile"] == pf.card_local_memory_profile(48.0).name
-    assert pf.card_local_memory_profile(48.0) is pf.LARGE_CARD_LOCAL_MEMORY_PROFILE
+    assert pf.card_local_memory_profile(48.0).multiprocessor_count == 142
     assert elsewhere["device_basis"].startswith(
         "conservative reference; local device unmeasured (--vram-gib 48 names "
         f"a card that is not the one read in this machine ({_CARD['name']})")

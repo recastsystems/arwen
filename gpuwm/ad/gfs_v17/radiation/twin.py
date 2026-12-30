@@ -44,7 +44,7 @@ _HEADERS = _ROOT / "gpuwm" / "ad" / "headers"
 # and the twin refuses to build: re-prove the twin, then move the pins.
 PINS = {
     "gpuwm/core/kernels/gfs_rrtmgp.cu": "4261fb575f51eedf161a8b7b03db071f3982776523a251d81e1e24b8ac4f064c",
-    "gpuwm/core/gfs_radiation.py": "418c8ac2882d86244287746228d2d024ee13683aa9e06a87371574cdd29804d4",
+    "gpuwm/core/gfs_radiation.py": "c61529d18943f023c7fe735983d8df1b6f3adbf131024984a215d6ca8adf8032",
 }
 
 # The only edits made to the forward's text, each required to match exactly once.

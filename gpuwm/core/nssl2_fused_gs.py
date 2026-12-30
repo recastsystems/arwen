@@ -120,6 +120,7 @@ def launch_fused_gs(
     loaded_vapor=None,
     shapes=DEFAULT_SHAPES,
     _prepared=False,
+    _window=None,
 ) -> None:
     """Advance the complete default option-18 GS slab exactly once.
 
@@ -230,7 +231,14 @@ def launch_fused_gs(
             *launch,(cd,np.int32(nz),np.int32(ny),np.int32(nx)))
     if prepared:
         from gpuwm.core import nssl2_fast
-        solve = nssl2_fast.kernel("nssl2_gs_supersaturation", "nssl2_fused_gs")
+        if _window is None:
+            solve = nssl2_fast.kernel("nssl2_gs_supersaturation", "nssl2_fused_gs")
+        else:
+            kernel = nssl2_fast.kernel("nssl2_gs_supersaturation", "nssl2_fused_gs",
+                                       windowed=True)
+
+            def solve(grid, block, args):
+                _window.launch(kernel, block, args)
     else:
         solve = shape_kernel("nssl2_fused_gs", "nssl2_fused_gs", shapes)
     solve(
@@ -281,6 +289,7 @@ class NSSL2FusedGS:
             shapes=self.shapes,
             loaded_vapor=getattr(fields, "qv", None),
             **({"_prepared": True} if getattr(fields, "prepared_gs", None) is self else {}),
+            **({"_window": fields.storm_window} if getattr(fields, "storm_window", None) else {}),
         )
 
 

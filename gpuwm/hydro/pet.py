@@ -78,7 +78,7 @@ class PreparedPET:
             from gpuwm import numerics
             here = Path(__file__).parent
             source = (here / "pet.cu").read_text().replace(
-                '#include "pet_numeric.cuh"', (here / "pet_numeric.cuh").read_text())
+                '#include "pet_numeric.cuh"', (here / "pet_numeric.cuh").read_text(encoding="utf-8"))
             # The saturation-vapour-pressure exponential is cancellation
             # sensitive in PET; use the existing MIT Arm implementation in
             # both modes. Strict proof additionally selects native log/pow.

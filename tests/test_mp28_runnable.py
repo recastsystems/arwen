@@ -808,7 +808,7 @@ def test_the_two_netcdf_name_maps_stand_in_the_declared_relation():
     declares", and that is what is asserted here.
     """
     from gpuwm.io.wrf_output_schema import (
-        AVGFLX_OUTPUT_FIELDS, HISTORY_FIELDS_BY_NETCDF_NAME, OUTPUT_FIELDS_BY_NETCDF_NAME,
+        AVGFLX_OUTPUT_FIELDS, FAST_SBM_RADAR_OUTPUT_FIELDS, HISTORY_FIELDS_BY_NETCDF_NAME, OUTPUT_FIELDS_BY_NETCDF_NAME,
         PRECIPITATION_OUTPUT_FIELDS, SCHEME_OUTPUT_FIELDS,
         SFIRE_OUTPUT_FIELDS, SURFACE_IDENTITY_OUTPUT_FIELDS,
         THOMPSON_AEROSOL_OUTPUT_FIELDS, WRF_INPUT_ECHO_OUTPUT_FIELDS,
@@ -816,6 +816,7 @@ def test_the_two_netcdf_name_maps_stand_in_the_declared_relation():
 
     model_state_groups = {
         "AVGFLX_OUTPUT_FIELDS": AVGFLX_OUTPUT_FIELDS,
+        "FAST_SBM_RADAR_OUTPUT_FIELDS": FAST_SBM_RADAR_OUTPUT_FIELDS,
         "NTU_OUTPUT_FIELDS": NTU_OUTPUT_FIELDS,
         "MSKF_OUTPUT_FIELDS": MSKF_OUTPUT_FIELDS,
         "THOMPSON_AEROSOL_OUTPUT_FIELDS": THOMPSON_AEROSOL_OUTPUT_FIELDS,
@@ -958,7 +959,7 @@ def test_every_wrf_mp28_aerosol_namelist_key_is_answered():
     from gpuwm.namelist_import import _MP28_AEROSOL_NAMELIST_KEYS
 
     assert set(_MP28_AEROSOL_NAMELIST_KEYS["physics"]) == {
-        "qna_update", "scalar_pblmix",
+        "qna_update",
         "wif_fire_emit", "wif_fire_inj", "dust_emis"}
     # ANSWERED IS NOT REFUSED.  The WIF key triple left this table when the
     # ingest landed a front door: `use_aero_icbc` (&physics) and
@@ -973,19 +974,11 @@ def test_every_wrf_mp28_aerosol_namelist_key_is_answered():
             assert len(why) > 40, key
 
 
-def test_the_refusal_reasons_cite_wrfs_silent_overwrites():
-    """ArWen refuses where WRF silently reconfigures.
-
-    ``share/module_check_a_mundo.F`` forces ``grav_settling`` to 0
-    (:2459-2474) and ``scalar_pblmix`` to 1 (:2477-2495) under mp=28
-    without failing.  A user who wrote the other value would otherwise be
-    handed a different model than the one they wrote down, with no signal.
-    """
+def test_what_wrf_settles_itself_is_not_in_the_table():
+    """grav_settling and scalar_pblmix are read and settled as ``share/module_check_a_mundo.F`` settles them."""
     from gpuwm.namelist_import import _MP28_AEROSOL_NAMELIST_KEYS
 
-    physics = _MP28_AEROSOL_NAMELIST_KEYS["physics"]
-    assert "grav_settling" not in physics  # consumed by the shared fog door
-    assert "module_check_a_mundo.F:2477-2495" in physics["scalar_pblmix"]
+    assert not {"grav_settling", "scalar_pblmix"} & set(_MP28_AEROSOL_NAMELIST_KEYS["physics"])
     assert _MP28_AEROSOL_NAMELIST_KEYS["domains"] == {}
 
 
@@ -1517,7 +1510,7 @@ def test_the_import_receipt_names_the_aerosol_source_where_a_user_sees_it(
     ("physics", "use_aero_icbc", ".true."),
     ("physics", "qna_update", ".true."),
     ("physics", "wif_fire_emit", "1"),
-    ("physics", "wif_fire_inj", "1"),
+    ("physics", "wif_fire_inj", "0"),
     ("physics", "dust_emis", "1"),
 ])
 def test_each_mp28_aerosol_key_is_refused_by_name(tmp_path, section, key,
@@ -1545,6 +1538,46 @@ def test_each_mp28_aerosol_key_is_refused_by_name(tmp_path, section, key,
     # Each refusal names a capability, not just a number.
     assert any(token in message for token in (
         "WIF", "aerosol", "fog settling", "dust", "fire"))
+
+
+def test_aerosol_keys_written_out_at_their_wrf_defaults_import(tmp_path):
+    """dust_emis = 0 asks for no dust: it was refused as if it asked for some."""
+    from gpuwm.namelist_import import import_namelists
+
+    wps, inp = _namelist_pair(
+        tmp_path, mp=28, physics_extra=(
+            " qna_update = 0,\n wif_fire_emit = .false.,\n dust_emis = 0,\n"))
+    _text, report = import_namelists(
+        wps, inp, name="mp28-defaults", acknowledgements=_CONSTANT_GLW_ACK)
+    assert {"qna_update", "wif_fire_emit", "dust_emis"} <= {
+        row.key for row in report.dropped}
+
+
+@pytest.mark.parametrize("mp", (28, 38))
+@pytest.mark.parametrize("icbc, pair, source", [
+    (".true.", (1, 1), "auto"),
+    (".false.", (0, 1), "synthetic"),
+])
+def test_the_aerosol_climatology_keys_import_for_every_aerosol_aware_thompson(
+        tmp_path, mp, icbc, pair, source):
+    """WRF's three keys select the same start under 28 and 38.
+
+    Under 38 wif_input_opt was dropped as inert, and the same namelist was
+    then refused as "wrote half of it ... wif_input_opt=0".
+    """
+    import tomllib
+
+    from gpuwm.namelist_import import import_namelists
+
+    wps, inp = _namelist_pair(
+        tmp_path, mp=mp, physics_extra=f" use_aero_icbc = {icbc},\n",
+        domains_extra=" wif_input_opt = 1,\n num_wif_levels = 30,\n")
+    text, _report = import_namelists(
+        wps, inp, name=f"mp{mp}-wif", acknowledgements=_CONSTANT_GLW_ACK)
+    shared = tomllib.loads(text)["shared"]
+    assert shared["mp_physics"] == mp
+    assert (shared["aer_init_opt"], shared["wif_input_opt"]) == pair
+    assert shared.get("mp28_aerosol_source", "auto") == source
 
 
 @pytest.mark.parametrize("section,key,value", [

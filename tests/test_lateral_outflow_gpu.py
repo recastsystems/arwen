@@ -41,7 +41,7 @@ def _hydrostatic(state, theta):
     return phi + phb[:1] - phb
 
 
-def _case(wind, cooling, *, nx=60, ny=20, nz=30, frame_wind=None):
+def _case(wind, cooling, *, nx=60, ny=20, nz=30, frame_wind=None, moist=False):
     """A steady flow whose forcing cools by ``cooling`` K in the lowest 2 km over the first hour
     (``frame_wind(height)``: the frames' own wind profile, where it is not the model's)."""
     import cupy as cp
@@ -51,7 +51,7 @@ def _case(wind, cooling, *, nx=60, ny=20, nz=30, frame_wind=None):
     from gpuwm.ingest.lateral_bc import attach_lateral_boundaries, build_state_lateral_boundaries
 
     cfg = RunConfig(nx=nx, ny=ny, nz=nz, dx=3000.0, dy=3000.0, ztop=16000.0, dt=15.0, run_seconds=3600.0,
-                    specified=True, spec_bdy_width=5, spec_zone=1, relax_zone=4)
+                    specified=True, spec_bdy_width=5, spec_zone=1, relax_zone=4, moist=moist)
     coord = make_vertical_coord(nz, stretch=1.2)
     base = make_base_state(coord, lambda z: 295.0 + 0.004*z, cfg.p_surf, cfg.ztop)
     states = [init_at_rest(cfg, coord, base) for _ in range(2)]
@@ -62,6 +62,8 @@ def _case(wind, cooling, *, nx=60, ny=20, nz=30, frame_wind=None):
         shift = -cooling*index*np.clip((2500.0 - height)/1000.0, 0.0, 1.0)*np.ones((nz, ny, nx))
         state.thp[...] = cp.asarray(shift, cp.float32)
         state.php[...] = cp.asarray(_hydrostatic(state, thb + shift), cp.float32)
+        if moist:
+            state.qv[...] = cp.asarray((0.012 - 0.002*index)*np.exp(-height/2500.0)*np.ones((nz, ny, nx)), cp.float32)
         state.u[...] = (cp.float32(wind) if frame_wind is None
                         else cp.asarray(frame_wind(height[:, 0, 0]), cp.float32)[:, None, None])
     boundaries = build_state_lateral_boundaries(states, [0.0, 3600.0], spec_bdy_width=5, spec_zone=1, relax_zone=4)
@@ -472,3 +474,34 @@ def test_strict_numerics_and_the_forcing_key_keep_wrfs_zone(monkeypatch):
     monkeypatch.setattr(numerics, "is_strict", lambda: True)
     interval, dtbc, _, _ = lateral_bc._active_device_interval(state, cfg)
     assert interval is packed and dtbc == clock.dtbc_launch_fp32
+
+
+@pytest.mark.parametrize("moist, theta_m, sides", [(False, 0, 15), (True, 0, 15), (True, 1, 15), (True, 0, 5), (True, 0, 7)])
+def test_one_launch_for_all_sides_writes_the_words_of_a_launch_for_each(monkeypatch, moist, theta_m, sides):
+    """Named breakage: a side that takes its neighbour's tables, weights or length, or a corner that reads weights
+    another side has written over."""
+    import cupy as cp
+    from gpuwm.ingest import lateral_bc
+    from gpuwm.ingest import lateral_outflow as rule
+    monkeypatch.setattr(lateral_bc, "_relax_side_mask", lambda _: sides)
+    joined, join = [], rule._launch_joined
+    monkeypatch.setattr(rule, "_launch_joined", lambda parts: joined.append(len(parts)) or join(parts))
+    out = []
+    for together in (False, True):
+        monkeypatch.setattr(rule, "_joins", lambda: together)
+        cfg, state, clock, _ = _case(wind=-10.0, cooling=3.0, nx=61, ny=23, moist=moist)
+        cfg = replace(cfg, use_theta_m=theta_m)
+        rng = cp.random.default_rng(3)
+        for name, size in (("thp", 1.0), ("u", 4.0), ("v", 4.0), ("mup", 50.0)):
+            field = getattr(state, name)
+            field += cp.asarray(size*(rng.random(field.shape) - 0.5), cp.float32)
+        clock.elapsed_seconds, clock.dtbc_launch_fp32 = 600.0, np.float32(615.0)
+        interval, *_ = lateral_bc._active_device_interval(state, cfg)
+        out.append({(name, side, item): cp.asnumpy(getattr(getattr(field, side), item))
+                    for name, field in interval.fields.items() for side in ("west", "east", "south", "north")
+                    for item in ("value", "tendency")})
+    assert joined == [bin(sides).count("1")]
+    assert out[0].keys() == out[1].keys() and (("qv", "west", "value") in out[0]) is moist
+    for key, want in out[0].items():
+        assert np.isfinite(want).all(), key
+        np.testing.assert_array_equal(want.view(np.uint32), out[1][key].view(np.uint32), err_msg=str(key))

@@ -114,7 +114,7 @@ def source(kernel_dir=None) -> str:
 @lru_cache(maxsize=None)
 def _module(device: int):
     cp = _cupy()
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.core.kernels import MODULE_KEY_ROOT
     from gpuwm.kernel_compile_notice import observe_module_compile

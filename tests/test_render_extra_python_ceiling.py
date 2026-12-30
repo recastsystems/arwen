@@ -1,28 +1,28 @@
 """F1: what ``[render]`` may promise, on the interpreters wheels exist for.
 
-MEASURED against the index, 2026-08-17 -- ``pypi.org/pypi/wrf-rust/0.2.39``
+MEASURED against the index, 2026-12-29 -- ``pypi.org/pypi/wrf-rust/0.2.52``
 publishes 26 artifacts::
 
-    wrf_rust-0.2.39-cp310-cp310-{macosx_10_12_x86_64,macosx_11_0_arm64,
+    wrf_rust-0.2.52-cp310-cp310-{macosx_10_12_x86_64,macosx_11_0_arm64,
         manylinux_2_17_aarch64,manylinux_2_17_x86_64,win_amd64}.whl
     ... cp311 ... cp312 ... cp313 ... cp314 (the same five each)
-    wrf_rust-0.2.39.tar.gz
+    wrf_rust-0.2.52.tar.gz
 
 cp314 wheels on ALL FIVE platforms, so the gap this file used to pin --
 0.2.38 publishing no cp314 wheel, pip falling back to an sdist whose pyo3
 caps at 3.13, and the whole ``pip install 'gpuwm[gpu-cu13,render]'``
 resolution dying with it -- is closed at the source.  What replaces the
-environment marker is the FLOOR: the extra resolves 0.2.39 or newer, which
+environment marker is the FLOOR: the extra resolves 0.2.52 or newer, which
 is the oldest release with a wheel for every interpreter gpuwm supports.
 
 Two things are pinned here, and the second is the reason the file survives
 its own fix:
 
-* the 0.2.39 reality -- no marker, an install floor that names why it is
+* the 0.2.52 reality -- no marker, an install floor that names why it is
   where it is, and no shipped sentence claiming a 3.14 gap that no longer
   exists;
 * the MECHANISM that named the gap.  A ceiling is a fact about the index,
-  and the index moves: 0.2.39 publishes nothing for 3.15.  So doctor still
+  and the index moves: 0.2.52 publishes nothing for 3.15.  So doctor still
   reports a marker-excluded science core as ``excluded`` with a named
   reason rather than ``missing`` with a pip line that installs nothing --
   exercised here against a hypothetical future ceiling, because the whole
@@ -61,7 +61,7 @@ def test_the_science_core_records_the_python_ceiling_the_index_has_wheels_for():
     assert science_core.SCIENCE_CORE_PYTHON_CEILING == (3, 14)
     assert science_core.python_supports_science_core((3, 13, 7))
     assert science_core.python_supports_science_core((3, 14, 4))
-    # 0.2.39 publishes cp310..cp314 and nothing above it.
+    # 0.2.52 publishes cp310..cp314 and nothing above it.
     assert not science_core.python_supports_science_core((3, 15, 0))
 
 
@@ -85,7 +85,7 @@ def test_the_gap_sentence_is_derived_from_the_ceiling_not_written_down():
 
 
 def test_the_render_extra_carries_no_python_marker():
-    """THE remedy.  0.2.39 has wheels everywhere, so nothing is excluded.
+    """THE remedy.  0.2.52 has wheels everywhere, so nothing is excluded.
 
     A marker left behind after upstream closed the gap is worse than the
     gap: pip silently skips a package that installs perfectly, and the
@@ -96,15 +96,15 @@ def test_the_render_extra_carries_no_python_marker():
     wrf = [item for item in requirements if item.startswith("wrf-rust")]
     assert len(wrf) == 1, requirements
     assert ";" not in wrf[0], (
-        f"{wrf[0]!r} still carries an environment marker; wrf-rust 0.2.39 "
+        f"{wrf[0]!r} still carries an environment marker; wrf-rust 0.2.52 "
         "publishes cp310-cp314 wheels on all five platforms, so there is no "
         "interpreter left for pip to skip it on")
 
 
 def test_the_install_floor_is_the_oldest_release_with_wheels_everywhere():
-    """0.2.39, and the extra installs exactly that window."""
-    assert science_core.SCIENCE_CORE_INSTALL_FLOOR == "0.2.39"
-    assert science_core.SCIENCE_CORE_REQUIREMENT == "wrf-rust>=0.2.39,<0.3"
+    """0.2.52, and the extra installs exactly that window."""
+    assert science_core.SCIENCE_CORE_INSTALL_FLOOR == "0.2.52"
+    assert science_core.SCIENCE_CORE_REQUIREMENT == "wrf-rust>=0.2.52,<0.3"
     wrf = [item for item in _render_requirements()
            if item.startswith("wrf-rust")][0]
     assert wrf.strip() == science_core.SCIENCE_CORE_REQUIREMENT
@@ -116,18 +116,18 @@ def test_the_runtime_window_still_accepts_the_cores_that_run_here():
     pip resolving 0.2.38 on a 3.14 box is what took the install down; a
     0.2.38 that is ALREADY installed on 3.13 renders every product it ever
     did.  Two axes, each naming its own breakage -- raising the runtime
-    floor to 0.2.39 would be a refusal with nothing behind it.
+    floor to 0.2.52 would be a refusal with nothing behind it.
     """
     assert science_core.SCIENCE_CORE_FLOOR == "0.2.35"
     assert science_core.version_supported("0.2.35")
     assert science_core.version_supported("0.2.38")
-    assert science_core.version_supported("0.2.39")
+    assert science_core.version_supported("0.2.52")
     assert not science_core.version_supported("0.2.34")
 
 
 def test_the_certified_release_is_the_one_the_suites_ran_on():
-    """Re-recorded, not guessed: the counts belong to 0.2.39."""
-    assert science_core.SCIENCE_CORE_CERTIFIED == "0.2.39"
+    """Re-recorded, not guessed: the counts belong to 0.2.52."""
+    assert science_core.SCIENCE_CORE_CERTIFIED == "0.2.52"
     assert science_core.version_supported(science_core.SCIENCE_CORE_CERTIFIED)
 
 
@@ -142,12 +142,12 @@ def test_the_one_liners_still_reach_the_renderer():
 # The doctor half: the ordinary gap is back, and the mechanism stays.
 # --------------------------------------------------------------------------
 
-_RENDER_LINE = 'wrf-rust>=0.2.39,<0.3; extra == "render"'
+_RENDER_LINE = 'wrf-rust>=0.2.52,<0.3; extra == "render"'
 
 #: The same requirement as a FUTURE ceiling would file it.  Not a
 #: prediction: the shape doctor has to keep handling, exercised now so the
 #: next wheel-matrix gap is a named line instead of a dead pip command.
-_FUTURE_LINE = ('wrf-rust>=0.2.39,<0.3; python_version < "3.15" '
+_FUTURE_LINE = ('wrf-rust>=0.2.52,<0.3; python_version < "3.15" '
                 'and extra == "render"')
 
 
@@ -158,12 +158,12 @@ def _render_extra_check(monkeypatch, *, python, installed, line=_RENDER_LINE):
     monkeypatch.setattr(doctor, "_python_version", lambda: python)
     monkeypatch.setattr(
         doctor, "_import_probe",
-        lambda module, distribution=None: (installed, "0.2.39" if installed
+        lambda module, distribution=None: (installed, "0.2.52" if installed
                                            else "not installed"))
 
     def _version(name):
         if installed:
-            return "0.2.39"
+            return "0.2.52"
         raise importlib.metadata.PackageNotFoundError(name)
 
     monkeypatch.setattr(importlib.metadata, "version", _version)
@@ -175,7 +175,7 @@ def test_the_unmarked_requirement_survives_the_round_trip():
     """doctor reads ``Requires-Dist``: the specifier lands, no marker left."""
     requirement = doctor._parse_requirement(_RENDER_LINE)
     assert requirement.distribution == "wrf-rust"
-    assert requirement.specifier == "wrf-rust>=0.2.39,<0.3"
+    assert requirement.specifier == "wrf-rust>=0.2.52,<0.3"
     assert requirement.marker == ""
 
 
@@ -273,7 +273,7 @@ def test_the_shipped_docs_no_longer_claim_a_3_14_gap(relative):
     text = (REPO_ROOT / relative).read_text(encoding="utf-8")
     assert "render extra needs Python <= 3.13" not in text, (
         f"{relative} still tells a 3.14 reader the render extra installs "
-        "nothing; wrf-rust 0.2.39 publishes cp314 wheels")
+        "nothing; wrf-rust 0.2.52 publishes cp314 wheels")
     assert not re.search(r'python_version\s*<\s*["\']3\.14["\']', text), (
         f"{relative} still documents the environment marker")
 

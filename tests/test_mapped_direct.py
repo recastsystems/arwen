@@ -103,6 +103,7 @@ def _experiment(domain_count: int, *, nz: int = 49, run_seconds: int = 3600,
     )
     exp.dt_exact = lambda grid_id: Fraction(60, 3 ** (grid_id - 1))
     exp.domain_start_offset_exact = lambda _grid_id: Fraction(0)
+    exp.domain_first_step_offset_exact = exp.domain_start_offset_exact
     exp.domain_start_time = lambda _grid_id: exp.start_time
     return exp
 
@@ -264,6 +265,9 @@ class _Grid:
     def __init__(self, domain_id: int):
         self.domain_id = domain_id
 
+    def latlon_mass(self):
+        return np.full((2, 2), 40.0), np.full((2, 2), -100.0)
+
     def mapfac_m(self):
         return np.ones((2, 2), dtype=np.float64)
 
@@ -280,6 +284,9 @@ class _Grid:
     def rotation_m(self):
         plane = np.ones((2, 2), dtype=np.float64)
         return np.zeros_like(plane), plane
+
+    def latlon_mass(self):
+        return np.full((2, 2), 40.0), np.full((2, 2), -100.0)
 
 
 class _State:
@@ -1184,6 +1191,37 @@ def test_source_manifest_override_publishes_the_routes_own_authority(
     assert proof["source_composition"]["receipt_content_sha256"] == "4" * 64
 
 
+@pytest.mark.parametrize("domain_count", [1, 2])
+def test_nudging_analyses_name_the_manifest_the_forecast_compares(
+        monkeypatch, tmp_path, domain_count):
+    """[nudging] on a mapped source: the series carries the published manifest.
+
+    The forecast holds ``series.json`` to the prepared cache's
+    ``source_manifest_sha256`` (spectral_nudging.prepared.PreparedNudging);
+    a series that names none stops every nudged run after its preparation.
+    """
+
+    from gpuwm.ingest import prepared_writer
+    from gpuwm.spectral_nudging import prepared
+    from gpuwm.spectral_nudging.config import from_mapping
+
+    args, _calls, expected = _install_prepare_fakes(
+        monkeypatch, tmp_path, domain_count=domain_count, backend="cpu")
+    expected.exp.nudging = from_mapping({"mode": "spectral"})
+    monkeypatch.setattr(prepared_writer, "native_writer", object)
+    written = []
+    monkeypatch.setattr(
+        prepared.AnalysisWriter, "write",
+        lambda self, index, initialized: written.append(index))
+
+    mapped_direct.prepare_mapped_wrf(**args)
+
+    assert sorted(written) == [0, 1]
+    series = json.loads((prepared.series_path(args["output_root"])
+                         / "series.json").read_text(encoding="utf-8"))
+    assert series["source_sha256"] == expected.bundle.input_manifest_sha256
+
+
 def test_a_source_manifest_with_a_stale_sha_is_refused(
     monkeypatch,
     tmp_path,
@@ -1527,6 +1565,7 @@ def test_plan_review_refuses_a_nest_start_off_the_runs_own_seams(
         cadence=10800, mapping_updates=_icon_global_target_updates())
     offsets = {1: Fraction(0), 2: Fraction(3600)}
     expected.exp.domain_start_offset_exact = lambda grid_id: offsets[grid_id]
+    expected.exp.domain_first_step_offset_exact = expected.exp.domain_start_offset_exact
     _write_share_interval(args, 10800)
     decodes = _counting_decode(monkeypatch)
 

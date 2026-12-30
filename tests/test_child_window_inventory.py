@@ -10,6 +10,32 @@ from gpuwm.core.child_memory import child_forcing_words
 from tilestream import autoplan as ap, spec
 
 
+@pytest.fixture(params=[False, True], ids=["full-forcing", "edges-only"])
+def edge_cache(request, monkeypatch):
+    if not request.param:
+        monkeypatch.setattr(ap, "compact_forcing", lambda: False)
+    return request.param
+
+
+def row_sizes(cfg, d):
+    """Independent per-tile byte census including staggered tangents."""
+    for tile in st.tile_specs(cfg, d):
+        edges = st.owned_edges(tile)
+        words = 0
+        for kind in pf.nest_field_kinds(cfg):
+            z, y, x = pf._kind_dims(kind, cfg.nz, tile.cny, tile.cnx)
+            words += 2 * cfg.spec_bdy_width * z * (
+                (edges["west"] + edges["east"]) * y +
+                (edges["north"] + edges["south"]) * x)
+        yield 4 * words
+
+
+def device_bank_bytes(cfg, d):
+    """One copy of the whole domain's edge data, whatever the windows."""
+    assert d.detail["edge_data"] == "domain"
+    return (4 * child_forcing_words(cfg) + 511) // 512 * 512
+
+
 @pytest.fixture
 def window_machine(monkeypatch):
     # Exercise the tile path independently of the measured whole-grid
@@ -36,7 +62,7 @@ def window_machine(monkeypatch):
         yield machine
 
 
-def child(nx, ny, nz=49, mp=18, diagnostics=0):
+def child(nx, ny, nz=49, mp=18, diagnostics=0, moist_theta=1):
     return ap._config_for_rung(
         nx, ny, nz, "full+mynn+noahmp", dx=300., dy=300., dt=1.2,
         mp_physics=mp, sf_surface_physics=3, num_soil_layers=9,
@@ -44,7 +70,7 @@ def child(nx, ny, nz=49, mp=18, diagnostics=0):
         time_step_sound=4, hybrid_opt=2, terrain_opt=1, map_proj=1,
         ra_physics=4, ra_lw_physics=-1, ra_sw_physics=-1,
         ra_rrtmg_variant="rte-rrtmgp", cu_physics=0, spec_bdy_width=7,
-        relax_zone=6, use_theta_m=1, run_seconds=60.,
+        relax_zone=6, use_theta_m=moist_theta, run_seconds=60.,
         nwp_diagnostics=diagnostics, uh_layers=diagnostics)
 
 
@@ -70,20 +96,34 @@ def price(cfg, machine, **kw):
     (750, 660, 49, 18, 0), (699, 630, 65, 18, 1),
     (300, 1800, 49, 8, 0), (1791, 297, 40, 18, 1),
 ])
-def test_minimum_fitting_host_count_and_exact_window_cost(window_machine, args):
-    cfg = child(*args)
+@pytest.mark.parametrize("moist_theta", [1, 0])
+def test_forced_host_windows_and_their_exact_cost(window_machine, args, moist_theta, edge_cache, monkeypatch):
+    """Tiles asked for with "on": a nest with moist theta runs the windows expected to be fastest, as under "auto", and
+    any other nest the fewest that fit."""
+    cfg = child(*args, moist_theta=moist_theta)
     p, env = price(cfg, window_machine, mode="on", store="host")
     d = p.decision
     assert d.store == "host" and "balanced_window" in d.detail
     fp = st.radiation_footprint(cfg, p.options, resident_estimate=p.estimate,
                                 machine=window_machine)
     fp = ap.with_build_budget(ap.host_snapshot_reserve(fp), d.budget_bytes)
-    assert d.ntiles <= 4
-    for tx, ty, ax, ay, wx, wy, _, _ in ap._window_shapes(cfg, d.halo, 4.):
+    shapes = ap._window_shapes(cfg, d.halo, 4.)
+    if moist_theta:
+        # Fewer windows fit too; what the smaller ones leave free holds more fields on the card, which is faster.
+        taken = d.detail["predicted_ms"]
+        with monkeypatch.context() as patch:
+            every = ap._window_shapes
+            patch.setattr(ap, "_window_shapes", lambda *a, **k: [s for s in every(*a, **k) if s[2] * s[3] == 2])
+            two, _ = price(cfg, window_machine, mode="on", store="host")
+        assert two.decision.ntiles == 2 and taken <= ap.TIED * two.decision.detail["predicted_ms"]
+        shapes = ()
+    else:
+        assert d.ntiles <= 4
+    for tx, ty, ax, ay, wx, wy, _, _ in shapes:
         if ax * ay >= d.ntiles:
             continue
         # A single buffer is the least one can pay for this rectangle.
-        smaller = ap.with_child_window_count(fp, ax * ay)
+        smaller = ap.with_child_window_count(fp, ax * ay, edges=(2 * ay, 2 * ax))
         assert smaller.vram_bytes(wx * wy * cfg.nz, 1, (wx, wy)) > d.budget_bytes
     terms = dict(env.terms)
     assert (terms["fixed/local_memory_bytes"] + terms["fixed/cuda_context_bytes"]
@@ -96,7 +136,8 @@ def test_minimum_fitting_host_count_and_exact_window_cost(window_machine, args):
     if cfg.nwp_diagnostics:
         assert terms["fixed/forcing_bank_bytes"] == 0
     elif cfg.mp_physics == 18 and d.ntiles > d.nbuffers:
-        assert terms["fixed/forcing_bank_bytes"] >= tables.nbytes * d.ntiles
+        kept = d.detail["edge_data"] == "domain"
+        assert terms["fixed/forcing_bank_bytes"] == (device_bank_bytes(cfg, d) if kept else 0)
 
 
 def test_host_shortage_preserves_device_window_option(window_machine):
@@ -107,14 +148,13 @@ def test_host_shortage_preserves_device_window_option(window_machine):
     assert env.pinned_bytes == 0
 
 
-def test_explicit_budget_and_pin_use_the_same_child_cache(window_machine):
+def test_explicit_budget_and_pin_use_the_same_child_cache(window_machine, edge_cache):
     cfg = child(750, 660)
     p, env = price(cfg, window_machine, mode="on", tile_nx=250, tile_ny=660,
                    nbuffers=1, vram_budget_bytes=14 * ap.GIB)
     assert p.decision.ntiles == 3
     assert env.peak_vram_bytes <= 14 * ap.GIB
-    assert dict(env.terms)["fixed/forcing_bank_bytes"] >= (
-        3 * 4 * child_forcing_words(replace(cfg, nx=env.window_nx, ny=env.window_ny)))
+    assert dict(env.terms)["fixed/forcing_bank_bytes"] == device_bank_bytes(cfg, p.decision)
 
 
 def test_initialized_nwp_storage_is_in_the_build(window_machine):

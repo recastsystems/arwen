@@ -686,6 +686,39 @@ def test_the_copied_line_runs_in_a_source_tree_without_pythonpath(tmp_path, monk
     assert "No module named gpuwm" in exact.stderr or exact.returncode == 0, exact.stderr[-2000:]
 
 
+def _folder_with_another_gpuwm(folder):
+    """A working folder that holds another gpuwm and a numpy.py, as a clone or a scratch folder does."""
+    (folder / "gpuwm").mkdir(parents=True)
+    (folder / "gpuwm" / "__init__.py").write_text("raise SystemExit('the gpuwm in the working folder ran')\n",
+                                                  encoding="utf-8")
+    (folder / "numpy.py").write_text("raise SystemExit('the numpy.py in the working folder ran')\n",
+                                     encoding="utf-8")
+    return folder
+
+
+def test_prep_runs_its_own_gpuwm_from_a_folder_that_holds_another(tmp_path, monkeypatch, capfd):
+    # `gpuwm prep` typed inside a clone prepared with the clone's code while the command was the installed one.
+    from gpuwm import source_cli
+
+    monkeypatch.delenv("PYTHONSAFEPATH", raising=False)
+    monkeypatch.chdir(_folder_with_another_gpuwm(tmp_path / "clone"))
+    code = source_cli._run_native_adapter([sys.executable, "-m", "gpuwm.gfs_direct", "--help"])
+    said = capfd.readouterr()
+    assert "in the working folder ran" not in said.out + said.err
+    assert code == 0, said.err[-2000:]
+
+
+def test_the_stages_of_go_run_the_source_tree_that_started_them(tmp_path):
+    # `python -m gpuwm go` inside a source tree ran every stage with the gpuwm installed beside it.
+    import gpuwm
+    from gpuwm import go_cli
+
+    done = subprocess.run([sys.executable, "-c", "import gpuwm; print(gpuwm.__file__)"], cwd=tmp_path,
+                          env=go_cli._stage_env(), capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert Path(done.stdout.strip()).resolve() == Path(gpuwm.__file__).resolve()
+
+
 # ------------------------------------------------------------------ an install that stopped
 
 def _agent():

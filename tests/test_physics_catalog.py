@@ -127,6 +127,16 @@ def test_one_scheme_choice_on_a_suite_runs_with_what_it_brings(suite, family, ch
         assert "scalar_pblmix" not in changed
 
 
+@pytest.mark.parametrize("scheme", [7, 11, 13, 14, 15, 26, 27, 40, 51, 52, 53, 55, 56, 95, 96, 97])
+def test_the_hrrr_suite_takes_every_cloud_scheme_with_its_scalar_mixing(scheme):
+    """The suite sets scalar_pblmix = 1, and a scheme without its row of diffused scalars was refused there."""
+    from gpuwm.config import validate_scalar_pblmix_consumer
+    from types import SimpleNamespace
+    switches = {**pc._suite_switches("thompson-mp28-mynn-gsd41-mynn-ruc-rrtmg-legacy-v1"), "mp_physics": scheme}
+    assert switches["scalar_pblmix"] == 1
+    validate_scalar_pblmix_consumer(SimpleNamespace(**switches))
+
+
 def test_a_suites_scheme_generation_leaves_with_the_lineage_it_came_from():
     """The HRRR suite's NOAA WRF 3.9 fork Thompson does not outlive its MYNN.
 
@@ -1017,3 +1027,25 @@ def test_a_picked_cumulus_scheme_is_kept_at_a_storm_resolving_root_and_the_file_
     # The grid did not retire a scheme the user picked, so neither the file nor the screen says it did.
     assert "CUMULUS OFF" not in text and "CUMULUS OFF" not in printed.getvalue()
     assert "Grell-Freitas cumulus" in next(line for line in text.splitlines() if line.startswith("# PHYSICS: "))
+
+
+@pytest.mark.parametrize("source", ["gfs", "hrrr"])
+def test_the_printed_list_names_the_suites_the_domain_command_writes(capsys, source):
+    """The first line named the suite costs are measured against as the default, and the marks
+    stood at its schemes, while `gpuwm domain` writes another suite at every spacing."""
+    from gpuwm import cli
+    from gpuwm.physics_menu import default_profile_for
+    assert cli.main(["physics-catalog", "--source", source]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    fine, coarse = default_profile_for(source, 3000.0), default_profile_for(source, 12000.0)
+    assert f"  below 4 km: {fine}" in lines and f"  at 4 km and coarser: {coarse}" in lines
+    families = {row["id"]: row for row in pc.catalog(source=source)["families"]}
+    names = {row["name"]: key for key, row in families.items()}
+    marked, family = set(), None
+    for line in lines:
+        family = names.get(line.split(":")[0], family)
+        if line.startswith(" * "):
+            marked.add((family, line.split()[1]))
+    written = {row["id"]: row["components"] for row in pc.catalog(source=source)["suites"] if row["id"] in (fine, coarse)}
+    assert marked == {(family, scheme) for parts in written.values() for family, scheme in parts.items()
+                      if family in families}

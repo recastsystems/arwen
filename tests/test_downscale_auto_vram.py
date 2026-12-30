@@ -102,8 +102,8 @@ def test_a_noahmp_parent_is_priced_on_the_measured_card_and_from_the_ceiling_on_
     priced as a card that is not in this machine.  A profile carrying a
     recorded platform prices from its own row; a declared card, or a
     measured free figure whose probe returned no profile, is priced on
-    the reference profile from the Noah-MP ceiling, never refused and
-    never more optimistic than the measured card.
+    the largest card of its size from the Noah-MP ceiling, never refused
+    and never more optimistic than that card once measured.
     """
     monkeypatch.setenv("GPUWM_NO_LOCAL_GPU", "1")
     parent = {"nx": 501, "ny": 501, "dx": 1000.0, "dy": 1000.0}
@@ -112,7 +112,7 @@ def test_a_noahmp_parent_is_priced_on_the_measured_card_and_from_the_ceiling_on_
     args = dict(j0=250, i0=250, ratio=2, run_seconds=3600.0,
                 output_interval_s=3600.0, vram_gib=16.0)
     recorded = replace(pf.MEASURED_LOCAL_MEMORY_PROFILE,
-                       name="measured test card",
+                       name="measured test card", multiprocessor_count=84,
                        compile_platform=NOAHMP_COMPOSED_FRAME_RECORDINGS[0].platform_key)
     size, priced = _fit_child_size(parent, config, **args,
                                    measured_free_bytes=8 * 1024**3, profile=recorded)
@@ -129,5 +129,5 @@ def test_a_noahmp_parent_is_priced_on_the_measured_card_and_from_the_ceiling_on_
     probed, _ = _fit_child_size(parent, config, **args,
                                 measured_free_bytes=8 * 1024**3)
     assert probed >= 8 and probed % 4 == 0
-    assert probed <= size, ("the reference geometry prices the ceiling frames on "
-                            "170 SMs; it can never size larger than the measured card")
+    assert probed <= size, ("the largest card of 16 GB prices the ceiling frames on "
+                            "84 SMs; it can never size larger than that card measured")

@@ -433,8 +433,8 @@ def prepare_scalars_stage(state, cfg, ru, rv, ww, dt_eff, final, *, apply_relax=
         names = original.moist_species(state)
         qnn_name = 'nn' if getattr(state, 'nn', None) is not None else 'qnn'
         if qnn_name in names:
-            from gpuwm.core.microphysics_transition import NSSL2_BACKGROUND_CCN_PER_KG
-            inflow = cfg.wdm6_ccn_conc if qnn_name == 'nn' else NSSL2_BACKGROUND_CCN_PER_KG
+            from gpuwm.core.nssl2_contract import nssl2_background_ccn_per_kg
+            inflow = cfg.wdm6_ccn_conc if qnn_name == 'nn' else nssl2_background_ccn_per_kg(cfg.nssl_cccn)
             flow.append(prepare_flow_dependent_boundaries(state, (getattr(state, qnn_name),),
                                                          ru, rv, cfg.spec_zone, inflow_value=inflow))
         specified_scalars = set(held_fields) | (set(names) & set(supplied))

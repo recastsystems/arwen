@@ -48,6 +48,7 @@ All CPU.
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import struct
 import sys
@@ -198,6 +199,12 @@ def _with_delayed_start(exp, grid_id: int, offset_s: int):
 # Independent reference recursion (the schedule-pin oracle)
 # ---------------------------------------------------------------------------
 
+def _with_end(exp, grid_id: int, offset_s: float):
+    return dataclasses.replace(exp, domains=tuple(
+        dataclasses.replace(dc, end_time=exp.start_time + timedelta(seconds=offset_s)) if dc.grid_id == grid_id else dc
+        for dc in exp.domains))
+
+
 def _wrf_reference_ops(exp):
     """Transcription of frame/module_integrate.F with Fraction clocks.
 
@@ -216,13 +223,14 @@ def _wrf_reference_ops(exp):
             for dc in exp.domains}
     parent_of = {dc.grid_id: dc.parent_id for dc in exp.domains}
     stop_time = Fraction(exp.run_seconds)
+    own = {gid: exp.domain_end_offset_exact(gid) for gid in dt}
     head = exp.root.grid_id
     current = {gid: Fraction(0) for gid in dt}
     stop_subtime = {gid: Fraction(0) for gid in dt}
     ops = []
 
-    def is_stop_time(gid):  # domain_clockisstoptime
-        return current[gid] >= stop_time
+    def is_stop_time(gid):  # domain_clockisstoptime, on the grid's own stop time
+        return current[gid] >= (stop_time if own[gid] is None else own[gid])
 
     def integrate(gid):
         if is_stop_time(gid):                       # :318
@@ -231,6 +239,8 @@ def _wrf_reference_ops(exp):
             ops.append((STEP, gid, 0))              # :393 solve
             current[gid] += dt[gid]                 # :396 clockadvance
             for kid in kids[gid]:                   # :411-423
+                if is_stop_time(kid):   # forced for nothing: integrate() returns at :318
+                    continue
                 ops.append((FORCE, kid, gid))       # :416 med_nest_force
                 stop_subtime[kid] = current[gid]    # :420-421
             for kid in kids[gid]:                   # :425-434
@@ -1355,3 +1365,75 @@ def test_cycle_stop_retains_adaptive_controller_and_clocks():
     assert all(c.ticks==300 for c in result.clocks.values())
     assert all(c.run_ticks==600 for c in result.clocks.values())
     assert result.restarts==1
+
+
+# ---------------------------------------------------------------------------
+# A nest that stops before the run does (WRF's end_* of a nest)
+# ---------------------------------------------------------------------------
+
+def _tree_1_2_3_with_a_brother():
+    """d01 60 s; d02 20 s with d03 of 5 s under it; d04 30 s beside d02."""
+    chain = _chain_experiment((1, 3, 4), run_seconds=1200.0, history_s=300.0)
+    d02 = chain.domains[1]
+    brother = dataclasses.replace(
+        d02, grid_id=4, parent_time_step_ratio=2, parent_grid_ratio=2,
+        run=dataclasses.replace(d02.run, grid_id=4, dt=30.0))
+    return dataclasses.replace(chain, domains=(*chain.domains, brother))
+
+
+@pytest.mark.parametrize("ends", [{2: 600.0}, {3: 600.0}, {4: 300.0}, {2: 600.0, 4: 900.0}, {3: 420.0, 2: 900.0}])
+def test_a_nest_that_stops_early_runs_wrfs_order_to_its_end(ends):
+    exp = _tree_1_2_3_with_a_brother()
+    whole = build_schedule(exp)
+    for gid, end in ends.items():
+        exp = _with_end(exp, gid, end)
+    sched = build_schedule(exp)
+    assert [(op.kind, op.grid_id, op.parent_id) for op in sched.full_ops()] == _wrf_reference_ops(exp)
+    # Before the first end nothing differs from the run without one; the untouched domains keep every step.
+    first = int(min(ends.values()) // 60)
+    assert [sched.period_ops(i) for i in range(first - 1)] == [whole.period_ops(i) for i in range(first - 1)]
+    steps = collections.Counter(op.grid_id for op in sched.full_ops() if op.kind == STEP)
+    assert steps[1] == 20
+    assert steps[2] == ends.get(2, 1200.0) / 20
+    assert steps[3] == min(ends.get(3, 1200.0), ends.get(2, 1200.0)) / 5
+    assert steps[4] == ends.get(4, 1200.0) / 30
+
+
+def test_a_stopped_nest_writes_to_its_end_and_a_resume_leaves_it_stopped():
+    exp = _with_end(_tree_1_2_3_with_a_brother(), 2, 600.0)
+    sched = build_schedule(exp)
+    frames = collections.defaultdict(list)
+    seconds = lambda ticks: ticks / sched.clock.tick_den
+    report = execute_schedule(sched, on_history=lambda gid, ticks: frames[gid].append(seconds(ticks)))
+    assert frames[1] == frames[4] == [0.0, 300.0, 600.0, 900.0, 1200.0]
+    assert frames[2] == frames[3] == [0.0, 300.0, 600.0]
+    assert report.histories == {1: 5, 2: 3, 3: 3, 4: 5}
+    assert {gid: clock.step_count for gid, clock in report.clocks.items()} == {1: 20, 2: 30, 3: 120, 4: 40}
+    # Resumed at 900 s, after the end: the same frames, and not a step of d02 or d03.
+    clocks = sched.clock.clocks()
+    for clock in clocks.values():
+        clock.ticks = 900 * sched.clock.tick_den
+    acted, frames = set(), collections.defaultdict(list)
+    execute_schedule(
+        sched, clocks=clocks, start_period=15, started_grid_ids=(1, 2, 3, 4),
+        committed_initial_history_grid_ids=(1, 4), on_step=lambda gid, clock: acted.add(gid),
+        on_history=lambda gid, ticks: frames[gid].append(seconds(ticks)))
+    assert acted == {1, 4} and dict(frames) == {1: [1200.0], 4: [1200.0]}
+
+
+def test_an_end_between_two_steps_of_the_parent_is_the_later_step():
+    clock = resolve_clock(_with_end(_tree_1_2_3_with_a_brother(), 3, 430.0))
+    assert clock.spec(3).end_ticks == 440 * clock.tick_den
+    # An end in the last step of the run is the run's own.
+    assert resolve_clock(_with_end(_tree_1_2_3_with_a_brother(), 2, 1190.0)).spec(2).end_ticks is None
+    assert resolve_clock(_tree_1_2_3_with_a_brother()).spec(2).end_ticks is None
+
+
+def test_the_end_binds_the_restart_only_where_it_is_set():
+    from gpuwm.core.model import restart_identity_payload
+
+    exp = _tree_1_2_3_with_a_brother()
+    payload = restart_identity_payload(exp)
+    assert all("end_time" not in domain for domain in payload["domains"])
+    ended = restart_identity_payload(_with_end(exp, 2, 600.0))
+    assert [domain.get("end_time") is not None for domain in ended["domains"]] == [False, True, False, False]

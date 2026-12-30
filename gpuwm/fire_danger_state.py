@@ -20,8 +20,6 @@ def binary() -> Path:
     from gpuwm.bridges import fetch_on_demand, on_demand_failure
     found = _find()
     if found is None and not os.environ.get("GPUWM_FIRE_INDICES") and fetch_on_demand("rw_fire_indices"):
-        # On demand since 2.9.4 (PyPI per-file limit): pinned in this release's
-        # bundle, staged by the first fire-danger request that needs it.
         found = _find()
     if found is None:
         failure = on_demand_failure("rw_fire_indices")
@@ -31,7 +29,7 @@ def binary() -> Path:
 
 
 def _find() -> Path | None:
-    from gpuwm.bridges import (accept_resolved, default_bridge_dir,
+    from gpuwm.bridges import (accept_resolved, bridge_abi_matches, default_bridge_dir,
                                 legacy_bridge_candidates, packaged_bridge_dir,
                                 executable_name)
     root = Path(__file__).resolve().parent.parent
@@ -52,6 +50,9 @@ def _find() -> Path | None:
             result = run_tool([str(resolved), "--abi"], text=True)
             if result.stdout.strip() != "GPUWM_FIRE_INDICES_V1":
                 raise ValueError(f"Fire-danger executable has an incompatible state contract: {resolved}")
+            matches, why = bridge_abi_matches("rw_fire_indices", resolved)
+            if not matches:
+                raise ValueError(f"{resolved} {why}")
             return resolved
     return None
 

@@ -240,6 +240,27 @@ def test_startup_companion_loads_exact_compiler_images(tmp_path, monkeypatch):
     assert held.select(extra['module_key'], 'changed', ['--fmad=false'], 'sm_120')[1] == 'source_hash_mismatch'
 
 
+def test_a_missing_windowed_pack_is_named_with_the_first_compiled_kernel_only(tmp_path, monkeypatch, capsys):
+    import sys
+    from gpuwm import kernel_aot as aot
+    from gpuwm.kernel_pack import write
+    identity = {'nvrtc': [13, 4], 'build': 'no-windowed-pack'}
+    primary = tmp_path / 'family' / 'kernel-pack.json'
+    monkeypatch.setattr(aot, 'DEFAULT_PACK', primary)
+    monkeypatch.setattr(aot, '_default_pack_path', lambda: primary)
+    monkeypatch.setattr(aot, '_WARNED', set())
+    monkeypatch.setattr(aot, '_NO_WINDOWED', [])
+    monkeypatch.setitem(sys.modules, 'gpuwm_kernels_startup', SimpleNamespace(data_path=lambda: tmp_path / 'startup'))
+    monkeypatch.delenv('GPUWM_AOT', raising=False)
+    monkeypatch.delenv('GPUWM_AOT_PACK', raising=False)
+    write(aot.compiler_pack_path(identity), identity, [row()])
+    assert Pack(identity=identity).reason is None
+    assert 'windowed' not in capsys.readouterr().err        # a run whose kernels are all there says nothing
+    aot.count_compile('another source', 'kern.cu')
+    said = capsys.readouterr().err
+    assert "no matching image for kernel 'kern.cu'" in said and 'no matching windowed kernel pack' in said
+
+
 def test_custom_pack_never_inherits_installed_startup_images(tmp_path, monkeypatch):
     import sys
     from gpuwm import kernel_aot as aot
@@ -360,7 +381,9 @@ def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):
     it in-process for 1981 s. A kernel source edit must rebuild the unit
     packs (tools/build_gfdleta_pack.py) in the same change: every catalog
     request (fast, and strict for each referee glibc generation) on every
-    shipped architecture, in every compiler's file.
+    shipped architecture, in every compiler's file: in the wheels, or for the
+    architectures its pin names (``unit_families``) in the page file, whose
+    builder looks up each of these requests there before it writes the pin.
     """
     pytest.importorskip('cupy')
     import importlib.util
@@ -368,6 +391,7 @@ def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):
     import sys
     from pathlib import Path
     from gpuwm import kernel_aot as aot
+    from gpuwm.kernel_images import bundle_pin
     from gpuwm.kernel_pack import compiler_of, read
     root = Path(__file__).resolve().parents[1]
     tool = root / 'tools' / 'build_gfdleta_pack.py'
@@ -399,11 +423,13 @@ def test_shipped_unit_packs_hold_every_current_loader_request(tmp_path):
         files = sorted({path for folder in folders for path in folder.glob(family + '-*.json.xz')})
         assert files, f'no shipped {family} unit pack'
         for path in files:
+            rows = read(path, compiler_of(path))
             held = {(r['module_key'], tuple(r['options']), r['arch'],
-                     json.dumps(r['compile_request'], sort_keys=True))
-                    for r in read(path, compiler_of(path))}
+                     json.dumps(r['compile_request'], sort_keys=True)) for r in rows}
+            paged = ((bundle_pin(compiler_of(path)) or {}).get('unit_families') or {}).get(family, ())
+            assert not {r['arch'] for r in rows} & set(paged), f'{path.name}: the pin names an architecture the wheel holds'
             for (key, options), (label, metadata) in wanted.items():
-                for arch in aot.ARCHITECTURES:
+                for arch in (arch for arch in aot.ARCHITECTURES if arch not in paged):
                     if (key, options, arch, json.dumps(metadata, sort_keys=True)) not in held:
                         missing.append(f'{path.name}: {label} {metadata["filename"]} {arch}')
     assert not missing, ('stale unit pack; rebuild with tools/build_gfdleta_pack.py:\n'

@@ -311,8 +311,9 @@ class GfsV17Bindings:
         zu = -7000.0 * np.log(pmb / settings0.pref)
         from gpuwm.core import gfs_v17_whole_mesh     # the resolution row from the whole mesh's cells
         own_area = cp.asnumpy(need(f, "cell_area", s))
+        from gpuwm.ingest.host_arrays import mean
         area = gfs_v17_whole_mesh.cell_area(own_area)
-        settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(area.mean())), **self.drag_overrides)
+        settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(mean(area))), **self.drag_overrides)
         rows = U.column_rows(own_area, area, self.drag_overrides)   # a variable mesh: each cell's own ladder row
         drag = U.GfsV17Drag(zu, settings, precision="double" if self.numerics == "strict" else "single", rows=rows)
         statics = self._drag_statics_from_pool(f)

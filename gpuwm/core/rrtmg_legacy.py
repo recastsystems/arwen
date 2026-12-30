@@ -131,6 +131,7 @@ from functools import lru_cache, partial
 from pathlib import Path
 
 import math
+import threading
 
 import numpy as np
 
@@ -803,7 +804,7 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
                                 ncol_day=None, lw_coefficients=None,
                                 longwave=True, shortwave=True,
                                 resident_threads=None, o3input=2,
-                                aer_opt=0, chem_optics_rows=0, fast=False):
+                                aer_opt=0, chem_optics_rows=0, fast=False, fused=None):
     """Peak transient device bytes of ONE adapter call.
 
     Composes the engines' own accurate pricing functions
@@ -840,6 +841,8 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
     estimator does; True prices the fused kernels wherever their layer
     ceilings allow.  The chunk width is not the question here: the call
     and :func:`legacy_wide_chunk_width` choose it on the ordinary price.
+    ``fused`` (shortwave, longwave) says it outright, for a call that knows
+    its card (:func:`legacy_narrow_chunk_width`).
 
     ``aer_opt = 3`` adds what the SW span holds for the aerosol: the
     three (14 x nlay) optics slabs alive through the engine windows, the
@@ -853,7 +856,9 @@ def legacy_radiation_vram_bytes(*, ncol, nz, p_top, column_chunk=None,
     nlay_sw = nz + 1
     nday = ncol if ncol_day is None else int(ncol_day)
     from gpuwm.core import rrtmg_fast as _fast
-    if fast is None:
+    if fused is not None:
+        sw_fused, lw_fused = fused
+    elif fast is None:
         sw_fused, lw_fused = _fast.legacy_fused(nlay_sw, nlay_lw)
     elif fast:
         sw_fused = _fast.sw_fused_fits(nlay_sw, limit=_fast.SW_DEFAULT_DYNAMIC_SMEM)
@@ -996,6 +1001,50 @@ def legacy_borrowed_take_bytes(*, ncol, nz, p_top, resident_threads=None,
     return int(take)
 
 
+def legacy_fresh_call_bytes(*, ncol, nz, p_top, resident_threads=None, **pricing):
+    """The most bytes a borrowing call of one wave takes beside the block.
+
+    Every engine window opens its lease before it draws the sub-columns
+    of the clouds, so those slabs (five longwave, eight shortwave) are
+    always the block's own bytes. The engines' other slots borrow too,
+    but how many there are depends on the kernels, so they stay charged.
+    The caller's block must hold the slabs.
+    """
+    whole = dict(ncol=ncol, nz=nz, p_top=p_top, resident_threads=resident_threads, **pricing)
+    nlay_lw, nlay_sw = _prep.compute_lw_nlayers(nz + 1, p_top), nz + 1
+    nc_lw = min(int(ncol), _lw.batch_column_chunk(
+        _lw.NGPTLW, _lw.LW_BATCH_COLUMN_CHUNK_CEILING, resident_threads=resident_threads))
+    nc_sw = min(int(ncol), _sw.sw_batch_column_chunk(nlay_sw, resident_threads=resident_threads))
+    constants = _lw.lw_batched_const_bytes(_lw_coeffs())
+    longwave = (legacy_radiation_vram_bytes(shortwave=False, **whole) + legacy_shortwave_constant_bytes()
+                - 5 * _r512(nc_lw * _lw.NGPTLW * nlay_lw * 4))
+    shortwave = (legacy_radiation_vram_bytes(longwave=False, **whole) + constants
+                 - 8 * _r512(nc_sw * _sw.NGPTSW * nlay_sw * 4))
+    return int(max(longwave, shortwave))
+
+
+def legacy_wide_blocks(*, ncol, nz, p_top, resident_threads=None):
+    """The single arrays of a longwave call that can be larger than a level field of a small domain, in bytes.
+
+    THE BREAKAGE: once other arrays of the size of a field have cut up what the memory pool holds, none of its free
+    pieces takes one of these, and the pool grows by each. A 452 x 360 x 49 domain with Grell-Freitas had 978 MiB
+    free in its pool and still took 272 more at its second radiation call, 102 above its price.
+    Read on a card at that size and at 382 x 306: two months of ozone, a span's gathered profiles and its aerosol,
+    and the two absorption arrays of an engine window.
+    """
+    from gpuwm.ingest.wrf_ozone import DEVICE_CHUNK, LEVSIZ
+    layers = _prep.compute_lw_nlayers(nz + 1, p_top)
+    chunk = _lw.batch_column_chunk(_lw.NGPTLW, _lw.LW_BATCH_COLUMN_CHUNK_CEILING, resident_threads=resident_threads)
+    span = adapter_span(chunk, ncol)
+    return (2 * (_r512(4 * min(int(ncol), DEVICE_CHUNK) * LEVSIZ),)
+            + (_r512(4 * span * (GATHERED_PROFILES * int(nz) + 1)), _r512(4 * span * layers * _lw.NBNDLW))
+            + 2 * (_r512(4 * min(chunk, int(ncol)) * layers * _lw.NGPTLW),))
+
+
+#: Level fields one span gathers with the cumulus clouds among them; the surface temperature comes on top.
+GATHERED_PROFILES = 18
+
+
 def legacy_saturation_chunk(resident_threads=None):
     """The one-wave engine width a wide chunk is a multiple of: the LW
     saturation width of the device (``rrtmg_lw.LW_BATCH_COLUMN_CHUNK`` on
@@ -1039,6 +1088,53 @@ def legacy_wide_chunk_width(*, ncol, nz, p_top, ncol_day, base, free_bytes,
         if need + int(margin_bytes) <= int(free_bytes):
             return width
     return None
+
+
+def legacy_narrow_chunk_width(*, ncol, nz, p_top, ncol_day, base, room_bytes, **pricing):
+    """The engine chunk width of a legacy call where one wave does not fit
+    ``room_bytes``, or ``None`` where it does.
+
+    Half of ``base``, a quarter, and so on down to one quantum: the first
+    whose priced transient fits. The quantum is taken without a fit too.
+
+    THE BREAKAGE: above 107 levels the ordinary shortwave runs, and one wave
+    of it holds 2.6 GB at 129 levels and 6.0 at 300. The shortwave engine
+    narrows its chunk by its own slots alone and only once per depth, without
+    the profiles and cloud slabs of the call. A 200 x 200 x 129 nest in two
+    windows asked for 1.2 GB more than its pool could give and stopped at its
+    first radiation call. A quarter of the wave holds 0.6 GB.
+    """
+    if room_bytes is None:
+        return None
+    price = partial(legacy_radiation_vram_bytes, ncol=ncol, nz=nz, p_top=p_top, ncol_day=ncol_day, **pricing)
+    if price() <= int(room_bytes):
+        return None
+    width, least = int(base), int(_lw.BATCH_CHUNK_QUANTUM)
+    while width > least and price(column_chunk=width) > int(room_bytes):
+        width //= 2
+    return max(least, width)
+
+
+#: What a deep call leaves free on the card for what the driver makes outside the pool: streams, graphs, programs.
+DRIVER_ROOM_BYTES = 256 * 1024 ** 2
+
+
+def deep_column(nz: int) -> bool:
+    """Whether the columns are too deep for the joined shortwave (above 107 levels), so that the ordinary one runs.
+
+    The rule of the call and of its price: such a call takes as much of a wave as the card can give, works in the
+    physics block as the other schemes made it, and is planned at its narrowest
+    (:meth:`gpuwm.core.prepared_tile_memory.PreparedTileMemory.least_radiation_call_bytes`).
+    """
+    from gpuwm.core import rrtmg_fast as _fast
+    return not _fast.sw_fused_fits(int(nz) + 1, limit=_fast.SW_FUSED_SMEM_LIMIT)
+
+
+def legacy_least_call_bytes(*, ncol, nz, p_top, resident_threads=None, **pricing):
+    """What a legacy call holds at the narrowest chunk :func:`legacy_narrow_chunk_width` gives it."""
+    return int(legacy_radiation_vram_bytes(
+        ncol=ncol, nz=nz, p_top=p_top, column_chunk=int(_lw.BATCH_CHUNK_QUANTUM),
+        resident_threads=resident_threads, **pricing))
 
 
 # ---------------------------------------------------------------------------
@@ -1101,6 +1197,7 @@ def _lw_static_tables():
     """
     global _LW_STATICS_CACHE
     if _LW_STATICS_CACHE is None:
+        import hashlib
         import io
         try:
             from gpuwm.tables import table_path, _file_state
@@ -1109,10 +1206,8 @@ def _lw_static_tables():
             before = _file_state(path)
             payload = path.read_bytes()
             digest = sha256_file(path)
-            if _file_state(path) != before:
-                raise RuntimeError(
-                    f"RRTMG table {path} changed while being read; refusing mixed "
-                    "lookup coefficients; run gpuwm fetch-tables --schemes rrtmg-lw --from DIR --replace-damaged")
+            if _file_state(path) != before:   # a new link to it, or the same table put in its place: the bytes decide
+                digest = hashlib.sha256(payload).hexdigest()
         except OSError as exc:
             raise RuntimeError(
                 "packaged LW module-DATA asset is missing: "
@@ -1146,6 +1241,7 @@ def _lw_static_tables():
 
 
 _LW_COEFFS_CACHE = None
+_LW_COEFFS_LOCK = threading.Lock()
 _SW_TABLES_CACHE = None
 
 
@@ -1163,17 +1259,21 @@ def _lw_coeffs():
     first radiation call.
     """
     global _LW_COEFFS_CACHE
-    if _LW_COEFFS_CACHE is None:
-        from gpuwm.ingest import rrtmg_coeffs as _coeffs
-        loaded = _coeffs.load_rrtmg_lw_coefficients()
-        C = _lw.build_lw_coefficients(loaded, np.float32(1004.5))
-        for band in range(1, 17):
-            module = loaded[f"rrlw_kg{band:02d}"]
-            for name, value in module.items():
-                C.setdefault(f"kg{band:02d}/{name}", value)
-        C.update(_lw_static_tables())
-        _lw.lw_batched_const_bytes(C)      # completeness probe
-        _LW_COEFFS_CACHE = C
+    if _LW_COEFFS_CACHE is not None:
+        return _LW_COEFFS_CACHE
+    # gpuwm.start_ahead builds them beside the restore; the estimate that asks meanwhile takes that build.
+    with _LW_COEFFS_LOCK:
+        if _LW_COEFFS_CACHE is None:
+            from gpuwm.ingest import rrtmg_coeffs as _coeffs
+            loaded = _coeffs.load_rrtmg_lw_coefficients()
+            C = _lw.build_lw_coefficients(loaded, np.float32(1004.5))
+            for band in range(1, 17):
+                module = loaded[f"rrlw_kg{band:02d}"]
+                for name, value in module.items():
+                    C.setdefault(f"kg{band:02d}/{name}", value)
+            C.update(_lw_static_tables())
+            _lw.lw_batched_const_bytes(C)      # completeness probe
+            _LW_COEFFS_CACHE = C
     return _LW_COEFFS_CACHE
 
 
@@ -1545,8 +1645,10 @@ def _borrowing_transient_block(method):
     @wraps(method)
     def call(self, *, atmosphere, fields, state, cfg):
         from gpuwm.core.transient_block import borrowing, radiation_borrows
-        with borrowing(state.transient_block()
-                       if radiation_borrows(state, cfg) else None):
+        block = state.transient_block() if radiation_borrows(state, cfg) else None
+        if block is not None:
+            block.radiation_may_grow(not deep_column(state.p.shape[0]))
+        with borrowing(block):
             return method(self, atmosphere=atmosphere, fields=fields,
                           state=state, cfg=cfg)
     return call
@@ -1562,6 +1664,117 @@ def _with_deferred_device_checks(method):
         with deferred():
             return method(*args, **kwargs)
     return wrapper
+
+
+def _with_a_width_that_fits(method):
+    """A call without room is made again in fewer columns at a time, and the first call's blocks go back once.
+
+    TWO BREAKAGES. 130 x 130 x 300 in 14 windows on the 6,688 MiB it was planned at: half a wave was priced at just
+    what was free, the programs of the first call took 140 MiB of that, the pool kept 250 in pieces, and the run ended
+    with a quarter of a wave never tried. So a call that ends for want of memory is made again in half the width, down
+    to the piece the plan counts (a call wider than one wave first in one wave), and the later calls keep to it, those
+    of the other buffers of a domain in tiles too (:func:`gpuwm.core.radiation_composition.share_learned_width`).
+    Nothing of a call is seen outside it before it returns, and the width is not in its results.
+
+    Not while a step is recorded as a graph: the launches of the half-made call are in the recording and would run
+    again in every replay. The recording is given up as a whole and the step runs launch by launch
+    (:mod:`tilestream.graphcap`), where the call may be made again.
+
+    200 x 160 x 129 held whole on 16 GB: the first call left 9.6 GB of unused blocks, and the arrays the first step
+    makes for the whole run were cut from them. The second call cut two pieces of 239 MB from the one block of 3.8 GB
+    and then asked for that block again: the pool grew to 14.9 GB with 11.9 in use, and 110 MB of the card were left.
+    So the blocks go back once, after the first call, where another call like it has no room beside them.
+
+    320 x 280 x 129 in tiles on 5,120 MiB: the first call took 512 columns at a time in the domain's shared block, a
+    sixth of a wave and all the card could give, and kept its 1,852 MiB there. The tables of the microphysics, counted
+    in the plan and made a moment later, had no room. So a call narrower than one wave gives its share of the block
+    back when it ends, and the next one takes what is free then.
+
+    Before a call without room is made narrower, the block itself goes back to the card where the other schemes made it
+    larger than this call can use (:meth:`gpuwm.core.transient_block.TransientBlock.step_aside`), and so before every
+    later call of the domain.
+
+    160 x 160 x 200 in 8 windows on 7,168 MiB: a deep call takes its arrays from the pool, not from the domain's shared
+    block, and only the first one gave the unused blocks back. After a later one the pool held 5,184 MiB, 3,587 of them
+    unused, and 5 were free on the card. The next stream is made by the driver, outside the pool, and ended the run. So
+    every deep call gives them back where another call like it, or the driver, has no room beside them.
+    """
+    from functools import wraps
+
+    from gpuwm.core.card_room import CALL_CAN_SHRINK
+
+    @wraps(method)
+    def call(self, **given):
+        import cupy as cp
+        pool, stream = cp.get_default_memory_pool(), cp.cuda.get_current_stream()
+        recorded = bool(stream.ptr) and stream.is_capturing()
+        learned = self.__dict__.setdefault("learned_width", {"most": None})
+        block = getattr(given.get("state"), "_transient_block", None)
+        if block is not None and self._widest_call > (learned["most"] or self._widest_call):
+            # Another buffer of the domain had no room, and this one's block still has the size of its wider calls.
+            self._widest_call = 0
+            block.give_back_radiation()
+        if block is not None and learned.get("aside") and not recorded:
+            block.step_aside()
+
+        def can_step_aside():
+            return (block is not None and not recorded and not learned.get("aside")
+                    and block.beside_radiation > 0 and not block.keeps_views)
+
+        def can_shrink():       # both come before a plan's own limit on the pool gives way (gpuwm.core.card_room)
+            return not recorded and (can_step_aside() or (
+                self.column_chunk is None and self._width > _lw.BATCH_CHUNK_QUANTUM))
+        while True:
+            self._width = 0
+            token = CALL_CAN_SHRINK.set(can_shrink)
+            try:
+                result = method(self, **given)
+                self._widest_call = max(self._widest_call, self._width)
+                break
+            except cp.cuda.memory.OutOfMemoryError:
+                width = self._width
+                aside = can_step_aside()
+                if recorded or (not aside and (
+                        self.column_chunk is not None or width <= _lw.BATCH_CHUNK_QUANTUM)):
+                    raise
+            finally:
+                CALL_CAN_SHRINK.reset(token)
+            # Out of the handler, so nothing holds the arrays of the call that failed.
+            if self.shortwave:
+                _cuda_sw(self._sw_tables).release_scratch()
+            if aside:
+                learned["aside"] = True
+                block.step_aside()
+                pool.free_all_blocks()
+                continue
+            wave = int(_lw.LW_BATCH_COLUMN_CHUNK)
+            learned["most"] = wave if width > wave else max(int(_lw.BATCH_CHUNK_QUANTUM), width // 2)
+            import sys
+            print(f"note: the card had no room for radiation in {width} columns at a time; the calls of this domain now "
+                  f"take at most {learned['most']}. The forecast is the same.", file=sys.stderr, flush=True)
+            if block is not None:
+                block.give_back_radiation()
+                if learned.get("aside"):
+                    block.step_aside()
+            pool.free_all_blocks()
+        if block is not None and not recorded and self._width < self._full_width:
+            # A call as wide as the card allowed has the memory what comes after it was planned with.
+            block.give_back_radiation()
+        if block is not None and not recorded and learned.get("aside"):
+            block.come_back()
+        p = getattr(given.get("state"), "p", None)
+        deep = p is not None and deep_column(p.shape[0])
+        if deep or not self._first_call_made:
+            first = not self._first_call_made
+            self._first_call_made = True
+            if not recorded:
+                if first and block is not None and not block.radiation_grows:
+                    pool.free_all_blocks()
+                else:
+                    from gpuwm.core.radiation_width import leave_card_room
+                    leave_card_room(cp, max(int(pool.free_bytes()), DRIVER_ROOM_BYTES if deep else 0))
+        return result
+    return call
 
 
 class RRTMGLegacyRadiation:
@@ -1839,6 +2052,29 @@ class RRTMGLegacyRadiation:
             return a.get()
         return np.asarray(a)
 
+    #: aer_opt = 1: WRF's AERODM of this call's columns, and the latitudes and
+    #: longitudes it was made from (gpuwm.core.geography_cache).
+    geography_cache_dependencies = {"aerodm": (
+        ("latitude_deg", "_aer1_latitude"), ("longitude_deg", "_aer1_longitude"))}
+
+    def _aer1_monthly(self):
+        """The monthly six-type aerosol climatology (ncol, 12, 12, 6) here.
+
+        THE BREAKAGE: it was kept on the state, which a tile buffer of a
+        streamed or split domain keeps while the gather puts another tile's
+        latitudes and longitudes into this adapter, so every later tile of
+        that buffer ran under the first tile's aerosol.
+        """
+        from gpuwm.core.geography_cache import geography_cache
+
+        def compute():
+            import cupy as cp
+            return _aer3.aer1_climatology_device(
+                cp.asarray(self.latitude_deg.ravel()),
+                cp.asarray(self.longitude_deg.ravel()),
+                self._sw_tables.aer1_climatology)
+        return geography_cache(self, "aerodm", compute)
+
     @contextmanager
     def computing_columns(self, columns):
         """Compute only ``columns`` (sorted flat indices into this call's
@@ -2052,6 +2288,13 @@ class RRTMGLegacyRadiation:
     WIDE_CHUNK_FACTORS = WIDE_CHUNK_FACTORS
     #: Free device memory kept back beyond the priced transient.
     WIDE_CHUNK_MARGIN_BYTES = WIDE_CHUNK_MARGIN_BYTES
+    #: Of :func:`_with_a_width_that_fits`: this call's width, and whether the first call is over.  The widest a call
+    #: may be since one had no room is in ``learned_width``, which the buffers of a domain in tiles share.
+    _width, _first_call_made = 0, False
+    #: One wave of the last call, or its columns where they are fewer.
+    _full_width = 0
+    #: The widest call that went through since the block last gave the radiation's share back.
+    _widest_call = 0
 
     def _wide_chunk(self, ncol, nz, p_top, nday):
         """Engine chunk width for this call: wider than one wave when it fits.
@@ -2077,6 +2320,14 @@ class RRTMGLegacyRadiation:
         if self.column_chunk is not None:
             return self.column_chunk
         from gpuwm.core.transient_block import current_block
+        narrow = self._narrow_chunk(ncol, nz, p_top, nday, current_block())
+        most = self.__dict__.get("learned_width", {}).get("most")
+        if most is not None:
+            wave = int(_lw.LW_BATCH_COLUMN_CHUNK)
+            width = min(narrow or wave, most)
+            return width if width < wave else None
+        if narrow is not None:
+            return narrow
         if current_block() is not None:
             # A call that borrows the domain's transient block (MYNN's
             # workspace between its calls) keeps the one-wave width: a wide
@@ -2100,10 +2351,50 @@ class RRTMGLegacyRadiation:
             free = min(free, together.optional_bytes + legacy_radiation_vram_bytes(
                 ncol=ncol, nz=nz, p_top=p_top, column_chunk=base,
                 ncol_day=nday, **pricing))
+        if free is not None:
+            from gpuwm.core import card_room
+            free = card_room.left(free, cp.get_default_memory_pool().used_bytes())
         return legacy_wide_chunk_width(
             ncol=ncol, nz=nz, p_top=p_top, ncol_day=nday, base=base,
             free_bytes=free, factors=self.WIDE_CHUNK_FACTORS,
             margin_bytes=self.WIDE_CHUNK_MARGIN_BYTES, **pricing)
+
+    def _narrow_chunk(self, ncol, nz, p_top, nday, block=None):
+        """Engine chunk width for this call where one wave has no room, else ``None``.
+
+        Memory the pool keeps in pieces is not room for a slab: where the
+        wave would take most of what looks free, the cached blocks go back to
+        the driver first and only what can be had in one piece counts. A call
+        with room to spare reads two numbers and goes on as before.
+        """
+        import cupy as cp
+        from gpuwm.core import rrtmg_fast as _fast
+        from gpuwm.core.resident_admission import current_shared_card
+        stream = cp.cuda.get_current_stream()
+        if (stream.ptr and stream.is_capturing()) or current_shared_card() is not None:
+            return None
+        free = _sw.sw_batch_free_device_bytes(cp)
+        if free is None:
+            return None
+        nlay_sw, nlay_lw = nz + 1, _prep.compute_lw_nlayers(nz + 1, p_top)
+        sw_fused, lw_fused = _fast.legacy_fused(
+            nlay_sw, nlay_lw, limit=min(_fast.sw_fused_limit(), _fast.SW_FUSED_SMEM_LIMIT))
+        pricing = dict(
+            ncol=ncol, nz=nz, p_top=p_top, ncol_day=nday, lw_coefficients=self._C,
+            longwave=self.longwave, shortwave=self.shortwave, o3input=self.o3input, aer_opt=self.aer_opt,
+            fused=(sw_fused and (not self.shortwave or _cuda_sw(self._sw_tables)._fused_sw_ok()), lw_fused))
+        lent = 0 if block is None else block.capacity
+        if legacy_radiation_vram_bytes(**pricing) <= 3 * (free + lent) // 4:
+            return None
+        pool = cp.get_default_memory_pool()
+        pool.free_all_blocks()
+        room, limit = int(cp.cuda.runtime.memGetInfo()[0]), int(pool.get_limit())
+        if limit:
+            room = min(room, max(0, limit - int(pool.total_bytes())))
+        if deep_column(nz):
+            room = max(0, room - DRIVER_ROOM_BYTES)
+        return legacy_narrow_chunk_width(
+            base=int(_lw.LW_BATCH_COLUMN_CHUNK), room_bytes=room + lent, **pricing)
 
     def _mcica_generator(self, gpu_entry):
         """Device McICA twin, resolved through the module attribute at
@@ -2189,6 +2480,7 @@ class RRTMGLegacyRadiation:
     # scope above had come to wrap prepare_graph_times alone, so every
     # radiation call read each chunk's guard flags at once (56 host waits a
     # call at 40,000 columns).
+    @_with_a_width_that_fits
     @_with_deferred_device_checks
     @_borrowing_transient_block
     def __call__(self, *, atmosphere, fields, state, cfg):
@@ -2419,12 +2711,7 @@ class RRTMGLegacyRadiation:
         aer1_grid = None
         aodtot = None
         if self.shortwave and self.aer_opt == 1:
-            monthly = getattr(state, "aerodm", None)
-            if monthly is None:
-                monthly = _aer3.aer1_climatology_device(
-                    cp.asarray(self.latitude_deg.ravel()), cp.asarray(self.longitude_deg.ravel()),
-                    self._sw_tables.aer1_climatology)
-                state.aerodm = monthly
+            monthly = self._aer1_monthly()
             aer1_grid, aodtot, _ = _aer3.aer1_time_pressure_device(
                 monthly, julian, cp.ascontiguousarray(g_p3d.T), cp.ascontiguousarray(g_p8w.T),
                 self._sw_tables.aer1_climatology)
@@ -2812,6 +3099,8 @@ class RRTMGLegacyRadiation:
                                                else ((coszen > F(0.0)) & inside)))
         wide = self._wide_chunk(lw_columns, nz, p_top, day_columns)
         chunk_lw = wide or _lw.LW_BATCH_COLUMN_CHUNK
+        self._width = min(chunk_lw, lw_columns)
+        self._full_width = min(int(_lw.LW_BATCH_COLUMN_CHUNK), lw_columns)
         # Result grids live on the device for the whole call. Night SW
         # columns retain the driver's positive zero initialization.
         rthratenlw = cp.zeros((nz, ncol), dtype=cp.float32)
@@ -2979,7 +3268,9 @@ class RRTMGLegacyRadiation:
         stock_aer3 = self.aer_opt == 3 and cfg.rrtmg_aer3_source == "wrf_461"
         aerosol_aod = cp.zeros((nz,ncol),cp.float32) if stock_aer3 or (columns is not None and self.aer_opt==2) else (cp.empty((nz,ncol),cp.float32) if self.aer_opt==2 else None)
         aerosol_diag = (cp.empty((ncol,4),cp.float32) if columns is None else cp.zeros((ncol,4),cp.float32)) if self.aer_opt==2 or stock_aer3 else None
-        user_inputs = _aer2.auxiliary_inputs(cfg,self.start_time,state.elapsed_seconds,(ny,nx)) if self.aer_opt==2 else {}
+        user_inputs = fields.get("aerosol_inputs") if self.aer_opt==2 else {}
+        if user_inputs is None:
+            user_inputs = _aer2.auxiliary_inputs(cfg,self.start_time,state.elapsed_seconds,(ny,nx))
         def user_optics(kw,sel):
             if self.aer_opt != 2:
                 return None
@@ -3076,11 +3367,13 @@ class RRTMGLegacyRadiation:
                 rows = slice(w0, w1)
                 nc = w1 - w0
                 selw = sel[rows]
-                if chem_aerosols is not None:
-                    aerosol_w = chem_aerosols.legacy(selw, int(ps["nlay"]), "sw")
-                else:
-                    aerosol_w = (None if aerosol is None
-                                 else tuple(a[rows] for a in aerosol))
+                aerosol_w = (None if aerosol is None
+                             else tuple(a[rows] for a in aerosol))
+                # The chemistry's over that of aer_opt; the climatology of aer_opt = 1 stays alone, as in WRF
+                # (module_ra_rrtmg_sw.F:9326-9330, :9438).
+                sw_chem = None if self.aer_opt == 1 else chem_aerosols
+                if sw_chem is not None:
+                    aerosol_w = sw_chem.legacy(selw, int(ps["nlay"]), "sw", other=aerosol_w)
                 engine_window = _transient.open_window("rrtmg_sw_window")
                 mc = window(w0, w1)
                 # Built on the card: a host array here was one pinned-staged
@@ -3099,7 +3392,7 @@ class RRTMGLegacyRadiation:
                     mc["ssacmcl"], mc["asmcmcl"], mc["fsfcmcl"],
                     mc["ciwpmcl"], mc["clwpmcl"], mc["cswpmcl"],
                     mc["reicmcl"], mc["relqmcl"], mc["resnmcl"],
-                    aer_opt=(1 if chem_aerosols is not None else
+                    aer_opt=(1 if sw_chem is not None else
                              (0 if aerosol_w is None else self.aer_opt)),
                     aerosol=aerosol_w,
                     column_chunk=chunk_sw, _stage_probe=self._stage_probe,

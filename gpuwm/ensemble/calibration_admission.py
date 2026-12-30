@@ -4,6 +4,7 @@ from __future__ import annotations
 # The reason, the selector names and the config scan live in a module the
 # config loaders can import without the ensemble runtime; this module is
 # where the ensemble doors have always found them.
+from gpuwm.config_authority import config_tables
 from gpuwm.ensemble_admission import (
     RANDOM_SELECTORS, UNCALIBRATED_SPREAD_REASON, UNCALIBRATED_SPREAD_WARNING,
     refuse_configured_random)
@@ -91,9 +92,13 @@ def refuse_public_arguments(args):
             ensemble(raw.get("ensemble"))
 
     def config_file(path):
-        if path is not None and Path(path).is_file():
+        if path is not None and Path(path).name == "namelist.input":
+            # `gpuwm go WRFDIR/namelist.input` is that WRF folder's start.  THE BREAKAGE: read as TOML here, it was
+            # refused with "Invalid statement (at line 1, column 1)".
+            refuse_native_random(Path(path).parent)
+        elif path is not None and Path(path).is_file():
             from gpuwm.config_authority import read_config_authority
-            configuration(tomllib.loads(read_config_authority(path).payload.decode("utf-8")))
+            configuration(config_tables(read_config_authority(path).payload))
 
     command = getattr(args, "command", None)
     # `branch` writes a new run folder before its worker starts, so it is
@@ -136,7 +141,6 @@ def refuse_unopened_table(path, *, door):
     ensemble``, ``gpuwm run-plan``) inherits it, and is not refused.
     """
     from pathlib import Path
-    import tomllib
 
     if path is None or not Path(path).is_file():
         return
@@ -144,7 +148,7 @@ def refuse_unopened_table(path, *, door):
     if current_session() is not None:
         return
     from gpuwm.config_authority import read_config_authority
-    raw = tomllib.loads(read_config_authority(path).payload.decode("utf-8"))
+    raw = config_tables(read_config_authority(path).payload)
     if isinstance(raw, dict) and raw.get("ensemble") is not None:
         from gpuwm.ensemble_admission import table_not_honoured
         raise ValueError(table_not_honoured(Path(path).name, door, prepared=True))

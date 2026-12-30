@@ -18,7 +18,7 @@ formats = ["netcdf", "icechunk"]
 # icechunk_store = "/data/forecast-stores"
 ```
 
-Both engines also accept `--output-config outputs.toml` containing this block. Explicit CLI values override the file. The default row remains `netcdf`. The packaged `gpuwm/data/output_formats.json` declares the writers and their chunk policies; gpuwm-hex reads that same table.
+Both engines also accept `--output-config outputs.toml` containing this block; a file that is missing or sets neither key is refused before the start. Explicit CLI values override the file. The default row remains `netcdf`. The packaged `gpuwm/data/output_formats.json` declares the writers and their chunk policies; gpuwm-hex reads that same table.
 
 The table's `scheduling` block keeps the writer below the model's CPU priority: nice +10 on POSIX, or below-normal priority on Windows. Where `ionice` is available it selects best-effort I/O priority 7. `cpu_fraction = 0.5` caps both Rayon and Tokio worker pools at half the available CPUs (at least one), including process affinity limits. Smaller inherited `RAYON_NUM_THREADS` or `TOKIO_WORKER_THREADS` settings are respected. These settings apply to the writer process only; the command still waits for its final output drain before returning.
 

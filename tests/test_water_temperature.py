@@ -81,6 +81,26 @@ def test_a_lake_never_takes_ocean_water(coherent_water_case):
     assert receipt["components"] == 2
 
 
+@pytest.mark.parametrize("first, east", [(0.0, 0.0), (-180.0, 230.0), (-180.0, 0.0)])
+def test_a_whole_globe_gives_its_analysis_on_every_meridian(coherent_water_case, first, east):
+    """A globe stored from 0 E holds America more than half a turn east of its
+    first column, one stored from 180 W the eastern hemisphere.  Their bodies
+    found no donor and took the skin temperature, the analysis unread.
+    """
+    lat, lon, sst = _source_grid()
+    tlat, tlon, land, lake, ocean, skin = _target_grid()
+    globe = first + 0.25 * np.arange(1440)
+    whole = np.full((lat.size, globe.size), np.nan)
+    whole[:, np.rint(((lon + east - first) % 360.0) / 0.25).astype(int)] = sst
+    values, source, _ = assemble_water_temperature(
+        mapped_sst=None, mapped_skin=skin, target_land=land,
+        target_lake=lake, source_sst=whole, source_lat=lat, source_lon=globe,
+        target_lat=tlat, target_lon=(tlon + east + 180.0) % 360.0 - 180.0)
+    expected, provider, _ = coherent_water_case[-1]
+    np.testing.assert_array_equal(source, provider)
+    np.testing.assert_allclose(values, expected, rtol=0.0, atol=1.0e-6)
+
+
 def test_land_values_are_never_donors_for_water(coherent_water_case):
     """Only water-defined source cells may feed a water target.
 
@@ -688,3 +708,26 @@ def test_every_soil_router_caller_in_the_tree_is_accounted_for():
         # The router's own internal dispatch.
         "gpuwm/ingest/ruc_soil.py",
     }, sorted(callers)
+
+
+@pytest.mark.parametrize("first_column", [-180.0, 0.0])
+@pytest.mark.parametrize("centre", [-90.0, 30.0, 100.0, 178.0])
+def test_a_whole_globe_source_gives_its_sst_on_both_halves_of_the_globe(first_column, centre):
+    """The same water from a whole-globe file as from a crop of it, wherever the file's first column is."""
+    source_lon = first_column + np.arange(1440) * 0.25
+    source_lat = 20.0 + np.arange(80) * 0.25
+    sst = 280.0 + np.broadcast_to(np.sin(np.deg2rad(source_lon)), (80, 1440))
+    lat, lon = np.meshgrid(np.linspace(25.0, 30.0, 24), np.linspace(centre - 1.0, centre + 1.0, 24), indexing="ij")
+    land = np.zeros(lat.shape, dtype=bool)
+    land[:3] = True
+
+    def water(axis, field):
+        values, _, receipt = assemble_water_temperature(
+            mapped_sst=np.zeros(lat.shape), mapped_skin=np.full(lat.shape, 290.0), target_land=land,
+            target_lake=np.zeros_like(land), source_sst=field, source_lat=source_lat, source_lon=axis,
+            target_lat=lat, target_lon=lon)
+        assert receipt["components_on_analysis"] == 1
+        return values
+
+    crop = np.abs((source_lon - centre + 180.0) % 360.0 - 180.0) <= 1.5
+    np.testing.assert_allclose(water(source_lon, sst), water(source_lon[crop], sst[:, crop]), rtol=0, atol=1e-9)

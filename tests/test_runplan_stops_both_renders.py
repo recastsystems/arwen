@@ -146,11 +146,8 @@ def test_a_stop_in_the_first_question_draws_nothing_and_leaves_nothing(tmp_path,
     _stopped_in_the_first_question(tmp_path, monkeypatch, look)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "known in 3.1.0: a stop that falls into the every-frame worker's first question waits its 3 s for nothing and "
-    "leaves that worker to end by itself with the answer (git status at most 30 s, the renderer's list at most "
-    "120 s); it draws nothing any more"))
 def test_a_stop_in_the_first_question_ends_the_worker_at_once(tmp_path, monkeypatch):
+    """Breakage this prevents (3.1.0): such a stop waited its 3 s for nothing and left the worker to end by itself."""
     def look(observer, process, held):
         assert not observer.live_products.running
 

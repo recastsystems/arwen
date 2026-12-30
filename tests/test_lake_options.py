@@ -1,4 +1,5 @@
 """WRF lake selectors retain defaults, domain scope and restart identity."""
+import re
 from dataclasses import asdict, replace
 
 import pytest
@@ -68,36 +69,118 @@ def test_nonpositive_default_depth_selects_wrfs_reference_geometry(value):
                                 lakedepth_default=value))
 
 
-@pytest.mark.parametrize("kind", ["relocation", "follow", "spawn"])
-def test_rebuilt_lake_nest_cannot_discard_thermal_storage(kind):
-    from types import SimpleNamespace
-    from gpuwm.experiment import _refuse_rebuilt_nest_lake
-    child = SimpleNamespace(grid_id=2, run=_config(sf_lake_physics=1),
-                            follow=object() if kind == "follow" else None,
-                            spawn=object() if kind == "spawn" else None)
-    relocation = (SimpleNamespace(enabled=True, grid_id=2, moves=(object(),), follow=None)
-                  if kind == "relocation" else None)
-    with pytest.raises(ValueError, match="does not carry lake water.*heat storage"):
-        _refuse_rebuilt_nest_lake([child], relocation, "lake.toml")
-    child.run = _config()
-    _refuse_rebuilt_nest_lake([child], relocation, "off.toml")
-    child.run = _config(sf_lake_physics=1)
-    child.follow = child.spawn = None
-    _refuse_rebuilt_nest_lake([child], None, "fixed.toml")
-
-
-def test_toml_door_refuses_lake_storage_reset_at_relocation(tmp_path):
+def test_a_moving_nest_keeps_the_lake_model_its_file_gives_it(tmp_path, capsys):
+    """Stated in its own table it was refused, and from [shared] it was put back to 0: a move brings the lake columns
+    along now (gpuwm.ingest.moved_lakes)."""
     from test_noah_mosaic_doors import _RELOCATION_TABLES
     text, _ = _import_with(tmp_path, inp_filter=_ruc_namelist,
                           extra_physics="sf_lake_physics = 0, 1,\n")
-    assert _load(tmp_path, text).domains[1].run.sf_lake_physics == 1
-    with pytest.raises(ValueError, match="does not carry lake water"):
-        _load(tmp_path, text + _RELOCATION_TABLES, name="moving-lake.toml")
-    # Set for the whole tree only, the moving nest runs without it.
+    lakes = lambda exp: [d.run.sf_lake_physics for d in exp.domains]
+    assert lakes(_load(tmp_path, text)) == [0, 1]
+    assert lakes(_load(tmp_path, text + _RELOCATION_TABLES, name="moving-lake.toml")) == [0, 1]
+    # Set for the whole tree.
     shared, tables = text.split("[[domain]]", 1)
     kept = [line for line in ("[[domain]]" + tables).splitlines()
             if not line.startswith("sf_lake_physics")]
     text = (shared.replace("sf_lake_physics = 0\n", "").replace("[shared]\n", "[shared]\nsf_lake_physics = 1\n")
             + "\n".join(kept) + "\n")
-    exp = _load(tmp_path, text + _RELOCATION_TABLES, name="tree-lake.toml")
-    assert [d.run.sf_lake_physics for d in exp.domains] == [1, 0]
+    assert lakes(_load(tmp_path, text + _RELOCATION_TABLES, name="tree-lake.toml")) == [1, 1]
+    assert "lake" not in capsys.readouterr().err
+
+
+def _with_a_nest_inside(text):
+    """``text``'s two domains and a third one inside the second."""
+    head, second = text.rsplit("[[domain]]", 1)
+    inner = second
+    for name, value in (("grid_id", 3), ("parent_id", 2), ("i_parent_start", 12), ("j_parent_start", 12),
+                        ("nx", 30), ("ny", 30)):
+        inner, count = re.subn(rf"(?m)^{name}\s*=.*$", f"{name} = {value}", inner)
+        assert count == 1, name
+    return f"{head}[[domain]]{second.rstrip()}\n\n[[domain]]{inner}"
+
+
+def test_a_nest_inside_a_moving_nest_keeps_its_lake_model(tmp_path, capsys):
+    """d03 rides along with d02 and is rebuilt on new ground at every move, with the lake model of [shared]
+    (`gpuwm cyclone-setup --source hrrr --inner-nest` writes such a file)."""
+    from test_noah_mosaic_doors import _RELOCATION_TABLES
+    text, _ = _import_with(tmp_path, inp_filter=_ruc_namelist)
+    text = _with_a_nest_inside(text)
+    shared, tables = text.split("[[domain]]", 1)
+    kept = "\n".join(line for line in ("[[domain]]" + tables).splitlines() if not line.startswith("sf_lake_physics"))
+    shared = re.sub(r"(?m)^sf_lake_physics = \d\n", "", shared).replace("[shared]\n", "[shared]\nsf_lake_physics = 1\n")
+    lakes = lambda exp: [d.run.sf_lake_physics for d in exp.domains]
+    assert lakes(_load(tmp_path, shared + kept + "\n", name="still.toml")) == [1, 1, 1]
+    assert lakes(_load(tmp_path, shared + kept + "\n" + _RELOCATION_TABLES, name="moving.toml")) == [1, 1, 1]
+    assert "lakes" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("contained", [False, True])
+def test_noah_mosaic_is_refused_in_every_nest_a_move_rebuilds(contained):
+    """d03 inside the moving d02, and the d02 [relocation.containment] slides under the moving d03, are rebuilt
+    without land-use tiles: both loaded, and stopped at the first Noah step after a move."""
+    from types import SimpleNamespace as NS
+    from gpuwm.experiment import _refuse_rebuilt_nest_noah_mosaic
+    mosaic, mover = (2, 3) if contained else (3, 2)
+    domains = [NS(grid_id=g, parent_id=g - 1, follow=None, spawn=None, run=NS(sf_surface_mosaic=int(g == mosaic)))
+               for g in (1, 2, 3)]
+    relocation = NS(enabled=True, grid_id=mover, moves=(object(),), follow=None,
+                    containment=NS(grid_id=2) if contained else None)
+    with pytest.raises(ValueError, match=f"grid_id = {mosaic} of .* moves.* runs Noah mosaic"):
+        _refuse_rebuilt_nest_noah_mosaic(domains, relocation, "t.toml")
+    relocation.enabled = False
+    _refuse_rebuilt_nest_noah_mosaic(domains, relocation, "t.toml")
+
+
+def _run_of_an_earlier_version(tmp_path, born=True):
+    """A tree with the lake model everywhere, and the same tree as gpuwm ran it up to 3.1.3."""
+    from test_noah_mosaic_doors import _RELOCATION_TABLES
+    text, _ = _import_with(tmp_path, inp_filter=_ruc_namelist, extra_physics="sf_lake_physics = 1, 1,\n")
+    if born:
+        text += _RELOCATION_TABLES
+    else:
+        text = re.sub(r"(?m)^(grid_id = 2)$", r'\1\nspawn = { trigger = "time", at_s = 1800.0 }', text)
+    exp = _load(tmp_path, text, name="earlier.toml")
+    assert [d.run.sf_lake_physics for d in exp.domains] == [1, 1] and born is (exp.domains[1].spawn is None)
+    return exp, replace(exp, domains=tuple(
+        replace(d, run=replace(d.run, sf_lake_physics=0)) if d.grid_id == 2 else d for d in exp.domains))
+
+
+@pytest.mark.parametrize("born", (False, True), ids=("a nest not born yet", "a moving nest"))
+def test_a_run_of_an_earlier_version_goes_on_without_the_lake_model(tmp_path, monkeypatch, capsys, born):
+    """Up to 3.1.3 such a nest ran without it; its checkpoint was refused under its own unchanged configuration."""
+    import json
+    from gpuwm.io import restart
+    from gpuwm.core.model import restart_identity_payload
+    from gpuwm.core.tempo import adopt_checkpoint_generation
+
+    exp, before = _run_of_an_earlier_version(tmp_path, born)
+    for ran in (before, exp):
+        echo = {d.grid_id: json.loads(json.dumps(restart.configuration_echo(d.run), default=str)) for d in ran.domains}
+        ids = [1, 2] if born else [1]
+        identity = json.loads(json.dumps(restart_identity_payload(ran), default=str))
+        monkeypatch.setattr(restart, "tree_restart_members", lambda path: {i: tmp_path / f"d{i}" for i in ids})
+        monkeypatch.setattr(restart, "read_restart_header", lambda path: {
+            "config": echo[2 if path.name == "d2" else 1], "domain_ids": ids,
+            "experiment_fingerprint_components": {"experiment_identity": identity}})
+        resumed = adopt_checkpoint_generation(exp, tmp_path / "d1")
+        for d in resumed.domains:
+            restart._require_config_match(echo[d.grid_id], d.run, tmp_path / f"d{d.grid_id}")
+        assert restart_identity_payload(resumed) == restart_identity_payload(ran)
+        assert ("NO LAKE MODEL ON d02" in capsys.readouterr().err) is (ran is before)
+    assert adopt_checkpoint_generation(exp, None) is exp
+
+
+def test_a_start_of_an_earlier_version_runs_without_the_lake_model(tmp_path, capsys):
+    import json
+    from gpuwm.ingest.moved_lakes import lakes_as_prepared
+
+    exp, before = _run_of_an_earlier_version(tmp_path)
+    for made in (before, exp):
+        for d in made.domains:
+            cache = tmp_path / "domains" / f"d{d.grid_id:02d}" / "prepared-cache"
+            cache.mkdir(parents=True, exist_ok=True)
+            (cache / "header.json").write_text(json.dumps(
+                {"identity": {"domain_config": {"run": {"sf_lake_physics": d.run.sf_lake_physics}}}}), encoding="utf-8")
+        assert lakes_as_prepared(exp, tmp_path) == made
+        assert ("NO LAKE MODEL ON d02" in capsys.readouterr().err) is (made is before)
+    assert lakes_as_prepared(exp, tmp_path / "nothing here") is exp

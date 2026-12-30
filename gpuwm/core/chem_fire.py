@@ -14,6 +14,7 @@ and ebu_distribute(ctx, emission, out) uses those cached fields. Distribute
 runs on a new source hour or a plume call; GSL only rebuilds on plume calls
 (rrfs_smoke_wrapper.F90:354-370). Hour-aligned 60-minute calls agree.
 """
+import contextlib
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 import json
@@ -227,17 +228,24 @@ def trailing_planes(ctx, frames, source, field, frp_field, valid):
             import sys
             reason = (f"{source.name}: {missing}; this run emits no new fire "
                       "smoke (the smoke already in the air still runs)")
-            print(f"warning: fire emissions absent: {reason}", file=sys.stderr, flush=True)
+            if not getattr(frames, "absence_said", False):    # once a run, and not once a tile
+                print(f"warning: fire emissions absent: {reason}", file=sys.stderr, flush=True)
+                try:
+                    frames.absence_said = True
+                except AttributeError:
+                    pass
             shape = tuple(cp.asarray(ctx.met("xlong")).shape)
             zero = cp.zeros(shape, cp.float32)
             cache = chem.fire_trailing = {"key": key, "hours": (), "mass": zero,
                                           "frp": zero, "absent": reason}
             hours = None
         mass_sum = frp_sum = weight = age = None
+        together = getattr(frames, "together", contextlib.nullcontext)
         for hour in hours or ():
             share = diurnal_factor(cp, ctx.met("xlong"), hour + timedelta(minutes=30))
-            mass = cp.asarray(frames.at(source.name, field, hour), dtype=cp.float32)
-            power = cp.asarray(frames.at(source.name, frp_field, hour), dtype=cp.float32)
+            with together():
+                mass = cp.asarray(frames.at(source.name, field, hour), dtype=cp.float32)
+                power = cp.asarray(frames.at(source.name, frp_field, hour), dtype=cp.float32)
             burning = mass > 0
             if mass_sum is None:
                 mass_sum = cp.zeros(mass.shape, cp.float64)

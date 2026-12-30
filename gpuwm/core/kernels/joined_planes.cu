@@ -36,21 +36,30 @@ void joined_accumulate(Joined a, Joined b, real dt, int count, int size)
     if (c < size && n < count) a.a[n][c] = __fadd_rn(a.a[n][c], __fmul_rn(b.a[n][c], dt));
 }
 
+#define JOINED_RUN 16
+
 // microphysics_zero_out: the outermost ring floored at zero, then inside the first `skip` rings the
 // field's rule: 0 zeroes what is below `least`, 1 floors at zero, 2 leaves it.
 extern "C" __global__
 void joined_zero_out(Joined a, JoinedRules rules, real least, int count, int skip, int nz, int ny, int nx)
 {
-    int c = blockIdx.x * blockDim.x + threadIdx.x, n = blockIdx.y;
-    if (c >= nz * ny * nx || n >= count) return;
-    int i = c % nx, j = (c / nx) % ny;
-    real x = a.a[n][c];
-    bool zero = (i == 0 || j == 0 || i == nx - 1 || j == ny - 1) && x < 0.0f;
-    if (i >= skip && j >= skip && i < nx - skip && j < ny - skip) {
-        if (rules.rule[n] == 0) zero = (zero ? 0.0f : x) < least || zero;
-        else if (rules.rule[n] == 1) zero = zero || x < 0.0f;
+    // A thread takes JOINED_RUN cells: with one each, starting the threads costs more than reading the cells.
+    const int size = nz * ny * nx, step = blockDim.x, n = blockIdx.y;
+    if (n >= count) return;
+    real* field = a.a[n];
+    const int rule = rules.rule[n];
+    for (int r = 0, c = blockIdx.x * step * JOINED_RUN + threadIdx.x; r < JOINED_RUN && c < size; ++r, c += step) {
+        const real x = field[c];
+        // No rule changes such a cell, and a zero (half of the bins' cells) need not be written again.
+        if (__float_as_uint(x) == 0u || !(x < 0.0f || x < least)) continue;
+        const int i = c % nx, j = (c / nx) % ny;
+        bool zero = (i == 0 || j == 0 || i == nx - 1 || j == ny - 1) && x < 0.0f;
+        if (i >= skip && j >= skip && i < nx - skip && j < ny - skip) {
+            if (rule == 0) zero = (zero ? 0.0f : x) < least || zero;
+            else if (rule == 1) zero = zero || x < 0.0f;
+        }
+        if (zero) field[c] = 0.0f;
     }
-    if (zero) a.a[n][c] = 0.0f;
 }
 
 // `out` (levels, ny + 2 low + 1, nx + 2 low + 1) from `in` (levels, ny, nx) with `low` cells on each

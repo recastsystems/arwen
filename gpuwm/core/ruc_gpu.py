@@ -14,6 +14,7 @@ from gpuwm.core.device_cache import cuda_cache, cached_ready
 import cupy as cp
 import numpy as np
 
+from gpuwm.core import settled
 from gpuwm.core.kernels import get_kernel
 from gpuwm.core.optional_pinned import upload_buffer
 from gpuwm.core.ruc import (
@@ -606,7 +607,7 @@ def ruc_surface_parameters_cuda(
     n = int(np.prod(shape))
     threads = 128
     blocks = (n + threads - 1) // threads
-    kernel = get_kernel("ruc", "ruc_surface_parameters")
+    kernel = _geometry_free_kernel("ruc_surface_parameters")
     kernel(
         (blocks,),
         (threads,),
@@ -1085,7 +1086,7 @@ def ruc_soil_step_cuda(
         classes = len(load_ruc_parameters().vegetation_for(mminlu).rows if parameters is None
                       else parameters.vegetation_for(mminlu).rows)
         properties.thdif[0] = _covered_diffusivity(properties.thdif, properties.cap, columns["vegfrac"], land_type, classes)
-    canopy_kernel = get_kernel("ruc", "ruc_soil_canopy_setup")
+    canopy_kernel = _geometry_free_kernel("ruc_soil_canopy_setup")
     canopy_kernel(
         (blocks,),
         (threads,),
@@ -1291,7 +1292,7 @@ def ruc_qsn_cuda(tn, table: object | None = None) -> cp.ndarray:
     result = cp.empty(n, dtype=DTYPE)
     threads = 128
     blocks = (n + threads - 1) // threads
-    kernel = get_kernel("ruc", "ruc_qsn")
+    kernel = _geometry_free_kernel("ruc_qsn")
     kernel(
         (blocks,),
         (threads,),
@@ -1702,6 +1703,7 @@ def ruc_snow_preparation_cuda(
             *(profiles[name] for name in RUC_SNOW_PREP_PROFILE_OUTPUTS),
             *(outputs[name] for name in RUC_SNOW_PREP_COLUMN_OUTPUTS),
             land_result,
+            *_hail_column_args(values, ncolumn),
             np.int32(ncolumn),
         ),
     )
@@ -1948,6 +1950,35 @@ _RUC_SNOW_TEMPERATURE_SCALAR_OUTPUTS = (
 )
 
 
+def _geometry_free_kernel(name):
+    # The bare module cache has no hail key. An enabled first call must
+    # never populate it with the extended snow kernel signatures.
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    if ruc_hail_melt_active():
+        return _ruc_kernel(name, 9, snow="wrf_45")
+    return get_kernel("ruc", name)
+
+
+def _hail_column_args(values, ncolumn, *, closure=False):
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    if not ruc_hail_melt_active() or closure:
+        return ()
+    tag = values.get("_hail_columns")
+    if tag is None:
+        return (np.uint64(0),)
+    if tag.size != ncolumn:
+        raise ValueError("one hail amount required per RUC column")
+    return (cp.ascontiguousarray(tag, dtype=cp.float32),)
+
+
+def _hail_soil_args(closure, *soil):
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    if not ruc_hail_melt_active() or closure:
+        return ()
+    # A temperature-only call has no soil water profile.
+    return soil or (np.uint64(0),) * 3
+
+
 def ruc_snow_temperature_step_cuda(
     values: dict[str, object],
     *,
@@ -2080,6 +2111,8 @@ def ruc_snow_temperature_step_cuda(
                 for name in _RUC_SNOW_TEMPERATURE_SCALAR_OUTPUTS
             ),
             layer_out,
+            *_hail_soil_args(closure),
+            *_hail_column_args(values, ncolumn, closure=closure),
             *(_closure_snow_args(columns, values, ncolumn) if closure else books),
             np.int32(ncolumn),
         ),
@@ -2307,7 +2340,7 @@ def ruc_snow_soil_step_cuda(
     canopy = {
         name: cp.empty(horizontal_shape, dtype=DTYPE) for name in canopy_names
     }
-    get_kernel("ruc", "ruc_snow_soil_canopy_setup")(
+    _geometry_free_kernel("ruc_snow_soil_canopy_setup")(
         (blocks,),
         (threads,),
         (
@@ -2334,7 +2367,7 @@ def ruc_snow_soil_step_cuda(
         name: cp.empty(horizontal_shape, dtype=DTYPE)
         for name in ("deltsn", "snth")
     }
-    get_kernel("ruc", "ruc_snow_layer_thresholds")(
+    _geometry_free_kernel("ruc_snow_layer_thresholds")(
         (blocks,),
         (threads,),
         (
@@ -2343,6 +2376,19 @@ def ruc_snow_soil_step_cuda(
             np.int32(ncolumn),
         ),
     )
+
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active, ground_cover
+    if not closure and ruc_hail_melt_active():
+        dense = cp.where(columns["newsnow"] > 0., columns["rhonewsn"] >= 450.,
+                         (columns["rhosn"] >= 350.) |
+                         ((columns["soilt"] >= 283.) & (columns["tabs"] >= 283.)))
+        tag = values.get("_hail_columns")
+        dense &= False if tag is None else tag.reshape(horizontal_shape) > 0.
+        if ground_cover():
+            classes = len((parameters or load_ruc_parameters()).vegetation_for(mminlu).rows)
+            top = properties.thdif[0]
+            covered = _covered_diffusivity(properties.thdif, properties.cap, columns["vegfrac"], land_type, classes)
+            top[:] = cp.where(dense, covered + columns["snowfrac"] * (top - covered), top)
 
     # :3580 the one call to snowtemp.  The argument order is taken from the
     # same three sequences ruc_snow_temperature_step_cuda launches with, so
@@ -2395,6 +2441,8 @@ def ruc_snow_soil_step_cuda(
             updated_tso,
             *(snow[name] for name in _RUC_SNOW_TEMPERATURE_SCALAR_OUTPUTS),
             updated_layers,
+            *_hail_soil_args(closure, soilmois, columns["qmin"], columns["ref"]),
+            *_hail_column_args(values, ncolumn, closure=closure),
             *(_closure_snow_args(columns, values, ncolumn) if closure else books),
             np.int32(ncolumn),
         ),
@@ -2428,6 +2476,17 @@ def ruc_snow_soil_step_cuda(
         soilmois, tso, smfrkeep, keepfr, columns, update_smfrkeep=False
     )
     zeros = cp.zeros(horizontal_shape, dtype=DTYPE)
+    moisture_cover = columns["snowfrac"]
+    soil_flux = cp.ones(horizontal_shape, dtype=DTYPE)
+    if closure:
+        moisture_cover = cp.ones_like(moisture_cover)
+    elif ruc_hail_melt_active():
+        avail = cp.clip(soilmois[0] / (columns["ref"] - columns["qmin"]), cp.float32(1.e-5), cp.float32(1.))
+        soil_flux = cp.where(dense, cp.float32(0.), soil_flux)
+        moisture_cover = cp.where(dense & (snow["snhei"] == 0.), cp.float32(0.), moisture_cover)
+        bare = ((cp.float32(1.) - columns["vegfrac"]) * columns["qkms"] * canopy["ras"]
+                * (snow["qsg"] - columns["qvatm"]))
+        prepared["prcp"] = cp.where(dense, prepared["prcp"] + bare * snow["beta"], prepared["prcp"])
     moisture = ruc_soil_moisture_step_cuda(
         {
             "diffu": properties.diffu,
@@ -2447,9 +2506,8 @@ def ruc_snow_soil_step_cuda(
             "dew": zeros,
             "smelt": snow["smelt"],
             "vegfrac": columns["vegfrac"],
-            "snowfrac": (cp.ones_like(columns["snowfrac"]) if closure
-                         else columns["snowfrac"]),
-            "soilres": cp.ones(horizontal_shape, dtype=DTYPE),
+            "snowfrac": moisture_cover,
+            "soilres": soil_flux,
             "dqm": columns["dqm"],
             "qmin": columns["qmin"],
             "ref": columns["ref"],
@@ -2487,6 +2545,10 @@ def ruc_snow_soil_step_cuda(
             np.int32(ncolumn),
         ),
     )
+
+    if not closure and ruc_hail_melt_active():
+        from gpuwm.core.ruc import _ruc_hail_fluxes
+        _ruc_hail_fluxes(cp, dense, columns, snow, final, xlvm, avail)
 
     result = RucSnowSoilStepCuda(
         soilmois=soilmois,
@@ -2685,7 +2747,7 @@ def ruc_tanhf_glibc(values) -> cp.ndarray:
     if ncolumn:
         threads = 128
         blocks = (ncolumn + threads - 1) // threads
-        get_kernel("ruc", "ruc_tanhf_glibc_array")(
+        _geometry_free_kernel("ruc_tanhf_glibc_array")(
             (blocks,), (threads,), (flat, out, np.int32(ncolumn)))
     return out.reshape(source.shape)
 
@@ -2767,7 +2829,9 @@ def _constant_array(values, *, dtype):
             if stream.ptr != cached[2] and not cached[1].done:
                 stream.wait_event(cached[1])
             return cached[0]
-        array = cp.asarray(host)
+        from gpuwm.core.kept_on_card import for_the_run
+        with for_the_run():
+            array = cp.asarray(host)
         ready = cp.cuda.Event(disable_timing=True)
         ready.record()
         if len(_RUC_CONSTANT_CACHE) >= 32:
@@ -2999,11 +3063,11 @@ def release_ruc_stream_scratch(*, device_id, stream):
                          ("uploads", _SFCTMP_UPLOADS)):
         # Other member streams can add keys while this one retires. Snapshot
         # the keys first, then remove only this inactive stream's entries.
-        keys = [key for key in tuple(cache) if key[:2] == owner]
+        keys = [key for key in cache.copy() if key[:2] == owner]
         for key in keys:
             del cache[key]
         retired[label] = len(keys)
-    keys = [key for key, stream_id in tuple(_SFCTMP_CONTEXT_STREAMS.items())
+    keys = [key for key, stream_id in _SFCTMP_CONTEXT_STREAMS.copy().items()
             if key[0] == device_id and stream_id == owner[1]]
     for key in keys:
         _SFCTMP_FLAG_CONTEXT.pop(key, None)
@@ -3167,7 +3231,8 @@ def _reset_flags_device(active_flags: cp.ndarray, reset: np.ndarray, stream) -> 
     key = (dev_id, int(reset.size))
     rdev = _RUC_RESET_DEV.get(key)
     if rdev is None:
-        with cp.cuda.Device(dev_id):
+        from gpuwm.core.kept_on_card import for_the_run
+        with cp.cuda.Device(dev_id), for_the_run():
             # Publish only a completed reset vector. Member streams may
             # consume this device-wide cache without waiting on this one.
             rdev = cp.asarray(reset, blocking=True)
@@ -3304,13 +3369,80 @@ def _closure_snow_args(columns, values, ncolumn):
             columns.get("mavail", np.uint64(0)))
 
 
+def _sfctmp_outputs(n, nzs):
+    """The arrays one call returns: the domain's borrowed block, or arrays of their own."""
+    lease = _SURFACE_LEASE.get()
+    make = lease.array if lease is not None else cp.empty
+    return {name: make((nzs, n) if _SFCTMP_ARRAYS[index][2] else (n,), _SFCTMP_ARRAYS[index][1])
+            for name, index in _SFCTMP_OUTPUTS.items()}
+
+
+def _publish_sfctmp_pointers(pointers, host_pointers, stream):
+    """Send the table of addresses when it is not the one the card holds; the uploads still in flight."""
+    upload_key = (int(cp.cuda.runtime.getDevice()), stream.ptr)
+    pending = _SFCTMP_UPLOADS.setdefault(upload_key, [])
+    # Retire only the uploads whose transfer has COMPLETED (the event is
+    # done), and keep every one still in flight: its pinned source must stay
+    # alive until the copy has read it.  The earlier filter kept
+    # ``not eventQuery(...)``, and eventQuery returns 0 for a completed event
+    # (cudaErrorNotReady, 600, while pending), so it held every completed
+    # upload for the life of the run and dropped the in-flight ones.  Measured
+    # on a 6 h Boston run (2.8.5): this scan grew from 1.5 to 10.1 ms per
+    # step as the list grew by one or two entries per RUC call, and the
+    # retained pinned buffers never returned to the pool.
+    pending[:] = [entry for entry in pending if not entry[0].done]
+    _ptr_key = (upload_key[0], int(pointers.data.ptr))
+    _ptr_bytes = host_pointers.tobytes()
+    if _RUC_LAST_PTR_BYTES.get(_ptr_key) != _ptr_bytes:
+        # Keep the pinned source alive and immutable until its transfer ends.
+        upload_memory = upload_buffer(cp, pointers.nbytes)
+        upload = np.frombuffer(upload_memory, dtype=np.uint64, count=len(_SFCTMP_ARRAYS))
+        upload[:] = host_pointers
+        # Invalidate before submission. An interrupted event record can
+        # leave the new bytes on the device without certifying the upload.
+        _RUC_LAST_PTR_BYTES.pop(_ptr_key, None)
+        _stage_u64(pointers, upload_memory, upload, stream, pending)
+        _RUC_LAST_PTR_BYTES[_ptr_key] = _ptr_bytes
+    return pending
+
+
+_SFCTMP_OUTPUT_PLACES = np.array(list(_SFCTMP_OUTPUTS.values()))
+
+
+def ruc_fused_kernel_words() -> tuple:
+    """The run's own words, besides the switches, that choose the fused kernels."""
+    from gpuwm.core import ruc_tier
+    return ruc_tier.ruc_fused_kernel, ruc_tier.ruc_hail_melt_active(), ruc_tier.ruc_snow_closure_active()
+
+
+def ruc_sfctmp_again(held, n, nzs):
+    """The stages of an earlier :func:`ruc_sfctmp_full_width_fused`, which wrote ``held``, for a caller who knows that
+    its inputs, options and flags are where they were; its outputs, or None when the scratch is another."""
+    _, _, pointers, _, host_pointers, _, reset, _, alive = _sfctmp_scratch(n, nzs)
+    if (pointers.data.ptr, alive.data.ptr) != held["scratch"]:
+        return None
+    out = _sfctmp_outputs(n, nzs)
+    host_pointers[held["places"]] = held["addresses"]
+    host_pointers[_SFCTMP_OUTPUT_PLACES] = [array.data.ptr for array in out.values()]
+    stream = cp.cuda.get_current_stream()
+    _publish_sfctmp_pointers(pointers, host_pointers, stream)
+    _reset_flags_device(held["flags"], reset, stream)
+    key, context = held["context"]
+    _SFCTMP_FLAG_CONTEXT[key] = context
+    _SFCTMP_CONTEXT_STREAMS[key] = int(stream.ptr)
+    held["launches"].again()
+    return out
+
+
 def ruc_sfctmp_full_width_fused(
     values: Mapping[str, object], *, run, delt: float, conflx, ivgtyp,
     iland, nroot, ilnb, isice: int, c1sn: float, c2sn: float,
     isncovr_opt: int, mminlu: str, parameters: RucParameterBundle | None,
-    flags=None, soilprop: str = "wrf_461", snow: str = "wrf_461", spp=None,
+    flags=None, soilprop: str = "wrf_461", snow: str = "wrf_461", spp=None, held=None,
 ) -> dict[str, cp.ndarray]:
     """Execute full-width sfctmp in three stages with deferred device flags.
+
+    ``held``, a dict, receives what :func:`ruc_sfctmp_again` needs; it stays empty for a call that found an error.
 
     A supplied flags buffer is contiguous uint64 with RUC_SFCTMP_FLAGS_SIZE entries.
     The function resets it asynchronously. Call ruc_sfctmp_raise_from_flags
@@ -3404,15 +3536,7 @@ def ruc_sfctmp_full_width_fused(
                 or not flags.flags.c_contiguous):
             raise ValueError(f'RUC sfctmp flags must be contiguous uint64 shape ({RUC_SFCTMP_FLAGS_SIZE},)')
         active_flags = flags
-    lease = _SURFACE_LEASE.get()
-    if lease is None:
-        out = {name: cp.empty(profile_shape if _SFCTMP_ARRAYS[index][2] else (n,),
-                              dtype=_SFCTMP_ARRAYS[index][1])
-               for name, index in _SFCTMP_OUTPUTS.items()}
-    else:
-        out = {name: lease.array(profile_shape if _SFCTMP_ARRAYS[index][2] else (n,),
-                                 _SFCTMP_ARRAYS[index][1])
-               for name, index in _SFCTMP_OUTPUTS.items()}
+    out = _sfctmp_outputs(n, nzs)
     output_pointers = {index: out[name].data.ptr for name, index in _SFCTMP_OUTPUTS.items()}
     # The scratch arrays' addresses were written when the scratch was made (_sfctmp_scratch).
     for index, binding in _SFCTMP_BOUND:
@@ -3420,30 +3544,7 @@ def ruc_sfctmp_full_width_fused(
     for index, pointer in output_pointers.items():
         host_pointers[index] = pointer
     stream = cp.cuda.get_current_stream()
-    upload_key = (int(cp.cuda.runtime.getDevice()), stream.ptr)
-    pending = _SFCTMP_UPLOADS.setdefault(upload_key, [])
-    # Retire only the uploads whose transfer has COMPLETED (the event is
-    # done), and keep every one still in flight: its pinned source must stay
-    # alive until the copy has read it.  The earlier filter kept
-    # ``not eventQuery(...)``, and eventQuery returns 0 for a completed event
-    # (cudaErrorNotReady, 600, while pending), so it held every completed
-    # upload for the life of the run and dropped the in-flight ones.  Measured
-    # on a 6 h Boston run (2.8.5): this scan grew from 1.5 to 10.1 ms per
-    # step as the list grew by one or two entries per RUC call, and the
-    # retained pinned buffers never returned to the pool.
-    pending[:] = [entry for entry in pending if not entry[0].done]
-    _ptr_key = (int(cp.cuda.runtime.getDevice()), int(pointers.data.ptr))
-    _ptr_bytes = host_pointers.tobytes()
-    if _RUC_LAST_PTR_BYTES.get(_ptr_key) != _ptr_bytes:
-        # Keep the pinned source alive and immutable until its transfer ends.
-        upload_memory = upload_buffer(cp, pointers.nbytes)
-        upload = np.frombuffer(upload_memory, dtype=np.uint64, count=len(_SFCTMP_ARRAYS))
-        upload[:] = host_pointers
-        # Invalidate before submission. An interrupted event record can
-        # leave the new bytes on the device without certifying the upload.
-        _RUC_LAST_PTR_BYTES.pop(_ptr_key, None)
-        _stage_u64(pointers, upload_memory, upload, stream, pending)
-        _RUC_LAST_PTR_BYTES[_ptr_key] = _ptr_bytes
+    pending = _publish_sfctmp_pointers(pointers, host_pointers, stream)
     if errors:
         error_memory = upload_buffer(cp, reset.nbytes)
         error_reset = np.frombuffer(error_memory, dtype=np.uint64, count=RUC_SFCTMP_FLAGS_SIZE)
@@ -3457,18 +3558,28 @@ def ruc_sfctmp_full_width_fused(
     _SFCTMP_FLAG_CONTEXT[context_key] = (
         nzs, ncategory, mminlu, {index: (type(error), str(error)) for index, error in errors.items()})
     _SFCTMP_CONTEXT_STREAMS[context_key] = int(stream.ptr)
+    launches = settled.Launches()
     if n:
         scalars = (timestep, np.float32(c1sn), np.float32(c2sn),
                    rsmax, np.int32(ice), np.int32(urban), np.int32(ncategory),
                    np.int32(min(errors, default=len(_SFCTMP_CHECKS))), np.int32(n))
         closure = _snow_closure()
         member = () if spp is None else (spp[0], np.uint64(0) if spp[1] is None else spp[1])
+        hail = _hail_column_args(values, n)
         for stage in range(3):
             extra = (_swe_ptr(values, n),) if closure and stage == 1 else ()
-            ruc_fused_kernel(f'ruc_sfctmp_stage{stage}', nzs, soilprop, snow, spp=spp is not None)(
-                ((n + 127) // 128,), (128,), (pointers, run, active_flags, alive, *member, *scalars, *extra))
+            launches.launch(
+                ruc_fused_kernel(f'ruc_sfctmp_stage{stage}', nzs, soilprop, snow, spp=spp is not None),
+                ((n + 127) // 128,), (128,), (pointers, run, active_flags, alive, *hail, *member, *scalars, *extra))
     if flags is None:
         ruc_sfctmp_raise_from_flags(active_flags)
+    # Hail lies in an array of its own step, or in none, so a step with the hail option is worked out each time.
+    elif held is not None and n and not errors and spp is None and not closure and not hail:
+        held.update(scratch=(pointers.data.ptr, alive.data.ptr), flags=active_flags, launches=launches,
+                    places=np.array([index for index, _ in _SFCTMP_BOUND]),
+                    addresses=np.array([inputs[binding].data.ptr for _, binding in _SFCTMP_BOUND], dtype=np.uint64),
+                    context=(context_key, _SFCTMP_FLAG_CONTEXT[context_key]), tables=(tables, bundle),
+                    given=[array.data.ptr for name, array in inputs.items() if name not in tables])
     return out
 
 

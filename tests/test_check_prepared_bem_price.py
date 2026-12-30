@@ -13,6 +13,17 @@ from gpuwm.core import preflight as pf
 from gpuwm.experiment import experiment_from_run_config
 
 
+@pytest.fixture(autouse=True)
+def _radiation_tables_known_before_the_stand_in():
+    """The radiation module keeps its tables' folder from its import on, and their sizes from the first question on.
+
+    Breakage it prevents: asked first under ``_args``' empty companion, every later test of the process that prices a
+    domain was refused with "cannot read" and this test's folder.
+    """
+    from gpuwm.core import rrtmgp
+    assert rrtmgp.packaged_table_facts() is not None
+
+
 def _args(tmp_path, monkeypatch, *flags):
     config = tmp_path / "experiment.toml"
     # Deliberately differs from the prepared cache's retained 3-hour series.

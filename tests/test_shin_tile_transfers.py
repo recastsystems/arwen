@@ -47,6 +47,16 @@ def test_numerics_fall_back(monkeypatch, cfg, guard):
     assert not inventory._standalone_transfers(cfg)
 
 
+@pytest.mark.parametrize("version", ["wrf_481", "wrf_480"])
+def test_both_generations_of_the_rewrite_take_the_nest_route(cfg, version):
+    from gpuwm.core import arwen_plus, child_memory
+
+    cfg.shinhong_version = version
+    assert inventory._standalone_shin(cfg)
+    assert child_memory._shin_noah(cfg)
+    assert any(version in schemes.get("shinhong_version", ()) for _, schemes in arwen_plus._CHILD_SETS)
+
+
 @pytest.mark.parametrize("key,value", [
     ("mp_physics", 8), ("sf_sfclay_physics", 5), ("sf_surface_physics", 3),
     ("shinhong_version", "wrf_461"), ("fractional_seaice", 1),
@@ -64,13 +74,13 @@ def test_only_audited_schemes(cfg, key, value):
 
 
 def _transfers(cfg, step=8, *, publish=False, trigger=False, override=None,
-               corrupt=False, hook=None):
-    keys = CUMULUS_TENDENCIES | SHARED_ZERO
+               corrupt=False, hook=None, also=()):
+    keys = CUMULUS_TENDENCIES | SHARED_ZERO | set(also)
     store = {k: np.zeros((2, 3), np.float32) for k in keys}
     if corrupt:
         store["driver/cumulus_tendencies/ru"][0, 0] = -0.0
     physics = SimpleNamespace(
-        eclipse=None, radiation_due_override=None, surface_pbl_due_override=override,
+        mynn_sfclay_sea_result=None, eclipse=None, radiation_due_override=None, surface_pbl_due_override=override,
         force_radiation_next_step=False, carriers_need_producer_refresh=False,
         call_counts={"radiation": 2 + int(trigger)}, radt_minutes=1.)
     tile = SimpleNamespace(physics=physics)
@@ -84,7 +94,7 @@ def _transfers(cfg, step=8, *, publish=False, trigger=False, override=None,
         "qsfc", "znt", "ust", "ustm", "mol", "zol", "chklowq", "psfc")}
     probes |= {"state/effc", "state/e_sgs", "driver/pending_rainbl",
                "driver/radiation_tendencies/rtheta", inventory.REFL_KEY, "state/p"}
-    probes |= PBL_EVERY_STEP
+    probes |= PBL_EVERY_STEP | set(also)
     with plan.sweep(run, cfg, None, clock, publish_ephemeral=publish, refl_due=publish):
         incoming = outgoing = dict.fromkeys(probes)
         incoming = incoming.copy()
@@ -142,3 +152,26 @@ def test_shared_workspace_guard(monkeypatch, cfg):
     for key, value in (("store", "device"), ("nbuffers", 1), ("write_mode", "shadow"),
                        ("ntiles", 1), ("window_cols", 1000)):
         assert not streaming.shared_tile_workspace_enabled(cfg, **{**args, key: value})
+
+
+def test_balancing_keeps_the_nssl_radii_in_the_shin_skip_set(cfg):
+    skipped = inventory.StepInventory.likely_skipped_keys(cfg)
+    assert {"state/effc", "state/effi", "state/effs"} <= skipped
+    assert {"fields/tke_pbl", "fields/el_pbl"} <= skipped
+
+
+@pytest.mark.parametrize("suite", ["shin", "mynn"])
+def test_ice_that_melts_goes_home_with_every_field_it_changes(cfg, suite):
+    """The categories of a melted column stayed in the buffer, and the next gather made it ice again."""
+    from gpuwm.ocean.seaice import CROSSING_FIELDS
+    if suite == "mynn":
+        full = RunConfig(nx=69, ny=66, nz=49, dx=3000., dy=3000., ztop=20000., dt=12., run_seconds=120.,
+                         specified=True, cu_physics=0, mp_physics=8, sf_surface_physics=3, sf_sfclay_physics=5,
+                         bl_pbl_physics=5, num_soil_layers=9, ra_physics=4, ra_rrtmg_variant="rte-rrtmgp", radt=1.)
+        cfg = SimpleNamespace(**vars(full))
+        assert inventory._standalone_mynn(cfg)
+    crossing = {"fields/" + key for key in CROSSING_FIELDS}
+    _, still, _ = _transfers(cfg, also=crossing)
+    assert not {"fields/xland", "fields/ivgtyp", "fields/isltyp", "fields/tmn", "fields/vegfra"} & still
+    incoming, outgoing, _ = _transfers(cfg, also=crossing | {"fields/ice_volume"})
+    assert crossing <= incoming & outgoing

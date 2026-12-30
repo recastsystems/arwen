@@ -37,11 +37,21 @@ def test_refusals_name_the_broken_calculation(kw,reason):
 
 @pytest.mark.parametrize('missing',['IRRIGATION','IRR_PH_FIELD'])
 def test_missing_static_refuses_with_its_field_name(missing):
-    cfg=config(sf_surf_irr_scheme=1,irr_num_hours=4)
+    cfg=config(sf_surf_irr_scheme=1,irr_num_hours=4,irr_freq=2,irr_ph=2)
     fields={'IRRIGATION':np.ones((8,8),np.float32),'IRR_PH_FIELD':np.zeros((8,8),np.int32)}
     fields.pop(missing)
     with pytest.raises(ValueError,match=missing):
         irrigation_static_manifest(cfg,fields)
+
+
+@pytest.mark.parametrize('phase',[0,1])
+def test_a_wrf_start_file_irrigates_without_the_random_phase_field(phase):
+    """No wrfinput or met_em holds IRR_PH_FIELD (WRF draws it in LSMINIT), so
+    every sf_surf_irr_scheme start stopped for a field irr_ph = 0 and 1 never read."""
+    cfg=config(sf_surf_irr_scheme=1,irr_num_hours=4,irr_freq=2,irr_ph=phase)
+    fields,manifest=irrigation_static_manifest(cfg,{'IRRIGATION':np.ones((8,8),np.float32),'IRR_PH_FIELD':None})
+    assert fields['IRR_PH_FIELD'].dtype==np.int32 and not fields['IRR_PH_FIELD'].any()
+    assert set(manifest)=={'IRRIGATION','IRR_PH_FIELD'}
 
 
 def test_static_manifest_covers_runtime_words_and_changes_with_one_bit():

@@ -103,9 +103,13 @@ def test_move_rows_must_increase_strictly():
         _build(_raw(move=[_MOVE, dict(_MOVE)]))
 
 
-def test_move_must_land_on_a_root_step():
-    with pytest.raises(ValueError, match="whole number of root steps"):
-        _build(_raw(move=[{"at_seconds": 90.0, "di_parent_cells": 1}]))
+def test_a_move_inside_a_root_step_is_taken_at_the_end_of_it(capsys):
+    cfg = _build(_raw(move=[{"at_seconds": 90.0, "di_parent_cells": 1}]))
+    assert cfg.moves[0].at_seconds == 90.0
+    assert "at_seconds in test.toml = 90 s" in (said := capsys.readouterr().err)
+    assert "the nest moves at the next one, 120 s" in said
+    with pytest.raises(ValueError, match="past the end"):
+        _build(_raw(move=[{"at_seconds": 3570.0, "di_parent_cells": 1}]))
 
 
 def test_move_past_the_run_end_refuses():
@@ -118,10 +122,11 @@ def test_move_off_the_cadence_refuses():
         _build(_raw(cadence_seconds=480.0, move=[_MOVE]))
 
 
-def test_cadence_must_land_on_a_root_step():
-    with pytest.raises(ValueError, match="whole number of root steps"):
-        _build(_raw(cadence_seconds=90.0, move=[
-            {"at_seconds": 180.0, "di_parent_cells": 1}]))
+def test_a_cadence_off_the_root_step_says_the_times_it_acts_at(capsys):
+    cfg = _build(_raw(cadence_seconds=90.0, move=[
+        {"at_seconds": 180.0, "di_parent_cells": 1}]))
+    assert cfg.cadence_seconds == 90.0
+    assert "at 120 s, 180 s, 300 s and so on" in capsys.readouterr().err
 
 
 def test_cadence_without_a_follow_source_refuses():
@@ -150,15 +155,11 @@ def test_follow_table_with_cadence_loads():
     assert cfg.follow is not None and not cfg.moves
 
 
-# --- The refl stash has to be able to serve the cadence (issue #111) -----
+# --- A tracker looks at its own times (issue #111) ------------------------
 #
-# refl_10cm is stashed by the microphysics on the HISTORY cadence, so a
-# tracker consulted off that cadence asks for a plane that does not
-# exist -- and finds out at the first evaluation where UH is under
-# threshold and the echo fallback is consulted, which is hours into a
-# run and is precisely when a storm-following nest should be working.
-# The contract was already written in prose above cadence_seconds in
-# configs/moving_nest_20110427_follow_2km.toml; nothing enforced it.
+# The echo a look needs is computed by the step that ends at it
+# (gpuwm.core.signal_looks).  Before, it existed at history times alone and
+# every cadence between them was refused here.
 
 
 def _follow_build(cadence, history_interval_s=900.0, run_seconds=43200.0):
@@ -167,49 +168,16 @@ def _follow_build(cadence, history_interval_s=900.0, run_seconds=43200.0):
         _domains(history_interval_s), run_seconds)
 
 
-@pytest.mark.parametrize("cadence", [900.0, 1800.0, 2700.0, 3600.0])
-def test_a_cadence_the_stash_can_serve_loads(cadence):
-    """Whole multiples of the watched domain's history interval pass."""
+@pytest.mark.parametrize("cadence", [300.0, 600.0, 900.0, 1200.0, 1800.0, 2400.0, None])
+def test_a_follower_looks_at_any_whole_number_of_root_steps(cadence):
     cfg = _follow_build(cadence)
     assert cfg.cadence_seconds == cadence
     assert cfg.follow is not None
 
 
-@pytest.mark.parametrize("cadence", [300.0, 600.0, 1200.0, 2400.0])
-def test_a_cadence_the_stash_cannot_serve_refuses_at_load(cadence):
-    """And it refuses AT LOAD, naming both knobs and the fix."""
-    with pytest.raises(ValueError) as caught:
-        _follow_build(cadence)
-    message = str(caught.value)
-    assert "cadence_seconds" in message           # knob one
-    assert "history_interval_s" in message        # knob two
-    assert "whole multiple" in message            # the fix
-    assert "refl_10cm" in message                 # why
-
-
-def test_a_follow_block_with_no_cadence_refuses():
-    """Absent means EVERY cycle boundary, which the stash cannot serve."""
-    with pytest.raises(ValueError, match="no cadence_seconds"):
-        _follow_build(None)
-
-
-def test_the_refusal_names_the_watched_parent_not_the_moving_child():
-    """grid_id names the child that MOVES; the tracker reads its parent.
-
-    Naming the wrong domain would send a reader to edit a
-    history_interval_s that has nothing to do with the failure.
-    """
-    with pytest.raises(ValueError) as caught:
-        _follow_build(600.0)
-    message = str(caught.value)
-    assert "grid_id = 1" in message and "parent of the relocating" in message
-
-
 @pytest.mark.parametrize("domains", [
     # A child whose parent_id names no domain, and a domain list with no
-    # history_interval_s at all.  Both are OTHER validators' refusals;
-    # this check must not preempt them with a cadence message that sends
-    # the reader to the wrong knob.
+    # history_interval_s at all.  Both are OTHER validators' refusals.
     [SimpleNamespace(grid_id=1, parent_id=None, time_step=60,
                      time_step_fract_num=0, time_step_fract_den=1,
                      history_interval_s=900.0),
@@ -329,7 +297,7 @@ def _clock(ticks):
     # from t=0 on a 60 s step, matching the schedule stand-ins below.
     return SimpleNamespace(ticks=int(ticks), tick_den=1,
                            elapsed_seconds=float(ticks),
-                           spec=SimpleNamespace(start_ticks=0, step_ticks=60))
+                           spec=SimpleNamespace(start_ticks=0, step_ticks=60, ended=lambda ticks: False))
 
 
 def _model(parent, child):
@@ -369,6 +337,28 @@ def _manual_config(moves, cadence=None):
         moves=tuple(moves))
 
 
+def test_each_axis_of_a_move_stops_at_its_own_edge():
+    """A nest at the eastern edge asked for (3, 3) went (0, 1): the axis with
+    room was cut too, and a storm that runs along the edge got away."""
+    from dataclasses import replace
+
+    from gpuwm.core.nest_relocation import _prevalidate_placement
+
+    parent_plane, _parent, child = _cpu_tree()
+    while True:
+        further = replace(child.cfg, i_parent_start=child.cfg.i_parent_start + 1)
+        try:
+            _prevalidate_placement(further, child.parent)
+        except ValueError:
+            break
+        child.cfg = further
+    runner = _runner(parent_plane, _manual_config([ScheduledRelocationMove(60.0, 3, 3)]))
+    assert runner._clamped_shift(child, (3, 3)) == (0, 3, ["parent_edge"])
+    assert runner._clamped_shift(child, (-1, 3)) == (-1, 3, [])
+    child.cfg = replace(child.cfg, i_parent_start=child.cfg.i_parent_start - 1)
+    assert runner._clamped_shift(child, (3, -2)) == (1, -2, ["parent_edge"])
+
+
 def test_checkpoint_placement_rebuilds_a_disjoint_descendant():
     """A saved footprint may be beyond the entire original fine domain."""
     parent_plane, parent, child = _cpu_tree()
@@ -393,6 +383,34 @@ def test_checkpoint_placement_rebuilds_a_disjoint_descendant():
     assert child.cfg.i_parent_start == want
     assert rebuilt == [(4 * child.cfg.parent_grid_ratio, 0)]
     assert runner.moves_executed == 0
+
+
+def test_a_restored_placement_has_the_window_of_the_follower_inside_it():
+    """The checkpoint of a moved d02 holds d03's rotation window; the d02
+    rebuilt at the saved place has the plane its values are read into."""
+    from gpuwm.core.uh_diag import follow_window_slot
+
+    parent_plane, parent, child = _cpu_tree()
+    child.state = _with_scratch(child.state)
+    shape = (int(child.cfg.run.ny), int(child.cfg.run.nx))
+    child.state.scratch(shape, follow_window_slot(3))[...] = 7.0
+    build = _initializer(parent_plane)
+
+    def initializer(*args, **kwargs):
+        built = build(*args, **kwargs)
+        built.state = _with_scratch(built.state)
+        return built
+
+    model = _model(parent, child)
+    _advance(model, parent, child, 0)
+    runner = _runner(parent_plane, _manual_config(()), initializer=initializer,
+                     provider=lambda *_a, **_k: None)
+    runner.adopt_placement(model, child,
+                           i_parent_start=int(child.cfg.i_parent_start) + 1,
+                           j_parent_start=int(child.cfg.j_parent_start))
+    window = child.state.existing_scratch(follow_window_slot(3))
+    assert window is not None and window.shape == shape
+    assert not window.any()     # the checkpoint's values are written next
 
 
 def test_scheduled_moves_execute_at_their_boundaries(tmp_path):
@@ -822,21 +840,6 @@ def test_run_experiment_front_door_lift_and_residual_refusals(
         runtime._run_experiment(tree, None, tmp_path / "out2")
 
 
-def test_prepared_tree_route_still_refuses_a_corridor_less_follow_source():
-    """A prepared tree runs without the case's GEOG source, so the
-    refusal survives for CORRIDOR-LESS bundles -- and now names the
-    remedy: re-prepare with --statics-corridor (the sealed
-    child-resolution statics the runner crops per move)."""
-    import inspect
-
-    from gpuwm import prepared_domain_tree_forecast as route
-
-    source = inspect.getsource(route)
-    assert "cannot rebuild a relocated child's statics" in source
-    assert "--statics-corridor" in source
-    assert "gpuwm run" in source
-
-
 def test_run_route_wires_initializer_preparer_and_provenance(tmp_path):
     """build_real_relocation_runner assembles the leg-3 machinery: the
     footprint-rebuilt-statics initializer (with its alignment frame,
@@ -882,6 +885,106 @@ def test_run_route_wires_initializer_preparer_and_provenance(tmp_path):
         enabled=True, grid_id=2), domains=exp.domains)
     assert build_real_relocation_runner(
         bounds_only, None, model, tmp_path) is None
+
+
+def test_run_route_moves_a_nest_with_a_nest_inside_it(monkeypatch, tmp_path):
+    """The [case_data] route (ERA5; `gpuwm cyclone-setup --inner-nest` writes
+    such a tree) handed its runner nothing that rebuilds the inner nest, and the
+    forecast stopped at the first move: "has children of its own"."""
+    from gpuwm import runtime
+    from gpuwm.core.nest_relocation import relocate_child
+    from gpuwm.ingest import relocation_init
+    from gpuwm.static.sampling_contract import current_sampling_contract
+
+    plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=60, ny=60)
+    static = {"LANDMASK": np.ones((60, 60), np.float32)}
+    for node in (child, grand):
+        node.clock.spec, node.clock.tick_den = SimpleNamespace(start_ticks=0), 1
+        node.state.elapsed_seconds = 0.0
+    grand.state.pb = np.ones((60, 60), np.float32)
+    before = grand.state.thp.copy()
+    prepared = {gid: SimpleNamespace(static_fields=static,
+                                     static_sampling_contract=current_sampling_contract())
+                for gid in (2, 3)}
+    nodes = {1: parent, 2: child, 3: grand}
+    catalog, data = object(), object()
+    model = SimpleNamespace(
+        node=nodes.__getitem__, nodes_by_grid_id=nodes, _input_catalog=catalog,
+        _prepared_by_grid_id=prepared, walk_parent_first=lambda: iter(nodes.values()),
+        schedule=SimpleNamespace(period_ticks=60, clock=SimpleNamespace(tick_den=1)))
+    exp = SimpleNamespace(
+        relocation=_manual_config((ScheduledRelocationMove(60.0, 1, 0),)),
+        domains=(parent.cfg, child.cfg, grand.cfg), vertical=object(), start_time=None)
+    built = []
+
+    def initializer(**kwargs):
+        built.append(kwargs)
+        if int(kwargs["child_config"].grid_id) == 2:
+            return _initializer(plane)
+        return lambda dc, parent_node, **extra: SimpleNamespace(
+            state=_ramp_state(60, 60, offset=5.0e5, with_seeds=True,
+                              statics=np.ones((60, 60), np.float32)),
+            grid="moved-grid", static_fields=static)
+    monkeypatch.setattr(relocation_init, "real_relocation_initializer", initializer)
+    monkeypatch.setattr(runtime.RealRelocationChildPreparer, "_rebuild_driver",
+                        lambda self, *args, **kwargs: 0.0)
+    runner = runtime.build_real_relocation_runner(exp, data, model, tmp_path)
+    receipt = relocate_child(
+        child, i_parent_start=child.cfg.i_parent_start + 1,
+        j_parent_start=child.cfg.j_parent_start, initializer=runner.initializer,
+        static_provenance=runner.static_provenance, state_digest=lambda state: "digest",
+        staging="host", reground_descendant=runner.reground_descendant)
+    ratio = int(child.cfg.parent_grid_ratio)
+    inner = built[-1]
+    assert inner["catalog"] is catalog and "statics_builder" not in inner
+    assert (inner["reference_i_parent_start"], inner["reference_grid"]) == (
+        int(grand.cfg.i_parent_start) - ratio, "old-grandchild-grid")
+    assert receipt["descendants"][0]["reground"]["static_fields"] == (
+        relocation_init.REAL_DATA_FOOTPRINT_REBUILT_STATICS)
+    assert grand.grid == "moved-grid"
+    np.testing.assert_array_equal(grand.state.thp[..., :60 - 3 * ratio],
+                                  before[..., 3 * ratio:])
+
+
+def test_run_route_wires_the_slide_of_the_nest_around_the_mover(tmp_path):
+    """[relocation.containment] from [case_data] recorded 'containment_refused'
+    at every look and never slid; and a nest inside one that moves is placed
+    from the outermost domain, not from the moving one."""
+    from gpuwm.experiment import ContainmentConfig
+    from gpuwm.runtime import RealRelocationChildPreparer, build_real_relocation_runner
+    from gpuwm.static.lambert import LambertGrid
+    from gpuwm.static.sampling_contract import current_sampling_contract
+
+    _plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=12, ny=12)
+    for node in (child, grand):
+        node.grid = LambertGrid(
+            ref_lat=35.0, ref_lon=-97.0, truelat1=30.0, truelat2=60.0,
+            stand_lon=-97.0, dx=1000.0, dy=1000.0, e_we=13, e_sn=13)
+    nodes = {1: parent, 2: child, 3: grand}
+    model = SimpleNamespace(
+        node=nodes.__getitem__, nodes_by_grid_id=nodes, _input_catalog=object(),
+        _prepared_by_grid_id={gid: SimpleNamespace(
+            static_sampling_contract=current_sampling_contract()) for gid in (2, 3)},
+        walk_parent_first=lambda: iter(nodes.values()),
+        schedule=SimpleNamespace(period_ticks=60, clock=SimpleNamespace(tick_den=1)))
+    relocation = RelocationConfig(
+        enabled=True, grid_id=3, moves=(ScheduledRelocationMove(60.0, 1, 0),),
+        containment=ContainmentConfig(grid_id=2, deadband_cells=2))
+    exp = SimpleNamespace(relocation=relocation, domains=(parent.cfg, child.cfg, grand.cfg),
+                          vertical=object(), start_time=None)
+    runner = build_real_relocation_runner(exp, None, model, tmp_path)
+    assert callable(runner.containment_initializer)
+    assert isinstance(runner.containment_preparer, RealRelocationChildPreparer)
+    assert runner.containment_preparer is not runner.on_child_built
+    assert callable(runner.reground_descendant)
+    # The run hands its writers over by this one call; without them the files
+    # of the nest that slid keep the coordinates of the ground it left.
+    writers = object()
+    runner.attach_writers(writers)
+    assert runner.on_child_built.writers is writers
+    assert runner.containment_preparer.writers is writers
 
 
 # ---------------------------------------------------------------------------
@@ -1242,12 +1345,14 @@ def test_containment_without_a_follow_source_refuses():
             "containment": {"grid_id": 2}}})
 
 
-def test_containment_cadence_must_land_on_root_steps():
-    with pytest.raises(ValueError, match="containment.*whole number"):
-        _build3({"relocation": {
-            "enabled": True, "grid_id": 3,
-            "follow": dict(_PRESSURE_FOLLOW),
-            "containment": {"grid_id": 2, "cadence_seconds": 90.0}}})
+def test_a_containment_cadence_off_the_root_step_says_the_times_it_acts_at(capsys):
+    cfg = _build3({"relocation": {
+        "enabled": True, "grid_id": 3,
+        "follow": dict(_PRESSURE_FOLLOW),
+        "containment": {"grid_id": 2, "cadence_seconds": 90.0}}})
+    assert cfg.containment.cadence_seconds == 90.0
+    assert "[relocation.containment] of" in (said := capsys.readouterr().err)
+    assert "the outer nest is looked at on the first step at or after each interval" in said
 
 
 def test_containment_unknown_key_refuses_by_name():
@@ -1786,3 +1891,204 @@ def test_publishing_a_log_changes_no_decision_the_runner_makes(tmp_path):
                 model.experiment_fingerprint)
 
     assert run(False) == run(True)
+
+
+class _ScratchState(SimpleNamespace):
+    """A CPU state with the named scratch pool of the real one."""
+
+    def scratch(self, shape, slot, dtype=np.float32):
+        return self._scratch.setdefault(slot, np.zeros(shape, dtype=dtype))
+
+    def existing_scratch(self, slot):
+        return self._scratch.get(slot)
+
+
+def _with_scratch(state):
+    return _ScratchState(**vars(state), _scratch={})
+
+
+def _follow_uh(**over):
+    from gpuwm.core.storm_tracking import FollowConfig
+    return FollowConfig(**{**dict(
+        field="uh", threshold=25.0, fallback_threshold=40.0,
+        search_margin_cells=4, min_shift_cells=1, max_shift_cells=4,
+        cooldown_seconds=0.0, radius_km=6.0), **over})
+
+
+@pytest.mark.parametrize("signal", ["uh", "echo"])
+def test_a_nest_that_follows_rotation_inside_a_moving_nest_keeps_its_signal(signal):
+    """d02 moves, d03 on it follows: both planes d03 reads move with d02.
+
+    Before, the rebuilt d02 had no window and no echo, and the run stopped at
+    d02's first move with "the parent state carries no plane".
+    """
+    from gpuwm.core.relocation_runner import RelocationRunnerCollection
+    from gpuwm.core.storm_tracking import StormTracker
+    from gpuwm.core.uh_diag import follow_window_slot
+
+    parent_plane, parent, child = _cpu_tree()
+    child.state = _with_scratch(child.state)
+    ny, nx = int(child.cfg.run.ny), int(child.cfg.run.nx)
+    grand = _grandchild(child, ratio=3, nx=31, ny=31,
+                        ips=nx // 2 - 4, jps=ny // 2 - 4)
+    slot = follow_window_slot(3)
+    ci, cj = grand.cfg.i_parent_start + 4 + 3, grand.cfg.j_parent_start + 4
+    window = child.state.scratch((ny, nx), slot)
+    echo = child.state.scratch((2, ny, nx), "refl_10cm")
+    echo[...] = -35.0
+    (window if signal == "uh" else echo)[..., cj, ci] = 60.0
+
+    build = _initializer(parent_plane)
+
+    def initializer(*args, **kwargs):
+        built = build(*args, **kwargs)
+        built.state = _with_scratch(built.state)
+        return built
+
+    model = _model(parent, child)
+    nodes = {1: parent, 2: child, 3: grand}
+    model.node, model.nodes_by_grid_id = nodes.__getitem__, nodes
+    model.walk_parent_first = lambda: iter((parent, child, grand))
+    outer = _runner(parent_plane, _manual_config(
+        (ScheduledRelocationMove(60.0, 1, 0),)), initializer=initializer,
+        reground_descendant=lambda **_k: {"statics": "rebuilt (test)"})
+    inner = _runner(parent_plane, RelocationConfig(
+        enabled=True, grid_id=3, cadence_seconds=60.0, follow=_follow_uh()),
+        provider=StormTracker(_follow_uh(), uh_slot=slot))
+    # The inner nest's own rebuild is not the subject: hold it after its look.
+    inner.provider.config = _follow_uh(min_shift_cells=4)
+    runners = RelocationRunnerCollection((outer, inner))
+    model._relocation_runner = runners
+    for ticks in (0, 60):
+        _advance(model, parent, child, ticks)
+        grand.clock = _clock(ticks)
+        runners.on_period_begin(model, {1: parent.clock}, period=ticks // 60)
+
+    assert outer.moves_executed == 1
+    seen = [row for row in inner.receipts[-1]["tracker_receipts"]
+            if row.get("t") == 60.0][-1]
+    assert seen["field_used"] == ("uh" if signal == "uh" else "reflectivity")
+    # One root cell east is parent_grid_ratio cells west on d02's own grid.
+    assert seen["centroid_parent_ij"] == [
+        ci - int(child.cfg.parent_grid_ratio), cj]
+    assert not child.state.existing_scratch(slot).any()
+
+
+def test_the_refine_grid_rotation_window_is_emptied_after_each_look():
+    """Stage two reads "since the last look" too, not the whole swath."""
+    from gpuwm.core.storm_tracking import StormTracker
+
+    parent_plane, parent, child = _cpu_tree()
+    parent.state = _with_scratch(parent.state)
+    child.state = _with_scratch(child.state)
+    dc = child.cfg
+    ny, nx = int(dc.run.ny), int(dc.run.nx)
+    outer = parent.state.scratch(
+        (int(parent.cfg.run.ny), int(parent.cfg.run.nx)), "uh_follow_window")
+    fine = child.state.scratch((ny, nx), "uh_follow_window")
+    follow = _follow_uh(refine_grid_id=2, min_shift_cells=4)
+    runner = _runner(parent_plane, RelocationConfig(
+        enabled=True, grid_id=2, cadence_seconds=60.0, follow=follow),
+        provider=StormTracker(follow))
+    model = _model(parent, child)
+    ratio = int(dc.parent_grid_ratio)
+    centres = []
+    for look, (at, peak) in enumerate(((nx // 2 - 6, 90.0), (nx // 2 + 6, 60.0)), 1):
+        fine[ny // 2, at] = max(fine[ny // 2, at], peak)
+        outer[dc.j_parent_start - 1 + ny // 2 // ratio,
+              dc.i_parent_start - 1 + at // ratio] = peak
+        _advance(model, parent, child, 60 * look)
+        runner.on_period_begin(model, {1: parent.clock}, period=look)
+        row = [r for r in runner.receipts[-1]["tracker_receipts"]
+               if "refinement" in r][-1]
+        centres.append(row["refinement"]["refined_centroid_parent_ij"][0])
+    # The storm went 12 fine cells east, and its weaker second look is what
+    # places the centre, not the stronger track it left behind.
+    assert centres[1] - centres[0] == pytest.approx(12 / ratio, abs=1e-3)
+
+
+def test_each_look_adds_its_row_to_the_receipts_and_leaves_the_rest_alone(tmp_path, monkeypatch):
+    """Without ``cadence_seconds`` every step is a look, and every look wrote
+    all the rows before it again.  The file holds the same bytes as then."""
+    import gpuwm.core.relocation_runner as rr
+
+    parent_plane, parent, child = _cpu_tree()
+    model, path = _model(parent, child), tmp_path / "relocation_receipts.json"
+    runner = _runner(parent_plane, _manual_config((
+        ScheduledRelocationMove(120.0, 1, 0), ScheduledRelocationMove(240.0, 0, 1))),
+        receipts_path=path)
+    whole = []
+    real = rr._atomic_json
+    monkeypatch.setattr(rr, "_atomic_json", lambda to, what: (whole.append(len(what["receipts"])), real(to, what)))
+
+    def as_written_whole():
+        real(tmp_path / "whole.json", {
+            "contract": rr.RELOCATION_RUNNER_CONTRACT, "config": runner.config.receipt(),
+            "receipts": [*getattr(runner, "prior_receipts", ()), *runner.receipts]})
+        return (tmp_path / "whole.json").read_bytes()
+
+    for ticks in range(0, 601, 60):
+        _advance(model, parent, child, ticks)
+        runner.on_period_begin(model, {1: parent.clock}, period=ticks // 60)
+        if ticks:
+            assert path.read_bytes() == as_written_whole(), ticks
+        if ticks == 300:                    # a resume adds its row without writing it
+            runner.receipts.append({"event": "continuity-restored", "place": "K\u00f6ln\n"})
+    assert whole == [1]
+    runner.close_receipt(model)
+    assert whole == [1, 12] and path.read_bytes() == as_written_whole()
+    runner.close_receipt(model)             # the second summary takes the first one's place
+    assert whole == [1, 12, 12] and path.read_bytes() == as_written_whole()
+
+
+def test_the_receipts_are_written_whole_when_the_file_is_not_the_one_left_there(tmp_path):
+    from gpuwm.core.relocation_runner import _GrowingReceipts
+
+    path, writer = tmp_path / "r.json", _GrowingReceipts()
+    rows = [{"n": 1}]
+    document = lambda: {"contract": "c", "config": {"a": 1}, "receipts": list(rows)}
+    writer.write(path, document())
+    for break_it in (lambda: path.unlink(), lambda: path.write_text("{}"),
+                     lambda: rows.__setitem__(0, {"n": "another first row"}), lambda: rows.pop(0)):
+        rows.append({"n": len(rows) + 1})
+        writer.write(path, document())
+        break_it()
+        rows.append({"n": -1})
+        writer.write(path, document())
+        assert json.loads(path.read_text()) == document()
+
+
+def test_a_full_disk_leaves_the_receipts_readable(tmp_path, monkeypatch):
+    import builtins
+
+    import gpuwm.core.relocation_runner as rr
+
+    path, writer = tmp_path / "r.json", rr._GrowingReceipts()
+    rows = [{"n": 1}]
+    writer.write(path, {"receipts": list(rows)})
+    before = path.read_bytes()
+
+    class Full:
+        def __init__(self, stream):
+            self.stream, self.calls = stream, 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            self.stream.close()
+
+        def write(self, data):
+            self.calls += 1
+            if self.calls == 1:
+                self.stream.write(data[:7])
+                raise OSError(28, "No space left on device")
+            return self.stream.write(data)
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+    real = builtins.open
+    monkeypatch.setattr(rr, "open", lambda *a, **k: Full(real(*a, **k)), raising=False)
+    assert not writer._append(path, [{"n": 2}])
+    assert path.read_bytes() == before

@@ -400,7 +400,7 @@ def _domain_start(domain, exp):
 
 def run_terrain_fields(exp, grids, *, root_terrain, static_catalog,
                        static_highres=None, corridors: bool = True,
-                       statics_corridor=None) -> list[TerrainField]:
+                       statics_corridor=None, corridor_terrain=None) -> list[TerrainField]:
     """Every terrain field this experiment's run can touch, in one list.
 
     The root's is the array the caller already built (post-overlay, so it
@@ -419,8 +419,12 @@ def run_terrain_fields(exp, grids, *, root_terrain, static_catalog,
     ``HGT_M`` out of the complete field set it merges, so those domains
     are surveyed on the complete build to stay equal to the terrain they
     will run on.
+
+    ``corridor_terrain`` (``{grid id: terrain}``) is the ground of corridors
+    the run holds already; it is read as it is.
     """
 
+    corridor_terrain = {} if corridor_terrain is None else dict(corridor_terrain)
     from gpuwm.static.build import (build_static_for_domain, build_terrain,
                                     geog_selection_from_catalog)
     from gpuwm.static.corridor import (corridor_grid, moving_grid_ids,
@@ -452,7 +456,7 @@ def run_terrain_fields(exp, grids, *, root_terrain, static_catalog,
     # corridor's crop, smoothed at corridor scale (plan call 5, 2.9.0), so
     # its moves share edge heights whatever its own footprint would need.
     born_on_corridor = (frozenset(validated_corridor_selection(
-        exp, statics_corridor)) if len(exp.domains) > 1 else frozenset())
+        exp, statics_corridor)) if len(exp.domains) > 1 else frozenset()) | frozenset(corridor_terrain)
     for dc in exp.domains[1:]:
         gid = int(dc.grid_id)
         selection = geog_selection_from_catalog(static_catalog, gid)
@@ -500,6 +504,11 @@ def run_terrain_fields(exp, grids, *, root_terrain, static_catalog,
         # parent-resolution grid, and the survey read parent-resolution
         # terrain over ratio times the frame's extent on each axis, offset
         # from it.
+        if gid in corridor_terrain:
+            fields.append(TerrainField(
+                f"d{gid:02d} statics corridor",
+                np.asarray(corridor_terrain[gid], dtype=np.float64), float(dc.run.base_temp)))
+            continue
         plan = planned_corridor(exp, dc)
         reference = grid_by_id[gid]
         selection = geog_selection_from_catalog(static_catalog, gid)
@@ -527,7 +536,7 @@ def run_terrain_fields(exp, grids, *, root_terrain, static_catalog,
 
 def adapt_experiment_for_statics(exp, grids, *, root_terrain, static_catalog,
                                  static_highres=None, announce=None,
-                                 statics_corridor=None):
+                                 statics_corridor=None, corridor_terrain=None):
     """The prepare door's one call: survey this run's ground, then adapt.
 
     Every source door goes through here, so adding a source adds no
@@ -537,7 +546,8 @@ def adapt_experiment_for_statics(exp, grids, *, root_terrain, static_catalog,
 
     fields = run_terrain_fields(
         exp, grids, root_terrain=root_terrain, static_catalog=static_catalog,
-        static_highres=static_highres, statics_corridor=statics_corridor)
+        static_highres=static_highres, statics_corridor=statics_corridor,
+        corridor_terrain=corridor_terrain)
     return adapt_experiment_vertical(exp, fields, announce=announce)
 
 

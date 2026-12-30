@@ -90,6 +90,7 @@ class DeviceCoupler:
         record_module('gpuwm.ocean.coupling:roughness',source=roughness_cuda,options=(),module=roughness_module)
         self._spectral_roughness=roughness_module.get_function('spectral_roughness')
         self.forcing=None
+        self.taken=None  # called once the atmosphere's planes have been read (gpuwm.ocean.windows)
 
     @property
     def feedback_z0(self):
@@ -112,6 +113,7 @@ class DeviceCoupler:
                  *outputs,np.int32(grid_relative),np.int32(n)))
         else:
             self.exchange.forcing((u10,v10,psfc,ustar,temperature,qv),outputs,grid_relative=grid_relative)
+        if self.taken is not None:self.taken()
         f=AtmosphereForcing(**b,time_seconds=float(time_seconds));self.forcing=f
         if self.waves is not None:self.waves.set_forcing(f)
         if self.surge is not None:self.surge.set_forcing(f)
@@ -131,15 +133,21 @@ class DeviceCoupler:
             self.surge.step(dt)
         self.steps+=1
 
+    def coarse_roughness(self,alpha=None,z0=None):
+        """The spectral roughness on the wave grid, from the waves and the winds of the last hand-off."""
+        import numpy as np
+        o=self.waves.outputs;n=self.grid.nx*self.grid.ny
+        self._spectral_roughness(((n+255)//256,),(256,),
+            (o.z0,o.dspr,self.buffers['u10'],self.buffers['v10'],self.buffers['ustar'],
+             self.bathymetry.wet,self.alpha if alpha is None else alpha,self.z0 if z0 is None else z0,np.int32(n)))
+
     def surface_roughness(self, znt,ustar,*,ice=None):
         import numpy as np
         if self.waves is None or not self.roughness_feedback:return
         if self.cost is not None:self.cost.stages['roughness_feedback'].begin()
         o=self.waves.outputs;n=self.grid.nx*self.grid.ny
         if hasattr(o,'z0') and hasattr(o,'dspr'):
-            self._spectral_roughness(((n+255)//256,),(256,),
-                (o.z0,o.dspr,self.buffers['u10'],self.buffers['v10'],self.buffers['ustar'],
-                 self.bathymetry.wet,self.alpha,self.z0,np.int32(n)))
+            self.coarse_roughness()
             if self.exchange is not None:
                 self.exchange.prolong(self.z0,self.bathymetry.wet,
                                       target=self.exchange.roughness,ice=ice)
@@ -185,14 +193,17 @@ class DeviceCoupler:
             self.advance(self.pending_seconds)
             self.pending_seconds=0.
 
-    def history_fields(self):
-        """Output-cadence device views, consumed by the existing Rust writer."""
+    def history_collect(self):
+        """What the ocean does at each history frame beside handing out its rows."""
         if (self.waves is not None and callable(getattr(self.waves,'collect',None))
                 and self._collected_steps!=self.steps):
             self.diagnostics.append(self.waves.collect())
             self._collected_steps=self.steps
         if self.cost is not None:self.cost.collect()
         if self.output is not None:self.output.collect()
+
+    def history_planes(self):
+        """``{history row: (product, its plane on the wave grid)}``."""
         from .door import rows
         values={'elevation':self.bathymetry.elevation,'wet':self.bathymetry.wet}
         if self.waves is not None:
@@ -202,6 +213,10 @@ class DeviceCoupler:
                 values.update(feedback_z0=self.z0,feedback_charnock=self.alpha)
         if self.surge is not None:
             o=self.surge.outputs;values.update(eta=o.eta,inundation=o.inundation)
-        return {rows()['products'][key]['history_name']:
-                (array if self.exchange is None else self.exchange.history_field(key,array,self.bathymetry.wet))
-                for key,array in values.items()}
+        return {rows()['products'][key]['history_name']:(key,array) for key,array in values.items()}
+
+    def history_fields(self):
+        """Output-cadence device views, consumed by the existing Rust writer."""
+        self.history_collect()
+        return {name:(array if self.exchange is None else self.exchange.history_field(key,array,self.bathymetry.wet))
+                for name,(key,array) in self.history_planes().items()}

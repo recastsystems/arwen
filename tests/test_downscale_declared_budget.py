@@ -34,7 +34,7 @@ def _whole_card():
                    name="NVIDIA L40S", host_source="explicit")
 
 
-def _decide(tmp_path, monkeypatch, declared_vram_gib, *, tiles_mode="auto"):
+def _decide(tmp_path, monkeypatch, declared_vram_gib, *, tiles_mode="auto", reviewed_free_bytes=None):
     """Drive the child runner to its [tiles] decision; return what it judged on."""
     import gpuwm.offline_child_run as child_run
     from tilestream import autoplan
@@ -74,6 +74,8 @@ def _decide(tmp_path, monkeypatch, declared_vram_gib, *, tiles_mode="auto"):
         outdir=tmp_path / "child-run")
     if declared_vram_gib is not None:
         args.declared_vram_gib = declared_vram_gib
+    if reviewed_free_bytes is not None:
+        args.reviewed_free_bytes = reviewed_free_bytes
     with pytest.raises(_Sentinel):
         child_run._run(args, child_run._ChildProgress())
     assert len(seen) == 1
@@ -104,6 +106,70 @@ def test_a_run_that_declares_nothing_reads_the_card_as_before(
     assert kwargs["machine"].name == "NVIDIA L40S"
     assert kwargs["basis"] == downscale_pricing.MEASURED_BASIS
     assert pricing.plan_entry()["machine_free_bytes"] == _WHOLE_CARD_BYTES
+
+
+@pytest.mark.parametrize("drift,kept", ((3, True), (-3, True), (64, True), (65, False), (-2000, False)))
+def test_the_run_plans_on_the_reading_of_its_review(tmp_path, monkeypatch, drift, kept):
+    """Two readings 3 MiB apart gave two answers. A card that really lost its room is planned as it is."""
+    reviewed = _WHOLE_CARD_BYTES + drift * 2**20
+    kwargs, pricing = _decide(tmp_path, monkeypatch, None, reviewed_free_bytes=reviewed)
+    planned = reviewed if kept else _WHOLE_CARD_BYTES
+    assert kwargs["machine"].vram_bytes == pricing.plan_entry()["machine_free_bytes"] == planned
+
+
+def test_the_door_hands_the_runner_the_reading_of_its_review(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+    import gpuwm.downscale as downscale
+    import gpuwm.offline_child_run as offline_child_run
+
+    captured, real, free = [], downscale._sizing_budget, 21 * GIB + 12345
+    monkeypatch.setattr(offline_child_run, "run", lambda namespace: captured.append(namespace) or {"result": "PASS"})
+    door = _child_door(tmp_path)[:-2] + ["--render-products", "none"]
+    assert cli_main(door + ["--out", str(tmp_path / "declared"), "--vram-gib", "16"]) == 0      # no card was read
+    monkeypatch.setattr(downscale, "_sizing_budget", lambda *args, **kwargs: replace(
+        real(*args, **kwargs), measured=True, free_bytes=free))
+    assert cli_main(door + ["--out", str(tmp_path / "read")]) == 0
+    capsys.readouterr()
+    assert [namespace.reviewed_free_bytes for namespace in captured] == [None, free]
+
+
+def test_a_nest_the_review_just_accepted_is_not_refused_by_the_run(monkeypatch):
+    """160 x 160 x 128 at the least memory it is admitted on; the card reads 3 MiB less a moment later."""
+    from dataclasses import replace
+    import test_les_child_memory as les
+    import gpuwm.offline_child_run as child_run
+    from gpuwm.core import streaming
+    from gpuwm.offline_child import OfflineChildContractError
+    from tilestream.autoplan import CannotPlan, Machine
+
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    cfg = replace(les._cfg(2, 128), nx=160, ny=160, whole_nest=None)
+    options, mib = streaming.StreamingOptions(mode="auto"), 2**20
+    card = lambda free: Machine(free, 128 * GIB, device_profile=les.DEVICE)
+
+    def admitted(free):
+        try:
+            downscale_pricing.price_child(cfg, options, machine=card(free), basis=downscale_pricing.MEASURED_BASIS,
+                                          profile=les.DEVICE)
+        except CannotPlan:
+            return False
+        return True
+    low, high = GIB, 12 * GIB
+    assert admitted(high) and not admitted(low)
+    while high - low > mib:
+        middle = (low + high) // 2
+        low, high = (low, middle) if admitted(middle) else (middle, high)
+    monkeypatch.setattr(downscale_pricing, "cold_card", lambda options, *, cfg=None: downscale_pricing.ColdCard(
+        machine=card(high - 3 * mib), profile=les.DEVICE))
+    devices = Namespace(enabled=False)
+    with pytest.raises(OfflineChildContractError, match="no usable road"):
+        child_run._price_on_cold_card(Namespace(), cfg, options, devices, None)
+    args = Namespace(reviewed_free_bytes=high)
+    first = child_run._price_on_cold_card(args, cfg, options, devices, None)
+    again = child_run._price_on_cold_card(args, cfg, options, devices, None)
+    assert first[1].decision.stream and first[2].vram_bytes == again[2].vram_bytes == high
+    assert first[1].decision.ntiles == again[1].decision.ntiles
 
 
 def test_a_declaration_larger_than_the_card_leaves_the_card_binding():

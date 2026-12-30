@@ -371,6 +371,11 @@ _ENCODED_IMAGE_VALUE = re.compile(r'("cubin_xz_base64": ")[A-Za-z0-9+/=]*(")')
 _STATION_NAME_FILES = frozenset({"gpuwm/data/stations/world-stations.v1.json", "gpuwm/verify/ftz_claim_sites.json"})
 _STATION_NAME = re.compile("Sil" + "ver(?= [A-Z][a-z])")
 
+#: The towns of the ground maps (``--look next``): a dozen American towns hold the metal in their name, alone or as the
+#: head of one word.  Masked only in this table of names and places.  Breakage it prevents: the same, by a town.
+_TOWN_NAME_FILES = frozenset({"tools/rustwx/assets/basemap/ground/places.tsv"})
+_TOWN_NAME = re.compile("Sil" + "ver")
+
 
 def _radar_writer_masked(name: str, text: str) -> str:
     """``text`` with the sanctioned spellings and the encoded kernel images masked, in their pinned files only."""
@@ -379,6 +384,8 @@ def _radar_writer_masked(name: str, text: str) -> str:
         text = _ENCODED_IMAGE_VALUE.sub(r"\1\2", text)
     if name in _STATION_NAME_FILES:
         text = _STATION_NAME.sub("AIRFIELD", text)
+    if name in _TOWN_NAME_FILES:
+        text = _TOWN_NAME.sub("TOWN", text)
     if name in _DISPLAY_LABEL_FILES:
         text = _DISPLAY_LABEL.sub("DISPLAYLABEL", text)
     if name not in _RADAR_WRITER_FILES:

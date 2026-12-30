@@ -44,6 +44,22 @@ def _prepare_model_graph(state, cfg):
         _device_tables(state.physics.noah_params, NOAH_LAYER_THICKNESS_M)
 
 
+def _stage_radiation_times(state, cfg, interval, *, model_levels):
+    """Stage the sun's position of every step of a pass that is captured as one graph.
+
+    The schemes read what is staged only under capture; a pass that runs as it goes works the sun out at its radiation
+    calls, as the forecast does.  It staged them all the same, and a long filter paid for each of its steps.
+    """
+    from gpuwm.core.dfi_graph import capture_enabled
+    if not capture_enabled():
+        return
+    from gpuwm.core.radiation_composition import radiation_adapters
+    for adapter in radiation_adapters(state.physics.radiation_callable):
+        prepare = getattr(adapter,'prepare_graph_times',None)
+        if prepare is not None:
+            prepare(cfg,interval.times(),model_levels=model_levels,p_top=state.p_top)
+
+
 _SELECTOR_NAMES = {1: 'DFL', 2: 'DDFI', 3: 'TDFI'}
 
 
@@ -95,14 +111,25 @@ def _initialize_tree(model, *, start_time, output_directory):
                                       output_directory=output_directory)
     from gpuwm.core.dfi_output import DfiOutput
     output = DfiOutput(model,start_time,output_directory)
-    epoch,receipts = initialize_domain(root.state,cfg,selector=cfg.dfi_opt,
+    settings = dict(selector=cfg.dfi_opt,
         backward_stop=cfg.dfi_bckstop_seconds,forward_stop=cfg.dfi_fwdstop_seconds,
         cutoff=cfg.dfi_cutoff_seconds,filter_selector=cfg.dfi_nfilter,
         save_hydrometeors=bool(cfg.dfi_savehydmeteors),
         time_step=cfg.time_step_dfi,moist_adv_opt=cfg.moist_adv_dfi_opt,
-        history=lambda elapsed,phase:output.capture(root,elapsed,phase),
         pass_complete=output.flush)
-    output.initialized(epoch)
+    # A domain that was built in main memory: its passes run in tiles.
+    streamed = getattr(model,'_streamed_filter',None)
+    if streamed is not None:
+        from gpuwm.core.dfi_tiles import initialize_streamed_domain
+        streamed.frame = {} if cfg.dfi_write_filtered_input else None
+        epoch,receipts = initialize_streamed_domain(streamed,cfg,
+            history=output.of_store(root) if cfg.dfi_write_dfi_history else None,**settings)
+        output.initialized(epoch,frames={root.cfg.grid_id:streamed.frame})
+        streamed.frame = None
+    else:
+        epoch,receipts = initialize_domain(root.state,cfg,
+            history=lambda elapsed,phase:output.capture(root,elapsed,phase),**settings)
+        output.initialized(epoch)
     clock = root.clock
     clock.ticks = int(epoch*clock.tick_den)
     clock.dfi_start_ticks = clock.ticks
@@ -158,10 +185,9 @@ def initialize_domain(state, cfg, *, selector, backward_stop, forward_stop,
     stops the forecast at the original requested end time.
     """
     import cupy as cp
-    from gpuwm.core.dfi_model import ModelDfiState, backward_configuration
+    from gpuwm.core.dfi_model import ModelDfiState, begin_backward, pass_configuration
     from gpuwm.core.dfi_graph import DfiBoundaryClock, capture_model_pass
     from gpuwm.core.dfi_runtime import lifecycle, weights
-    from gpuwm.core.radiation_composition import radiation_adapters
     from gpuwm.ingest.lateral_bc import prepare_lateral_boundary_graph
 
     plan, forecast_start = lifecycle(selector, backward_stop, forward_stop)
@@ -189,9 +215,7 @@ def initialize_domain(state, cfg, *, selector, backward_stop, forward_stop,
         for phase in plan:
             dt = -positive_dt if phase.backward else positive_dt
             interval = _interval(phase.start,phase.stop,dt)
-            phase_cfg = (backward_configuration(cfg,dt=dt,moist_adv_opt=moist_adv_opt)
-                         if phase.backward else replace(cfg,dt=dt,clock_dt=dt,
-                             use_adaptive_time_step=False,sf_ocean_physics=0))
+            phase_cfg = pass_configuration(cfg,phase,dt,moist_adv_opt)
             state.elapsed_seconds = float(phase.start)
             state.domain_start_offset = float(phase.start)
             state._dfi_boundary_start = min(0,backward_stop)
@@ -201,7 +225,7 @@ def initialize_domain(state, cfg, *, selector, backward_stop, forward_stop,
                 factory.restore_base(phase_cfg)
                 binding.export()
                 binding.native.save(backward=True)
-                state.physics = None
+                begin_backward(state,phase_cfg,factory.driver)
             elif selector == 1:
                 binding.export()
                 binding.native.save(backward=False)
@@ -212,11 +236,7 @@ def initialize_domain(state, cfg, *, selector, backward_stop, forward_stop,
                 binding.export()
                 binding.native.restore_hydrometeors()
                 binding.import_filtered()
-                for adapter in radiation_adapters(state.physics.radiation_callable):
-                    prepare = getattr(adapter,'prepare_graph_times',None)
-                    if prepare is not None:
-                        prepare(phase_cfg,interval.times(),model_levels=cfg.nz,
-                                p_top=state.p_top)
+                _stage_radiation_times(state,phase_cfg,interval,model_levels=cfg.nz)
             clock = DfiBoundaryClock(interval,dt)
             if resident is not None:
                 resident.clock = clock
@@ -292,28 +312,63 @@ def initialize_domain(state, cfg, *, selector, backward_stop, forward_stop,
     return forecast_start, tuple(receipts)
 
 
+def _forecast_clock(node, clock, start, *, edges_from_files):
+    """The forecast's own clock on ``node``, at the filtered start.
+
+    The outermost domain counts the time in its boundary record from the start
+    of that record, not from the filtered start, wherever it lies.
+    """
+    import numpy as np
+    node.clock = clock
+    clock.ticks = start*clock.tick_den
+    clock.dfi_start_ticks = clock.ticks
+    clock.step_count = 0
+    clock.mark_force()
+    if node.parent is None and edges_from_files:
+        clock.dtbc_fp32 = np.float32(start)
+
+
+def _waiting_nests(nodes):
+    """The grid ids of the nests that start later than the run: they take no part in the filter.
+
+    WRF opens a nest when its start time has come (nests_to_open, frame/module_nesting.F), and until then it does not
+    exist.  Here it waits, with the input of its own start.  Filtered with the hours before, it was born with the
+    filter's clock: no frame at its start, the others late by the filter's begin, and the run stopped at its second one.
+    """
+    return {node.cfg.grid_id for node in nodes if node.clock.spec.start_ticks}
+
+
 def initialize_nested_tree(model, *, start_time, output_directory):
-    """Run the native recursive DFI walk with ordinary resident nest forcing."""
+    """Run the native recursive DFI walk with ordinary nest forcing.
+
+    The domains of ``model._streamed_filters`` (``{grid id:
+    gpuwm.core.dfi_tiles.StreamedFilter}``) lie in main memory and take their
+    passes in tiles; the others are on the card.  A nest that starts later
+    takes no part (:func:`_waiting_nests`).
+    """
     import cupy as cp
     import numpy as np
     from math import lcm
     from pathlib import Path
     from gpuwm.core.dfi_graph import (DfiBoundaryClock, PassInterval,
         capture_tree_pass)
-    from gpuwm.core.dfi_model import ModelDfiState, backward_configuration
+    from gpuwm.core.dfi_model import ModelDfiState, begin_backward, pass_configuration
     from gpuwm.core.dfi_runtime import lifecycle, weights
-    from gpuwm.core.radiation_composition import radiation_adapters
     from gpuwm.core.nest import nest_field_kinds, _APPLICATION_NAME
     from gpuwm.ingest.lateral_bc import (attach_nest_boundaries,
         prepare_lateral_boundary_graph)
     from gpuwm.prepared_domain_tree_forecast import _atomic_json
     from gpuwm.core.dfi_output import DfiOutput
 
-    nodes = tuple(model.walk_parent_first())
     cfg = model.root.cfg.run
-    output = DfiOutput(model,start_time,output_directory)
     plan, forecast_start = lifecycle(cfg.dfi_opt,cfg.dfi_bckstop_seconds,
                                      cfg.dfi_fwdstop_seconds)
+    everyone = tuple(model.walk_parent_first())
+    waiting = _waiting_nests(everyone)
+    nodes = tuple(n for n in everyone if n.cfg.grid_id not in waiting)
+    legs = {gid:leg for gid,leg in (getattr(model,'_streamed_filters',None) or {}).items() if gid not in waiting}
+    on_card = tuple(n for n in nodes if n.cfg.grid_id not in legs)
+    output = DfiOutput(model,start_time,output_directory,waiting=waiting)
     originals = {n.cfg.grid_id:n.clock for n in nodes}
     steps = {}
     for node in nodes:
@@ -325,14 +380,23 @@ def initialize_nested_tree(model, *, start_time, output_directory):
             steps[gid] = steps[node.parent.cfg.grid_id]/node.cfg.parent_time_step_ratio
     den = lcm(*(dt.denominator for dt in steps.values()))
     bindings = {n.cfg.grid_id:ModelDfiState(n.state,n.cfg.run,
-        save_hydrometeors=bool(cfg.dfi_savehydmeteors)) for n in nodes}
-    factories = {n.cfg.grid_id:n.state._dfi_physics_initialization for n in nodes}
+        save_hydrometeors=bool(cfg.dfi_savehydmeteors)) for n in on_card}
+    factories = {n.cfg.grid_id:n.state._dfi_physics_initialization for n in on_card}
+    for factory in factories.values():      # with what a nest gave its outer domain at the start
+        factory.retain_base()
+    for node in nodes:
+        if node.cfg.grid_id in legs:
+            legs[node.cfg.grid_id].join_tree(node,selector=cfg.dfi_opt,
+                backward_stop=cfg.dfi_bckstop_seconds,
+                save_hydrometeors=bool(cfg.dfi_savehydmeteors),
+                history=output.of_store(node))
     stream = cp.cuda.get_current_stream()
     if stream.ptr == 0:
         stream.synchronize()
         stream = cp.cuda.Stream(non_blocking=True)
     resources, receipts = [], []
-    root_resident = getattr(model.root.state,'_lateral_boundary_device',None)
+    root_resident = (None if model.root.cfg.grid_id in legs else
+                     getattr(model.root.state,'_lateral_boundary_device',None))
     old_root_clock = None if root_resident is None else root_resident.clock
     with stream:
         for phase in plan:
@@ -350,10 +414,12 @@ def initialize_nested_tree(model, *, start_time, output_directory):
                 clock._dfi_backward = bool(phase.backward)
                 node.clock = clock
                 native_cfg = node.cfg.run
-                active = (backward_configuration(native_cfg,dt=float(fpdt),
-                    moist_adv_opt=native_cfg.moist_adv_dfi_opt) if phase.backward else
-                    replace(native_cfg,dt=float(fpdt),clock_dt=float(fpdt),
-                            use_adaptive_time_step=False,sf_ocean_physics=0))
+                if gid in legs:
+                    legs[gid].begin_in_tree(phase,float(fpdt),interval,
+                        weights(abs(phase.stop-phase.start),float(fpdt),
+                                cfg.dfi_cutoff_seconds,cfg.dfi_nfilter))
+                    continue
+                active = pass_configuration(native_cfg,phase,float(fpdt),native_cfg.moist_adv_dfi_opt)
                 configurations[gid] = active
                 state.elapsed_seconds = float(phase.start)
                 state.domain_start_offset = float(phase.start)
@@ -363,7 +429,7 @@ def initialize_nested_tree(model, *, start_time, output_directory):
                     factory.restore_base(active)
                     binding.export()
                     binding.native.save(backward=True)
-                    state.physics = None
+                    begin_backward(state,active,factory.driver)
                 elif cfg.dfi_opt == 1:
                     binding.export()
                     binding.native.save(backward=False)
@@ -374,11 +440,7 @@ def initialize_nested_tree(model, *, start_time, output_directory):
                     binding.export()
                     binding.native.restore_hydrometeors()
                     binding.import_filtered()
-                    for adapter in radiation_adapters(state.physics.radiation_callable):
-                        prepare = getattr(adapter,'prepare_graph_times',None)
-                        if prepare is not None:
-                            prepare(active,interval.times(),model_levels=native_cfg.nz,
-                                    p_top=state.p_top)
+                    _stage_radiation_times(state,active,interval,model_levels=native_cfg.nz)
                 if node.parent is None:
                     if root_resident is not None:
                         root_resident.clock = clock
@@ -398,43 +460,52 @@ def initialize_nested_tree(model, *, start_time, output_directory):
                     float(fpdt),cfg.dfi_cutoff_seconds,cfg.dfi_nfilter))
             interval = model.root.clock.interval
             from gpuwm.core.dfi_timing import TreePassTiming
-            timing = TreePassTiming(stream,nodes)
+            timing = TreePassTiming(stream,on_card) if on_card else None
+            if legs:
+                output.earliest = min((t for n in nodes for t in (*n.clock.interval.times(),phase.stop)
+                                       if output.due(n,t,phase)),default=0)
+            for leg in legs.values():       # the slabs of every domain have left the card
+                leg.cut_windows()
             compiled = capture_tree_pass(model,configurations,bindings,coefficients,
                 interval,stream=stream,reset=bool(phase.reset),backward=bool(phase.backward),
-                history=lambda node:output.capture(node,node.clock.elapsed_seconds,phase),
-                timing=timing)
+                history=lambda node:(legs[node.cfg.grid_id].frame_if_due() if node.cfg.grid_id in legs else
+                                     output.capture(node,node.clock.elapsed_seconds,phase)),
+                timing=timing,legs=legs)
             compiled.submit()
             compiled.finish()
             output.flush()
+            for leg in legs.values():
+                leg.end_in_tree()
             for gid,binding in bindings.items():
                 error = int(binding.native.error.get()[0])
                 if error:
                     raise FloatingPointError(f'DFI d{gid:02d} failed ({error})')
-            for node in nodes:
+            for node in on_card:
                 _require_finite_pass(node.state, phase, cfg.dfi_opt,
                                      label=f'd{node.cfg.grid_id:02d}')
             receipts.append(dict(backward=bool(phase.backward),start=phase.start,
                 stop=phase.stop,reset=bool(phase.reset),pool_bytes=compiled.pool.total_bytes(),
                 domains={str(n.cfg.grid_id):dict(steps=n.clock.step_count,
-                    dt=float(n.clock.dt_fp32),coefficients=coefficients[n.cfg.grid_id].size)
-                    for n in nodes},timing=timing.result()))
+                    dt=float(n.clock.dt_fp32),**(legs[n.cfg.grid_id].receipt if n.cfg.grid_id in legs else
+                    dict(coefficients=coefficients[n.cfg.grid_id].size)))
+                    for n in nodes},timing=timing.result() if timing is not None else {}))
             resources.append((compiled.pool,coefficients))
             pool = compiled.pool
             del compiled
             pool.free_all_blocks()
         bindings.clear()
         for node in nodes:
-            gid,state = node.cfg.grid_id,node.state
+            gid = node.cfg.grid_id
+            if gid in legs:
+                legs[gid].leave_tree(forecast_start,frame=bool(node.cfg.run.dfi_write_filtered_input))
+            state = node.state
             state.elapsed_seconds = float(forecast_start)
-            factories[gid].reinitialize(node.cfg.run,epoch=forecast_start)
-            node.clock = originals[gid]
-            node.clock.ticks = forecast_start*node.clock.tick_den
-            node.clock.dfi_start_ticks = node.clock.ticks
-            node.clock.step_count = 0
-            node.clock.mark_force()
+            if gid not in legs:
+                factories[gid].reinitialize(node.cfg.run,epoch=forecast_start)
+            _forecast_clock(node,originals[gid],forecast_start,
+                            edges_from_files=root_resident is not None or gid in legs)
             if node.parent is None and root_resident is not None:
                 root_resident.clock = old_root_clock
-                node.clock.dtbc_fp32 = np.float32(forecast_start)
             if node.parent is not None:
                 resident = getattr(state,'_lateral_boundary_device',None)
                 if resident is not None:
@@ -442,14 +513,24 @@ def initialize_nested_tree(model, *, start_time, output_directory):
             if node.coupler is not None:
                 node.coupler.invalidate()
                 node.coupler.reset_restart_observation()
+                # The outer domain's land surface is a new one, with its own ground until the nest's next feedback: noted
+                # as given, LANDMASK and LU_INDEX of its files stayed its own under the nest for the whole forecast.
+                node.coupler._ground_fed = node.coupler._lakes_brought = None
+            if gid in legs:
+                continue
             del state._dfi_boundary_start
             if hasattr(state,'_dfi_constant_tables'):
                 del state._dfi_constant_tables
             del state._dfi_diagnostics
             state._dfi_filtered = True
+        for node in everyone:
+            if node.cfg.grid_id in waiting:     # its clock stands with the others' until its start
+                node.clock.ticks = forecast_start*node.clock.tick_den
         model.root.state._dfi_graph_resources = resources
     stream.synchronize()
-    output.initialized(forecast_start)
+    output.initialized(forecast_start,frames={gid:leg.frame for gid,leg in legs.items()})
+    for leg in legs.values():
+        leg.frame = None
     _atomic_json(Path(output_directory)/'dfi-initialization.json',dict(
         selector=cfg.dfi_opt,filter=cfg.dfi_nfilter,forecast_start_seconds=forecast_start,
         passes=receipts,feedback_during_dfi=0,

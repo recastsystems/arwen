@@ -250,6 +250,9 @@ def test_every_shipped_profile_hands_initialize_physics_a_longwave_it_accepts(
         handed.append((kwargs.get("glw"), provenance, longwave))
 
     monkeypatch.setattr(core_physics, "initialize_physics", initialize_physics)
+    from gpuwm.io import history_deflate
+    packers = []        # the warm pass asks for the frame packer too: a run meets it only when its writer is behind
+    monkeypatch.setattr(history_deflate, "warm", lambda: packers.append(1))
 
     declared = 0
     for profile in physics_menu.shipped_profiles():
@@ -267,6 +270,7 @@ def test_every_shipped_profile_hands_initialize_physics_a_longwave_it_accepts(
             declared += 1
     from gpuwm.domain_wizard import profile_switches
     from types import SimpleNamespace
+    assert len(packers) == len(physics_menu.shipped_profiles())
     assert declared == sum(not radiation_scheme_ids(SimpleNamespace(**profile_switches(profile)))[0]
                            for profile in physics_menu.shipped_profiles())
 

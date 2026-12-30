@@ -75,7 +75,8 @@ def test_pinned_decision_reserves_actual_static_acoustic_reach_without_gpu(monke
     options = streaming._options_with_map_factor(
         options, NS(msfu=np.array([1.6]), msfv=np.ones(2)), cfg)
     decision = streaming.decide(cfg, options)
-    assert decision.halo == 22
+    # Ten cells and three for every two of the 8 substeps, and the one the limited transport reads.
+    assert decision.halo == 10 + 12 + 1
     assert decision.tile_nx == 24 and decision.tile_ny == 20
 
 
@@ -93,7 +94,7 @@ def test_planner_prices_the_same_enlarged_window_as_the_decision(monkeypatch):
         return result
     monkeypatch.setattr(autoplan, "plan", record)
     decision = streaming.decide(cfg, options, machine=machine)
-    assert decision.halo == planned[0].halo == 22
+    assert decision.halo == planned[0].halo == 10 + 12 + 1  # as above
     assert decision.resident_bytes == int(planned[0].vram_bytes)
 
 
@@ -137,7 +138,8 @@ def test_prepared_tree_first_plan_uses_complete_static_map_factors(adaptive, mon
     # Match the float32 static fields that DomainState.set_map_coriolis installs.
     live_factor = maximum_map_factor(NS(msfu=u.astype(np.float32), msfv=v.astype(np.float32)))
     required = halo_radius(replace(cfg, time_step_sound=acoustic_step_ceiling(cfg, live_factor)))
-    assert required == (19 if adaptive else 16)
+    # 6 substeps where the map factor shortens the acoustic step, else 4; the limited transport reads one cell more.
+    assert required == (10 + 9 + 1 if adaptive else 10 + 6 + 1)
     assert [node.cfg.grid_id for node in nodes] == [1, 2]
     assert nodes[1].parent is nodes[0]
     for decision in decisions.values():

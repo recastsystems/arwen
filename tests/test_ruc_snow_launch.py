@@ -11,7 +11,7 @@ from gpuwm.core import ruc_tier
 
 @requires_cupy
 @pytest.mark.parametrize("soil", [False, True], ids=["snowtemp", "snowsoil"])
-@pytest.mark.parametrize("mode", ["plain", "books", "mosaic", "closure"])
+@pytest.mark.parametrize("mode", ["plain", "books", "mosaic", "closure", "hail"])
 def test_unfused_snow_temperature_arguments(monkeypatch, soil, mode):
     """Inspect real launch tuples before a missing argument can crash a process."""
     from gpuwm.core import regional_speed, ruc_gpu as gpu
@@ -60,7 +60,11 @@ def test_unfused_snow_temperature_arguments(monkeypatch, soil, mode):
         values["_snow_cover"] = np.array([.2, .6, .9], np.float32)
         values["_snow_mosaic"] = np.array([True, True, False])
 
-    with ruc_tier.ruc_snow_closure_scope(mode == "closure"), pytest.raises(Captured):
+    if mode == "hail":
+        monkeypatch.setenv(ruc_tier.GROUND_COVER_ENV, "0")
+        values["_hail_columns"] = np.array([0., .125, 0.], np.float32)
+    with (ruc_tier.ruc_snow_closure_scope(mode == "closure"),
+          ruc_tier.ruc_hail_melt_scope(mode == "hail"), pytest.raises(Captured)):
         if soil:
             gpu.ruc_snow_soil_step_cuda(values, np.full(3, 10), nroot=4, delt=12., conflx=40.)
         else:
@@ -68,8 +72,10 @@ def test_unfused_snow_temperature_arguments(monkeypatch, soil, mode):
 
     args, = calls
     assert isinstance(args[-1], np.int32) and args[-1] == 3
-    assert len(args) == {"plain": 62, "books": 64, "mosaic": 64, "closure": 66}[mode]
-    if mode in ("books", "mosaic"):
+    assert len(args) == {"plain": 62, "books": 64, "mosaic": 64, "closure": 66, "hail": 68}[mode]
+    if mode == "hail":
+        np.testing.assert_array_equal(args[-4], values["_hail_columns"])
+    if mode in ("books", "mosaic", "hail"):
         cover, mosaic = args[-3:-1]
         assert cover.dtype == np.float32 and cover.flags.c_contiguous
         assert mosaic.dtype == np.bool_ and mosaic.flags.c_contiguous

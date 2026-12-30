@@ -57,6 +57,10 @@ _CHILD_PINNED = (
     'tiles = { mode = "on", tile_nx = 256, tile_ny = 256, nbuffers = 2 }')
 
 
+#: A tree with a moving nest, both asked to run in windows, that was refused at this size.
+_MOVING_ON_GIB = "11"
+
+
 def _nested_auto_tiles(tmp_path, name="tree", *, tree_tiles=_TREE_AUTO,
                        child_tiles=""):
     """A two-domain tree whose child cannot be held resident on that card.
@@ -429,3 +433,20 @@ def test_a_resident_sibling_is_priced_resident_under_either_road(tmp_path,
     assert abs(auto_rows[1]["claim_bytes"]
                - pinned_rows[1]["claim_bytes"]) <= 1, (
         auto_rows[1], pinned_rows[1])
+
+
+def test_a_moving_nest_asked_to_run_in_windows_leaves_room_for_its_second_one(tmp_path, capsys):
+    # Breakage: with mode "on" the parent took the largest windows that fit, the nest then had no room for the window its
+    # move is built in, and a tree that fits in smaller windows was refused.
+    config = _nested_auto_tiles(tmp_path, tree_tiles='[tiles]\nmode = "on"\n', child_tiles=(
+        'follow = { field = "reflectivity", threshold = 20.0, search_margin_cells = 20, min_shift_cells = 1, '
+        'max_shift_cells = 8, cooldown_seconds = 3600.0, cadence_seconds = 3600.0, max_move_parent_cells = 8, '
+        'min_overlap_fraction = 0.5 }'))
+    text = config.read_text(encoding="utf-8").replace("nx = 600\n", "nx = 300\n").replace("ny = 600\n", "ny = 300\n")
+    text = text.replace("[shared]", '[projection]\nmap_proj = "lambert"\nref_lat = 40.0\nref_lon = -95.0\ntruelat1 = 38.5\n'
+                                    'truelat2 = 38.5\nstand_lon = -97.5\n\n[shared]')
+    config.write_text(text, encoding="utf-8")
+    code, out = _check(capsys, config, "--json", "--free-gib", _MOVING_ON_GIB)
+    road = json.loads(out)["tree_road"]
+    assert road["refusal"] is None and [row["road"] for row in road["rows"]] == ["streamed", "streamed"], road["refusal"]
+    assert code == 0 and road["peak_vram_bytes"] <= float(_MOVING_ON_GIB) * 2**30

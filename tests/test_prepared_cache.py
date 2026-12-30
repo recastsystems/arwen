@@ -446,8 +446,10 @@ def test_prepared_cache_extension_rechecks_hardlinked_stage_for_toctou(
     assert not output.exists()
 
 
-def _extension_inputs(tmp_path, *, seam_delta=0.0):
+def _extension_inputs(tmp_path, *, seam_delta=0.0, first=None, added=None):
     prior_identity, suffix_identity, extended_identity = _extension_identities()
+    for identity, code in ((prior_identity, first), (suffix_identity, added), (extended_identity, first)):
+        identity["source_identity"].update(code or {})
     initial, met, boundaries = _fixture()
     suffix_initial, suffix_met, suffix_boundaries = _suffix_fixture(
         seam_delta=seam_delta)
@@ -466,6 +468,49 @@ def _extension_inputs(tmp_path, *, seam_delta=0.0):
         bridge_manifest_extension=_bridge_extension(
             prior_identity, suffix_identity, extended_identity))
     return prior, prior_identity, arguments
+
+
+def _prepared_by(**changes):
+    """What a preparation from a source checkout writes about the code that ran."""
+    return {"identity_source": "git", "git_commit": "c" * 40, "git_tree": "d" * 40,
+            "git_status_short": [" M docs/notes.txt"],
+            "source_sha256": {"gpuwm/ingest/hrrr.py": "1" * 64}, **changes}
+
+
+#: The same checkout when git did not answer in time: the commit is read from .git, the rest names the tree pip knows.
+_SILENT_GIT = _prepared_by(
+    identity_source="installed-editable-source", git_tree=None, git_status_short=None,
+    installed_editable={"source_root": "/another/tree", "git": {"commit_full": "a" * 40, "dirty": None}})
+_WHEEL = _prepared_by(
+    identity_source="installed-wheel-record", git_commit=None, git_tree=None, git_status_short=None,
+    installed_wheel={"record_aggregate_sha256": "5" * 64})
+
+
+@pytest.mark.parametrize("first,added,moved", [
+    (_prepared_by(), _prepared_by(git_status_short=[" M docs/notes.txt", "?? runs/"]), None),
+    (_prepared_by(), _SILENT_GIT, None),
+    (_SILENT_GIT, _prepared_by(), None),
+    (_WHEEL, _WHEEL, None),
+    (_prepared_by(), _prepared_by(source_sha256={"gpuwm/ingest/hrrr.py": "2" * 64}), "source_sha256 gpuwm/ingest/hrrr.py"),
+    (_SILENT_GIT, _prepared_by(source_sha256={"gpuwm/ingest/hrrr.py": "2" * 64}), "source_sha256 gpuwm/ingest/hrrr.py"),
+    (_prepared_by(), _prepared_by(git_commit="e" * 40), "git_commit"),
+    (_prepared_by(), _prepared_by(git_status_short=[" M docs/notes.txt", " M gpuwm/fetch.py"]), "git_status_short"),
+    (_prepared_by(), {**_SILENT_GIT, "git_commit": "e" * 40}, "identity_source"),
+    (_WHEEL, {**_WHEEL, "installed_wheel": {"record_aggregate_sha256": "6" * 64}}, "installed_wheel"),
+    (_prepared_by(), _WHEEL, "identity_source"),
+    (_prepared_by(), _prepared_by(static_highres={"mode": "fine"}), "static_highres"),
+])
+def test_added_hours_are_held_to_the_code_that_prepared_the_first_ones(tmp_path, first, added, moved):
+    """Breakage this prevents: a file written into a source checkout between two preparations, or a git
+    that did not answer in time, refused the added hours of a prepared forecast with no code changed."""
+    _, _, arguments = _extension_inputs(tmp_path, first=first, added=added)
+    output = tmp_path / "extended"
+    if moved is None:
+        assert extend_prepared_cache(output, **arguments)["appended_interval"] == [3600.0, 7200.0]
+        return
+    with pytest.raises(PreparedCacheMismatchError, match=f"executable source identity: {moved}.*prepare the whole window again"):
+        extend_prepared_cache(output, **arguments)
+    assert not output.exists()
 
 
 def _drive_without_hard_links(monkeypatch):
@@ -1034,11 +1079,11 @@ def test_a_v101_shape_header_still_binds_after_the_upgrade():
     # caught up with them (2026-08-30).  The window pair repeated it: the
     # single-domain runner and the stock-WRF export refused every bundle
     # prepared before it, 2.8.0's included, until its entries were added
-    # (A168).
+    # (A168).  end_time (3.1.4) is written only where a nest has one.
     post_v101 = ("start_time", "spawn", "tiles", "output",
                  "retire", "rearm", "follow",
                  "history_begin_s", "history_end_s")
-    assert len(live) == 20
+    assert len(live) == 20 and "end_time" not in live
     for field in post_v101:
         assert field in live
     cached = {key: value for key, value in live.items()
@@ -1049,6 +1094,22 @@ def test_a_v101_shape_header_still_binds_after_the_upgrade():
         cached, live, not_in_use=_undelayed())
     assert differing == []
     assert sorted(tolerated) == sorted(post_v101)
+
+
+def test_a_nest_with_an_end_time_has_an_identity_and_the_same_preparation():
+    """THE BREAKAGE: such a nest stopped its run at its first move, and its preparation, on "Object of type datetime is
+    not JSON serializable"."""
+    from dataclasses import replace
+
+    from gpuwm.core.nest_relocation import base_segment
+    from gpuwm.ingest.prepared_cache import effective_prepared_domain_config, prepared_domain_config_identity
+
+    nest = _live_experiment().domains[1]
+    ends = replace(nest, end_time=datetime(2030, 1, 2, 3, 4, 5))
+    live = prepared_domain_config_identity(ends)
+    assert live["end_time"] == "2030-01-02T03:04:05"
+    base_segment(ends)
+    assert effective_prepared_domain_config(live) == effective_prepared_domain_config(prepared_domain_config_identity(nest))
 
 
 def test_a_field_absent_from_the_header_but_IN_USE_still_refuses():
@@ -1380,7 +1441,9 @@ def test_tolerant_run_entries_carry_their_defaults_into_the_not_in_use_map():
         assert path in not_in_use, (
             f"{path} is in DEFAULT_TOLERANT_IDENTITY_FIELDS but not in "
             f"undelayed_identity_defaults(), so the walk never tolerates it")
-        assert not_in_use[path] == _json_copy(defaults[name]), path
+        # The number of snow flakes a file without the key was made with; its default moved with 3.1.4.
+        absent = "wrf_461" if name == "nssl_snow_number" else defaults[name]
+        assert not_in_use[path] == _json_copy(absent), path
 
 
 def _live_tolerant_run_paths_at_default(live) -> list[str]:
@@ -1731,6 +1794,38 @@ def test_a_prepared_root_restores_to_host_arrays_without_cupy(tmp_path):
     assert completed.stdout.startswith("host-restore"), completed.stdout
 
 
+@pytest.mark.parametrize("prepared,forecast", [(0, 1), (1, 0)])
+def test_one_prepared_start_serves_dynamic_lightning_on_and_off(tmp_path, prepared, forecast):
+    """The identity calls dyn_lightning_option preparation-inert, so the restore must take the bundle."""
+    import subprocess
+    import sys
+
+    script = _HOST_RESTORE_WITHOUT_CUPY.replace(
+        "terrain_opt=1)", f"terrain_opt=1, dyn_lightning_option={prepared})").replace(
+        "        array[...] = (offset + rng.standard_normal(array.shape)).astype(\n"
+        "            array.dtype)",
+        "        if name not in LIGHTNING:\n"
+        "            array[...] = (offset + rng.standard_normal(array.shape)).astype(array.dtype)").replace(
+        "nz, ny, nx = 3, 12, 14",
+        "from gpuwm.state_serialization_contract import DYNAMIC_LIGHTNING_STATE as LIGHTNING\nnz, ny, nx = 3, 12, 14"
+        ).replace(
+        "restored = restore_prepared_cache(",
+        "from dataclasses import replace\n"
+        f"cfg = replace(cfg, dyn_lightning_option={forecast})\n"
+        "restored = restore_prepared_cache(").replace(
+        "    if written is None:\n        continue\n    value = getattr(back, name)",
+        "    if written is None or name in LIGHTNING:\n        continue\n    value = getattr(back, name)")
+    script += f"""
+for name in LIGHTNING:
+    value = getattr(back, name, None)
+    assert (value is not None and not value.any()) if {forecast} else value is None, name
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(tmp_path)],
+        cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr[-4000:]
+
+
 @pytest.mark.parametrize("change", ["none", "map", "independent-inverse"])
 def test_pre_inverse_prepared_cache_binds_old_words_and_derived_inverse(
         tmp_path, change):
@@ -1891,3 +1986,130 @@ def test_a_header_stating_the_default_polar_controls_binds_a_regional_run():
     cached["run"]["polar"] = True
     assert compare_prepared_domain_config(
         cached, live, not_in_use=_undelayed())[1] == ["run.polar"]
+
+
+def _settled(tmp_path, monkeypatch):
+    """A cache whose files are older than the clock's tick, its reader, and the payloads read from now on."""
+    import os
+    import time
+
+    initial, met, boundaries = _fixture()
+    path = tmp_path / "prepared"
+    write_prepared_cache(path, identity={"source": "abc"}, initial_result=initial, met=met, boundaries=boundaries)
+    monkeypatch.setattr(prepared_cache_module, "_PROVEN", {})
+    # The change time cannot be set back: the clock goes on instead.
+    late = time.time_ns
+    monkeypatch.setattr(prepared_cache_module.time, "time_ns", lambda: late() + 10**9)
+    read, load = [], prepared_cache_module.npfiles.load
+    monkeypatch.setattr(prepared_cache_module.npfiles, "load",
+                        lambda stream, **k: (read.append(os.path.basename(stream.name)), load(stream, **k))[1])
+    count = prepared_cache_module._payload_digest
+    monkeypatch.setattr(prepared_cache_module, "_payload_digest",
+                        lambda stream: (read.append(os.path.basename(stream.name)), count(stream))[1])
+    return path, PreparedCacheReader(path, expected_identity={"source": "abc"}), read
+
+
+def test_a_payload_proven_once_is_not_read_again_until_its_file_is_touched(tmp_path, monkeypatch):
+    # Cost: a met_em start read and hashed its new cache twice within a second, and a third time at the end.
+    path, reader, read = _settled(tmp_path, monkeypatch)
+    first = reader.verify_all()
+    assert len(read) == len(reader.arrays)
+    del read[:]
+    assert PreparedCacheReader(path, expected_identity={"source": "abc"}).verify_all() == first and read == []
+    payload = path / reader.arrays["state/u"]["file"]
+    payload.write_bytes(payload.read_bytes())
+    assert reader.verify_all() == first and read == [payload.name]
+
+
+@pytest.mark.parametrize("breakage, said", [("a bit", "fails its manifest"), ("replaced", "fails its manifest"),
+                                            ("cut off", "is unreadable"), ("gone", "is unreadable")])
+def test_a_payload_broken_after_it_was_proven_is_refused_in_the_same_words(breakage, said, tmp_path, monkeypatch):
+    path, reader, _ = _settled(tmp_path, monkeypatch)
+    reader.verify_all()
+    payload = path / reader.arrays["state/u"]["file"]
+    raw = bytearray(payload.read_bytes())
+    raw[-1] ^= 0x01
+    if breakage == "a bit":
+        payload.write_bytes(raw)
+    elif breakage == "replaced":
+        (path / "other").write_bytes(raw)
+        (path / "other").replace(payload)
+    elif breakage == "cut off":
+        payload.write_bytes(raw[:-3])
+    else:
+        payload.unlink()
+    with pytest.raises(PreparedCacheCorruptError) as now:
+        reader.verify_all()
+    monkeypatch.setattr(prepared_cache_module, "_PROVEN", {})
+    with pytest.raises(PreparedCacheCorruptError) as unremembered:
+        reader.verify_all()
+    assert said in str(now.value) and str(now.value) == str(unremembered.value)
+
+
+def test_a_payload_written_within_the_clocks_tick_is_not_remembered(tmp_path, monkeypatch):
+    path, reader, read = _settled(tmp_path, monkeypatch)
+    monkeypatch.setattr(prepared_cache_module.time, "time_ns", lambda: 0)
+    reader.verify_all()
+    reader.verify_all()
+    assert len(read) == 2 * len(reader.arrays)
+
+
+def test_a_start_in_the_process_that_wrote_it_holds_its_edges_once(tmp_path, monkeypatch):
+    from dataclasses import replace
+    initial, met, boundaries = _fixture()
+    path, identity = tmp_path / "cache", {"source": "one process"}
+    write_prepared_cache(path, identity=identity, initial_result=initial, met=met, boundaries=boundaries)
+    reader = PreparedCacheReader(path, expected_identity=identity)
+    read = []
+    from_file = prepared_cache_module.read_manifest_array
+    monkeypatch.setattr(prepared_cache_module, "read_manifest_array",
+                        lambda where, key, spec: read.append(key) or from_file(where, key, spec))
+    by_file = prepared_cache_module._reader_boundaries(reader)
+    assert read and all(key.startswith("lbc/") for key in read)
+    read.clear()
+    reader.hold_edges(boundaries)
+    held = prepared_cache_module._reader_boundaries(reader)
+    assert not read
+    assert prepared_cache_module._forcing_prefix(held) == prepared_cache_module._forcing_prefix(by_file)
+    for name, field in boundaries.intervals[0].fields.items():
+        for side in ("west", "east", "south", "north"):
+            for part in ("value", "tendency"):
+                own = getattr(getattr(field, side), part)
+                assert getattr(getattr(held.intervals[0].fields[name], side), part) is own
+
+    # A table that is not what the cache holds is read from its file.
+    first = next(iter(boundaries.intervals[0].fields))
+    side = getattr(boundaries.intervals[0].fields[first], "west")
+    other = replace(boundaries, intervals=(replace(boundaries.intervals[0], fields={
+        **boundaries.intervals[0].fields, first: replace(boundaries.intervals[0].fields[first],
+                                                         west=replace(side, value=side.value + 1.0))}),))
+    reader.hold_edges(other)
+    again = prepared_cache_module._reader_boundaries(reader)
+    assert read == [f"lbc/0/{first}/west/value"]
+    np.testing.assert_array_equal(getattr(again.intervals[0].fields[first], "west").value, side.value)
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_the_proof_of_an_array_is_the_same_without_holding_it(order, tmp_path, monkeypatch):
+    # The end of a run checks up to 32 arrays at a time: 4 GiB beside the store of a tiled 480 x 400 x 200 domain.
+    array = np.asarray(np.random.default_rng(3).normal(size=(40, 90, 110)).astype("f4"), order=order)
+    np.save(tmp_path / "u.npy", array)
+    spec = dict(file="u.npy", shape=list(array.shape), dtype="float32", nbytes=array.nbytes,
+                sha256=prepared_cache_module._array_sha256(array))
+    held, load = [], prepared_cache_module.npfiles.load
+    monkeypatch.setattr(prepared_cache_module.npfiles, "load", lambda stream, **k: (held.append(1), load(stream, **k))[1])
+    for _ in range(2):
+        prepared_cache_module.prove_manifest_array(tmp_path, "state/u", spec)
+    assert len(held) == (0 if order == "C" else 2)                  # the other order is counted as it was
+    np.testing.assert_array_equal(prepared_cache_module.read_manifest_array(tmp_path, "state/u", spec), array)
+    for wrong in (dict(shape=[40, 110, 90]), dict(dtype="float64"), dict(sha256="0" * 64), dict(nbytes=4)):
+        with pytest.raises(PreparedCacheCorruptError) as proven:
+            prepared_cache_module.prove_manifest_array(tmp_path, "state/u", dict(spec, **wrong))
+        with pytest.raises(PreparedCacheCorruptError) as read:
+            prepared_cache_module.read_manifest_array(tmp_path, "state/u", dict(spec, **wrong))
+        assert str(proven.value) == str(read.value)
+    raw = (tmp_path / "u.npy").read_bytes()
+    for broken in (raw[:-3], raw[:40], b"", b"no array"):
+        (tmp_path / "u.npy").write_bytes(broken)
+        with pytest.raises(PreparedCacheCorruptError, match="is unreadable"):
+            prepared_cache_module.prove_manifest_array(tmp_path, "state/u", spec)

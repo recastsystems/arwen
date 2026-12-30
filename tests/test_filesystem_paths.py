@@ -77,3 +77,26 @@ def test_a_shared_read_handle_never_blocks_the_writers_replace(tmp_path):
     assert filesystem_paths.read_shared_bytes(target) == b'{"revision": 2}'
     with pytest.raises(FileNotFoundError):
         filesystem_paths.open_shared_read(tmp_path / "absent.json")
+
+
+def test_a_pattern_takes_the_folders_that_are_there_as_written(tmp_path, monkeypatch):
+    """A quoted frame pattern, or an ensemble member folder, below ``run [2]``."""
+    from gpuwm.filesystem_paths import matching_paths
+    from gpuwm.render_compare import _expand_patterns
+    from gpuwm.verify.ensemble import members
+
+    run = tmp_path / "run [2]"
+    frames = [run / "members" / "member-001" / "wrfout" / f"wrfout_d01_2026-05-01_{hour}_00_00"
+              for hour in ("18", "19")]
+    frames[0].parent.mkdir(parents=True)
+    for frame in frames:
+        frame.write_bytes(b"")
+    names = [str(frame) for frame in frames]
+    assert matching_paths(frames[0].parent / "wrfout_d01_*") == names
+    assert _expand_patterns([frames[0].parent / "wrfout_d01_*"]) == frames
+    row, = members.expand({"path": str(run)})
+    assert list(members.WrfoutMember(row).files.values()) == names
+    assert matching_paths(tmp_path / "run ?2*" / "none_*") == []
+    monkeypatch.chdir(frames[0].parent)
+    assert matching_paths("wrfout_*_18_*") == [frames[0].name]
+    assert matching_paths(tmp_path / "run*" / "members") == [str(run / "members")]

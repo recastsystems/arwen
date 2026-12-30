@@ -157,7 +157,7 @@ def test_independent_runtime_follower_receives_its_track_config(tmp_path,monkeyp
     assert (tmp_path/"storm-track.d02.csv").exists()
 
 
-def test_stash_backed_follower_cadence_still_refuses_at_configuration_load():
+def test_a_reflectivity_follower_looks_between_the_parents_frames():
     from dataclasses import replace
     from gpuwm import cyclone_setup
     from gpuwm.core.nest_lifecycle import validate_follow_tracks
@@ -166,6 +166,5 @@ def test_stash_backed_follower_cadence_still_refuses_at_configuration_load():
     tracker = FollowConfig(field="uh", threshold=100., fallback_threshold=35.,
         search_margin_cells=5, min_shift_cells=1, max_shift_cells=6, cooldown_seconds=0.)
     follow = replace(child.follow, tracker=tracker, track=None)
-    domains = [exp.root, replace(child, follow=follow)]
-    with pytest.raises(ValueError, match="whole multiple"):
-        validate_follow_tracks(domains, exp.relocation, "fixture.toml")
+    assert follow.cadence_seconds % exp.root.history_interval_s != 0
+    validate_follow_tracks([exp.root, replace(child, follow=follow)], exp.relocation, "fixture.toml")

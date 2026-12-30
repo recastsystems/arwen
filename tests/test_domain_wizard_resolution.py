@@ -126,26 +126,32 @@ def test_fixed_polygon_requires_streaming_at_the_same_card_budget(
     path.write_text(json.dumps({"type": "Polygon", "coordinates": [[
         [-104., 31.], [-91., 31.], [-91., 39.], [-104., 39.], [-104., 31.]]]}))
     footprint = wizard.load_polygon_footprint(path)
-    kwargs = dict(footprint=footprint, buffers_km=(0.,), free_bytes=FREE,
+    free = int(9.25 * wizard.GIB)
+    kwargs = dict(footprint=footprint, buffers_km=(0.,), free_bytes=free,
                   hours=6, start_time=START,
                   projection=wizard._projection_entries(35.3, -97.5, "auto"),
                   source="gfs", name="fixed", ratios=(), root_dx_m=3000.,
-                  nz=76, vram_gib=12.)
+                  nz=76, vram_gib=10.)
     with pytest.raises(wizard.DomainFitError, match="polygon.*requires"):
         wizard.fit_polygon_ladder(**kwargs)
     dims, exp = wizard.fit_polygon_ladder(**kwargs, tiles="auto")
     assert exp.domains[0].run.nz == 76
     assert exp.tiles.mode == "auto"
     wizard.verify_polygon_containment(exp, footprint, (0.,))
-    phases = wizard._sizing_phases(exp, free_bytes=FREE, source="gfs",
-                                   vram_gib=12., forcing_interval_seconds=10800.)
-    budget = wizard.sizing_budget_bytes(exp, free_bytes=FREE, vram_gib=12.,
+    phases = wizard._sizing_phases(exp, free_bytes=free, source="gfs",
+                                   vram_gib=10., forcing_interval_seconds=10800.)
+    budget = wizard.sizing_budget_bytes(exp, free_bytes=free, vram_gib=10.,
                                           forcing_interval_seconds=10800.)
     assert phases.streamed is not None
     assert phases.peak_envelope_bytes <= budget
     assert phases.resident_forecast_envelope_bytes > budget
     assert phases.ingest is not None
-    assert {call["vram_bytes"] for call in declared_machine} == {FREE}
+    assert {call["vram_bytes"] for call in declared_machine} == {free}
+    # A 12 GB card holds the same area whole, and offering tiles does not
+    # turn it away: the plan of the tiles is asked for the same card.
+    larger = {**kwargs, "free_bytes": FREE, "vram_gib": 12.}
+    assert wizard.fit_polygon_ladder(**larger)[0] == dims
+    assert wizard.fit_polygon_ladder(**larger, tiles="auto")[0] == dims
 
 
 def test_more_levels_are_priced_before_the_point_fit(declared_machine):
@@ -167,23 +173,23 @@ def test_streaming_does_not_remove_the_ingest_admission_term(declared_machine):
     # 12 GiB card's 11.54 GB budget; 700x700x76 prices at 14.3 GB, over it,
     # so the term still binds here and the assertions below keep their
     # meaning.
+    whole = wizard.experiment_from_text(
+        config(nz=76, tiles="off", dims=[(700, 700)]), source="<large>")
+    budget = wizard.sizing_budget_bytes(whole, free_bytes=FREE, vram_gib=12.,
+                                          forcing_interval_seconds=10800.)
+    # A whole domain is prepared on the card in one piece: its term binds.
+    phases = wizard._sizing_phases(whole, free_bytes=FREE, source="gfs", vram_gib=12.,
+                                   preprocess_backend="cuda")
+    assert phases.streamed is None
+    assert phases.ingest_envelope_bytes > budget
+    # In tiles the card prepares it in batches: they are the card's term, and
+    # the same working set is host RAM, still priced and still an admission term.
     exp = wizard.experiment_from_text(
         config(nz=76, tiles="auto", dims=[(700, 700)]), source="<large>")
-    budget = wizard.sizing_budget_bytes(exp, free_bytes=FREE, vram_gib=12.,
-                                          forcing_interval_seconds=10800.)
-    # Prepared on the card: the device ingest term stays and binds.
-    phases = wizard._sizing_phases(exp, free_bytes=FREE, source="gfs", vram_gib=12.,
-                                   preprocess_backend="cuda")
-    assert phases.streamed is not None
-    assert phases.forecast_envelope_bytes < phases.ingest_envelope_bytes
-    assert phases.peak_envelope_bytes == phases.ingest_envelope_bytes > budget
-    # Prepared on the host, which a [tiles] declaration selects for this
-    # source: the card holds nothing in that phase, and the same working
-    # set is host RAM, still priced and still an admission term.
     phases = wizard._sizing_phases(exp, free_bytes=FREE, source="gfs", vram_gib=12.)
     assert phases.streamed is not None
-    assert phases.preprocess_backend == "cpu"
-    assert phases.ingest_envelope_bytes == 0
+    assert phases.ingest.held_on_host and phases.ingest.in_batches
+    assert wizard.GIB < phases.ingest_envelope_bytes < 2 * wizard.GIB
     assert phases.host_preparation_bytes == phases.ingest.host_preprocess_bytes
     assert phases.host_preparation_bytes > phases.streamed.host_bytes
     # Refused on what it certainly holds, never on the estimate above it.
@@ -208,7 +214,7 @@ def small_host(monkeypatch):
     return host
 
 
-def test_cpu_preparation_larger_than_host_ram_is_refused(small_host):
+def test_a_preparation_larger_than_host_ram_is_refused(small_host):
     free = int(wizard.card_assumed_free_gib(48.) * wizard.GIB)
     exp = wizard.experiment_from_text(
         config(nz=76, tiles="auto", dims=[(902, 720)]), source="<resident>")
@@ -217,8 +223,8 @@ def test_cpu_preparation_larger_than_host_ram_is_refused(small_host):
         wizard._sizing_phases(exp, free_bytes=free, source="gfs", vram_gib=48.)
     assert refused.value.resource == "host"
     phases = refused.value.phases
-    assert phases.streamed is None and phases.preprocess_backend == "cpu"
-    assert phases.ingest_envelope_bytes == 0
+    assert phases.streamed is None and phases.ingest.held_on_host
+    assert phases.ingest.in_batches and phases.ingest_envelope_bytes < 2 * wizard.GIB
     assert phases.host_preparation_floor_bytes > small_host["bytes"]
     # A host that holds the floor is not refused, even where the estimated
     # peak is over its RAM: that preparation may complete.
@@ -229,7 +235,7 @@ def test_cpu_preparation_larger_than_host_ram_is_refused(small_host):
     admitted = wizard._sizing_phases(exp, free_bytes=free, source="gfs", vram_gib=48.)
     assert admitted.host_preparation_bytes == phases.host_preparation_bytes
     line = wizard.sizing_summary(exp, admitted.forecast, free, 48., admitted)
-    assert (f"preparation on the CPU holds about "
+    assert (f"preparation in batches on the card holds about "
             f"{admitted.host_preparation_bytes / wizard.GIB:.2f} GiB of the "
             "host's 128.00 GiB of RAM") in line
 
@@ -246,7 +252,7 @@ def test_fit_never_admits_a_preparation_the_host_cannot_hold(small_host):
     budget = wizard.sizing_budget_bytes(exp, free_bytes=free, vram_gib=48.,
                                           forcing_interval_seconds=10800.)
     host_target = small_host["bytes"] - wizard.fit_headroom_bytes(small_host["bytes"])
-    assert phases.preprocess_backend == "cpu"
+    assert phases.ingest.held_on_host
     # Steered on the estimated peak, which is above the refusal's floor.
     assert 0 < phases.host_preparation_floor_bytes < phases.host_preparation_bytes
     assert phases.host_preparation_bytes <= host_target

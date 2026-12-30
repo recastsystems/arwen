@@ -563,6 +563,32 @@ def worktree_is_clean(git: dict | None) -> bool:
 # git, in exactly one subprocess
 # ---------------------------------------------------------------------------
 
+#: Root -> the answer under way (a concurrent.futures.Future).
+_git_ahead: dict = {}
+
+
+def start_git_identity() -> None:
+    """Ask git about the tree this package runs from, on a thread; the first :func:`git_identity` of it takes the answer.
+
+    In a checkout the two git commands took 0.1 to 0.4 s of every command before it said its first word; a typed
+    command asks before it builds its parser.  An installed package (no ``.git`` beside it) asks nothing."""
+    from concurrent.futures import Future
+    import threading
+
+    root = Path(__file__).resolve().parents[1]
+    if root in _git_ahead or not (root / ".git").exists():
+        return
+    from gpuwm import runtime_manifest  # noqa: F401 - imported here and not by two threads at once
+    answer = _git_ahead[root] = Future()
+
+    def ask():
+        try:
+            answer.set_result(_git_identity(root))
+        except BaseException as error:  # noqa: BLE001 - handed to the caller that takes it
+            answer.set_exception(error)
+    threading.Thread(target=ask, name="git-identity", daemon=True).start()
+
+
 def git_identity(root: Path) -> dict | None:
     """``{branch, commit, commit_full, dirty, ...}`` for a checkout, else None.
 
@@ -589,6 +615,11 @@ def git_identity(root: Path) -> dict | None:
     commit to this run.
     """
 
+    ahead = _git_ahead.pop(Path(root), None)
+    return _git_identity(root) if ahead is None else ahead.result()
+
+
+def _git_identity(root: Path) -> dict | None:
     root = Path(root)
     executable = git_executable()
     if executable is None:

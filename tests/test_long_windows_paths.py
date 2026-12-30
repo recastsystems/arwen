@@ -204,3 +204,163 @@ def test_a_folder_that_fits_gfs_is_spelled_extended_for_a_longer_named_source(tm
     _extend_outdir(args, tmp_path / "forecast.toml", {"fetch": table})
     assert str(args.outdir).startswith(EXTENDED)
     assert len(str(folder)) + depth >= WINDOWS_MAX_PATH
+
+
+@pytest.fixture
+def code_page(monkeypatch):
+    """Text with no named encoding is read and written as cp1252, as on a Western Windows."""
+    import builtins
+    import io
+    import subprocess
+
+    monkeypatch.setattr(io, "text_encoding", lambda encoding, stacklevel=2: encoding or "cp1252")
+    plain = builtins.open
+
+    def windows_open(file, mode="r", buffering=-1, encoding=None, *rest, **named):
+        return plain(file, mode, buffering, encoding or (None if "b" in mode else "cp1252"), *rest, **named)
+
+    monkeypatch.setattr(builtins, "open", windows_open)
+    launch = subprocess.Popen.__init__
+
+    def windows_launch(self, *args, **kwargs):
+        if kwargs.get("text") and not kwargs.get("encoding"):
+            kwargs["encoding"] = "cp1252"
+        launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", windows_launch)
+
+
+def test_go_reads_a_config_whose_comment_the_code_page_cannot_hold(tmp_path, code_page, capsys):
+    """`gpuwm go` ended at such a comment: "'charmap' codec can't decode byte 0x81"."""
+    from gpuwm import cli
+
+    config = tmp_path / "forecast.toml"
+    assert cli.main(["domain", "--point", "41.5,-94", "--point-extent-km", "720", "--root-dx", "12",
+                     "--source", "gfs", "--cycle", "2024-05-21T18", "--hours", "3", "--card", "12gb",
+                     "--out", str(config)]) == 0
+    config.write_bytes("# \u00c1rea, \u201cfirst try\u201d\n".encode("utf-8") + config.read_bytes())
+    capsys.readouterr()
+    code = cli.main(["go", str(config), "--dry-run"])
+    shown = capsys.readouterr()
+    assert code == 0, shown.err
+    assert "codec can't decode" not in shown.err
+
+
+def test_an_imported_namelist_with_an_accent_in_its_name_can_be_read_again(tmp_path, code_page):
+    """import-namelist wrote its TOML in the code page, and no later command could read it."""
+    from gpuwm import cli
+    from gpuwm.experiment import load_experiment
+
+    pair = REPO / "tests" / "fixtures" / "wrf461_door"
+    out = tmp_path / "case.toml"
+    assert cli.main(["import-namelist", str(pair / "namelist.wps"), str(pair / "namelist.input"),
+                     "--name", "Caf\u00e9", "--output", str(out)]) == 0
+    assert load_experiment(out).name == "Caf\u00e9"
+
+
+def test_a_remapped_source_keeps_its_file_list_in_a_folder_with_an_accent(tmp_path, code_page, monkeypatch):
+    """ICON's file list is UTF-8; read in the code page every start ended with "normalized input-list was changed"."""
+    import hashlib
+    import json
+    from gpuwm import source_normalization as normalization
+
+    folder = tmp_path / "Jos\u00e9"
+    (folder / "fields").mkdir(parents=True)
+    field, plan = folder / "fields" / "t.grib2", folder / "weights.bin"
+    field.write_bytes(b"field")
+    plan.write_bytes(b"plan")
+
+    def identity(path):
+        return {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+    request = {"inputs": [{"path": "t"}]}
+    (folder / "provenance.json").write_text(json.dumps({"normalization": {
+        "request": request, "plan": identity(plan), "outputs": [{"name": field.name, **identity(field)}]}}))
+    (folder / "inputs.txt").write_text(f"{field.resolve()}\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(normalization, "parse_object",
+                        lambda spec, path: SimpleNamespace(field="t", output_name=field.name))
+    spec = SimpleNamespace(names_with_role=lambda role: ())
+    assert "normalization" in normalization._check_cache(spec, folder, request)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in program is a shell script")
+def test_a_native_program_that_stops_is_quoted_in_a_folder_with_an_accent(tmp_path, code_page):
+    """The programs write UTF-8.  Read in the code page their reason was lost behind "'charmap' codec can't decode"."""
+    from gpuwm import mapped_source, prep_output, source_normalization
+
+    folder = tmp_path / "\u00c1gnes"
+    folder.mkdir()
+    program = folder / "program"
+    program.write_text('#!/bin/sh\necho "$0: no such record" >&2\nexit 3\n', encoding="utf-8")
+    program.chmod(0o755)
+    for call in (lambda: prep_output.run_tool([str(program)], text=True),
+                 lambda: source_normalization._run(None, [str(program)]),
+                 lambda: mapped_source._grib2_inventory(folder / "gfs.grib2", program)):
+        with pytest.raises((RuntimeError, ValueError)) as stopped:
+            call()
+        assert f"{program}: no such record" in str(getattr(stopped.value, "stderr", "") or stopped.value)
+
+
+def _python_calls():
+    """Each call in a file of gpuwm that opens text, and its keywords by name."""
+    import ast
+
+    for path in sorted((REPO / "gpuwm").rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "read_text()" not in text and "text=True" not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.Call):
+                yield path.relative_to(REPO).as_posix(), node, {row.arg for row in node.keywords}
+
+
+def _texts(node):
+    import ast
+
+    return [part.value for part in ast.walk(node) if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+
+
+#: Modules on the way of go, run, prep, render and doctor whose text pipes all lead to a native program.
+NATIVE_CALLERS = tuple(f"gpuwm/{name}.py" for name in (
+    "gfs_direct", "geog_assets", "grib2_export", "ingest/grib", "mapped_engine_bridge", "mapped_source",
+    "netcdf_bridge", "render", "render_compare", "rustwx", "rustwx_fetch", "rustwx_lanes", "rustwx_static",
+    "soundings", "source_intermediate", "source_normalization", "zarr_bridge"))
+
+
+def test_settings_kernel_texts_and_native_output_are_read_as_utf_8():
+    """Where the text is UTF-8 for certain, the call says so: Windows reads it in its code page otherwise."""
+    import ast
+
+    accented = {path.name for suffix in ("*.cu", "*.cuh") for path in (REPO / "gpuwm").rglob(suffix)
+                if not path.read_bytes().isascii()}
+    found = []
+    for name, call, named in _python_calls():
+        label = f"{name}:{call.lineno}"
+        attribute = getattr(call.func, "attr", "")
+        if attribute == "loads" and "tomllib" in ast.dump(call.func):
+            found += [label for part in ast.walk(call) if isinstance(part, ast.Call)
+                      and getattr(part.func, "attr", "") == "read_text" and not part.args and not part.keywords]
+        if attribute == "read_text" and not call.args and "encoding" not in named and accented & set(_texts(call.func)):
+            found.append(label)
+        if name in NATIVE_CALLERS and "text" in named and "encoding" not in named and "subprocess" in ast.dump(call.func):
+            found.append(label)
+    assert found == []
+
+
+def test_the_gfs_radiation_kernels_load_where_the_code_page_cannot_read_them(monkeypatch):
+    """A Japanese or Chinese Windows stopped at the dash in a comment of the kernel text."""
+    from gpuwm.core import gfs_radiation_fast
+
+    monkeypatch.setattr(gfs_radiation_fast, "open", lambda path, encoding="cp932": open(path, encoding=encoding),
+                        raising=False)
+
+    class Reached(Exception):
+        pass
+
+    def compiled(code, **options):
+        raise Reached(code)
+
+    backend = SimpleNamespace(cp=SimpleNamespace(RawModule=compiled), nlay=1, lw={"ngpt": 1}, sw={"ngpt": 1})
+    with pytest.raises(Reached) as reached:
+        gfs_radiation_fast.init_fast_backend(backend)
+    assert "\u2014" in str(reached.value)

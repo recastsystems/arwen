@@ -25,6 +25,7 @@ from typing import Mapping
 from urllib.request import Request
 
 from gpuwm import fetch_pool
+from gpuwm.fetch_guard import whole
 from gpuwm.nomads_governor import is_nomads_url, paced_urlopen
 
 #: Concurrent range streams per member object (the record-index transfer's
@@ -118,6 +119,8 @@ row's selection keeps (JSON-lines member indexes only).
     options = {"opener": opener} if opener is not None else {}
     with paced_urlopen(Request(index_url), timeout=timeout, **options) as response:
         index = response.read(16 * 1024 * 1024 + 1)
+        if len(index) <= 16 * 1024 * 1024:
+            whole(response)
     if len(index) > 16 * 1024 * 1024:
         raise ValueError("Member index exceeds 16 MiB; refusing an unbounded response")
     initial_etag = None

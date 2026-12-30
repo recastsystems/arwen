@@ -43,7 +43,7 @@ def dump(args) -> int:
 
     domains = step1_smoke._load_domains(ROOT / args.config)
     label, run = domains[0]
-    cfg = dataclasses.replace(run, nx=args.nxy, ny=args.nxy,
+    cfg = dataclasses.replace(run, nx=args.nxy, ny=args.nxy, whole_nest=None,
                               **step1_smoke.OPEN_FLAT)
     changes = {}
     if args.wrf461:

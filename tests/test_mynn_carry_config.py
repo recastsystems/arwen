@@ -20,3 +20,21 @@ def test_registry_names_the_cycling_divergence_without_the_retired_refusal():
     assert "three-assignment repaired referee" in text
     assert row["consumers"]["restart_algorithm_identity"] == (
         "mynn-edmf-pbl-wrf-v4.6.1-v3-exact-driver")
+
+
+def test_a_cycled_start_is_judged_over_the_whole_domain():
+    """Each window of a run in tiles judged itself: the calm ones were seeded anew, the whole run was not."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gpuwm.core.mynn_pbl_runtime import bind_cycled_start
+    cfg = SimpleNamespace(cycling=True, bl_pbl_physics=5)
+    calm, turbulent = np.full((4, 6), 1.0e-5, np.float32), np.full((4, 6), 0.5, np.float32)
+    def answers(levels, **more):
+        windows = [SimpleNamespace(physics=SimpleNamespace()) for _ in range(3)]
+        bind_cycled_start(cfg, windows, levels, **more)
+        return {window.physics.mynn_cycled_start_is_calm for window in windows}
+    assert answers([calm, calm]) == {True}
+    assert answers([calm, turbulent]) == {False}
+    assert answers([calm], agree=lambda mine: [mine, False]) == {False}

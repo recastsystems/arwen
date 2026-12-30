@@ -48,7 +48,9 @@
 #   WORKSPACE  repository-relative directory holding Cargo.toml AND
 #              .cargo/config.toml.  The config is not optional -- it is
 #              the vendored source replacement that makes --offline work.
-#   PACKAGE    a member package of that workspace, by name.
+#   PACKAGE    a member package of that workspace, by name, or the folder
+#              (vendor/wx-core) of a vendored crate the workspace
+#              excludes: a second copy has the same name.
 #   MIN_TESTS  the expected-green contract: the entry passes when cargo
 #              exits 0, reports zero failures, AND runs at least this
 #              many tests.  A floor rather than an equality so adding a
@@ -254,9 +256,9 @@ cpu  tools/rustwx  rw-nexrad  125
 # Retry-After, the cross-process per-host gap, the URL body cache.  Its
 # tests run against a loopback server, so this gate needs no network.
 # Breakage it prevents: rw_asos dropping ASOS on 4 of 5 scored frames
-# on the first HTTP 429 (2026-11-09).  Floor = the crate's 9 tests (the
-# lane wrote 30; 3.0.0 pass 5 R8 UNDER-RAN at 9 passed).
-cpu  tools/rustwx  rw-http  9
+# on the first HTTP 429 (2026-11-09); every host's gap waiting an hour
+# after the clock was set back by one (2026-12-30).
+cpu  tools/rustwx  rw-http  26
 
 # NetCDF: THE decoder for every NetCDF source the product accepts, since
 # that decode moved off the netCDF4 C library and onto the vendored
@@ -340,6 +342,26 @@ cpu  tools/rustwx  rw-store  146
 # back with the C library as the outside witness.  Floor is its green run of
 # 2026-12-28.
 cpu  tools/rustwx  rw-zstd  4
+
+# The look `--look next`: map and colour bar have one colour, all frames of a run have one scale and
+# one unit, a cell without a value is gray, and the maps of a page lie apart.
+# Floor is its first green run, 2026-12-30.
+cpu  tools/rustwx  rustwx-atlas  23
+
+# The drawing engine under that look and under the quick set (rw_quick): every projection comes
+# back, a cell keeps its place, fills have no seams and lines keep their width.
+# Floor is its first green run, 2026-12-30.
+cpu  tools/rustwx  rustwx-fast  9
+
+# The one table of every variable that can be drawn: names, units, colour scales and titles.  A
+# wrong row here is a map with the wrong unit or scale.
+# Floor is its first green run, 2026-12-30.
+cpu  tools/rustwx  rustwx-fields  12
+
+# Storm maps in the radar-screen style: a gate is found by bearing and distance, colours end where
+# the scale ends, and the local clock changes on the right Sundays.
+# Floor is its first green run, 2026-12-30.
+cpu  tools/rustwx  rustwx-radarscreen  5
 
 # rw-wrfbatch: THIS project's crate, not vendored -- the headless
 # wrfout -> product-PNG batch renderer `gpuwm render --engine rust`
@@ -610,8 +632,9 @@ cpu  tools/grib1_bridge  grib-core  5  --test all_missing_complex
 # is a compile-and-contract leg on a bare runner and a byte-parity leg on
 # a staged one; the Python-side battery
 # (tests/test_mapped_engine_parity.py) is where the cross-engine verdict
-# is read.
-cpu  tools/rw_wps  mapped-engine  121
+# is read.  Raised to 300 with the NetCDF unit-spelling control: 301 on Linux,
+# one of them Linux-only, and 121 could not see most of the suite vanish.
+cpu  tools/rw_wps  mapped-engine  300
 
 # rw-wps: the donor mapping/composition/namelist engine this snapshot
 # vendors, and the crate the mapped-engine reads its authority files
@@ -649,8 +672,8 @@ cpu  tools/zarr_bridge  rw-zarr  3
 
 # Fire danger (cap-fire-indices, 2026-10-20): FWI, KBDI and NFDRS 2016 with carried state,
 # rw_fire_indices. Unit tests plus tests/restart.rs (state carried across a restart) and tests/land_mask.rs (the
-# land mask carried to the output and the state, with no index changed).
-cpu  tools/rustwx  fire-indices  13
+# land mask carried to the output and the state, with no index changed); tests/forcing.rs has the frozen sea as water.
+cpu  tools/rustwx  fire-indices  14
 
 # History-field projections and IEEE packing.
 cpu  tools/rustwx  rw-history-grib2  1
@@ -662,7 +685,8 @@ cpu  tools/rustwx  rw-p3  3
 
 # The active surface helper must keep soil-layer state and flux conversion
 # coherent with its WRF contract; omission left all three controls unrun.
-cpu  tools/rw_wps  wrf-surface  3
+# The fourth holds a coast with SST 0 and a source without sea ice.
+cpu  tools/rw_wps  wrf-surface  4
 
 # ------------------------------------------------------ tools/ad/cuda-ad-gen
 # The generator of gpuwm.ad's tangent-linear and adjoint kernels (a developer
@@ -694,3 +718,12 @@ cpu  tools/rustwx  rw-ncep-products  3
 cpu  tools/rustwx  blosc-src  6
 cpu  tools/rustwx  zstd  1
 cpu  tools/rustwx  libz-sys  1
+
+# The vendored crates the renderer builds on, in the copies this tree keeps under vendor/: GRIB2 reading, download pacing and the raw
+# download cache (wx-core), field types (wx-field), weather arithmetic (wx-math), radar decoding and dealiasing
+# (wx-radar). They are no workspace members, so no row ran their tests. Floors are the green run of 2026-12-30 on
+# Linux, cargo 1.99.0, without a network; wx-core ran 461 there, two of them exist on Unix only.
+cpu  tools/rustwx  vendor/wx-core  459
+cpu  tools/rustwx  vendor/wx-field  31
+cpu  tools/rustwx  vendor/wx-math  183
+cpu  tools/rustwx  vendor/wx-radar  58

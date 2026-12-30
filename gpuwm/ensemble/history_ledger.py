@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import threading
 
+from gpuwm.ensemble.manifest import _fsync_directory
+
 
 def _digest(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
@@ -151,11 +153,7 @@ class EnsembleHistoryLedger:
                     json.dump(receipt, stream, indent=2, sort_keys=True)
                     stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
                 temporary.replace(path)
-                directory_fd = os.open(self.retirements, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
+                _fsync_directory(self.retirements)
                 (self.root/record['path']).unlink()
                 deleted.append(dict(path=record['path'], bytes=record['bytes']))
             self.validate_retirements()

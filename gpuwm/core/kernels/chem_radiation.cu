@@ -29,3 +29,27 @@ extern "C" __global__ void chem_radiation_finalize(
  out_ssa[i]=(w-wf)/fmaxf(floor,1.f-wf);
  out_g[i]=(g-f)/fmaxf(floor,1.f-f);
 }
+
+// The chemistry's aerosol over another one, module_ra_rrtmg_sw.F:11343-11406: a layer in which the chemistry has aerosol
+// (first and last: its depth at 300 and 999 nm) keeps the chemistry's optics, any other takes the other's; then the
+// column's depth has its limit. One thread per column and band; tau, ssa and g hold the chemistry's and come out joined.
+extern "C" __global__ void chem_radiation_over(
+ float *tau, float *ssa, float *g,
+ const float *other_tau, const float *other_ssa, const float *other_g,
+ const float *first, const float *last, int nc, int nlay, int nz, int nb) {
+ int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i>=nc*nb) return;
+ int c=i/nb, b=i%nb;
+ float sum=0.f;
+ for(int k=0;k<nlay;++k) {
+  int o=(c*nlay+k)*nb+b;
+  if(!(k<nz && first[k*nc+c]>1.e-9f && last[k*nc+c]>1.e-9f)) {
+   tau[o]=other_tau[o]; ssa[o]=other_ssa[o]; g[o]=other_g[o];
+  }
+  sum+=tau[o];
+ }
+ if(sum>6.f) for(int k=0;k<nlay;++k) {
+  int o=(c*nlay+k)*nb+b;
+  tau[o]=tau[o]*6.f/sum;
+ }
+}

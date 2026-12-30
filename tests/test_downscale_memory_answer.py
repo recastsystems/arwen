@@ -104,7 +104,14 @@ def test_a_card_somebody_only_named_is_the_runs_to_read(tmp_path, monkeypatch, c
     """--vram-gib describes a card; with --tiles off the run is admitted on the one it finds."""
     started = []
     monkeypatch.setattr(offline_child_run, "run", lambda ns: started.append(ns) or {"result": "PASS"})
-    named = _door(tmp_path, monkeypatch, 1.0, "--tiles", "off", measured=False, card_gib=2.0)
+    # A card of 1.9 GiB counts as 1.15 GiB free: too little on the largest one
+    # of that size (1.20 GiB), enough on those with fewer processors.
+    named = _door(tmp_path, monkeypatch, 1.0, "--tiles", "off", measured=False, card_gib=1.9)
+    assert cli_main([*named, "--dry-run"]) == 0 and started == []
+    would = _plan(capsys.readouterr().out)["would_run"]
+    assert would["how"] == "unknown" and "estimate" in would["sentence"]
+    # No card runs it in 0.75 GiB.
+    named = _door(tmp_path, monkeypatch, 0.5, "--tiles", "off", measured=False, card_gib=1.5)
     assert cli_main([*named, "--dry-run"]) == 2 and started == []
     assert cli_main(named) == 0 and len(started) == 1
     # So the plan of that run does not say that it was refused.

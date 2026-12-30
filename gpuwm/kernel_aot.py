@@ -7,6 +7,7 @@ from __future__ import annotations
 from gpuwm.backend import compilation_target as _compilation_target
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import inspect
 import json
@@ -41,6 +42,7 @@ ARCHITECTURES = ("sm_89", "sm_90", "sm_100", "sm_120")
 #: pack made for the other cards.
 OLDER_ARCHITECTURES = ("sm_75", "sm_80", "sm_86")
 _BRIDGE_LOCK = threading.RLock()
+_SAID_LOCK = threading.Lock()
 _SITE_TOKEN = "@SITE@"
 _PACKS: dict = {}
 _PACK_DIGESTS: dict = {}
@@ -80,12 +82,15 @@ def _pack_digest(path: Path, stat) -> str:
 #: ``kernel-packs/<family>-<compiler digest>.json.xz`` (tools/build_gfdleta_pack.py
 #: --family). A scheme whose large unit would otherwise compile on one core
 #: during the first forecast step is added here as data, not a new route:
-#: gfdleta (ra_physics 99, a 377 s cold step) and mskf (cu_physics 11, a
+#: gfdleta (ra_physics 99, a 377 s cold step before its loops stayed rolled, about a minute since) and mskf (cu_physics 11, a
 #: 306 s cold step). firstrun (tools/build_firstrun_pack.py) holds what the front
 #: doors' first runs request that an identity's other packs do not serve, for
 #: the compiler each extra resolves fresh: PyTorch pins its own NVRTC, so
 #: gpu-cu13,torch and gpu-cu12,torch-cu12 never get the general packs' compiler.
-UNIT_PACK_FAMILIES = ("gfdleta", "mskf", "firstrun")
+# Optional compiler-bound rows captured from qualified windowed runs.
+UNIT_PACK_FAMILIES = ("gfdleta", "mskf", "firstrun", "windowed")
+_WINDOWED_DIR = Path(__file__).resolve().parent / "kernel-packs"
+_FALLBACK = ("kernel-first-use",)
 
 
 def unit_pack_path(family, identity):
@@ -100,14 +105,20 @@ def unit_pack_path(family, identity):
 
 
 def _companion_pack(filename):
-    """``kernel-packs/<filename>`` in gpuwm-kernels, else in gpuwm-kernels-startup.
+    """Look for windowed images in gpuwm first, then use the two companions.
 
     The two companions split one set of compiler-bound files by size (each
     wheel stays under PyPI's 100 MB file limit); which one holds a file moves
     bytes only. Explicit/custom packs keep their own folder.
     """
     local = DEFAULT_PACK.parent / "kernel-packs" / filename
-    if DEFAULT_PACK != _default_pack_path() or local.is_file():
+    if DEFAULT_PACK != _default_pack_path():
+        return local
+    if filename.startswith("windowed-") and not os.environ.get("GPUWM_AOT_PACK"):
+        bundled = _WINDOWED_DIR / filename
+        if bundled.is_file():
+            return bundled
+    if local.is_file():
         return local
     try:
         from gpuwm_kernels_startup import data_path
@@ -490,6 +501,8 @@ class Pack:
     #: The install's NVRTC is another build than the images' (gpuwm.kernel_pack.serving): its CUDA header folder,
     #: which goes with its NVRTC, is left out of the match; CuPy's headers and every other folder stay in it.
     other_build = False
+    #: A file of ready-made images is on its way (gpuwm.kernel_images): a kernel not held here waits for it.
+    awaits = False
 
     def __init__(self, path=None, identity=None):
         self.rows = []
@@ -520,10 +533,12 @@ class Pack:
             return
         if isinstance(measured, dict) and measured.get("served_install"):
             self.other_build = True
+        self._measured = measured
         extension = None
         main = True
         if not requested and identity is None:
             main, extension = self._card_packs(measured)
+        default_install = not requested and main and DEFAULT_PACK == _default_pack_path()
         if not requested and main:
             for family in UNIT_PACK_FAMILIES:
                 extra_path = unit_pack_path(family, measured)
@@ -534,6 +549,11 @@ class Pack:
                     from gpuwm.kernel_images import bundle_path
                     extra_path = bundle_path(measured) or extra_path
                 if not extra_path.is_file():
+                    # A source distribution has no windowed pack. Other packs
+                    # may still cover requests: count_compile names the file once a kernel is compiled.
+                    if family == "windowed" and default_install:
+                        compiler = _compiler_words(measured.get("served_install") or measured)
+                        _NO_WINDOWED[:] = [f"no matching windowed kernel pack for {compiler} (missing {extra_path.name})"]
                     continue
                 extra = Pack(extra_path, identity=measured)
                 if extra.reason:
@@ -573,7 +593,7 @@ class Pack:
             return
         if not path.is_file():
             self.reason = "pack_missing"
-            _warn_once(("missing", str(path)),
+            _warn_once(_FALLBACK if default_install else ("missing", str(path)),
                        f"no prebuilt kernel pack at {path}; retained images and CuPy's disk cache "
                        "remain available; missing requests compile through NVRTC")
             return
@@ -605,6 +625,9 @@ class Pack:
                 return
             self.reason = "pack_invalid_or_compiler_mismatch"
             self.detail = str(error)
+            if path.name.startswith("windowed-"):
+                _fallback(f"windowed pack {path.name} is invalid or does not match {_compiler_words(measured)}")
+                return
             built = compiler_of(path)
             if not built:
                 text = (f"the prebuilt kernel pack is unreadable ({self.detail}); retained images and "
@@ -614,7 +637,7 @@ class Pack:
                         + "; this install has " + _compiler_words(measured) + "; retained images and "
                         "CuPy's disk cache remain available; missing requests compile through NVRTC"
                         + (f". To start from the pack: pip install {_wanted(built)}" if _wanted(built) else ""))
-            _warn_once(("mismatch", str(path)), text)
+            _warn_once(_FALLBACK if default_install else ("mismatch", str(path)), text)
             return
         self._index()
 
@@ -642,14 +665,40 @@ class Pack:
 
     def _index(self):
         from gpuwm.kernel_pack import holds_image
-        self._by_key, self._architectures, self._by_image = {}, set(), {}
+        by_key, architectures, by_image = {}, set(), {}
         for row in self.rows:
-            self._by_key.setdefault(row.get("module_key"), []).append(row)
-            self._architectures.add(row.get("arch"))
+            by_key.setdefault(row.get("module_key"), []).append(row)
+            architectures.add(row.get("arch"))
             if holds_image(row):
-                self._by_image.setdefault(row.get("cubin_sha256"), row)
+                by_image.setdefault(row.get("cubin_sha256"), row)
+        # Whole ones only: other threads look rows up while :meth:`take` adds a file.
+        self._by_image, self._by_key, self._architectures = by_image, by_key, architectures
+
+    def take(self, path):
+        """Add the file that came while the run was going (gpuwm.kernel_images.when_here).
+
+        What is asked for from now on is looked up in it too, under the same checks as every other row."""
+        came = Pack(path, identity=self._measured)
+        if came.reason:
+            return
+        with _TAKE_LOCK:
+            if came.rows and any(row is came.rows[0] for row in self.rows):
+                return                           # read with the others already
+            self.rows = [*self.rows, *came.rows]
+            self.compiler = self.compiler or came.compiler
+            self._index()
+            self.reason = None
 
     def select(self, module_key, source, options, sm, *, metadata=None):
+        """``(row, None)``, or ``(None, why there is none)`` once no file that may hold it is on its way."""
+        row, reason = self._select(module_key, source, options, sm, metadata=metadata)
+        if row is None and self.awaits:
+            from gpuwm.kernel_images import settle
+            self.awaits = settle()
+            row, reason = self._select(module_key, source, options, sm, metadata=metadata)
+        return row, reason
+
+    def _select(self, module_key, source, options, sm, *, metadata=None):
         if self.reason:
             return None, self.reason
         if sm not in self._architectures:
@@ -810,6 +859,22 @@ def cache_compiler_banner(pack):
         cached[pack.compiler["nvrtc_library_sha256"]] = banner
 
 
+#: The windowed pack this install lacks, in words, for the line of the first kernel that is compiled for want of an image.
+_NO_WINDOWED: list[str] = []
+
+
+def _fallback(reason):
+    # The plan can finish requests on several threads at once.  A lock of its own: the thread that reads the packs ahead
+    # (read_ahead) says here that one is missing, while install holds _BRIDGE_LOCK and waits for that thread.  THE
+    # BREAKAGE: with one lock for both, a following nest stood still for ever at its start on an install without the
+    # windowed pack for its compiler, whenever the build came to install before the thread had said so.
+    with _SAID_LOCK:
+        try:
+            _warn_once(_FALLBACK, f"{reason}. Uncached kernels without images compile through NVRTC on first use.")
+        except (OSError, ValueError):
+            pass  # A closed diagnostic stream cannot prevent compilation.
+
+
 def _compiler_words(identity) -> str:
     """'cupy-cuda13x==14.2.0 and nvidia-cuda-nvrtc==13.4.92', or the NVRTC alone for a pack bound to it alone."""
     nvrtc = identity.get("nvrtc_package") or "NVRTC " + str(identity.get("nvrtc"))
@@ -825,6 +890,68 @@ def _wanted(identity) -> str:
                     if identity.get(key) or identity.get(alias))
 
 
+_TAKE_LOCK = threading.Lock()
+_AHEAD_LOCK = threading.Lock()
+_ahead: tuple | None = None
+
+
+def _asked():
+    """What a :class:`Pack` without arguments is chosen by, besides the installed files."""
+    return (str(DEFAULT_PACK), *(os.environ.get(name) for name in (
+        "GPUWM_AOT_PACK", "GPUWM_AOT", "CUPY_CACHE_DIR", "CUDA_VISIBLE_DEVICES")))
+
+
+def read_ahead():
+    """Read the packs on a thread, so that :func:`install` finds them read.
+
+    Opening them takes 1.4 s (3 s while no decoded copy exists) of one core,
+    and the start of a run has other waits to put beside it. The same Pack
+    is made, with every digest checked. No card is opened, and a failure
+    here is left to :func:`install`, which then reads for itself."""
+    global _ahead
+    from concurrent.futures import Future
+    try:
+        from gpuwm.hip_backend import active
+        if active():
+            return
+        # Imported here: two threads must not meet inside one unfinished import.
+        import cupy                             # noqa: F401
+        from gpuwm import cards, kernel_images, kernel_pack     # noqa: F401
+        from gpuwm.certify import compile_platform              # noqa: F401
+    except Exception:
+        return
+    with _AHEAD_LOCK:
+        if _ahead is not None:
+            return
+        read: Future = Future()
+        _ahead = _asked(), read
+
+    def work():
+        try:
+            read.set_result(Pack())
+        except BaseException as error:
+            read.set_exception(error)
+
+    try:
+        # Daemon: a run that is refused meanwhile does not stay for it.
+        threading.Thread(target=work, name="kernel-packs", daemon=True).start()
+    except RuntimeError as error:
+        read.set_exception(error)
+
+
+def _read_already():
+    """The Pack of :func:`read_ahead`, once; None when there is none or the choice was another."""
+    global _ahead
+    with _AHEAD_LOCK:
+        held, _ahead = _ahead, None
+    if held is None or held[0] != _asked():
+        return None
+    try:
+        return held[1].result()
+    except Exception:
+        return None
+
+
 def install(cp, pack=None):
     """Use shipped entries for CuPy-generated and engine RawModule requests.
 
@@ -838,12 +965,34 @@ def install(cp, pack=None):
         return
     with _BRIDGE_LOCK:
         try:
-            selected = pack if pack is not None else Pack()
+            selected = pack if pack is not None else _read_already() or Pack()
+            if pack is None:
+                from gpuwm.kernel_images import when_here
+                if when_here(lambda path: selected.take(path)):
+                    selected.awaits = True
             _bridge(cp, selected)
             _raw_bridge(cp, selected)
             return selected
         finally:
             _install_recorder()
+            from gpuwm.kernel_prebuild import install_recorder
+            install_recorder()      # GPUWM_KERNEL_RECORD on every door, outside the packs' bridge; nothing when unset
+
+
+def unit_ready(source, options=()) -> bool:
+    """Whether the packs of this process hold an image of ``source`` for its card.
+
+    Asked before a loader builds less than the whole unit.  A row that is refused later for its options or headers
+    leaves the whole unit to the compiler, as without the question."""
+    from gpuwm.kernel_plan import _state
+    pack = _state.get("aot_pack")
+    if pack is None or os.environ.get("GPUWM_AOT", "").lower() in ("off", "0", "false", "no"):
+        return False
+    from cupy.cuda import compiler
+    from gpuwm.fp32 import source_for
+    digest, sm = source_hash(source_for(source, options)), "sm_" + str(compiler._get_arch()).removeprefix("sm_")
+    return any(row.get("arch") == sm for route in ("cupy.cache.", "nvrtc.raw.", "nvrtc.direct.")
+               for row in pack._by_key.get(route + digest, ()))
 
 
 def _cache_directory(compiler):
@@ -851,12 +1000,123 @@ def _cache_directory(compiler):
     return resolve(compiler)
 
 
+def _runtime_headers(major):
+    """The runtime wheel for the NVRTC major in use. Never guess from CUDA_HOME."""
+    from importlib import metadata
+    choices = {12: ("nvidia-cuda-runtime-cu12", "nvidia/cuda_runtime/include"),
+               13: ("nvidia-cuda-runtime", "nvidia/cu13/include")}
+    if major not in choices:
+        return None
+    name, relative = choices[major]
+    try:
+        dist = metadata.distribution(name)
+        if dist.version.split(".", 1)[0] != str(major):
+            return None
+        path = Path(dist.locate_file(relative))
+        if (path / "cuda_runtime.h").is_file() and (path / "cuda_fp16.h").is_file():
+            return path
+    except (metadata.PackageNotFoundError, OSError):
+        pass
+    return None
+
+
+def _header_major(folder):
+    """The CUDA version (12, 13) a header folder belongs to, by its own cuda_runtime_api.h; None when it does not say."""
+    try:
+        text = (Path(folder) / "cuda_runtime_api.h").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    found = re.search(r"^\s*#\s*define\s+CUDART_VERSION\s+(\d+)", text, re.M)
+    return int(found.group(1)) // 1000 if found else None
+
+
+def _headers_beside_compiler(major):
+    """The headers of the toolkit the loaded NVRTC belongs to, when they are of its own CUDA version."""
+    from gpuwm.certify.compile_platform import _loaded_library_path
+    library = _loaded_library_path()
+    # lib, lib64 or bin; one folder more for bin/x64 and lib/x86_64-linux-gnu
+    for root in Path(os.path.realpath(library)).parents[1:3] if library else ():
+        for folder in (root / "include", root / "targets" / "x86_64-linux" / "include"):
+            if (folder / "cuda_fp16.h").is_file() and _header_major(folder) == major:
+                return folder
+    return None
+
+
+#: One sentence for the first compile error, while CuPy hands the compiler the headers of another CUDA version.
+_OTHER_HEADERS: str | None = None
+
+
+def other_headers() -> str | None:
+    """What is wrong and the command that mends it, when the compiler and the CUDA headers CuPy found do not belong
+    together; None on every other install.
+
+    THE BREAKAGE: cupy-cuda12x without its [ctk] extra beside a CUDA 13 toolkit compiles with NVRTC 12.9 and reads the
+    toolkit's cuda_fp8.hpp, which that compiler cannot parse: CuPy's any(), all() and count_nonzero() do not compile,
+    a start needs them before its first step, and the error names neither the toolkit nor the install."""
+    return _OTHER_HEADERS
+
+
+def _install_runtime_headers(compiler, packs=True):
+    """Pin CuPy's implicit toolkit option before it keys, preprocesses or compiles.
+
+    CUDA discovery can select a different toolkit even when NVRTC and the
+    runtime wheel are installed together. Changing only the pack lookup would
+    then reuse an image under a cache key for different headers. This hook is
+    shared with early_physics and the disk-key reconstruction in kernel_plan.
+    Explicit include folders and their order stay intact. Pack.select still
+    verifies the complete include trees against the shipped digests.
+
+    Without the runtime wheel CuPy's own search stays, unless it finds no headers or those of another CUDA version:
+    then the toolkit the compiler came from is taken, and if that has none :func:`other_headers` says what to install.
+    """
+    global _OTHER_HEADERS
+    core = getattr(compiler, "_core", None)
+    original = getattr(core, "add_runtime_include_dirs", None)
+    if original is None or getattr(original, "_gpuwm_runtime", False):
+        return
+    major, minor = compiler._get_nvrtc_version()[:2]
+    if major not in (12, 13):
+        return
+    folder = _runtime_headers(major)
+    if folder is None:
+        try:
+            found = next((option[2:] for option in map(str, original(())) if option.startswith("-I")), None)
+        except RuntimeError:  # CuPy found none, and says so at the first compile
+            found = None
+        other = _header_major(found) if found else None
+        if found is None or other not in (None, major):
+            folder = _headers_beside_compiler(major)
+        if folder is None and other not in (None, major):
+            _OTHER_HEADERS = (f"the CUDA compiler is version {major}.{minor}, but the CUDA headers CuPy found are of "
+                              f"version {other} ({found}). Install the headers of CUDA {major}: "
+                              f'pip install "cupy-cuda{major}x[ctk]"')
+    if folder is None:
+        if packs:
+            _warn_once(("runtime-headers", major),
+                       f"CUDA {major} runtime wheel headers unavailable. Using CuPy header discovery. "
+                       "Images keyed to the wheel headers cannot serve a system toolkit path.")
+        return
+    option = "-I" + str(folder)
+
+    def append_runtime(options):
+        return tuple(options) + (option,)
+
+    append_runtime._gpuwm_runtime = True
+    append_runtime.__wrapped__ = original
+    core.add_runtime_include_dirs = append_runtime
+
+
 def _bridge(cp, pack):
     selected = pack or Pack()
     cache_compiler_banner(selected)
-    if not any("compile_request" in row for row in selected.rows):
-        return
     from cupy.cuda import compiler
+    if not any("compile_request" in row for row in selected.rows) and not selected.awaits:
+        # No ready kernel for this compiler: every kernel is compiled here, so its headers matter all the more.
+        if cupy_header_route(compiler._compile_with_cache_cuda):
+            _install_runtime_headers(compiler, packs=False)
+            if other_headers():
+                _install_compile_counter(compiler)
+        return
     previous = compiler._compile_with_cache_cuda
     while previous is not None:
         if getattr(previous, "_gpuwm_aot_bridge", False):
@@ -866,6 +1126,8 @@ def _bridge(cp, pack):
     _install_compile_counter(compiler)
     original = compiler._compile_with_cache_cuda
     header_route = cupy_header_route(original)
+    if header_route:
+        _install_runtime_headers(compiler)
     from gpuwm.fp32 import source_for
     def loading(*args, **kwargs):
         bound = cached_route_arguments(original, args, kwargs)
@@ -948,6 +1210,10 @@ def _bridge(cp, pack):
     compiler.compile_using_nvrtc = direct
 
 
+# Only a following child can supply an outstanding request on its own invocation.
+_child_compile = ContextVar("child_compile", default=None)
+
+
 def _raw_bridge(cp, pack):
     """Serve final requests too: elementwise/reduction modules can bypass both outer routes."""
     from cupy.cuda import compiler
@@ -958,7 +1224,7 @@ def _raw_bridge(cp, pack):
             return
         previous = getattr(previous, "__wrapped__", None)
     selected = pack or Pack()
-    if not any(row.get("compiler_route") == RAW_ROUTE for row in selected.rows):
+    if not any(row.get("compiler_route") == RAW_ROUTE for row in selected.rows) and not selected.awaits:
         return
 
     def raw(source, options=(), arch=None, filename="kern.cu", name_expressions=None,
@@ -988,12 +1254,16 @@ def _raw_bridge(cp, pack):
                                      cache_in_memory=cache_in_memory, method=method))
         started = time.perf_counter()
         row, reason = selected.select(key, source, options, "sm_" + target, metadata=metadata)
+        child = _child_compile.get()
+        if row is not None and child is not None:
+            child.packed()
         blob = None if row is None else selected.image(row)
         if blob is not None:
             mark("aot", key, time.perf_counter() - started)
             mapping = row.get("name_mapping")
             return blob, (dict(mapping) if isinstance(mapping, dict) else mapping)
-        result = call()
+        result = (call() if child is None else
+                  child.request(call, key, source, target, options, metadata))
         mark("jit", key, time.perf_counter() - started,
              reason="cubin_digest_mismatch" if row is not None else reason)
         return result
@@ -1140,9 +1410,17 @@ def mark(source, module_key, seconds, *, reason=None):
         _count("aot")
 
 
-def count_compile():
+def count_compile(source=None, filename=None):
     """One program compiled by NVRTC for this thread (in this process or a kernel-plan compile worker)."""
     _count("jit")
+    # An outer route miss may still hit a raw image or the disk cache. Only
+    # report an uncovered request once we know the compiler actually ran.
+    if (isinstance(source, str) and _FALLBACK not in _WARNED
+            and not os.environ.get("GPUWM_AOT_PACK")
+            and os.environ.get("GPUWM_AOT", "").lower() not in ("off", "0", "false", "no")):
+        name = Path(str(filename or "kern.cu")).name
+        _fallback(f"no matching image for kernel {name!r} (source SHA-256 {source_hash(source)[:16]}) "
+                  "with the requested options and target" + "".join(f"; {text}" for text in _NO_WINDOWED))
 
 
 def _install_compile_counter(compiler):
@@ -1155,8 +1433,15 @@ def _install_compile_counter(compiler):
     original = compiler._compile_using_nvrtc_no_warning
 
     def counted(*args, **kwargs):
-        result = original(*args, **kwargs)
-        _count("jit")
+        try:
+            result = original(*args, **kwargs)
+        except Exception as error:
+            said = other_headers()
+            if said and type(error).__name__ == "CompileException" and said not in str(error):
+                error._msg = f"{said}\n{error}"
+            raise
+        count_compile(args[0] if args else kwargs.get("source"),
+                      args[3] if len(args) > 3 else kwargs.get("filename"))
         return result
     counted._gpuwm_nvrtc_counter = True
     counted.__wrapped__ = original

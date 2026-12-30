@@ -39,6 +39,10 @@ forcing's XICE and SNOW fields. `seaice_new_ice_thickness = 0.5` m controls
 new-ice area. `seaice_ocean_heat_flux = 2.0` W m-2 is a prescribed lower
 boundary, not a forecast ocean circulation. Ice-free water only freezes
 when the water-temperature owner supplies water at/below 271.35 K.
+With `sst_update = 1` each analysis time sets the concentration. Ice already
+there keeps its thickness, ice new in the analysis starts at
+`seaice_new_ice_thickness`, and ice the analysis no longer has is removed with
+its volume and snow; `ICEENERGY` counts what the analysis added or took.
 With `sf_ocean_physics=1`, the mixed layer consumes the ocean-side heat budget
 where ice is present (`ice_ocean_coupled`, plus owned water the atmosphere sees
 as land); ice-free open ocean keeps the atmosphere's own fluxes,

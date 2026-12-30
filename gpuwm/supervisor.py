@@ -15,6 +15,7 @@ import contextlib
 import csv
 import dataclasses
 import errno
+import functools
 import hashlib
 import io
 import itertools
@@ -22,6 +23,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import subprocess
@@ -33,16 +35,19 @@ import traceback
 import uuid
 from collections import Counter, deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 
+from gpuwm.authority_digests import content_identity
+from gpuwm.config_authority import config_tables
 from gpuwm.certify.capsule import emit_run_capsule
 # The refusal half of a layered message.  A capsule records `str(exc)`
 # verbatim, sentinel and all, and the sentinel is promised never to
 # reach a terminal -- so anything lifted OUT of a capsule and printed
 # has to go through this first.
+from gpuwm.clocks import WatchClock
 from gpuwm.explain import split as explain_split
 from gpuwm.explain import warn
 from gpuwm.filesystem_paths import publish_new
@@ -256,6 +261,11 @@ def replace_file_with_retry(source: str | Path,
     return destination
 
 
+def _json_line(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                       allow_nan=False) + "\n").encode("utf-8")
+
+
 def atomic_write_json(path: str | Path, payload: dict[str, Any], *,
                       _before_replace: Callable[[Path], None] | None = None,
                       _quarantine_on_permission_error: bool = False,
@@ -272,8 +282,7 @@ def atomic_write_json(path: str | Path, payload: dict[str, Any], *,
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = unique_temp_path(path)
-    encoded = (json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                          allow_nan=False) + "\n").encode("utf-8")
+    encoded = _json_line(payload)
     with temp.open("wb") as stream:
         stream.write(encoded)
         stream.flush()
@@ -594,6 +603,26 @@ def finalization_stale_threshold_seconds(step_threshold_seconds: float,
             + work / FINALIZATION_FLOOR_BYTES_PER_SECOND)
 
 
+class WaitedLead:
+    """The date a waited lead is judged by, for :func:`waiting_stop_reason`.
+
+    A lead's late time is a date of its source, so the computer's clock has to be asked; but no lead is taken to be later
+    than this process has itself waited for it.  Without that, a clock set forward by an hour ended the forecast.
+    """
+
+    def __init__(self):
+        self._lead = self._began = self._watched = None
+
+    def now(self, heartbeat: Heartbeat, watched: float, date: datetime | None = None) -> datetime:
+        date = datetime.now(timezone.utc) if date is None else date
+        wait = heartbeat.wait or {}
+        lead, late = (wait.get("lead"), wait.get("late_at")), _utc_instant(wait.get("late_at"))
+        if lead != self._lead:
+            self._lead, self._watched = lead, watched
+            self._began = date if late is None else min(date, late)
+        return min(date, self._began + timedelta(seconds=watched - self._watched))
+
+
 def _utc_instant(text) -> datetime | None:
     if not isinstance(text, str) or not text:
         return None
@@ -883,10 +912,9 @@ def _copy_verified_authority(source: Path, destination: Path,
                              expected_sha256: str) -> None:
     """Copy one file once while proving the snapshot's exact digest."""
 
-    before = source.stat()
-    before_signature = (
-        before.st_dev, before.st_ino, before.st_size,
-        before.st_mtime_ns, before.st_ctime_ns)
+    # Without the status time: a hard link or a backup meanwhile renews it and
+    # writes nothing, and the copied bytes are held against their digest below.
+    before = content_identity(source.stat())
     digest = hashlib.sha256()
     try:
         with source.open("rb") as incoming, destination.open("xb") as outgoing:
@@ -895,12 +923,9 @@ def _copy_verified_authority(source: Path, destination: Path,
                 outgoing.write(chunk)
             outgoing.flush()
             os.fsync(outgoing.fileno())
-        after = source.stat()
-        after_signature = (
-            after.st_dev, after.st_ino, after.st_size,
-            after.st_mtime_ns, after.st_ctime_ns)
+        after = content_identity(source.stat())
         observed = digest.hexdigest()
-        if before_signature != after_signature:
+        if before != after:
             raise SupervisorError(
                 f"declared input changed while it was snapshotted: {source}")
         if observed != expected_sha256:
@@ -1201,6 +1226,10 @@ def _run_nvidia_smi(arguments: list[str]) -> str:
     return result.stdout
 
 
+#: The question itself: whoever puts another function in its place (a test, a recorded card) is asked, not the driver.
+ASK_NVIDIA_SMI = _run_nvidia_smi
+
+
 def query_gpus() -> tuple[GPUIdentity, ...]:
     output = _run_nvidia_smi([
         "--query-gpu=index,uuid,driver_version,name",
@@ -1466,6 +1495,24 @@ def _cotenant_detail(conflicts) -> str:
 _ADMISSION_WARNED: set[str] = set()
 
 
+class InTiles(int):
+    """What a run holds in tiles on the free memory it was asked for; ``whole`` is what it needs there in one piece."""
+
+    whole: int | None = None
+
+
+#: The answer for a run that asked for tiles, or was given them, and no tiling fits the free memory.
+NO_TILES_FIT = "no tiling fits"
+
+
+class NoTilingFits(str):
+    """The same for a nested run that never goes in one piece (``mode = "on"``): the sentence its plan refuses it with."""
+
+
+class WholeHere(int):
+    """What a run holds in one piece on the free memory it was asked for, with pieces of its work cut to that room."""
+
+
 def _warn_once(action: str, *, why: str) -> None:
     """Say one admission sentence at most once per process."""
 
@@ -1477,7 +1524,8 @@ def _warn_once(action: str, *, why: str) -> None:
 
 
 def shared_gpu_admission(gpu_uuid: str, conflicts, reservation_bytes=None, *,
-                         decide: bool = True, ranked_worker: bool = False) -> dict:
+                         decide: bool = True, ranked_worker: bool = False,
+                         in_tiles: Callable[[int], int | None] | None = None) -> dict:
     """Price one shared card rather than refusing it for being shared.
 
     Sharing a GPU is not a policy question, it is a VRAM question, and the
@@ -1495,9 +1543,16 @@ def shared_gpu_admission(gpu_uuid: str, conflicts, reservation_bytes=None, *,
     true; a recovery attempt re-measures the device and names what it found
     but can never re-refuse a run that has already started.  nvidia-smi
     itself failing still fails closed, through ``device_wide_used_bytes``.
+
+    ``in_tiles`` answers what the run holds on the free memory it is given
+    (:func:`tiled_reservation_bytes`): in tiles, or in one piece
+    (:class:`WholeHere`) where it fits with narrower pieces than on an empty
+    card.  It is asked only when the whole run does not fit, so a run that
+    fits is admitted as before.
     """
 
     from gpuwm.core.preflight import (device_physical_total_bytes,
+                                      device_unused_bytes,
                                       device_wide_used_bytes)
 
     detail = _cotenant_detail(conflicts)
@@ -1522,6 +1577,11 @@ def shared_gpu_admission(gpu_uuid: str, conflicts, reservation_bytes=None, *,
     used = device_wide_used_bytes(device_id=gpu_uuid)
     total = device_physical_total_bytes(device_id=gpu_uuid)
     free = None if total is None else max(0, int(total) - int(used))
+    if free is not None:
+        # The driver's own share is in neither figure, and the run cannot have it: 49 levels were admitted here at
+        # 3.86 GiB with "3.92 GiB free", of which the card would give 3.50.
+        unused = device_unused_bytes(device_id=gpu_uuid)
+        free = free if unused is None else min(free, unused)
     receipt = {
         "gpu_uuid": gpu_uuid,
         "cotenants": detail,
@@ -1588,12 +1648,46 @@ def shared_gpu_admission(gpu_uuid: str, conflicts, reservation_bytes=None, *,
                "not refused here"),
             why=basis)
         return receipt
+    tiled = None if in_tiles is None else in_tiles(free)
+    tried = tiled is NO_TILES_FIT
+    said = tiled.rstrip(". ") + ". " if isinstance(tiled, NoTilingFits) else ""
+    if tried or said:
+        tiled = None
+    # The worker names what the run needs on this memory. With the empty card's price here one run had two figures:
+    # 394 x 316 x 49 beside another program needed 15.22 GiB whole at the door and 10.59 in the worker.
+    whole = min(reservation, getattr(tiled, "whole", None) or reservation)
+    if isinstance(tiled, WholeHere) and tiled <= free:
+        receipt.update(verdict="admitted-whole-in-narrower-pieces", reservation_bytes=int(tiled),
+                       whole_reservation_bytes=reservation)
+        _warn_once(
+            f"GPU {gpu_uuid} is shared with CUDA compute process(es) "
+            f"({detail}): {_gib(free)} are free now; this run takes "
+            f"{_gib(reservation)} on an empty card and {_gib(tiled)} here, in one "
+            "piece, with its radiation and boundary layer in narrower pieces "
+            "(identical output)", why=basis)
+        return receipt
+    if tiled is not None and tiled <= free:
+        from gpuwm.core.streaming import card_room_words
+
+        receipt.update(verdict="admitted-in-tiles", reservation_bytes=int(tiled),
+                       whole_reservation_bytes=whole)
+        _warn_once(
+            f"GPU {gpu_uuid} is shared with CUDA compute process(es) "
+            f"({detail}): {_gib(free)} are free now and this run needs "
+            f"{_gib(whole)} whole, so it runs in tiles, which take "
+            f"{_gib(tiled)} (identical output, slower steps); "
+            + card_room_words(whole, free, total),
+            why=basis)
+        return receipt
     raise GPUPreflightError(
         f"GPU {gpu_uuid} cannot admit this run beside its CUDA co-tenant(s) "
-        f"({detail}): the run's priced reservation is {_gib(reservation)} "
+        f"({detail}): the run's priced reservation is {_gib(whole)} "
+        + ("whole and no tiling of it fits either, " if tried else
+           "" if tiled is None else f"whole and {_gib(tiled)} in tiles, ") +
         f"and the device reports {_gib(free)} free "
-        f"({_gib(total)} total minus {_gib(used)} used device-wide). "
-        f"Stop the co-tenant(s), or run this configuration on a device with "
+        f"({_gib(total)} total, {_gib(used)} used device-wide"
+        + (f", {_gib(total - used - free)} kept by the driver" if total - used > free else "") + "). "
+        f"{said}Stop the co-tenant(s), or run this configuration on a device with "
         f"more free memory, or make it smaller; --no-memory-gate (or "
         f"GPUWM_NO_MEMORY_GATE=1) runs it anyway, because the reservation is a "
         f"priced upper bound. Basis: {basis}")
@@ -1605,7 +1699,8 @@ def preflight_exclusive_gpu(gpu_uuid: str, *,
                             COMPUTE_MEMORY_THRESHOLD_MIB,
                             allow_shared_gpu: bool = False,
                             reservation_bytes: int | None = None,
-                            decide: bool = True, ranked_worker: bool = False) -> dict:
+                            decide: bool = True, ranked_worker: bool = False,
+                            in_tiles: Callable[[int], int | None] | None = None) -> dict:
     """Verify identity and price the card against this run's reservation.
 
     The UUID file lock is authoritative for excluding other gpuwm runs.
@@ -1647,7 +1742,7 @@ def preflight_exclusive_gpu(gpu_uuid: str, *,
             why="")
     return shared_gpu_admission(
         gpu_uuid, conflicts, reservation_bytes, decide=decide,
-        ranked_worker=ranked_worker)
+        ranked_worker=ranked_worker, in_tiles=in_tiles)
 
 
 def machine_lock_root() -> Path:
@@ -2036,6 +2131,20 @@ def lock_admission_reservation(lock, reservation_bytes: int | None) -> int | Non
         return lock.admission_reservation(reservation_bytes)
     return reservation_bytes
 
+
+def tiles_question(lock, configuration, **pricing) -> Callable[[int], int | None] | None:
+    """``in_tiles`` for the run that holds ``lock``: :func:`tiled_reservation_bytes` of it.
+
+    None for a counted slot (``GPUWM_GPU_SLOTS``): the runs that share a card
+    by slots divide its memory by what each one reserved, and a run that took
+    all that is free now would leave the others without theirs.
+    """
+
+    if isinstance(lock, GPUSlotLock):
+        return None
+    return functools.partial(tiled_reservation_bytes, configuration, **pricing)
+
+
 def _is_lock_contention(exc: OSError) -> bool:
     """Distinguish a held byte-range/flock from disk, ACL, or FD errors."""
     if os.name == "nt":
@@ -2230,6 +2339,132 @@ def _file_bytes(path: str | Path) -> int | None:
         return None
 
 
+class NewestRecord:
+    """A record that the next step replaces, written beside the thread that steps, the newest one only.
+
+    THE BREAKAGE THIS PREVENTS: replacing the record needs the file system's
+    journal, and while a history frame goes to the disk the journal is busy.
+    The stepping thread then waited in ``os.replace`` with the card idle: 5.2 s
+    of the 15.5 s of the eighteen steps around one frame of a 3 km domain
+    (700x630x49 in tiles, RTX 5070 Ti, 29 Dec 2026).  A record no reader saw
+    before the next one was ready is passed over; :meth:`settle` lets the last
+    one land, so a durable record always comes after it.
+
+    ``encode`` makes the bytes of a record on the caller's thread; the
+    project's library writes them (:mod:`gpuwm.io.beside`), and where it is not
+    installed a thread of this process does (:class:`_RecordThread`).
+    """
+
+    #: The stepping thread gives its record this long: on a quiet disk it is
+    #: published before the next step begins, as it always was.
+    WAIT_SECONDS = 0.002
+
+    def __init__(self, path: str | Path, encode: Callable[[Any], bytes] = _json_line):
+        self.path = Path(path)
+        self._encode = encode
+        self._writer = None
+
+    def put(self, record) -> None:
+        data = self._encode(record)
+        if self._writer is None:
+            from gpuwm.io import beside
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self._writer = beside.record(self.path) or _RecordThread(self.path)
+        self._published(lambda: self._writer.put(data, self.WAIT_SECONDS))
+
+    def settle(self) -> None:
+        """Wait until the last record handed over is published, and take its error."""
+        if self._writer is not None:
+            self._published(self._writer.settle)
+
+    def counts(self) -> tuple[int, int]:
+        """How many records were published, and how many were passed over for a newer one."""
+        return (0, 0) if self._writer is None else self._writer.counts()
+
+    @staticmethod
+    def _published(step: Callable[[], None]) -> None:
+        try:
+            step()
+        except PermissionError:
+            # A reader on Windows held the file for longer than the retries last:
+            # a stale record is safer than ending a healthy forecast over it.
+            if os.name != "nt":
+                raise
+
+
+class _RecordThread:
+    """What :func:`gpuwm.io.beside.record` answers, as a thread of this process: for an install without the library."""
+
+    #: The thread ends after this long without a record; the next one starts it again.
+    IDLE_SECONDS = 5.0
+
+    def __init__(self, path: Path):
+        self._path = path
+        self._turn = threading.Condition()
+        self._data: bytes | None = None
+        self._busy = self._held = False
+        self._error: BaseException | None = None
+        self._thread: threading.Thread | None = None
+        self._written = self._passed = 0
+
+    def _idle(self) -> bool:
+        return self._data is None and not self._busy
+
+    def _raise(self) -> None:
+        error, self._error = self._error, None
+        if error is not None:
+            raise error
+
+    def put(self, data: bytes, wait: float) -> None:
+        with self._turn:
+            self._raise()
+            behind = self._busy or self._held
+            self._passed += self._data is not None
+            self._data = data
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, name="gpuwm-heartbeat", daemon=True)
+                self._thread.start()
+            self._turn.notify_all()
+            if not behind and wait > 0.0:
+                self._turn.wait_for(self._idle, timeout=wait)
+                self._raise()
+
+    def settle(self) -> None:
+        with self._turn:
+            self._turn.wait_for(self._idle)
+            self._raise()
+
+    def counts(self, hold: bool | None = None) -> tuple[int, int]:
+        with self._turn:
+            if hold is not None:
+                self._held = hold
+                self._turn.notify_all()
+            return self._written, self._passed
+
+    def _run(self) -> None:
+        while True:
+            with self._turn:
+                if not self._turn.wait_for(lambda: self._data is not None and not self._held,
+                                           timeout=self.IDLE_SECONDS) and self._data is None:
+                    self._thread = None
+                    return
+                if self._data is None or self._held:
+                    continue
+                data, self._data, self._busy = self._data, None, True
+            error, temp = None, unique_temp_path(self._path)
+            try:
+                temp.write_bytes(data)
+                replace_file_with_retry(temp, self._path)
+            except BaseException as caught:  # noqa: BLE001 - raised on the stepping thread
+                error = caught
+                temp.unlink(missing_ok=True)
+            with self._turn:
+                self._busy = False
+                self._written += error is None
+                self._error = error or self._error
+                self._turn.notify_all()
+
+
 class RuntimeHeartbeat:
     """Runtime callback installed by the deferred runtime handoff patch."""
 
@@ -2237,6 +2472,7 @@ class RuntimeHeartbeat:
                  config_sha256: str, started_at_utc: str,
                  initial_checkpoint: str | None = None):
         self.path = Path(path)
+        self._beats = NewestRecord(self.path, lambda record: _json_line(record.as_dict()))
         self.run_id = run_id
         self.config_sha256 = config_sha256
         self.started_at_utc = started_at_utc
@@ -2277,21 +2513,28 @@ class RuntimeHeartbeat:
             self._before_write = None
         if not status.startswith(WAITING_PREFIX):
             self._before_wait = None
-        write_heartbeat(self.path, Heartbeat(
+        record = Heartbeat(
             HEARTBEAT_SCHEMA, self.run_id, self.config_sha256, os.getpid(),
             self.started_at_utc, utc_now(), status,
             self.model_elapsed_seconds, self.last_step, self.last_wrfout,
             self.last_checkpoint, work_bytes, wait,
             None if self.restart_record is None
-            else dict(self.restart_record)),
-            # The per-step beat is liveness, replaced by the next step's: it
-            # is published atomically but not fsynced.  Breakage this
-            # prevents: two fsyncs (file and directory) on the stepping
-            # thread every step, 10-27 ms each on a box whose disk is busy
-            # with 16 GB history frames (test host, 8 x RTX 5090, 2026-10-21: the
-            # stepping thread sat in xlog_wait_on_iclog, the 26 ms per-step
-            # gap the step timer missed).  Every other status stays durable.
-            durable=status != "integrating")
+            else dict(self.restart_record))
+        # The per-step beat is liveness, replaced by the next step's: it
+        # is published atomically but not fsynced.  Breakage this
+        # prevents: two fsyncs (file and directory) on the stepping
+        # thread every step, 10-27 ms each on a box whose disk is busy
+        # with 16 GB history frames (test host, 8 x RTX 5090, 2026-10-21: the
+        # stepping thread sat in xlog_wait_on_iclog, the 26 ms per-step
+        # gap the step timer missed).  A write between two steps is the
+        # same: its record waited behind the very file it announces, up
+        # to 1.5 s a frame while a checkpoint went to the disk (3 km
+        # tiled domain, 29 Dec 2026).  Every other status stays durable.
+        if status == "integrating" or status.startswith("writing:"):
+            self._beats.put(record)
+            return
+        self._beats.settle()
+        write_heartbeat(self.path, record)
 
     def __call__(self, *, model_elapsed_seconds: float, outer_step: int,
                  last_durable_wrfout: str | Path | None,
@@ -2563,16 +2806,39 @@ RESTORE_PHASES = frozenset({
 })
 
 
+#: How long a killed worker may take to be gone.  The system lets go of a process only when it has taken back what the
+#: process held, the card's memory included.
+GONE_LIMIT_SECONDS = 120.0
+
+
 def _terminate_fresh_worker(process: subprocess.Popen, *, timeout: float = 10.0
-                            ) -> None:
+                            ) -> bool:
+    """End a worker and wait until it is gone; ``False`` when it is still there after ``GONE_LIMIT_SECONDS``.
+
+    THE BREAKAGE (30 Dec 2026): a killed worker got ``timeout`` to be gone, 2 s from ``gpuwm go``.  One that needed longer
+    raised TimeoutExpired out of here: go ended in a traceback in place of saying why it had stopped the forecast, and the
+    same command began at hour 0 although a checkpoint lay in the run folder.
+    """
+
     if process.poll() is not None:
-        return
+        return True
     process.terminate()
     try:
         process.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.wait(timeout=timeout)
+        try:
+            process.wait(timeout=max(timeout, GONE_LIMIT_SECONDS))
+        except subprocess.TimeoutExpired:
+            return False
+    return True
+
+
+def still_there_words(pid: int) -> str:
+    """The sentence for a worker that was killed and is not gone.  Whoever says it names the command to go on with after it."""
+
+    return (f"process {pid} was killed, but after {GONE_LIMIT_SECONDS:.0f} s the system has still not let go of it, and what "
+            "it holds on the card stays taken; if it stays, restart the computer")
 
 
 def _tail(path: Path, limit: int = 32_768) -> str:
@@ -2699,7 +2965,8 @@ def _worker_command(
         restart: Path | None, health_debug: bool,
         preprocess_backend: str | None = None, members: int | None = None,
         keep_member_files: bool | None = None,
-        restart_roster: Path | None = None, tiles: str | None = None) -> list[str]:
+        restart_roster: Path | None = None, tiles: str | None = None,
+        tiles_vram_gib: float | None = None) -> list[str]:
     command = [sys.executable, "-m", "gpuwm.supervisor", "worker",
                "--config", str(config_path),
                "--config-payload", str(config_payload),
@@ -2710,8 +2977,8 @@ def _worker_command(
         command.append("--health-debug")
     if preprocess_backend is not None:
         command.extend(("--preprocess-backend", preprocess_backend))
-    if tiles is not None:
-        command.extend(("--tiles", tiles))
+    from gpuwm.tiles_flags import arguments as tiles_arguments
+    command.extend(tiles_arguments(tiles, tiles_vram_gib))
     if members is not None:
         command.extend(("--members", str(members)))
     if keep_member_files:
@@ -2768,12 +3035,7 @@ def _heartbeat_regression(previous: Heartbeat, current: Heartbeat) -> str | None
     if (previous.status in {"complete", "failed"}
             and current != previous):
         return f"terminal status {previous.status} changed after publication"
-    previous_time = datetime.fromisoformat(
-        previous.updated_at_utc.replace("Z", "+00:00"))
-    current_time = datetime.fromisoformat(
-        current.updated_at_utc.replace("Z", "+00:00"))
-    if current_time < previous_time:
-        return "updated_at_utc moved backward"
+    # updated_at_utc is not compared: it is this computer's date, which its time service sets back (gpuwm.clocks).
     previous_attempt = heartbeat_attempt(previous)
     current_attempt = heartbeat_attempt(current)
     if current_attempt < previous_attempt:
@@ -2857,7 +3119,8 @@ def _bind_attempt_heartbeat(
 
 
 def priced_reservation_bytes(configuration, *, source=None,
-                             urban_columns=None) -> int | None:
+                             urban_columns=None, tiles: str | None = None,
+                             tiles_vram_gib: float | None = None) -> int | None:
     """This run's priced peak envelope, or None when it cannot be priced.
 
     The same number plan review prices a configuration from
@@ -2884,6 +3147,8 @@ def priced_reservation_bytes(configuration, *, source=None,
     from its file alone names none and prices water vapour only.
     ``urban_columns`` is a prepared door's reading of its land cover;
     configuration callers leave it unknown and keep the workspace bound.
+    ``tiles`` and ``tiles_vram_gib`` are the flags of ``gpuwm run``, as in
+    :func:`tiled_reservation_bytes`.
     """
 
     try:
@@ -2896,6 +3161,9 @@ def priced_reservation_bytes(configuration, *, source=None,
             from gpuwm.experiment import load_experiment
 
             experiment = load_experiment(configuration)
+        if tiles is not None or tiles_vram_gib is not None:
+            from gpuwm.core.streaming import with_tiles_mode
+            experiment = with_tiles_mode(experiment, tiles, tiles_vram_gib)
         pricing = {"source": source}
         # The supervisor has no CUDA context. Price its selected card from
         # the same short-lived probe as the planning door, rather than
@@ -2924,7 +3192,21 @@ def priced_reservation_bytes(configuration, *, source=None,
             # door against its 28.5 GiB RESIDENT envelope on a 24 GiB card
             # whose streamed plan needs about 11 GiB.
             tiles = getattr(experiment, "tiles", None)
-            if (tiles is not None and getattr(tiles, "enabled", False)
+            streamed = None
+            if len(getattr(experiment, "domains", None) or ()) > 1 and "machine" in pricing:
+                # THE BREAKAGE: the envelope below is the main domain's alone. A nested run in windows of a fixed size
+                # was reserved at 4,499 MiB, the price of one piece, and held 11,024: runs that share a card by slots
+                # (GPUWM_GPU_SLOTS) divide it by this number.
+                from gpuwm.core.streaming import tree_road_plan
+                streamed = tree_road_plan(experiment, machine=pricing["machine"], source=source,
+                                          resident_estimate=estimate)
+                if streamed is not None and not (streamed.usable and (
+                        streamed.fixed_windows_bytes is not None
+                        or streamed.peak_vram_bytes <= pricing["machine"].vram_bytes)):
+                    streamed = None         # the older table, above the card, for windows it does not know
+                if streamed is not None:
+                    value = int(streamed.peak_vram_bytes)
+            if (streamed is None and tiles is not None and getattr(tiles, "enabled", False)
                     and "machine" in pricing):
                 from gpuwm.core.preflight import streamed_forecast_envelope
                 streamed = streamed_forecast_envelope(
@@ -2937,6 +3219,174 @@ def priced_reservation_bytes(configuration, *, source=None,
     return value if value > 0 else None
 
 
+def tiled_reservation_bytes(configuration, free_bytes: int, *, tiles: str | None = None,
+                            tiles_vram_gib: float | None = None, source=None,
+                            urban_columns=None) -> int | str | None:
+    """What this run holds on ``free_bytes`` of the card, as :class:`InTiles` or :class:`WholeHere`, or None.
+
+    The second question of a run door on a shared card, asked when
+    :func:`priced_reservation_bytes` does not fit.  That price plans against
+    the whole card, so ``[tiles] mode = "auto"`` kept a run in one piece
+    that the empty card holds, and the door then refused it for the memory
+    another program had: 11.83 GiB asked with 4.49 GiB free, for a run that
+    needs no more than that in tiles.
+
+    ``tiles`` and ``tiles_vram_gib`` are the flags of ``gpuwm run``, which
+    the worker lays over the file.  A configuration that names no tiles is
+    given them here on the same terms as in the worker
+    (:func:`gpuwm.core.streaming.streams_when_the_card_cannot_hold_it`).
+    :data:`NO_TILES_FIT` or :class:`NoTilingFits` when it was asked in tiles and none fits; None when
+    it has no road there or cannot be priced.
+
+    A run may fit there in one piece: the worker cuts the calls of its
+    radiation and boundary layer to the room there is.  THE BREAKAGE: 394 x
+    316 x 49 was refused with 15.32 GiB free for the 17.68 it takes on an
+    empty card.  The worker takes 14.81 there, so it wanted no tiles, and this
+    question had no answer.
+    """
+
+    try:
+        from gpuwm.core import streaming
+        from gpuwm.core.mynn_pbl_scratch import (
+            card_from_device_probe, card_supplied)
+        from gpuwm.core.preflight import (
+            admission_estimate, device_memory_probe_subprocess,
+            profile_from_device_probe, streamed_forecast_envelope)
+
+        experiment = configuration
+        if isinstance(configuration, (str, os.PathLike)):
+            from gpuwm.experiment import load_experiment
+
+            experiment = load_experiment(configuration)
+        experiment = streaming.with_tiles_mode(experiment, tiles, tiles_vram_gib)
+        probe = device_memory_probe_subprocess()
+        profile = profile_from_device_probe(probe)
+        if profile is None:
+            return None
+        machine = streaming.planner_machine(        # NVML's figure: no context of this run is in it yet
+            vram_bytes=int(free_bytes), name=profile.name, device_profile=profile, measured=True)
+        pricing = {"source": source, "machine": machine}
+        if urban_columns is not None:
+            pricing["urban_columns"] = urban_columns
+        with card_supplied(card_from_device_probe(probe)):
+            experiment = streaming.streams_when_the_card_cannot_hold_it(
+                experiment, machine=machine, log=lambda _line: None)
+            whole = admission_estimate(experiment, **pricing)
+            if len(experiment.domains) > 1:
+                # THE BREAKAGE: the envelope below is the main domain's alone. A run with a nest of 360 x 360 that starts
+                # in tiles in 8.39 GiB was refused beside another program for the 9.57 GiB it takes in one piece.
+                streamed = streaming.tree_road_plan(experiment, machine=machine, source=source, resident_estimate=whole)
+                if streamed is not None and streamed.refusal and any(
+                        streaming.options_for_domain(dc, experiment.tiles).mode == "on" for dc in experiment.domains):
+                    # THE BREAKAGE: nine windows of a fixed size that do not fit were let in "in one piece", and the run
+                    # refused them after it had started, with the largest number that does fit.
+                    return NoTilingFits(streamed.refusal)
+                if streamed is not None and not (streamed.usable and streamed.streams_any):
+                    streamed = None
+            else:
+                streamed = streamed_forecast_envelope(
+                    experiment, machine=machine, source=source, resident_estimate=whole)
+            if streamed is not None:
+                held = InTiles(streamed.peak_vram_bytes)
+                held.whole = int(whole.peak_envelope_bytes)
+                return held
+            if (getattr(experiment.tiles, "enabled", False)
+                    and whole.peak_envelope_bytes > machine.vram_bytes):
+                return NO_TILES_FIT
+            return WholeHere(streaming.admit_resident_road(
+                experiment, None, machine=machine, source=source, urban_columns=urban_columns,
+                pin_width=False)["need_bytes"])
+    except Exception:  # noqa: BLE001 - no price there leaves the first answer
+        return None
+
+
+#: How long ``gpuwm run`` waits, after a Ctrl-C, for the worker that got the
+#: same signal to end by itself: ``gpuwm go``'s wait for its stage
+#: (``go_cli.INTERRUPTED_STAGE_WAIT_SECONDS``).
+INTERRUPTED_WORKER_WAIT_SECONDS = 15.0
+
+
+def _await_interrupted_worker(launched: list) -> Callable[..., bool]:
+    """An exit that lets the newest worker finish its own Ctrl-C first.
+
+    THE BREAKAGE THIS PREVENTS: the worker dies with this process
+    (gpuwm.parent_death), so a ``gpuwm run`` that left the instant Ctrl-C
+    landed killed the worker while it wrote the restart file in flight and
+    its own stop: the newest checkpoint was lost and run-progress.json went on
+    saying "integrating".  Nothing is signalled, a second Ctrl-C ends the
+    wait, and past the bound the worker still ends with this process.
+    """
+    def leave(kind, _error, _traceback) -> bool:
+        if (kind is not None and issubclass(kind, KeyboardInterrupt)
+                and launched and launched[-1].poll() is None):
+            with contextlib.suppress(KeyboardInterrupt, subprocess.TimeoutExpired):
+                launched[-1].wait(timeout=INTERRUPTED_WORKER_WAIT_SECONDS)
+        return False
+    return leave
+
+
+def _surviving_checkpoint(named: str | Path, outdir: str | Path) -> Path:
+    """``named``, or the restart file that replaced it once it was retired.
+
+    The record names a restart file at the step after it is whole, and the
+    set before it is retired at once (``--keep-checkpoints``, 1 by default).
+    THE BREAKAGE THIS PREVENTS: a worker that failed in between left the
+    retired file's name in its last record, and the recovery stopped on that
+    missing file with a newer whole set beside it.
+
+    Only a set of this run can replace it.  A file from outside ``outdir``
+    (``--restart`` of another run's checkpoint) was not retired by this run,
+    and a set valid after the one written last is an earlier run's into the
+    same folder: going on from either would leave hours out of the forecast.
+    """
+    from gpuwm.io.restart import read_restart_header
+    from gpuwm.resume import (_check_set, _written_at,
+                              discover_checkpoint_sets)
+
+    named = Path(named)
+    if named.exists() or Path(outdir).resolve() not in named.resolve().parents:
+        return named
+    sets = sorted(discover_checkpoint_sets(named.parent), key=_written_at,
+                  reverse=True)
+    for item in sets:
+        if item.valid_time > sets[0].valid_time:
+            continue
+        try:
+            _check_set(item, validate_manifest_checkpoint, read_restart_header)
+        except Exception:  # noqa: BLE001 - a torn set is passed over, as resume does
+            continue
+        return item.handle
+    return named
+
+
+#: The operating system's words for a write that found no room.
+_NO_ROOM = re.compile(r"No space left on device|Disk quota exceeded"
+                      r"|not enough space on the disk", re.IGNORECASE)
+
+
+def _full_disk_words(outdir: Path, *said: object, config_path: Path,
+                     checkpoint: str | None, ensemble: bool) -> str:
+    """What a worker stopped by a full disk needs, or ``""`` for another end.
+
+    THE BREAKAGE THIS PREVENTS: the full disk was relaunched like a CUDA
+    error, so each of the three attempts prepared the case again, stepped to
+    the same frame and filled the same disk before ``gpuwm run`` ended.
+    """
+    if not any(_NO_ROOM.search(str(text or "")) for text in said):
+        return ""
+    try:
+        free = f" ({shutil.disk_usage(outdir).free / 1e9:.1f} GB free at {outdir})"
+    except OSError:
+        free = ""
+    then = "run it again"
+    if checkpoint is not None:
+        then = f"gpuwm resume {config_path} --outdir {outdir}"
+        if not ensemble and Path(checkpoint).parent != outdir:
+            then += f" --from {checkpoint}"  # this run has none of its own yet
+    return (f"The disk is full{free}, so it was not started again. "
+            f"Make room, then: {then}")
+
+
 def supervise_experiment(
         config_path: str | Path, outdir: str | Path, *,
         restart: str | Path | None = None, gpu_uuid: str | None = None,
@@ -2946,17 +3396,18 @@ def supervise_experiment(
         lock_path: str | Path | None = None,
         directory_hash: str | None = None,
         on_progress: Callable[[Heartbeat], None] | None = None,
+        on_output: Callable[[Path, Path], None] | None = None,
         preprocess_backend: str | None = None, members: int | None = None,
         keep_member_files: bool | None = None,
         restart_roster: str | Path | None = None,
-        tiles: str | None = None) -> SupervisorResult:
+        tiles: str | None = None, tiles_vram_gib: float | None = None) -> SupervisorResult:
     """Run an experiment under exclusive-GPU fresh-process supervision.
 
     ``preprocess_backend`` (``gpuwm run --preprocess-backend``) reaches
     every worker this run launches, recoveries included, and overrides the
     config's ``[case_data] preprocess_backend``; ``None`` leaves the
-    config's own.  ``tiles`` (``gpuwm run --tiles``) does the same for the
-    config's ``[tiles]`` table.
+    config's own.  ``tiles`` and ``tiles_vram_gib`` (``gpuwm run --tiles``,
+    ``--tiles-vram-gib``) do the same for the config's ``[tiles]`` table.
     """
     if max_restarts < 0:
         raise ValueError("max_restarts must be nonnegative")
@@ -2977,10 +3428,9 @@ def supervise_experiment(
     from gpuwm.ensemble.door import request_for_payload
     ensemble_request = request_for_payload(config_bytes, members=members,
                                           keep_member_files=keep_member_files)
-    import tomllib
     from gpuwm.core.devices import DeviceOptions
     device_options = DeviceOptions.from_mapping(
-        tomllib.loads(config_bytes.decode()).get("devices"), source=str(config_path))
+        config_tables(config_bytes).get("devices"), source=str(config_path))
     digest = hashlib.sha256(config_bytes).hexdigest()
     inputs = resolved_input_hashes(
         config_path, directory_hash=directory_hash,
@@ -3021,8 +3471,9 @@ def supervise_experiment(
     attempts = 0
 
     # Ranked runs apply the per-card forecast gate in the worker.
+    flags = {name: value for name, value in (("tiles", tiles), ("tiles_vram_gib", tiles_vram_gib)) if value is not None}
     reservation_bytes = (None if device_options.enabled
-                         else priced_reservation_bytes(config_path))
+                         else priced_reservation_bytes(config_path, **flags))
     ranked_preflight = {"ranked_worker": True} if device_options.enabled else {}
 
     with contextlib.ExitStack() as gpu_locks:
@@ -3040,9 +3491,14 @@ def supervise_experiment(
             preflight_exclusive_gpu(
                 selected_gpu.uuid, approved_pids={os.getpid()},
                 allow_shared_gpu=allow_shared_gpu,
+                in_tiles=tiles_question(
+                    held[selected_gpu.uuid], config_path, tiles=tiles,
+                    tiles_vram_gib=tiles_vram_gib) if ensemble_request is None else None,
                 reservation_bytes=lock_admission_reservation(
                     held[selected_gpu.uuid], reservation_bytes),
                 **ranked_preflight)
+        launched: list[subprocess.Popen] = []
+        gpu_locks.push(_await_interrupted_worker(launched))
         while True:
             if attempts:
                 # A recovery attempt re-measures the device, so a co-tenant
@@ -3075,6 +3531,7 @@ def supervise_experiment(
                 "GPUWM_RUN_ID": run_id,
                 "GPUWM_CONFIG_DIGEST": digest,
                 "GPUWM_STARTED_AT_UTC": started_at,
+                "GPUWM_WORKER_ATTEMPT": str(attempts),
                 "GPUWM_GPU_UUID": gpu.uuid,
                 "GPUWM_GPU_DRIVER": gpu.driver_version,
                 "GPUWM_GPU_NAME": gpu.name,
@@ -3090,7 +3547,7 @@ def supervise_experiment(
                 health_debug=health_debug,
                 preprocess_backend=preprocess_backend, members=members,
                 keep_member_files=keep_member_files, restart_roster=roster,
-                tiles=tiles)
+                tiles=tiles, tiles_vram_gib=tiles_vram_gib)
             # The worker dies with this supervisor (gpuwm.parent_death):
             # a `gpuwm run` killed by pid must not leave its worker on the
             # card as an orphan, as a killed `gpuwm go` left its forecast
@@ -3107,6 +3564,7 @@ def supervise_experiment(
                     command, cwd=Path(__file__).resolve().parents[1], env=env,
                     stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
                     close_fds=True)
+            launched.append(process)
             starting = Heartbeat(
                 HEARTBEAT_SCHEMA, run_id, digest, process.pid, started_at,
                 utc_now(), "preparing:launch", 0.0, 0, None,
@@ -3128,7 +3586,8 @@ def supervise_experiment(
                 write_heartbeat(heartbeat_path, starting)
 
             last_heartbeat: Heartbeat | None = None
-            last_signal_monotonic = time.monotonic()
+            watched, waited_lead = WatchClock(), WaitedLead()
+            last_signal = last_beat = watched()
             # A nest's steps are liveness too.  The heartbeat beats once per
             # ROOT step, and one root step of a deep tree is many nest steps:
             # 45 steps of a 200 m d04 under a 9 km d01, 66 s at 1.47 s each,
@@ -3149,6 +3608,8 @@ def supervise_experiment(
             monitor_failure_kind: str | None = None
             while process.poll() is None:
                 time.sleep(poll_seconds)
+                if on_output is not None:
+                    on_output(stdout_path, stderr_path)
                 try:
                     current = read_heartbeat(heartbeat_path)
                 except (OSError, ValueError, json.JSONDecodeError):
@@ -3190,15 +3651,9 @@ def supervise_experiment(
                                 and current.status == "integrating"
                                 and current.outer_step
                                 > last_heartbeat.outer_step):
-                            previous = datetime.fromisoformat(
-                                last_heartbeat.updated_at_utc.replace(
-                                    "Z", "+00:00")).timestamp()
-                            updated = datetime.fromisoformat(
-                                current.updated_at_utc.replace(
-                                    "Z", "+00:00")).timestamp()
-                            history.add(updated - previous)
+                            history.add(watched() - last_beat)
                         last_heartbeat = current
-                        last_signal_monotonic = time.monotonic()
+                        last_signal = last_beat = watched()
                     integrating_seen |= current.status == "integrating"
                     if on_progress is not None:
                         on_progress(current)
@@ -3207,8 +3662,8 @@ def supervise_experiment(
                     step_log_bytes = grown
                     if (integrating_seen and last_heartbeat is not None
                             and last_heartbeat.status == "integrating"):
-                        last_signal_monotonic = time.monotonic()
-                silent_seconds = time.monotonic() - last_signal_monotonic
+                        last_signal = watched()
+                silent_seconds = watched() - last_signal
                 status = (None if last_heartbeat is None
                           else last_heartbeat.status)
                 # A published terminal record retires the watchdog.  The
@@ -3260,7 +3715,8 @@ def supervise_experiment(
                         break
                 elif status is not None and status.startswith(WAITING_PREFIX):
                     reason = waiting_stop_reason(
-                        last_heartbeat, silent_seconds=silent_seconds)
+                        last_heartbeat, silent_seconds=silent_seconds,
+                        now=waited_lead.now(last_heartbeat, watched()))
                     if reason is not None:
                         monitor_failure_kind = "stale-wait"
                         monitor_failure = f"worker {reason}"
@@ -3299,6 +3755,15 @@ def supervise_experiment(
                             f"floor {HANG_FLOOR_SECONDS:.0f} s)")
                         _terminate_fresh_worker(process)
                         break
+            if monitor_failure is not None and process.poll() is None:
+                # A new worker beside one that still holds the card fails as well.
+                from gpuwm.go_cli import printable
+
+                saved = None if last_heartbeat is None else last_heartbeat.last_checkpoint
+                raise SupervisorError(
+                    f"{monitor_failure}. Its {still_there_words(process.pid)}. When process {process.pid} is gone, "
+                    + ("start the forecast again; it had written no checkpoint yet" if saved is None else
+                       "go on from the checkpoint with: " + printable(["gpuwm", "resume", config_path, "--outdir", outdir])))
             return_code = process.wait()
             if monitor_failure is None:
                 try:
@@ -3343,23 +3808,31 @@ def supervise_experiment(
             worker_pid = effective_worker_pid or process.pid
             worker_capsule = _read_worker_failure_capsule(
                 capsule_path, run_id=run_id, worker_pid=worker_pid)
+            capsule_words = f"failure capsule: {capsule_path}"
+            unwritten: OSError | None = None
             if worker_capsule is None:
-                write_failure_capsule(
-                    capsule_path, run_id=run_id, config_path=config_path,
-                    config_sha256=digest, input_hashes=inputs, gpu=gpu,
-                    config_bytes=config_bytes,
-                    last_phase=(monitor_failure_kind or "worker-exit"),
-                    last_step=0 if hb is None else hb.outer_step,
-                    exception_type=("WorkerMonitorFailure"
-                                    if monitor_failure is not None
-                                    else "WorkerExit"),
-                    exception_message=message,
-                    exception_traceback=stderr_tail,
-                    last_durable_wrfout=(None if hb is None else
-                                         hb.last_durable_wrfout),
-                    last_checkpoint=(None if hb is None
-                                     else hb.last_checkpoint),
-                    worker_pid=worker_pid)
+                try:
+                    write_failure_capsule(
+                        capsule_path, run_id=run_id, config_path=config_path,
+                        config_sha256=digest, input_hashes=inputs, gpu=gpu,
+                        config_bytes=config_bytes,
+                        last_phase=(monitor_failure_kind or "worker-exit"),
+                        last_step=0 if hb is None else hb.outer_step,
+                        exception_type=("WorkerMonitorFailure"
+                                        if monitor_failure is not None
+                                        else "WorkerExit"),
+                        exception_message=message,
+                        exception_traceback=stderr_tail,
+                        last_durable_wrfout=(None if hb is None else
+                                             hb.last_durable_wrfout),
+                        last_checkpoint=(None if hb is None
+                                         else hb.last_checkpoint),
+                        worker_pid=worker_pid)
+                except OSError as error:
+                    # The record of the failure must not take its place: on
+                    # a full disk `gpuwm run` ended in this write's traceback.
+                    unwritten = error
+                    capsule_words = f"no failure capsule: {error}"
             # What the worker itself said, on the line the CLI prints.
             # "worker exited with status 1" plus a path is the same shell
             # for a guard refusal and a segfault, so a config the loader
@@ -3375,17 +3848,27 @@ def supervise_experiment(
                 killed = killed_words("the forecast", return_code, before=oom_kills_before)
                 if killed is not None:
                     message = f"{message}. {killed.rstrip('.')}"
+            exception = (worker_capsule or {}).get("exception") or {}
+            full = _full_disk_words(
+                outdir, unwritten, exception.get("message"),
+                exception.get("traceback") if worker_capsule is not None
+                else stderr_tail[max(stderr_tail.rfind("Traceback (most"), 0):],
+                config_path=config_path,
+                checkpoint=None if hb is None else hb.last_checkpoint,
+                ensemble=ensemble_request is not None)
+            if monitor_failure is None and full:
+                raise SupervisorError(f"{message}. {full} ({capsule_words})")
             if monitor_failure_kind in {
                     "prep-timeout", "heartbeat-identity",
                     "heartbeat-regression"}:
                 raise SupervisorError(
                     f"{message}; refusing a deterministic relaunch loop "
-                    f"(failure capsule: {capsule_path})")
+                    f"({capsule_words})")
             proposed = None if hb is None else hb.last_checkpoint
             if proposed is None:
                 raise SupervisorError(
                     f"{message}; no durable manifest-valid checkpoint is "
-                    f"available (failure capsule: {capsule_path})")
+                    f"available ({capsule_words})")
             # A restore the worker REFUSED is deterministic: same config
             # digest, same file, same reader, same answer.  Relaunching it
             # burns fresh processes rediscovering one refusal AND each
@@ -3402,15 +3885,15 @@ def supervise_experiment(
                     f"{message}; the next attempt would restore from the "
                     "same checkpoint this one refused, so it would refuse "
                     "identically -- refusing a deterministic relaunch loop "
-                    "and keeping this attempt's evidence (failure capsule: "
-                    f"{capsule_path})")
-            checkpoint = validate_manifest_checkpoint(proposed)
+                    f"and keeping this attempt's evidence ({capsule_words})")
+            checkpoint = validate_manifest_checkpoint(
+                _surviving_checkpoint(proposed, outdir))
             if ensemble_request is not None and (outdir / "ensemble-restart.json").is_file():
                 roster, checkpoint = outdir / "ensemble-restart.json", None
             if attempts > max_restarts:
                 raise SupervisorError(
                     f"{message}; exhausted {max_restarts} fresh-process "
-                    f"restart(s) (failure capsule: {capsule_path})")
+                    f"restart(s) ({capsule_words})")
 
 
 def _success_output(summary, *, progress_callback=None) -> dict[str, Any]:
@@ -3511,9 +3994,11 @@ def _worker_main(args: argparse.Namespace) -> int:
         from gpuwm import runtime
 
         progress.preparing("load-config")
-        exp, data = load_experiment_case_bytes(
-            config_bytes, source=str(config_path),
-            base_dir=config_path.parent)
+        from gpuwm.core.streaming import tiles_flag
+        with tiles_flag(getattr(args, "tiles", None)):
+            exp, data = load_experiment_case_bytes(
+                config_bytes, source=str(config_path),
+                base_dir=config_path.parent)
         # The captured TOML is immutable, but its forcing globs are resolved
         # against the original directory.  Seal that parse to the exact
         # parent role/path/detail multiset before accepting any CAS remap or
@@ -3531,7 +4016,7 @@ def _worker_main(args: argparse.Namespace) -> int:
             from dataclasses import replace
             data = replace(data, preprocess_backend=pinned_backend)
         from gpuwm.core.streaming import with_tiles_mode
-        exp = with_tiles_mode(exp, getattr(args, "tiles", None))
+        exp = with_tiles_mode(exp, getattr(args, "tiles", None), getattr(args, "tiles_vram_gib", None))
         progress.preparing("prepare-case")
         from gpuwm.ensemble.door import request_for_payload, production_run_scope
         request = request_for_payload(config_bytes,
@@ -3541,8 +4026,9 @@ def _worker_main(args: argparse.Namespace) -> int:
                                   **({"restart_roster": args.restart_roster}
                                      if getattr(args, "restart_roster", None) is not None else {})):
             from gpuwm.core.preflight import payload_forcing_source
+            from gpuwm.io.restart_continuation import named_settings
             summary = runtime.run_experiment(
-                exp, data, outdir, restart=args.restart,
+                exp, data, outdir, restart=args.restart, named=named_settings(config_tables(config_bytes)),
                 progress_callback=progress, health_debug=args.health_debug,
                 source=payload_forcing_source(config_bytes))
         # The durable success receipt DETERMINISM.md section 7 records as
@@ -3674,10 +4160,11 @@ def supervise_from_cli(args: argparse.Namespace) -> int:
     # that is a file too.  Naming only one of them sends a reader whose
     # run was killed by the host to the half that does not carry the
     # figure.
+    from gpuwm.command_output import LogAdvisories
     from gpuwm.progress import ForecastProgress, format_elapsed, line
     progress = ForecastProgress()
     progress.write(f"Starting forecast. Outputs: {Path(args.outdir).resolve()}")
-    with report_on_signal(
+    with LogAdvisories(progress.write) as advisories, report_on_signal(
             f"gpuwm {getattr(args, 'command', 'run')}",
             heartbeat=Path(args.outdir) / HEARTBEAT_NAME,
             logs=(Path(args.outdir) / WORKER_STDERR_NAME.format(attempt=1),
@@ -3690,9 +4177,9 @@ def supervise_from_cli(args: argparse.Namespace) -> int:
             allow_shared_gpu=args.allow_shared_gpu,
             health_debug=args.health_debug,
             directory_hash=getattr(args, "directory_input_hash", None),
-            on_progress=progress,
+            on_progress=progress, on_output=advisories,
             preprocess_backend=getattr(args, "preprocess_backend", None),
-            tiles=getattr(args, "tiles", None),
+            tiles=getattr(args, "tiles", None), tiles_vram_gib=getattr(args, "tiles_vram_gib", None),
             members=getattr(args, "members", None),
             keep_member_files=getattr(args, "keep_member_files", None),
             **({"restart_roster": args.restart_roster}
@@ -3753,6 +4240,8 @@ def _parser() -> argparse.ArgumentParser:
     worker.add_argument("--preprocess-backend", choices=("cuda", "cpu", "auto"),
                         default=None)
     worker.add_argument("--tiles", choices=("off", "auto", "on"), default=None)
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(worker)
     from gpuwm.ensemble.door import add_arguments
     add_arguments(worker)
     return parser
@@ -3766,7 +4255,10 @@ def main(argv: list[str] | None = None) -> int:
         # so the report is bounded by the process rather than by a try
         # block.  Descriptor 2 here is worker-NN.stderr.log, which is
         # where the reader is being sent.
-        with report_on_signal(
+        from gpuwm.command_output import advisory_scope
+        earlier = [Path(args.outdir) / name.format(attempt=attempt) for name in (WORKER_STDOUT_NAME, WORKER_STDERR_NAME)
+                   for attempt in range(1, int(os.environ.get("GPUWM_WORKER_ATTEMPT", "1")))]
+        with advisory_scope(earlier=earlier), report_on_signal(
                 "gpuwm run worker",
                 heartbeat=Path(args.outdir) / HEARTBEAT_NAME, worker=True):
             return _worker_main(args)
@@ -3792,6 +4284,7 @@ __all__ = [
     "fsync_file", "is_cuda_fatal",
     "parse_compute_apps_output", "preflight_exclusive_gpu",
     "priced_reservation_bytes", "quarantine_file", "read_heartbeat",
+    "tiled_reservation_bytes", "tiles_question",
     "register_cli",
     "replace_file_with_retry", "resolved_input_hashes", "select_gpu",
     "shared_gpu_admission",

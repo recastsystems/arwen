@@ -102,7 +102,7 @@ def test_a_build_over_the_card_goes_through_host_memory(mynn_ruc):
     assert dict(envelope.terms)["build/host_bytes"] == share["host_bytes"]
     # One plain sentence in the plan, the printed line, the planner's text and the receipt.
     entry = pricing.plan_entry()
-    assert "10.49 GiB of the build goes through host memory" in entry["build_note"]
+    assert "10.62 GiB of the build goes through host memory" in entry["build_note"]
     assert entry["build_host_bytes"] == share["host_bytes"]
     assert "through pinned host memory" in decision.detail["plan"]
     receipt = streaming.streaming_receipt(pricing.options, {2: decision})

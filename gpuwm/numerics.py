@@ -47,6 +47,11 @@ _NO_CONTRACTION = ("--fmad=false", "-fmad=false", "--fmad=False", "-fmad=False")
 def _resolve() -> str:
     if os.environ.get("GPUWM_WRF_EXACT", "0") == "1":
         return "strict"
+    exact = os.environ.get("GPUWM_WRF_EXACT", "").strip().lower()
+    if exact not in ("", "0", "false", "no", "off"):
+        # gpuwm/__init__.py has turned every word for on into "1". Another word would run fast arithmetic
+        # under the name of the exact mode.
+        raise ValueError(f"GPUWM_WRF_EXACT must be 1 or 0, not {exact!r}")
     value = (os.environ.get(ENV) or DEFAULT).strip().lower()
     if value not in MODES:
         raise ValueError(f"{ENV} must be fast or strict, not {value!r}")

@@ -39,6 +39,8 @@ import numpy as np
 import cupy as cp
 
 from gpuwm.config import RunConfig
+from gpuwm.core import column_lanes
+from gpuwm.core.device_cache import cached_ready
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.state import DTYPE, DomainState
 from gpuwm.core.wsm_family import (check_surface, check_volume, finish_fields,
@@ -59,11 +61,7 @@ _INIT_WORDS: dict = {}
 def _init_words_on_device():
     """``wsm3init``'s float32 words, uploaded once per device."""
     key = cp.cuda.runtime.getDevice()
-    words = _INIT_WORDS.get(key)
-    if words is None:
-        words = cp.asarray(wrf_init_words())
-        _INIT_WORDS[key] = words
-    return words
+    return cached_ready(cp, _INIT_WORDS, key, lambda: cp.asarray(wrf_init_words()))
 
 
 def wsm3_kernel(func: str, nz: int, conservative_surface: bool = False):
@@ -114,15 +112,13 @@ def launch_wsm3(theta, qv, qc, qr, w, rho, pii, pressure, dz,
     check_surface({
             "rainnc": rainnc, "rainncv": rainncv,
             "snownc": snownc, "snowncv": snowncv, "sr": sr}, (ny, nx))
-    ncol = ny * nx
-    blocks = (ncol + _COLUMN_TPB - 1) // _COLUMN_TPB
     kernel = wsm3_kernel("wsm3_column", nz, conservative_surface)
-    kernel(
-        (blocks,), (_COLUMN_TPB,),
+    column_lanes.launch(
+        kernel, "wsm3", nz, ny * nx,
         (theta, qv, qc, qr, w, rho, pressure, pii, dz,
          rainnc, rainncv, snownc, snowncv, sr,
          effc, effi, effs, _init_words_on_device(), DTYPE(dt),
-         np.int32(nz), np.int32(ny), np.int32(nx)))
+         np.int32(nz), np.int32(ny), np.int32(nx)), block=_COLUMN_TPB)
 
 
 def apply(state: DomainState, cfg: RunConfig, dt: float, *,

@@ -95,7 +95,8 @@ def test_schema_binds_the_pinned_native_source():
 
 
 def test_prebuilt_images_bind_the_route_source():
-    from gpuwm.core.mynn480_gpu import DATA, source
+    from gpuwm.cold_saturation import cold_saturation
+    from gpuwm.core.mynn480_gpu import DATA, repaired, source
     receipts = sorted((DATA / "images").glob("*.json"))
     assert {r.name.split("-")[0] for r in receipts} >= {"sm_89", "sm_120"}
     for receipt in receipts:
@@ -103,7 +104,9 @@ def test_prebuilt_images_bind_the_route_source():
         # Images are per level count (the source bakes nz in), so each
         # binds source(nz) for its own nz, not source(49).
         nz = int(receipt.name.split("-")[1].removeprefix("nz"))
-        digest = hashlib.sha256(source(nz).encode()).hexdigest()
+        # A plain run looks for the image of the text it takes: with the saturation fits and the repaired statements.
+        text = source(nz) if manifest["mode"] == "strict" else repaired(cold_saturation(source(nz)))
+        digest = hashlib.sha256(text.encode()).hexdigest()
         assert manifest["source_sha256"] == digest
         image = receipt.with_suffix(".cubin")
         assert hashlib.sha256(image.read_bytes()).hexdigest() == manifest["image_sha256"]

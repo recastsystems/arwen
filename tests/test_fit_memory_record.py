@@ -443,10 +443,15 @@ def test_named_card_polygon_fit_acceptance_matches_the_runtime_budget(
     out, err = capsys.readouterr()
     document = json.loads(out)
     record = document["memory"]
-    assert record["peak_envelope_bytes"] == envelope
     assert record["budget_bytes"] == envelope + headroom_bytes
     assert scratch._RESOLVED == memo and scratch.MYNN_PBL_COLUMN_CHUNK == published
-    if headroom_bytes > 0:
+    # A card that takes the boundary layer in one launch walks it in pieces where that launch does not fit.
+    smaller = scratch.choose_mynn_column_chunk(
+        49, card={**limited, "total_bytes": scratch.MYNN_ONE_LAUNCH_CARD_BYTES - 1}, environ={}).chunk
+    pieces = (headroom_bytes < 0 and target["total_bytes"] >= scratch.MYNN_ONE_LAUNCH_CARD_BYTES
+              and pf.run_narrows_mynn(exp) and smaller < width)
+    assert record["peak_envelope_bytes"] < envelope if pieces else record["peak_envelope_bytes"] == envelope
+    if headroom_bytes > 0 or pieces:
         assert rc == 0 and memory_fit(document)["fits"] is True, err
     else:
         assert rc == 2 and memory_fit(document)["fits"] is False

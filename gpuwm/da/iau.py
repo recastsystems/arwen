@@ -35,6 +35,7 @@ cycle applies the increment at the leg start as before.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Mapping
 
 import numpy as np
@@ -113,6 +114,8 @@ class IncrementalUpdate:
     steps: int = 0
     clipped: dict = field(default_factory=dict)
     _device: dict | None = None
+    _cards: dict = field(default_factory=dict)
+    _counting: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def __post_init__(self):
         if not np.isfinite(self.window_seconds) or self.window_seconds <= 0:
@@ -127,9 +130,20 @@ class IncrementalUpdate:
     def end_seconds(self) -> float:
         return float(self.start_seconds) + float(self.window_seconds)
 
-    def _upload(self, state):
-        if self._device is not None:
+    def _upload(self, state, *, on_the_card: bool = False):
+        """The increment beside ``state``'s fields: on the card with them, or for the windows of a
+        domain whose fields are in host memory (``on_the_card``).  Uploaded once, on the stream of the
+        window that asks first; the next window's stream waits for it."""
+        if not on_the_card and not any(hasattr(getattr(state, name, None), "__cuda_array_interface__")
+                                       for name in self.increments):
+            if self._device is None:
+                self._device = self._beside(state, False)
             return self._device
+        import cupy as cp
+        from gpuwm.core.device_cache import cached_ready
+        return cached_ready(cp, self._cards, int(cp.cuda.Device().id), lambda: self._beside(state, on_the_card))
+
+    def _beside(self, state, on_the_card):
         device = {}
         for name, value in self.increments.items():
             target = getattr(state, name, None)
@@ -141,12 +155,11 @@ class IncrementalUpdate:
                 raise IauError(
                     f"increment {name!r} is {np.shape(value)}, the state's "
                     f"field is {np.shape(target)}")
-            if hasattr(target, "__cuda_array_interface__"):
+            if on_the_card or hasattr(target, "__cuda_array_interface__"):
                 import cupy as cp
                 device[name] = cp.asarray(value, dtype=cp.float64)
             else:
                 device[name] = np.asarray(value, dtype=np.float64)
-        self._device = device
         return device
 
     def apply_fraction(self, state, fraction: float) -> None:
@@ -190,7 +203,7 @@ class IncrementalUpdate:
 
         if fraction <= 0.0:
             return
-        device = self._upload(domain_state)
+        device = self._upload(domain_state, on_the_card=hasattr(state.mup, "__cuda_array_interface__"))
         for name in sorted(device):
             target = getattr(state, name)
             xp = np
@@ -201,7 +214,8 @@ class IncrementalUpdate:
                 negative = updated < 0
                 count = int((negative if interior is None else interior(negative)).sum())
                 if count:
-                    self.clipped[name] = self.clipped.get(name, 0) + count
+                    with self._counting:         # the windows of several cards come at once
+                        self.clipped[name] = self.clipped.get(name, 0) + count
                 updated = xp.where(negative, 0.0, updated)
             target[...] = updated.astype(target.dtype)
         update_diagnostics(state, int(self.hypsometric_opt))
@@ -816,9 +830,30 @@ def window_of(xp, array, spec, variant: str):
     return out
 
 
+def lies_elsewhere(xp, array) -> bool:
+    """Is ``array`` on another card than the one that is current, or in host memory while ``xp`` computes on a card?"""
+    if xp is np:
+        return False
+    return not isinstance(array, xp.ndarray) or int(array.device.id) != int(xp.cuda.Device().id)
+
+
+def window_in_host_memory(array, spec, variant: str):
+    """:func:`window_of` of an array on any card, or of one in host memory, as a NumPy array."""
+    if isinstance(array, np.ndarray):
+        return np.array(window_of(np, array, spec, variant))
+    import cupy as cp
+
+    with array.device:
+        # What wrote it may have been queued in another stream of that card.
+        array.device.synchronize()
+        return cp.asnumpy(window_of(cp, array, spec, variant))
+
+
 class IauSweepLease:
     """A domain's IAU served compute window by compute window: the tile
-    buffers of a streamed sweep (:class:`tilestream.driver.TiledRun`).
+    buffers of a streamed sweep (:class:`tilestream.driver.TiledRun`), the
+    slabs of a domain split over cards (:class:`tilestream.ranks.RankedRun`)
+    or the tiles of several streaming cards (:mod:`tilestream.cards`).
 
     THE BREAKAGE IT CLOSES.  A door attaches its forcing to the domain's
     ``DomainState`` (:func:`attach`) and :func:`gpuwm.core.dycore.step` folds
@@ -839,11 +874,13 @@ class IauSweepLease:
     folded it.  ``after_step`` (the state's :data:`IAU_AFTER_STEP_ATTRIBUTE`)
     gets each window right after its step, before the scatter, and the
     sweep's begin and end.
+
+    The increments lie on one card.  A window on another one gets its part
+    once, through host memory: a slab keeps it on its card (``slabs``: the
+    card has no other window), a tile takes it from host memory each time.
     """
 
-    def __init__(self, cfg, *, forcing=None, after_step=None):
-        import threading
-
+    def __init__(self, cfg, *, forcing=None, after_step=None, slabs=False):
         self.ny, self.nx = int(cfg.ny), int(cfg.nx)
         self.forcing = forcing
         self.after_step = after_step
@@ -852,6 +889,8 @@ class IauSweepLease:
         self._step = None
         self._folded = set()
         self.sweeps = 0
+        self.slabs = bool(slabs)
+        self._parts = {}
 
     def matches(self, forcing, after_step) -> bool:
         return forcing is self.forcing and after_step is self.after_step
@@ -864,13 +903,14 @@ class IauSweepLease:
         if self.after_step is not None:
             self.after_step.begin_step(windows=int(windows))
 
-    def bind_window(self, state, spec, window_id) -> None:
-        """Before window ``window_id``'s step: what its ``dycore.step`` folds."""
+    def bind_window(self, state, spec, window_id, *, counts=True) -> None:
+        """Before window ``window_id``'s step: what its ``dycore.step`` folds.  ``counts``: False in a pass that
+        looks ahead and is taken again."""
         if self.forcing is None:
             if IAU_STATE_ATTRIBUTE in vars(state):
                 delattr(state, IAU_STATE_ATTRIBUTE)
             return
-        setattr(state, IAU_STATE_ATTRIBUTE, _IauWindow(self, spec, int(window_id)))
+        setattr(state, IAU_STATE_ATTRIBUTE, _IauWindow(self, spec, int(window_id), counts))
 
     def after_window(self, state, spec, window_id, *, stream=None) -> None:
         """After window ``window_id``'s step, before its scatter."""
@@ -908,10 +948,11 @@ class IauSweepLease:
                     f"compute window {window.window_id} steps from {t0:g} s by {dt:g} s and an earlier "
                     f"window of the same sweep from {self._step[0]:g} s by {self._step[1]:g} s; one "
                     "domain step forces one interval")
-            if window.window_id in self._folded:
-                raise IauError(f"compute window {window.window_id} folded the IAU forcing twice in one "
-                               "domain step")
-            self._folded.add(window.window_id)
+            if window.counts:
+                if window.window_id in self._folded:
+                    raise IauError(f"compute window {window.window_id} folded the IAU forcing twice in one "
+                                   "domain step")
+                self._folded.add(window.window_id)
         if not any(w > 0.0 for w in weights):
             return base
         spec = window.spec
@@ -923,14 +964,26 @@ class IauSweepLease:
         if hasattr(state.mup, "__cuda_array_interface__"):
             import cupy as xp  # noqa: N813
         rates = forcing.step_rates(
-            weights, dt, window=lambda name, delta: window_of(xp, delta, spec, stagger_variant(name)))
+            weights, dt, window=lambda name, delta: self._part(xp, window, name, delta))
         rates = forcing.carried_rates(state, rates)
         slow, scalars = _couple(xp, state, cfg, rates, boundary_rows=forcing.boundary_rows,
                                 frame=(spec.cj0, spec.ci0, self.ny, self.nx))
         return IauStepTendencies(base, slow, scalars)
 
+    def _part(self, xp, window, name, delta):
+        """The window's part of one increment, on the window's card."""
+        if not lies_elsewhere(xp, delta):
+            return window_of(xp, delta, window.spec, stagger_variant(name))
+        # The forcing holds its increments as long as this lease lives, so an address names one of them.
+        key = window.window_id, id(delta)
+        part = self._parts.get(key)
+        if part is None:
+            part = window_in_host_memory(delta, window.spec, stagger_variant(name))
+            part = self._parts[key] = xp.asarray(part) if self.slabs else part
+        return part if self.slabs else xp.asarray(part)
+
     def receipt(self) -> dict:
-        return {"road": "tiles", "domain_steps": int(self.sweeps),
+        return {"road": "slabs" if self.slabs else "tiles", "domain_steps": int(self.sweeps),
                 "forcing": self.forcing is not None, "after_step": self.after_step is not None}
 
 
@@ -938,10 +991,11 @@ class _IauWindow:
     """One compute window's forcing: what :func:`fold_step_tendencies`
     reads off a tile buffer (:class:`IauSweepLease`)."""
 
-    def __init__(self, lease, spec, window_id: int):
+    def __init__(self, lease, spec, window_id: int, counts: bool = True):
         self.lease = lease
         self.spec = spec
         self.window_id = int(window_id)
+        self.counts = bool(counts)
 
     def fold(self, state, cfg, base):
         return self.lease.fold_window(self, state, cfg, base)
@@ -959,7 +1013,8 @@ def attach_iau_sweep_lease(run, state) -> None:
             run._iau_sweep_lease = None
         return
     if lease is None or not lease.matches(forcing, after_step):
-        run._iau_sweep_lease = IauSweepLease(run.cfg, forcing=forcing, after_step=after_step)
+        run._iau_sweep_lease = IauSweepLease(run.cfg, forcing=forcing, after_step=after_step,
+                                             slabs=bool(getattr(run, "ranked", False)))
 
 
 def attach(state, forcing: IauForcing) -> None:

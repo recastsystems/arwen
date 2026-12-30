@@ -228,7 +228,7 @@ Read that table as five separate statements.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 import os
 from pathlib import Path
@@ -573,7 +573,8 @@ def write_window(store_arrays: Mapping[str, np.ndarray],
             src.shape, dst.shape,
             src_lo, 0, dst_lo, 0,
             dst_hi - dst_lo, int(dst.shape[-1]),
-            int(np.prod(dst.shape[:-2])) if dst.ndim > 2 else 1))
+            int(np.prod(dst.shape[:-2])) if dst.ndim > 2 else 1,
+            src_pitch=_gather._row_pitch(src), dst_pitch=_gather._row_pitch(dst)))
     plan = _gather.TilePlan("ingest", slab, copies, ("ingest", slab.index),
                             tuple(store_arrays))
     stream = cp.cuda.get_current_stream()
@@ -667,6 +668,7 @@ def ingest_slab_state(source, geo: Mapping[str, Any], cfg, coord, slab: RowSlab,
     :func:`window_grid` in production and :func:`rebuilt_grid` when the gate
     wants to show what happens if a slab derives its own projection.
     """
+    from gpuwm.config import piece_of
     from gpuwm.ingest.horiz import interpolate_era5_to_lambert
     from gpuwm.ingest.real import initialize_real
 
@@ -674,7 +676,7 @@ def ingest_slab_state(source, geo: Mapping[str, Any], cfg, coord, slab: RowSlab,
     nx = int(cfg.nx)
     gw = (grid_fn or window_grid)(grid, 0, slab.g0, nx, slab.built_rows)
     met = interpolate_era5_to_lambert(source, gw, backend=backend)
-    slab_cfg = replace(cfg, ny=slab.built_rows)
+    slab_cfg = piece_of(cfg, ny=slab.built_rows)
     result = initialize_real(
         met, slab_cfg, coord,
         geo["terrain"][slab.g0:slab.g1],

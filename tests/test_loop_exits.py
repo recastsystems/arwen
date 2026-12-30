@@ -167,3 +167,41 @@ def test_a_scheme_with_an_exit_in_every_loop_runs_one_column_to_a_block_on_older
     source = Path(urban_bem.__file__).read_text(encoding="utf-8")
     assert "kernel(((count + block - 1) // block,), (block,), args)" in source
     assert "block = columns_per_block(cp.cuda.Device().compute_capability)" in source
+
+
+def _loop_bodies(text):
+    """The text between the braces of every ``for``, ``while`` and ``do`` loop."""
+    for head in re.finditer(r"\b(?:for|while)\s*\(|\bdo\s*\{", text):
+        at = head.end() - 1
+        if text[at] == "(":
+            depth = 0
+            while True:
+                depth += (text[at] == "(") - (text[at] == ")")
+                at += 1
+                if depth == 0:
+                    break
+            while text[at].isspace():
+                at += 1
+            if text[at] != "{":
+                yield text[at:text.index(";", at)]
+                continue
+        begin, depth = at, 0
+        while True:
+            depth += (text[at] == "{") - (text[at] == "}")
+            at += 1
+            if depth == 0:
+                break
+        yield text[begin:at]
+
+
+def test_the_condensation_of_the_spectral_bins_ends_every_loop_by_its_own_condition():
+    """THE BREAKAGE THIS PREVENTS: a cell whose rounding is not certain left its loops over bins by a return, and on compute
+    capability 7.5, 8.0, 8.6, 8.9 and 9.0 the cells of a group could part there and then share an address: the one that the
+    grown ice is written back with (tools/kernel_lane_exits.py; 10.0 and 12.0 were never named)."""
+    fast = re.sub(r"//[^\n]*", "", (KERNELS / "fast_sbm_condense_fast.cuh").read_text(encoding="utf-8"))
+    launch = re.sub(r"//[^\n]*", "", (KERNELS / "fast_sbm_condense.cuh").read_text(encoding="utf-8"))
+    launch = launch[launch.index("void fsbm_condense(GROW_ARGS) {"):launch.index("void fsbm_condense_unsure_f32(")]
+    bodies = [body for text in (fast, launch) for body in _loop_bodies(text)]
+    assert len(bodies) > 15
+    for body in bodies:
+        assert not re.search(r"\breturn\b|\bbreak;|\bgoto\b|COND_FAIL\(", body), body[:200]

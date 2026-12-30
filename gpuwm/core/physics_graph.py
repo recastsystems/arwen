@@ -52,7 +52,9 @@ import os
 import sys
 import traceback
 import threading
+import weakref
 from collections import OrderedDict
+from itertools import count
 
 ENV = "GPUWM_PHYSICS_CUDA_GRAPH"
 
@@ -78,6 +80,26 @@ def shared_card(name: str, device: int) -> bool:
         seen = _DEVICE_THREADS.setdefault((name, int(device)), set())
         seen.add(threading.get_ident())
         return len(seen) > 1
+
+
+_NUMBERED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_THING_NUMBERS = count(1)
+
+
+def number_of(thing) -> int:
+    """What the key of a recorded call names a domain by, or the parameters it was recorded with.
+
+    THE BREAKAGE THIS PREVENTS: a domain that is born after another has ended can get its address, and was then taken
+    for it.  A number does not come again, and a copy has its own.
+    """
+    with _LOCK:
+        try:
+            number = _NUMBERED.get(thing)
+            if number is None:
+                number = _NUMBERED[thing] = next(_THING_NUMBERS)
+        except TypeError:                                  # a stand-in that cannot be watched shares no recording
+            number = next(_THING_NUMBERS)
+    return number
 
 
 def closure_key(fn) -> tuple:
@@ -163,7 +185,7 @@ class StepGraph:
             body()
             return "eager"
         ledger = health_ledger.active()
-        full_key = (key, None if ledger is None else (id(ledger), int(ledger.slots.data.ptr)))
+        full_key = (key, None if ledger is None else (ledger.number, int(ledger.slots.data.ptr)))
         entry = self._entry_for(device, full_key, cp)
         if entry.disabled:
             body()
@@ -227,6 +249,8 @@ class StepGraph:
                         ledger._describe[site] = describe
                         ledger.records += 1
         caller.wait_event(stream.record())
+        if ledger is not None:
+            ledger.wrote_on(caller)
         return how
 
     def clear(self) -> None:

@@ -92,7 +92,7 @@ def test_three_dep_tile_enumeration_refuses_other_quadrants():
 def test_nlcd_year_nearest_and_anachronism():
     assert nlcd_year_for(date(1974, 4, 3)) == (1985, 11)
     assert nlcd_year_for(date(2021, 5, 15)) == (2021, 0)
-    assert nlcd_year_for(date(2030, 1, 1)) == (2024, 6)
+    assert nlcd_year_for(date(2030, 1, 1)) == (2025, 5)
 
 
 # ---------------------------------------------------------------------------

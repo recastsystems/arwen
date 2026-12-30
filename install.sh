@@ -510,6 +510,16 @@ else
     if [ -n "$CUDA_MAJOR" ]; then
         say "nvidia-smi reports CUDA $CUDA_MAJOR"
     fi
+    # Driver 580 serves CUDA 13 on cards older than Turing (7.5) too, and
+    # the CUDA 13 compiler builds no kernel for those.  CUDA 12 runs there.
+    if [ "$CUDA_MAJOR" = 13 ]; then
+        newest_card=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null |
+            sed -n 's/^ *\([0-9][0-9]*\)\.\([0-9]\).*/\1\2/p' | sort -n | tail -n 1)
+        if [ -n "$newest_card" ] && [ "$newest_card" -lt 75 ]; then
+            CUDA_MAJOR=12
+            say "CUDA 13 builds nothing for this card (older than Turing); using CUDA 12"
+        fi
+    fi
 fi
 case "$CUDA_MAJOR" in
     12|13) GPU_EXTRA="gpu-cu$CUDA_MAJOR" ;;

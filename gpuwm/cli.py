@@ -59,6 +59,7 @@ import os
 import sys
 from pathlib import Path
 
+from gpuwm.config_authority import config_tables, read_config_tables
 from gpuwm import capabilities, data_assets, domain_interactive
 from gpuwm.config import load_config
 from gpuwm.configuration_recovery import MemoryAdmissionError, error_document as configuration_error_document
@@ -132,8 +133,7 @@ def _check_geography(args) -> str | None:
         # their absence is a line about the download and not a blocker.
         from gpuwm.geog_area import fetch_note
         from gpuwm.geog_assets import GeogFetchError
-        import tomllib
-        if "case_data" not in tomllib.loads(Path(args.config).read_text(encoding="utf-8-sig")):
+        if "case_data" not in read_config_tables(args.config):
             try:
                 print(f"gpuwm check: {fetch_note(root, Path(args.config))}", file=sys.stderr)
                 return None
@@ -148,6 +148,37 @@ def _check_geography(args) -> str | None:
         # tests/test_check_display.py's host-refusal case names a namelist
         # it never writes and expects the host verdict (exit 5).
         return None
+
+
+def _check_source_start(args, raw) -> int:
+    """2 where the configuration's own source cannot start it, as ``gpuwm go`` and ``gpuwm run`` refuse it; else 0.
+
+    Breakage: ``gpuwm check`` passed a GFS configuration with opt_crop = 1,
+    and the run stopped for the crop maps after its download and preparation.
+    A configuration that names no source yet is only told.
+    """
+
+    if getattr(args, "prepared_root", None) is not None:
+        return 0
+    from gpuwm.experiment import load_experiment
+    from gpuwm.ingest.start_maps import source_idle_lines
+    from gpuwm.preparation_assets import source_start_refusal
+
+    try:
+        if not is_experiment_toml(args.config):
+            return 0
+        experiment = load_experiment(args.config)
+    except Exception:
+        return 0  # check_main names a config it cannot read
+    fetch = raw.get("fetch") if isinstance(raw.get("fetch"), dict) else {}
+    lacking = source_start_refusal(experiment, fetch.get("source"), fetch.get("cycle"))
+    if lacking is not None:
+        named = bool(fetch.get("source")) or "case_data" in raw
+        print(f"gpuwm check: {'' if named else 'note: '}{lacking}", file=sys.stderr)
+        return 2 if named else 0
+    for line in source_idle_lines(experiment):
+        print(f"gpuwm check: note: {line}", file=sys.stderr)
+    return 0
 
 
 def _check_met_em_main(args) -> int:
@@ -176,15 +207,24 @@ def _check_met_em_main(args) -> int:
               "directory is priced from its own files", file=sys.stderr)
         return 2
     from gpuwm.metem_door import resolve_metem_run
+    from gpuwm.metem_forecast import review_metem_start, unread_map_lines
+    from gpuwm.netcdf_bridge import NetcdfFileError
 
     tiles = getattr(args, "tiles", None)
     tiles_vram_gib = getattr(args, "tiles_vram_gib", None)
+    named = {key: value for key, value in (("wrf_version", getattr(args, "input_wrf_version", None)),
+                                           ("rrtmg_variant", getattr(args, "rrtmg_variant", None))) if value is not None}
     try:
         # --tiles prices the run `gpuwm run --met-em DIR --tiles MODE`
         # makes: the same [tiles] table, written by the same function.
-        run = (resolve_metem_run(args.met_em) if tiles is None and tiles_vram_gib is None
-               else resolve_metem_run(args.met_em, tiles=tiles, tiles_vram_gib=tiles_vram_gib))
-    except (ValueError, OSError) as error:
+        run = resolve_metem_run(args.met_em, **({} if tiles is None and tiles_vram_gib is None else
+                                                {"tiles": tiles, "tiles_vram_gib": tiles_vram_gib}), **named)
+        # What the run is refused for after that, before it takes a card.
+        review_metem_start(run)
+        notes = unread_map_lines(run)
+    except NetcdfFileError:
+        raise  # the command line names the file and what is wrong with it
+    except (ValueError, OSError, RuntimeError) as error:
         print(f"{door}: {error}", file=sys.stderr)
         return 2
     interval = float(run.interval_seconds)
@@ -203,6 +243,8 @@ def _check_met_em_main(args) -> int:
     for nest in getattr(run, "delayed_nests", ()):
         # The same sentence `gpuwm run --met-em` prints at plan review.
         print(f"{door}: {nest.sentence(run.experiment.start_time)}.", file=sys.stderr)
+    for line in notes:
+        print(f"{door}: {line}.", file=sys.stderr)
     args._geography_blocker = None
     with tempfile.TemporaryDirectory(prefix="gpuwm-check-metem-") as scratch:
         args.config = Path(scratch) / "met_em.toml"
@@ -225,9 +267,11 @@ def combined_check_main(args):
     args._geography_missing_only = False
     if getattr(args, "met_em", None) is not None:
         return _check_met_em_main(args)
-    if getattr(args, "tiles", None) is not None or getattr(args, "tiles_vram_gib", None) is not None:
-        print("gpuwm check: --tiles prices `gpuwm run --met-em DIR --tiles`; a CONFIG "
-              "is priced with its own [tiles] table", file=sys.stderr)
+    if getattr(args, "input_wrf_version", None) is not None:
+        print("gpuwm check: --wrf-version is for --met-em DIR; set the versions in CONFIG", file=sys.stderr)
+        return 2
+    if getattr(args, "rrtmg_variant", None) is not None:
+        print("gpuwm check: --rrtmg-variant is for --met-em DIR; set ra_rrtmg_variant in CONFIG", file=sys.stderr)
         return 2
     if args.config is None:
         print('gpuwm check: CONFIG or --met-em DIR is required for preflight; bare inventory uses gpuwm check --json', file=sys.stderr)
@@ -239,14 +283,16 @@ def combined_check_main(args):
         return child_check_main(args)
     # A known source ceiling must refuse before ingest can decode files or
     # memory preflight can probe a GPU, even when those later legs cannot run.
-    import tomllib
     from gpuwm.config_authority import read_config_authority
     from gpuwm.vertical_contract import validate_config_source_top
 
-    raw = tomllib.loads(read_config_authority(args.config).payload.decode("utf-8"))
+    raw = config_tables(read_config_authority(args.config).payload)
     top_verdict = validate_config_source_top(raw, context=str(args.config))
     if top_verdict is not None:
         print(f"gpuwm check: {top_verdict}", file=sys.stderr)
+    unstartable = _check_source_start(args, raw)
+    if unstartable:
+        return unstartable
     ingest = args.ingest_preflight_handler(args)
     if ingest:
         return ingest
@@ -372,41 +418,34 @@ _REAL_CASES = cases.CaseMapping(cases.CONFIG)
 _GATES = cases.GateMapping()
 
 
-#: Flags whose value is a signed coordinate or coordinate list.
-#:
-#: argparse treats any token starting with ``-`` as an option string
-#: unless it matches its own negative-number matcher,
-#: ``^-\d+$|^-\d*\.\d+$``.  ``-33.87,151.21`` has a comma in it and so
-#: does not match, which made every southern- or western-hemisphere
-#: value fail with ``expected one argument`` -- exactly the worldwide
-#: story the product leads with, and every documented example was CONUS
-#: with a positive latitude, so the failure was invisible until someone
-#: pointed the wizard at Sydney.
-_COORDINATE_FLAGS = frozenset({"--point", "--center", "--area", "--strip-point"})
+def _is_negative_list(value: str) -> bool:
+    """A token that opens with a negative number and a comma: ``-33.87,151.21``.
 
+    argparse takes any token that starts with ``-`` for an option unless it
+    is one plain negative number, so a list of numbers that starts south or
+    west of zero failed with ``expected one argument``.  No option of this
+    command is spelled with a digit, so such a token is always a value.
+    """
 
-def _looks_like_coordinates(value: str, *, max_fields: int = 4) -> bool:
-    """A leading-minus token that is entirely comma-separated numbers."""
-
-    if not value.startswith("-"):
-        return False
-    fields = value.split(",")
-    if not 1 <= len(fields) <= max_fields:
+    first, comma, _rest = value.partition(",")
+    if not comma or not value.startswith("-"):
         return False
     try:
-        for field in fields:
-            float(field)
+        float(first)
     except ValueError:
         return False
-    return True
+    return first[1:2].isdigit() or first[1:2] == "."
 
 
 def _join_negative_coordinates(argv: list[str]) -> list[str]:
     """Rewrite ``--point -33.87,151.21`` as ``--point=-33.87,151.21``.
 
-    Only a coordinate flag immediately followed by an all-numeric
-    leading-minus token is joined, so nothing else about option parsing
-    changes and ``--point --help`` still errors the way it should.
+    For every option, not for a list of them: the list held ``--point``,
+    ``--center``, ``--area`` and ``--strip-point``, and ``gpuwm go --nest-at
+    -33.9,151.2`` or ``gpuwm downscale --warm-shift -6,3`` stopped on it.
+    Only a flag immediately followed by a number list with a leading minus
+    is joined, so nothing else about option parsing changes and ``--point
+    --help`` still errors the way it should.
     """
 
     joined: list[str] = []
@@ -414,8 +453,8 @@ def _join_negative_coordinates(argv: list[str]) -> list[str]:
     while index < len(argv):
         token = argv[index]
         following = argv[index + 1] if index + 1 < len(argv) else None
-        if (token in _COORDINATE_FLAGS and following is not None
-                and _looks_like_coordinates(following, max_fields=5 if token == "--strip-point" else 4)):
+        if (token.startswith("--") and len(token) > 2 and "=" not in token
+                and following is not None and _is_negative_list(following)):
             joined.append(f"{token}={following}")
             index += 2
             continue
@@ -487,6 +526,9 @@ _CONFIG_HELP = (
 
 #: Ctrl-C's exit code, by the shell convention 128 + SIGINT.
 _INTERRUPT_EXIT_CODE = 130
+
+#: The program reading our output left (`| head`): the shell's 128 + SIGPIPE.
+_READER_GONE_EXIT_CODE = 141
 
 #: Commands that can run for minutes, where "Ctrl-C does nothing" is a
 #: surprise worth one line rather than a discovery.
@@ -644,7 +686,7 @@ def _register_run_parser(sub):
                      help="card capacity in GiB for tiled execution")
     from gpuwm.ocean.settings import add_arguments as add_wave_arguments
     add_wave_arguments(run)
-    from gpuwm.parent_strip import add_strip_arguments
+    from gpuwm.stage_cli import add_strip_arguments
     add_strip_arguments(run)
     run.add_argument("config", type=Path, metavar="CONFIG", nargs="?",
                      help=_CONFIG_HELP)
@@ -673,6 +715,8 @@ def _register_run_parser(sub):
     add_scale_argument(run)
     from gpuwm.map_units import add_argument as add_units_argument
     add_units_argument(run)
+    from gpuwm.map_look import add_argument as add_look_argument
+    add_look_argument(run)
     from gpuwm.verification_visuals import add_argument as add_verification_argument
     add_verification_argument(run)
     run.add_argument("--benchmark", action="store_true",
@@ -695,10 +739,22 @@ def _register_run_parser(sub):
     add_edge_hold_argument(run)
     add_edge_advection_argument(run)
     add_lake_state_arguments(run, prefix="WRF and met_em inputs: ")
+    from gpuwm.static.wrf_ground import add_nest_ground_argument
+    add_nest_ground_argument(run, prefix="WRF and met_em inputs: ")
     run.add_argument("--qv-relaxation-mass", choices=("standard", "step_start"),
                      help="WRF inputs only. Experimental step_start relaxes vapor "
                           "with step-start dry mass. A 209 km rain band persisted "
                           "in a 3 km test. Default is standard.")
+    from gpuwm.namelist_import import wrf_version_argument as _run_wrf_version
+    run.add_argument("--wrf-version", type=_run_wrf_version, default=None, metavar="VERSION", dest="input_wrf_version",
+                     help="WRF and met_em inputs: run the scheme versions of this WRF release, such as 4.6.1. "
+                          "Without it real.exe's files run the release their TITLE names, and met_em files and this "
+                          "engine's own files run its own versions. A version key in the namelist's &physics "
+                          "(shinhong_version = 'wrf_480') wins over it")
+    run.add_argument("--scheme", action="append", default=None, metavar="KEY=VALUE",
+                     help="with --wrfinput: run one scheme in the version named, such as "
+                          "cu_gf_version=wrf_461 (repeatable). It wins over the release the files' TITLE names. "
+                          "In a namelist, also for --met-em, the same key stands in &physics")
     run.add_argument("--thompson-version", choices=("wrf_461", "wrf_44"), default=None,
                      help="WRF inputs: override the classic Thompson generation selected from producer TITLE")
     run.add_argument("--urban-ucm-generation", choices=("wrf_471","wrf_480"), default=None,
@@ -721,10 +777,8 @@ def _register_run_parser(sub):
                           "a domain too big for the card is refused with what it needs "
                           "and what is free. Default: auto, unless CONFIG has its own "
                           "[tiles] table, which this option replaces")
-    run.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
-                     help="with --tiles: the card memory the tile planner may use "
-                          "([tiles] vram_budget_bytes), for a card shared with other work; "
-                          "absent, all of its free memory")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(run)
     run.add_argument("--run-seconds", type=float, default=None,
                      help="shorten a --wrfinput or --met-em run inside its forcing coverage")
     run.add_argument("--outdir", type=Path, default=Path("out/run"),
@@ -733,10 +787,16 @@ def _register_run_parser(sub):
     run.add_argument(
         "--preprocess-backend", choices=("cuda", "cpu", "auto"), default=None,
         help="CONFIG: where the root domain's preparation runs, overriding "
-             "[case_data] preprocess_backend (default: that key, else auto, "
-             "which prepares on the CPU when the card reads busy or cannot "
-             "hold it); pin it so two runs you compare start from the same "
-             "preparation. Nests prepare on the card either way")
+             "[case_data] preprocess_backend (default: that key, else auto: on "
+             "the card, and on the CPU where no card can be used). A busy or "
+             "full card does not move it to the CPU: a run in tiles prepares "
+             "in batches when the start is larger than the free card memory. "
+             "A card too full for the forecast stops the run before it "
+             "prepares; with --no-memory-gate the preparation waits up to "
+             "600 s (GPUWM_PREP_WAIT_SECONDS) for card memory that another "
+             "program holds, then stops. cpu prepares without the card, with "
+             "slightly different last digits. Nests prepare on the card "
+             "either way")
     from gpuwm.da.analysis_door import add_analysis_arguments
     add_analysis_arguments(run)
     run.add_argument("--restart", type=Path, default=None, metavar="RST",
@@ -942,6 +1002,7 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
     _lazy_register("gpuwm.ad.cli")(sub)
     spectral_op_register_cli(sub)
     multi_run_register_cli(sub)
+    _lazy_register("gpuwm.nests.cli")(sub)
     report_register_cli(sub)
     run_plan_register_cli(sub)
     # Every physics scheme and suite with its plain meaning, and the check
@@ -1028,6 +1089,13 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
                         help="run the forecast to hour N, past the end it was "
                              "configured with: only the added hours are fetched "
                              "and computed")
+    # Breakage it prevents: a resumed run says "[tiles] mode = 'auto', as the run this one goes on from; --tiles
+    # overrides it", and the same command with --tiles was refused as an unknown option.
+    resume.add_argument("--tiles", choices=("off", "auto", "on"), default=None,
+                        help="run the rest in tiles ('on'), whole ('off') or as the card's memory "
+                             "decides ('auto'), instead of as the run it goes on from")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(resume)
     resume.add_argument("--from", dest="from_checkpoint", default="latest",
                         metavar="CKPT|latest",
                         help="explicit gpuwmrst_*.npz checkpoint, or "
@@ -1121,14 +1189,13 @@ def build_parser(*, render_only: bool = False, preset_only: bool = False,
                           "scheme generations it runs (the same as "
                           "--wrf-version with that release; omitted, the "
                           "newest)")
-    imp.add_argument("--tiles", choices=("on", "auto"), default=None,
+    imp.add_argument("--tiles", choices=("off", "auto", "on"), default=None,
                      help="write a [tiles] table with this mode into the TOML, as "
                           "gpuwm run --met-em --tiles and gpuwm downscale --tiles do: "
                           "'on' always runs each domain in tiles, one after another, "
-                          "'auto' only a domain the card cannot hold whole. Absent: no [tiles] table")
-    imp.add_argument("--tiles-vram-gib", type=float, default=None, metavar="GIB",
-                     help="with --tiles: the table's vram_budget_bytes, the card memory "
-                          "the tile planner may use")
+                          "'auto' only a domain the card cannot hold whole, 'off' none. Absent: no [tiles] table")
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(imp)
     imp.add_argument("--urban-ucm-generation", choices=("wrf_471", "wrf_480"), default=None,
                      help="single-layer urban numerical generation; omitted imports retain wrf_471")
     imp.add_argument("--urban-treeoption", type=int, choices=(0,1), default=None,
@@ -1203,6 +1270,23 @@ def _old_writer_without_its_package(tokens) -> str | None:
             f"Without {named[0]}, gpuwm writes the file itself")
 
 
+def _tiles_flag_scope(modes):
+    """The scope of ``--tiles MODE``, so the file's own mode is not judged when the flag replaces it."""
+    from contextlib import nullcontext
+    if not modes:
+        return nullcontext()
+    from gpuwm.core.streaming import tiles_flag
+    return tiles_flag(modes[-1])
+
+
+#: Commands whose ``config`` is a gpuwm experiment and nothing else (``fire-ideal`` also reads a namelist).
+_READ_AN_EXPERIMENT = ("go", "check", "run", "ensemble", "resume", "branch", "fetch-geog", "static", "ingest")
+
+
+#: This process is one typed ``gpuwm`` command and nothing else (:func:`main` without arguments).
+COMMAND_LINE = False
+
+
 def main(argv: list[str] | None = None) -> int:
     """The `gpuwm` front door: parse one command line, dispatch, exit.
 
@@ -1221,6 +1305,11 @@ def main(argv: list[str] | None = None) -> int:
         # A command line on a free-threaded build keeps the interpreter
         # lock off for good (the ranks would otherwise take turns again
         # after netCDF4's import); see gpuwm.free_threading.
+        global COMMAND_LINE
+        COMMAND_LINE = True
+        if sys.argv[1:2] == ["go"]:
+            from gpuwm.provenance import start_git_identity
+            start_git_identity()
         from gpuwm.free_threading import keep_gil_disabled
         keep_gil_disabled()
     from gpuwm.explain import explain_scope
@@ -1241,6 +1330,9 @@ def main(argv: list[str] | None = None) -> int:
         tokens = consume_backend_option(
             tokens, local_backend_commands=("tc-tracks", "spectral-op"))
         check_argv(tokens)
+        # A wrong GPUWM_WRF_EXACT or GPUWM_NUMERICS ended every command, --version included, in a traceback.
+        from gpuwm import numerics
+        numerics.peek()
     except ValueError as error:
         print(f"gpuwm: {error}", file=sys.stderr)
         return 2
@@ -1254,6 +1346,17 @@ def main(argv: list[str] | None = None) -> int:
         if broken is not None:
             print(f"gpuwm {tokens[0]}: {broken}", file=sys.stderr)
             return 2
+    elif len(tokens) > 1 and tokens[0] in ("go", "check", "run"):
+        from gpuwm.toml_document import why_a_namelist, wrf_run_folder
+        folder = wrf_run_folder(tokens[1])
+        # `gpuwm run FOLDER` takes real.exe's files only; `gpuwm go FOLDER` takes metgrid.exe's too.
+        if folder is not None and (tokens[0] == "go" or tokens[0] == "run" and (folder / "wrfinput_d01").is_file()):
+            tokens[1] = str(folder)
+        else:
+            namelist = why_a_namelist(tokens[1])
+            if namelist is not None:
+                print(f"gpuwm {tokens[0]}: {namelist}", file=sys.stderr)
+                return 2
     from gpuwm.removed_commands import removed_command
     removed = removed_command(tokens)
     if removed is not None:
@@ -1264,10 +1367,28 @@ def main(argv: list[str] | None = None) -> int:
     from gpuwm.verification_visuals import verification_scope
     # None: `gpuwm run --no-verify-visuals` sets the variable for its routes
     # in _dispatch_argv; this gives it back when the call returns.
-    with explain_scope(False), licence_scope(_values(tokens, "--accept-licence")), \
+    from gpuwm.command_output import FORECAST_COMMANDS, advisory_scope
+    with advisory_scope(tokens[:1] and tokens[0] in FORECAST_COMMANDS), \
+            explain_scope(False), licence_scope(_values(tokens, "--accept-licence")), \
             verification_scope(None), arwen_plus.environment_scope(), \
-            retention_restored():
-        return _dispatch_argv(tokens)
+            retention_restored(), _tiles_flag_scope(list(_values(tokens, "--tiles"))):
+        try:
+            if tokens[:1] == ["downscale"]:
+                from gpuwm.child_inputs import strip_lookahead
+                from gpuwm.core.device_probe import ask_for_downscale
+                ask_for_downscale(tokens)
+                with strip_lookahead(tokens):
+                    return _dispatch_argv(tokens)
+            return _dispatch_argv(tokens)
+        except BrokenPipeError:
+            # `gpuwm sources | head` ended in a traceback: head had its lines
+            # and closed the pipe.
+            from gpuwm.progress import left_by_reader
+            if not left_by_reader():
+                raise
+            print(f"{' '.join(['gpuwm', *tokens[:1]])}: the program reading this output closed it; stopped here",
+                  file=sys.stderr)
+            return _READER_GONE_EXIT_CODE
 
 
 def _dispatch_argv(argv: list[str] | None = None) -> int:
@@ -1386,11 +1507,39 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         print("")
 
     args = parser.parse_args(_join_negative_coordinates(tokens))
-    if (args.command in ("go", "ensemble") and getattr(args, "config", None) is not None
-            and (Path(args.config) / "namelist.input").is_file()):
+    if args.command in ("go", "ensemble"):
+        args._typed_go_tokens = tuple(_join_negative_coordinates(tokens))
+    if args.command in _READ_AN_EXPERIMENT and args.config is not None and Path(args.config).is_file():
+        # main() looks at the second word; `gpuwm ensemble --members 5 namelist.input`, `gpuwm resume namelist.input`
+        # and `gpuwm fetch-geog --config FILE` still said "Invalid statement (at line 1, column 1)".
+        from gpuwm.toml_document import why_a_namelist, why_unreadable
+        broken = (why_a_namelist(args.config, command="ensemble" if args.command == "ensemble" else "go")
+                  or why_unreadable(args.config))
+        if broken is not None:
+            print(f"gpuwm {args.command}: {broken}", file=sys.stderr)
+            return 2
+    if args.command in ("go", "ensemble", "domain", "fetch"):
+        # The cycle as gpuwm prints it (2026-12-20T00Z) and other ISO forms of
+        # the same hour, brought to the one form these commands read.
+        from gpuwm.source_availability import typed_cycle
+        for name in ("cycle", "init", "boundary_cycle"):
+            if isinstance(getattr(args, name, None), str):
+                setattr(args, name, typed_cycle(getattr(args, name)))
+    if args.command in ("go", "ensemble") and getattr(args, "config", None) is not None:
         from gpuwm.go_wrfinput import supplied_options
-        args._supplied_go_options = supplied_options(_join_negative_coordinates(tokens[1:]))
+        # Only a directory's door refuses a word this reading does not know (--arwen-plus, --backend).
+        args._supplied_go_options = supplied_options(
+            _join_negative_coordinates(tokens[1:]), strict=(Path(args.config) / "namelist.input").is_file())
     apply_history_compression(args)
+    if ((hasattr(args, "history_compression") or args.command in ("resume", "branch", "sim", "downscale"))
+            and any(name.startswith(("GPUWM_HISTORY_COMPRESSION", "GPUWM_HISTORY_QUEUE_BYTES"))
+                    for name in os.environ)):
+        # Breakage: the writer reads these at its first frame, so a wrong value stopped a prepared forecast there.
+        from gpuwm.io.wrfout import check_history_environment
+        try:
+            check_history_environment()
+        except ValueError as error:
+            parser.error(str(error))
     if args.command == "run" and getattr(args, "verify_visuals", None) is False:
         # Every route of `gpuwm run` (CONFIG through its supervised worker,
         # --wrfinput, --met-em) reaches the finish hook through this
@@ -1446,6 +1595,8 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
             parser.error("--soil-source supplies original soil layers for --wrfinput DIR")
         if args.run_seconds is not None and args.config is not None:
             parser.error("--run-seconds is for --wrfinput or --met-em; set run_seconds in CONFIG")
+        if args.nest_ground is not None and args.config is not None:
+            parser.error("--nest-ground is for WRF inputs; a run from CONFIG prepares the ground its nests move over")
         if args.rrtmg_variant is not None and args.config is not None:
             parser.error("--rrtmg-variant is for WRF inputs; set radiation in CONFIG")
         if (args.lake_state is not None or args.lake_state_path is not None) and args.config is not None:
@@ -1456,6 +1607,14 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
                          "(and lake_state_path) in CONFIG")
         if args.qv_relaxation_mass is not None and args.wrfinput is None:
             parser.error("--qv-relaxation-mass requires --wrfinput. Set qv_relaxation_mass in CONFIG.")
+        if args.scheme is not None and args.wrfinput is None:
+            # Breakage it prevents: only the WRF-input door reads the option, so
+            # another route would run the scheme's default version unnoticed.
+            parser.error("--scheme is for --wrfinput; " + (
+                "write the key in the namelist's &physics, such as cu_gf_version = 'wrf_461'"
+                if args.met_em is not None else "set the version in CONFIG"))
+        if args.input_wrf_version is not None and args.config is not None:
+            parser.error("--wrf-version is for --wrfinput or --met-em; set the versions in CONFIG")
         if args.thompson_version is not None and (args.config is not None or args.met_em is not None):
             parser.error("--thompson-version is for WRF folders; set thompson_version in CONFIG")
         if getattr(args, "checkpoint_at", None) is not None and args.wrfinput is None:
@@ -1478,11 +1637,13 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
             parser.error("--vertical-levels is for --met-em inputs")
         if args.vertical_grid is not None and args.met_em is None:
             parser.error("--vertical-grid is for --met-em inputs")
-        if getattr(args, "tiles_vram_gib", None) is not None and getattr(args, "tiles", None) is None:
-            parser.error("--tiles-vram-gib sizes the [tiles] table --tiles writes; give --tiles too")
-        if getattr(args, "tiles_vram_gib", None) is not None and args.config is not None:
-            parser.error("--tiles-vram-gib is for --met-em and --wrfinput inputs; set "
-                         "vram_budget_bytes in CONFIG's [tiles] table")
+        if (args.config is None and args.tiles in (None, "off") and args.tiles_vram_gib is None
+                and (args.card is not None or args.vram_gib is not None)):
+            # Breakage it prevents: a declared card only bounds the tiles, so
+            # without them the run took all of this computer's card and the
+            # size asked for was dropped without a word.
+            parser.error(f"{'--card' if args.card is not None else '--vram-gib'} sizes the tiles of a WRF folder's "
+                         "run; add --tiles auto (or on), or leave it out")
         if args.wrfinput is None:
             # Breakage it prevents: the CONFIG and met_em routes have no
             # analysis hook, so the bundle would be read by nothing and an
@@ -1611,10 +1772,11 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         from gpuwm.tile_budget_scope import tile_budget_scope
 
         from gpuwm.ocean.settings import launch_scope as waves_scope
+        from gpuwm.signal_report import no_stop_is_lost
         # --allow-shared-gpu reaches the same processes, where a resident
         # admission refused by a briefly busy card asks again before the run
         # leaves the GPU road (resident_admission.admit_resident_retrying).
-        with tile_budget_scope(args), memory_gate_override(getattr(args, "no_memory_gate", False)), \
+        with no_stop_is_lost(), tile_budget_scope(args), memory_gate_override(getattr(args, "no_memory_gate", False)), \
                 shared_gpu_scope(getattr(args, "allow_shared_gpu", False)), waves_scope(
                 getattr(args, "waves", None), getattr(args, "waves_options", None)):
             if args.command == "run" and getattr(args, "hydro", None) is not None:
@@ -1720,8 +1882,17 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
             traceback.print_exception(error, file=sys.stderr)
         return 2
     except RuntimeError as error:
+        from gpuwm.netcdf_bridge import NetcdfBridgeMissing, NetcdfFileError
+        if isinstance(error, NetcdfFileError):
+            # The bytes of one input file, not this program.
+            print(f"gpuwm {args.command}: {error.sentence()}", file=sys.stderr)
+            if explain_enabled(args):
+                import traceback
+                traceback.print_exception(error, file=sys.stderr)
+            return 2
         from gpuwm.bridges import StaleBridgeError
-        if isinstance(error, StaleBridgeError):
+        # A program that is not there, or of another version: the sentence holds the line that brings the right one.
+        if isinstance(error, (StaleBridgeError, NetcdfBridgeMissing)):
             print(f"gpuwm {args.command}: {error}", file=sys.stderr)
             return 2
         # StreamingRefused subclasses RuntimeError, so it lands in this
@@ -1738,6 +1909,7 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
         # RuntimeError has already been raised.
         from gpuwm.core.streaming import StreamingRefused
 
+        from tilestream.autoplan import CannotPlan
         from tilestream.hoststore import BudgetExceeded, HostMemoryExhausted
 
         if isinstance(error, (BudgetExceeded, HostMemoryExhausted)):
@@ -1750,7 +1922,7 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
                 traceback.print_exception(error, file=sys.stderr)
             return 2
 
-        if isinstance(error, StreamingRefused):
+        if isinstance(error, (StreamingRefused, CannotPlan)):
             print(f"gpuwm {args.command}: "
                   + _layer(error, args), file=sys.stderr)
             return 2
@@ -1818,6 +1990,15 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
                   f"a dependency is missing.\n  {error}\n" + remedy,
                   file=sys.stderr)
             return 2
+        if args.command == "downscale" and isinstance(error.__cause__, OSError):
+            # A nest's checkpoint is written beside its steps, and its writer
+            # hands a full disk on as a RuntimeError.  `run` has its own
+            # sentence for that, from its supervisor.
+            from gpuwm.cli_paths import storage_refusal
+            refusal = storage_refusal(error.__cause__, args=args)
+            if refusal is not None:
+                print(f"gpuwm {args.command}: {refusal}", file=sys.stderr)
+                return 2
         from gpuwm.supervisor import SupervisorError
         if isinstance(error, SupervisorError):
             print(f"gpuwm {args.command}: " + _layer(error, args), file=sys.stderr)
@@ -1826,16 +2007,24 @@ def _dispatch_argv(argv: list[str] | None = None) -> int:
                 traceback.print_exception(error, file=sys.stderr)
             return 1
         raise
-    except (FileNotFoundError, NotADirectoryError, IsADirectoryError,
-            PermissionError) as error:
+    except OSError as error:
         # A path the reader typed that is not there (or is a folder where
         # a file belongs) is their input to correct, whichever handler
         # happened to open it: one sentence naming the option, exit 2.
         # A path the program chose for itself keeps its traceback, because
         # a file this program should have written and did not is a defect.
-        from gpuwm.cli_paths import supplied_path_refusal
+        # A read-only disk, a folder of another account and a full disk are
+        # the machine's state: the folder, the reason and what moves it.
+        from gpuwm.soundings import RendererUnavailable
+        if isinstance(error, RendererUnavailable):
+            # An install without rw_soundings and no network to bring it: the
+            # message names the program and the command that stages it.
+            print(f"gpuwm {args.command}: {error}", file=sys.stderr)
+            return 2
+        from gpuwm.cli_paths import storage_refusal, supplied_path_refusal
 
-        refusal = supplied_path_refusal(error, args, parser=parser, tokens=tokens)
+        refusal = (supplied_path_refusal(error, args, parser=parser, tokens=tokens)
+                   or storage_refusal(error, args=args))
         if refusal is None:
             raise
         print(f"gpuwm {args.command}: {refusal}", file=sys.stderr)
@@ -1909,9 +2098,21 @@ def _refuse_members_of_one_checkpoint(args) -> None:
             "so every member would restore it."))
 
 
+def _settle_resume_folder(args) -> None:
+    """``gpuwm resume RUN``: the run's own folder names the run and holds its configuration."""
+    if args.command != "resume" or not Path(args.config).is_dir():
+        return
+    from gpuwm import go_handoff
+    if Path(args.outdir) == Path("out/run"):
+        args.outdir = Path(args.config)
+    args.config = go_handoff.recorded_config(args.config) or args.config
+
+
 def _dispatch(args) -> int:
     from gpuwm.output_formats import command_scope
     from gpuwm.parent_strip import strip_scope
+    # Before the output formats: they watch that folder and read that configuration.
+    _settle_resume_folder(args)
     with command_scope(args) as scope, strip_scope(args):
         result = _dispatch_with_outputs(args)
         return scope.finish(result) if scope else result
@@ -1920,10 +2121,12 @@ def _dispatch(args) -> int:
 def _dispatch_with_outputs(args) -> int:
     # `--scale` (go, run, downscale, render): every render this process
     # starts inherits the user's scales (gpuwm.colour_scales).
-    from gpuwm import colour_scales, map_units
+    from gpuwm import colour_scales, map_look, map_units
     colour_scales.install(args)
     # `--units` on the same doors (gpuwm.map_units).
     map_units.install(args)
+    # And `--look` (gpuwm.map_look).
+    map_look.install(args)
     if args.command in ("check", "fetch", "stream", "fetch-geog", "domain", "render",
                         "enprod", "downscale", "doctor", "fetch-tables",
                         "fetch-bridges", "setup", "prep", "sim", "go", "adapt",
@@ -2065,10 +2268,13 @@ def _dispatch_with_outputs(args) -> int:
             # Atomic publication: a mid-write failure must never leave a
             # truncated TOML behind.
             tmp = args.output.with_suffix(args.output.suffix + ".tmp")
-            with open(tmp, "w", newline="\n") as fh:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(toml_text)
             os.replace(tmp, args.output)
             print(f"import-namelist: wrote {args.output}")
+            from gpuwm.companion_domains import write_imported_wps
+            for line in write_imported_wps(args.wps, args.output, toml_text):
+                print(line)
         print(report.format())
         print(config_source.next_step(toml_text, args.output, source=args.source))
         return 0
@@ -2085,12 +2291,6 @@ def _dispatch_with_outputs(args) -> int:
                                   offline_child_run_at,
                                   resolve_resume_checkpoint,
                                   resolve_resume_experiment)
-        if Path(args.config).is_dir():
-            # The run's own folder names the run and holds its configuration.
-            from gpuwm import go_handoff
-            if Path(args.outdir) == Path("out/run"):
-                args.outdir = Path(args.config)
-            args.config = go_handoff.recorded_config(args.config) or args.config
         child = offline_child_run_at(args.outdir)
         if child is not None:
             raise ValueError(offline_child_resume_refusal(child))
@@ -2143,7 +2343,8 @@ def _dispatch_with_outputs(args) -> int:
         # validation, config/setup/physics identity, complete tree set)
         # is the run machinery's own and runs on the path set here.
         resolution = resolve_resume_checkpoint(
-            args.outdir, args.from_checkpoint, config=args.config)
+            args.outdir, args.from_checkpoint,
+            config=args.config if args.tiles is None and args.tiles_vram_gib is None else None)
         for note in resolution.skipped:
             print(f"resume: skipped newer checkpoint {note}",
                   file=sys.stderr)
@@ -2260,17 +2461,22 @@ def _dispatch_with_outputs(args) -> int:
             keep_member_files=getattr(args, "keep_member_files", None))
         from gpuwm.da.analysis_door import request_from_args
         analysis_request = request_from_args(args)
+        from gpuwm.wrfinput_forecast import parse_scheme_selectors
+        schemes = parse_scheme_selectors(getattr(args, "scheme", None)) or {}
+        if getattr(args, "qv_relaxation_mass", None) is not None:
+            schemes["qv_relaxation_mass"] = args.qv_relaxation_mass
         return launch(directory, args.outdir,
                                run_seconds=args.run_seconds, restart=args.restart,
                                render_products=args.render_products,
                                health_debug=args.health_debug, gpu_uuid=args.gpu_uuid,
                                exclusive_gpu=not args.no_supervise,
                                rrtmg_variant=args.rrtmg_variant,
-                               **{key: getattr(args, key) for key in ("lake_state", "lake_state_path", "edge_hold", "edge_advect_minutes")
+                               **{key: getattr(args, key) for key in ("lake_state", "lake_state_path", "edge_hold", "edge_advect_minutes", "nest_ground")
                                   if getattr(args, key, None) is not None},
                                **({} if getattr(args,"thompson_version",None) is None else {"thompson_version":args.thompson_version}),
-                               **({} if getattr(args, "qv_relaxation_mass", None) is None else {
-                                   "scheme_selectors": {"qv_relaxation_mass": args.qv_relaxation_mass}}),
+                               **({} if getattr(args, "input_wrf_version", None) is None else {
+                                   "wrf_version": args.input_wrf_version}),
+                               **({"scheme_selectors": schemes} if schemes else {}),
                                **({} if args.wrfinput is None else {"urban_ucm_generation":args.urban_ucm_generation,"urban_controls":urban_controls}),
                                allow_shared_gpu=args.allow_shared_gpu,
                                **{key: getattr(args, key) for key in ("tiles", "tiles_vram_gib")
@@ -2321,7 +2527,13 @@ def _dispatch_with_outputs(args) -> int:
         exp, data = load_experiment_case(
             args.config, require_met_inputs=args.command != "static")
         if args.command == "static":
-            output = runtime.write_static(exp, data, args.output)
+            from gpuwm.geog_assets import MissingGeography
+            try:
+                output = runtime.write_static(exp, data, args.output)
+            except MissingGeography as error:
+                # The builder stops at the first group it lacks; this names
+                # every dataset the file reads and the one command for all.
+                raise ValueError(_check_geography(args) or str(error)) from error
             print(f"static {exp.name}: {output}")
         elif args.command == "ingest":
             output = runtime.write_ingest(exp, data, args.output)
@@ -2337,16 +2549,31 @@ def _dispatch_with_outputs(args) -> int:
             from gpuwm.config import validate_experiment_preparation
 
             from gpuwm.core.streaming import with_tiles_mode
-            from gpuwm.tables import _ensure_for_load as ensure
             try:
-                exp = with_tiles_mode(exp, getattr(args, "tiles", None))
+                exp = with_tiles_mode(exp, getattr(args, "tiles", None), getattr(args, "tiles_vram_gib", None))
             except ValueError as error:
                 print(f"gpuwm run: {error}", file=sys.stderr)
                 return 2
+            from gpuwm.ingest.start_maps import source_idle_lines
+            from gpuwm.preparation_assets import source_start_refusal
+            # What these files cannot start is asked first: the next check may
+            # stage the aerosol climatology.
+            lacking = source_start_refusal(exp, None)
+            if lacking is not None:
+                print(f"gpuwm run: {lacking}", file=sys.stderr)
+                return 2
+            if args.no_supervise:   # the supervised child says it, once
+                for line in source_idle_lines(exp):
+                    print(f"note: {line}", file=sys.stderr)
             # What this machine cannot prepare is said before the physics tables
             # (up to 315 MiB the first time) are fetched for it.
             validate_experiment_preparation(exp)
-            ensure(exp)
+            from gpuwm.preparation_assets import stage_tables_for_run
+            unstaged = stage_tables_for_run(exp, beside=True, say=lambda line: print(
+                f"gpuwm run: {line}", file=sys.stderr, flush=True) if not args.no_supervise else None)
+            if unstaged is not None:
+                print(f"gpuwm run: {unstaged}", file=sys.stderr)
+                return 2
             if not args.no_supervise:
                 from gpuwm.supervisor import supervise_from_cli
                 return supervise_from_cli(args)
@@ -2361,9 +2588,11 @@ def _dispatch_with_outputs(args) -> int:
                                       **({"restart_roster": args.restart_roster}
                                          if getattr(args, "restart_roster", None) is not None else {})):
                 from gpuwm.core.preflight import payload_forcing_source
+                from gpuwm.io.restart_continuation import named_settings
                 summary = runtime.run_experiment(exp, data, args.outdir,
                                                  restart=args.restart,
                                                  health_debug=args.health_debug,
+                                                 named=named_settings(config_tables(config_authority.payload)),
                                                  source=payload_forcing_source(config_authority.payload))
             print({"experiment": exp.name, "outdir": str(args.outdir),
                    "wrfout_count": len(summary.wrfout_paths),

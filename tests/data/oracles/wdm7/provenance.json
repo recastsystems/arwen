@@ -3,5 +3,12 @@
   "fixture": "synthetic, 120 columns, 50 levels, dt20, one call",
   "native_flags": "-O0 -ffp-contract=off -fno-tree-vectorize",
   "module_sha256": "384aa324dc3664af1a8d0e6244f671a76ef888a0018feb50f511803b7732edbb",
-  "native_output_sha256": "28ae17ae54a54ec31f920c76426851f3e334aa43c64a5018f811ba90e6544a8f"
+  "native_output_sha256": "28ae17ae54a54ec31f920c76426851f3e334aa43c64a5018f811ba90e6544a8f",
+  "wrf_481": {
+    "wrf_commit": "e209f84a1a811424990a8f2f373a0b77c0d35f0d",
+    "module_sha256": "816c2325d7055fb6197da35758d11d02d8aee88d9bad1e86ddfe9009e732b5be",
+    "native_flags": "-O0 -ffp-contract=off -fno-tree-vectorize",
+    "output": "dt20.v481.out.gz, input dt20.in.gz",
+    "build": "build.sh with WDM7_FACTORS_IN_EVERY_CELL=1: the guard of rs0 and ghw1..ghw4 reads .or. for .and.; the module as published differs from it in 169 of 91080 words, all in cells with graupel or hail alone, where it reuses the factors of the cell its loop did last"
+  }
 }

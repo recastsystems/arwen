@@ -528,6 +528,8 @@ class PackedProductionPhysics:
             names=("dz", "pressure", "temperature", "qv", "qc", "rho"))
         if knobs["spp_lsm"]:
             raise ValueError("packed RUC lacks the spp_lsm pattern binding; use each ordinary member")
+        if any(kwargs.get("ruc_hail_melt") for _, kwargs, _ in requests):
+            raise ValueError("packed RUC has no hail melt binding, use ordinary members")
         if any(kwargs.get("ruc_snow_closure") for _, kwargs, _ in requests):
             raise ValueError("packed RUC has no snow energy closure (ruc_snow_closure = true): its SWE remainder "
                              "has no packed binding; use each ordinary member")

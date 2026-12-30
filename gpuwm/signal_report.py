@@ -65,6 +65,8 @@ import contextlib
 import os
 import signal
 import sys
+import threading
+import time
 from pathlib import Path
 
 
@@ -245,6 +247,117 @@ _STOPPABLE_TAILS = {
 }
 
 
+#: The stop signal this process has taken, None without one.  Its handler raises, and what it raises can be lost on the
+#: way: Python drops it in a finalizer, an ``except BaseException`` keeps it.  A loop that is about to take another step
+#: and finds a number here calls :func:`stop_now`.
+ASKED: int | None = None
+
+#: The signal that :func:`_signal_again` is about to send; None once a step loop has stopped the run, whose clean-up a
+#: second signal would break off.
+_AGAIN: int | None = None
+
+
+def stop_now() -> None:
+    """The stop once more, from a step loop: what the signal raised did not get here."""
+    global _AGAIN
+    handler = signal.getsignal(ASKED)
+    if callable(handler) and threading.current_thread() is threading.main_thread():
+        _AGAIN = None
+        handler(ASKED, None)
+
+
+def _interrupt(number, frame) -> None:
+    """Python's own Ctrl-C handler, which leaves the mark as well."""
+    global ASKED
+    ASKED = number
+    signal.default_int_handler(number, frame)
+
+
+def is_plain_interrupt(handler) -> bool:
+    """Whether Ctrl-C raises ``KeyboardInterrupt`` here and does nothing else."""
+    return handler in (signal.default_int_handler, _interrupt)
+
+
+def _dropped_stop(unraisable) -> int | None:
+    """The signal behind an exception Python has dropped: Ctrl-C, or whatever the handler of a stop signal raised."""
+    if issubclass(unraisable.exc_type, KeyboardInterrupt):
+        return signal.SIGINT
+    last = unraisable.exc_traceback
+    while last is not None and last.tb_next is not None:
+        last = last.tb_next
+    for name in WATCHED_SIGNAL_NAMES:
+        code = getattr(signal.getsignal(getattr(signal, name)), "__code__", None)
+        if last is not None and last.tb_frame.f_code is code:
+            return getattr(signal, name)
+    return None
+
+
+def _signal_again() -> None:
+    """The signal once more, for a main thread that has had a moment to leave the clean-up in which the first was dropped."""
+    time.sleep(0.05)
+    number = _AGAIN
+    try:
+        if number is None or not callable(signal.getsignal(number)):
+            return                          # the run has ended meanwhile; the default would kill whatever comes after it
+        if os.name == "nt":
+            import _thread
+            _thread.interrupt_main(number)
+        else:                               # sent to the thread itself, so that a wait in it ends as well
+            signal.pthread_kill(threading.main_thread().ident, number)
+    except (OSError, ValueError):           # pragma: no cover
+        pass
+
+
+def _deliver_dropped_stops():
+    """THE BREAKAGE (30 Dec 2026): an exception that begins in a finalizer or in the callback of a weak reference is dropped
+    by Python.  A stop that fell there was reported as one, and the run went on to its end.  It is delivered again.
+
+    Returns the hook it has set and the one that was there."""
+    others = sys.unraisablehook
+
+    def _hook(unraisable):
+        global _AGAIN
+        number = _dropped_stop(unraisable) if threading.current_thread() is threading.main_thread() else None
+        if number is None:
+            others(unraisable)
+        else:
+            _AGAIN = number
+            threading.Thread(target=_signal_again, name="gpuwm-stop-again", daemon=True).start()
+
+    sys.unraisablehook = _hook
+    return _hook, others
+
+
+def keep_stops():
+    """From here on no stop of this process is lost: what Python drops is sent again, and Ctrl-C leaves the mark.
+
+    For a process that is one run or one stage of it.  Returns what takes it back (:func:`no_stop_is_lost`)."""
+    hook, others = _deliver_dropped_stops()
+    plain = (threading.current_thread() is threading.main_thread()
+             and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+    if plain:
+        signal.signal(signal.SIGINT, _interrupt)
+
+    def undo():
+        global ASKED
+        ASKED = None                        # that run is over; another may follow in this process
+        if sys.unraisablehook is hook:
+            sys.unraisablehook = others
+        if plain and signal.getsignal(signal.SIGINT) is _interrupt:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+    return undo
+
+
+@contextlib.contextmanager
+def no_stop_is_lost():
+    """:func:`keep_stops` for as long as one command lasts."""
+    undo = keep_stops()
+    try:
+        yield
+    finally:
+        undo()
+
+
 @contextlib.contextmanager
 def report_on_signal(command: str, *, heartbeat: str | Path | None = None,
                      logs: tuple[str | Path, ...] = (),
@@ -321,6 +434,8 @@ def report_on_signal(command: str, *, heartbeat: str | Path | None = None,
         _write(tails[number])
 
     def _handler(number, frame):
+        global ASKED
+        ASKED = number
         _report(number)
         # Re-delivered, never swallowed.  Restoring the disposition this
         # replaced and handing the signal back is what keeps the exit
@@ -335,6 +450,13 @@ def report_on_signal(command: str, *, heartbeat: str | Path | None = None,
         if callable(earlier):
             earlier(number, frame)
             return
+        beside = sys.modules.get("gpuwm.io.beside")
+        if beside is not None:
+            beside.settle_all(2.0)
+        # Frames in shared memory outlive the process that dies here, and no exit hook runs.
+        frame_box = sys.modules.get("gpuwm.io.frame_box")
+        if frame_box is not None:
+            frame_box.end_all()
         try:
             os.kill(pid, number)
         except OSError:                     # pragma: no cover
@@ -394,7 +516,8 @@ def report_on_signal(command: str, *, heartbeat: str | Path | None = None,
                 # exactly as it was before this module existed.
                 continue
             installed.append((number, earlier))
-        yield
+        with no_stop_is_lost():
+            yield
     finally:
         for number, earlier in installed:
             try:
@@ -426,4 +549,4 @@ def _write(text: bytes) -> None:
         pass
 
 
-__all__ = ["WATCHED_SIGNAL_NAMES", "report_on_signal"]
+__all__ = ["WATCHED_SIGNAL_NAMES", "is_plain_interrupt", "keep_stops", "no_stop_is_lost", "report_on_signal", "stop_now"]

@@ -43,6 +43,18 @@ def test_pinned_store_budget_guard_is_readable_without_allocating(monkeypatch, c
     assert "Reduce the prepared grid" in error and "Traceback" not in error
 
 
+def test_a_domain_without_a_tiling_is_one_sentence(monkeypatch, capsys):
+    """``gpuwm run`` printed the traceback of the tile planner in front of what to do."""
+    from tilestream.autoplan import CannotPlan
+
+    def dispatch(args):
+        raise CannotPlan("[tiles] auto has no usable road for this 200x160x300 domain", "vram")
+    monkeypatch.setattr(cli, "_dispatch", dispatch)
+    assert cli.main(["version"]) == 2
+    error = capsys.readouterr().err
+    assert "no usable road for this 200x160x300 domain" in error and "Traceback" not in error
+
+
 def test_measured_host_store_guard_refuses_without_allocating(monkeypatch, capsys):
     from tilestream.hoststore import check_allocatable
     # One PiB fails against this machine's measured available RAM. The

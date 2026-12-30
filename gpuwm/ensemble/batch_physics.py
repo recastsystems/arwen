@@ -686,7 +686,7 @@ def registered_column_scratch_fields(cfg, *, nz, ny, nx, reflectivity=False):
     fields = [ColumnField(name, (nz, ny, nx)) for name in volumes]
     fields += [ColumnField(name, (ny, nx)) for name in row["surfaces"].values()]
     fields.append(ColumnField("mp_z8w", (nz + 1, ny, nx)))
-    if reflectivity:
+    if reflectivity and "refl_10cm" not in volumes:   # ISHMAEL writes its echo there itself
         fields.append(ColumnField("refl_10cm", (nz, ny, nx)))
     return tuple(fields)
 

@@ -840,27 +840,25 @@ def partition_soil_water(stc, smc, slc, vtype, stype, is_land, table, frz=1):
     261.5 to 267.8 K), and the 1 m bottom layer by up to 7 K.  The analysis's ice in soil above freezing was melted
     the same way and cooled 1,552 cells' top layer by more than 1 K.  No conduction moves heat that fast; it was the
     start, not the weather."""
-    stc = np.asarray(stc, dtype=np.float64)
-    smc = np.asarray(smc, dtype=np.float64)
-    slc = np.array(slc, dtype=np.float64, copy=True)
-    vtype = np.asarray(vtype).astype(np.int64)
-    stype = np.asarray(stype).astype(np.int64)
-    bexp_t = np.asarray(table["bexp"], dtype=np.float64)
-    soil = np.asarray(is_land, dtype=bool) & (vtype != glacier_vtype(table)) & (stype >= 1) & (stype <= bexp_t.size)
-    pick = np.clip(stype, 1, bexp_t.size) - 1
-    bexp = bexp_t[pick]
-    psisat = np.asarray(table["psisat"], dtype=np.float64)[pick]
-    smcmax = np.where(vtype == int(table["isurban"]), 0.45, np.asarray(table["smcmax"], dtype=np.float64)[pick])
-    usable = soil & (bexp > 0) & (psisat > 0) & (smcmax > 0)
-    cold = usable[None, :] & (stc < NOAHMP_TFRZ)
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        smp = NOAHMP_HFUS * (NOAHMP_TFRZ - stc) / (NOAHMP_GRAV * stc)
-        limit = smcmax[None, :] * (smp / psisat[None, :]) ** (-1.0 / bexp[None, :])
-    freeze = cold & (slc > limit) & (int(frz) == 1)
-    thaw = usable[None, :] & (stc >= NOAHMP_TFRZ) & (slc < smc)
-    slc = np.where(freeze, limit, np.where(thaw, smc, slc))
-    return slc, {"frozen_cells": int(freeze.any(axis=0).sum()), "thawed_cells": int(thaw.any(axis=0).sum()),
-                 "layers_changed": int((freeze | thaw).sum())}
+    from gpuwm.ingest.field_formula import compute, count, flags
+    from gpuwm.ingest.host_arrays import column_any, flagged
+
+    bexp, psisat, smcmax = (np.asarray(table[name], dtype=np.float64) for name in ("bexp", "psisat", "smcmax"))
+    soil = compute("land & (vtype != ice) & (stype >= 1) & (stype <= rows)", land=flags(is_land), vtype=vtype,
+                   ice=int(glacier_vtype(table)), stype=stype, rows=int(bexp.size))
+    row = compute("clip(stype, 1, rows) - 1", stype=stype, rows=int(bexp.size))
+    bexp, psisat = (compute("take(values, row)", values=values, row=row) for values in (bexp, psisat))
+    smcmax = compute("where(vtype == urban, 0.45, take(values, row))", vtype=vtype, urban=int(table["isurban"]),
+                     values=smcmax, row=row)
+    usable = compute("soil & (bexp > 0) & (psisat > 0) & (smcmax > 0)", soil=soil, bexp=bexp, psisat=psisat, smcmax=smcmax)
+    limit = compute("smcmax * power(heat * (freezing - stc) / (gravity * stc) / psisat, -1.0 / bexp)", smcmax=smcmax,
+                    heat=NOAHMP_HFUS, freezing=NOAHMP_TFRZ, stc=stc, gravity=NOAHMP_GRAV, psisat=psisat, bexp=bexp)
+    freeze = compute("usable & (stc < freezing) & (slc > limit) & (rule == 1)", usable=usable, stc=stc,
+                     freezing=NOAHMP_TFRZ, slc=slc, limit=limit, rule=int(frz))
+    thaw = compute("usable & (stc >= freezing) & (slc < smc)", usable=usable, stc=stc, freezing=NOAHMP_TFRZ, slc=slc, smc=smc)
+    liquid = compute("where(freeze, limit, where(thaw, smc, slc))", freeze=freeze, limit=limit, thaw=thaw, smc=smc, slc=slc)
+    return liquid, {"frozen_cells": flagged(column_any(freeze)), "thawed_cells": flagged(column_any(thaw)),
+                    "layers_changed": count("freeze | thaw", freeze=freeze, thaw=thaw)}
 
 
 # ------------------------------------------------------------------------------------------------ Noah-MP cold start
@@ -963,22 +961,22 @@ def decode_ozone(grib, workdir, met_intermediate, date):
 def remap_tiles_categorical(files, var, lat, lon, is_land, dres=0.1, maxr=512):
     """A categorical GFS fix field on its cubed-sphere tiles (``geolat``/``geolon`` beside ``var``, missing <= 0) to
     the mesh's land cells: the tiles' points binned on the card onto a ``dres`` raster, then the nearest bin with a
-    value (land) for every land cell.  Water cells get 0.  Returns (values (n,), cells that found none)."""
+    value (land) for every land cell.  Water cells get 0.  Returns (values (n,) on the card, cells that found none)."""
     import cupy as cp
     from gpuwm.io.ncdata import Dataset
     n = lat.size
-    land_idx = np.flatnonzero(is_land)
+    lat, lon, is_land = cp.asarray(lat), cp.asarray(lon), cp.asarray(is_land)
+    land_idx = cp.flatnonzero(is_land)
     if land_idx.size == 0:
-        return np.zeros(n, dtype=np.float64), 0
+        return cp.zeros(n, dtype=cp.float64), 0
     plat, plon, pval = [], [], []
     for path in sorted(files):
         with Dataset(path) as d:
             d.set_auto_mask(False)
-            plat.append(np.asarray(d["geolat"][:], np.float32).ravel())
-            plon.append(np.asarray(d["geolon"][:], np.float32).ravel())
             v = d[var]
-            pval.append(np.asarray(v[0] if v.ndim == 3 else v[:], np.float32).ravel())
-    plat, plon, pval = (np.concatenate(x) for x in (plat, plon, pval))
+            for into, words in ((plat, d["geolat"][:]), (plon, d["geolon"][:]), (pval, v[0] if v.ndim == 3 else v[:])):
+                into.append(cp.asarray(words).astype(cp.float32, copy=False).ravel())
+    plat, plon, g_pval = (cp.concatenate(x) for x in (plat, plon, pval))
     mod = _module("double")
     nx, ny = int(round(360.0 / dres)), int(round(180.0 / dres))
     grid = cp.zeros(nx * ny, dtype=cp.float64)
@@ -986,9 +984,8 @@ def remap_tiles_categorical(files, var, lat, lon, is_land, dres=0.1, maxr=512):
     block = 256
     # deterministic binning: the last tile point of a bin wins (raster_points let the GPU's write order decide)
     winner = cp.full(nx * ny, -1, dtype=cp.int32)
-    g_pval = cp.asarray(pval)
     mod.get_function("raster_points_winner")(((plat.size + block - 1) // block,), (block,),
-        (np.int32(plat.size), cp.asarray(plat), cp.asarray(plon), g_pval, np.int32(nx), np.int32(ny),
+        (np.int32(plat.size), plat, plon, g_pval, np.int32(nx), np.int32(ny),
          np.float64(dres), winner))
     mod.get_function("raster_points_fill")(((nx * ny + block - 1) // block,), (block,),
         (np.int32(nx * ny), winner, g_pval, grid, gtype))
@@ -999,18 +996,18 @@ def remap_tiles_categorical(files, var, lat, lon, is_land, dres=0.1, maxr=512):
         how = cp.empty(n, dtype=cp.int32)
         want = cp.full(n, LAND, dtype=cp.uint8)
         mod.get_function("remap_gauss_masked")(((n + block - 1) // block,), (block,),
-            (np.int32(n), cp.asarray(lat), cp.asarray(lon), want, np.int32(nx), np.int32(ny), slat,
+            (np.int32(n), lat, lon, want, np.int32(nx), np.int32(ny), slat,
              np.float64(dres / 2), np.float64(dres), gtype, np.int32(1), grid, np.int32(1), np.int32(maxr), out, how))
-        values = np.where(is_land, np.rint(np.nan_to_num(cp.asnumpy(out[0]), nan=0.0)), 0.0)
-        return values, int(((cp.asnumpy(how) == 2) & is_land).sum())
+        values = cp.where(is_land, cp.rint(cp.nan_to_num(out[0], nan=0.0)), 0.0)
+        return values, int(cp.count_nonzero((how == 2) & is_land))
     # Land-only compaction (opt-in): both returned values and missing count mask explicitly by is_land, so
     # ocean cells (~71% of the globe) do not need nearest-land ring searches.
     n_land = int(land_idx.size)
     out_land = cp.empty((1, n_land), dtype=cp.float64)
     how_land = cp.empty(n_land, dtype=cp.int32)
     want_land = cp.full(n_land, LAND, dtype=cp.uint8)
-    g_lat_land = cp.asarray(lat[land_idx])
-    g_lon_land = cp.asarray(lon[land_idx])
+    g_lat_land = lat[land_idx]
+    g_lon_land = lon[land_idx]
     if _indexed_remap_enabled():
         imod = _indexed_module()
         start_ring = _gpu_start_ring(cp, imod, gtype, None, nx, ny, (LAND,), maxr)
@@ -1023,10 +1020,9 @@ def remap_tiles_categorical(files, var, lat, lon, is_land, dres=0.1, maxr=512):
             (np.int32(n_land), g_lat_land, g_lon_land, want_land, np.int32(nx), np.int32(ny), slat,
              np.float64(dres / 2), np.float64(dres), gtype, np.int32(1), grid, np.int32(1), np.int32(maxr),
              out_land, how_land))
-    values = np.zeros(n, dtype=np.float64)
-    values[land_idx] = np.rint(np.nan_to_num(cp.asnumpy(out_land[0]), nan=0.0))
-    missing = int((cp.asnumpy(how_land) == 2).sum())
-    return values, missing
+    values = cp.zeros(n, dtype=cp.float64)
+    values[land_idx] = cp.rint(cp.nan_to_num(out_land[0], nan=0.0))
+    return values, int(cp.count_nonzero(how_land == 2))
 
 
 # ------------------------------------------------------------------------------------------------ the door
@@ -1036,6 +1032,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     if isinstance(month, bool) or not isinstance(month, int) or not (1 <= month <= 12):
         raise ValueError(f"gfs_v17_start: month must be an integer in 1..12, got {month!r}")
     import cupy as cp
+    from gpuwm.ingest.host_arrays import contiguous
     from gpuwm.io.ncdata import Dataset
     times = {}
     t0 = time.perf_counter()
@@ -1044,11 +1041,10 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     imod = _indexed_module() if use_indexed else None
     remap = imod.get_function("remap_gauss_masked_indexed") if use_indexed else mod.get_function("remap_gauss_masked")
     with Dataset(init) as ds:
-        lat = np.asarray(ds["latCell"][:], dtype=np.float64)
-        lon = np.asarray(ds["lonCell"][:], dtype=np.float64)
-        landmask = np.asarray(ds["landmask"][:]).astype(np.int32)
+        lat, lon = (contiguous(np.ma.getdata(ds[name][:])) for name in ("latCell", "lonCell"))
+        landmask = cp.asarray(np.ma.getdata(ds["landmask"][:])).astype(cp.int32)
         # the mesh's own surface height (m above sea level)
-        surface_height = np.asarray(ds["ter"][:], dtype=np.float64) if "ter" in ds.variables else None
+        surface_height = contiguous(np.ma.getdata(ds["ter"][:])) if "ter" in ds.variables else None
         nlev = int(ds["rho"].shape[2])
     n = lat.size
     times["read_mesh_s"] = time.perf_counter() - t0
@@ -1123,7 +1119,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         return o, how
 
     # every field stays on the card until the file is written
-    is_land = cp.asarray(landmask) == 1
+    is_land = landmask == 1
     # first pass: ice concentration over water decides which water cells are ice-covered
     want_water = cp.where(is_land, LAND_ANY, SEA | ICE).astype(cp.uint8)
     fice_o, _ = run(["icec"], want_water, want_masks=None)
@@ -1194,8 +1190,8 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
     out_fields["gfs_tsfco"] = cp.where(is_land, out_fields["gfs_tsfc"], out_fields["gfs_tsfco"])
     if soil_color_tiles:
         t0 = time.perf_counter()
-        colour, missing = remap_tiles_categorical(soil_color_tiles, "soil_color", lat, lon, landmask == 1)
-        out_fields["gfs_scolor"] = cp.asarray(colour)
+        colour, missing = remap_tiles_categorical(soil_color_tiles, "soil_color", g_lat, g_lon, is_land)
+        out_fields["gfs_scolor"] = colour
         how_counts["soil_color_land_cells_without_source"] = missing
         times["soil_color_gpu_s"] = time.perf_counter() - t0
     # GFS's own units for the state it reads: the gaussian sfcanl.nc writes snod in m and veg in %, while GFS's
@@ -1247,7 +1243,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         frz = int(suite_options()["FRZ"])
         # (its power function is the host's: the card's gives another last bit)
         liquid, split = partition_soil_water(*(cp.asnumpy(nmp[name]) for name in ("stc", "smc", "slc")),
-                                             cp.asnumpy(nmp_in["vtype"]), cp.asnumpy(nmp_in["stype"]), landmask == 1,
+                                             cp.asnumpy(nmp_in["vtype"]), cp.asnumpy(nmp_in["stype"]), cp.asnumpy(is_land),
                                              table, frz=frz)
         nmp["slc"] = cp.asarray(liquid)
         how_counts["soil_liquid"] = {"mode": liquid_mode, "frz": frz, **split}
@@ -1328,7 +1324,7 @@ def build_start(init, sfcanl, ozone_met, out, month, *, precision="double", tabl
         with Dataset(path) as od:
             for src_name, gfs_name in OROGRAPHY_ROWS:
                 if src_name in od.variables and gfs_name not in {item[0] for item in new}:
-                    data = np.asarray(od[src_name][:], dtype=np.float64)
+                    data = contiguous(np.ma.getdata(od[src_name][:]))
                     if data.shape != (n,):
                         raise ValueError(f"{path}: {src_name} has shape {data.shape}, the mesh has {n} cells")
                     new.append((gfs_name, ("nCells",), "f8", data,

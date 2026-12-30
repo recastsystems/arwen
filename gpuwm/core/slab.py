@@ -123,8 +123,10 @@ class SlabParameters:
         cached = _DEVICE_GEOMETRY.get(id(self))
         if cached is None or cached[0] is not self:
             import cupy as cp
-            cached = (self, cp.asarray(np.asarray(self.zs, f32)),
-                      cp.asarray(np.asarray(self.dzs, f32)))
+            from gpuwm.core.kept_on_card import for_the_run
+            with for_the_run():
+                cached = (self, cp.asarray(np.asarray(self.zs, f32)),
+                          cp.asarray(np.asarray(self.dzs, f32)))
             _DEVICE_GEOMETRY[id(self)] = cached
         return cached[1], cached[2]
 

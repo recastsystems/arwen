@@ -181,6 +181,15 @@ def fake_cupy(monkeypatch):
         def __init__(self, *args):
             pass
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *rest):
+            return False
+
+        def synchronize(self):
+            pass
+
     props = dict(name=b"SYNTHETIC TEST GPU", multiProcessorCount=4,
                  maxThreadsPerMultiProcessor=32)
     cuda.Device = Device
@@ -361,6 +370,11 @@ def test_actual_runtime_factory_compiles_authoritative_source(name, fake_cupy, m
         module._module_on.cache_clear()
         copied = []
         monkeypatch.setattr(module, "_copy_constant", lambda m, n, v: copied.append(n))
+        # The constants are kept with the event their upload records.
+        stream = types.SimpleNamespace(ptr=0)
+        monkeypatch.setattr(cp.cuda, "get_current_stream", lambda: stream, raising=False)
+        monkeypatch.setattr(cp.cuda, "Event", lambda **how: types.SimpleNamespace(record=lambda: None, done=True),
+                            raising=False)
         compiled = module._module()
         assert set(copied) == set(module._constant_tables())
     else:
@@ -549,9 +563,9 @@ def test_another_platform_is_priced_from_the_ceiling_and_says_so(recorded, prese
 
 
 def test_an_absent_card_is_priced_on_its_own_geometry_from_the_ceiling(recorded, present):
-    """The CARD_CLASS_MULTIPROCESSORS defect this guards against: a declared
-    card silently priced on the recorded card's SMs.  An absent card keeps
-    the reference geometry -- never the recorded card's -- takes its
+    """The defect this guards against: a declared card silently priced on the
+    recorded card's SMs.  An absent card keeps the geometry of the largest
+    card of its size -- never the recorded card's -- takes its
     Noah-MP frames from the ceiling, and its basis says the platform was
     not read.  A present card whose platform was not read is an absent
     card for the frames only, and keeps its own measured geometry."""
@@ -559,9 +573,9 @@ def test_an_absent_card_is_priced_on_its_own_geometry_from_the_ceiling(recorded,
     reference = pf.MEASURED_LOCAL_MEMORY_PROFILE
     for gib in (12.0, 32.0):
         estimate = pf.estimate_experiment(exp, vram_gib=gib)
-        assert estimate.local_memory_profile is reference
-        assert estimate.non_pool_device_bytes == pf.non_pool_device_bytes(exp, profile=reference)
         absent = pf.card_local_memory_profile(gib)
+        assert estimate.local_memory_profile is absent
+        assert estimate.non_pool_device_bytes == pf.non_pool_device_bytes(exp, profile=absent)
         assert pf.estimate_experiment(exp, profile=absent).local_memory_profile is absent
         basis = pf.non_pool_basis(absent, exp)
         assert basis.startswith("modelled for an absent card")
@@ -1260,12 +1274,17 @@ def test_existing_estimator_inventories_match_the_baseline(lsm, mp, monkeypatch)
         # (bd60d03e75, a0673e9b25) and the transient-block credit and history
         # snapshot (c1754fe13f, 9a2c7b6549), which only a single MYNN domain
         # borrowing the block carries.  Read on the fixture's tree and this one:
-        # these five keys are the whole difference in all 30 rows.
-        for name, empty in (("legacy_radiation_widths", ()),
+        # these five keys are the whole difference in all 30 rows.  So is the width of
+        # radiation with chemistry aerosols, read on 18dea72105 and the tree that brought it, and the bytes of
+        # the wider pieces beside it, none in all 30 rows.
+        for name, empty in (("aerosol_radiation_widths", ()),
+                            ("legacy_radiation_widths", ()),
                             ("legacy_radiation_take_widths", ()),
                             ("legacy_radiation_take_envelope_bytes", 0),
+                            ("legacy_radiation_narrower", ()),
                             ("transient_block_credit_bytes", 0),
-                            ("history_snapshot_bytes", 0)):
+                            ("history_snapshot_bytes", 0),
+                            ("wider_radiation_bytes", 0)):
             assert as_dict.pop(name) == empty, name
         row.update(frames=pf.kernel_local_frame_bytes(exp), estimate=as_dict,
                    alloc=estimate.alloc_estimate_bytes, peak=estimate.peak_envelope_bytes)

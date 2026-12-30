@@ -36,6 +36,14 @@ def test_kf_eta_trigger_reaches_run_config(tmp_path, trigger):
 
 
 @pytest.mark.parametrize('trigger', [2, 3])
+def test_kf_trigger_runs_above_a_nest_without_cumulus(tmp_path, trigger):
+    """The usual ``cu_physics = 1, 0`` was refused for its storm-scale nest."""
+    text, _ = imported(tmp_path, trigger=trigger, cu='1, 0 !')
+    runs = [dc.run for dc in build_experiment(tomllib.loads(text), source="kf-over-storm-nest").domains]
+    assert [(run.cu_physics, run.kfeta_trigger) for run in runs] == [(1, trigger), (0, 1)]
+
+
+@pytest.mark.parametrize('trigger', [2, 3])
 @pytest.mark.parametrize('cu', [0, 11])
 def test_other_cumulus_cannot_silently_drop_trigger(tmp_path, trigger, cu):
     with pytest.raises(NamelistRefusal, match='only KF_eta_PARA consumes'):
@@ -61,6 +69,22 @@ def test_plan_and_run_admit_native_kf_triggers(trigger):
     assert all(domain['settings']['kfeta_trigger'] == trigger
                and domain['settings']['grav_settling'] == 2
                for domain in report['resolved_domains'])
+
+
+@pytest.mark.parametrize('trigger', [2, 3])
+def test_plan_takes_a_kf_trigger_above_a_nest_without_cumulus(trigger):
+    """The run door takes this tree; plan review called the nest's unread
+    default a second trigger and refused it."""
+    from gpuwm.physics_registry import validate_physics_plan
+    from test_physics_registry import _uniform_tree
+    plan = _uniform_tree()
+    for domain in plan['domains']:
+        domain['template_id'] = f'thompson-mp8-ysu-mm5-noah-kf-trigger{trigger}-rte-rrtmgp-v1'
+    plan['domains'][1]['components'] = {'cumulus': 'off'}
+    report = validate_physics_plan(plan)
+    assert report['launchable'], report['errors']
+    assert [(domain['settings']['cu_physics'], domain['settings']['kfeta_trigger'])
+            for domain in report['resolved_domains']] == [(1, trigger), (0, 1)]
 
 
 def test_plan_refuses_different_global_kf_triggers():

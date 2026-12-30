@@ -71,6 +71,7 @@ def _own_step(state, cfg, air) -> None:
     there = [slot for slot in slots if state.existing_scratch(slot) is not None]
     held = [(array, cp.asnumpy(array)) for array in (*written, *map(state.existing_scratch, there)) if array is not None]
     counters = {name: value for name, value in vars(state).items() if isinstance(value, (int, float))}
+    unset = [name for name, value in vars(state).items() if value is None]
     names = set(vars(state))
     try:
         number_unnumbered_mass(state, cfg, cfg.dt)
@@ -87,6 +88,9 @@ def _own_step(state, cfg, air) -> None:
                 delattr(state, name)
         for name, value in counters.items():
             setattr(state, name, value)
+        for name in unset:                                          # a window's buffer holds None for "not called yet"
+            if isinstance(getattr(state, name), (int, float)):
+                setattr(state, name, None)
 
 
 #: ``mp_physics`` -> (the scheme's own size routine, the numbers of droplets, ice and snow it reads from the state).

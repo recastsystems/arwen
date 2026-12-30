@@ -203,6 +203,45 @@ def test_full_model_schedule_and_restart_words(tmp_path,surface_kind,cycle_ice,t
 
 @pytest.mark.gpu
 @requires_gpu
+def test_a_continued_run_keeps_the_ice_that_melted_since_the_last_record(tmp_path):
+    """sst_update with the sea-ice model: a checkpoint between two forcing times goes on as the unbroken run."""
+    import cupy as cp
+    from gpuwm.core.dycore import step
+    from gpuwm.ingest.lateral_bc import build_state_lateral_boundaries, attach_lateral_boundaries
+    from gpuwm.io.restart import write_restart, restore_restart
+    from tilestream import harness, ranks_gate
+    from tilestream.physics_inventory import carrier_manifest
+    cfg=replace(ranks_gate.config(nx=40,ny=32,nz=16),ra_physics=0,mp_physics=6,
+                use_adaptive_time_step=False,dt=1,run_seconds=15,bldt=0,km_opt=4,terrain_opt=0)
+    geo=harness.make_geography(cfg,terrain=False,periodic_faces=False)
+    water=np.indices((cfg.ny,cfg.nx))[1]<cfg.nx//2
+    path=manifest(tmp_path/"surface",water,np.zeros_like(water),geo.lat,geo.lon,ice_values=(.8,.8,.8))
+    cfg=replace(cfg,sst_update=1,surface_analysis=str(path))
+    def build():
+        return harness.make_physics_state(cfg,42,geography=geo,start_time=START,
+            landmask=(~water).astype(np.float32),lakemask=np.zeros(water.shape,np.float32),
+            tsk=np.where(water,272,280),sst=np.full(water.shape,280,np.float32),xice=np.where(water,.8,0.),
+            ivgtyp=np.where(water,16,10),isltyp=np.where(water,14,6),vegfra=np.where(water,0,50),
+            soil_temperature=np.full((4,*water.shape),272,np.float32),
+            soil_moisture=np.where(water,1.,.3),glw=300,swdown=100)
+    a,da=build(); b,db=build()
+    assert "ice_volume" in da.fields
+    boundaries=build_state_lateral_boundaries([a,b],[0.,3600.],spec_bdy_width=cfg.spec_bdy_width,
+        spec_zone=cfg.spec_zone,relax_zone=cfg.relax_zone)
+    attach_lateral_boundaries(a,boundaries); attach_lateral_boundaries(b,boundaries)
+    for _ in range(8): step(a,cfg)
+    assert not bool(cp.all(da.fields["xice"][cp.asarray(water)]==cp.float32(.8)).item())
+    checkpoint=tmp_path/"restart.npz"; write_restart(checkpoint,a,cfg); restore_restart(checkpoint,b,cfg)
+    for _ in range(4): step(a,cfg); step(b,cfg)
+    aa,bb=carrier_manifest(a),carrier_manifest(b)
+    differ=[name for name,value in aa.items() if cp.asnumpy(value).tobytes()!=cp.asnumpy(bb[name]).tobytes()]
+    assert differ==[]
+    # The record of 10 s was still loaded by the continued run.
+    assert sorted({row["elapsed_seconds"] for row in db.surface_analysis.events})==[10]
+
+
+@pytest.mark.gpu
+@requires_gpu
 def test_fractional_concentration_uses_saved_ice_component(tmp_path):
     import cupy as cp
     from gpuwm.surface_analysis import SurfaceAnalysis
@@ -228,3 +267,47 @@ def test_fractional_concentration_uses_saved_ice_component(tmp_path):
     bound.advance(fields,5)
     np.testing.assert_allclose(cp.asnumpy(fields["tsk"]),278,rtol=0,atol=3e-5)
     assert bool(cp.all(fields["tsk_save"]==278).item())
+
+
+@pytest.mark.gpu
+@requires_gpu
+@pytest.mark.parametrize("fractional", [0, 1])
+def test_the_sun_angle_albedo_takes_the_ice_of_a_new_record(tmp_path, fractional):
+    """RUC reads ``albsol`` (alb_sol = 1), which is made at radiation calls alone. An ERA5 run stopped at the first
+    record with less ice, 24 h into it: "RUC CUDA snow preparation alb must be below 1"."""
+    import cupy as cp
+    from gpuwm.surface_analysis import follow_records
+    water, ice = .08, .65
+    old = np.array([[.8, .4, 0., 1., .5, .3]], np.float32)       # thinner, thicker, new, gone, as it was, thinner still
+    new = np.array([[.5, .7, .6, 0., .5, .02]], np.float32)
+    if not fractional:
+        old, new = (old >= .5).astype(np.float32), (new >= .5).astype(np.float32)
+    was = old > 0
+    fields = {"xland": cp.asarray(np.where(was, 1, 2).astype(np.float32)), "ivgtyp": cp.asarray(np.where(was, 15, 17).astype(np.int32)),
+              "xice": cp.asarray(old), "albedo": cp.asarray((water + old * (ice - water)).astype(np.float32)),
+              "albbck": cp.asarray(np.where(was, ice, water).astype(np.float32))}
+    complete(fields, np.ones(old.shape, np.float32))
+    # The last radiation call left the same here as in ``albedo``, but for one column where snow had lain on the ice.
+    fields["albsol"], fields["albbcksol"] = fields["albedo"].copy(), fields["albbck"].copy()
+    snowy = water + old[0, 0] * (.81 - water)
+    fields["albsol"][0, 0] = snowy
+    before = {name: value.copy() for name, value in fields.items()}
+    cfg = surface_cfg(fractional_seaice=fractional, seaice_albedo_default=ice)
+    follow_records(fields, cfg, dict(water=17, ice=15))            # nothing new: nothing moves
+    for name in ("albsol", "albbcksol", "albedo", "albbck", "xland", "xicem"):
+        assert cp.asnumpy(fields[name]).tobytes() == cp.asnumpy(before[name]).tobytes(), name
+    fields["xice"][...] = cp.asarray(new)
+    plain = {name: value.copy() for name, value in fields.items() if name not in ("albsol", "albbcksol")}
+    follow_records(fields, cfg, dict(water=17, ice=15))
+    follow_records(plain, cfg, dict(water=17, ice=15))
+    for name, value in plain.items():                              # the other fields take what they take without it
+        assert cp.asnumpy(fields[name]).tobytes() == cp.asnumpy(value).tobytes(), name
+    got, there = cp.asnumpy(fields["albsol"]), new >= (.02 if fractional else .5)
+    own = np.where(there, (got - (1 - new) * water) / np.where(there, new, 1), got)     # as RUC takes the ice out
+    wanted = np.where(there, ice, water)
+    if fractional:
+        wanted[0, 0] = .81
+    np.testing.assert_allclose(own[:, 1:], wanted[:, 1:], atol=2e-5)
+    if fractional or not there[0, 0]:
+        np.testing.assert_allclose(own[0, 0], wanted[0, 0], atol=2e-5)
+    np.testing.assert_allclose(cp.asnumpy(fields["albbcksol"]), np.where(there, ice, water), atol=1e-6)

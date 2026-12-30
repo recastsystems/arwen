@@ -913,7 +913,8 @@ def test_the_tile_search_plans_on_the_budget_the_withholding_already_reduced(
                        resident_estimate=pf.admission_estimate(
                            exp, machine=machine))
     assert seen, "the tile search must have run"
-    assert set(seen) == {budget}
+    # A nest in windows is built anew inside its own reservation: that road has the withheld bytes, a whole nest never.
+    assert seen[0] == budget and set(seen) == {budget, budget + withheld}
     assert machine.vram_bytes not in seen
 
 

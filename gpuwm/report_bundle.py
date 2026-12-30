@@ -1182,6 +1182,48 @@ def _failure_from_receipt(name: str, payload) -> dict | None:
     return None
 
 
+def _failure_from_capsule(name: str, capsule, heartbeat) -> dict | None:
+    """The failure ``gpuwm run`` recorded, if it is this folder's last one.
+
+    The supervisor's capsule holds its error in an ``exception`` table.  THE
+    BREAKAGE THIS PREVENTS: only the flat keys of the other receipts were
+    read, so a run whose worker hung or was killed, which leaves no
+    traceback in a log, was reported as "Nothing said it failed" with the
+    capsule in the bundle.
+
+    A capsule outlives its run.  One of an earlier run into the folder, or
+    of an attempt the finished run recovered from, is not the failure.
+    """
+
+    if not isinstance(capsule, dict) or not isinstance(
+            capsule.get("exception"), dict):
+        return None
+    if isinstance(heartbeat, dict) and heartbeat.get("run_id"):
+        if heartbeat["run_id"] != capsule.get("run_id"):
+            return None
+        if (heartbeat.get("status") == "complete"
+                and heartbeat.get("pid") != capsule.get("worker_pid")):
+            return None
+    exception = capsule["exception"]
+    kind, message = exception.get("type"), exception.get("message")
+    if not isinstance(kind, str) or not kind:
+        return None
+    trace = exception.get("traceback") or None
+    if kind == "WorkerExit" and trace is not None:
+        # The supervisor's own words, "worker exited with status 1", beside
+        # the end of the worker's log: the traceback there says more.
+        said = _failure_from_log(name, str(trace))
+        if said is not None:
+            return {**said, "found_in": "receipt"}
+    return {
+        "source": name,
+        "found_in": "receipt",
+        "exception_type": kind,
+        "message": "" if message is None else str(message),
+        "traceback": None if trace is None else str(trace),
+    }
+
+
 def _refusal_from_log(name: str, text: str) -> dict | None:
     """The last thing the product said in its own voice, if it was bad news.
 
@@ -1466,6 +1508,7 @@ def build_report(run_dir, *, exit_code=None, extra_logs=(), environ=None,
     entries: list[Entry] = []
     payloads: list[tuple[str, str]] = []
     failure = None
+    capsule = heartbeat = None
     log_failure = None
     refusal = None
     passed = False
@@ -1510,6 +1553,10 @@ def build_report(run_dir, *, exit_code=None, extra_logs=(), environ=None,
             if isinstance(parsed, dict) and parsed.get("status") == "PASS":
                 passed = True
             failure = failure or _failure_from_receipt(safe_name, parsed)
+            if item["relative"] == "failure-capsule.json":
+                capsule = (safe_name, parsed)
+            elif item["relative"] == "run-progress.json":
+                heartbeat = parsed
         else:
             log_failure = (_failure_from_log(safe_name, safe_text)
                            or log_failure)
@@ -1530,6 +1577,8 @@ def build_report(run_dir, *, exit_code=None, extra_logs=(), environ=None,
     # reason a successful run failed is the collector inventing a
     # problem for somebody who did not have one.
     succeeded = passed or exit_code == 0
+    if failure is None and capsule is not None:
+        failure = _failure_from_capsule(*capsule, heartbeat)
     failure = failure or log_failure or (None if succeeded else refusal)
 
     safe_omitted = [name for name in (redactor.apply(item)

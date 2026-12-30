@@ -6,6 +6,7 @@ and the smallest CPU cgroup quota remain hard limits.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 from pathlib import Path
@@ -198,7 +199,10 @@ def _device_need_bytes(selection):
 def _device_free_bytes():
     try:
         import cupy
-        return int(cupy.cuda.runtime.memGetInfo()[0])
+        from gpuwm.core.device_probe import leased_free_bytes
+        runtime = cupy.cuda.runtime
+        return leased_free_bytes(runtime.memGetInfo()[0], device=lambda: runtime.getDevice(),
+                                 held=lambda: cupy.get_default_memory_pool().total_bytes())
     except Exception:                                   # noqa: BLE001 - no card, no reading
         return None
 
@@ -238,6 +242,149 @@ def forcing_time_workers(times, *, cpu_workers, backend=None, selection=None,
         caps["device"] = max(1, free // need) if need and free is not None else 1
     return {"workers": min(caps.values()), "caps": caps,
             "basis": "min of forcing times, CPU budget, host and card headroom"}
+
+
+# Only the two independent jobs borrowing one CPU each during the head
+# write. A private context prevents changing a simultaneous forecast.
+_HEAD_JOB = ContextVar("direct_head_job", default=None)
+
+
+def _head_overlap_peak(backend, writer, head):
+    from gpuwm.ingest.cpu_backend import automatic_workers, host_step_workers
+
+    if (getattr(backend, "name", None) != "cpu" or
+            min(host_step_workers(backend), automatic_workers()) < 2 or
+            not head["lbc"]["schedule"]):
+        return None
+    explicit = os.environ.get(FORCING_TIME_WORKERS_ENV, "").strip()
+    if explicit and (not explicit.isdecimal() or int(explicit) <= 1):
+        return None
+    available, peak = host_available_bytes(), _process_peak_rss_bytes()
+    # Charge a whole initial build for either job, including the fallback
+    # for a source whose later time needs a full state instead of strips.
+    if not peak or available is None or peak > available * FORCING_TIME_MEMORY_SHARE:
+        return None
+    if writer.chained:
+        from gpuwm.ingest.boundary_stream import forecast_host_bytes, host_admission
+
+        forecast = forecast_host_bytes(
+            head_payload_bytes=peak + int(head.get("extra_head_payload_bytes", 0)),
+            interval_host_bytes=head["forcing"].interval_host_bytes,
+            intervals=len(head["lbc"]["schedule"]))
+        need = forecast["total_bytes"] + int(
+            writer.forcing_admission.get("forecast_store_host_bytes", 0))
+        if not host_admission(forecast_bytes=need, available_bytes=available,
+                              producer_peak_bytes=2 * peak)["admitted"]:
+            return None
+    return 2 * peak
+
+
+def write_direct_head(writer, build, backend, *, independent, **head):
+    """Write the initial state alongside the first independent CPU build.
+
+    The caller still publishes the head, then consumes hour one through the
+    usual ordered stream. No later hour, surface file or boundary is released
+    early. A failed head joins its worker before the caller removes staging.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    peak = _head_overlap_peak(backend, writer, head) if independent else None
+    if peak is None:
+        writer.write_head(**head)
+        return build
+
+    deferred = []
+    from gpuwm.ingest.cpu_backend import automatic_workers, host_step_workers
+
+    # One coordinator per job. The boundary gets one CPU. The native
+    # array writer can still use the rest of the preparation budget.
+    width = min(automatic_workers(), host_step_workers(backend))
+    slot = backend.at_workers(1)
+    first_context = copy_context()
+    first_context.run(_HEAD_JOB.set, 1)
+    token = _HEAD_JOB.set(max(1, width - 1))
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="first-boundary") as pool:
+            first = [pool.submit(first_context.run, build, 1, backend=slot,
+                                 defer_surface=deferred)]
+            writer.write_head(**head, overlap_peak_bytes=peak)
+    finally:
+        _HEAD_JOB.reset(token)
+
+    def ready(index, *, backend=backend):
+        if index != 1:
+            return build(index, backend=backend)
+        # Take the future once. Retaining it in this closure would keep
+        # the first state and its meteorology alive for the whole run.
+        result = first.pop().result()
+        while deferred:
+            deferred.pop(0)()
+        return result
+
+    return ready
+
+
+def direct_forcing_plan(build, count, backend, writer, *, independent=True):
+    """Budget independent ERA5/GFS hours after the head has been released.
+
+    Hour one runs alone with the original backend. Later jobs share the
+    original CPU budget. Respect the forecast's admission even if its
+    allocations are not yet reflected in current free memory.
+    """
+    from gpuwm.ingest.cpu_backend import host_step_workers
+
+    if not independent or count < 4 or getattr(backend, "bounded_cuda", False):
+        return build, 1
+    cpu = host_step_workers(backend)
+    selection = getattr(backend, "selection", None)
+    policy = forcing_time_workers(count - 2, cpu_workers=cpu, backend=backend.name,
+                                  selection=selection)
+    workers = policy["workers"]
+    # A named count can override automatic sizing. Even then, do not
+    # allocate more simultaneous CUDA states than the current card fits.
+    if backend.name == "cuda" and workers > 1 and "caps" not in policy:
+        need, free = _device_need_bytes(selection), _device_free_bytes()
+        workers = min(workers, max(1, free // need) if need and free is not None else 1)
+    if writer.chained and workers > 1:
+        admission = writer.forcing_admission
+        host = admission["host"]
+        spare = (host["host_budget_bytes"] - host["forecast_host_bytes"]
+                 - host["producer_host_bytes"])
+        peak = _process_peak_rss_bytes()
+        workers = min(workers, 1 + max(0, spare) // peak if peak else 1)
+        if backend.name == "cuda":
+            need = _device_need_bytes(selection)
+            room = admission["budget_bytes"] - admission["forecast_bytes"]
+            workers = min(workers, max(1, room // need) if need else 1)
+    diagnostic(f"forcing time workers: {workers} after first interval ({policy['basis']})")
+    if workers == 1:
+        return build, 1
+
+    width = max(1, cpu // workers)
+    if backend.name == "cuda":
+        from copy import copy
+        slot = copy(backend)
+        slot.host_workers = width
+        cuda = backend.array_module.cuda
+        device = cuda.Device().id
+        # The start may have populated device-side setup on a caller stream.
+        cuda.get_current_stream().synchronize()
+    else:
+        slot = backend.at_workers(width)
+
+    def run(index):
+        selected = backend if index == 1 else slot
+        if backend.name != "cuda":
+            return build(index, backend=selected)
+        # CuPy's current device is thread-local. Complete the writes before
+        # the ordered consumer reads the state on its own stream.
+        with cuda.Device(device):
+            result = build(index, backend=selected)
+            cuda.get_current_stream().synchronize()
+            return result
+
+    return run, workers
 
 
 def worker_receipt(requested=None, *, native_effective=None):

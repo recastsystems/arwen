@@ -135,3 +135,16 @@ def test_fire_without_attached_driver_has_no_silent_restore_route():
     with pytest.raises(restart.RestartMismatchError, match="no PhysicsDriver"):
         restart._validate_member_namespaces({"fire/grid.lfn": np.zeros((3, 3), np.float32)},
                                             SimpleNamespace(), None, "archive.npz", 6)
+
+
+def test_a_fire_run_keeps_the_number_rates_of_its_boundary_layer(monkeypatch):
+    """Fire composes into a stack of its own, and MYNN's and scalar_pblmix's
+    droplet, ice and aerosol number rates stayed behind on the PBL stack."""
+    from gpuwm.core.physics import PhysicsTendencies
+    cfg, state, driver = _state(monkeypatch, 41)
+    driver.tendencies = PhysicsTendencies.zeros(state)
+    rate = driver.pbl_tendencies.rqc + 0.25
+    driver.pbl_tendencies.extra_scalars = {"nc": rate}
+    driver._compose_tendencies(cfg)
+    assert driver.tendencies is not driver.pbl_tendencies
+    assert driver.tendencies.scalar_for("nc") is rate

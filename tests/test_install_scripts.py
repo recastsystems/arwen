@@ -546,6 +546,24 @@ def test_switching_cuda_major_leaves_exactly_one_cupy(tmp_path, platform, had, c
     assert order.index('uninstall') < order.index('install', 2)
 
 
+@pytest.mark.skipif(os.name == 'nt', reason='runs the lines of install.sh')
+@pytest.mark.parametrize('capabilities, extra', [('7.0', 'gpu-cu12'), ('6.1\n6.1', 'gpu-cu12'), ('6.1\n8.9', 'gpu-cu13'),
+                                                 ('10.3', 'gpu-cu13'), ('', 'gpu-cu13')])
+def test_a_card_older_than_turing_gets_cuda_12_on_a_cuda_13_driver(tmp_path, capabilities, extra):
+    """Up to 3.1.3 a V100 with driver 580 got gpu-cu13, whose compiler builds nothing for it."""
+    text = (ROOT / 'install.sh').read_text(encoding='utf8')
+    lines = text[text.index('detect_cuda_major() {'):]
+    lines = lines[:lines.index('\nesac\n') + 6]
+    smi = tmp_path / 'nvidia-smi'
+    smi.write_text('#!/bin/sh\ncase "$*" in *compute_cap*) printf "%s\\n" "$CAPS";;\n'
+                   '*) echo "| Driver Version: 580.95.05   CUDA Version: 13.0 |";; esac\n', encoding='utf8')
+    smi.chmod(0o755)
+    done = subprocess.run(['sh', '-euc', 'say() { :; }\nCUDA_MAJOR=\n' + lines + 'echo "$GPU_EXTRA"'], text=True,
+                          capture_output=True, env=dict(os.environ, CAPS=capabilities,
+                                                        PATH=f"{tmp_path}{os.pathsep}{os.environ['PATH']}"))
+    assert done.returncode == 0 and done.stdout.strip() == extra, done.stderr
+
+
 @pytest.mark.parametrize('platform', ['posix', 'powershell'])
 def test_rerunning_with_the_same_major_uninstalls_nothing(tmp_path, platform):
     done, rows = _run(tmp_path, platform, cupy=['cupy-cuda13x'], cuda='13')
@@ -890,7 +908,8 @@ def _named_workspaces(text):
 
 
 _ENGINE_EDITABLE = r"pip install\s+(?:--?\S+\s+)*-e\s+['\"]?\.\["
-_COMPANION_EDITABLE = r"pip install\s+(?:--?\S+\s+)*-e\s+['\"]?gpuwm-data\b"
+_COMPANION_EDITABLE = (r"pip install\s+(?:--?\S+\s+)*-e\s+gpuwm-data\s+-e\s+gpuwm-kernels"
+                       r"\s+-e\s+gpuwm-kernels-startup\s+-e\s+gpuwm-native\b")
 
 
 def test_every_documented_source_install_puts_the_checkout_companion_first():
@@ -958,7 +977,7 @@ def test_every_documented_manual_build_covers_the_bundle_roster():
     ('docs/install.md', 'perform the whole developer install'),
     ('docs/public/FIRST-LIGHT.md', 'One command does all of it'),
     ('docs/public/CLI-USER-MANUAL.md', "The scripts install the checkout's matching"),
-    ('CONTRIBUTING.md', "install the checkout's companion first"),
+    ('CONTRIBUTING.md', "install the checkout's companions first"),
 ])
 def test_every_description_of_the_source_install_names_the_whole_roster(page, anchor):
     """The prose that says what a source install builds names every

@@ -41,6 +41,7 @@ accurate instrument for it.
 
 from __future__ import annotations
 
+from datetime import datetime
 from types import SimpleNamespace
 
 import numpy as np
@@ -601,3 +602,96 @@ def test_the_spawn_preparer_refuses_before_it_can_invent_land_state():
         static_fields={"LU_INDEX": _child_landuse()}, grid=None, state=None)
     with pytest.raises(SpawnInitRefusal, match="no statics on record"):
         preparer(initialized, _child_dc(), parent)
+
+
+@pytest.mark.parametrize("exact", (False, True))
+def test_a_nest_born_under_a_storm_starts_warm_beneath_a_trace_of_hail(monkeypatch, exact):
+    """NOAHMP_INIT puts canopy and ground at 273.15 K wherever SNOW > 0.  A downscaled child was mended; a nest born or
+    moved during the run went through the same start and started at freezing under a few tenths of a millimetre of hail."""
+    from datetime import datetime
+
+    import gpuwm.core.cam_ozone as cam_ozone
+    import gpuwm.core.landuse as landuse
+    import gpuwm.core.physics as physics
+    import gpuwm.ingest.vegetation as vegetation
+    import gpuwm.runtime as runtime
+    import gpuwm.wrf_exact as wrf_exact
+
+    class Built(Exception):
+        pass
+
+    def stop(*_args, **_kwargs):
+        raise Built
+
+    snow = np.array([[0.0, 0.3, 40.0]], np.float32)
+    started = np.where(snow > 0, np.float32(273.15), np.float32(298.0))
+    skins = ("tvxy", "tgxy", "tahxy", "t2mvxy", "t2mbxy")
+    fields = {"tsk": np.full((1, 3), 298.0, np.float32), "snow": snow, "isnowxy": np.array([[0, 0, -1]]),
+              **{name: started.copy() for name in skins}}
+    monkeypatch.setattr(wrf_exact, "ENABLED", exact)
+    monkeypatch.setattr(vegetation, "climatology", lambda static, now: 0.5)
+    monkeypatch.setattr(vegetation, "yearly_range_on_card", lambda fields, static: None)
+    monkeypatch.setattr(runtime, "declared_constant_glw", lambda exp: None)
+    monkeypatch.setattr(landuse, "surface_leaf_area", lambda cfg, lai, now: None)
+    monkeypatch.setattr(landuse, "usemonalb_landuse_inputs", lambda *_: {})
+    monkeypatch.setattr(landuse, "initialize_landuse", lambda *_args, **_kwargs: SimpleNamespace(
+        ivgtyp=np.full((1, 3), 10)))
+    monkeypatch.setattr(physics, "initialize_physics", lambda *_args, **_kwargs: SimpleNamespace(fields=fields))
+    monkeypatch.setattr(cam_ozone, "cam_ozone_setup", lambda **_: None)
+    monkeypatch.setattr(cam_ozone, "configure_cam_ozone", stop)
+    static = {**dict.fromkeys(("GREENFRAC", "LAI12M", "LU_INDEX", "SCT_DOM")),
+              "LANDMASK": np.ones((1, 3), np.float32), "TMN": np.full((1, 3), 281.0, np.float32)}
+    with pytest.raises(Built):
+        runtime.rebuild_child_driver_from_land_state(
+            exp=SimpleNamespace(start_time=datetime(2024, 5, 21, 18)), data=None, model=None,
+            initialized=SimpleNamespace(
+                static_fields=static, state=SimpleNamespace(chem=None),
+                grid=SimpleNamespace(latlon_mass=lambda: (np.zeros((1, 3)), np.zeros((1, 3))), cen_lat=41.0)),
+            child_dc=SimpleNamespace(run=SimpleNamespace(sf_surface_physics=4), grid_id=2),
+            parent_node=SimpleNamespace(clock=SimpleNamespace(elapsed_seconds=3600.0)), land={},
+            landuse_attrs=_ATTRS, radiation_factory=lambda *_: None)
+    for name in skins:
+        # Bare ground, hail too thin for a snow layer, and a real snow cover.
+        assert fields[name].tolist() == [[298.0, np.float32(273.15) if exact else 298.0, np.float32(273.15)]], name
+
+
+def test_the_ice_of_a_nest_born_during_the_run_stands_on_271_kelvin(monkeypatch):
+    """The static TMN is 0 K on water; the RUC ice step took it as the lowest soil level, and the run stopped."""
+    from datetime import datetime
+
+    import gpuwm.core.cam_ozone as cam_ozone
+    import gpuwm.core.landuse as landuse
+    import gpuwm.core.physics as physics
+    import gpuwm.ingest.vegetation as vegetation
+    import gpuwm.runtime as runtime
+
+    class Given(Exception):
+        pass
+
+    def stop(*_args, **given):
+        raise Given(given["tmn"])
+
+    # Open sea, sea ice, a frozen lake, land, land ice.
+    static = {"LANDMASK": np.array([[0, 0, 0, 1, 1]], np.float32), "TMN": np.array([[0, 0, 0, 281.5, 262.0]], np.float32),
+              "LU_INDEX": np.array([[17, 17, 21, 10, 15]], np.float32), "SCT_DOM": np.array([[14, 14, 14, 6, 16]], np.float32),
+              "GREENFRAC": None, "LAI12M": None}
+    monkeypatch.setattr(vegetation, "climatology", lambda static, now: 0.5)
+    monkeypatch.setattr(landuse, "surface_leaf_area", lambda cfg, lai, now: None)
+    monkeypatch.setattr(landuse, "usemonalb_landuse_inputs", lambda *_: {})
+    monkeypatch.setattr(landuse, "initialize_landuse", lambda *_args, **_kwargs: SimpleNamespace(
+        ivgtyp=np.array([[17, 15, 15, 10, 15]], np.int32)))
+    monkeypatch.setattr(runtime, "declared_constant_glw", lambda exp: None)
+    monkeypatch.setattr(physics, "initialize_physics", stop)
+    monkeypatch.setattr(cam_ozone, "cam_ozone_setup", lambda **_: None)
+    with pytest.raises(Given) as given:
+        runtime.rebuild_child_driver_from_land_state(
+            exp=SimpleNamespace(start_time=datetime(2024, 2, 3)), data=None, model=None,
+            initialized=SimpleNamespace(
+                static_fields=static, state=SimpleNamespace(chem=None),
+                grid=SimpleNamespace(latlon_mass=lambda: (np.zeros((1, 5)), np.zeros((1, 5))), cen_lat=46.0)),
+            child_dc=SimpleNamespace(run=SimpleNamespace(sf_surface_physics=3), grid_id=2),
+            parent_node=SimpleNamespace(clock=SimpleNamespace(elapsed_seconds=600.0)),
+            land={"tsk": np.full((1, 5), 271.75, np.float32)},
+            landuse_attrs=_ATTRS, radiation_factory=lambda *_: None)
+    assert np.asarray(given.value.args[0], np.float32).tolist() == [
+        [271.75, np.float32(271.4), np.float32(271.4), 281.5, 262.0]]

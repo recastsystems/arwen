@@ -67,6 +67,12 @@ def active(cfg) -> bool:
     return int(getattr(cfg, "uh_layers", 0) or 0) == 1
 
 
+def joined(cfg) -> bool:
+    """Whether the severe set runs beside these bands: one walk up the column then makes every layer of rotation of a step
+    (:func:`gpuwm.core.severe_diagnostics.helicity_columns`), in five planes and without the vorticity plane."""
+    return active(cfg) and bool(getattr(cfg, "enable_severe_diagnostics", False)) and not cfg.gsd_diagnostics
+
+
 def _owned_bands(gsd: bool):
     # The GSD fork owns 02/03 when it runs; only 0-1 km is added then.
     return tuple(band for band in BANDS if not (gsd and band[0] in ("02", "03")))
@@ -92,6 +98,9 @@ def work_shapes(cfg):
     if not active(cfg):
         return {}
     ny, nx = int(cfg.ny), int(cfg.nx)
+    from gpuwm import numerics
+    if joined(cfg) and numerics.peek() != "strict":
+        return {_COL_SLOT: (len(BANDS) + 2, ny, nx)}
     return {_RV_SLOT: (int(cfg.nz) + _spare(ny * nx), ny, nx),
             _COL_SLOT: (len(BANDS), ny, nx),
             _USE_SLOT: (len(BANDS), ny, nx)}
@@ -122,6 +131,10 @@ def _levels(state, cfg) -> int:
         return int(held.shape[0]) - _spare(int(cfg.ny) * int(cfg.nx))
     from gpuwm.core.constants import G
     nz = int(cfg.nz)
+    if getattr(state, "_tile_buffer", False):
+        # One buffer serves windows of other terrain: the first window's count
+        # left the bands of a higher one without their upper levels.
+        return nz
     g = np.float32(G)
     phb = state.phb
     if phb.ndim == 1:

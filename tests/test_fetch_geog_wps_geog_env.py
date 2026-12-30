@@ -36,6 +36,22 @@ def test_the_variable_moves_the_default_root(two_roots):
     assert geog_assets.default_geog_root() == shared
 
 
+def test_a_config_with_the_default_folder_reads_the_shared_root(two_roots, tmp_path):
+    """`gpuwm domain --source era5` writes the default folder into the config.  To 3.1.3 `gpuwm go` on that config
+    then refused for land data it looked for in this account's own folder, with the archive the variable names whole
+    and `gpuwm doctor` satisfied."""
+    from gpuwm.case_data import _resolve_path
+    case, shared = two_roots
+    config = tmp_path / "era5.toml"
+    assert cli.main(["domain", "--point=37.5,-90", "--point-extent-km", "720", "--root-dx", "12", "--card", "32gb",
+                     "--source", "era5", "--cycle", "2024-05-21T00", "--hours", "3", "--out", str(config)]) == 0
+    assert 'geog_root = "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG"' in config.read_text()
+    assert geog_assets.config_geog_root(config) == shared
+    assert _resolve_path(tmp_path, "${GPUWM_CASE_DATA_ROOT}/WPS_GEOG", "geog_root", "era5.toml") == shared
+    # any other folder a person names stays that folder
+    assert _resolve_path(tmp_path, "${GPUWM_CASE_DATA_ROOT}/mine", "geog_root", "era5.toml") == case / "mine"
+
+
 def test_unset_or_blank_keeps_the_case_data_default(two_roots, monkeypatch):
     case, _ = two_roots
     monkeypatch.setenv("GPUWM_WPS_GEOG", "  ")
@@ -95,6 +111,7 @@ def test_a_complete_shared_archive_is_read_and_not_fetched(two_roots,
         raise PermissionError(13, "Permission denied", str(root))
 
     monkeypatch.setattr(geog_assets, "repair_gmted_east_of_180", repair)
+    monkeypatch.setattr(geog_assets, "is_users_own", lambda root, name: False)     # another account's gpuwm staged it
     lines: list[str] = []
     staged = geog_assets.fetch_geog(
         root=shared, datasets=(geog_assets.GMTED_DATASET,), source="hf",

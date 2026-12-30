@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
+from gpuwm.config_authority import config_tables
 from gpuwm import remote_artifacts as ra, remote_processed as legacy
 from gpuwm.remote_artifact_cache import Lease, _owned_directory
 SCHEMA = "arwen.remote-processed-frame.v2"
@@ -255,7 +255,7 @@ def _initialization(record):
     # what binds it, and the source file's digest is a different number here.
     if len(payload) > 128 * 1024 or record.get("snapshot_sha256") != ra._sha(payload):
         raise ValueError("Saved forecast configuration changed before viewer processing")
-    value = tomllib.loads(payload.decode("utf-8"))["experiment"]["start_time"]
+    value = config_tables(payload)["experiment"]["start_time"]
     if hasattr(value, "isoformat"):
         value = value.isoformat()
     return ra._timestamp(value) // 1000
@@ -313,8 +313,9 @@ def _convert(root, record, bound, event, authority, selection):
     if not 0 < before[2] <= 16 * 1024**3 or event.get("size_bytes", before[2]) != before[2]:
         raise ValueError("Committed native WRF size changed or exceeds its processing bound")
     digest = ra._file_sha(source)
-    if ra._stamp(source) != before:
+    if ra._held(source, before, digest) is None:
         raise ValueError("Committed WRF changed while reading its source identity")
+    ra._committed_bytes(event, digest)
     directory = _owned_directory(_directory(root, record["id"]) / "objects" / (f"{event['sequence']:012d}-" + secrets.token_hex(12)))
     store_root = _owned_directory(directory / "native")
     request_path, result_path = directory / "request.json", directory / "result.json"
@@ -338,7 +339,7 @@ def _convert(root, record, bound, event, authority, selection):
                                  env=renderer_env())
     if process.returncode != 0:
         raise ValueError(f"Native viewer derivation exited {process.returncode}; see {directory / 'native.log'}")
-    if ra._stamp(source) != before:
+    if ra._held(source, before, digest) is None:
         raise ValueError("Committed WRF changed during native viewer derivation")
     result, _ = ra._raw(result_path, MAX_METADATA_BYTES)
     legacy._check_identity(result, bound[2]["run_id"], event, digest)
@@ -448,7 +449,7 @@ def stream(request, workspace, output):
                     raise ValueError("Native viewer member grew during transfer")
                 digest.update(block); output.write(block)
         output.flush()
-        if copied != member["bytes"] or digest.hexdigest() != member["sha256"] or ra._stamp(path) != before:
+        if copied != member["bytes"] or digest.hexdigest() != member["sha256"] or ra._held(path, before, member["sha256"]) is None:
             raise ValueError("Native viewer member changed during transfer")
 
 
@@ -812,7 +813,7 @@ def catalog(request, workspace, *, start=True):
             value.update(state="failed", error=value["processing"].get("error", "Native viewer worker could not complete"))
         return ra._bounded(value)
     source = ra._inside(entry["source_path"], bound[0])
-    if list(ra._stamp(source)) != entry["source_stamp"]:
+    if ra._held(source, entry["source_stamp"], entry["source_sha256"]) is None:
         raise ValueError("Committed WRF changed after the compact viewer publication")
     legacy._check_identity(entry["native_result"], manifest["run_id"], event, entry["source_sha256"])
     _check_time(entry["native_result"], record, event)

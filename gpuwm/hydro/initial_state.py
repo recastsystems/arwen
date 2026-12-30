@@ -19,6 +19,8 @@ import tempfile
 import threading
 import time
 
+from gpuwm import offline
+
 TABLE = Path(__file__).resolve().parent.parent / "data" / "hydro" / "init-state-sources.v1.json"
 INIT_ENV = "GPUWM_RW_HYDRO_INIT"
 ISO = "%Y-%m-%dT%H:%M:%SZ"
@@ -212,6 +214,10 @@ def _shared_fetch(directory, row, *, jobs, area, state_times, forcing_times, pro
         return selected, fetched
 
 
+#: What brings the files of a river start.
+_AGAIN = "start the forecast once more: it brings them before its weather"
+
+
 def fetch(row: dict, *, area, state_times, forcing_times, out: Path,
           workers: int | None = None, slice_hours: int = 24, progress=print) -> dict:
     """Fetch the state snapshots and the forcing series as parallel rw_zarr slices.
@@ -225,6 +231,9 @@ def fetch(row: dict, *, area, state_times, forcing_times, out: Path,
     out.mkdir(parents=True, exist_ok=False)
     exe = _rw_zarr()
     jobs = _fetch_jobs(row, area, state_times, forcing_times, slice_hours)
+    door = {"program": "rw_zarr", "at": row["access"]["store"], "error": RuntimeError, "bring": _AGAIN,
+            "what": f"the rivers' start (from {row['access']['store']}, kept in {out})"}
+    offline.hold([exe, "extract"], **door)
     workers = workers or min(len(jobs), max(1, (os.cpu_count() or 8)))
     started = time.perf_counter()
 
@@ -233,8 +242,8 @@ def fetch(row: dict, *, area, state_times, forcing_times, out: Path,
         req = out / f"{name}.request.json"
         req.write_text(json.dumps(request, indent=1), encoding="utf-8")
         t0 = time.perf_counter()
-        proc = subprocess.run([os.fspath(exe), "extract", os.fspath(req), os.fspath(out / f"{name}.nc")],
-                              capture_output=True, text=True)
+        proc = offline.run([os.fspath(exe), "extract", os.fspath(req), os.fspath(out / f"{name}.nc")],
+                           capture_output=True, text=True, **door)
         if proc.returncode != 0:
             raise RuntimeError(f"rw_zarr {name} failed: {proc.stderr[-2000:]}")
         identity = _payload_identity(out / f"{name}.nc")
@@ -286,8 +295,8 @@ def source_last_time(row: dict) -> datetime | None:
     if asked is not None and time.monotonic() - asked[0] < COVERAGE_REUSE_S:
         return asked[1]
     try:
-        proc = subprocess.run([os.fspath(_rw_zarr()), "coverage", access["store"]],
-                              capture_output=True, text=True, timeout=180)
+        proc = offline.run([os.fspath(_rw_zarr()), "coverage", access["store"]], program="rw_zarr", at=access["store"],
+                           capture_output=True, text=True, timeout=180)
         if proc.returncode != 0:
             return None
         coverage = json.loads(proc.stdout)
@@ -383,14 +392,19 @@ def forcing_days(row, area, days, root, *, workers=None, progress=print):
         plan.append((day, request, root / f"{day}-{key}.nc"))
     missing = [item for item in plan if not (item[2].is_file() and item[2].stat().st_size > 0)]
     exe = _rw_zarr() if missing else None
+    door = {"program": "rw_zarr", "at": row["access"]["store"], "error": RuntimeError, "bring": _AGAIN,
+            "what": "the weather that fills the rivers' soil water ("
+                    + ", ".join(path.name for _, _, path in missing) + f" in {root})"}
+    if missing:
+        offline.hold([exe, "extract"], **door)
 
     def run(item):
         day, request, path = item
         part = path.with_name(f"{path.name}.part.{os.getpid()}.{threading.get_ident()}")
         req = path.with_name(path.name + ".request.json")
         req.write_text(json.dumps(request, indent=1), encoding="utf-8")
-        proc = subprocess.run([os.fspath(exe), "extract", os.fspath(req), os.fspath(part)],
-                              capture_output=True, text=True)
+        proc = offline.run([os.fspath(exe), "extract", os.fspath(req), os.fspath(part)],
+                           capture_output=True, text=True, **door)
         if proc.returncode != 0:
             part.unlink(missing_ok=True)
             raise RuntimeError(f"rw_zarr day {day} failed: {proc.stderr[-2000:]}")

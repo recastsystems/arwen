@@ -265,6 +265,7 @@ def run_nssl2_production_step(
     mode: NSSL2Mode = DEFAULT_MODE,
     nssl_cccn: float = 0.5e9,
     shapes=(0.0, 1.0),
+    snow_number_wrf470: bool = False,
     _scatter_microns=None,
 ) -> NSSL2DriverWorkspace:
     """Run one fail-closed NSSL production step in official driver order.
@@ -331,11 +332,15 @@ def run_nssl2_production_step(
         "predicted_ccn": mode.predicted_ccn,
         "nssl_cccn": nssl_cccn,
         "shapes": shapes,
+        **({"snow_number_wrf470": True} if snow_number_wrf470 else {}),
     }
     if workspace is not None:
         # Keep the direct/oracle path backward compatible while making the
         # production selector's persistent ownership explicit.
         gather_kwargs["workspace"] = workspace
+    from gpuwm.core import nssl2_storm
+    if isinstance(_scatter_microns, nssl2_storm.RadarScatter) and _scatter_microns.window:
+        gather_kwargs["_storm_window"] = _scatter_microns.window
     workspace = gather_initialize_and_sediment(
         air_density,
         dz,
@@ -353,7 +358,7 @@ def run_nssl2_production_step(
     for condensation_hook in condensation_hooks:
         condensation_hook(workspace)
 
-    if output_due:
+    if output_due and not nssl2_storm.published(_scatter_microns, refl_10cm):
         launch_radardd02(
             air_density,
             temperature_k,

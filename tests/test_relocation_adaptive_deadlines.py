@@ -63,3 +63,32 @@ def test_scripted_and_track_deadlines_survive_an_absent_mover_cadence():
     clocks[1].ticks = clocks[2].ticks = 300 * clock.tick_den
     assert scripted.next_deadline_ticks(clocks) is None
     assert runner.next_deadline_ticks(clocks) == 600 * clock.tick_den
+
+
+def test_a_follower_without_a_cadence_is_asked_at_every_adaptive_step():
+    """No cadence_seconds means every root step; asked only where the clock meets the configured step, the nest lost its storm."""
+    from gpuwm.core.storm_tracking import FollowConfig
+
+    clock, schedule, model = _case()
+    asked, due, boundaries = [], [], []
+    runner = RelocationRunner(
+        config=RelocationConfig(enabled=True, grid_id=2, follow=FollowConfig(
+            field="pressure", threshold=30., search_margin_cells=4, min_shift_cells=1, max_shift_cells=3, cooldown_seconds=0.)),
+        schedule=schedule, on_child_built=lambda *args: None,
+        provider=lambda state, cfg, elapsed: asked.append(round(elapsed * clock.tick_den)))
+    model.schedule = schedule
+    driver = AdaptiveClockDriver(model, cfl_source=lambda gid: (0., 0.),
+        tick_den=clock.tick_den, deadline_source=runner.next_deadline_ticks)
+
+    def boundary(period, clocks):
+        if clocks[1].ticks:
+            boundaries.append(clocks[1].ticks)
+        if runner.is_due(model, clocks):
+            due.append(clocks[1].ticks)
+        runner.on_period_begin(model, clocks, period=period)
+
+    execute_schedule(schedule, clocks={gid: model.node(gid).clock for gid in (1, 2)},
+                     on_period_steps=driver, on_period_begin=boundary)
+    assert len(boundaries) >= 100
+    assert len(asked) == len(boundaries)
+    assert asked == due == boundaries

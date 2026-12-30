@@ -356,6 +356,82 @@ def test_overlay_groups_and_legend(synthetic):
                                  landuse_attrs={**LEGEND, "ISLAKE": 28})
 
 
+def _nest_case(tmp_path, synthetic, *, dx=3000.0, start=5, table=None):
+    from gpuwm.static.highres_production import parse_static_table
+    wps = tmp_path / f"namelist-{dx:.0f}-{start}.wps"
+    wps.write_text(f"""&share
+ max_dom = 3,
+/
+&geogrid
+ parent_id = 1, 1, 2, parent_grid_ratio = 1, 3, 3,
+ i_parent_start = 1, {start}, 4, j_parent_start = 1, 3, 4,
+ e_we = 21, 22, 19, e_sn = 11, 13, 10,
+ dx = {dx}, dy = {dx}, map_proj = 'lambert', ref_lat = 38.5, ref_lon = -97.5,
+ truelat1 = 38.5, truelat2 = 38.5, stand_lon = -97.5,
+/
+""")
+    carrier = parse_static_table({"source": "test-src", **(table or {})}, source="t", base_dir=tmp_path)
+    return SimpleNamespace(wps_namelist=wps, geog_root=synthetic.geog, static_highres=carrier)
+
+
+def _nest_statics(case, domain_id, monkeypatch, report=None):
+    from gpuwm.static import build
+    from gpuwm.static.projection import grids_from_wps_namelist
+    grid = grids_from_wps_namelist(case.wps_namelist)[domain_id - 1]
+
+    def geography(grid, *a, **k):
+        shape = (int(grid.e_sn) - 1, int(grid.e_we) - 1)
+        base = {name: value.astype(np.float32) for name, value in _base_fields(*shape).items()}
+        base["LANDMASK"][:, 1:] = 1.0
+        base["HGT_M"][...] = 500.0
+        return base
+
+    monkeypatch.setattr(build, "_build_static_routed", geography)
+    monkeypatch.setattr(build, "_seam_repaired_selection", lambda selection, *a, **k: selection)
+    selection = build.GeogSelection.from_case_data(case, domain_id=domain_id)
+    return selection, build.build_static(grid, case.geog_root, selection=selection, source_coverage_report=report)
+
+
+@pytest.mark.parametrize("domain_id", (2, 3))
+def test_a_nest_takes_the_deep_ground_map_of_its_parent(synthetic, tmp_path, monkeypatch, domain_id):
+    """The parent ran on the file's climate and the nest on the default one:
+    1.5 K apart in the deep ground near Detroit."""
+    case, report = _nest_case(tmp_path, synthetic), {}
+    root, _ = _nest_statics(case, 1, monkeypatch)
+    selection, fields = _nest_statics(case, domain_id, monkeypatch, report)
+    assert selection.parent_deep_soil and not root.parent_deep_soil
+    # The file's map is 280 K + 0.1 K a cell on its land, 0 over its water.
+    from gpuwm.static.projection import grids_from_wps_namelist
+    x, _ = es.source_grid(es.static_source_row("test-src")).latlon_to_ij(
+        *grids_from_wps_namelist(case.wps_namelist)[domain_id - 1].latlon_mass())
+    land = fields["LANDMASK"] > 0.5
+    np.testing.assert_allclose(fields["SOILTEMP"][land], (280.0 + (np.asarray(x) - 1.0) / 10.0)[land], atol=0.1)
+    np.testing.assert_allclose(fields["TMN"][land], fields["SOILTEMP"][land] - 0.0065 * 500.0, atol=1e-3)
+    assert (fields["SOILTEMP"][~land] == 270.0).all() and (fields["TMN"][~land] == 270.0).all()
+    assert report["static_source_deep_soil"]["taken_cells"] == land.sum()
+
+
+def test_a_moved_nest_reads_the_same_deep_ground_under_the_same_place(synthetic, tmp_path, monkeypatch):
+    _, here = _nest_statics(_nest_case(tmp_path, synthetic, start=5), 2, monkeypatch)
+    _, there = _nest_statics(_nest_case(tmp_path, synthetic, start=7), 2, monkeypatch)
+    np.testing.assert_array_equal(here["SOILTEMP"][:, 7:], there["SOILTEMP"][:, 1:-6])
+
+
+@pytest.mark.parametrize("dx, table", [(4000.0, None), (3000.0, {"source_fields": ["soil"]})])
+def test_a_nest_whose_parent_runs_on_the_default_map_keeps_it(synthetic, tmp_path, monkeypatch, dx, table):
+    selection, fields = _nest_statics(_nest_case(tmp_path, synthetic, dx=dx, table=table), 2, monkeypatch)
+    assert not selection.parent_deep_soil
+    assert (fields["SOILTEMP"] == 270.0).all()
+
+
+def test_a_nest_without_the_file_builds_and_says_so(synthetic, tmp_path, monkeypatch, capsys):
+    case = _nest_case(tmp_path, synthetic)
+    synthetic.path.unlink()
+    _, fields = _nest_statics(case, 2, monkeypatch)
+    assert (fields["SOILTEMP"] == 270.0).all()
+    assert "deep ground of this nest runs on the default climatology" in capsys.readouterr().out
+
+
 def test_missing_and_altered_file_are_refused(synthetic, tmp_path):
     row = es.static_source_row("test-src")
     with pytest.raises(FileNotFoundError, match="fetch-geog --static-source test-src"):

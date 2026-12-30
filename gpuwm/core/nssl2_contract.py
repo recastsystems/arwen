@@ -26,6 +26,29 @@ from typing import Mapping
 
 
 MP_PHYSICS = 18
+
+# Levels one fallout thread keeps in its column arrays. Every NSSL image
+# holds the 64 and the 256 level form. A deeper column compiles the 256
+# level text once more with the smallest of the larger capacities that
+# holds it. Only the array lengths change with the capacity.
+FALLOUT_CAPACITY = 256
+DEEP_FALLOUT_CAPACITIES = (320, 384, 448, 512, 768, 1024)
+FALLOUT_CAPACITY_DEFINE = "NSSL2_KMAX_GENERIC"
+VERTICAL_LEVEL_BOUNDS = (3, DEEP_FALLOUT_CAPACITIES[-1])
+
+
+def fallout_capacity(nz: int) -> int:
+    """The capacity of the generic fallout that a column of nz levels runs."""
+    for capacity in (FALLOUT_CAPACITY, *DEEP_FALLOUT_CAPACITIES):
+        if int(nz) <= capacity:
+            return capacity
+    raise ValueError(f"NSSL fallout holds at most {VERTICAL_LEVEL_BOUNDS[1]} levels, got nz={nz}")
+
+
+def fallout_defines(nz: int) -> tuple[tuple[str, int], ...]:
+    """Nothing up to 256 levels, so those runs load the image they always did."""
+    capacity = fallout_capacity(nz)
+    return () if capacity == FALLOUT_CAPACITY else ((FALLOUT_CAPACITY_DEFINE, capacity),)
 WRF_REFERENCE_VERSION = "v4.6.1"
 WRF_REFERENCE_COMMIT = "d66e442fccc04111067e29274c9f9eaccc3cef28"
 CONTRACT_ID = "wrf-v4.6.1-nssl-mp18-two-moment-hail-ccn-density-v1"
@@ -112,6 +135,24 @@ class NSSL2Mode:
     @property
     def radiation_fields(self) -> tuple[str, ...]:
         return RADIATION_EFFECTIVE_RADIUS_FIELDS if self.two_moment else ()
+
+
+#: RunConfig.nssl_snow_number -> the places where snow that arrives without a number gets the flakes WRF 4.7.0 and later
+#: give it (calcnfromq, xn0s = 3.0e8 per m4); every other place keeps WRF 4.6.1's 3.0e6.  "start" is the first step, "edge"
+#: the boundary data of a domain, "nest" a nest inside the run whose parent has another scheme.
+SNOW_NUMBERS = {"wrf_461": (), "edge": ("edge",), "wrf_470": ("start", "edge", "nest")}
+
+
+def snow_number_wrf470(cfg, place: str) -> bool:
+    """Does ``cfg`` give snow without a number WRF 4.7.0's at ``place`` of :data:`SNOW_NUMBERS`?"""
+    return place in SNOW_NUMBERS[getattr(cfg, "nssl_snow_number", "wrf_461")]
+
+
+def check_snow_number(value, mode, default) -> None:
+    if value not in SNOW_NUMBERS:
+        raise ValueError(f"nssl_snow_number = {value!r} must be one of {', '.join(map(repr, SNOW_NUMBERS))}")
+    if value not in (default, "wrf_461") and not mode.two_moment:       # a carried-on one-moment run names "wrf_461"
+        raise ValueError(f"nssl_snow_number = {value!r} needs the two-moment scheme: the one-moment scheme has no snow number")
 
 
 def nssl2_cccn_concentration(nssl_cccn: float = 0.5e9) -> np.float32:
@@ -276,6 +317,28 @@ def resolve_nssl2_mode_for_config(cfg) -> NSSL2Mode:
     )
 
 
+def two_moment_hail_density(mode: NSSL2Mode) -> bool:
+    """Two moments with hail and both particle volumes, for either CCN source.
+
+    This is a layout predicate. The resolved CCN flag still controls gather,
+    activation and export. Coefficient and numerical gates belong to callers.
+    """
+    return (isinstance(mode, NSSL2Mode) and mode.two_moment and mode.hail
+            and mode.density_moments == 2 and mode.sixth_moments == 0
+            and isinstance(mode.predicted_ccn, bool))
+
+
+def two_moment_hail_density_config(cfg) -> bool:
+    """Check a complete option-18 run configuration without admitting other schemes."""
+    if getattr(cfg, "mp_physics", None) != MP_PHYSICS:
+        return False
+    try:
+        mode = resolve_nssl2_mode_for_config(cfg)
+    except (AttributeError, TypeError, ValueError):
+        return False
+    return two_moment_hail_density(mode)
+
+
 DEFAULT_MODE = resolve_nssl2_mode()
 DEFAULT_RESTART_FIELDS = DEFAULT_MODE.transported_fields
 
@@ -425,6 +488,8 @@ __all__ = [
     "canonicalize_deprecated_mp_physics",
     "pinned_zero_fields",
     "require_ported_nssl2_mode",
+    "two_moment_hail_density",
+    "two_moment_hail_density_config",
     "GRAUPEL_VOLUME_FIELD",
     "HAIL_DIAGNOSTIC_FIELDS",
     "HAIL_MASS_FIELD",

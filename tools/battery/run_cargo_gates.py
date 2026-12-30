@@ -134,6 +134,18 @@ def log_file_name(entry: "Entry") -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", entry.label).strip("_") + ".log"
 
 
+def package_spec(workspace: str, package: str) -> str:
+    """What cargo's ``-p`` takes: the name, or the path of a package given as a folder (``vendor/wx-core``).
+
+    A vendored crate the workspace excludes has a namesake among the
+    crates.io copies, some at the same version; only its path names it.
+    """
+
+    if "/" not in package:
+        return package
+    return "path+" + (REPOSITORY_ROOT / workspace / package).as_uri()
+
+
 @dataclass(frozen=True)
 class Entry:
     """One line of the manifest, parsed."""
@@ -159,7 +171,7 @@ class Entry:
         """
 
         return (["cargo", "test", "--locked", "--offline", "-p",
-                 self.package] + list(self.args))
+                 package_spec(self.workspace, self.package)] + list(self.args))
 
 
 @dataclass
@@ -593,7 +605,7 @@ def prebuild_calls(entries) -> list[tuple[str, list[str], tuple[str, ...]]]:
         for (_, env, flags), packages in mine:
             arguments = ["test", "--no-run", "--locked", "--offline"]
             for package in packages:
-                arguments += ["-p", package]
+                arguments += ["-p", package_spec(workspace, package)]
             for group in flags:
                 arguments += list(group)
             ordered.append((workspace, arguments, env))

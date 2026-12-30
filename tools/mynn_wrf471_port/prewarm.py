@@ -28,7 +28,9 @@ def build(exact):
  with binary.with_suffix('.log').open('w') as log:
   subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True)
  manifest=dict(source_sha256=digest,image_sha256=sha256(binary.read_bytes()).hexdigest(),
-               mode=mode,nz=a.nz,arch=a.arch,command=command)
+               mode=mode,nz=a.nz,arch=a.arch,
+               # Shipped receipt: tool and file names only, no host paths.
+               command=['nvcc',*command[1:-3],unit.name,'-o',binary.name])
  binary.with_suffix('.json').write_text(json.dumps(manifest,indent=2)+'\n')
  unit.unlink();print(json.dumps(manifest),flush=True)
 with ThreadPoolExecutor(max_workers=2) as pool:list(pool.map(build,(True,False)))

@@ -91,8 +91,10 @@ def test_reserved_physics_reconstruction_and_post_transplant_match_full(monkeypa
 @pytest.mark.parametrize("scheduled", [False, True])
 def test_live_bounded_move_keeps_owner_and_continues_exactly(monkeypatch, tmp_path, scheduled):
     import gc
+    import weakref
     import cupy as cp
     from test_nest_window_gpu import _real_window_case
+    from gpuwm.core import health
     from gpuwm.core.model import execute_experiment
     from gpuwm.core.nest_relocation import relocate_child
     from gpuwm.core.streamed_relocation import StreamedChildReconstruction
@@ -102,10 +104,20 @@ def test_live_bounded_move_keeps_owner_and_continues_exactly(monkeypatch, tmp_pa
     from tilestream.physics_inventory import carrier_scalars
 
     monkeypatch.setattr(executor, "PARENT_DT", 6.)
+    checks, make_check = [], health.health_validator_for_domain
+
+    def check_of(model, node):
+        check = make_check(model, node)
+        if node.cfg.grid_id == 2:
+            checks.append(weakref.ref(check))
+        return check
+    monkeypatch.setattr(health, "health_validator_for_domain", check_of)
+
     def run(bounded):
+        gone = []
         initialize, moved, parent, model = _real_window_case(
             monkeypatch, size=72, complete_statics=True, return_model=True,
-            forecast_steps=3 if scheduled else 2)
+            forecast_steps=4 if scheduled else 2)
         child = model.node(2)
         old = initialize(child.cfg, parent)
         child.state, child.grid = old.state, old.grid
@@ -144,17 +156,27 @@ def test_live_bounded_move_keeps_owner_and_continues_exactly(monkeypatch, tmp_pa
             runner = RelocationRunner(
                 config=RelocationConfig(enabled=True, grid_id=2,
                     moves=(ScheduledRelocationMove(6., dj_parent_cells=1),
-                           ScheduledRelocationMove(12., di_parent_cells=-1))),
+                           ScheduledRelocationMove(18., di_parent_cells=-1))),  # the step before the regular check
                 schedule=model.schedule, on_child_built=preparer, initializer=initialize,
                 static_provenance=initialize.static_provenance, staging="host")
             if bounded:
                 runner.streamed_reconstruction_factory = lambda node, **kw: StreamedChildReconstruction(
                     stream, device_budget_bytes=256*1024*1024,
                     host_budget_bytes=512*1024*1024, rows_per_slab=12, **kw)
+            begin = runner.on_period_begin
+
+            def watched(*args, before_rebuild, **kw):
+                def dropped(grid_id):
+                    before_rebuild(grid_id)
+                    gc.collect()
+                    gone.append(checks[-1]() is None)
+                return begin(*args, before_rebuild=dropped, **kw)
+            runner.on_period_begin = watched
         result = execute_experiment(model, steppers=steppers, relocation_runner=runner, validate_state=True,
                                     pool_trim_per_period=False)
         if scheduled:
             assert runner.moves_executed == 2
+            assert gone == [True, True]  # the check of the old place holds the whole old nest
             if bounded:
                 assert stream._reconstruction_reservation is reconstruction.reservation
                 assert stream._reconstruction_reservation.pool.total_bytes() == 256*1024*1024

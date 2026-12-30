@@ -678,6 +678,12 @@ def test_the_door_fetches_beside_native_domains_unless_told_otherwise(
     assert _native_fetch_beside(plan, hints, exp, prepare_only=True,
                                 **kwargs) is None
     assert capsys.readouterr().out == ""
+    # Nudging analyses bind the whole download: beside it, the preparation
+    # refused (NUDGING_UNSEALED_ANALYSIS_IDENTITY).
+    nudged = SimpleNamespace(domains=exp.domains, nudging=object())
+    assert _native_fetch_beside(plan, hints, nudged, prepare_only=False,
+                                **kwargs) is None
+    assert "[nudging] fetches its whole window" in capsys.readouterr().out
     class Fetch:
         def __init__(self, arguments, **options):
             self.arguments = arguments

@@ -5,7 +5,7 @@ separates source and destination pitches. This does not qualify a peer link.
 """
 import numpy as np
 import pytest
-from test_g3_cu5_parity import cp, _fixture, _lev, run_fixture
+from test_g3_cu5_parity import cp, g3, _fixture, _lev, run_fixture
 from tilestream.multigpu import plan_split, seam_plan, _bands, _SeamChannel
 
 pytestmark = pytest.mark.gpu
@@ -88,3 +88,33 @@ def test_g3_reads_repaired_halos_through_existing_exchange(axis, case):
         ref = _owned(want,axis,low,high)
         for key in ref:
             np.testing.assert_array_equal(got[key].view('u4'),ref[key].view('u4'),err_msg=f'{axis}/{case}/{key}')
+
+
+@pytest.mark.parametrize('closed', [False, True])
+@pytest.mark.parametrize('case', ['g3-a', 'g3-c'])
+@pytest.mark.parametrize('axis', ['x', 'y'])
+def test_the_columns_beside_a_cut_edge_are_the_ones_the_halo_pays_for(axis, case, closed, monkeypatch):
+    """A window's rates are the domain's from the column the halo sum counts, and not one column earlier."""
+    from tilestream.harness import G3_CUT_COLUMNS
+    fx = _fixture(case)
+    cut = -1 if axis == 'x' else 0
+    inner = slice(4, 12)  # the columns of the case that may convect, side by side without its rims
+    for key, value in list(fx.items()):
+        if key.startswith('in_') and value.ndim >= 2:
+            row = np.take(value, np.arange(inner.start, inner.stop), axis=cut)
+            fx[key] = np.concatenate([row] * 5, axis=cut)
+    run = g3.run_g3
+    monkeypatch.setattr(g3, 'run_g3', lambda **kw: run(**kw, closed_column=closed))
+    size, start = fx['in_w'].shape[cut], 9
+    whole, part = run_fixture(fx), run_fixture(_window(fx, axis, start, size))
+    other = np.zeros(size - start, dtype=bool)
+    rates = ('rthcuten', 'rqvcuten', 'rqccuten', 'rqicuten')
+    for key in rates:
+        a, b = _owned({key: whole[key]}, axis, start, size)[key], part[key]
+        assert np.any(a), key
+        moved = a.view('u4') != b.view('u4')
+        other |= moved.any(axis=tuple(n for n in range(moved.ndim) if n != moved.ndim + cut and n != cut))
+    reach = G3_CUT_COLUMNS[int(fx['in_avedx']) > 1, closed]
+    assert not other[reach:].any(), np.flatnonzero(other)
+    assert other[:4].any()
+    print('columns with other rates', np.flatnonzero(other), 'counted', reach)

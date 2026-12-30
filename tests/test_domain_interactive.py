@@ -361,8 +361,8 @@ def test_the_card_is_detected_when_it_can_be_and_stated_when_it_cannot(
     """Both arms print which number is about to size the domain.
 
     The reader was not asked, so they have to be told -- otherwise the
-    first they learn of the budget is the sizing line, and on the
-    no-GPU arm that number is an assumption rather than a measurement.
+    first they learn of the budget is the sizing line.  With no size
+    read there is no number yet: CUDA is asked for the card next.
     """
 
     lines: list[str] = []
@@ -376,7 +376,8 @@ def test_the_card_is_detected_when_it_can_be_and_stated_when_it_cannot(
         assert "31.84 GiB detected" in said
     else:
         assert "--vram-gib" not in argv
-        assert "no GPU readable" in said
+        assert "no GPU readable; CUDA is asked for it next" in said
+        assert "24 GiB" not in said                     # nothing is assumed: domain measures, or stops
 
 
 def test_an_unreadable_card_is_none_rather_than_a_guess(monkeypatch):

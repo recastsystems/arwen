@@ -184,7 +184,7 @@ import cupy as cp
 import numpy as np
 
 from gpuwm.config import RunConfig, THOMPSON_AEROSOL_FAMILY
-from gpuwm.core import constants as c
+from gpuwm.core import constants as c, settled
 from gpuwm.core.domain_step import domain_itimestep
 from gpuwm.core.microphysics import (
     MicrophysicsDiagnostics,
@@ -343,6 +343,21 @@ def _wrf39_table_root() -> str:
     return str(ensure_thompson_fork_tables())
 
 
+#: Where a domain's settled table keeps the table owners its last mp=28 call resolved.  Finding them asks the file system about every table
+#: file; a domain's first call does, and again after a switch or the home folder changed (gpuwm.core.settled), on
+#: another card, or for another generation.  A state's own first call always asks, so a new forecast in a process
+#: that already ran one still refuses files that went or changed.
+_TABLES_OF = "mp28 tables"
+
+
+def _tables_settled(state, wrf39: bool, loaders: tuple):
+    """What :data:`_TABLES_OF` holds for this call, or None; ``loaders`` are the functions that would find them."""
+    held = settled.domain(state).get(_TABLES_OF)
+    if held is not None and held[0] is settled.answers() and held[1] == (settled.card(), wrf39, loaders):
+        return held[2]
+    return None
+
+
 def _apply_thompson_fork_call(
         state: DomainState, cfg: RunConfig, dt: float, table_root: str, *,
         refl_10cm_due: bool) -> MicrophysicsDiagnostics:
@@ -440,7 +455,11 @@ def _apply_thompson_aerosol_call(
     speed, and one terminal apply writes all three (the HAIL-AWARE GRAUPEL
     notes in the module docstring).
     """
-    table_root = _thompson_table_root()
+    from gpuwm.core import thompson_aerosol_runtime, thompson_runtime
+    loaders = (_thompson_table_root, _wrf39_table_root, thompson_runtime.load_classic_device_tables,
+               thompson_aerosol_runtime.load_aerosol_device_tables)
+    tables = None if hail else _tables_settled(state, version == "wrf_39_noaa", loaders)
+    table_root = _thompson_table_root() if tables is None else tables[0]
     required = REQUIRED_STATE_FIELDS + (HAIL_STATE_FIELDS if hail else ())
     missing = [name for name in required
                if getattr(state, name, None) is None]
@@ -578,7 +597,9 @@ def _apply_thompson_aerosol_call(
     # FORK_TABLE_ASSETS); its CCN activation table is the v4.6.1 file byte
     # for byte, so the aerosol owner stays on the classic root.
     wrf39 = version == "wrf_39_noaa"
-    if wrf39:
+    if tables is not None:
+        table_owner = tables[1]
+    elif wrf39:
         table_owner = load_classic_device_tables(
             _wrf39_table_root(), version=version)
     elif hail:
@@ -590,8 +611,11 @@ def _apply_thompson_aerosol_call(
         table_owner = load_classic_device_tables(table_root)
     # Under the fork the process tables are the fork set (above): the v4.6.1
     # caches are neither read nor required, only CCN_ACTIVATE.BIN.
-    aerosol_table_owner = load_aerosol_device_tables(
+    aerosol_table_owner = tables[2] if tables is not None else load_aerosol_device_tables(
         table_root, require_classic_assets=not wrf39)
+    if tables is None and not hail:
+        settled.domain(state)[_TABLES_OF] = (settled.answers(), (settled.card(), wrf39, loaders),
+                             (table_root, table_owner, aerosol_table_owner))
     drop_evaporation_number = device_drop_evaporation_number_table(
         table_owner)
 
@@ -1303,11 +1327,15 @@ def _apply_thompson_aerosol_call(
             "thompson_aerosol_state_f32",
         )
         with _tf32_mp28.graph_step(dt, _mp28_units) as _mp28_dt_dev_box[0]:
+            booking = ()
             if getattr(cfg, "thompson_cloud_surface_booking", False) is True:
                 # The booking's slots exist before a capture (a capture may not allocate them).
-                state.scratch(surface_shape, "mp_cloudnc")
-                state.scratch(surface_shape, "mp_cloudncv")
-                state.scratch(surface_shape, "mp_cloud_before_fast")
+                booking = (state.scratch(surface_shape, "mp_cloudnc"),
+                           state.scratch(surface_shape, "mp_cloudncv"),
+                           state.scratch(surface_shape, "mp_cloud_before_fast"))
+            # A replay goes to the addresses it was recorded with, so the key names every array the call reads or writes.
+            # THE BREAKAGE THIS PREVENTS: it left out the surface emission and the booking's slots, and a replay for a
+            # domain that has them elsewhere read and wrote memory that was no longer theirs, without a word.
             _MP28_GRAPH.run(
                 (nz, ny, nx, _mp28_units,
                  bool(getattr(cfg, "thompson_cloud_surface_booking", False) is True),
@@ -1317,8 +1345,10 @@ def _apply_thompson_aerosol_call(
                      state.qc, state.qi, state.ni, state.qr, state.nr, state.qs,
                      state.qg, state.nc, state.nwfa, state.nifa, state.w,
                      state.h_diabatic, state.effc, state.effi, state.effs, th, pii,
-                     rainnc)),
-                 id(state), _physics_graph.closure_key(_run_mp28_body)),
+                     rainnc, state.nwfa2d, state.nifa2d, *booking)),
+                 tuple(None if a is None else int(a.data.ptr)
+                       for a in (getattr(state, "ng", None), getattr(state, "qvolg", None))),
+                 _physics_graph.number_of(state), _physics_graph.closure_key(_run_mp28_body)),
                 _run_mp28_body,
                 prologue=lambda: _tf32_mp28.set_graph_dt_active(_mp28_units, 1),
                 epilogue=lambda: _tf32_mp28.set_graph_dt_active(_mp28_units, 0))

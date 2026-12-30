@@ -4,8 +4,8 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
-import tomllib
 
+from gpuwm.config_authority import config_tables
 from gpuwm.ensemble.request import EnsembleRequest
 from gpuwm.ensemble.runtime_context import current_session, ensemble_scope
 
@@ -55,7 +55,7 @@ def request_for_payload(payload, *, override=None, members=None, keep_member_fil
     A trajectory list alone selects ``multi-model``, and a multi-model
     request with no member count runs every listed trajectory.
     """
-    raw = tomllib.loads(payload.decode("utf-8"))
+    raw = config_tables(payload)
     from gpuwm.ensemble.calibration_admission import refuse_configured_random
     refuse_configured_random(raw)
     value = raw.get("ensemble") if override is None else override
@@ -107,6 +107,18 @@ def request_for_payload(payload, *, override=None, members=None, keep_member_fil
     if family_weights is not None:
         request["family_weights"] = family_weights
     return EnsembleRequest.from_mapping(request)
+
+
+def request_with_the_namelists_patterns(request, config):
+    """An ensemble of an input directory (``--members 1``) with the ``[ensemble.stochastic]`` its namelist's ``&stoch`` became."""
+    if request is None or request.stochastic is not None:
+        return request
+    from pathlib import Path
+    from gpuwm.filesystem_paths import io_path
+    named = request_for_payload(Path(io_path(config)).read_bytes())
+    if named is None or named.stochastic is None:
+        return request
+    return EnsembleRequest.from_mapping({**request.receipt(), "stochastic": named.stochastic})
 
 
 def request_for_inputs(*, override=None, members=None, keep_member_files=None):

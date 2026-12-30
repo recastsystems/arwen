@@ -75,6 +75,8 @@ class Replay:
         self.objects: dict[str, tuple[bytes, datetime | None]] = {}
         self.unheard_until: dict[str, datetime] = {}
         self.truncate_once: set[str] = set()
+        #: Paths whose connection ends without any status, as without a network.
+        self.unreachable: set[str] = set()
         self.gets: list[str] = []
         #: The status every HEAD gets instead of its answer (a mirror or
         #: cache that serves only GET), or None for a host that answers it.
@@ -97,6 +99,9 @@ class Replay:
                 path = self.path.split("/", 2)[-1]
                 path = "/" + path
                 now = replay.clock.now()
+                if path in replay.unreachable:
+                    self.close_connection = True
+                    return
                 if not body and replay.head_status is not None:
                     self.send_response(replay.head_status)
                     self.send_header("Content-Length", "0")
@@ -438,6 +443,19 @@ def test_a_host_never_heard_is_said_as_not_heard(replay, tmp_path):
     assert failed["cause"] == "outage" and failed["http_status"] == 503
     assert "answered HTTP 503" in failed["message"]
     assert "has not posted" not in failed["message"]
+
+
+def test_a_host_nobody_reached_is_a_network_to_check_not_a_lead_to_wait_for(replay, tmp_path):
+    """Without a network the stop said "launch the same command again once
+    f003 posts, or raise [fetch] late_after_minutes"; neither helps."""
+    server, clock = replay(on_schedule)
+    server.unreachable.update(path for path in server.objects if path.endswith(".f003"))
+    out = tmp_path / "gefs"
+    assert fetch.fetch_main(fetch_args(out)) == 75
+    message = json.loads((out / "posting" / "failed.json").read_text())["message"]
+    assert "could not be heard" in message
+    assert "check that this computer can reach" in message
+    assert "late_after_minutes" not in message and "once f003 posts" not in message
 
 
 @pytest.mark.parametrize("status", [405, 501])
@@ -1580,3 +1598,17 @@ def test_a_lead_waiting_to_post_under_a_chain_stop_ends_when_either_stop_fires(
         assert isinstance(ended["f006"], fetch_as_posted.FetchStopped)
     # Ended by a stop, not by its budget: nothing says the lead was late.
     assert not (out / "posting" / "failed.json").exists()
+
+
+def test_writers_of_one_record_do_not_take_each_others_file(tmp_path):
+    """Two late leads wrote failed.json at once; one ended in FileNotFoundError, and nobody was told what was late."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from gpuwm.fetch_as_posted import _write_json
+
+    path = tmp_path / "failed.json"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for written in [pool.submit(_write_json, path, {"code": "source_behind", "lead": lead}) for lead in range(400)]:
+            written.result()
+    assert json.loads(path.read_text(encoding="utf-8"))["code"] == "source_behind"
+    assert [entry.name for entry in tmp_path.iterdir()] == ["failed.json"]

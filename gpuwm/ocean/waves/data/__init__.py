@@ -8,13 +8,14 @@ import mmap
 from pathlib import Path
 import subprocess
 
+from gpuwm import offline
+from gpuwm.ocean import wave_inputs
+
 def native_binary():
     from gpuwm import bridges
     def find():
         return bridges.find_artifact("GPUWM_RW_WAVES_DATA", bridges.executable_name("rw_waves_data"), crate_relative="tools/waves_data")
     found = find()
-    # A wheel install stages this bridge from the release bundle on first use, as the coupled preparation's door does.
-    # Breakage it prevents (3.0.0 lakes cut, 2026-11-10): `gpuwm go --waves on` from the README's install stopped here.
     if found is None and bridges.fetch_on_demand("rw_waves_data"):
         found = find()
     if found is None:
@@ -26,7 +27,11 @@ def invoke(request, *, operation):
     document = json.loads(path.read_text())
     if document.get("operation") != operation:
         raise ValueError(f"request operation must be {operation}")
-    subprocess.run([str(native_binary()), str(path)], check=True, timeout=document.get("timeout_seconds", 7200))
+    if "sources_file" in document:
+        document["sources"] = json.loads((path.parent / document["sources_file"]).read_text())
+    wave_inputs.hold(document)
+    subprocess.run([str(native_binary()), str(path)], check=True, timeout=document.get("timeout_seconds", 7200),
+                   **offline.surroundings())
     return Path(document["output"])
 
 def prepare(request):

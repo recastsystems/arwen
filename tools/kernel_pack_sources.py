@@ -16,12 +16,18 @@ wraps our operation in CuPy's code (the call returns the kernel object and the p
 operation), and CuPy's own kernels (their names start with ``cupy_``, read from the image) change with CuPy, not here.
 
     python tools/kernel_pack_sources.py --check                       # what tests/test_kernel_pack_sources.py runs
+    python tools/kernel_pack_sources.py --check --recordings ...      # and that the packs answer these recordings
     python tools/kernel_pack_sources.py --prune                       # rewrite the shipped packs without the stale rows
     python tools/kernel_pack_sources.py --write [--recordings ...]    # find the calls again after packs are rebuilt
 
 ``--write`` finds calls among the loaders' own variants (:func:`candidates`).  A source no candidate makes is reported,
 never recorded: add its loader to :data:`COMPOSERS` and :func:`candidates`.  ``--recordings`` (GPUWM_AOT_RECORD catalogs)
 gives it the texts of the elementwise kernels.
+
+The other direction is checked too (:func:`unserved_doors`): every request the default doors' recordings make
+(``tools/firstrun_doors.json``) has a row on every shipped architecture.  THE BREAKAGE (3.1.4, caught before the release):
+``--prune`` dropped 57 texts that recorded default starts ask for, because no candidate composed them, and ``--check``
+then had only the rows that were left to look at and passed.
 """
 from __future__ import annotations
 
@@ -186,8 +192,27 @@ def _joined_uv(mapped, frame, sumflux, *shape):
     return _factory("core.acoustic_fusion", "_mapped_uv", _joined_acoustic(mapped, frame, sumflux, *shape))
 
 
+def _joined_uv_pairs(mapped, frame, sumflux):
+    """The second unit of the same u/v entry, by row pairs, which a wide domain launches."""
+    fusion, unit = _core("acoustic_fusion"), _joined_acoustic(mapped, frame, sumflux)
+    entry = unit.index(f"void {fusion.UV_ENTRY}(")
+    return unit[:unit.index("{", entry)] + fusion._MAPPED_UV_BODY.replace("{coordinates}", fusion._UV_PAIRS)
+
+
+def _mean_uv(first, paired, mapped, frame, sumflux, *shape):
+    """The u/v entry that also sums the winds of a stage, by rows or by row pairs (gpuwm.core.acoustic_fusion._mean_uv_kernel)."""
+    unit = _joined_acoustic(mapped, frame, sumflux, *shape)
+    entry = unit.index(f"void {_core('acoustic_fusion').UV_ENTRY}(")
+    return _factory("core.acoustic_fusion", "_mean_uv_kernel", unit[:unit.index("{", entry)], first, paired)
+
+
 def _thompson_aerosol_f32(unit):
     return _core("thompson_f32").rewrite_aerosol_source(unit, _core("kernels")._KDIR)
+
+
+def _tuples(item):
+    """``item`` of a call, written as JSON, with its lists as the tuples the loaders key their caches on."""
+    return tuple(map(_tuples, item)) if isinstance(item, list) else item
 
 
 def _factory(module, function, *arguments, **keywords):
@@ -196,9 +221,9 @@ def _factory(module, function, *arguments, **keywords):
     while hasattr(target, "__wrapped__"):
         target = target.__wrapped__
     KernelText.built = None
-    result = target(*(tuple(item) if isinstance(item, list) else item for item in arguments), **keywords)
+    result = target(*map(_tuples, arguments), **keywords)
     # A factory that keeps its kernel builds none the second time: the text of its first call is the answer.
-    key = json.dumps([module, function, *arguments])
+    key = json.dumps([module, function, *arguments, *([keywords] if keywords else [])])
     if KernelText.built:
         _BUILT[key] = KernelText.built
     return _BUILT.get(key, result)
@@ -270,6 +295,19 @@ def _adjoint(precision, nz, held, name):
 
 #: name in the ledger -> the loader or assembler it runs.  ``call`` is for a factory or assembler of its own module,
 #: ``composed`` for a unit tools/cuda_rounding_check.py assembles as its launcher does.
+def _tempo(part):
+    """The three texts a forecast with TEMPO compiles: its columns, the radii of its clouds, and ArWen+'s fused columns.
+
+    THE BREAKAGE (3.1.4, caught before the packs were made): ``--write`` had no call for them, so ``--prune`` took the
+    rows of the TEMPO starts out of the wheel."""
+    from gpuwm.core import arwen_plus_tempo, tempo_fast, tempo_runtime
+    directory = tempo_runtime.kernel_dir()
+    if part == "radii":
+        return tempo_runtime.plain_column_text(tempo_runtime.radii_text(tempo_runtime.composed_source(
+            tempo_runtime._KERNEL, directory, {"tempo_common.cuh": tempo_fast.corrected_snow_moments})))
+    return {"columns": tempo_fast, "fused": arwen_plus_tempo}[part].kernel_source(directory, "mass")
+
+
 COMPOSERS = {
     "module": _kernels("load_module"),
     "unflushed": _kernels("load_module_unflushed"),
@@ -278,16 +316,22 @@ COMPOSERS = {
     "diffusion": _kernels("_load_diffusion_module"),
     "no_ftz": _no_ftz,
     "joined_acoustic": _joined_acoustic,
+    # MYNN on columns with a row pitch: the loader reads this define and writes none
+    "pitched": lambda unit, base, levels: _kernels("load_module_int_defines")(unit, [*base, ["MYNN_PITCHED", 1], *levels]),
     "joined_uv": _joined_uv,
+    "joined_uv_pairs": _joined_uv_pairs,
+    "mean_uv": _mean_uv,
     "thompson_aerosol_f32": _thompson_aerosol_f32,
     "ruc": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_kernel_source(nzs, soilprop, snow),
     "ruc_fused": lambda nzs, soilprop, snow: _core("ruc_tier").ruc_fused_source(nzs, soilprop=soilprop, snow=snow),
     "noahmp": lambda unit, preamble: _core("noahmp_kernel_sources").translation_unit_source(unit, preamble=preamble),
     "call": _factory,
+    "keywords": lambda module, function, arguments, keywords: _factory(module, function, *arguments, **keywords),
     "scalar_pack": _scalar_pack,
     "strip": _strip_unit,
     "composed": lambda key: _rounding_check()["composed"][key],
     "adjoint": _adjoint,
+    "tempo": _tempo,
     "literal": _literal,
     "literal_kernel": _literal_kernel,
     "spec": _spec,
@@ -465,6 +509,42 @@ def stale_rows(ledger=None):
     return {path: [row for row in rows if row["source_sha256"] not in own] for path, rows in unproven.items()}, changed
 
 
+def unserved_doors(recordings=()) -> list[str]:
+    """A line for each request of a default door that no shipped pack of its compiler answers on every architecture that
+    makes it (``architectures`` of the request, or every shipped one).  Of its ``page_architectures`` the release's
+    first-run file holds the images, and the pin of that compiler must say so (``unit_families``, ``firstrun``).
+
+    The requests are those of ``tools/firstrun_doors.json``, and of ``recordings`` for the compiler they name."""
+    from gpuwm import kernel_aot as aot
+    from gpuwm.kernel_images import load_pins
+    from gpuwm.kernel_pack import binding_digest, compiler_of
+    from tools.build_firstrun_pack import DOOR_MANIFEST, door_requests, request_key
+    held, asked = {}, {}
+    for path in shipped_packs():
+        identity, rows = read_rows(path)
+        held.setdefault(binding_digest(identity), set()).update((request_key(row), row["arch"]) for row in rows)
+    for compiler, doors in json.loads(DOOR_MANIFEST.read_text(encoding="utf-8"))["compilers"].items():
+        asked[compiler] = {request_key(request): request for request in doors["requests"]}
+    for path in recordings:
+        identity = compiler_of(path)
+        asked.setdefault(binding_digest(identity), {}).update(
+            (request_key(request), request) for request in door_requests([path], identity))
+    lines, pins = [], load_pins()["bundles"]
+    for compiler, requests in sorted(asked.items()):
+        paged = ((pins.get(compiler) or {}).get("unit_families") or {}).get("firstrun", ())
+        for arch in sorted({arch for request in requests.values() for arch in request.get("page_architectures", ())} - set(paged)):
+            lines.append(f"{compiler[:16]}: default starts on {arch} find their images in the first-run file, and its pin "
+                         "does not name that card architecture (tools/build_kernel_image_bundles.py)")
+        for key, request in sorted(requests.items()):
+            missing = [arch for arch in request.get("architectures", aot.ARCHITECTURES)
+                       if (key, arch) not in held.get(compiler, ())]
+            if missing:
+                name = request.get("unit") or (request.get("compile_request") or {}).get("filename") or ""
+                lines.append(f"{compiler[:16]} {request['module_key']} {name}: a default start asks for it and no row "
+                             f"answers on {', '.join(missing)}")
+    return lines
+
+
 def save_ledger(sources):
     document = {"schema": SCHEMA, "sources": dict(sorted(sources.items()))}
     LEDGER.write_text(json.dumps(document, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
@@ -520,12 +600,34 @@ def prune(stale, whole=()) -> dict:
 # Finding the calls.
 
 #: (nz, ny, nx) of the domains the packs' images were specialised to: recorded first runs, examples and start columns.
-GRIDS = ((49, 160, 200), (49, 380, 518), (49, 150, 150), (49, 16, 16), (49, 48, 60), (49, 64, 64), (49, 316, 424),
-         (49, 128, 160), (49, 112, 140),
-         (49, 168, 210), (35, 32, 32), (34, 60, 73), (34, 16, 16), (20, 24, 24), (28, 61, 74), (50, 151, 151), (50, 150, 150), (39, 48, 48),
+GRIDS = ((49, 380, 518), (49, 150, 150), (49, 16, 16), (49, 48, 60), (49, 64, 64), (49, 316, 424),
+         (35, 32, 32), (34, 60, 73), (34, 16, 16), (20, 24, 24), (28, 61, 74), (50, 151, 151), (50, 150, 150), (39, 48, 48),
          (49, 256, 320), (49, 176, 208),     # a domain split into tiles of 160 x 128, and one tile with its halo
          (49, 369, 450), (49, 630, 699),                     # a 3 km domain of 450 x 369 and a 300 m one of 699 x 630
-         (49, 331, 255), (49, 347, 265))                     # two tiles of the 300 m one
+         (49, 284, 354), (49, 372, 464), (49, 438, 548), (49, 536, 672),     # what gpuwm domain writes at 3 km for 8, 10, 12 and 16 GB
+         (49, 348, 434), (49, 234, 370), (49, 630, 700), (49, 168, 180))     # a 12 km, a 3 km, a 300 m and a WRF example's domain
+
+#: The usual storm nests (``gpuwm downscale``: 64 levels, 1000 to 111 m).  A nest's joined stage and its slow step carry nx and ny.
+#: THE BREAKAGE (3.1.4, caught before the packs were made): without them ``--write`` finds no call for a nest's rows and
+#: ``--prune`` drops them again.
+NESTS = tuple((64, count, count) for count in (240, 264, 270, 300, 333, 360, 402, 405, 450))
+
+#: Every key 3.1.4 moved to WRF 4.8.1's form (gpuwm.core.wrf_later.MOVED_IN_3_1_4) -> the calls of the texts a default run of
+#: up to 64 levels compiles for it.  THE BREAKAGE (3.1.4, caught before the packs were made): the list held UDM as WRF 4.7.1 has
+#: it and none of the others, so the packs of those schemes answered nobody.
+LATER_FORMS = {
+    "ntu_version": (["call", "core.ntu", "module_source", 64],),
+    "udm_version": (["call", "core.udm", "_module_later", 64, "wrf_481"],),
+    "wdm7_version": (["call", "core.wdm6", "_wdm7_later",
+                      [["WDM6_KMAX", 64], ["WDM_HAIL", 1], ["WDM7_POSITIVE_RAIN_TRANSPORT", 1]], "wrf_481"],),
+    "shinhong_version": (["call", "core.shinhong", "_shinhong481"],),
+    "fogdes_version": (["call", "core.wrf_later", "module", "fogdes_wrf481"],),
+    "km5_version": (["call", "core.wrf_later", "module", "km5_wrf481"],),
+    "diff_opt1_version": (["call", "core.wrf_later", "module", "diff_opt1_wrf481"],
+                          ["call", "core.coordinate_filter", "_kernel", 0, 16, True, "diff_opt1_wrf481"]),
+    "mu_relax_version": (["call", "core.wrf_later", "module", "acoustic_wrf481"],
+                         ["call", "core.acoustic_columns", "_stage_source", "acoustic_wrf481"]),
+}
 
 
 def candidates():
@@ -563,13 +665,13 @@ def candidates():
     # A domain's columns run whole or in equal pieces with a shorter last one (gpuwm.core.mynn_pbl_scratch).
     chunks = {256} | {ny * nx for _, ny, nx in GRIDS}
     for count in sorted(chunks - {256}):
-        for pieces in {*range(2, 13), max(2, -(-count // 16384))}:
+        for pieces in {*range(2, 41), max(2, -(-count // 16384))}:
             piece = -(-count // pieces)
             chunks |= {piece, count - (pieces - 1) * piece}
     chunks = sorted(count for count in chunks if count > 0)
     for unit, functions in shape.FUNCTIONS.items():
         shapes = set()
-        for nz, ny, nx in GRIDS:
+        for nz, ny, nx in (*GRIDS, *NESTS) if unit == "acoustic" else GRIDS:
             shapes |= set(relaxation_shapes(nz, ny, nx)) if unit == "lbc_state" else {(nz, ny, nx)}
         if unit == "mynn_surface":
             shapes = {(1, 1, count) for count in chunks}
@@ -577,6 +679,11 @@ def candidates():
             shapes = {(nz, 1, count) for nz in (49, 34) for count in chunks}
         for base in bases.get(unit, [()]):
             yield from tier(unit, base)
+            if unit in ("mynn_pbl", "mynn_pbl_v61"):    # the column count as an argument (kernel_shape.mynn_tier), and its row pitch
+                for nz in (None, 49, 34):
+                    levels = (("GPUWM_SHAPE_NZ", nz), ("MYNN_RUNTIME_COLUMNS", 1)) if nz else ()
+                    yield ["defines", unit, [list(item) for item in base + levels]]
+                    yield ["pitched", unit, [list(item) for item in base], [list(item) for item in levels]]
             for item in sorted(shapes):
                 yield from tier(unit, base + shape.shape_defines(unit, functions[0], item))
     for unit in ("pd_advection", "smag2d", "diff6", "diff_opt1"):
@@ -599,9 +706,13 @@ def candidates():
     yield from tier("noah", (("NOAH_WRF_SCALAR_RCT", 0),))
     for count in sorted({_core("ieva").level_tier(nz) for nz, _, _ in GRIDS}):
         yield from tier("ieva", (("IEVA_KMAX", count),))
-    for count in sorted({*levels, 62, 63}):     # 49 levels under a top of 50 hPa: RRTMGP adds its own above them
+        yield from tier("ieva", (("IEVA_KMAX", count), ("IEVA_LIST", 256)))
+    # 49 levels under a top of 50 hPa: RRTMGP adds its own above them; the storm nests' 64 and 128 levels do the same.
+    for count in sorted({*levels, 62, 63, 65, 77, 141, 153}):
         yield from tier("rrtmgp_rte", (("RRTMGP_MAX_LAYERS", count),))
-        yield ["fast", "rrtmgp_rte", [["RRTMGP_MAX_LAYERS", count], ["RRTMGP_FAST_MATH", 1]]]
+        for regular, compact in itertools.product((False, True), repeat=2):
+            yield ["fast", "rrtmgp_rte", [["RRTMGP_MAX_LAYERS", count], *([["RRTMGP_REGULAR_LW", 1]] if regular else []),
+                                          *([["RRTMGP_COMPACT_VMR", 1]] if compact else []), ["RRTMGP_FAST_MATH", 1]]]
     yield ["fast", "rrtmgp_mcica", [["RRTMGP_FAST_MATH", 1]]]
     for deep, surface in itertools.product((*levels, None), (False, True)):
         yield ["fast", "wsm6", [*([["WSM6_KMAX", deep]] if deep else []), ["WSM6_FAST_F32", 1], ["WSM6_MIN_BLOCKS", 5],
@@ -616,6 +727,9 @@ def candidates():
     for flags in itertools.product((True, False), repeat=3):
         yield ["joined_acoustic", *flags]
         yield ["joined_uv", *flags]
+        yield ["joined_uv_pairs", *flags]
+        for first, paired in itertools.product((True, False), repeat=2):
+            yield ["mean_uv", first, paired, *flags]
         for grid in GRIDS if flags[0] else ():
             yield ["joined_acoustic", *flags, *grid]
     for path in sorted(kernels._KDIR.glob("thompson_aerosol_*.cu")):
@@ -633,8 +747,25 @@ def candidates():
         yield ["ruc_fused", nzs, soilprop, snow]
     for unit, preamble in itertools.product(sorted(_core("noahmp_kernel_sources").NOAHMP_TRANSLATION_UNITS), (True, False)):
         yield ["noahmp", unit, preamble]
+    for calls in LATER_FORMS.values():
+        yield from calls
     for count in (64, 128, 256):
         yield ["call", "core.udm", "module_source", count]
+        for version in ("wrf_481", "wrf_480"):
+            yield ["call", "core.udm", "_module_later", count, version]
+        yield ["call", "core.wdm6", "_wdm7_later", [["WDM6_KMAX", count], ["WDM_HAIL", 1], ["WDM7_POSITIVE_RAIN_TRANSPORT", 1]],
+               "wrf_481"]
+    for unit, entries in kernels.ENTRY_UNITS.items():       # built entry by entry where no image holds the whole unit
+        for entry in entries:
+            yield ["call", "core.kernels", "entry_source", unit, entry]
+    yield ["call", "core.shinhong", "_shinhong481"]
+    yield ["call", "core.shinhong_storm", "kernel", "wrf_481"]
+    yield ["call", "ingest.lateral_bc", "_held_mass_heat_kernel"]
+    for unit in _core("wrf_later").UNITS:       # the units as a later WRF release has them
+        yield ["call", "core.wrf_later", "module", unit]
+    for grid in (*GRIDS, *NESTS):
+        yield ["call", "core.wrf_later", "module", "acoustic_wrf481",
+               [list(item) for item in shape.shape_defines("acoustic", shape.FUNCTIONS["acoustic"][0], grid)]]
     for unit in ("UNIT", "F32_UNIT"):
         yield ["call", "core.thompson_fast_pow", "unit_source", getattr(_core("thompson_fast_pow"), unit)]
         yield ["call", "core.thompson_fast_pow", "_module", getattr(_core("thompson_fast_pow"), unit)]
@@ -649,36 +780,89 @@ def candidates():
                              ("core.arwen_plus_acoustic", "acoustic_source"), ("ensemble.severe", "source"),
                              ("ensemble.gust", "source")):
         yield ["call", module, function]
+    yield ["call", "core.arwen_plus_acoustic", "acoustic_source", "acoustic_wrf481"]
+    # The large-eddy nests: closure, wind, the march by its fields a group, the wide sixth-order filter.
+    # THE BREAKAGE (3.1.4, caught before the wheels): with no call here, ``--prune`` took their rows out.
+    from gpuwm.core.les_mixing import _MARCH_VARIANTS
+    for theta in (0, 1):
+        yield ["call", "core.les_head", "_module", 32, 8, theta]
+    yield ["call", "core.les_wind", "_module", 32, 8]
+    for variant in sorted(_MARCH_VARIANTS):
+        yield ["call", "core.les_mixing", "_march_module", *variant]
+    for taper, edge in itertools.product((False, True), repeat=2):
+        yield ["call", "core.les_diff6", "_wide_module", 0, taper, edge]
     for flag in (False, True):
         yield ["call", "core.arwen_plus_mixing", "_smag_module", flag]
     yield ["call", "core.arwen_plus_advection", "_kernels", 0]
     for flag in (False, True):
         yield ["call", "core.arwen_plus_advection", "_mapped_momentum", 0, flag]
-        for grid in GRIDS:
-            for fresh in (False, True):
-                yield ["call", "core.arwen_plus_rk3_slow", "_moist_unit", 0, list(grid), flag, *([fresh] if fresh else [])]
+        for grid in (*GRIDS, *NESTS):
+            for phi in ((), (True,), (True, True)):
+                yield ["call", "core.arwen_plus_rk3_slow", "_moist_unit", 0, list(grid), flag, *phi]
     yield ["call", "core.dycore", "_diff6_interior", 0]
     for count in range(1, 17):
-        yield ["call", "core.coordinate_filter", "_kernel", 0, count]
+        for save in ([], [True]):
+            yield ["call", "core.coordinate_filter", "_kernel", 0, count, *save]
+            yield ["call", "core.coordinate_filter", "_kernel", 0, count, bool(save), "diff_opt1_wrf481"]
+    for stagger, theta in itertools.product(range(4), (False, True)):
+        yield ["call", "core.coordinate_filter", "_dry_kernel", 0, stagger, theta]
+        yield ["call", "core.coordinate_filter", "_dry_kernel", 0, stagger, theta, "diff_opt1_wrf481"]
     for module, function in (("core.rk_increments", "_kernel"), ("core.rk_increments", "_thermal_module"),
                              ("core.arwen_plus_rk3_slow", "mapped_deformation"),
                              ("core.arwen_plus_rk3_slow", "bounded_coordinate_kernel"),
                              ("core.arwen_plus_rk3_slow", "ordered_stage_init"), ("ingest.lateral_bc", "_finalize_kernels")):
         yield ["call", module, function, 0]
+    yield ["call", "core.arwen_plus_rk3_slow", "bounded_coordinate_kernel", 0, "diff_opt1_wrf481"]
     yield ["call", "core.mynn_pbl_runtime", "_stage_kernels"]
+    yield ["call", "core.mynn_scalar_mix_gpu", "_batch_source"]
+    yield ["call", "ocean.seaice", "_module"]
+    for flag in (False, True):
+        yield ["call", "core.tiedtke_budget", "get_kernel", flag]
+        for grid in (*GRIDS, *NESTS):
+            yield ["call", "core.rk_increments", "_mapped_kernel", 0, list(grid), flag]
+    for flags in itertools.product((False, True), repeat=2):
+        yield ["call", "core.myjpbl", "_column_kernel", "myjpbl", "myjpbl_column", *flags, 49]
+    for module, name in (("core.tendency_coupling", "_COMPOSED_SOURCE"), ("core.rk_stage_fused", "_AUX_STAGE_C_CUDA"),
+                         ("ingest.lateral_bc", "_INTERIOR_ZERO")):
+        yield ["constant", module, name]
     yield ["call", "core.hail_fast", "psd_kernel"]
-    for grid, wide, first in itertools.product(GRIDS, (True, False), (True, False)):
+    for grid, wide, first in itertools.product((*GRIDS, *NESTS), (True, False), (True, False)):
         yield ["call", "core.rk_stage_fused", "source", list(grid), wide, first]
     yield ["strip"]
     for count, weno, order, ordered in itertools.product((1, 2, 3, 4), (False, True), (0, 3, 5), (False, True)):
         yield ["scalar_pack", count, weno, order, ordered]
         if ordered and order == 3:
             yield ["scalar_pack", count, weno, order, ordered, True]
-    for name in ("_compact_source", "_stage_source", "_coefficient_source"):
-        yield ["call", "core.acoustic_columns", name]
+    # the activity stages, the vapour-certified sweep, the joined first stage and the stage that forms the ring's rate
+    for name, count, occupied, window, ring in itertools.product(
+            ("scalar_pack_stage", "scalar_pack_middle", "scalar_pack_banded_first", "scalar_pack_banded_middle",
+             "scalar_pack_banded_noted", "scalar_pack_rolling_sweep"), range(1, 7), (False, True), (False, True), (False, True)):
+        yield ["keywords", "core.scalar_pack", "_kernel", [name, count, False, 3, True, occupied],
+               {**({"window": True} if window else {}), **({"ring_rate": True} if ring else {})}]
+    for count in range(1, 7):
+        yield ["keywords", "core.scalar_pack", "_kernel", ["scalar_pack_joined_stage", count, False, 5, False, True], {}]
+    yield ["call", "core.acoustic_columns", "_coefficient_source"]
+    for unit in ([], ["acoustic_wrf481"]):
+        for name in ("_compact_source", "_stage_source", "_retained_columns"):
+            yield ["call", "core.acoustic_columns", name, *unit]
+        for retained in (False, True):
+            yield ["call", "core.acoustic_columns", "_streamed_step", retained, *unit]
+    yield ["call", "core.mixing_ordered", "source"]
+    yield ["module", "real_rh_balance"]     # a native start's moisture and pressure columns, composed of two files
+    for name in ("_initial_rimed_size_kernel", "_initial_fixed_size_kernel"):
+        yield ["call", "core.nssl2_diagnostics", name]
     for unit, width in itertools.product(("nssl2_fused_gs", "nssl2_driver_support", "nssl2_scatter_radii", "nssl2_diagnostics",
                                           "nssl2_registry_fall", "nssl2_prepare_ice", "nssl2_nucond_scatter"), (1, 4, 8)):
         yield ["call", "core.nssl2_fast", "_source", unit, width]
+    for (unit, function), height, windowed in itertools.product(
+            (("nssl2_registry_fall", "nssl2_sediment_all_parallel_64"), ("nssl2_driver_support", "nssl2_sediment_all_parallel_64"),
+             ("nssl2_gs_supersaturation", "nssl2_fused_gs"), ("nssl2_storm", "nssl2_nucond_storm"),
+             ("nssl2_nucond_scatter", "nssl2_nucond_default"), ("nssl2_prepare_ice", "nssl2_prepare_theta")),
+            (52, 64, 80, 96, 112, 128), (False, True)):
+        if height != 64 and not function.startswith("nssl2_sediment"):
+            continue
+        for unit in (unit, unit + "_diagnostic_ccn"):       # the droplet number predicted, or a diagnostic of the run
+            yield ["keywords", "core.nssl2_fast", "kernel", [unit, function, height], {"windowed": True} if windowed else {}]
     yield from tier("nssl2_prepare", one("NSSL2_INLINE_EXNER"))
     for unit in ("thompson", "thompson_f32"):
         yield from tier(unit, one("GPUWM_USE_THETA_M"))
@@ -686,8 +870,9 @@ def candidates():
     yield ["call", "core.arwen_plus_acoustic", "get_sumflux_kernel", "copy_sumflux_vec4"]
     yield ["call", "core.arwen_plus_acoustic", "get_hail_f32_kernel", "nwp_hail"]
     yield ["call", "core.hail_fast", "_kernel", "hailcast_active"]
-    for count in _core("rrtmg_lw").LEGACY_LONGWAVE_LAYER_TIERS:
-        yield ["call", "core.rrtmg_lw", "_gpu_module_fast", count]
+    for count, binary32 in itertools.product(_core("rrtmg_lw").LEGACY_LONGWAVE_LAYER_TIERS, (False, True)):
+        for function in ("_gpu_module", "_gpu_module_fast"):
+            yield ["call", "core.rrtmg_lw", function, count, *([True] if binary32 else [])]
     yield ["call", "core.noahmp_slab_libm", "_module"]
     for held in ([], ["pbl_top", "cloud_top_mixing"], ["pbl_top", "cloud_top_mixing", "limiters"]):
         for precision, name in itertools.product(("f32", "f64"), _adjoint_units(35, held)):
@@ -695,8 +880,17 @@ def candidates():
     for path in sorted((ROOT / "gpuwm" / "ensemble").glob("*.py")):
         for name in sorted(set(re.findall(r"RawModule\(code=([A-Z_]+)\b", path.read_text(encoding="utf-8")))):
             yield ["constant", f"ensemble.{path.stem}", name]
-    for unit in ("ice_accretion", "precip_type"):
+    for unit in ("ice_accretion", "precip_type", "history_deflate"):
         yield ["file", unit]
+    for part in ("columns", "radii", "fused"):
+        yield ["tempo", part]
+    # The joined dry stage and the joined lateral edges, which every default start asks for.
+    # THE BREAKAGE (3.1.4, caught before the packs were made): with no call here, ``--prune`` took their rows out.
+    yield ["call", "core.rk_stage_fused_dry", "seed_source"]
+    for scalars, momentum, waters in itertools.product((3, 5), (3, 5), range(1, 9)):
+        yield ["call", "core.rk_stage_fused_dry", "march_source", scalars, momentum, waters]
+    yield ["call", "ingest.lateral_outflow", "_joined_columns"]
+    yield ["call", "core.diagnostics", "_preparation_module"]
     for kind in ("ad", "tl"):
         yield ["call", "ad.regional.families.lbc_outflow.handlers", "_module", kind]
     strict = importlib.import_module("gpuwm.numerics").is_strict()
@@ -774,7 +968,10 @@ def elementwise_kernels():
                  ("core.moist", "_update_scalar_kernel"): choices(4), ("core.moist", "_pd_fold_kernel"): [[1], [2], [3]],
                  ("core.microphysics", "_mp_zero_out_kernel"): [["floor_zero"], ["floor_zero_wrf"], ["zero_below"]],
                  ("core.physics", "_phy_prep_mass_kernel"): [[["qv", "qc", "qr", "qi", "qs", "qg", "qh"][:count]] for count in (1, 3, 5, 6, 7)],
-                 ("core.physics", "_phy_prep_column_kernel"): [[]], ("core.mynn_pbl_gpu", "_nonpositive"): [[]],
+                 ("core.physics", "_phy_prep_column_kernel"): [[]],
+                 ("core.physics", "_moist_prep_kernel"): [[list(names), base] for names in (
+                     ("qv",), ("qv", "qc", "qr"), ("qv", "qc", "qr", "qi", "qs"), ("qv", "qc", "qr", "qi", "qs", "qg"),
+                     ("qv", "qc", "qr", "qi", "qs", "qg", "qh")) for base in (False, True)], ("core.mynn_pbl_gpu", "_nonpositive"): [[]],
                  ("core.mynn_pbl_gpu", "_nonfinite"): [[]], ("core.mynn_pbl_gpu", "_nonzero"): [[]]}
     for (module, function), arguments in factories.items():
         for given in arguments:
@@ -813,14 +1010,19 @@ def write_ledger(recordings, whole=False):
         for row in rows:
             sources.setdefault(row["source_sha256"], path.name)
     own = cupy_own([row for rows in held.values() for row in rows], image_holders(held))
-    wanted = set(sources) - own
-    ledger = list(json.loads(LEDGER.read_text(encoding="utf-8"))["sources"].values())
+    # A call that still composes its source stays, so --write needs recordings for new sources alone.
+    before = json.loads(LEDGER.read_text(encoding="utf-8"))
+    good = proven(before)[0]
+    kept = {source: proof for source, proof in before["sources"].items()
+            if source in good and source in sources and source not in own}
+    wanted = set(sources) - own - set(kept)
+    ledger = list(before["sources"].values())
     known = [proof["call"] for proof in ledger]
 
     def ask(mode):
         return in_mode(mode, "--search", {"sources": sorted(wanted), "texts": texts, "known": known, "whole": whole,
                                           "own": [proof["call"] for proof in ledger if proof["mode"] == mode]})
-    texts, proofs = recorded_texts(recordings, wanted), {}
+    texts, proofs = recorded_texts(recordings, wanted), dict(kept)
     with ThreadPoolExecutor(len(MODES)) as pool:
         for mode, found in zip(MODES, pool.map(ask, MODES)):
             for source, proof in found.items():
@@ -835,10 +1037,10 @@ def main(argv=None) -> int:
     action = parser.add_mutually_exclusive_group(required=True)
     for name in ("check", "prune", "write", "evaluate", "search"):
         action.add_argument("--" + name, action="store_true", help=argparse.SUPPRESS if name in ("evaluate", "search")
-                            else {"check": "report stale rows; exit 1 if there is one",
+                            else {"check": "report stale rows and default-door requests no row answers; exit 1 if there is one",
                                   "prune": "rewrite the shipped packs, and the ledger, without the stale rows",
                                   "write": "find each shipped source's call and write the ledger"}[name])
-    parser.add_argument("--recordings", nargs="*", default=[], help="GPUWM_AOT_RECORD catalogs (with --write)")
+    parser.add_argument("--recordings", nargs="*", default=[], help="GPUWM_AOT_RECORD catalogs (with --write and --check)")
     parser.add_argument("--whole", action="store_true",
                         help="--write also tries the define tiers no recording asked for (for a source with no recording)")
     parser.add_argument("--pack", type=Path, nargs="*", default=[],
@@ -862,12 +1064,20 @@ def main(argv=None) -> int:
         held = {row["source_sha256"] for path in shipped_packs() for row in read_rows(path)[1]}
         sources = json.loads(LEDGER.read_text(encoding="utf-8"))["sources"]
         save_ledger({source: proof for source, proof in sources.items() if source in held})
-        return 0
+        unserved = unserved_doors(args.recordings)
+        print("\n".join(unserved) or "every request of the default doors still has its rows")
+        return 1 if unserved else 0
     unheld = {path: rows for path, rows in unheld_rows(
         {path: read_rows(path)[1] for path in [*stale, *args.pack]}, args.pack).items() if rows}
     for path, rows in unheld.items():
         print(f"{path.name}: {len(rows)} rows name an image that no pack loaded beside them holds")
-    return 1 if any(stale.values()) or changed or unheld else 0
+    unserved = unserved_doors(args.recordings)
+    print("\n".join(unserved) or "every request of the default doors has its rows")
+    # An image of an older compiler can add a whole number as a double (tools/kernel_image_scan.py).
+    from tools import kernel_image_scan
+    scanned = kernel_image_scan.scan([*kernel_image_scan.packs(), *args.pack])
+    print("\n".join(kernel_image_scan.lines(scanned)))
+    return 1 if any(stale.values()) or changed or unheld or unserved or scanned["findings"] else 0
 
 
 if __name__ == "__main__":

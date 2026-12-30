@@ -2,13 +2,14 @@
 import io
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from gpuwm import remote_native_plots as plots, remote_processed_v2 as viewer, remote_preparation_v2 as preparation
 from gpuwm import remote_artifacts as ra, remote_cli
-from test_remote_artifacts import case, encoded
+from test_remote_artifacts import case, encoded, rewritten_behind_its_old_time, touched
 from test_remote_processed_v2 import NODE_DEFAULT_PRODUCTS, native, query
 
 
@@ -342,3 +343,16 @@ def test_a_remote_theme_parent_cycle_is_bounded(tmp_path):
     second.write_text(json.dumps({"extends": "first.json"}))
     with pytest.raises(ValueError, match="deeper than eight themes"):
         plots.render_selection({"products": "2m_temperature"}, {"theme": str(first)})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows reports the creation time as the status time")
+def test_a_hard_link_after_the_publication_keeps_the_plots_and_a_rewrite_does_not(prepared):
+    c = prepared.case
+    plots.work_once(c.tmp_path, c.record["id"])
+    request = {**c.request, "action": "native-plots", "sequence": 1}
+    drawn = plots.catalog(request, c.tmp_path)
+    touched(c.frame)
+    assert not drawn["waiting"] and plots.catalog(request, c.tmp_path)["panels"] == drawn["panels"]
+    rewritten_behind_its_old_time(c.frame)
+    with pytest.raises(ValueError, match="source changed after publication"):
+        plots.catalog(request, c.tmp_path)

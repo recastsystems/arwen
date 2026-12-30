@@ -46,19 +46,28 @@ which is 0 for every slot except ``cu_nca``, whose cold value is the
 -100 eligibility sentinel (gpuwm/core/physics.py driver init;
 module_cu_kfeta.F:3152-3156).
 
-ACCUMULATED PRECIPITATION belongs to the nest that integrated it. The
-route preparers use core.nest_accumulation to archive the outgoing interior
-in a fixed native frame and restore previously visited cells. Unvisited
-strips start at zero. Products must report their sampled exposure, since the
-nest cannot estimate precipitation while absent. Parent SINT still fills
-prognostic fields, including hydrometeors; it does not seed rain totals.
-The parent_strip_accumulations helper below retains the historical policy
-only as an explicit reference for reproduction of pre-fix runs.
+ACCUMULATED PRECIPITATION on new ground starts from the parent's totals
+there (:func:`parent_strip_accumulations`), so every cell of the nest holds
+the rain since the run began. That is WRF's rule and it does not depend on
+feedback: RAINC, RAINSH and RAINNC are Registry ``rh01du``, SNOWNC,
+GRAUPELNC, HAILNC and the ``prec_acc_dt`` totals ``rhdu``, and the ``d`` is
+the interpolation ``med_interp_domain`` applies at every move
+(share/mediation_nest_move.F) and at a nest's start inside the run
+(share/mediation_integrate.F med_nest_initial); the physics start sets them
+to zero only at the start of the simulation (module_physics_init.F).
+The breakage this prevents: new ground started at zero, and with
+``feedback = 1`` the next feedback put that zero over the parent's own
+total, up to 38 mm at a cell of a wet case.
+``nest_accumulation_archive = true`` keeps nest-only totals instead
+(core.nest_accumulation): the outgoing interior in a fixed native frame,
+zero on ground the nest was never on.
 """
 
 from __future__ import annotations
 
 import numpy as np
+
+from gpuwm.core.physics_inventory import RADIATION_BOUNDARY_FLUXES
 
 #: Cold-start value per registry slot for freshly exposed ground.  Every
 #: slot not named here cold-starts at exactly 0.0 (the driver's own
@@ -68,6 +77,48 @@ import numpy as np
 PHYSICS_CONTINUATION_COLD_VALUES: dict[str, float] = {
     "cu_nca": -100.0,
 }
+
+#: A running minimum, and a maximum of a value that can lie below zero, starts
+#: on new ground beyond any value, so the first step there sets it.  Named
+#: breakage: ``output_diagnostics = 1`` started them at 0 on the ground a nest
+#: moved onto, and T2MIN read 273 K at most (0 K in the operational HRRR's
+#: package) until the window closed.
+RUNNING_EXTREME_COLD_VALUES: dict[str, float] = {
+    **{slot: 1.0e20 for slot in (
+        "clwrf_t2clmin", "clwrf_q2clmin", "clwrf_skintempclmin",
+        "t2min", "q2min", "skintempmin", "swradmin", "swnormmin")},
+    # Kept in degrees Celsius until the window closes.
+    "clwrf_t2clmax": -1.0e20, "clwrf_skintempclmax": -1.0e20,
+}
+PHYSICS_CONTINUATION_COLD_VALUES.update(RUNNING_EXTREME_COLD_VALUES)
+
+#: What the restart registry holds that describes the GROUND, not the nest's
+#: past: WRF's t_init, which ``diff_opt = 1`` takes off theta before it mixes
+#: it.  A move rebuilds it for the new footprint, so nothing of the old one is
+#: carried over it.  Named breakage: carried, it was 0 on the ground a nest
+#: had just reached, so theta was mixed against a reference that jumped by the
+#: whole base profile (over 100 K aloft) at the edge of the kept ground.
+#: Lightning's latitude and longitude are the other two: at 0 N 0 E every flash
+#: on that ground counted as cloud-to-ground.
+FOOTPRINT_SLOTS = frozenset({"diff1_theta_initial", "ltng_lat", "ltng_lon"})
+
+#: Whole-domain totals with more than one axis but none of the grid's: they go with the nest like its clocks.
+DOMAIN_TOTAL_SLOTS = frozenset({"tke_budget_sums"})
+
+
+def prime_coordinate_reference(state, cfg) -> None:
+    """``diff_opt = 1``'s t_init for a moved nest, from its rebuilt base.
+
+    The dycore forms it before a domain's first step and refuses to later;
+    a moved nest's state is new while its clock has run.
+    """
+    if (int(getattr(cfg, "diff_opt", 2) or 0) != 1
+            or getattr(state, "thb", None) is None):
+        return
+    from gpuwm.core.dycore import initialize_coordinate_reference
+
+    initialize_coordinate_reference(state, cfg, evolved=False)
+
 
 #: The key the cumulus adapter's trigger history travels under.  Not a
 #: scratch slot -- it lives on the callable (restart serialises it as
@@ -104,8 +155,25 @@ def _array_module(value):
     return np
 
 
-def _capture(value):
-    """Own the bytes across arena release without a device-to-host round trip."""
+def _to_card(value):
+    """``value`` on the card, or as it is where there is no card (a test on the processor)."""
+    try:
+        import cupy as cp
+
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            return value
+    except Exception:  # noqa: BLE001 - no card
+        return value
+    return cp.asarray(np.ascontiguousarray(value))
+
+
+def _capture(value, on_card=True):
+    """Own the bytes across arena release without a device-to-host round trip.
+
+    ``on_card=False`` keeps them in host memory instead, for a card that has no room for a second copy of the nest.
+    """
+    if not on_card:
+        return np.array(_host(value), copy=True, order="C")
     xp = _array_module(value)
     return xp.array(value, copy=True, order="C")
 
@@ -136,6 +204,8 @@ def capture_continuation(state, driver, *, store=None) -> dict[str, np.ndarray]:
     existing = getattr(state, "existing_scratch", None)
     if callable(existing):
         for slot in continuation_slots():
+            if slot in FOOTPRINT_SLOTS:
+                continue
             value = existing(slot)
             if value is not None:
                 captured[slot] = capture(slot, value)
@@ -169,18 +239,69 @@ def capture_continuation(state, driver, *, store=None) -> dict[str, np.ndarray]:
         value = getattr(adapter, name, None)
         if value is not None:
             captured[f"cumulus/{name}"] = capture(f"cumulus/{name}", value)
-    for name in ("nday", "nyear"):
+    for name in ("nday", "nyear", "rainsh"):
         value = getattr(driver, "fields", {}).get(name)
         if value is not None:
             captured[f"fields/{name}"] = capture(f"fields/{name}", value)
     return captured
 
 
-#: Integrated precipitation counters carried on the fixed nest lattice.
-#: Fresh unvisited ground starts at zero. The legacy OFF control alone
-#: uses parent totals. RAINSH is written as zero and has no scratch slot.
+#: The rain totals since the run began.  New ground takes the parent's; under
+#: ``nest_accumulation_archive`` these are the slots the archive holds.
 STRIP_ACCUMULATORS = ("mp_rainnc", "mp_snownc", "mp_graupelnc", "mp_hailnc",
                       "cu_rainc", "mp_cloudnc")
+
+#: What else belongs to the rain total and takes the parent's value on new
+#: ground: the shallow scheme's RAINSH, which the driver holds, and the
+#: totals of the running ``prec_acc_dt`` / ``prec_acc_dt1`` window.
+SHALLOW_RAIN = "fields/rainsh"
+INTERVAL_ACCUMULATORS = tuple(
+    name + suffix for suffix in ("", "1")
+    for name in ("prec_acc_c", "prec_acc_nc", "snow_acc_nc", "graup_acc_nc"))
+PARENT_FILLED_TOTALS = (*STRIP_ACCUMULATORS, SHALLOW_RAIN, *INTERVAL_ACCUMULATORS)
+
+#: The other totals WRF interpolates from the parent when a nest starts inside
+#: the run: the radiation through the top and the ground (Registry ``rhdu``),
+#: and the land's melted snow and runoff (``interp_mask_field``).  ACSNOW,
+#: ACHFX, ACLHF, ACGRDFLX and SFCEVP start at zero there, as they do in WRF.
+RADIATION_TOTALS = tuple("fields/ac" + name for name in RADIATION_BOUNDARY_FLUXES)
+LAND_WATER_TOTALS = ("fields/acsnom", "fields/acrunoff", "fields/sfcrunoff", "fields/udrunoff")
+
+
+def nest_only_totals(child_dc) -> bool:
+    """Whether this nest keeps only the rain it made itself (``nest_accumulation_archive``)."""
+    return bool(getattr(getattr(child_dc, "run", None), "nest_accumulation_archive", False))
+
+
+def _domain_totals(state, *, writing=False):
+    """``name -> array`` of a domain's totals as they stand now, or ``None`` for a state that keeps none.
+
+    A domain that steps out of a store is read there, and ``writing`` asks
+    for the arrays its next step takes up.  The breakage this prevents: the
+    arrays on its state are those of the run's start, or one slab's, so a
+    parent in tiles gave a moved nest nothing or old rain.
+    """
+    held = getattr(state, "__dict__", {})
+    stream = held.get("_streamed_domain")
+    if stream is not None:
+        reader = None if writing else getattr(stream, "read_store", None)
+        store = reader() if callable(reader) else stream.store
+    else:
+        store = held.get("_canonical_store")
+    if store is not None:
+        def of_store(name):
+            key = name if "/" in name else "scratch/" + name
+            return store[key] if key in store else None
+        return of_store
+    existing = getattr(state, "existing_scratch", None)
+    if not callable(existing):
+        return None
+
+    def of_state(name):
+        if name.startswith("fields/"):
+            return (getattr(getattr(state, "physics", None), "fields", None) or {}).get(name[len("fields/"):])
+        return existing(name)
+    return of_state
 
 #: What the receipt says the rule is.
 STRIP_ACCUMULATION_RULE = (
@@ -189,7 +310,8 @@ STRIP_ACCUMULATION_RULE = (
     "(WRF SINT, the Registry 'd' interpolation med_interp_domain applies to "
     "exposed cells), not zero, so every cell of the nest holds the rain "
     "since the run began; a nest with no cumulus accumulator carries the "
-    "parent's RAINC in RAINNC so the total is kept")
+    "parent's RAINC in RAINNC so the total is kept, and one with no shallow "
+    "accumulator its RAINSH")
 
 
 def parent_strip_accumulations(parent_node, child_dc,
@@ -197,21 +319,27 @@ def parent_strip_accumulations(parent_node, child_dc,
     """The parent's accumulated precipitation on the child's new footprint.
 
     Returns ``(strip, receipt)``: ``strip`` maps each child slot in
-    :data:`STRIP_ACCUMULATORS` (of those ``slots`` names) to a host array of
+    :data:`PARENT_FILLED_TOTALS` (of those ``slots`` names) to a host array of
     the child's full extent, WRF's SINT of the parent's same accumulator at
     the new placement; :func:`shift_continuation` takes its strip cells.
     The parent's RAINC goes into the child's RAINNC when the child keeps no
-    RAINC (a nest that runs no cumulus scheme writes RAINC as zero), so the
-    child's total is the parent's either way.  A parent that holds none of
-    them (an idealized tree, a test double) seeds nothing, and the receipt
-    says why.
+    RAINC (a nest that runs no cumulus scheme writes RAINC as zero), and its
+    RAINSH when the child keeps no RAINSH, so the child's total is the
+    parent's either way.  A parent that holds none of them (an idealized
+    tree, a test double) seeds nothing, and the receipt says why.
+
+    A parent whole on the card and one in host memory give the same words:
+    both go through the card's kernel, one flat field at a time.  The
+    host's SINT rounds alike but keeps numbers below the smallest normal
+    one, which the card drops: snow totals of 1e-32 mm came out different.
     """
-    slots = [slot for slot in STRIP_ACCUMULATORS if slot in set(slots)]
+    given = set(slots)
+    slots = [slot for slot in (*PARENT_FILLED_TOTALS, *RADIATION_TOTALS) if slot in given]
     receipt: dict[str, object] = {"rule": STRIP_ACCUMULATION_RULE,
-                                  "seeded": [], "convective_in_rainnc": False}
-    state = getattr(parent_node, "state", None)
-    existing = getattr(state, "existing_scratch", None)
-    if not slots or not callable(existing):
+                                  "seeded": [], "convective_in_rainnc": False,
+                                  "shallow_in_rainnc": False}
+    existing = _domain_totals(getattr(parent_node, "state", None)) if slots else None
+    if existing is None:
         receipt["reason"] = ("the child carries no accumulator slot"
                              if not slots else
                              "the parent holds no scratch accumulators")
@@ -219,9 +347,9 @@ def parent_strip_accumulations(parent_node, child_dc,
     # Both host-importable: this runs, and is tested, where cupy is absent
     # (the NumPy SINT is the device kernel's host twin).
     from gpuwm.core.bucket_totals import MM_SLOTS, nest_size, whole
-    from gpuwm.core.nest_interp import register_nest, sint
+    from gpuwm.core.nest_interp import containing_donor_index, register_nest, sint
 
-    bucket_mm = nest_size(parent_node.cfg.run)
+    sizes = {name: nest_size(parent_node.cfg.run, name) for name in ("bucket_mm", "bucket_j")}
     reg = register_nest(
         nri=child_dc.parent_grid_ratio, nrj=child_dc.parent_grid_ratio,
         i_parent_start=child_dc.i_parent_start,
@@ -231,10 +359,10 @@ def parent_strip_accumulations(parent_node, child_dc,
         stagger="", wrapper="interp")
 
     def parent_value(slot):
-        # A parent array that is not the parent's whole mass grid (a
-        # streamed parent's slab template) is not the parent's rain: it
-        # seeds nothing rather than interpolating a slab as if it were the
-        # domain, and the receipt names it.
+        # A parent array that is not the parent's whole mass grid (one
+        # slab of it) is not the parent's rain: it seeds nothing rather
+        # than interpolating a slab as if it were the domain, and the
+        # receipt names it.
         value = existing(slot)
         if value is None:
             return None
@@ -243,12 +371,15 @@ def parent_strip_accumulations(parent_node, child_dc,
             return None
         # The parent's run total: what it emptied into its bucket counter is
         # rain the child's new ground has had too.
-        counter = MM_SLOTS.get(slot)
-        return value if counter is None else whole(value, existing(counter), bucket_mm)
+        counter, size = ((MM_SLOTS.get(slot), sizes["bucket_mm"]) if slot not in RADIATION_TOTALS
+                         else ("i_" + slot[len("fields/"):], sizes["bucket_j"]))
+        return value if counter is None or size is None else whole(value, existing(counter), size)
 
     strip: dict[str, np.ndarray] = {}
     def interpolate(value):
-        kwargs = {} if window is None else {"window": window}
+        kwargs = {"preparation": True, **({} if window is None else {"window": window})}
+        if isinstance(value, np.ndarray):
+            value = _to_card(value)
         if hasattr(value, "__cuda_array_interface__"):
             with value.device:
                 return _host(sint(value, reg, **kwargs))
@@ -259,32 +390,99 @@ def parent_strip_accumulations(parent_node, child_dc,
         if value is None:
             continue
         strip[slot] = interpolate(value).astype(np.float32, copy=False)
-    if "cu_rainc" not in slots and "mp_rainnc" in slots:
-        convective = parent_value("cu_rainc")
-        if convective is not None:
-            folded = interpolate(convective).astype(np.float32)
+    if "mp_rainnc" in slots:
+        for slot, told in (("cu_rainc", "convective_in_rainnc"), (SHALLOW_RAIN, "shallow_in_rainnc")):
+            other = None if slot in slots else parent_value(slot)
+            if other is None:
+                continue
+            if slot in MM_SLOTS and sizes["bucket_mm"] is None:
+                # Strict numerics: the nest has no counter for it, so the buckets go along in the amount.
+                other = whole(other, existing(MM_SLOTS[slot]), getattr(parent_node.cfg.run, "bucket_mm", None))
+            folded = interpolate(other).astype(np.float32)
             strip["mp_rainnc"] = (strip["mp_rainnc"] + folded
                                   if "mp_rainnc" in strip else folded)
-            receipt["convective_in_rainnc"] = True
+            receipt[told] = True
+    # Strict numerics keep WRF's exchange: the emptied amount and its counter
+    # apart, the counter from the parent cell a nest cell lies in
+    # (interp_fcni).  THE BREAKAGE THIS PREVENTS: the counters stood at zero
+    # beside amounts that had been emptied, and feedback took the whole
+    # buckets off the parent.
+    for amount, size in (*((slot, "bucket_mm") for slot in MM_SLOTS), *((slot, "bucket_j") for slot in RADIATION_TOTALS)):
+        counter = MM_SLOTS.get(amount) or "i_" + amount[len("fields/"):]
+        if counter not in given or sizes[size] is not None or not getattr(parent_node.cfg.run, size, -1.) > 0:
+            continue
+        counts = existing(counter)
+        if counts is None or tuple(counts.shape) != (int(reg.nyp), int(reg.nxp)):
+            continue
+        rows, columns = (np.clip(containing_donor_index(count, child_dc.parent_grid_ratio, start), 0, last - 1)
+                         for count, start, last in ((child_dc.run.ny, child_dc.j_parent_start, int(reg.nyp)),
+                                                    (child_dc.run.nx, child_dc.i_parent_start, int(reg.nxp))))
+        if window is not None:
+            rows, columns = rows[window[0]], columns[window[1]]
+        strip[counter] = _host(counts)[np.ix_(rows, columns)]
     receipt["seeded"] = sorted(strip)
     return strip, receipt
 
 
+def seed_other_totals(state, parent_node, child_dc, *, window=None) -> list[str]:
+    """The radiation and land-water totals of a nest that stands on no ground of its own yet: the parent's there.
+
+    For a nest that starts inside the run and for a move that shares no
+    ground.  Any other move fills them with the rest of the ground's fields
+    (gpuwm.ingest.moved_ground).
+    THE BREAKAGE THIS PREVENTS: the totals began at zero, and with
+    ``feedback = 1`` the outer grid's radiation and snow-melt totals under
+    the nest fell to zero with them.
+    """
+    own, theirs = _domain_totals(state, writing=True), _domain_totals(getattr(parent_node, "state", None))
+    if own is None or theirs is None:
+        return []
+    targets = {name: target for name, target in ((name, own(name)) for name in (
+        *RADIATION_TOTALS, *("i_" + name[len("fields/"):] for name in RADIATION_TOTALS))) if target is not None}
+    seeds, _ = parent_strip_accumulations(parent_node, child_dc, targets, window=window)
+    land, parent_land = own("fields/xland"), theirs("fields/xland")
+    if land is not None and parent_land is not None:
+        from gpuwm.offline_child import surface_field_on_child
+        full = (int(child_dc.run.ny), int(child_dc.run.nx))
+        # WRF's mask is water against everything else, and XLAND says that.
+        category = np.full(full, 2.0, np.float32)
+        category[window if window is not None else (slice(None), slice(None))] = _host(land)
+        for name in LAND_WATER_TOTALS:
+            target, coarse = own(name), theirs(name)
+            if target is None or coarse is None or coarse.shape != parent_land.shape:
+                continue
+            targets[name] = target
+            seeds[name], _ = surface_field_on_child(
+                name[len("fields/"):].upper(), _host(coarse), nri=int(child_dc.parent_grid_ratio),
+                nrj=int(child_dc.parent_grid_ratio), i_parent_start=int(child_dc.i_parent_start),
+                j_parent_start=int(child_dc.j_parent_start), child_landuse=category, parent_landuse=_host(parent_land),
+                parent_ice=None, child_land=category < 1.5, child_lake=np.zeros(full, bool), window=window,
+                identity={"ISWATER": 2, "ISICE": -1, "ISLAKE": -1})
+    for name, value in seeds.items():
+        targets[name][...] = _array_module(targets[name]).asarray(value).astype(targets[name].dtype, copy=False)
+    return sorted(seeds)
+
+
 def seed_birth_accumulations(state, parent_node, child_dc, *, window=None) -> dict:
-    """Start nest-only counters at birth, without importing parent history."""
+    """The rain totals of a nest that starts inside the run: the parent's there, or zero for nest-only totals."""
+    others = seed_other_totals(state, parent_node, child_dc, window=window)
+    if not nest_only_totals(child_dc):
+        own = _domain_totals(state, writing=True)
+        targets = {} if own is None else {
+            slot: target for slot, target in ((slot, own(slot)) for slot in (
+                *PARENT_FILLED_TOTALS, "i_rainc", "i_rainnc")) if target is not None}
+        seeds, receipt = parent_strip_accumulations(
+            parent_node, child_dc, targets, window=window)
+        for slot, value in seeds.items():
+            targets[slot][...] = _array_module(targets[slot]).asarray(value)
+        receipt.update(event='birth', other_totals=others)
+        return receipt
     existing = getattr(state, "existing_scratch", None)
     slots = ([slot for slot in STRIP_ACCUMULATORS if existing(slot) is not None]
              if callable(existing) else [])
-    if not getattr(getattr(child_dc, 'run', None), 'nest_accumulation_archive', True):
-        seeds, receipt = parent_strip_accumulations(
-            parent_node, child_dc, slots, window=window)
-        for slot, value in seeds.items():
-            existing(slot)[...] = _array_module(existing(slot)).asarray(value)
-        receipt['event'] = 'birth'
-        return receipt
     for slot in slots:
         existing(slot)[...] = 0
-    return dict(event="birth", rule="nest-only totals since birth", seeded=slots,
+    return dict(event="birth", rule="nest-only totals since birth", seeded=slots, other_totals=others,
                 convective_in_rainnc=False, parent_precipitation=False)
 
 
@@ -295,10 +493,10 @@ def shift_continuation(captured: dict[str, np.ndarray],
     The overlap is a pure copy through ``plan.window`` -- the same
     arithmetic, and therefore the same cells, as the serialised-state
     transplant -- and the strip is the slot's cold value, or, for a slot
-    ``strip`` names, that array's values there (a moving nest's fresh
-    ground takes its archived nest-only total, or zero if unvisited).  For those slots the cells of the
-    old footprint's ``ring``-wide specified ring that land inside the new
-    footprint take ``strip`` too: the nest never accumulated there.  A
+    ``strip`` names, that array's values there (a rain total on fresh
+    ground: the parent's, or the nest-only archive's).  For those slots the
+    cells of the old footprint's ``ring``-wide specified ring that land inside
+    the new footprint take ``strip`` too: the nest never accumulated there.  A
     disjoint plan (nothing shared) cold-starts spatial fields. Domain
     clocks and calendars follow the nest even when it moves off its old grid.
     """
@@ -313,8 +511,8 @@ def shift_continuation(captured: dict[str, np.ndarray],
         if name in AVGFLX_PERSISTENT:
             shifted[name] = xp.zeros_like(value)
             continue
-        if value.ndim < 2:
-            # Domain clocks and calendars have no horizontal axes.
+        if value.ndim < 2 or name in DOMAIN_TOTAL_SLOTS:
+            # Domain clocks, calendars and totals have no horizontal axes.
             shifted[name] = xp.array(value, copy=True)
             continue
         cold = np.float32(PHYSICS_CONTINUATION_COLD_VALUES.get(name, 0.0))
@@ -332,7 +530,8 @@ def shift_continuation(captured: dict[str, np.ndarray],
         if window is not None:
             (dst_j, src_j), (dst_i, src_i) = window
             staged[..., dst_j, dst_i] = value[..., src_j, src_i]
-            if seed is not None and ring > 0:
+            # The radiation totals do count in that ring, so their counters stay.
+            if seed is not None and ring > 0 and not name.startswith("i_ac"):
                 stale = _old_ring_inside(value.shape[-2:], window, ring)
                 stale = xp.asarray(stale)
                 staged[..., stale] = seed[..., stale]
@@ -350,12 +549,15 @@ def new_placement_continuation(shifted: dict[str, np.ndarray]
     written over it.  What stays is what belongs to the DOMAIN rather than
     to a column (clocks and calendars, ``ndim < 2``) and the precipitation
     accumulators, which follow the same rule they follow on an overlap
-    move's fresh strip (:func:`gpuwm.core.nest_accumulation.advance`: the
-    nest's own archived totals where it has been before, zero where it has
-    not; or the parent's, with the archive off).
+    move's fresh strip (:func:`gpuwm.core.nest_accumulation.relocate`: the
+    parent's totals; or, for nest-only totals, the nest's own archived ones
+    where it has been before and zero where it has not).  A running extreme
+    takes its start value too, because the nest's window goes on across the
+    move.
     """
     return {name: value for name, value in shifted.items()
-            if getattr(value, "ndim", 0) < 2 or name in STRIP_ACCUMULATORS}
+            if getattr(value, "ndim", 0) < 2 or name in PARENT_FILLED_TOTALS or name in DOMAIN_TOTAL_SLOTS
+            or name in RUNNING_EXTREME_COLD_VALUES}
 
 
 def _old_ring_inside(shape, window, ring: int) -> np.ndarray:
@@ -432,7 +634,7 @@ def restore_continuation(state, driver,
 
     raw_targets = {**pbl_raw_manifest(driver), **pbl_diagnostic_manifest(driver)}
     from gpuwm.gfdleta_contract import GFDLETA_FIELDS
-    for name in (*GFDLETA_FIELDS, "nday", "nyear"):
+    for name in (*GFDLETA_FIELDS, "nday", "nyear", "rainsh"):
         value = getattr(driver, "fields", {}).get(name)
         if value is not None:
             raw_targets[f"fields/{name}"] = value
@@ -577,9 +779,7 @@ def relocated_scheme_fields() -> tuple[str, ...]:
     fields, saw a clear sky until its next call.
     """
     from gpuwm.core import physics_inventory as inventory
-    from gpuwm.core.noahmp_runtime import (
-        NOAHMP_GROUNDWATER_2D, NOAHMP_STATE_2D, NOAHMP_STATE_INT_2D,
-        NOAHMP_STATE_SNOW_3D, NOAHMP_STATE_SNOWSOIL_3D)
+    from gpuwm.core.noahmp_runtime import NOAHMP_GROUNDWATER_2D, NOAHMP_STATE_2D
     from gpuwm.core.ruc_runtime import RUC_STATE_2D, RUC_STATE_3D
 
     return tuple(dict.fromkeys((
@@ -593,13 +793,21 @@ def relocated_scheme_fields() -> tuple[str, ...]:
         "exch_h", "exch_m", "pblh", "kpbl",
         "hfx", "qfx", "lh", "mol", "rmol", "zol", "wstar",
         *RUC_STATE_2D, *RUC_STATE_3D,
-        *NOAHMP_STATE_2D, *NOAHMP_GROUNDWATER_2D, *NOAHMP_STATE_INT_2D,
-        *NOAHMP_STATE_SNOW_3D, *NOAHMP_STATE_SNOWSOIL_3D,
+        *(name for name in (*NOAHMP_STATE_2D, *NOAHMP_GROUNDWATER_2D)
+          if name not in NOAHMP_START_COLUMN),
         *relocated_totals())))
 
 
+#: What Noah-MP's own start builds from a cell's snow and vegetation.  The nest's own on kept ground
+#: (gpuwm.ingest.moved_ground.capture_columns); on new ground what NOAHMP_INIT makes of the parent's snow there, as WRF
+#: at a move.  THE BREAKAGE THIS PREVENTS: these came from the nearest old column and SNOW from the parent, so 1163 new
+#: cells had up to 58 mm more or less in their layers than SNOW said, and the run stopped at the first step after the
+#: move with "Water budget problem in NOAHMP LSM: the model is gaining water".
+NOAHMP_START_COLUMN = frozenset({"isnowxy", "zsnsoxy", "tsnoxy", "snicexy", "snliqxy", "sneqvoxy", "xsaixy", "pgsxy"})
+
+
 def relocated_totals() -> tuple[str, ...]:
-    """Running totals in ``driver.fields``: new ground starts at zero, as rain does."""
+    """Running totals in ``driver.fields``: new ground takes the parent's (gpuwm.ingest.moved_ground), as rain does."""
     from gpuwm.core.physics_inventory import (
         RADIATION_BOUNDARY_FLUXES, SURFACE_ENERGY_ACCUMULATORS)
 
@@ -608,14 +816,15 @@ def relocated_totals() -> tuple[str, ...]:
             "acsnow", "acsnom", "snowfallac", "sfcevp", "potevp")
 
 
-def capture_carriers(driver, *, store=None, scalars=None) -> dict[str, object]:
+def capture_carriers(driver, *, store=None, scalars=None, on_card=True) -> dict[str, object]:
     """Copies of the outgoing child's carriers, plus its ledger.
 
     Called from the preparer's ``capture_outgoing`` seam while the
     outgoing child is still whole.  A carrier the configuration never
     allocated is simply not captured -- a Noah run has no GSW to move --
     and a driver assembled without a contract yields ``None``, which the
-    restore side reports rather than papers over.
+    restore side reports rather than papers over.  ``on_card=False`` keeps
+    the schemes' fields in host memory: a dozen have every model level.
     """
     fields: dict[str, np.ndarray] = {}
     contract = None
@@ -636,8 +845,7 @@ def capture_carriers(driver, *, store=None, scalars=None) -> dict[str, object]:
             if store is not None:
                 value = store.get("fields/" + name)
             if name not in fields and getattr(value, "ndim", 0) >= 2:
-                # On the host: a dozen of these have every model level.
-                fields[name] = np.array(_host(value), copy=True, order="C")
+                fields[name] = _capture(value, on_card)
         carriers = getattr(driver, "carriers", None)
         if carriers is not None and store is None:
             contract = carriers.state()
@@ -692,7 +900,7 @@ def shift_carriers(captured: dict[str, np.ndarray], plan,
                 flat[..., strip] = flat[..., donors[strip]]
             shifted[name] = staged
         else:
-            shifted[name] = fill.apply(staged)
+            shifted[name] = staged if name in totals else fill.apply(staged)
         if ground is not None:
             # New ground, and the old edge ring, from the parent's ground of the same kind where it holds the field
             # (gpuwm/ingest/moved_ground.py); the nearest old column above is kept for the rest.
@@ -755,12 +963,13 @@ def restore_carriers(driver, shifted: dict[str, np.ndarray],
 
 
 __all__ = [
+    "DOMAIN_TOTAL_SLOTS", "FOOTPRINT_SLOTS",
     "PHYSICS_CONTINUATION_COLD_VALUES", "STRIP_ACCUMULATION_RULE",
-    "STRIP_ACCUMULATORS", "W0AVG_KEY",
+    "PARENT_FILLED_TOTALS", "RUNNING_EXTREME_COLD_VALUES", "STRIP_ACCUMULATORS", "W0AVG_KEY",
     "accumulation_ring", "capture_carriers", "capture_continuation",
-    "continuation_slots", "new_placement_continuation",
-    "parent_strip_accumulations",
+    "continuation_slots", "nest_only_totals", "new_placement_continuation",
+    "parent_strip_accumulations", "prime_coordinate_reference",
     "relocatable_carriers", "relocated_radiation_fields", "relocated_scheme_fields",
     "relocated_totals", "restore_carriers", "restore_continuation",
-    "seed_birth_accumulations", "shift_carriers", "shift_continuation",
+    "seed_birth_accumulations", "seed_other_totals", "shift_carriers", "shift_continuation",
 ]

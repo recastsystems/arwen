@@ -992,6 +992,9 @@ static __device__ __forceinline__ void ruc_hydraulic_spp(const real* spp, real* 
 #endif /* GPUWM_RUC_SPP */
 extern "C" __global__ void ruc_sfctmp_stage0(
 const unsigned long long* ptrs, const bool* run, unsigned long long* flags, bool* alive,
+#ifdef GPUWM_RUC_HAIL_MELT
+const real* hail_columns,
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_SPP
 const real* spp, real* spp_field,
 #endif /* GPUWM_RUC_SPP */
@@ -1185,7 +1188,11 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (true) { a82[c] = (a35[c] >= __int_as_float(0x3f800000)); }
     if (true) { if (a82[c]) { failed = true; atomicOr(flags + 2, 1ull << 43); } }
     if (true) { if (failed) { ruc_sfctmp_zero_outputs(ptrs, n, c); return; } }
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (true) { ruc_snow_preparation(a7, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a70, a71, a2, a3, delt, c1sn, c2sn, isice, urban, 2, a83, a84, a85, a86, a87, a88, a89, a90, a91, a92, a93, a94, a95, a96, a97, a98, a99, a100, a101, a102, a103, a104, a105, a106, a107, a108, a109, a110, a111, a112, a113, a114, a115, a116, a117, a118, a119, a120, a121, a122, a123, a124, a125, a126, a127, hail_columns, n); }
+#else /* GPUWM_RUC_HAIL_MELT */
     if (true) { ruc_snow_preparation(a7, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a70, a71, a2, a3, delt, c1sn, c2sn, isice, urban, 2, a83, a84, a85, a86, a87, a88, a89, a90, a91, a92, a93, a94, a95, a96, a97, a98, a99, a100, a101, a102, a103, a104, a105, a106, a107, a108, a109, a110, a111, a112, a113, a114, a115, a116, a117, a118, a119, a120, a121, a122, a123, a124, a125, a126, a127, n); }
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (true) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a83[k * n + c])) { failed = true; atomicOr(flags + 2, 1ull << 44); } } }
     if (true) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a84[k * n + c])) { failed = true; atomicOr(flags + 2, 1ull << 45); } } }
     if (true) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a85[k * n + c])) { failed = true; atomicOr(flags + 2, 1ull << 46); } } }
@@ -1718,6 +1725,16 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (a184[c]) { a365[c] = __fmul_rn(a364[c], a150[c]); }
     if (a184[c]) { a366[c] = __fmul_rn(a365[c], a150[c]); }
     if (a184[c]) { a367[c] = __fmul_rn(a366[c], a150[c]); }
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    // Incoming bare ground, cover, ice and mean skin at the emission time.
+    if (a184[c] && ruc_has_hail(hail_columns, c) && a12[c]<.5f && a31[c]>0.f && a31[c]<1.f && a58[c]==273.15f
+        && a7[c]>273.15f && fabsf(a21[c]-(a7[c]-a31[c]*(a7[c]-273.15f))) <= 9.1552734375e-5f) {
+        a367[c] = 5.67051e-8f*((1.f-a31[c])*ruc_hail_fourth(a7[c])+a31[c]*ruc_hail_fourth(273.15f));
+    }
+#endif /* GPUWM_RUC_HEAT_BOOKS */
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (a184[c]) { a368[c] = __fsub_rn(a43[c], a367[c]); }
     if (a184[c]) { a369[c] = __fmul_rn(a145[c], a368[c]); }
     if (a184[c]) { a370[c] = __fadd_rn(a363[c], a369[c]); }
@@ -1726,6 +1743,9 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 }
 extern "C" __global__ void ruc_sfctmp_stage1(
 const unsigned long long* ptrs, const bool* run, unsigned long long* flags, bool* alive,
+#ifdef GPUWM_RUC_HAIL_MELT
+const real* hail_columns,
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_SPP
 const real* spp, real* spp_field,
 #endif /* GPUWM_RUC_SPP */
@@ -1854,6 +1874,18 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (a218[c]) { if (a404[c]) { failed = true; atomicOr(flags + 7, 1ull << 49); } }
     if (a218[c]) { if (failed) { ruc_sfctmp_zero_outputs(ptrs, n, c); return; } }
     if (a218[c]) { ruc_soil_properties(a401, a400, a396, a391, a388, a394, a395, a397, a398, a399, a48, a49, a50, a51, a54, a55, a56, __int_as_float(0x3f666667), a405, a406, a407, a408, n); }
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    const bool hail_tile = a218[c] && ruc_has_hail(hail_columns, c) && ruc_dense_ice(a137[c], a92[c], a138[c], a150[c], a14[c]);
+#ifdef GPUWM_RUC_GROUND_COVER
+    if (hail_tile) {
+        // Preserve the thermal resistance of vegetation on the uncovered fraction.
+        real covered = ruc_covered_diffusivity(a405[c], a408[c], a101[c], a70[c], ncategory);
+        a405[c] = covered + a371[c]*(a405[c]-covered);
+    }
+#endif /* GPUWM_RUC_GROUND_COVER */
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_SPP
     if (a218[c]) { ruc_hydraulic_spp(spp, spp_field, a407, n, c); }
 #endif /* GPUWM_RUC_SPP */
@@ -1894,7 +1926,12 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #else
         // Where this form's snow covers all of the ground it holds the skin at 0 C, so all of the heat melts.
         const real pace = a371[c] < 1.0f && a150[c] < 283.0f && (a137[c] < 350.0f || (a92[c] > 0.0f && a138[c] < 450.0f))
+#ifndef GPUWM_RUC_HAIL_MELT
                               ? __fdiv_rn(delt, 60.0f) * 5.6e-8f * a38[c] : -1.0f;
+#else /* GPUWM_RUC_HAIL_MELT */
+                              ? (ruc_has_hail(hail_columns, c) ? 5.6e-8f
+                                 : __fdiv_rn(delt, 60.0f) * 5.6e-8f) * a38[c] : -1.0f;
+#endif /* GPUWM_RUC_HAIL_MELT */
         const bool wet = a135[c] > 0.01f && a137[c] < 350.0f;
 #endif
         real t = a150[c], first = a151[c], mean = a152[c], q = a154[c], snwe = a134[c], snhei = a135[c], rhosn = a137[c];
@@ -1915,9 +1952,17 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #else /* GPUWM_RUC_HEAT_BOOKS */
 #ifndef GPUWM_RUC_SNOW_CLOSURE
 #ifdef GPUWM_RUC_SNOW_BOOKS
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (a218[c]) { ruc_snow_temperature_step(a408, a405, a419, a389, a413, a134, a135, a92, a371, a410, a421, a422, a137, a138, a38, a16, a97, a39, a14, a40, a145, a361, a44, a45, a42, a101, a412, a411, a420, a423, a150, a151, a154, a72, a182, a4, delt, a69, __int_as_float(0x4a2d08e0), __int_as_float(0x4a7f4f60), a443, a424, a425, a426, a427, a428, a429, a430, a431, a432, a433, a434, a435, a436, a437, a438, a439, a440, a441, a442, a444, a388, a51, a52, hail_columns, a136, a185, n); }
+#else /* GPUWM_RUC_HAIL_MELT */
     if (a218[c]) { ruc_snow_temperature_step(a408, a405, a419, a389, a413, a134, a135, a92, a371, a410, a421, a422, a137, a138, a38, a16, a97, a39, a14, a40, a145, a361, a44, a45, a42, a101, a412, a411, a420, a423, a150, a151, a154, a72, a182, a4, delt, a69, __int_as_float(0x4a2d08e0), __int_as_float(0x4a7f4f60), a443, a424, a425, a426, a427, a428, a429, a430, a431, a432, a433, a434, a435, a436, a437, a438, a439, a440, a441, a442, a444, a136, a185, n); }
+#endif /* GPUWM_RUC_HAIL_MELT */
 #else /* GPUWM_RUC_SNOW_BOOKS */
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (a218[c]) { ruc_snow_temperature_step(a408, a405, a419, a389, a413, a134, a135, a92, a371, a410, a421, a422, a137, a138, a38, a16, a97, a39, a14, a40, a145, a361, a44, a45, a42, a101, a412, a411, a420, a423, a150, a151, a154, a72, a182, a4, delt, a69, __int_as_float(0x4a2d08e0), __int_as_float(0x4a7f4f60), a443, a424, a425, a426, a427, a428, a429, a430, a431, a432, a433, a434, a435, a436, a437, a438, a439, a440, a441, a442, a444, a388, a51, a52, hail_columns, n); }
+#else /* GPUWM_RUC_HAIL_MELT */
     if (a218[c]) { ruc_snow_temperature_step(a408, a405, a419, a389, a413, a134, a135, a92, a371, a410, a421, a422, a137, a138, a38, a16, a97, a39, a14, a40, a145, a361, a44, a45, a42, a101, a412, a411, a420, a423, a150, a151, a154, a72, a182, a4, delt, a69, __int_as_float(0x4a2d08e0), __int_as_float(0x4a7f4f60), a443, a424, a425, a426, a427, a428, a429, a430, a431, a432, a433, a434, a435, a436, a437, a438, a439, a440, a441, a442, a444, n); }
+#endif /* GPUWM_RUC_HAIL_MELT */
 #endif /* GPUWM_RUC_SNOW_BOOKS */
 #else /* GPUWM_RUC_SNOW_CLOSURE */
     if (a218[c]) { ruc_snow_temperature_step(a408, a405, a419, a389, a413, a134, a135, a92, a371, a410, a421, a422, a137, a138, a38, a108, a97, a39, a14, a40, a145, a361, a44, a45, a42, a101, a412, a411, a420, a423, a150, a151, a154, a72, a182, a4, delt, a69, __int_as_float(0x4a2d08e0), __int_as_float(0x4a7f4f60), a443, a424, a425, a426, a427, a428, a429, a430, a431, a432, a433, a434, a435, a436, a437, a438, a439, a440, a441, a442, a444, a148, a152, mass, a47, n); }
@@ -1929,6 +1974,17 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #endif /* GPUWM_RUC_SNOW_BOOKS */
 #endif /* GPUWM_RUC_HEAT_BOOKS */
     if (a218[c]) { ruc_snow_soil_prepare_moisture(a40, a428, a44, a101, a412, a414, a419, a72, a108, a448, a445, a446, a447, n); }
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    real bare_humidity = 0.f;
+    if (hail_tile) {
+        real h = a428[c] > a40[c] ? ruc_hail_availability(a388[c], a51[c], a52[c]) : 1.f;
+        bare_humidity = a40[c] + h*(a428[c]-a40[c]);
+        a447[c] += (1.f-a101[c])*a44[c]*a414[c]*(a428[c]-a40[c])*a434[c];
+        if (a432[c] == 0.f) a371[c] = 0.f;
+    }
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_HEAT_BOOKS
     if (a218[c]) { heat_liquid.give(a449, n, c); heat_ice.give(a450, n, c); }
 #else /* GPUWM_RUC_HEAT_BOOKS */
@@ -1936,6 +1992,13 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #endif /* GPUWM_RUC_HEAT_BOOKS */
     if (true) { a457[c] = 0; }
     if (true) { a458[c] = 1; }
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    // Suppress the duplicate soil flux with its multiplier, not the
+    // physical cover. Soilmoist also uses cover to return MAVAIL.
+    if (hail_tile) a458[c] = 0.f;
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (a218[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a406[k * n + c])) { failed = true; atomicOr(flags + 8, 1ull << 0); } } }
     if (a218[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a407[k * n + c])) { failed = true; atomicOr(flags + 8, 1ull << 1); } } }
     if (a218[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a448[k * n + c])) { failed = true; atomicOr(flags + 8, 1ull << 2); } } }
@@ -1983,6 +2046,22 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 #else /* GPUWM_RUC_SNOW_CLOSURE */
     if (a218[c]) { ruc_snow_soil_finalize(a450, a443, a392, a462, a393, a391, a432, a435, a160, a437, a436, a442, a424, a428, a426, a434, a411, a445, a446, a414, a148, a45, a42, a14, a39, a44, a40, a101, a361, delt, __int_as_float(0x4a2d08e0), a469, a470, a471, a472, a473, a474, a475, a476, a477, a478, a479, a480, a371, a47, n); }
 #endif /* GPUWM_RUC_SNOW_CLOSURE */
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    if (hail_tile) {
+        // Recover ice exchange from mixed humidity minus the moisture-
+        // limited bare contribution. Restore area-mean saturation in QSG.
+        real ice_gradient = a427[c]-bare_humidity;
+        real ice = a42[c]*a44[c]*ice_gradient;
+        real lh = 2.5e6f*a476[c] + 2.835e6f*ice;
+        a480[c] += a477[c]-lh;
+        a477[c] = lh;
+        a476[c] += ice;
+        a479[c] = fmaxf(0.f,ice);
+        a428[c] += ice_gradient;
+    }
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (a218[c]) { a481[c] = a16[c]; }
     if (a218[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a462[k * n + c])) { failed = true; atomicOr(flags + 8, 1ull << 27); } } }
     if (a218[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a443[k * n + c])) { failed = true; atomicOr(flags + 8, 1ull << 28); } } }
@@ -2213,6 +2292,9 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
 }
 extern "C" __global__ void ruc_sfctmp_stage2(
 const unsigned long long* ptrs, const bool* run, unsigned long long* flags, bool* alive,
+#ifdef GPUWM_RUC_HAIL_MELT
+const real* hail_columns,
+#endif /* GPUWM_RUC_HAIL_MELT */
 #ifdef GPUWM_RUC_SPP
 const real* spp, real* spp_field,
 #endif /* GPUWM_RUC_SPP */
@@ -2491,6 +2573,15 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (true) { a688[c] = !(a686[c]); }
     if (true) { a689[c] = (a184[c] && a688[c]); }
     if (true) { a690[c] = (a689[c] && GPUWM_RUC_SNOW_V461); }
+#ifdef GPUWM_RUC_HAIL_MELT
+#ifndef GPUWM_RUC_SNOW_CLOSURE
+    // Report the fraction used by this solve until the next preparation.
+    if (a184[c] && a12[c]<.5f && ruc_has_hail(hail_columns, c) && ruc_dense_ice(a137[c],a92[c],a138[c],a21[c],a14[c])) {
+        a690[c] = false;
+        if (a135[c] == 0.f) a136[c] = 0.f;
+    }
+#endif /* GPUWM_RUC_SNOW_CLOSURE */
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (a690[c]) { a691[c] = __fmul_rn(__int_as_float(0x40000000), a87[c]); }
     if (a690[c]) { a692[c] = __fdiv_rn(a135[c], a691[c]); }
     if (a690[c]) { a693[c] = ruc_fused_min(__int_as_float(0x3f800000), a692[c]); }
@@ -2522,7 +2613,11 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (true) { a716[c] = 0; }
     if (a220[c]) { a180[c] = __int_as_float(0x00000000); }
     if (a220[c]) { a179[c] = __int_as_float(0x00000000); }
+#ifndef GPUWM_RUC_HAIL_MELT
     if (a220[c]) { a157[c] = __int_as_float(0x00000000); }
+#else /* GPUWM_RUC_HAIL_MELT */
+    if (a220[c] && !ruc_has_hail(hail_columns, c)) a157[c] = 0.f;
+#endif /* ! GPUWM_RUC_HAIL_MELT */
     if (a220[c]) { a717[c] = __fmul_rn(__int_as_float(0x33738beb), a150[c]); }
     if (a220[c]) { a718[c] = __fmul_rn(a717[c], a150[c]); }
     if (a220[c]) { a719[c] = __fmul_rn(a718[c], a150[c]); }
@@ -2531,6 +2626,15 @@ real delt, real c1sn, real c2sn, real rsmax, int isice, int urban, int ncategory
     if (a220[c]) { a722[c] = __fmul_rn(a145[c], a721[c]); }
     if (a220[c]) { a723[c] = __fadd_rn(a13[c], a722[c]); }
     if (a220[c]) { a715[c] = a723[c]; }
+#ifdef GPUWM_RUC_HAIL_MELT
+    if (a223[c] && a157[c] > 0.f) {
+        // Melt already entered infwater. Charge exactly that mass once.
+        a158[c] = 3.35e8f * a157[c];
+        a715[c] -= a158[c];
+        a160[c] += a157[c] * delt * 1000.f;
+        if (GPUWM_RUC_SNOW_V461) a161[c] += a92[c] * 1000.f;
+    }
+#endif /* GPUWM_RUC_HAIL_MELT */
     if (a220[c]) { a716[c] = a722[c]; }
     if (a223[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a128[k * n + c])) { failed = true; atomicOr(flags + 10, 1ull << 2); } } }
     if (a223[c]) { for (int k = 0; k < RUC_NZS; ++k) { if (!isfinite(a129[k * n + c])) { failed = true; atomicOr(flags + 10, 1ull << 3); } } }

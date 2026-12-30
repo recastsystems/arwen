@@ -32,7 +32,8 @@ FRAME_STEPS = 10
 
 def _config():
     from tilestream.ranks_gate import config
-    return replace(config(nx=96, ny=80, nz=12, rung="mynn"), nwp_diagnostics=1,
+    return replace(config(nx=96, ny=80, nz=12, rung="mynn"), nwp_diagnostics=1, uh_layers=1,
+                   enable_severe_diagnostics=True, severe_diagnostics_start_minutes=0.0,
                    output_interval_s=60.0, dt=DT)
 
 
@@ -150,11 +151,13 @@ def _differing(reference, other):
 
 def test_resume_at_a_history_frame_keeps_the_reflectivity_window(tmp_path):
     reference, split, held = _resume_and_compare(tmp_path, FRAME_STEPS)
+    from gpuwm.core.nwp_diagnostics import reads_held_reflectivity
     window = reference["scratch/refd_max"]
     now = reference["scratch/refl_10cm"][0]
     # The case is only a test if the first frame's reflectivity still sets the
-    # window at the second frame somewhere.
-    assert np.any((held > now) & (held > 0) & (window == held)), (
+    # window at the second frame somewhere.  Fast numerics compute the reflectivity of
+    # every step, so there the window holds a step's own and nothing of the first frame.
+    assert not reads_held_reflectivity(_config()) or np.any((held > now) & (held > 0) & (window == held)), (
         "the first frame's reflectivity never sets the second frame's REFD_MAX")
     assert "scratch/refd_max" not in _differing(reference, split), (
         "resumed at a history frame, REFD_MAX at the next frame differs from the "

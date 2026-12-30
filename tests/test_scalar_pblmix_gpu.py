@@ -35,8 +35,9 @@ def test_scalar_pblmix_cuda_matches_wrf_fortran_and_chunking(chunk):
 
 
 @requires_gpu
+@pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("column_chunk", [None, 7])
-def test_scalar_pblmix_reaches_coupled_mynn(monkeypatch, column_chunk):
+def test_scalar_pblmix_reaches_coupled_mynn(monkeypatch, column_chunk, batch):
     from gpuwm.config import RunConfig, validate_run_config
     from gpuwm.core.dycore import step, stability_report
     from gpuwm.core.grid import make_base_state, make_vertical_coord
@@ -86,19 +87,36 @@ def test_scalar_pblmix_reaches_coupled_mynn(monkeypatch, column_chunk):
     state.nwfa[...] *= profile
     state.nifa[...] *= profile
     captured = []
+    monkeypatch.setattr(scalar_module, "_BATCH", batch)
+    prepare = scalar_module.scalar_pblmix_chunks
     original = scalar_module.scalar_pblmix_columns_cuda
+    separate_calls = []
 
-    def capture(qn, dz, rho, exch_h, delt, **kwargs):
-        result = original(qn, dz, rho, exch_h, delt, **kwargs)
-        captured.append((*(cp.asnumpy(a).copy() for a in (qn, dz, rho, exch_h)),
-                         np.float32(delt), cp.asnumpy(result[1])))
-        return result
+    def separate(*args, **kwargs):
+        separate_calls.append(1)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(scalar_module, "scalar_pblmix_columns_cuda", capture)
+    def capture(sources, exch_h, delt, rates, scratch):
+        solve = prepare(sources, exch_h, delt, rates, scratch)
+
+        def chunk(lo, hi, dz, rho, chunk_exch_h=None):
+            kh = exch_h[:, lo:hi].T
+            if chunk_exch_h is not None:
+                np.testing.assert_array_equal(cp.asnumpy(kh).view(np.uint32),
+                                              cp.asnumpy(chunk_exch_h).view(np.uint32))
+            solve(lo, hi, dz, rho, chunk_exch_h)
+            for qn, rate in zip(sources, rates):
+                captured.append((cp.asnumpy(qn[:, lo:hi].T), cp.asnumpy(dz), cp.asnumpy(rho),
+                                 cp.asnumpy(kh), delt, cp.asnumpy(rate[:, lo:hi].T)))
+        return chunk
+
+    monkeypatch.setattr(scalar_module, "scalar_pblmix_columns_cuda", separate)
+    monkeypatch.setattr(scalar_module, "scalar_pblmix_chunks", capture)
     for _ in range(3):
         step(state, cfg)
         assert not stability_report(state, cfg)["nan"]
     assert len(captured) == (12 if column_chunk is None else 84)
+    assert len(separate_calls) == (0 if batch else len(captured))
     if column_chunk == 7:
         # 48 columns make six 7-column calls and one 6-column final call.
         assert {entry[0].shape[0] for entry in captured} == {6, 7}

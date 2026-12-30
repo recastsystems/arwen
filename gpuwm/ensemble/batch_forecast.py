@@ -86,7 +86,8 @@ class PreparedRealEnsemble:
         if clock.lbc_reset_due():
             clock.mark_force()
         clock.prepare_step()
-        self.batch.elapsed_seconds = float(clock.elapsed_seconds_fp32)
+        from gpuwm.core.clock import launch_seconds
+        self.batch.elapsed_seconds = launch_seconds(clock)
         self.advance(refl_10cm_due=clock.history_rings_within_step())
         from gpuwm.vertical_step import stop_advice
         for member,report in enumerate(self.stability()):

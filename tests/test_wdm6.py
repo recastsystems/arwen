@@ -341,15 +341,17 @@ def test_wdm6_microphysics_dispatch_is_lazy_and_forwards_diagflag(
                             refl_10cm_due=True) is sentinel
 
 
-def test_wdm6_vertical_kernel_tiers_cover_80_without_enlarging_z49():
+def test_wdm6_vertical_kernel_tiers_stay_as_they_were_and_a_deeper_column_has_one():
     from gpuwm.core.wdm6 import _kernel_capacity
 
     assert _kernel_capacity(49) == 64
     assert _kernel_capacity(64) == 64
     assert _kernel_capacity(65) == 80
     assert _kernel_capacity(80) == 80
-    with pytest.raises(ValueError, match="2 <= nz <= 80"):
-        _kernel_capacity(81)
+    # Above 80 the column arrays live in a workspace, sized from the run's own depth.
+    assert _kernel_capacity(81) >= 81 and _kernel_capacity(200) >= 200
+    with pytest.raises(ValueError, match="nz"):
+        _kernel_capacity(1)
 
 
 def test_the_adapter_refuses_a_state_with_no_land_mask():

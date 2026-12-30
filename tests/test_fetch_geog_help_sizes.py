@@ -58,6 +58,8 @@ MEASURED_BUNDLE_BYTES = 2772782816
 #: thousands of tiles, so the table's byte sum is held to it within 5 %.
 MEASURED_WRF_STAGED_BYTES = 27.7e9
 WRF_STAGED_TOLERANCE = 0.05
+#: In the selection since the default suite reads them; not in the measured tree.
+WRF_ADDED_SINCE_MEASURED = ("lake_depth", "orogwd3_10m")
 
 
 def _fetch_geog_parser() -> tuple[argparse.ArgumentParser, str]:
@@ -121,7 +123,8 @@ def test_bundle_bytes_equal_the_measured_download():
 
 def test_wrf_table_total_is_the_staged_tree_within_tolerance():
     total = sum(archive_for(n).extracted_bytes
-                for n in parse_datasets(GEOG_CONSUMER_WRF))
+                for n in parse_datasets(GEOG_CONSUMER_WRF)
+                if n not in WRF_ADDED_SINCE_MEASURED)
     assert abs(total - MEASURED_WRF_STAGED_BYTES) <= \
         WRF_STAGED_TOLERANCE * MEASURED_WRF_STAGED_BYTES, total
 
@@ -151,11 +154,11 @@ def _doc_phrases():
          f"~{d_c} GB download, ~{d_u} GB unpacked for the default set", 1),
         ("docs/public/DATA.md",
          f"(~{w_c} GB download, ~{w_u} GB unpacked) and leaves out the other "
-         f"six default datasets (~{l_u} GB unpacked)", 1),
+         f"four default datasets (~{l_u} GB unpacked)", 1),
         ("docs/public/DATA.md",
          f"~{d_c} GB download, ~{d_u} GB unpacked; `--datasets wrf` stages "
          f"~{w_c} GB download, ~{w_u} GB unpacked and leaves out the other "
-         f"six default datasets (~{l_u} GB unpacked)", 1),
+         f"four default datasets (~{l_u} GB unpacked)", 1),
         ("docs/public/SETUP.md",
          f"about {d_c} GB to download and {d_u} GB unpacked", 1),
         ("README.md", f"downloads about {d_c} GB and takes about {d_u} GB of "
@@ -164,11 +167,11 @@ def _doc_phrases():
     ]
 
 
-def test_fourteen_and_six_are_the_table_counts():
+def test_fourteen_and_four_are_the_table_counts():
     wrf = parse_datasets(GEOG_CONSUMER_WRF)
     defaults = parse_datasets("default")
     assert len(defaults) == 14
-    assert len(defaults) - len(wrf) == 6
+    assert len(defaults) - len(wrf) == 4
 
 
 @pytest.mark.parametrize("path, phrase, count", _doc_phrases())

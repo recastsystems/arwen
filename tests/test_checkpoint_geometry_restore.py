@@ -24,7 +24,7 @@ def test_disjoint_descendant_uses_route_checkpoint_rebuild(monkeypatch, restore)
     model = SimpleNamespace(
         _prepared_by_grid_id={3: SimpleNamespace(static_fields=old_static)},
         walk_parent_first=lambda: iter(nodes))
-    corridor = SimpleNamespace(cache_sha256='0'*64, crop_at=lambda *args: new_static)
+    corridor = SimpleNamespace(cache_sha256='0'*64, provenance='synthetic corridor', base_at=None, crop_at=lambda *args: new_static)
     calls = []
     def factory(**kwargs):
         def initialize(dc, parent_node, **extra):
@@ -93,14 +93,20 @@ def test_disjoint_descendant_uses_route_checkpoint_rebuild(monkeypatch, restore)
 
 
 def test_a_nest_put_back_for_its_checkpoint_carried_no_rim():
-    from gpuwm.runtime import _relocate_restored_child
+    from gpuwm.core.relocation_runner import RelocationRunner
+    from gpuwm.experiment import RelocationConfig
+    from gpuwm.io import nest_ground
     plane, _parent, child = _cpu_tree()
     child.clock.spec, child.clock.tick_den = SimpleNamespace(start_ticks=0), 1
-    runner = SimpleNamespace(config=None, initializer=_initializer(plane), staging='host',
-                             static_provenance='synthetic corridor', on_child_built=None)
-    _relocate_restored_child(SimpleNamespace(), child, runner,
-                             (child.cfg.i_parent_start + 1, child.cfg.j_parent_start))
-    assert child.grid == 'new-grid' and child._carried_rim is None
+    # Further than one move may go: the run made it in two.
+    runner = RelocationRunner(
+        config=RelocationConfig(enabled=True, grid_id=2, max_move_parent_cells=1, cadence_seconds=None),
+        schedule=SimpleNamespace(clock=SimpleNamespace(tick_den=1), period_ticks=1), provider=object(),
+        on_child_built=lambda *args: None, initializer=_initializer(plane), static_provenance='synthetic corridor')
+    place = (child.cfg.i_parent_start + 1, child.cfg.j_parent_start + 1)
+    nest_ground.put_back(SimpleNamespace(nodes_by_grid_id={2: child}), runner, {2: place})
+    assert (child.cfg.i_parent_start, child.cfg.j_parent_start) == place
+    assert child.grid == 'new-grid' and getattr(child, '_carried_rim', None) is None
 
 
 def test_checkpoint_preparer_does_not_change_live_preparer():
@@ -163,3 +169,61 @@ def test_disjoint_mover_rebuild_carries_no_state_live_or_restored(restore):
     assert receipt['parent_bitwise_unchanged']
     assert receipt['transplant']['checkpoint_reconstruction']
     np.testing.assert_array_equal(child.state.thp, _ramp_state(6, 6, offset=5e5).thp)
+
+
+@pytest.mark.parametrize('road', ['host', 'device'])
+def test_a_nest_inside_a_moving_nest_keeps_its_previous_moist_theta(monkeypatch, road):
+    """use_theta_m = 1 converts the next step's heating with t_1, the theta of
+    the step before. The mover kept it on its old ground; a nest riding on
+    it had t_1 replaced with the current theta at every move.  On a card with
+    room for a second copy the outgoing nest stays there until it is carried;
+    it went to host memory and back at every move."""
+    from gpuwm.core import nest_relocation
+    from gpuwm import runtime
+    from gpuwm.ingest import relocation_init
+    plane, parent, child = _cpu_tree()
+    grand = _grandchild(child, ratio=3, nx=60, ny=60)
+    grand.clock.spec = SimpleNamespace(start_ticks=0)
+    grand.clock.tick_den = 1
+    grand.state.elapsed_seconds = 0.0
+    for state in (child.state, grand.state):
+        state.use_theta_m = 1
+        state.thp0 = state.thp - np.float32(0.5)
+    grand.state.pb = np.ones((60, 60), np.float32)
+    before = grand.state.thp0.copy()
+    nodes = (parent, child, grand)
+    static = {'LANDMASK': np.ones((60, 60), dtype=np.float32)}
+    model = SimpleNamespace(
+        _prepared_by_grid_id={3: SimpleNamespace(static_fields=static)},
+        walk_parent_first=lambda: iter(nodes))
+
+    def cold(nx, ny):
+        state = _ramp_state(nx, ny, offset=5.0e5, with_seeds=True,
+                            statics=np.ones((ny, nx), np.float32))
+        state.use_theta_m = 1
+        state.thp0[...] = -7.0      # the initializer's own t_1
+        return state
+    monkeypatch.setattr(relocation_init, 'real_relocation_initializer',
+                        lambda **_: lambda dc, parent_node, **extra: SimpleNamespace(
+                            state=cold(60, 60), grid='new-grid', static_fields=static))
+    monkeypatch.setattr(runtime.PreparedTreeRelocationChildPreparer, '_rebuild_driver',
+                        lambda self, *args, **kwargs: 0.0)
+    outgoing, asked = grand.state, []
+    monkeypatch.setattr(nest_relocation, 'choose_staging',
+                        lambda state, copies=1: (copies == 1 and asked.append(state)) or (road, {'chosen': road}))
+    if road == 'device':
+        monkeypatch.setattr(nest_relocation, 'snapshot_state_to_host', None)
+    reground = runtime.build_prepared_tree_descendant_regrounder(
+        SimpleNamespace(domains=(parent.cfg, child.cfg, grand.cfg), vertical=None), model=model,
+        corridors={3: SimpleNamespace(cache_sha256='0'*64, provenance='synthetic corridor', base_at=None, crop_at=lambda *args: static)},
+        moving_roots={2})
+    receipt = relocate_child(
+        child, i_parent_start=child.cfg.i_parent_start + 1, j_parent_start=child.cfg.j_parent_start,
+        initializer=_initializer(plane), static_provenance='synthetic corridor',
+        state_digest=lambda state: 'digest', staging='device', reground_descendant=reground)
+    assert receipt['descendants'][0]['reground']['staging'] == {'mode': road, 'auto': {'chosen': road}}
+    assert len(asked) == 1 and asked[0] is outgoing and outgoing.thp is None and grand.state is not outgoing
+    shift = 3 * int(child.cfg.parent_grid_ratio)
+    assert receipt['descendants'][0]['reground']['transplant']['stamped']['thp0']
+    np.testing.assert_array_equal(grand.state.thp0[..., :60 - shift], before[..., shift:])
+    np.testing.assert_array_equal(grand.state.thp0[..., 60 - shift:], -7.0)

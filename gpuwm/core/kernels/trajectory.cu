@@ -124,21 +124,31 @@ extern "C" __global__ void trajectory_advance(float *coords,int capacity,int cou
  const int* moving,int code,const float* proj,float dt,float rdx,float rdy,
  const float* ru,const float* rv,const float* ww,const float* mut,const float* muu,const float* muv,
  const float* mt,const float* muf,const float* mvf,const float* c1h,const float* c2h,
- const float* c1f,const float* c2f,const float* znw,int nx,int ny,int nz) {
+ const float* c1f,const float* c2f,const float* znw,int nx,int ny,int nz,
+ int wx,int wy,int i0,int i1,int j0,int j1,int strays,int* mine) {
+ // nx,ny are the domain's. The fields are wx by wy columns of it, their pointers shifted so that the domain's
+ // own i,j find them. With `mine`, a window moves the points whose cell is its own (i0<i<=i1, j0<j<=j1) and says
+ // which; the one window with `strays` answers for those outside the domain. mine==0: all points, one field.
  int n=blockIdx.x*blockDim.x+threadIdx.x;if(n>=count)return;
+ if(mine)mine[n]=0;
  float &x=coords[n],&y=coords[capacity+n],&z=coords[2*capacity+n],&lon=coords[3*capacity+n],&lat=coords[4*capacity+n];
  if(x==-9999.f)return;
  // Native has_proj_map omits spherical polar stereographic (code=2).
  bool has=code!=2;
  if(has)tllij(code,proj,lat,lon,x,y);
  int i=(int)floorf(x),j=(int)floorf(y),k=(int)floorf(z);
+ if(mine) {
+  bool stray=i<1||i>nx||j<1||j>ny;
+  mine[n]=stray?strays:(i>i0&&i<=i1&&j>j0&&j<=j1);
+  if(!mine[n])return;
+ }
  if(i<1||i>nx||j<1||j>ny||k>nz) {x=y=z=lon=lat=-9999.f;return;}
  if(!moving[n])return;
  // module_em.F:2661-2674 only initializes local u/v/w through
  // ide-1,jde-1. Staggered interpolation in the final half-cell reads
  // an uninitialized native temporary. No deterministic word exists there.
  if(x>=float(nx)-.5f||y>=float(ny)-.5f||k<1||k>=nz) {x=y=z=lon=lat=__int_as_float(0x7fc00000);return;}
- TW w={{ru,nx+1,ny},{rv,nx,ny+1},{ww,nx,ny},{mut,nx},{muu,nx+1},{muv,nx},{mt,nx},{muf,nx+1},{mvf,nx},c1h,c2h,c1f,c2f};
+ TW w={{ru,wx+1,wy},{rv,wx,wy+1},{ww,wx,wy},{mut,wx},{muu,wx+1},{muv,wx},{mt,wx},{muf,wx+1},{mvf,wx},c1h,c2h,c1f,c2f};
  int iu=i+(x-float(i)>=.5f),jv=j+(y-float(j)>=.5f),kw=k+(z-float(k)>=.5f);
  float ul=tplane(w,0,iu,j,k,x,y,z),uu=tplane(w,0,iu,j,k+1,x,y,z);
  float u=uu*fabsf(float(k)-z)+ul*fabsf(float(k+1)-z);
@@ -208,6 +218,8 @@ extern "C" __global__ void trajectory_sample(const float* coords,int capacity,in
  // Native always records coordinates, including inactive time intervals.
  if(c<5){out[target]=coords[c*capacity+n];return;}
  int v=c-5;
+ // A point in the final half-cell has no native position (trajectory_advance): no field is read for it.
+ if(isnan(x)||isnan(y)||isnan(z)){out[target]=__int_as_float(0x7fc00000);return;}
  if(!active[n]||!requested[v*count+n]||x<1.f||x>nx||y<1.f||y>ny||z<1.f||z>nz){out[target]=-9999.f;return;}
  const int* d=desc+v*4;
  TF f={(const float*)ptrs[v*3],(const float*)ptrs[v*3+1],(const float*)ptrs[v*3+2],d[0],d[1],d[2],d[3]};

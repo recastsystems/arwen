@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
+from gpuwm import offline
 from gpuwm.filesystem_paths import publish_new
 
 
@@ -120,6 +121,7 @@ def _silent(*args, **kwargs):
 
 
 def _client(progress):
+    offline.refuse("this ERA5 request")          # the client opens connections of its own
     try:
         import cdsapi
     except ImportError:

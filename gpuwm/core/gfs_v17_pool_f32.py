@@ -1398,8 +1398,9 @@ class GfsV17BindingsF32:
             zu = -7000.0 * np.log(pmb / settings0.pref)
             from gpuwm.core import gfs_v17_whole_mesh     # the resolution row from the whole mesh's cells
             own_area = cp.asnumpy(_bind.need(f, "cell_area", s))
+            from gpuwm.ingest.host_arrays import mean
             area = gfs_v17_whole_mesh.cell_area(own_area)
-            settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(area.mean())), **self.drag_overrides)
+            settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(mean(area))), **self.drag_overrides)
             rows = U.column_rows(own_area, area, self.drag_overrides)   # a variable mesh: each cell's own row
             drag = U.GfsV17Drag(zu, settings, precision="single", rows=rows)
             mnt = _bind.get(f, "statistical_measures_of_subgrid_orography_collection_array")
@@ -1891,14 +1892,17 @@ class GfsV17HostF32:
         f["tendency_of_vertically_diffused_tracer_concentration"] = f["tendency_of_tracer_concentration"]
         self._aliased_stds = aliased_stds
 
-        lat = np.radians(np.asarray(latitude_deg, np.float64).reshape(-1))
-        lon = np.mod(np.radians(np.asarray(longitude_deg, np.float64).reshape(-1)), 2.0 * math.pi)
-        area = np.asarray(cell_area_m2, np.float64).reshape(-1)
+        from gpuwm.ingest.field_formula import compute
+        from gpuwm.ingest.host_arrays import contiguous
+        lat = compute("angle * share", angle=contiguous(latitude_deg).reshape(-1), share=math.pi / 180.0)
+        lon = compute("angle * share % turn", angle=contiguous(longitude_deg).reshape(-1), share=math.pi / 180.0,
+                      turn=2.0 * math.pi)
+        area = contiguous(cell_area_m2).reshape(-1)
         self._lat_rad_host = lat
         self._lon_rad_host = lon
 
         def put_f32(k, v):
-            arr = cp.asarray(np.ascontiguousarray(v, dtype=np.float32))
+            arr = cp.asarray(contiguous(v, np.float32))
             if k in f and hasattr(f[k], "shape"):
                 f[k][...] = arr
             else:
@@ -1906,19 +1910,19 @@ class GfsV17HostF32:
 
         put_f32("latitude", lat)
         put_f32("longitude", lon)
-        put_f32("latitude_in_degree", np.degrees(lat))
-        put_f32("longitude_in_degree", np.degrees(lon))
-        put_f32("sine_of_latitude", np.sin(lat))
-        put_f32("cosine_of_latitude", np.cos(lat))
+        put_f32("latitude_in_degree", compute("angle * share", angle=lat, share=180.0 / math.pi))
+        put_f32("longitude_in_degree", compute("angle * share", angle=lon, share=180.0 / math.pi))
+        put_f32("sine_of_latitude", compute("sine(angle)", angle=lat))
+        put_f32("cosine_of_latitude", compute("cosine(angle)", angle=lat))
         put_f32("cell_area", area)
-        put_f32("characteristic_grid_lengthscale", np.sqrt(area))
-        put_f32("height_above_mean_sea_level", np.asarray(terrain_height_m, np.float64).reshape(-1))
+        put_f32("characteristic_grid_lengthscale", compute("sqrt(area)", area=area))
+        put_f32("height_above_mean_sea_level", contiguous(terrain_height_m).reshape(-1))
 
         if cells is None:
             cells = _host.registered_start_cells()
         if nmesh is None:
             nmesh = _host.registered_start_nmesh()
-        self.cells = np.arange(self.ncol, dtype=np.int64) if cells is None else np.asarray(cells, dtype=np.int64).reshape(-1)
+        self.cells = np.arange(self.ncol, dtype=np.int64) if cells is None else contiguous(cells, np.int64).reshape(-1)
         if self.cells.size != self.ncol:
             raise ValueError(f"GfsV17HostF32 cells length {self.cells.size} != ncol {self.ncol}")
         self.nmesh = self.ncol if nmesh is None else int(nmesh)
@@ -2028,51 +2032,61 @@ class GfsV17HostF32:
 
     def _load_start(self, path):
         import cupy as cp
+        from gpuwm.ingest.field_formula import compute, count
+        from gpuwm.ingest.host_arrays import contiguous, take_columns, take_levels
         from gpuwm.io.ncdata import Dataset
         f = self.f
         with Dataset(path) as d:
             d.set_auto_mask(False)
             idx = self.cells
-            _full = (idx.size == self.nmesh and np.array_equal(idx, np.arange(self.ncol, dtype=np.int64)))
+            _full = (idx.size == self.nmesh
+                     and not count("own != place", own=idx, place=np.arange(self.ncol, dtype=np.int64)))
+
+            def own(arr):
+                return arr[..., : self.ncol] if _full else take_columns(arr, idx)
 
             def col(name):
-                arr = np.asarray(d.variables[name][...], np.float64).reshape(-1)
-                return arr[: self.ncol] if _full else arr[idx]
+                return own(contiguous(d.variables[name][...]).reshape(-1))
+
+            def single(value):
+                return cp.asarray(contiguous(value, np.float32))
 
             for name, (std, scale) in _host._COMPANION.items():
                 if name in d.variables and std in f:
-                    f[std][...] = cp.asarray(col(name) * scale).astype(f[std].dtype)
+                    f[std][...] = cp.asarray(compute("start * scale", start=col(name), scale=scale)).astype(f[std].dtype)
             slmsk = col("gfs_slmsk")
-            f["sea_land_ice_mask"][...] = cp.asarray(np.rint(slmsk).astype(np.int32))
-            f["sea_area_fraction"][...] = cp.asarray((1.0 - col("gfs_landfrac") - col("gfs_lakefrac")).astype(np.float32))
+            f["sea_land_ice_mask"][...] = cp.asarray(compute("round(surface)", surface=slmsk, dtype=np.int32))
+            f["sea_area_fraction"][...] = cp.asarray(compute(
+                "1.0 - land - lake", land=col("gfs_landfrac"), lake=col("gfs_lakefrac"), dtype=np.float32))
             for k in range(4):
-                f["soil_temperature"][k] = cp.asarray(col("gfs_stc%d" % (k + 1)).astype(np.float32))
-                f["volume_fraction_of_condensed_water_in_soil"][k] = cp.asarray(col("gfs_smc%d" % (k + 1)).astype(np.float32))
-                f["volume_fraction_of_unfrozen_water_in_soil"][k] = cp.asarray(col("gfs_slc%d" % (k + 1)).astype(np.float32))
-            land = slmsk == 1
-            icy = slmsk == 2
+                f["soil_temperature"][k] = single(col("gfs_stc%d" % (k + 1)))
+                f["volume_fraction_of_condensed_water_in_soil"][k] = single(col("gfs_smc%d" % (k + 1)))
+                f["volume_fraction_of_unfrozen_water_in_soil"][k] = single(col("gfs_slc%d" % (k + 1)))
             weasd, snowd = col("gfs_weasd"), col("gfs_snowd")
+
+            def over(surface, amount):
+                return compute("where(kind == surface, amount, 0.0)", kind=slmsk, surface=surface, amount=amount)
+
             for std, val in (("lwe_thickness_of_surface_snow_amount", weasd),
                              ("lwe_surface_snow", snowd),
-                             ("water_equivalent_accumulated_snow_depth_over_land", np.where(land, weasd, 0.0)),
-                             ("surface_snow_thickness_water_equivalent_over_land", np.where(land, snowd, 0.0)),
-                             ("water_equivalent_accumulated_snow_depth_over_ice", np.where(icy, weasd, 0.0)),
-                             ("surface_snow_thickness_water_equivalent_over_ice", np.where(icy, snowd, 0.0))):
+                             ("water_equivalent_accumulated_snow_depth_over_land", over(1, weasd)),
+                             ("surface_snow_thickness_water_equivalent_over_land", over(1, snowd)),
+                             ("water_equivalent_accumulated_snow_depth_over_ice", over(2, weasd)),
+                             ("surface_snow_thickness_water_equivalent_over_ice", over(2, snowd))):
                 if std in f:
-                    f[std][...] = cp.asarray(val.astype(np.float32))
+                    f[std][...] = single(val)
             ti = f.get("temperature_in_ice_layer")
             if ti is not None:
-                ti[0] = cp.asarray(col("gfs_tiice1").astype(np.float32))
-                ti[1] = cp.asarray(col("gfs_tiice2").astype(np.float32))
+                ti[0] = single(col("gfs_tiice1"))
+                ti[1] = single(col("gfs_tiice2"))
             for scheme in ("sfc_nst_pre", "sfc_nst", "sfc_nst_post", "noahmpdrv"):
                 for local, std in _bind.local_to_standard(scheme).items():
                     name = "gfs_" + local
                     if name not in d.variables or std not in f:
                         continue
-                    arr = np.asarray(d.variables[name][...], np.float64)
-                    v = arr[: self.ncol] if _full else arr[idx]
-                    v = v.reshape(v.shape[0], -1).T if v.ndim == 2 else v.reshape(-1)
-                    f[std][...] = cp.asarray(np.ascontiguousarray(v)).astype(f[std].dtype)
+                    v = np.asarray(d.variables[name][...])
+                    v = own(contiguous(v.T if v.ndim == 2 else v))      # a level a row, as the pool has it
+                    f[std][...] = cp.asarray(contiguous(v)).astype(f[std].dtype)
             hp = f["statistical_measures_of_subgrid_orography_collection_array"]
             order = ["gfs_var_ls", "gfs_oc1_ls", "gfs_oa1_ls", "gfs_oa2_ls", "gfs_oa3_ls", "gfs_oa4_ls", "gfs_ol1_ls",
                      "gfs_ol2_ls", "gfs_ol3_ls", "gfs_ol4_ls", "gfs_theta", "gfs_gamma", "gfs_sigma", None,
@@ -2080,13 +2094,14 @@ class GfsV17HostF32:
                      "gfs_ol2ss", "gfs_ol3ss", "gfs_ol4ss"]
             for j, name in enumerate(order):
                 if name is not None and name in d.variables:
-                    hp[j] = cp.asarray(col(name).astype(np.float32))
-            hp[13] = cp.asarray(np.maximum(col("gfs_elvmax") - col("gfs_orog"), 0.0).astype(np.float32))
+                    hp[j] = single(col(name))
+            hp[13] = cp.asarray(compute("maximum(top - mean, 0.0)", top=col("gfs_elvmax"), mean=col("gfs_orog"),
+                                        dtype=np.float32))
             if "standard_deviation_of_subgrid_orography" in f:
                 f["standard_deviation_of_subgrid_orography"][...] = hp[0]
             if "o3mr" in d.variables:
-                _o3 = np.asarray(d.variables["o3mr"][0], np.float64)
-                self.o3mr0 = _o3[: self.ncol] if _full else _o3[idx]
+                _o3 = contiguous(d.variables["o3mr"][0])
+                self.o3mr0 = _o3[: self.ncol] if _full else take_levels(_o3, idx)
             else:
                 self.o3mr0 = None
         for std, val in (("surface_longwave_emissivity_over_land", 0.95),
@@ -2834,7 +2849,10 @@ def _brought_home(cp, values) -> np.ndarray:
     """``values`` as a host array of its own, in C order; 0-d arrays stay 0-d.  A card's array comes home as a new host
     array: copying that once more took 2.0 s of a 163,842-cell checkpoint."""
     home = cp.asnumpy(values)
-    return home if home is not values and home.base is None and home.flags.c_contiguous else np.array(home, order="C")
+    if home is not values and home.base is None and home.flags.c_contiguous:
+        return home
+    from gpuwm.ingest.host_arrays import contiguous, duplicate
+    return (duplicate if home.flags.c_contiguous else contiguous)(home, *(() if home.flags.c_contiguous else (home.dtype,)))
 
 
 def _is_array(v) -> bool:

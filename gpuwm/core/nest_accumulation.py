@@ -1,4 +1,9 @@
-"""Nest-only precipitation on a fixed native-grid lattice.
+"""The rain totals of ground a moving nest reaches.
+
+The rule is WRF's (:func:`relocate`): new ground starts from the parent's
+totals there. ``nest_accumulation_archive = true`` keeps nest-only totals
+instead, on a fixed native-grid lattice, and the rest of this text is about
+that archive.
 
 The archive grows only at relocation. It never fills unvisited ground with
 parent precipitation. A return to a former placement restores that nest's
@@ -91,9 +96,9 @@ def install(state, archive):
 
 
 def relocate(archive, values, plan, ring, parent_node, child_dc):
-    """One policy for resident and streamed moves; explicit legacy control."""
-    if not getattr(child_dc.run, 'nest_accumulation_archive', True):
-        from gpuwm.core.physics_continuation import parent_strip_accumulations
+    """One rule for whole, tiled and split nests: the parent's totals, or the nest-only archive where it is asked for."""
+    from gpuwm.core.physics_continuation import nest_only_totals, parent_strip_accumulations
+    if not nest_only_totals(child_dc):
         seed, receipt = parent_strip_accumulations(parent_node, child_dc, values)
         receipt['old_ring_cells'] = ring
         return {}, seed, receipt

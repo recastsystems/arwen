@@ -43,9 +43,10 @@ def test_stock_export_uses_the_real_registry_names():
     assert [f.netcdf_name for f in row.wrfinput_fields] == ['QVAPOR','QCLOUD','QRAIN','QICE','CWM']
     assert [f.netcdf_name for f in row.runtime_state_not_wrfinput] == ['F_ICE_PHY','F_RAIN_PHY','F_RIMEF_PHY']
 
-def test_mixed_edge_refusal_names_the_missing_rime_closure():
-    from gpuwm.core.microphysics_transition import _UNVALIDATED_MIXED_EDGE_REASONS
-    assert 'sedimentation' in _UNVALIDATED_MIXED_EDGE_REASONS[5][1]
+def test_a_mixed_edge_closes_the_rime_factor():
+    from gpuwm.core import microphysics_transition as mt
+    assert 5 in mt.PORTED_MP_PHYSICS and 5 not in mt.UNVALIDATED_MIXED_EDGE_SELECTORS
+    assert mt._STATE_FIELDS[5] == ('f_rimef',)
 
 def test_the_radius_uses_stock_wrf_dum2_order():
     # This is a port contract, backed by the full strict column comparison.

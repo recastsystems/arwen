@@ -596,49 +596,7 @@ def test_a_wheel_carrying_an_on_demand_artifact_is_refused(publication, tmp_path
 def test_the_on_demand_set_is_read_from_the_tagged_declaration(publication):
     from gpuwm import bridge_assets
     repo = Path(__file__).resolve().parents[1]
-    # The last five are the default-on hydro door's provider tools, declared on
-    # demand by e81d769e735 (2.9.3 improve-1, default-on hydro never attached).
-    assert publication.on_demand_artifacts(repo) == {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_prepbufr", "rw_madis",
-                                                    "rw_radar_feeds", "rw_mrms", "rw_stage4", "rw_asos", "rw_goes",
-                                                    "rw_opera", "rw_soundings", "rw_nextgen_verify",
-                                                    "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric",
-                                                    "nextgen-reservoir-prepare", "rw_hydro_init",
-                                                    # 3.0.14: the opt-in NCEP suite programs.
-                                                    "rw_rrfs_upp", "rw_ncep_products", "rw_href",
-                                                    # 2.9.4 capability lanes, declared on demand: ocean
-                                                    # preparation (cap-waves-couple), ocean SST verification
-                                                    # (cap-slab-ocean), ice observation binding (cap-fzra),
-                                                    # storm-surge bathymetry (cap-surge).
-                                                    "rw_ocean", "rw_ocean_verify", "rw_ice_verify",
-                                                    "rw_bathy",
-                                                    # 2.9.4 (PyPI per-file limit): verification and
-                                                    # post-run doors no forecast reaches.
-                                                    "rw_hail", "rw_airnow", "rw_scoreboard",
-                                                    "rw_tc_fields", "rw_fire_indices",
-                                                    # Post-2.9.4 native Rust hydro output.
-                                                    "rw_nextgen_output",
-                                                    # 2.9.9 (PyPI per-file limit): the probability renderer.
-                                                    "rw_probgrid",
-                                                    # 2.9.10 (PyPI per-file limit): the Icechunk writer and
-                                                    # the gpuwm-hex RRFS init binaries.
-                                                    "rw_icechunk", "rw_mpas_init_v831",
-                                                    "rw_mpas_gsl_oro",
-                                                    # 2.9.11 (PyPI per-file limit): opt-in simulated
-                                                    # radar, ML export, the wind-farm table decoder
-                                                    # and the hydro door's payload library.
-                                                    "rw_simradar", "rw_mlexport", "rw-wind-table",
-                                                    "nextgen_hydrofabric",
-                                                    # 3.0 opt-in preparation and observation helpers.
-                                                    "rw_fddaobs", "rw_waves_data",
-                                                    "rw_waves_coupled_prepare",
-                                                    # 3.0 hurricane line: verification tools.
-                                                    "rw_tc_rmw_score", "tc-verify",
-                                                    # 3.0 SIZE-01 (PyPI per-file limit).
-                                                    "rw_history_grib2", "rw_odim", "rw_mpas_static",
-                                                    "rw_mpas_lbc", "rw_mpas_convert",
-                                                    "rw_mpas_geometry", "rw_mpas_mesh",
-                                                    "rw_storm_merge", "rw_tc_vitals",
-                                                    "public-aerosol-build", "aerosol-grid"} == {
+    assert publication.on_demand_artifacts(repo) == {
         a.name for a in bridge_assets.on_demand_artifacts()}
     # The global worker's packer stays in the wheel: a global run without it
     # builds its statics natively (about 2,000 s at T255).

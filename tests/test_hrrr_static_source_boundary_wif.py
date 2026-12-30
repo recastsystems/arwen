@@ -156,7 +156,7 @@ def _run_cfg(mp_physics):
         nx=E_WE - 1, ny=E_SN - 1, nz=8, dx=3000.0, dy=3000.0, ztop=18000.0,
         dt=15.0, run_seconds=3600.0, hybrid_opt=2, etac=0.2, moist=True,
         mp_physics=mp_physics, spec_bdy_width=WIDTH,
-        **({"aer_init_opt": 1, "wif_input_opt": 1} if mp_physics == 28
+        **({"aer_init_opt": 1, "wif_input_opt": 1} if mp_physics in (28, 29, 38)
            else {}))
 
 
@@ -267,7 +267,21 @@ def test_a_strip_with_no_coordinates_still_refuses_the_named_climatology(
     assert seen == []
 
 
-def test_only_an_mp28_root_ships_strip_geodesy(hrrr_cone_source, monkeypatch,
+@pytest.mark.parametrize("mp_physics", [28, 29, 38])
+def test_every_aerosol_aware_thompson_root_ships_strip_geodesy(
+        hrrr_cone_source, monkeypatch, tmp_path, mp_physics):
+    """THE BREAKAGE: RCON (29) reads the same climatology on every strip, its
+    strips came without coordinates, and an HRRR start of it stopped there."""
+    grid, static = _root_static(hrrr_cone_source, monkeypatch, tmp_path)
+    strips = hrrr_runner._boundary_static_sides(
+        static, grid, _run_cfg(mp_physics), width=WIDTH)
+    lat, _ = grid.latlon_mass()
+    np.testing.assert_allclose(
+        strips["south"]["XLAT_M"], np.asarray(lat)[:WIDTH], rtol=0, atol=1e-5)
+    assert all("XLONG_M" in fields for fields in strips.values())
+
+
+def test_only_an_aerosol_aware_root_ships_strip_geodesy(hrrr_cone_source, monkeypatch,
                                                tmp_path):
     grid, static = _root_static(hrrr_cone_source, monkeypatch, tmp_path)
     plain = hrrr_runner._boundary_static_sides(

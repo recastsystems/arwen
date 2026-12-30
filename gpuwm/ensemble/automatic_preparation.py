@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ensemble.automatic_sources import _canonical, _digest
 from gpuwm.ensemble.physical_store import digest_file
 from gpuwm.ensemble.source_preparation import PostedSourcePreparation
@@ -95,7 +96,6 @@ def materialize_source_controls(recipe, trajectory, template, *, root):
         return arguments
     if config_path is None:
         raise ValueError(f"{trajectory.source} donor brackets require its existing experiment-config template")
-    import tomllib
     from copy import deepcopy
     from gpuwm.experiment import load_experiment
     from gpuwm.toml_document import emit_experiment_toml
@@ -104,7 +104,7 @@ def materialize_source_controls(recipe, trajectory, template, *, root):
     original = load_experiment(original_path)
     if len(original.domains) != 1 and (start != recipe.start or end != recipe.end):
         raise ValueError("recentered domain trees need per-domain physical capture before native donor bracket expansion")
-    raw = tomllib.loads(original_path.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(original_path)
     changed = deepcopy(raw)
     if "case_data" in changed:
         from gpuwm.case_data import resolved_case_data_paths
@@ -292,7 +292,8 @@ class AutomaticPreparationOwner:
     def _launch(self, command, *, identity, role):
         log = self.root / "logs" / (identity + "." + role + ".log")
         log.parent.mkdir(parents=True, exist_ok=True)
-        environment = dict(os.environ)
+        from gpuwm.runtime_manifest import child_module_env
+        environment = child_module_env()
         environment.update(CUDA_VISIBLE_DEVICES="", GPUWM_NO_LOCAL_GPU="1",
                            OMP_NUM_THREADS=str(self.cpu_workers), OPENBLAS_NUM_THREADS=str(self.cpu_workers),
                            MKL_NUM_THREADS=str(self.cpu_workers), RAYON_NUM_THREADS=str(self.cpu_workers))
@@ -349,8 +350,7 @@ class AutomaticPreparationOwner:
         configuration = {item.role: item.sha256 for item in captured.configuration_files}
         experiment = _option(arguments, "--experiment-config")
         if experiment is not None:
-            import tomllib
-            tables = tomllib.loads(Path(experiment).read_text(encoding="utf-8-sig"))
+            tables = read_config_tables(experiment)
             tables.pop("fetch", None)
             tables.pop("ensemble", None)
             configuration["--experiment-config"] = _digest(json.loads(json.dumps(tables, default=str)))

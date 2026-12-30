@@ -620,11 +620,13 @@ def _cold_start_once(inputs, params):
             repr(params.bundle).encode("utf-8")).hexdigest())
         _BUNDLE_DIGESTS.clear()
         _BUNDLE_DIGESTS[id(params.bundle)] = entry
-    digest = hashlib.sha256()
+    from gpuwm.io.npfiles import Sha256
+
+    digest = Sha256()
     for array in inputs:
         array = np.ascontiguousarray(array)
         digest.update(f"{array.dtype.str}{array.shape}".encode("ascii"))
-        digest.update(array.tobytes())
+        digest.update(array)
     key = (digest.hexdigest(), str(params.dataset_identifier), entry[1])
     cold = _COLD_STARTS.get(key)
     if cold is None:
@@ -761,6 +763,81 @@ def _mass_commit(fields, work, params, lakemodel):
                                          0.)
 
 
+def _hail_columns(fields, precipitation, *, arrays, xice_threshold=XICE_THRESHOLD, lakemodel=False):
+    """Tagged water equivalent (mm) entering this call, already part of SWE or fall.
+
+    A fresh graupel increment and the bulk density of a compact pack are
+    both ambiguous. Only separately reported hail can start this tag.
+    """
+    zero = arrays.float32(0.)
+    carried = fields.get("ruc_hail_pack")
+    if carried is None:
+        # Standalone surface drivers may supply a cold state directly.
+        carried = fields["ruc_hail_pack"] = arrays.zeros_like(fields["snow"])
+    previous = arrays.minimum(carried, fields["snow"])
+    pending = arrays.maximum(zero, previous) + arrays.maximum(zero, precipitation.hail_nonconvective)
+    land = (fields["xland"] < 1.5) & (fields["xice"] < xice_threshold)
+    if lakemodel:
+        land &= fields["lakemask"] != 1
+    return arrays.where(land, pending, zero)
+
+
+def _store_hail(fields, incoming, dt, *, arrays):
+    """Retire tagged ice first when a mixed pack melts. Never add water."""
+    zero = arrays.float32(0.)
+    loss = arrays.maximum(zero, fields["ruc_smelt"]) * arrays.float32(1000. * dt)
+    fields["ruc_hail_pack"][...] = arrays.maximum(
+        zero, arrays.minimum(fields["snow"], incoming - loss))
+
+
+def _ruc_hail_forcing(fields, precipitation, mp_physics, *, arrays):
+    """Present hail as dense frozen precipitation to the two RUC drivers.
+
+    RAINNCV and RAINBL already include hail (NSSL, Milbrandt, Goddard,
+    WSM7, WDM7, UDM and corrected NTU). LSMRUC subtracts GRAUPELNCV
+    from the frozen residual, so only that category needs the extra mass.
+    Reconstruct the frozen fraction over the same accumulation interval
+    in hail columns. The last microphysics call alone can even be dry.
+    Leave the original six accumulators intact for clear() and restart.
+    """
+    from dataclasses import replace
+
+    xp = arrays
+    zero, one = xp.float32(0), xp.float32(1)
+    hail = precipitation.hail_nonconvective
+    falling = hail > zero
+    total = precipitation.rain_nonconvective
+    snow = precipitation.snow_nonconvective
+    graupel = precipitation.graupel_nonconvective
+    dense = xp.where(falling, graupel + hail, graupel)
+    if mp_physics == 27:
+        # UDM 2687-2725 counts hail in snow as well, and omits graupel
+        # from SR. Move the hail out of snow before combining the amounts.
+        snow = xp.where(falling, xp.maximum(zero, snow - hail), snow)
+    frozen = snow + dense
+    if mp_physics == 56:
+        from gpuwm import numerics
+        from gpuwm.core.ntu_corrections import left_out
+        if numerics.mode() == "strict" or "NTU_GROUND_GETS_ALL" in left_out():
+            # Native NTU reports raindrops alone in RAINNCV, unlike
+            # RAINNC. Restore the three reported frozen increments once
+            # to both totals, preserving RAINBL - RAINNCV (convection).
+            total = xp.where(falling, total + frozen, total)
+            fields = dict(fields, rainbl=xp.where(
+                falling, fields["rainbl"] + frozen, fields["rainbl"]))
+    if mp_physics == 7:
+        # Goddard includes cloud ice only in SR. For direct single-call
+        # inputs without a driver, the supplied SR spans that call.
+        all_frozen = fields.get("ruc_frozen_ncv")
+        if all_frozen is None:
+            all_frozen = total * fields["sr"]
+        frozen = xp.maximum(frozen, all_frozen)
+    fraction = frozen / xp.where(total > zero, total, one)
+    fields["sr"][...] = xp.where(falling, xp.minimum(one, fraction), fields["sr"])
+    return fields, replace(precipitation, rain_nonconvective=total,
+                           snow_nonconvective=snow, graupel_nonconvective=dense)
+
+
 def ruc_lsm_step(
     fields,
     atmosphere: Mapping[str, object],
@@ -783,6 +860,8 @@ def ruc_lsm_step(
     ruc_snow: str = "wrf_461",
     alb_sol: int = 0,
     ruc_snow_closure: bool = False,
+    ruc_hail_melt: bool = False,
+    mp_physics: int = 0,
 ) -> dict[str, int]:
     """One ``CASE (RUCLSMSCHEME)`` arm.  Mutates ``fields`` in place.
 
@@ -793,12 +872,12 @@ def ruc_lsm_step(
     """
     import cupy as cp
 
-    from gpuwm.core.ruc_tier import (ruc_snow_closure_active,
-                                     ruc_snow_closure_scope)
-    if ruc_snow_closure and not ruc_snow_closure_active():
-        # Experimental, opt-in: the snow energy closure compiles and runs
-        # for this step only (gpuwm.core.ruc_tier._RUC_SNOW_CLOSURE).
-        with ruc_snow_closure_scope(True):
+    from gpuwm.core.ruc_tier import (ruc_hail_melt_active, ruc_hail_melt_scope,
+                                     ruc_snow_closure_active, ruc_snow_closure_scope)
+    if ((ruc_snow_closure and not ruc_snow_closure_active())
+            or (ruc_hail_melt and not ruc_hail_melt_active())):
+        with (ruc_snow_closure_scope(ruc_snow_closure or ruc_snow_closure_active()),
+              ruc_hail_melt_scope(ruc_hail_melt or ruc_hail_melt_active())):
             return ruc_lsm_step(
                 fields, atmosphere, params=params,
                 precipitation=precipitation, dt=dt, itimestep=itimestep,
@@ -808,8 +887,14 @@ def ruc_lsm_step(
                 ruc_irrigation=ruc_irrigation, ruc_soilprop=ruc_soilprop,
                 ruc_qvg_cold_start=ruc_qvg_cold_start,
                 ruc_2m_diagnostic=ruc_2m_diagnostic, ruc_snow=ruc_snow,
-                alb_sol=alb_sol, ruc_snow_closure=True)
+                alb_sol=alb_sol, ruc_snow_closure=ruc_snow_closure,
+                ruc_hail_melt=ruc_hail_melt, mp_physics=mp_physics)
 
+    if ruc_hail_melt:
+        pending_hail = _hail_columns(fields, precipitation, arrays=cp,
+                                     xice_threshold=params.xice_threshold, lakemodel=lakemodel)
+        fields, precipitation = _ruc_hail_forcing(
+            fields, precipitation, mp_physics, arrays=cp)
     if int(alb_sol) == 1:
         fields = dict(fields, albedo=fields["albsol"],
                       albbck=fields["albbcksol"])
@@ -842,12 +927,17 @@ def ruc_lsm_step(
 
     from gpuwm.core.ruc_fused import step
 
-    return step(fields, atmosphere, params=params, precipitation=precipitation,
-                dt=dt, itimestep=itimestep, mosaic_lu=mosaic_lu,
-                mosaic_soil=mosaic_soil, lakemodel=lakemodel,
-                irrigation=ruc_irrigation, soilprop=ruc_soilprop,
-                qvg_cold_start=ruc_qvg_cold_start,
-                diagnostic_2m=ruc_2m_diagnostic, snow=ruc_snow, spp=spp)
+    if ruc_hail_melt:
+        fields = dict(fields, _hail_columns=pending_hail)
+    census = step(fields, atmosphere, params=params, precipitation=precipitation,
+                  dt=dt, itimestep=itimestep, mosaic_lu=mosaic_lu,
+                  mosaic_soil=mosaic_soil, lakemodel=lakemodel,
+                  irrigation=ruc_irrigation, soilprop=ruc_soilprop,
+                  qvg_cold_start=ruc_qvg_cold_start,
+                  diagnostic_2m=ruc_2m_diagnostic, snow=ruc_snow, spp=spp)
+    if ruc_hail_melt:
+        _store_hail(fields, pending_hail, dt, arrays=cp)
+    return census
 
 
 def _ruc_lsm_step_reference(
@@ -870,6 +960,7 @@ def _ruc_lsm_step_reference(
     ruc_qvg_cold_start: str = "wrf",
     ruc_2m_diagnostic: str = "flux",
     ruc_snow: str = "wrf_461",
+    mp_physics: int = 0,
 ) -> dict[str, int]:
     """One ``CASE (RUCLSMSCHEME)`` arm.  Mutates ``fields`` in place.
 
@@ -879,6 +970,13 @@ def _ruc_lsm_step_reference(
     (``module_sf_ruclsm.F:823-826``, ``:828`` and ``:855``).
     """
     import cupy as cp
+
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    if ruc_hail_melt_active():
+        pending_hail = _hail_columns(fields, precipitation, arrays=cp,
+                                     xice_threshold=params.xice_threshold, lakemodel=lakemodel)
+        fields, precipitation = _ruc_hail_forcing(
+            fields, precipitation, mp_physics, arrays=cp)
 
     if int(itimestep) < 1:
         raise ValueError("LSMRUC ktau is one-based and starts at 1")
@@ -962,6 +1060,8 @@ def _ruc_lsm_step_reference(
             f"RUC seam binding omits LSMRUC arguments: {sorted(missing)}")
 
     from gpuwm.core.ruc_tier import ruc_snow_closure_active
+    if ruc_hail_melt_active():
+        values["_hail_columns"] = pending_hail
     if ruc_snow_closure_active():
         values["_swe"] = _mass_work(fields)
     leaves, stages, device_arrays = ruc_device_sfctmp_sets()
@@ -1065,6 +1165,8 @@ def _ruc_lsm_step_reference(
     for name, array in device_3d.items():
         fields[name][...] = array
 
+    if ruc_hail_melt_active():
+        _store_hail(fields, pending_hail, dt, arrays=cp)
     if "_swe" in values:
         _mass_commit(fields, values["_swe"], params, lakemodel)
     lake = (device["lakemask"] == np.float32(1.0)) & bool(lakemodel)

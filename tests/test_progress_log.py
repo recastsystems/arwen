@@ -1506,7 +1506,9 @@ def test_the_worker_doors_carry_the_progress_flags(tmp_path, monkeypatch):
     # Plan review reads the resolved experiment; these tests are about the
     # progress flags, so the review is answered without one.
     monkeypatch.setattr(metem_forecast, "resolve_metem_vertical",
-                        lambda run, text, **kwargs: None)
+                        lambda run, text, **kwargs: (text, "explicit", None))
+    monkeypatch.setattr(metem_forecast, "priced_experiment",
+                        lambda run, text: run.experiment)
     monkeypatch.setattr(metem_door, "check_analyzed_scalar_capabilities",
                         lambda run: None)
     monkeypatch.setattr(metem_forecast, "announce_ocean",
@@ -1587,7 +1589,9 @@ def test_the_worker_doors_publish_markers_with_no_flags_at_all(tmp_path, monkeyp
     # Plan review reads the resolved experiment; these tests are about the
     # progress flags, so the review is answered without one.
     monkeypatch.setattr(metem_forecast, "resolve_metem_vertical",
-                        lambda run, text, **kwargs: None)
+                        lambda run, text, **kwargs: (text, "explicit", None))
+    monkeypatch.setattr(metem_forecast, "priced_experiment",
+                        lambda run, text: run.experiment)
     monkeypatch.setattr(metem_door, "check_analyzed_scalar_capabilities",
                         lambda run: None)
     monkeypatch.setattr(metem_forecast, "announce_ocean",

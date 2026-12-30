@@ -114,3 +114,70 @@ def test_native_cold_start_preserves_selected_background_albedo(
     expected = (initialized.albbck if surface == 2 and not monthly and has_landuse
                 else raw['ALBBCK'])
     np.testing.assert_array_equal(fields['albbck'].view(np.uint32), expected.view(np.uint32))
+
+
+def test_a_61_category_wrfinput_without_an_urban_model_runs_its_cities_as_urban(monkeypatch):
+    """The file's IVGTYP 51-61 replaced the folded category of landuse: Noah's
+    20-row vegetation table was read past its end."""
+    import gpuwm.core.noah as noah
+    from gpuwm.config import RunConfig
+    from gpuwm.ingest import wrfinput as wi
+    shape = (1, 4)
+    ivgtyp = np.array([[10, 13, 51, 61]], np.int32)
+    raw = {name: np.full(shape, value, np.float32) for name, value in dict(
+        TSK=290, TMN=288, VEGFRA=60, SNOW=0, SNOWH=0, SST=290, XICE=0, LANDMASK=1,
+        LAI=2, GLW=300, ALBBCK=.2, SNOALB=.5).items()}
+    raw.update({name: np.full((4, *shape), value, np.float32) for name, value in dict(
+        TSLB=288, SMOIS=.3, SH2O=.3).items()}, LU_INDEX=ivgtyp, IVGTYP=ivgtyp,
+        ISLTYP=np.full(shape, 6, np.int32))
+    monkeypatch.setitem(sys.modules, 'cupy', np)
+    monkeypatch.setattr(noah, 'initialize_noah_liquid_water', lambda *a: None)
+    noah_params = noah.pack_params(noah.load_tables())
+
+    def restored_as(urban, **options):
+        cfg = RunConfig(nx=4, ny=1, nz=3, dx=3000., dy=3000., dt=12., ztop=10000.,
+                        run_seconds=0., moist=True, mp_physics=8, sf_surface_physics=2,
+                        sf_sfclay_physics=1, bl_pbl_physics=1, sf_urban_physics=urban, **options)
+        fields = {'ivgtyp': np.zeros(shape, np.int32), 'snoalb': np.zeros(shape, np.float32),
+                  'albbck': np.zeros(shape, np.float32), 'lai': np.zeros(shape, np.float32)}
+        monkeypatch.setitem(sys.modules, 'gpuwm.core.physics', SimpleNamespace(
+            initialize_physics=lambda *a, **kw: SimpleNamespace(
+                fields=fields, noah_params=noah_params, rainc=None),
+            physics_driver_required=lambda cfg: True, NOAH_LAYER_THICKNESS_M=(.1, .3, .6, 1.)))
+        wi.initialize_wrfinput_physics(object(), SimpleNamespace(
+            raw=raw, global_attributes={'MMINLU': 'MODIFIED_IGBP_MODIS_NOAH'}), cfg, landuse=None)
+        return fields
+
+    fields = restored_as(0, rdmaxalb=False)
+    np.testing.assert_array_equal(fields['ivgtyp'], [[10, 13, 13, 13]])
+    assert fields['snoalb'][0, 1] == fields['snoalb'][0, 2] == fields['snoalb'][0, 3] > 0
+    # Under an urban model the classes stay: the canopy reads its type from them.
+    np.testing.assert_array_equal(restored_as(1)['ivgtyp'], ivgtyp)
+    # rdmaxalb = .false. stopped there: the table has no row for classes 51-61.
+    urban = restored_as(1, rdmaxalb=False)
+    np.testing.assert_array_equal(urban['ivgtyp'], ivgtyp)
+    np.testing.assert_array_equal(urban['snoalb'], fields['snoalb'])
+
+
+def test_a_61_category_restart_without_an_urban_model_runs_its_cities_as_urban(monkeypatch):
+    """A wrfrst keeps IVGTYP 51-61; its warm start put them back over landuse's fold."""
+    from gpuwm.config import RunConfig
+    from gpuwm.ingest import wrfrst
+    from gpuwm.io import restart
+    fields = {"fields/ivgtyp": np.zeros((1, 4), np.int32)}
+    monkeypatch.setattr(restart, "state_manifest", lambda state: {})
+    monkeypatch.setattr(restart, "_scratch_manifest", lambda state: {})
+    monkeypatch.setattr(restart, "_driver_manifest", lambda driver: fields)
+    monkeypatch.setattr(wrfrst, "_copy_into", lambda target, value:
+                        np.copyto(target, value.astype(target.dtype)))
+    monkeypatch.setattr(wrfrst, "_recompose_held_tendencies", lambda *args: None)
+    monkeypatch.setattr(wrfrst, "_warm_start_driver_counters", lambda *args: None)
+    monkeypatch.setattr(wrfrst, "_record_eos_checks", lambda *args: None)
+    restored = SimpleNamespace(raw={"IVGTYP": np.array([[10, 13, 51, 61]], np.int32)},
+                               global_attributes={"MMINLU": "MODIFIED_IGBP_MODIS_NOAH"})
+    for urban, expected in ((0, [[10, 13, 13, 13]]), (1, [[10, 13, 51, 61]])):
+        cfg = RunConfig(nx=4, ny=1, nz=3, dx=3000., dy=3000., dt=12., ztop=10000., run_seconds=0.,
+                        moist=True, mp_physics=8, sf_surface_physics=2, sf_sfclay_physics=1,
+                        bl_pbl_physics=1, sf_urban_physics=urban)
+        wrfrst.apply_warm_start_physics(SimpleNamespace(), SimpleNamespace(fields={}), restored, cfg)
+        np.testing.assert_array_equal(fields["fields/ivgtyp"], expected)

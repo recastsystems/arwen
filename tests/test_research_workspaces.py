@@ -304,12 +304,13 @@ def test_insufficient_scientific_extent_refuses_without_publication(tmp_path, mo
     assert not list(tmp_path.iterdir())
 
 
-def test_eight_gib_refusal_points_to_a_fitting_profile_for_the_same_question(tmp_path, known_products, monkeypatch):
-    # Sized as a plain run is: the suite's strict numerics hold more memory, and a question that needs 1200 km stays 24 km short on 8 GiB.
+def test_a_small_card_refusal_points_to_a_fitting_profile_for_the_same_question(tmp_path, known_products, monkeypatch):
+    # Sized as a plain run is.  At 3 km the 1000 km of this question fit 8 GiB and not 6; at 12 km they fit both.
     monkeypatch.setenv("GPUWM_NUMERICS", "fast")
     for hardware_class in ("24", "32"):
         args = _args(tmp_path, "synoptic-gust.gradient", f"--hardware-class={hardware_class}")
         args.point = "25,-80"
+        args.vram_gib = 6.0
         with pytest.raises(ValueError, match="1000 km minimum span") as failed:
             research.create_workspace(args)
         assert "Retry this same question (synoptic-gust.gradient)" in str(failed.value)
@@ -318,7 +319,7 @@ def test_eight_gib_refusal_points_to_a_fitting_profile_for_the_same_question(tmp
     args.hardware_class = "8"
     receipt = research.create_workspace(args)
     assert receipt["recipe"]["id"] == "synoptic-gust.gradient"
-    assert receipt["hardware"]["capacity_gib"] == 8
+    assert receipt["hardware"]["capacity_gib"] == 6
     assert receipt["hardware"]["selected_class"] == "8"
     assert min(receipt["domains"][0]["span_x_km"], receipt["domains"][0]["span_y_km"]) >= 1000
     assert receipt["admission"]["forecast_started"] is False

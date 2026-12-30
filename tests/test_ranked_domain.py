@@ -167,9 +167,14 @@ def test_store_frame_downloads_exactly_what_fields_reads():
     # THM is the USE_THETA_M=0 record, derived as T is (2.9.1).
     # OCEAN_SST/OCEAN_SST_CHANGE are the coupled ocean's masked history rows (2.9.4).
     # The lake columns' seven history rows are lake_history_fields over the lake carriers (3.0.14 fold).
+    # The TKE budget's rows come from its running sums (3.1.4).
+    from gpuwm.core import tke_budget
     from gpuwm.core.lake import LAKE_HISTORY
-    assert set(StoreFrame._DERIVED_INPUTS) == {"T", "THM", "P", "PSFC", "FS_GEN_IDMAX",
-                                               "OCEAN_SST", "OCEAN_SST_CHANGE", *LAKE_HISTORY}
+    # U and V of a moving domain are the wind over the ground.
+    # PBLH is SASE's own height, a field of the driver's history alone.
+    assert set(StoreFrame._DERIVED_INPUTS) == {"T", "THM", "P", "U", "V", "PSFC", "PBLH", "FS_GEN_IDMAX",
+                                               "OCEAN_SST", "OCEAN_SST_CHANGE", *LAKE_HISTORY,
+                                               *tke_budget.HISTORY, tke_budget.HISTORY_STEPS}
 
 
 def test_deferred_frame_waits_then_assembles_once():

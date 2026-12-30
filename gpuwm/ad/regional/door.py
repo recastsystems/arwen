@@ -312,11 +312,11 @@ def sensitivity(case: str, steps: int | None, measure: str, *, slots: int | None
                 regularisation=None, held=None, checkpoints: str = "card", allow_unproven_arch: bool = False,
                 held_radiation: str = "allow", precision: str | None = None, check: bool = True,
                 minutes: float | None = None, at=None, radius_km: float = 25.0, box=None, maps: bool = False,
-                default_trace_ice: bool = False, **stabilisers) -> dict:
+                default_trace_cut: bool = False, **stabilisers) -> dict:
     """dJ/dx at the window start of ``case`` for the measure (see the module text).
 
     ``regularisation``: a :class:`gpuwm.ad.regional.Regularisation` (experimental,
-    derivative-only options; None is the exact derivative).  ``default_trace_ice``: the amount of ice was not asked
+    derivative-only options; None is the exact derivative).  ``default_trace_cut``: the amount of a trace was not asked
     for, so a case with Thompson takes ``options.sensitivity_default``'s (what the command does).  ``held`` names held
     switches (``Adjoint``'s ``pbl_top`` ... ``radiation``; an approximate derivative); None or ``()`` holds
     nothing.  ``check`` runs the engine again from the start moved along the
@@ -361,12 +361,12 @@ def sensitivity(case: str, steps: int | None, measure: str, *, slots: int | None
 
     t0 = time.time()
     state, cfg = build_case(case)
-    if default_trace_ice:
+    if default_trace_cut:
         from gpuwm.ad.regional.options import sensitivity_default
         regularisation = sensitivity_default(regularisation, cfg)
-        if regularisation.trace_ice:
-            print(f"note: Thompson's derivative to traces of cloud ice is taken at {regularisation.trace_ice:g} kg/kg "
-                  "(--trace-ice 0 is the exact one, which can grow without bound over long moist windows; "
+        if regularisation.trace_cut:
+            print(f"note: between two steps the derivative to cloud, rain and ice is dropped in cells under "
+                  f"{regularisation.trace_cut:g} kg/kg (--trace-cut 0 is the exact one, which can grow without bound over long moist windows; "
                   "docs/adjoint.md, 'Long moist windows')", file=sys.stderr, flush=True)
     inert = inert_options(regularisation, cfg)
     for text in inert:
@@ -461,7 +461,7 @@ def sensitivity(case: str, steps: int | None, measure: str, *, slots: int | None
         meta["trust"] = trust.check(adj.state, cfg, slot, int(steps), grads, x0,
                                     meas.value if meas is not None else
                                     (lambda st: float(cp.sum(session.get_field(st, field).astype(cp.float64) * wd))),
-                                    meta["J"], trace_ice=adj.regularisation.trace_ice)
+                                    meta["J"], trace_cut=adj.regularisation.trace_cut)
         meta["trust"]["seconds"] = time.time() - t1
         slot.release()
     if meas is not None:

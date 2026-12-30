@@ -598,6 +598,7 @@ def test_single_domain_implicit_trace_gases_keep_experiment_column_chunk(
 
     from gpuwm.core import diagnostics, physics, rrtmgp
 
+    water = []
     exp, declared = _fixture_pair(tmp_path)
     dc = replace(exp.root, run=replace(exp.root.run, ra_physics=4,
         sf_surface_physics=land_scheme, num_soil_layers=soil_layers))
@@ -670,7 +671,8 @@ def test_single_domain_implicit_trace_gases_keep_experiment_column_chunk(
     monkeypatch.setattr(runtime, "_cached_static_build", lambda *args, **kw: static)
     monkeypatch.setattr(
         runtime, "interpolate_era5_to_lambert",
-        lambda *args, **kwargs: SimpleNamespace(fields=met_fields))
+        lambda *args, **kwargs: water.append(kwargs["water_temperature_statics"])
+        or SimpleNamespace(fields=met_fields))
     monkeypatch.setattr(runtime, "vertical_coord_for", lambda *args: object())
 
     def fake_initialize_real(*args, **kwargs):
@@ -700,7 +702,7 @@ def test_single_domain_implicit_trace_gases_keep_experiment_column_chunk(
 
     monkeypatch.setattr(runtime, "preprocess_land_surface_soil", preprocess)
     monkeypatch.setattr(
-        runtime, "monthly_interp_to_date", lambda values, when: values[0])
+        "gpuwm.static.build.monthly_interp_to_date", lambda values, when: values[0])
     monkeypatch.setattr(diagnostics, "update_diagnostics", lambda *args: None)
     monkeypatch.setattr(rrtmgp.RRTMGPRadiation, "__post_init__", lambda self: None)
 
@@ -733,8 +735,16 @@ def test_single_domain_implicit_trace_gases_keep_experiment_column_chunk(
         valid_times=times, excluded_valid_times=(), inventory=())
     # A snapshot names the water masses its source analysed, which its edge frames carry (be41259984): none here.
     snapshots = {valid_time: SimpleNamespace(analyzed_species=None) for valid_time in times}
+    catalog.snapshots = tuple(snapshots.values())
     prepared = runtime.prepare_experiment_case(
         exp, data, input_catalog=catalog, forcing_by_time=snapshots)
+    # Unresolved inland water takes the first day's mean air temperature.
+    assert water and all(
+        item.inland_air_temperature.start == exp.start_time for item in water)
+
+    # The last forcing time's analysis is for the verification profiles; a
+    # forecast that kept it held two hundred planes a domain on the card.
+    assert prepared.final_analysis is None
 
     # No lake skin override on the ERA5 lane: metgrid's masked=both
     # SKINTEMP chain with static-landmask targets already yields the
@@ -878,6 +888,91 @@ def test_run_experiment_threads_experiment_timing_authority(
             == authoritative.restart_interval_s)
 
 
+def test_one_domain_with_quicklook_writes_the_stream_and_the_full_frames(
+        tmp_path, monkeypatch):
+    """`gpuwm run` of one fixed-step domain with quicklook = { every_s = 600 }
+    wrote the whole history every 600 s, no quicklook/ folder, and restarted
+    the maxima (UP_HELI_MAX, WSPD10MAX) of the full frames at each."""
+    import sys
+    from types import SimpleNamespace
+    netCDF4 = pytest.importorskip("netCDF4")
+    from gpuwm.core import health, streaming, uh_diag
+    from gpuwm.ingest import preflight
+    from test_restart import _fill_setup, _shim_driver_state
+
+    monkeypatch.setenv("GPUWM_VERIFY_VISUALS", "0")
+    path = make_case_toml(tmp_path)
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace(
+        "[[domain]]\n", "[[domain]]\nquicklook = { every_s = 600.0, "
+        'history_vars = ["T2"], end_s = 2400.0 }\n'), encoding="utf-8")
+    exp, data = load_experiment_case(path)
+    assert exp.root.quicklook_output is not None
+    cfg = replace(exp.root.run, nx=12, ny=12, nz=4, eta_levels=None, dt=60.0,
+                  ztop=9000.0, run_seconds=7200.0, output_interval_s=600.0,
+                  mp_physics=0, nwp_diagnostics=1)
+    exp = replace(exp, run_seconds=7200.0, restart_interval_s=0.0,
+                  domains=(replace(exp.root, run=cfg),))
+    state, driver = _shim_driver_state(cfg, monkeypatch)
+    _fill_setup(state)
+    driver.fields["swdown"] = np.zeros((12, 12), dtype=np.float32)
+    state.qv = None
+    state._streamed_domain = SimpleNamespace(history_fields=lambda: {
+        "T2": np.full((12, 12), 280.0, np.float32),
+        "QVAPOR": np.zeros((4, 12, 12), np.float32)})
+    prepared = SimpleNamespace(cfg=cfg, grid=None, static_fields={}, initial_result=(
+        SimpleNamespace(state=state, coord=None, initial_perturbation=None)))
+    windows, resets = [], []
+
+    def step(current, configuration, **_):
+        windows.append(current._history_window[0])
+        current.elapsed_seconds += configuration.dt
+
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        ndarray=np.ndarray, asnumpy=np.asarray, asarray=np.asarray, max=np.max,
+        cuda=SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None))))
+    monkeypatch.setitem(sys.modules, "gpuwm.core.dycore", SimpleNamespace(step=step))
+    monkeypatch.setattr(health, "StateHealthValidator", lambda _: SimpleNamespace(
+        require_healthy=lambda **_: None))
+    monkeypatch.setattr(streaming, "stability_observer", lambda _: lambda *a, **k: {
+        "nan": False, "w_max": 0.0, "w_argmax": 0, "boundary_w_max": 0.0,
+        "interior_w_max": 0.0, "cfl": 0.0})
+    monkeypatch.setattr(streaming, "make_stepper", lambda *a, **k: step)
+    monkeypatch.setattr(runtime, "apply_single_domain_pbl_cadence", lambda *a: None)
+    monkeypatch.setattr(runtime, "trajectory_digest_enabled", lambda: False)
+    monkeypatch.setattr(uh_diag, "reset_up_heli_max",
+                        lambda state: resets.append(len(windows) * 60))
+    monkeypatch.setattr(runtime, "_metadata_frame", lambda *_a: {})
+    monkeypatch.setattr(runtime, "_global_wrf_attrs", lambda *_a, **_k: {
+        "START_DATE": f"{exp.start_time:%Y-%m-%d_%H:%M:%S}", "DT": np.float32(60.0)})
+    times = (exp.start_time, exp.start_time + timedelta(hours=6))
+    monkeypatch.setattr(preflight, "build_input_catalog", lambda data: SimpleNamespace(
+        valid_times=times, excluded_valid_times=()))
+    monkeypatch.setattr(runtime, "forcing_snapshots", lambda *a: {})
+    monkeypatch.setattr(runtime, "forcing_schedule", lambda *a: times)
+    monkeypatch.setattr(runtime, "prepare_experiment_case", lambda *a, **k: prepared)
+
+    out = tmp_path / "out"
+    summary = runtime.run_experiment(exp, data, out)
+
+    def frames(folder):
+        found = {}
+        for frame in sorted(folder.glob("wrfout_d01_*")):
+            with netCDF4.Dataset(frame) as ds:
+                found[round(float(ds["XTIME"][0]) * 60)] = (
+                    "QVAPOR" in ds.variables, getattr(ds, "GPUWM_STATIC_FRAME", None))
+        return found
+
+    assert frames(out) == {at: (True, None) for at in (0, 3600, 7200)}
+    first = next(iter(sorted(out.glob("wrfout_d01_*")))).name
+    assert frames(out / "quicklook") == {
+        at: (False, f"../{first}") for at in (600, 1200, 1800, 2400)}
+    assert len(summary.wrfout_paths) == 7
+    # The maxima run on through the quick looks to the full frame.
+    assert resets == [0, 3600, 7200]
+    assert windows == [at % 3600 for at in range(0, 7200, 60)]
+
+
 @pytest.mark.parametrize("longwave", [0, 1])
 def test_prepare_real_case_admits_inactive_and_supported_classic_gas(
         tmp_path, monkeypatch, longwave):
@@ -927,7 +1022,7 @@ def test_cli_experiment_commands_route_through_runtime(
     monkeypatch.setattr(capabilities, "is_installed",
                         lambda module: module == "cupy" or installed(module))
 
-    exp_sentinel = SimpleNamespace(name="stub")
+    exp_sentinel = SimpleNamespace(name="stub", domains=())
     data_sentinel = SimpleNamespace()
     calls = []
     # `require_met_inputs` joined the loader when `static` stopped gating
@@ -984,3 +1079,19 @@ def test_cli_experiment_commands_route_through_runtime(
     out = capsys.readouterr().out
     assert "'wrfout_count': 2" in out
     assert "'nan_free': True" in out
+
+
+def test_a_quick_look_names_the_first_full_frame_by_the_exact_step():
+    """Thirty steps of 20/3 s end at 200 s; counted in REAL(4) they end a hair before it, at 18:03:19 by the name."""
+    from datetime import datetime
+    from fractions import Fraction
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gpuwm.runtime import QuickLookFrames
+    frames = QuickLookFrames(
+        SimpleNamespace(), 60.0, SimpleNamespace(dt=float(np.float32(20 / 3))), every_s=20.0, begin_s=200.0,
+        begin_step=30, start_time=datetime(2024, 5, 21, 18), domain_id=1, exact_step=Fraction(20, 3))
+    assert frames.first == "wrfout_d01_2024-05-21_18_03_20"
+    assert frames.at(30) is None and frames.at(33) is not None and frames.at(39) is None

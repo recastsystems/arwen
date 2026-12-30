@@ -38,7 +38,7 @@ __all__ = ["FAMILIES", "PROGNOSTIC", "attach", "detach", "attached", "load_handl
 
 Regularisation = _options.Regularisation
 
-FAMILIES = ("elementwise_glue", "dycore_core", "acoustic_adv", "diff_lbc", "thompson_mp",
+FAMILIES = ("elementwise_glue", "dycore_core", "acoustic_adv", "acoustic_held_mass", "diff_lbc", "thompson_mp",
             "pbl_sfclay_noah", "rrtmgp_rad", "les", "lbc_outflow")
 
 ATMOSPHERE = ("u", "v", "w", "thp", "mup", "php", "qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr")
@@ -375,6 +375,8 @@ class Adjoint:
     def _step(self, state, k: int) -> None:
         """One engine step (window step ``k``), noting whether it called radiation."""
         from gpuwm.core import dycore
+        if self.rec.active and self.regularisation.trace_cut > 0.0:
+            self._record_trace_cut(state)
         n0 = self.rec.radiation_launches
         dycore.step(state, self.cfg)
         if self.rec.active and self.stabilisers.step_filtered:
@@ -409,6 +411,34 @@ class Adjoint:
             return {}
         return {"held": {n: HELD_SWITCHES[n] for n in self.held},
                 "held_launches": dict(self.rec.held_launches)}
+
+    def _record_trace_cut(self, state) -> None:
+        """Record the cut of ``Regularisation(trace_cut=Q)`` at the start of a step: in the reverse sweep it runs after the
+        step's own adjoint, and the derivative to a species and its number is 0 where the step began with less than Q of it.
+
+        THE BREAKAGE THIS PREVENTS (a real 1 km storm, 120 steps of 5 s): the exact derivative foretold 9e8 m/s for the
+        updraught after ten minutes, all of it through cells near the storm's top that held a trace of ice.
+        """
+        import cupy as cp
+        rec, amount = self.rec, np.float32(self.regularisation.trace_cut)
+        kept, cut = {}, []
+        for f in self.fields:
+            species = _options.TRACE_OF.get(f)
+            mass = getattr(state, species, None) if species else None
+            if mass is None:
+                continue
+            if species not in kept:
+                kept[species] = cp.packbits(mass >= amount)          # one bit a cell: a window recorded whole holds every step's
+            a = get_field(state, f)
+            rec.pin(a)
+            cut.append((a, species))
+
+        def _bwd_trace_cut():
+            for a, species in cut:
+                g = rec.grad_view(a)
+                if g is not None:                    # where, not a product: a slope past the largest number becomes 0 too
+                    g[...] = cp.where(cp.unpackbits(kept[species])[:a.size].reshape(a.shape).astype(bool), g, g.dtype.type(0))
+        rec.record_custom_op("trace_cut", _bwd_trace_cut)
 
     def _record_step_filter(self, state) -> None:
         """Record the step stabilisers (``lowpass``, ``damping``) on the cotangents of the step's end state.

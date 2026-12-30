@@ -89,11 +89,23 @@ def test_off_is_absent_from_the_restart_identity():
     assert "p3_wet_ice_refl" not in values
 
 
-def test_split_domains_refuse_the_cloud_shadow_ray():
+def test_split_domains_take_the_cloud_shadow_ray():
+    """The ranks put the whole domain's cloud together at each radiation call
+    (tilestream.cloud_shadow_gather); only ranks that cannot meet are refused."""
+    from types import SimpleNamespace
     from gpuwm.core.devices import DevicesRefused, validate_ranked_physics
-    validate_ranked_physics(RunConfig(**SUN))
-    with pytest.raises(DevicesRefused, match="cloud_shadow_3d"):
-        validate_ranked_physics(RunConfig(**SUN, cloud_shadow_3d=1))
+    from tilestream.cloud_shadow_gather import refuse_unmet
+    shaded = RunConfig(**SUN, cloud_shadow_3d=1)
+    validate_ranked_physics(shaded)
+    two = SimpleNamespace(device_ids=lambda: (0, 1), hosts=None)
+    refuse_unmet(shaded, two, "threads")
+    refuse_unmet(shaded, SimpleNamespace(device_ids=lambda: (0,), hosts=None), "sequential")
+    refuse_unmet(RunConfig(**SUN), two, "sequential")
+    with pytest.raises(DevicesRefused, match="cloud_shadow_3d = 1.*one after another"):
+        refuse_unmet(shaded, two, "sequential")
+    with pytest.raises(DevicesRefused, match="cloud_shadow_3d = 1.*several machines"):
+        refuse_unmet(shaded, SimpleNamespace(device_ids=lambda: (0, 1), hosts=("a", "b")),
+                     "threads")
 
 
 def test_a_split_domain_runs_the_3d_turbulence_terms():

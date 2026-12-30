@@ -36,3 +36,14 @@ def test_enabled_spp_refuses_a_scheme_without_a_consumer(name, selectors):
     for selector in selectors:
         with pytest.raises(ValueError, match="has no consumer"):
             validate_spp_config(replace(cfg, **{selector: 0}))
+
+
+def test_the_refusal_on_the_newer_grell_freitas_is_wrfs_own_and_names_the_way():
+    import pytest
+    from types import SimpleNamespace
+    from gpuwm.config import ConfigurationRefused, validate_spp_config
+    cfg = SimpleNamespace(spp_conv=1, spp_pbl=0, spp_lsm=0, cu_physics=3, cu_gf_version="gfl_873b414")
+    with pytest.raises(ConfigurationRefused, match=r'WRF 4.8.0 itself calls without a pattern; cu_gf_version = "wrf_461"'):
+        validate_spp_config(cfg)
+    cfg.cu_gf_version = "wrf_461"
+    validate_spp_config(cfg)

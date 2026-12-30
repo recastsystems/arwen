@@ -87,7 +87,7 @@ def _born_nest(monkeypatch, *, split, adaptive=False, drop_start=False):
     try:
         walk_spawn_legs(
             model, exp, None, spawn_runner=runner, writers=None, lbc_interval_s=None,
-            coupler_factory=lambda node, feedback=0: NestCoupler(node, feedback=feedback),
+            coupler_factory=NestCoupler,
             spawned_stepper_factory=split_newborn if split else (lambda *_a: None),
             validate_state=True, pool_trim_per_period=False)
         assert runner.birth_times == {2: 24.0}

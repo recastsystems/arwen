@@ -174,10 +174,9 @@ def main() -> None:
     need_orographic = [name for name in args.orographic.split(",") if name]
     experiment_tables = None
     if args.experiment_config is not None:
-        import tomllib
-        from gpuwm.config_authority import read_config_authority
-        experiment_tables = tomllib.loads(read_config_authority(
-            args.experiment_config).payload.decode("utf-8"))
+        from gpuwm.config_authority import config_tables, read_config_authority
+        experiment_tables = config_tables(read_config_authority(
+            args.experiment_config).payload)
         if "experiment" in experiment_tables:
             from gpuwm.experiment import load_experiment
             run = load_experiment(args.experiment_config).root.run

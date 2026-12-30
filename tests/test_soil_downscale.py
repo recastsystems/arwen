@@ -999,3 +999,39 @@ def test_a_latitude_longitude_source_keeps_its_centre_measured_plan():
         assert soil_mesh_plan_from_case(snapshot, grid) == \
             SoilMeshPlan.from_grids(source_lat, source_lon,
                                     *grid.latlon_mass())
+
+
+def _polar(ref_lat, ref_lon, points, dx=3000.0):
+    from gpuwm.static.projection import PolarStereoGrid
+
+    return PolarStereoGrid(ref_lat, ref_lon, 70.0, 70.0, 0.0, dx, dx, points + 1, points + 1)
+
+
+_GLOBE = np.arange(90.0, -90.1, -0.25), np.arange(0.0, 360.0, 0.25)
+
+
+@pytest.mark.parametrize("points", [99, 100])
+def test_a_domain_centred_on_the_pole_is_measured(points):
+    # 0.25 degree of latitude is 27.8 km: 2.3 cells of 12 km true at 70 N, 2.4 at the pole.
+    plan = SoilMeshPlan.from_grids(*_GLOBE, *_polar(90.0, 0.0, points, 12000.0).latlon_mass())
+    np.testing.assert_allclose(plan.footprint_cells, 27.8 / 12.0, rtol=0.05)
+    assert plan.source_axis_spacing_deg == (0.25, 0.25)
+
+
+@pytest.mark.parametrize("turn", [60.0, 90.0, 180.0, -90.0])
+def test_a_turned_domain_gets_the_source_cell_along_its_own_axes(turn):
+    # At 70 N a 0.25 degree cell is 27.8 km by 9.5 km: 9.27 by 3.17 cells of 3 km.
+    plan = SoilMeshPlan.from_grids(*_GLOBE, *_polar(70.0, turn, 99).latlon_mass())
+    sine, cosine = abs(np.sin(np.deg2rad(turn))), abs(np.cos(np.deg2rad(turn)))
+    np.testing.assert_allclose(plan.footprint_cells, (
+        np.hypot(3.17 * cosine, 9.27 * sine), np.hypot(9.27 * cosine, 3.17 * sine)), rtol=0.01)
+    assert plan.source_axis_spacing_deg == (0.25, 0.25)
+
+
+def test_a_domain_centred_on_the_date_line_is_measured_like_its_neighbour():
+    from gpuwm.static.projection import MercatorGrid
+
+    plans = [SoilMeshPlan.from_grids(*_GLOBE, *MercatorGrid(
+        -17.0, lon, -17.0, -17.0, lon, 3000.0, 3000.0, 100, 100).latlon_mass()) for lon in (180.0, 170.0)]
+    np.testing.assert_allclose(plans[0].footprint_cells, plans[1].footprint_cells, rtol=1e-6)
+    assert plans[1].footprint_cells[0] > 8.0

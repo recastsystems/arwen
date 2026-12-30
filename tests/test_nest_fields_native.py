@@ -96,6 +96,27 @@ def test_winds_turn_as_the_statements_do():
         _same(north, b * k + a * s)
 
 
+def test_a_rotation_of_one_number_row_or_column_is_spread_over_the_winds():
+    """Breakage this prevents (3.1.2): the card spreads such a rotation, and the processor refused it."""
+    rng = np.random.default_rng(7)
+    u, v = rng.normal(0, 20, (2, 9, 61, 77)).astype(np.float32)
+    s, k = rng.uniform(-1, 1, (2, 61, 77)).astype(np.float32)
+    levels = rng.uniform(-1, 1, (2, 9, 61, 77)).astype(np.float32)
+    for sine, cosine in ((s[3, 4], k[3, 4]), (s[:1], k[:1]), (s[:, :1], k[:, :1]), (s[0], k[0]),
+                         (s[None, :, :1], k[None, :, :1]), tuple(levels), (s[:1], k)):
+        for back in (False, True):
+            east, north = host_arrays.wind_to_earth(u, v, sine, cosine, back=back)
+            turn = np.negative(sine) if back else sine
+            _same(east, u * cosine - v * turn)
+            _same(north, v * cosine + u * turn)
+    east, north = host_arrays.wind_to_earth(u[:2, :1], v[:2, :1], s, k)      # one row of winds, a whole plane of angles
+    _same(east, u[:2, :1] * k - v[:2, :1] * s)
+    _same(north, v[:2, :1] * k + u[:2, :1] * s)
+    for a, b, sine, cosine in ((u, v, s[:5], k[:5]), (u, v, s[:, :9], k[:, :9]), (u, v[:1], s, k)):
+        with pytest.raises(ValueError, match="do not share one grid"):
+            host_arrays.wind_to_earth(a, b, sine, cosine)
+
+
 def test_the_snow_raster_and_its_refusals():
     rng = np.random.default_rng(8)
     raw = rng.integers(-9999, 9999, (211, 307)).astype(">i2")

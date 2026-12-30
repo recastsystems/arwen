@@ -497,6 +497,7 @@ def test_go_waits_for_its_own_fetch_to_name_the_folder(tmp_path):
     """A schedule another run writes into the same folder is not this run's."""
 
     from gpuwm import fetch_folder, go_cli
+    from gpuwm.clocks import Began
 
     folder, chosen = tmp_path / "D", tmp_path / "D" / "request-x"
     for where in (folder, chosen):
@@ -507,7 +508,7 @@ def test_go_waits_for_its_own_fetch_to_name_the_folder(tmp_path):
     run_folder = fetch_folder.RunFolder(tmp_path / "run", folder, what="a gpuwm go run")
 
     class Beside:
-        launched = time.time() - 1.0
+        launched = Began(time.time() - 1.0)
         looked = 0
 
         def running(self):

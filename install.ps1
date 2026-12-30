@@ -575,6 +575,21 @@ if ($CudaMajor) {
 } else {
     $CudaMajor = Get-CudaMajor
     if ($CudaMajor) { Say "nvidia-smi reports CUDA $CudaMajor" }
+    # Driver 580 serves CUDA 13 on cards older than Turing (7.5) too, and
+    # the CUDA 13 compiler builds no kernel for those.  CUDA 12 runs there.
+    if ("$CudaMajor" -eq '13') {
+        try { $caps = @(& nvidia-smi --query-gpu=compute_cap --format=csv,noheader) } catch { $caps = @() }
+        $newestCard = 0
+        foreach ($cap in $caps) {
+            if ("$cap" -match '^\s*(\d+)\.(\d)') {
+                $newestCard = [Math]::Max($newestCard, [int]"$($Matches[1])$($Matches[2])")
+            }
+        }
+        if ($newestCard -gt 0 -and $newestCard -lt 75) {
+            $CudaMajor = '12'
+            Say 'CUDA 13 builds nothing for this card (older than Turing); using CUDA 12'
+        }
+    }
 }
 if (@('12', '13') -contains "$CudaMajor") {
     $gpuExtra = "gpu-cu$CudaMajor"

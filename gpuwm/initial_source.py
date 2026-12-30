@@ -316,7 +316,7 @@ def initial_state_profile(source):
         return None
 
 
-def own_start_request(hints):
+def own_start_request(hints, *, domains=1):
     """The start fetch of a run whose boundary source is also its start (no initial_source).
 
     A source whose start reads more than its edges do (a REFS member, whose
@@ -324,9 +324,17 @@ def own_start_request(hints):
     first lead, the same files read with the state profile. None for every
     other source, whose start is the boundary window's first frame, and for a
     cycle not yet named ("latest").
+
+    A nested run (``domains`` above 1) starts from the window's first frame
+    too: the preparation takes a separate start on one domain only.  Breakage
+    it prevents: every nested run from a REFS member downloaded its window and
+    its start, then stopped with "separate initial inputs currently require a
+    complete single-domain forcing window".
     """
     from gpuwm.source_adapters import get_source_adapter
 
+    if domains > 1:
+        return None
     profile = initial_state_profile(hints.get("source"))
     if not profile or profile == get_source_adapter(str(hints["source"])).packaged_profile:
         return None

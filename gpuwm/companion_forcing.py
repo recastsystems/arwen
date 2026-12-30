@@ -9,7 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
-import tomllib
+from gpuwm.config_authority import config_tables
 
 REQUEST_SCHEMA = "arwen.companion-forcing-edit.v1"
 RESULT_SCHEMA = "arwen.companion-forcing-result.v1"
@@ -76,7 +76,7 @@ def edit_configuration(request):
     wps_output, receipt_output = output.with_suffix(".namelist.wps"), output.with_suffix(".forcing.json")
     if len({output, wps_output, receipt_output}) != 3 or output == authority.source or any(os.path.lexists(p) for p in (output, wps_output, receipt_output)):
         raise FileExistsError("Choose a new candidate TOML path; existing files are preserved")
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     original_exp = _build(original, authority.source)
     run_seconds = _duration(request.get("run_seconds", original_exp.run_seconds))
     original_fetch = original.get("fetch", {})
@@ -190,7 +190,7 @@ def edit_schedule(request):
     if (len(set(outputs)) != 3 or output == authority.source
             or any(os.path.lexists(path) for path in outputs)):
         raise FileExistsError("Choose a new candidate TOML path; existing files are preserved")
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     original_exp = _build(original, authority.source)
     raw = copy.deepcopy(original)
     raw["experiment"]["run_seconds"] = run_seconds

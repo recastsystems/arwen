@@ -116,7 +116,7 @@ def test_parent_poll_propagates_to_rank_children_on_pinned_streams(monkeypatch):
             with cp.cuda.Device(dev):
                 s.synchronize()
         parent.poll()  # retires clean snapshot
-        assert all(c._pending is None for c in children)
+        assert all(not c._pending for c in children)
 
         with cp.cuda.Device(cards[1]), streams[1]:
             children[1].record(

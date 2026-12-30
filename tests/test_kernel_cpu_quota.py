@@ -94,5 +94,6 @@ def test_cache_census_threads_follow_the_cgroup_quota(monkeypatch, tmp_path):
     import concurrent.futures
     monkeypatch.setattr(concurrent.futures, "ThreadPoolExecutor", Pool)
     monkeypatch.setattr(kernel_compile_notice, "_entry_architecture", lambda path: None)
+    monkeypatch.setattr(kernel_compile_notice, "SERIAL_PROBE_S", -1.0)      # a slow disk: the first entry took too long
     assert kernel_compile_notice._probe_entries([str(n) for n in range(600)]) == [None] * 600
     assert seen == [3]

@@ -301,7 +301,7 @@ def _derive_categories(raw_lu, soil, xice, *, shape, iswater, islake, isice,
     as ISLTYP 8 silty clay loam (bexp 8.72, SMCMAX 0.464, SMCWLT 0.12).
     """
 
-    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest import field_formula, host_arrays
 
     # module_initialize_real.F:2859-2872 merges lake LANDUSEF into water
     # before process_percent_cat_new determines IVGTYP.  LAKEMASK was saved
@@ -324,7 +324,7 @@ def _derive_categories(raw_lu, soil, xice, *, shape, iswater, islake, isice,
     # share/module_soil_pre.F:adjust_for_seaice_post assigns category 16
     # before physics_init.  The associated SMOIS/SH2O/TSLB rewrite remains
     # intentionally out of scope here.
-    soil[category_ice] = int(isoilice)
+    soil = field_formula.compute("where(ice, category, soil)", ice=category_ice, category=int(isoilice), soil=soil, dtype=soil.dtype)
     land = _reconcile_landmask_soil_category(
         ivgtyp, soil, land, iswater=iswater, isoilwater=isoilwater,
         soil_temperature=soil_temperature, sst=sst, shape=shape)
@@ -436,13 +436,15 @@ def monthly_snow_albedo(snoalb, landmask) -> np.ndarray:
     return land_share(np.asarray(snoalb), landmask, WATER_ALBEDO, divisor=100.0)
 
 
-def surface_snow_albedo(cfg, static, params, *, mminlu=None) -> np.ndarray:
+def surface_snow_albedo(cfg, static, params, *, mminlu=None, ivgtyp=None) -> np.ndarray:
     """RUC's prescribed SNOALB when selected; retain other surface seeds.
 
     ``params`` is Noah's parameter bundle, which only a Noah run holds.
     ``rdmaxalb = .false.`` reads VEGPARM.TBL's MAXALB under every land
     surface that shares LSMINIT, so another scheme's run reads that table
-    here, for the land use ``mminlu``.
+    here, for the land use ``mminlu``, at the run's own vegetation category
+    ``ivgtyp`` as LSMINIT does.  The static LU_INDEX still has its lakes
+    (category 21), which the table does not: every domain with a lake stopped.
     """
     if (int(getattr(cfg, "sf_surface_physics", 0)) == 3
             and bool(getattr(cfg, "usemonalb", False))):
@@ -451,8 +453,15 @@ def surface_snow_albedo(cfg, static, params, *, mminlu=None) -> np.ndarray:
 
     if params is None and not cfg.rdmaxalb:
         params = pack_params(load_tables(**({} if mminlu is None else {"mminlu": str(mminlu)})))
+    categories = static["LU_INDEX"]
+    if not cfg.rdmaxalb:
+        categories = np.asarray(_host_input(categories if ivgtyp is None else ivgtyp))
+        categories = _integer_categories(categories, categories.shape, "ivgtyp")
+        # A run with an urban model keeps the LCZ classes 51-61, which the table
+        # has no row for either: they are cities, and take the city row.
+        categories = lcz_as_urban(categories, mminlu)
     value = noah_initial_snow_albedo(
-        static["SNOALB"], static["LU_INDEX"], params, rdmaxalb=cfg.rdmaxalb)
+        static["SNOALB"], categories, params, rdmaxalb=cfg.rdmaxalb)
     if cfg.rdmaxalb and "LANDMASK" in static:
         # rdmaxalb keeps real.exe's SNOALB, and real.exe sets every water
         # point (LANDMASK < 0.5) to 0.08 (module_initialize_real.F:1236-1239,
@@ -483,6 +492,22 @@ def seaice_threshold_of(cfg) -> float:
     sea ice.  An object without the field answers WRF's 100 K default,
     which converts nothing."""
     return float(getattr(cfg, "seaice_threshold", 100.0))
+
+
+#: adjust_for_seaice_post's RUC arm under ``fractional_seaice = 1`` (share/module_soil_pre.F:345 of WRF 4.6.1 and 4.7.1).
+WRF_RUC_ICE_FRACTION_FLOOR = 0.25
+
+
+def ice_fraction_floor_of(cfg) -> float:
+    """The least ice fraction of an ice cell at the start: 0.25 for RUC with ``fractional_seaice = 1``, as WRF's real.exe
+    writes it, and 0.0, which raises nothing, everywhere else.
+
+    NOAA's HRRR has that line commented out and keeps the fraction of the analysis. ``ruc_qvg_cold_start`` tells the two
+    lines of the code apart: "air" is HRRR's, written by its recipe, by the import of its namelist and by `gpuwm domain`;
+    "wrf" is WRF's, the default and what the import of a WRF namelist gives.
+    """
+    ruc = int(getattr(cfg, "sf_surface_physics", 0)) == 3 and ruc_fractional_seaice(cfg)
+    return WRF_RUC_ICE_FRACTION_FLOOR if ruc and getattr(cfg, "ruc_qvg_cold_start", "wrf") == "wrf" else 0.0
 
 
 def prepared_sea_ice_cells(surface_fields, met_fields, static_landmask):
@@ -533,6 +558,26 @@ def usemonalb_landuse_inputs(cfg, static, valid_time) -> dict:
             static["ALBEDO12M"], static["LANDMASK"], valid_time),
         "snoalb": monthly_snow_albedo(static["SNOALB"], static["LANDMASK"]),
     }
+
+
+def lcz_as_urban(ivgtyp, mminlu: str, *, tbl_dir: Path | None = None):
+    """``ivgtyp`` with LCZ_1..LCZ_11 (cglc_modis_lcz, 51-61) as ISURBAN.
+
+    What a run without an urban model does with them: WRF's Noah and Noah-MP
+    take those columns as ISURBAN, the category [static.highres] folds them
+    into as well.  VEGPARM.TBL has no row of its own for them.
+    """
+    if str(mminlu) != "MODIFIED_IGBP_MODIS_NOAH":
+        return ivgtyp
+    from .noah import NOAH_LANDUSE_CATEGORY_IDS
+    from .urban_tables import lcz_categories
+
+    from gpuwm.ingest.field_formula import compute
+
+    values = np.asarray(ivgtyp)
+    zones = " | ".join(f"(category == {int(zone)})" for zone in lcz_categories(mminlu, tbl_dir=tbl_dir))
+    return compute(f"where({zones}, urban, category)", category=values,
+                   urban=int(NOAH_LANDUSE_CATEGORY_IDS[str(mminlu)][0]), dtype=values.dtype)
 
 
 def initialize_landuse(
@@ -605,12 +650,21 @@ def initialize_landuse(
     # kernel can index an unsupported active land category; raw lake 21 has
     # already been source-faithfully normalized to supported water 17.
     supported = np.arange(1, table.lucats + 1) <= veg.lucats
+    run_ivgtyp = ivgtyp
     if urban_legend:
         # The urban legend keeps WRF's LCZ categories (VEGPARM LCZ_1..11);
         # Noah and Noah-MP run those columns as NATURAL under an urban
         # model, so VEGPARM's own rows for them are never indexed.
         from .urban_tables import lcz_categories
         supported |= np.isin(np.arange(1, table.lucats + 1), lcz_categories(mminlu, tbl_dir=tbl_dir))
+    elif mminlu == "MODIFIED_IGBP_MODIS_NOAH" and host_arrays.how_many(
+            ivgtyp, "above", veg.lucats):
+        # landuse_init starts an LCZ column from its own LANDUSE.TBL row, so
+        # the rows below are read with the file's category and only the
+        # category the land surface runs is folded.
+        from .urban_tables import lcz_categories
+        supported |= np.isin(np.arange(1, table.lucats + 1), lcz_categories(mminlu, tbl_dir=tbl_dir))
+        run_ivgtyp = lcz_as_urban(ivgtyp, mminlu, tbl_dir=tbl_dir)
     bad = host_arrays.first_other_category(ivgtyp, supported, land)
     if bad is not None:
         raise ValueError(
@@ -666,7 +720,7 @@ def initialize_landuse(
     return LanduseInitialization(
         season=season,
         landmask=landmask_field, xland=xland, lakemask=lakemask,
-        ivgtyp=ivgtyp, isltyp=soil,
+        ivgtyp=run_ivgtyp, isltyp=soil,
         snowc=snowc,
         pblh=np.zeros(shape, dtype=np.float32),
         ust=np.full(shape, np.float32(1.0e-4), dtype=np.float32),
@@ -684,7 +738,7 @@ def initialize_landuse(
 
 
 __all__ = ["LANDUSE_COLUMNS", "LanduseInitialization", "LanduseTable",
-           "initialize_landuse", "load_landuse_table",
+           "initialize_landuse", "lcz_as_urban", "load_landuse_table",
            "monthly_background_albedo", "monthly_snow_albedo",
            "prescribed_monthly_field", "surface_leaf_area",
            "surface_snow_albedo",

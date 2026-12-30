@@ -1,0 +1,22 @@
+{
+  "source_sha256": "f63c4ba90b3eb14b5846241ea59dd20cccaf381c5e1a4e568dc3eb1b3ca1e3aa",
+  "image_sha256": "0b88cc69033b2dd7f3ab4b5669c8d6282e09d847eaad77cbf29f08d68f2fe5dd",
+  "mode": "strict",
+  "nz": 50,
+  "arch": "sm_120",
+  "command": [
+    "nvcc",
+    "--cubin",
+    "-std=c++17",
+    "-arch=sm_120",
+    "--ftz=false",
+    "--fmad=false",
+    "--prec-div=true",
+    "--prec-sqrt=true",
+    "--split-compile=4",
+    "-DGPUWM_WRF_EXACT=1",
+    "sm_120-nz50-strict-f63c4ba90b3eb14b.cu",
+    "-o",
+    "sm_120-nz50-strict-f63c4ba90b3eb14b.cubin"
+  ]
+}

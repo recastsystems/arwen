@@ -18,6 +18,9 @@ import subprocess
 from gpuwm.core.thompson_contract import TableAsset, FORK_TABLE_ASSETS, validate_table_assets
 from gpuwm.table_assets import fetch_asset_from_url, TableAssetError
 
+#: What stages the finished tables on a computer without a network; the plain command stages the classic set.
+#: This one also takes the files under the names the release publishes, which are the names in the failed URLs.
+OFFLINE_COMMAND = "gpuwm fetch-tables --schemes thompson-fork --from DIR"
 SOURCE_BASE = "https://raw.githubusercontent.com/NOAA-EMC/HRRR/v4.1.21/sorc/hrrr_wrfarw.fd/WRFV3.9/phys"
 PUBLIC_SOURCES = (
     TableAsset("module_mp_thompson.F", 218475,
@@ -97,8 +100,8 @@ def build_canonical_fork_tables(work: Path, *, log_path: Path) -> Path:
     source = work / "sources"
     source.mkdir()
     for asset in PUBLIC_SOURCES:
-        fetch_asset_from_url(source, asset, SOURCE_BASE + "/" + asset.filename)
-    fetch_asset_from_url(source, LIBC_ASSET, LIBC_URL)
+        fetch_asset_from_url(source, asset, SOURCE_BASE + "/" + asset.filename, offline_command=OFFLINE_COMMAND)
+    fetch_asset_from_url(source, LIBC_ASSET, LIBC_URL, offline_command=OFFLINE_COMMAND)
     harness = Path(__file__).parent / "data" / "thompson" / "fork-build"
     for name, expected in HARNESS_PINS.items():
         original = harness / name

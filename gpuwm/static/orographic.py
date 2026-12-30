@@ -89,7 +89,7 @@ def gwd_fields(gwd_opt: int, gwdo_version: str = "wrf_480"
                ) -> tuple[str, ...]:
     """Every static field ``gwd_opt`` reads under ``gwdo_version``."""
     names = tuple(GWD_FIELDS.get(int(gwd_opt), ()))
-    if int(gwd_opt) == 1 and gwdo_version == "wrf_480":
+    if int(gwd_opt) == 1 and gwdo_version != "wrf_471":
         names += GWDO_480_EXTRA_FIELDS
     return names
 
@@ -107,9 +107,10 @@ def elvmax_missing_note(missing) -> str:
     if "ELVMAX" not in missing:
         return ""
     return ("; ELVMAX (the maximum sub-grid terrain height) is read by WRF "
-            "v4.8.0's gwd_opt = 1 only, and without it that scheme turns "
-            "the drag off on every column (ELVMAX <= 50 m), so the run is "
-            "refused rather than run drag-free.  It comes from the static "
+            "v4.8's gwd_opt = 1 only, and without it v4.8.0's scheme turns "
+            "the drag off on every column (ELVMAX <= 50 m) and v4.8.1's "
+            "never blocks the flow, so the run is "
+            "refused rather than run without it.  It comes from the static "
             "ELVMAX producer, not a GEOGRID.TBL dataset; gwdo_version = "
             "'wrf_471' runs the WRF v4.7.1 scheme, which does not read it")
 
@@ -119,7 +120,7 @@ def with_terrain_drag_statics(selection, cfg):
     names = required_static_fields_for(cfg)
     from .lake import with_lake_statics
     selected = selection.with_orographic(names) if names else selection
-    if int(getattr(cfg, "gwd_opt", 0) or 0) == 1 and gwdo_version_of(cfg) == "wrf_480":
+    if int(getattr(cfg, "gwd_opt", 0) or 0) == 1 and gwdo_version_of(cfg) != "wrf_471":
         from dataclasses import replace
         selected = replace(selected, gwdo_480=True)
     return with_lake_statics(selected, cfg)
@@ -131,9 +132,11 @@ def child_static_options(cfg) -> dict:
     depth, sub-grid orography); empty otherwise.
 
     The nest initializers asked for the lake alone, so a nest with terrain
-    drag had no statistics to drag with and the loader refused every one."""
-    reads = any(int(getattr(cfg, name, 0) or 0)
-                for name in ("sf_lake_physics", "topo_wind", "gwd_opt"))
+    drag had no statistics to drag with and the loader refused every one.
+    ``kim_tofd`` reads VAR through the surface layer and was left out the same
+    way, so the question is :func:`required_static_fields_for`'s."""
+    reads = (int(getattr(cfg, "sf_lake_physics", 0) or 0)
+             or required_static_fields_for(cfg))
     return {"cfg": cfg} if reads else {}
 
 
@@ -144,9 +147,6 @@ def require_prepared_terrain_drag(fields, cfg):
     terrain-drag statistics despite carrying their enabled physics options.
     """
     required = required_static_fields_for(cfg)
-    required = drag_static_fields(getattr(cfg, "topo_wind", 0) or 0,
-                                  getattr(cfg, "gwd_opt", 0) or 0,
-                                  gwdo_version_of(cfg))
     missing = [name for name in required if name not in fields]
     if missing:
         raise ValueError(
@@ -272,12 +272,13 @@ def _refuse_missing(names, geog_root, tokens) -> None:
     if missing:
         listing = ", ".join(f"{name} ({path})"
                             for name, path in missing.items())
-        raise FileNotFoundError(
+        from gpuwm.geog_assets import MissingGeography, how_to_stage
+        datasets = sorted({path.relative_to(geog_root).parts[0]
+                           for path in missing.values()})
+        raise MissingGeography(
             f"the WPS_GEOG tree at {geog_root} lacks the orographic "
-            f"dataset(s) the terrain-drag options read: {listing}.  They are "
-            "NCAR's WPS_GEOG downloads varsso_10m, orogwd_10m and "
-            "orogwd3_10m (www2.mmm.ucar.edu/wrf/users/download/"
-            "get_sources_wps_geog.html); unpack them under the GEOG root.")
+            f"dataset(s) the terrain-drag options read: {listing}.  "
+            f"{how_to_stage(datasets, geog_root)}")
 
 
 def build_orographic_fields(grid, geog_root, names, *, landuse_path,

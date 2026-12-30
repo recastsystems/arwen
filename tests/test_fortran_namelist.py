@@ -162,6 +162,24 @@ def test_an_unset_element_before_a_set_one_is_refused(body, match):
     assert None in _one(body, allow_unset=True)["e_we"]
 
 
+@pytest.mark.parametrize("line", ["radt 15, 15,", "radt: 15", "radt\t15",
+                                  "physics_suite 'conus'", "nested .false."])
+def test_a_line_without_its_equals_sign_is_refused(line):
+    # It joined the list above it and the setting was lost without a word.
+    # gfortran: "Equal sign must follow namelist object name radt".
+    name = re.match(r"\w+", line).group()
+    with pytest.raises(ValueError, match=rf"line 3: '{name}' in &g has no '='"):
+        _one(f" mp_physics = 8,\n {line}\n cu_physics = 0,")
+
+
+def test_values_on_the_next_line_stay_values():
+    table = _one(" a = met,\n sfc\n b = .true.,\n .false.\n c = 1.,\n 2.E3 4\n"
+                 " d = T,\n F T\n e = 'x',\n 'y'")
+    assert table["a"] == ["met", "sfc"]
+    assert table["b"] == [True, False] and table["d"] == [True, False, True]
+    assert table["c"] == [1.0, 2000.0, 4] and table["e"] == ["x", "y"]
+
+
 def test_an_unquoted_slash_ends_the_group_and_is_refused():
     with pytest.raises(ValueError, match="follows the '/' that ends &geogrid"):
         parse_namelist_text(
@@ -571,3 +589,37 @@ def test_gfortran_reads_each_form_the_same_way(tmp_path, case, namelist_oracle):
     else:
         runtime.pop("l")
     assert {key: values for key, values in parsed.items() if values} == runtime
+
+
+@pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "latin-1"])
+def test_a_namelist_with_a_byte_order_mark_or_latin1_comments_is_read_by_every_door(
+        tmp_path, encoding, warm):
+    """WRF runs both files.  The import and the wrfinput door stopped on the
+    Latin-1 comment with a codec error, and a warm start of a file with a
+    byte-order mark found no &time_control group."""
+    from datetime import datetime
+
+    from gpuwm.namelist_import import import_namelists
+    from gpuwm.wrfinput_door import _import_with_synthesized_wps
+    from tests.test_namelist_compat import _write_pair
+
+    wps, inp = _write_pair(tmp_path, max_dom=1, mp=8)
+    plain = import_namelists(wps, inp)[0]
+    inp.write_text(inp.read_text(encoding="utf-8").replace(
+        "&time_control\n", "&time_control\n ! M\u00e9xico, 40\u00b0N\n", 1),
+        encoding=encoding)
+    body = lambda text: text[text.index("[experiment]"):]
+    assert body(import_namelists(wps, inp)[0]) == body(plain)
+    window = (datetime(2020, 5, 1), datetime(2020, 5, 1, 12)) if warm else None
+    text, _ = _import_with_synthesized_wps(
+        wps.read_text(encoding="utf-8"), inp, inherited_eta=[1.0, 0.0],
+        restart_window=window)
+    assert body(text) == body(plain)
+
+
+def test_a_utf16_namelist_stays_refused(tmp_path):
+    path = tmp_path / "namelist.input"
+    path.write_text("&domains\n max_dom = 1,\n/\n", encoding="utf-16")
+    with pytest.raises(UnicodeDecodeError, match="saved as UTF-16.*as UTF-8"):
+        parse_namelist(path)

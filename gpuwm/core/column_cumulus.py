@@ -147,8 +147,19 @@ def search_row_width(nx: int) -> int:
 
 
 def split_row_refusal(cfg, window_nx: int) -> str | None:
-    """Why a strict run may not cut this grid's rows, or None."""
+    """Why a run may not cut this grid's rows, or None.
+
+    Tiedtke (cu_physics = 6) in strict numerics: WRF ends a column's work early only where no column of its whole row
+    convects (module_cu_tiedtke.F:960), and a window of part of the row cannot know that of the rest.  THE BREAKAGE THIS
+    PREVENTS: such a run in tiles, or over cards side by side, was another forecast than the whole one, without a word.
+    The default decides every column by itself (gpuwm.core.tiedtke.row_decides).
+    """
+    from gpuwm.core.tiedtke import row_decides
     nx = int(cfg.nx)
+    if int(getattr(cfg, "cu_physics", 0) or 0) == 6 and int(window_nx) < nx and row_decides():
+        return (f"grid_id = {int(getattr(cfg, 'grid_id', 0))} runs cu_physics = 6 (Tiedtke) in strict numerics, whose columns depend on "
+                f"whether any column of their whole {nx}-column row convects, and a window of {int(window_nx)} columns "
+                "would give another forecast than the whole domain")
     scheme = COLUMN_CUMULUS_SCHEMES.get(int(getattr(cfg, "cu_physics", 0) or 0))
     if (getattr(scheme, "row_limits_entry", None) is None
             or int(window_nx) >= nx or search_row_width(nx) == 1):
@@ -451,14 +462,17 @@ def column_tables(spec: ColumnKernelSpec, *, verify: bool = True):
     saturation point of every convecting column, silently, at every call.
     """
     import cupy as cp
-    from gpuwm.fp32 import table_builder
 
     if not spec.tables:
         return cp.zeros(1, dtype=DTYPE)
-    key = (cp.cuda.Device().id, spec.module)
-    cached = _TABLE_CACHE.get(key)
-    if cached is not None:
-        return cached
+    from gpuwm.core.device_cache import cached_ready
+    return cached_ready(cp, _TABLE_CACHE, (cp.cuda.Device().id, spec.module), lambda: _build_tables(spec, verify))
+
+
+def _build_tables(spec, verify):
+    import cupy as cp
+    from gpuwm.fp32 import table_builder
+
     t = spec.tables
     words = int(t["floats"])
     grid, block = int(t["grid"]), int(t["block"])
@@ -478,7 +492,6 @@ def column_tables(spec: ColumnKernelSpec, *, verify: bool = True):
                 "tables.sha256): every convecting column would read a "
                 "different moist adiabat than the one graded against WRF. "
                 "Refusing to run the scheme on them.")
-    _TABLE_CACHE[key] = tab
     return tab
 
 
@@ -743,10 +756,10 @@ class MskfColumnCumulus:
         return {name:getattr(self,name) for name in self.contract['radiation_feedback']}
 
     def update_trigger_history(self, *, state, cfg):
-        from gpuwm.core.physics import _model_clock_dt
+        from gpuwm.core.physics import _model_clock_dt, _physics_interval_steps
         self.ensure_trigger_history(state)
         dt=_model_clock_dt(cfg)
-        steps=max(int(np.floor(cfg.cudt_minutes*60.0/dt+0.5)),1)
+        steps=_physics_interval_steps(cfg.cudt_minutes,dt)
         self.module.update_w0avg(self.w0avg,state.w,dt=dt,cudt_minutes=cfg.cudt_minutes,
                                 stepcu=steps,adaptive=bool(cfg.use_adaptive_time_step))
         self._history_time=float(state.elapsed_seconds)

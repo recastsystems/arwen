@@ -265,6 +265,28 @@ def init(ctx):
     ctx.diag['plume_top'][empty]=0.
 
 
+def call_due(cfg,ktau,dt,curr_secs):
+    """Whether the step of ``ktau`` that starts at ``curr_secs`` calls the plume rise (``plumerisefire_frq``)."""
+    arm=getattr(cfg,'plume_fire_properties','frp')
+    defaults=PlumeParameters()
+    frequency=getattr(cfg,'plumerisefire_frq',defaults.frp_cadence_minutes if arm=='frp' else defaults.landuse_cadence_minutes)
+    interval=getattr(cfg,'stepfirepl',None)
+    if interval is None and arm=='landuse' and dt>0:
+        # WRF chemics_init.F:646,650 uses positive NINT and then MAX(1,...).
+        count=np.float32(np.float32(frequency)*np.float32(60)/np.float32(dt))
+        interval=max(1,int(np.floor(float(count)+.5)))
+    # GSL wrapper.F90:234,297 forms its r4 clock from ktau*dt. WRF uses
+    # ChemClock's r8 start-of-step curr_secs, so the two clocks differ.
+    # ktau*dt is the time only while every step has one length that divides
+    # the interval; outside strict numerics the elapsed seconds say it.
+    from gpuwm.core.regional_speed import strict_requested
+    step_start=None if arm!='frp' or strict_requested() else curr_secs
+    cadence_secs=float(np.float32(np.float32(ktau)*np.float32(dt))) if arm=='frp' else curr_secs
+    return plume_call_due(arm,cadence_secs,ktau,frequency,
+                          adaptive=getattr(cfg,'use_adaptive_time_step',False),dt=dt,
+                          stepfirepl=interval,step_start=step_start)
+
+
 def step(ctx,dt,ktau):
     """Cache injection only; fire emissions remain the fire process's work.
 
@@ -280,24 +302,9 @@ def step(ctx,dt,ktau):
     if clock is None:
         raise ValueError('plume needs the chem clock; absent time schedules incorrect fire injection updates')
     defaults=PlumeParameters()
-    frequency=getattr(ctx.cfg,'plumerisefire_frq',defaults.frp_cadence_minutes if arm=='frp' else defaults.landuse_cadence_minutes)
-    interval=getattr(ctx.cfg,'stepfirepl',None)
-    if interval is None and arm=='landuse' and dt>0:
-        # WRF chemics_init.F:646,650 uses positive NINT and then MAX(1,...).
-        count=np.float32(np.float32(frequency)*np.float32(60)/np.float32(dt))
-        interval=max(1,int(np.floor(float(count)+.5)))
-    # GSL wrapper.F90:234,297 forms its r4 clock from ktau*dt. WRF uses
-    # ChemClock's r8 start-of-step curr_secs, so the two clocks differ.
-    # ktau*dt is the time only while every step has one length that divides
-    # the interval; outside strict numerics the elapsed seconds say it.
-    from gpuwm.core.regional_speed import strict_requested
-    step_start=None if arm!='frp' or strict_requested() else clock.curr_secs
-    cadence_secs=float(np.float32(np.float32(ktau)*np.float32(dt))) if arm=='frp' else clock.curr_secs
     chem=getattr(getattr(ctx,'state',None),'chem',None)
     rebuilt=getattr(chem,'plume_rebuilt_columns',None)
-    due=plume_call_due(arm,cadence_secs,ktau,frequency,
-                      adaptive=getattr(ctx.cfg,'use_adaptive_time_step',False),dt=dt,
-                      stepfirepl=interval,step_start=step_start)
+    due=call_due(ctx.cfg,ktau,dt,clock.curr_secs)
     if rebuilt is None and not due:
         return
     if chem is not None: chem.plume_rebuilt_columns=None

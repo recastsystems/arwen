@@ -40,6 +40,10 @@ if not os.environ.get("GPUWM_NUMERICS", "").strip():
 # defaults (gpuwm.core.regional_speed.arwen_door_scope), as every test did before the defaults were scoped to
 # those doors.  tests/test_fast_defaults_scope.py holds the other side: a process outside them runs none.
 os.environ.setdefault("GPUWM_FAST_DEFAULTS", "1")
+# No test asks the network for the release's ready-made kernels: a computer whose cache lacks them compiles its own.
+os.environ.setdefault("GPUWM_KERNEL_IMAGES_FETCH", "0")
+# A value a tile keeps and no list knows is a line in a user's log; here it stops the test (tilestream.held_state).
+os.environ.setdefault("GPUWM_TILES_KEPT", "stop")
 # The host's own choice of download host is not a test's: with GPUWM_FETCH_POLICY=aws, which a rented machine sets for
 # its jobs, about 90 fetch tests asked another host than the one they answer for and failed.
 os.environ.pop("GPUWM_FETCH_POLICY", None)
@@ -933,6 +937,14 @@ def pytest_collection_modifyitems(config, items):
                         break
     _gate_on_capabilities(items)
     _gate_on_case_inputs(items)
+    # The gate above loads case files, and a case file asks for the numerics
+    # mode, which holds for the rest of the process once asked. Collecting a
+    # file is not a run, so no answer stays from it. Breakage: with
+    # test_hydro_routing_mass_cuda.py in the list, every later test that ran
+    # without GPUWM_NUMERICS stepped strict and 38 tests of the nest windows
+    # and the moving window were red, and green alone.
+    if "gpuwm.numerics" in sys.modules:
+        sys.modules["gpuwm.numerics"]._mode = None
 
 
 @pytest.fixture
@@ -1038,6 +1050,25 @@ def _door_written_environment_restored():
 
 
 @pytest.fixture(autouse=True)
+def _step_records_land_at_once(monkeypatch):
+    """A test reads the record of a step right after it: the writer's thread gets the time it needs on a busy machine.
+
+    In a forecast the stepping thread waits 2 ms at most (gpuwm.supervisor.NewestRecord)."""
+    supervisor = sys.modules.get("gpuwm.supervisor")
+    if supervisor is not None:
+        monkeypatch.setattr(supervisor.NewestRecord, "WAIT_SECONDS", 30.0)
+
+
+@pytest.fixture(autouse=True)
+def _event_lines_land_at_once(request, monkeypatch):
+    """A test reads the run's events right after one was written, with the stream still open: on a busy machine the
+    writer's thread had not begun, and two tests found no event (gpuwm.io.beside waits 2 ms at most in a forecast)."""
+    if request.node.path.name != "test_beside.py":
+        from gpuwm.io import beside
+        monkeypatch.setattr(beside, "WAIT_SECONDS", 30.0)
+
+
+@pytest.fixture(autouse=True)
 def _explain_pointer_forgotten():
     """Forget the command line a test handed the go door directly.
 
@@ -1067,7 +1098,20 @@ def _arwen_plus_settled_by_a_child_forgotten():
     if arwen_plus is not None:
         arwen_plus._DOMAINS.clear()
         arwen_plus._SETTLED.clear()
-        arwen_plus._RUN_OFF.clear()
+        arwen_plus._RUN_OFF = frozenset()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _numerics_mode_forgotten_by_the_file():
+    """The mode as each file found it: a file's own fixture is made before the test's reset below reads the mode.
+
+    The receipt fixture of test_mp8_frozen asked first, and 79 later tests of one process stayed strict."""
+    module = sys.modules.get("gpuwm.numerics")
+    before = getattr(module, "_mode", None)
+    yield
+    module = sys.modules.get("gpuwm.numerics")
+    if module is not None:
+        module._mode = before
 
 
 @pytest.fixture(autouse=True)
@@ -1208,6 +1252,10 @@ def _reader_probe_answered_by_the_real_reader():
     yield
 
 
+#: The numerics mode the running test found, before its own fixtures.
+_BATTERY_NUMERICS = pytest.StashKey()
+
+
 def drop_kernel_handles() -> None:
     """Empty this process's caches of loaded kernels, modules and PTX, in every gpuwm module already imported.
 
@@ -1239,8 +1287,25 @@ def drop_kernel_handles() -> None:
                 value.cache_clear()
 
 
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    """A test whose fixtures switched the kernel numerics starts without the kernels of the tests before it.
+
+    THE BREAKAGE THIS PREVENTS (3.1.4): test_microphysics_dry_theta.py ran NSSL in strict numerics, and the ordered fast
+    test of NSSL after it compared that strict kernel, as its ordinary form, with a fast one: one bit in 39 of 1911 words
+    of vapour.  Alone it passed.
+    """
+    before = pyfuncitem.session.stash.get(_BATTERY_NUMERICS, None)
+    if before is None or sys.modules.get("cupy", True) is None:
+        return
+    from gpuwm import numerics
+
+    if numerics.peek() != before:
+        drop_kernel_handles()
+
+
 @pytest.fixture(autouse=True)
-def _kernels_of_another_numerics_mode_dropped(monkeypatch):
+def _kernels_of_another_numerics_mode_dropped(request, monkeypatch):
     """A test that switched the kernel numerics leaves no kernel built in its mode to the next test.
 
     A process runs one numerics mode (gpuwm.numerics), so the in-process handle caches do not carry the mode in
@@ -1256,6 +1321,7 @@ def _kernels_of_another_numerics_mode_dropped(monkeypatch):
     from gpuwm import numerics
 
     before = numerics.peek()
+    request.session.stash[_BATTERY_NUMERICS] = before
     yield
     if numerics.peek() != before and sys.modules.get("cupy", True) is not None:     # a test that shuts CuPy out built none
         drop_kernel_handles()
@@ -1320,6 +1386,110 @@ def _run_disk_pinned_to_ample_free_space(monkeypatch):
     from gpuwm import disk_budget
 
     monkeypatch.setattr(disk_budget, "free_bytes", lambda path: 10 ** 15)
+
+
+class _Network:
+    """The network while the suite runs: a test asks this computer (127.0.0.1, localhost, ::1) and nobody else."""
+
+    def __init__(self):
+        import threading
+
+        self.test, self.open, self.asked, self._quiet = "no test", False, [], threading.local()
+
+    def refuse(self, host, port):
+        """Nothing for this computer, for a test marked ``network`` and for a name that is None; else an error."""
+        from gpuwm.offline import NotAsked, this_computer
+
+        host = host.decode("ascii", "replace") if isinstance(host, bytes) else host
+        if self.open or not host or this_computer(host):
+            return
+        if getattr(self._quiet, "on", False):
+            raise NotAsked("network kept off in the test suite")
+        import threading
+
+        said = f"{self.test} asked for {host}:{port} (thread {threading.current_thread().name})"
+        self.asked.append(said)
+        # Not an OSError: the code under test would take it for a failed download, wait and ask again.
+        pytest.fail(f"{said}; a test asks this computer only, or carries @pytest.mark.network", pytrace=False)
+
+    def quietly(self, ask):
+        """``ask`` with no network, as on a computer that has none: the code under test goes on without the file."""
+        @functools.wraps(ask)
+        def asked(*args, **kwargs):
+            self._quiet.on = True
+            try:
+                return ask(*args, **kwargs)
+            finally:
+                self._quiet.on = False
+        return asked
+
+
+#: What the code does without when nobody answers, and many tests come past: a start's files, whether a cycle's index is
+#: there to be read, whether any host answers, up to which hour an archive goes.  A test of one of them has its own server.
+_GOES_ON_WITHOUT_NETWORK = (("gpuwm.start_files", "_ask"), ("gpuwm.fetch", "gfs_live_index"),
+                            ("gpuwm.source_readiness", "no_host_heard"), ("gpuwm.source_availability", "published_stop"))
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _network_shut():
+    """Stop every connection of this process to another computer where it is opened: at the name lookup and at ``connect``.
+
+    Breakage it prevents (30 Dec 2026): chain tests start a real ``gpuwm go``, which fetches the snow analysis and the HRRR
+    files after it beside the start.  Two runs of a few test files downloaded 18 MB from NSIDC, whose server wants one
+    connection at a time, and nothing said so.  For the whole session, not for one test: such a fetch runs in a thread
+    that outlives the test which began it.
+
+    What :data:`_GOES_ON_WITHOUT_NETWORK` names meets a computer without network, as the lake ice below does.  Anything
+    else fails the test at once, with its name and the address.  NOT COVERED: processes a test starts, Python or Rust.  For those run
+    the suite under a library that shuts the network (LD_PRELOAD), as the battery's hosts have one.
+    """
+
+    import importlib
+    import socket
+
+    network, lookup, connect, connect_ex = (_Network(), socket.getaddrinfo, socket.socket.connect, socket.socket.connect_ex)
+
+    def looked_up(host, port, *args, **kwargs):
+        network.refuse(host, port)
+        return lookup(host, port, *args, **kwargs)
+
+    def checked(connecting):
+        def connected(self, address):
+            # A datagram socket's connect sends nothing: it only chooses this computer's own address.
+            if isinstance(address, tuple) and self.type & 0xF != socket.SOCK_DGRAM:
+                network.refuse(*address[:2])
+            return connecting(self, address)
+        return connected
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(socket, "getaddrinfo", looked_up)
+        patch.setattr(socket.socket, "connect", checked(connect))
+        patch.setattr(socket.socket, "connect_ex", checked(connect_ex))
+        for name, does in _GOES_ON_WITHOUT_NETWORK:
+            module = importlib.import_module(name)
+            patch.setattr(module, does, network.quietly(getattr(module, does)))
+        yield network
+
+
+@pytest.fixture(autouse=True)
+def _network_asked_by(_network_shut, request):
+    """Name the test that asks, fail it where a thread or a fallback swallowed the error, and put NSIDC's rule back.
+
+    The rule is ``start_files.ONE_CONNECTION_HOSTS``: a test that put its own server there, in the same process and while
+    another test's fetch still ran, took NSIDC out of it.
+    """
+
+    from gpuwm import start_files
+
+    hosts = start_files.ONE_CONNECTION_HOSTS
+    _network_shut.test, _network_shut.open = request.node.nodeid, request.node.get_closest_marker("network") is not None
+    _network_shut.asked.clear()
+    yield
+    start_files.ONE_CONNECTION_HOSTS = hosts
+    asked = list(_network_shut.asked)
+    _network_shut.open = False
+    if asked:
+        pytest.fail("a test asks this computer only, or carries @pytest.mark.network: " + "; ".join(asked), pytrace=False)
 
 
 @pytest.fixture(autouse=True)

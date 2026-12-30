@@ -290,9 +290,10 @@ def test_a_moist_cq_counterfactual_emits_and_the_pair_cannot_state_it(
 
 
 def _inert_run_fields():
-    from gpuwm.ingest.prepared_cache import PREPARATION_INERT_RUN_FIELDS
+    # Both lists are left out of the prepared start's identity at any value.
+    from gpuwm.ingest.prepared_cache import INERT_DIAGNOSTIC_IDENTITY_FIELDS, PREPARATION_INERT_RUN_FIELDS
 
-    return {path.partition(".")[2] for path in PREPARATION_INERT_RUN_FIELDS
+    return {path.partition(".")[2] for path in PREPARATION_INERT_RUN_FIELDS | INERT_DIAGNOSTIC_IDENTITY_FIELDS
             if path.startswith("run.")}
 
 
@@ -525,6 +526,103 @@ def test_the_transport_choices_reach_both_halves(tmp_path, settings):
     native, stock = (parse_namelist(paths[half])["dynamics"] for half in ("namelist_input", "stock_namelist_input"))
     # An order at WRF's default is not written.
     assert all(native.get(key) == stock.get(key) for key in settings)
+
+
+#: WRF settings the pair had no row for: the route refused each although the importer reads it and the forecast runs it.
+WRF_KEYS_WITHOUT_A_ROW = {
+    "mynn": {"bl_mynn_version": "wrf_471", "bl_mynn_edmf": 0, "icloud_bl": 0},
+    "accumulations": {"bucket_mm": 100.0, "bucket_j": 1.0e9, "acc_phy_tend": 1},
+    "afwa": {"afwa_diag_opt": 1, "afwa_severe_opt": 1},
+    "noahmp": {"sf_surface_physics": 4, "num_soil_layers": 4, "mosaic_lu": 0, "mosaic_soil": 0,
+               "rdlai2d": False, "usemonalb": False, "dveg": 1, "opt_crs": 2, "opt_run": 1, "opt_alb": 1},
+    "level_output": {"p_lev_diags": 1, "press_levels": (85000.0, 50000.0), "auxhist23_interval_s": 3600.0,
+                     "p_lev_interval_s": 3600.0},
+    "deep_soil": {"tmn_update": 1, "o3input": 0},
+}
+
+
+@pytest.mark.parametrize("case", sorted(WRF_KEYS_WITHOUT_A_ROW))
+def test_a_wrf_setting_without_its_own_row_reaches_both_halves(tmp_path, case):
+    settings = WRF_KEYS_WITHOUT_A_ROW[case]
+    exp, paths = _emit(tmp_path, case, **settings)
+    replayed = _replay(paths).root.run
+    assert {key: getattr(replayed, key) for key in settings} == settings
+    native, stock = (parse_namelist(paths[half]) for half in ("namelist_input", "stock_namelist_input"))
+    written = {key for entries in native.values() for key in entries}
+    for key in set(settings) - {"mosaic_lu", "mosaic_soil", "rdlai2d", "usemonalb", "bl_mynn_version",
+                               "p_lev_interval_s"}:
+        assert key in written, key
+        assert [group.get(key) for group in native.values()] == [group.get(key) for group in stock.values()]
+
+
+def test_an_hrrr_recipe_moved_to_noah_keeps_its_unread_ruc_lines(tmp_path):
+    """The recipe states the operational RUC forms; with sf_surface_physics = 2 the pair read them back as the
+    defaults and the route refused the configuration."""
+
+    exp, paths = _emit(tmp_path, "noah", sf_surface_physics=2, num_soil_layers=4, mosaic_lu=0, mosaic_soil=0)
+    assert exp.root.run.ruc_snow == "wrf_45"
+    replayed = _replay(paths).root.run
+    assert (replayed.sf_surface_physics, replayed.ruc_snow) == (2, "wrf_45")
+
+
+def test_the_default_emission_gains_no_row(tmp_path):
+    """Only a setting that leaves what the importer fills is written."""
+
+    _, paths = _emit(tmp_path, "default")
+    native = parse_namelist(paths["namelist_input"])
+    assert "noah_mp" not in native and "afwa" not in native
+    assert not {"bl_mynn_edmf", "bucket_mm", "acc_phy_tend", "rdmaxalb"} & set(native["physics"])
+
+
+@pytest.mark.parametrize("settings", (
+    {"relax_w": True, "vinterp_ground_floor": False},
+    {"tslist": "stations", "max_ts_level": 20},
+    {"lightning_option": 1, "do_radar_ref": 1},
+    {"sf_surface_physics": 4, "num_soil_layers": 4, "mosaic_lu": 0, "mosaic_soil": 0, "rdlai2d": False,
+     "usemonalb": False, "opt_tksno": 2, "opt_scf": 2}))
+def test_settings_wrf_has_no_key_for_ride_the_comment(tmp_path, settings):
+    """relax_w and the like were refused: no namelist key spells them and the preparation reads the namelists."""
+
+    _, paths = _emit(tmp_path, "own-settings", **settings)
+    replayed = _replay(paths).root.run
+    assert {key: getattr(replayed, key) for key in settings} == settings
+    carried = read_physics_selector_comment(paths["namelist_input"].read_text())
+    assert carried.keys() & set(settings)
+
+
+def test_a_sea_ice_parameter_reaches_the_forecast_alone(tmp_path):
+    """No namelist spells the ice model: the forecast reads its switch and parameters from the TOML alone."""
+
+    from gpuwm.hrrr_hierarchy_direct import root_binding_differences
+    from gpuwm.ingest.prepared_cache import prepared_domain_config_identity
+
+    exp, paths = _emit(tmp_path, "ice", seaice_new_ice_thickness=0.3)
+    assert exp.root.run.seaice_prognostic is True
+    assert not root_binding_differences(prepared_domain_config_identity(_replay(paths).root), exp.root)
+
+
+def test_a_nest_keeps_its_own_hailcast_generation():
+    """The forecast reads it from the TOML of each domain, so one comment for the tree would refuse it."""
+
+    from gpuwm.hrrr_route_inputs import round_trip_exempt_run_fields
+    from gpuwm.physics_source_defaults import CARRIED_RUN_FIELDS
+
+    assert set(CARRIED_RUN_FIELDS) & round_trip_exempt_run_fields() == {"do_radar_ref"}
+
+
+@pytest.mark.parametrize("generation", ("wrf_471", "wrf_480"))
+def test_the_gravity_wave_drag_keeps_its_generation(tmp_path, generation):
+    """gwd_opt = 1 read back as WRF 4.8's drag whichever the TOML ran, so the default one was refused."""
+
+    _, paths = _emit(tmp_path, "drag", gwd_opt=1, gwdo_version=generation)
+    assert _replay(paths).root.run.gwdo_version == generation
+
+
+def test_grell_devenyi_is_one_forecast_with_and_without_its_averages_switch(tmp_path):
+    """cu_physics = 93 always keeps its averages (WRF switches cu_diag on), and cu_diag = 0 was refused."""
+
+    _, paths = _emit(tmp_path, "grell-devenyi", cu_physics=93, cudt_minutes=0.0)
+    assert _replay(paths).root.run.cu_physics == 93
 
 
 def test_noah_mosaic_reaches_both_halves(tmp_path):
@@ -929,3 +1027,219 @@ def test_a_lake_state_chosen_at_the_command_prepares_a_nested_tree(tmp_path):
         replay.root.run, sf_surface_physics=3))
     assert "run.sf_surface_physics" in root_binding_differences(
         prepared_domain_config_identity(exp.root), other)
+
+
+#: Settings one grid of a tree holds for itself: (root's, innermost nest's).
+ONE_GRID_SETTINGS = {
+    "root_diff_opt": ({"diff_opt": 1}, {}),
+    "nest_damping": ({}, {"dampcoef": 0.0, "zdamp": 3000.0}),
+    "nest_divergence_damping": ({}, {"emdiv": 0.0, "smdiv": 0.05}),
+    "nest_moist_adv_opt": ({}, {"moist_adv_opt": 2}),
+    "nest_averaged_fluxes": ({}, {"do_avgflx_em": 1}),
+    "root_topo_wind": ({"topo_wind": 1}, {}),
+    # What `gpuwm domain` writes for a MYJ tree with an LES nest.
+    "les_nest_surface_layer": (
+        {"bl_pbl_physics": 2, "sf_sfclay_physics": 2}, {"sf_sfclay_physics": 1}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ONE_GRID_SETTINGS))
+def test_a_setting_of_one_grid_passes_the_tree_preparation(tmp_path, case):
+    """The configuration and the namelists took a nest's own value; the tree
+    stage then stopped, after the download and the root's preparation, with
+    "d03 trajectory controls differ from the HRRR root outside supported
+    per-domain overrides"."""
+
+    from gpuwm.companion_domains import candidate_wps_text
+    from gpuwm.experiment import build_experiment_from_config_tables
+    from gpuwm.hrrr_hierarchy_direct import (
+        _native_experiment, _supported_hierarchy_slice)
+    from gpuwm.hrrr_route_inputs import target_domain
+
+    on_root, on_nest = ONE_GRID_SETTINGS[case]
+    raw = tomllib.loads(NESTED_HRRR.read_text(encoding="utf-8"))
+    raw["domain"][0].update(on_root)
+    raw["domain"][-1].update(on_nest)
+    exp = build_experiment_from_config_tables(
+        raw, source=str(NESTED_HRRR), base_dir=NESTED_HRRR.parent)
+    output = tmp_path / "tree.toml"
+    write_hrrr_route_inputs(
+        output, exp, wps_text=candidate_wps_text(raw, exp, exp, output),
+        writer=lambda path, text: path.write_text(text, encoding="utf-8"))
+    paths = route_input_paths(output)
+    native, _, _ = _native_experiment(
+        paths["wps_namelist"], paths["namelist_input"],
+        rrtmg_compatibility="none",
+        acknowledgements=tuple(exp.acknowledgements))
+    for key, value in on_nest.items():
+        assert getattr(native.domains[-1].run, key) == value
+        assert getattr(native.root.run, key) != value
+    _supported_hierarchy_slice(
+        native, target_domain(exp), forcing_hours=tuple(range(25)))
+
+
+#: [shared] settings one scheme reads, on trees whose nest runs another:
+#: (shared, root, nest).
+ONE_SCHEME_SETTINGS = {
+    "number_mixing_les_nest": (
+        {"bl_mynn_mixscalars": 1}, {"bl_pbl_physics": 5}, {"bl_pbl_physics": 0}),
+    "both_mixings_les_nest": (
+        {"bl_mynn_mixscalars": 1, "scalar_pblmix": 1},
+        {"bl_pbl_physics": 5}, {"bl_pbl_physics": 0}),
+    "both_mixings_shin_hong_nest": (
+        {"bl_mynn_mixscalars": 1, "scalar_pblmix": 1},
+        {"bl_pbl_physics": 5}, {"bl_pbl_physics": 11, "km_opt": 4}),
+    "both_mixings_mynn_nest": (
+        {"bl_mynn_mixscalars": 1, "scalar_pblmix": 1},
+        {"bl_pbl_physics": 1}, {"bl_pbl_physics": 5, "km_opt": 4}),
+    "no_plumes_les_nest": (
+        {"bl_mynn_edmf": 0}, {"bl_pbl_physics": 5}, {"bl_pbl_physics": 0}),
+    "cloud_pdf_les_nest": (
+        {"bl_mynn_cloudpdf": 1}, {"bl_pbl_physics": 5}, {"bl_pbl_physics": 0}),
+    "mixing_length_les_nest": (
+        {"bl_mynn_mixlength": 0}, {"bl_pbl_physics": 5}, {"bl_pbl_physics": 0}),
+    "kf_trigger_cumulus_off_nest": (
+        {"kfeta_trigger": 2}, {"cu_physics": 1, "cudt_minutes": 5.0},
+        {"cu_physics": 0, "cudt_minutes": 0.0}),
+    "mixing_length_mynn_nest": (
+        {"bl_mynn_mixlength": 0}, {"bl_pbl_physics": 1}, {"bl_pbl_physics": 5, "km_opt": 4}),
+    "grell_3d_spreading_cumulus_off_nest": (
+        {"cugd_avedx": 2, "clos_choice": 1}, {"cu_physics": 5, "cudt_minutes": 0.0},
+        {"cu_physics": 0, "cudt_minutes": 0.0}),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ONE_SCHEME_SETTINGS))
+def test_a_setting_one_scheme_reads_passes_on_a_tree_of_two(tmp_path, case):
+    """The loader leaves the setting off the nest that cannot read it; the
+    namelists then stated two values where WRF or the importer reads one, and
+    the tree stage counted the difference as a drift."""
+
+    from gpuwm.companion_domains import candidate_wps_text
+    from gpuwm.experiment import build_experiment_from_config_tables
+    from gpuwm.hrrr_hierarchy_direct import (
+        _native_experiment, _supported_hierarchy_slice)
+    from gpuwm.hrrr_route_inputs import target_domain
+
+    shared, on_root, on_nest = ONE_SCHEME_SETTINGS[case]
+    raw = tomllib.loads(NESTED_HRRR.read_text(encoding="utf-8"))
+    for key in ("bl_mynn_version", "bl_mynn_mixlength", "scalar_pblmix"):
+        raw["shared"].pop(key, None)
+    raw["shared"].update({"sf_sfclay_physics": 1, "topo_wind": 0}, **shared)
+    raw["domain"][0].update(on_root)
+    for domain in raw["domain"][1:]:
+        domain.update(on_nest)
+    exp = build_experiment_from_config_tables(
+        raw, source=str(NESTED_HRRR), base_dir=NESTED_HRRR.parent)
+    output = tmp_path / "tree.toml"
+    write_hrrr_route_inputs(
+        output, exp, wps_text=candidate_wps_text(raw, exp, exp, output),
+        writer=lambda path, text: path.write_text(text, encoding="utf-8"))
+    paths = route_input_paths(output)
+    native, _, _ = _native_experiment(
+        paths["wps_namelist"], paths["namelist_input"],
+        rrtmg_compatibility="none",
+        acknowledgements=tuple(exp.acknowledgements))
+    for key in shared:
+        # Nothing mixes scalars where no PBL runs, at either value.
+        assert [getattr(domain.run, key) for domain in native.domains
+                if key != "scalar_pblmix" or domain.run.bl_pbl_physics] == [
+            getattr(domain.run, key) for domain in exp.domains
+            if key != "scalar_pblmix" or domain.run.bl_pbl_physics]
+    _supported_hierarchy_slice(
+        native, target_domain(exp), forcing_hours=tuple(range(25)))
+
+
+def _farm_table(folder, name):
+    """A small turbine table in one of the forms the farm schemes read."""
+
+    import json
+
+    folder.mkdir(exist_ok=True)
+    (folder / "wind-turbine-1.tbl").write_text("4\n110. 150. 0.05 4.2\n" + "".join(
+        f"{speed}. 0.8 {power}.\n" for speed, power in ((3, 100), (8, 2000), (12, 4200), (25, 4200))))
+    if name.endswith(".json"):
+        text = json.dumps(dict(
+            schema="gpuwm-wind-farm.v1",
+            types={"t": dict(curve=[[0, .05, 0, 0, 0], [3, .8, .3, 8, 0], [25, .2, .1, 14, 20], [30, .05, 0, 0, 90]])},
+            turbines=[dict(id="a", farm_id="f", type="t", grid_x=20, grid_y=20, hub_height_m=110.0,
+                           rotor_diameter_m=150.0)]))
+    else:
+        text = {"windturbines-ij.txt": "20 20 1\n", "windturbines-xy.txt": "0.0 0.0 1 1\n",
+                "windturbines-ll.txt": "35.7 -90.8 1 1\n"}[name]
+    (folder / name).write_text(text)
+    return str(folder / name)
+
+
+#: Every farm a configuration can hold: (table, settings).
+WIND_FARMS = {
+    "fitch": ("farm.json", {"wind_farm_scheme": "fitch"}),
+    "fitch_wrf_files": ("windturbines-ij.txt", {"wind_farm_scheme": "fitch", "windfarm_ij": 1}),
+    "fitch_wrf_471": ("windturbines-ij.txt", {
+        "wind_farm_scheme": "fitch", "windfarm_ij": 1, "windfarm_fitch_version": "wrf_471"}),
+    "mav_metres": ("windturbines-xy.txt", {"wind_farm_scheme": "mav", "windfarm_ij": 1, "windfarm_wake_model": 1}),
+    "mav_degrees": ("windturbines-ll.txt", {"wind_farm_scheme": "mav", "windfarm_ij": 2, "windfarm_deg": 10.0}),
+    "wrf_35_ideal": (None, {"windturbines_spec": "ideal", "td_turbpercell": 2.0}),
+}
+
+
+def _farm_tree(tmp_path, farm, where):
+    from gpuwm.companion_domains import candidate_wps_text
+    from gpuwm.experiment import build_experiment_from_config_tables
+
+    table, settings = WIND_FARMS[farm]
+    if table is not None:
+        settings = dict(settings, wind_farm_table=_farm_table(tmp_path / "farm", table))
+    raw = tomllib.loads(NESTED_HRRR.read_text(encoding="utf-8"))
+    raw["shared"].update(bl_pbl_physics=5, sf_sfclay_physics=5, topo_wind=0, bldt=0.0)
+    for domain in raw["domain"]:
+        domain.update(bl_pbl_physics=5, sf_sfclay_physics=5, km_opt=4)
+    (raw["shared"] if where == "tree" else raw["domain"][-1]).update(settings)
+    exp = build_experiment_from_config_tables(raw, source=str(NESTED_HRRR), base_dir=NESTED_HRRR.parent)
+    output = tmp_path / "tree.toml"
+    write_hrrr_route_inputs(
+        output, exp, wps_text=candidate_wps_text(raw, exp, exp, output),
+        writer=lambda path, text: path.write_text(text, encoding="utf-8"))
+    return exp, route_input_paths(output), settings
+
+
+@pytest.mark.parametrize("where", ("tree", "nest"))
+@pytest.mark.parametrize("farm", sorted(WIND_FARMS))
+def test_a_wind_farm_is_the_forecasts_own_on_the_hrrr_route(tmp_path, farm, where):
+    """The breakage this prevents: ``gpuwm go`` with [fetch] source = "hrrr" refused every farm written as
+    wind_farm_scheme and wind_farm_table ("wind_farm_table is required when farm physics is enabled"), because the
+    namelists carried the scheme without its table, and refused a farm that stands in the nest alone."""
+
+    from gpuwm.hrrr_hierarchy_direct import (
+        _native_experiment, _supported_hierarchy_slice, root_binding_differences)
+    from gpuwm.hrrr_route_inputs import target_domain
+    from gpuwm.ingest.prepared_cache import prepared_domain_config_identity
+
+    exp, paths, settings = _farm_tree(tmp_path, farm, where)
+    # The forecast reads this configuration, each domain its own.
+    assert {key: getattr(exp.domains[-1].run, key) for key in settings} == settings
+    assert (exp.root.run.wind_farm_scheme == "off") == (where == "nest")
+    # The namelists name no farm, and what is prepared from them serves the configuration.
+    native, _, _ = _native_experiment(
+        paths["wps_namelist"], paths["namelist_input"], rrtmg_compatibility="none",
+        acknowledgements=tuple(exp.acknowledgements))
+    assert {domain.run.wind_farm_scheme for domain in native.domains} == {"off"}
+    assert root_binding_differences(prepared_domain_config_identity(exp.root), native.root) == set()
+    _supported_hierarchy_slice(native, target_domain(exp), forcing_hours=tuple(range(25)))
+
+
+def test_a_setting_lost_beside_a_wind_farm_is_still_refused(tmp_path):
+    """Only what the forecast reads from the configuration is left out of the comparison."""
+
+    exp, paths, _ = _farm_tree(tmp_path, "mav_metres", "tree")
+    changed = replace(exp, domains=tuple(
+        replace(domain, run=replace(domain.run, dampcoef=0.123)) for domain in exp.domains))
+    with pytest.raises(HrrrRouteInputError, match="dampcoef: config 0.123"):
+        verify_round_trip(changed, paths["wps_namelist"], paths["namelist_input"])
+
+
+def test_a_set_written_with_the_farm_in_its_comment_still_reads():
+    from gpuwm.physics_source_defaults import with_physics_selector_comment
+
+    settings = {"wind_farms": "/farms/windturbines-ij.txt", "windfarm_ij": 1}
+    assert read_physics_selector_comment(with_physics_selector_comment("&physics\n/\n", settings)) == settings

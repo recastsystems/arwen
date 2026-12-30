@@ -249,8 +249,9 @@ def _maps_estate(monkeypatch, tmp_path, *, companion):
     monkeypatch.setattr(rustwx, "basemap_dir",
                         lambda: tmp_path / "no-checkout-assets")
     monkeypatch.setattr(rustwx, "default_bridge_dir", lambda: staged)
-    maps = tmp_path / "gpuwm_data" / "data" / "basemap"
-    maps.mkdir(parents=True)
+    from basemap_stubs import stage_map_files
+
+    maps = stage_map_files(tmp_path / "gpuwm_data" / "data" / "basemap")
     monkeypatch.setattr(rustwx, "companion_basemap_dir",
                         (lambda: maps) if companion else (lambda: None))
     return maps

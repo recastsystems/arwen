@@ -900,7 +900,24 @@ def _hook_fds_moist(_orig_fds_moist, q, ru, rv, ww, tend, *args, **kwargs):
     e = _eng()
     if e is not None and isinstance(tend, cp.ndarray):
         e.record_zero(tend, "seam::moist_zero_tend")
+        e._ad_moist_advection_in = int(tend.data.ptr)     # until _update_scalar_in_place takes it
     return _orig_fds_moist(q, ru, rv, ww, tend, *args, **kwargs)
+
+
+@_seam('moist._scale_by_map_factor')
+def _hook_scale_by_map_factor(_orig_scale, tend, msft):
+    res = _orig_scale(tend, msft)
+    e = _eng()
+    if e is not None:
+        e.pin(tend)
+        e.mark_written(tend)
+
+        def _bwd_scale():
+            g = e.grad_view(tend)
+            if g is not None:
+                g *= msft.astype(W.dtype)[None]
+        e.record_custom_op("seam::moist_map_factor", _bwd_scale)
+    return res
 
 
 @_seam('moist.launch_pd_fluxes')
@@ -982,6 +999,7 @@ def _hook_upd_scalar(_orig_upd_scalar, q, q0, tend, c1h, c2h, mu0, mu, dt_eff, *
                     gt[:, sz:-sz, -sz:] = 0.0
             e.mark_written(tend)
             e.record_custom_op("seam::moist_qv_add_held_lbc", _bwd_qv_held)
+        e._ad_moist_advection_in = None
     return _orig_upd_scalar(q, q0, tend, c1h, c2h, mu0, mu, dt_eff, *args, **kwargs)
 
 
@@ -997,7 +1015,10 @@ def _hook_hold_frame(_orig_hold_frame, value, tendency, t, out, out_t):
 @_seam('lateral_bc.apply_state_scalar_lateral_boundary')
 def _hook_app_scal_lbc(_orig_app_scal_lbc, state, cfg, name, target, *args, **kwargs):
     e = _eng()
-    if e is not None and kwargs.get("apply_relax", False) and isinstance(target, cp.ndarray):
+    # The caller has just zeroed ``target``, but for one place: on stages one and two a species with boundary tables and
+    # no held tendency joins its relaxation to the advection already in the array.  That advection must keep its gradient.
+    if (e is not None and kwargs.get("apply_relax", False) and isinstance(target, cp.ndarray)
+            and int(target.data.ptr) != getattr(e, "_ad_moist_advection_in", None)):
         e.record_zero(target, f"seam::lbc_zero_held_{name}")
     return _orig_app_scal_lbc(state, cfg, name, target, *args, **kwargs)
 
@@ -1039,6 +1060,32 @@ def _hook_relaxed_mass_heat(_orig_carry, rth_top, rmu, thb_top, thp_top, rdnw_to
         e.record_custom_op("seam::relaxed_mass_heat", _bwd_relaxed_mass_heat)
         return
     _orig_carry(rth_top, rmu, thb_top, thp_top, rdnw_top, msft, spec_zone)
+
+
+@_seam('lateral_bc.add_relaxed_mass_heat')
+def _hook_held_mass_heat(_orig_add, rth, rmu, c1h, msft, spec_zone, relax_zone):
+    _orig_add(rth, rmu, c1h, msft, spec_zone, relax_zone)
+    e = _eng()
+    if e is None:
+        return
+    ny, nx = rmu.shape
+    gain = 300.0 * c1h.astype(W.dtype)[:, None, None] / msft.astype(W.dtype)
+    frame = cp.zeros((ny, nx), dtype=bool)
+    frame[spec_zone:ny - spec_zone, spec_zone:nx - spec_zone] = True
+    if 2 * relax_zone < min(ny, nx):
+        frame[relax_zone:ny - relax_zone, relax_zone:nx - relax_zone] = False
+    for array in (rth, rmu):
+        e.pin(array)
+
+    def _bwd_held_mass_heat():
+        if not e.has_dirty_grad(rth):
+            return
+        g = e.grad_view(rth)
+        if g is not None:
+            e.add_grad(rmu, det_sum_axis(cp.where(frame, gain * g, 0.0), 0))
+
+    e.mark_written(rth)
+    e.record_custom_op("seam::held_mass_heat", _bwd_held_mass_heat)
 
 
 @_seam('lateral_bc._apply_legacy_held_interior')

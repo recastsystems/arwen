@@ -563,6 +563,20 @@ def test_live_dfi_input_snapshot_matches_the_complete_prepared_input(tmp_path):
             np.testing.assert_array_equal(stored, np.asarray(value, dtype=variable.dtype), err_msg=name)
 
 
+def test_the_filter_s_reader_offers_everything_the_input_writer_reads():
+    """A name the writer reads and the reader lacks stops a digital-filter start after its passes."""
+    import inspect
+    import re
+    from types import SimpleNamespace
+
+    from gpuwm import wrf_direct
+    from gpuwm.core.dfi_output import _ReaderArrays
+
+    names = set(re.findall(r"\bcache\.(\w+)", inspect.getsource(wrf_direct._wrfinput_fields)))
+    reader = _ReaderArrays(SimpleNamespace(read_array=lambda name: None, arrays={}, header={"metadata": {}}))
+    assert {"array", "header"} <= names and not [name for name in names if not hasattr(reader, name)]
+
+
 @pytest.mark.parametrize("mp_physics, numbers", [
     (8, {"QNRAIN": "nr", "QNICE": "ni"}),
     (28, {"QNRAIN": "nr", "QNICE": "ni", "QNCLOUD": "nc"}),

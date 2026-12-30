@@ -23,6 +23,10 @@
 #     streams   ranged streams this host is asked for at once (default:
 #               the engine's 16, under the box-wide connection cap)
 #     note      what this source is
+#     whole_first
+#               true: asked before the row's other sources when the whole
+#               file is fetched (default false).  Reads of a few blocks keep
+#               the order of the lines
 
 schema = "gpuwm-pinned-files-v1"
 
@@ -50,7 +54,7 @@ note = "the publisher's file API: the same bytes by another path on the same hos
 
 [[file.source]]
 url = "https://huggingface.co/datasets/deepguess/wps-geog-arwen/resolve/main/cglc_modis_lcz/CGLC_MODIS_LCZ.tif"
-# The project's own WPS_GEOG mirror (docs/public/DATA.md).  The file is not
-# published there yet: publishing it is a public act that waits for a yes.
-# Until then this source answers 404 and the fetcher moves on.
+# The project's own WPS_GEOG mirror (docs/public/DATA.md).  On 29 Dec 2026 one
+# stream from it ran at 4.7 MB/s where the publisher gave 0.3 MB/s in all.
+whole_first = true
 note = "the project's geography mirror (Hugging Face CDN)"

@@ -14,9 +14,8 @@ That is why its surface pairing is not negotiable: the lower boundary of
 every one of those solves is ``AKHS``/``AKMS``/``THZ0``/``QZ0``/``UZ0``/
 ``VZ0``, which only the Eta surface layer produces.
 
-COLUMN LIMIT.  The kernel keeps the whole column in per-thread local
-arrays, as YSU's does, so it carries the same compile-time ceiling.  A
-deeper column is refused here rather than silently truncated.
+COLUMN DEPTH.  The kernel keeps a column of up to 128 levels in per-thread
+local arrays; a deeper one runs from a workspace (gpuwm.core.column_lanes).
 
 Conformance status: BIT-IDENTICAL to WRF v4.6.1's MYJPBL on the
 176-column oracle (tools/myjpbl_wrf461_oracle,
@@ -31,6 +30,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from gpuwm.core import column_lanes
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 # CuPy, or None on a machine without it (gpuwm.core.state): planning a physics selection imports this module and
 # touches no card, so CuPy is needed only where the card is used.
@@ -41,17 +41,14 @@ from gpuwm.physics_vertical_contract import (
 _TPB = 128
 
 
-def _column_kernel(module, function, given_flux, dry_rates):
+def _column_kernel(module, function, given_flux, dry_rates, nz):
     """WRF's text, or with the column budgets closed (gpuwm.core.pbl_budget): ``given_flux`` puts the published surface
-    fluxes in the lowest row, ``dry_rates`` returns the water per unit of dry air."""
-    defines = (("PBL_GIVEN_FLUX", 1),) * bool(given_flux) + (("PBL_DRY_RATES", 1),) * bool(dry_rates)
+    fluxes in the lowest row, ``dry_rates`` returns the water per unit of dry air.  Above the shipped depth ``nz`` has a
+    text of its own (gpuwm.core.column_lanes)."""
+    defines = (column_lanes.defines(module, nz) + (("PBL_GIVEN_FLUX", 1),) * bool(given_flux)
+               + (("PBL_DRY_RATES", 1),) * bool(dry_rates))
     return get_kernel_int_defines(module, function, defines) if defines else get_kernel(module, function)
 
-
-#: Deepest column ``kernels/myjpbl.cu``'s per-thread arrays hold
-#: (``MYJ_KMAX``).  Kept in step with the kernel by
-#: ``tests/test_myj_port.py``.
-MYJ_MAX_COLUMN_LEVELS = 128
 
 #: Shallowest column the tridiagonal chain is defined on.  VDIFQ solves
 #: over ``LMH-2`` interior rows (module_bl_myjpbl.F:1376-1403) and MIXLEN's
@@ -86,16 +83,11 @@ def launch_myj_pbl(columns, surface, state, tke, outputs, *,
     """
     shape = surface["psfc"].shape
     nz = int(columns["dz"].shape[0])
-    bounds = (MYJ_MIN_COLUMN_LEVELS, MYJ_MAX_COLUMN_LEVELS)
+    bounds = (MYJ_MIN_COLUMN_LEVELS, None)
     if outside_vertical_bounds(nz, bounds):
         raise refuse_vertical_levels(
             "MYJ PBL", bounds, nz,
-            breakage=(
-                "the kernel holds at most "
-                f"{MYJ_MAX_COLUMN_LEVELS} levels per column (MYJ_KMAX in "
-                "kernels/myjpbl.cu) -- raise the define and re-measure "
-                "rather than truncating -- and below the floor its TKE "
-                "tridiagonal solve has no interior rows."))
+            breakage="below the floor its TKE tridiagonal solve has no interior rows.")
     column_arrays = []
     for name in _COLUMN_INPUTS:
         array = columns.get(name)
@@ -125,9 +117,8 @@ def launch_myj_pbl(columns, surface, state, tke, outputs, *,
             raise ValueError("launch_myj_pbl requires same-shape contiguous "
                              "surface arrays (float32, kpbl int32)")
     n = int(np.prod(shape))
-    blocks = (n + _TPB - 1) // _TPB
-    kernel = _column_kernel("myjpbl", "myjpbl_column", given_flux, dry_rates)
-    kernel((blocks,), (_TPB,),
+    kernel = _column_kernel("myjpbl", "myjpbl_column", given_flux, dry_rates, nz)
+    column_lanes.launch(kernel, "myjpbl", nz, n,
            tuple(column_arrays) + (tke,)
            + tuple(surface[name] for name in _SURFACE_INPUTS)
            + tuple(state[name] for name in MYJ_PBL_INOUT)
@@ -135,7 +126,7 @@ def launch_myj_pbl(columns, surface, state, tke, outputs, *,
            + tuple(outputs[name] for name in MYJ_PBL_SURFACE_OUTPUTS)
            + (DTYPE(dtturbl), np.int32(bool(flqi)), np.int32(nz),
               np.int32(n))
-           + ((surface["hfx"], surface["qfx"]) if given_flux else ()))
+           + ((surface["hfx"], surface["qfx"]) if given_flux else ()), block=_TPB)
 
 
 def myj_pbl_step(columns, surface, state, tke, *,
@@ -181,10 +172,12 @@ def validate_myj_pbl_outputs(outputs) -> str | None:
     0/0 of its own, so a NaN here is a defect until an oracle campaign
     proves otherwise.
     """
+    from gpuwm.core.health_ledger import check_finite
+
     for name in ("rublten", "rvblten", "rthblten", "rqvblten", "rqcblten",
                  "rqiblten", "exch_h", "el_myj", "pblh", "mixht"):
-        array = outputs[name]
-        if not bool(cp.all(cp.isfinite(array))):
+        if not check_finite(outputs[name], site="myj " + name,
+                            message=f"MYJ returned non-finite {name}"):
             return name
     return None
 
@@ -258,16 +251,11 @@ def launch_qnse_pbl(columns, surface, state, tke, outputs, *,
     """
     shape = surface["psfc"].shape
     nz = int(columns["dz"].shape[0])
-    bounds = (MYJ_MIN_COLUMN_LEVELS, MYJ_MAX_COLUMN_LEVELS)
+    bounds = (MYJ_MIN_COLUMN_LEVELS, None)
     if outside_vertical_bounds(nz, bounds):
         raise refuse_vertical_levels(
             "QNSE PBL", bounds, nz,
-            breakage=(
-                "the kernel holds at most "
-                f"{MYJ_MAX_COLUMN_LEVELS} levels per column (QNSE_KMAX in "
-                "kernels/qnsepbl.cu) -- raise the define and re-measure "
-                "rather than truncating -- and below the floor its TKE "
-                "tridiagonal solve has no interior rows."))
+            breakage="below the floor its TKE tridiagonal solve has no interior rows.")
     _require_planes([columns[name] for name in QNSE_COLUMN_INPUTS]
                     + [tke] + [outputs[name] for name in QNSE_PBL_COLUMN_OUTPUTS],
                     nz, shape, "launch_qnse_pbl")
@@ -280,7 +268,6 @@ def launch_qnse_pbl(columns, surface, state, tke, outputs, *,
             raise ValueError("launch_qnse_pbl requires same-shape contiguous "
                              "surface arrays (float32, kpbl int32)")
     n = int(np.prod(shape))
-    blocks = (n + _TPB - 1) // _TPB
     if mfshconv:
         if mf_state is None or mf_outputs is None:
             raise ValueError("mfshconv = 1 needs the rc_mf state and the "
@@ -299,7 +286,7 @@ def launch_qnse_pbl(columns, surface, state, tke, outputs, *,
         else:
             # Never written when diag == 0; CuPy cannot marshal a null.
             planes = (outputs["el_myj"], outputs["el_myj"])
-        kernel = _column_kernel("qnsepbl", "mfshconv_column", given_flux, dry_rates)
+        kernel = _column_kernel("qnsepbl", "mfshconv_column", given_flux, dry_rates, nz)
         args = (tuple(columns[name] for name in MFSHCONV_COLUMN_INPUTS) + (tke,)
             + tuple(surface[name] for name in MFSHCONV_SURFACE_INPUTS)
             + (mf_state["rc_mf"],)
@@ -312,23 +299,23 @@ def launch_qnse_pbl(columns, surface, state, tke, outputs, *,
             tile_top = mf_state["_tile_top"] = cp.empty(1, dtype=cp.int32)
         if native_tile:
             tile_top.fill(0)
-            kernel((blocks,), (_TPB,), args + (tile_top, np.int32(1)))
-            kernel((blocks,), (_TPB,), args + (tile_top, np.int32(2)))
+            column_lanes.launch(kernel, "qnsepbl", nz, n, args + (tile_top, np.int32(1)), block=_TPB)
+            column_lanes.launch(kernel, "qnsepbl", nz, n, args + (tile_top, np.int32(2)), block=_TPB)
         else:
             # The historical fixture invokes native WRF once per column.
-            kernel((blocks,), (_TPB,), args + (tile_top, np.int32(0)))
+            column_lanes.launch(kernel, "qnsepbl", nz, n, args + (tile_top, np.int32(0)), block=_TPB)
     else:
         for name in _QNSE_TENDENCIES:
             outputs[name].fill(0)
-    _column_kernel("qnsepbl", "qnsepbl_column", given_flux, dry_rates)(
-        (blocks,), (_TPB,),
+    column_lanes.launch(
+        _column_kernel("qnsepbl", "qnsepbl_column", given_flux, dry_rates, nz), "qnsepbl", nz, n,
         tuple(columns[name] for name in QNSE_COLUMN_INPUTS) + (tke,)
         + tuple(surface[name] for name in QNSE_SURFACE_INPUTS)
         + tuple(state[name] for name in QNSE_PBL_INOUT)
         + tuple(outputs[name] for name in QNSE_PBL_COLUMN_OUTPUTS)
         + tuple(outputs[name] for name in QNSE_PBL_SURFACE_OUTPUTS)
         + (DTYPE(dtturbl), np.int32(nz), np.int32(n))
-        + ((surface["qfx"],) if given_flux else ()))
+        + ((surface["qfx"],) if given_flux else ()), block=_TPB)
 
 
 def qnse_pbl_step(columns, surface, state, tke, *, dtturbl: float,

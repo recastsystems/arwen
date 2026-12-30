@@ -110,14 +110,20 @@ def weights(duration, dt, cutoff, selector):
     if (not isinstance(duration, int) or not 0 < duration < (1 << 31)
             or not np.isfinite(dt) or dt == 0):
         raise ValueError('DFI filter needs positive integer seconds and nonzero dt')
-    capacity = int(1+duration/abs(dt))
-    out = np.empty(capacity, np.float32)
+    # WRF counts in REAL (optfil_driver) and so does aw_dfi_weights.  Counted in double here, 720 s of a nest's 24/9 s steps
+    # made 270 weights against its 271, and the run stopped at the filter's start.
+    count = np.float32(1)+np.float32(duration)/np.float32(abs(dt))
+    out = np.zeros(int(count)+2, np.float32)
     written = C.c_size_t()
     status = load().aw_dfi_weights(duration,dt,cutoff,selector,out.ctypes.data,
-                                  capacity,C.byref(written))
-    if status or written.value != capacity:
-        raise ValueError(f'native DFI filter construction failed ({status}, {written.value}/{capacity})')
-    return out
+                                  out.size,C.byref(written))
+    if status or not int(count) <= written.value <= out.size:
+        raise ValueError(f'native DFI filter construction failed ({status}, {written.value}/{int(count)})')
+    # One weight for every step and one for the start.  Where the REAL quotient falls short of the steps, or goes past
+    # them, the last ones are what WRF's hcoeff holds there: zero, or not used.
+    steps = round(duration/abs(dt))
+    whole = abs(steps*abs(dt)-duration) < 1e-6*duration
+    return out[:steps+1 if whole else int(count)]
 
 
 def lifecycle(selector, backward_stop, forward_stop, *, restart=False):
@@ -129,3 +135,4 @@ def lifecycle(selector, backward_stop, forward_stop, *, restart=False):
     if status:
         raise ValueError(f'native DFI lifecycle construction failed ({status})')
     return tuple(passes[:count.value]),forecast_start.value
+

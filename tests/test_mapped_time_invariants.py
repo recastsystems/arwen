@@ -25,7 +25,9 @@ import numpy as np
 import pytest
 
 import gpuwm.mapped_source as ms
-from gpuwm.mapped_composition import _compose_terrain, load_composition
+from gpuwm.mapped_composition import (
+    _compose_terrain, _partition_mapping, load_composition,
+)
 from gpuwm.mapped_source import load_mapping
 
 
@@ -151,16 +153,16 @@ def test_time_binding_refuses_derived_fields(tmp_path):
         load_mapping(_write(tmp_path / "derived.json", payload))
 
 
-def test_time_binding_refuses_netcdf_mappings_by_name(tmp_path):
+def test_time_binding_on_a_netcdf_mapping_keeps_the_same_bounds(tmp_path):
+    """A surface field may come once in NetCDF too; a changing column may not."""
+
     payload = json.loads(TWENTYCR_NETCDF_MAPPING.read_text(encoding="utf-8"))
     assert payload["format"] == "netcdf"
-    name, field = next(
-        (name, field) for name, field in payload["fields"].items()
-        if field.get("selectors")
-    )
-    field["time_binding"] = "cycle_invariant"
-    with pytest.raises(ValueError, match="NetCDF"):
-        load_mapping(_write(tmp_path / "netcdf.json", payload))
+    payload["fields"]["land_fraction"]["time_binding"] = "cycle_invariant"
+    load_mapping(_write(tmp_path / "netcdf.json", payload))
+    payload["fields"]["air_temperature"]["time_binding"] = "cycle_invariant"
+    with pytest.raises(ValueError, match="air_temperature.*restricted to directly selected surface"):
+        load_mapping(_write(tmp_path / "column.json", payload))
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +405,28 @@ def test_terrain_broadcast_attaches_the_analysis_record_at_every_time():
     for key in ((T0, None), (T6, None)):
         actual = combined.direct[(*key, "terrain_height")]
         np.testing.assert_array_equal(actual.values, expected)
+
+
+def test_a_cycle_invariant_terrain_is_decoded_for_the_composition():
+    """The mapping gpuwm adapt writes for terrain that comes once per cycle.
+
+    The composition decodes terrain alone, so nothing else in that decode
+    says which valid times there are; its own join does.
+    """
+
+    mapping, records, _land = _full_mapping_and_records()
+    terrain = [record for record in records
+               if record.parameter == mapping["fields"]["terrain_height"][
+                   "selectors"][0]["parameter"]]
+    collection = ms._assemble_grib(
+        _partition_mapping(mapping, terrain_only=True), terrain)
+    assert set(collection.source_cycles) == {(T0, None)}
+    combined, _receipt = _compose_terrain(
+        ms._assemble_grib(_partition_mapping(mapping, terrain_only=False), records),
+        collection, time_alignment="cycle_invariant_broadcast")
+    for key in ((T0, None), (T6, None)):
+        np.testing.assert_array_equal(
+            combined.direct[(*key, "terrain_height")].values, terrain[0].values)
 
 
 def test_terrain_exact_alignment_still_refuses_a_missing_time():

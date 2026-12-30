@@ -56,7 +56,8 @@ def water_cells(physics, manifest_path, out):
     decides which water is a lake (``render_map.rs``). The static land mask is
     used, not XLAND, which calls an ice-covered lake land.
     """
-    mask = (getattr(physics, "fields", None) or {}).get("landmask")
+    from .windows import whole_field
+    mask = whole_field(physics, "landmask")
     grid = json.loads(Path(manifest_path).read_text()).get("grid") or {}
     if mask is None or tuple(mask.shape) != (grid.get("ny"), grid.get("nx")):
         return None
@@ -64,8 +65,11 @@ def water_cells(physics, manifest_path, out):
     return out
 
 
-def publish(physics, settings, *, outdir, dx_m, renderer_runner=None):
-    """Write the hydro history and its rendered products; return the receipt."""
+def publish(physics, settings, *, outdir, dx_m, begin=0.0, renderer_runner=None):
+    """Write the hydro history and its rendered products; return the receipt.
+
+    ``begin``: the seconds from the run's start to where the parent's forecast begins (a digital filter, a later nest).
+    """
     started = time.perf_counter()
     driver = getattr(physics, "hydro", None)
     if driver is None:
@@ -80,6 +84,7 @@ def publish(physics, settings, *, outdir, dx_m, renderer_runner=None):
         print(f"hydro products: {gap}", file=sys.stderr)
         return {"schema": SCHEMA, "status": "gap", "gap": gap}
     receipt = {"schema": SCHEMA, "histories": histories, "products": []}
+    driver.parent_begin_seconds = float(begin or 0.0)
     try:
         import importlib
         target = (settings or {}).get("output_factory", "gpuwm.hydro.output:prepare")
@@ -89,7 +94,7 @@ def publish(physics, settings, *, outdir, dx_m, renderer_runner=None):
         written = writer.finish(driver, receipt={"scope": "coupled forecast hydro history"})
         receipt["history_output"] = written["output_directory"]
         manifest = (settings or {}).get("settings_bindings", {}).get("fabric_manifest")
-        domain = render_domain(dx_m)
+        domain = render_domain(dx_m, getattr(driver, "parent_grid_id", 1))
         if renderer_runner is None:
             from gpuwm.nextgen_products import run_nextgen_products as renderer_runner
         for history in histories:
@@ -160,7 +165,7 @@ def publish(physics, settings, *, outdir, dx_m, renderer_runner=None):
     return receipt
 
 
-def finalize_forecast(physics, *, outdir, dx_m, forecast_seconds, atmosphere_steps):
+def finalize_forecast(physics, *, outdir, dx_m, forecast_seconds, atmosphere_steps, begin=0.0):
     """Publish the resident hydro state before a config-driven route releases it.
 
     The ERA5/config front door also runs through runtime.integrate_prepared_case;
@@ -197,7 +202,7 @@ def finalize_forecast(physics, *, outdir, dx_m, forecast_seconds, atmosphere_ste
         block["diagnostics"] = getattr(exc, "diagnostics", {})
         block["health_error"] = str(exc)
         error = exc
-    block["hydro_products"] = publish(physics, current_settings(), outdir=outdir, dx_m=dx_m)
+    block["hydro_products"] = publish(physics, current_settings(), outdir=outdir, dx_m=dx_m, begin=begin)
     path = Path(outdir) / "hydro-receipt.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(block, indent=2) + "\n")

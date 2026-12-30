@@ -218,6 +218,11 @@ A cell takes the mean of the ice next to it, held between 0.1 and 8 m as GFS's o
 source, of GFS files before 22 March 2021 and under strict numerics starts 1 m thick. `seaice_initial_thickness` set to a
 number other than 1 gives that thickness everywhere.
 
+A source without a vertical velocity (all but HRRR and RAP on their model levels) starts at rest in the vertical, as the
+files of WRF's `real.exe` do. WRF then fills the column from the wind over the terrain before its first step;
+`GPUWM_START_W=wrf` does the same when the start is prepared, and `gpuwm run --wrfinput` always does. Unset, the start
+keeps the zeros.
+
 **Water on the leaves** (dew, or rain held by the canopy) starts as the source publishes it: HRRR (since 23 August 2016), HRRR Alaska, the native RAP
 files, RRFS and its ensemble, GFS, GDAS, GEFS, NAM and NARR. Each land model takes it up to what its leaves can hold: Noah and
 RUC 0.5 mm, Noah-MP, Pleim-Xiu and SSiB an amount set by the leaf area. The start prints the average; from HRRR on

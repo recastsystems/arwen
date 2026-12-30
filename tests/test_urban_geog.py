@@ -66,12 +66,31 @@ def test_landuse_guard():
             valid_time=datetime(2026,7,1), cen_lat=30.,
             mminlu="MODIFIED_IGBP_MODIS_NOAH", iswater=17, islake=21,
             isice=15, urban_legend=legend)
+    # A met_em or wrfinput with the 61-category legend and sf_urban_physics = 0
+    # stopped here; WRF's land surfaces run those cells as ISURBAN.
+    folded = run([1, 13, *range(51,62), 17], False)
+    np.testing.assert_array_equal(folded.ivgtyp, [[1, 13] + [13]*11 + [17]])
+    # landuse_init starts them from the LCZ rows of LANDUSE.TBL (albedo 10 %).
+    np.testing.assert_array_equal(folded.albbck[0,1:4], np.float32([.15,.10,.10]))
     with pytest.raises(ValueError, match="exceeds VEGPARM.TBL category count 20"):
-        run([51], False)
+        run([50], False)
     np.testing.assert_array_equal(run(list(range(51,62)), True).ivgtyp,
                                   [list(range(51,62))])
     with pytest.raises(ValueError, match="exceeds VEGPARM.TBL"):
         run([50], True)
+
+
+def test_the_table_snow_albedo_of_an_urban_run_has_a_city_row_for_the_lcz_classes():
+    """rdmaxalb = .false. with an urban model on classes 51-61 stopped at the
+    physics start: IVGTYP is outside the Noah VEGPARM category table."""
+    from gpuwm.core.landuse import surface_snow_albedo
+    from gpuwm.core.noah import load_tables, pack_params
+    name = "MODIFIED_IGBP_MODIS_NOAH"
+    kept = np.array([[10, 13, 51, 61]], np.int32)
+    static = {"SNOALB": np.full(kept.shape, 70.), "LU_INDEX": kept}
+    value = surface_snow_albedo(SimpleNamespace(sf_surface_physics=2, usemonalb=False, rdmaxalb=False),
+                                static, pack_params(load_tables(mminlu=name)), mminlu=name, ivgtyp=kept)
+    assert value[0, 1] == value[0, 2] == value[0, 3] != value[0, 0]
 
 
 def test_identity_and_config_threading():

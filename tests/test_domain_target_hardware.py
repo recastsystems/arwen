@@ -64,7 +64,8 @@ def test_domain_target_hardware_reaches_every_fit_and_emitted_check(
         assert machine.vram_bytes == expected_free
         assert kwargs["vram_gib"] == expected_capacity
         if declared:
-            assert machine.device_profile is None
+            assert machine.device_profile is pf.card_local_memory_profile(16.)
+            assert kwargs["profile"] == machine.device_profile
         else:
             assert machine.device_profile.name == "Selected remote GPU"
             assert machine.device_profile.multiprocessor_count == 170

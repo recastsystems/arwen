@@ -71,6 +71,24 @@ def test_rcons_ring_carries_the_numbers_of_its_masses(mode):
     assert external_scalar_fields(cfg) == ("qv",)
 
 
+def test_rcons_ring_carries_the_aerosol_its_start_was_given():
+    """Defect (3.1.3): the start took the analysed or climatological aerosol
+    and the ring did not, so clean air came in at every inflow edge."""
+    for overrides in (dict(aer_init_opt=1, wif_input_opt=1),
+                      dict(mp28_aerosol_source="climatology")):
+        cfg = _cfg(**overrides)
+        fields = external_scalar_fields(cfg, boundary_species=FIVE)
+        assert fields == ("qv", *FIVE, *NUMBERS, "nwfa", "nifa")
+        assert fields == external_scalar_fields(
+            _cfg(mp_physics=28, **overrides), boundary_species=FIVE)
+        assert admissible_boundary_inventory(cfg, fields)
+    # An RCON preparation sealed without the aerosol stays a known inventory.
+    assert admissible_boundary_inventory(cfg, ("qv", *FIVE, *NUMBERS))
+    rcon, _ = _start(29, "correct")
+    assert (np.asarray(rcon.state.nwfa) > 0).all()
+    assert {"nwfa", "nifa"} <= set(rcon.state._external_scalar_boundary_fields)
+
+
 def _start(mp_physics, mode):
     from test_real_init import _analyzed_hrrr_real_init
     return _analyzed_hrrr_real_init(
@@ -157,6 +175,54 @@ def test_rcons_first_frame_reflectivity_stays_wrfs_initial_zero():
     frame = analysis_refl_10cm(state, cfg, shape=shape, array_module=np)
     assert frame.shape == shape and frame.dtype == np.float32
     assert not frame.any()
+
+
+def test_rcon_in_tiles_starts_with_the_frame_of_the_whole_domain():
+    """The place of the settled cloud total is made before the first call in tiles only; the first frame
+    carried it as a field of zeros that the whole domain's frame does not have."""
+    from gpuwm.core.streaming import prime_settled_cloud
+    from gpuwm.io.history_layout import settled_cloud_fields
+
+    held = {}
+    state = SimpleNamespace(
+        mup=np.zeros((5, 6), np.float32), elapsed_seconds=0.0, _scratch=held, existing_scratch=held.get,
+        scratch=lambda shape, name: held.setdefault(name, np.zeros(shape, np.float32)))
+    assert prime_settled_cloud(state, SimpleNamespace(mp_physics=29)) == ("scratch/mp_cloudnc",)
+    assert settled_cloud_fields(state) == {}
+    from gpuwm.io.restart import STATE_INFRA_ATTRS
+    assert set(vars(state)) & {"_settled_cloud_from"} <= STATE_INFRA_ATTRS     # else the run stops at its start
+    state.elapsed_seconds = 72.0
+    assert set(settled_cloud_fields(state)) == {"CLOUDNC"}
+    whole = SimpleNamespace(elapsed_seconds=0.0, _scratch={"mp_cloudnc": state.mup, "mp_cloudncv": state.mup})
+    assert set(settled_cloud_fields(whole)) == {"CLOUDNC", "CLOUDNCV"}
+
+
+def test_rcon_in_tiles_writes_the_settled_cloud_total_from_the_second_frame_on(monkeypatch):
+    """The list of variables was taken for the first frame, which has no such total, and kept: no file of a run
+    in tiles held CLOUDNC, while a whole domain writes it from its second frame on."""
+    from gpuwm.core import streaming
+    from gpuwm.io.history_layout import settled_cloud_fields
+    from tilestream import output
+
+    held = {}
+    state = SimpleNamespace(
+        mup=np.zeros((5, 6), np.float32), elapsed_seconds=0.0, _scratch=held, existing_scratch=held.get,
+        scratch=lambda shape, name: held.setdefault(name, np.zeros(shape, np.float32)))
+    streaming.prime_settled_cloud(state, SimpleNamespace(mp_physics=29))
+    plans = []
+    monkeypatch.setattr(output, "frame_plan",
+                        lambda state, **_: plans.append(tuple(settled_cloud_fields(state))) or plans[-1])
+    monkeypatch.setattr(output, "StoreFrame", lambda plan, *_, **__: SimpleNamespace(plan=plan))
+    domain = streaming.StreamedDomain.__new__(streaming.StreamedDomain)
+    domain._state, domain._template, domain._frame, domain.scalars = state, None, None, {"elapsed_seconds": 0.0}
+    domain._run = SimpleNamespace(tiles=(), store={}, cfg=None)
+    domain.output_setup = lambda: None
+    assert domain._planned_frame().plan == ()
+    assert domain._planned_frame().plan == () and len(plans) == 1              # a second reader of the same moment
+    domain.scalars["elapsed_seconds"] = 60.0                                   # the resident state's clock stands
+    assert domain._planned_frame().plan == ("CLOUDNC",)
+    domain.scalars["elapsed_seconds"] = 120.0
+    assert domain._planned_frame().plan == ("CLOUDNC",) and len(plans) == 2    # planned again once, not each frame
 
 
 def test_the_preparation_prices_rcons_three_closed_numbers():

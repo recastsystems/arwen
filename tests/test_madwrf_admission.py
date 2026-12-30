@@ -103,3 +103,13 @@ def test_variable_tracer_bank_matches_native_column_rates(names):
         for rate in rates.values():
             np.testing.assert_array_equal(cp.asnumpy(rate).view(np.uint32),
                 values["tendency"][:, :, col:col+1].copy().view(np.uint32))
+
+
+def test_a_nested_run_that_carries_the_cloud_tracers_can_be_priced():
+    """THE BREAKAGE: their mixing had no lifetime row, and every nested run with them stopped before its start."""
+    from gpuwm.core import preflight
+
+    slots = preflight.scratch_slot_registry(_cfg(mp_physics=8, madwrf_opt=2, moist=True, km_opt=4))
+    assert {"smag_rtr_qc", "smag_rtr_qi", "smag_rtr_qs"} <= set(slots)
+    slots = (*slots, *(f"nest_{name}_{side}" for name in ("tr_qc", "tr_qi", "tr_qs") for side in ("bxs", "btye")))
+    assert [slot for slot in slots if preflight.scratch_slot_lifetime(slot) is None] == []

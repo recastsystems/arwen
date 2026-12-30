@@ -4,6 +4,7 @@ import sys, json, os, re
 import numpy as np
 import cupy as cp
 from gpuwm.core.kernels import get_kernel
+from gpuwm.core.trajectory import whole_fields
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'tracer_wrf461_oracle'))
 from replay import Stream,compare,digest
 
@@ -39,7 +40,7 @@ def replay(path):
     devicecoords=cp.asarray(coords)
     get_kernel('trajectory','trajectory_advance')(((count+127)//128,),(128,),
         (devicecoords,np.int32(capacity),np.int32(count),cp.asarray(flags),np.int32(code),cp.asarray(proj),
-         dt,rdx,rdy,*fields,*vert,np.int32(nx),np.int32(ny),np.int32(nz)))
+         dt,rdx,rdy,*fields,*vert,np.int32(nx),np.int32(ny),np.int32(nz),*whole_fields(nx,ny)))
     output=path.with_name(path.name.replace('.in.bin','.out.bin'))
     ref=np.fromfile(output,dtype=stream.endian+'f4').astype(np.float32).reshape(coords.shape)
     got=cp.asnumpy(devicecoords)

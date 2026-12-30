@@ -46,6 +46,8 @@ def test_leading_native_switches_reach_the_binary(monkeypatch, tmp_path):
     seen = []
 
     class Door:
+        name = "rw_mrms"
+
         def require(self):
             return tmp_path / "rw_mrms"
 

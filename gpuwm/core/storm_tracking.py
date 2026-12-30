@@ -108,10 +108,12 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass, replace
+from functools import lru_cache
 
 import numpy as np
 
 from gpuwm.core import streaming, uh_diag
+from gpuwm.core.card_plane import CardPlane, on_card
 from gpuwm.core.attribute_tracking import (ATTRIBUTE_KEYS, attribute_metadata,
                                            attribute_plane, validate_attribute_config)
 
@@ -122,13 +124,10 @@ FOLLOW_CONTRACT = "gpuwm-storm-follow.v1"
 TRACKED_FIELDS = ("uh", "reflectivity", "pressure", "attribute")
 
 #: Fields whose plane is a MICROPHYSICS STASH rather than something the
-#: tracker can derive on demand.  Only these are subject to the
-#: history-cadence contract enforced at admission
-#: (gpuwm.experiment._refuse_unservable_follow_cadence): ``refl_10cm``
-#: exists only at history instants.  ``"pressure"`` is deliberately NOT
-#: here -- it is reduced from the live prognostic state, which is valid
-#: at every cycle boundary, so a pressure tracker's cadence is free of
-#: the output knob entirely.
+#: tracker can derive on demand: ``refl_10cm`` is computed by the step
+#: that ends at a look (gpuwm.core.signal_looks) or a history time.
+#: ``"pressure"`` is NOT here: it is reduced from the live prognostic
+#: state, which is valid at every cycle boundary.
 STASH_BACKED_FIELDS = ("uh", "reflectivity")
 
 #: Plausibility band (hPa) for a ``field = "pressure"`` threshold.  The
@@ -1289,9 +1288,10 @@ def _isobaric_shared(state):
     return height, xp.log(pressure), xp
 
 
-def _level_plane(state, level_hpa: float, *shared) -> np.ndarray:
+def _level_plane(state, level_hpa: float, *shared, card=False) -> np.ndarray:
     """One surface, given :func:`_isobaric_shared`'s reading: between
-    interfaces, or the layer means of a height-coordinate state."""
+    interfaces, or the layer means of a height-coordinate state.
+    ``card`` leaves a card's plane there, as a :class:`CardPlane`."""
     target_pa = float(level_hpa) * 100.0
     if len(shared) == 1:
         columns = shared[0]
@@ -1332,6 +1332,8 @@ def _level_plane(state, level_hpa: float, *shared) -> np.ndarray:
     smoothed = _smooth_nine_point(filled, PRESSURE_SMOOTH_PASSES,
                                   MSLP_SMOOTH_CENTER_WEIGHT, xp)
     smoothed = xp.where(outside, xp.nan, smoothed)
+    if card:
+        return CardPlane(smoothed)
     return np.asarray(_host(smoothed), dtype=np.float64)
 
 
@@ -1563,25 +1565,46 @@ def mslp_hpa_from_state(state, *, window=None, resident=False, smooth=True):
     return crop.replant(smoothed, full_shape)
 
 
+#: Cells of a plane from which a look is searched on the card.  Its answers
+#: wait for the card several times, a copied plane once: turn about on a 5090
+#: shared with other runs the sea-level minimum took 23 ms against 17 on
+#: 150 x 150 cells, 17 against 14 on 450 x 450, 16 against 21 on 900 x 900.
+CARD_SEARCH_CELLS = 500_000
+
+
+def _card_words(state, field) -> dict:
+    """``{"card": True}`` where the look may leave its plane on the card.
+
+    The echo and rotation planes are searched for a centroid over the whole
+    box and only at output times, so they come to the host as before.
+    """
+    source = getattr(state, "p", None)
+    if field not in ("pressure", "attribute") or not on_card(source):
+        return {}
+    return {"card": True} if source.shape[-2] * source.shape[-1] >= CARD_SEARCH_CELLS else {}
+
+
 def planes_for(state, config, *, uh_slot: str = UH_SLOT,
-               window=None) -> list:
+               window=None, card=False) -> list:
     """``[(level_hpa | None, plane), ...]`` -- what the tracker searches.
 
     One entry for every configured isobaric surface, or a single entry
     with ``None`` for the tracker shapes that have one plane (``uh``,
     ``reflectivity``, and sea-level pressure).  Keeping the fan-out here
     means :meth:`StormTracker.locate` and :meth:`StormTracker._refine`
-    share it and cannot drift.
+    share it and cannot drift.  ``card`` leaves a pressure or attribute
+    plane of a state on the card there (:class:`CardPlane`).
     """
+    left = {"card": True} if card and window is None else {}
     if config.field == "attribute":
         try:
-            return [(None, attribute_plane(state, config, window=window))]
+            return [(None, attribute_plane(state, config, window=window, **left))]
         except ValueError as error:
             raise TrackerRefusal(str(error)) from error
     levels = all_levels_of(config)
     if not levels:
         return [(None, _plane_from_state(state, config.field,
-                                         uh_slot=uh_slot, window=window))]
+                                         uh_slot=uh_slot, window=window, **left))]
     # ONE pass for the shared 3-D quantities -- bit-for-bit what the
     # per-surface path produced, and measured as no faster (see
     # level_heights_m_from_state); the win is one implementation, not ms.
@@ -1593,14 +1616,14 @@ def planes_for(state, config, *, uh_slot: str = UH_SLOT,
     shared = _SharedIsobaric(state)
     return [(level, _plane_from_state(state, config.field, uh_slot=uh_slot,
                                       level_hpa=level, window=window,
-                                      shared=shared))
+                                      shared=shared, **left))
             for level in levels]
 
 
 def _plane_from_state(state, field: str, *,
                       uh_slot: str = UH_SLOT,
                       level_hpa: float | None = None,
-                      window=None, shared=None) -> np.ndarray:
+                      window=None, shared=None, card=False) -> np.ndarray:
     """The named signal as a host (ny, nx) float plane, fail-loud.
 
     ``"uh"`` reads the caller's own UH window (``uh_slot``, defaulting to
@@ -1631,8 +1654,10 @@ def _plane_from_state(state, field: str, *,
             # mass-point height and log(p) are computed once for all of
             # them instead of once each.
             if shared is not None:
-                return _level_plane(state, level_hpa, *shared.get())
+                return _level_plane(state, level_hpa, *shared.get(), card=card)
             return level_height_m_from_state(state, level_hpa)
+        if card:
+            return CardPlane(mslp_hpa_from_state(state, resident=True))
         return mslp_hpa_from_state(state, window=window)
     if not uh_diag.is_tracker_window_slot(uh_slot):
         raise ValueError(
@@ -1665,9 +1690,12 @@ def _plane_from_state(state, field: str, *,
             "Refused rather than holding forever: a follow block that can "
             "never see its field is a configuration error, not a quiet "
             "storm.")
-    plane = np.asarray(_host(buf), dtype=np.float64)
+    from gpuwm.ingest import host_arrays
+    if len(buf.shape) == 3 and not isinstance(buf, np.ndarray):
+        buf = buf.max(axis=0)              # one plane leaves the card, not the volume
+    plane = host_arrays.contiguous(_host(buf))
     if plane.ndim == 3:
-        plane = plane.max(axis=0)
+        plane = host_arrays.column_extremes(plane)[1]
     if plane.ndim != 2:
         raise TrackerRefusal(
             f"{slot!r} must be a (ny, nx) plane or (nz, ny, nx) volume, "
@@ -1726,114 +1754,6 @@ def weighted_centroid(plane: np.ndarray, threshold: float,
     exists for callers with no grid spacing to convert with; it is not
     reachable from config.
     """
-    j_slice, i_slice = box
-    window = plane[j_slice, i_slice]
-    with np.errstate(invalid="ignore"):
-        qualifies = np.isfinite(window) & (window >= threshold)
-    cells = int(qualifies.sum())
-    if cells == 0:
-        return None
-
-    def centroid_of(mask):
-        weights = np.where(mask, window - threshold, 0.0)
-        total = float(weights.sum())
-        if total <= 0.0:
-            weights = mask.astype(np.float64)
-            total = float(mask.sum())
-        jj, ii = np.nonzero(mask)
-        w = weights[jj, ii]
-        return (float((jj * w).sum() / total),
-                float((ii * w).sum() / total))
-
-    if radius_cells is None or cells == 1:
-        cj, ci = centroid_of(qualifies)
-        return {"ci": ci + i_slice.start, "cj": cj + j_slice.start,
-                "cells": cells,
-                "max_value": float(window[qualifies].max())}
-
-    ny_w, nx_w = window.shape
-    jj, ii = np.ogrid[0:ny_w, 0:nx_w]
-    radius2 = float(radius_cells) ** 2
-    radius_int = int(math.ceil(float(radius_cells)))
-    # Loop-invariant, and MEASURED the single largest cost when it was
-    # not: recomputing (window - threshold) inside the iteration was
-    # 0.451 ms of a 1.073 ms step.  Hoisting it is bitwise -- the array
-    # np.where() sees is the same array either way.
-    deficit = window - threshold
-    # One full-window scratch buffer, reused.  It exists so `total` is
-    # ALWAYS a reduction over shape (ny, nx): numpy's pairwise summation
-    # groups by element count, so summing a cropped array rounds
-    # differently and a crop there would silently move the answer (it
-    # did -- 1 ULP on 5 of 21 real frames, which is why the obvious
-    # version of this optimisation was reverted).  Everything else is
-    # cropped to the disc's bounding box, which is exact because the
-    # disc lies wholly inside it.
-    buffer = np.zeros_like(deficit)
-    dirty: list[tuple[int, int, int, int]] = []
-
-    def settle(seed):
-        """Iterate the bounded centroid from ``seed`` to a fixed point.
-
-        Bitwise identical to the whole-window form, and ~4x cheaper.
-        Two facts make the crop exact:
-
-        * ``np.nonzero`` over a contiguous crop that contains every mask
-          cell yields those cells in the SAME row-major order as over
-          the whole window, so adding the crop origin back (exact
-          integer arithmetic) reproduces the same index array, hence the
-          same 1-D products and the same 1-D reductions;
-        * the only shape-locked reduction, ``buffer.sum()``, is left on
-          the full window.
-        """
-        cj, ci = seed
-        found_box = None
-        converged = False
-        iterations = 0
-        for iterations in range(1, CENTROID_MAX_ITERATIONS + 1):
-            j0 = max(0, int(math.floor(cj)) - radius_int)
-            j1 = min(ny_w, int(math.ceil(cj)) + radius_int + 1)
-            i0 = max(0, int(math.floor(ci)) - radius_int)
-            i1 = min(nx_w, int(math.ceil(ci)) + radius_int + 1)
-            step = qualifies[j0:j1, i0:i1] & (
-                ((jj[j0:j1] - cj) ** 2 + (ii[:, i0:i1] - ci) ** 2)
-                <= radius2)
-            if not step.any():
-                break
-            for pj0, pj1, pi0, pi1 in dirty:
-                buffer[pj0:pj1, pi0:pi1] = 0.0
-            dirty.clear()
-            np.copyto(buffer[j0:j1, i0:i1], deficit[j0:j1, i0:i1],
-                      where=step)
-            dirty.append((j0, j1, i0, i1))
-            # The EXCEEDANCE total, which is also the basin's weight.
-            # Kept separate from the normaliser below: when the field is
-            # degenerate the normaliser becomes a cell count, and
-            # returning that as the weight would let a bigger-but-flatter
-            # basin outrank a deeper one on a tie.
-            exceedance = float(buffer.sum())
-            wj, wi = np.nonzero(step)
-            if exceedance <= 0.0:
-                w = np.ones(wj.size, dtype=np.float64)
-                norm = float(wj.size)
-            else:
-                w = buffer[j0:j1, i0:i1][wj, wi]
-                norm = exceedance
-            new_cj = float(((wj + j0) * w).sum() / norm)
-            new_ci = float(((wi + i0) * w).sum() / norm)
-            found_box = (step, j0, i0, exceedance)
-            moved = math.hypot(new_cj - cj, new_ci - ci)
-            cj, ci = new_cj, new_ci
-            if moved < CENTROID_TOLERANCE_CELLS:
-                converged = True
-                break
-        if found_box is None:                           # pragma: no cover
-            return (cj, ci), None, False, iterations, -math.inf
-        step, j0, i0, exceedance = found_box
-        # The basin's WEIGHT is what makes it a centre rather than a
-        # coincidence: the summed exceedance it is supported by.  It is
-        # the same full-window reduction the loop already made.
-        return (cj, ci), (step, j0, i0), converged, iterations, exceedance
-
     # TWO SEEDS, AND THE HEAVIER BASIN WINS.  A fixed point supported by
     # almost nothing is still a fixed point -- seed the iteration on one
     # isolated deep cell and the disc around it can contain only that
@@ -1843,55 +1763,48 @@ def weighted_centroid(plane: np.ndarray, threshold: float,
     # makes the rule explicit rather than lucky.  On a clean field both
     # seeds converge to the same point and the choice is a formality
     # (MEASURED: ten scattered starts, one basin, spread 12-88 m).
-    extremum = np.unravel_index(
-        int(np.nanargmax(np.where(qualifies, window, -np.inf))),
-        window.shape)
-    seeds = [(float(extremum[0]), float(extremum[1])), centroid_of(qualifies)]
-    best = None
-    for seed in seeds:
-        candidate = settle(seed)
-        if best is None or candidate[4] > best[4]:
-            best = candidate
-    (cj, ci), mask_box, converged, iterations, _ = best
-    if mask_box is None:                                # pragma: no cover
-        return None
-    step, j0, i0 = mask_box
-    # Back to a full-window mask ONCE, outside the iteration, for the
-    # reported cell count, the extremum and the competing-centre pass.
-    mask = np.zeros_like(qualifies)
-    mask[j0:j0 + step.shape[0], i0:i0 + step.shape[1]] = step
-    if not mask.any():                                  # pragma: no cover
-        return None
+    # The arithmetic is tools/grib1_bridge/src/storm_centre.rs.
+    from gpuwm.ingest import host_arrays
 
-    found = {
-        "ci": ci + i_slice.start, "cj": cj + j_slice.start,
-        "cells": int(mask.sum()),
-        "max_value": float(window[mask].max()),
-        "iterations": int(iterations),
-        "converged": bool(converged),
-    }
+    j_slice, i_slice = box
+    centre = host_arrays.storm_centre(
+        plane[j_slice, i_slice], threshold, radius=radius_cells,
+        steps=CENTROID_MAX_ITERATIONS, tolerance=CENTROID_TOLERANCE_CELLS)
+    if centre is None:
+        return None
+    cj, ci, core, cells, iterations, converged, rival = centre
+    found = {"ci": ci + i_slice.start, "cj": cj + j_slice.start,
+             "cells": cells, "max_value": core}
+    if iterations is None:
+        return found
+    found.update(iterations=iterations, converged=converged)
     # A competing centre: the best qualifying cell OUTSIDE the located
-    # core, when it is comparably deep.  One extra pass, and it is the
-    # difference between "the storm is here" and "the storm is here, and
-    # there is another one that may take over".
-    outside = qualifies & ~mask
-    if outside.any():
-        rival = float(window[outside].max())
-        core = float(window[mask].max())
-        if core > threshold and (rival - threshold) >= (
+    # core, when it is comparably deep.  It is the difference between
+    # "the storm is here" and "the storm is here, and there is another
+    # one that may take over".
+    if rival is not None:
+        depth, rj, ri = rival
+        if core > threshold and (depth - threshold) >= (
                 COMPETING_CENTRE_FRACTION * (core - threshold)):
-            rj, ri = np.unravel_index(
-                int(np.nanargmax(np.where(outside, window, -np.inf))),
-                window.shape)
             found["competing_centre"] = {
                 "cell_ij": [float(ri) + i_slice.start,
                             float(rj) + j_slice.start],
                 "distance_cells": round(math.hypot(float(rj) - cj,
                                                    float(ri) - ci), 3),
-                "depth_ratio": round((rival - threshold)
+                "depth_ratio": round((depth - threshold)
                                      / (core - threshold), 3),
             }
     return found
+
+
+def _least_below(window, ceiling: float):
+    """Row and column of the least finite value not above ``ceiling``, or None."""
+    from gpuwm.ingest.field_formula import first_smallest
+
+    if window.size == 0:
+        return None
+    value, place = first_smallest("where(isfinite(w) & (w <= ceiling), w, lost)", w=window, ceiling=ceiling, lost=math.inf)
+    return None if value == math.inf else place
 
 
 def locate_signal(plane: np.ndarray, field: str, threshold: float,
@@ -1925,11 +1838,10 @@ def locate_signal(plane: np.ndarray, field: str, threshold: float,
         # moves toward an asymmetric rainband even with the pressure minimum
         # stationary, and can lead the nest away from its eye.
         window = plane[box[0], box[1]]
-        valid = np.isfinite(window) & (window <= ceiling)
-        if not valid.any():
+        place = _least_below(window, ceiling)
+        if place is None:
             return None
-        j, i = np.unravel_index(
-            int(np.argmin(np.where(valid, window, np.inf))), window.shape)
+        j, i = place
         return {"ci": float(i + box[1].start),
                 "cj": float(j + box[0].start), "cells": 1,
                 "max_value": -float(window[j, i]),
@@ -1946,10 +1858,13 @@ def locate_signal(plane: np.ndarray, field: str, threshold: float,
         # the tracker self-calibrating: `threshold` is how deep a slice
         # of the core to weight, and it means the same thing everywhere.
         window = plane[box[0], box[1]]
-        finite = window[np.isfinite(window)]
-        if finite.size == 0:
+        from gpuwm.ingest import host_arrays
+        if window.size == 0:
             return None
-        ceiling = float(finite.min()) + float(threshold)
+        found = host_arrays.scan(window)
+        if found.non_finite == window.size:
+            return None
+        ceiling = found.least + float(threshold)
     return weighted_centroid(-plane, -ceiling, box, radius_cells)
 
 
@@ -1963,11 +1878,18 @@ def signal_span(plane: np.ndarray, box: tuple[slice, slice]) -> float | None:
     every cell in a box is the box's own centre, which is the nest's own
     centre, which rounds to a null shift.
     """
+    from gpuwm.ingest import host_arrays
+
+    seen = plane.sought(box) if isinstance(plane, CardPlane) else None
+    if seen is not None:
+        return seen.greatest - seen.least
     window = plane[box[0], box[1]]
-    finite = window[np.isfinite(window)]
-    if finite.size == 0:
+    if window.size == 0:
         return None
-    return float(finite.max()) - float(finite.min())
+    found = host_arrays.scan(window)
+    if found.non_finite == window.size:
+        return None
+    return found.greatest - found.least
 
 
 def signal_closure(plane: np.ndarray, box: tuple[slice, slice],
@@ -2016,7 +1938,6 @@ def signal_closure(plane: np.ndarray, box: tuple[slice, slice],
     ny, nx = int(plane.shape[-2]), int(plane.shape[-1])
     j_slice, i_slice = box
     window = plane[j_slice, i_slice]
-    finite = np.isfinite(window)
     # ONE SHAPE on every return, including this one: the function is
     # public, and a caller reading a key off the blank verdict that
     # every other path carries would raise KeyError on exactly the
@@ -2027,49 +1948,54 @@ def signal_closure(plane: np.ndarray, box: tuple[slice, slice],
              "open_sides": 0, "centre_margin_cells": None,
              "radius_cells": (None if radius_cells is None
                               else round(float(radius_cells), 3))}
-    if window.size == 0 or not bool(finite.any()):
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.field_formula import count
+
+    if window.size == 0:
         return blank
-    floor_value = float(window[finite].min())
-    with np.errstate(invalid="ignore"):
-        qualifies = finite & (window <= floor_value + float(threshold))
-    ring = np.zeros(window.shape, dtype=bool)
+    found = host_arrays.scan(window)
+    if found.non_finite == window.size:
+        return blank
+    # An open side of the box is a row or column of it; -1 is none.
+    ring = {"top": -1, "bottom": -1, "left": -1, "right": -1}
     margins = []
     sides = 0
-    jj, ii = np.mgrid[j_slice.start:j_slice.stop, i_slice.start:i_slice.stop]
     if int(j_slice.start) > 0:
-        ring[0, :] = True
+        ring["top"] = int(j_slice.start)
         sides += 1
         if centre is not None:
             margins.append(float(centre[1]) - int(j_slice.start))
     if int(j_slice.stop) < ny:
-        ring[-1, :] = True
+        ring["bottom"] = int(j_slice.stop) - 1
         sides += 1
         if centre is not None:
             margins.append(int(j_slice.stop) - 1 - float(centre[1]))
     if int(i_slice.start) > 0:
-        ring[:, 0] = True
+        ring["left"] = int(i_slice.start)
         sides += 1
         if centre is not None:
             margins.append(float(centre[0]) - int(i_slice.start))
     if int(i_slice.stop) < nx:
-        ring[:, -1] = True
+        ring["right"] = int(i_slice.stop) - 1
         sides += 1
         if centre is not None:
             margins.append(int(i_slice.stop) - 1 - float(centre[0]))
-    contact = qualifies & ring
+    qualifies = "isfinite(w) & (w <= ceiling)"
+    contact = qualifies + " & ((j == top) | (j == bottom) | (i == left) | (i == right))"
+    given = {"w": window, "ceiling": found.least + float(threshold), **ring,
+             "j": np.arange(j_slice.start, j_slice.stop)[:, None], "i": np.arange(i_slice.start, i_slice.stop)}
+    in_box = on_edge = count(contact, **given)
     if centre is not None and radius_cells is not None:
         # Only the cells the answer was actually drawn from.  A trailing
         # trough that reaches the box edge far from the centre did not
         # move the centroid a millimetre, and holding a nest on it would
         # be refusing a storm that is plainly there.
-        reach = ((ii - float(centre[0])) ** 2
-                 + (jj - float(centre[1])) ** 2) <= float(radius_cells) ** 2
-        contact = contact & reach
-    on_edge = int(np.count_nonzero(contact))
+        on_edge = count(contact + " & ((i - ci) * (i - ci) + (j - cj) * (j - cj) <= reach)", **given,
+                        ci=float(centre[0]), cj=float(centre[1]), reach=float(radius_cells) ** 2)
     return {"closed": on_edge == 0,
-            "qualifying_cells": int(np.count_nonzero(qualifies)),
+            "qualifying_cells": count(qualifies, w=window, ceiling=given["ceiling"]),
             "boundary_qualifying_cells": on_edge,
-            "boundary_cells_in_box": int(np.count_nonzero(qualifies & ring)),
+            "boundary_cells_in_box": in_box,
             "box_cells": int(window.size),
             "open_sides": sides,
             "centre_margin_cells": (None if not margins
@@ -2112,13 +2038,20 @@ def centre_over_levels(planes, config, box, radius_cells):
     fixes, declined = [], []
     for level, plane in planes:
         if level is None and config.field == "pressure" and config.pressure_center == "minimum":
-            window = np.asarray(plane[box])
-            finite = np.isfinite(window) & (window <= float(config.threshold))
-            if not finite.any():
+            if isinstance(plane, CardPlane):
+                seen = plane.extremes(box)
+                place = (None if seen is None or not seen.least <= float(config.threshold)
+                         else (seen.place[0] - box[0].start, seen.place[1] - box[1].start))
+                least = None if place is None else seen.least
+            else:
+                window = np.asarray(plane[box])
+                place = _least_below(window, float(config.threshold))
+                least = None if place is None else float(window[place])
+            if place is None:
                 return None, (), [{"reason": "no finite MSLP minimum below the pressure ceiling"}]
-            j, i = np.unravel_index(np.argmin(np.where(finite, window, np.inf)), window.shape)
+            j, i = place
             return {"ci": float(i + box[1].start), "cj": float(j + box[0].start),
-                    "cells": 1, "max_value": -float(window[j, i]),
+                    "cells": 1, "max_value": -least,
                     "converged": True, "iterations": 1}, (), []
         if relative:
             # THE FLAT BOX.  A relative threshold is self-calibrating,
@@ -2479,6 +2412,18 @@ IDENTITY_MAX_SPEED_M_S = 30.87
 IDENTITY_LOST_AFTER_S = 10800.0
 
 
+@lru_cache(maxsize=16)
+def _ring_offsets(ring_cells: float):
+    """Rows and columns, from the centre, of the one-cell ring ``ring_cells`` out."""
+    reach = int(math.ceil(ring_cells + 1))
+    jj, ii = np.mgrid[-reach:reach + 1, -reach:reach + 1]
+    on_ring = np.abs(np.hypot(ii, jj) - ring_cells) <= 0.5
+    offsets = jj[on_ring], ii[on_ring]
+    for part in offsets:
+        part.setflags(write=False)
+    return offsets
+
+
 def ring_deficit_hpa(plane, ci: float, cj: float,
                      ring_cells: float) -> float | None:
     """Mean of ``plane`` on a one-cell ring ``ring_cells`` out, minus the centre.
@@ -2487,21 +2432,20 @@ def ring_deficit_hpa(plane, ci: float, cj: float,
     plane (a centre near the parent's edge), which cannot be judged here --
     the parent-boundary rule owns that case.
     """
-    values = np.asarray(plane)
+    values = plane if isinstance(plane, CardPlane) else np.asarray(plane)
     ny, nx = values.shape[-2], values.shape[-1]
     j_c, i_c = int(round(cj)), int(round(ci))
     if not (0 <= j_c < ny and 0 <= i_c < nx):
         return None
-    centre = float(values[j_c, i_c])
+    ring_j, ring_i = _ring_offsets(float(ring_cells))
+    expected = int(ring_j.size)
+    rj, ri = ring_j + j_c, ring_i + i_c
+    inside = (rj >= 0) & (rj < ny) & (ri >= 0) & (ri < nx)
+    # The centre rides with its ring: one read of the card for both.
+    ring = values[np.append(rj[inside], j_c), np.append(ri[inside], i_c)]
+    ring, centre = ring[:-1], float(ring[-1])
     if not math.isfinite(centre):
         return None
-    reach = int(math.ceil(ring_cells + 1))
-    jj, ii = np.mgrid[-reach:reach + 1, -reach:reach + 1]
-    on_ring = np.abs(np.hypot(ii, jj) - float(ring_cells)) <= 0.5
-    expected = int(np.count_nonzero(on_ring))
-    rj, ri = jj[on_ring] + j_c, ii[on_ring] + i_c
-    inside = (rj >= 0) & (rj < ny) & (ri >= 0) & (ri < nx)
-    ring = values[rj[inside], ri[inside]]
     ring = ring[np.isfinite(ring)]
     if expected == 0 or ring.size * 2 < expected:
         return None
@@ -2554,6 +2498,21 @@ def _timer(value, what: str) -> float | None:
     return number
 
 
+def _waited(t: float, since: float, cadence: float | None) -> float:
+    """Model seconds from one look at the storm to another.
+
+    With a ``cadence`` the root's step does not divide, the looks are not
+    even: 306, 612 and 900 s for 300 s at an 18 s step, the last two 288 s
+    apart.  A cooldown of 300 s would skip that look, so the two are at least
+    as far apart as the multiples they stand for.
+    """
+    waited = float(t) - float(since)
+    if cadence:
+        looks = [math.floor(float(x) / float(cadence) + 1.0e-9) for x in (since, t)]
+        waited = max(waited, (looks[1] - looks[0]) * float(cadence))
+    return waited
+
+
 class StormTracker:
     """Feature tracking plus hysteresis; implements the plan-provider seam.
 
@@ -2578,6 +2537,8 @@ class StormTracker:
         self._lost_since: float | None = None
         self._parked: dict | None = None
         self.move_interval_seconds = None
+        #: The runner's cadence where the root's step does not divide it.
+        self.uneven_cadence_seconds = None
         #: The most recent :meth:`locate` answer, so a consumer that runs
         #: at the SAME boundary as the mover (the track writer, at its
         #: default interval) reads the fix the decision was made from
@@ -2691,7 +2652,8 @@ class StormTracker:
 
         cfg = self.config if config is None else config
         try:
-            planes = planes_for(refinement.state, cfg)
+            planes = planes_for(refinement.state, cfg,
+                                **_card_words(refinement.state, cfg.field))
         except Exception as error:                  # noqa: BLE001
             evidence["refinement"] = {
                 "grid_id": int(refinement.grid_id),
@@ -2792,7 +2754,7 @@ class StormTracker:
         whatever the answer, with each candidate's deficit, so a hold says
         how close the call was.
         """
-        values = np.asarray(plane)
+        values = plane if isinstance(plane, CardPlane) else np.asarray(plane)
         if fp.parent_dx_m is None or not fp.parent_dx_m > 0:
             return found, {"applied": False,
                            "reason": "the footprint carries no parent dx"}
@@ -2847,6 +2809,8 @@ class StormTracker:
         # flank inside the reach is never mistaken for it -- is the storm
         # while it is still a closed low within reach.
         near = None
+        if isinstance(values, CardPlane):
+            values[box]     # the descent reads cell after cell of it
         cell = _descend(values, box, float(anchor[1]), float(anchor[2]))
         if cell is not None and math.hypot(
                 cell[0] - float(anchor[1]),
@@ -2892,8 +2856,9 @@ class StormTracker:
         fp = NestFootprint.coerce(nest_footprint)
         cfg = self.config
         primary_failure = None
+        card = _card_words(parent_state, cfg.field)
         try:
-            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot)
+            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot, **card)
         except TrackerRefusal as error:
             if cfg.fallback_level_hpa is None:
                 raise
@@ -2901,7 +2866,7 @@ class StormTracker:
             cfg = replace(cfg, level_hpa=cfg.fallback_level_hpa,
                           threshold=cfg.fallback_deficit_m, pressure_center="centroid",
                           fallback_level_hpa=None)
-            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot)
+            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot, **card)
         plane = planes[0][1]
         box = fp.search_box(plane.shape, cfg.search_margin_cells)
         field_used = cfg.field
@@ -2925,7 +2890,7 @@ class StormTracker:
             cfg = replace(cfg, level_hpa=cfg.fallback_level_hpa,
                           threshold=cfg.fallback_deficit_m, pressure_center="centroid",
                           fallback_level_hpa=None)
-            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot)
+            planes = planes_for(parent_state, cfg, uh_slot=self.uh_slot, **card)
             plane = planes[0][1]
             relative = True
             threshold_used = float(cfg.threshold)
@@ -3188,8 +3153,9 @@ class StormTracker:
         # (the pre-hook fallback, so an old runner still gets hysteresis).
         anchor = (self._last_move_t if self._last_move_t is not None
                   else self._last_proposal_t)
-        if (anchor is not None
-                and float(t) - anchor < float(cfg.cooldown_seconds)):
+        waited = None if anchor is None else _waited(
+            float(t), anchor, self.uneven_cadence_seconds)
+        if waited is not None and waited < float(cfg.cooldown_seconds):
             self._receipt({
                 "decision": "suppressed:cooldown",
                 "shift_parent_cells": [di, dj],
@@ -3197,7 +3163,7 @@ class StormTracker:
                                     if self._last_move_t is not None
                                     else "proposal"),
                 "cooldown_remaining_s": round(
-                    float(cfg.cooldown_seconds) - (float(t) - anchor), 3),
+                    float(cfg.cooldown_seconds) - waited, 3),
                 **evidence})
             return None
         limit = motion_limit

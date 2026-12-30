@@ -120,7 +120,7 @@ def test_the_window_accepts_a_newer_core_and_still_refuses_an_older_one():
 def test_the_install_floor_outranks_the_runtime_floor_and_stays_separate():
     """Two floors, two breakages, and neither may absorb the other.
 
-    ``SCIENCE_CORE_INSTALL_FLOOR`` (0.2.39) is about what pip may
+    ``SCIENCE_CORE_INSTALL_FLOOR`` (0.2.52) is about what pip may
     RESOLVE: below it a 3.14 box gets a wheel-less core, falls back to an
     sdist whose pyo3 caps at 3.13, and -- because pip fails a whole
     resolution when one requirement fails -- installs no gpuwm at all.
@@ -176,7 +176,7 @@ def test_the_certified_release_sits_inside_the_window_it_is_recorded_beside():
 def test_the_requirement_string_is_the_one_pyproject_installs():
     """One window, written once: the extra and the runtime check agree.
 
-    ``SCIENCE_CORE_REQUIREMENT`` is the INSTALL window -- floor 0.2.39,
+    ``SCIENCE_CORE_REQUIREMENT`` is the INSTALL window -- floor 0.2.52,
     the oldest release with a wheel for every interpreter gpuwm
     supports -- because that string is what pip is handed.  The runtime
     floor is older and deliberately so; both axes, and the environment

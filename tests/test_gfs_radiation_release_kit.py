@@ -12,9 +12,9 @@ from gpuwm.core import gfs_radiation_fix as grf
 
 # Re-pinned at the GFS v17 fold (1 Dec 2026): record_module beside the compile (kernel manifest) moved the
 # file; the radiation twin is re-pinned to the same bytes (gpuwm/ad/gfs_v17/radiation/twin.py).
-# After 3.1.2: the two table readers open their files with the Rust NetCDF reader (every array equal, byte for byte); the
-# arithmetic is unchanged.
-PINNED_GFS_RADIATION_PY_SHA256 = "418c8ac2882d86244287746228d2d024ee13683aa9e06a87371574cdd29804d4"
+# After 3.1.2: the two table readers open their files with the Rust NetCDF reader, and the host library lays the tables out and
+# widens them (every array equal, byte for byte); the arithmetic is unchanged.
+PINNED_GFS_RADIATION_PY_SHA256 = "c61529d18943f023c7fe735983d8df1b6f3adbf131024984a215d6ca8adf8032"
 
 
 def _sha256(path: Path) -> str:

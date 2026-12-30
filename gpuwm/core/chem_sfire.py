@@ -123,7 +123,7 @@ def _module(device):
     # CuPy RawModule appends FTZ=true, so use the same direct NVRTC path
     # as the native SFIRE atmospheric helper.
     import cupy as cp
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
     source = module_source()

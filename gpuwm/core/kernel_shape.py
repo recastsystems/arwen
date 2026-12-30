@@ -1,7 +1,7 @@
 """Compile-time dimensions for profiled raw kernels; generic source is unchanged.
 
-Only integer addressing and loop bounds are specialized. Runtime argument order,
-field arithmetic, boundary predicates and padded-grid tail guards are retained.
+Only integer addressing and loop bounds are specialized. Fast MYNN keeps a
+vertical tier and passes the output stride explicitly on its pitched path.
 The existing per-device loader and source/options/architecture cache own images.
 """
 from __future__ import annotations
@@ -42,6 +42,30 @@ _COLUMN_VECTORS = {"mynn_pbl": 80, "mynn_dmp_sibling": 80, "mynn_pbl_v61": 80}
 _INT32_MAX = 2147483647
 
 
+#: Shaped kernels that take the grid as launch arguments: their text is the
+#: same for every domain, so one ready image serves them all. With the grid
+#: written in, a first start on any other domain size compiled these units again.
+#:
+#: Only kernels whose arithmetic the compiler builds alike in both forms are
+#: listed. Where a statement adds two products, one of them can go into a
+#: fused multiply-add. NVRTC takes the other one for sm_89 and sm_90 when the
+#: grid comes with the launch: in ``advance_w_phi_msf`` (the half-level
+#: ``dph_up`` and ``dph_dn``) and at the open eastern edge of ``flux_div_scalar``
+#: (:func:`gpuwm.core.advection.text_grid` names the grid there only). These
+#: and the other two column kernels of the unit keep the grid in the text.
+GRID_AT_LAUNCH = frozenset({
+    ("acoustic", "advance_frame_phi_w_ring"),
+    ("diagnostics", "calc_p_alpha"),
+    ("lbc_state", "state_specified_relaxation"),
+})
+
+
+def grid_at_launch():
+    """Whether this run takes kernels with the grid as launch arguments: the fast mode does, the strict one keeps its texts."""
+    from gpuwm.numerics import strict_promised
+    return not strict_promised()
+
+
 def shape_defines(name, function, shape):
     if not shape or function not in FUNCTIONS.get(name, ()):
         return ()
@@ -49,20 +73,74 @@ def shape_defines(name, function, shape):
         raise ValueError("kernel shape must be three positive int32 dimensions (nz, ny, nx)")
     if shape[1] * shape[2] > 2147483647:
         raise ValueError("kernel column count exceeds int32")
+    if (name, function) in GRID_AT_LAUNCH and grid_at_launch():
+        return ()
     if _COLUMN_VECTORS.get(name, 1) * (shape[0] + 1) * shape[1] * shape[2] > _INT32_MAX:
         return ()
+    if name == "mynn_surface":
+        from gpuwm.core import regional_speed
+        if regional_speed.fast_libm_enabled():
+            # This kernel already takes the number of horizontal points.
+            return ()
     return tuple(zip(_KEYS, shape))
+
+
+def mynn_tier(name, defines):
+    """Keep the vertical loop bound while sharing the fast column kernel.
+
+    The levels stay constant for both MYNN generations: with run-time levels
+    the gsd_41 kernels round differently on an RTX 4090.
+    """
+    if name not in ("mynn_pbl", "mynn_pbl_v61") or ("MYNN_FAST_MATH", 1) not in defines:
+        return defines
+    if tuple(k for k, _ in defines[-3:]) != _KEYS:
+        return defines
+    from gpuwm.core import mynn_w30
+    if mynn_w30.enabled():
+        return defines
+    # Keep GPUWM_SHAPE_NZ. On SM120 it selects the 49-level bounded fill.
+    return defines[:-2] + (("MYNN_RUNTIME_COLUMNS", 1),)
+
+
+def _pitched_outputs(source):
+    """Append the full-plane stride to the four fast kernels that use it.
+
+    The pitch is independent of the scratch width, especially on the last
+    piece. Keep the original source and ABI for every unpitched program.
+    """
+    from gpuwm.core.regional_speed import _replace_exact
+
+    source = _replace_exact(source, (
+        ("#define MYNN_PITCHED 1\n", "#define MYNN_OUTPUT_PITCH output_pitch\n"),
+        ("real* __restrict__ diss_heat_raw,\n    int nz, int ncol)",
+         "real* __restrict__ diss_heat_raw,\n    int nz, int ncol, int output_pitch)"),
+        ("real* __restrict__ k_h, int nz, int count)",
+         "real* __restrict__ k_h, int nz, int count, int output_pitch)"),
+    ), "mynn pitched outputs")
+    # Predictor and tendencies both take plume_top last on this route.
+    anchor = "#ifdef MYNN_OUTPUT_PITCH\n    , const int *plume_top\n"
+    if source.count(anchor) != 2:
+        raise ValueError("expected two MYNN plume-top signatures")
+    return source.replace(anchor, anchor.rstrip() + ", int output_pitch\n")
 
 
 @lru_cache(maxsize=256)
 def specialize_source(name, source, defines, *, functions=None):
     values = dict(defines)
+    columns = False
+    if name in ("mynn_pbl", "mynn_pbl_v61"):
+        if values.get("MYNN_PITCHED"):
+            source = _pitched_outputs(source)
+        columns = bool(values.get("MYNN_RUNTIME_COLUMNS"))
     if not any(k in values for k in _KEYS):
         return source
-    if not all(k in values for k in _KEYS):
-        raise ValueError("incomplete CUDA shape constants")
-    nz, ny, nx = (values[k] for k in _KEYS)
-    dims = {"nz": nz, "ny": ny, "nx": nx, "ncol": ny * nx, "n": ny * nx}
+    if columns:
+        dims = {"nz": values["GPUWM_SHAPE_NZ"]}
+    else:
+        if not all(k in values for k in _KEYS):
+            raise ValueError("incomplete CUDA shape constants")
+        nz, ny, nx = (values[k] for k in _KEYS)
+        dims = {"nz": nz, "ny": ny, "nx": nx, "ncol": ny * nx, "n": ny * nx}
     # Mask comments without changing offsets. Conditional signatures are kept
     # verbatim, including both strict and ordinary parameter branches.
     masked = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: " " * len(m[0]), source, flags=re.S)
@@ -75,6 +153,7 @@ def specialize_source(name, source, defines, *, functions=None):
         end = masked.index("{", begin)
         header = source[begin:end]
         present = set(re.findall(r"\bint\s+(nz|ny|nx|ncol|n)\b", masked[begin:end]))
+        present.intersection_update(dims)
         if not present:
             raise ValueError(f"shape registry dimensions missing: {name}:{function}")
         for dim in sorted(present):

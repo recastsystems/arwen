@@ -177,13 +177,33 @@ def declared_follower_slots(domains):
     return {gid: tuple(slots) for gid, slots in result.items()}
 
 
+def declared_tracker_slots(exp):
+    """:func:`declared_follower_slots`, and the level REFD_MAX holds where a tracker looks between two files."""
+    from gpuwm.core.signal_looks import FILE_ECHO_SLOT, holds_file_echo
+
+    result = declared_follower_slots(exp.domains)
+    for dc in exp.domains:
+        if holds_file_echo(exp, dc):
+            gid = int(dc.grid_id)
+            result[gid] = result.get(gid, ()) + (FILE_ECHO_SLOT,)
+    return result
+
+
+def reserve_follower_windows(exp, node):
+    """Reserve the declared slots of the followers nested on ``node``.
+
+    A domain with its own later start is built anew when it starts; without
+    this its new state had no window, and a nest that follows rotation inside
+    it stopped the forecast at its first look.
+    """
+    for slot in declared_tracker_slots(exp).get(int(node.cfg.grid_id), ()):
+        node.state.scratch((int(node.cfg.run.ny), int(node.cfg.run.nx)), slot)
+
+
 def allocate_declared_follower_windows(exp, model):
     """Reserve each live parent's declared slots before its carrier set freezes."""
-    for parent_gid, slots in declared_follower_slots(exp.domains).items():
-        if parent_gid in model.nodes_by_grid_id:
-            parent = model.node(parent_gid)
-            for slot in slots:
-                parent.state.scratch((int(parent.cfg.run.ny), int(parent.cfg.run.nx)), slot)
+    for node in model.nodes_by_grid_id.values():
+        reserve_follower_windows(exp, node)
 
 
 def is_tracker_window_slot(slot: str) -> bool:
@@ -447,11 +467,17 @@ def _supported_boundary_geometry(cfg) -> bool:
     return bool(cfg.specified or cfg.nested or (cfg.open_x and cfg.open_y))
 
 
-def update_up_heli_max(state, cfg) -> None:
+def update_up_heli_max(state, cfg, *, share=False):
     """Fold this step's updraft helicity into the running UP_HELI_MAX.
 
     Reads only completed-step model state; writes only the diagnostic's own
     scratch slots.  Call once per dycore step when ``nwp_diagnostics == 1``.
+
+    ``share``: the caller hands the columns, the return value, to
+    :func:`gpuwm.core.severe_diagnostics.update` of the same step.  With the
+    low bands and the severe set both on, one walk makes every layer and one
+    launch folds them; before, the same winds were walked three times a step.
+    None where nothing was shared.
     """
     if not _supported_boundary_geometry(cfg):
         raise NotImplementedError(
@@ -463,10 +489,24 @@ def update_up_heli_max(state, cfg) -> None:
         raise ValueError(
             "the updraft-helicity stencil needs nx, ny >= 4 and nz >= 3; "
             f"got nx={nx} ny={ny} nz={nz}")
+    from gpuwm.core import uh_layers
+    if share and uh_layers.joined(cfg) and not isinstance(state.u, np.ndarray):
+        from gpuwm.core.severe_diagnostics import helicity_columns, helicity_maxima
+        planes = state.scratch((len(uh_layers.BANDS) + 2, ny, nx), "uh_diag_col_bands")
+        helicity, low = planes[:4], planes[4]
+        helicity_columns(state, cfg, helicity, low)
+        targets = list(_tracker_windows(state))
+        if not getattr(state, "_native_nwp_prepared", False):
+            targets.insert(0, state.scratch((ny, nx), "up_heli_max"))
+        targets += [None] * (2 - len(targets))
+        helicity_maxima(state, cfg, helicity, low, *targets[:2],
+                        *(state.existing_scratch(f"up_heli_max{suffix}") for suffix, _, _ in uh_layers.BANDS))
+        for at in range(2, len(targets), 2):
+            helicity_maxima(state, cfg, helicity, None, *(targets[at:at + 2] + [None])[:2], None, None, None)
+        return helicity
     # The 0-1/0-2/0-3 km maxima (uh_layers = 1; off allocates and launches
     # nothing).  Their own slots only, so the 2-5 km fold below is unchanged.
-    from gpuwm.core.uh_layers import update as update_uh_layers
-    update_uh_layers(state, cfg)
+    uh_layers.update(state, cfg)
     # Literal slot names: the preflight completeness scanner classifies
     # every scratch(...) call site statically.
     windows = _tracker_windows(state)
@@ -621,7 +661,11 @@ def native_nwp_owns_windows(state) -> bool:
 def reset_up_heli_max(state) -> None:
     """Zero the accumulator after its history frame is written (the WRF
     history-interval reset, module_diag_nwp.F:246-269, moved to the write
-    itself -- ratified divergence 1 in the module docstring)."""
+    itself -- ratified divergence 1 in the module docstring).
+
+    For a frame of the run's output interval, and no other.  THE BREAKAGE: a run also writes a frame at its last step.
+    Where that stood between two frames of the interval it closed the window too, just before the checkpoint, so the run
+    carried on from there showed in its first frame the maxima since the stop and not those since the frame before it."""
     existing = getattr(state, "existing_scratch", lambda slot: None)
     if existing("gsd_step_count") is None and not native_nwp_owns_windows(state):
         _zero_domain_slot(state, UP_HELI_MAX_SLOT)
@@ -633,6 +677,51 @@ def reset_up_heli_max(state) -> None:
     reset_window(state)
     from gpuwm.core.avgflx import history_written
     history_written(state)
+    maxima_begin(state)
+
+
+#: The entry of a checkpoint's header: the model second from which the maxima between two frames count.
+MAXIMA_SINCE_HEADER_KEY = "maxima_since_seconds"
+
+
+def maxima_begin(state) -> None:
+    """The maxima between two frames count from now on: this domain has just written one."""
+    scalars = getattr(getattr(state, "_streamed_domain", None), "scalars", None) or {}
+    now = scalars.get("elapsed_seconds", getattr(state, "elapsed_seconds", None))
+    if now is not None:
+        set_maxima_since(state, float(now))
+
+
+def set_maxima_since(state, seconds: float | None) -> None:
+    state._maxima_since = seconds
+    streamed = getattr(state, "_streamed_domain", None)
+    if streamed is not None:
+        streamed.maxima_since = seconds
+
+
+def maxima_since(state) -> float | None:
+    """The model second from which this domain's maxima count: its last frame, or its own start before the first one.
+    ``None`` where it was carried on from a checkpoint that does not say it."""
+    streamed = getattr(state, "_streamed_domain", None)
+    if hasattr(streamed, "maxima_since"):
+        return streamed.maxima_since
+    return getattr(state, "_maxima_since", float(getattr(state, "domain_start_offset", 0.0) or 0.0))
+
+
+def keeps_maxima(config) -> bool:
+    """Whether a run of this configuration (its header's echo) keeps such maxima."""
+    return bool(config.get("nwp_diagnostics") or config.get("enable_severe_diagnostics"))
+
+
+def maxima_header(cfg, since: float | None) -> dict:
+    """The header's entry; none for a run without these maxima, whose checkpoints stay the bytes they were."""
+    return {MAXIMA_SINCE_HEADER_KEY: float(since)} if since is not None and keeps_maxima(vars(cfg)) else {}
+
+
+def maxima_since_of(header) -> float | None:
+    """What a checkpoint's header says; ``None`` for one written before 3.1.4, which is read all the same."""
+    value = header.get(MAXIMA_SINCE_HEADER_KEY)
+    return None if isinstance(value, bool) or not isinstance(value, (int, float)) else float(value)
 
 
 def _zero_domain_slot(state, slot: str) -> None:

@@ -292,9 +292,9 @@ def scan_kernel_cache(cache_dir: Path | None = None
     except OSError:
         return 0, 0, {}
     # Every entry's header is one open and one small read.  On one thread that was 3.1 s for 31,266 entries before
-    # every forecast's restore, with the card waiting (measured 2026-10-16 on a DA forecast leg).  The probes run
-    # on a thread pool in fixed chunks and are tallied in scandir order, so the counts and the dictionary's key
-    # order are the serial loop's.
+    # every forecast's restore, with the card waiting (measured 2026-10-16 on a DA forecast leg).  What is not read
+    # after SERIAL_PROBE_S goes to a thread pool in fixed chunks; all is tallied in scandir order, so the counts and
+    # the dictionary's key order are the serial loop's.
     found = _probe_entries(paths)
     undecodable = 0
     architectures: dict[str, int] = {}
@@ -306,22 +306,38 @@ def scan_kernel_cache(cache_dir: Path | None = None
     return len(paths), undecodable, architectures
 
 
-def _probe_entries(paths: list[str]) -> list[str | None]:
-    """``_entry_architecture`` of every path, in order, probed on a thread pool when there are many."""
+#: Seconds the census reads entries on the calling thread before it opens a pool.
+SERIAL_PROBE_S = 0.05
 
+
+def _probe_entries(paths: list[str]) -> list[str | None]:
+    """``_entry_architecture`` of every path, in order: on this thread, then on a pool if that takes long.
+
+    A thousand entries in the page cache are read in 8 ms here; opening the pool for them cost 20 to 350 ms.
+    """
+
+    done: list[str | None] = []
+    limit = time.perf_counter() + SERIAL_PROBE_S
+    for path in paths:
+        done.append(_entry_architecture(path))
+        if time.perf_counter() > limit:
+            break
+    paths = paths[len(done):]
+    if not paths:
+        return done
     from gpuwm.ingest.preparation_workers import cpu_budget
 
     # Affinity capped by the cgroup CPU quota (U-E5: nproc 256, quota 61.44).
     workers = min(32, cpu_budget()["available_cpus"])
     if len(paths) < 512 or workers < 2:
-        return [_entry_architecture(path) for path in paths]
+        return done + [_entry_architecture(path) for path in paths]
     from concurrent.futures import ThreadPoolExecutor
 
     size = -(-len(paths) // (workers * 4))
     chunks = [paths[start:start + size] for start in range(0, len(paths), size)]
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kernel-cache-census") as pool:
         parts = list(pool.map(lambda chunk: [_entry_architecture(path) for path in chunk], chunks))
-    return [architecture for part in parts for architecture in part]
+    return done + [architecture for part in parts for architecture in part]
 
 
 def kernel_cache_state(cache_dir: Path | None = None, *,

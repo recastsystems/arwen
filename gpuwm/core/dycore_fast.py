@@ -71,8 +71,11 @@ units the measured speed-up was taken with were.
 from __future__ import annotations
 
 import re
+import sys
 import threading
 from pathlib import Path
+
+from gpuwm.core.settled import by_card
 
 ACOUSTIC_ENV = "GPUWM_DYCORE_FAST_ACOUSTIC"
 ADVECTION_ENV = "GPUWM_DYCORE_FAST_ADVECTION"
@@ -187,6 +190,13 @@ void refresh_p_fast(
     raise ValueError(f"no fast dycore unit {unit!r}")
 
 
+def _backward() -> bool:
+    """Whether this step runs backward in time, without importing the module that would say so."""
+    advection = sys.modules.get("gpuwm.core.advection")
+    return advection is not None and advection.integrating_backward()
+
+
+@by_card(rests_on=lambda: (_backward(),))
 def get_kernel(unit: str, func: str, *, weno: bool = False):
     """``func`` from a fast unit, compiled once per card.
 
@@ -419,4 +429,9 @@ def prepare_small_step_init(state, cfg, *, ordered_init=None):
             init(grid, _BLOCK, init_args)
         calls[0] += 1
 
+    def passed() -> None:
+        """A stage formed its seed in a launch of its own (gpuwm.core.rk_stage_fused_dry)."""
+        calls[0] += 1
+
+    launch.passed = passed
     return launch

@@ -39,7 +39,9 @@ def test_tree_refuses_changed_authority(sealed, change):
     filename = bundle.cache / bundle.cache_reader.arrays["state/u"]["file"]
     if change == "replace":
         replacement = bundle.cache.parent / "replacement.npy"
-        np.save(replacement, bundle.cache_reader.read_array("state/u"))
+        other = np.array(bundle.cache_reader.read_array("state/u"))
+        other.flat[0] += 1
+        np.save(replacement, other)
         replacement.replace(filename)
     elif change == "in_place":
         with filename.open("r+b") as handle:
@@ -60,6 +62,16 @@ def test_tree_refuses_changed_authority(sealed, change):
                         prepared_cache.PreparedCacheMismatchError,
                         prepared_store.PreparedStoreError)):
         tree._resident_domain_reader(bundle)
+
+
+def test_a_file_put_back_with_the_same_bytes_is_the_same_file(sealed):
+    bundle = bundle_for(sealed)
+    filename = bundle.cache / bundle.cache_reader.arrays["state/u"]["file"]
+    copy = bundle.cache.parent / "copy.npy"
+    copy.write_bytes(filename.read_bytes())
+    copy.replace(filename)
+    reader = tree._resident_domain_reader(bundle)
+    assert reader.read_array("state/u").tobytes() == np.load(filename).tobytes()
 
 
 def test_tree_stream_and_old_install_preserve_reader_routes(sealed):

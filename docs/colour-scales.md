@@ -126,6 +126,11 @@ the maps drawn as frames land, the first-frame render, the end-of-run batch, a
 retry. Render the same frames into a new run folder and the scales are chosen
 again from the first frame drawn there.
 
+`gpuwm render --scale-hold DIR` names the folder. A folder you name also holds the bar of each `var:` field that is
+otherwise drawn from its own lowest to its highest value: the first map drawn sets it, and every later map with the same
+folder keeps it. A frame with one value everywhere sets nothing. A forecast draws such fields on a bar for each frame,
+because many of them are zero in the first one.
+
 A run resumed from a checkpoint (`gpuwm go --restart`, `gpuwm run --met-em` or
 `--wrfinput` with `--restart`, `gpuwm sim --restart`) draws into a map folder of
 its own, which starts with every scale the run that wrote the checkpoint held:

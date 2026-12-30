@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from gpuwm.ingest import host_arrays
 from gpuwm.ingest.preprocess_backend import CudaPreprocessBackend
 
 
@@ -16,14 +17,40 @@ def _host(value):
     return value.get() if hasattr(value, "get") else np.asarray(value)
 
 
-def _release():
+def _release(cells=0):
+    """Give the card memory of a finished batch back, once it is more than a quarter of the admitted budget.
+
+    ``cells`` is the backend's cells a batch, 1024 bytes of the budget each.  THE BREAKAGE: every batch of every
+    formula, and every level of every horizontal field, gave its blocks back and the next one of the same size
+    allocated them anew: 4 s of an ERA5 start of 78.  A batch takes at most half of the budget and the kept vertical
+    geometries a quarter, so what stays here does not lead past it.
+    """
     import cupy as cp
-    cp.get_default_memory_pool().free_all_blocks()
+    pool = cp.get_default_memory_pool()
+    if pool.total_bytes() > 256 * int(cells):
+        pool.free_all_blocks()
 
 
 def _batches(length, count):
     for start in range(0, length, count):
         yield start, min(length, start + count)
+
+
+def _flat_batch(value, start, stop):
+    # flat[start:stop] always copies. Take a view of native contiguous
+    # blocks, and keep bounded gather for strided or broadcast operands.
+    if value.flags.c_contiguous:
+        return value.reshape(-1)[start:stop]
+    return value.flat[start:stop]
+
+
+def _copy_batch(target, value):
+    if (target.flags.c_contiguous and hasattr(value, "get")
+            and type(value).__module__.startswith("cupy")
+            and target.dtype == value.dtype and value.flags.c_contiguous):
+        value.get(out=target.reshape(value.shape))
+    else:
+        target[...] = _host(value).reshape(target.shape)
 
 
 def _elementwise(function, values, cells, **options):
@@ -32,17 +59,15 @@ def _elementwise(function, values, cells, **options):
     outputs = None
     multiple = False
     for start, stop in _batches(arrays[0].size, cells):
-        # flat slicing copies only this batch. Reshaping a broadcast 2-D
-        # rotation plane into a 3-D flat operand copied all levels on host.
-        result = function(*(value.flat[start:stop] for value in arrays), **options)
+        result = function(*(_flat_batch(value, start, stop) for value in arrays), **options)
         multiple = isinstance(result, tuple)
         parts = result if multiple else (result,)
         if outputs is None:
             outputs = [np.empty(arrays[0].size, dtype=value.dtype) for value in parts]
         for output, value in zip(outputs, parts):
-            output[start:stop] = _host(value)
+            _copy_batch(output[start:stop], value)
         del result, parts, value
-        _release()
+        _release(cells)
     if outputs is None:
         return np.empty(shape, dtype=np.float64)
     outputs = tuple(value.reshape(shape) for value in outputs)
@@ -78,10 +103,10 @@ def _plane_rotation(function, values, cells):
         ou, ov = function(u_planes[start:stop].reshape((stop - start, *sina.shape)),
                           v_planes[start:stop].reshape((stop - start, *sina.shape)),
                           *geometry)
-        out_u[start:stop] = _host(ou).reshape(stop - start, plane)
-        out_v[start:stop] = _host(ov).reshape(stop - start, plane)
+        _copy_batch(out_u[start:stop], ou)
+        _copy_batch(out_v[start:stop], ov)
         del ou, ov
-        _release()
+        _release(cells)
     return out_u.reshape(u.shape), out_v.reshape(u.shape)
 
 
@@ -92,9 +117,21 @@ class _RegularPlan:
         self.target_lat, self.target_lon = target_lat, target_lon
         self.source_shape = (len(latitude), len(longitude))
         self.target_shape = target_lat.shape
+        self._kept = {}
+
+    def _plan(self, start, stop):
+        """The card's index and weight plan of these rows, kept from field to field where all of them stay small."""
+        from gpuwm.ingest.horiz import _RegularGpuPlan
+        plan = self._kept.get(start)
+        if plan is None:
+            plan = _RegularGpuPlan(self.latitude, self.longitude,
+                                   self.target_lat[start:stop], self.target_lon[start:stop])
+            # Sixteen bytes a target point; a sixteenth of the budget is 64 bytes for each cell of a batch.
+            if 16 * int(np.prod(self.target_shape)) <= 64 * self.backend.chunk_cells:
+                self._kept[start] = plan
+        return plan
 
     def apply(self, field, method="parabolic", *, source_support=False):
-        from gpuwm.ingest.horiz import _RegularGpuPlan
         from gpuwm.ingest.atmospheric_window import WindowedAtmosphericField
         values = _host(getattr(field, "values", field))
         leading = values.shape[:-2]
@@ -102,8 +139,7 @@ class _RegularPlan:
         output = np.empty((planes.shape[0], *self.target_shape), dtype=np.float32)
         rows = max(1, self.backend.chunk_cells // max(1, self.target_shape[-1]))
         for start, stop in _batches(self.target_shape[0], rows):
-            plan = _RegularGpuPlan(self.latitude, self.longitude,
-                                   self.target_lat[start:stop], self.target_lon[start:stop])
+            plan = self._plan(start, stop)
             for level in range(planes.shape[0]):
                 operand = planes[level]
                 if isinstance(field, WindowedAtmosphericField):
@@ -111,9 +147,9 @@ class _RegularPlan:
                 result = plan.apply(operand, method=method, source_support=source_support)
                 output[level, start:stop] = _host(result).reshape((stop - start, *self.target_shape[1:]))
                 del result
-                _release()
+                _release(self.backend.chunk_cells)
             del plan
-            _release()
+            _release(self.backend.chunk_cells)
         return output.reshape((*leading, *self.target_shape))
 
 
@@ -154,8 +190,42 @@ class _VerticalPlan:
             self._geometry_bytes += size
         return plan
 
+    def _single_mask_batch(self):
+        """Charge a complete binary replay separately from the REAL workspace.
+
+        The general column limit holds dozens of simultaneous double
+        precision fields. Here the immutable geometry (three float
+        buffers) and one input/output pair are the only volumes. Allow
+        48 bytes per largest volume cell, leaving over half this allowance
+        for temporary validation buffers, the byte mask and allocation
+        rounding. A previous partial geometry or small budget uses the
+        normal row batches. Never reserve two independent plan caches.
+        """
+        nrows = self.source.shape[1]
+        if self._geometries and (0, nrows) not in self._geometries:
+            return False
+        cells = max(self.source.size, self.target.size)
+        geometry = 4 * (self.source.size + self.surface.size + self.target.size)
+        budget = self.backend.device_budget_bytes - self.backend.source_staging_bytes
+        return (cells <= 20 * self.backend.chunk_cells
+                and geometry <= self.GEOMETRY_CACHE_SHARE * budget
+                and 48 * cells <= budget)
+
     def apply(self, field, surface_value, **options):
         field, surface_value = map(_host, (field, surface_value))
+        if field.dtype == np.bool_ and self._single_mask_batch():
+            # One application of exactly the production kernel for every
+            # source level and every species mask. A single contiguous
+            # readback replaces the strided CPU scatter after each batch.
+            import cupy as cp
+            plan = self._geometry(0, self.source.shape[1])
+            operand = cp.asarray(np.ascontiguousarray(field)).astype(cp.float32)
+            result = plan.apply(operand, surface_value, **options)
+            output = np.empty(self.target.shape, dtype=np.float32)
+            _copy_batch(output, result)
+            del operand, result, plan
+            _release(self.backend.chunk_cells)
+            return output
         output = np.empty(self.target.shape, dtype=np.float32)
         rows = self.backend.column_rows((max(self.source.shape[0], self.target.shape[0]),
                                          *self.source.shape[1:]))
@@ -172,7 +242,7 @@ class _VerticalPlan:
             result = plan.apply(batch, surface_value[start:stop], **options)
             output[:, start:stop] = _host(result)
             del plan, result, batch
-            _release()
+            _release(self.backend.chunk_cells)
         del device_mask
         return output
 
@@ -198,7 +268,7 @@ class BoundedCudaPreprocessBackend(CudaPreprocessBackend):
         return max(1, self.chunk_cells // max(1, int(shape[0]) * int(shape[-1])))
 
     def float32(self, value):
-        return _host(value).astype(np.float32, copy=False)
+        return host_arrays.contiguous(_host(value), np.float32)
 
     def bool_array(self, value):
         return _host(value).astype(np.bool_, copy=False)
@@ -217,7 +287,7 @@ class BoundedCudaPreprocessBackend(CudaPreprocessBackend):
                 target_landmask[start:stop], **kwargs)
             output[start:stop] = _host(result)
             del result
-            _release()
+            _release(self.chunk_cells)
         return output
 
     def rotate_earth_to_grid(self, *args):
@@ -240,6 +310,106 @@ class BoundedCudaPreprocessBackend(CudaPreprocessBackend):
         return _VerticalPlan(self, source_pressure, surface_pressure, target_pressure)
 
 
+class RowsOnCard:
+    """One block of rows as the whole preparation has it: every array on the card from the first formula to the last.
+
+    THE BREAKAGE: in batches each formula of the column setup fetched its operands from main memory and brought its
+    result back, some forty round trips a block, and the sums between two formulas ran on one processor core over whole
+    volumes.  An ERA5 start of 500 x 500 x 50 took 78 s where the whole one took 42.  The operations are the resident
+    ones (:mod:`gpuwm.ingest.real_device`), so the words are those of the whole preparation; the vertical geometries
+    land in the record of the backend that was admitted.
+    """
+
+    #: Fewer rows than this are not worth a block of their own: the formulas go in batches one by one.
+    LEAST_ROWS = 8
+
+    def __init__(self, backend, rows):
+        self.backend, self.rows = backend, rows
+
+    @classmethod
+    def for_domain(cls, backend, ny):
+        """The largest block that stays inside the admitted budget, or ``None``.
+
+        The admission priced the whole preparation of the domain (``unchunked_need_bytes``); a block takes its share of
+        that by rows, one row of halo included.
+        """
+        fit = (getattr(backend, "selection", None) or {}).get("device_fit") or {}
+        whole = int(fit.get("unchunked_need_bytes") or 0) - int((fit.get("terms") or {}).get("cuda_context") or 0)
+        room = backend.device_budget_bytes - backend.source_staging_bytes
+        rows = 0 if whole <= 0 else room * int(ny) // whole - 1
+        return cls(backend, min(int(ny), rows)) if rows >= min(cls.LEAST_ROWS, int(ny)) else None
+
+    def __getattr__(self, name):
+        from gpuwm.ingest import real_device
+        return getattr(real_device, name)
+
+    def names(self):
+        """What the column setup takes in place of its main-memory operations."""
+        import cupy as cp
+        from gpuwm.ingest import real_device
+        return dict(np=cp, backend_xp=cp, _ops=self, preprocess=self, _setup=real_device.widen,
+                    plan_float32=real_device.float32, bounded_cuda=False, near_ground=self.near_ground,
+                    undershoot_stats=self.undershoot_stats)
+
+    @staticmethod
+    def near_ground(formula, on, *arrays, card=True):
+        return formula(*arrays, xp=on)
+
+    def prepare_wrf_vertical(self, source_pressure, surface_pressure, target_pressure):
+        return CudaPreprocessBackend.prepare_wrf_vertical(
+            self.backend, source_pressure, surface_pressure, target_pressure)
+
+    def _integrate_moisture(self, *args, level_order=None, row_offset=0, **options):
+        from gpuwm.ingest import real, real_device
+        try:
+            return real_device._integrate_moisture(*args, _order=level_order, **options)
+        except ValueError:
+            # Report the column in the whole grid, not in this block.
+            real._integrate_moisture(*map(_host, args), level_order=level_order, row_offset=row_offset, **options)
+            raise
+
+    @staticmethod
+    def undershoot_stats(qv, pressure, *, row_offset=0):
+        """:func:`gpuwm.ingest.real._sh_vertical_undershoot_stats` for rows on the card."""
+        import cupy as cp
+        from gpuwm.ingest import real
+        negative = qv < 0.0
+        count = int(cp.count_nonzero(negative).item())
+        if not count:
+            return None
+        index = int(cp.argmin(cp.where(negative, qv, cp.inf)).item())
+        level, rest = divmod(index, qv.shape[1] * qv.shape[2])
+        row, column = divmod(rest, qv.shape[2])
+        return {
+            "floored": count,
+            "unreached": int(cp.count_nonzero(negative & ~(pressure < real._WRF_QV_MIN_P_SAFE)).item()),
+            "levels": set(cp.flatnonzero(cp.any(negative, axis=(1, 2))).get().tolist()),
+            "columns": int(cp.count_nonzero(cp.any(negative, axis=0)).item()),
+            "minimum": float(qv[level, row, column].item()),
+            "at": (level, row + int(row_offset), column),
+            "pressure_pa": float(pressure[level, row, column].item()),
+        }
+
+    def state_fields(self, columns, coord, *, hypsometric_opt, column_workers, dry):
+        """The state's own float32 fields of the block, formed where the whole preparation forms them."""
+        from gpuwm.ingest import real_device
+        base = columns["base"]
+        fields = {
+            "mup": real_device.float32(columns["dry_mass"] - base.mub),
+            "thp": real_device.float32(columns["theta_h"] - base.thb),
+            "php": real_device._fp32_geopotential_split(
+                base, coord, columns["dry_mass"], columns["alpha"], hypsometric_opt=hypsometric_opt,
+                column_workers=column_workers)}
+        if not dry:
+            fields["qv"] = real_device.float32(columns["qv_h"])
+        return fields
+
+    @staticmethod
+    def give_back():
+        """After the last block: the card memory the blocks reused goes back."""
+        _release()
+
+
 class BoundedRealOperations:
     """CUDA REAL helpers with full columns and bounded horizontal residency."""
     def __init__(self, backend):
@@ -255,7 +425,7 @@ class BoundedRealOperations:
 
     @staticmethod
     def float32(value):
-        return _host(value).astype(np.float32, copy=False)
+        return host_arrays.contiguous(_host(value), np.float32)
 
     @staticmethod
     def upload_base(base):
@@ -286,7 +456,7 @@ class BoundedRealOperations:
         return apply
 
     def _column_call(self, function, arrays, *, base=None, **options):
-        shape = next(value.shape for value in arrays if getattr(value, "ndim", 0) == 3)
+        shape = next((value.shape for value in arrays if getattr(value, "ndim", 0) == 3), (1, *arrays[0].shape))
         rows = self.backend.column_rows(shape)
         outputs = None
         multiple = False
@@ -306,18 +476,33 @@ class BoundedRealOperations:
                 if value.ndim >= 2:
                     output[..., start:stop, :] = _host(value)
             del result, parts, value
-            _release()
+            _release(self.backend.chunk_cells)
         return tuple(outputs) if multiple else outputs[0]
+
+    def on_card(self, formula, *arrays):
+        """A column formula of ``real`` that takes ``xp``, on the card in batches of rows; host arrays in and out."""
+        import cupy as cp
+        return self._column_call(lambda *slabs: formula(*(cp.asarray(slab) for slab in slabs), xp=cp), arrays)
+
+    def on_card_by_itself(self):
+        """For a formula that makes its own batches of rows (``source_cloud.place_column_cloud``)."""
+        import cupy as cp
+        return {"xp": cp, "at_once": self.backend.chunk_cells}
 
     def _integrate_moisture(self, *args, **options):
         from gpuwm.ingest import real, real_device
-        order = np.argsort(-args[1][:, 0, 0])
+        # Row-blocked REAL decides the level permutation once, from the
+        # first column of the original domain. Error indices are global.
+        order = options.pop("level_order", None)
+        offset = options.pop("row_offset", 0)
+        if order is None:
+            order = np.argsort(-args[1][:, 0, 0])
         try:
             return self._column_call(real_device._integrate_moisture, args,
                                      _order=order, **options)
         except ValueError:
             # Report the column in the whole grid, not in the failing batch.
-            real._integrate_moisture(*args, **options)
+            real._integrate_moisture(*args, level_order=order, row_offset=offset, **options)
             raise
 
     def dry_pressure_ladder(self, dry_mass, c3, c4, p_top):
@@ -328,7 +513,7 @@ class BoundedRealOperations:
             result = real_device.dry_pressure_ladder(dry_mass[start:stop], c3, c4, p_top)
             output[:, start:stop] = result.get()
             del result
-            _release()
+            _release(self.backend.chunk_cells)
         return output
 
     def _rebalance_moist_pressure(self, pressure_guess, qtot, dry_mass, base, coord, **options):
@@ -361,5 +546,5 @@ class BoundedRealOperations:
             result = real_device._pressure_at(pressure[:, first:last], axis)
             output[:, start:stop] = result[:, start - first:stop - first].get()
             del result
-            _release()
+            _release(self.backend.chunk_cells)
         return output

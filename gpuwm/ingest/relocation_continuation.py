@@ -1,7 +1,9 @@
 """Global continuation decisions shared by resident and slab rebuilds."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
+
+from gpuwm.ingest.host_arrays import duplicate
 
 
 @dataclass(frozen=True)
@@ -18,6 +20,9 @@ class RelocationContinuation:
     ground: object = None
     #: The other per-column driver fields on the new footprint (moved_ground.MovedColumns).
     columns: object = None
+    #: Skin temperature and ice as the nest itself held them, for a nest with the lake model, else empty: on the ground it
+    #: kept they stand over its own lake columns.
+    lake_surface: dict = field(default_factory=dict)
 
     @property
     def new_placement(self) -> bool:
@@ -100,25 +105,27 @@ def stage_relocation_continuation(captured, new_dc, static, *, plan=None, parent
             "transplanting would combine the carried "
             "state with different land-surface statics: "
             f"{verdict['mismatched_fields'] or verdict}")
-    # Resident forecasts already own a CUDA context. Keep nearest-donor
-    # search there; the old pairwise CPU search stalled every ocean move.
     from gpuwm.core.physics_continuation import _array_module
     new_cells = ~overlap_mask_for_plan(plan, (cfg.ny, cfg.nx))
+    # Ground kept under another kind than the nest's own map has, brought by a nest inside it, is new ground too.
+    brought = captured.get("ground_brought")
+    if brought is not None:
+        (dst_j, src_j), (dst_i, src_i) = plan.window(brought.shape)
+        new_cells[dst_j, dst_i] = brought[src_j, src_i]
     # The nest's own outermost cells are held to the parent's edge: their
     # ground saw another sky than the nest's.  Inside the new footprint they
     # take the parent's columns too, or a line of them stays behind.
     from gpuwm.core.physics_continuation import _old_ring_inside, accumulation_ring
     edge = _old_ring_inside((cfg.ny, cfg.nx), plan.window((cfg.ny, cfg.nx)), accumulation_ring(cfg))
     ground = None if parent_ground is None else parent_ground(new_cells | edge)
-    device = captured.get("device", False) or any(
-        hasattr(value, "__cuda_array_interface__")
-        for value in captured.get("continuation", {}).values())
     fill = donor_fill_plan(overlap_mask=~new_cells,
-                           landmask=np.asarray(static["LANDMASK"]), device=device)
+                           landmask=np.asarray(static["LANDMASK"]))
     # Ocean profiles on newly exposed water come from the live parent.
     # The overlap retains the outgoing child bit for bit, including its wake.
     parent_ocean = _parent_ocean(captured, new_dc, static, parent_node)
-    moved = {}
+    from gpuwm.ingest.moved_lakes import SURFACE
+    over_lakes = SURFACE if int(getattr(cfg, "sf_lake_physics", 0) or 0) == 1 else ()
+    moved, lake_surface = {}, {}
     for name, old in captured["fields"].items():
         window = plan.window(old.shape)
         if window is None:
@@ -134,13 +141,49 @@ def stage_relocation_continuation(captured, new_dc, static, *, plan=None, parent
         else:
             staged = xp.zeros_like(old)
             staged[..., dst_j, dst_i] = old[..., src_j, src_i]
-            moved[name] = fill.apply(staged)
+            # Never spread an old edge's hail into the parent's snow.
+            # With no parent hail history, new cells retain zero.
+            if name == "ruc_hail_pack":
+                if ground is not None:
+                    staged[..., ground.new[0], ground.new[1]] = 0
+                moved[name] = staged
+            else:
+                moved[name] = fill.apply(staged)
             if ground is not None:
+                if name in over_lakes:          # before the parent's values go onto the nest's old edge
+                    lake_surface[name] = moved[name].copy() if xp is not np else duplicate(moved[name])
                 ground.fill(name, moved[name])
+    moved.update(_deep_soil(static, captured.get("deep_soil"), plan, ground))
     from gpuwm.ingest.moved_ground import MovedColumns
-    return RelocationContinuation(
-        captured, plan, verdict, fill, moved, ground=ground,
-        columns=MovedColumns(captured.get("columns") or {}, plan, fill, ground, new_cells))
+    columns = MovedColumns(captured.get("columns") or {}, plan, fill, ground, new_cells)
+    if int(getattr(cfg, "sf_surface_physics", 0)) == 4:
+        from gpuwm.wrf_exact import ENABLED as WRF_EXACT
+        if not WRF_EXACT:       # WRF runs NOAHMP_INIT again at a move and keeps what it writes
+            columns.keep(moved)
+    return RelocationContinuation(captured, plan, verdict, fill, moved, ground=ground, columns=columns,
+                                  lake_surface=lake_surface)
+
+
+def _deep_soil(static, old, plan, ground):
+    """What a moved nest's TMN is made of beside its map: its own on kept ground, its parent's on new; 0 elsewhere.
+
+    The rebuild puts them together (gpuwm.ingest.soil.deep_soil_temperature_in_use).
+    """
+    from gpuwm.core.physics_continuation import _array_module
+    out = {}
+    if static.get("TMN") is None:
+        return out
+    if old is not None:
+        window = plan.window(old.shape)
+        out["deep_soil_held"] = held = _array_module(old).zeros_like(old)
+        if window is not None:
+            (dst_j, src_j), (dst_i, src_i) = window
+            held[dst_j, dst_i] = old[src_j, src_i]
+    if ground is not None:
+        parent = np.zeros(np.shape(static["TMN"]), np.float32)
+        if ground.fill("tmn", parent):
+            out["deep_soil_parent"] = parent
+    return out
 
 
 def _parent_ocean(captured, new_dc, static, parent_node):

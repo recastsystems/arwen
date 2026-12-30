@@ -68,76 +68,31 @@ def test_a_declared_track_is_still_admitted_and_kept():
 
 # -- whose refusal it is ----------------------------------------------------
 
-def _stash_backed_domains():
-    """A follower tracking a stash-backed field on an unservable cadence."""
+def _stash_backed_domains(cadence):
+    """A follower tracking a stash-backed field, looking every ``cadence`` seconds."""
     _text, exp = tc.configuration_text(cycle=CYCLE, point=POINT)
     child = exp.domains[1]
     tracker = FollowConfig(field="uh", threshold=100., fallback_threshold=35.,
                            search_margin_cells=5, min_shift_cells=1,
                            max_shift_cells=6, cooldown_seconds=0.)
     follow = replace(child.follow, tracker=tracker, track=None,
-                     cadence_seconds=float(exp.root.history_interval_s) / 2. + 1.)
+                     cadence_seconds=cadence)
     return exp, [exp.root, replace(child, follow=follow)]
 
 
-def test_the_load_time_cadence_refusal_names_the_follower_not_the_file():
-    exp, domains = _stash_backed_domains()
-    with pytest.raises(ValueError) as refusal:
-        validate_follow_tracks(domains, exp.relocation, "fixture.toml")
-    text = str(refusal.value)
-    assert "d02 follow of fixture.toml" in text
-    assert "whole multiple" in text
+def test_a_follower_looks_between_two_history_files():
+    exp, _ = _stash_backed_domains(1.)
+    step = float(exp.root.run.dt)
+    assert float(exp.root.history_interval_s) % (7 * step)
+    exp, domains = _stash_backed_domains(7 * step)
+    assert validate_follow_tracks(domains, exp.relocation, "fixture.toml")[1].follow.cadence_seconds == 7 * step
 
 
-def test_the_runner_door_names_the_follower_the_same_way(monkeypatch, tmp_path):
-    """One label helper, so neither door invents its own subject."""
-
-    exp, domains = _stash_backed_domains()
-    view = replace(exp, domains=tuple(domains))
-    root = SimpleNamespace(cfg=view.domains[0])
-    child = SimpleNamespace(cfg=view.domains[1], parent=root)
-    model = SimpleNamespace(nodes_by_grid_id={1: root, 2: child},
-                            node=lambda gid: {1: root, 2: child}[gid])
-    monkeypatch.setattr("gpuwm.core.uh_diag.allocate_declared_follower_windows",
-                        lambda *a: None)
-    from gpuwm import runtime
-    with pytest.raises(ValueError) as refusal:
-        runtime.build_real_relocation_runners(view, None, model, tmp_path)
-    assert follower_label(2) in str(refusal.value)
-    assert "whole multiple" in str(refusal.value)
-
-
-def test_both_doors_name_the_same_table_for_a_per_domain_follower(
-        monkeypatch, tmp_path):
-    """RED while the runner build kept the whole-run default.
-
-    One follower, one knob, and two refusals that named different
-    tables: the load door said the table the knob is in and the runner
-    build said ``[relocation]``, which a per-domain configuration does
-    not have at all.  Same operands through both doors, so the two
-    sentences are compared rather than described.
-    """
-
-    from gpuwm import runtime
-
-    exp, domains = _stash_backed_domains()
-    with pytest.raises(ValueError) as load:
-        validate_follow_tracks(domains, exp.relocation, "fixture.toml")
-    view = replace(exp, domains=tuple(domains))
-    root = SimpleNamespace(cfg=view.domains[0])
-    child = SimpleNamespace(cfg=view.domains[1], parent=root)
-    model = SimpleNamespace(nodes_by_grid_id={1: root, 2: child},
-                            node=lambda gid: {1: root, 2: child}[gid])
-    monkeypatch.setattr("gpuwm.core.uh_diag.allocate_declared_follower_windows",
-                        lambda *a: None)
-    with pytest.raises(ValueError) as runner:
-        runtime.build_real_relocation_runners(view, None, model, tmp_path)
-    # The file is the only thing one door knows and the other does not.
-    assert str(load.value).replace(" of fixture.toml", "") == str(runner.value)
-    assert "[relocation]" not in str(runner.value)
-    from gpuwm.core.nest_lifecycle import FOLLOWER_TABLE
-    assert FOLLOWER_TABLE in str(load.value)
-    assert FOLLOWER_TABLE in str(runner.value)
+def test_a_follow_cadence_between_two_root_steps_loads():
+    """It was refused as no whole number of root steps; the look is at the first root step at or after each multiple."""
+    exp, _ = _stash_backed_domains(1.)
+    exp, domains = _stash_backed_domains(7.5 * float(exp.root.run.dt))
+    validate_follow_tracks(domains, exp.relocation, "fixture.toml")
 
 
 def test_the_label_helper_appends_the_file_only_where_there_is_one():

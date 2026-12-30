@@ -38,13 +38,21 @@ def priced_host_live_bytes(inventory, geography, boundaries=None):
     def spans(arrays):
         result = []
         for array in arrays:
-            if not isinstance(array, np.ndarray) or not array.flags.c_contiguous:
+            if not isinstance(array, np.ndarray):
                 continue
-            if is_file_backed_array(array):
+            size = int(array.nbytes)
+            owner = array
+            if not array.flags.c_contiguous:
+                from tilestream.host_rows import pitched, storage_bytes
+                if not pitched(array):
+                    continue
+                size = storage_bytes(array)
+                owner = array.base.base
+            if is_file_backed_array(owner):
                 continue
             start = int(array.__array_interface__["data"][0])
             if array.nbytes:
-                result.append((start, start + int(array.nbytes)))
+                result.append((start, start + size))
         return result
 
     store = spans(list((inventory or {}).values()) + list((geography or {}).values()))
@@ -127,7 +135,29 @@ def inventory_shapes(cfg):
         shapes["radiation/owned/0/absorption_clock"] = (4, cfg.ny, cfg.nx)
     return {key: shape for key, shape in shapes.items()
             if len(shape) >= 2 and shape[-2] in (cfg.ny, cfg.ny + 1)
-            and shape[-1] in (cfg.nx, cfg.nx + 1)}
+            and shape[-1] in (cfg.nx, cfg.nx + 1) and not _domain_total(key)}
+
+
+def _domain_total(key) -> bool:
+    """Whether ``key`` is a total of the whole domain, whose axes are not the grid's: no seam carries it."""
+    from gpuwm.core.physics_continuation import DOMAIN_TOTAL_SLOTS
+    where, _, slot = key.partition("/")
+    return where == "scratch" and slot in DOMAIN_TOTAL_SLOTS
+
+
+def _part_shape(key, shape, cfg, spec):
+    """The horizontal shape of the domain's array ``key`` on a rank's window; a fire plane is finer than the grid."""
+    from tilestream.fire_inventory import fire_field_layout
+    fine = fire_field_layout(key, shape, cfg.ny, cfg.nx)
+    if fine is None:
+        return spec.cny + shape[-2] - cfg.ny, spec.cnx + shape[-1] - cfg.nx
+    ry, rx, py, px = fine
+    return spec.cny * ry + 2 * py, spec.cnx * rx + 2 * px
+
+
+def _on_seams(names):
+    """What a seam between two cards carries: the ranks hand the fire on through the host store."""
+    return sorted(name for name in names if not name.startswith(("fire/", "driver/fire_tendencies/")))
 
 
 def _arrays(cfg):
@@ -218,9 +248,13 @@ def cached_margin_bytes(estimate) -> int:
     does not fit, CuPy frees every cached block and asks again, so a card
     without room for the margin still runs.  A suite whose arrays the
     itemization is measured short on (``FORECAST_ITEMIZATION_GAP_ROWS``) needs
-    its margin, and has none to give back.
+    its margin, and has none to give back.  A price that counts each block once
+    (:func:`gpuwm.core.root_tile_price.whole_estimate`) names what the run has in
+    use, and the pool can give back the rest.
     """
     from gpuwm.core import preflight as pf
+    if getattr(estimate, "whole_pool_bytes", 0):
+        return max(0, int(estimate.whole_pool_bytes) - int(estimate.whole_given_out_bytes))
     if estimate.headroom > pf.FORECAST_POOL_HEADROOM:
         return 0
     return max(0, int(estimate.alloc_estimate_bytes) - int(estimate.subtotal_bytes))
@@ -230,7 +264,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                      forcing_intervals=None, forcing_interval_seconds=3600.0,
                      vram_gib=None, profile=None, inventory=None,
                      geography=None, source=None, profiles=None, budgets=None,
-                     streaming_boundaries=False, lake_mask=None, mynn_width=None):
+                     streaming_boundaries=False, lake_mask=None, mynn_width=None,
+                     block_table=True):
     """Price rank resident envelopes, packed bands, template, and pinned host.
 
     The lazy rank APIs own halo and decomposition validation. No device is
@@ -242,7 +277,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
     :func:`rank_lake_column_bounds`) prices each rank's sparse lake arrays
     at its own lake columns instead of every column.  ``mynn_width`` prices
     every rank's MYNN workspace at that many columns (:func:`fit_tree_mynn_width`)
-    instead of the narrowest.
+    instead of the narrowest.  ``block_table=False`` keeps the itemized ledger for
+    every slab (a tree adds the phases of its grids up from that ledger).
     """
     from gpuwm.core import preflight as pf
     from gpuwm.core.streaming import ranked_halo, ranked_specs
@@ -294,6 +330,10 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                    or int(getattr(cfg, "sf_lake_physics", 0) or 0) != 1
                    else rank_lake_column_bounds(specs, lake_mask))
 
+    from tilestream.nudging_windows import buffer_bytes, cell_bytes, domain_bytes, nudged
+    controls = (None if getattr(exp, "nudging", None) is None
+                else exp.nudging.for_domain(int(exp.root.grid_id)))
+
     def resident(run, dev=None, *, tile_buffer=False, loader=False,
                  mynn_chunk=None, lake_columns=None):
         local = replace(exp, devices=DEVICES_OFF,
@@ -331,6 +371,22 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         # 32 GB cards and kept the MYNN workspace at its narrowest width.
         if getattr(estimate, "history_snapshot_bytes", 0):
             estimate = replace(estimate, history_snapshot_bytes=0)
+        # No slab holds rivers: they stay in one piece on the first card and are added there, below.
+        estimate = replace(estimate, hydro_memory=None)
+        if tile_buffer and nudged(cfg, controls):
+            # A slab of a nudged domain takes its part of the analyses from host memory; its share is added below.
+            estimate = replace(estimate, domains=tuple(
+                replace(domain, items=tuple(item for item in domain.items
+                                            if not item.name.startswith(("nudging/", "surface_fdda.", "px_auxinput9."))))
+                for domain in estimate.domains))
+        if tile_buffer and block_table:
+            # A slab runs the steps a whole domain of its size runs, so it is
+            # priced from the same table, each block counted once.  The ledger
+            # counts every slot beside the others, times 1.19: it asked 1.3 to
+            # 1.6 times what ten split runs held on RTX 5080 cards, and turned
+            # 920 x 1000 x 50 away from four of them, where it ran in 12.9 GB.
+            from gpuwm.core.root_tile_price import whole_estimate
+            estimate = whole_estimate(local, estimate, width=mynn_chunk)
         if loader:
             # The store loader never attaches device lateral boundaries:
             # its slabs only restore and initialize the cached analysis.
@@ -342,6 +398,9 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 for domain in estimate.domains))
         return estimate
     arrays = []
+    # What the domain keeps once (points, reports, burning embers) has no rows and columns: the ranks' own list says which.
+    from tilestream.global_inventory import global_keys
+    of_the_domain = frozenset(global_keys(inventory or ()))
     ranks = []
     rank_runs = []
     host_physics = 0
@@ -365,9 +424,10 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                             mynn_chunk=initial_mynn_chunk,
                             lake_columns=(None if lake_counts is None
                                           else lake_counts[rank]))
+        drawn = buffer_bytes(run, controls) if nudged(cfg, controls) else 0
         if rank in local:
             cards[dev]["ranks"].append(rank)
-            cards[dev]["resident_bytes"] += estimate.peak_envelope_bytes
+            cards[dev]["resident_bytes"] += estimate.peak_envelope_bytes + drawn
             cards[dev]["pool_margin_bytes"] += cached_margin_bytes(estimate)
             cards[dev]["step_transient_bytes"] += int(estimate.transient_peak_bytes)
             cards[dev]["context_and_stack_bytes"] = max(
@@ -378,17 +438,16 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         else:
             import numpy as np
             arrays.append({key: SimpleNamespace(
-                shape=tuple(array.shape[:-2]) +
-                      (spec.cny + array.shape[-2] - cfg.ny,
-                       spec.cnx + array.shape[-1] - cfg.nx),
+                shape=tuple(array.shape[:-2]) + _part_shape(key, array.shape, cfg, spec),
                 ndim=array.ndim, dtype=array.dtype,
                 flags=SimpleNamespace(c_contiguous=True))
-                for key, array in inventory.items() if array.ndim >= 2})
+                for key, array in inventory.items()
+                if array.ndim >= 2 and key not in of_the_domain and not _domain_total(key)})
         ranks.append({"rank": rank, "card": dev, "compute_shape": [spec.cny, spec.cnx],
                       **({} if lake_counts is None
                          else {"lake_columns_bound": lake_counts[rank]}),
                       "interior_shape": [spec.interior_ny, spec.interior_nx],
-                      "resident_bytes": estimate.peak_envelope_bytes})
+                      "resident_bytes": estimate.peak_envelope_bytes + drawn})
         if initial_mynn_chunk is not None:
             ranks[-1]["mynn_column_chunk"] = min(
                 initial_mynn_chunk, spec.cnx * spec.cny)
@@ -405,12 +464,27 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         ranks[-1]["frame_snapshot_bytes"] = snapshot
         ranks[-1]["frame_snapshot_budget_bytes"] = snapshot_budget
     staging = 0
+    if int(getattr(cfg, "cloud_shadow_3d", 0) or 0) == 1 and len(ids) > 1:
+        # Each rank holds a radiation call's whole-domain shadow arrays, and
+        # the host one copy of what the ranks put together
+        # (tilestream.cloud_shadow_gather).
+        from gpuwm.core.cloud_shadow3d import domain_gather_bytes
+        whole = domain_gather_bytes(cfg.nz, cfg.ny, cfg.nx)
+        for rank in sorted(local):
+            cards[ids[rank]]["seam_bytes"] += whole
+        staging += whole - 2 * 4 * int(cfg.ny) * int(cfg.nx)
+    if nudged(cfg, controls):
+        # Two analyses in host memory, and the waves of the whole domain on the first card (tilestream.nudging_windows).
+        cards[first]["seam_bytes"] += domain_bytes(cfg, controls)
+        staging += int(cell_bytes(cfg, controls)[1] * int(cfg.nz) * int(cfg.ny) * int(cfg.nx))
+    from gpuwm.hydro.windows import card_bytes as river_bytes
+    cards[first]["seam_bytes"] += river_bytes(cfg)
     for seam in seam_plan(specs, halo, nx=cfg.nx, ny=cfg.ny):
         src_arrays, dst_arrays = arrays[seam.src_gpu], arrays[seam.dst_gpu]
         try:
             _, size = _bands(seam, src_arrays, dst_arrays, cfg.nz,
                              specs[seam.src_gpu], specs[seam.dst_gpu],
-                             sorted(src_arrays))
+                             _on_seams(src_arrays))
         except (KeyError, MultiGPUError) as error:
             raise DevicesRefused(
                 f"[devices] cannot price the seam from rank {seam.src_gpu} on "
@@ -467,6 +541,12 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
             # but every rank on a repeated device ID retains its workspace
             # concurrently. Fit their combined complete envelopes, including
             # allocator headroom, before giving optional frames any room.
+            # A width that asks for no more than the narrowest does costs
+            # nothing (beside a large slab's land scheme the walk is not
+            # what sets the block), so it is taken even where the narrowest
+            # is over the budget: a run started with --no-memory-gate kept
+            # 8,192 columns there, 374 ms a step for 271.
+            allowed = max(int(budget), row["required_bytes"])
             for candidate in reversed(mynn_candidates[1:]):
                 proposed = {rank: resident(
                     rank_runs[rank], row["card"], tile_buffer=True,
@@ -477,7 +557,7 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 candidate_resident = sum(proposed.values())
                 candidate_required = required - row["resident_bytes"] + candidate_resident
                 if max(candidate_required,
-                       loader if row["card"] == first else 0) > int(budget):
+                       loader if row["card"] == first else 0) > allowed:
                     continue
                 row["resident_bytes"] = candidate_resident
                 required = candidate_required
@@ -543,7 +623,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
                 for key, shape in shapes.items())
         # Exact products include every leading chemistry species/process axis.
         store = sum(prod(shape) * 4 for shape in inventory_shapes(cfg).values())
-        from gpuwm.state_serialization_contract import STATE_SETUP_ARRAYS, STATE_DERIVED_SETUP_ARRAYS
+        from gpuwm.state_serialization_contract import (
+            STATE_DERIVED_SETUP_ARRAYS, STATE_OPTIONAL_SETUP_ARRAYS, STATE_SETUP_ARRAYS)
         setup = {key: shape for key, shape in pf.state_array_shapes(cfg).items()
                  if key in STATE_SETUP_ARRAYS + STATE_DERIVED_SETUP_ARRAYS and len(shape) >= 2}
         from gpuwm.core.physics_inventory import terrain_drag_array_shapes
@@ -551,6 +632,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         # live in the full-domain host geography gathered by every rank.
         setup.update(terrain_drag_array_shapes(cfg))
         geo = domain_bytes(manifest(setup), cfg.nz, cfg.ny, cfg.nx)
+        # The monthly aerosol of every column (aercu_opt > 0) has several leading axes: counted whole.
+        geo += sum(prod(shape) * 4 for key, shape in pf.state_array_shapes(cfg).items() if key in STATE_OPTIONAL_SETUP_ARRAYS)
         # The geography owners are driver._SCHEME_GEOGRAPHY, including
         # independently selected radiation components. Scheme coordinates
         # can be float64; bound those operands at eight bytes, not four.
@@ -560,7 +643,8 @@ def estimate_devices(exp, *, options=None, max_map_factor=1.0,
         coordinate_owners = (radiation_owners
                              + int(cfg.sf_surface_physics == 4)
                              + int(cfg.o3input == 2)
-                             + int(int(getattr(cfg, "swint_opt", 0) or 0) in (1, 2)))
+                             + int(int(getattr(cfg, "swint_opt", 0) or 0) in (1, 2))
+                             + int(int(getattr(cfg, "sf_urban_physics", 0) or 0) > 0))
         geo += coordinate_owners * 2 * cfg.nx * cfg.ny * 8
         basis = "hoststore FieldSpec products over resident carrier/setup census upper bound"
     else:
@@ -647,7 +731,7 @@ def estimate_devices_tree(exp, *, split_ids=None, forcing_intervals=None,
     split_options = replace(options, domains=None)
     grids, halos = [], {}
     resident_floors, split_floors = [], {}
-    from gpuwm.core.streamed_relocation import ranked_reconstruction_price
+    from gpuwm.core.streamed_relocation import LEAST_ROWS, move_table_bytes, ranked_reconstruction_price
     from gpuwm.static.corridor import relocating_subtree_grid_ids
     # A nest that moves is built again at each move, in an arena on the first
     # card beside its slabs, and beside its outgoing host store.  Nests are
@@ -663,7 +747,7 @@ def estimate_devices_tree(exp, *, split_ids=None, forcing_intervals=None,
                 forcing_interval_seconds=forcing_interval_seconds,
                 source=source, vram_gib=vram_gib, profile=profile,
                 profiles=profiles, streaming_boundaries=streaming_boundaries,
-                mynn_width=mynn_width)
+                mynn_width=mynn_width, block_table=False)
             spawn_workspace = {}
             if getattr(dc, "spawn", None) is not None:
                 # SINT output, captured base geopotential and thermodynamic
@@ -674,15 +758,19 @@ def estimate_devices_tree(exp, *, split_ids=None, forcing_intervals=None,
                     size = 8 * 4 * (int(dc.run.nz) + 1) * (ny + 1) * (nx + 1)
                     card = rank["card"]
                     spawn_workspace[card] = max(spawn_workspace.get(card, 0), size)
-            arena = 0
+            arena = least_arena = 0
             if gid in moving:
-                arena = ranked_reconstruction_price(
-                    dc.run, max(rank["compute_shape"][0] * rank["compute_shape"][1]
-                                for rank in estimate["rank_shapes"]), float(exp.vertical.p_top))[1]
+                window = max(rank["compute_shape"][0] * rank["compute_shape"][1] for rank in estimate["rank_shapes"])
+                tables = move_table_bytes(dc, next(d for d in exp.domains if int(d.grid_id) == int(dc.parent_id)))
+                arena = ranked_reconstruction_price(dc.run, window)[1] + tables
+                least_arena = ranked_reconstruction_price(
+                    dc.run, window, rows=min(LEAST_ROWS, int(dc.run.ny)))[1] + tables
+                cards[first].setdefault("moves", {})[gid] = least_arena
                 twice = max(twice, int(estimate["host_store_bytes"]))
             for row in estimate["cards"]:
                 extra = spawn_workspace.get(row["card"], 0)
                 kept = arena if row["card"] == first else 0
+                least = least_arena if row["card"] == first else 0
                 target = cards[row["card"]]
                 for key in ("resident_bytes", "seam_bytes", "template_bytes",
                             "frame_snapshot_bytes", "total_bytes"):
@@ -694,7 +782,7 @@ def estimate_devices_tree(exp, *, split_ids=None, forcing_intervals=None,
                                         + int(row["total_bytes"]) + extra + kept)
                 transient = int(row["step_transient_bytes"])
                 minimum[row["card"]].append(
-                    (max(0, int(row["minimum_bytes"]) - transient) + kept, max(transient, extra)))
+                    (max(0, int(row["minimum_bytes"]) - transient) + least, max(transient, extra)))
                 shared_floors[row["card"]].append(row["context_and_stack_bytes"])
                 split_floors.setdefault(gid, {})[row["card"]] = int(
                     row["context_and_stack_bytes"])
@@ -965,7 +1053,9 @@ def devices_gate(estimate, *, budgets=None, host_budget=None):
                              ("frame_snapshot_bytes", "frame snapshots"))])
                 term = max(terms, key=lambda item: item[1])[0]
             binding = (f"; needs at least {minimum/GIB:.2f} GiB, over by "
-                       f"{(minimum - budget)/GIB:.2f} GiB (largest term: {term})")
+                       f"{(minimum - budget)/GIB:.2f} GiB (largest term: {term})"
+                       + "".join(f"; {size/GIB:.2f} GiB of it is for the moves of d{gid:02d}, built in the thinnest slabs"
+                                 for gid, size in sorted(row.get("moves", {}).items())))
         elif short:
             binding = (f"; runs from {minimum/GIB:.2f} GiB, and what the allocator "
                        "keeps for reuse above that is given back when the card fills")
@@ -1084,6 +1174,29 @@ def include_streaming_over_cards(gate, exp, *, budgets=None, profiles=None):
         "card_bytes": decision.resident_bytes, "card_budget_bytes": decision.budget_bytes}
     gate["verdict"] += ("\ntiles over the cards: ADMITTED, so the figures of the "
                         f"split above do not bind: {decision.explain()}")
+    return gate
+
+
+def include_fewer_cards(gate, exp, *, budgets=None):
+    """The gate of a run given only a card ``count``, which goes on fewer cards when they are faster.
+
+    The forecast makes that choice before it admits a split (:func:`gpuwm.core.devices.choose_cards`).  Without
+    this ``gpuwm go`` and ``gpuwm check`` refused ``--devices 2`` for a second card too small, or too busy, for its
+    half, on a run the forecast puts whole on the first card.  Asked before :func:`include_preparation`.
+    """
+    from gpuwm.core.devices import choose_cards, fits_cards
+
+    options = exp.devices
+    if not gate["refuse"] or budgets is None or any(budgets.get(card) is None for card in options.device_ids()):
+        return gate
+    if any(getattr(options, key) is not None for key in ("ids", "grid", "shares", "domains", "hosts")):
+        return gate     # the run takes the cards it names; card 0, the one-card choice, may not be among them
+    said = []
+    chosen = choose_cards(exp, fits=lambda fewer: fits_cards(fewer, free=budgets), log=said.append)
+    if chosen is exp or (chosen.devices.enabled and "\nhost: REFUSED" in gate["verdict"]):
+        return gate
+    gate["refuse"] = False
+    gate["verdict"] += f"\nfewer cards: ADMITTED, so the figures of the split above do not bind: {said[-1]}"
     return gate
 
 

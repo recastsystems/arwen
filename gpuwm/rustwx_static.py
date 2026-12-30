@@ -228,7 +228,7 @@ def probe_static_bin(path: Path) -> tuple[bool, str]:
     try:
         with quiet_loader_errors():
             probe = subprocess.run(
-                [str(path), "--version"], capture_output=True, text=True,
+                [str(path), "--version"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except OSError as error:
         return False, f"exists but failed to execute: {error}"
@@ -243,7 +243,7 @@ def probe_static_bin(path: Path) -> tuple[bool, str]:
     try:
         with quiet_loader_errors():
             abi = subprocess.run(
-                [str(path), "--abi"], capture_output=True, text=True,
+                [str(path), "--abi"], capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=_PROBE_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as error:
         return False, f"executes but --abi failed: {error}"
@@ -444,7 +444,7 @@ def run_static(binary: Path, argv: list[str], *,
         with quiet_loader_errors():
             process = subprocess.Popen(
                 [str(binary), *argv], stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, errors="replace")
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         raise StaticEngineError(
             f"{binary} could not be launched: {error}") from error

@@ -6,7 +6,7 @@ install; the GPU half is proved by the matched restart runs.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,6 +108,16 @@ def test_conus_suite_resolves_minus_one_the_way_wrf_does(
     assert any(item.key == "physics_suite" for item in report.dropped)
 
 
+def test_a_suite_with_the_selectors_left_out_is_the_suite(tmp_path):
+    """-1 is the selectors' Registry default, so WRF runs both the same."""
+    written = CONUS_BUT_CU16.replace("cu_physics = 16", "cu_physics = -1")
+    text, _ = _import(tmp_path, physics=written)
+    short, report = _import(
+        tmp_path, physics=" physics_suite = 'conus',\n radt = {radt},\n")
+    assert short == text
+    assert _defaults(report)["sf_surface_physics"].value == 2
+
+
 def test_conus_suite_cumulus_is_wrfs_tiedtke(tmp_path):
     physics = CONUS_BUT_CU16.replace("cu_physics = 16", "cu_physics = -1")
     try:
@@ -118,6 +128,47 @@ def test_conus_suite_cumulus_is_wrfs_tiedtke(tmp_path):
         assert "cu_physics = 6" in str(error)
     else:
         assert "cu_physics = 6" in text
+
+
+def test_a_suite_fills_the_selectors_the_namelist_leaves_out(tmp_path):
+    # WRF's Registry default of every selector is -1, so leaving one out
+    # and writing -1 are the same namelist.
+    written = CONUS_BUT_CU16.replace("cu_physics = 16", "cu_physics = -1")
+    named_alone = " physics_suite = 'conus',\n radt = {radt}, bldt = 0, cudt = 0,\n"
+    assert (_import(tmp_path, physics=named_alone)[0]
+            == _import(tmp_path, physics=written)[0])
+    no_land_named = CONUS_BUT_CU16.replace(" sf_surface_physics = -1,", "")
+    assert no_land_named != CONUS_BUT_CU16
+    text, report = _import(tmp_path, physics=no_land_named)
+    assert "sf_surface_physics = 2" in text
+    assert _defaults(report)["sf_surface_physics"].value == 2
+
+
+def test_an_omitted_land_scheme_without_a_suite_is_said(tmp_path):
+    physics = """\
+ mp_physics = 8, ra_lw_physics = 4, ra_sw_physics = 4, sf_sfclay_physics = 1,
+ bl_pbl_physics = 1, cu_physics = 0, radt = {radt}, bldt = 0, cudt = 0,
+"""
+    text, report = _import(tmp_path, physics=physics)
+    assert "sf_surface_physics = 0" in text
+    said = [row for row in report.defaults_applied if row.key == "sf_surface_physics"]
+    assert len(said) == 1 and "NO land surface" in said[0].reason
+    _, report = _import(tmp_path, physics=" sf_surface_physics = 2,\n" + physics)
+    assert not [row for row in report.defaults_applied if row.key == "sf_surface_physics"]
+
+
+def test_a_suite_fills_the_nests_a_cumulus_list_does_not_name():
+    from gpuwm.namelist_import import _expand_physics_suite
+
+    def cumulus(column):
+        inp = {"domains": {"max_dom": [3]},
+               "physics": {"physics_suite": ["conus"], "cu_physics": column}}
+        _expand_physics_suite(inp, lambda *_: None)
+        assert inp["physics"]["mp_physics"] == [8, 8, 8]
+        return inp["physics"]["cu_physics"]
+    assert cumulus([1]) == [1, 6, 6]
+    assert cumulus([-1, 0]) == [6, 0, 6]
+    assert cumulus([1, 0, 0]) == [1, 0, 0]
 
 
 @pytest.mark.parametrize("wrf_version, sfclay", [
@@ -232,6 +283,305 @@ def test_namelist_restart_request_reads_wrfs_end(tmp_path):
     restart, start, end = namelist_restart_request(path)
     assert restart and start == datetime(2019, 11, 26, 23)
     assert end == datetime(2019, 11, 27, 0)  # run_* wins over end_*
+
+
+HANDOFF = """\
+&time_control
+ run_hours = {length},
+ start_year = 2019, 2019, start_month = 11, 11, start_day = 26, 26,
+ start_hour = {hours}, input_from_file = .true., .true.,
+ history_interval = 60, 60, restart = {restart},
+/
+&domains
+ time_step = 60, max_dom = {max_dom}, e_we = 41, 31, e_sn = 41, 31, e_vert = 9, 9,
+ eta_levels = 1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.2, 0.0,
+ p_top_requested = 5000, dx = 12000, 4000, dy = 12000, 4000,
+ grid_id = 1, 2, parent_id = 0, 1, i_parent_start = 1, 11, j_parent_start = 1, 11,
+ parent_grid_ratio = 1, 3, parent_time_step_ratio = 1, 3, feedback = 0,
+/
+&physics
+ mp_physics = 8, 8, ra_lw_physics = 4, 4, ra_sw_physics = 4, 4, radt = 12, 12,
+ sf_sfclay_physics = 1, 1, sf_surface_physics = 2, 2, bl_pbl_physics = 1, 1,
+ cu_physics = 0, 0,
+/
+&dynamics
+ use_theta_m = 0, diff_opt = 1, 1, km_opt = 4, 4,
+/
+&bdy_control
+ spec_bdy_width = 5, spec_zone = 1, relax_zone = 4, specified = .true.,
+/
+"""
+
+
+def _handoff(tmp_path, monkeypatch, *, max_dom=2, hours="12, 12", d02_start="12", restart=False,
+             files=(1, 2), restart_run_start="12", length=1, d02_steps=360):
+    """A WRF run directory (d01 40x40 at 12 km, d02 30x30 at 4 km) behind the bridge's stand-in.
+
+    ``START_DATE`` is each domain's own ``start_*`` in the run that wrote the
+    file (share/output_wrf.F:343-359); ``SIMULATION_START_DATE`` is d01's
+    first start, restarts included (:361-376).
+    """
+    eta = np.array([1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.2, 0.0], np.float32)
+    (tmp_path / "namelist.input").write_text(HANDOFF.format(
+        max_dom=max_dom, hours=hours, length=length, restart=".true." if restart else ".false."))
+
+    def text(stamp):
+        return np.frombuffer(stamp.encode(), dtype="S1")
+
+    def domain(grid_id):
+        size = {1: 40, 2: 30}[grid_id]
+        start = f"2019-11-26_{'12' if grid_id == 1 else d02_start}:00:00"
+        attributes = {
+            "TITLE": " OUTPUT FROM REAL_EM V4.6.1 PREPROCESSOR", "GRID_ID": grid_id,
+            "PARENT_ID": grid_id - 1, "PARENT_GRID_RATIO": 1 if grid_id == 1 else 3,
+            "I_PARENT_START": 1 if grid_id == 1 else 11, "J_PARENT_START": 1 if grid_id == 1 else 11,
+            "DX": 12000. if grid_id == 1 else 4000., "DY": 12000. if grid_id == 1 else 4000.,
+            "MAP_PROJ": 1, "TRUELAT1": 30., "TRUELAT2": 60., "STAND_LON": -98., "CEN_LAT": 40.,
+            "CEN_LON": -98., "MMINLU": "MODIFIED_IGBP_MODIS_NOAH", "NUM_LAND_CAT": 21,
+            "MP_PHYSICS": 8, "SF_SURFACE_PHYSICS": 2, "BL_PBL_PHYSICS": 1, "SF_SFCLAY_PHYSICS": 1,
+            "CU_PHYSICS": 0, "USE_THETA_M": 0, "HYBRID_OPT": 2, "ETAC": np.float32(0.2),
+            "START_DATE": start}
+        variables = {"ZNW": _Variable("ZNW", ("bottom_top_stag",), eta),
+                     "ZNU": _Variable("ZNU", ("bottom_top",), (eta[1:] + eta[:-1]) / 2),
+                     "P_TOP": _Variable("P_TOP", (), np.float32(5000.)),
+                     "Times": _Variable("Times", ("DateStrLen",), text(start))}
+        if restart:
+            attributes |= {"FLAG_RESTART": 1, "DT": 60. if grid_id == 1 else 20.,
+                           "START_DATE": f"2019-11-26_{restart_run_start}:00:00",
+                           "SIMULATION_START_DATE": "2019-11-26_12:00:00"}
+            steps = 120 if grid_id == 1 else d02_steps
+            variables |= {name: _Variable(name, (), np.asarray(value)) for name, value in
+                          (("ITIMESTEP", steps), ("XTIME", 120.), ("DTBC", 7200.))}
+            variables["Times"] = _Variable("Times", ("DateStrLen",), text("2019-11-26_14:00:00"))
+        dataset = _Dataset(variables, attributes)
+        dataset.dimensions = {name: range(count) for name, count in {
+            "Time": 1, "west_east": size, "west_east_stag": size + 1, "south_north": size,
+            "south_north_stag": size + 1, "bottom_top": 8, "bottom_top_stag": 9,
+            "soil_layers_stag": 4, "DateStrLen": 19}.items()}
+        return dataset
+
+    boundary = _Dataset({}, {})
+    boundary.dimensions = {"bdy_width": range(5)}
+    for name, stamp in (("Times", "2019-11-26_12:00:00"),
+                        ("md___nextbdytimee_x_t_d_o_m_a_i_n_m_e_t_a_data_", "2019-11-26_18:00:00")):
+        boundary.variables[name] = _Variable(name, ("DateStrLen",), text(stamp))
+    held = {"wrfbdy_d01": boundary}
+    for grid_id in files:
+        name = (f"wrfrst_d{grid_id:02d}_2019-11-26_14:00:00" if restart
+                else f"wrfinput_d{grid_id:02d}")
+        held[name] = domain(grid_id)
+    for name in held:
+        (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(netcdf_bridge, "open_dataset", lambda path, **_: held[Path(path).name])
+    return tmp_path
+
+
+def _resolve(directory):
+    from gpuwm.wrfinput_door import resolve_wrfinput_run
+    return resolve_wrfinput_run(directory, check_projection=False)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_nest_the_namelist_does_not_run_leaves_its_file_unread(tmp_path, monkeypatch, restart):
+    """max_dom lowered to 1 in a run directory that still holds d02's file."""
+    hours = "14, 14" if restart else "12, 12"
+    run = _resolve(_handoff(tmp_path, monkeypatch, max_dom=1, restart=restart, hours=hours))
+    assert [domain.grid_id for domain in run.experiment.domains] == [1]
+    assert run.grid_ids == (1,)
+
+
+def test_a_nest_that_runs_without_its_file_is_refused_by_that_name(tmp_path, monkeypatch):
+    directory = _handoff(tmp_path, monkeypatch, files=(1,))
+    with pytest.raises(ValueError, match=r"has no wrfinput_d02.*set max_dom = 1"):
+        _resolve(directory)
+
+
+@pytest.mark.parametrize("restart_run_start", ["12", "13"])
+def test_a_restart_file_of_a_restarted_run_continues(tmp_path, monkeypatch, restart_run_start):
+    """The second restart in a chain: its START_DATE is the first restart's instant (13 UTC)."""
+    run = _resolve(_handoff(tmp_path, monkeypatch, restart=True, hours="14, 14",
+                            restart_run_start=restart_run_start))
+    assert run.experiment.start_time == datetime(2019, 11, 26, 12)
+    assert run.restart_clock.valid_time == datetime(2019, 11, 26, 14)
+    assert run.experiment.run_seconds == 3 * 3600.0
+
+
+@pytest.mark.parametrize("packed", [
+    " interval_seconds = 10800, run_hours = 3,\n restart = .true., restart_interval = 60,\n",
+    " run_hours =\n   3,\n restart = .true., restart_interval = 60,  ! continue\n",
+])
+def test_a_restart_keeps_its_length_when_keys_share_a_line(tmp_path, monkeypatch, packed):
+    """run_hours counts from the restart at 14 UTC, two hours in; restart_interval survives."""
+    directory = _handoff(tmp_path, monkeypatch, restart=True, hours="14, 14", length=3)
+    namelist = directory / "namelist.input"
+    text = namelist.read_text().replace(" run_hours = 3,\n", packed).replace(" restart = .true.,\n/", "\n/")
+    assert text.count("restart = ") == 1
+    namelist.write_text(text)
+    run = _resolve(directory)
+    assert run.experiment.run_seconds == 5 * 3600.0
+    assert run.experiment.restart_interval_s == 3600.0
+
+
+def test_a_nest_that_starts_late_is_started_from_its_file(tmp_path, monkeypatch):
+    run = _resolve(_handoff(tmp_path, monkeypatch, hours="12, 13", d02_start="13", length=3))
+    assert run.experiment.domain_start_time(2) == datetime(2019, 11, 26, 13)
+    assert [nest.file.name for nest in run.delayed_nests] == ["wrfinput_d02"]
+
+
+def test_a_late_nest_with_a_file_of_another_time_is_refused_with_both(tmp_path, monkeypatch):
+    """The namelist starts d02 at 13 UTC and its file is real.exe's for 12 UTC."""
+    directory = _handoff(tmp_path, monkeypatch, hours="12, 13", d02_start="12", length=3)
+    with pytest.raises(ValueError, match=r"d02 at 2019-11-26_13:00:00, but wrfinput_d02 holds 2019-11-26_12:00:00"):
+        _resolve(directory)
+
+
+def test_a_late_nest_without_its_file_is_refused_by_that_name(tmp_path, monkeypatch):
+    directory = _handoff(tmp_path, monkeypatch, hours="12, 13", length=3, files=(1,))
+    with pytest.raises(ValueError, match=r"has no wrfinput_d02.*set max_dom = 1"):
+        _resolve(directory)
+
+
+def test_a_restart_goes_on_with_a_nest_wrf_started_late(tmp_path, monkeypatch):
+    """ITIMESTEP counts from the nest's own start: 180 steps of 20 s to 14 UTC are a start at 13 UTC."""
+    run = _resolve(_handoff(tmp_path, monkeypatch, restart=True, hours="14, 14", d02_steps=180))
+    assert run.experiment.start_time == datetime(2019, 11, 26, 12)
+    assert run.experiment.domain_start_time(2) == datetime(2019, 11, 26, 13)
+    assert run.experiment.run_seconds == 3 * 3600.0
+    assert run.restart_clock.valid_time == datetime(2019, 11, 26, 14)
+    assert "goes on from wrfrst_d02" in run.delayed_nests[0].sentence(run.experiment.start_time)
+
+
+def test_a_restart_before_a_nest_starts_takes_its_wrfinput(tmp_path, monkeypatch):
+    """d01 goes on from 14 UTC; the namelist starts d02 at 15 UTC, and it has no restart file yet."""
+    directory = _handoff(tmp_path, monkeypatch, restart=True, hours="14, 15", files=(1,), length=3)
+    with pytest.raises(ValueError, match=r"d02 at 2019-11-26_15:00:00, at or after the restart instant.*has no wrfinput_d02"):
+        _resolve(directory)
+    held = netcdf_bridge.open_dataset
+    child = tmp_path / "child"
+    child.mkdir()
+    _handoff(child, monkeypatch, d02_start="15", hours="12, 15", length=6)
+    theirs = netcdf_bridge.open_dataset
+    (directory / "wrfinput_d02").write_bytes(b"")
+    monkeypatch.setattr(netcdf_bridge, "open_dataset",
+                        lambda path, **_: (theirs if Path(path).name == "wrfinput_d02" else held)(path))
+    run = _resolve(directory)
+    assert sorted(run.restart_paths) == [1] and run.wrfinput_paths[2].name == "wrfinput_d02"
+    assert run.experiment.start_time == datetime(2019, 11, 26, 12)
+    assert run.experiment.domain_start_time(2) == datetime(2019, 11, 26, 15)
+    assert run.grid_ids == (1, 2)
+
+
+def test_a_restart_in_the_instant_a_nest_starts_takes_its_wrfinput(tmp_path, monkeypatch):
+    """THE BREAKAGE: wrf.exe writes a restart file of d02 with 0 steps then, refused as one without an adaptive last step."""
+    directory = _handoff(tmp_path, monkeypatch, restart=True, hours="14, 14", d02_steps=0, length=3)
+    with pytest.raises(ValueError, match=r"d02 at 2019-11-26_14:00:00, at or after the restart instant.*has no wrfinput_d02"):
+        _resolve(directory)
+    held = netcdf_bridge.open_dataset
+    child = tmp_path / "child"
+    child.mkdir()
+    _handoff(child, monkeypatch, d02_start="14", hours="12, 14", length=5)
+    theirs = netcdf_bridge.open_dataset
+    (directory / "wrfinput_d02").write_bytes(b"")
+    monkeypatch.setattr(netcdf_bridge, "open_dataset",
+                        lambda path, **_: (theirs if Path(path).name == "wrfinput_d02" else held)(path))
+    run = _resolve(directory)
+    assert sorted(run.restart_paths) == [1] and run.wrfinput_paths[2].name == "wrfinput_d02"
+    assert run.experiment.domain_start_time(2) == datetime(2019, 11, 26, 14)
+
+
+def test_steps_of_varying_length_take_a_late_start_from_the_file_s_own_date():
+    """ITIMESTEP says nothing then; START_DATE does, unless the whole run was a restart."""
+    from fractions import Fraction
+
+    from gpuwm.ingest.wrfrst import WrfRestartClock, late_starts_of
+
+    start, valid = datetime(2019, 11, 26, 12), datetime(2019, 11, 26, 14)
+
+    def clock(gid, stamp, last=Fraction(17)):
+        return WrfRestartClock(Path(f"wrfrst_d{gid:02d}"), gid, valid, start, 100, 20., 0., last, start_stamp=stamp)
+
+    assert late_starts_of({1: clock(1, "2019-11-26_12:00:00"), 2: clock(2, "2019-11-26_13:00:00")}) == {
+        2: datetime(2019, 11, 26, 13)}
+    assert late_starts_of({1: clock(1, "2019-11-26_13:00:00"), 2: clock(2, "2019-11-26_13:00:00")}) == {}
+
+
+def test_the_clock_of_a_late_nest_opens_at_its_own_step(tmp_path):
+    """Its steps count from its start, and a nest that is not born yet waits with the tree's clock."""
+    from types import SimpleNamespace as NS
+
+    from gpuwm.ingest.wrfrst import WrfRestartClock, apply_warm_start_clock
+
+    start, valid = datetime(2019, 11, 26, 12), datetime(2019, 11, 26, 14)
+
+    def node(gid, step, begins):
+        spec = NS(start_ticks=begins, step_ticks=step)
+        run = NS(use_adaptive_time_step=False)
+        return NS(cfg=NS(grid_id=gid, run=run), coupler=None, state=NS(physics=None, qv=None, elapsed_seconds=None),
+                  clock=NS(spec=spec, ticks=0, step_count=0, dtbc_fp32=None, history_due=lambda: False), _started=begins == 0)
+
+    nodes = {1: node(1, 60, 0), 2: node(2, 20, 3600), 3: node(3, 20, 9000)}
+    model = NS(schedule=NS(clock=NS(tick_den=1, run_ticks=14400), period_ticks=60), root=nodes[1])
+    clocks = {1: WrfRestartClock(Path("wrfrst_d01"), 1, valid, start, 120, 60., 60.),
+              2: WrfRestartClock(Path("wrfrst_d02"), 2, valid, start, 180, 20., 20.,
+                                 domain_start=datetime(2019, 11, 26, 13))}
+    from unittest import mock
+    with mock.patch("gpuwm.core.refl.refl_10cm_is_stashed", lambda state: True):
+        info = apply_warm_start_clock(model, nodes, clocks)
+    assert [(n.clock.ticks, n.clock.step_count, n._started) for n in nodes.values()] == [
+        (7200, 120, True), (7200, 180, True), (7200, 0, False)]
+    assert sorted(info.paths_by_grid_id) == [1, 2] and nodes[3].state.elapsed_seconds == 7200
+
+
+@pytest.mark.parametrize("hours", [12, 120])
+def test_a_nest_step_of_a_third_is_on_the_restart_clock(tmp_path, monkeypatch, hours):
+    """DT = 20/3 s is a 32-bit number in the file: twelve hours of steps end 1 ms before 00 UTC."""
+    valid = datetime(2019, 11, 26, 12) + timedelta(hours=hours)
+    values = {"ITIMESTEP": hours * 540, "XTIME": hours * 60., "DTBC": 0.}
+    dataset = _Dataset({name: _Variable(name, (), np.asarray(value)) for name, value in values.items()}, {
+        "FLAG_RESTART": 1, "GRID_ID": 2, "DT": np.float32(20) / np.float32(3),
+        "SIMULATION_START_DATE": "2019-11-26_12:00:00"})
+    dataset.variables["Times"] = _Variable(
+        "Times", ("DateStrLen",), np.frombuffer(f"{valid:%Y-%m-%d_%H:%M:%S}".encode(), dtype="S1"))
+    monkeypatch.setattr(netcdf_bridge, "open_dataset", lambda path, **_: dataset)
+    clock = wrfrst.read_wrfrst_clock(tmp_path / "wrfrst_d02")
+    assert clock.last_step is None and clock.itimestep == hours * 540
+
+
+MOVES = " num_moves = 1, move_id = 2, move_interval = 30, move_cd_x = 1, move_cd_y = 0,\n"
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_a_moving_nest_is_planned_from_wrfs_files(tmp_path, monkeypatch, capsys, restart):
+    """`go --wrfinput DIR --dry-run` and the forecast refused every namelist whose nest moves."""
+    from gpuwm.cli import build_parser
+    from gpuwm.wrfinput_go import launch
+
+    directory = _handoff(tmp_path, monkeypatch, restart=restart, hours="14, 14" if restart else "12, 12")
+    namelist = directory / "namelist.input"
+    namelist.write_text(namelist.read_text().replace("&domains\n", "&domains\n" + MOVES))
+    for reader, answer in (("wrfinput_door.check_projection_agreement", None),
+                           ("wrfinput_forecast.refuse_incomplete_wrfinput", None),
+                           ("wrfinput_forecast.lake_plan_lines", [])):    # the stand-in files hold no fields
+        monkeypatch.setattr("gpuwm." + reader, lambda *_, answer=answer, **__: answer)
+    args = build_parser(go_only=True).parse_args(["go", "--wrfinput", str(directory), "--dry-run"])
+    assert not launch(args)
+    # wrf.exe counts the minutes of a move from the start it was given: at 14 UTC, two hours in, after a restart.
+    (move,) = _resolve(directory).experiment.relocation.moves
+    assert (move.at_seconds, move.di_parent_cells) == ((2 * 3600.0 if restart else 0.0) + 1800.0, 1)
+
+
+def test_a_restart_finds_a_nest_where_it_had_moved_to(tmp_path, monkeypatch):
+    """namelist.input still says where d02 started; its wrfrst holds where it stood, and wrf.exe goes on from there."""
+    directory = _handoff(tmp_path, monkeypatch, restart=True, hours="14, 14")
+    namelist = directory / "namelist.input"
+    stands = namelist.read_text().replace("i_parent_start = 1, 11", "i_parent_start = 1, 9")
+    namelist.write_text(stands)
+    with pytest.raises(ValueError, match="nest layout mismatch for i_parent_start"):
+        _resolve(directory)                      # a nest that never moves stands where both say
+    namelist.write_text(stands.replace("&domains\n", "&domains\n" + MOVES))
+    run = _resolve(directory)
+    assert run.experiment.domains[1].i_parent_start == 11
+    assert "which had moved" in run.substitution_report.format()
 
 
 def test_wrfs_restart_name():
@@ -982,7 +1332,8 @@ def _counters(cu_physics, cudt_minutes, written_stepcu, *, bl_pbl_physics=2,
     raw = {"STEPRA": np.array([40]), "STEPCU": np.array([written_stepcu]),
            "STEPBL": np.array([1])}
     restored = SimpleNamespace(
-        raw=raw, warm_start=SimpleNamespace(clock=SimpleNamespace(itimestep=1200)))
+        raw=raw, warm_start=SimpleNamespace(clock=SimpleNamespace(
+            itimestep=1200, domain_offset_seconds=0.0)))
     report = SimpleNamespace(checks={},filled={})
     wrfrst._warm_start_driver_counters(driver, restored, cfg, report)
     return report.checks
@@ -1185,3 +1536,25 @@ def test_inactive_mynn_identity_does_not_refuse_legal_ysu(tmp_path):
     ''')
     assert 'bl_pbl_physics = 1' in text
     assert any(row.key == 'bl_mynn_edmf' for row in report.dropped)
+
+
+@pytest.mark.parametrize("scheme", (28, 29, 38))
+def test_a_warm_start_takes_the_surface_aerosol_of_every_aerosol_aware_thompson(
+        monkeypatch, scheme):
+    """Schemes 29 and 38 stopped with "cannot fill these cross-step carriers:
+    state/nifa2d, state/nwfa2d", though the reader had filled both."""
+    import sys
+
+    from gpuwm.io import restart
+
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(asarray=np.asarray))
+    state = SimpleNamespace(nwfa2d=np.ones((2, 3), "f4"), nifa2d=np.zeros((2, 3), "f4"))
+    monkeypatch.setattr(restart, "state_manifest", lambda _state: {
+        f"state/{name}": getattr(state, name) for name in ("nwfa2d", "nifa2d")})
+    monkeypatch.setattr(restart, "_scratch_manifest", lambda _state: {})
+    from gpuwm.config import RunConfig
+    cfg = RunConfig(nx=3, ny=2, nz=4, dx=3000.0, dy=3000.0, dt=6.0, ztop=10000.0, run_seconds=60.0,
+                    moist=True, mp_physics=scheme)
+    report = wrfrst.apply_warm_start_physics(
+        state, None, SimpleNamespace(raw={}), cfg, eos_checks=False)
+    assert report.filled == {"state/nwfa2d": "QNWFA2D", "state/nifa2d": "QNIFA2D"}

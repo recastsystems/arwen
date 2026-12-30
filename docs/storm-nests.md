@@ -63,8 +63,8 @@ statics corridor, the forecast) reads that copy.
 
 | key | default | meaning |
 |---|---|---|
-| `slots` | 3 | automatic slots, or `"auto"` (priced from free card memory, at most `max_slots`) |
-| `max_slots` | 8 | cap for `"auto"` and for `slots` |
+| `slots` | 3 | automatic slots: the number you name, or `"auto"` (priced from free card memory, at most `max_slots`) |
+| `max_slots` | 8 | cap for `"auto"`; written in the table it also limits a number in `slots`, and the start line says so |
 | `dx_km` | 1.0 | nest spacing; a whole fraction (>= 2) of the root's |
 | `size_km` | 240 | nest side length |
 | `detector` | `"uh"` | `"uh"` (2-5 km updraft helicity) or `"reflectivity"` (composite dBZ) |
@@ -79,21 +79,55 @@ statics corridor, the forecast) reads that copy.
 | `radt` | 5 | nest radiation interval, minutes |
 | `max_firings` / `rearm_cooldown_s` | 4 / 1800 | storms per slot, and the gap between them |
 | `vram_gib` | card free memory | budget for `slots = "auto"` |
-| `points` | none | `{lat, lon, at}` (ISO time) or `{lat, lon, at_s}` |
+| `points` | none | `{lat, lon, at}` (ISO time) or `{lat, lon, at_s}` ; a point outside the domain stops the start, one near its edge is moved in and the start line says how far |
 
 ## What the nests run, and the parent
 
-The nests run the parent's physics with four stated differences, each forced by
-a named limit of a nest rebuilt mid-run: no cumulus scheme (`cu_physics = 0`,
-convection resolved at 1 km), no lake model
-(`sf_lake_physics = 0`; the rebuild does not carry the lake column), a
+The nests run the parent's physics with three stated differences: no cumulus
+scheme (`cu_physics = 0`, convection resolved at 1 km), a
 5-minute radiation interval, and WPS 30-arc-second terrain rather than the 30 m
 overlay (a slot's corridor spans the whole parent, and the overlay over the
 contiguous US is a ~3,000-tile, ~80 GB mosaic; a configuration that declares its
-own `[static.highres]` keeps it). The parent's terrain drag they keep: each
-birth and move builds the sub-grid orography statistics of the new ground. The parent keeps its own configuration except its
+own `[static.highres]` keeps it). The boundary layer scheme (`bl_pbl_physics`)
+and the closure (`km_opt`) are the configuration's at every `dx_km`, also at
+250 m and finer, where `gpuwm domain` and `gpuwm downscale --point` write a
+large-eddy closure instead ([below](#250-m-and-finer)). The parent's terrain drag and lake model they
+keep: each birth and move builds the sub-grid orography statistics of the new
+ground and brings its lakes their columns. The parent keeps its own configuration except its
 history interval, which drops to the follow cadence (the tracker's reflectivity
 fallback is stashed at the parent's history cadence).
+
+## 250 m and finer
+
+The start line names, for each nest at 250 m or finer, the boundary layer scheme
+and the closure it runs with:
+
+```
+go: storm nests: d02 at 250 m runs with the configuration's boundary layer scheme (bl_pbl_physics = 5, MYNN) and km_opt = 4
+```
+
+`gpuwm go` has no `--les-below-m`. For the large-eddy form (no boundary layer
+scheme, a three-dimensional closure; see [LES](public/LES.md)):
+
+1. `gpuwm go hrrr.toml --storm-nests 2 --dry-run` writes the configuration with
+   the nests in it to `<outdir>/storm-nests/hrrr.toml`.
+2. In that file, write the keys the start line lists under the `[[domain]]` of
+   each nest:
+
+   ```toml
+   km_opt = 3
+   diff_opt = 2
+   bl_pbl_physics = 0
+   c_s = 0.25
+   mix_isotropic = 1
+   mix_upper_bound = 0.1
+   isfflx = 1
+   gwd_opt = 0
+   ```
+
+   `gwd_opt` and `topo_wind` are listed where the configuration has them on: both
+   act inside the boundary layer scheme.
+3. `gpuwm go <outdir>/storm-nests/hrrr.toml` runs that file as it stands.
 
 ## Cost
 

@@ -27,11 +27,18 @@ call's own (the interval midpoint).
 Refused by name: a shortwave scheme other than RRTMG / RTE+RRTMGP
 (``ra_sw_physics = 4``, the one that returns the direct and diffuse fluxes and
 the clear-sky flux), FARMS (``swint_opt = 2`` rebuilds the surface shortwave
-from each column's own cloud every step), and a domain run in tiles or split
-across cards (the ray leaves the slab).
+from each column's own cloud every step), and nothing else.  A domain in tiles
+runs it: a first pass over the windows puts the whole domain's optical depth
+together before each call (:class:`tilestream.whole_values.CloudShadow`).  A
+domain split across cards (``[devices]``) runs it: its
+ranks put the whole domain's optical depth together at each call
+(:mod:`tilestream.cloud_shadow_gather`), and only a split whose ranks step
+in turn or on several machines is refused.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 
 import numpy as np
@@ -39,6 +46,28 @@ import numpy as np
 _BLOCK = 128
 LABEL = ("experimental: the surface shortwave is moved onto the slanted path "
          "to the sun; heating rates in the air stay the column scheme's")
+
+
+#: A split run's rank side (tilestream.cloud_shadow_gather.RankCloudShadow),
+#: bound on each rank's thread for the step; ``None`` on a one-card run.
+_RANK = ContextVar("gpuwm_cloud_shadow_rank", default=None)
+
+
+@contextmanager
+def rank_side(side):
+    """Bind a split run's rank side (or ``None``) to this thread."""
+    token = _RANK.set(side)
+    try:
+        yield
+    finally:
+        _RANK.reset(token)
+
+
+def domain_gather_bytes(nz: int, ny: int, nx: int) -> int:
+    """Device bytes one rank of a split run holds for a call's whole-domain
+    arrays: the optical depth, the scattering source, the interface heights,
+    the four sun planes and the two moved planes."""
+    return 4 * int(ny) * int(nx) * (2 * int(nz) + 1 + 6)
 
 
 def validate(cfg) -> None:
@@ -84,9 +113,25 @@ def _blocks(n: int):
     return ((n + _BLOCK - 1) // _BLOCK,), (_BLOCK,)
 
 
+def across_the_domain(whole, wrap, out=None):
+    """``(through, arriving)``: the slanted path and the side light, whose rays cross the domain ``whole`` holds."""
+    import cupy as cp
+    from gpuwm.core.kernels import get_kernel
+
+    nz, ny, nx = whole["tau"].shape
+    if out is None:
+        out = tuple(cp.empty((ny, nx), dtype=cp.float32) for _ in range(2))
+    last = (np.int32(nz), np.int32(ny), np.int32(nx), np.int32(bool(wrap[0])), np.int32(bool(wrap[1])))
+    get_kernel("cloud_shadow3d", "cloud_shadow3d_slant")(*_blocks(ny * nx), (
+        whole["tau"], whole["zw"], whole["cosz"], whole["east"], whole["north"], out[0], *last))
+    get_kernel("cloud_shadow3d", "cloud_shadow3d_ring")(*_blocks(ny * nx), (
+        whole["source"], whole["zw"], whole["cells"], out[1], *last))
+    return out
+
+
 def redistribute(*, qc, qi, qs, qcb, qib, rec, rei, res, rho, dz, zw, cosz,
                  east, north, cells, direct, diffuse, clear, scratch,
-                 wrap=(False, False)):
+                 wrap=(False, False), ranked=None):
     """``(direct, diffuse)`` on the slanted path, as new (ny, nx) arrays.
 
     Every input is a C-contiguous float32 device array: condensate, density
@@ -94,6 +139,11 @@ def redistribute(*, qc, qi, qs, qcb, qib, rec, rei, res, rho, dz, zw, cosz,
     metres, and planes.  ``east``/``north`` are grid cells per metre toward
     the sun along x and y, ``cells`` grid cells per metre.  ``scratch`` maps
     the :func:`scratch_shapes` names to arrays.
+
+    ``ranked`` is a split run's rank side
+    (:class:`tilestream.cloud_shadow_gather.RankCloudShadow`): the layers are
+    computed on the rank's window, the slanted path and the side light over
+    the whole domain its ranks put together, and the fluxes on the window.
     """
     import cupy as cp
     from gpuwm.core.kernels import get_kernel
@@ -101,22 +151,27 @@ def redistribute(*, qc, qi, qs, qcb, qib, rec, rei, res, rho, dz, zw, cosz,
     nz, ny, nx = qc.shape
     n = ny * nx
     sizes = (np.int32(nz), np.int32(ny), np.int32(nx))
-    wraps = (np.int32(bool(wrap[0])), np.int32(bool(wrap[1])))
     s = scratch
-    launch = lambda name, args: get_kernel("cloud_shadow3d", name)(*_blocks(n), args)
-    launch("cloud_shadow3d_layers",
+    launch = lambda name, count, args: get_kernel("cloud_shadow3d", name)(*_blocks(count), args)
+    launch("cloud_shadow3d_layers", n,
            (qc, qi, qs, qcb, qib, rec, rei, res, rho, dz, cosz, direct,
             diffuse, clear, s["tau"], s["source"], s["column"],
             s["scattered"], *sizes))
-    launch("cloud_shadow3d_slant",
-           (s["tau"], zw, cosz, east, north, s["through"], *sizes, *wraps))
-    launch("cloud_shadow3d_ring",
-           (s["source"], zw, cells, s["arriving"], *sizes, *wraps))
+    plane = lambda value: value.reshape(ny, nx)
+    fields = dict(tau=s["tau"], source=s["source"], zw=zw.reshape(-1, ny, nx),
+                  cosz=plane(cosz), east=plane(east), north=plane(north),
+                  cells=plane(cells))
+    if ranked is None:
+        through, arriving = across_the_domain(fields, wrap, out=(s["through"], s["arriving"]))
+    elif hasattr(ranked, "moved"):      # a window of a domain in tiles
+        through, arriving = ranked.moved(fields, wrap)
+    else:
+        through, arriving = (ranked.window(moved) for moved in across_the_domain(ranked.domain(fields), wrap))
     direct_out = cp.empty((ny, nx), dtype=cp.float32)
     diffuse_out = cp.empty((ny, nx), dtype=cp.float32)
-    launch("cloud_shadow3d_flux",
-           (cosz, direct, diffuse, clear, s["column"], s["through"],
-            s["scattered"], s["arriving"], direct_out, diffuse_out,
+    launch("cloud_shadow3d_flux", n,
+           (cosz, direct, diffuse, clear, s["column"], through,
+            s["scattered"], arriving, direct_out, diffuse_out,
             np.int32(n)))
     return direct_out, diffuse_out
 
@@ -209,6 +264,11 @@ class CloudShadow3D:
         direct = flat(result.swddir if result.swddir is not None
                       else cp.maximum(swdown - diffuse, cp.float32(0.0)))
         clear = flat(result.boundary_fluxes["swdnbc"]).reshape(ny, nx)
+        # On a split run the slanted path reads the whole domain, which the
+        # ranks put together (tilestream.cloud_shadow_gather).
+        side = _RANK.get()
+        if side is not None and not side.owns(self):
+            side = None
         new_direct, new_diffuse = redistribute(
             qc=flat(qc), qi=flat(qi), qs=flat(qs), qcb=qcb, qib=qib,
             rec=flat(radius["effc"]), rei=flat(radius["effi"]), res=flat(radius["effs"]),
@@ -216,7 +276,8 @@ class CloudShadow3D:
             zw=flat(atmosphere["z_interface"]), cosz=cosz, east=east, north=north,
             cells=cells, direct=direct, diffuse=diffuse, clear=clear, scratch=scratch,
             wrap=(not (cfg.specified or cfg.nested or cfg.open_x),
-                  not (cfg.specified or cfg.nested or cfg.open_y)))
+                  not (cfg.specified or cfg.nested or cfg.open_y)),
+            ranked=side)
         total = new_direct + new_diffuse
         lit = swdown > cp.float32(0.0)
         # GSW and the upward flux keep the albedo the call ran with.

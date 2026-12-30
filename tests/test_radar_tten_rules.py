@@ -158,6 +158,10 @@ def test_microphysics_apply_reads_the_forcing_once_and_only_optionally():
     tree = ast.parse(inspect.getsource(microphysics.apply))
     body = tree.body[0].body
     body = body[1:] if isinstance(body[0], ast.Expr) else body
+    # A window of a run in tiles first clears the cloud outside its own halo; no domain in one piece has a box.
+    assert [ast.unparse(line) for line in body[:2]] == [
+        "box = getattr(state, '_halo_box', None)", "if box is not None:\n    clear_halo_cloud(state, box)"]
+    body = body[2:]
     # WRF's sprinkler irrigation (sf_surf_irr_scheme = 3) adds its water to
     # the lowest-level rain before the microphysics call (52ae734175); it
     # is gated on its own selector and reads no forcing.

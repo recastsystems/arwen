@@ -10,7 +10,8 @@ import tomllib
 
 import pytest
 
-from gpuwm.namelist_import import NamelistRefusal, import_namelists
+from gpuwm.namelist_import import (
+    NamelistRefusal, WRF_DEFAULT_ONLY, import_namelists)
 from test_namelist_import import INPUT_TEXT, WPS_TEXT, _pair
 
 
@@ -352,6 +353,39 @@ def test_hailcast_off_preserves_explicit_opt_out(tmp_path):
     assert shared["hailcast_opt"] == 0
     assert shared["haildt"] == 0
 
+
+def _domains(tmp_path, text):
+    from gpuwm.experiment import load_experiment
+    path = tmp_path / "tree.toml"
+    path.write_text(text)
+    return [d.run for d in load_experiment(path).domains]
+
+
+def test_hail_and_lightning_on_the_nest_alone_are_imported_per_domain(tmp_path):
+    """max_domains keys in WRF: the usual storm namelist runs them on the
+    convection-permitting nest only, and was refused as "per-domain values
+    must be identical"."""
+    inp = INPUT_TEXT.replace("&physics\n", (
+        "&physics\n hailcast_opt = 0, 1,\n haildt = 0, 60,\n"
+        " lightning_option = 0, 3,\n lightning_dt = 30., 30.,\n do_radar_ref = 1,\n"))
+    text, report = _import(tmp_path, inp)
+    parent, nest = _domains(tmp_path, text)
+    assert (parent.hailcast_opt, nest.hailcast_opt, nest.haildt) == (0, 1, 60)
+    assert (parent.lightning_option, nest.lightning_option) == (0, 3)
+    assert (parent.lightning_dt, nest.lightning_dt) == (0, 30)
+    assert parent.do_radar_ref == nest.do_radar_ref == 1
+    # The parent's interval is read by nothing there, and the report says so.
+    assert "lightning_dt[1]" in {row.key for row in report.dropped}
+
+
+def test_a_short_hail_or_lightning_list_leaves_the_nest_without_it_as_wrf_does(tmp_path):
+    inp = INPUT_TEXT.replace("&physics\n", "&physics\n hailcast_opt = 1,\n lightning_option = 3,\n do_radar_ref = 1,\n")
+    text, report = _import(tmp_path, inp)
+    parent, nest = _domains(tmp_path, text)
+    assert (parent.hailcast_opt, nest.hailcast_opt) == (1, 0)
+    assert (parent.lightning_option, nest.lightning_option) == (3, 0)
+    assert "hailcast_opt" in report.format()
+
 # ---- DFI carries the native controls through the stock door -----------------
 
 @pytest.mark.parametrize('selector',(1,2,3))
@@ -403,3 +437,111 @@ def test_unconsumed_stochastic_selector_names_the_lost_operation(
 
 # Release census replacements (reviewed against the merged sources).
 # Census: test_digital_filter_request_is_refused_by_name is covered by test_digital_filter_request_is_carried.
+
+
+def test_restart_true_says_the_import_starts_a_new_forecast(tmp_path):
+    """The switch was one line among the unread keys, and `gpuwm go` then
+    ran a cold start where wrf.exe would have continued a run."""
+    inp = INPUT_TEXT.replace("restart = .false.", "restart = .true.")
+    text, report = import_namelists(*_pair(tmp_path, inp=inp))
+    said = [w for w in report.warnings if w.startswith("restart = .true.")]
+    assert len(said) == 1
+    assert "new forecast" in said[0] and "--restart-from" in said[0]
+    assert "wrfrst_d01_1999-05-03_12:00:00" in said[0]
+    assert text == import_namelists(*_pair(tmp_path))[0]
+    assert not import_namelists(*_pair(tmp_path))[1].warnings
+
+
+def test_a_nest_stops_at_its_own_end(tmp_path):
+    """wrf.exe takes run_* for d01 only and stops a nest at its own end_* (share/set_timekeeping.F).
+
+    THE BREAKAGE: the nest ran to the end of the run, and fed back all the way.
+    """
+    inp = INPUT_TEXT.replace("end_hour = 18, 18", "end_hour = 18, 15")
+    text, report = import_namelists(*_pair(tmp_path, inp=inp))
+    assert [w for w in report.warnings if w.startswith("d02 stops at its own end_*, 1999-05-03_15:00:00")]
+    assert text.count("end_time = 1999-05-03T15:00:00") == 1
+    assert text.index("end_time = ") > text.index("grid_id = 2")
+    # The same end, or a later one, says nothing.
+    for same in ("end_hour = 18, 18", "end_hour = 18, 21"):
+        text, report = import_namelists(*_pair(tmp_path, inp=INPUT_TEXT.replace("end_hour = 18, 18", same)))
+        assert not report.warnings and "end_time" not in text
+    # An hour left out for the nest is WRF's 12, which is its start here: wrf.exe would not run it at all.
+    text, report = import_namelists(*_pair(tmp_path, inp=INPUT_TEXT.replace("end_hour = 18, 18", "end_hour = 18")))
+    assert "end_* of d02 is 1999-05-03_12:00:00, not after its start" in report.warnings[0]
+    assert "end_time" not in text
+
+
+def test_a_nest_stops_at_its_own_end_without_a_run_length(tmp_path):
+    """Without run_* the end_* columns had to be equal; the run ends with d01 and a nest at its own end."""
+    without = "\n".join(line for line in INPUT_TEXT.splitlines()
+                        if not line.strip().startswith(("run_days", "run_hours", "run_minutes", "run_seconds"))) + "\n"
+    text, _report = import_namelists(*_pair(tmp_path, inp=without.replace("end_hour = 18, 18", "end_hour = 18, 15")))
+    assert "run_seconds = 21600" in text and "end_time = 1999-05-03T15:00:00" in text
+    text, report = import_namelists(*_pair(tmp_path, inp=without.replace("end_hour = 18, 18", "end_hour = 18, 21")))
+    assert "end_time" not in text
+    assert "end_* of d02 is 1999-05-03_21:00:00; it stops with d01" in report.warnings[0]
+
+
+@pytest.mark.parametrize("line", [
+    "run_hours = 1.5", "run_hours = 0.5", "run_hours = 1,\n run_minutes = 7.5"])
+def test_a_fraction_in_run_length_is_refused_by_name(tmp_path, line):
+    """run_hours = 1.5 ran one hour and said nothing."""
+    inp = INPUT_TEXT.replace("run_hours = 6", line)
+    with pytest.raises(ValueError, match="whole number.*run_minutes = 30"):
+        import_namelists(*_pair(tmp_path, inp=inp))
+    # The exact whole number still imports, however it is written.
+    _, report = import_namelists(*_pair(
+        tmp_path, inp=INPUT_TEXT.replace("run_hours = 6", "run_hours = 6.")))
+    assert not report.warnings
+
+
+@pytest.mark.parametrize("line", [
+    "reset_simulation_start = .false.", "adjust_input_times = .false.",
+    "input_from_hires = .false., .false.", "restart_begin = 0", "iau = 0, 0"])
+def test_time_control_key_at_wrf_default_does_not_stop_the_import(
+        tmp_path, line):
+    """WRF's README.namelist lists reset_simulation_start = F in the block
+    users copy; the default asks for nothing and stopped the import."""
+    inp = INPUT_TEXT.replace(" restart = .false.,", f" restart = .false.,\n {line},")
+    text, report = import_namelists(*_pair(tmp_path, inp=inp))
+    key = line.split(" =")[0]
+    assert any(d.key == key for d in report.fixed)
+    assert text == import_namelists(*_pair(tmp_path))[0]
+
+
+@pytest.mark.parametrize("line", [
+    "reset_simulation_start = .true.", "input_from_hires = .false., .true.",
+    "iau = 1", "restart_begin = 60", "no_such_key = 0"])
+def test_time_control_key_off_wrf_default_is_still_refused(tmp_path, line):
+    inp = INPUT_TEXT.replace(" restart = .false.,", f" restart = .false.,\n {line},")
+    key = line.split(" =")[0]
+    with pytest.raises(NamelistRefusal, match=key) as caught:
+        import_namelists(*_pair(tmp_path, inp=inp))
+    # A key of the table says what runs instead, as the &domains ones do.
+    known = WRF_DEFAULT_ONLY.get(("time_control", key))
+    assert known is None or (
+        known[1] in str(caught.value)
+        and "or leave the key out" in str(caught.value))
+
+
+def test_every_default_only_key_holds_wrfs_default():
+    from gpuwm.namelist_contract import _registry_value
+    from gpuwm.wrf_namelist_registry import wrf_namelist_keys
+    from gpuwm.wrf_reference import WRF_REFERENCES
+
+    for reference in WRF_REFERENCES:
+        registry = wrf_namelist_keys(reference)
+        for pair, (value, _) in WRF_DEFAULT_ONLY.items():
+            default = _registry_value(registry[pair])
+            assert (type(default), default) == (type(value), value), pair
+
+
+def test_a_refused_required_key_is_listed_once(tmp_path):
+    """history_interval = 60, 0 was listed twice, the second time as None:
+    the import had set the key aside and then missed it."""
+    inp = INPUT_TEXT.replace("history_interval = 60, 15", "history_interval = 60, 0")
+    with pytest.raises(NamelistRefusal) as caught:
+        import_namelists(*_pair(tmp_path, inp=inp))
+    assert "[3600.0, 0.0]" in str(caught.value)
+    assert "None" not in str(caught.value)

@@ -1,8 +1,8 @@
 """What the streaming-x-nesting seam actually does, pinned to the capability.
 
-``refuse_streamed_nests`` is the last trace of a refusal that no longer
-exists: it ignores nesting entirely and refuses only a moving ``[relocation]``
-domain configured with ``tiles.store = 'device'``.  Several comment blocks
+``moving_domains_in_host_memory`` ignores nesting: it only brings the store of
+a domain that moves into host memory where the file asked for one on the card.
+Several comment blocks
 went on asserting a load-time refusal of ``[tiles] mode = 'on'`` over a
 domain tree, and one of them named a second refusal -- an edge with BOTH
 ends streamed in ``NestCoupler.force`` -- that no code has ever made.
@@ -79,24 +79,19 @@ def test_a_streamed_tree_with_no_relocation_is_admitted():
 
     assert [dc.grid_id for dc in exp.domains] == [1, 2]
     assert exp.tiles.mode == "on"
-    assert streaming.refuse_streamed_nests(exp, source="test") is None
+    assert streaming.moving_domains_in_host_memory(exp, source="test") is exp
 
 
-def test_the_seam_still_refuses_the_moving_device_store_it_is_for():
-    """The negative control: the one thing that function does still fires.
-
-    A test that only shows an admission would also pass against a function
-    gutted to ``return``.  The moving-domain host-store contract is the
-    real breakage the seam names, so it has to keep naming it.
-    """
+def test_only_a_moving_domain_has_its_device_store_brought_into_host_memory():
+    """A move holds the old and the new domain at once: both on the card would cost it twice."""
     from test_streaming import _build, _raw_nested_experiment
 
     raw = _raw_nested_experiment()
     raw["tiles"] = {"mode": "on", "store": "device"}
+    assert all(domain.tiles is None for domain in _build(raw).domains)
     raw["relocation"] = {
         "enabled": True, "grid_id": 2,
         "move": [{"at_seconds": 120.0, "di_parent_cells": 1,
                   "dj_parent_cells": 0}]}
-    with pytest.raises(streaming.StreamingRefused) as refusal:
-        _build(raw)
-    assert "host store" in str(refusal.value)
+    exp = _build(raw)
+    assert [streaming.options_for_domain(domain, exp.tiles).store for domain in exp.domains] == ["device", "host"]

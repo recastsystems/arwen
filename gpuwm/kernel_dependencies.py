@@ -73,7 +73,8 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
     NVRTC has no host system-header search. Bind all files in every explicit
     include root, in search order, including extensionless C++ headers. Roots
     are snapshotted once per compiler session, just like its loaded libraries;
-    a new process rehashes bytes and detects changed or added headers.
+    a new process asks every file's state and rehashes the bytes of a tree in
+    which a header changed, was added or went (:mod:`gpuwm.kept_digests`).
 
     With ``source`` (the kernel text), bind what the compile can open rather
     than the whole folder: headers that CUDA library wheels drop into the
@@ -92,7 +93,6 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
     result equals the whole-folder binding, so packs built there need no
     rebuild.
     """
-    from concurrent.futures import ThreadPoolExecutor
     result = []
     roots = include_roots(options)
     resolved_roots = tuple(root.resolve() for root in roots)
@@ -108,29 +108,14 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
         if isinstance(previous, ValueError):
             raise ValueError(str(previous)) from None
         if key not in snapshots:
-            # By the spelling of the path's parts, as Linux orders them: a Windows path sorts without regard to case, and
-            # the same headers then gave another tree digest than the packs carry.
-            paths = sorted((p for p in root.rglob("*") if p.is_file()
-                            and not (exclude_python_bytecode and
-                                     ("__pycache__" in p.relative_to(root).parts
-                                      or p.suffix in (".pyc", ".pyo")))),
-                           key=lambda p: p.relative_to(root).parts)
-            def read(path):
-                data = path.read_bytes()
-                escapes = _escaping_includes(path, data, resolved_roots)
-                return (path.relative_to(root).as_posix(), hashlib.sha256(data).hexdigest()), escapes
             try:
-                with ThreadPoolExecutor(min(16, max(1, len(paths)))) as pool:
-                    read_rows = list(pool.map(read, paths))
-                rows = [row for row, _ in read_rows]
-                escaped = _escaped_closure({target for _, found in read_rows for target in found},
-                                           root.resolve(), resolved_roots)
+                rows, escaped, states = _tree_rows(root, resolved_roots, exclude_python_bytecode)
             except ValueError as error:
                 snapshots[key] = ValueError(str(error))
                 raise
             from gpuwm.compiler_metadata import _digest
             snapshots[key] = _digest(rows + escaped)
-            snapshots[("files", key)] = (paths, rows, tuple(path.resolve() for path in paths), escaped)
+            snapshots[("files", key)] = (root, rows, escaped, states)
         files = snapshots.get(("files", key))
         if library and files is not None:
             library_rows[len(result)] = files
@@ -143,7 +128,66 @@ def include_tree_dependencies(options, snapshots, *, exclude_python_bytecode=Tru
     return result
 
 
-def _escaping_includes(path, data, resolved_roots, *, beside=False):
+def _tree_rows(root, resolved_roots, exclude_python_bytecode):
+    """``(rows, escaped, states)`` of one include root: ``(name, sha256)`` of every file in the order of the spelling
+    of its path's parts, the rows of the files its headers name outside the roots, and every file's state.
+
+    The bytes are read when a file is new, changed or gone since they were last read (:mod:`gpuwm.kept_digests`); the
+    names and states are asked every time.  A refusal (ValueError) is kept like an answer."""
+    import os
+    from gpuwm import kept_digests
+
+    def skip(name, folder):
+        return name == "__pycache__" if folder else name.endswith((".pyc", ".pyo"))
+    # By the spelling of the path's parts, as Linux orders them: a Windows path sorts without regard to case, and
+    # the same headers then gave another tree digest than the packs carry.
+    files = sorted(kept_digests.tree(root, skip=skip if exclude_python_bytecode else None),
+                   key=lambda row: row[0].split("/"))
+    states = [files, kept_digests.path_state(__file__)]
+    def unmoved(outside, spelled):
+        return (all(kept_digests.path_state(path) == before for path, before in outside)
+                and all(os.path.realpath(path) == target for path, target in spelled))
+    identity = [str(root.resolve()), [str(base) for base in resolved_roots], bool(exclude_python_bytecode)]
+    known = kept_digests.get("include-tree", identity, states)
+    if known is not None and unmoved(known["outside"], known["spelled"]):
+        if known["refused"] is not None:
+            raise ValueError(known["refused"])
+        return ([(name, digest) for (name, _state), digest in zip(files, known["sha256"])],
+                [tuple(row) for row in known["escaped"]], states)
+
+    from gpuwm.io import files_ahead
+
+    outside, spelled = {}, {}
+    rows, escaped, refused = [], [], None
+    try:
+        folder, targets = f"{root}/", set()
+        digests, outward = files_ahead.begin([folder + name for name, _state in files], marks=_OUTWARD).sums()
+        for (name, _state), digest, marked in zip(files, digests, outward):
+            rows.append((name, digest))
+            if marked:
+                targets.update(_escaping_includes(root / name, (root / name).read_bytes(), resolved_roots, spelled=spelled))
+        escaped = _escaped_closure(targets, root.resolve(), resolved_roots, states=outside, spelled=spelled)
+    except ValueError as error:
+        refused = str(error)
+    now = sorted(kept_digests.tree(root, skip=skip if exclude_python_bytecode else None),
+                 key=lambda row: row[0].split("/"))
+    outside, spelled = sorted(outside.items()), sorted(spelled.items())
+    if now == files and unmoved(outside, spelled):
+        kept_digests.put("include-tree", identity, states,
+                         dict(sha256=[digest for _, digest in rows], escaped=escaped, refused=refused, outside=outside,
+                              spelled=spelled),
+                         file_states=[row[1] for row in files] + [before for _, before in outside])
+    if refused is not None:
+        raise ValueError(refused)
+    return rows, escaped, states
+
+
+#: How a quoted or angled name that can lead outside a folder begins.  A header with none of them names nothing
+#: :func:`_escaping_includes` would find, so only the others are taken apart.
+_OUTWARD = (b'"/', b'"../', b'</', b'<../')
+
+
+def _escaping_includes(path, data, resolved_roots, *, beside=False, spelled=None):
     """The files that ``path``'s literal ``#include`` lines name outside the include roots.
 
     Those are bound by their bytes (with what they name in turn, :func:`_escaped_closure`), so a root holding
@@ -151,7 +195,8 @@ def _escaping_includes(path, data, resolved_roots, *, beside=False):
     TEMPO image was refused at build time (unbound_headers) and the TEMPO driver compiled at first use, 26 s on
     the critical path of a fresh install's first forecast (3.0.8, row 7).  A macro naming a header outside the
     roots is computed and still refused, as is an angled name outside them.  ``beside``: ``path`` itself lies
-    outside the roots, so its plain quoted names (resolved beside it first) are outside too.
+    outside the roots, so its plain quoted names (resolved beside it first) are outside too.  ``spelled`` takes each
+    name as it is written, with the file it led to.
     """
     escapes = []
     directives = re.findall(rb'^\s*#\s*(?:include|define)\b[^\n]*', data, re.M)
@@ -175,6 +220,8 @@ def _escaping_includes(path, data, resolved_roots, *, beside=False):
             if not (name.startswith((b"/", b"../")) or (beside and quoted)):
                 continue
             target = (path.parent / name.decode()).resolve()
+            if spelled is not None:
+                spelled[str(path.parent / name.decode())] = str(target)
             if any(target.is_relative_to(base) for base in resolved_roots):
                 continue
             # A computed dependency outside these roots cannot safely be
@@ -185,19 +232,25 @@ def _escaping_includes(path, data, resolved_roots, *, beside=False):
     return escapes
 
 
-def _escaped_closure(targets, root, resolved_roots):
+def _escaped_closure(targets, root, resolved_roots, *, states=None, spelled=None):
     """Sorted rows ``(<path from root>, sha256 or "absent")`` for the escaped files and the files they include.
 
-    Empty for a root whose headers name nothing outside the roots, so every such binding is unchanged."""
+    Empty for a root whose headers name nothing outside the roots, so every such binding is unchanged.
+    ``states`` takes the state of each file as it was before it was read, ``spelled`` what :func:`_escaping_includes`
+    puts there (:mod:`gpuwm.kept_digests`)."""
     import os
+    from gpuwm.kept_digests import path_state
     seen, pending = set(), list(targets)
     while pending:
         target = pending.pop()
         if target in seen:
             continue
         seen.add(target)
+        if states is not None:
+            states[str(target)] = path_state(target)
         if target.is_file():
-            pending.extend(_escaping_includes(target, target.read_bytes(), resolved_roots, beside=True))
+            pending.extend(_escaping_includes(target, target.read_bytes(), resolved_roots, beside=True,
+                                               spelled=spelled))
     rows = []
     for target in seen:
         digest = hashlib.sha256(target.read_bytes()).hexdigest() if target.is_file() else "absent"
@@ -205,28 +258,60 @@ def _escaped_closure(targets, root, resolved_roots):
     return sorted(rows)
 
 
+def _real_paths(root, rows):
+    """The resolved path of every row of ``root``: a folder is resolved once, a file only where it is a link."""
+    import os
+    folders, real = {}, []
+    for name, _digest_ in rows:
+        folder, _, leaf = name.rpartition("/")
+        base = folders.get(folder)
+        if base is None:
+            base = folders[folder] = os.path.realpath(root / folder)
+        path = os.path.join(base, leaf)
+        real.append(Path(os.path.realpath(path) if os.path.islink(path) else path))
+    return real
+
+
 def _leave_out_unnamed_library_headers(result, library_rows, library, source, snapshots, roots_key):
     """Rebind each root without the library headers nothing names (see above)."""
     from gpuwm.compiler_metadata import _digest
+    resolved = snapshots.get(("resolved", roots_key))
+    if resolved is None or resolved.keys() != library_rows.keys():
+        resolved = {index: _real_paths(root, rows) for index, (root, rows, _e, _s) in library_rows.items()}
+        snapshots[("resolved", roots_key)] = resolved
     candidates = {}
-    for paths, _, resolved, _escaped in library_rows.values():
-        for path, real in zip(paths, resolved):
+    for index, reals in resolved.items():
+        for (name, _digest_), real in zip(library_rows[index][1], reals):
             if real in library:
-                candidates.setdefault(path.name, set()).add(real)
+                candidates.setdefault(name.rpartition("/")[2], set()).add(real)
     if not candidates:
         return
     names = tuple(sorted(candidates, key=len, reverse=True))
     pattern = re.compile(b"|".join(re.escape(name.encode()) for name in names))
-    # Per compiler session, like the tree snapshot (a new process rereads bytes).
+    # Per compiler session, like the tree snapshot; its answer is kept between runs by the state of every file read.
     session = snapshots.setdefault(("library-names", roots_key, names), {})
     if "mentions" not in session:
-        mentions, base = {}, set()
-        for paths, _, resolved, _escaped in library_rows.values():
-            for path, real in zip(paths, resolved):
-                if real not in mentions:
-                    mentions[real] = frozenset(match.decode() for match in pattern.findall(path.read_bytes()))
-                    if real not in library:
-                        base |= mentions[real]
+        from gpuwm import kept_digests
+        identity = [[str(root) for root, *_ in library_rows.values()], list(names)]
+        states = [files_states for *_, files_states in library_rows.values()]
+        known = kept_digests.get("library-names", identity, states)
+        if known is not None:
+            mentions = {Path(path): frozenset(found) for path, found in known["mentions"]}
+            base = set(known["base"])
+        else:
+            mentions, base = {}, set()
+            for index, (root, rows, _escaped, _states) in library_rows.items():
+                for (name, digest), real in zip(rows, resolved[index]):
+                    if real not in mentions:
+                        data = (root / name).read_bytes()
+                        if hashlib.sha256(data).hexdigest() != digest:
+                            raise ValueError(f"header changed while it was read: {name}")
+                        mentions[real] = frozenset(match.decode() for match in pattern.findall(data))
+                        if real not in library:
+                            base |= mentions[real]
+            kept_digests.put("library-names", identity, states, dict(
+                mentions=[[str(path), sorted(found)] for path, found in mentions.items() if path in library],
+                base=sorted(base)), file_states=[row[1] for files, _code in states for row in files])
         session.update(mentions=mentions, base=frozenset(base))
     mentions = session["mentions"]
     # Names spelled by the source or any bound (non-library) header, then
@@ -242,9 +327,9 @@ def _leave_out_unnamed_library_headers(result, library_rows, library, source, sn
                     named.add(name)
                     pending.append(name)
         digests = {}
-        for index, (paths, rows, resolved, escaped) in library_rows.items():
-            kept = [row for path, row, real in zip(paths, rows, resolved)
-                    if real not in library or path.name in named]
+        for index, (_root, rows, escaped, _states) in library_rows.items():
+            kept = [row for row, real in zip(rows, resolved[index])
+                    if real not in library or row[0].rpartition("/")[2] in named]
             digests[index] = _digest(kept + list(escaped))
         session[spelled] = digests
     for index, digest in digests.items():

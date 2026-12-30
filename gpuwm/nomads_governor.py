@@ -423,6 +423,15 @@ def pace(url: str, *, sleeper=None, max_wait_s: float | None = None) -> None:
                     continue
                 last_request_ms = 0   # the gap has been served in full
             now = _now_ms()
+            if last_request_ms > now:
+                # Written before this computer's clock was set back.  Taken as it stands, every request waited until the
+                # old date came round again, for an hour where the clock had been an hour ahead.
+                cooldown_until_ms = max(cooldown_until_ms - (last_request_ms - now), 0)
+                last_request_ms = now
+                if not write_state(state, last_request_ms, cooldown_until_ms):
+                    sentinel.release()
+                    sleeper((max(cooldown_until_ms, now + gap_ms) - now) / 1000.0)
+                    return
             sleep_until = max(cooldown_until_ms, last_request_ms + gap_ms)
             if sleep_until > now:
                 sentinel.release()
@@ -494,10 +503,12 @@ def mark_rate_limited(url: str, reason: str,
     try:
         last_request_ms, existing = read_state(state)
         now = _now_ms()
-        if existing > now:
+        if existing - max(last_request_ms - now, 0) > now:
             log_event(url, "cooldown_existing", reason)
             return
-        write_state(state, last_request_ms, now + cooldown)
+        # Both stamps by one look at the clock: with the date set between a request and its answer, pace() took the
+        # distance of the two for the pause, and it was longer or shorter than the pause itself by as much.
+        write_state(state, now, now + cooldown)
         log_event(url, "cooldown", reason)
     finally:
         if sentinel is not None:

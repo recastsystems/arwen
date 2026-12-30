@@ -50,16 +50,18 @@ from gpuwm.core.diagnostics import update_diagnostics
 from gpuwm.core.grid import (BaseState, VerticalCoord,
                             hybrid_column_ordering_refusal,
                             make_vertical_coord)
-from gpuwm.core.nest_interp import (adjust_tempqv, blend_terrain,
+from gpuwm.core.nest_interp import (adjust_tempqv, adjust_tempqv_by_rows, blend_terrain,
                                     register_nest, sint)
 from gpuwm.core.microphysics_transition import (
     launch_microphysics_edge_parent_field,
     resolve_microphysics_transition,
     transition_handles_field,
+    transition_state_fields,
     transition_parent_field_shape,
 )
 from gpuwm.core.state import DomainState, adopt_wrf_theta_carrier
 from gpuwm.core.passive_tracer_contract import TRACER_NAMES
+from gpuwm.config import piece_of
 from gpuwm.experiment import DomainConfig, VerticalConfig
 from gpuwm.ingest.horiz import (HorizontalSnapshot,
                                 interpolate_era5_to_lambert,
@@ -72,6 +74,7 @@ from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
 from gpuwm.ingest.soil import (NoahSoilState, reconciler_soil_temperature,
                                reconciler_sst, soil_source_orography)
 from gpuwm.ingest.water_temperature import WaterTemperatureStatics
+from gpuwm.ingest.wrfinput_startup import fill_start_vertical_velocity
 from gpuwm.static.build import (build_static_for_domain,
                                 geog_selection_from_catalog)
 from gpuwm.static.lambert import LambertGrid
@@ -862,9 +865,7 @@ def _as_like(value, template):
     if isinstance(template, np.ndarray):
         return np.ascontiguousarray(
             _host(value, dtype=template.dtype), dtype=template.dtype)
-    import cupy as cp
-
-    return cp.asarray(value, dtype=template.dtype)
+    return host_arrays.on_card(value, template.dtype)
 
 
 def _apply_press_adj_mu(state: DomainState, ht_fine) -> None:
@@ -911,21 +912,44 @@ def _run_p_top(coord: VerticalCoord, state) -> float:
     return float(state.p_top) if top is None else float(top)
 
 
+def _blended_base_on_card(state: DomainState, cfg, coord: VerticalCoord, p_top: float, terrain, **blend_args):
+    """The base :func:`_make_real_base`, :func:`_blend_terrain_triple` and :func:`_base_from_blended` make one after the
+    other, in one launch on the card that holds ``state`` (gpuwm.core.nest_base).
+
+    ``state`` holds the parent's SINT (:func:`parent_only_init`), which is what the blend reads; its column mass is the
+    blended one afterwards, for ``adjust_tempqv``.  None, and nothing changed, for a state in host memory and for a
+    column the host route refuses: its refusal says what and where.
+    """
+    if isinstance(state.thp, np.ndarray) or not int(cfg.terrain_opt):
+        return None
+    from gpuwm.core.nest_base import blended_base
+    base = blended_base(coord, terrain, (state.ht, state.mub2d, state.phb), p_top=float(p_top),
+                        base_temp=float(cfg.base_temp), hypsometric_opt=int(cfg.hypsometric_opt), **blend_args)
+    if base is not None:
+        state.mub2d[...] = base.mub
+    return base
+
+
 def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
-                         save_mub, ht_fine, *, blended,
+                         save_mub, ht_fine, *, blended=None, base=None,
                          column_mass_correction: bool = True,
-                         preparation: bool = False) -> BaseState:
+                         preparation: bool = False, thermal_on_card: bool = False) -> BaseState:
     """Run adjust_tempqv, base/EOS re-derivation, then nest press_adj.
 
     ``blended`` is the float64 ``(ht, mub, phb)`` triple
     :func:`_blend_terrain_triple` returned; the re-derived base is built
-    from it (:func:`_base_from_blended`).
+    from it (:func:`_base_from_blended`).  ``base`` is that base when it
+    is made already (:func:`_blended_base_on_card`).
 
     ``preparation=True`` selects the common CPU/CUDA prepared-input EOS.
     Runtime moves and spawns keep the forecast EOS by default.
 
     ``column_mass_correction=False`` drops the first and last of those and
     keeps only the re-derivation, WHICH IS WHAT A MOVE GETS IN WRF.
+
+    ``thermal_on_card``: a state in host memory has its temperature and vapour
+    adjusted by the card, as a state on the card has, and in the exact mode
+    its pressure and volume diagnosed there too.
 
     Read the two mediation layers side by side.  Nest INITIALIZATION
     (``share/mediation_integrate.F``, ``med_nest_initial``) blends the
@@ -962,12 +986,14 @@ def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
     if column_mass_correction:
         pb = state.pb if state.pb.ndim == 3 else state.pb[:, None, None]
         pressure_perturbation = less(state.p, pb) if pb.shape == state.p.shape else state.p - pb
-        adjust_tempqv(
+        adjust = adjust_tempqv_by_rows if thermal_on_card and isinstance(theta_300, np.ndarray) else adjust_tempqv
+        adjust(
             state.mub2d, save_mub, state.c3h, state.c4h,
             float(state.p_top), theta_300, pressure_perturbation,
             state.qv, use_theta_m=use_theta_m)
     adjusted_theta = plus(theta_300, np.float32(300.0))
-    base = _base_from_blended(cfg, coord, _run_p_top(coord, state), blended)
+    if base is None:
+        base = _base_from_blended(cfg, coord, _run_p_top(coord, state), blended)
     state.load_base(coord, base)
     state.thp[...] = (less(adjusted_theta, state.thb) if state.thb.shape == adjusted_theta.shape
                       else adjusted_theta - state.thb)
@@ -979,7 +1005,7 @@ def _adjust_and_rederive(state: DomainState, cfg, coord: VerticalCoord,
         # rim was driven to the parent's t on top of thb: past the health
         # limit within 18 s.  A no-op outside GPUWM_WRF_EXACT=1.
         adopt_wrf_theta_carrier(state)
-    update_diagnostics(state, cfg.hypsometric_opt, preparation=preparation)
+    update_diagnostics(state, cfg.hypsometric_opt, preparation=preparation, on_card=thermal_on_card)
     if column_mass_correction:
         _apply_press_adj_mu(state, ht_fine)
     return base
@@ -1192,7 +1218,8 @@ def _prepare_child_input_on_grid_uncached(
     # use_tavg_for_tsk), the same series the root averages.
     from gpuwm.ingest.horiz import with_inland_air_temperature
     water_statics = with_inland_air_temperature(
-        water_statics, getattr(catalog, "snapshots", None))
+        water_statics, getattr(catalog, "snapshots", None),
+        start=getattr(catalog, "run_start", None))
     lake_mask = (
         (np.asarray(static_fields["LU_INDEX"]) ==
          int(landuse_attrs["ISLAKE"])) if water_statics is None
@@ -1422,8 +1449,11 @@ def finalize_prepared_child(
         state_backend: str = "cuda",
         sfcp_to_sfcp: bool = True,
         soil_layer_contract=None,
-        initial_perturbation=None) -> ChildInitResult:
+        initial_perturbation=None, thermal_on_card: bool = False) -> ChildInitResult:
     """Run GPU/model-state and parent-dependent WRF child initialization.
+
+    ``thermal_on_card`` is :func:`_adjust_and_rederive`'s, for a state built in
+    host memory that has to be the one the card builds.
 
     ``initial_perturbation`` is the experiment's validated
     :class:`gpuwm.experiment.PerturbationConfig` (or ``None``), passed
@@ -1471,6 +1501,12 @@ def finalize_prepared_child(
     # nothing below, so it is joined after the blend (end of this function).
     receipt_joins: list = []
     init_kwargs["receipt_joins"] = receipt_joins
+    from gpuwm.ingest.start_classes import joined_note, start_classes_of
+    start_classes = start_classes_of(parent_node.cfg.run, cfg)
+    if start_classes is not None:
+        init_kwargs["start_classes"] = start_classes
+        import sys
+        print(joined_note(child_dc.grid_id, start_classes), file=sys.stderr)
     if initial_perturbation is not None:
         from gpuwm.ingest.init_perturbation import (
             build_initial_state_perturbation)
@@ -1485,7 +1521,7 @@ def finalize_prepared_child(
     _set_map_fields(state, grid)
     # initialize_real deliberately leaves EOS diagnostics to its caller.
     # adjust_tempqv needs the pre-blend perturbation pressure.
-    update_diagnostics(state, cfg.hypsometric_opt, preparation=True)
+    update_diagnostics(state, cfg.hypsometric_opt, preparation=True, on_card=thermal_on_card)
     # The child's own horizontal fields carry the forcing's embedded
     # orography (nest_init passes the catalog to the interpolation above),
     # so a nested ERA5 case whose SOILGEO rides in the GRIB gets the same
@@ -1521,6 +1557,7 @@ def finalize_prepared_child(
 
     from gpuwm.core.landuse import (
         ruc_fractional_seaice as _ruc_fractional_seaice,
+        ice_fraction_floor_of as _ice_fraction_floor_of,
         seaice_threshold_of as _seaice_threshold_of)
     soil = preprocess_land_surface_soil(
         horizontal.fields, sf_surface_physics=int(cfg.sf_surface_physics),
@@ -1530,6 +1567,7 @@ def finalize_prepared_child(
         # v4.1.21 fork).
         fractional_seaice=_ruc_fractional_seaice(cfg),
         seaice_threshold=_seaice_threshold_of(cfg),
+        ice_fraction_floor=_ice_fraction_floor_of(cfg),
         num_soil_layers=soil_layer_count(cfg),
         flag_sm_adj=int(getattr(cfg, "flag_sm_adj", 0)),
         soil_type=child_soil_type,
@@ -1592,8 +1630,10 @@ def finalize_prepared_child(
     # saved pre-blend ht_fine operand.
     base = _adjust_and_rederive(
         state, cfg, coord, save_mub, static_fields["HGT_M"], blended=blended,
-        preparation=True)
+        preparation=True, thermal_on_card=thermal_on_card)
     updated = _updated_real_result(real, base)
+    # After the blend: the terrain and winds this child starts from.
+    fill_start_vertical_velocity(updated, cfg)
 
     # The three SINT captures and adjustment work arrays are init-only.  Soil
     # remains exactly the pre-blend object constructed above.
@@ -1678,6 +1718,13 @@ def initialize_child_chain_parallel(
             soil_layer_contract=soil_layer_contract)
 
 
+def finish_start(prepared, node):
+    """Let the input adapter of ``node`` do what it does to a nest after the feedback that reads it first, if it has any."""
+    finish = getattr(prepared, "finish_nest_start", None)
+    if finish is not None:
+        finish(node)
+
+
 def initialize_child(
         child_dc: DomainConfig, parent_node: DomainNode, catalog,
         vertical: VerticalConfig,
@@ -1689,7 +1736,7 @@ def initialize_child(
         preprocess_backend: str | object = "cuda",
         preprocess_workers: int | None = None,
         cpu_bridge: Path | str | None = None,
-        initial_perturbation=None) -> ChildInitResult:
+        initial_perturbation=None, thermal_on_card: bool = False) -> ChildInitResult:
     """Initialize a real-data child in the binding five-step WRF order.
 
     The public sequential behavior is preserved.  Multi-domain startup may
@@ -1712,7 +1759,7 @@ def initialize_child(
         state_backend=state_backend,
         sfcp_to_sfcp=sfcp_to_sfcp,
         soil_layer_contract=soil_layer_contract,
-        initial_perturbation=initial_perturbation)
+        initial_perturbation=initial_perturbation, thermal_on_card=thermal_on_card)
 
 
 def _coord_from_parent(state: DomainState, parent_cfg) -> VerticalCoord:
@@ -1873,14 +1920,12 @@ def _parent_only_base(parent, reg, terrain: bool, *, window=None,
             alb=np.array(_host(parent.alb), copy=True),
             thb=np.array(_host(parent.thb), copy=True),
             phb=np.array(_host(parent.phb), copy=True), terrain_z=None)
-    sint_args = dict(window=window, device_windows=device_windows)
-    return BaseState(
-        mub=_host(_reconstruction_sint(parent.mub2d, reg, **sint_args)), p_top=float(parent.p_top),
-        pb=_host(_reconstruction_sint(parent.pb, reg, **sint_args)),
-        alb=_host(_reconstruction_sint(parent.alb, reg, **sint_args)),
-        thb=_host(_reconstruction_sint(parent.thb, reg, **sint_args)),
-        phb=_host(_reconstruction_sint(parent.phb, reg, **sint_args)),
-        terrain_z=_host(_reconstruction_sint(parent.ht, reg, **sint_args)))
+    # A child on a card takes its parent's base there; a host child in FP64.
+    placed = (lambda value: value) if device_windows else _host
+    fields = {name: placed(_reconstruction_sint(getattr(parent, name), reg, window=window, device_windows=device_windows))
+              for name in ("mub2d", "pb", "alb", "thb", "phb", "ht")}
+    return BaseState(mub=fields["mub2d"], p_top=float(parent.p_top), pb=fields["pb"], alb=fields["alb"],
+                     thb=fields["thb"], phb=fields["phb"], terrain_z=fields["ht"])
 
 
 #: The parent-SINT fields this module fixes up after interpolation: the
@@ -1959,15 +2004,23 @@ def _clamp_one_moment(target, *, floor_scale: float = 1.0, reference=None):
             abs(field).max())
 
     peak = peak_of(target)
-    reference_peak = peak if reference is None else peak_of(reference)
+    if callable(reference):
+        # A moving boundary may need the peak of the full interpolation.
+        # Only a negative strip value can use it. Pass the same reduction
+        # to the producer so a deferred reference has the same tolerance.
+        reference_peak = reference(peak_of)
+    else:
+        reference_peak = peak if reference is None else peak_of(reference)
     tolerance = positive_definite_clamp_tolerance(
         reference_peak, floor_scale=floor_scale)
     if host:
         least = -tolerance
         cells = field_formula.count("(target < 0.0) & (target >= least)", target=target, least=least)
         if cells:
-            target[...] = field_formula.compute("where((target < 0.0) & (target >= least), 0.0, target)",
-                                                target=target, least=least)
+            clamped = field_formula.compute("where((target < 0.0) & (target >= least), 0.0, target)",
+                                            into=target if target.flags.carray else None, target=target, least=least)
+            if clamped is not target:
+                target[...] = clamped
     else:
         mask = (target < 0.0) & (target >= -tolerance)
         cells = int(mask.sum())
@@ -2035,6 +2088,83 @@ def clamp_sint_undershoot_mapping(fields, *, names=POSITIVE_DEFINITE_MOMENTS,
     return report
 
 
+def needs_own_surface_aerosol_emission(state) -> bool:
+    """Whether a nest was filled across a scheme edge and has no surface aerosol emission.
+
+    A parent without aerosol numbers (mp_physics 8, 10, ...) has no ``nwfa2d`` to hand on, and the
+    edge puts ``nwfa``/``nifa`` at the scheme's floor, which is not the all-zero field
+    ``thompson_init`` fills from its profile.  Named breakage: such a nest (28, 38 or TEMPO, born or
+    moved in the run) had zero emission to its last step, while the same nest run offline takes the
+    monthly climatology's (:func:`gpuwm.offline_child._climatology_surface_emission`).
+    """
+    emission = getattr(state, "nwfa2d", None)
+    return (bool(getattr(state, "_microphysics_transition_init_count", 0))
+            and emission is not None and getattr(state, "nwfa", None) is not None
+            and not bool((emission != 0).any()))
+
+
+def surface_aerosol_emission_at_birth(state, cfg, *, latitude=None, longitude=None,
+                                      start_time=None) -> str:
+    """Give a nest filled across a scheme edge its own ``nwfa2d``; returns where it came from.
+
+    The number is the monthly climatology's lowest level on the nest's own grid, and the emission is
+    each generation's own rule from it: real.exe's formula, or the fork's start emission
+    (``thompson_version = "wrf_39_noaa"``).  ``mp28_aerosol_source = "synthetic"``, a grid without
+    latitudes or a start time, and a dataset that cannot be had take the emission of
+    ``thompson_init``'s profile, and a line on stderr says so.
+    """
+    import sys
+
+    from gpuwm.ingest import wif_climatology as wif
+
+    fork = getattr(cfg, "thompson_version", "wrf_461") == "wrf_39_noaa"
+    why = None
+    if str(getattr(cfg, "mp28_aerosol_source", "auto") or "auto") == "synthetic":
+        why = "mp28_aerosol_source = \"synthetic\""
+    elif latitude is None or longitude is None or start_time is None:
+        why = "the nest has no latitudes, longitudes or start time to read the climatology at"
+    else:
+        try:
+            resolution = wif.acquire_wif_climatology(
+                str(getattr(cfg, "wif_climatology_path", "") or "") or None,
+                requested_by="the surface aerosol emission of a nest born from another scheme")
+        except wif.MissingWifClimatologyDataset as error:
+            why = str(error)
+    if why is None:
+        number = wif.wif_lowest_number_for_grid(
+            wif.load_wif_climatology(resolution.path), _host_plane(latitude), _host_plane(longitude),
+            start_time.isoformat() if hasattr(start_time, "isoformat") else str(start_time))
+        if fork:
+            _fork_start_emission(_as_like(number[None], state.nwfa2d), state.nwfa2d, cfg)
+        else:
+            phb = np.stack([_host_plane(state.phb[k]) for k in (0, 1)])
+            state.nwfa2d[...] = _as_like(wif.wif_surface_emission(number, phb)[0], state.nwfa2d)
+        return "monthly climatology"
+    # thompson_init :493-512 on the two lowest levels, into scratch: the 3-D numbers stay the edge's.
+    from gpuwm.core.thompson_aerosol_state import launch_aerosol_init_profile
+    phb = state.phb if state.phb.ndim == 3 else state.phb[:, None, None]
+    height = (phb[:2] + state.php[:2]) / np.float32(c.G)
+    ccn, ice = height * 0, height * 0
+    launch_aerosol_init_profile(height, ccn, ice, state.nwfa2d, fill_ccn=True, fill_in=False)
+    if fork:
+        _fork_start_emission(ccn, state.nwfa2d, cfg)
+    print("note: the surface aerosol emission of a nest born from another microphysics scheme comes "
+          f"from thompson_init's profile, not from the monthly climatology: {why}", file=sys.stderr, flush=True)
+    return "thompson_init profile"
+
+
+def _host_plane(value) -> np.ndarray:
+    return np.asarray(value.get() if hasattr(value, "get") else value, dtype=np.float32)
+
+
+def _fork_start_emission(number, emission, cfg) -> None:
+    from gpuwm.core.thompson_aerosol_launch import thompson_version_scope
+    from gpuwm.core.thompson_aerosol_state import launch_wrf39_start_emission
+
+    with thompson_version_scope("wrf_39_noaa"):
+        launch_wrf39_start_emission(number, emission, dx=cfg.dx, dy=cfg.dy)
+
+
 def parent_only_init(child_dc: DomainConfig,
                      parent_node: DomainNode, *,
                      scratch_arena=None,
@@ -2042,7 +2172,8 @@ def parent_only_init(child_dc: DomainConfig,
                      array_module=None,
                      grid: LambertGrid | None = None,
                      window=None,
-                     clamp_undershoot: bool = True) -> ChildInitResult:
+                     clamp_undershoot: bool = True,
+                     base_follows: bool = False) -> ChildInitResult:
     """Initialize an idealized ``input_from_file=F`` nest from its parent.
 
     Unlike the real-input scope trim, this branch retains the full-parent
@@ -2067,6 +2198,8 @@ def parent_only_init(child_dc: DomainConfig,
     peak-dependent moment clamp for an assembling caller: a slab-local peak
     is not the original whole-field rounding threshold. Real relocation uses
     its existing unconditional nonnegative-field floor after terrain rebuild.
+    ``base_follows``: the caller gives the child a base on its own terrain
+    next, so the parent's is not kept in host memory for ``height_half()``.
     """
     cfg = child_dc.run
     if getattr(cfg, "chem_sets", "") and array_module is np:
@@ -2105,7 +2238,7 @@ def parent_only_init(child_dc: DomainConfig,
         # shapes. The parent placement and interpolation phases stay original.
         window_registration(mass_reg, window)
         sy, sx = window
-        cfg = replace(cfg, nx=sx.stop-sx.start, ny=sy.stop-sy.start)
+        cfg = piece_of(cfg, nx=sx.stop-sx.start, ny=sy.stop-sy.start)
         grid = grid.translated(sx.start, sy.start,
                                e_we=cfg.nx+1, e_sn=cfg.ny+1)
     coord = _coord_from_parent(parent, parent_node.cfg.run)
@@ -2133,7 +2266,8 @@ def parent_only_init(child_dc: DomainConfig,
     child.load_base(
         coord, _parent_only_base(parent, mass_reg, bool(cfg.terrain_opt),
                                  window=interpolation_window,
-                                 device_windows=not isinstance(child.thp, np.ndarray)))
+                                 device_windows=not isinstance(child.thp, np.ndarray)),
+        **({"passing": True} if base_follows and not isinstance(child.thp, np.ndarray) else {}))
 
     registrations = {
         "": mass_reg,
@@ -2163,6 +2297,21 @@ def parent_only_init(child_dc: DomainConfig,
             (pnz + 1) * pny * pnx,
         ),)
         transition_backing = child.scratch(slot_shape, "nest_parent_field")
+
+    def fill_from_transition(name, target):
+        """Fill ``target`` through the scheme boundary; return its donor."""
+        parent_shape = transition_parent_field_shape(transition_parent, name)
+        count = int(np.prod(parent_shape))
+        if transition_backing is None or count > transition_backing.size:
+            raise RuntimeError(
+                "parent transition field exceeds F16 arena capacity")
+        backing = transition_backing.reshape(-1)[:count].reshape(parent_shape)
+        launch_microphysics_edge_parent_field(
+            transition, transition_parent, name, out=backing, coupled=False)
+        sint(backing, transition_reg, out=target)
+        return backing
+
+    interpolated = set()
     for name, stagger in (("u", "x"), ("v", "y"), ("w", ""),
                           ("thp", ""), ("php", ""), ("mup", ""),
                           ("qv", ""), ("qc", ""), ("qr", ""),
@@ -2228,6 +2377,7 @@ def parent_only_init(child_dc: DomainConfig,
                           *((name, "") for name in TRACER_NAMES)):
         source = getattr(parent, name, None)
         target = getattr(child, name, None)
+        interpolated.add(name)
         if target is None:
             continue
         if name in TRACER_NAMES and source is None:
@@ -2235,16 +2385,7 @@ def parent_only_init(child_dc: DomainConfig,
                 f"child tracer {name} has no parent donor; tracer_opt=2 "
                 "must also be active on its parent")
         if transition_handles_field(transition, name):
-            parent_shape = transition_parent_field_shape(transition_parent, name)
-            count = int(np.prod(parent_shape))
-            if transition_backing is None or count > transition_backing.size:
-                raise RuntimeError(
-                    "parent transition field exceeds F16 arena capacity")
-            backing = transition_backing.reshape(-1)[:count].reshape(
-                parent_shape)
-            launch_microphysics_edge_parent_field(
-                transition, transition_parent, name, out=backing, coupled=False)
-            sint(backing, transition_reg, out=target)
+            fill_from_transition(name, target)
         elif source is not None and not (
                 transition.mixed and name == "h_diabatic"):
             field_window = (None if interpolation_window is None else (
@@ -2253,6 +2394,47 @@ def parent_only_init(child_dc: DomainConfig,
             target[...] = _reconstruction_sint(
                 source, registrations[stagger], window=field_window,
                 device_windows=not isinstance(target, np.ndarray))
+
+    # Every other transported species of the child (gpuwm.core.nest_fields,
+    # the list the nest's edges are forced with): TEMPO's graupel volume,
+    # Milbrandt-Yau's hail number, Ferrier's rime and total condensate, the
+    # further moments of P3 and NTU, the bins of the spectral scheme.
+    # Without them a nest born or moved during a run held the parent's
+    # graupel or hail with none of its volume or number.  A WDM nest's CCN
+    # is set to ccn_conc again by its first physics start
+    # (gpuwm.core.microphysics.ccn_start_fill), as WRF's is.
+    extra_clamped = {}
+    if getattr(cfg, "moist", False):
+        from gpuwm.core.nest_fields import nest_field_kinds
+        # Beside them the state a Ferrier nest under another scheme starts
+        # with: its ice would else be read without its rime factor.
+        for name in (*nest_field_kinds(cfg),
+                     *transition_state_fields(transition)):
+            # The chemistry rows are filled just below.
+            if (name in interpolated or name in ("t", "ph", "mu")
+                    or name.startswith("chem_")):
+                continue
+            source = getattr(parent, name, None)
+            target = getattr(child, name, None)
+            if target is None:
+                continue
+            if transition_handles_field(transition, name):
+                # A parent of another scheme: the graupel volume or hail
+                # number the edge diagnoses, as the nest's edges take it.
+                source = fill_from_transition(name, target)
+            elif source is None:
+                continue
+            else:
+                target[...] = _reconstruction_sint(
+                    source, mass_reg, window=interpolation_window,
+                    device_windows=not isinstance(target, np.ndarray))
+            # Rounding below zero, judged by the whole parent's peak.
+            entry = _clamp_one_moment(target, floor_scale=0.0, reference=source)
+            if entry is not None:
+                extra_clamped[name] = entry
+            time_t = getattr(child, name + "0", None)
+            if time_t is not None:
+                time_t[...] = target
 
     chem_clamped = {}
     chem = getattr(child, "chem", None)
@@ -2289,9 +2471,10 @@ def parent_only_init(child_dc: DomainConfig,
     # here would be duplicated into them and then refused by the
     # full-state gate at the newborn's first leg.
     clamped = clamp_parent_sint_undershoot(child) if clamp_undershoot else None
-    if chem_clamped:
+    if chem_clamped or extra_clamped:
         if clamped is None:
             clamped = {}
+        clamped.update(extra_clamped)
         clamped.update(chem_clamped)
 
     seed_rk_time_t_copies(child)

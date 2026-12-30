@@ -70,19 +70,68 @@ def planned_source_top_pressure_pa(source: str) -> float | None:
     return top
 
 
+def pressure_unit_in_pa(units) -> float | None:
+    """How many Pa one of a file's pressure units holds, or None for any other unit."""
+    name = str(units).strip().lower()
+    if name in ("pa", "pascal", "pascals"):
+        return 1.0
+    if name in ("hpa", "mb", "mbar", "millibar", "millibars"):
+        return 100.0
+    return None
+
+
 def _mapping_top_pa(source, mapping) -> float | None:
-    """The lowest pressure (Pa) a mapping's pressure inventory reaches, or None."""
+    """The lowest pressure (Pa) a mapping's levels reach, or None when it does not say."""
     vertical = mapping.get("coordinates", {}).get("vertical", {})
+    if vertical.get("kind") == "model_level" and vertical.get("model_top_pressure_pa"):
+        # The lid the mapped preparation holds p_top to (mapped_direct._source_top_pressure_pa).
+        return float(vertical["model_top_pressure_pa"])
     if vertical.get("kind") != "pressure" or not vertical.get("levels"):
         return None
-    units = str(vertical.get("units", "Pa")).strip().lower()
-    if units in ("pa", "pascal", "pascals"):
-        scale = 1.0
-    elif units in ("hpa", "mb", "mbar", "millibar", "millibars"):
-        scale = 100.0
-    else:
-        raise ValueError(f"source {source!r}: unknown pressure inventory units {units!r}")
+    scale = pressure_unit_in_pa(vertical.get("units", "Pa"))
+    if scale is None:
+        raise ValueError(f"source {source!r}: unknown pressure inventory units {vertical['units']!r}")
     return min(float(level) for level in vertical["levels"]) * scale
+
+
+def _refuse_levels_above_the_cycle_top(source, cycle, shared, p_top, context) -> None:
+    """Refuse a model top above the lid a model-level source ran with.
+
+    HRRR's native lid is 20 hPa through v3 and 15 hPa from v4 (the row's
+    ``source_top_eras``).  Without a concrete cycle the highest lid of any
+    era is the bound.  Breakage: a 10 hPa model top on ``hrrr``, or 15 hPa on
+    a 2019 cycle, passed every check and stopped in the root initialization,
+    after the whole download.  Only a top MASS level above the lid is refused
+    here, which no file of that era can support.
+    """
+
+    from gpuwm.source_adapters import get_source_adapter, source_top_pa_for_cycle
+
+    eras = get_source_adapter(source).source_top_eras
+    eta = shared.get("eta_levels")
+    if not eras or not isinstance(eta, (list, tuple)) or len(eta) < 2:
+        return
+    try:
+        lid = source_top_pa_for_cycle(source, cycle)
+        highest = p_top + 0.5 * float(eta[-2]) * (WRF_REFERENCE_PRESSURE_PA - p_top)
+    except (TypeError, ValueError):
+        return  # the owning schema reports a malformed cycle or ladder
+    when = f"cycle {cycle} of source {source!r}" if lid is not None else f"source {source!r}"
+    if lid is None:
+        lid = min(float(era.top_pa) for era in eras)
+    if highest >= lid:
+        return
+    from gpuwm.ingest.source_coverage import VerticalLadderRefusal
+
+    raise VerticalLadderRefusal(
+        f"{context}: model-top check REFUSED: {when} has its model top at "
+        f"{lid / 100:g} hPa ({lid:g} Pa); requested p_top = {p_top:g} Pa "
+        f"({p_top / 100:g} hPa) puts the top model level at {highest:.0f} Pa. "
+        "The model levels above the source atmosphere would require "
+        "extrapolation past the available analysis, so this run cannot be "
+        "initialized",
+        remedy=f"raise [shared].p_top to {lid:g} Pa or above, "
+               f"or choose a source reaching {p_top:g} Pa")
 
 
 def validate_config_source_top(raw: Mapping, *, context: str) -> str | None:
@@ -102,6 +151,7 @@ def validate_config_source_top(raw: Mapping, *, context: str) -> str | None:
         return None
     if not math.isfinite(p_top) or p_top <= 0.0:
         return None  # the vertical schema reports an invalid requested top
+    _refuse_levels_above_the_cycle_top(source, fetch.get("cycle"), shared, float(p_top), context)
     source_top = planned_source_top_pressure_pa(source)
     if source_top is None:
         return None
@@ -221,16 +271,20 @@ def explicit_vertical_from_wrf_namelist(
     """Parse one shared explicit eta grid from ``namelist.input``.
 
     WRF repeats some domain values.  Repeated ``e_vert`` and
-    ``p_top_requested`` entries are accepted only when uniform because the
-    current native nesting contract shares one vertical grid.  The return
+    ``p_top_requested`` entries are accepted only when uniform over the
+    ``max_dom`` domains the namelist runs, because the current native
+    nesting contract shares one vertical grid; a column kept for a nest
+    that does not run is not read, as in wrf.exe.  The return
     value is the canonical :class:`gpuwm.experiment.VerticalConfig` used by
     the initializer, rather than a second source-specific vertical type.
     """
 
     from gpuwm.experiment import VerticalConfig
     from gpuwm.namelist_import import parse_namelist
+    from gpuwm.wrf_namelist_registry import keep_running_domain_columns
 
     sections = parse_namelist(path)
+    keep_running_domain_columns(sections)
     try:
         domains = sections["domains"]
         dynamics = sections["dynamics"]

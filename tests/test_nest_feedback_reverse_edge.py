@@ -65,15 +65,15 @@ def _domain(grid_id, parent_id, *, nx, ny, ratio=1, nz=2, **run_kwargs):
         time_step=30 if root else None)
 
 
-def _mixed_pair():
+def _mixed_pair(nx=9, ny=9):
     """An mp=8 parent under an mp=18 child: the pair the first raise named."""
     parent_cfg = _domain(1, 0, nx=14, ny=14, moist=True, moist_cq=True,
                          mp_physics=8)
-    child_cfg = _domain(2, 1, nx=9, ny=9, ratio=3, moist=True, moist_cq=True,
+    child_cfg = _domain(2, 1, nx=nx, ny=ny, ratio=3, moist=True, moist_cq=True,
                         mp_physics=18,
                         nest_microphysics_transition=MP8_TO_MP18_POLICY)
     parent = SimpleNamespace(cfg=parent_cfg)
-    return parent, SimpleNamespace(cfg=child_cfg, parent=parent)
+    return parent, SimpleNamespace(cfg=child_cfg, parent=parent, state=None)
 
 
 def test_mixed_scheme_feedback_maps_instead_of_refusing():
@@ -118,7 +118,7 @@ def test_mismatched_inventories_no_longer_refuse_two_way():
     parent_cfg = _domain(1, 0, nx=14, ny=14, moist=True, mp_physics=6)
     child_cfg = _domain(2, 1, nx=9, ny=9, ratio=3, moist=False, mp_physics=6)
     parent = SimpleNamespace(cfg=parent_cfg)
-    child = SimpleNamespace(cfg=child_cfg, parent=parent)
+    child = SimpleNamespace(cfg=child_cfg, parent=parent, state=None)
 
     assert nest_field_kinds(parent_cfg.run) != nest_field_kinds(child_cfg.run)
     coupler = NestCoupler(child, feedback=1)
@@ -137,7 +137,7 @@ def test_unequal_vertical_levels_are_still_refused():
     child_cfg = _domain(2, 1, nx=9, ny=9, ratio=3, nz=3, moist=True,
                         mp_physics=6)
     parent = SimpleNamespace(cfg=parent_cfg)
-    child = SimpleNamespace(cfg=child_cfg, parent=parent)
+    child = SimpleNamespace(cfg=child_cfg, parent=parent, state=None)
     with pytest.raises(ValueError, match="horizontal-only.*vertical level"):
         NestCoupler(child, feedback=1)
 
@@ -195,9 +195,9 @@ _MP18_SPECIES = ("qv", "qc", "qr", "qi", "qs", "qg", "qh", "qndrop", "qnr",
                  "qni", "qns", "qng", "qnh", "qnn", "qvolg", "qvolh")
 
 
-def _live_mixed_pair():
+def _live_mixed_pair(**size):
     """The same mixed pair, with states, clocks and a matched tick."""
-    parent_cfg, child_cfg = _mixed_pair()[1].parent.cfg, _mixed_pair()[1].cfg
+    parent_cfg, child_cfg = _mixed_pair(**size)[1].parent.cfg, _mixed_pair(**size)[1].cfg
     parent = SimpleNamespace(
         cfg=parent_cfg, state=_State(parent_cfg.run, _MP8_SPECIES),
         clock=_clock(1, 0, step_ticks=3, dt=30.0))
@@ -237,7 +237,7 @@ def test_a_mixed_pair_drops_nothing_and_warns_about_nothing():
     """Every parent microphysics kind is a target field of its own scheme.
 
     Held explicitly so the drop branch below is not read as the mixed
-    case's normal outcome: a mixed edge diagnoses the whole parent
+    case's normal outcome: this mixed edge diagnoses the whole parent
     inventory, so the transaction is complete and silent.
     """
     parent, child = _live_mixed_pair()
@@ -288,6 +288,30 @@ def test_a_parent_species_nothing_can_supply_is_dropped_and_warned_once():
     with _w.catch_warnings():
         _w.simplefilter("error")
         coupler.feedback_prepare(child, FeedbackScratch())
+
+
+@pytest.mark.parametrize("parent_mp, reservoirs", [
+    (28, {"nwfa", "nifa"}), (16, {"nn"}), (18, {"qnn"})])
+def test_a_nest_without_aerosols_leaves_the_parents_aerosol_alone(parent_mp, reservoirs):
+    """An mp=8 nest predicts no aerosol and no CCN. The reverse edge wrote the constant of an inflow face over the
+    parent's own reservoir inside the nest at every parent step (28: 11 particles per cm3)."""
+    import warnings as _w
+    parent_cfg = _domain(1, 0, nx=14, ny=14, moist=True, moist_cq=True, mp_physics=parent_mp)
+    child_cfg = _domain(2, 1, nx=9, ny=9, ratio=3, moist=True, moist_cq=True, mp_physics=8)
+    species = tuple(kind for kind in nest_field_kinds(parent_cfg.run)
+                    if kind not in ("u", "v", "w", "t", "ph", "mu"))
+    assert reservoirs <= set(species)
+    parent = SimpleNamespace(cfg=parent_cfg, state=_State(parent_cfg.run, species),
+                             clock=_clock(1, 0, step_ticks=3, dt=30.0))
+    child = SimpleNamespace(cfg=child_cfg, state=_State(child_cfg.run, _MP8_SPECIES), parent=parent,
+                            clock=_clock(2, 1, step_ticks=1, dt=10.0))
+    coupler = NestCoupler(child, feedback=1)
+    with _w.catch_warnings():
+        _w.simplefilter("ignore")
+        payload = _prepared(coupler, child)
+    assert set(payload["dropped_kinds"]) == reservoirs
+    # Everything the nest does say something about still goes back.
+    assert set(payload["kinds"]) == set(nest_field_kinds(parent_cfg.run)) - reservoirs
 
 
 def test_commit_diagnoses_the_parents_species_before_it_restricts(monkeypatch):
@@ -341,102 +365,112 @@ def test_commit_diagnoses_the_parents_species_before_it_restricts(monkeypatch):
         assert pytest.approx(7.0 + index + 1) in values
 
 
-def _bounded(state):
+# --------------------------------------------------------------------------
+# a child served through its store: tiles, windows, several cards
+# --------------------------------------------------------------------------
+
+def _bounded(state, tile=(4, 6)):
     """Serve this state's arrays the way a canonically streamed domain does."""
-    state._streamed_domain = SimpleNamespace(store={}, template_state=None)
+    store, setup, rest = {}, {}, {}
+    for name, value in vars(state).items():
+        if not isinstance(value, np.ndarray) or value.ndim < 2:
+            rest[name] = value
+        elif name in ("mub2d", "phb"):
+            setup[f"setup/{name}"] = value
+        else:
+            store[f"state/{name}"] = value
+    state._streamed_domain = SimpleNamespace(
+        store=store, _geography=setup, template_state=SimpleNamespace(**rest),
+        decision=SimpleNamespace(tile_ny=tile[0], tile_nx=tile[1]))
     return state
 
 
-def test_a_streamed_child_drops_what_it_cannot_diagnose_and_says_so_once():
-    """The one shape the reverse launcher cannot serve NARROWS the
-    transaction; it does not stop a started run.
+def test_a_streamed_child_supplies_what_a_resident_one_supplies():
+    """WHAT is restricted does not depend on where the child is held.
 
-    The launcher reads the child's planes off a live state, and a
-    canonically streamed child serves its arrays through
-    ``NestWindowSource`` instead, so those species cannot be diagnosed from
-    this child at all.  They are dropped at prepare, with both ways out
-    named once, and everything the edge CAN restrict is restricted.
-    Serving that child is deferred work (the restriction would have to run
-    chunk by chunk through ``NestWindowSource``, which is GPU-only), and
-    deferred work is not a reason to end a forecast mid-flight.
-
-    RED before: ValueError
-    'cross-scheme-feedback-reverse-mapping-unimplemented-v1' out of
-    ``NestCoupler(child, feedback=1)``, which is where the pair used to
-    stop.
+    RED before: every species of the parent's scheme was dropped from a
+    child in tiles, the parent kept its own there, and one warning said so.
     """
-    _parent, resident_child = _live_mixed_pair()
-    control = _prepared(NestCoupler(resident_child, feedback=1), resident_child)
-    assert control["dropped_kinds"] == ()          # the resident control
-
-    parent, child = _live_mixed_pair()
-    _bounded(child.state)
-    coupler = NestCoupler(child, feedback=1)
-    reverse = coupler.microphysics_reverse_transition
-
-    out = FeedbackScratch()
-    with pytest.warns(RuntimeWarning) as record:
-        coupler.feedback_prepare(child, out)
-    payload = out.payload
-
-    dropped = set(payload["dropped_kinds"])
-    diagnosed = {kind for kind in control["kinds"]
-                 if transition_handles_field(reverse, kind)}
-    assert diagnosed, "the fixture diagnoses nothing; the control is empty"
-    assert dropped == diagnosed
-    assert dropped.isdisjoint(payload["kinds"])
-    assert set(payload["kinds"]) | dropped == set(
-        nest_field_kinds(parent.cfg.run))
-    assert "mu" in payload["kinds"], "the mass is not a microphysics species"
-
-    text = str(record[0].message)
-    assert "tile-streamed" in text
-    assert "tiles.mode = 'off'" in text and "same mp_physics" in text
-
-    # Once per coupler, not once per parent step.
     import warnings as _w
+
+    parent, resident = _live_mixed_pair()
+    control = _prepared(NestCoupler(resident, feedback=1), resident)
+    _parent, child = _live_mixed_pair()
+    _bounded(child.state)
     with _w.catch_warnings():
         _w.simplefilter("error")
-        coupler.feedback_prepare(child, FeedbackScratch())
+        payload = _prepared(NestCoupler(child, feedback=1), child)
+    assert payload["kinds"] == control["kinds"]
+    assert payload["dropped_kinds"] == ()
+    assert set(payload["kinds"]) == set(nest_field_kinds(parent.cfg.run))
 
 
-def test_a_streamed_childs_commit_restricts_no_unconverted_species(monkeypatch):
-    """The bounded arm never sees a species that owes a conversion.
+def test_a_streamed_childs_species_are_converted_window_by_window(monkeypatch):
+    """The parent gets the same words from a child in windows as from a whole one.
 
-    ``_restrict_windowed`` reads the child's array BY NAME out of the
-    store, chunk by chunk.  Across mixed schemes that same-named array is
-    not the parent's species, so restricting it unconverted would be the
-    finite, plausible, wrong parent this whole edge exists to prevent --
-    which is what makes this a control and not a restatement of the
-    prepare-side test above.  The reverse launcher must also never be
-    reached with a bounded child as its source.
+    The edge kernel and the restriction are stand-ins on the processor: the
+    first a column-local mix of what the real one reads, the second the mean
+    over a parent cell's child cells.  Under test are the windows: each read
+    once for all species, none larger than a tile, all of them converted.
     """
-    parent, child = _live_mixed_pair()
-    _bounded(child.state)
-    coupler = NestCoupler(child, feedback=1)
-    monkeypatch.setattr(coupler, "_bind_geometry", lambda: None)
+    import sys
 
-    restricted = []
-    monkeypatch.setattr(
-        coupler, "_restrict_windowed",
-        lambda kind, child_source, parent_source: restricted.append(kind))
+    from gpuwm.core.nest_interp import feedback_child_window, feedback_parent_bounds
 
-    def _never(*args, **kwargs):
-        raise AssertionError(
-            "the reverse launcher was handed a tile-streamed child")
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(
+        ndarray=np.ndarray, float32=np.float32, asarray=np.asarray, empty=np.empty,
+        ascontiguousarray=np.ascontiguousarray, asnumpy=np.asarray))
+    seen, held = [], []
 
-    monkeypatch.setattr(nest_mod, "launch_microphysics_edge_field", _never)
-    monkeypatch.setattr(nest_mod, "copy_fcn", _never)
-    monkeypatch.setattr(nest_mod, "smoother", _never)
+    def edge(contract, state, name, *, out, coupled):
+        assert coupled is False
+        held.append(state)      # a window's id must not be given to the next one
+        seen.append((name, id(state), state.qv.shape[-2:]))
+        weight = np.float32(1 + sum(map(ord, name)) % 7)
+        out[...] = (state.qs * weight + state.qr * state.alt + state.qh
+                    + state.thb[:, None, None] * np.float32(1.e-3))
+        return out
 
-    with pytest.warns(RuntimeWarning):
-        payload = _prepared(coupler, child)
-    coupler.feedback_commit(child)
+    def restrict(target, child, reg, *, spec_zone, parent_window=None, child_window=None):
+        if reg.xstag or reg.ystag:
+            return
+        if parent_window is None:
+            ilo, ihi, jlo, jhi = feedback_parent_bounds(reg, spec_zone=spec_zone)
+            parent_window = slice(jlo, jhi + 1), slice(ilo, ihi + 1)
+            child = child[(...,) + feedback_child_window(reg, parent_window, spec_zone=spec_zone)]
+            target = target[(...,) + parent_window]
+        nz, ny, nx = target.shape
+        target[...] = child.reshape(nz, ny, 3, nx, 3).astype(np.float64).mean((2, 4))
 
-    reverse = coupler.microphysics_reverse_transition
-    assert restricted, "nothing was restricted at all"
-    assert set(restricted) == set(payload["kinds"])
-    owed = [kind for kind in restricted
-            if transition_handles_field(reverse, kind)]
-    assert owed == [], (
-        f"{owed} reached the windowed restriction unconverted")
+    monkeypatch.setattr(nest_mod, "launch_microphysics_edge_field", edge)
+    monkeypatch.setattr(nest_mod, "copy_fcn", restrict)
+
+    results = {}
+    for road in ("whole", "windows"):
+        parent, child = _live_mixed_pair(nx=24, ny=21)
+        rng = np.random.default_rng(5)
+        for name in _MP18_SPECIES + ("alt", "p", "thp"):
+            value = getattr(child.state, name)
+            value *= rng.uniform(.5, 2., value.shape).astype(np.float32)
+        if road == "windows":
+            _bounded(child.state)
+        coupler = NestCoupler(child, feedback=1, smooth_option=0)
+        monkeypatch.setattr(coupler, "_bind_geometry", lambda: None)
+        monkeypatch.setattr(coupler, "_feedback_surface", lambda plan: None)
+        _prepared(coupler, child)
+        seen.clear()
+        coupler.feedback_commit(child)
+        results[road] = {name: getattr(parent.state, name).copy() for name in _MP8_SPECIES}
+        diagnosed = [name for name, *_ in seen]
+    before = _live_mixed_pair()[0].state
+    assert {"qr", "qi", "qs", "qg", "nr", "ni"} <= set(diagnosed)
+    for name, value in results["whole"].items():
+        np.testing.assert_array_equal(value, results["windows"][name], err_msg=name)
+        assert not np.array_equal(value, getattr(before, name)), name
+    # More than one window; each read once and handed to every species.
+    windows = {}
+    for name, operands, shape in seen:
+        windows.setdefault(operands, []).append(name)
+        assert shape[0] <= 4 and shape[1] <= 6
+    assert len(windows) > 1
+    assert len({tuple(names) for names in windows.values()}) == 1

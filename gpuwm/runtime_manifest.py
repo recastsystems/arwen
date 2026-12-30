@@ -45,6 +45,9 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import time
+from types import MappingProxyType
+from typing import Mapping
 
 from gpuwm import DISTRIBUTION_NAMES, __version__
 
@@ -361,6 +364,22 @@ def child_python_env(package: str = "gpuwm") -> dict[str, str]:
         return {}
     existing = os.environ.get("PYTHONPATH")
     return {"PYTHONPATH": os.pathsep.join([str(root), existing] if existing else [str(root)])}
+
+
+def child_module_env(environ=None) -> dict[str, str]:
+    """The whole environment of a ``python -m gpuwm...`` child that must run
+    the gpuwm this process runs.
+
+    ``-m`` puts the working folder first on the child's import path.  A
+    ``gpuwm prep`` typed inside a clone of the repository therefore prepared
+    with the clone's code, of whatever version, while the command itself was
+    the installed one; a ``numpy.py`` left there stopped it.
+    ``PYTHONSAFEPATH`` keeps the folder off that path; relative file names
+    still mean the working folder.
+    """
+
+    return {**(os.environ if environ is None else environ),
+            "PYTHONSAFEPATH": "1", **child_python_env()}
 
 
 def _is_compiled_bytecode(item) -> bool:
@@ -858,11 +877,300 @@ def provenance(root: Path, *,
     }
 
 
+# ---------------------------------------------------------------------------
+# The same implementation at two moments
+# ---------------------------------------------------------------------------
+
+#: Attempts per identity resolution.  The failure this exists for is
+#: transient and environmental -- a ``git`` that does not spawn -- not a
+#: repository answering "no".  Two retries cost milliseconds on a
+#: healthy box and are not paid at all outside the one install shape
+#: that can degrade this way (see :func:`settled_provenance`).
+IDENTITY_ATTEMPTS = 3
+#: An answer slower than this is not a git that failed to launch, so it is not asked for again.
+_SLOW_IDENTITY_SECONDS = 10.0
+
+#: The ``identity_source`` values a CHECKOUT can only reach by falling
+#: THROUGH the git branch of :func:`provenance`:
+#: that branch catches ``(OSError, SubprocessError)`` around its three
+#: ``git`` calls and continues down the ladder rather than raising, so
+#: one subprocess that fails to start re-answers the whole question from
+#: a lower rung.  The manifest rung is deliberately absent -- it is
+#: resolved BEFORE git and so is never a fall-through.
+_GIT_FALLTHROUGH_SOURCES = frozenset({
+    "installed-editable-source",
+    "installed-wheel-record",
+    "runtime-module-sha256-only",
+})
+
+#: The identity of a tree that is neither a manifest, nor a checkout,
+#: nor an installed distribution: a source tree someone copied into
+#: place.  The per-module digests written beside this identity still
+#: bind what ran.
+UNRESOLVED_PROVENANCE: Mapping[str, object] = MappingProxyType({
+    "git_commit": None, "git_tree": None, "git_status_short": None,
+    "identity_source": "runtime-module-sha256-only",
+    "distribution_manifest_sha256": None, "installed_wheel": None,
+    "installed_editable": None,
+})
+
+
+def settled_provenance(root: Path) -> dict[str, object]:
+    """:func:`provenance`, asked so that a git that does not answer cannot rename the install.
+
+    ``provenance`` wraps its three ``git`` calls in ``except (OSError,
+    subprocess.SubprocessError): pass`` and CONTINUES to the editable/wheel
+    ladder, so a single ``git rev-parse`` that fails to spawn, or a status that
+    runs out of its time on a busy machine, moves ``identity_source``,
+    ``git_commit``, ``git_tree``, ``git_status_short`` and one of
+    ``installed_wheel`` / ``installed_editable`` in one step, with nothing on
+    disk changed.  It lost a finished forecast its receipt, and refused the
+    added hours of a prepared HRRR start; see :func:`implementation_change`.
+
+    So a checkout that did not answer ``"git"`` is asked again.  The
+    precondition is a FILESYSTEM one -- ``.git`` is a name on disk --
+    because :func:`git_checkout_root` answers the same question by spawning
+    git, and during the outage this exists for it would answer "not a
+    checkout" every time and skip the retry that fixes it.  A wheel install
+    has no ``.git`` and so pays nothing, and its answer is :func:`provenance`'s
+    own, an :class:`IdentityError` included.
+
+    The keys are always the published ones: this mapping is hashed into
+    checkpoint headers, so ``git_status_unknown_reason`` stays out of it
+    (``git_status_short`` of ``None`` says that nobody could ask).
+    """
+
+    root = Path(root)
+    checkout = (root / ".git").exists()
+    identity: dict[str, object] = dict(UNRESOLVED_PROVENANCE)
+    for attempt in range(IDENTITY_ATTEMPTS):
+        asked = time.monotonic()
+        try:
+            identity = dict(provenance(root))
+        except IdentityError:
+            if not checkout:
+                raise
+            identity = dict(UNRESOLVED_PROVENANCE)
+        if identity.get("identity_source") not in _GIT_FALLTHROUGH_SOURCES:
+            break
+        if not checkout:
+            # Not a checkout at all.  This rung's answer is the truth
+            # rather than a degraded one -- pip knows exactly which
+            # artifact it wrote, and RECORD says so -- so asking again
+            # would only buy the same answer three times.
+            break
+        if time.monotonic() - asked > _SLOW_IDENTITY_SECONDS:
+            # Git was launched and ran out of its time (a copied checkout on a busy machine
+            # reads every file again at each status).  Three such waits in a row passed the
+            # stall bound, and a finished forecast was stopped for its commit name.
+            break
+        if attempt + 1 < IDENTITY_ATTEMPTS:
+            time.sleep(0.1 * (attempt + 1))
+    # A checkout that STILL did not answer "git" has now been asked
+    # IDENTITY_ATTEMPTS times, so this is no longer a hiccup: git
+    # cannot be launched at all.  The rung that answered instead reports
+    # on the tree PIP WAS POINTED AT, which in a linked worktree is a
+    # different tree entirely -- measured here: the worktree executing
+    # is eada530d and the editable rung answered c1b32d0, the main
+    # checkout's HEAD.  Nothing that runs came out of that tree, so the
+    # top-level commit is re-read from ``root``'s own ``.git``.
+    if checkout and identity.get("identity_source") in _GIT_FALLTHROUGH_SOURCES:
+        identity.update(_checkout_head_identity(root))
+    identity.pop("git_status_unknown_reason", None)
+    return identity
+
+
+def _checkout_head_identity(root: Path) -> dict[str, object]:
+    """The git half of the identity, for ``root`` and no other tree.
+
+    ``git_commit`` is read out of ``.git`` bytes in a format git has not
+    changed in its lifetime, so a process that cannot SPAWN git can
+    still say which commit is executing.  Worktree-aware, which is what
+    matters here: ``.git`` is a FILE in a linked worktree and this
+    project's work happens almost entirely in them.
+
+    ``git_tree`` and ``git_status_short`` stay ``None``, and say so: the
+    tree id lives inside the commit object and the working tree cannot
+    be inspected without git at all.  The comparison reads ``None`` as
+    "this was not asked" rather than as an answer.
+    """
+
+    from gpuwm.provenance import git_dir_identity
+
+    try:
+        head = git_dir_identity(root)
+    except Exception:                                   # noqa: BLE001
+        head = None
+    return {
+        "git_commit": None if head is None else str(head["commit_full"]),
+        "git_tree": None,
+        "git_status_short": None,
+    }
+
+
+def _tracked_status_lines(value: object) -> list[str] | None:
+    """``git status --short`` with its untracked (``??``) rows dropped.
+
+    ``None`` in, ``None`` out, because "nobody asked git" and "git found
+    nothing" are different statements and the caller reads the
+    difference.
+
+    Untracked files are not the forecast implementation.  A run that
+    writes anything inside the checkout creates them -- ``runs/`` is not
+    ignored, so a single scratch file lands in ``git status --short`` as
+    ``?? runs/...`` -- and comparing the raw list made such a run fail
+    its own receipt for having produced output.  Measured in this
+    worktree: 0 status lines before ``touch runs/probe``, 1 after.
+
+    What survives the filter is every TRACKED path git reports as
+    modified, added, deleted or renamed, which is the signal worth
+    keeping: it catches an edit to a tracked file anywhere in the tree,
+    including the many that ``source_sha256`` does not hash.
+    """
+
+    if value is None:
+        return None
+    return [str(line) for line in value if not str(line).startswith("??")]
+
+
+def _untracked_blind(value: object, *, unasked: bool = False) -> object:
+    """One identity component with its untracked-file COUNT removed.
+
+    ``installed_editable`` carries ``git.untracked_files`` -- an integer
+    counting exactly the rows :func:`_tracked_status_lines` drops -- so
+    on an editable install one scratch file moves the identity twice.
+    ``git.dirty`` and ``git.dirty_files`` count TRACKED changes and are
+    left alone, on purpose: they are the same signal the filtered status
+    lines carry, arriving from the other install shape.
+    ``unasked`` drops them too: git did not answer at one end, so there is
+    no working tree to compare, and the commit beside them still holds.
+    """
+
+    if not isinstance(value, Mapping):
+        return value
+    git = value.get("git")
+    if not isinstance(git, Mapping) or "untracked_files" not in git:
+        return value
+    dropped = {"untracked_files"}
+    if unasked:
+        dropped |= {"branch", "dirty", "dirty_files", "dirty_unknown_reason"}
+    return {**value,
+            "git": {key: item for key, item in git.items()
+                    if key not in dropped}}
+
+
+def _working_tree_unasked(value: object) -> bool:
+    """Whether an editable identity was read with a git that did not answer."""
+
+    git = value.get("git") if isinstance(value, Mapping) else None
+    return isinstance(git, Mapping) and git.get("dirty_unknown_reason") is not None
+
+
+def implementation_change(
+        before: Mapping[str, object], after: Mapping[str, object],
+) -> str | None:
+    """Name the component that moved, or ``None`` if nothing did.
+
+    A plain ``before != after`` conflated unrelated events, and the
+    cheap ones destroyed the expensive one.  A finished forecast --
+    every step integrated, every ``wrfout`` frame written and verified
+    -- loses its receipt to ``forecast runtime implementation changed
+    during run`` in two shapes that share no code with an implementation
+    change:
+
+    * one ``git rev-parse`` failing to spawn at the end of the run,
+      which drops :func:`provenance` through its
+      git branch and re-answers ``identity_source``, ``git_commit``,
+      ``git_tree``, ``git_status_short`` and ``installed_wheel`` /
+      ``installed_editable`` from a lower rung, all at once (that one is
+      now also retried -- see :func:`settled_provenance` -- so reaching
+      this comparison degraded is rare);
+    * the run creating ONE untracked file inside the checkout, which
+      appends a ``??`` row to ``git_status_short`` and increments
+      ``installed_editable.git.untracked_files``.  ``runs/`` is not
+      ignored, so that is not an unusual run: it is a run that writes
+      where it was told to.
+
+    So the components are compared on their own terms:
+
+    * ``source_sha256`` is compared ALWAYS and strictly.  It is read
+      from bytes on disk, it hashes the modules that ARE the
+      implementation, it cannot fail to resolve, and it is what
+      makes skipping anything else survivable.
+    * ``git_commit`` and ``git_tree`` are compared whenever BOTH ends
+      resolved them.  ``None`` means "this was not asked", which is an
+      unanswered question rather than a changed answer.
+      :func:`settled_provenance` guarantees both describe one tree, so they
+      stay comparable even when the rung underneath them changed.
+    * ``git_status_short`` is compared, both ends resolved, over TRACKED
+      paths only.
+    * ``distribution_manifest_sha256``, ``installed_wheel``,
+      ``installed_editable`` and ``installed_source_content`` are
+      compared only when the SAME rung answered at both ends.  A sealed
+      manifest, a wheel RECORD, an editable git tree and a source tree's
+      content answer different questions, and one rung's answer
+      measured against another's is not a comparison.
+    * ``identity_source`` is not compared at all.  It names which
+      RESOLVER answered, not which code is executing, and the only way
+      it moves while every digest above holds is the fall-through this
+      exists for.  An install genuinely replaced mid-run rewrites the
+      ten hashed modules and is caught by ``source_sha256``.
+
+    That is narrower than the old test in exactly one case: a commit
+    that lands mid-run, touches none of the ten hashed files and no
+    tracked file at all, AND coincides with a git failure at one end.
+    Every other real change still fails: a tracked edit to a hashed file
+    moves ``source_sha256``, a tracked edit anywhere else moves the
+    filtered ``git_status_short``, and a HEAD that moves while git works
+    moves ``git_commit``.
+    """
+
+    if before == after:
+        return None
+    # 1. The bytes on disk.  Always, strictly.
+    first = dict(before.get("source_sha256") or {})
+    second = dict(after.get("source_sha256") or {})
+    for name in sorted(set(first) | set(second)):
+        if first.get(name) != second.get(name):
+            return (f"source_sha256 {name} {first.get(name)} -> "
+                    f"{second.get(name)}")
+    # 2. The commit and the tree, whenever both ends resolved them.
+    #    settled_provenance guarantees both describe root and no other
+    #    tree, so they stay comparable even across a changed rung.
+    for field in ("git_commit", "git_tree"):
+        one, other = before.get(field), after.get(field)
+        if one is None or other is None:
+            continue
+        if one != other:
+            return f"{field} {one!r} -> {other!r}"
+    # 3. The rung's OWN artifact, only when the same rung answered at
+    #    both ends.  A wheel RECORD, an editable source tree and a
+    #    sealed manifest answer three different questions; comparing one
+    #    rung's answer against another's is not a comparison at all.
+    if before.get("identity_source") == after.get("identity_source"):
+        for field in ("distribution_manifest_sha256", "installed_wheel",
+                      "installed_editable", "installed_source_content"):
+            unasked = (_working_tree_unasked(before.get(field))
+                       or _working_tree_unasked(after.get(field)))
+            one = _untracked_blind(before.get(field), unasked=unasked)
+            other = _untracked_blind(after.get(field), unasked=unasked)
+            if one is None or other is None:
+                continue
+            if one != other:
+                return f"{field} {one!r} -> {other!r}"
+    # 4. The working tree, tracked paths only.
+    one = _tracked_status_lines(before.get("git_status_short"))
+    other = _tracked_status_lines(after.get("git_status_short"))
+    if one is not None and other is not None and one != other:
+        return f"git_status_short {one!r} -> {other!r}"
+    return None
+
+
 __all__ = [
-    "IdentityError", "KNOWN_BACKENDS", "MANIFEST_ENV",
-    "ManifestError", "RUNTIME_SCHEMA", "git_checkout_root",
-    "child_python_env", "installed_distribution", "load_manifest", "manifest_defects",
-    "manifest_from_environment", "provenance", "serving_import_root",
+    "IDENTITY_ATTEMPTS", "IdentityError", "KNOWN_BACKENDS", "MANIFEST_ENV",
+    "ManifestError", "RUNTIME_SCHEMA", "UNRESOLVED_PROVENANCE", "git_checkout_root",
+    "child_module_env", "child_python_env", "implementation_change", "installed_distribution", "load_manifest", "manifest_defects",
+    "manifest_from_environment", "provenance", "serving_import_root", "settled_provenance",
     "source_content_identity", "source_tree_identity",
     "validate_manifest", "wheel_record_identity",
 ]

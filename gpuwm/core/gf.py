@@ -198,6 +198,10 @@ _OUT_SCA = ("raincv", "pratec", "htop", "hbot", "xmb_shallow", "pret",
             "prets", "cuten", "cutens")
 _OUT_ISCA = ("ktop_deep", "k22_shallow", "kbcon_shallow", "ktop_shallow",
              "kbcon", "ktop")
+#: Level fields and words a column that one launch hands over and takes back beside its workspace: the inputs, the zeros
+#: of a lane the driver does not hold, and the outputs.
+LAUNCH_FIELDS = 1 + len(_IN_LEV) + len(_OUT_LEV)
+LAUNCH_WORDS = len(_IN_SCA) + 4 + 3 + len(_OUT_SCA) + len(_OUT_ISCA)
 
 
 def _gf_module(nz: int, *, spp_conv: int = 0, closed_column: bool = False):
@@ -775,6 +779,9 @@ GD_OUT_LEV = ("rthcuten", "rqvcuten", "rqccuten", "rqicuten", "gd_cloud",
               "gd_cloud2")
 GD_OUT_SCA = ("raincv", "pratec", "htop", "hbot") + GD_APR + ("pret",)
 GD_OUT_ISCA = ("ktop_deep", "kbcon", "ktop", "ierr", "k22")
+#: The same for one launch of Grell-Devenyi.
+GD_LAUNCH_FIELDS = 1 + len(GD_IN_LEV) + len(GD_OUT_LEV)
+GD_LAUNCH_WORDS = len(GD_IN_SCA) + 2 + len(GD_OUT_SCA) + len(GD_OUT_ISCA)
 #: WRF's module_model_constants as the cumulus driver hands them to
 #: GRELLDRV: XLV, CP = 7*R_D/2, G, R_V (all float32).
 from gpuwm.core.constants import CP as _GD_CP, G as _GD_G, RV as _GD_RV, XLV as _GD_XLV

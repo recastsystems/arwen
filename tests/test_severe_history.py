@@ -103,20 +103,40 @@ def test_severe_preset_preserves_native_selection_and_honors_explicit_drop():
     between = HistorySelection(full_history_interval_s=3600, between_preset='severe',
                                between_history_add=('TSK',)).for_lead(300)
     assert set(between.select(frame)) == set(frame)
-    assert between.keeps('TSK') and not between.keeps('W_UP_MAX')
+    assert between.keeps('TSK') and not between.keeps('QKE')
+    # A file starts the interval's maxima again, so it holds them; W_UP_MAX was left out.
+    assert between.keeps('W_UP_MAX')
     assert set(HistorySelection(preset='severe', history_drop=('MAX_GUST10',)).select(
         frame)) == set(frame) - {'MAX_GUST10'}
 
 
+def _in_tiles(slots, **scratch):
+    """A domain in tiles between two steps: its arrays in the store, the state it was laid out from beside it."""
+    return NS(existing_scratch=scratch.get, _streamed_domain=NS(
+        store={'scratch/' + slot: row for slot, row in slots.items()}, scalars={}))
+
+
 def test_streamed_reset_changes_only_the_interval_rows():
-    from gpuwm.runtime import _reset_streamed_up_heli_max
     slots = _planes()
     saved = {name: row.copy() for name, row in slots.items()}
-    _reset_streamed_up_heli_max(NS(store={'scratch/' + s: a for s, a in slots.items()}))
+    reset_up_heli_max(_in_tiles(slots))
     for slot in severe.RESET_SLOTS:
         assert not slots[slot].view('u4').any()
     for slot in set(slots) - set(severe.RESET_SLOTS):
         assert saved[slot].tobytes() == slots[slot].tobytes()
+
+
+@pytest.mark.parametrize('owner', ['frame', 'gsd_diagnostics'])
+def test_the_updraft_helicity_window_in_tiles_ends_where_the_whole_domains_ends(owner):
+    """THE BREAKAGE THIS PREVENTS (3.1.2): with gsd_diagnostics = 1 the maximum runs for reset_interval1, and a run in tiles
+    set it to zero at every frame, so frames every 15 minutes showed the last quarter hour where a whole run showed the hour."""
+    import inspect
+    from gpuwm import runtime
+    window = np.full((3, 4), 7, np.float32)
+    reset_up_heli_max(_in_tiles({'up_heli_max': window}, **({} if owner == 'frame' else {'gsd_step_count': np.zeros(1)})))
+    assert (window == (0 if owner == 'frame' else 7)).all()
+    # The loop asks for the reset in one place alone: a second one knew nothing of the window's owner.
+    assert 'scratch/up_heli_max' not in inspect.getsource(runtime)
 
 
 @pytest.mark.parametrize('route', ['resident-copy', 'host-frame', 'checkpoint-copy',

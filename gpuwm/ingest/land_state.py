@@ -70,6 +70,7 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm import start_files
 from gpuwm.io import npfiles
 
 _TABLE = Path(__file__).resolve().parent.parent / "data" / "soil" / "land-state.v1.json"
@@ -93,6 +94,8 @@ class LandStateContext:
     grid: object
     valid_time: datetime
     cache_dir: Path | None = None
+    #: The forcing's folders, where a donor's own file may lie already.
+    forcing: tuple[Path, ...] = ()
 
     @property
     def latitude(self) -> np.ndarray:
@@ -124,14 +127,14 @@ class SoilClassPosition:
     moisture_fields: str | None = None
 
 
-def land_state_context(grid, valid_time, cache_dir=None) -> LandStateContext | None:
+def land_state_context(grid, valid_time, cache_dir=None, forcing=()) -> LandStateContext | None:
     """Context from a projected grid (``latlon_mass``, read when a donor needs it) and the start time.
 
     ``None`` when the valid time is unknown (the donor then says so)."""
 
     if valid_time is None:
         return None
-    return LandStateContext(grid, valid_time, cache_dir)
+    return LandStateContext(grid, valid_time, cache_dir, tuple(forcing))
 
 
 _RULES: dict | None = None
@@ -246,8 +249,10 @@ def identify_source_soil(fields: Mapping[str, object], soil_layer_contract=None)
                     ((MAPPED_SOIL_MOISTURE, len(nodes)),))
         bounds = [(int(round(top * 100.0)), int(round(bottom * 100.0)))
                   for top, bottom in soil_layer_bounds(soil_layer_contract, "source_layers")]
-        return (_model_for_ladder(rules, layers=bounds), f"layers {bounds} cm",
-                ((MAPPED_SOIL_MOISTURE, len(bounds)),))
+        # Named where the layers are a part of their model's ladder (AIFS
+        # without its donor, deep_soil_donor.primary_soil_layer_contract).
+        return (soil_layer_contract.get("source_soil_model") or _model_for_ladder(rules, layers=bounds),
+                f"layers {bounds} cm", ((MAPPED_SOIL_MOISTURE, len(bounds)),))
     if "SOILW" in fields and "SOILT" in fields:
         from gpuwm.ingest.soil import HRRR_SOIL_NODE_DEPTHS_M
         nodes = [int(round(float(depth) * 100.0)) for depth in HRRR_SOIL_NODE_DEPTHS_M]
@@ -279,29 +284,36 @@ def _hydraulics(rules, model: str, soil_class: np.ndarray):
     """
 
     spec = rules["soil_models"][model]["hydraulics"]
-    nan = np.full(soil_class.shape, np.nan)
     if spec.startswith("SOILPARM:"):
         from gpuwm.core.noah import load_tables
         table = load_tables(mminsl=spec.split(":", 1)[1])
-        count = len(table.wltsmc)
-        valid = (soil_class >= 1) & (soil_class <= count) & (soil_class != _STAS_WATER)
-        index = np.clip(soil_class - 1, 0, count - 1)
-        out = []
-        for name in ("wltsmc", "refsmc", "drysmc", "maxsmc"):
-            values = np.asarray(getattr(table, name), dtype=np.float64)
-            out.append(np.where(valid, values[index], np.nan))
-        return tuple(out)
+        rows = np.full((4, len(table.wltsmc) + 1), np.nan)
+        for row, name in zip(rows, ("wltsmc", "refsmc", "drysmc", "maxsmc")):
+            row[1:] = getattr(table, name)
+            row[_STAS_WATER] = np.nan
+        return tuple(_of_class(row, soil_class) for row in rows)
     block = rules["hydraulics"][spec]
-    mapping = block["class_from_stas"]
-    wp, fc = nan.copy(), nan.copy()
+    wilting, capacity = (_by_stas(block, lambda cls: block["classes"][str(cls)][key]) for key in ("wilting_point", "field_capacity"))
+    nan = np.full(soil_class.shape, np.nan)
+    return _of_class(wilting, soil_class), _of_class(capacity, soil_class), nan, nan
+
+
+def _by_stas(block, value_of) -> np.ndarray:
+    """``value_of(class)`` of a hydraulics block for each STAS class number; NaN on numbers it does not map."""
+
+    mapping = {int(stas): cls for stas, cls in block["class_from_stas"].items() if stas != "comment"}
+    values = np.full(max(mapping) + 1, np.nan)
     for stas, cls in mapping.items():
-        if stas == "comment":
-            continue
-        row = block["classes"][str(cls)]
-        cells = soil_class == int(stas)
-        wp[cells] = row["wilting_point"]
-        fc[cells] = row["field_capacity"]
-    return wp, fc, nan, nan
+        values[stas] = value_of(cls)
+    return values
+
+
+def _of_class(values, soil_class, into=None) -> np.ndarray:
+    """``values[class]`` at each cell; NaN for a class outside them."""
+
+    from gpuwm.ingest.field_formula import compute
+    return compute("where((soil >= 0) & (soil < classes), take(values, where((soil >= 0) & (soil < classes), soil, 0)), none)",
+                   values=values, soil=soil_class, classes=len(values), none=float("nan"), into=into)
 
 
 # ---------------------------------------------------------------------------
@@ -362,78 +374,13 @@ def _mapped_hydraulics(row, values, latitude, longitude, spacing_deg):
     spacing keeps the class of its point.
     """
 
-    classes = _class_map(row)
+    from gpuwm.ingest import host_arrays
+
     step = float(row["spacing_deg"])
-    rows, columns = classes.shape
     dlat, dlon = (step, step) if spacing_deg is None else (abs(float(v)) for v in spacing_deg)
-    y = (90.0 - np.asarray(latitude, dtype=np.float64)) / dlat
-    x = np.mod(np.asarray(longitude, dtype=np.float64), 360.0) / dlon
-    j0, i0 = np.floor(y), np.floor(x)
-    fy, fx = y - j0, x - i0
-
-    def at(j, i):
-        return classes[np.clip(np.rint(j).astype(np.int64), 0, rows - 1),
-                       np.mod(np.rint(i).astype(np.int64), columns)]
-
-    usable = np.isfinite(values).all(axis=1)
-    table = np.where(usable[:, None], values, 0.0)
-    between = bool(y.size) and _between_points(row, spacing_deg)
-    if between:
-        # Each source point's mean once, however many target cells share it.
-        first_j, first_i = int(j0.min()), int(i0.min())
-
-        def soils_of(first, last, spacing):
-            """The map points round each source point along one axis, with their weights."""
-            centre = np.arange(first, last + 2) * spacing / step
-            near = np.floor(centre)
-            for offset in range(-int(np.ceil(spacing / step)), int(np.ceil(spacing / step)) + 2):
-                weight = np.round(np.clip(1.0 - np.abs(near + offset - centre) * step / spacing, 0.0, 1.0), 9)
-                if weight.any():
-                    yield near + offset, weight
-
-        means = np.zeros((int(j0.max()) + 2 - first_j, int(i0.max()) + 2 - first_i, 3))
-        soils = np.zeros(means.shape[:2])
-        across = list(soils_of(first_i, int(i0.max()), dlon))
-        for j, along in soils_of(first_j, int(j0.max()), dlat):
-            for i, cross in across:
-                found = at(j[:, None], i[None])
-                share = along[:, None] * cross[None] * usable[found]
-                means += table[found] * share[..., None]
-                soils += share
-        means /= np.where(soils > 0, soils, 1.0)[..., None]
-    total, weight = np.zeros((3,) + y.shape), np.zeros(y.shape)
-    for dj, di, w in ((0, 0, (1 - fy) * (1 - fx)), (0, 1, (1 - fy) * fx),
-                      (1, 0, fy * (1 - fx)), (1, 1, fy * fx)):
-        if between:
-            point = (j0 + dj - first_j).astype(np.int64), (i0 + di - first_i).astype(np.int64)
-            mean, soil = means[point], soils[point] > 0
-        else:
-            found = at((j0 + dj) * dlat / step, (i0 + di) * dlon / step)
-            mean, soil = table[found], usable[found]
-        share = np.where(soil, w, 0.0)
-        total += np.moveaxis(mean, -1, 0) * share
-        weight += share
-    known = weight > 1e-9
-    out = np.where(known, total / np.where(known, weight, 1.0), np.nan)
-    reach = int(round(float(row["search_radius_deg"]) / step))
-    centre_j, centre_i = y * dlat / step, x * dlon / step
-    for dj, di in _offsets(reach):
-        need = ~known
-        if not need.any():
-            break
-        found = at(centre_j[need] + dj, centre_i[need] + di)
-        hit = usable[found]
-        index = tuple(axis[hit] for axis in np.nonzero(need))
-        out[(slice(None),) + index] = values[found[hit]].T
-        known[index] = True
-    return out, known
-
-
-def _offsets(reach: int):
-    """Neighbour offsets within ``reach``, nearest first, the point itself first of all."""
-
-    return sorted(((dj, di) for dj in range(-reach, reach + 1) for di in range(-reach, reach + 1)),
-                  key=lambda offset: offset[0] ** 2 + offset[1] ** 2)
+    return host_arrays.mapped_hydraulics(_class_map(row), step, values, latitude, longitude, dlat, dlon,
+                                         between=_between_points(row, spacing_deg),
+                                         reach=int(round(float(row["search_radius_deg"]) / step)))
 
 
 def _named_class_map(maps, soil_source):
@@ -476,6 +423,9 @@ def _source_hydraulics(rules, model: str, soil_class, peak, *, latitude=None, lo
     class that can.
     """
 
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.field_formula import compute, count
+
     wp, fc, _, _ = _hydraulics(rules, model, soil_class)
     spec = rules["soil_models"][model]
     maps = spec.get("soil_class_maps", ())
@@ -483,32 +433,22 @@ def _source_hydraulics(rules, model: str, soil_class, peak, *, latitude=None, lo
         return wp, fc, None, {}
     block = rules["hydraulics"][spec["hydraulics"]]
     values = _class_values(block)
-    sat = np.full(soil_class.shape, np.nan)
-    for stas, cls in block["class_from_stas"].items():
-        if stas != "comment":
-            sat[soil_class == int(stas)] = values[int(cls), 2]
-    out = np.stack([wp, fc, sat])
+    out = host_arrays.stack([wp, fc, _of_class(_by_stas(block, lambda cls: values[int(cls), 2]), soil_class)])
     row = class_map_row(maps, moisture_fields, soil_source)
-    known = np.zeros(soil_class.shape, dtype=bool)
     if latitude is not None and longitude is not None:
         mapped, known = _mapped_hydraulics(row, values, latitude, longitude, spacing_deg)
         # A target cell without texture of its own (water) stays without one.
-        known &= np.isfinite(wp)
-        out = np.where(known, mapped, out)
-    tolerance = float(block["porosity_tolerance"])
-    peak = np.where(np.isfinite(peak), peak, -np.inf)
-    impossible = np.isfinite(out[2]) & (peak > out[2] + tolerance)
+        compute("known & isfinite(wp)", known=known, wp=wp, into=known)
+        compute("where(known, mapped, out)", known=known, mapped=mapped, out=out, into=out)
+    else:
+        known = np.zeros(soil_class.shape, dtype=bool)
     order = [c for c in np.argsort(np.where(np.isfinite(values[:, 2]), values[:, 2], np.inf), kind="stable")
              if np.isfinite(values[c, 2])]
-    replaced = np.zeros(soil_class.shape, dtype=bool)
-    for cls in order:
-        take = impossible & ~replaced & ((values[cls, 2] + tolerance >= peak) | (cls == order[-1]))
-        out[:, take] = values[cls][:, None]
-        replaced |= take
+    replaced = host_arrays.class_that_holds(peak, values, order, float(block["porosity_tolerance"]), out)
     near = (f", mean of the soils within {max(abs(float(v)) for v in spacing_deg):g} degrees"
             if _between_points(row, spacing_deg) else "")
     receipt = {
-        "source_soil_class": (f"map {row['id']}{near}" if known.any() else
+        "source_soil_class": (f"map {row['id']}{near}" if count("known", known=known) else
                               "target texture: this route passed no position"),
         "_known": known, "_replaced": replaced,
     }
@@ -520,11 +460,48 @@ def _class_receipt(receipt, cells) -> dict:
 
     if not receipt:
         return {}
+    from gpuwm.ingest.field_formula import count
+
     known, replaced = receipt["_known"], receipt["_replaced"]
     return {"source_soil_class": receipt["source_soil_class"],
-            "cells_with_mapped_class": int(np.count_nonzero(cells & known)),
-            "cells_with_texture_class": int(np.count_nonzero(cells & ~known)),
-            "cells_class_could_not_hold_the_water": int(np.count_nonzero(cells & replaced))}
+            "cells_with_mapped_class": count("cells & known", cells=cells, known=known),
+            "cells_with_texture_class": count("cells & ~known", cells=cells, known=known),
+            "cells_class_could_not_hold_the_water": count("cells & replaced", cells=cells, replaced=replaced)}
+
+
+def _classes(soil_type) -> np.ndarray:
+    """A field of soil classes as whole numbers."""
+
+    from gpuwm.ingest.field_formula import compute
+    soil_type = np.asarray(soil_type)
+    return compute("int64(round(float64(soil)))", soil=soil_type)
+
+
+def _wettest(levels) -> np.ndarray:
+    """The greatest value of the levels at each cell, float64."""
+
+    from gpuwm.ingest.field_formula import compute
+    peak = compute("float64(level)", level=levels[0])
+    for level in levels[1:]:
+        compute("maximum(peak, level)", peak=peak, level=level, into=peak)
+    return peak
+
+
+def _usable(wp_s, fc_s, wp_t, fc_t) -> np.ndarray:
+    """Where both soil models have a wilting point and a field capacity above it."""
+
+    from gpuwm.ingest.field_formula import compute
+    return compute("isfinite(wp_s) & isfinite(fc_s) & (fc_s > wp_s) & isfinite(wp_t) & isfinite(fc_t)",
+                   wp_s=wp_s, fc_s=fc_s, wp_t=wp_t, fc_t=fc_t)
+
+
+def _level_means(values, cells) -> list[float]:
+    """Each level's mean over the cells chosen; none where no cell is."""
+
+    from gpuwm.ingest.field_formula import mean
+    from gpuwm.ingest.host_arrays import selected
+    chosen = [selected(level, cells) for level in values]
+    return [mean(level) for level in chosen] if chosen and chosen[0].size else []
 
 
 def _index_remap(theta, cells, source, target):
@@ -563,21 +540,23 @@ def soil_moisture_index_remap(theta, soil_class, *, source_model: str, target_mo
     that cannot hold the water found there.
     """
 
+    from gpuwm.ingest.field_formula import compute, count, flags
+    from gpuwm.ingest.host_arrays import contiguous, owned
+
     rules = load_rules()
-    theta = np.asarray(theta, dtype=np.float64)
-    soil_class = np.rint(np.asarray(soil_class, dtype=np.float64)).astype(np.int64)
     if source_model == target_model:
-        return theta.copy(), {"moisture": "copied: source and target share a soil model",
+        return owned(np.asarray(theta)), {"moisture": "copied: source and target share a soil model",
                               "source_soil_model": source_model, "target_soil_model": target_model}
+    theta, soil_class = contiguous(theta), _classes(soil_class)
     wp_s, fc_s, sat_s, class_receipt = _source_hydraulics(
-        rules, source_model, soil_class, theta.max(axis=0), latitude=latitude,
+        rules, source_model, soil_class, _wettest(theta), latitude=latitude,
         longitude=longitude, spacing_deg=source_spacing_deg, soil_source=soil_source)
     wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, target_model, soil_class)
-    usable = (np.isfinite(wp_s) & np.isfinite(fc_s) & (fc_s > wp_s)
-              & np.isfinite(wp_t) & np.isfinite(fc_t))
+    cells = _usable(wp_s, fc_s, wp_t, fc_t)
     if land is not None:
-        usable &= np.asarray(land, dtype=bool)
-    cells = usable & np.isfinite(theta).all(axis=0)
+        compute("cells & land", cells=cells, land=flags(land), into=cells)
+    for level in theta:
+        compute("cells & isfinite(level)", cells=cells, level=level, into=cells)
     converted, bounded = _index_remap(theta, cells, (wp_s, fc_s, sat_s), (wp_t, fc_t, dry_t, sat_t))
     return converted, {
         "moisture": "soil-moisture index remap",
@@ -585,9 +564,9 @@ def soil_moisture_index_remap(theta, soil_class, *, source_model: str, target_mo
         "table": _TABLE.name,
         "formula": _FORMULA if sat_s is None else _FORMULA_WET,
         **_class_receipt(class_receipt, cells),
-        "cells_converted": int(np.count_nonzero(cells)),
-        "level_mean_before": [round(float(theta[k][cells].mean()), 4) for k in range(theta.shape[0])] if cells.any() else [],
-        "level_mean_after": [round(float(converted[k][cells].mean()), 4) for k in range(theta.shape[0])] if cells.any() else [],
+        "cells_converted": count("cells", cells=cells),
+        "level_mean_before": [round(mean, 4) for mean in _level_means(theta, cells)],
+        "level_mean_after": [round(mean, 4) for mean in _level_means(converted, cells)],
         "values_bounded": bounded,
     }
 
@@ -651,6 +630,7 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
     """
 
     from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.field_formula import compute, count, flags
 
     rules = load_rules()
     target = target_soil_model(sf_surface_physics)
@@ -685,14 +665,14 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
         receipt["moisture"] = f"copied: the table's copy pair {source} -> {target}"
         return fields, receipt
 
-    soil_class = np.rint(np.asarray(_host(soil_type), dtype=np.float64)).astype(np.int64)
+    soil_class = _classes(_host(soil_type))
     donor_layers = (soil_layer_contract or {}).get("deep_donor_layers")
     first = 0 if donor_layers is None else int(donor_layers["first_index"])
     latitude = longitude = peak = None
     if rules["soil_models"][source].get("soil_class_maps"):
         from gpuwm.ingest.soil_contract import MAPPED_SOIL_MOISTURE
-        columns = [np.asarray(_host(fields[name]), dtype=np.float64) for name, _ in keys]
-        peak = np.max([c if c.ndim == 2 else c[first:].max(axis=0) for c in columns], axis=0)
+        columns = [np.asarray(_host(fields[name])) for name, _ in keys]
+        peak = _wettest([level for c in columns for level in (c[None] if c.ndim == 2 else c[first:])])
         if context is not None:
             latitude, longitude = context.latitude, context.longitude
             if latitude.shape != soil_class.shape:
@@ -707,24 +687,25 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
     wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, target, soil_class)
     land = np.ones(soil_class.shape, dtype=bool)
     if landmask is not None:
-        land &= _host(landmask) >= 0.5
+        compute("land & (landmask >= 0.5)", land=land, landmask=_host(landmask), into=land)
     if lake_mask is not None:
-        land &= ~_host(lake_mask).astype(bool)
-    usable = (land & np.isfinite(wp_s) & np.isfinite(fc_s) & (fc_s > wp_s)
-              & np.isfinite(wp_t) & np.isfinite(fc_t))
-    if not usable.any():
+        compute("land & ~lake", land=land, lake=flags(_host(lake_mask)), into=land)
+    usable = _usable(wp_s, fc_s, wp_t, fc_t)
+    compute("usable & land", usable=usable, land=land, into=usable)
+    land_cells, usable_cells = count("land", land=land), count("usable", usable=usable)
+    if not usable_cells:
         # No cell to remap: the domain is water (the hydraulics are NaN on
         # STAS water by design), so the moisture is copied as on the water
         # cells of every coast domain.  The air-dry/saturation check below
         # read the whole grid before the land mask, and an all-sea domain
         # failed its preparation on it (10 Dec 2026: a 600 km box following
         # a Southern Ocean low, GFS soil into RUC, refused at preparation).
-        receipt["moisture"] = ("copied: no land cell in the domain" if not land.any()
+        receipt["moisture"] = ("copied: no land cell in the domain" if not land_cells
                                else "copied: no land cell carries both soil models' hydraulics")
         receipt["land_cells_converted"] = 0
-        receipt["land_cells_without_hydraulics"] = int(np.count_nonzero(land))
+        receipt["land_cells_without_hydraulics"] = land_cells
         return fields, receipt
-    if np.isnan(dry_t[usable]).any() or np.isnan(sat_t[usable]).any():
+    if count("usable & (isnan(dry) | isnan(sat))", usable=usable, dry=dry_t, sat=sat_t):
         # A target row without air-dry/saturation values would bound the
         # remapped moisture to NaN on the land it converts.
         raise ValueError(f"target soil model {target!r} must carry air-dry/saturation values")
@@ -735,7 +716,8 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
             from gpuwm.ingest.soil_downscale import _frac_box_mean
 
             def cell_mean(values):
-                return np.where(usable, _frac_box_mean(values, usable, width_x, width_y), values)
+                return compute("where(usable, mean, values)", usable=usable, values=values,
+                               mean=_frac_box_mean(values, usable, width_x, width_y))
 
             wp_s, fc_s = cell_mean(wp_s), cell_mean(fc_s)
             wp_t, fc_t, dry_t, sat_t = (cell_mean(v) for v in (wp_t, fc_t, dry_t, sat_t))
@@ -749,30 +731,29 @@ def convert_source_soil_moisture(fields, *, sf_surface_physics, soil_type,
         if first:
             kept = values[:first]
             values = values[first:]
-        dtype = values.dtype if values.dtype.kind == "f" else np.float32
-        theta = np.asarray(values, dtype=dtype if dtype in (np.float32, np.float64) else np.float64)
+        dtype = values.dtype if values.dtype.kind == "f" else np.dtype(np.float32)
+        theta = host_arrays.contiguous(values, dtype if dtype in (np.float32, np.float64) else np.float64)
         stacked = theta if theta.ndim == 3 else theta[None]
         converted, cells, bounded_count = host_arrays.soil_water_remap(
             stacked, usable, (wp_s, fc_s, sat_s), (wp_t, fc_t, dry_t, sat_t), whole=True)
         clipped += bounded_count
-        converted = converted.reshape(theta.shape).astype(dtype, copy=False)
-        theta = theta.astype(np.float64, copy=False)
-        if theta.ndim == 3:
-            before += [float(theta[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
-            after += [float(converted[k][cells].mean()) for k in range(theta.shape[0])] if cells.any() else []
-        elif cells.any():
-            before.append(float(theta[cells].mean()))
-            after.append(float(converted[cells].mean()))
+        converted = host_arrays.contiguous(converted, dtype)
+        before += _level_means(host_arrays.contiguous(stacked), cells)
+        after += _level_means(converted, cells)
+        converted = converted.reshape(theta.shape)
         if first:
-            converted = np.concatenate([np.asarray(kept, dtype=converted.dtype), converted], axis=0)
+            whole = np.empty((first + converted.shape[0], *converted.shape[1:]), converted.dtype)
+            for into, part in ((whole[:first], kept), (whole[first:], converted)):
+                compute("part", part=part, into=into, dtype=converted.dtype)
+            converted = whole
         out[name] = converted
     if first:
         receipt["layers_kept_as_published"] = first
     receipt.update({
         "moisture": "soil-moisture index remap",
         "formula": _FORMULA if sat_s is None else _FORMULA_WET,
-        "land_cells_converted": int(np.count_nonzero(usable)),
-        "land_cells_without_hydraulics": int(np.count_nonzero(land & ~usable)),
+        "land_cells_converted": usable_cells,
+        "land_cells_without_hydraulics": land_cells - usable_cells,
         "layer_mean_before": [round(value, 4) for value in before],
         "layer_mean_after": [round(value, 4) for value in after],
         "values_bounded": clipped,
@@ -814,35 +795,44 @@ def _cache_root(context: LandStateContext) -> Path:
     return Path(base) / "gpuwm" / "land-state"
 
 
-def _fetch_donor_file(donor, cycle: datetime, root: Path) -> Path:
+def _donor_file(donor, cycle: datetime, root: Path, forcing=()) -> start_files.StartFile:
     from tools import download_hrrr_native_subset as transport
 
-    url = donor["transport"]["url"].format(cycle=cycle)
-    folder = root / donor["id"] / f"{cycle:%Y%m%d%H}"
-    destination = folder / "soil.grib2"
-    if destination.is_file():
-        with destination.open("rb") as stream:
-            head = stream.read(4)
-            stream.seek(-4, os.SEEK_END)
-            tail = stream.read(4)
-        if head == b"GRIB" and tail == b"7777":
-            return destination
-        destination.unlink()
-    folder.mkdir(parents=True, exist_ok=True)
-    index_path = folder / "soil.grib2.idx"
-    if index_path.exists():
-        index_path.unlink()
-    transport._download_subset(
-        url=url, index_url=url + donor["transport"]["index_suffix"],
-        index_path=index_path, destination=destination,
-        kind=donor["transport"]["kind"], workers=8, retries=5)
-    return destination
+    spec, here = donor["transport"], donor["transport"]["forcing_files"]
+    return start_files.StartFile(
+        kind="soil", what=spec["what"].format(cycle=cycle), why=spec["why"],
+        urls=tuple(url.format(cycle=cycle) for url in (spec["url"], *spec.get("mirrors", ()))),
+        path=root / donor["id"] / f"{cycle:%Y%m%d%H}" / "soil.grib2", about_bytes=spec["about_bytes"],
+        records=start_files.Records(transport._parse_index, transport._soil_selection,
+                                    lambda url: url + spec["index_suffix"]),
+        local=start_files.records_from(
+            forcing, [name.format(cycle=cycle) for name in here["names"]], cycle,
+            {tuple(kind) for kind in here["records"]}, transport.SOIL_RECORD_COUNT))
+
+
+def _fetch_donor_file(donor, cycle: datetime, root: Path, forcing=()) -> Path:
+    return start_files.fetch(_donor_file(donor, cycle, root, forcing))
+
+
+def wanted_files(context, *, sf_surface_physics, source=None) -> list[start_files.StartFile]:
+    """The donor analysis a start asks for (:func:`gpuwm.start_files.wanted`): the first one that covers it."""
+
+    rules, target = load_rules(), target_soil_model(sf_surface_physics)
+    start = _utc(context.valid_time)
+    model = [word for word in re.split(r"[^a-z0-9]+", str(source or "").lower()) if word != "noaa"][:1]
+    for donor in rules["donors"]:
+        if donor["soil_model"] != target or _disabled() or model and model[0].startswith(
+                tuple(donor["own_sources"])) or _donor_reason(donor, context, start) is not None:
+            continue
+        return [_donor_file(donor, start.replace(tzinfo=None), _cache_root(context), context.forcing)]
+    return []
 
 
 def _decode_donor(donor, path: Path):
     """``(moisture (L, ny, nx) float32, level depths m, projection)``."""
 
     from gpuwm.grib2_stack import stack_grib2
+    from gpuwm.ingest.host_arrays import contiguous, take_levels
 
     spec = donor["grib2"]["soil_moisture"]
     selector = dict(key="soil_moisture", discipline=spec["discipline"],
@@ -856,7 +846,7 @@ def _decode_donor(donor, path: Path):
             raise ValueError(f"donor {donor['id']}: expected a Lambert grid")
         levels = np.asarray(field.levels, dtype=np.float64)
         order = np.argsort(levels)
-        values = np.array(field.array, dtype=np.float32)[order]
+        values = take_levels(contiguous(field.array, np.float32), order)
         projection = dict(field.projection)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -905,11 +895,12 @@ def _donor_soil(rules, donor, model: str, shape, start):
     if row is None or wrf_exact or start < _utc(datetime.fromisoformat(row["valid_from"].replace("Z", "+00:00"))):
         return None
     with npfiles.load(_TABLE.parent / row["file"]) as stored:
-        soil_class = stored["soil_class"].astype(np.int64)
+        soil_class = _classes(stored["soil_class"])
     if soil_class.shape != tuple(shape):
         raise ValueError(f"{row['file']} is {soil_class.shape}, the donor analysis {tuple(shape)}")
+    from gpuwm.ingest.host_arrays import stack
     wp, fc, _, sat = _hydraulics(rules, model, soil_class)
-    return np.stack([wp, fc, sat])
+    return stack([wp, fc, sat])
 
 
 def _donor_on_target_soil(rules, model: str, theta, own_soil, cells, soil_type):
@@ -921,18 +912,22 @@ def _donor_on_target_soil(rules, model: str, theta, own_soil, cells, soil_type):
     of cells on another soil)``.
     """
 
+    from gpuwm.ingest.field_formula import compute, count
+    from gpuwm.ingest.host_arrays import contiguous
+
     if soil_type is None:
         return theta, 0
-    soil_class = np.rint(np.asarray(_host(soil_type), dtype=np.float64)).astype(np.int64)
+    soil_class = _classes(_host(soil_type))
     wp_t, fc_t, dry_t, sat_t = _hydraulics(rules, model, soil_class)
-    source = tuple(np.asarray(v, dtype=np.float64) for v in own_soil)
-    other = (cells & np.isfinite(wp_t) & np.isfinite(own_soil).all(axis=0)
-             & (np.abs(np.stack(source) - np.stack([wp_t, fc_t, sat_t])) > 1e-6).any(axis=0))
-    if not other.any():
+    source = tuple(contiguous(v) for v in own_soil)
+    other = compute("cells & isfinite(wp_t) & isfinite(wp) & isfinite(fc) & isfinite(sat)"
+                    " & ((abs(wp - wp_t) > 1e-6) | (abs(fc - fc_t) > 1e-6) | (abs(sat - sat_t) > 1e-6))",
+                    cells=cells, wp=source[0], fc=source[1], sat=source[2], wp_t=wp_t, fc_t=fc_t, sat_t=sat_t)
+    moved_cells = count("other", other=other)
+    if not moved_cells:
         return theta, 0
-    moved, _ = _index_remap(np.asarray(theta, dtype=np.float64), other, source,
-                            (wp_t, fc_t, dry_t, sat_t))
-    return moved.astype(theta.dtype), int(np.count_nonzero(other))
+    moved, _ = _index_remap(contiguous(theta), other, source, (wp_t, fc_t, dry_t, sat_t))
+    return contiguous(moved, theta.dtype), moved_cells
 
 
 def _donor_reason(donor, context, start) -> str | None:
@@ -942,11 +937,11 @@ def _donor_reason(donor, context, start) -> str | None:
         return f"start {start:%H:%M:%S}Z is not on an analysis hour"
     box = donor.get("coverage_box")
     if box is not None:
-        lat = np.asarray(context.latitude)
-        lon = ((np.asarray(context.longitude) + 180.0) % 360.0) - 180.0
-        inside = ((lat >= box["lat"][0]) & (lat <= box["lat"][1])
-                  & (lon >= box["lon"][0]) & (lon <= box["lon"][1]))
-        if not inside.any():
+        from gpuwm.ingest.field_formula import count
+        turned = "(lon + 180.0) % 360.0 - 180.0"
+        if not count(f"(lat >= south) & (lat <= north) & ({turned} >= west) & ({turned} <= east)",
+                     lat=np.asarray(context.latitude), lon=np.asarray(context.longitude),
+                     **{side: float(value) for side, value in zip(("south", "north", "west", "east"), (*box["lat"], *box["lon"]))}):
             return "the domain lies outside the donor's coverage"
     return None
 
@@ -963,6 +958,9 @@ def apply_land_state_donor(state, *, sf_surface_physics, context, receipt,
 
     import dataclasses
 
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.field_formula import compute, count, flags, mean
+
     rules = load_rules()
     target = target_soil_model(sf_surface_physics)
     receipt = dict(receipt)
@@ -974,17 +972,32 @@ def apply_land_state_donor(state, *, sf_surface_physics, context, receipt,
         return state, receipt
     start = _utc(context.valid_time)
     level_depths = getattr(state, "level_depths", None)
-    land = _host(landmask if landmask is not None else state.landmask) >= 0.5
+    land = compute("land >= 0.5", land=_host(landmask if landmask is not None else state.landmask))
     if lake_mask is not None:
-        land &= ~_host(lake_mask).astype(bool)
+        compute("land & ~lake", land=land, lake=flags(_host(lake_mask)), into=land)
     reasons = []
     for donor in donors:
         reason = _donor_reason(donor, context, start)
         if reason is not None:
             reasons.append(f"{donor['id']}: {reason}")
             continue
+        nodes = None if level_depths is None else [
+            int(round(float(depth) * 100.0)) for depth in level_depths]
+        if nodes is not None and nodes not in rules["soil_models"][target]["node_ladders_cm"]:
+            # Its water is written onto the run's levels unchanged, so another
+            # level table (RUC's six) can never take it: say so and leave the
+            # archive alone.  It was downloaded first, and without a network
+            # the warning named the network.
+            reasons.append(f"{donor['id']}: the run's {len(nodes)} soil levels {nodes} cm are not the donor's")
+            _note(f"soil moisture: same-model donor {donor['id']} is not read: this run has {len(nodes)} soil levels "
+                  f"({nodes} cm) and the donor's water fits "
+                  + " or ".join(str(len(ladder)) for ladder in rules["soil_models"][target]["node_ladders_cm"])
+                  + " (num_soil_layers); the index-remapped source moisture stays", warning=True)
+            continue
         try:
-            path = _fetch_donor_file(donor, start.replace(tzinfo=None), _cache_root(context))
+            forcing = getattr(context, "forcing", ())
+            path = _fetch_donor_file(donor, start.replace(tzinfo=None), _cache_root(context),
+                                     *((forcing,) if forcing else ()))
             values, depths, projection = _decode_donor(donor, path)
             if level_depths is None or values.shape[0] != len(level_depths) or not np.allclose(
                     depths, np.asarray(level_depths, dtype=np.float64), atol=1e-4):
@@ -993,52 +1006,58 @@ def apply_land_state_donor(state, *, sf_surface_physics, context, receipt,
                     f"{None if level_depths is None else np.asarray(level_depths).tolist()}")
             grid = _donor_grid(projection, donor["grib2"]["earth_radius_m"])
             x, y = grid.latlon_to_ij(context.latitude, context.longitude)
-            x = np.asarray(x) - 1.0
-            y = np.asarray(y) - 1.0
-            water = float(donor["water_value"])
-            donor_land = (np.isfinite(values).all(axis=0) & (values > 0.0).all(axis=0)
-                          & (values < water - 1e-6).all(axis=0))
+            x, y = compute("x - 1.0", x=np.asarray(x)), compute("y - 1.0", y=np.asarray(y))
+            donor_land = np.ones(values.shape[1:], dtype=bool)
+            for level in values:
+                compute("land & isfinite(level) & (level > 0.0) & (level < water)", land=donor_land, level=level,
+                        water=float(donor["water_value"]) - 1e-6, into=donor_land)
             own_soil = _donor_soil(rules, donor, target, donor_land.shape, start)
             if own_soil is not None:
-                donor_land &= np.isfinite(own_soil).all(axis=0)
-                values = np.concatenate([values, own_soil.astype(values.dtype)])
+                for part in own_soil:
+                    compute("land & isfinite(part)", land=donor_land, part=part, into=donor_land)
+                values = host_arrays.stack([*values, *(host_arrays.contiguous(part, values.dtype) for part in own_soil)])
             sampled, found = _sample_land(values, donor_land, x, y,
                                           int(donor["search_radius_cells"]))
             on_target_soil = 0
             if own_soil is not None:
                 sampled, on_target_soil = _donor_on_target_soil(
-                    rules, target, sampled[:-3], sampled[-3:], land & found, soil_type)
+                    rules, target, sampled[:-3], sampled[-3:],
+                    compute("land & found", land=land, found=found), soil_type)
         except Exception as error:  # a per-run fallback, loudly
-            reasons.append(f"{donor['id']}: {type(error).__name__}: {error}")
+            reasons.append(f"{donor['id']}: {start_files.told(error)}")
             _note(f"soil moisture: same-model donor {donor['id']} unavailable for this run "
-                  f"({type(error).__name__}: {error}); the index-remapped source moisture stays",
+                  f"({start_files.told(error)}); the index-remapped source moisture stays",
                   warning=True)
             continue
-        covered = land & found
-        if not covered.any():
+        covered = compute("land & found", land=land, found=found)
+        covered_cells = count("covered", covered=covered)
+        if not covered_cells:
             reasons.append(f"{donor['id']}: covers none of this domain's land")
             continue
-        moisture = np.array(state.soil_moisture, copy=True)
-        before_top = float(moisture[0][covered].mean())
-        moisture[:, covered] = sampled[:, covered].astype(moisture.dtype)
+        before = np.asarray(state.soil_moisture)
+        before_top = _level_means(before[:1], covered)[0]
+        moisture = compute("where(covered, sampled, before)", covered=covered, before=before,
+                           sampled=host_arrays.contiguous(sampled, before.dtype))
         # RUC's SH2O is a copy of SMOIS that ruclsminit recomputes; only the
         # covered land cells change, so a sea-ice column keeps its SH2O = 0.
-        liquid = np.array(state.liquid_moisture, copy=True)
-        liquid[:, covered] = moisture[:, covered]
+        liquid = np.asarray(state.liquid_moisture)
+        liquid = compute("where(covered, moisture, liquid)", covered=covered, liquid=liquid,
+                         moisture=host_arrays.contiguous(moisture, liquid.dtype))
+        chosen = [host_arrays.selected(level, covered) for level in moisture]
         receipt["donor"] = {
             "id": donor["id"],
             "cycle": f"{start:%Y-%m-%dT%H}Z",
             "grib": str(path),
-            "land_cells_covered": int(np.count_nonzero(covered)),
-            "land_cells_not_covered": int(np.count_nonzero(land & ~found)),
+            "land_cells_covered": covered_cells,
+            "land_cells_not_covered": count("land & ~found", land=land, found=found),
             "top_level_mean_before": round(before_top, 4),
-            "top_level_mean_after": round(float(moisture[0][covered].mean()), 4),
-            "column_mean_after": round(float(moisture[:, covered].mean()), 4),
+            "top_level_mean_after": round(mean(chosen[0]), 4),
+            "column_mean_after": round(mean(host_arrays.stack(chosen)), 4),
             "cells_of_another_soil": on_target_soil,
         }
         _note(f"soil moisture: {donor['id']} {start:%Y-%m-%d %H}Z (the target land model's own "
               f"analysis) on {receipt['donor']['land_cells_covered']} of "
-              f"{int(np.count_nonzero(land))} land cell(s); top level mean "
+              f"{count('land', land=land)} land cell(s); top level mean "
               f"{before_top:.3f} -> {receipt['donor']['top_level_mean_after']:.3f}"
               + (f"; {on_target_soil} of another soil than the donor's keep its wetness, not its volume"
                  if on_target_soil else ""))

@@ -197,7 +197,7 @@ def _config_rows(path: Path, nxy: int) -> list[Row]:
             # product its docs prepare, and the row died at build with "I/O failure: No such file or directory".
             shrink = {**OPEN_FLAT, **({"fire_static": "", "fire_topo_from_atm": 1, "fire_fuel_read": 0}
                                       if getattr(run, "fire_static", "") else {})}
-            cfg = dataclasses.replace(run, nx=nxy, ny=nxy, **shrink)
+            cfg = dataclasses.replace(run, nx=nxy, ny=nxy, whole_nest=None, **shrink)
         except BaseException as exc:  # noqa: BLE001
             rows.append(Row(row_id, "config", [row_id], phase="shrink",
                             error=_error_line(exc),

@@ -38,6 +38,7 @@ JOURNAL = MODEL / "tools" / "data" / "knob_survey_lanes.jsonl"
 REGISTRY_PATH = MODEL / "gpuwm" / "physics_registry_v2.json"
 
 from gpuwm.config import (  # noqa: E402
+    RunConfig,
     GF_CLOSURE_MEMBERS,
     MOSAIC_URBAN_CANOPY_DEFAULT,
     MOSAIC_URBAN_CANOPY_RULES,
@@ -120,6 +121,11 @@ IMPLEMENTED: dict[str, dict] = {
         "type": "integer", "enum": [0, 1], "default": 0,
         "consuming_read": "gpuwm/core/dycore.py",
         "description": "WRF history-interval means of mass-coupled wind fluxes."},
+    "sbm_diagnostics": {
+        "type": "integer", "enum": [0, 1], "default": 0,
+        "component_id": "microphysics", "read_when": {"mp_physics": 30}, "requires_reader": True,
+        "consuming_read": "gpuwm/core/fast_sbm_radar.py",
+        "description": "Fast spectral bin microphysics: 1 writes WRF's 54 polarimetric radar fields (ZH, ZV, ZDR, LDR, KDP and correlation of each particle class and of the total) with every history frame."},
     "do_avgflx_cugd": {
         "type": "integer", "enum": [0], "default": 0,
         "consuming_read": "gpuwm/config.py",
@@ -171,23 +177,42 @@ IMPLEMENTED: dict[str, dict] = {
                      "identity. Changing generation changes tendencies and is "
                      "refused on restart."]},
     "ntu_version": {
-        "type": "string", "enum": ["wrf_480", "wrf_471"], "default": "wrf_480",
+        "type": "string", "enum": ["wrf_481", "wrf_480", "wrf_471"], "default": "wrf_481",
+        "compatible_previous_defaults": [{"enum": ["wrf_480", "wrf_471"], "default": "wrf_480"}],
         "component_id": "microphysics", "read_when": {"mp_physics": 56},
         "consuming_read": "gpuwm/core/ntu.py",
         "warnings": ["wrf_480 is WRF 4.8.0's NTU: the rain-graupel collection "
                      "RATIO is taken after its riming density is set "
-                     "(module_mp_ntu.F 4.8.0:5694-5707). wrf_471 reproduces the "
+                     "(module_mp_ntu.F 4.8.0:5694-5707). wrf_481 is WRF "
+                     "4.8.1's: the scheme computes REFL_10CM itself, with the "
+                     "melted fractions of snow, graupel and hail, and takes the "
+                     "logarithm of the gamma function from the compiler in place "
+                     "of a series. wrf_471 reproduces the "
                      "4.7.1 transcription, which reads that density before it is "
                      "set. A generation change is refused on restart."]},
     "udm_version": {
-        "type": "string", "enum": ["wrf_480", "wrf_471"], "default": "wrf_480",
+        "type": "string", "enum": ["wrf_481", "wrf_480", "wrf_471"], "default": "wrf_481",
+        "compatible_previous_defaults": [{"enum": ["wrf_480", "wrf_471"], "default": "wrf_480"}],
         "component_id": "microphysics", "read_when": {"mp_physics": 27},
         "consuming_read": "gpuwm/core/udm.py",
         "warnings": ["wrf_480 is WRF 4.8.0's UDM: hail deposition joins the "
                      "ice-nucleation supersaturation budget and the graupel "
                      "and hail fall densities are zeroed each substep "
-                     "(module_mp_udm.F 4.8.0:947, :1959). wrf_471 reproduces the "
+                     "(module_mp_udm.F 4.8.0:947, :1959). wrf_481 is WRF 4.8.1's: "
+                     "traces of rain up to 1e-15 kg/kg fall and stay in place "
+                     "of being set to zero (4.8.1:2536, :2552). wrf_471 reproduces the "
                      "4.7.1 generation. A generation change is refused on restart."]},
+    "wdm7_version": {
+        "type": "string", "enum": ["wrf_481", "wrf_480"], "default": "wrf_481",
+        "component_id": "microphysics", "read_when": {"mp_physics": 26},
+        "consuming_read": "gpuwm/core/wdm6.py",
+        "warnings": ["wrf_480 is WDM7 as WRF 4.6.1 to 4.8.0 have it. wrf_481 is "
+                     "WRF 4.8.1's: graupel and hail that rime slower than the "
+                     "wet-growth limit take up no cloud ice, snow or graupel "
+                     "(module_mp_wdm7.F 4.8.1:1640-1695). WRF's factors of that "
+                     "limit are left over from another cell where graupel or "
+                     "hail stands alone; here every cell has its own. A "
+                     "generation change is refused on restart."]},
     "noahmp_snow_age": {
         "type": "string", "enum": ["wrf_470", "wrf_461"],
         "default": "wrf_470", "component_id": "land_surface",
@@ -259,6 +284,14 @@ IMPLEMENTED: dict[str, dict] = {
         "component_id": "microphysics", "read_when": {"mp_physics": 18},
         "wrf_reference": "module_mp_nssl_2mom.F:1509-1521,7249-7514",
         "warnings": ["Native hail mass/number drag distinctions include selector-5 separate number law. Coefficient identity persists through continuation; default 6 preserves original kernels. Graupel >6 and hail 2 or >6 preserve native gathered wet-64 CD carry in parallel CUDA, with whole-column carry before fallout."]},
+    "nssl_snow_number": {"type": "string", "enum": ["wrf_461", "edge", "wrf_470"], "default": RunConfig.nssl_snow_number,
+        "component_id": "microphysics", "read_when": {"mp_physics": 18},
+        "consuming_read": "gpuwm/core/nssl2_contract.py",
+        "wrf_reference": "phys/module_mp_nssl_2mom.F (calcnfromq): WRF 4.6.1:5208, WRF 4.7.0:5331",
+        "warnings": ["The number of flakes for snow that arrives without one: at the start, in the boundary data and in a "
+                     "nest under another scheme. wrf_461 has the intercept 3.0e6 per m4 everywhere. wrf_470 has WRF 4.7.0's "
+                     "3.0e8 everywhere, 31.6 times the flakes for the same mass. edge has it in the boundary data alone. "
+                     "The rest of the scheme stays WRF 4.6.1's. The two later values need the two-moment scheme."]},
     "nssl_alphah": {"type": "number", "default": 0.0,
         "component_id": "microphysics", "read_when": {"mp_physics": 18},
         "wrf_reference": "module_mp_nssl_2mom.F:1284-1285,1845-1900,11874-12030",
@@ -533,21 +566,22 @@ IMPLEMENTED: dict[str, dict] = {
     "aer_opt": {"type": "integer", "enum": [0, 1, 2, 3], "default": 0,
                 "implementation_rows": {"aeropt1": {
                     "value": 1, "state": ["aerodm"], "outputs": ["AODTOT"],
-                    "doors": {"ra_sw_physics": 4, "ra_rrtmg_variant": "rrtmg_legacy"},
+                    "doors": {"ra_sw_physics": 4},
                     "nests": "fast numerics: each nest evaluates the climatology on its own grid; strict numerics refuses a nest (WRF forces domain 1's aerod into it, Registry.EM_COMMON:1273-1279 df=(p2c))",
                     "authority": "WRF 4.6.1 Registry.EM_COMMON:3240 and phys/module_radiation_driver.F:1826",
-                    "rrtmgp": "refused: no checked six-type mapping"},
+                    "rrtmgp": "the same optics, band by band (gpuwm/core/shortwave_aerosol.py)"},
                     "aeropt2": {
                     "value": 2, "state": [], "outputs": ["AOD5503D", "AOD5502D", "ANGEXP2D", "AERSSA2D", "AERASY2D"],
-                    "doors": {"ra_sw_physics": 4, "ra_rrtmg_variant": "rrtmg_legacy"},
+                    "doors": {"ra_sw_physics": 4},
                     "authority": "WRF 4.6.1 phys/module_radiation_driver.F, the aer_opt = 2 aerosol_in branch",
-                    "rrtmgp": "refused: no checked user-aerosol spectral mapping"},
+                    "rrtmgp": "the same optics, band by band (gpuwm/core/shortwave_aerosol.py)"},
                     "aeropt3_stock": {
                     "value": 3, "source": "wrf_461",
                     "state": ["nwfa", "nifa"],
                     "outputs": ["AOD5502D", "ANGEXP2D", "AERSSA2D", "AERASY2D"],
-                    "doors": {"ra_sw_physics": 4, "ra_rrtmg_variant": "rrtmg_legacy", "mp_physics": 28},
+                    "doors": {"ra_sw_physics": 4, "mp_physics": 28},
                     "authority": "WRF 4.6.1 module_ra_aerosol.F; module_radiation_driver.F aer_opt=3",
+                    "rrtmgp": "the same optics, band by band (gpuwm/core/shortwave_aerosol.py)",
                     "maturity": "wrf-matched-run",
                     "native_replay": "430336 words, zero differences on 256 real columns",
                     "integration_proof": "stock-namelist gpuwm go; both nest feedback modes; byte-exact checkpoint continuation; distinct CU1/CU3 ensemble",
@@ -582,8 +616,7 @@ IMPLEMENTED: dict[str, dict] = {
     "rrtmg_aer3_type_source": {
         "type": "string", "enum": ["rural", "landmask"],
         "default": "rural", "component_id": "radiation",
-        "read_when": {"aer_opt": 3, "ra_sw_physics": 4,
-                      "ra_rrtmg_variant": "rrtmg_legacy"},
+        "read_when": {"aer_opt": 3, "ra_sw_physics": 4},
         "consuming_read": "gpuwm/core/rrtmg_legacy.py",
         "description": "Aerosol type of the aer_opt=3 shortwave optics: rural type 1 everywhere (the NOAA WRFV3.9 HRRR fork) or the NOAA MPAS fork's land/water type, rural over land and maritime over water."},
     # WRF v4.7.1 sub-grid terrain drag (gpuwm.core.terrain_drag, lane
@@ -1183,6 +1216,52 @@ TIGHTEN: dict[str, dict] = {
         "verification_scope_note": "Strict WRF 4.7.1 real-input replay: 0/1170000 words for each setting, no exclusions. Kept captures, command and limits: gpuwm/data/fog_kfeta/verification.json. Real forecasts and viewed Rust maps do not establish observation skill.",
         "description": "Shared fog settling after every native PBL. Explicit opt-ins: 1 Duynkerke costs 1.2717x, 2 FogDES costs 1.3431x YSU without settling in the retained interleaved real forecast (complete YSU plus added surface pass). Default 0. Native added surface/PBL work is profiled in gpuwm/data/fog_kfeta/native-profile.json; GPU timing is in stage-ratios.json beside it. Native WRF 4.7.1 disables it under mp=28/29. Its surface pass requires MMINLU USGS or MODIFIED_IGBP_MODIS_NOAH; with sf_sfclay_physics=0 only the land-use-independent PBL pass runs.",
         "refused_when": [{"settings": {"mp_physics": [28, 29]}, "reason": "WRF disables separate fog settling because these microphysics already settle cloud water (share/module_check_a_mundo.F:2474-2487)"}]},
+    "fogdes_version": {
+        "type": "string", "enum": ["wrf_481", "wrf_480"], "default": "wrf_481",
+        "component_id": "pbl", "consuming_read": "gpuwm/core/fog_settling.py",
+        "read_when": {"grav_settling": [1, 2]},
+        "warnings": ["wrf_480 is the fog settling of WRF 4.6.1 to 4.8.0, whose "
+                     "flux through an interface takes the mean cloud water of "
+                     "the layers on both sides. wrf_481 is WRF 4.8.1's, which "
+                     "takes that of the layer above (module_bl_fogdes.F "
+                     "4.8.1:122-150): cloud water no longer leaves a layer that "
+                     "has none. A generation change is refused on restart."]},
+    "km5_version": {
+        "type": "string", "enum": ["wrf_481", "wrf_480"], "default": "wrf_481",
+        "component_id": "pbl", "consuming_read": "gpuwm/core/km5.py",
+        "read_when": {"km_opt": 5},
+        "warnings": ["wrf_480 is the SMS-3DTKE mixing of WRF 4.6.1 to 4.8.0. "
+                     "wrf_481 is WRF 4.8.1's "
+                     "(dyn_em/module_diffusion_em.F): the "
+                     "nonlocal momentum terms are cleared where a column no "
+                     "longer convects instead of acting on at their last value "
+                     "(:5156), the entrainment part of the nonlocal heat flux "
+                     "is reduced once for what the grid resolves and not twice "
+                     "(:5222), and the downward mixing length has its sign in a "
+                     "layer of constant theta (:2834). A generation change is "
+                     "refused on restart."]},
+    "diff_opt1_version": {
+        "type": "string", "enum": ["wrf_481", "wrf_480"], "default": "wrf_481",
+        "component_id": "dynamics", "consuming_read": "gpuwm/core/dycore.py",
+        "read_when": {"diff_opt": 1},
+        "warnings": ["wrf_480 is the coordinate-surface mixing of WRF 4.6.1 to "
+                     "4.8.0. wrf_481 is WRF 4.8.1's "
+                     "(dyn_em/module_big_step_utilities_em.F, line 2854): the mixing of the "
+                     "south-north wind through the south and north faces of its "
+                     "cell carries the column's mass, as every other flux "
+                     "does. A generation change is refused on restart."]},
+    "mu_relax_version": {
+        "type": "string", "enum": ["wrf_481", "wrf_480"], "default": "wrf_481",
+        "component_id": "dynamics", "consuming_read": "gpuwm/ingest/lateral_bc.py",
+        "warnings": ["Read on a domain with boundary data (specified or nested). "
+                     "wrf_480 pulls the column mass toward them in the first "
+                     "of the step's three stages only, as WRF 4.6.1 to 4.8.0 "
+                     "do, so the stage that ends the step has winds, heat and "
+                     "geopotential pulled and the mass not. wrf_481 is WRF "
+                     "4.8.1's (dyn_em/module_small_step_em.F, line 1104): the pull acts in "
+                     "every stage and is left out of the vertical motion. "
+                     "Members of an ensemble run one by one with it. A "
+                     "generation change is refused on restart."]},
     "kfeta_trigger": {
         "type": "integer", "enum": [1, 2, 3], "default": 1,
         "component_id": "cumulus", "read_when": {"cu_physics": 1},
@@ -4032,7 +4111,7 @@ def _ntu_mp56(registry: dict) -> None:
             "One three-hour stock-namelist forecast has hourly Rust maps beside native WRF and ASOS; this is one-case evidence, not general forecast skill.",
             "Opt-in ntu-mp56 only (mp_physics=56), never a default: real-input fast stage on RTX PRO 6000 Blackwell is 81.03 ms versus MY2 0.366 ms (221.54x); prior RTX 4090 cost is 352.76x. The 1.2x bar is exceeded.",
             "An actual native REAL32 profile records 274,625 adaptive iterations and 80,568 SMALL_DT calls on this tile; this is extra NTU work. GPU register pressure and low active-lane use also remain; the measured cost is not claimed to be an optimal bound. See tools/ntu_wrf471_oracle/SPEED.md.",
-            "WRF's NTU driver provides no REFL_10CM. The engine derives Rayleigh reflectivity from the predicted distributions.",
+            "WRF's NTU driver provides no REFL_10CM up to v4.8.0, and the engine derives Rayleigh reflectivity from the predicted distributions. ntu_version = wrf_481 takes the scheme's own of v4.8.1.",
             "RTE+RRTMGP optics are refused until moment-derived effective radii are qualified; legacy RRTMG follows WRF's coupling.",
         ],
     }
@@ -4926,8 +5005,7 @@ def _ferrier_mp5(registry: dict) -> None:
             "10*ALOG10 is CUDA's log10f, so the diagnostic alone is outside "
             "the 0 ULP claim.",
             "NEST AND OFFLINE CHILD: no cross-scheme nest edge is ported "
-            "for mp=5 and the offline child refuses a Ferrier parent (no "
-            "F_RIMEF_PHY wrfout row); same-scheme online nests run.",
+            "for mp=5; same-scheme online nests and offline children run.",
         ],
     }
 
@@ -5680,7 +5758,10 @@ _MOMENT_ROWS: dict[int, dict | None] = {
 #: nest-edge closures.  Every ``false`` names its defect so the retirement
 #: sweep is a grep.
 _OFFLINE_CHILD_ROWS: dict[int, dict] = {
-    11: {"same_scheme":False,"refusal":"Offline WRF-output child initialization lacks CAM cloud fraction, sedimentation and deep/shallow restart carriers; resident same-scheme nests retain them."},
+    # CAMMGMP: its masses and numbers are the generic map's. The cloud
+    # fractions and old humidity it carries besides are its own first call's
+    # to set, in WRF and here (module_mp_cammgmp_driver.F, itimestep == 1).
+    11: {"same_scheme": True, "refusal": None},
     56: {"same_scheme": True, "refusal": None},
     2: {"same_scheme":True,"refusal":None},
     # passiveqv (Registry.EM_COMMON:3014) transports qv and nothing else,
@@ -5691,18 +5772,10 @@ _OFFLINE_CHILD_ROWS: dict[int, dict] = {
     # builds for every scheme IS its whole transported set, and the online
     # nest lane has carried mp=1 in PORTED_MP_PHYSICS throughout.
     1: {"same_scheme": True, "refusal": None},
-    # Ferrier-Aligo.  Breakage this prevents: the lane maps a parent's
-    # wrfout by scheme, and F_RIMEF_PHY is WRF state with no wrfout input
-    # row there; a same-scheme child would start every ice cell unrimed
-    # (F_RIMEF = 1) under rimed parent ice, changing fall speeds and
-    # riming from the first step.  Admission is a wrfout map row, not a
-    # code path.
-    5: {"same_scheme": False,
-        "refusal": (
-            "the offline child lane has no wrfout map row for F_RIMEF_PHY, "
-            "the Ferrier-Aligo rime factor FER_HIRES carries between steps "
-            "; a child started without it "
-            "would integrate the parent's rimed ice as unrimed")},
+    # Ferrier-Aligo: the rime factor it carries between steps is in its
+    # history as F_RIMEF_PHY, as in WRF's, and starts the child's ice as rimed
+    # as the parent's (gpuwm/offline_child.py, ``_CARRIED_PARTITION``).
+    5: {"same_scheme": True, "refusal": None},
     # WSM3 (Registry.EM_COMMON:3017): Kessler's qv/qc/qr prefix is its whole
     # transported set too.
     3: {"same_scheme": True, "refusal": None},
@@ -5896,9 +5969,10 @@ _RING_SLOT_ACCUMULATOR = {
 #: selector ids these two facts leave without any route.
 _REFLECTIVITY_SCHEME_DIAGNOSTIC = {
     56: "gpuwm.core.ntu.reflectivity (WOOF's 10 cm operator over the "
-        "scheme's own predicted gamma distributions; WRF's NTU arm "
-        "writes no REFL_10CM; kernel ntu_refl_cell in "
-        "gpuwm/core/kernels/ntu.cu)",
+        "scheme's own predicted gamma distributions, for WRF's NTU arm "
+        "writes no REFL_10CM up to v4.8.0; kernel ntu_refl_cell in "
+        "gpuwm/core/kernels/ntu.cu; with ntu_version = wrf_481 the "
+        "scheme's own reflectivity of v4.8.1)",
     18: "gpuwm.core.nssl2_diagnostics.diagnose_radardd02_if_due (WRF's "
         "radardd02, a separate pure diagnostic)",
     9: "gpuwm.core.milbrandt2.reflectivity (the scheme's own Zet block, "
@@ -5938,7 +6012,7 @@ _VERTICAL_BOUND_SOURCES["microphysics"]["thompson-graupel-hail-mp38"] = (
 
 _MOMENT_ROWS[27] = copy.deepcopy(_MOMENT_ROWS[26])
 _MOMENT_ROWS[27]["name"] = "UDM"
-_OFFLINE_CHILD_ROWS[27] = {"same_scheme": False, "refusal": "UDM offline parent initialization has no qualified CCN/cloud/rain-number closure."}
+_OFFLINE_CHILD_ROWS[27] = {"same_scheme": True, "refusal": None}
 _RING_STATE_ROWS[27] = list(_RING_STATE_ROWS[26])
 _RING_SURFACE_ROWS[27] = list(_RING_SURFACE_ROWS[26])
 _VERTICAL_BOUND_SOURCES["microphysics"]["udm-mp27"] = ("UDM microphysics", "UDM_VERTICAL_LEVEL_BOUNDS")
@@ -5946,8 +6020,7 @@ _VERTICAL_BOUND_SOURCES["microphysics"]["udm-mp27"] = ("UDM microphysics", "UDM_
 
 _MOMENT_ROWS[29] = copy.deepcopy(_MOMENT_ROWS[28])
 _MOMENT_ROWS[29]["name"] = "RCON"
-_OFFLINE_CHILD_ROWS[29] = {"same_scheme": False, "refusal":
-    "The offline parent reader has no qualified RCON aerosol/number initialization contract."}
+_OFFLINE_CHILD_ROWS[29] = {"same_scheme": True, "refusal": None}
 _RING_STATE_ROWS[29] = list(_RING_STATE_ROWS[28])
 _RING_SURFACE_ROWS[29] = list(_RING_SURFACE_ROWS[28]) + ["mp_cloudnc"]
 _VERTICAL_BOUND_SOURCES["microphysics"]["rcon-mp29"] = (
@@ -5960,7 +6033,9 @@ def _fast_sbm_admission(registry):
     _MOMENT_ROWS[30]={"name":"FAST_SBM spectral distributions","mass_only":list(MASS_SPECIES),
                      "pairs":[],"unpaired":list(BIN_SPECIES)+list(NUMBER_SPECIES),
                      "repair_authority":None,"q_threshold":1.e-13}
-    _OFFLINE_CHILD_ROWS[30]={"same_scheme":False,"refusal":"the offline forcing writer does not export the 142 spectral distributions; bulk fields cannot reconstruct a bin state"}
+    # History files hold what the 142 bins add up to; the child makes its
+    # spectra from those masses and numbers (gpuwm/offline_child_bins.py).
+    _OFFLINE_CHILD_ROWS[30]={"same_scheme":True,"refusal":None}
     _RING_STATE_ROWS[30]=["thp",*MASS_SPECIES,*BIN_SPECIES,*NUMBER_SPECIES,"th_old","qv_old","effc","effi","effs"]
     _RING_SURFACE_ROWS[30]=list(_RING_SURFACE_STANDARD)
     _VERTICAL_BOUND_SOURCES["microphysics"]["fast-sbm-mp30"]=("FAST_SBM microphysics","FAST_SBM_VERTICAL_LEVEL_BOUNDS")
@@ -6035,7 +6110,7 @@ def _consumer_rows(registry: dict) -> None:
                           pairs=[dict(species=s, mass=m, number=n) for s,m,n in
                                  (("cloud","qc","nc"),("rain","qr","nr"),("ice","qi","ni"),("ice2","qi2","ni2"))],
                           unpaired=["qir","qib","qir2","qib2"], repair_authority=None, q_threshold=1e-14)
-    _OFFLINE_CHILD_ROWS[52] = dict(same_scheme=False, refusal="the offline-child route has no verified two-category parent completeness and partition contract")
+    _OFFLINE_CHILD_ROWS[52] = dict(same_scheme=True, refusal=None)
     _RING_STATE_ROWS[52] = _RING_STATE_ROWS[50] + ["nc", "qi2", "ni2", "qir2", "qib2"]
     _RING_SURFACE_ROWS[52] = list(_RING_SURFACE_ROWS[50])
     _REFLECTIVITY_SCHEME_DIAGNOSTIC[52] = _REFLECTIVITY_SCHEME_DIAGNOSTIC[50]
@@ -6069,6 +6144,33 @@ def _consumer_rows(registry: dict) -> None:
         "THOMPSON_AEROSOL_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
         "UDM_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
         "RCON_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
+        "NSSL2_VERTICAL_LEVEL_BOUNDS": [[3, 256], [3, 512]],
+        # 3.1.4: the other microphysics to 1024 levels.
+        "KESSLER_VERTICAL_LEVEL_BOUNDS": [[None, 256]],
+        "MILBRANDT2_VERTICAL_LEVEL_BOUNDS": [[3, 256]],
+        "MORRISON_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
+        "MORRISON_AERO_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
+        "SBU_YLIN_VERTICAL_LEVEL_BOUNDS": [[1, 256]],
+        "NTU_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
+        "GSFCGCE_VERTICAL_LEVEL_BOUNDS": [[2, 256]],
+        "TEMPO_VERTICAL_LEVEL_BOUNDS": [[3, 256]],
+        "LIN_VERTICAL_LEVEL_BOUNDS": [[2, 512]],
+        "CAMMGMP_VERTICAL_LEVEL_BOUNDS": [[2, 512]],
+        # 3.1.4: Shin-Hong from 128 levels to no ceiling.
+        "SHINHONG_VERTICAL_LEVEL_BOUNDS": [[4, 128]],
+        # 3.1.4: the other column schemes that stopped at 128.
+        "MYJ_VERTICAL_LEVEL_BOUNDS": [[4, 128]],
+        "QNSE_VERTICAL_LEVEL_BOUNDS": [[4, 128]],
+        "BOULAC_VERTICAL_LEVEL_BOUNDS": [[3, 128]],
+        "SASE_VERTICAL_LEVEL_BOUNDS": [[2, 128]],
+        "KFCUP_VERTICAL_LEVEL_BOUNDS": [[8, 128]],
+        # 3.1.4: the WSM and WDM microphysics from 80 levels to no ceiling
+        # (WDM7 reads WDM6's bounds).
+        "WSM3_VERTICAL_LEVEL_BOUNDS": [[2, 80]],
+        "WSM5_VERTICAL_LEVEL_BOUNDS": [[2, 80]],
+        "WSM7_VERTICAL_LEVEL_BOUNDS": [[2, 80]],
+        "WDM5_VERTICAL_LEVEL_BOUNDS": [[2, 80]],
+        "WDM6_VERTICAL_LEVEL_BOUNDS": [[2, 80]],
     }
 
     def bounds_row(component_id: str, option_id: str):
@@ -6079,6 +6181,15 @@ def _consumer_rows(registry: dict) -> None:
         minimum, maximum = getattr(vertical, constant)
         return {"label": label, "minimum": minimum, "maximum": maximum,
                 "contract_constant": constant}
+
+    def note_widened(option: dict, rows: dict) -> None:
+        # A raised column ceiling: the bound an earlier release prepared
+        # under, so its preparations still resolve (physics_compat.
+        # physics_selection_differences, vertical_bounds_were_widened).
+        widened = _WIDENED_VERTICAL_BOUNDS.get(
+            (rows["vertical_level_bounds"] or {}).get("contract_constant"))
+        if widened:
+            option["compatible_previous_vertical_level_bounds"] = widened
 
     # -- microphysics ------------------------------------------------------
     for option_id, option in components["microphysics"]["options"].items():
@@ -6093,13 +6204,7 @@ def _consumer_rows(registry: dict) -> None:
         rows["restart_algorithm_identity"] = (
             ci.MICROPHYSICS_ALGORITHM_IDENTITIES[mp])
         rows["vertical_level_bounds"] = bounds_row("microphysics", option_id)
-        widened = _WIDENED_VERTICAL_BOUNDS.get(
-            (rows["vertical_level_bounds"] or {}).get("contract_constant"))
-        if widened:
-            # A raised column ceiling: the bound an earlier release prepared
-            # under, so its preparations still resolve (physics_compat.
-            # physics_selection_differences, vertical_bounds_were_widened).
-            option["compatible_previous_vertical_level_bounds"] = widened
+        note_widened(option, rows)
         if mp in transition.PORTED_MP_PHYSICS:
             rows["nest_transition"] = {
                 "mixed_edge_ported": True,
@@ -6209,10 +6314,14 @@ def _consumer_rows(registry: dict) -> None:
             row = copy.deepcopy(_COLUMN_KERNEL_ROWS[mp])
             maximum = getattr(vertical, _VERTICAL_BOUND_SOURCES[
                 "microphysics"][option_id][1])[1]
-            if row["level_tiers"][-1] != maximum:
+            # Above 256 levels the launcher takes its tiers from thompson_deep.
+            from gpuwm.core.thompson_deep import MAX_LEVELS, SHIPPED_CAPACITY
+            reached = row["level_tiers"][-1]
+            reached = MAX_LEVELS if reached == SHIPPED_CAPACITY else reached
+            if reached != maximum:
                 raise RuntimeError(
                     f"column_kernel row {mp}: largest tier "
-                    f"{row['level_tiers'][-1]} != vertical bound {maximum}")
+                    f"{reached} != vertical bound {maximum}")
             rows["column_kernel"] = row
         rows["offline_child"] = dict(_OFFLINE_CHILD_ROWS[mp])
         if mp == 0:
@@ -6389,6 +6498,7 @@ def _consumer_rows(registry: dict) -> None:
             if component_id in ("cumulus", "pbl"):
                 rows["vertical_level_bounds"] = bounds_row(
                     component_id, option_id)
+                note_widened(option, rows)
             if component_id == "pbl":
                 # WRF module_pbl_driver.F:2251-2259 (v4.6.1) runs diff4d
                 # on the selected scheme's EXCH_H after ANY PBL scheme when
@@ -6528,7 +6638,7 @@ def _madwrf_metadata(registry: dict) -> None:
                      "reflectivity_route_reason":"gpuwm.core.moment_refl fills REFL_10CM for history; no radar H(x) is bound for mp_physics=96"},
         "nest_transition": {"mixed_edge_ported":False,"mass_fields":["qv","qc","qi","qs"],
                             "moment_fields":[],"refusal":"No qualified MAD-WRF mixed-scheme nest edge"},
-        "offline_child": {"same_scheme":False,"refusal":"No qualified MAD-WRF offline-child route"},
+        "offline_child": {"same_scheme":True,"refusal":None},
         # The adapter's own reason and remedy, as _consumer_rows writes them
         # for every other scheme, so the run door (validate_run_config reads
         # this row) and plan review (the refused_when rule derived from the
@@ -6584,7 +6694,9 @@ def _ishmael_native_metadata(registry: dict) -> None:
     native = {"module":"gpuwm.core.ishmael", "function":"run_column_step",
               "transport":transport, "mass_slots":["qi","qi2","qi3"],
               "fields":roles, "state_fields":transport[3:] + ["effc","effi"],
-              "diagnostics":{n:"native_column_"+n for n in DIAG_SLOTS},
+              # The echo goes into the slot every reader of an echo knows: the store of a domain in tiles, REFD_MAX,
+              # the GSD composites, a nest that follows an echo, the feedback of a nest.
+              "diagnostics":{n:"refl_10cm" if n == "dbz" else "native_column_"+n for n in DIAG_SLOTS},
               "scratch":{n:"native_column_"+n for n in SCRATCH_SLOTS},
               "surfaces":surfaces, "radius_units":"metres",
               "initial_radii_um":{"effc":10.0,"effi":25.0}}
@@ -7501,7 +7613,7 @@ def _kfcup_metadata(registry):
                                    ["kain-fritsch"]["asset_requirements"]),
         "extensions": {"held_state": list(KFCUP_STATE_ROWS)},
         "constraints": {"required_settings": {"moist": True}},
-        "warnings": ["KF-CuP requires 8 through 128 mass levels for its column workspace. "
+        "warnings": ["KF-CuP requires at least 8 mass levels. "
                      "Native LNTERMS is undefined outside shallow columns. "
                      "The inherited extreme-PDF overflow correction remains declared. "
                      "Forecast and observation proof is recorded separately."],
@@ -7969,9 +8081,46 @@ _NO_RTE_RRTMGP_CLOUD_OPTICS_REASON[95] = "Eta Ferrier has no qualified RRTMGP op
 _NO_RTE_RRTMGP_CLOUD_OPTICS_REASON[27] = "UDM's optional native radius routine receives uninitialized den1d (WRF 4.7.1 module_mp_udm.F:289,411); use native legacy RRTMG"
 _VERTICAL_BOUND_SOURCES["microphysics"]["etanew-mp95"] = ("Eta Ferrier microphysics", "ETANEW_VERTICAL_LEVEL_BOUNDS")
 _MOMENT_ROWS[95] = {"name": "Eta Ferrier", "mass_only": ["qv", "qc", "qr", "qs"], "pairs": [], "unpaired": ["qt"], "repair_authority": None, "q_threshold": 1.0e-12}
-_OFFLINE_CHILD_ROWS[95] = {"same_scheme": False, "refusal": "No offline mapping of total qt and carried phase fractions is qualified."}
+_OFFLINE_CHILD_ROWS[95] = {"same_scheme": True, "refusal": None}
 _RING_STATE_ROWS[95] = ["thp", "qv", "qc", "qr", "qs", "qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy"]
 _RING_SURFACE_ROWS[95] = ["mp_rainnc", "mp_rainncv", "mp_sr"]
+
+
+def _earlier_offline_children(registry: dict) -> None:
+    """Schemes whose downscaled child was refused up to 3.1.4, each with the row published until then.
+
+    What was prepared with one of them still resolves (physics_registry.registry_before_nest_edges). Runs after
+    the passes that write MAD-WRF, UDM, RCON, CAMMGMP and P3 whole.
+    """
+    for option_id, offline in (
+            ("ferrier-aligo-mp5",
+             "the offline child lane has no wrfout map row for F_RIMEF_PHY, "
+             "the Ferrier-Aligo rime factor FER_HIRES carries between steps "
+             "; a child started without it "
+             "would integrate the parent's rimed ice as unrimed"),
+            ("cam-mg-mp11",
+             "Offline WRF-output child initialization lacks CAM cloud fraction, "
+             "sedimentation and deep/shallow restart carriers; resident "
+             "same-scheme nests retain them."),
+            ("udm-mp27",
+             "UDM offline parent initialization has no qualified "
+             "CCN/cloud/rain-number closure."),
+            ("rcon-mp29",
+             "The offline parent reader has no qualified RCON aerosol/number "
+             "initialization contract."),
+            ("fast-sbm-mp30",
+             "the offline forcing writer does not export the 142 spectral "
+             "distributions; bulk fields cannot reconstruct a bin state"),
+            ("p3-mp52",
+             "the offline-child route has no verified two-category parent "
+             "completeness and partition contract"),
+            ("etanew-mp95",
+             "No offline mapping of total qt and carried phase fractions is "
+             "qualified."),
+            ("madwrf-mp96", "No qualified MAD-WRF offline-child route")):
+        registry["components"]["microphysics"]["options"][option_id][
+            "compatible_previous_nest_edges"] = [
+                {"offline_child": {"same_scheme": False, "refusal": offline}}]
 
 
 def build(registry: dict) -> dict:
@@ -8525,9 +8674,18 @@ def build(registry: dict) -> dict:
     mynn["constraints"]["required_settings_reasons"] = {
         name: "Existing MYNN scheme constraint"
         for name in mynn["constraints"]["required_settings"]}
-    mynn["extensions"]["wrf_471_qualification"] = json.loads(
+    # The measurement of today's text is evidence, which no preparation binds
+    # (physics_registry.REGISTRY_EVIDENCE_RECORDS). The record of 2 Nov 2026
+    # stays word for word under the name it had: it counts in the option's
+    # identity, and a changed word refused every MYNN preparation an earlier
+    # release made ("registry physics of components.pbl.options.mynn (changed)").
+    replay_471 = json.loads(
         (MODEL / "gpuwm/data/mynn471/qualification.json").read_text())
-    mynn["warnings"].append("WRF 4.7.1 sub-options use the source-pinned wrf_471 solver; default forecasts retain wrf_461. All 14 qualified changed settings meet the 1.2x stage-speed bar against interleaved ordinary MYNN defaults on the same RTX 4090 and commit; retained strict single-kernel and graph replays differ in zero output words. Cold rmol follows the retained fresh-process native zero frame; whole-native ABI-context equality is not claimed. Qualification: gpuwm/data/mynn471/qualification.json.")
+    earlier_471 = replay_471["earlier_record"]
+    mynn["extensions"]["wrf_471_qualification"] = earlier_471.pop("record")
+    earlier_471["place"] = "extensions.wrf_471_qualification"
+    mynn["extensions"]["column_oracle_evidence"] = {"wrf_471": replay_471}
+    mynn["warnings"].append("WRF 4.7.1 sub-options use the source-pinned wrf_471 solver; default forecasts retain wrf_461. Strict single-kernel and graph replays of all 14 qualified changed settings differ from WRF 4.7.1 in zero output words (29 Dec 2026, 90 columns of 49 levels each). They met the 1.2x stage-speed bar against interleaved ordinary MYNN defaults on the same RTX 4090 and commit on 2 Nov 2026, on an earlier text; the times were not measured again. Cold rmol follows the retained fresh-process native zero frame; whole-native ABI-context equality is not claimed. Qualification: gpuwm/data/mynn471/qualification.json.")
     # Shin-Hong is now selected by a registered template
     # (thompson-mp8-shinhong-mm5-noah-rrtmg-legacy-v1, below), which is
     # the easiest path to it, so its recomputed reachability is
@@ -8777,9 +8935,8 @@ def build(registry: dict) -> dict:
         "vapour, cloud water and cloud ice when the moist set carries it): "
         "the QCS/QCR/QCG rows the source declares are commented out "
         "upstream (:274-285) and are not ported. The kernel holds the "
-        "column in per-thread local memory like YSU's, so it carries the "
-        "same 128-level ceiling and refuses a deeper column rather than "
-        "truncating it.")
+        "column in per-thread local memory to 128 levels; a deeper column "
+        "runs the same text from a workspace on the card.")
     pbl_options["myj"] = {
         "asset_requirements": [],
         "constraints": {
@@ -11190,6 +11347,21 @@ def build(registry: dict) -> dict:
         # THOMPSON_FAMILY_EDGE_GRAUPEL_RELATIONS).
         (38, "thompson-graupel-hail-mp38"),
         (900, "tempo"),
+        # WSM3 joined with its phase split, WDM5, WDM7 and UDM with WDM6's
+        # entry (gpuwm/core/microphysics_transition _WDM_FAMILY).
+        (3, WSM3_OPTION_ID),
+        (14, WDM5_OPTION_ID),
+        (26, WDM7_OPTION_ID),
+        (27, "udm-mp27"),
+        # Ferrier-Aligo, its advected-rime form and Eta Ferrier: one ice mass
+        # and a rime factor (microphysics_transition _FERRIER_RIME).
+        (5, FERRIER_OPTION_ID),
+        (15, "ferrier-aligo-advect-mp15"),
+        (95, "etanew-mp95"),
+        # P3's other three packages, on the edge of 50 (_P3_FAMILY).
+        (51, "p3-mp51"),
+        (52, "p3-mp52"),
+        (53, "p3-mp53"),
     )
     # This table restates PORTED_MP_PHYSICS with option ids; when the two
     # drifted, WSM5 and WSM6R edges the resolver accepts were missing from
@@ -11383,6 +11555,9 @@ def build(registry: dict) -> dict:
     # refused them (tests/test_physics_combination_matrix.py, 3.0.1).
     _rte_rrtmgp_cloud_optics_constraints(registry)
     _consumer_rows(registry)
+    _earlier_offline_children(registry)
+    # The passes above write options anew and mark some of them: these marks join theirs.
+    _additive_nest_edges(registry)
     # After the consumer rows exist, because it reads one of them, and
     # BEFORE the reachability pass below, which prices a way out through
     # the allowed_parameter_keys this one widens.
@@ -13785,6 +13960,49 @@ def _misc_udm_component(registry):
             "required_settings_reasons": {"moist": "UDM advances vapor, six condensate classes and three number fields."}},
         "extensions": {"preset_scope_reason": "Retained WRF 4.7.1 driver replay, whole forecast and interleaved speed evidence are recorded in misc-wrf471.json."},
         "warnings": ["UDM retains WRF 4.7.1 initialized tables and native REAL kinds. Use legacy RRTMG; the native optional radius routine receives uninitialized density and is not qualified."]}
+
+
+#: The schemes whose nest under another scheme was refused up to 3.1.3 and has
+#: an edge since 3.1.4: option, number, name and the moments its refusal named.
+_NEST_EDGES_SINCE_3_1_4 = (
+    ("wsm3-mp3", 3, "WSM3", "none: its two condensate classes change phase at 0 C"),
+    ("wdm5-mp14", 14, "WDM5", "nn, nc, nr"),
+    ("wdm7-mp26", 26, "WDM7", "qh, nn, nc, nr"),
+    ("udm-mp27", 27, "UDM", "qh, nn, nc, nr"),
+    ("ferrier-aligo-mp5", 5, "Ferrier-Aligo", "f_rimef"),
+    ("ferrier-aligo-advect-mp15", 15, "Ferrier-Aligo advected rime", "qrimef"),
+    ("etanew-mp95", 95, "Eta Ferrier", "qt, f_ice_phy, f_rain_phy, f_rimef_phy"),
+    ("p3-mp51", 51, "P3 one-category, predicted droplet number", "nc, nr, ni, qir, qib"),
+    ("p3-mp52", 52, "P3 two-category", "nc, ni, qir, qib, ni2, qir2, qib2"),
+    ("p3-mp53", 53, "P3 three-moment ice", "nr, ni, qir, qib, nc, qzi"),
+)
+
+
+def _additive_nest_edges(registry):
+    """A preparation made before these edges keeps the identity it had.
+
+    One that selects none of the schemes binds the matrix without their rows;
+    one that selects such a scheme still resolves against the row the releases
+    up to 3.1.3 published (``registry_before_nest_edges``).  The offline
+    archive reader's rows did not change with the edges.  Called after the
+    last pass that creates a microphysics option.
+    """
+
+    options = registry["components"]["microphysics"]["options"]
+    for option_id, mp, name, moments in _NEST_EDGES_SINCE_3_1_4:
+        options[option_id]["physics_identity_extension"] = {
+            "transitions": True, "supplied_moisture_species": False}
+        earlier = options[option_id].get("compatible_previous_nest_edges") or [{}]
+        options[option_id]["compatible_previous_nest_edges"] = [{
+            **earlier[0], "nest_transition": {
+                "mixed_edge_ported": False, "mass_fields": None,
+                "moment_fields": None,
+                "refusal": (
+                    f"MP{mp} ({name}) is ported and runs, but it has no "
+                    "validated cross-scheme entry closure for its moments "
+                    f"({moments}); the reason is recorded at "
+                    "gpuwm.core.microphysics_transition."
+                    f"_UNVALIDATED_MIXED_EDGE_REASONS[{mp}]")}}]
 
 
 def _misc_qualified_components(registry):

@@ -1,7 +1,6 @@
-"""2.9.4: five doors no forecast reaches went on demand to keep the Linux wheel
-under PyPI's 100,000,000-byte per-file limit (the cut's wheel-size pre-gate
-measured 100,878,471 bytes).  Each door's own resolver stages its pinned member
-on first use, and doctor reports the on-demand row rather than "not staged"."""
+"""2.9.4: doors no forecast reaches went on demand to keep the Linux wheel under
+PyPI's per-file limit.  Each door's own resolver stages its pinned member on
+first use, and doctor reports the on-demand row rather than "not staged"."""
 
 from __future__ import annotations
 
@@ -12,7 +11,7 @@ import pytest
 
 from gpuwm import bridge_assets, bridges
 
-NEW_ON_DEMAND = ("rw_hail", "rw_airnow", "rw_scoreboard", "rw_tc_fields", "rw_fire_indices")
+NEW_ON_DEMAND = ("rw_hail", "rw_airnow", "rw_scoreboard")
 
 
 @pytest.fixture
@@ -36,8 +35,7 @@ def pip_install(tmp_path, monkeypatch):
     # install this fixture stands for has no such tree.
     from gpuwm import rustwx
     monkeypatch.setattr(rustwx, "crate_dir", lambda: tmp_path / "no-rustwx-sources")
-    for name in ("GPUWM_RW_SCOREBOARD", "GPUWM_RW_TC_FIELDS", "GPUWM_FIRE_INDICES",
-                 "GPUWM_RW_HAIL", "GPUWM_RW_AIRNOW"):
+    for name in ("GPUWM_RW_SCOREBOARD", "GPUWM_RW_HAIL", "GPUWM_RW_AIRNOW"):
         monkeypatch.delenv(name, raising=False)
     return tmp_path / "staged"
 
@@ -55,7 +53,7 @@ def _fake_fetch(monkeypatch, staged_dir: Path, calls: list):
     monkeypatch.setattr(bridge_partial, "fetch_partial", fake_fetch_partial)
 
 
-def test_the_five_are_on_demand_and_out_of_the_wheel():
+def test_the_three_are_on_demand_and_out_of_the_wheel():
     by_name = {a.name: a for a in bridge_assets.BUNDLED_ARTIFACTS}
     wheel = {a.name for a in bridge_assets.wheel_artifacts()}
     for name in NEW_ON_DEMAND:
@@ -105,28 +103,6 @@ def test_the_scoreboard_door_stages_on_first_use(pip_install, monkeypatch, tmp_p
     assert calls == [["rw_scoreboard"]] and seen == [staged]
 
 
-def test_the_cyclone_field_reader_stages_on_first_use(pip_install, monkeypatch):
-    from gpuwm import tc_tracks
-    staged = pip_install / "rw_tc_fields"
-    calls: list = []
-    _fake_fetch(monkeypatch, pip_install, calls)
-    monkeypatch.setattr(bridges, "find_artifact",
-                        lambda env, filename, **kw: staged if staged.is_file() else None)
-    monkeypatch.setattr(tc_tracks.shutil, "which", lambda name: None)
-    assert tc_tracks.binary("rw_tc_fields") == str(staged)
-    assert calls == [["rw_tc_fields"]]
-
-
-def test_the_fire_danger_door_stages_on_first_use(pip_install, monkeypatch):
-    from gpuwm import fire_danger_state
-    staged = pip_install / "rw_fire_indices"
-    calls: list = []
-    _fake_fetch(monkeypatch, pip_install, calls)
-    monkeypatch.setattr(fire_danger_state, "_find", lambda: staged if staged.is_file() else None)
-    assert fire_danger_state.binary() == staged
-    assert calls == [["rw_fire_indices"]]
-
-
 def test_a_missing_fire_override_is_never_fetched_around(pip_install, monkeypatch, tmp_path):
     from gpuwm import fire_danger_state
     import gpuwm.bridge_partial as bridge_partial
@@ -155,24 +131,7 @@ def test_doctor_reports_the_on_demand_row(pip_install, monkeypatch):
             return "remedy"
 
     monkeypatch.setattr(scoreboard, "BINARY", Stub())
-    for check in (doctor._forecast_scoreboard_check(), doctor._tc_fields_check()):
-        assert check.brief == "on demand; staged by its first fetch", check
-        # An info line under "programs that download themselves" since 6b8373e296: no gap, nothing to do.
-        assert check.status == "info" and check.group == doctor._GROUP_ON_DEMAND and not check.blocking
-
-
-def test_doctor_reports_the_history_grib2_exporter_on_demand(pip_install, monkeypatch):
-    """rw_history_grib2 went on demand in 2.9.12 (SIZE-01); its row read "not staged; its doors
-    cannot run" on the Windows wheel smoke (R12) where every other on-demand row says on demand."""
-    from gpuwm import doctor
-    import gpuwm.bridge_partial as bridge_partial
-    monkeypatch.setattr(bridge_partial, "fetch_partial",
-                        lambda *a, **k: pytest.fail("doctor downloaded"))
-    monkeypatch.setattr(bridges, "find_artifact", lambda env, filename, **kw: None)
-    # A tree whose gpuwm-native holds the program staged finds it on its own ladder.
-    from gpuwm.ml_export import Binary
-    monkeypatch.setattr(Binary, "find", lambda self: None)
-    monkeypatch.delenv("GPUWM_RW_HISTORY_GRIB2", raising=False)
-    check = doctor._history_grib2_check()
+    check = doctor._forecast_scoreboard_check()
     assert check.brief == "on demand; staged by its first fetch", check
+    # An info line under "programs that download themselves" since 6b8373e296: no gap, nothing to do.
     assert check.status == "info" and check.group == doctor._GROUP_ON_DEMAND and not check.blocking

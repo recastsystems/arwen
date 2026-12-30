@@ -28,6 +28,16 @@ COORDS = ('c1f', 'c2f', 'c1h', 'c2h', 'c3f', 'c4f', 'c3h', 'c4h',
           'rdnw', 'rdn', 'dnw')
 
 
+def filter_module(name, strict=None):
+    """The compiled ``dfi`` or ``dfi_reset`` kernels, with the options every user of them takes."""
+    from gpuwm.core.kernels import compile_module_preserving_subnormals, module_source
+    from gpuwm.numerics import is_strict
+    options = ('-std=c++17', '--ftz=false')
+    if is_strict() if strict is None else strict:
+        options += ('-DGPUWM_WRF_EXACT=1', '--fmad=false', '--prec-div=true', '--prec-sqrt=true')
+    return compile_module_preserving_subnormals(name, module_source(name), options)
+
+
 class DfiModelDiagnostics:
     """Keep WRF's WW, PHP and PH0 at their native calculation points.
 
@@ -107,7 +117,6 @@ class DeviceDfiState:
 
     def __init__(self, fields: Mapping, layout: NativeLayout, *, strict=None):
         import cupy as cp
-        from gpuwm.core.kernels import compile_module_preserving_subnormals, module_source
         from gpuwm.numerics import is_strict
         process_strict = is_strict()
         if strict is None:
@@ -153,11 +162,7 @@ class DeviceDfiState:
                     break
                 if n not in readonly or other not in readonly:
                     raise ValueError(f'DFI native carriers {n} and {other} overlap')
-        options = ('-std=c++17', '--ftz=false')
-        if strict:
-            options += ('-DGPUWM_WRF_EXACT=1', '--fmad=false', '--prec-div=true', '--prec-sqrt=true')
-        self.modules = {n: compile_module_preserving_subnormals(n, module_source(n), options)
-                        for n in ('dfi', 'dfi_reset')}
+        self.modules = {n: filter_module(n, strict) for n in ('dfi', 'dfi_reset')}
         self.kernels = {}
         for name in ('clear_fields', 'accumulate_fields', 'advance_coefficient',
                      'add_coefficient', 'advance_cursor', 'reset_fields'):

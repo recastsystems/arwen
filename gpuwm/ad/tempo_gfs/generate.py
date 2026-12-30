@@ -79,6 +79,25 @@ _HELD_RE = re.compile(
 )
 
 
+#: The column's own variables whose address it hands to the functions it calls, moved into its work struct (line of the
+#: forward, line of the active copy).
+#: THE BREAKAGE (RTX 4090, compute capability 8.9, NVRTC 13.4 and 13.5; public 3.1.1 and 3.1.2): the compiler gives a wrong
+#: local address for such a variable where one warp holds columns that make the call and columns that do not, so
+#: cloud_fallspeed wrote its ktop_sedi outside the column's stack and the record stopped with cudaErrorIllegalAddress.
+#: Another build target (sm_80) only moved the fault to other columns.  In the work struct the address is a plain one.
+CALLER_SLOTS = (
+    ("struct TempoWork {", "struct TempoWork {\n  int out_i[4]; bool out_b;"),
+    ("  int substeps_sedi, ktop_sedi, n;", "  int n; int& substeps_sedi = W.out_i[0]; int& ktop_sedi = W.out_i[1];"),
+    ("  bool do_micro = false, supersaturated = false;",
+     "  bool do_micro = false; bool& supersaturated = W.out_b; supersaturated = false;"),
+    ("      int sl_substeps_unused = 1, sl_ktop_unused = 1;",
+     "      int& sl_substeps_unused = W.out_i[2]; int& sl_ktop_unused = W.out_i[3]; "
+     "sl_substeps_unused = 1; sl_ktop_unused = 1;"),
+)
+#: The table lookups, which write to their caller's own variables too, are part of their caller and not calls.
+_INDEX_RE = re.compile(r"^TEMPO_HDN inline void get_\w+_table_index\(")
+
+
 def _sha(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
@@ -238,6 +257,13 @@ def generate(check: bool = True, *, regularized: bool = False, held_precip: bool
             out.append(f"#undef {name}")
             rules["undef_before_define"] = rules.get("undef_before_define", 0) + 1
         l_mod = l
+        for forward_line, active_line in CALLER_SLOTS:
+            if l_mod.rstrip() == forward_line:
+                l_mod = active_line
+                rules["caller_slots"] = rules.get("caller_slots", 0) + 1
+        if _INDEX_RE.match(l_mod):
+            l_mod = "__device__ __forceinline__ " + l_mod[len("TEMPO_HDN inline "):]
+            rules["inline_lookups"] = rules.get("inline_lookups", 0) + 1
         if l_mod.startswith("TEMPO_HDN inline "):
             l_mod = "__device__ __noinline__ " + l_mod[len("TEMPO_HDN inline "):]
             rules["noinline_helpers"] = rules.get("noinline_helpers", 0) + 1
@@ -254,6 +280,9 @@ def generate(check: bool = True, *, regularized: bool = False, held_precip: bool
             held_applied.append(pending_hold)
             pending_hold = None
         out.append(nl)
+    if rules.get("caller_slots") != len(CALLER_SLOTS):
+        raise RuntimeError(f"{rules.get('caller_slots', 0)} of {len(CALLER_SLOTS)} lines of the forward column that hand out "
+                           "the address of its own variables were found: read tempo_main_column again (CALLER_SLOTS)")
     if reg and pending_hold is not None:
         raise RuntimeError(f"unterminated held function signature for {pending_hold}")
     out += ["} // namespace adt", "// ===================== driver.cuh =====================", driver]

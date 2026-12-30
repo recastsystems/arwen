@@ -188,3 +188,209 @@ def taken(source, mapped, *, source_land, target_land, target_y, target_x, chain
         print(f"note: snow on ice: {host_arrays.flagged(found)} ice cells start with the source's own snow, "
               f"{mean['SNOW']:.0f} mm of water{depth} on average", file=sys.stderr, flush=True)
     return out
+
+
+def ice_on_water(landuse, landmask, *, isice: int):
+    """The cells a grid runs as sea or lake ice: the ice category on what its map calls water."""
+    return (np.asarray(landuse.ivgtyp) == int(isice)) & (np.asarray(landmask) < 0.5)
+
+
+def keep_start_ground(nodes) -> None:
+    """Keep the ground every domain starts the run with, before a nest feeds back into it or a checkpoint is laid over it.
+
+    THE BREAKAGE THIS PREVENTS: a two-way nest leaves its land categories in its parent, so a cell that started as frozen
+    lake may run as forest by the time of the first frame.  A carried-on run asked the ground of that time what the cell
+    had started as, and wrote LANDMASK 0 and LU_INDEX 21 where the run without a stop wrote 1 and 15.  A nest that has
+    moved or was born during the run stands on ground made for the carry-on: it is asked with the checkpoint's, and what
+    its own nests change is told from its map (:func:`with_nests_ground`).
+    """
+    for node in nodes:
+        if _start_kept(node):
+            continue
+        rebuilt = (getattr(getattr(node, "coupler", None), "relocation_count", 0) > 0
+                   or getattr(node, "_born_at_ticks", None) is not None)
+        ground = None if rebuilt else _ground_of(node.state, None)
+        if ground is not None:
+            node._start_ground = node.state, tuple(np.array(_host(value)) for value in ground)
+        elif rebuilt and getattr(node, "children", None):
+            node._start_ground = node.state, None
+
+
+def _start_kept(node) -> bool:
+    kept = getattr(node, "_start_ground", None)
+    return kept is not None and kept[0] is node.state
+
+
+def start_ground(node):
+    """What :func:`keep_start_ground` kept for the state ``node`` has now; None for a nest built anew since."""
+    return node._start_ground[1] if _start_kept(node) else None
+
+
+def first_ground(words, node, prepared_case=None):
+    """The ground ``node`` started on, for :func:`with_start_ice`; None while it has none of the shape of ``words``."""
+    ground, land = start_ground(node) or _ground_of(node.state, prepared_case), words.get("LANDMASK")
+    return None if ground is None or land is None or ground[0].shape != land.shape else ground
+
+
+def fed_ground(node):
+    """What nests have given ``node`` of their ground, to be compared with an earlier answer; None where none ever did.
+
+    Every nest's feedback notes the ground it writes (gpuwm.core.noahmp_surface_device.ground_fed_back): it is another
+    one after the nest, or one inside it, was born or has moved, and the same at every other step.
+    """
+    if not _start_kept(node):
+        return None
+    fed = ((child.cfg.grid_id, getattr(child.coupler, "_ground_fed", None)) for child in getattr(node, "children", ()))
+    return tuple((grid_id, record[0]) for grid_id, record in fed if record is not None)
+
+
+def with_nests_ground(words, node, prepared_case=None):
+    """``words`` with LANDMASK and LU_INDEX as they are now in the cells to which a two-way nest gave its ground.
+
+    WRF copies both up with XLAND, IVGTYP and LAKEMASK (Registry.EM: landmask, lu_index, ``u=(copy_fcnm)``).  THE BREAKAGE
+    THIS PREVENTS: both are written with the words no step changes, so under a lake that only the nest resolves a file had
+    XLAND 2, IVGTYP 17 and LAKEMASK 1 beside LANDMASK 1 and LU_INDEX 5, and gpuwm downscale took such a cell of its parent
+    for land.  The forecast itself runs on the land mask that came up with the others.
+
+    ``words`` are the domain's own.  A cell is another one than the start had (:func:`keep_start_ground`), or, for a nest
+    built anew, than its map has, where its mask or its category is; ice that comes and goes on water leaves both words as
+    they are, as in WRF.  LU_INDEX follows from what the cell runs with: ISICE for what started as ice, ISLAKE for a lake.
+    """
+    land, kinds = words.get("LANDMASK"), words.get("LU_INDEX")
+    now = None if land is None or kinds is None else _ground_of(node.state, prepared_case, current=True)
+    if now is None:
+        return words
+    start = start_ground(node) or (land, kinds)
+    names = {"land": land, "kinds": kinds, "land0": start[0], "kind0": start[1], "land1": now[0], "kind1": now[1]}
+    names = {name: _host(value) for name, value in names.items()}
+    if len({value.shape for value in names.values()}) != 1:
+        return words
+    identity = _landuse_identity(words, prepared_case)
+    ice, water, lake = (int(identity[name]) for name in ("ISICE", "ISWATER", "ISLAKE"))
+    wet = "((kind{0} == ice) | (kind{0} == water) | (kind{0} == lake))"
+    changed = f"(land0 != land1) | ((kind0 != kind1) & ~({wet.format(0)} & {wet.format(1)}))"
+    lakes = len(now) > 2
+    if lakes:
+        names["lake1"] = _host(now[2])
+        changed += " | ((lake0 > 0.5) ^ (lake1 > 0.5))"
+        names["lake0"] = (_host(start[2]) if len(start) > 2 else
+                          field_formula.compute("where(kind0 == lake, 1, 0)", kind0=names["kind0"], lake=lake, dtype=np.float32))
+    changed = field_formula.compute(changed, ice=ice, water=water, lake=lake,
+                                    **{name: value for name, value in names.items() if name not in ("land", "kinds")})
+    if not host_arrays.flagged(changed):
+        return words
+    under = "where(lake1 > 0.5, lake, water)" if lakes and lake > 0 else "water"
+    values = {name: names[name] for name in ("kinds", "kind1", "land1", *(("lake1",) if lakes and lake > 0 else ()))}
+    return {**words,
+            "LANDMASK": field_formula.compute("where(changed, land1, land)", changed=changed, land1=names["land1"],
+                                              land=names["land"], dtype=np.float32),
+            "LU_INDEX": field_formula.compute(
+                f"where(changed, where({wet.format(1)}, where(land1 >= 0.5, ice, {under}), kind1), kinds)",
+                changed=changed, ice=ice, water=water, lake=lake, dtype=np.float32, **values)}
+
+
+def with_start_ice(words, state, prepared_case=None, *, identity=None, ground=None):
+    """``words`` with LANDMASK and LU_INDEX of a domain that starts with ice on its water as WRF writes them.
+
+    real.exe makes such a cell land of the ice category (share/module_soil_pre.F, adjust_for_seaice_pre: LU_INDEX ISICE,
+    LANDMASK 1), and wrf.exe keeps both through the run, also where the ice melts.  THE BREAKAGE THIS PREVENTS:
+    our files had LU_INDEX 17 and LANDMASK 0 there beside IVGTYP 15 and XLAND 1, so one and the same start gave two
+    answers to the question what a cell is, and WRF's file a third.
+
+    What the domain runs with is asked, wherever it lives: its driver's fields, or its store; ``ground`` (:func:`start_ground`)
+    takes its place in a carried-on run.  Readers that want the
+    ground under the ice take :func:`ground_under_ice`.
+    """
+    land, kinds = words.get("LANDMASK"), words.get("LU_INDEX")
+    if land is None or kinds is None:
+        return words
+    ground = _ground_of(state, prepared_case) if ground is None else ground
+    if ground is None:
+        return words
+    land, kinds, started, runs = (_host(value) for value in (land, kinds, *ground[:2]))
+    if not land.shape == kinds.shape == started.shape == runs.shape:
+        return words
+    became_land = field_formula.compute("(land < 0.5) & (started >= 0.5)", land=land, started=started)
+    if not host_arrays.flagged(became_land):
+        return words
+    if identity is None:
+        identity = _landuse_identity(words, prepared_case)
+    # Ice, or water again where it has melted since; a cell the map itself calls both land and water is neither.
+    ice = field_formula.compute("became & ((kind == ice) | (kind == water) | (kind == lake))", became=became_land,
+                                kind=runs, ice=int(identity["ISICE"]), water=int(identity["ISWATER"]),
+                                lake=int(identity["ISLAKE"]))
+    return {**words,
+            "LANDMASK": field_formula.compute("where(ice, 1, land)", ice=ice, land=land, dtype=np.float32),
+            "LU_INDEX": field_formula.compute("where(ice, category, kind)", ice=ice, category=int(identity["ISICE"]),
+                                              kind=kinds, dtype=np.float32)}
+
+
+def _ground_of(state, prepared_case, *, current=False):
+    """``(land mask, categories)`` a domain runs with, and its lake mask where it has one; None without a land surface."""
+    names = ("fields/landmask", "fields/ivgtyp", "fields/lakemask")
+    stream = getattr(state, "_streamed_domain", None)
+    if stream is not None:
+        # Only a nest's feedback changes the land mask after the start.  The store of a split domain is asked for what it
+        # has to gather from the cards where that is wanted (``current``), and not otherwise.
+        run = getattr(stream, "tiled_run", stream)
+        ranked = getattr(run, "ranked", False)
+        if ranked and current:
+            run.read_members(names)
+        store = run.raw_store if ranked else run.store
+        fields = {name: store[name] for name in names if name in store}
+    elif (store := getattr(getattr(prepared_case, "streamed_store", None), "store", None)) is not None:
+        fields = {name: store[name] for name in names if name in store}
+    else:
+        held = getattr(getattr(state, "physics", None), "fields", None) or {}
+        fields = {name: held.get(name.removeprefix("fields/")) for name in names}
+    found = tuple(value for name in names if (value := fields.get(name)) is not None)
+    return found if all(fields.get(name) is not None for name in names[:2]) else None
+
+
+def _landuse_identity(words, prepared_case):
+    selection = getattr(prepared_case, "geog_selection", None)
+    if selection is not None:
+        return selection.landuse_global_attrs()
+    from gpuwm.native_wrf_contract import native_landuse_identity
+    return native_landuse_identity(getattr(prepared_case, "static_fields", None))
+
+
+def ground_under_ice(fields, identity):
+    """``(LANDMASK, LU_INDEX)`` of a WRF or gpuwm file as the ground under its sea and lake ice: water, or the lake.
+
+    ``fields`` has LANDMASK and LU_INDEX and, where the file has them, those of :data:`UNDER_ICE_FIELDS`.  A cell of the
+    ice category with ice on it, or that runs as water, or on a lake, is no land: WRF's file calls it land
+    (:func:`with_start_ice`), and glaciers have the same category.  Water that real.exe froze for its temperature alone
+    has none of the three; its deep temperature is the 271.4 K that real.exe gives ice on water and nothing else.  A field
+    that is not there comes back as None.
+    """
+    land, kinds = fields.get("LANDMASK"), fields.get("LU_INDEX")
+    ice = fields.get("SEAICE", fields.get("XICE"))
+    tests = {name: value for name, value in (
+        ("ice > 0.0", ice), ("xland > 1.5", fields.get("XLAND")), ("lakemask > 0.5", fields.get("LAKEMASK")),
+        ("deep == freezing", fields.get("TMN")))
+        if value is not None}
+    if not tests or (land is None and kinds is None):
+        return land, kinds
+    names = {test.split()[0]: _host(value) for test, value in tests.items()}
+    condition = " | ".join(f"({test})" for test in tests)
+    if "deep" in names:
+        names["freezing"] = np.float32(ICE_BOTTOM_K)
+    if kinds is not None:
+        names["kind"], condition = _host(kinds), f"(kind == {int(identity['ISICE'])}) & ({condition})"
+    frozen = field_formula.compute(condition, **names)
+    if not host_arrays.flagged(frozen):
+        return land, kinds
+    if land is not None:
+        land = field_formula.compute("where(frozen, 0, land)", frozen=frozen, land=_host(land), dtype=np.float32)
+    if kinds is not None:
+        lake, water = int(identity.get("ISLAKE", -1)), int(identity["ISWATER"])
+        lakes = fields.get("LAKEMASK")
+        under = (f"where(lakes > 0.5, {lake}, {water})" if lakes is not None and lake > 0 else str(water))
+        kinds = field_formula.compute(f"where(frozen, {under}, kind)", frozen=frozen, kind=names["kind"], dtype=np.float32,
+                                      **({"lakes": _host(lakes)} if "lakes" in under else {}))
+    return land, kinds
+
+
+#: What :func:`ground_under_ice` reads beside LANDMASK and LU_INDEX, where a file has it.
+UNDER_ICE_FIELDS = ("SEAICE", "XICE", "XLAND", "LAKEMASK", "TMN")

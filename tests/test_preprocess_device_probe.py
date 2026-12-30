@@ -475,6 +475,7 @@ def test_a_process_holding_the_cards_context_reads_it_without_a_second_one(
     monkeypatch.setitem(sys.modules, "cupy", cp)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.setattr("gpuwm.cards.readings", lambda: None)     # this machine's own cards; nvidia-smi is asked instead
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(device_probe, "process_holds_primary_context",
                         lambda device=0: True)
@@ -482,7 +483,9 @@ def test_a_process_holding_the_cards_context_reads_it_without_a_second_one(
     assert not spawned
     assert payload["free_bytes_memgetinfo"] == 5 * GIB
     assert payload["free_bytes_nvml"] == 32 * GIB - 27648 * 1024 ** 2
-    assert payload["free_bytes"] == 5 * GIB
+    # The caller's own context is on the card, and every price holds one: the figure has it added back.
+    assert payload["own_context_on_card"] is True
+    assert payload["free_bytes"] == 5 * GIB + 2304 * 1536 * 170
     assert payload["utilization_gpu_percent"] == 61
     assert payload["profile"]["name"] == "device-1"
     assert payload["profile"]["multiprocessor_count"] == 170
@@ -569,3 +572,66 @@ def test_on_a_card_the_workers_probe_is_its_own_reading(monkeypatch):
     assert read_in_place, (before, payload["free_bytes_memgetinfo"], after)
     assert payload["profile"]["default_stack_limit_bytes"] > 0
     assert int(cp.cuda.runtime.getDevice()) == device
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """The questions that reach a subprocess, answered with their number."""
+    from gpuwm.core import device_probe
+    from gpuwm.local_gpu import NO_LOCAL_GPU_ENV
+
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=json.dumps({"free_bytes": len(calls), "total_bytes": 9}), stderr="")
+
+    monkeypatch.delenv(NO_LOCAL_GPU_ENV, raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(device_probe, "process_holds_primary_context", lambda device=0: False)
+    monkeypatch.setattr(device_probe, "_ASKED", [])
+    monkeypatch.setattr(subprocess, "run", run)
+    return calls
+
+
+def test_the_next_question_takes_the_answer_asked_ahead_once(asked):
+    from gpuwm.core import device_probe
+
+    device_probe.ask_the_card_ahead()
+    assert preflight.device_memory_probe_subprocess()["free_bytes"] == 1 and len(asked) == 1
+    assert preflight.device_memory_probe_subprocess()["free_bytes"] == 2
+
+
+@pytest.mark.parametrize("change", ["other cards", "old", "another device", "the failure report"])
+def test_an_answer_asked_ahead_is_not_taken_for_another_question(change, asked, monkeypatch):
+    from gpuwm.core import device_probe
+
+    device_probe.ask_the_card_ahead()
+    device_probe._ASKED[0][2].join()
+    if change == "other cards":
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
+    elif change == "old":
+        monkeypatch.setattr(device_probe, "_ASKED_SECONDS", -1.0)
+    question = {"another device": {"device": 1}, "the failure report": {"report_failure": True}}.get(change, {})
+    assert preflight.device_memory_probe_subprocess(**question)["free_bytes"] == 2
+
+
+def test_a_card_that_does_not_answer_ahead_does_not_answer(asked, monkeypatch):
+    from gpuwm.core import device_probe
+
+    monkeypatch.setattr(subprocess, "run", lambda argv, **_k: SimpleNamespace(returncode=1, stdout="", stderr=""))
+    device_probe.ask_the_card_ahead()
+    assert preflight.device_memory_probe_subprocess() is None
+
+
+@pytest.mark.parametrize("words, asks", [
+    (["frame", "--auto-vram"], True), (["frame", "--auto-vram", "--dry-run"], True), (["frame"], True),
+    (["--help"], False), (["frame", "--vram-gib", "15.2"], False), (["frame", "--card=RTX 4070"], False)])
+def test_downscale_asks_the_card_with_the_command(words, asks, asked):
+    # Cost: every nest and every plan of one waited 0.6 to 0.75 s for this answer, after its imports.
+    from gpuwm.core import device_probe
+
+    device_probe.ask_for_downscale(["downscale", *words])
+    assert len(device_probe._ASKED) == asks
+    if asks:
+        assert preflight.device_memory_probe_subprocess()["free_bytes"] == 1 and len(asked) == 1

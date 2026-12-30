@@ -443,7 +443,7 @@ def test_a_new_caller_ledger_releases_the_previous_legs_rank_ledgers(monkeypatch
             streamed(None, run.cfg)
         retried.drain()  # nothing of the failed leg reaches the retried one
         assert failed._children == []
-        assert all(not ledger._describe and ledger._pending is None
+        assert all(not ledger._describe and not ledger._pending
                    for ledger in old)
         assert list(run._health) == [id(retried)]
         new = run._health[id(retried)][1]

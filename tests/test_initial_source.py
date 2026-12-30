@@ -57,14 +57,24 @@ def test_boundary_lag_is_only_as_long_as_the_window_needs(hour, boundary, start)
     assert (request["cycle"], request["forecast_start_hour"]) == (boundary, start)
 
 
-def test_latest_cycle_follows_initial_source_for_both_doors(tmp_path, monkeypatch):
+@pytest.mark.parametrize("initial, inside", [
+    ("hrrr-native", "hrrr-native"), ("hrrr-gfs", "hrrr-native"),
+    ("rrfs-gfs", "rrfs"), ("refs-gfs", "rrfs-ens")])
+def test_latest_cycle_follows_initial_source_for_both_doors(
+        tmp_path, monkeypatch, initial, inside):
+    """Breakage: --cycle latest of a config with a blended start asked the
+    fetch for the blend's name as a source, and both doors stopped."""
     from datetime import datetime
     from types import SimpleNamespace
     import tomllib
     from gpuwm import fetch, go_cli, runplan
     source = Path(__file__).resolve().parents[1] / "gpuwm/data/recipes/hrrr_v4_gsd41.toml"
     config = tmp_path / "recipe.toml"
-    config.write_bytes(source.read_bytes())
+    text = source.read_text()
+    own = tomllib.loads(text)["fetch"]["initial_source"]
+    assert text.count(f'initial_source = "{own}"') == 1
+    config.write_text(text.replace(f'initial_source = "{own}"',
+                                   f'initial_source = "{initial}"'))
     raw = tomllib.loads(config.read_text())
     seen = []
 
@@ -82,7 +92,7 @@ def test_latest_cycle_follows_initial_source_for_both_doors(tmp_path, monkeypatc
         source="test", base_dir=tmp_path, sha256="0" * 64)
     moved_plan = runplan.plan_at_cycle(plan, tmp_path / "plan")
     assert moved_plan.run_options["cycle"] == "2026-10-21T00"
-    assert seen == [("hrrr-native", 0), ("hrrr-native", 0)]
+    assert seen == [(inside, 0), (inside, 0)]
 
 
 @pytest.mark.parametrize("changes", [

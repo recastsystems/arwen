@@ -21,10 +21,12 @@ then multiply with per-entry division failed all 16 initialisation fixtures.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
+
+from gpuwm.core.device_cache import cuda_cache
+from gpuwm.core.settled import card
 
 MOSAIC_TILE_FIELDS: tuple[str, ...] = tuple((
     "tsk qsfc canwat snow snowh snowc albedo albbck emiss embck znt z0 "
@@ -462,10 +464,17 @@ def launch_noah_mosaic(dev: dict, params, dt: float, dzs, *, mosaic_cat: int,
         if dev[n].shape != shape or dev[n].dtype != np.dtype(dtype) or not dev[n].flags.c_contiguous:
             raise ValueError(f"{n}: expected contiguous {shape} {dtype}; CUDA column indexing would misread state")
         args.append(dev[n])
-    key = tuple(categories.lcz)
+    lcz = tuple(categories.lcz)
+    key = (card(), lcz)
     if key not in _LCZ_DEVICE:
-        _LCZ_DEVICE[key] = cp.asarray(key, dtype=cp.int32)
-    args += [_LCZ_DEVICE[key], np.int32(len(key)), *_device_tables(params, dzs),
+        from gpuwm.core.kept_on_card import for_the_run
+        with for_the_run():
+            table = cp.asarray(lcz, dtype=cp.int32)
+        if key[0] is not None:
+            # On the card before it is kept: another slab of this card launches on a stream of its own.
+            cp.cuda.get_current_stream().synchronize()
+        _LCZ_DEVICE[key] = table
+    args += [_LCZ_DEVICE[key], np.int32(len(lcz)), *_device_tables(params, dzs),
              np.float32(dt), np.int32(params.lucats), np.int32(params.slcats),
              np.int32(categories.isurban), np.int32(categories.isice), np.float32(xice_threshold),
              np.int32(itimestep), np.int32(frpcpn), np.int32(usemonalb), np.int32(rdlai2d),
@@ -510,7 +519,7 @@ _LCZ_DEVICE = {}
 MOSAIC_NVRTC_OPTIONS = ("-std=c++17", "--fmad=false")
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None)
 def _mosaic_module(ua_phys=False):
     """Compile ``noah_mosaic.cu`` once, through the recorded, observed path.
 
@@ -558,7 +567,7 @@ def mosaic_ucm_source(ua_phys=False):
     return "#define NOAH_MOSAIC_UCM 1\n" + module_source("urban_ucm") + "\n" + ua + tiles
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None)
 def _mosaic_ucm_module(ua_phys=False):
     import cupy as cp
     from gpuwm.cuda_subnormals import install

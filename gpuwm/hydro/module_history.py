@@ -127,6 +127,7 @@ class Writer:
 
     def finish(self, driver, receipt):
         from .output import _snapshot, _call, _select_output_directory, _report_output_directory, _history_steps
+        from .windows import arrays_of
         # Files may have arrived after preparation. Select again before D2H
         # or publishing any archive; preserve the occupied path in place.
         directory = _select_output_directory(self.outdir)
@@ -145,7 +146,7 @@ class Writer:
             captures.append((name, history, steps))
         self.outdir.mkdir(parents=True, exist_ok=True)
         with cp.cuda.Device(driver.device_id):
-            roster, _, payload = _snapshot(driver.arrays, cp.cuda.get_current_stream())
+            roster, _, payload = _snapshot(arrays_of(driver), cp.cuda.get_current_stream())
         checkpoint, _ = _call({"operation": "checkpoint-write",
                               "path": str(self.outdir / "restart.nc"),
                               "metadata": driver.checkpoint_metadata(), "arrays": roster}, payload)

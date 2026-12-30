@@ -225,9 +225,10 @@ extern "C" __global__ void wind_gad(int nc,int nz,int nx,float dx,float dy,float
  const int* ptr,const int* ids,const float* t,const int* meta,const float* curves,
  const float* blades,const float* polars,const int* pm,const float* hub,
  const float* zi,const float* u,const float* v,float tol,int maxiter,
- float* du,float* dv,float* dw,int* failures){
+ float* du,float* dv,float* dw,int* failures,int i0,int j0,int mx,int my){
+ // The columns are a window's: its first one stands at i0,j0 of a domain of mx by my, where the turbines stand.
  int p=blockDim.x*blockIdx.x+threadIdx.x;if(p>=nc*nz)return;
- int c=p%nc;float x=(c%nx)*dx,y=(c/nx)*dy,z=.5f*(zi[p]+zi[p+nc]);
+ int c=p%nc;float x=(((i0+c%nx)%mx+mx)%mx)*dx,y=(((j0+c/nx)%my+my)%my)*dy,z=.5f*(zi[p]+zi[p+nc]);
  float fx=0.f,fy=0.f,fz=0.f;int failed=0;
  for(int j=ptr[c];j<ptr[c+1];++j){
   int a=ids[j];if(t[5*a+4]==0.f)continue;

@@ -188,8 +188,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Sequence
+from functools import cached_property
+from typing import Any, Iterable, Mapping
 
 import numpy as np
 
@@ -214,6 +217,7 @@ __all__ = [
     "default_array_module",
     "recycled_difference_perturbations",
     "perturbed_lateral_boundaries",
+    "MemberIntervals",
     "boundary_coupling_weights",
     "boundary_perturbation_unavailable",
     "additive_inflation",
@@ -2724,9 +2728,9 @@ def boundary_perturbation_unavailable(boundaries) -> str | None:
     """Why a member's boundaries cannot be perturbed here, or ``None``.
 
     A state with no boundary tables (a periodic or idealized domain) has
-    nothing to perturb, and a streamed series (its intervals declare
-    ``bounds`` and load as the run reaches them) cannot have a member's
-    perturbation built ahead of intervals that may not be prepared yet.
+    nothing to perturb.  A series whose intervals load as the run reaches
+    them (boundary files still arriving, a parent strip, an offline child)
+    is perturbed interval by interval (:class:`MemberIntervals`).
     The caller records the reason and runs the shared tables.
     """
     if boundaries is None:
@@ -2735,10 +2739,6 @@ def boundary_perturbation_unavailable(boundaries) -> str | None:
     if intervals is None:
         return (f"the boundary object {type(boundaries).__name__} holds no "
                 "interval series (a rolling nest boundary is the parent's)")
-    if getattr(intervals, "bounds", None) is not None:
-        return ("a streamed boundary series loads its intervals as the run "
-                "reaches them, so a member's perturbation cannot be built "
-                "ahead of them; this member runs the shared tables")
     return None
 
 
@@ -2788,17 +2788,18 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
     its end (with a rational law ``value + t (tendency + t q) / (1 + t d)``
     the added tendency is ``(P_end - P_start) (1 + T d) / T``).
 
+    A series whose intervals load as the run reaches them gets the same
+    perturbation as each interval loads, and the tables are the ones of a
+    series that was complete at the start, byte for byte
+    (:class:`MemberIntervals`).  Its record says so: ``tables_sha256`` is
+    ``None`` and each frame's amplitude is filled in when it is drawn.
+
     Deterministic in ``(seed, field, grid, frame)``: the same member gets
     the same boundaries on every leg and in every process, which is what
     keeps its restart sets' setup fingerprint (which hashes the attached
     tables) stable across legs.
     """
-    from gpuwm.ingest.lateral_bc import (BoundaryInterval, FieldBoundary,
-                                         LateralBoundaries, SideBoundary,
-                                         attach_ring_motion,
-                                         evaluate_boundary_side,
-                                         extract_lateral_side,
-                                         interval_ring_motion)
+    from gpuwm.ingest.lateral_bc import LateralBoundaries
 
     if not isinstance(cfg, PerturbationConfig):
         raise TypeError("cfg must be a PerturbationConfig")
@@ -2811,15 +2812,17 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
     if not math.isfinite(time_scale_s) or time_scale_s <= 0.0:
         raise ValueError(
             f"time_scale_hours must be positive, got {time_scale_hours!r}")
-    intervals = tuple(boundaries.intervals)
-    if getattr(boundaries.intervals, "bounds", None) is not None:
-        raise ValueError(
-            "a streamed boundary series holds intervals that may not be "
-            "prepared yet, so a member's perturbation cannot be built ahead "
-            "of them; perturb an eagerly attached series")
-    width = int(boundaries.spec_bdy_width)
-    frames = _boundary_frames(intervals)
-    available = set(intervals[0].fields)
+    intervals = boundaries.intervals
+    bounds = getattr(intervals, "bounds", None)
+    if bounds is None:
+        intervals = tuple(intervals)
+        frames = _boundary_frames(intervals)
+    else:
+        # The schedule is declared; reading the intervals for their times
+        # would wait for files that are still on their way.
+        frames = [float(start) for start, _ in bounds] + [float(bounds[-1][1])]
+    first = intervals[0]
+    available = set(first.fields)
     record: dict[str, Any] = {
         "schema": BOUNDARY_PERTURBATION_SCHEMA, "status": STATUS,
         "seed": int(seed), "scale": scale,
@@ -2834,8 +2837,6 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
         record["note"] = "scale 0: the shared boundaries, unchanged"
         return boundaries, record
 
-    # Side perturbations per table, per frame: {table: [frame -> sides]}.
-    added: dict[str, list] = {}
     plans = []
     for spec in cfg.fields:
         table = _BOUNDARY_TABLE[spec.name]
@@ -2852,8 +2853,8 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
         shape = (tuple(int(n) for n in weight.shape) if weight is not None
                  else None)
         if shape is None:
-            west = intervals[0].fields[table].west.value
-            south = intervals[0].fields[table].south.value
+            west = first.fields[table].west.value
+            south = first.fields[table].south.value
             shape = (int(west.shape[0]), int(west.shape[1]),
                      int(south.shape[2]))
         exner = None
@@ -2875,8 +2876,103 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
         })
         plans.append((spec, table, weight, shape, exner, record["fields"][-1]))
 
-    def field_frames(plan):
-        """One field's side perturbation at every frame: ``per_frame, rms``.
+    noise = _BoundaryNoise(plans, cfg, seed=int(seed), scale=scale,
+                           time_scale_s=time_scale_s, frames=frames,
+                           width=int(boundaries.spec_bdy_width))
+    if bounds is None:
+        added = noise.every_frame()
+        series = tuple(
+            noise.interval(interval, added[index], added[index + 1])
+            for index, interval in enumerate(intervals))
+        record["tables_sha256"] = _boundary_tables_sha256(series)
+    else:
+        series = MemberIntervals(intervals, noise)
+        record["tables_sha256"] = None
+        record["applied"] = ("to each boundary interval as it is loaded; "
+                             "frames not drawn yet have no amplitude here")
+    perturbed = LateralBoundaries(
+        series, boundaries.spec_bdy_width,
+        boundaries.spec_zone, boundaries.relax_zone,
+        seam_sides=tuple(boundaries.seam_sides), domain_shape=boundaries.domain_shape)
+    return perturbed, record
+
+
+def _boundary_tables_sha256(intervals) -> str:
+    """The digest of every table of a series, in its order."""
+    digest = hashlib.sha256()
+    for interval in intervals:
+        for table in sorted(interval.fields):
+            for side_name in ("west", "east", "south", "north"):
+                side = getattr(interval.fields[table], side_name)
+                digest.update(np.ascontiguousarray(side.value).tobytes())
+                digest.update(np.ascontiguousarray(side.tendency).tobytes())
+    return digest.hexdigest()
+
+
+class _BoundaryNoise:
+    """One member's perturbation of each boundary frame, cut to the sides.
+
+    ``plans`` holds one ``(spec, table, weight, shape, exner, record entry)``
+    per perturbed field.  A frame's answer is ``{table: (kind, sides)}``,
+    where ``kind`` says whether the sides are added to the table or multiply
+    it; frame 0 is not perturbed and answers ``{}``.  :meth:`every_frame`
+    makes them all at once for a series that is complete; :meth:`walk` makes
+    the ones up to a given frame, for a series that is still arriving.  Both
+    take the same steps, so the numbers are the same.
+    """
+
+    def __init__(self, plans, cfg, *, seed, scale, time_scale_s, frames,
+                 width):
+        self.plans = tuple(plans)
+        self.cfg = cfg
+        self.seed = seed
+        self.scale = scale
+        self.time_scale_s = time_scale_s
+        self.frames = frames
+        self.width = width
+
+    def draw(self, plan, index):
+        """The fresh draw of one field at one frame, on its own stream."""
+        spec, _table, _weight, shape, _exner, _entry = plan
+        cfg = self.cfg
+        name = (spec.name if index == 1
+                else f"{spec.name}/lateral-boundary/frame{index}")
+        draw, _info = gaussian_random_field(
+            shape, seed=self.seed, name=name, dx_km=cfg.dx_km,
+            dy_km=cfg.dy_km, length_scale_km=spec.length_scale_km,
+            vertical_scale_levels=spec.vertical_scale_levels,
+            xp=np, dtype=cfg.compute_dtype, fft_host=True)
+        return np.asarray(draw, dtype=np.float64)
+
+    def follow(self, z, draw, index):
+        """The field at frame ``index`` from the one before and its draw."""
+        if z is None:
+            return draw
+        frames = self.frames
+        rho = math.exp(-(frames[index] - frames[index - 1])
+                       / self.time_scale_s)
+        return rho * z + math.sqrt(1.0 - rho * rho) * draw
+
+    def sides(self, plan, z):
+        """``((kind, sides), rms)`` of one field's perturbation at a frame."""
+        from gpuwm.ingest.lateral_bc import extract_lateral_side
+        spec, table, weight, _shape, exner, _entry = plan
+        if spec.mode == "lognormal":
+            exponent = (_clip_draw(np, z, spec.clip_sigmas)
+                        * float(spec.amplitude) * self.scale)
+            return ("factor", extract_lateral_side_all(
+                extract_lateral_side, {table: np.exp(exponent)},
+                self.width)[table]), None
+        increment = z * float(spec.amplitude) * self.scale
+        if exner is not None:
+            increment = increment / exner
+        coupled = increment * weight
+        rms = float(np.sqrt(np.mean(increment ** 2)))
+        return ("add", extract_lateral_side_all(
+            extract_lateral_side, {table: coupled}, self.width)[table]), rms
+
+    def every_frame(self):
+        """``[{table: (kind, sides)}]`` for every frame, frame 0 first.
 
         Every frame's draw is independent of the others (its own stream), so
         they are drawn on threads -- NumPy's Philox fill, its FFT and
@@ -2886,54 +2982,108 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
         member at the start of every 9 km CONUS run (a rented box probe,
         2026-10-06), with the member's card idle meanwhile.
         """
-        spec, table, weight, shape, exner, _entry = plan
+        count = len(self.frames)
 
-        def frame_draw(index):
-            name = (spec.name if index == 1
-                    else f"{spec.name}/lateral-boundary/frame{index}")
-            draw, _info = gaussian_random_field(
-                shape, seed=int(seed), name=name, dx_km=cfg.dx_km,
-                dy_km=cfg.dy_km, length_scale_km=spec.length_scale_km,
-                vertical_scale_levels=spec.vertical_scale_levels,
-                xp=np, dtype=cfg.compute_dtype, fft_host=True)
-            return np.asarray(draw, dtype=np.float64)
+        def field_frames(number):
+            plan = self.plans[number]
+            draws = _boundary_draws(lambda index: self.draw(plan, index),
+                                    range(1, count))
+            z, out, rms = None, [], []
+            for index in range(1, count):
+                z = self.follow(z, draws.pop(index), index)
+                entry, size = self.sides(plan, z)
+                out.append(entry)
+                if size is not None:
+                    rms.append(size)
+            plan[5]["uncoupled_rms_per_frame"] = rms or None
+            return out
 
-        draws = _boundary_draws(frame_draw, range(1, len(frames)))
-        per_frame = [None]
-        z = None
-        rms = []
-        for index in range(1, len(frames)):
-            draw = draws.pop(index)
-            if z is None:
-                z = draw
-            else:
-                rho = math.exp(-(frames[index] - frames[index - 1])
-                               / time_scale_s)
-                z = rho * z + math.sqrt(1.0 - rho * rho) * draw
-            if spec.mode == "lognormal":
-                exponent = (_clip_draw(np, z, spec.clip_sigmas)
-                            * float(spec.amplitude) * scale)
-                per_frame.append(("factor", extract_lateral_side_all(
-                    extract_lateral_side, {table: np.exp(exponent)},
-                    width)[table]))
-            else:
-                increment = z * float(spec.amplitude) * scale
-                if exner is not None:
-                    increment = increment / exner
-                coupled = increment * weight
-                rms.append(float(np.sqrt(np.mean(increment ** 2))))
-                per_frame.append(("add", extract_lateral_side_all(
-                    extract_lateral_side, {table: coupled}, width)[table]))
-        return per_frame, rms
+        fields = _boundary_draws(field_frames, range(len(self.plans)))
+        return [{}] + [
+            {plan[1]: fields[number][index]
+             for number, plan in enumerate(self.plans)}
+            for index in range(count - 1)]
 
-    for plan, (per_frame, rms) in zip(
-            plans, _boundary_draws(lambda k: field_frames(plans[k]),
-                                   range(len(plans))).values()):
-        added[plan[1]] = per_frame
-        plan[5]["uncoupled_rms_per_frame"] = rms or None
+    def walk(self, at, fields, wanted):
+        """``(fields, entries)`` at frame ``wanted``, from those at ``at``.
 
-    def side_perturbation(table, frame, side_name, base_value):
-        entry = added[table][frame]
+        ``fields`` is the list of the correlated fields at frame ``at`` (one
+        per plan; ``None`` at frame 0).  The frames between are drawn a few
+        at a time, so a run that goes on late in its forecast does not hold
+        a day of whole fields at once.
+        """
+        def one(number):
+            plan, z = self.plans[number], fields[number]
+            for begin in range(at + 1, wanted + 1, BOUNDARY_DRAW_THREADS):
+                block = range(begin, min(begin + BOUNDARY_DRAW_THREADS,
+                                         wanted + 1))
+                draws = _boundary_draws(
+                    lambda index: self.draw(plan, index), block)
+                for index in block:
+                    z = self.follow(z, draws.pop(index), index)
+            entry, rms = self.sides(plan, z)
+            if rms is not None:
+                record = plan[5]
+                sizes = (record["uncoupled_rms_per_frame"]
+                         or [None] * (len(self.frames) - 1))
+                sizes[wanted - 1] = rms
+                record["uncoupled_rms_per_frame"] = sizes
+            return z, entry
+
+        done = _boundary_draws(one, range(len(self.plans)))
+        return ([done[number][0] for number in range(len(self.plans))],
+                {plan[1]: done[number][1]
+                 for number, plan in enumerate(self.plans)})
+
+    @cached_property
+    def identity(self) -> bytes:
+        """What the perturbation is made from, as one digest."""
+        digest = hashlib.sha256(repr((
+            BOUNDARY_PERTURBATION_SCHEMA, _STREAM_DOMAIN, self.seed,
+            self.scale, self.time_scale_s, self.cfg.dx_km, self.cfg.dy_km,
+            np.dtype(self.cfg.compute_dtype).str, self.width,
+            [(spec, table, shape)
+             for spec, table, _w, shape, _e, _r in self.plans])).encode())
+        for _spec, _table, weight, _shape, exner, _entry in self.plans:
+            for array in (weight, exner):
+                if array is not None:
+                    digest.update(np.ascontiguousarray(array).tobytes())
+        return digest.digest()
+
+    def interval(self, interval, begin, finish):
+        """``interval`` with the member's perturbation of its two frames.
+
+        A checkpoint written while boundary files are still arriving names
+        each interval by its frames, and refuses a series whose interval does
+        not end where the next one begins.  The end of a perturbed interval is
+        the start of the next one, which may not be here, so both take names
+        made from the shared frames' digests and :attr:`identity`; they meet
+        exactly where the shared frames meet.
+        """
+        from gpuwm.state_serialization_contract import (
+            as_sealed, boundary_frame_sha256, built_end_frame)
+
+        member = _member_interval(interval, begin, finish)
+        end = built_end_frame(interval)
+        if end is not None:
+            start = boundary_frame_sha256({
+                name: {side: getattr(field, side).value
+                       for side in ("west", "east", "south", "north")}
+                for name, field in as_sealed(interval).fields.items()})
+            object.__setattr__(member, "frame_names", tuple(
+                hashlib.sha256(self.identity + digest.encode()).hexdigest()
+                for digest in (start, end)))
+        return member
+
+
+def _member_interval(interval, begin, finish):
+    """One boundary interval with the perturbations of its two frames in it."""
+    from gpuwm.ingest.lateral_bc import (BoundaryInterval, FieldBoundary,
+                                         SideBoundary, attach_ring_motion,
+                                         evaluate_boundary_side,
+                                         interval_ring_motion)
+
+    def perturbation(entry, side_name, base_value):
         if entry is None:
             return np.zeros_like(base_value)
         kind, sides = entry
@@ -2941,48 +3091,199 @@ def perturbed_lateral_boundaries(boundaries, cfg: PerturbationConfig, *,
             return base_value * (sides[side_name] - 1.0)
         return sides[side_name]
 
-    new_intervals = []
-    for index, interval in enumerate(intervals):
-        duration = float(interval.end_seconds - interval.start_seconds)
-        fields = {}
-        for table, boundary in interval.fields.items():
-            if table not in added:
-                fields[table] = boundary
-                continue
-            sides = {}
-            for side_name in ("west", "east", "south", "north"):
-                side = getattr(boundary, side_name)
-                start = np.asarray(side.value, dtype=np.float64)
-                end = evaluate_boundary_side(side, duration)[0]
-                p_start = side_perturbation(table, index, side_name, start)
-                p_end = side_perturbation(table, index + 1, side_name, end)
-                rate = (p_end - p_start) / duration
-                if side.time_law is not None:
-                    rate = rate * (1.0 + duration * np.asarray(
-                        side.time_law.denominator_rate, dtype=np.float64))
-                sides[side_name] = SideBoundary(
-                    start + p_start,
-                    np.asarray(side.tendency, dtype=np.float64) + rate,
-                    side.time_law)
-            fields[table] = FieldBoundary(**sides)
-        new_intervals.append(BoundaryInterval(
-            interval.start_seconds, interval.end_seconds, fields))
-        motion = interval_ring_motion(interval)
-        if motion is not None and not any(table in added for table, _ in motion.knots):
-            attach_ring_motion(new_intervals[-1], motion)
-    perturbed = LateralBoundaries(
-        tuple(new_intervals), boundaries.spec_bdy_width,
-        boundaries.spec_zone, boundaries.relax_zone,
-        seam_sides=tuple(boundaries.seam_sides))
-    digest = hashlib.sha256()
-    for interval in new_intervals:
-        for table in sorted(interval.fields):
-            for side_name in ("west", "east", "south", "north"):
-                side = getattr(interval.fields[table], side_name)
-                digest.update(np.ascontiguousarray(side.value).tobytes())
-                digest.update(np.ascontiguousarray(side.tendency).tobytes())
-    record["tables_sha256"] = digest.hexdigest()
-    return perturbed, record
+    duration = float(interval.end_seconds - interval.start_seconds)
+    fields = {}
+    for table, boundary in interval.fields.items():
+        if table not in finish:
+            fields[table] = boundary
+            continue
+        sides = {}
+        for side_name in ("west", "east", "south", "north"):
+            side = getattr(boundary, side_name)
+            start = np.asarray(side.value, dtype=np.float64)
+            end = evaluate_boundary_side(side, duration)[0]
+            p_start = perturbation(begin.get(table), side_name, start)
+            p_end = perturbation(finish[table], side_name, end)
+            rate = (p_end - p_start) / duration
+            if side.time_law is not None:
+                rate = rate * (1.0 + duration * np.asarray(
+                    side.time_law.denominator_rate, dtype=np.float64))
+            sides[side_name] = SideBoundary(
+                start + p_start,
+                np.asarray(side.tendency, dtype=np.float64) + rate,
+                side.time_law)
+        fields[table] = FieldBoundary(**sides)
+    member = BoundaryInterval(interval.start_seconds, interval.end_seconds,
+                              fields, ring_prepared=interval.ring_prepared)
+    motion = interval_ring_motion(interval)
+    if motion is not None and not any(table in finish
+                                      for table, _ in motion.knots):
+        attach_ring_motion(member, motion)
+    return member
+
+
+class MemberIntervals(Sequence):
+    """A member's own boundary intervals over a series that is still arriving.
+
+    ``shared`` is a series that loads an interval when it is asked for and
+    declares its times in ``bounds``: a preparation whose boundary files are
+    still on their way (:class:`gpuwm.ingest.boundary_stream.
+    StreamedIntervals`), a parent strip, an offline child.  ``self[k]`` asks
+    it for interval ``k``, waiting as the shared run would, adds the
+    member's perturbation and returns the same object on every later call,
+    because the card reloads its tables by object identity.  The tables are
+    byte for byte the ones :func:`perturbed_lateral_boundaries` makes from a
+    series that was complete at the start, so a member started early, one
+    started late and one carried on from a checkpoint take the same forcing.
+
+    The perturbation of a frame follows from the frame before it, so one
+    whole field per perturbed variable is kept between intervals; a run that
+    goes on late in its forecast draws the earlier frames once more.
+
+    ``validate`` is called with the SHARED interval, as it is for the shared
+    run: the clock check the runners install there reads the winds the
+    preparation chose its clock from.
+    """
+
+    #: Read from the shared series under the same name.
+    _SHARED = frozenset({
+        "consumed_markers", "fields", "head", "head_sha256", "is_ready",
+        "lbc", "ready_prefix", "require", "root", "sealed", "start_time",
+        "stop", "verify_records", "wait_sealed", "waits",
+        "window_cache_size"})
+
+    def __init__(self, shared, noise):
+        self.shared = shared
+        self.bounds = tuple(shared.bounds)
+        self.validate = None
+        self._noise = noise
+        self._members: dict[int, Any] = {}
+        self._fingerprints: dict = {}
+        #: The correlated fields at frame ``_at``, and the sides of the last
+        #: two frames.
+        self._at, self._fields = 0, [None] * len(noise.plans)
+        self._frames: dict[int, dict] = {0: {}}
+        self._building = threading.Lock()
+        self._loading = None
+        # A series that holds few intervals has them for a long forecast;
+        # this one must not hold what that one lets go.
+        self._limit = getattr(shared, "window_cache_size", None) or (
+            2 if hasattr(shared, "_offline_setup_cache") else None)
+
+    def __getattr__(self, name):
+        if name == "shared":
+            raise AttributeError(name)
+        if name == "setup_digest":
+            named = getattr(self.shared, name)
+
+            def setup_digest(digest):
+                digest.update(self._noise.identity)
+                return named(digest)
+            return setup_digest
+        if name == "_offline_setup_cache":
+            getattr(self.shared, name)
+            return lambda: self._fingerprints
+        if name in self._SHARED:
+            return getattr(self.shared, name)
+        raise AttributeError(name)
+
+    @property
+    def any_thread(self) -> bool:
+        """Whether another thread than the one that steps may read it."""
+        from gpuwm.ingest.boundary_stream import StreamedIntervals
+        return isinstance(self.shared, StreamedIntervals)
+
+    def __len__(self) -> int:
+        return len(self.bounds)
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return tuple(self[k] for k in range(*index.indices(len(self))))
+        k = range(len(self))[index]
+        member = self._members.get(k)
+        if member is not None:
+            return member
+        # Asked for outside the lock: a wait for a file that has not come
+        # must not hold up a thread that reads an interval already here.
+        interval = self.shared[k]
+        with self._building:
+            member = self._members.get(k)
+            if member is None:
+                if self.validate is not None:
+                    self.validate(interval)
+                begin = self._frame(k)
+                member = self._noise.interval(
+                    interval, begin, self._frame(k + 1))
+                if self._limit and len(self._members) >= self._limit:
+                    del self._members[next(iter(self._members))]
+                self._members[k] = member
+        return member
+
+    def __iter__(self):
+        for k in range(len(self)):
+            self.prefetch(k)
+            yield self[k]
+
+    def _frame(self, index):
+        """The perturbation of one frame, from the last one drawn."""
+        found = self._frames.get(index)
+        if found is None:
+            if index < self._at:
+                self._at, self._fields = 0, [None] * len(self._noise.plans)
+            self._fields, found = self._noise.walk(
+                self._at, self._fields, index)
+            self._at = index
+            self._frames = {0: {}, index: found, **{
+                k: v for k, v in self._frames.items() if k == index - 1}}
+            if index == len(self):
+                # Nothing follows the last frame.
+                self._at, self._fields = 0, [None] * len(self._noise.plans)
+        return found
+
+    def prefetch(self, index: int) -> bool:
+        """Make interval ``index`` beside the model, if its files are here.
+
+        One at a time.  A failure is met again, and raised, by ``self[index]``
+        on the thread that needs the interval.  Returns whether it started.
+        """
+        k = int(index)
+        ready = getattr(self.shared, "is_ready", None)
+        if (not 0 <= k < len(self) or k in self._members
+                or (self._loading is not None and self._loading.is_alive())
+                or not self.any_thread
+                or (ready is not None and not ready(k))):
+            return False
+
+        def load():
+            try:
+                self.shared.prefetch(k)
+                self[k]
+            except BaseException:  # noqa: BLE001 - self[k] raises it again
+                pass
+
+        self._loading = threading.Thread(
+            target=load, name=f"lbc-member-{k}", daemon=True)
+        self._loading.start()
+        return True
+
+    def prefix(self, count: int):
+        """The first ``count`` intervals."""
+        shared = getattr(self.shared, "prefix", None)
+        first = None if shared is None or self.any_thread else shared(count)
+        if getattr(first, "bounds", None) is not None:
+            return MemberIntervals(first, self._noise)
+        return tuple(interval for _, interval in zip(range(int(count)), self))
+
+    def release(self, index: int) -> None:
+        """Let interval ``index`` go; a later ``self[index]`` makes it again."""
+        self._members.pop(int(index), None)
+        release = getattr(self.shared, "release", None)
+        if release is not None:
+            release(index)
+
+    def tables_sha256(self) -> str:
+        """The digest a complete series records; reads every interval."""
+        return _boundary_tables_sha256(self)
 
 
 #: Threads one boundary field's frames are drawn on (the fields of a member

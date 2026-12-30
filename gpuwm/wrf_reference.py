@@ -134,9 +134,11 @@ def wrf_reference_receipt(cfg) -> dict:
     from dataclasses import fields
 
     from gpuwm.config import RunConfig
-    from gpuwm.namelist_import import WRF_RELEASE_GENERATIONS
+    from gpuwm.namelist_import import (NAMED_RELEASE_GENERATIONS,
+                                       WRF_RELEASE_GENERATIONS)
 
     keys = [key for key, _since, _old in WRF_RELEASE_GENERATIONS]
+    keys += [key for key in NAMED_RELEASE_GENERATIONS if key not in keys]
     defaults = {field.name: field.default for field in fields(RunConfig)
                 if field.name in keys}
     generations = {key: getattr(cfg, key, None) for key in keys}

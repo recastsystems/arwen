@@ -142,6 +142,61 @@ def test_a_split_nest_follows_as_the_whole_one_does(monkeypatch, split):
             np.testing.assert_array_equal(cut[0][gid][key], value, err_msg=f"d{gid:02d} {key}")
 
 
+@pytest.mark.parametrize("mended", [True, False], ids=["mended", "as it was"])
+def test_nothing_of_the_place_left_keeps_the_block_the_nest_was_built_in(monkeypatch, capfd, mended):
+    """Every move asks the block of the move before what still lives in it, and names who holds it.
+
+    "As it was" puts back both halves of the fault: the coupler's tables lie in the block, and its last registrations
+    keep them there.
+    """
+    import gc
+    from gpuwm.core.nest import NestCoupler
+    from gpuwm.core.streamed_relocation import OWNERS_ENV, RankedChildReconstruction, StreamedChildReconstruction
+
+    monkeypatch.setenv(OWNERS_ENV, "1")
+    left, held = [], []
+    release = RankedChildReconstruction.release_outgoing
+
+    def watched(self, node):
+        got = release(self, node)
+        left.append((self.left_behind, self.left_owners))
+        held.append(len(self.stream._move_blocks))
+        return got
+
+    monkeypatch.setattr(RankedChildReconstruction, "release_outgoing", watched)
+    if not mended:
+        monkeypatch.setattr(NestCoupler, "let_tables_go", lambda self: None)
+        monkeypatch.setattr(RankedChildReconstruction, "_scratch_home", StreamedChildReconstruction._scratch_home)
+    gc.collect()
+    _run(monkeypatch, (2,), MOVES)
+    said = capfd.readouterr().err
+    assert len(left) == len(MOVES)
+    if mended:
+        assert left == [(0, ())] * len(MOVES), left
+        assert "nest move:" not in said
+        assert held == [0, 0, 0]                         # every block went back to the card
+    else:
+        assert left[0] == (0, ()) and all(used > 0 for used, _ in left[1:]) and held == [0, 1, 1]
+        assert all("NestRegistration" in " ".join(owners) for _, owners in left[1:]), left
+        assert "stay on the card, held by" in said
+
+
+def test_a_block_goes_back_to_the_card_with_the_last_thing_in_it():
+    import cupy as cp
+    from gpuwm.ingest.reconstruction_store import ReconstructionReservation
+
+    size = 64*2**20
+    block = ReconstructionReservation(size)
+    with block.activate():
+        kept, gone = cp.zeros(1000), cp.zeros(10**6)
+    del gone
+    assert block.left() == 8192 and block.owners()
+    assert not block.give_back() and block.pool.total_bytes() == size
+    del kept
+    assert block.left() == 0 and block.owners() == ()
+    assert block.give_back() and block.pool.total_bytes() == 0
+
+
 def test_a_move_on_the_card_ends_where_the_move_through_host_memory_ends(monkeypatch):
     """A nest the card holds twice moves on the card (staging "auto") and steps on bitwise as host staging does."""
     import gc

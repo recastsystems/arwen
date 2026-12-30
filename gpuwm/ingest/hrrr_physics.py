@@ -19,7 +19,8 @@ from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.config import soil_layer_count
 from gpuwm.core.noah import noah_initial_snow_albedo
 from gpuwm.ingest.hrrr_surface import surface_fields_to_device
-from gpuwm.ingest.vegetation import initial_vegetation_fraction
+from gpuwm.ingest.vegetation import initial_vegetation_fraction, yearly_range_on_card
+from gpuwm.ingest.water_temperature import start_sst_beside_ice
 
 
 _CANONICAL_SURFACE_FIELDS = frozenset({
@@ -225,6 +226,8 @@ def initialize_prepared_physics(
     from gpuwm.static.build import monthly_interp_to_date
 
     fields = _validate_prepared_surface(surface, cfg)
+    if (getattr(met, "water_temperature_receipt", None) or {}).get("policy") == "wps_water":
+        fields = {**fields, "SST": met.fields["SST"]}
     near_surface_host = _validate_prepared_near_surface(result, met, cfg)
     required_attrs = {"MMINLU", "ISWATER", "ISLAKE", "ISICE"}
     admitted_attrs = (required_attrs | {"ISURBAN"}
@@ -262,6 +265,7 @@ def initialize_prepared_physics(
     landuse = _seeded_initial_pblh(landuse, met)
     vegfra = initial_vegetation_fraction(met, static, valid_time)
     from gpuwm.core.landuse import surface_leaf_area
+    from gpuwm.core.noahmp_runtime import start_leaf_area
     lai = surface_leaf_area(cfg, static["LAI12M"], valid_time)
     lat, lon = grid.latlon_mass()
     from gpuwm.core.radiation_composition import make_radiation
@@ -273,8 +277,11 @@ def initialize_prepared_physics(
         # Goddard shortwave picks its ozone profile by the domain's centre.
         **({"center_lat": domain_center_lat}
            if int(getattr(cfg, "ra_sw_physics", 0)) == 2 else {}))
+    from gpuwm.ingest.start_maps import noahmp_field_maps, noahmp_start_inputs
+    field_maps = noahmp_field_maps(cfg, static)
     driver = initialize_physics(
         state, cfg, landuse=landuse, radiation=radiation, tsk=fields["TSK"],
+        **noahmp_start_inputs(cfg, static),
         # The coupled hydro exchange binds to this exact parent grid (2.9.3
         # improve-1: the prepared GFS/ERA5 route passed none, so a default-on
         # hydro forecast stopped with "needs the actual forecast ProjectedGrid").
@@ -286,7 +293,8 @@ def initialize_prepared_physics(
         ivgtyp=static["LU_INDEX"], isltyp=static["SCT_DOM"],
         vegfra=vegfra, tmn=fields["TMN"], xice=fields["SEAICE"],
         snow=fields["SNOW"], snow_depth=fields["SNOWH"],
-        sst=fields.get("SST", fields["TSK"]),
+        sst=(fields["SST"] if "SST" in fields else start_sst_beside_ice(
+            (getattr(met, "fields", None) or {}).get("SST"), tsk=fields["TSK"], xice=fields["SEAICE"])),
         lake_input_skin=near_surface_host["SKINTEMP"],
         ice_thickness=getattr(met, "fields", {}).get("ICETK"),
         glw=constant_glw_wm2,
@@ -297,26 +305,29 @@ def initialize_prepared_physics(
         # the preparation ran with topo_wind / gwd_opt on; read only then.
         terrain_drag_static=static,
         **lake_physics_inputs(cfg, static),
+        **start_leaf_area(cfg, lai),
         **ocean_input_fields(cfg, fields),
         **ruc_mosaic_physics_inputs(
             cfg, static, landuse_attrs=landuse_attrs, xice=fields["SEAICE"],
             fractional_seaice=fractional_seaice),
         **({"cam_ozone": cam_ozone} if cam_ozone is not None else {}))
+    # Nests that move or are born later ask (gpuwm.ingest.vegetation).
+    driver.vegetation_analyzed = "VEGFRA" in (getattr(met, "fields", None) or {})
     from gpuwm.core.landuse import surface_snow_albedo
+    for name, values in field_maps.items():
+        # The cold start does not read them; the first land step does.
+        driver.fields[name][...] = cp.asarray(np.asarray(values), dtype=driver.fields[name].dtype)
     driver.fields["snoalb"][...] = cp.asarray(
         surface_snow_albedo(cfg, static, driver.noah_params,
-                            mminlu=landuse_attrs["MMINLU"]),
+                            mminlu=landuse_attrs["MMINLU"], ivgtyp=driver.fields.get("ivgtyp")),
         dtype=cp.float32)
     driver.fields["lai"][...] = cp.asarray(lai, dtype=cp.float32)
-    for name, share in zip(("shdmin", "shdmax"), host_arrays.column_extremes(static["GREENFRAC"])):
-        driver.fields[name][...] = cp.asarray(field_formula.compute("100.0 * share", share=share, dtype=np.float32))
-    driver.fields["psfc"][...] = cp.asarray(
-        near_surface_host["surface_pressure"], dtype=cp.float32)
+    yearly_range_on_card(driver.fields, static)
+    driver.fields["psfc"][...] = host_arrays.on_card(near_surface_host["surface_pressure"])
     near_surface = surface_fields_to_device(
         SimpleNamespace(fields=near_surface_host), cp)
     driver.fields["t2"][...] = near_surface["T2"]
-    driver.fields["q2"][...] = cp.asarray(
-        near_surface_host["surface_qv"], dtype=cp.float32)
+    driver.fields["q2"][...] = host_arrays.on_card(near_surface_host["surface_qv"])
     driver.fields["th2"][...] = (
         driver.fields["t2"]
         * (cp.float32(100000.0) / driver.fields["psfc"])
@@ -450,7 +461,7 @@ def start_land_state(grid, valid_time):
 
 
 def resolve_prepared_noah_surface(met, cfg, static, *, surface=None, soil_mesh=None,
-                                  land_state=None):
+                                  land_state=None, landuse_attrs=None):
     """The canonical Noah surface this state initializes its land model from.
 
     Two roads arrive here holding the same forecast, and they hold
@@ -489,6 +500,7 @@ def resolve_prepared_noah_surface(met, cfg, static, *, surface=None, soil_mesh=N
         return surface
 
     from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
+    from gpuwm.ingest.soil import door_reconciled_soil_category
     from gpuwm.native_wrf_contract import canonical_noah_surface
 
     try:
@@ -514,6 +526,7 @@ def resolve_prepared_noah_surface(met, cfg, static, *, surface=None, soil_mesh=N
             "written.")
     from gpuwm.core.landuse import (
         ruc_fractional_seaice as _ruc_fractional_seaice,
+        ice_fraction_floor_of as _ice_fraction_floor_of,
         seaice_threshold_of as _seaice_threshold_of)
     soil = preprocess_land_surface_soil(
         fields, sf_surface_physics=int(cfg.sf_surface_physics),
@@ -523,6 +536,7 @@ def resolve_prepared_noah_surface(met, cfg, static, *, surface=None, soil_mesh=N
         # v4.1.21 fork).
         fractional_seaice=_ruc_fractional_seaice(cfg),
         seaice_threshold=_seaice_threshold_of(cfg),
+        ice_fraction_floor=_ice_fraction_floor_of(cfg),
         # The RESOLVED count, the same number :func:`_soil_shape` above
         # allocates from.  Left off, RUC's soil ingest took its own
         # nine-level default, so a six-level config prepared a nine-level
@@ -532,8 +546,13 @@ def resolve_prepared_noah_surface(met, cfg, static, *, surface=None, soil_mesh=N
         # unreachable on this route".
         num_soil_layers=soil_layer_count(cfg),
         flag_sm_adj=int(getattr(cfg, "flag_sm_adj", 0)),
-        soil_type=static["SCT_DOM"],
-        deep_soil_temperature=static["SOILTEMP"], soil_mesh=soil_mesh,
+        # The class the forecast integrates, where the caller names the land-use
+        # table: a shoreline land cell whose soil map says water runs as silty
+        # clay loam, and its column is built as one.
+        soil_type=door_reconciled_soil_category(static, fields, landuse_attrs),
+        # At the terrain, as every other route takes it: SOILTEMP is the
+        # same climate at sea level, 6.5 K a km too warm on high ground.
+        deep_soil_temperature=static["TMN"], soil_mesh=soil_mesh,
         water_temperature=getattr(met, "water_temperature", None),
         water_temperature_policy=(getattr(met, "water_temperature_receipt", None)
                                   or {}).get("policy"),
@@ -571,7 +590,7 @@ def initialize_hrrr_physics(
             soil_mesh = soil_mesh_plan_from_case(
                 None, grid, source_grid=hrrr_source_grid())
     surface = resolve_prepared_noah_surface(
-        met, cfg, static, surface=surface, soil_mesh=soil_mesh,
+        met, cfg, static, surface=surface, soil_mesh=soil_mesh, landuse_attrs=attrs,
         land_state=(None if surface is not None
                     else start_land_state(grid, valid_time)))
     landuse_attrs = {

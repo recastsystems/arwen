@@ -1,3 +1,5 @@
+import gc
+import weakref
 from types import SimpleNamespace
 
 import numpy as np
@@ -108,3 +110,35 @@ def test_previous_retirement_may_have_already_polled_this_frame(tmp_path):
         assert publish() == final
         assert final.read_bytes() == b"next"
         assert ready == [True]
+
+
+def test_a_tiled_run_steps_on_while_its_checkpoint_is_written(monkeypatch):
+    from gpuwm.core.streaming import StreamedDomain
+    from tilestream import hoststore, restart_stream
+
+    store = {"state/u": np.full((10, 8), 3, dtype="f"), "state/qv": np.full((10, 8), 20, dtype="f")}
+    ozone = np.ones(4)
+    stepper = _stepper(store)
+    stepper.ranked = False
+    stepper._run.restart_only_members = lambda: {"driver/ozone": ozone}
+
+    def publish(path, payload, cfg, **kw):
+        assert kw["check_pinned"] is False or payload is store
+        return lambda: {**payload, **kw["restart_only"]}
+
+    monkeypatch.setattr(restart_stream, "prepare_streamed_restart", publish)
+    later, deferrable = StreamedDomain.prepare_restart(stepper, "test", None)
+    assert deferrable
+    for row in (*store.values(), ozone):
+        row.fill(-1)
+    written = later()
+    assert np.all(written["state/u"] == 3) and np.all(written["state/qv"] == 20) and np.all(written["driver/ozone"] == 1)
+    # The copy is gone with the write, while the caller still holds the function.
+    copy = weakref.ref(written["state/u"].base)
+    del written
+    gc.collect()
+    assert copy() is None and later is not None
+    # Without the room the store itself is written, before the next step.
+    monkeypatch.setattr(hoststore, "host_memory", lambda: {"total": 1 << 34, "available": 1 << 20})
+    later, deferrable = StreamedDomain.prepare_restart(stepper, "test", None)
+    assert not deferrable and later()["state/u"] is store["state/u"]

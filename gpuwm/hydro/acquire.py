@@ -32,7 +32,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from gpuwm import own_folders
+from gpuwm import offline, own_folders
 
 ENV_ROOT = "GPUWM_HYDRO_WORLD_TILES"
 DEFAULT_ROOT = "~/.gpuwm/hydro-world"
@@ -129,9 +129,11 @@ def _download(url, path, *, absent_ok=False, timeout=900, attempts=ATTEMPTS):
         except (OSError, urllib.error.URLError) as failure:
             part.unlink(missing_ok=True)
             error = failure
+            if offline.refused(failure):
+                break
         if attempt + 1 < attempts:
             time.sleep(min(BACKOFF_CAP_SECONDS, 2.0 * 2 ** attempt) * (0.5 + random.random()))
-    raise RuntimeError(f"hydro source download failed after {attempts} attempts: {url}: {error}")
+    raise RuntimeError(f"hydro source download failed after {attempt + 1} attempt(s): {url}: {error}")
 
 
 _ABSENT_LOCK = threading.Lock()
@@ -299,12 +301,13 @@ def _unpack(job):
 
 
 def _unpack_archives(root, archives):
-    """Independent archive processes use all cores, including 7z filters."""
+    """One process an archive, at most one for each processor this job may use, 7z filters included."""
     jobs = list({item['extracted']: (root / item['archive'], root / item['extracted'])
                  for item in archives}.values())
     if not jobs:
         return []
-    with ProcessPoolExecutor(max_workers=os.cpu_count() or 1) as pool:
+    from gpuwm.ingest.cpu_backend import available_cpu_count
+    with ProcessPoolExecutor(max_workers=max(1, min(len(jobs), available_cpu_count()))) as pool:
         timings = list(pool.map(_unpack, jobs))
     for item in archives:
         if not (root / item['local']).exists():

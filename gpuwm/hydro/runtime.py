@@ -14,6 +14,8 @@ import threading
 import time
 import tomllib
 
+from gpuwm import offline
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ensemble.optional_routing import activation_settings, activation_receipt
 from . import door as _door
 
@@ -27,8 +29,7 @@ def read_settings(path):
     path = Path(path).expanduser().resolve()
     from .retention import reference
     reference(path)
-    with path.open("rb") as stream:
-        document = tomllib.load(stream)
+    document = read_config_tables(path)
     settings = document.get("hydro", {})
     if not isinstance(settings, dict):
         raise ValueError("[hydro] must be a TOML table")
@@ -42,7 +43,7 @@ def read_settings(path):
 #: ``settings`` keys are allowed beside these (:func:`forecast_table_keys`): an explicit key overrides the row's default
 #: (gpuwm.hydro.config.configure), so a new row's key is a table row, not a code change here.
 FORECAST_TABLE_KEYS = {
-    "enabled": "boolean", "realization": "realization", "numerics": "numerics",
+    "enabled": "boolean", "grid_id": "grid", "realization": "realization", "numerics": "numerics",
     "interval_seconds": "seconds", "routing_interval_seconds": "seconds", "time_origin": "time",
     "driver_factory": "factory", "output_factory": "factory", "fabric_manifest": "string",
     "settings_bindings": "bindings", "reference_bindings": "bindings", "stages": "stages",
@@ -62,14 +63,14 @@ def forecast_table_keys():
 def check_line(config):
     """``gpuwm check``'s line on the configuration's own ``[hydro]`` table, or None when it has none."""
     try:
-        with Path(config).open("rb") as stream:
-            table = tomllib.load(stream).get("hydro")
-    except (OSError, tomllib.TOMLDecodeError, TypeError):
+        table = read_config_tables(config).get("hydro")
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, TypeError):
         return None
     if not isinstance(table, dict):
         return None
     if activation_settings(dict(table)).get("enabled"):
-        return ("Hydro: on, asked by the configuration's [hydro] table; the launch finds or builds the "
+        where = f" on grid {table['grid_id']}" if table.get("grid_id", 1) != 1 else ""
+        return (f"Hydro: on{where}, asked by the configuration's [hydro] table; the launch finds or builds the "
                 "hydrofabric that covers the domain and refuses a domain none covers (--hydro off overrides).")
     return "Hydro: off, as the configuration's [hydro] table says (--hydro on overrides)."
 
@@ -106,6 +107,9 @@ def validate_forecast_table(table, *, source):
         where = f"[hydro] {key} in {source}"
         if kind == "boolean" and type(value) is not bool:
             raise ValueError(f"{where} must be true or false, got {value!r}")
+        if kind == "grid" and (type(value) is not int or value < 1):
+            raise ValueError(f"{where} must be the number of one of the forecast's grids (1 is the outermost), "
+                             f"got {value!r}")
         if kind == "numerics" and value not in ("fast", "strict"):
             raise ValueError(f"{where} must be \"fast\" or \"strict\", got {value!r}")
         if kind == "realization":
@@ -245,7 +249,8 @@ def _launch_settings(requested, config, *, plan_only=False, prepared_launch=Fals
     decided = {}
     # `--hydro on` ("") builds beside too: hydro is opt-in from 2.9.4.1, so the requested launch is the one that
     # builds; a domain no fabric covers still refuses on entry (resolve_launch below), before the fetch.
-    if beside and not plan_only and requested in (None, ""):
+    # Where nothing may be fetched it is built here and now: a missing file stops the run before its preparation, not after.
+    if beside and not offline.on() and not plan_only and requested in (None, ""):
         decision = _door.decide(settings=settings, requested=requested, config_path=config)
         if decision["reason"] == "fabric_covered":
             return _Beside.start(settings, path, decision, requested=requested, config=config,
@@ -453,8 +458,7 @@ def _hydro_asked(args):
     if config is None or not Path(config).is_file():
         return False
     try:
-        with Path(config).open("rb") as stream:
-            table = tomllib.load(stream).get("hydro", {})
+        table = read_config_tables(config).get("hydro", {})
         return bool((activation_settings(dict(table)) or {}).get("enabled"))
     except Exception:  # noqa: BLE001 - an unreadable table is decided by the door itself
         return True
@@ -746,14 +750,77 @@ def _prepare_resolved(settings, *, state=None, physics=None, device_id=None, mod
     return driver
 
 
-def attach_parent(physics, state, cfg):
+def parent_grid(settings):
+    """The grid whose land surface feeds the hydrology: ``[hydro] grid_id``, else the outermost."""
+    return int((settings or {}).get("grid_id", 1))
+
+
+def check_grid(grid_id, domains, relocation, *, source):
+    """Refuse a ``[hydro] grid_id`` that is not in the forecast from its start to its end, in one place."""
+    from gpuwm.experiment import _rebuilt_mid_run
+    known = [int(domain.grid_id) for domain in domains]
+    if grid_id not in known:
+        raise ValueError(f"[hydro] grid_id = {grid_id} of {source}: the forecast has no such grid. "
+                         f"It has {', '.join(map(str, known))}.")
+    how = _rebuilt_mid_run(domains, relocation).get(grid_id)
+    if how is None:
+        return
+    why = ("this nest is born during the forecast. The rivers need the runoff of their catchments from the start, and "
+           "the catchments are cut out for one piece of ground before the forecast begins"
+           if how == "is spawned mid-run" else
+           f"this nest {how.rstrip(',')}, and a river network does not move with a storm: the catchments are cut out "
+           "for one piece of ground before the forecast begins")
+    raise ValueError(f"[hydro] grid_id = {grid_id} of {source}: {why}. Name a nest that is there from the start and "
+                     "stays in its place, or leave grid_id out: the outermost grid covers this nest's ground wherever "
+                     "it is.")
+
+
+def grid_lines(exp):
+    """One line for every grid of a forecast that runs without the hydrology the others have, with what to set."""
     settings = current_settings()
-    if not settings or not settings.get("enabled") or int(getattr(cfg, "grid_id", 1)) != 1:
-        return None
+    if not settings or not settings.get("enabled") or len(exp.domains) < 2:
+        return []
+    from gpuwm.experiment import _rebuilt_mid_run
+    chosen = parent_grid(settings)
+    check_grid(chosen, exp.domains, exp.relocation, source="the forecast's hydro settings")
+    rebuilt = _rebuilt_mid_run(exp.domains, exp.relocation)
+    lines = []
+    for domain in exp.domains:
+        grid = int(domain.grid_id)
+        if grid == chosen:
+            continue
+        how = rebuilt.get(grid)
+        if how is None:
+            what = f"To give it the runoff of d{grid:02d} instead, set [hydro] grid_id = {grid}."
+        else:
+            what = ("This nest is born during the forecast, and the rivers need their runoff from the start; "
+                    if how == "is spawned mid-run" else
+                    f"This nest {how.rstrip(',')}, and a river network does not move with a storm; ")
+            what += ("d01 covers its ground." if chosen == 1 else
+                     "without grid_id the hydrology takes d01, which covers its ground.")
+        lines.append(f"hydro: d{grid:02d} feeds no rivers; the hydrology takes its runoff from d{chosen:02d}. {what}")
+    return lines
+
+
+def attach_parent(physics, state, cfg):
+    """Couple the hydrology to a driver being initialized: the whole domain's, or the place of it in one part."""
+    from . import windows
+    settings = current_settings()
+    if not settings or not settings.get("enabled") or int(getattr(cfg, "grid_id", 1)) != parent_grid(settings):
+        settings = None
+    settled, part = windows.attach_part(physics, state, settings)
+    if settled or settings is None:
+        return part
+    return bind_parent(physics, state, cfg, settings)
+
+
+def bind_parent(physics, state, cfg, settings, *, device_id=None):
+    """Prepare the stages of ``settings`` on the fields of a whole domain and put them on its driver."""
     from gpuwm.core.physics_inventory import resolve_physics_slot
     if resolve_physics_slot("sf_surface_physics", cfg.sf_surface_physics) is None:
         raise ValueError("coupled NextGen requires an active parent LSM cadence")
-    reference = next(iter(physics.fields.values()))
+    if device_id is None:
+        device_id = next(iter(physics.fields.values())).device.id
     # The parent hooks wrap every active LSM. Component factories validate
     # their own field contracts (the Noah-MP runoff exchange still requires
     # Noah-MP); meteorological forcing/runoff modules need no such restriction.
@@ -761,7 +828,7 @@ def attach_parent(physics, state, cfg):
         physics.noahmp_geometry.device_static_fields(
             (cfg.ny, cfg.nx), physics.noahmp_soil_thickness_m)
     hydro = prepare(settings, state=state, physics=physics,
-                    device_id=reference.device.id, mode="coupled")
+                    device_id=device_id, mode="coupled")
     if hydro.interval_seconds != float(physics.bldt_seconds):
         raise ValueError("NextGen realization interval must equal the parent LSM cadence")
     if bool(getattr(cfg, "use_adaptive_time_step", False)):
@@ -770,5 +837,5 @@ def attach_parent(physics, state, cfg):
         hydro.allow_variable_interval()
     physics.hydro = hydro
     from .cost import attach as _attach_cost
-    _attach_cost(physics)
+    hydro.meter = _attach_cost(physics)
     return hydro

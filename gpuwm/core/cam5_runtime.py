@@ -2,7 +2,7 @@
 from __future__ import annotations
 import cupy as cp
 import numpy as np
-from gpuwm.core.cam5_coupling import DEEP_EXPORTS,LIQUID_NUMBER,field_shapes,selected
+from gpuwm.core.cam5_coupling import DEEP_EXPORTS,LIQUID_NUMBER,field_shapes,held_number_rates,selected
 from gpuwm.core.cam5_workspace import CamWorkspace
 
 
@@ -44,12 +44,7 @@ def couple_numbers(driver,state,cfg,rates):
 
 
 def cu_number_rates(driver,state,cfg):
-    from gpuwm.config import UW_PBL_ICE_NUMBER_SPECIES
-    result={}
-    for name,rate in ((LIQUID_NUMBER.get(cfg.mp_physics),'rqcncuten'),
-                       (UW_PBL_ICE_NUMBER_SPECIES.get(cfg.mp_physics),'rqincuten')):
-        if name is not None:result[name]=driver.fields['cam_held_'+rate]
-    return result
+    return {name:driver.fields['cam_held_'+rate] for name,rate in held_number_rates(cfg)}
 
 
 #: PBL selector -> the field holding its WRF TKE_PBL column, for the schemes

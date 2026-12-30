@@ -168,10 +168,10 @@ def test_injected_refusal_every_tile_and_stream_matches_immediate(monkeypatch, f
         scatters_per_step = []
         current_step = {"n": 0}
 
-        def spy_issue(parts, src, dst, stream, *, wait=None, signal=None):
+        def spy_issue(parts, src, dst, stream, *, wait=None, signal=None, **more):
             if signal is not None:  # scatter call
                 scatters_per_step.append(current_step["n"])
-            return orig_issue(parts, src, dst, stream, wait=wait, signal=signal)
+            return orig_issue(parts, src, dst, stream, wait=wait, signal=signal, **more)
 
         monkeypatch.setattr(_overlap, "issue_parts", spy_issue)
         run, _field, scalars, _cfg = _make_host_run(

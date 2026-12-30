@@ -255,7 +255,8 @@ def test_specified_frame_uses_only_boundary_tendencies_each_substep():
 
     s, cfg = random_acoustic_state(seed=73, ny=6, nx=12)
     cfg = dataclasses.replace(cfg, specified=True, spec_zone=1,
-                              relax_zone=4, spec_bdy_width=5)
+                              relax_zone=4, spec_bdy_width=5,
+                              mu_relax_version="wrf_480")     # the pull np_acoustic_substep holds
     before = snapshot(s)
     dtau = 0.5
     acoustic_substep(s, cfg, dtau=dtau, first=False)
@@ -361,7 +362,8 @@ def test_nested_frame_advances_w_from_rw_tend_each_substep():
     state, cfg = random_acoustic_state(seed=79, ny=8, nx=12)
     cfg = dataclasses.replace(
         cfg, specified=False, nested=True, spec_zone=1,
-        relax_zone=4, spec_bdy_width=5)
+        relax_zone=4, spec_bdy_width=5,
+        mu_relax_version="wrf_480")         # the pull np_acoustic_substep holds
     before = snapshot(state)
     dtau = 0.5
     acoustic_substep(state, cfg, dtau=dtau, first=False)

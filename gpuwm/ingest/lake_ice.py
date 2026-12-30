@@ -68,17 +68,17 @@ analysis says.
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import sys
 from typing import Mapping
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 import numpy as np
 
+from gpuwm import start_files
 from gpuwm.ingest import field_formula, host_arrays
 from gpuwm.ingest.backend_contract import _sha256
 from gpuwm.ingest.open_water import FRESH_WATER_FREEZES_K
@@ -129,6 +129,7 @@ class LakeIceSource:
     licence: str
     citation: str
     first_day: datetime = datetime.min
+    about_bytes: int | None = None
 
     def urls(self, day: datetime) -> tuple[str, ...]:
         fields = {"year": f"{day.year:04d}",
@@ -158,7 +159,8 @@ def load_lake_ice_sources(path: Path | None = None) -> tuple[LakeIceSource, ...]
             pixel_m=float(raw["pixel_m"]),
             lookback_days=int(raw["lookback_days"]),
             licence=str(raw["licence"]), citation=str(raw["citation"]),
-            first_day=datetime.fromisoformat(str(raw["first_day"]))))
+            first_day=datetime.fromisoformat(str(raw["first_day"])),
+            about_bytes=raw.get("about_bytes")))
     if not rows:
         raise ValueError(f"{path or SOURCES_TABLE}: the table has no rows")
     return tuple(rows)
@@ -191,20 +193,38 @@ class ObservedLakeIce:
         }
 
 
-def _download(url: str, destination: Path, *, opener, timeout_s: float) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    partial = destination.with_name(destination.name + f".part{os.getpid()}")
+def _gzip(path: Path) -> bool:
     try:
-        request = Request(url, headers={"User-Agent": "gpuwm-lake-ice"})
-        with opener(request, timeout=timeout_s) as response, partial.open("wb") as stream:
-            while block := response.read(1 << 20):
-                stream.write(block)
-        with partial.open("rb") as stream:
-            if stream.read(2) != b"\x1f\x8b":
-                raise ValueError(f"{url} did not answer with a gzip file")
-        partial.replace(destination)
-    finally:
-        partial.unlink(missing_ok=True)
+        with path.open("rb") as stream:
+            return stream.read(2) == b"\x1f\x8b"
+    except OSError:
+        return False
+
+
+def _day_file(row: LakeIceSource, day: datetime, root: Path, *, opener=None, forcing=(),
+              older=()) -> start_files.StartFile:
+    urls = row.urls(day)
+    name = Path(urls[0]).name
+    return start_files.StartFile(
+        kind="ice", what=f"the ice and snow map of {day:%Y-%m-%d} ({row.id})",
+        why="lakes the forcing holds open, and coast it holds under snow, are checked against it",
+        urls=urls, path=root / row.id / name, about_bytes=row.about_bytes, good=_gzip, older=tuple(older), tries=1,
+        local=start_files.copy_from(forcing, name, _gzip), opener=opener)
+
+
+def wanted_files(valid_time: datetime, *, source=None, forcing=()) -> list[start_files.StartFile]:
+    """The map a start with lakes asks for (:func:`gpuwm.start_files.wanted`), with the ones that may stand in."""
+
+    name = str(source or "").lower()
+    if any(name.startswith(head) or f"noaa-{name}".startswith(head.rstrip("-")) for head in OWN_LAKE_ICE):
+        return []
+    if valid_time.tzinfo is not None:
+        valid_time = valid_time.astimezone(timezone.utc)
+    start = datetime(valid_time.year, valid_time.month, valid_time.day)
+    files = [_day_file(row, start - timedelta(days=back), default_cache_root(), forcing=forcing)
+             for row in load_lake_ice_sources() for back in range(row.lookback_days + 1)
+             if start - timedelta(days=back) >= row.first_day]
+    return [replace(files[0], older=tuple(files[1:]))] if files else []
 
 
 def acquire_observed_lake_ice(
@@ -240,21 +260,18 @@ def acquire_observed_lake_ice(
                 # documented "put the file there" route).  2.9.1 verify: the
                 # first refused connection used to end the search.
                 continue
-            for url in urls:
-                try:
-                    _download(url, target, opener=opener, timeout_s=timeout_s)
-                except HTTPError as error:
-                    attempts.append(f"{url}: HTTP {error.code}")
-                    continue
-                except (URLError, TimeoutError, ConnectionError, OSError, ValueError) as error:
-                    attempts.append(f"{url}: {error}")
-                    if isinstance(error, (URLError, TimeoutError, ConnectionError)):
-                        # No network: every later URL on this host fails the
-                        # same way, and each would cost a full timeout.
-                        offline = True
-                        break
-                    continue
-                return ObservedLakeIce(row, target, _sha256(target), day, url), attempts
+            try:
+                start_files.fetch(_day_file(row, day, root, opener=None if opener is urlopen else opener))
+            except start_files.StartFileUnavailable as error:
+                attempts += [f"{url}: {why}" for url, why in error.reasons.items()] or [str(error)]
+                # No network: every later file on this host fails the
+                # same way, and each would cost a full timeout.
+                offline = error.no_network
+                continue
+            except OSError as error:
+                attempts.append(f"{urls[0]}: {error}")
+                continue
+            return ObservedLakeIce(row, target, _sha256(target), day, urls[0]), attempts
     return None, attempts
 
 
@@ -689,6 +706,32 @@ def resolve_lake_ice_provider(choice: str, valid_time: datetime, *,
     return LakeIceProvider(choice, valid_time=valid_time, where=where)
 
 
+def ask_ahead(choice: str, valid_time: datetime, *, lat, lake_mask) -> None:
+    """Fetch the analysis beside the caller where :meth:`LakeIceProvider.freeze` is going to ask for it.
+
+    For the ``observed`` choice and a domain with lakes north of the equator, as soon as its land mask is there: the map
+    then comes in while the forcing is decoded.  :data:`OWN_ICE` asks by what the forcing holds, and is not asked here.  A
+    map that cannot be had is left to the provider, which says so.
+    """
+    import threading
+
+    lakes = np.asarray(lake_mask, dtype=bool)
+    if (choice != LAKE_ICE_CHOICES[0] or not host_arrays.flagged(lakes)
+            or host_arrays.flagged_range(_host64(lat), lakes)[4] < 0.0):
+        return
+
+    def fetch():
+        try:
+            acquire_observed_lake_ice(valid_time)
+        except Exception:  # noqa: BLE001 - the provider asks again and says what it does without it
+            pass
+
+    try:
+        threading.Thread(target=fetch, name="gpuwm-lake-ice", daemon=True).start()
+    except RuntimeError:    # no thread to be had: the provider asks
+        pass
+
+
 def start_choice(choice: str, *, source_id=None, own: bool = False) -> str:
     """``observed``, ``wps`` or :data:`OWN_ICE` for one start (:func:`gpuwm.case_data.lake_ice_choice`).
 
@@ -705,10 +748,22 @@ def start_choice(choice: str, *, source_id=None, own: bool = False) -> str:
     return OWN_ICE if str(source_id or "").startswith(OWN_LAKE_ICE) else LAKE_ICE_CHOICES[0]
 
 
-def has_lake_model_ice(met) -> bool:
-    """Whether a mapped start read its source's lake-model ice (ERA5's, gpuwm.ingest.lake_temperature)."""
+def has_lake_model_ice(met, *, statics=None, source=None) -> bool:
+    """Whether a mapped start read its source's lake-model ice (ERA5's, gpuwm.ingest.lake_temperature).
 
-    return "lake_ice_mapping" in (getattr(met, "water_temperature_receipt", None) or {})
+    A domain without lakes maps none, so there the files are asked (``source``, a call that gives the start's own
+    snapshot): the answer holds for its nests too, whose lakes otherwise took another ice than those of a nest in a
+    domain that has one lake, and asked the network for it.
+    """
+
+    receipt = getattr(met, "water_temperature_receipt", None) or {}
+    if "lake_ice_mapping" in receipt:
+        return True
+    if statics is None or source is None or statics.policy == "wrf_compat":
+        return False
+    if host_arrays.flagged(host_arrays.without(statics.lake, statics.land)):
+        return False
+    return "LAKE_ICE_DEPTH" in getattr(source(), "fields", ())
 
 
 def freeze_start(met, provider: LakeIceProvider, *, grid, lake, dx_m, where):
@@ -734,7 +789,7 @@ def freeze_start(met, provider: LakeIceProvider, *, grid, lake, dx_m, where):
         return met, receipt
     changes = {"fields": fields}
     water = getattr(met, "water_temperature", None)
-    if water is not None:
+    if water is not None and (getattr(met, "water_temperature_receipt", None) or {}).get("policy") != "wps_water":
         ice = next(_host64(fields[name]) for name in ("XICE", "SEAICE") if name in fields) >= 0.5
         host = _host64(water).copy()
         cells = ice & np.asarray(lake, dtype=bool)

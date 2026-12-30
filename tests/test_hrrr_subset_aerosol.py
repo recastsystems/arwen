@@ -71,6 +71,30 @@ def test_the_analyzed_aerosol_is_derived_from_the_configuration():
     assert analyzed_aerosol_fetch_hints(off, {"source": "hrrr"}) == {"source": "hrrr"}
 
 
+@pytest.mark.parametrize("asked", [{"mp28_aerosol_source": "analysis"},
+                                   {"use_rap_aero_icbc": True}])
+@pytest.mark.parametrize("scheme", (28, 29, 38))
+def test_every_aerosol_aware_thompson_reads_the_source_aerosol(scheme, asked):
+    """Schemes 29 and 38 were left out: HRRR came down without the pair and
+    the preparation stopped with "missing QNIFA, QNWFA" after the download."""
+    from dataclasses import replace
+
+    from gpuwm.config import RunConfig, validate_aerosol_source_options
+    from gpuwm.ingest.analyzed_numbers import (AEROSOL_NUMBER_FIELDS,
+                                               metgrid_number_targets)
+    from gpuwm.preparation_assets import experiment_aerosol_refusal
+
+    base = load_experiment(ROOT / "configs/recipes/hrrr_configuration_clock.toml")
+    run = RunConfig(nx=8, ny=8, nz=8, dx=3000.0, dy=3000.0, dt=6.0, ztop=10000.0, run_seconds=60.0,
+                    moist=True, mp_physics=scheme, specified=True, **asked)
+    validate_aerosol_source_options(run)
+    assert set(AEROSOL_NUMBER_FIELDS) <= set(metgrid_number_targets(run))
+    exp = replace(base, domains=tuple(replace(domain, run=run) for domain in base.domains))
+    assert analyzed_aerosol_domains(exp) == tuple(d.grid_id for d in exp.domains)
+    assert analyzed_aerosol_fetch_hints(exp, {"source": "hrrr"})["analyzed_aerosol"] is True
+    assert "gfs has none" in experiment_aerosol_refusal(exp, "gfs")
+
+
 def test_gpuwm_fetch_takes_the_flag():
     from gpuwm.cli import build_parser
 

@@ -123,7 +123,7 @@ def compare(a: Path, b: Path) -> int:
     frames = [(x["step"], x["digest"] == y["digest"])
               for x, y in zip(left["frames"], right["frames"])]
     print(json.dumps(dict(members=len(keys), differ=differ, frames=frames), indent=1))
-    return 0 if not differ and all(ok for _s, ok in frames) else 1
+    return 0 if not differ and len(left["frames"]) == len(right["frames"]) and all(ok for _s, ok in frames) else 1
 
 
 if __name__ == "__main__":

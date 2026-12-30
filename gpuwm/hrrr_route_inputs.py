@@ -569,7 +569,8 @@ def coverage_advisory(exp) -> list[str]:
         "the HRRR cells its interpolation reads reach the "
         f"{'/'.join(touched)} edge of the "
         f"{HRRR_SOURCE_NX}x{HRRR_SOURCE_NY} HRRR grid, so headroom "
-        "left on the card cannot be spent here"]
+        "left on the card cannot be spent here; a larger domain starts "
+        "from the GFS (--source gfs)"]
 
 
 def _grell_family_scalars(domains) -> tuple[int, int] | None:
@@ -858,6 +859,158 @@ def _dfi_rows(exp, runs):
     return domains, dynamics, bdy, section
 
 
+def _with_unwritten_wrf_rows(text: str, runs, rendered_sections) -> str:
+    """``text`` with a row for every WRF setting the renderer has none for.
+
+    The rows above are written by hand, one a scheme, and a WRF key that had
+    none was refused at the round trip although the importer reads it and
+    the forecast runs it: ``bl_mynn_edmf = 0``, every Noah-MP option
+    (``dveg``, ``opt_run``, ...), ``bucket_mm``, ``acc_phy_tend``, the AFWA
+    diagnostics, some three hundred keys, so an HRRR run could set none of
+    them.  They are read from WRF's own table instead
+    (:mod:`gpuwm.wrf_namelist_registry`): the group, the type and whether the
+    key is a per-domain column.  A row is written only where the
+    configuration leaves what the importer fills for silence, the forecast
+    does not already take the key from the TOML alone
+    (:func:`round_trip_exempt_run_fields`) and the text does not state it, so
+    every emission the route accepted before keeps its bytes.  The round trip
+    still holds each value to the TOML.
+    """
+    from dataclasses import replace
+
+    from gpuwm.config import RunConfig
+    from gpuwm.ingest.prepared_cache import effective_prepared_domain_config
+    from gpuwm.physics_source_defaults import CARRIED_RUN_FIELDS
+    from gpuwm.radiation_phase import with_default_phase
+    from gpuwm.wrf_namelist_registry import wrf_namelist_keys
+
+    fallback = route_fallback_settings(rendered_sections)
+    exempt = round_trip_exempt_run_fields()
+    stated = {key for entries in rendered_sections.values() for key in entries}
+
+    def unstated(run, key, default):
+        """What ``run`` holds for ``key`` when nothing states it: RunConfig
+        settles mfshconv outside QNSE and the radiation call's phase."""
+        if getattr(run, key) == default and key != "ra_call_offset":
+            return default
+        return getattr(with_default_phase(
+            replace(run, **{key: default}), False), key)
+
+    added: dict[str, list[str]] = {}
+    # WRF 4.8 split Noah-MP's opt_run in two; the importer reads the 4.7.1
+    # key too, and a run with its own subsurface scheme states all three.
+    declared_keys = {**wrf_namelist_keys("4.7.1"), **wrf_namelist_keys()}
+    split = any(run.opt_runsub not in (0, run.opt_run) for run in runs)
+    # The values the round trip compares: a companion its scheme does not
+    # read (wif_input_opt without the aerosol scheme) is dead state there.
+    effective = [effective_prepared_domain_config({"run": {
+        name: getattr(run, name) for name in RunConfig.__dataclass_fields__
+    }})["run"] for run in runs]
+    for (section, key), declared in declared_keys.items():
+        field = RunConfig.__dataclass_fields__.get(key)
+        if field is None or key in exempt or key in stated:
+            continue
+        # Each of these has its own rule: the mosaic tile count is written
+        # beside its switch, the monthly surface pair after the inferences,
+        # and WRF reads ztop for idealized cases alone (the model top here
+        # is p_top_requested).  The rest ride the comment: the importer
+        # refuses Noah-MP's v5 keys, which name WRF's own code, and reads
+        # the station and wind-farm keys only beside files of their own.
+        if (key in ("mosaic_cat", "rdlai2d", "usemonalb", "ztop")
+                or key in CARRIED_RUN_FIELDS):
+            continue
+        default = fallback.get(key, field.default)
+        values = [seen.get(key, getattr(run, key))
+                  for seen, run in zip(effective, runs)]
+        # The normalized document is JSON: an empty list says nothing.
+        if key == "opt_runsrf" and split:
+            values = [run.opt_run for run in runs]
+        elif None in values or not any(value != [] and value != unstated(
+                run, key, default) for value, run in zip(values, runs)):
+            continue
+
+        def spell(value, kind=declared["type"]):
+            if kind == "logical":
+                return _logical(bool(value))
+            if kind == "integer":
+                return str(int(value))
+            return _f(value) if kind == "real" else f"'{value}'"
+
+        if declared["nentries"] == "max_domains":
+            column = _column(spell(value) for value in values)
+        else:
+            if any(value != values[0] for value in values):
+                _run_wide(runs, key)
+            column = _column(spell(item) for item in (
+                values[0] if isinstance(values[0], (tuple, list))
+                else values[:1]))
+        added.setdefault(section, []).append(f" {key:<35} = {column}")
+    # The two level streams: WRF states the count of the levels, and the
+    # stream's clock in &time_control, which RunConfig holds in seconds.
+    for switch, stream, levels in (("p_lev_diags", 23, "press_levels"),
+                                   ("z_lev_diags", 22, "z_levels")):
+        if not any(getattr(run, switch) for run in runs):
+            continue
+        name = f"auxhist{stream}"
+        outname = _run_wide(runs, f"{name}_outname")
+        added.setdefault("diags", []).append(
+            f" {'num_' + levels:<35} = {len(_run_wide(runs, levels))},")
+        added.setdefault("time_control", []).extend(
+            [f" {'io_form_' + name:<35} = 2,",
+             f" {name + '_outname':<35} = '{outname}',"]
+            + [f" {key:<35} = "
+               + _column(str(int(getattr(run, key))) for run in runs)
+               for key in (f"{name}_interval_s", f"{name}_begin_s",
+                           f"{name}_end_s", f"frames_per_{name}")])
+    for section, rows in added.items():
+        head = f"\n&{section}\n"
+        block = head + "\n".join(rows) + "\n"
+        text = (text.replace(head, block, 1) if head in text else
+                text.replace("\n&grib2\n", block + "/\n\n&grib2\n", 1))
+    return text
+
+
+def _tree_wide_scheme_settings(exp):
+    """``exp`` with each ``[shared]`` setting one scheme reads stated alike on every domain.
+
+    The loader leaves such a setting off the domains that run another scheme
+    (:mod:`gpuwm.scheme_settings`), and WRF reads it once, so it is one value
+    for the tree.  Written from the resolved domains it came out
+    as a column WRF has no room for or the importer refuses: a MYNN tree with
+    an LES nest and ``bl_mynn_mixscalars = 1`` or ``bl_mynn_edmf = 0``, and a
+    Kain-Fritsch root with ``kfeta_trigger = 2`` or a Grell 3D root with
+    ``cugd_avedx = 2`` over a cumulus-off nest, had no HRRR route.  The value of
+    the domains that read it is written for all, and the loader leaves it off
+    the same ones again.
+    """
+    from dataclasses import replace
+
+    from gpuwm.config import G3_RUN_DEFAULTS, GRELL_FAMILY_DEFAULTS
+    from gpuwm.experiment import _DOMAIN_RUN_OVERRIDES
+    from gpuwm.scheme_settings import scheme_settings
+
+    runs = [domain.run for domain in exp.domains]
+    stated = {}
+    mynn = lambda run: run.bl_pbl_physics == 5
+    # RunConfig settles the MYNN generation on the MYNN domains alone, and the
+    # table counts a mixing length left at its default as read.
+    rows = {**scheme_settings(), "bl_mynn_version": mynn, "bl_mynn_mixlength": mynn}
+    # A [[domain]] can state the Grell 3D keys, but WRF reads one value of each
+    # for the run (cu_diag alone is a column).
+    run_wide = {*GRELL_FAMILY_DEFAULTS, *G3_RUN_DEFAULTS} - {"cu_diag"}
+    for key, reads in rows.items():
+        if (key in _DOMAIN_RUN_OVERRIDES and key not in run_wide
+                or all(getattr(run, key) == getattr(runs[0], key) for run in runs)):
+            continue
+        values = {getattr(run, key) for run in runs if reads(run)}
+        if len(values) == 1:
+            stated[key], = values
+    if not stated:
+        return exp
+    return replace(exp, domains=tuple(
+        replace(domain, run=replace(domain.run, **stated)) for domain in exp.domains))
+
+
 def render_namelist_input(exp, *, stock: bool = False,
                           num_land_cat: int = 21,
                           interval_seconds=None, boundary=None) -> str:
@@ -886,6 +1039,7 @@ def render_namelist_input(exp, *, stock: bool = False,
     interval = boundary_interval_seconds(interval_seconds=interval_seconds,
                                          boundary=boundary)
     validate_route_physics(exp)
+    exp = _tree_wide_scheme_settings(exp)
     domains = list(exp.domains)
     count = len(domains)
     root = domains[0]
@@ -1271,6 +1425,14 @@ def render_namelist_input(exp, *, stock: bool = False,
         # WDM7 reads ccn_conc and no hail_opt (module_physics_init.F:4586).
         lines.append(
             f" ccn_conc                            = {_f(root.run.wdm6_ccn_conc)},")
+    # WRF spells WSM6's hail switch hail_opt and NTU's aerosol background
+    # ccnty: a run that chose either was refused.
+    if root.run.mp_physics == 6 and root.run.wsm6_hail_opt:
+        lines.append(f" hail_opt                            = {root.run.wsm6_hail_opt},")
+    if root.run.mp_physics == 56 and root.run.ntu_ccnty != 2:
+        lines.append(f" ccnty                               = {root.run.ntu_ccnty},")
+    if any(r.sbm_diagnostics for r in runs):
+        lines.append(f" sbm_diagnostics                     = {_column(r.sbm_diagnostics for r in runs)}")
     grell = _grell_family_scalars(domains)
     if grell is not None:
         # Written wherever a domain runs Grell-Freitas, defaults included:
@@ -1503,11 +1665,14 @@ def render_namelist_input(exp, *, stock: bool = False,
         lines.extend(["&diags",f" solar_diagnostics = {root.run.solar_diagnostics},","/",""])
     text = "\n".join(lines)
     from gpuwm.physics_source_defaults import (
-        PHYSICS_SELECTOR_VALUES, with_physics_selector_comment)
+        CARRIED_RUN_FIELDS, PHYSICS_SELECTOR_VALUES,
+        with_physics_selector_comment)
     # Use the exact rendered WRF sections so generation selection follows
     # every admitted fork signature, including a factor2 request.
     from gpuwm.namelist_import import (operational_fork_ruc_defaults,
         operational_fork_thompson_defaults, parse_namelist_text)
+    rendered_sections = parse_namelist_text(text)
+    text = _with_unwritten_wrf_rows(text, runs, rendered_sections)
     rendered_sections = parse_namelist_text(text)
     inferred_ruc = operational_fork_ruc_defaults(rendered_sections)
     inferred_thompson = operational_fork_thompson_defaults(rendered_sections)
@@ -1578,6 +1743,20 @@ def render_namelist_input(exp, *, stock: bool = False,
             "mp28_aerosol_source differs between domains; the namelist comment carries one value for the entire tree")
     if aerosol and aerosol != {_aerosol_source_wrf_keys_spell(root.run)}:
         selectors["mp28_aerosol_source"], = aerosol
+    # Settings with no WRF key, unless a row states them already.  A WRF 4.8
+    # import reads gwd_opt = 1 as that release's drag, so there the
+    # generation is stated whichever it is.
+    stated = {key for entries in rendered_sections.values() for key in entries}
+    for key in CARRIED_RUN_FIELDS:
+        if key in stated:
+            continue
+        values = [getattr(run, key) for run in runs]
+        if key == "do_radar_ref" and not any(
+                run.lightning_option in (1, 2) for run in runs):
+            continue
+        if (any(importer_fills_otherwise(key, value) for value in values)
+                or (key == "gwdo_version" and any(run.gwd_opt == 1 for run in runs))):
+            selectors[key] = _run_wide(runs, key)
     text = with_physics_selector_comment(text, selectors)
     verify_axis_authored_keys(exp, text, stock=stock)
     return text
@@ -1617,8 +1796,7 @@ def route_input_paths(config_path: Path) -> dict[str, Path]:
 #: measured through the real door rather than read off a table:
 #:
 #: * the importer refuses a column whose entries differ --
-#:   ``mp_physics`` and ``sf_sfclay_physics`` (``_mapped`` and the
-#:   surface-layer read in :mod:`gpuwm.namelist_import`), ``bldt`` and
+#:   ``mp_physics`` (``_mapped`` in :mod:`gpuwm.namelist_import`), ``bldt`` and
 #:   ``diff_6th_opt`` (its ``_uniform`` reads in &physics and
 #:   &dynamics);
 #: * the file pair states one value for the tree -- ``isfflx``, which
@@ -1632,11 +1810,11 @@ def route_input_paths(config_path: Path) -> dict[str, Path]:
 #: tree-wide setting, instead of letting the round trip below refuse the
 #: same edit in the importer's words with no way out.
 ROUTE_SHARED_DOMAIN_KEYS = ("bldt", "diff_6th_opt", "isfflx",
-                            "mp_physics", "sf_sfclay_physics",
+                            "mp_physics",
                             "mynn_sfclay_variant", "ysu_version", "shinhong_version", "terrain_clock",
                             "diff_6th_form", "upper_wind_limiter_form",
                             "mp_zero_out", "mp_zero_out_thresh",
-                            "mp_zero_out_all", "ruc_irrigation", "ruc_snow",
+                            "mp_zero_out_all", "ruc_irrigation", "ruc_snow", "ruc_hail_melt",
                             "ruc_qvg_cold_start", "ruc_2m_diagnostic",
                             "thompson_version", "thompson_fork_snow_fall")
 
@@ -1780,13 +1958,30 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
         "gpuwm/ingest/lateral_bc.py outflow_free_bit, the theta relaxation rows"),
     # The outflow edge: read when the forecast steps, from the bound TOML.
     "lbc_outflow": "gpuwm/ingest/lateral_outflow.py, the forced rows where the wind leaves",
-    # The wind-farm turbine table and its resolution limit: loaded with the
-    # forecast's wind-farm scheme from the bound TOML; the pair spells no
-    # turbine table.
+    # The wind farm: every setting of it is read when the forecast attaches
+    # its turbines, from the bound TOML and for each domain by itself.  The
+    # pair spells no turbine table.
+    # THE BREAKAGE THIS PREVENTS: the pair carried the scheme without its
+    # table, so the read-back refused every farm written as wind_farm_scheme
+    # and wind_farm_table ("wind_farm_table is required when farm physics is
+    # enabled"), and one value for the tree refused a farm of the nest alone.
     "wind_farm_table": "gpuwm/wind_table.py read_table, the wind-farm turbine table",
     "wind_farm_max_dx_m": "gpuwm/wind_table.py, the wind-farm resolution limit",
-    # Whether a nest archives its accumulations for the parent: read by the
-    # nest coupling at run time; WRF has no key for it.
+    "wind_farm_scheme": "gpuwm/core/wind_farm.py, the turbines of the forecast",
+    "wind_farms": "gpuwm/config.py, the short form of wind_farm_scheme and wind_farm_table",
+    "windfarm_ij": "gpuwm/wind_table.py read_table, how the table gives its places",
+    "windfarm_tke_factor": "gpuwm/core/wind_farm.py, the added TKE",
+    "windfarm_fitch_version": "gpuwm/core/wind_farm.py, the generation of the Fitch scheme",
+    "windfarm_induction": "gpuwm/core/wind_farm.py, the Fitch induction",
+    **dict.fromkeys(
+        ("windfarm_wake_model", "windfarm_overlap_method", "windfarm_deg"),
+        "gpuwm/core/wind_mav.py, the wakes of the MAV scheme"),
+    "windturbines_spec": "gpuwm/core/wind_legacy.py, the turbines of WRF 3.5",
+    **{f"td_{key}": "gpuwm/wind_legacy.py, the ideal farm of WRF 3.5" for key in (
+        "turbgridid", "hubheight", "diameter", "stdthrcoef", "cutinspeed", "cutoutspeed", "power", "turbpercell",
+        "ewfx", "ewfy", "pwfx", "pwfy")},
+    # Which rain totals a nest starts new ground with: read at a move or a
+    # start inside the run; WRF has no key for it.
     "nest_accumulation_archive": (
         "gpuwm/core/nest_accumulation.py, the nest accumulation archive"),
     # The Thompson fork table directory: read by the Thompson column at
@@ -1911,8 +2106,10 @@ ROUTE_FORECAST_TOML_FIELDS: Mapping[str, str] = MappingProxyType({
     # physics initialization.  Before this entry the HRRR v4 recipe's
     # seaice_prognostic = false (operational HRRR keeps RUC's own ice
     # column) was refused at emission for a value the forecast does read.
-    "seaice_prognostic": (
-        "gpuwm/ocean/seaice/__init__.py, the sea ice model's initialization"),
+    **dict.fromkeys(
+        ("seaice_prognostic", "seaice_initial_thickness",
+         "seaice_new_ice_thickness", "seaice_ocean_heat_flux"),
+        "gpuwm/ocean/seaice/__init__.py, the sea ice model"),
     # Where the lakes start from (WRF has no key for it): bound to every
     # domain when the forecast builds its physics, from the bound TOML.
     # Before these entries `gpuwm go CONFIG --lake-state` with a nest
@@ -2165,6 +2362,16 @@ def verify_round_trip(exp, wps_namelist: Path, namelist_input: Path) -> None:
             if (run.get("diff_6th_form") == "noaa_wrf39"
                     and run.get("diff_6th_factor2") is None):
                 run["diff_6th_factor2"] = DIFF6_FACTOR2_FORK_DEFAULT
+            # One forecast twice more: WRF switches cu_diag on by itself
+            # under Grell-Devenyi and so does the model, which carries its
+            # averages whatever the key says (gpuwm/core/physics_inventory.py
+            # CUMULUS_STATE_LAYOUTS[93]), so cu_diag = 0 was refused there.
+            if run.get("cu_physics") == 93:
+                run["cu_diag"] = 1
+            # The MYNN generation is one selector for the tree, and dead on
+            # a domain without MYNN.
+            if run.get("bl_pbl_physics") != 5:
+                run.pop("bl_mynn_version", None)
             rows.append(effective)
         return rows
 
@@ -2327,6 +2534,8 @@ def beside_root_disagreement(config_path, exp) -> tuple[str, ...]:
 
     import tempfile
 
+    from gpuwm.fortran_namelist import read_namelist_text
+
     config_path = Path(config_path)
     beside = route_input_paths(config_path)
     with tempfile.TemporaryDirectory(prefix="arwen-route-inputs-") as staging:
@@ -2334,14 +2543,14 @@ def beside_root_disagreement(config_path, exp) -> tuple[str, ...]:
         try:
             write_hrrr_route_inputs(
                 target, exp,
-                wps_text=beside["wps_namelist"].read_text(encoding="utf-8"),
+                wps_text=read_namelist_text(beside["wps_namelist"]),
                 writer=lambda path, content: path.write_text(
                     content, encoding="utf-8", newline="\n"))
         except ValueError:
             return ()
         rendered = route_input_paths(target)
         if (rendered["namelist_input"].read_text(encoding="utf-8")
-                == beside["namelist_input"].read_text(encoding="utf-8")):
+                == read_namelist_text(beside["namelist_input"])):
             return ()
         from gpuwm.hrrr_hierarchy_direct import (
             _native_experiment, _sealed_root_rrtmg_compatibility,
@@ -2405,7 +2614,11 @@ def run_route_inputs(config_path, exp, *, raw, into=None, report=None):
 
     import tempfile
 
+    from gpuwm.companion_domains import renew_imported_wps
+    from gpuwm.fortran_namelist import read_namelist_text
+
     config_path = Path(config_path)
+    renew_imported_wps(config_path)
     beside = route_input_paths(config_path)
     if all(path.is_file() for path in beside.values()):
         disagreeing = beside_root_disagreement(config_path, exp)
@@ -2420,7 +2633,7 @@ def run_route_inputs(config_path, exp, *, raw, into=None, report=None):
         target = folder / config_path.name
         try:
             if beside["wps_namelist"].is_file():
-                wps_text = beside["wps_namelist"].read_text(encoding="utf-8")
+                wps_text = read_namelist_text(beside["wps_namelist"])
             else:
                 from gpuwm.companion_domains import candidate_wps_text
 

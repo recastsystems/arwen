@@ -35,7 +35,7 @@ an integer number of ticks and nothing else.
 
 from __future__ import annotations
 
-from dataclasses import replace as dataclass_replace
+from dataclasses import fields, replace as dataclass_replace
 from fractions import Fraction
 from math import lcm
 import os
@@ -85,6 +85,21 @@ from gpuwm.core.adaptive_timestep import (AdaptiveTimestepController,
 #: FIXED clock none of this applies and every one of these is compared
 #: exactly, which is correct -- there they are real model differences.
 ADAPTIVE_DERIVED_RUN_FIELDS = frozenset({"dt", "time_step_sound"})
+
+#: Settings that only a nest's birth or move reads, never a step: tiles and
+#: slabs take another value of them between two steps.
+BETWEEN_STEPS_RUN_FIELDS = frozenset({"nest_accumulation_archive"})
+
+
+def live_changes(cfg, incoming):
+    """``(changed, structural)``: the settings in which ``incoming`` differs from a running domain's ``cfg``, and those
+    of them that its tiles or slabs were built for and cannot take between two steps.
+
+    THE BREAKAGE THIS PREVENTS: a nest from a checkpoint of 3.1.3 or older went on whole, but in tiles or on several
+    cards it stopped at its first step: "cannot change ['nest_accumulation_archive'] between steps".
+    """
+    changed = {field.name for field in fields(cfg) if getattr(cfg, field.name) != getattr(incoming, field.name)}
+    return changed, changed - ADAPTIVE_DERIVED_RUN_FIELDS - BETWEEN_STEPS_RUN_FIELDS
 
 
 def ticks_of(dt: Fraction, tick_den: int) -> int:
@@ -270,6 +285,8 @@ def acoustic_step_ceiling(cfg, max_map_factor: float = 1.0) -> int:
     upper = _interval(cfg.max_time_step, cfg.max_time_step_den)
     if upper is None:
         upper = Fraction(wrf_default_clamps(cfg.dx, cfg.dy)[1])
+    from gpuwm.core.storm_scale_fast import max_dt_override
+    upper = max(upper, max_dt_override(upper))  # GPUWM_IEVA_LONG_STEP raises the clock's own
     start = _interval(cfg.starting_time_step, cfg.starting_time_step_den)
     largest = max(float(cfg.dt), float(upper), float(start or 0))
     return max(int(cfg.time_step_sound), sound_steps_floor(cfg),
@@ -1479,7 +1496,12 @@ class AdaptiveClockDriver:
             forecast_start = clock.spec.start_ticks + analysis
             alarms = [
                 (clock.spec.restart_ticks, analysis, False),
-                (clock.spec.lbc_interval_ticks, 0, False)]
+                (None if (seams := getattr(clock.spec, "lbc_seam_ticks", ())) else clock.spec.lbc_interval_ticks,
+                 0, False)]
+            # Boundary records that do not come at one interval are named one by one.
+            seam = next((at for at in seams if at > clock.ticks), None)
+            if seam is not None and (best is None or seam < best):
+                best = seam
             # Only a cadence-changing spec (history_interval2_ticks set) uses
             # the offset resolver. Every DomainTicks has the method, so asking
             # for the method sent single-cadence specs with history off

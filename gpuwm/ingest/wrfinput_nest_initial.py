@@ -282,6 +282,11 @@ def apply_press_adj(state, start: NestInputStart) -> None:
     WRF feeds the nest back before its start_domain, so the restriction
     reads the file's MU; MU_1 = MU_2 follows (start_em.F:890-894).
     """
+    from gpuwm.core.streamed_state import CanonicalStoreState
+
+    if isinstance(state, CanonicalStoreState):
+        _write_to_store(state, {"mup": start.mu_press_adj})
+        return
     import cupy as cp
 
     state.mup[...] = cp.asarray(start.mu_press_adj)
@@ -462,6 +467,70 @@ def feed_back_file_fields(parent, nest, *, i_parent_start: int, j_parent_start: 
     return replace(parent, raw=MappingProxyType(raw))
 
 
+#: The current fields and the time-t copies WRF's start_domain sets from them.
+_START_PAIRS = (("thp", "thp0"), ("php", "php0"), ("mup", "mup0"), ("u", "u0"), ("v", "v0"), ("w", "w0"))
+
+
+def _write_to_store(state, values) -> None:
+    """Put whole host fields into the store of a domain in tiles, each into its time-t copy too where one is kept.
+
+    A copy the store does not hold is made by the domain's first step from the field itself.
+    """
+    from gpuwm.core.nest_operands import NestWindowSource
+
+    store = NestWindowSource(state).store
+    copies = dict(_START_PAIRS)
+    for name, value in values.items():
+        store[f"state/{name}"][...] = value
+        if f"state/{copies[name]}" in store:
+            store[f"state/{copies[name]}"][...] = value
+
+
+def _restart_stored_parent(parent, parent_restored) -> None:
+    """:func:`restart_parent_domain` of a parent held in host memory, some of its rows at a time.
+
+    The same kernels over rows cut from the store: the pressure is worked
+    out column by column, and the start's W reads one row on either side.
+    """
+    from types import SimpleNamespace
+
+    import cupy as cp
+
+    from gpuwm.core.nest_operands import (NestWindowSource, diagnose_canonical_parent,
+                                          rectangle_windows, streamed_chunk_shape)
+    from gpuwm.ingest.wrfinput_startup import initialize_wrfinput_vertical_velocity
+    from gpuwm.ingest.wrfinput import restored_rows
+
+    state, run = parent.state, parent.cfg.run
+    ny, nx, nz = int(run.ny), int(run.nx), int(run.nz)
+    source = NestWindowSource(state)
+    tile_ny, tile_nx = streamed_chunk_shape(state)
+    rows = max(1, tile_ny * tile_nx // nx)
+    whole = (slice(0, ny), slice(0, nx))
+    diagnose_canonical_parent(source, whole, hypsometric_opt=int(run.hypsometric_opt),
+                              chunk_shape=(rows, nx), whole=True)
+    for kept, _ in rectangle_windows(whole, (rows, nx)):
+        first, stop = max(0, kept.start - 1), min(ny, kept.stop + 1)
+        local = SimpleNamespace(
+            u=source.device("u", (slice(first, stop), slice(0, nx + 1))),
+            v=source.device("v", (slice(first, stop + 1), slice(0, nx))),
+            ht=source.device("ht", (slice(first, stop), slice(0, nx))),
+            w=cp.zeros((nz + 1, stop - first, nx), dtype=cp.float32),
+            znw=cp.ascontiguousarray(cp.asarray(source.array("znw"), dtype=cp.float32)),
+            cf1=state.cf1, cf2=state.cf2, cf3=state.cf3)
+        initialize_wrfinput_vertical_velocity(
+            local, restored_rows(parent_restored, first, stop - first), run,
+            periodic_x=not (run.open_x or run.specified or run.nested),
+            periodic_y=not (run.open_y or run.specified or run.nested))
+        source.write("w", (kept, slice(0, nx)), local.w[:, kept.start - first:kept.stop - first])
+    store = source.store
+    if "fields/p_hyd" in store:
+        store["fields/p_hyd"][...] = store["state/p"]
+    for current, initial in _START_PAIRS:
+        if f"state/{current}" in store and f"state/{initial}" in store:
+            store[f"state/{initial}"][...] = store[f"state/{current}"]
+
+
 def restart_parent_domain(parent, parent_restored) -> None:
     """The parent's second start_domain after its nest's initial feedback.
 
@@ -472,8 +541,12 @@ def restart_parent_domain(parent, parent_restored) -> None:
     re-diagnosed from the fed-back HGT, U and V (start_em.F:1475-1532).
     """
     from gpuwm.core.diagnostics import update_diagnostics
+    from gpuwm.core.streamed_state import CanonicalStoreState
     from gpuwm.ingest.wrfinput_startup import initialize_wrfinput_vertical_velocity
 
+    if isinstance(parent.state, CanonicalStoreState):
+        _restart_stored_parent(parent, parent_restored)
+        return
     state, run = parent.state, parent.cfg.run
     update_diagnostics(state, int(run.hypsometric_opt))
     # The second start_domain refreshes history pressure at either theta.
@@ -484,8 +557,7 @@ def restart_parent_domain(parent, parent_restored) -> None:
         state, parent_restored, run,
         periodic_x=not (run.open_x or run.specified or run.nested),
         periodic_y=not (run.open_y or run.specified or run.nested))
-    for current, initial in (("thp", "thp0"), ("php", "php0"), ("mup", "mup0"),
-                             ("u", "u0"), ("v", "v0"), ("w", "w0")):
+    for current, initial in _START_PAIRS:
         source, target = getattr(state, current, None), getattr(state, initial, None)
         if source is not None and target is not None:
             target[...] = source
@@ -502,6 +574,10 @@ def finish_strict_nest_start(node, start: NestInputStart, parent_restored) -> No
     coupler's, gpuwm.core.nest_round_trip.)
     """
     node.state._wrf_start_diagnostics_carried = True
+    stream = getattr(node.state, "_streamed_domain", None)
+    if stream is not None:
+        # The windows of a nest in tiles take the mark with their scalars.
+        stream.scalars["wrf_start_diagnostics_carried"] = True
     node.state._wrf_start_history_t = start.file_t
     parent = node.parent
     if parent is not None and getattr(parent.state, "_wrf_start_history_t", None) is None:

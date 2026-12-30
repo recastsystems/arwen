@@ -37,6 +37,7 @@ def prepare_posted_gfs_member(provider, member_index, *, input_plan,
     from gpuwm.ingest.preprocess_backend import (
         admit_preparation, preprocess_identity, release_backend_memory,
     )
+    from gpuwm.ingest.wrfinput_startup import fill_start_vertical_velocity
     from gpuwm.moisture_floor_receipt import moisture_floor_proof_entry
     from gpuwm.native_wrf_contract import (
         native_geometry_contract, native_landuse_identity,
@@ -108,6 +109,8 @@ def prepare_posted_gfs_member(provider, member_index, *, input_plan,
                               if case_policy["cloud_fields"] == "source" else ()))
         initialized.state.set_map_coriolis(static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
             static["F"], static["E"], sina=static["SINALPHA"], cosa=static["COSALPHA"])
+        if index == 0:
+            fill_start_vertical_velocity(initialized, cfg)
         return met, initialized
 
     staging = output_root.with_name(".tmp-"+uuid.uuid4().hex[:8])

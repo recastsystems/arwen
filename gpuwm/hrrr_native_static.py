@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -62,9 +61,9 @@ def _array_sha256(value: np.ndarray) -> str:
     host = np.ascontiguousarray(value)
     descriptor = json.dumps(
         [str(host.dtype), list(host.shape)], separators=(",", ":"))
-    digest = hashlib.sha256()
+    digest = npfiles.Sha256()
     digest.update(descriptor.encode("ascii"))
-    digest.update(host.tobytes(order="C"))
+    digest.update(host)
     return digest.hexdigest()
 
 
@@ -373,6 +372,28 @@ def verify_hrrr_native_static(
         if not path.is_file() or sha256_file(path) != expected:
             raise ValueError(f"root static GEOG index changed: {path}")
     return fields, receipt
+
+
+def attach_receipt_chem_statics(state, grid, static_receipt: Path, *,
+                                dust_opt: int = 1) -> None:
+    """The HRRR root's chemistry statics, from the geography its static read.
+
+    The other routes hold their geography selection; this one has the sealed
+    static receipt, whose recorded folders serve here
+    (gpuwm/core/chem_statics.py).
+    """
+    from gpuwm.core.chem_statics import attach_chem_statics
+
+    receipt = json.loads(Path(static_receipt).read_text(encoding="utf-8"))
+    root = Path(receipt["geog_root"])
+    recorded = Path(receipt["geog_selection"]["landuse"])
+    # The receipt records where each folder resolved; a dataset linked into
+    # the geography root is asked for by its name there.
+    landuse = next((entry.name for entry in (root.iterdir() if root.is_dir() else ())
+                    if entry.resolve() == recorded), recorded.name)
+    attach_chem_statics(state, grid, root,
+                        SimpleNamespace(root=root, landuse=landuse),
+                        dust_opt=dust_opt)
 
 
 def require_root_selection(catalog_receipt, static_receipt) -> None:

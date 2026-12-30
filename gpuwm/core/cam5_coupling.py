@@ -7,6 +7,17 @@ MP_DIAGNOSTICS = ("qndrop", "cldfra_old_mp", "cldfra_mp", "cldfra_mp_all",
 DEEP_EXPORTS = ("dlf", "cmfmc", "rliq", "cutop", "cubot")
 LIQUID_NUMBER = {9:"nc",10:"nc",11:"nc",16:"nc",18:"qndrop",28:"nc",29:"nc",900:"nc"}
 
+def held_number_rates(cfg):
+    """((number species, its rate), ...) that CAM deep convection holds
+    between cumulus calls, coupled, beside the named cumulus rates."""
+    if int(getattr(cfg, "cu_physics", 0) or 0) != 7:
+        return ()
+    from gpuwm.config import UW_PBL_ICE_NUMBER_SPECIES
+    return tuple((name, rate) for name, rate in (
+        (LIQUID_NUMBER.get(cfg.mp_physics), "rqcncuten"),
+        (UW_PBL_ICE_NUMBER_SPECIES.get(cfg.mp_physics), "rqincuten"))
+        if name is not None)
+
 def selected(cfg):
     return cfg.mp_physics == 11 or cfg.cu_physics == 7 or getattr(cfg,"shcu_physics",0)==2
 

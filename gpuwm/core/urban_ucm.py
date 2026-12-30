@@ -370,11 +370,15 @@ def water_balance_params(params, generation=None) -> UcmParams:
 def _device_params(p: UcmParams):
     import cupy as cp
 
-    key = id(p)
+    key = (cp.cuda.runtime.getDevice(), id(p))
     held = _DEVICE_PARAMS.get(key)
     if held is None:
-        held = (p, (cp.asarray(p.table.ravel()), cp.asarray(p.globals_),
-                    cp.asarray(p.switches)))
+        from gpuwm.core.kept_on_card import for_the_run
+        with for_the_run():
+            held = (p, (cp.asarray(p.table.ravel()), cp.asarray(p.globals_),
+                        cp.asarray(p.switches)))
+        # On the card before it is kept: another slab of this card launches on a stream of its own.
+        cp.cuda.get_current_stream().synchronize()
         _DEVICE_PARAMS[key] = held
     return held[1]
 
@@ -427,13 +431,15 @@ _PTR_CACHE: dict = {}
 
 
 def _pointer_table(arrays):
-    """One device uint64 array of data pointers (built once per identity)."""
+    """One device uint64 array of data pointers (built once per identity and stream, which it goes with:
+    gpuwm.core.kept_on_card)."""
     import cupy as cp
 
-    key = tuple(int(a.data.ptr) for a in arrays)
+    addresses = tuple(int(a.data.ptr) for a in arrays)
+    key = (int(cp.cuda.runtime.getDevice()), int(cp.cuda.get_current_stream().ptr), addresses)
     held = _PTR_CACHE.get(key)
     if held is None:
-        held = (tuple(arrays), cp.asarray(np.asarray(key, dtype=np.uint64)))
+        held = (tuple(arrays), cp.asarray(np.asarray(addresses, dtype=np.uint64)))
         _PTR_CACHE[key] = held
     return held[1]
 

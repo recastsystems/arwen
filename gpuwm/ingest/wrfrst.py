@@ -46,7 +46,7 @@ with WRF's FP32 constants for physics/history and compared with file T.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -555,10 +555,30 @@ class WrfRestartClock:
     last_step: Fraction | None = None
     radiation_next_seconds: float = 0.0
     cumulus_next_seconds: float = 0.0
+    #: When WRF started this domain: the simulation's start, or a later
+    #: instant for a nest whose ``start_*`` is later.  ITIMESTEP counts from
+    #: here, XTIME from the simulation's start.
+    domain_start: datetime | None = None
+    #: The file's START_DATE, the domain's ``start_*`` in the run that wrote it.
+    start_stamp: str = ""
+
+    def __post_init__(self):
+        if self.domain_start is None:
+            object.__setattr__(self, "domain_start", self.simulation_start)
 
     @property
     def elapsed_seconds(self) -> float:
         return float((self.valid_time - self.simulation_start).total_seconds())
+
+    @property
+    def domain_offset_seconds(self) -> float:
+        """How long after the simulation WRF started this domain."""
+        return float((self.domain_start - self.simulation_start).total_seconds())
+
+    @property
+    def not_stepped(self) -> bool:
+        """WRF wrote the file in the instant it started this nest: it holds the nest's start and no step."""
+        return self.itimestep == 0 and self.domain_start == self.valid_time > self.simulation_start
 
     def last_call(self, next_seconds: float, minutes: float) -> float | None:
         """When WRF's adaptive clock last called a scheme it calls every ``minutes``."""
@@ -636,12 +656,23 @@ def read_wrfrst_clock(path) -> WrfRestartClock:
     if not dt > 0.0:
         raise ValueError(f"{path} records no positive DT")
     last_step = None
-    if not np.isclose(itimestep * dt, elapsed, rtol=0.0, atol=1e-3):
+    born = start
+    # DT is a 32-bit number in the file (20/3 s reads 6.66666651), so the sum of
+    # the steps misses the instant by up to about 1e-7 of the elapsed time.
+    # Named breakage: a nest's restart at 12 h with DT = 20/3 s was 1.03 ms off
+    # and refused as a file without an adaptive last step.
+    if not np.isclose(itimestep * dt, elapsed, rtol=2.5e-7, atol=1e-3):
         last_step = Fraction(int(varying.get("LAST_DT_SEC", 0)))
         if varying.get("LAST_DT_SEC_DEN"):
             last_step += Fraction(int(varying.get("LAST_DT_SEC_NUM", 0)),
                                   int(varying["LAST_DT_SEC_DEN"]))
-        if last_step <= 0:
+        if grid_id > 1 and itimestep == 0:
+            born, last_step = valid, Fraction(0)
+        elif last_step <= 0 and grid_id > 1 and 0 < itimestep * dt < elapsed:
+            # WRF counts ITIMESTEP from the nest's own start and XTIME from the
+            # simulation's (solve_em.F:376, module_domain.F:2420).
+            born = valid - timedelta(seconds=round(itimestep * dt))
+        if last_step <= 0 and born == start:
             raise ValueError(
                 f"{path}: {itimestep} steps of DT = {dt:g} s is "
                 f"{itimestep * dt:g} s but the restart lies {elapsed:g} s after "
@@ -654,8 +685,28 @@ def read_wrfrst_clock(path) -> WrfRestartClock:
     if not 0.0 <= dtbc:
         raise ValueError(f"{path}: DTBC = {dtbc:g} s is negative")
     return WrfRestartClock(path, grid_id, valid, start, itimestep, dt, dtbc,
-                           last_step, varying.get("RADTACTTIME", 0.0),
-                           varying.get("CUDTACTTIME", 0.0))
+                           last_step or None, varying.get("RADTACTTIME", 0.0),
+                           varying.get("CUDTACTTIME", 0.0), born, str(attrs.get("START_DATE", "")).strip())
+
+
+def late_starts_of(clocks: Mapping[int, WrfRestartClock]) -> dict[int, datetime]:
+    """``grid id -> start`` of every nest WRF started after the simulation.
+
+    On a fixed step ITIMESTEP says it.  Steps of varying length do not; there
+    START_DATE does (output_wrf.F:343-356), where it is later than d01's: a
+    file of a run that was itself a restart carries the restart's instant in
+    every domain.
+    """
+    root = clocks[min(clocks)]
+    late = {}
+    for gid, clock in clocks.items():
+        if clock.domain_start > clock.simulation_start:
+            late[gid] = clock.domain_start
+        elif clock.last_step is not None and clock.start_stamp and clock.start_stamp != root.start_stamp:
+            stamped = _parse_time(clock.start_stamp, path=clock.path, what="START_DATE")
+            if clock.simulation_start < stamped < clock.valid_time:
+                late[gid] = stamped
+    return late
 
 
 def restart_file_name(grid_id: int, valid_time: datetime) -> str:
@@ -735,7 +786,10 @@ def wrf_interval_steps(minutes: float, dt: float) -> int:
     """
     if minutes <= 0.0:
         return 1
-    return max(int(np.floor(minutes * 60.0 / dt + 0.5)), 1)
+    steps = minutes * 60.0 / dt
+    if float(np.float32(dt)) == dt:
+        steps = np.float32(minutes * 60.0) / np.float32(dt)
+    return max(int(np.floor(float(steps) + 0.5)), 1)
 
 
 def compare_restart_cadences(written: Mapping[str, int], cfg, *,
@@ -1540,6 +1594,10 @@ def fields_restore_plan(name: str, restart_names, cfg=None, *, bl_pbl_physics=0)
     if cfg is not None and int(cfg.sf_surface_physics) == 3:
         from gpuwm.core.ruc_runtime import (
             RUC_MEASURED_INERT_CARRIERS, RUC_DIAGNOSTICS_2D)
+        if name == "ruc_hail_pack":
+            return ("cold", 0.0, "WRF restart carries no separate ground hail amount within SNOW")
+        if name == "ruc_frozen_ncv":
+            return ("rebuilt", "Goddard frozen amount pending at WRF restart, RAINNCV * SR")
         if name in (*RUC_MEASURED_INERT_CARRIERS, *RUC_DIAGNOSTICS_2D):
             return ("rebuilt", "RUC recomputes this per-call diagnostic before "
                     "reading it; native restart has no such output")
@@ -1623,6 +1681,7 @@ def _rebuilt_radius_reason(name, raw, cfg):
 
 def _restored_state_reasons(cfg) -> dict[str, str]:
     """``state/`` carriers the shared restore already filled, and from what."""
+    from gpuwm.config import thompson_aerosol_aware
     from gpuwm.ingest.wrfinput import active_moisture_map
 
     reasons = {
@@ -1640,7 +1699,7 @@ def _restored_state_reasons(cfg) -> dict[str, str]:
                        al="AL retained from native restart",
                        alt="ALT retained from native restart")
 
-    if int(cfg.mp_physics)==28:
+    if thompson_aerosol_aware(cfg.mp_physics):
         reasons.update(nwfa2d="QNWFA2D",nifa2d="QNIFA2D")
     from gpuwm.core.passive_tracer_contract import active_tracers
     for name in active_tracers(cfg):
@@ -1933,6 +1992,13 @@ def apply_warm_start_physics(state, driver, restored, cfg, *,
                          np.where(value > 0, cfg.nz + 1 - value, value))
                     if key in report.filled:
                         report.filled[key] += " (MRF top-down to bottom-up)"
+                elif name == "ivgtyp" and int(getattr(cfg, "sf_urban_physics", 0)) == 0:
+                    # WRF's restart keeps LCZ classes 51-61, which its land
+                    # surfaces run as ISURBAN; VEGPARM.TBL has 20 rows.
+                    from gpuwm.core.landuse import lcz_as_urban
+                    mminlu = getattr(restored, "global_attributes", {}).get("MMINLU")
+                    fill(key, target, plan[1], transform=lambda value:
+                         lcz_as_urban(value, mminlu))
                 else:
                     fill(key, target, plan[1])
             elif plan[0] == "rebuilt":
@@ -2073,6 +2139,11 @@ def apply_warm_start_physics(state, driver, restored, cfg, *,
             continue
         target[...] = value.astype(target.dtype, copy=False)
         report.rebuilt[key] = reason
+    if driver is not None and "ruc_frozen_ncv" in driver.fields:
+        # A native WRF restart hands over the last microphysics call.
+        # ArWen checkpoints carry the accumulated field itself.
+        f = driver.fields
+        f["ruc_frozen_ncv"][...] = f["surface_rainncv"] * f["sr"]
     if seaice_seeded and driver is not None:
         from gpuwm.ocean import seaice
         seaice.cold_seed_in_place(driver.fields, cfg, seaice_seeded)
@@ -2174,7 +2245,7 @@ def _warm_start_driver_counters(driver, restored, cfg, report) -> None:
     from gpuwm.radiation_phase import call_on_the_first_step
     phase = 0 if call_on_the_first_step(driver, cfg, 0) else cfg.ra_call_offset
     last = _last_radiation_step(itimestep, stepra, phase)
-    produced_at = (last - 1) * dt
+    produced_at = warm.clock.domain_offset_seconds + (last - 1) * dt
     if getattr(cfg, "use_adaptive_time_step", False):
         # The run calls radiation at whole multiples of radt; WRF's adaptive
         # clock at the first step past its own time, a little later each time.
@@ -2240,9 +2311,12 @@ def apply_warm_start_clock(model, nodes, clocks_by_grid: Mapping[int, WrfRestart
     from gpuwm.io.restart import TreeRestartInfo
 
     tick_den = model.schedule.clock.tick_den
-    ticks_seen = set()
+    ticks_seen, unborn = set(), []
     for gid, node in nodes.items():
         clock_in = clocks_by_grid.get(int(gid))
+        if clock_in is None and node.clock.spec.start_ticks > 0:
+            unborn.append(node)
+            continue
         if clock_in is None:
             raise ValueError(
                 f"d{int(gid):02d} has no WRF restart file; every domain of a "
@@ -2265,6 +2339,11 @@ def apply_warm_start_clock(model, nodes, clocks_by_grid: Mapping[int, WrfRestart
             raise ValueError(
                 f"the restart instant {clock_in.elapsed_seconds:g} s lies "
                 "after this run's end")
+        if (clock_in.last_step is None
+                and int(round(clock_in.domain_offset_seconds * tick_den)) != clock.spec.start_ticks):
+            raise ValueError(
+                f"{clock_in.path}: WRF started d{int(gid):02d} at {clock_in.domain_start:%Y-%m-%d_%H:%M:%S}, this "
+                f"configuration {clock.spec.start_ticks / tick_den:g} s after the simulation's start")
         clock.ticks = ticks
         clock.step_count = max(0, (ticks - clock.spec.start_ticks)
                                // clock.spec.step_ticks)
@@ -2311,12 +2390,23 @@ def apply_warm_start_clock(model, nodes, clocks_by_grid: Mapping[int, WrfRestart
             f"the domains' restart files are at different instants: "
             f"{sorted(t / tick_den for t in ticks_seen)} s")
     (ticks,) = ticks_seen
+    for node in unborn:
+        # Not started yet: its clock runs with the tree's and its own start
+        # brings it to life, as after a restart of the engine's own.
+        if ticks > node.clock.spec.start_ticks:
+            raise ValueError(
+                f"d{int(node.cfg.grid_id):02d} has no WRF restart file, and it started before the restart instant")
+        node.clock.ticks, node.clock.step_count = ticks, 0
+        node.state.elapsed_seconds = ticks / tick_den
+        node._started = False
+        if node.coupler is not None:
+            node.coupler.invalidate()
     model._runtime_status = ModelRuntimeStatus()
     model._resumed = True
     model._resume_committed_history_grid_ids = frozenset()
     return TreeRestartInfo(
         elapsed_ticks=ticks, tick_den=tick_den, phase=PERIOD_BEGIN,
-        paths_by_grid_id={gid: clocks_by_grid[int(gid)].path for gid in nodes},
+        paths_by_grid_id={gid: clocks_by_grid[int(gid)].path for gid in nodes if int(gid) in clocks_by_grid},
         headers_by_grid_id={},
         already_complete=ticks == model.schedule.clock.run_ticks)
 
@@ -2328,6 +2418,6 @@ __all__ = [
     "STATEFUL_SELECTORS", "WRFRST_DISPOSITIONS", "WarmStart",
     "WrfRestartClock", "apply_warm_start_clock", "apply_warm_start_physics",
     "record_eos_checks",
-    "check_restart_physics", "discover_restart_files",
+    "check_restart_physics", "discover_restart_files", "late_starts_of",
     "read_wrfrst", "read_wrfrst_clock", "restart_file_name",
 ]

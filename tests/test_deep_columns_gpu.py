@@ -231,7 +231,7 @@ def test_the_deep_frames_are_what_preflight_prices():
 
 # ---------------------------------------------------------------------------
 # generated column units (UDM, RCON, the generated Thompson column): the
-# workspace route above 256 levels
+# workspace route above 64 levels
 # ---------------------------------------------------------------------------
 
 def _udm_fields(nz: int, wet_top: int = 256):
@@ -260,34 +260,108 @@ def _udm_fields(nz: int, wet_top: int = 256):
 def _udm_run(fields):
     import cupy as cp
     from gpuwm.core import udm
-    udm.launch_driver(fields, udm.scalar_arguments(DT, 1.0e8), first=False, radar=True)
+    udm.launch_driver(fields, udm.scalar_arguments(DT, 1.0e8), first=False, radar=True, version="wrf_471")
     cp.cuda.Stream.null.synchronize()
     return {name: cp.asnumpy(value).view(np.uint32) for name, value in fields.items()}
 
 
-def _force_workspace(monkeypatch):
-    from gpuwm.core import column_workspace as cw
-    real = cw.unit_defines
+ENTRY = {"thompson_column": "thompson_column_step", "udm": "udm_step", "rcon": "rcon_step"}
+
+
+def _by_the_workspace(monkeypatch, unit):
+    """From here on ``unit`` launches its workspace text at 64 levels, 32 columns at a time; returns the launches."""
+    from gpuwm.core import column_workspace as cw, kernels
+    forced = kernels.load_module_int_defines(unit, cw.unit_defines(unit, 64) + ((cw.WORKSPACE_DEFINE, 1),))
+    real, launches = cw.launch, []
+
+    def launch(_kernel, name, nz, columns, args, **more):
+        launches.append((name, -(-columns // cw.chunk_columns(name, nz, columns))))
+        return real(forced.get_function(ENTRY[unit]), name, nz, columns, args, **more)
     monkeypatch.setattr(cw, "uses_workspace", lambda nz: True)
-    monkeypatch.setattr(cw, "unit_defines", lambda unit, nz: (
-        real(unit, nz) if any(k == cw.WORKSPACE_DEFINE for k, _ in real(unit, nz))
-        else real(unit, nz) + ((cw.WORKSPACE_DEFINE, 1),)))
+    monkeypatch.setattr(cw, "WORKSPACE_BUDGET_BYTES", 1)
+    monkeypatch.setattr(cw, "launch", launch)
+    return launches
 
 
-def test_the_udm_workspace_route_gives_the_frame_routes_words(monkeypatch):
-    """At a capacity both routes compile (64), the same column gives the same
-    words: the workspace moves storage only."""
-    fields = _udm_fields(48, wet_top=48)
-    shipped = _udm_run({k: v.copy() for k, v in fields.items()})
-    _force_workspace(monkeypatch)
-    workspace = _udm_run({k: v.copy() for k, v in fields.items()})
-    for name in shipped:
-        np.testing.assert_array_equal(shipped[name], workspace[name], err_msg=name)
-    assert np.any(shipped["rainncv"] != 0)
+def _rcon_run(nz):
+    import cupy as cp
+    from gpuwm.core import rcon
+    host = _profile(nz, wet_top=nz)
+    t, p = host["temperature"], host["pressure"]
+    pii = (p / 100000.0) ** (287.04 / 1004.5)
+    high = np.arange(nz)[:, None, None]
+    volume = {"th": t / pii, "pii": pii, "p": p, "dz": host["dz"], "qv": host["qv"], "qc": host["qc"], "qr": host["qr"],
+              "qi": host["qi"], "qs": host["qs"], "qg": host["qg"], "ni": host["ni"], "nr": host["nr"],
+              "nc": 1.0e8 * (host["qc"] > 0), "nwfa": 1.0e9 * np.exp(-high / 20.0) + 0 * t, "nifa": 1.0e6 + 0 * t,
+              "w": np.concatenate([host["w"], host["w"][-1:]])}
+    fields = {name: cp.asarray(np.ascontiguousarray(value, dtype=np.float32)) for name, value in volume.items()}
+    for name in rcon.VOLUME + rcon.DIAGNOSTIC:
+        fields.setdefault(name, cp.zeros((nz, NY, NX), dtype=cp.float32))
+    for name in rcon.SURFACE:
+        fields.setdefault(name, cp.zeros((NY, NX), dtype=cp.float32))
+    rcon.launch_driver(fields, DT, do_refl=True)
+    cp.cuda.Stream.null.synchronize()
+    return {name: cp.asnumpy(value).view(np.uint32) for name, value in fields.items()}
 
 
-def test_a_300_level_udm_column_is_the_same_column_at_256_levels(monkeypatch):
-    _force_workspace(monkeypatch)
+def _thompson_run(monkeypatch, nz):
+    import cupy as cp
+    from types import SimpleNamespace
+    from gpuwm.core import thompson_column as column
+    host = _profile(nz, wet_top=nz)
+    t, p = host["temperature"], host["pressure"]
+    cfg = SimpleNamespace(mp_physics=8, thompson_version="wrf_44", no_mp_heating=0, mp_tend_lim=10.0)
+    empty = cp.zeros(37 * 100 * 45 * 55, cp.float64)       # the tables are not packaged; both routes read these
+    monkeypatch.setattr(column, "table_identity", lambda cfg: None)
+    monkeypatch.setattr(column, "tables", lambda root, device: dict.fromkeys(column.TABLE_ARGUMENTS, empty))
+    card = lambda value: cp.asarray(np.ascontiguousarray(value, dtype=np.float32))
+    class State:
+        def __init__(self):
+            theta = t / (p / 100000.0) ** (287.04 / 1004.5)
+            self.p, self.thb, self.phb = card(p), cp.full(nz, 300.0, cp.float32), cp.zeros(nz + 1, cp.float32)
+            self.thp = card(theta - 300.0)
+            self.php = card(np.concatenate([0 * t[:1], np.cumsum(host["dz"], axis=0)]) * 9.81)
+            self.w = card(np.concatenate([host["w"], host["w"][-1:]]))
+            for name in ("qv", "qc", "qi", "qr", "qs", "qg", "ni", "nr"):
+                setattr(self, name, card(host[name]))
+            for name in ("effc", "effi", "effs", "h_diabatic"):
+                setattr(self, name, cp.zeros((nz, NY, NX), cp.float32))
+            self.physics, self._s = SimpleNamespace(), {}
+
+        def scratch(self, shape, slot):
+            return self._s.setdefault(slot, cp.zeros(shape, cp.float32))
+    state = State()
+    column.apply_generated(state, cfg, DT, refl_10cm_due=True)
+    cp.cuda.Stream.null.synchronize()
+    arrays = {name: value for name, value in {**vars(state), **state._s}.items() if isinstance(value, cp.ndarray)}
+    return {name: cp.asnumpy(value).view(np.uint32) for name, value in arrays.items() if value.dtype == cp.float32}
+
+
+@pytest.mark.parametrize("unit,rain", [("udm", "rainncv"), ("rcon", "rainncv"), ("thompson_column", "mp_rainncv")])
+def test_the_workspace_route_gives_the_frame_routes_words(unit, rain, monkeypatch):
+    """At a capacity both routes compile (64), 100 columns give the same words in four launches of the workspace text."""
+    monkeypatch.setitem(globals(), "NY", 5)
+    monkeypatch.setitem(globals(), "NX", 20)
+    run = {"udm": lambda: _udm_run(_udm_fields(48, wet_top=48)), "rcon": lambda: _rcon_run(48),
+           "thompson_column": lambda: _thompson_run(monkeypatch, 48)}[unit]
+    frame = run()
+    from gpuwm.core import column_lanes
+    launches = _by_the_workspace(monkeypatch, unit)
+    column_lanes.release_workspaces()
+    workspace = run()
+    assert launches == [(unit, 4)]
+    # The next call takes the same bytes: given back in between, they were broken by the next small array.
+    (kept,) = column_lanes._HELD.values()
+    run()
+    assert launches == [(unit, 4)] * 2 and list(column_lanes._HELD.values()) == [kept]
+    column_lanes.release_workspaces()
+    for name in frame:
+        np.testing.assert_array_equal(frame[name], workspace[name], err_msg=name)
+    fallen = frame[rain].view(np.float32)
+    assert np.all(fallen > 0) and len(np.unique(fallen)) > 50, "every column has its own rain"
+
+
+def test_a_300_level_udm_column_is_the_same_column_at_256_levels():
     a = _udm_run(_udm_fields(256))
     b = _udm_run(_udm_fields(300))
     for name in a:
@@ -302,11 +376,10 @@ def test_the_workspace_frames_are_what_preflight_prices():
     from gpuwm.core import preflight as pf
     from gpuwm.core.kernels import load_module_int_defines
     import cupy as cp
-    entry = {"thompson_column": "thompson_column_step", "udm": "udm_step", "rcon": "rcon_step"}
     readings = {}
     for unit in cw.UNITS:
         module = load_module_int_defines(unit, cw.unit_defines(unit, 300))
-        kernel = module.get_function(entry[unit])
+        kernel = module.get_function(ENTRY[unit])
         attrs = getattr(kernel, "attributes", None)
         readings[unit] = (int(attrs["local_size_bytes"]) if attrs is not None
                           else int(cp.cuda.driver.funcGetAttribute(3, kernel.ptr)))

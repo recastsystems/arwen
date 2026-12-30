@@ -132,19 +132,40 @@ def apply(state,cfg,dt,*,refl_10cm_due=False):
     return MicrophysicsDiagnostics(**surface)
 
 
+#: What the radar kernel (kernels/nssl1_driver.cuh ``one_radar``) reads beside theta, density and the Exner function.
+RADAR_FIELDS = ('qv','qc','qr','qi','qs','qg','qh','qvolg')
+
+
 def reflectivity(state,cfg,temperature=None,pressure=None):
-    """Native RADARDD02, without advancing the one-moment state."""
-    from gpuwm.core.nssl2_runtime import _prepare_fields,_validate_driver_bindings
+    """Native RADARDD02, without advancing the one-moment state.
+
+    The launch hands the kernel only what it reads and a null pointer for every other argument.  A slab of a domain in
+    tiles (:func:`gpuwm.core.refl.analysis_refl_10cm`) has neither heights nor a driver: asking for them stopped every
+    ``[tiles]`` run of ``nssl_2moment_on = 0`` at its first history frame.
+    """
+    import cupy as cp
+    from gpuwm.core import constants as c
     from gpuwm.core.nssl2_contract import resolve_nssl2_mode_for_config
+    from gpuwm.core.nssl2_shape import resolved_shapes
+    from gpuwm.core.state import DTYPE
     mode=resolve_nssl2_mode_for_config(cfg)
     shape=tuple(state.p.shape);nz,ny,nx=shape;ncol=ny*nx
-    f=_prepare_fields(state,shape)
-    device={n:f.theta if n=='theta' else getattr(state,n,np.uint64(0)) for n in STATE_FIELDS}
-    environment=dict(pressure=f.pressure,exner=f.pii,rho=f.rho,dz=f.dz,w=f.w)
-    _,surface,_=_validate_driver_bindings(state,cfg,shape)
-    diagnostic=dict(refl_10cm=state.scratch(shape,'refl_10cm'),effc_m=state.effc,effi_m=state.effi,effs_m=state.effs)
-    args=tuple(device[n] for n in STATE_FIELDS)+tuple(environment[n] for n in ENV_FIELDS)
-    args+=tuple(device[n] for n in STATE_FIELDS)+tuple(diagnostic[n] for n in OUTPUT_FIELDS[20:])
-    args+=tuple(surface[n] for n in SURFACE_FIELDS)+(state.physics.nssl2_binding.cells,np.float32(0),np.int32(ncol))
-    state.physics.nssl2_binding.compiled[2](((ncol*nz+63)//64,),(64,),args)
-    return diagnostic['refl_10cm']
+    theta=state.scratch(shape,'mp_th');rho=state.scratch(shape,'mp_rho');pii=state.scratch(shape,'mp_pii')
+    # As the step forms them (nssl2_runtime._prepare_fields).
+    thb=state.thb if state.thb.ndim==3 else state.thb[:,None,None]
+    theta[...]=state.total_theta() if getattr(state,'use_theta_m',0) else thb+state.thp
+    rho[...]=DTYPE(1.0)/state.alt
+    pii[...]=cp.power(state.p/DTYPE(c.P0),DTYPE(c.RCP))
+    refl=state.scratch(shape,'refl_10cm')
+    held=dict(theta=theta,rho=rho,exner=pii)
+    for name in RADAR_FIELDS:
+        held[name]=getattr(state,name,None)
+    null=np.uint64(0)
+    def pointer(name):
+        return null if held.get(name) is None else held[name]
+    args=tuple(pointer(n) for n in STATE_FIELDS+ENV_FIELDS)+(null,)*len(STATE_FIELDS)
+    args+=tuple(refl if n=='refl_10cm' else null for n in OUTPUT_FIELDS[len(STATE_FIELDS):])
+    args+=(null,)*len(SURFACE_FIELDS)+(null,np.float32(0),np.int32(ncol))
+    shapes=resolved_shapes(cfg.nssl_alphah,cfg.nssl_alphahl,cfg.nssl_icdx,cfg.nssl_icdxhl)
+    kernels(nz,mode.hail,cfg.nssl_cccn,shapes)[2](((ncol*nz+63)//64,),(64,),args)
+    return refl

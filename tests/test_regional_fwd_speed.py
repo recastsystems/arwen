@@ -201,8 +201,8 @@ def test_fast_libm_off_is_byte_identical_and_on_eliminates_fp64_shims(monkeypatc
     src_ruc_fused = ruc_tier.ruc_fused_source(9)
     assert "#define gfk_pow powf" in src_ruc_fused
     assert "#define glibc_cosf cosf" in src_ruc_fused
-    assert ruc_tier._ruc_fused_module_key(9, fast_libm=True).endswith(":fwd_speed_libm")
-    assert not ruc_tier._ruc_fused_module_key(9, fast_libm=False).endswith(":fwd_speed_libm")
+    assert "fwd_speed_libm" in ruc_tier._ruc_fused_module_key(9, fast_libm=True).split(":")
+    assert "fwd_speed_libm" not in ruc_tier._ruc_fused_module_key(9, fast_libm=False).split(":")
 
     # Morrison aero (noahmp_leaves.cu)
     src_maero = kernel_loader.module_source("morrison_aero")

@@ -139,7 +139,6 @@ import datetime as dt
 import hashlib
 import json
 import math
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -940,7 +939,9 @@ def _run_door(name: str, arguments: list[str]) -> dict:
         raise RuntimeError(
             f"the Rust door {name} is not resolvable on this install, so the stream "
             f"that needs it cannot be fetched: {reason}") from None
-    result = subprocess.run([str(binary), *arguments], capture_output=True, text=True, errors="replace")
+    from gpuwm import offline
+    result = offline.run([str(binary), *arguments], program=name, error=RuntimeError,
+                         capture_output=True, text=True, errors="replace")
     if result.returncode != 0:
         # rw-http's retry notes ("rw-http: HTTP 429 ... retrying") come before the door's own error.
         tail = [l for l in (result.stderr or "").splitlines() if l.strip() and not l.startswith("rw-http:")]

@@ -135,6 +135,7 @@ _COMMON_IMPLEMENTATION_SOURCES = (
     "gpuwm/ingest/soil_points.py",
     "gpuwm/core/kernels/soil_points.cu",
     "gpuwm/ingest/horiz.py",
+    "gpuwm/ingest/boundary_real.py",
     "gpuwm/ingest/preprocess_backend.py",
     "gpuwm/ingest/interpolation_support.py",
     "gpuwm/ingest/atmospheric_window.py",
@@ -170,6 +171,7 @@ def _implementation_tree(backend: str) -> dict[str, object]:
                       "gpuwm/core/kernels/real_init.cu",
                       "gpuwm/core/kernels/real_init_common.cuh",
                       "gpuwm/core/kernels/real_init_math.cu",
+                      "gpuwm/core/kernels/real_rh_balance.cuh",
                       "gpuwm/ingest/closure_device.py",
                       "gpuwm/core/kernels/thompson_cold_start.cu",
                       "gpuwm/core/kernels/portable_libm64.cuh"))
@@ -257,6 +259,8 @@ PREPROCESS_RECEIPT_MEASUREMENTS = MappingProxyType({
     "selection.reason": (
         "why this backend runs, which quotes the measured utilization or "
         "free memory when auto leaves the card"),
+    "selection.initial_device_load": "the reading before the preparation waited for the card",
+    "selection.device_wait_seconds": "how long the preparation waited for the card's memory",
     "host_cpu_count": "the machine's CPU count",
     "workers": (
         "the CPU worker count; every array is byte-identical at every "
@@ -353,7 +357,7 @@ def preprocess_identity_matches(bound, receipt) -> bool:
     restoring.  Anything else is a different preparation.
     """
 
-    return bound == preprocess_identity(receipt) or bound == receipt
+    return bound == receipt or preprocess_identity(bound) == preprocess_identity(receipt)
 
 
 def _bridge_identity(native) -> dict[str, object]:
@@ -535,6 +539,14 @@ class _CpuVerticalPlan:
         with self._geometry_lock:
             return self._apply(field, surface_value, **options)
 
+    def apply_once(self, field, surface_value, **options):
+        """Assemble and interpolate a single field in one native column pass."""
+        options.pop("values_are_finite", None)
+        return self.backend._native.wrf_vertical_interpolate(
+            field, surface_value, self.source_pressure,
+            self.surface_pressure, self.target_pressure,
+            workers=self.backend.workers, **options)
+
     def _apply(self, field, surface_value, **options):
         # CUDA can skip a redundant finite-value scan after a caller-side
         # validation.  The native CPU ABI always validates at its boundary.
@@ -573,10 +585,7 @@ class _CpuVerticalPlan:
                     return result
                 native.close()
                 self._geometry[key] = None
-        return self.backend._native.wrf_vertical_interpolate(
-            field, surface_value, self.source_pressure,
-            self.surface_pressure, self.target_pressure,
-            workers=self.backend.workers, **options)
+        return self.apply_once(field, surface_value, **options)
 
 
 @dataclass(frozen=True)
@@ -1117,10 +1126,9 @@ def _auto_device_load(cp):
     The probe reports this only for a CUDA runtime error; a failure of the
     probe's own reads is missing telemetry, not a backend decision.
     """
-    from gpuwm.core.device_probe import device_memory_probe_subprocess
+    from gpuwm.core.device_probe import device_memory_reading
 
-    probe = device_memory_probe_subprocess(
-        device=int(cp.cuda.runtime.getDevice()), report_failure=True)
+    probe = device_memory_reading(device=int(cp.cuda.runtime.getDevice()))
     if probe is None:
         return None, None
     cuda_error = probe.get("cuda_error")
@@ -1460,16 +1468,13 @@ def _device_reading(backend, load):
     if load is not None and type(load.get("free_bytes")) is int:
         total = load.get("total_bytes")
         return load["free_bytes"], (total if type(total) is int else None), load
-    from gpuwm.core.device_probe import device_memory_probe_subprocess
+    from gpuwm.core.device_probe import device_memory_reading
 
     try:
         device = int(backend.array_module.cuda.runtime.getDevice())
     except Exception:                     # the probe's own default device
-        device = None
-    kwargs = {"report_failure": True}
-    if device is not None:
-        kwargs["device"] = device
-    probe = device_memory_probe_subprocess(**kwargs)
+        device = 0
+    probe = device_memory_reading(device=device)
     if probe is None or probe.get("cuda_error") is not None:
         return None, None, probe
     free, total = probe.get("free_bytes"), probe.get("total_bytes")
@@ -1507,6 +1512,13 @@ def preparation_refusal_message(price, free, total, *,
     """The explicit-cuda refusal: the terms, the breakage, the CPU line."""
 
     of = "" if total is None else f" of {_gib(total)}"
+    if price.route in NO_CPU_LINE_ROUTES:
+        return (
+            f"this preparation needs {_gib(price.need_bytes)} on the card "
+            f"({price.summary()}) and the card has {_gib(free)} free{of}; refused "
+            "before anything was allocated.  Started, it would stop with a CUDA "
+            f"out-of-memory {price.stage}.\n"
+            "  remedy: a card with more memory.")
     return (
         "--preprocess-backend cuda refused before anything was allocated: "
         f"this preparation needs {_gib(price.need_bytes)} on the card "
@@ -1519,15 +1531,75 @@ def preparation_refusal_message(price, free, total, *,
         "another job occupies the card.")
 
 
+#: The routes whose door does not take :data:`CPU_PREPARATION_LINE`.
+NO_CPU_LINE_ROUTES = frozenset({"met_em"})
+
+#: Longest wait for other programs to give card memory back, in seconds.
+#: ``GPUWM_PREP_WAIT_SECONDS`` sets another.
+PREPARATION_WAIT_SECONDS = 600.0
+
+
+def preparation_wait_seconds() -> float:
+    text = os.environ.get("GPUWM_PREP_WAIT_SECONDS", "").strip()
+    if not text:
+        return PREPARATION_WAIT_SECONDS
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = -1.0
+    if not 0.0 <= seconds < float("inf"):
+        raise ValueError(f"GPUWM_PREP_WAIT_SECONDS must be a number of seconds, 0 or more; got {text!r}")
+    return seconds
+
+
+def _card_holders() -> str:
+    """The other programs on the cards of this computer, largest first, or ``""``."""
+    from gpuwm.gpu_smi import command
+
+    try:
+        listed = subprocess.run(
+            [*command(), "--query-compute-apps=pid,used_memory,process_name", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    rows = []
+    for line in listed.splitlines():
+        pid, _, rest = line.partition(",")
+        used, _, name = rest.partition(",")
+        if pid.strip().isdigit() and used.strip().isdigit() and int(pid) != os.getpid():
+            rows.append((int(used), int(pid), os.path.basename(name.strip().replace("\\", "/")) or "?"))
+    rows.sort(reverse=True)
+    return ", ".join(f"{name} (process {pid}) {_gib(used * 2**20)}" for used, pid, name in rows[:3])
+
+
+def preparation_wait_ended_message(need, free, total, waited, *, price=None, cuda_error=None) -> str:
+    """One line: what the card has, what is needed, what to do, and last who holds the cards.
+
+    ``gpuwm run`` shows the first 240 characters of a refusal (``supervisor._CAPSULE_HEADLINE_CAP``)."""
+    of = "" if total is None else f" of {_gib(total)}"
+    has = (f"CUDA cannot open the card ({cuda_error})" if cuda_error else
+           f"the card has {'an unread amount' if free is None else _gib(free)} free{of}")
+    holders = _card_holders()
+    cpu = ("" if price is None or price.route in NO_CPU_LINE_ROUTES else
+           f", or add {CPU_PREPARATION_LINE} to prepare without the card")
+    return (f"{has} and the preparation needs {_gib(need)} (waited {waited:.0f} s). "
+            + f"End the program that holds it{',' if cpu else ' or'} try again later{cpu}. Nothing was started; "
+            + "GPUWM_PREP_WAIT_SECONDS=3600 waits up to an hour."
+            + (f" On the cards of this computer: {holders}." if holders else ""))
+
+
 def _wait_for_preparation_memory(backend, need, reading, *, price=None):
     """Wait for other work to release memory, preserving the CUDA choice.
 
     The surrounding launcher owns admission/leases. This is the last memory
     check before allocation, not another lease or an arithmetic fallback.
     Unknown telemetry retains CUDA; an impossible capacity refuses by name.
+    The wait ends after :func:`preparation_wait_seconds`: a card that another
+    program keeps full held the run for as long as that program lived.
     """
     import time
 
+    longest = preparation_wait_seconds()
     began = time.monotonic()
     announced = False
     while True:
@@ -1539,11 +1611,16 @@ def _wait_for_preparation_memory(backend, need, reading, *, price=None):
             raise PreparationDeviceRefused(detail)
         if not cuda_error and (free is None or free >= need):
             return observed, time.monotonic() - began
+        waited = time.monotonic() - began
+        if waited >= longest:
+            raise PreparationDeviceRefused(preparation_wait_ended_message(
+                need, free, total, waited, price=price, cuda_error=cuda_error))
         if not announced:
             available = "unread" if free is None else _gib(free)
             print(f"note: CUDA preparation: waiting for {_gib(need)} of device memory "
                   f"({available} free{'; ' + str(cuda_error) if cuda_error else ''}); "
-                  "keeping CUDA to preserve the prepared fields", file=sys.stderr, flush=True)
+                  f"keeping CUDA to preserve the prepared fields, for at most {longest:.0f} s",
+                  file=sys.stderr, flush=True)
             announced = True
         time.sleep(1.0)
         reading = None
@@ -1570,13 +1647,33 @@ def _keep_route_record(previous, replacement):
     return replacement
 
 
+def device_rh_enabled():
+    """Allow the optional pressure-level CUDA setup. Zero retains the host split."""
+    from gpuwm import numerics
+    from gpuwm.core import regional_speed
+
+    setting = os.environ.get("GPUWM_PREP_DEVICE_RH", "").strip().lower()
+    if setting in ("0", "off", "false", "no"):
+        return False
+    # Admission can precede the choice of arithmetic. Read it without
+    # freezing the global mode. Protected runs keep the original price
+    # and split unless the caller explicitly requests the device path.
+    if (numerics.strict_promised() or regional_speed.wrf_exact_requested()
+            or os.environ.get("GPUWM_FAST_DEFAULTS", "").strip() == "0"):
+        return setting == "1"
+    return True
+
+
 def admit_preparation(backend, price, *, workers=None, probe=None):
     """Weigh a resolved backend against its preparation's device price.
 
     The decision every CUDA preparation door takes BEFORE its first device
     allocation. Mapped preparation keeps completed arrays on the host and
     stages bounded CUDA batches when the whole build exceeds a 1 GiB pool.
-    This leaves the card available for a concurrent forecast. Its receipt
+    This leaves the card available for a concurrent forecast. The other
+    routes of :data:`gpuwm.ingest.preparation_price.BATCHED_ROUTES` build
+    whole where the card has the room and in the same batches where it has
+    not: the same kernels, so the same prepared words. The receipt
     reserves the batch peak so a forecast can start beside later forcing hours.
     The bounded batches retain the whole array envelope in host RAM. A host
     that cannot hold that envelope keeps the full-device preparation when
@@ -1609,21 +1706,81 @@ def admit_preparation(backend, price, *, workers=None, probe=None):
     priced.
     """
 
+    from gpuwm.ingest.preparation_price import BATCH_POOL_BYTES, BATCHED_ROUTES
+
     if price is None or getattr(backend, "name", None) != "cuda":
         return backend
     if callable(price):
         price = price()
     selection = dict(getattr(backend, "selection", None) or {})
     free, total, _reading = _device_reading(backend, probe)
+    # Only upgrade the host FP64 setup when the complete device workspace
+    # fits now. A tight card keeps the admitted host/device split.
+    device_price = getattr(price, "device_columns_price", None)
+    if (device_price is not None and device_rh_enabled()
+            and free is not None and device_price.need_bytes <= free):
+        price = device_price
     fit = preparation_device_fit(price, free, total)
+    if price is device_price:
+        fit["pressure_level_real"] = True
     context = int(price.terms.get("cuda_context", 0))
-    if (price.route == "mapped" and free is not None
-            and (int(price.need_bytes) > min(int(free), 1024**3 + context)
+    native = getattr(price, "native_batches", None)
+    from gpuwm.ingest.boundary_stream import forecast_installed
+    # The batches are weighed with the forecast's reader of the host's
+    # memory; an installation that only prepares keeps the whole-card price.
+    if (native is not None and native.needed(price, free)
+            and forecast_installed()):
+        import sys
+        from gpuwm.ingest.bounded_cuda import BoundedCudaPreprocessBackend
+        from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
+        from tilestream.hostroom import host_room
+
+        from gpuwm.ingest.boundary_stream import process_memory_bytes
+        room = host_room()
+        reason = room.refusal(preparation_bytes=native.host_bytes)
+        if reason:
+            raise InitializationMemoryRefused(reason)
+        if native.device_bytes > free:
+            raise PreparationDeviceRefused(
+                f"Native HRRR column batches need {_gib(native.device_bytes)} "
+                f"on the card and {_gib(free)} is free.")
+        backend = _keep_route_record(backend, BoundedCudaPreprocessBackend(
+            device_budget_bytes=native.pool_bytes,
+            host_workers=getattr(backend, "host_workers", workers)))
+        fit = dict(fit, unchunked_need_bytes=int(price.need_bytes),
+                   unchunked=price.record(), need_bytes=native.device_bytes,
+                   terms={"staging_and_workers": native.device_bytes - context,
+                          "cuda_context": context},
+                   phase="native HRRR batches",
+                   phases={"native HRRR batches": native.device_bytes},
+                   basis="native planes and complete column batches", fits=True)
+        rss = process_memory_bytes()
+        baseline = None if rss is None else int(rss[0])
+        backend.selection = dict(selection, device_fit=fit, host_fit={
+            "need_bytes": native.host_bytes, "terms": dict(native.host_terms),
+            "producer_rss_bytes": baseline,
+            "producer_peak_bytes": None if baseline is None else baseline + native.host_bytes,
+            "available_bytes": room.available_bytes, "reserve_bytes": room.reserve_bytes,
+            "fits": True}, chunking={
+                "schema": "gpuwm-cuda-preparation-chunks-v1",
+                "device_pool_budget_bytes": native.pool_bytes,
+                "chunk_cells": backend.chunk_cells,
+                "retained_arrays": "host",
+                "operators": "native HRRR levels and complete CUDA columns"})
+        print(f"CUDA preparation in batches needs {_gib(native.device_bytes)} "
+              f"on the card and {_gib(native.host_bytes)} in host RAM.",
+              file=sys.stderr)
+        return backend
+    batched = price.route in BATCHED_ROUTES
+    whole_up_to = (None if free is None else min(int(free), BATCH_POOL_BYTES + context)
+                   if price.route == "mapped" else int(free))
+    if (batched and free is not None
+            and (int(price.need_bytes) > whole_up_to
                  or getattr(backend, "bounded_cuda", False))):
         from gpuwm.ingest.bounded_cuda import BoundedCudaPreprocessBackend
         source_staging = int(getattr(price, "chunk_source_bytes", 0))
         minimum = max(256 * 1024**2, int(getattr(price, "chunk_minimum_bytes", 0)))
-        budget = min(1024**3, max(0, int(free) - context - 256 * 1024**2))
+        budget = min(BATCH_POOL_BYTES, max(0, int(free) - context - 256 * 1024**2))
         if budget >= minimum:
             from gpuwm.ingest.preparation_workers import host_available_bytes
             from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
@@ -1718,13 +1875,13 @@ def admit_preparation(backend, price, *, workers=None, probe=None):
     if free is None or int(price.need_bytes) <= int(free):
         backend.selection = dict(selection, device_fit=fit)
         return backend
-    # Wait for capacity without changing the selected arithmetic. A mapped
-    # build may need only one bounded batch; its normal host-fit gate above
+    # Wait for capacity without changing the selected arithmetic. A build in
+    # batches may need only one bounded batch; its normal host-fit gate above
     # remains responsible for deciding whether that route is admissible.
     need = int(price.need_bytes)
-    if price.route == "mapped":
+    if batched:
         minimum = max(256 * 1024**2, int(getattr(price, "chunk_minimum_bytes", 0)))
-        if minimum <= 1024**3:
+        if minimum <= BATCH_POOL_BYTES:
             need = min(need, minimum + context + 256 * 1024**2)
     reading, waited = _wait_for_preparation_memory(backend, need, _reading, price=price)
     backend.selection = dict(selection, device_wait_seconds=(
@@ -1966,6 +2123,9 @@ def move_start_result_to_host(*objects) -> int:
                 copies[key] = (array, copied)
     for value in objects:
         visit(value)
+    # The functions above call each other, so they outlive this call; the arrays on the card must not.
+    copies.clear()
+    gather.clear()
     return moved
 
 

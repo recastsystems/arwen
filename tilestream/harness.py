@@ -42,7 +42,7 @@ Design notes that matter for tiling
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 from typing import Any, Iterator
 
@@ -84,8 +84,65 @@ DEFAULT_NZ = 49
 
 #: Per-step horizontal dependency radius in mass cells FOR THE DEFAULT CONFIG
 #: (``time_step_sound=4``).  Prefer :func:`halo_radius`, which is correct for
-#: any sound-step count -- this constant is only the default's value.
+#: any sound-step count and transport -- this constant is only the bare cone's value.
 HALO = 16
+
+
+#: Grell 3D (cu_physics = 5): columns beside a CUT edge of a window whose rates are not the domain's.  The scheme
+#: leaves the four outermost columns of the array it is given without convection, and the pass that shares a
+#: column's heating out reads its neighbours: one cell (cugd_avedx = 1) or two, and one or two more where the
+#: closed column cuts the rain by the share its neighbours took.  By (cugd_avedx > 1, gf_closed_column).
+G3_CUT_COLUMNS = {(False, False): 5, (True, False): 6, (False, True): 6, (True, True): 8}
+
+
+def _held_rate_cells(cfg) -> int:
+    """Cells the halo needs because held rates are not the domain's beside a cut edge: Grell 3D's, and SASE's.
+
+    A rate acts inside the stage: it does not pay the advection stencil's three cells that a wrong starting field
+    pays, so three of its columns are inside every radius here already. SASE's rates are not the domain's in three
+    columns there (the wind on the cells, its strain, the divergence of the stress), which needs no more, and where a
+    window beside a boundary holds the opposite edge in its last columns (tilestream.closure_sums.Rim) in those besides.
+    """
+    from tilestream.closure_sums import far_columns
+    more = far_columns(cfg)
+    if int(getattr(cfg, "cu_physics", 0) or 0) == 5:
+        spread = int(getattr(cfg, "cugd_avedx", 1) or 1) > 1
+        more = max(more, G3_CUT_COLUMNS[spread, bool(getattr(cfg, "gf_closed_column", False))] - 3)
+    return more
+
+
+def _cells_beyond_the_last_stage(cfg, *, limiter: bool = True) -> int:
+    """Cells the last RK stage reads past its advection stencil and its acoustic substeps.
+
+    A LIMITED TRANSPORT READS ONE CELL MORE (``gpuwm.config.LIMITED_TRANSPORT``,
+    the default among them).  The last stage moves the scalars with the mass
+    fluxes its ``ns`` substeps left, and the limiter scales the flux through a
+    face by the content of the cell it leaves, which hangs on that cell's far
+    faces.  Without this cell the first owned column beside a seam took
+    another scale where the limiter acts.
+
+    The updraft-helicity stencil reads winds, which no limiter touches, so its
+    cells cover the limiter's.  The gust reads the moisture the limiter moved,
+    two cells away, so its cells come on top.  ``limiter=False`` leaves the
+    limiter's cell out.
+    """
+    from gpuwm.config import LIMITED_TRANSPORT, transport_options
+
+    severe = bool(getattr(cfg, "enable_severe_diagnostics", False))
+    beyond = int(limiter and not LIMITED_TRANSPORT.isdisjoint(transport_options(cfg).values()))
+    if severe:
+        beyond += 2
+    if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
+            or int(getattr(cfg, "gsd_diagnostics", 0) or 0) or severe):
+        from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
+
+        beyond = max(beyond, UH_DIAGNOSTIC_HALO_CELLS)
+    return beyond
+
+
+def limiter_cells(cfg) -> int:
+    """The cells :func:`halo_radius` holds for the limiter alone.  Through 3.1.3 it did not count them."""
+    return _cells_beyond_the_last_stage(cfg) - _cells_beyond_the_last_stage(cfg, limiter=False)
 
 
 def halo_radius(cfg) -> int:
@@ -122,11 +179,20 @@ def halo_radius(cfg) -> int:
     full, fast cadence     14     -    14     -    14
     ===================  ====  ====  ====  ====  ====
 
-    So 16 bounds every measured rung with two cells to spare, and the
-    physics rungs need no more than the dry one.  That is what the influence-
-    cone measurement predicted (dry and full physics agree within +-1 cell at
-    every amplitude): every scheme in this build is column-local, so physics
+    So 16 bounds every rung of that table, and the physics rungs need no more
+    than the dry one: every scheme in this build is column-local, so physics
     adds no horizontal reach.
+
+    THE TWO CELLS THAT TABLE LEAVES ARE NOT TO SPARE.  The outermost cells of
+    the cone carry less than one step of the last digit nearly everywhere, so
+    a short run on a small domain does not show them.  MEASURED on a 144x144x50
+    nest at 1 km in two tiles (Thompson, two-way, ``ns = 4``, a hurricane), all
+    three-dimensional fields against the whole run step by step: every field a
+    step starts from was equal in the whole window, the dry fields came out
+    wrong up to 16 cells from the window's edge, and in step 36 snow up to 17:
+    one owned cell, three steps of the last digit at 9e-11 kg/kg, eight cells
+    a minute later.  At halo 17 every array was equal.  The seventeenth cell is
+    the limiter's (:func:`_cells_beyond_the_last_stage`).
 
     READ FACT 1 BEFORE TOUCHING THIS.  halo 13 at ``full+MYNN+Noah-MP`` is
     BIT-EXACT at N=1 and then differs in 13 / 34 / 107 / 111 carriers at
@@ -159,8 +225,7 @@ def halo_radius(cfg) -> int:
     the step when a tile's halo has already been eaten from the outside in
     by that step's own dependency cone.
 
-    The prescribed 16 clears the measured minimum of 14 by exactly 2, so
-    the diagnostic consumes the whole margin and leaves none.  MEASURED at
+    So its cells come on top of the bare cone.  MEASURED at
     the 2.2.0 cut on a 438x350x49 run at tile 200x200: 74 of 75 fields
     bit-identical to the resident twin, and ``UP_HELI_MAX`` differing at
     ONE cell -- ``(j=331, i=200)``, 1.16e-10, one float32 ULP, at exactly
@@ -183,14 +248,40 @@ def halo_radius(cfg) -> int:
     # KF trigger 2 adds two nine-point averages to its forcing dependency.
     if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
         radius += 2
-    if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
-            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)
-            or getattr(cfg, "enable_severe_diagnostics", False)):
-        from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
-
-        radius += UH_DIAGNOSTIC_HALO_CELLS
+    radius += _held_rate_cells(cfg) + _cells_beyond_the_last_stage(cfg)
+    from gpuwm.core.trajectory_contract import follows_points
+    if follows_points(cfg):
+        from gpuwm.core.trajectory import PointWindows
+        radius += PointWindows.REACH
     from tilestream.sfire import dependency_halo
     return max(radius, dependency_halo(cfg))
+
+
+def first_stages_halo_radius(cfg) -> int:
+    """Halo that lets a split RK3 run wait until after stage 2 to exchange.
+
+    Each stage spends three cells on advection and one per acoustic
+    substep.  If the halo covers both reaches, stage 2 still reads exact
+    stage 1 values for every owned cell.  Its exchange then fills the
+    whole halo for stage 3.  The scalar limiter and updraft helicity read
+    the last stage's results, so neither widens these first two stages.
+    Held rates that are wrong further in than advection reaches do.
+
+    Include the specified zone once: on a specified or nested window the
+    boundary kernels can write that far into a seam before either reach.
+    """
+    ns = int(cfg.time_step_sound)
+    if ns % 2 != 0:
+        raise ValueError(f"time_step_sound must be even, got {ns}")
+    radius = (3 + 1) + (3 + ns // 2) + _held_rate_cells(cfg)
+    # KF trigger 2 takes two nine-point averages of the forcing.
+    if int(getattr(cfg, "cu_physics", 0)) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
+        radius += 2
+    if getattr(cfg, "specified", False) or getattr(cfg, "nested", False):
+        from tilestream.realcase import seam_fiction_width
+
+        radius += seam_fiction_width(cfg)
+    return radius
 
 
 def stage_halo_radius(cfg) -> int:
@@ -211,22 +302,18 @@ def stage_halo_radius(cfg) -> int:
     the post-step exchange made exact across the whole window) reach no
     further than the advection stencil, so they add nothing to it.  The two
     consumers :func:`halo_radius` widens for widen this the same way: KF
-    trigger 2's nine-point averages (+2) and the epilogue's updraft-helicity
+    trigger 2's nine-point averages (+2; Grell 3D's cut columns likewise,
+    :data:`G3_CUT_COLUMNS`) and the epilogue's updraft-helicity
     stencil (``UH_DIAGNOSTIC_HALO_CELLS``), which reads the final stage's
     output at the one instant the stage's own cone has eaten the halo.  The
     fire coupling keeps its own reach (:func:`tilestream.sfire.dependency_halo`).
 
-    A LIMITED TRANSPORT READS ONE CELL MORE (``gpuwm.config.LIMITED_TRANSPORT``,
-    the default among them).  The last stage moves the scalars with the mass
-    fluxes its ``ns`` substeps left, and the limiter scales the flux through a
-    face by the content of the cell it leaves, which hangs on that cell's far
-    faces.  Without this cell the first owned column beside a seam took
-    another scale where the limiter acts.  MEASURED on a 210x210x49 nest at
+    What the last stage reads beyond that is the same for the whole step
+    (:func:`_cells_beyond_the_last_stage`).  MEASURED on a 210x210x49 nest at
     1 km over two ranks (Thompson, ``ns = 8``): one cell of rain number other
     after 333 s of forecast (option 1) and one of cloud water after 529 s
     (option 4), every carrier equal for the 90 nest steps compared with the
-    cell added.  Winds are not limited, so the updraft-helicity stencil's
-    cells cover it.  :func:`halo_radius` has two cells of measured slack.
+    cell added.
 
     ``ns = 10`` (the acoustic ceiling of a 6 km run whose adaptive step may
     reach 72 s) gives 14, against 25 for the whole step.
@@ -234,22 +321,10 @@ def stage_halo_radius(cfg) -> int:
     ns = int(cfg.time_step_sound)
     if ns % 2 != 0:
         raise ValueError(f"time_step_sound must be even, got {ns}")
-    from gpuwm.config import LIMITED_TRANSPORT, transport_options
-
     radius = 3 + ns
     if int(cfg.cu_physics) == 1 and int(getattr(cfg, "kfeta_trigger", 1)) == 2:
         radius += 2
-    beyond = int(not LIMITED_TRANSPORT.isdisjoint(transport_options(cfg).values()))
-    # The gust reads final-stage moisture two cells away, beyond the scalar limiter.
-    if getattr(cfg, "enable_severe_diagnostics", False):
-        beyond += 2
-    if (int(getattr(cfg, "nwp_diagnostics", 0) or 0)
-            or int(getattr(cfg, "gsd_diagnostics", 0) or 0)
-            or getattr(cfg, "enable_severe_diagnostics", False)):
-        from gpuwm.core.uh_diag import UH_DIAGNOSTIC_HALO_CELLS
-
-        beyond = max(beyond, UH_DIAGNOSTIC_HALO_CELLS)
-    radius += beyond
+    radius += _held_rate_cells(cfg) + _cells_beyond_the_last_stage(cfg)
     from tilestream.sfire import dependency_halo
     return max(radius, dependency_halo(cfg))
 
@@ -323,7 +398,8 @@ def tile_config(cfg, tile_nx: int, tile_ny: int):
     halo at N=8 is 13, three below the prescribed one, so the seam treatment
     does not even reach the edge of the halo.  See :func:`halo_radius`.
     """
-    return replace(cfg, nx=int(tile_nx), ny=int(tile_ny))
+    from gpuwm.config import piece_of
+    return piece_of(cfg, nx=int(tile_nx), ny=int(tile_ny))
 
 
 # --------------------------------------------------------------------------
@@ -511,8 +587,9 @@ def neutral_geography(cfg, *, latitude_deg: float = 35.0,
         f=zeros.copy(), e=zeros.copy(), sina=zeros.copy(), cosa=ones.copy(),
         lat=np.full((ny, nx), float(latitude_deg)),
         lon=np.full((ny, nx), float(longitude_deg)),
+        # One number seen as a plane: make_base_state then works out one column.
         terrain=(None if cfg.terrain_opt == 0 else
-                 np.full((ny, nx), float(terrain_height))))
+                 np.broadcast_to(np.float64(terrain_height), (ny, nx))))
 
 
 def install_geography(state, geo: Geography) -> None:
@@ -745,6 +822,7 @@ def declare_offline_gsw(driver, cfg) -> None:
 def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
                        geography: Geography | None = None, start_time=None,
                        coord=None, poison: str = "noise", shared=None,
+                       monthly_aerosol=None,
                        **initialize_kwargs):
     """``(state, driver)`` on a real projection, real terrain and real lat/lon.
 
@@ -790,6 +868,9 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
     noise bought nothing but its cost -- 16.5 s of host random numbers per
     rank at HRRR's 1799x1059x50, measured on box S 2026-10-06, before step 1
     could start.
+
+    ``monthly_aerosol`` is the domain whose aerosol maps this buffer will
+    gather (aercu_opt > 0): it gets the room for them, and none of its own.
 
     ``initialize_kwargs`` are forwarded to ``initialize_physics`` untouched.
     """
@@ -876,13 +957,18 @@ def make_physics_state(cfg, seed: int = DEFAULT_SEED, *,
         return state, None
     if start_time is None:
         start_time = datetime(2011, 4, 27, 18, 0, 0, tzinfo=timezone.utc)
-    driver = initialize_physics(
-        state, cfg,
-        radiation_start_time=start_time,
-        radiation_latitude=geography.lat, radiation_longitude=geography.lon,
-        noahmp_start_time=start_time,
-        noahmp_latitude=geography.lat, noahmp_longitude=geography.lon,
-        **{**declared_carrier_kwargs(cfg), **initialize_kwargs})
+    if monthly_aerosol is not None:
+        from gpuwm.core.cumulus_aerosol import room_for_a_part
+        room_for_a_part(state, cfg, monthly_aerosol)
+    from gpuwm.hydro.windows import made_up
+    with made_up():
+        driver = initialize_physics(
+            state, cfg,
+            radiation_start_time=start_time,
+            radiation_latitude=geography.lat, radiation_longitude=geography.lon,
+            noahmp_start_time=start_time,
+            noahmp_latitude=geography.lat, noahmp_longitude=geography.lon,
+            **{**declared_carrier_kwargs(cfg), **initialize_kwargs})
     declare_offline_gsw(driver, cfg)
     if shared is not None:
         from tilestream import shared_workspace as _shared

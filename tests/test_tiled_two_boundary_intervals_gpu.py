@@ -104,7 +104,7 @@ def _resident(cfg, bnd):
     return out
 
 
-def _streamed(cfg, bnd, nbuffers, tile):
+def _streamed(cfg, bnd, nbuffers, tile, cards=()):
     state, _ = join.build_domain(cfg, seed=join.SEED, boundaries=bnd, warmup=0)
     clock = _clock(cfg)
     bind_lateral_boundary_clock(state, clock)
@@ -113,13 +113,24 @@ def _streamed(cfg, bnd, nbuffers, tile):
         store="host")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        stepper = streaming.make_stepper(
-            state, cfg, options,
-            build=streaming.standalone_domain_builder(grid_id=int(cfg.grid_id)))
+        build = streaming.standalone_domain_builder(grid_id=int(cfg.grid_id))
+        if cards:
+            def build(state, cfg, decision, _one=build):
+                return _one(state, cfg, replace(decision, cards=cards, write_mode="shadow"))
+        stepper = streaming.make_stepper(state, cfg, options, build=build)
     assert streaming.is_streaming(stepper)
     join._drive(stepper, state, cfg, clock, NSTEPS)
     cp.cuda.runtime.deviceSynchronize()
     return stepper
+
+
+def _compared(expected, stepper):
+    """``join.compare`` of the whole run against the tiles' store.  Tiles lay the echo's array out for a radar output that
+    is not due here; the whole run has none.  It must be untouched, and is no difference of the forecast."""
+    store = dict(stepper.store)
+    if "scratch/refl_10cm" not in expected and "scratch/refl_10cm" in store:
+        assert not np.any(join._as_numpy(store.pop("scratch/refl_10cm"))), "the echo was written though none was due"
+    return join.compare(expected, store)
 
 
 @pytest.mark.parametrize("geometry", sorted(GEOMETRIES))
@@ -130,7 +141,7 @@ def test_tiled_matches_resident_across_two_boundary_intervals(rung, nbuffers, ge
     bnd = _boundaries(cfg)
     expected = _resident(cfg, bnd)
     stepper = _streamed(cfg, bnd, nbuffers, GEOMETRIES[geometry][2])
-    result = join.compare(expected, dict(stepper.store))
+    result = _compared(expected, stepper)
     assert result["nonfinite"] == 0
     assert result["bitexact"], (
         f"{rung}, {geometry}, {nbuffers} buffers for {NTILES} tiles: the tiled run left its "
@@ -184,11 +195,13 @@ def _moved_ring_boundaries(cfg):
     return bnd
 
 
-@pytest.mark.parametrize("nbuffers", [2, NTILES], ids=["buffers-change-tiles", "one-buffer-per-tile"])
-def test_tiles_serve_the_moved_ring_piece_by_piece(nbuffers, monkeypatch):
+@pytest.mark.parametrize("nbuffers,cards", [(2, ()), (NTILES, ()), (2, (0, 0))],
+                         ids=["buffers-change-tiles", "one-buffer-per-tile", "two-sweeps-share-the-tiles"])
+def test_tiles_serve_the_moved_ring_piece_by_piece(nbuffers, cards, monkeypatch):
     """The ring moved with the wind changes its tables within an interval.  A
     tile keeps a copy of its forcing on the card and puts it back at its turn,
-    so a copy that did not know its piece would bring an earlier one back."""
+    so a copy that did not know its piece would bring an earlier one back.  Tiles
+    shared over cards (tilestream.cards) read the piece from two threads."""
     from gpuwm import numerics
     from gpuwm.ingest import lateral_bc as lb
 
@@ -199,8 +212,9 @@ def test_tiles_serve_the_moved_ring_piece_by_piece(nbuffers, monkeypatch):
     lb.reset_hydrometeor_ring_ledger()
     expected = _resident(cfg, bnd)
     assert lb.hydrometeor_ring_receipt(cfg, ("qc", "qr"))["moved_intervals"] == INTERVALS
-    stepper = _streamed(cfg, bnd, nbuffers, GEOMETRIES["dividing"][2])
-    result = join.compare(expected, dict(stepper.store))
+    stepper = _streamed(cfg, bnd, nbuffers, GEOMETRIES["dividing"][2], cards)
+    assert (getattr(stepper._run, "tile_devices", None) is not None) == bool(cards)
+    result = _compared(expected, stepper)
     assert result["nonfinite"] == 0
     assert result["bitexact"], f"{result['ndiff']} of {result['ntotal']} carriers differ, first {result['differing']}"
     monkeypatch.setenv("GPUWM_RING_MOTION", "off")

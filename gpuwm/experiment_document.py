@@ -31,6 +31,7 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 from typing import Mapping, Sequence
+from gpuwm.config_authority import read_config_tables
 
 #: Header stamped into every published document, so a reader who finds
 #: one in a prepared bundle knows it was generated and what it is for.
@@ -220,7 +221,6 @@ def publish_experiment_document(
     reason -- it dates every forcing frame and is not a domain field.
     """
 
-    import tomllib
     from gpuwm.experiment import build_experiment_from_config_tables
     from gpuwm.ingest.prepared_cache import prepared_domain_config_identity
 
@@ -236,7 +236,7 @@ def publish_experiment_document(
         # Validate the actual emitted bytes without redirecting them through
         # a process-wide capture bound to the original source path.
         reloaded = build_experiment_from_config_tables(
-            tomllib.loads(target.read_text(encoding="utf-8")),
+            read_config_tables(target),
             source=str(target), base_dir=target.resolve().parent)
         expected = [prepared_domain_config_identity(domain)
                     for domain in experiment.domains]

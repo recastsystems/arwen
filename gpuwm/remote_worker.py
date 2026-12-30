@@ -21,6 +21,7 @@ import time
 import tomllib
 import traceback
 
+from gpuwm.config_authority import config_tables
 from gpuwm.remote_artifacts import _file_sha, _sha
 
 SCHEMA = "gpuwm.remote.result.v1"
@@ -443,7 +444,7 @@ def _inputs(source, *, preserve_bound=False, extra_wps=None):
     from gpuwm.hrrr_route_inputs import route_input_paths
     from gpuwm.toml_document import emit_experiment_toml
     payload = _read(source)
-    original = tomllib.loads(payload.decode("utf-8"))
+    original = config_tables(payload)
     if "experiment" not in original or not isinstance(original.get("domain"), list):
         raise ValueError("remote start requires an ArWen experiment TOML with [[domain]] tables")
     from gpuwm.experiment import build_experiment_from_config_tables
@@ -551,7 +552,7 @@ def _restart_cadence_note(config_path):
     import tomllib
     try:
         with Path(config_path).open("rb") as stream:
-            declared = tomllib.loads(stream.read(512 * 1024).decode("utf-8"))["experiment"]["restart_interval_s"]
+            declared = config_tables(stream.read(512 * 1024))["experiment"]["restart_interval_s"]
         interval = float(declared)
     except (OSError, ValueError, KeyError, TypeError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return ""
@@ -691,7 +692,7 @@ def _review(request, workspace):
     prepared = _requested(request, old, "prepared_root")
     wps = _requested(request, old, "wps_namelist", "snapshot_wps_namelist")
     prepared_basis = None
-    if old and plan_document is None and prepared is None and "case_data" not in tomllib.loads(_read(source).decode("utf-8")):
+    if old and plan_document is None and prepared is None and "case_data" not in config_tables(_read(source)):
         from gpuwm.resume import select_prepared_root
         # Checkpointless routes retain their specific refusal before bundle discovery.
         resume_checkpoint = _checkpoint(old, request.get("from_checkpoint", "latest"))

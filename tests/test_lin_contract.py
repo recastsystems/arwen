@@ -60,7 +60,7 @@ def test_lin_native_radiation_and_vertical_bound_contract():
     from gpuwm.physics_registry import consumer_row_for_selector
     from gpuwm.core.kf import kf_phase_mode_for_microphysics, KFPhaseMode
     from gpuwm.physics_vertical_contract import LIN_VERTICAL_LEVEL_BOUNDS
-    assert LIN_VERTICAL_LEVEL_BOUNDS == (2,512)
+    assert LIN_VERTICAL_LEVEL_BOUNDS == (2,1024)
     assert kf_phase_mode_for_microphysics(2) == KFPhaseMode.SEPARATE_ICE_SNOW
     row=consumer_row_for_selector("microphysics","cloud_optics",2)
     assert row["legacy_declares_radii"] is False

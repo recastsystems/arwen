@@ -228,6 +228,50 @@ def test_wps_staging_dates_and_inactive_tail_are_advisory(tmp_path, key, hour):
     import_namelists(wps, inp)
 
 
+def test_wrfs_own_nested_spelling_passes_the_support_report(tmp_path):
+    """WRF's own em_real namelist gives dx and specified once and leaves
+    nested out, and WPS takes a nest's end_date at its start.  The report
+    failed each, where wrf.exe and import-namelist take them."""
+    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
+    text = inp.read_text(encoding="utf-8")
+    text = re.sub(r"(?m)^ (dx|dy) = ([0-9.]+), .*$", r" \1 = \2,", text)
+    text = re.sub(r"(?m)^ specified = .*$", " specified = .true.,", text)
+    text = re.sub(r"(?m)^ nested = .*\n", "", text)
+    assert not re.search(r"(?m)^ dx = .*,.*,", text) and "nested" not in text
+    inp.write_text(text, encoding="utf-8")
+    wps_text = wps.read_text(encoding="utf-8")
+    both = " end_date = '2020-05-01_12:00:00', '2020-05-01_12:00:00',"
+    assert both in wps_text
+    wps.write_text(wps_text.replace(
+        both, " end_date = '2020-05-01_18:00:00', '2020-05-01_00:00:00',"),
+        encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert [item for item in report["issues"]
+            if item["severity"] == SEVERITY_BLOCKING] == []
+    assert report["verdict"] == "PASS"
+    assert [row["dx_m"] for row in report["geometry"]["domains"]] == [12000.0, 4000.0]
+    import_namelists(wps, inp)
+
+
+def test_a_real_mismatch_still_fails_the_support_report(tmp_path):
+    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
+    good_wps, good_inp = (path.read_text(encoding="utf-8") for path in (wps, inp))
+    for old, new, said in (
+            (r"(?m)^ dx = .*$", " dx = 12000, 5000,", "from its parent ratio"),
+            (r"(?m)^ specified = .*$", " specified = .false.,", "on d01")):
+        inp.write_text(re.sub(old, new, good_inp), encoding="utf-8")
+        report = analyze_namelists(wps, inp)
+        assert report["verdict"] == "FAIL"
+        assert any(said in item["message"] for item in report["issues"])
+    inp.write_text(good_inp, encoding="utf-8")
+    wps.write_text(good_wps.replace("2020-05-01_12:00:00", "2020-05-01_06:00:00"),
+                   encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert report["verdict"] == "FAIL"
+    assert any("before the forecast's end" in item["message"]
+               for item in report["issues"])
+
+
 def test_malformed_active_wps_template_still_refuses_on_both_doors(tmp_path):
     wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
     wps.write_text(wps.read_text(encoding="utf-8").replace(
@@ -287,6 +331,18 @@ def test_positive_duration_ignores_partial_end_columns_in_support_report(tmp_pat
     assert report["verdict"] == "PASS"
     assert report["required_state"]["gpuwm_runtime"]["verdict"] == "PASS"
     assert any(issue["code"] == "END_COLUMNS_IGNORED" for issue in report["issues"])
+
+
+def test_the_support_report_names_a_nest_that_ends_early(tmp_path):
+    """It said end_* is ignored, where the import says wrf.exe stops the nest."""
+    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
+    inp.write_text(re.sub(r"(?m)^ end_hour = .*", " end_hour = 12, 6,",
+                          inp.read_text(encoding="utf-8")), encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert report["verdict"] == "PASS"
+    said = {issue["code"]: issue["message"] for issue in report["issues"]}
+    assert "d02 ends at 2020-05-01T06:00:00" in said["NEST_ENDS_EARLY"]
+    assert "END_COLUMNS_IGNORED" not in said
 
 
 def test_gui_metadata_and_output_controls_are_classified_in_support_report(tmp_path):
@@ -710,6 +766,41 @@ def test_namelist_report_accepts_arbitrary_structural_vertical_counts(tmp_path, 
     assert report["vertical"]["e_vert"] == mass_levels + 1
     assert len(report["vertical"]["eta_levels"]) == mass_levels + 1
     assert report["vertical"]["coverage"] == "verified"
+
+
+def test_wrf_defaults_the_importer_takes_pass_the_report(tmp_path):
+    """periodic_x = .false. passed no report, though the import took it."""
+    from gpuwm.namelist_import import WRF_DEFAULT_ONLY, WRF_SET_TABLE_SIZES
+
+    def report(edit=None):
+        wps, inp = _write_pair(tmp_path)
+        text = inp.read_text(encoding="utf-8")
+        for (section, key), (value, _) in {
+                **WRF_DEFAULT_ONLY, **(edit or {}),
+                **{("physics", key): (59, "") for key in WRF_SET_TABLE_SIZES}
+                }.items():
+            if not re.search(rf"(?m)^\s*{key}\s*=", text):
+                literal = (f".{str(value).lower()}." if isinstance(value, bool)
+                           else repr(value))
+                text = text.replace(f"&{section}\n",
+                                    f"&{section}\n {key} = {literal},\n", 1)
+        inp.write_text(text, encoding="utf-8")
+        return analyze_namelists(wps, inp, source_top_pressure_pa=5000.0)
+
+    assert report()["verdict"] == "PASS"
+    failed = report({("dynamics", "iso_temp"): (216.5, "")})
+    assert failed["verdict"] == "FAIL"
+    issue, = [i for i in failed["issues"] if i["code"] == "WRF_DEFAULT_ONLY"]
+    assert issue["location"] == "&dynamics/iso_temp"
+    assert "200.0" in issue["action"]
+    # The value of a nest that does not run is not read.
+    wps, inp = _write_pair(tmp_path, max_dom=1)
+    text = inp.read_text(encoding="utf-8").replace(
+        "&bdy_control\n", "&bdy_control\n periodic_x = .false., .true.,\n", 1)
+    assert "periodic_x" in text
+    inp.write_text(text, encoding="utf-8")
+    assert analyze_namelists(
+        wps, inp, source_top_pressure_pa=5000.0)["verdict"] == "PASS"
 
 
 def test_unclassified_physics_fails_closed_and_names_action(tmp_path):
@@ -1426,3 +1517,106 @@ def test_a_smoother_the_engine_does_not_admit_still_fails_the_runtime_verdict(
     assert runtime["verdict"] == "FAIL"
     assert any("gpuwm.experiment does not admit (0, 1, 2)" in reason
                for reason in runtime["reasons"])
+
+
+@pytest.mark.parametrize("hybrid_opt", [0, 1, 2])
+@pytest.mark.parametrize("max_dom", [1, 2])
+def test_the_sigma_coordinate_is_prepared_as_it_is_imported(tmp_path, max_dom, hybrid_opt):
+    """hybrid_opt 0 and 1 (B(eta) = eta) load, pass the check and run from
+    met_em; every prepared start refused them after its download as something
+    the wrfinput export needs.  The export still says so itself."""
+    from gpuwm.experiment import load_experiment
+    from gpuwm.native_wrf_contract import validate_native_lambert_contracts
+    from gpuwm.wrf_direct import (StockWrfExportUnsupported,
+                                  validate_stock_wrf_export_config)
+
+    wps, inp = _write_pair(tmp_path, max_dom=max_dom, mp=8)
+    inp.write_text(inp.read_text(encoding="utf-8").replace(
+        " hybrid_opt = 2,", f" hybrid_opt = {hybrid_opt},"), encoding="utf-8")
+    config = tmp_path / "imported.toml"
+    config.write_text(import_namelists(wps, inp)[0], encoding="utf-8")
+    exp = load_experiment(config)
+    assert exp.vertical.hybrid_opt == hybrid_opt
+    assert len(validate_native_lambert_contracts(
+        exp, wps, source_name="GFS", source_top_pressure_pa=100.0)) == max_dom
+    if hybrid_opt != 2:
+        with pytest.raises(StockWrfExportUnsupported, match="hybrid_opt"):
+            validate_stock_wrf_export_config(exp.root.run, configured_suite=True)
+
+
+@pytest.mark.parametrize("written", [True, False], ids=["minus-one", "left-out"])
+def test_the_support_report_reads_a_physics_suite_as_the_import_does(tmp_path, written):
+    """The report said mp_physics=-1 and an unknown key for the namelists
+    wrf.exe and gpuwm import-namelist run as scheme 8."""
+    wps, inp = _write_pair(tmp_path, max_dom=2, mp=8)
+    text = inp.read_text(encoding="utf-8").replace(
+        " mp_physics = 8, 8,\n",
+        " physics_suite = 'CONUS',\n" + (" mp_physics = -1, -1,\n" if written else ""))
+    assert "physics_suite" in text
+    inp.write_text(text, encoding="utf-8")
+    import_namelists(wps, inp)
+    report = analyze_namelists(wps, inp, source_top_pressure_pa=100.0)
+    assert report["verdict"] == "PASS", report["issues"]
+    export = report["required_state"]["stock_wrf_export"]["domains"]
+    assert [row["mp_physics"] for row in export] == [8, 8]
+    assert any(item["code"] == "PHYSICS_SUITE_APPLIED" for item in report["issues"])
+    inp.write_text(text.replace("CONUS", "nosuch"), encoding="utf-8")
+    report = analyze_namelists(wps, inp, source_top_pressure_pa=100.0)
+    assert "INVALID_PHYSICS_SUITE" in {item["code"] for item in report["issues"]}
+
+
+@pytest.mark.parametrize("hybrid_opt", [0, 1])
+def test_the_support_report_refuses_the_sigma_coordinate_for_the_export_alone(
+        tmp_path, hybrid_opt):
+    """It said only hybrid_opt=2 is implemented and left the vertical grid
+    out, although import, preparation and forecast take 0 and 1."""
+    wps, inp = _write_pair(tmp_path, max_dom=1, mp=8)
+    inp.write_text(inp.read_text(encoding="utf-8").replace(
+        " hybrid_opt = 2,", f" hybrid_opt = {hybrid_opt},"), encoding="utf-8")
+    import_namelists(wps, inp)
+    report = analyze_namelists(wps, inp, source_top_pressure_pa=100.0)
+    blocking = [item for item in report["issues"] if item["severity"] == "blocking"]
+    assert [item["code"] for item in blocking] == ["STOCK_WRF_EXPORT_HYBRID_OPT"]
+    assert report["vertical"]["hybrid_opt"] == hybrid_opt
+    assert report["required_state"]["gpuwm_runtime"]["verdict"] == "PASS"
+
+
+@pytest.mark.parametrize("spacing", ("10000", "10000, 3333.33", "10000, 3333"))
+def test_a_nest_spacing_left_out_or_rounded_is_no_contradiction(tmp_path, spacing):
+    wps, inp = _write_pair(tmp_path, max_dom=2, mp=6)
+    wps.write_text(re.sub(r"(?m)^ (d[xy]) = .*", r" \1 = 10000,",
+                          wps.read_text(encoding="utf-8")), encoding="utf-8")
+    inp.write_text(re.sub(r"(?m)^ (d[xy]) = .*", rf" \1 = {spacing},",
+                          inp.read_text(encoding="utf-8")), encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert report["verdict"] == "PASS", report["issues"]
+    assert report["geometry"]["domains"][1]["dx_m"] == pytest.approx(10000 / 3)
+
+
+@pytest.mark.parametrize("key, line", (
+    ("time_step", "time_step = 12.5"), ("run_hours", "run_hours = 1.5")))
+def test_the_support_report_refuses_a_cut_clock_as_the_import_does(
+        tmp_path, key, line):
+    """wrf.exe stops on either, and the import refuses both by name."""
+    wps, inp = _write_pair(tmp_path, max_dom=1, mp=6)
+    text, count = re.subn(rf"(?m)^ {key} = .*", f" {line},",
+                          inp.read_text(encoding="utf-8"))
+    assert count == 1
+    inp.write_text(text, encoding="utf-8")
+    report = analyze_namelists(wps, inp)
+    assert report["verdict"] == "FAIL"
+    assert any(f"{line}: WRF reads a whole number" in issue["message"]
+               for issue in report["issues"])
+
+
+def test_the_report_says_what_to_do_with_spare_grids_of_namelist_wps(tmp_path):
+    """import-namelist runs the first grids; the WRF export compares all."""
+    wps, inp = _write_pair(tmp_path, max_dom=3, mp=6)
+    inp.write_text(inp.read_text(encoding="utf-8").replace(
+        "max_dom = 3", "max_dom = 2"), encoding="utf-8")
+    said = [issue["action"] for issue in analyze_namelists(wps, inp)["issues"]
+            if issue["code"] == "MAX_DOM_MISMATCH"]
+    assert len(said) == 1 and "max_dom = 2 in &share" in said[0]
+    wps.write_text(wps.read_text(encoding="utf-8").replace(
+        "max_dom = 3", "max_dom = 2"), encoding="utf-8")
+    assert analyze_namelists(wps, inp)["verdict"] == "PASS"

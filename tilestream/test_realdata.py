@@ -168,11 +168,14 @@ def compare_arrays(got, want) -> dict:
     produces that signature.
     """
     gd, wd = field_digests(got), field_digests(want)
-    differing = sorted(k for k in wd if wd[k] != gd.get(k))
+    differing = sorted(k for k in wd.keys() | gd.keys() if wd.get(k) != gd.get(k))     # a name of one side only counts
     record: dict = {"bitexact": not differing, "fields": len(wd),
                     "differing": differing, "max_abs": 0.0, "max_rel": 0.0,
                     "worst": None, "rows": {}, "nonfinite": {}}
     for name in differing:
+        if name not in gd or name not in wd:
+            record["worst"] = record["worst"] or name
+            continue
         a = _as_numpy(got[name]).astype(np.float64)
         b = _as_numpy(want[name]).astype(np.float64)
         if a.shape != b.shape:

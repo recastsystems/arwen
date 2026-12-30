@@ -36,6 +36,9 @@ def update(state,cfg):
     epoch=float(getattr(state,'domain_start_offset',0.) or 0.)
     counters=tuple(state.existing_scratch(name) for name in COUNTERS)
     null=np.uint64(0)
+    from gpuwm.core.chem_convective import _rain_marks, follow_emptied_rain
+    marked=arrays[0] is not None and any(mark is not None for mark in _rain_marks(state))
+    before=arrays[0].copy() if marked else None
     get_kernel('output_diagnostics','native_accumulation_buckets')(
         (((cfg.nx*cfg.ny+255)//256),),(256,),
         (*(null if array is None else array for array in arrays),
@@ -44,6 +47,7 @@ def update(state,cfg):
          np.float64(state.elapsed_seconds-epoch),
          np.float32(state.elapsed_seconds/60.),np.float32(cfg.bucket_mm),
          np.float32(cfg.bucket_j)))
+    if before is not None:follow_emptied_rain(state,before-arrays[0])
 
 def registry_rows(registry):
     for name,units in (('bucket_mm','mm'),('bucket_j','J m-2')):

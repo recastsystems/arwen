@@ -756,6 +756,45 @@ def test_bridge_extension_hardlinks_prefix_and_one_absolute_new_hour(tmp_path):
     prepare._verify_manifest_payloads(output, entries)
 
 
+def test_bridge_extension_reads_the_gate_the_decoder_writes(tmp_path):
+    """The decoder names the hours in four rows and counts the aerosol cells it filled over them.
+
+    Every one of them was compared as a fixed row, so no real bridge could be extended.
+    """
+    filled = {0: 3, 1: 5, 2: 7, 3: 11}
+    stages = ("masked", "nearest_neighbor", "four_pt", "average_4pt", "zero")
+
+    def bridge(name, hours):
+        root = _fake_sealed_bridge(tmp_path / name, hours)
+        header = ("role", "variable", "masked_inside_crop", "nearest_neighbor", "four_pt", "average_4pt",
+                  "fill_zero")
+        rows = [(f"atmosphere-f{hour:02d}", variable, *([str(filled[hour])] * 5))
+                for hour in hours for variable in ("QNWFA", "QNIFA")]
+        (root / "inventory.tsv").write_text("".join("\t".join(row) + "\n" for row in (header, *rows)))
+        with (root / "gate.txt").open("a") as gate:
+            gate.write("valid_times\t" + ",".join(f"2026-07-18 05:00:00+{hour:02d}h" for hour in hours) + "\n")
+            gate.write(f"source_forecast_hours\t{','.join(map(str, hours))}\n")
+            gate.write(f"model_forcing_hours\t{','.join(map(str, range(len(hours))))}\n")
+            for variable in ("QNWFA", "QNIFA"):
+                for stage in stages:
+                    gate.write(f"aerosol_{variable}_{stage}\t{sum(filled[hour] for hour in hours)}\n")
+        sums = root / "SHA256SUMS"
+        sums.write_text("".join(f"{_file_sha256(path)}  ./{path.relative_to(root).as_posix()}\n"
+                                for path in sorted(root.rglob("*")) if path.is_file() and path != sums))
+        return root
+
+    def gate(root):
+        return dict(row.split("\t", 1) for row in (root / "gate.txt").read_text().splitlines())
+
+    merged = bridge("prior", [0, 1])
+    for lead in (2, 3):         # the second one extends an extended bridge
+        predecessor, merged = merged, tmp_path / f"merged-{lead}"
+        prepare._bridge_manifest_extension(
+            predecessor=predecessor, suffix=bridge(f"suffix-{lead}", [lead - 1, lead]), output=merged,
+            old_hours=list(range(lead)), new_hours=list(range(lead + 1)))
+        assert gate(merged) == gate(bridge(f"whole-{lead}", list(range(lead + 1))))
+
+
 def test_bridge_extension_copies_its_prefix_on_a_drive_without_hard_links(
         tmp_path, monkeypatch):
     """exFAT has no hard links: the prefix is copied and proven identical,

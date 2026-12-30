@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.core import gfs_surface as _gs
+from gpuwm.core.device_cache import cached_ready
 
 _KDIR = Path(__file__).resolve().parent / "kernels"
 _NSST_CU = Path(__file__).resolve().parent.parent / "ocean" / "nsst" / "nsst.cu"
@@ -35,11 +36,7 @@ def fpvs_table_f32():
     """7501-entry funcphys saturation vapour pressure table in float32 on the current device."""
     import cupy as cp
     dev = int(cp.cuda.Device().id)
-    arr = _FPVS_F32_CACHE.get(dev)
-    if arr is None:
-        arr = cp.asarray(_gs._fpvs_table(), dtype=cp.float32)
-        _FPVS_F32_CACHE[dev] = arr
-    return arr
+    return cached_ready(cp, _FPVS_F32_CACHE, dev, lambda: cp.asarray(_gs._fpvs_table(), dtype=cp.float32))
 
 
 def _must_replace(src: str, old: str, new: str, what: str) -> str:

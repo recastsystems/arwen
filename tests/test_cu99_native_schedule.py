@@ -62,6 +62,20 @@ def test_native_plan_matches_wrf_and_restored_domain_clock(dt, clock, cudt):
                     or min(remainder, effective - remainder) <= 1.e-6 * effective)
 
 
+@pytest.mark.parametrize("step,cudt,interval", [((8, 3), 5., 113), ((16, 3), 10., 113), ((24, 5), 1., 12)])
+def test_native_plan_counts_an_exact_half_as_the_clock_does(step, cudt, interval):
+    """5 minutes are 112.5 steps of a nest's 8/3 s; the plan called Kain-Fritsch every 112, the clock and wrf.exe 113."""
+    import numpy as np
+    from gpuwm.ingest.wrfrst import wrf_interval_steps
+
+    dt = float(np.float32(step[0]) / np.float32(step[1]))
+    assert wrf_interval_steps(cudt, dt) == interval
+    for number in range(1, 400):
+        plan = plan_step(elapsed=(number - 1) * dt, dt=dt, cudt_minutes=cudt)
+        assert plan.stepcu == plan.column_stepcu == interval
+        assert bool(plan.due) == (number == 1 or number % interval == 0)
+
+
 @pytest.mark.parametrize("kwargs", [dict(dt=0), dict(dt=-1),
     dict(elapsed=float("nan")), dict(clock_dt=-1), dict(cudt_minutes=float("inf"))])
 def test_invalid_native_clock_is_rejected(kwargs):

@@ -40,8 +40,13 @@ def _state(cp, canopy=False):
 def _stream(state, cfg, mode):
     from gpuwm.core import streaming as st
     from tilestream import driver
+    cards = {"one card twice": (0, 0), "two cards": (0, 1)}.get(mode, ())
+    if cards:
+        import cupy as cp
+        if max(cards) >= cp.cuda.runtime.getDeviceCount():
+            pytest.skip("needs two cards")
     decision = st.StreamingDecision(True, "SFIRE seam proof", 32, 24, 2, 16,
-                                    store="host", write_mode=mode)
+                                    store="host", write_mode="shadow" if cards else mode, cards=cards)
     return st.attach(state, cfg, decision,
         tile_state_factory=st.prepared_tile_state_factory(state, cfg),
         geography=driver.geography_store(state, host=True),
@@ -60,7 +65,7 @@ def _assert_words(cp, arrays, store):
 
 @requires_gpu
 @pytest.mark.parametrize("canopy", [False, True], ids=["no-canopy", "canopy"])
-@pytest.mark.parametrize("mode", ["shadow", "ring"])
+@pytest.mark.parametrize("mode", ["shadow", "ring", "one card twice", "two cards"])
 def test_coupled_fire_refined_host_tiles_and_restart_are_word_exact(tmp_path, mode, canopy):
     # canopy: admitted canopy planes are fire/grid carriers a streamed frame
     # serves from the store, not asserted zeros (ShortFrameRefused, R6 2.9.4).

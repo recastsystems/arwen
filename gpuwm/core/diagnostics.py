@@ -15,7 +15,8 @@ _THREADS = 256
 
 def update_diagnostics(state: DomainState, hypsometric_opt: int = 1,
                        window: tuple[int, int, int, int] | None = None,
-                       muts=None, *, preparation: bool = False, volume_current: bool = False) -> None:
+                       muts=None, *, preparation: bool = False, volume_current: bool = False,
+                       on_card: bool = False) -> None:
     """Recompute ``p``, ``al``, ``alt`` in place from (thp, php, mup[, qv]).
 
     ``volume_current`` asserts that a full fast evaluation just computed
@@ -55,6 +56,9 @@ def update_diagnostics(state: DomainState, hypsometric_opt: int = 1,
 
     ``preparation`` keeps the host FP32 operation order and pinned log1p/pow
     on CUDA too. The opt-in WRF-exact diagnostics arm retains its own maths.
+
+    ``on_card``: a start in host memory that has to be the one the card builds. The WRF-exact maths are the card's
+    only, so with them its rows go through the card; the preparation maths give the same words in both places.
     """
     if hypsometric_opt not in (1, 2):
         raise ValueError(
@@ -72,7 +76,10 @@ def update_diagnostics(state: DomainState, hypsometric_opt: int = 1,
         # elsewhere.  A preparation keeps its own base: its cache seals it.
         adopt_wrf_theta_carrier(state)
     if isinstance(state.p, np.ndarray):
-        _update_host_diagnostics(state, hypsometric_opt, window)
+        if on_card and DIAGNOSTICS_ENABLED:
+            _update_diagnostics_by_rows(state, hypsometric_opt, preparation)
+        else:
+            _update_host_diagnostics(state, hypsometric_opt, window)
         return
     if window is None and muts is None and not preparation and not DIAGNOSTICS_ENABLED:
         from gpuwm.core import dycore_fast
@@ -149,8 +156,9 @@ def _preparation_module():
               + "\n".join((directory / name).read_text(encoding="utf-8")
                           for name in ("glibc_flt32.cuh", "portable_libm64.cuh",
                                        "diagnostics.cu")))
-    options = ("-std=c++17", "--fmad=false", "--ftz=false",
-               "-DGPUWM_PREPARATION_IDENTITY=1")
+    # CuPy adds -ftz=true behind these. Named here too, the compiler of CUDA 12.8 refuses the pair; the later ones take
+    # the last word, so the images are the same without it.
+    options = ("-std=c++17", "--fmad=false", "-DGPUWM_PREPARATION_IDENTITY=1")
     module = cp.RawModule(code=source, options=options)
     module.compile()
     record_module("gpuwm.core.diagnostics:preparation", source=source,
@@ -168,6 +176,42 @@ def _validated_window(window, ny: int, nx: int) -> tuple[int, int, int, int]:
         raise ValueError(
             f"diagnostics window {window!r} does not fit ({ny}, {nx})")
     return j0, i0, nyw, nxw
+
+
+#: The most card memory :func:`_update_diagnostics_by_rows` takes for its fields at once.
+DIAGNOSTICS_ROWS_BYTES = 512 << 20
+
+
+def _update_diagnostics_by_rows(state, hypsometric_opt: int, preparation: bool) -> None:
+    """The WRF-exact balance of a start in host memory: the card's kernel, a few rows at a time.
+
+    The host library has the preparation maths only. A nest in tiles that took them had other columns where its terrain
+    is blended with its parent's (0.1 Pa of column mass) than the same nest started on the card, in the exact mode and
+    without a word. Every column is worked out by itself, so the rows may be cut anywhere.
+    """
+    from types import SimpleNamespace
+
+    import cupy as cp
+
+    names = ("thp", "php", "mup", "thb", "phb", "dphb_resid", "alb", "pb", "mub2d", "qv")
+    levels = ("rdnw", "c1h", "c2h", "c3h", "c4h", "c3f", "c4f", "dc3f", "dc4f")
+    made = tuple(name for name in ("p", "al", "alt", "p_perturbation") if getattr(state, name, None) is not None)
+    fields = {name: getattr(state, name, None) for name in names}
+    flat = {name: cp.asarray(value) for name, value in fields.items() if value is not None and value.ndim == 1}
+    flat.update({name: cp.asarray(getattr(state, name)) for name in levels})
+    nz, ny, nx = state.p.shape
+    rows = max(1, DIAGNOSTICS_ROWS_BYTES // (12 * (nz + 1) * nx * state.p.itemsize))
+    for first in range(0, ny, rows):
+        cut = (Ellipsis, slice(first, min(ny, first + rows)), slice(None))
+        part = SimpleNamespace(**flat, p_top=state.p_top, use_theta_m=getattr(state, "use_theta_m", 0))
+        for name, value in fields.items():
+            if name not in flat:
+                setattr(part, name, None if value is None else cp.asarray(value[cut]))
+        for name in made:
+            setattr(part, name, cp.empty_like(part.thp))
+        update_diagnostics(part, hypsometric_opt, preparation=preparation)
+        for name in made:
+            getattr(state, name)[cut] = cp.asnumpy(getattr(part, name))
 
 
 def _update_host_diagnostics(state: DomainState, hypsometric_opt: int, window=None) -> None:

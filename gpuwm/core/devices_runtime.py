@@ -15,7 +15,7 @@ class RuntimeRanks(ExitStack):
 
     def __init__(self, exp, outdir, restart=None):  # restart: read by nothing since 3.1
         super().__init__()
-        from gpuwm.core.devices import DevicesRefused, validate_tree_devices
+        from gpuwm.core.devices import validate_tree_devices
         from gpuwm.experiment import dormant_domain_ids
 
         self.options = exp.devices
@@ -31,17 +31,17 @@ class RuntimeRanks(ExitStack):
         #: The run's progress callback, set before the leg walk: a split
         #: birth publishes a work-sized beat through it (see materialize).
         self.progress_callback = None
-        for domain in exp.domains:
-            if domain.grid_id in self.split_ids and domain.run.dfi_opt:
-                raise DevicesRefused(
-                    f"gpuwm run grid d{domain.grid_id:02d} uses dfi_opt, which needs "
-                    "a resident startup state. Disable [devices] for this grid.")
         self.outdir = outdir
         self.decisions = {}
         self.steppers = {}
         self.observers = {}
         self.histories = {}
         self.peaks = {}
+        #: ``{grid_id: the tiles of its passes}`` of the split grids of a tree with a digital filter, and the filters.
+        self.pass_tilings = {}
+        self.filters = {}
+        #: The temporary files those filters build their row slabs from.
+        self._staged = ExitStack()
 
     def __enter__(self):
         import cupy as cp
@@ -110,6 +110,18 @@ class RuntimeRanks(ExitStack):
         self.birth_row_at = lambda grid_id: _birth_repricer(
             exp, self.split_ids, grid_id, **pricing)
 
+    def plan_filter(self, exp):
+        """The digital filter of a tree takes the split grids in tiles out of their stores, before their slabs are cut."""
+        from gpuwm.core.preflight import admission_estimate
+        from gpuwm.core.streaming import cold_planning_machine
+        from gpuwm.prepared_domain_tree_forecast import split_filter_tiling
+
+        machine = cold_planning_machine(exp)
+        estimate = admission_estimate(exp, machine=machine, source=None)
+        self.pass_tilings = {
+            int(dc.grid_id): split_filter_tiling(exp, dc.run, self.split_ids, estimate, machine)
+            for dc in exp.domains if dc.grid_id in self.split_ids and dc.grid_id not in self.spawn_split_ids}
+
     def case_request(self, path, *, single_domain_pbl_cadence=False):
         from gpuwm.core.streaming import OFF
         from gpuwm.ingest.case_store import CaseStoreRequest, initialization_resources
@@ -118,7 +130,27 @@ class RuntimeRanks(ExitStack):
             path, resources=initialization_resources(OFF, device_id=self.options.device_ids()[0]),
             single_domain_pbl_cadence=single_domain_pbl_cadence)
 
-    def restore_tree_case(self, prepared, valid_time):
+    def tree_case(self, dc, seal, valid_time):
+        """A split grid's host store, from the case ``seal(request)`` builds on the processors."""
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from gpuwm.ingest.case_store import case_slabs
+
+        grid_id = int(dc.grid_id)
+        with ExitStack() as files:
+            staging = files.enter_context(TemporaryDirectory(prefix="initialization-", dir=self.outdir))
+            prepared = seal(self.case_request(Path(staging) / f"d{grid_id:02d}"))
+            slabs = case_slabs(prepared, valid_time=valid_time,
+                               decision=self.decision(prepared.cfg, grid=prepared.grid))
+            prepared = self.restore_tree_case(prepared, valid_time, slabs)
+            if grid_id in self.pass_tilings:
+                from gpuwm.core.dfi_tiles import StreamedFilter
+                self.filters[grid_id] = StreamedFilter.of_case(
+                    prepared, prepared.streamed_store, slabs, self.pass_tilings[grid_id])
+                self._staged.push(files.pop_all())
+        return prepared
+
+    def restore_tree_case(self, prepared, valid_time, slabs):
         from dataclasses import replace
         import cupy as cp
         from gpuwm.core.streamed_relocation import StreamedChildReconstruction
@@ -127,7 +159,7 @@ class RuntimeRanks(ExitStack):
 
         prepared, bundle = build_case_store(
             prepared, valid_time=valid_time, options=OFF,
-            decision=self.decision(prepared.cfg, grid=prepared.grid))
+            decision=self.decision(prepared.cfg, grid=prepared.grid), slabs=slabs)
         def scratch(shape, slot, dtype=None):
             return cp.zeros(shape, dtype=np.float32 if dtype is None else dtype)
 
@@ -135,22 +167,20 @@ class RuntimeRanks(ExitStack):
             bundle.template, prepared.cfg, bundle.store, bundle.geography, bundle.scalars,
             scratch_allocator=scratch)
         state.lateral_boundaries = bundle.boundaries
+        state._dfi_input_snapshot = getattr(prepared.initial_result, "dfi_input_snapshot", None)
         prepared.initial_result.state = state
         return replace(prepared, initialization_receipt={
             **prepared.initialization_receipt, "forcing_clock": "DomainClock"})
 
     def child_case(self, initialized, dc, *, exp, data, forcing_times, radiation_parent):
         """A split nest's host store, from the case built for it on the processors."""
-        from pathlib import Path
-        from tempfile import TemporaryDirectory
         from gpuwm.ingest.case_store import seal_child_case
 
-        with TemporaryDirectory(prefix="initialization-", dir=self.outdir) as staging:
-            prepared = seal_child_case(
-                self.case_request(Path(staging) / f"d{dc.grid_id:02d}"), initialized, dc,
-                exp=exp, data=data, forcing_times=forcing_times,
-                radiation_parent=radiation_parent)
-            return self.restore_tree_case(prepared, exp.domain_start_time(dc.grid_id))
+        return self.tree_case(
+            dc, lambda request: seal_child_case(
+                request, initialized, dc, exp=exp, data=data, forcing_times=forcing_times,
+                radiation_parent=radiation_parent),
+            exp.domain_start_time(dc.grid_id))
 
     def release_tree_grid(self, grid_id):
         """Close the slabs a nest waited on, and let their store go, before it is built at its own start."""
@@ -176,6 +206,11 @@ class RuntimeRanks(ExitStack):
 
         grid_id = int(node.cfg.grid_id)
         bundle = prepared.streamed_store
+        if grid_id in self.filters:
+            # Its slabs are cut behind the digital filter; until then the store is stepped, and fed back to, in tiles.
+            from gpuwm.core.streaming import attach_from_store
+            self.steppers[grid_id] = attach_from_store(node, bundle, self.pass_tilings[grid_id])
+            return self.steppers[grid_id]
         decision = ranked_decision(
             node.cfg.run, self.options,
             max_map_factor=maximum_map_factor(geography=bundle.geography))
@@ -183,6 +218,25 @@ class RuntimeRanks(ExitStack):
         stream = _attach_ranked_tree_stepper(node, bundle, self.options, decision, self.admission)
         self._track(node, stream)
         return stream
+
+    def filter_tree(self, model, passes) -> None:
+        """Run the digital filter of the tree with its split grids in tiles, and divide them over the cards behind it."""
+        from gpuwm.core.adaptive_clock import maximum_map_factor
+        from gpuwm.core.dfi_tiles import filter_tree
+        from gpuwm.core.streaming import ranked_decision
+        from gpuwm.prepared_domain_tree_forecast import _ranked_tree_stream
+
+        def cut(node, bundle):
+            decision = self.decisions[int(node.cfg.grid_id)] = ranked_decision(
+                node.cfg.run, self.options, max_map_factor=maximum_map_factor(geography=bundle.geography))
+            return _ranked_tree_stream(node, node.clock, bundle, self.options, decision, self.admission)
+
+        legs, self.filters, self.pass_tilings = self.filters, {}, {}    # a nest that starts later is built without one
+        with self._staged:
+            filter_tree(model, legs, self.steppers, passes, cut)
+        for node in model.walk_parent_first():
+            if int(node.cfg.grid_id) in legs:
+                self._track(node, self.steppers[int(node.cfg.grid_id)])
 
     def spawn_materializer(self, preparer):
         """The spawn runner's child materializer for split newborns, or None."""

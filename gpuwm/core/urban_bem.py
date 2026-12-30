@@ -253,13 +253,10 @@ def class_tables(params) -> dict:
     """
     import cupy as cp
 
+    from gpuwm.core.device_cache import cached_ready
     key = (params.sha256, int(params.use_wudapt_lcz), int(params.icate),
            cp.cuda.Device().id)
-    held = _CLASS_CACHE.get(key)
-    if held is None:
-        held = build_class_tables(*pack_bem_tables(tables_from_params(params)))
-        _CLASS_CACHE[key] = held
-    return held
+    return cached_ready(cp, _CLASS_CACHE, key, lambda: build_class_tables(*pack_bem_tables(tables_from_params(params))))
 
 
 def workspace_bytes_per_column(nz: int) -> int:

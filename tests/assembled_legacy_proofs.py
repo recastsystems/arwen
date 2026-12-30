@@ -3,8 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
-SOURCE_EXTENSION_SHA = '5794d312e87deedf2dd29271c0a7a0b5f4c08f94f8c75f98041226ce52b3472f'
-DIFFUSION_CACHE_EXTENSION_SHA = "2fc371e924a1eec1199f9d6e511fd2ca1e6e9e6870fc8ebabfad8c97a28f8225"
+SOURCE_EXTENSION_SHA = 'd103c24b4fec5e4b6e081126098c7c830049d42b0559b472cc22a9d598ffbc0e'
+DIFFUSION_CACHE_EXTENSION_SHA = "75b11d2ebb0f8467c21d2183717b9442aa3b256e4bfc42270c514e62f68f3959"
 
 PROOF_SHAS = {
     # Recaptured for the 3.0.0 fix batch after a comment-only glibc_flt32.cuh edit moved smag2d's
@@ -376,7 +376,14 @@ def _source_extension(root, name, before, after, schema=None):
         # seal's after-pins) against 57d11aed91, RTX 5090 (compute 12.0), CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
         # differing words in all three families; dycore.py re-earned as a moved source here and in the two-source replay from
         # the same six captures; no pin changes.  Previously 049369044d.
-        assert replay["base"] == "856ba96daaab93985731c8722d2bda32e571c97d"
+        # Re-measured for 3.1.3 (the combined acoustic stage, the grouped mixing and the radiation tiers in the loader;
+        # dycore.py): base 57d11aed91 (the tip of the previous seal) against 02daa8a760, RTX 5090 (compute 12.0), CuPy
+        # 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero differing words in all three families; dycore.py re-earned as a
+        # moved source; no pin changes.  Previously 856ba96daa.
+        # Re-measured for 3.1.4 (the loader, acoustic.py, dycore.py, nvrtc_ptx_cache.py and smallstep_vertical_oracle.py): base
+        # 02daa8a760 (the tip of the previous seal) against a3646e9cdf, CuPy 14.3.0, NVRTC 13.4, GPUWM_NUMERICS=strict, zero
+        # differing words in all three families; the four beside the loader re-earned as moved sources.  Previously 57d11aed91.
+        assert replay["base"] == "02daa8a76008d787ed0db3ec44f74d7bbff31b06"
         assert replay["measurements"] == measured["measurements"]
         assert replay["numerics"] == "strict"
         assert replay["generator"] == "tools/assembled_legacy_replay.py"

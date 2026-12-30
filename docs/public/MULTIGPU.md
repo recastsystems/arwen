@@ -44,6 +44,16 @@ single domain or a tree. It replaces the case file's whole table, so
 `'{"count": 1}'` runs a case that names a split on one card. Neither relay
 changes the restart identity.
 
+`gpuwm resume`, `gpuwm go CONFIG --restart CHECKPOINT` and the forecast of a
+`--prepare-only` preparation run on the cards of the launch they go on from,
+where the configuration names no `[devices]` table. `--devices 1` takes such a
+run to one card.
+
+A split run follows the forcing's sea temperature and ice (`sst_update = 1`) as a
+run on one card does. A checkpoint that an earlier version wrote on several cards
+or in tiles was made with the start's values held, and goes on with them held,
+with a warning.
+
 ## Nested trees
 
 On a tree, every grid is split by the same `count`, `grid` and `ids` unless
@@ -228,10 +238,9 @@ the supervisor does not mistake a birth of several minutes for a stalled
 worker. Once the tree integrates, every domain step in `progress.jsonl` counts
 as a sign of life. One outer step of a deep tree can take minutes: one 45 s
 step of a 9 km parent is 45 steps of a 200 m nest. A worker that writes
-nothing is still stopped. `gpuwm go` prepares a time-triggered nest from HRRR.
-With ERA5 or GFS as the source it refuses one before the forecast, because
-those prepared-cache routes do not implement spawn-triggered nests. Use
-`gpuwm run` with `[case_data]` for such a case.
+nothing is still stopped. `gpuwm go` prepares a time-triggered nest from every
+`[fetch]` source, ERA5 and GFS included, as part of a tree of two or more
+domains.
 
 ## Halo and seam
 
@@ -408,14 +417,21 @@ reach one column, so a split run matches the resident one. Chemistry
 (`chem_sets`) splits when every process its sets run was proved split
 against the whole domain: each slab runs it on its own columns and the
 domain's mass ledger adds the slabs' interior masses. That holds for
-`smoke`, `dust` and the transport-only tracer sets (state and history equal
-word for word, the ledger within 2e-12; `tilestream.ranks_smoke_gate` and
-`tilestream.ranks_chem_gate`). A set that runs another process (`cams_aq`
-and the GOCART sets: inventory emissions, sea salt, ageing, sulfur, Wesely
-deposition) is refused with those processes named. `cloud_shadow_3d =
-1` (experimental) is refused before restoring or allocating ranks: its ray to a
-low sun reads columns a slab does not hold. Leave such a grid out of
-`[devices] domains`, or run the experiment without a split.
+`smoke`, `dust`, `gocart_primary`, `cams_aq` and the transport-only tracer sets, with a cumulus
+scheme too (state and history equal word for word; the ledger, which no step reads, is added up in another
+order and may differ by 2e-12 of each sum, or by 1e-14 of the species' largest sum plus 1e-7 kg where that is
+more; `tilestream.ranks_smoke_gate` and `tilestream.ranks_chem_gate`: two slabs that share one card). A set that runs another process
+(the sulfur of `gocart_lite` and `gocart_simple`, the fire model's own smoke) is refused with that
+process named. `cloud_shadow_3d =
+1` (experimental) splits: its ray to a low sun crosses more columns than a
+halo holds, so at each radiation call the ranks put the whole domain's cloud
+optical depth together on the host and each runs the slanted-path kernels over
+the whole domain (`tilestream.cloud_shadow_gather`; surface fluxes equal the
+one-card run's word for word, `tilestream.ranks_shadow_gate`). Each rank holds
+2 nz + 7 whole-domain planes for the call, priced in the card's seam bytes. A
+split whose ranks step in turn or on several machines (`[devices] hosts`) is
+refused, because the ranks cannot meet. Leave such a grid out of `[devices]
+domains`, or run the experiment without a split.
 
 Noah mosaic (`sf_surface_mosaic = 1`) and the revised MM5 form drag
 (`kim_tofd = .true.`) split (experimental, 3.0.10). Each slab builds its
@@ -701,16 +717,37 @@ side by side on every card.
 own part, and one line says so. When those parts do not fit their cards (the
 admission's figures are printed), the domain streams over the cards instead: each
 card sweeps its share of one tile plan out of one host store, so a domain larger
-than all its cards together runs on all of them (`gpuwm go` on one domain;
-experimental). `mode = "on"` beside `count > 1` always streams it over the cards.
+than all its cards together runs on all of them (`gpuwm go` and `gpuwm run` on one
+domain; experimental). `mode = "on"` beside `count > 1` always streams it over the cards.
 The streamed result is the resident one bit for bit: a 600 x 480 3 km grid over two
 cards held to 8 GiB each (`--vram-gib 8`) wrote the same 1 h histories as the grid
 whole on one card. A tree of several grids is split, never streamed over the cards,
-so `mode = "on"` there is refused; so are chemistry, the fire model, strict numerics,
-stochastic patterns and IAU on the streamed cards, by name. Per-domain `devices` tables
+so `mode = "on"` there is refused; so are firebrands (`fs_firebrand_gen_lim`), strict numerics and
+`obs_nudge_opt = 1` on the streamed cards, by name. The fire model and one chemistry set
+(`chem_sets = "smoke"`, `"dust"`, `"gocart_primary"` or `"cams_aq"`) run there; several sets at
+once, and the other sets, are refused by name. Every tracer has the words of the whole run; the sums of the
+chemistry's mass ledger differed by at most 3.6e-9 of the sum itself in 16 steps over two cards, because the
+cards add in another order (one card in tiles does the same). Wind farms, `lightning_option = 1` and
+`2`, `cloud_shadow_3d = 1` and `traj_opt = 1` run there: the cards put the turbines, the
+storm cells, the cloud and the points of the whole domain together in every step that needs
+them. Stochastic patterns, the increment of an analysis (IAU) and nudging
+to analyses run there and on a split domain, on the cards of one machine, with the words of
+the whole domain: patterns move on and an increment is counted once a step, whatever the
+number of cards. Per-domain `devices` tables
 and routes without the ranked builder (the legacy `gpuwm run` case path) are
 refused before a silent one-card allocation can occur. Nonexistent card ids are refused
-before rank allocation and at the download door's probe. An interior too narrow
+before rank allocation and at the download door's probe. A grid nudged to upper-air
+analyses (`[nudging]`, grid or spectral) is split like any other: every card takes its
+part of the analyses, and the waves of spectral nudging are worked out on the first card.
+So is a grid nudged to surface analyses (`grid_sfdda`, `pxlsm_soil_nudge = 1`) or to
+single reports (`obs_nudge_opt = 1`; not with `obs_scl_neg_qv_innov = 1` and `obs_nudge_mois = 1`).
+Station time series (`tslist`) go with a split, over several machines too, and
+with a domain streamed over cards: each card samples the stations of its own part
+and one writer joins them, so the files are the same as on one card.
+A nudged grid keeps its analyses in the memory of one machine: a split of it over
+several machines (`hosts`) is refused before the download. The grid of
+`--cyclone-products` may be split or run in tiles: after every step each card sends the
+dozen ground planes the products read. An interior too narrow
 for the halo or boundary frame is refused because it cannot serve a seam from a
 unique owned interior.
 

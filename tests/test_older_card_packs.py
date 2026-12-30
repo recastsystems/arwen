@@ -48,6 +48,21 @@ def test_an_older_card_loads_its_own_file_and_not_the_pack_of_the_other_cards(ca
     assert card_file.name in said and staged.name not in said
 
 
+def test_an_older_card_takes_its_file_when_it_has_come(card_file, staged, monkeypatch):  # noqa: F811
+    """No wheel holds a kernel for it: the bridges of a run are there all the same, and the first kernel waits."""
+    from gpuwm import bridge_assets, kernel_images
+    from gpuwm.kernel_aot import Pack
+    _cards(monkeypatch, "sm_86")
+    monkeypatch.delenv("GPUWM_BRIDGE_ASSET_URL_BASE")
+    monkeypatch.setattr(bridge_assets, "download_bundle",
+                        lambda url, dest, *, expected_bytes, progress: dest.write_bytes(card_file.read_bytes()))
+    held = Pack()
+    held.awaits = kernel_images.when_here(held.take)
+    assert held.awaits
+    assert held.select("cupy.cache.whole", *ASKED, "sm_86")[1] is None
+    assert held.reason is None
+
+
 def test_a_machine_with_an_older_and_a_newer_card_loads_both(card_file, monkeypatch):
     from gpuwm.kernel_aot import Pack
     _cards(monkeypatch, "sm_120", "sm_86")

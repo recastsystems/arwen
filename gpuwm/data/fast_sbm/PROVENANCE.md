@@ -107,6 +107,39 @@ The 43-bin variant (the 43-bin line at :3901 is commented out) and the full
 SBM (`mp_physics = 32`) are refused by name until ported; if either is ported,
 its tables are added here with their own pins.
 
+## The radar operator's scattering amplitudes
+
+`radar-tables.npz` holds what WRF's polarimetric radar operator for this scheme
+(`sbm_diagnostics = 1`, `phys/module_mp_SBM_polar_radar.F`) reads from the
+folder `SBM_scatter_amplit/`. WRF does not carry that folder; NCAR serves it as
+an archive of its own, named in the WRF release notes beside `SBM_input_33`.
+
+| | |
+| --- | --- |
+| URL | `https://www2.mmm.ucar.edu/wrf/src/wrf_files/SBM_scatter_amplit.tgz` |
+| Archive size | 22,212,014 bytes |
+| Archive SHA-256 | `fb745aa23ec9fc3cdd815692b37cfc1e554051bd6cf69d9da01026e2bc8848ab` |
+| Downloaded and verified | 2026-12-29 |
+| Members | 15,514 files; no licence text among them |
+| Reader | WRF v4.8.1 `phys/module_mp_SBM_polar_radar.F`, LF SHA-256 beginning `dffddfbb` (identical in v4.8.0) |
+
+The archive states no terms of its own, and neither does `SBM_input_33`. Both
+are WRF's tables for this scheme, served by NCAR from the same folder, and the
+notice above travels with both.
+
+Packed are the 153 files this scheme's operator can open: rain at 61
+temperatures, dry snow at 31 and hail at the 1 % water table for 61. The
+operator's calls fix the radar at 11 cm, the axis ratios and the fall
+behaviour, and `hail_opt` is a constant 1 in the module, so the tables of
+graupel, of the ice crystals, of melting particles and of other wavelengths
+are never opened. `radar-manifest.json` lists every source file with its
+SHA-256. Each decimal value is stored as the double nearest to it, 33 bins by
+8 values (real and imaginary parts of the backward and forward amplitudes);
+`bin_mass` is the drop mass of each bin from `masses33.asc`.
+
+`python -m tools.fast_sbm_host.pack_radar_tables SBM_scatter_amplit.tgz` makes
+both files again from the archive.
+
 ## Relation to WRF's own `run/` tables
 
 The full SBM (`mp_physics = 32`) reads tables from WRF's `run/` directory.

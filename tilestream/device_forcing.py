@@ -65,7 +65,7 @@ class DeviceForcing:
                     _copy_side(getattr(incoming, key), getattr(outgoing, key),
                                side, side in owned, spec, stream)
 
-        target.active_host_interval_id = id(window)
+        lateral_bc.note_tables_of(target, window)
         target.external_reload_count += 1
 
 

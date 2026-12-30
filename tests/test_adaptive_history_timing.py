@@ -155,6 +155,50 @@ def test_adaptive_history_begin_is_exact_and_fixed_begin_keeps_its_rounding():
     assert [spec.history_begin_ticks for spec in fixed.domains] == [60, 20]
 
 
+def test_adaptive_checkpoints_land_between_the_nominal_steps():
+    """An 18 s step and a checkpoint every 100 s: every one is written at its time."""
+    from test_experiment import BASE
+
+    text = BASE.format(experiment="restart_interval_s = 100.0",
+                       shared="use_adaptive_time_step = true", d01="", d02="")
+    text = text.replace("time_step = 60", "time_step = 18")
+    exp = build_experiment(tomllib.loads(text), source="synthetic experiment")
+    assert exp.dt_exact(1) == 18 and exp.restart_interval_s == 100.0
+    clock = resolve_clock(exp)
+    model = _model(exp, clock)
+    driver = AdaptiveClockDriver(model, cfl_source=lambda gid: (0.0, 0.0),
+                                 tick_den=clock.tick_den)
+    written = []
+    execute_schedule(
+        build_schedule(exp, clock),
+        clocks={dc.grid_id: model.node(dc.grid_id).clock for dc in exp.domains},
+        on_period_steps=driver, on_restart=written.append)
+    assert [tick / clock.tick_den for tick in written] == [
+        100.0 * n for n in range(1, 37)]
+
+
+def test_the_check_takes_the_frames_an_adaptive_step_lands_on():
+    """A frame every 30 s under a 60 s step: the adaptive clock writes each one, and `gpuwm check` refused the file."""
+    from test_experiment import BASE
+    from gpuwm.ingest.preflight import _check_temporal
+
+    text = BASE.format(experiment="restart_interval_s = 0.0", shared="use_adaptive_time_step = true", d01="", d02="")
+    text = text.replace("history_interval_s = 3600.0", "history_interval_s = 30.0")
+    exp = build_experiment(tomllib.loads(text), source="synthetic experiment")
+    assert exp.root.history_interval_s == 30.0 and exp.dt_exact(1) == 60
+    clock = resolve_clock(exp)
+    model = _model(exp, clock)
+    driver = AdaptiveClockDriver(model, cfl_source=lambda gid: (0.0, 0.0), tick_den=clock.tick_den)
+    frames = []
+    execute_schedule(build_schedule(exp, clock), clocks={dc.grid_id: model.node(dc.grid_id).clock for dc in exp.domains},
+                     on_period_steps=driver, on_history=lambda gid, ticks: frames.append(ticks) if gid == 1 else None)
+    assert [tick / clock.tick_den for tick in frames] == [30.0 * n for n in range(121)]
+    times = tuple(exp.start_time + timedelta(hours=hour) for hour in range(25))
+    issues, _ = _check_temporal(exp, SimpleNamespace(forcing_interval_s=3600.0), SimpleNamespace(
+        valid_times=times, raw_valid_times=times, run_ceiling_seconds=86400.0))
+    assert issues == []
+
+
 def test_subsecond_history_still_refuses_filename_aliasing(tmp_path):
     from test_experiment import BASE
 

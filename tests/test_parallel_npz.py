@@ -66,6 +66,36 @@ def test_zip64_end_records_match_np_savez(tmp_path, monkeypatch):
         assert all(np.array_equal(back[name], value) for name, value in payload.items())
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("limit", [None, 1 << 20])
+def test_an_archive_written_in_turns_is_the_same_and_holds_one_turn(tmp_path, monkeypatch, packed, limit):
+    """The checkpoint of a run in tiles copied every field of its store at once, and ended a 16 GB computer."""
+    from gpuwm.core import optional_pinned
+    if limit:
+        monkeypatch.setattr(zipfile, "ZIP64_LIMIT", limit)
+        monkeypatch.setattr(npfiles, "ZIP64_FROM", limit)
+    rng = np.random.default_rng(5)
+    store = [rng.standard_normal((6, 200, 256)).astype(np.float32) for _ in range(9)] + [np.zeros((6, 200, 256), np.float32)]
+    payload = {**_payload(), **{f"state/rows{i}": field[..., :225] for i, field in enumerate(store)}, "state/last": np.arange(9)}
+    write = parallel_npz.write_compressed_npz if packed else parallel_npz.write_npz
+    whole, turns = tmp_path / "whole.npz", tmp_path / "turns.npz"
+    monkeypatch.setattr(npfiles, "_TURN", 3 << 20)              # two such fields
+    monkeypatch.setattr(optional_pinned, "room", lambda: sys.maxsize)
+    write(whole, payload, workers=4)
+
+    held, call = [], npfiles.write_archive
+    monkeypatch.setattr(npfiles, "write_archive", lambda file, arrays, **how: (
+        held.append(sum(a.nbytes for a in arrays.values() if hasattr(a, "strides") and not (
+            a.flags.c_contiguous or a.flags.f_contiguous))), call(file, arrays, **how))[1])
+    monkeypatch.setattr(optional_pinned, "room", lambda: 1 << 20)
+    size = write(turns, payload, workers=4)
+    assert len(held) > 4 and max(held[1:]) <= 3 << 20 < held[0]
+    assert size == turns.stat().st_size and turns.read_bytes() == whole.read_bytes()
+    with npfiles.load(turns) as back:
+        assert back.files == list(payload)
+        assert all(np.asarray(value).tobytes() == back[name].tobytes() for name, value in payload.items())
+
+
 @pytest.mark.skipif(getattr(sys, "_is_gil_enabled", lambda: True)(), reason="the race needs a free-threaded Python")
 def test_a_compressed_archive_written_on_many_threads_keeps_its_buffers(tmp_path, monkeypatch):
     """The Python writer lost 27 of 300 archives on a free-threaded 3.14 with 16 threads (21 Dec 2026)."""

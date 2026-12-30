@@ -312,6 +312,20 @@ def test_model_health_path_is_cuda_graph_capturable():
     assert all(bool(cp.isfinite(out[name]).all()) for name in _KERNEL_NAME.values())
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_the_stop_behind_pleim_xiu_names_the_calm_start(deferred):
+    """A user met WRF's sentence about RIBX alone and could not know that a start without wind was the reason."""
+    from gpuwm.core import acm2pbl
+    said = {}
+    for scheme in (1, 7):
+        with pytest.raises(acm2pbl.AcmFatal, match="RIBX never exceeds RIC") as stop:
+            acm2pbl._describe_status(acm2pbl.STATUS_RIB_NEVER_EXCEEDS_RIC, (4, 5), first=7, deferred=deferred,
+                                     surface_layer=scheme)
+        said[scheme] = str(stop.value)
+    assert "almost no wind" in said[7] and "sf_sfclay_physics = 1" in said[7]
+    assert said[7].replace(acm2pbl.CALM_START, "") == said[1]
+
+
 def test_model_health_path_retains_native_fatal_until_drain():
     cp = _cupy()
     from gpuwm.core.acm2pbl import AcmFatal, acm2_pbl_step

@@ -16,6 +16,7 @@ are dropped.
 """
 from contextlib import contextmanager
 from contextvars import ContextVar
+import weakref
 
 import numpy as np
 
@@ -196,6 +197,67 @@ def forget_compact_layout(params):
     ``_compact_surface_layout``, 3.0.12 to 3.0.15), and a buffer serving one
     tile would keep the stale list until the identity check refused."""
     params.__dict__.pop(_COMPACT_CACHE, None)
+
+
+def list_the_ground_again(params, *, every_step=False):
+    """``params``' driver lists its land columns again at its next call; with ``every_step`` it keeps the full grid."""
+    if params is None:
+        return
+    forget_compact_layout(params)
+    params.__dict__.pop("_surface_layout_cache", None)
+    if every_step:
+        params.static_surface_identity = False
+
+
+def list_the_ground_of_buffers_again(tiles, *, every_step=False):
+    """:func:`list_the_ground_again` for each of a domain's buffers: every one steps on its own list."""
+    for tile in tiles:
+        list_the_ground_again(getattr(getattr(tile, "physics", None), "noahmp_params", None), every_step=every_step)
+
+
+def _ground_changes_in_time(node):
+    """Whether a nest's own ground words change from step to step: a sea-ice or ocean model, or a surface analysis."""
+    from gpuwm.core.nest_physics_feedback import _carriers
+    run = node.cfg.run
+    return bool(getattr(run, "sf_ocean_physics", 0) or getattr(run, "sst_update", 0)
+                or "ice_volume" in _carriers(node.state))
+
+
+def ground_fed_back(coupler, node):
+    """The land list of ``node``'s parent, after ``node`` fed its ground back through ``coupler``.
+
+    Two-way feedback writes the nest's XLAND, XICE, IVGTYP and ISLTYP into the parent cells under it (the Registry's
+    ``u`` rows).  A nest that stays where it is writes the same words at every step, from the start on.  A nest that
+    starts later, or has moved, writes new ones once, and through it so does a nest inside it: the parent then lists
+    its land columns again at its next step.  A nest whose ice or sea surface changes in time writes new ones at any
+    step: the parent then keeps the full grid, as a domain with an ice model of its own does (:func:`compacts`).  Any
+    other step costs one comparison on the host.  A parent in tiles or on several cards steps on its buffers, and each
+    of them has a list of its own.
+
+    BREAKAGE IT PREVENTS: a Noah-MP parent under a two-way nest that was born late or had moved stopped at its next step
+    with "Noah-MP static surface identity changed after its compacted layout was built", whole and, where a buffer
+    serves one tile, in tiles.
+    """
+    parent = node.parent.state
+    params = getattr(getattr(parent, "physics", None), "noahmp_params", None)
+    tiled = getattr(getattr(parent, "_streamed_domain", None), "tiled_run", None)
+    owners = (params, tiled)
+    reg = coupler.registrations["m"]
+    fed = (coupler.placement_generation, int(reg.i_parent_start), int(reg.j_parent_start),
+           coupler.ground_feeds, coupler.ground_keeps_changing)
+    held = coupler._ground_fed
+    if held is not None and held[0] == fed and all(
+            (None if ref is None else ref()) is owner for ref, owner in zip(held[1], owners)):
+        return
+    coupler._ground_fed = (fed, tuple(None if owner is None else weakref.ref(owner) for owner in owners))
+    changing = coupler.ground_keeps_changing or _ground_changes_in_time(node)
+    above = getattr(node.parent, "coupler", None)
+    if above is not None:
+        above.ground_feeds += 1
+        above.ground_keeps_changing = above.ground_keeps_changing or changing
+    list_the_ground_again(params, every_step=changing)
+    if tiled is not None:
+        tiled.ground_changed(every_step=changing)
 
 
 def _identity_changed(arrays, copies):

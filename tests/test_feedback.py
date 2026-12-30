@@ -79,7 +79,7 @@ def test_feedback_refuses_only_the_mismatched_vertical_ladder():
             child_cfg.run, mp_physics=18, moist_cq=True,
             nest_microphysics_transition=MP8_TO_MP18_POLICY))
     parent = SimpleNamespace(cfg=parent_cfg)
-    child = SimpleNamespace(cfg=child_cfg, parent=parent)
+    child = SimpleNamespace(cfg=child_cfg, parent=parent, state=None)
 
     NestCoupler(child, feedback=0)
     coupler = NestCoupler(child, feedback=1)
@@ -95,7 +95,7 @@ def test_feedback_refuses_only_the_mismatched_vertical_ladder():
             nested=True))
     with pytest.raises(ValueError, match="horizontal-only.*vertical level"):
         NestCoupler(
-            SimpleNamespace(cfg=same_scheme, parent=parent), feedback=1)
+            SimpleNamespace(cfg=same_scheme, parent=parent, state=None), feedback=1)
 
 
 def test_feedback_provenance_is_explicit_and_feedback0_is_absent(tmp_path):

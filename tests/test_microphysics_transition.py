@@ -110,10 +110,10 @@ def test_every_ordered_edge_requires_its_explicit_policy():
             )
             assert contract.mixed is (source != target)
             resolved.append((source, target))
-    # Sixteen ported selectors (Thompson graupel-hail and TEMPO appended
-    # last, after WSM5 and WSM6R) give 240 ordered mixed edges plus 16
-    # same-scheme edges.
-    assert len(resolved) == 256
+    # Twenty-six ported selectors (WSM3, WDM5, WDM7, UDM, the three Ferrier
+    # schemes and the three other P3 packages appended last) give 650 ordered
+    # mixed edges plus 26 same-scheme edges.
+    assert len(resolved) == 676
 
     with pytest.raises(ValueError, match="closure of another edge"):
         resolve_microphysics_transition(
@@ -343,7 +343,8 @@ def test_a_mixed_p3_edge_resolves_both_directions_with_the_matrix_policy():
     from gpuwm.core import microphysics_transition as mt
 
     partners = [mp for mp in mt.PORTED_MP_PHYSICS if mp != 50]
-    assert partners == [1, 6, 8, 10, 18, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900]
+    assert partners == [1, 6, 8, 10, 18, 9, 16, 28, 2, 24, 13, 4, 106, 38, 900, 3, 14, 26, 27,
+                        5, 15, 95, 51, 52, 53]
     for other in partners:
         for source, target in ((other, 50), (50, other)):
             contract = resolve_microphysics_transition(
@@ -352,6 +353,10 @@ def test_a_mixed_p3_edge_resolves_both_directions_with_the_matrix_policy():
             assert contract.mixed is True
             receipt = contract.receipt()
             block = receipt["p3_edge"]
+            if other in (51, 52, 53):
+                # P3's own ice needs no closure: test_p3_family_nest_edges.
+                assert block["direction"] == "within"
+                continue
             assert block["direction"] == (
                 "enter" if target == 50 else "leave")
             assert block["fresh_snow_rime_density_kg_m3"] == 100.0
@@ -734,7 +739,7 @@ def _iced_parent(source):
 
 
 @pytest.mark.gpu
-@pytest.mark.parametrize("target", [2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 38, 50, 106, 900])
+@pytest.mark.parametrize("target", [2, 4, 6, 8, 9, 10, 13, 14, 16, 18, 24, 26, 27, 28, 38, 50, 106, 900])
 def test_no_ice_is_lost_at_a_mixed_edge(target):
     """A Morrison parent's rimed ice is "hail", a Thompson nest's "graupel".
 
@@ -745,7 +750,8 @@ def test_no_ice_is_lost_at_a_mixed_edge(target):
 
     from gpuwm.core.microphysics_transition import _MASS_FIELDS
 
-    for source in (2, 4, 6, 8, 9, 10, 13, 16, 18, 24, 28, 38, 50, 106, 900):
+    # WSM3 (3) names no ice mass: tests/test_wsm3_and_wdm_family_nest_edges.py.
+    for source in (2, 4, 6, 8, 9, 10, 13, 14, 16, 18, 24, 26, 27, 28, 38, 50, 106, 900):
         if source == target:
             continue
         parent = _iced_parent(source)
@@ -1058,9 +1064,15 @@ def _parent_planes_a_launcher_reads() -> set[str]:
         "transition_source_field_shape",
         "_carry_number_field",
     }
-    # _carry_number_field reads the carried numbers and aerosols by name.
+    # _carry_number_field reads the carried numbers, the aerosols and the
+    # three numbers of the WDM schemes by name, the kernel's rime plane the
+    # rime factor of a Ferrier scheme.  Into the P3 packages it reads the
+    # parent's droplet number, out of 52 the second ice category.
     planes: set[str] = (set(transition._CARRIED_NUMBERS)
-                        | set(transition._CARRIED_AEROSOLS))
+                        | set(transition._CARRIED_AEROSOLS)
+                        | set(transition.WDM6_NUMBER_SPECIES)
+                        | set(transition._FERRIER_RIME.values())
+                        | set(transition._P3_SECOND_CATEGORY) | {"qndrop"})
     for node in ast.walk(tree):
         if not (isinstance(node, ast.FunctionDef) and node.name in wanted):
             continue
@@ -1133,39 +1145,30 @@ def test_no_selector_is_refused_for_a_missing_closure():
 
     An entry here is a refusal whose only reason is that a closure has
     not been validated.  The machinery survives for a scheme whose closure
-    is genuinely missing, and three schemes are in that state: WSM3 (mp=3) has
-    no phase-split closure, Ferrier-Aligo (mp=5) no rime-factor closure, and
+    is genuinely missing, and two schemes are in that state: Ferrier-Aligo
+    (mp=5) has no rime-factor closure, and
     FAST_SBM (mp=30): a mixed edge would have to build 142 spectral distributions
     from another scheme's bulk moments, and no such entry closure is
     validated.  Thompson graupel-hail (38) and TEMPO (900) left the tables
-    when their graupel number and volume closure was written.
+    when their graupel number and volume closure was written, WSM3 (3) with its
+    phase split, and WDM5 (14), WDM7 (26) and UDM (27) with WDM6's entry.
     """
     from gpuwm.core import microphysics_transition as mt
     from gpuwm.core.fast_sbm_contract import BIN_SPECIES
     from gpuwm.microphysics_schemes import NAMED_SCHEMES
 
-    # Every ported WRF scheme has its closure.  Ferrier-Aligo (5) is refused
-    # at a mixed edge for its rime factor, FAST_SBM (30) for its 142 bins.  The named WOOF schemes (2.8.8: TEMPO,
+    # Every ported WRF scheme has its closure.  FAST_SBM (30) is refused at a
+    # mixed edge for its 142 bins.  The named WOOF schemes (2.8.8: TEMPO,
     # for the RRFS v2 hex preset) run same-scheme nests and are refused at
     # a mixed edge by name, with their own moment list.
     named = tuple(s.mp_id for s in NAMED_SCHEMES.values()
                   if s.mp_id not in PORTED_MP_PHYSICS)
-    # 3.0 ports UDM (27), RCON (29) and old Eta Ferrier (95) run same-scheme
-    # nests; a mixed edge needs their moments and is refused by name.
-    assert mt.UNVALIDATED_MIXED_EDGE_SELECTORS == (3, 5, 14, 15, 26, 27, 29, 30, 40, 52, 55, 56, 95, 97, 51) + named + (53,)
+    # RCON (29) runs same-scheme nests; a mixed edge needs its moments and is
+    # refused by name.
+    assert mt.UNVALIDATED_MIXED_EDGE_SELECTORS == (29, 30, 40, 55, 56, 97) + named
     assert mt.UNVALIDATED_MIXED_EDGE_MOMENTS == {
-        3: (),
-        5: ("f_rimef",),
-        14: ("nn", "nc", "nr"),
-        15: ("qrimef",),
-        26: ("qh", "nn", "nc", "nr"),
-        27: ("qh", "nn", "nc", "nr"),
         29: ("nc", "nr", "ni", "nwfa", "nifa"),
-        95: ("qt", "f_ice_phy", "f_rain_phy", "f_rimef_phy"),
         40: ("nr", "ni", "ns", "ng", "nc"),
-        51: ("nc", "nr", "ni", "qir", "qib"),
-        52: ("nc", "ni", "qir", "qib", "ni2", "qir2", "qib2"),
-        53: ("nr", "ni", "qir", "qib", "nc", "qzi"),
         55: ("nr", "ni", "ni2", "ni3", "qvoli", "qaoli", "qvoli2", "qaoli2", "qvoli3", "qaoli3"),
         97: (),
         30: BIN_SPECIES,
@@ -1275,7 +1278,7 @@ def test_the_registry_publishes_every_ratified_cross_edge():
          ).read_text(encoding="utf-8"))
     rows = registry["transitions"]["microphysics-one-way-v1"]["cross_options"]
     n = len(mt.PORTED_MP_PHYSICS)
-    assert len(rows) == n * (n - 1) == 240
+    assert len(rows) == n * (n - 1) == 650
     published = {(row["parent_option_id"], row["child_option_id"])
                  for row in rows}
     assert ("wdm6-mp16", "thompson-aerosol-mp28") in published

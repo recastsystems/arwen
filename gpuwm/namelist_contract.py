@@ -147,6 +147,13 @@ BASELINES = (
                               "num_soil_layers": [9]})),
     ("tke-km2", _variant(physics={"bl_pbl_physics": [0, 0]},
                          dynamics={"km_opt": [2, 2]})),
+    # A suite stands in for the selectors the namelist leaves out.
+    ("physics-suite", _variant(edits={
+        ("physics", "physics_suite"): ["conus"],
+        ("physics", "cu_physics"): [0, 0],
+        **{("physics", key): None for key in (
+            "mp_physics", "ra_lw_physics", "ra_sw_physics",
+            "bl_pbl_physics", "sf_sfclay_physics", "sf_surface_physics")}})),
     # Spellings the base pair does not use, so a key another spelling can
     # stand in for is not measured as required.
     ("mercator", _variant(edits={("geogrid", "map_proj"): ["mercator"],
@@ -330,9 +337,8 @@ def _value_rules() -> dict[tuple[str, str], dict]:
         rule("physics", key, allowed, why, scalar=True)
     # WRF 4.8.0's new keys import at their own Registry default only, under
     # the 4.8.0 vocabulary the contract is read with (gpuwm.wrf_reference).
-    from gpuwm.wrf_namelist_registry import active_reference
+    from gpuwm.wrf_namelist_registry import active_reference, wrf_namelist_keys
     if active_reference() == "4.8.0":
-        from gpuwm.wrf_namelist_registry import wrf_namelist_keys
         from gpuwm.wrf_reference import WRF480_ONLY_KEYS
         registry = wrf_namelist_keys()
         for (section, key), row in WRF480_ONLY_KEYS.items():
@@ -341,6 +347,17 @@ def _value_rules() -> dict[tuple[str, str], dict]:
                  f"imports until {row['owner']} ports it")
     for key, (ok, why) in ni.NEST_GUARDS.items():
         rule("domains", key, [ok], why, scalar=True)
+    columns = wrf_namelist_keys()
+    for pair, (ok, why) in ni.WRF_DEFAULT_ONLY.items():
+        rule(*pair, [ok], why,
+             scalar=columns.get(pair, {}).get("nentries") != "max_domains")
+    from gpuwm.config import THOMPSON_AEROSOL_FAMILY
+    for key, off in ni.MP28_AEROSOL_OFF.items():
+        rule("physics", key, [off],
+             ni._MP28_AEROSOL_NAMELIST_KEYS["physics"][key],
+             scalar=key != "wif_fire_inj",
+             applies_when={"physics/mp_physics":
+                           sorted(THOMPSON_AEROSOL_FAMILY)})
     for key in ("slope_rad", "topo_shading"):
         rule("physics", key, [0, 1],
              "must be 0 or 1 on every domain (WRF Registry.EM_COMMON: 1 "
@@ -501,7 +518,10 @@ def _measure_rules(rules: dict) -> None:
             continue
         values, bad = rule["values"], _outside(rule["values"])
         reach = None
-        for label, pair, options in pairs:
+        # One line of the importer holds every default-only key, whatever
+        # schemes run, so one baseline measures it.
+        one = (section, key) in ni.WRF_DEFAULT_ONLY
+        for label, pair, options in pairs[:1] if one else pairs:
             document = pair[0] if section in _WPS_GROUPS else pair[1]
             if not _applies(rule, pair):
                 continue
@@ -668,6 +688,10 @@ def build_namelist_contract() -> dict:
                        [False] if row["type"] == "logical" else [0]),
             "scalar": False, "why": ("supported stochastic selector; domain forcing, physics consumer and parameter pairings remain importer checks"
                 if key in SUPPORTED_SELECTORS else "selected stochastic consumer is not implemented")}
+    for key in ni.SCM_SELECTORS:
+        rules[("scm", key)] = {
+            "values": [0], "scalar": True, "reach": "all", "kind": "int",
+            "why": "WRF's single-column forcing is not in ArWen"}
     _measure_rules(rules)
     required = _measure_required()
     sections = {}
@@ -685,7 +709,10 @@ def build_namelist_contract() -> dict:
                        "required": (group, key) in required}
                 row.update(rules.get((group, key), {}))
                 keys[key] = row
-            entry = {"file": file_name, "any_key": group in dropped,
+            entry = {"file": file_name, "any_key": (
+                         group in dropped or group == "scm" or
+                         ni.INPUT_MACHINERY_SECTIONS.get(group, ("",))[0]
+                         is None),
                      "key_patterns": [], "keys": keys}
             if group == "time_control":
                 entry["key_patterns"].append({
@@ -732,13 +759,15 @@ _PAGE_HEAD = """# Which WRF namelist values import
 Written by `python -m gpuwm.namelist_contract --page` from the tables
 `gpuwm import-namelist` runs; `tests/test_namelist_values_page.py` fails when the
 two differ. A key that is not here takes any value WRF allows, or a value the
-importer checks against the other keys. Pairings of schemes, the geometry of nests
+importer checks against the other keys. Where only WRF's own default imports, the
+line may stay or go: the run is the same. Pairings of schemes, the geometry of nests
 and output intervals are checked by the importer itself: run
 `gpuwm import-namelist` on the namelist to see them all at once.
 
 `use_adaptive_time_step`, `use_theta_m` 0 and 1, and `max_dom` up to 21 import as
 they are. A nest that moves imports too: `num_moves` and its rows become
-`[[relocation.move]]`, and `vortex_interval`, `track_level`, `max_vortex_speed`
+`[[relocation.move]]` (or, when the rows move several nests, `moves = [...]` on
+each nest's own `[[domain]]`), and `vortex_interval`, `track_level`, `max_vortex_speed`
 and `corral_dist` become `[relocation.follow]`
 ([every key](../rw-wps-namelist-compatibility.md)). `--storm-nests` makes a
 storm-following nest without a namelist ([storm nests](../storm-nests.md)).

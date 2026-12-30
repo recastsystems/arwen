@@ -48,4 +48,5 @@ def main(args):
                "--input-list", str((args.out / "inputs.txt").resolve())]
     for binding in receipt["supplements"]:
         command.extend(("--supplement", binding))
-    return subprocess.run([*command, *args.prepare], check=False).returncode
+    from gpuwm.runtime_manifest import child_module_env
+    return subprocess.run([*command, *args.prepare], check=False, env=child_module_env()).returncode

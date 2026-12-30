@@ -167,6 +167,46 @@ def test_case_row_context_preserves_resolved_soil_and_explicit_physics(monkeypat
     assert captured['cadence'] is cfg
 
 
+def test_case_store_hands_the_physics_the_sea_ice_cells_and_the_input_skin(tmp_path, monkeypatch):
+    """A tiled [case_data] start gives a slab what the whole-domain start gives
+    ``_initialize_real_case_physics``: ``seaice_threshold`` makes cells sea ice
+    whose XICE stays 0, and a lake the analysis froze starts from the
+    forcing's own skin."""
+    from types import SimpleNamespace
+    from gpuwm import runtime
+    from gpuwm.ingest import case_store
+
+    shape = (3, 4)
+    names = ('TSK', 'TSLB', 'SMOIS', 'SH2O', 'TMN', 'SEAICE', 'SNOW', 'SNOWH')
+    fields = {name: np.zeros(shape, np.float32) for name in names}
+    ice = np.zeros(shape, bool)
+    ice[2, 1] = True
+    skin = np.arange(12, dtype=np.float32).reshape(shape) + 250.
+    captured = {}
+    monkeypatch.setattr(case_store, '_write_case_cache', lambda *a, **k: ({}, {}))
+    monkeypatch.setattr(runtime, 'apply_single_domain_pbl_cadence', lambda *a: None)
+
+    def initialize(result, cfg, met, soil, soil_fields, *args, **kwargs):
+        result.state.physics = None
+        captured.update(soil=soil, soil_fields=soil_fields)
+
+    monkeypatch.setattr(runtime, '_initialize_real_case_physics', initialize)
+    inputs = case_store.write_case_store_input(
+        case_store.CaseStoreRequest(tmp_path / 'cache'), cfg=None, vertical=None,
+        times=(), initial_result=None, met=None,
+        soil=SimpleNamespace(tsk=fields['TSK'], sea_ice_cells=ice),
+        soil_fields={'SST': fields['TSK'], 'SKINTEMP': skin},
+        reconciled_soil_type=np.ones(shape, np.int32), boundaries=None,
+        landuse_attrs={}, trace_gas_overrides=None, radiation_column_chunk=8,
+        constant_glw_wm2=None)
+    inputs.physics(
+        SimpleNamespace(state=SimpleNamespace()), SimpleNamespace(nx=4, ny=2),
+        object(), SimpleNamespace(fields={k: v[1:] for k, v in fields.items()}),
+        {}, {}, object(), object(), row_start=1, domain_rows=3)
+    np.testing.assert_array_equal(captured['soil'].sea_ice_cells, ice[1:])
+    np.testing.assert_array_equal(captured['soil_fields']['SKINTEMP'], skin[1:])
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("species", [(), ("QC", "QR", "QI", "QS", "QG")])
 def test_cuda_transforms_host_state_is_byte_identical_to_cuda_state(species):
@@ -199,7 +239,7 @@ def test_cuda_transforms_host_state_is_byte_identical_to_cuda_state(species):
             preprocess_backend='cuda', state_backend=state_backend,
             analyzed_species=species if species else None)
     resident = initialize('cuda')
-    host = initialize('cpu')
+    host = initialize('store')
     assert isinstance(host.state.u, np.ndarray)
     for name in STATE_SERIALIZED_ATTRS:
         device_array = getattr(resident.state, name, None)
@@ -363,3 +403,22 @@ def test_ordinary_dispatch_decides_before_preparation_and_keeps_elapsed_clock(tm
     runtime.run_experiment(exp, data, tmp_path/'out')
     assert events == ['decide', 'catalog', 'decode', 'resources', 'prepare',
                       'release', 'store', 'integrate']
+
+
+@pytest.mark.parametrize("place, made", [
+    ("store", {"prepared_on": "processor", "in_batches": False, "state_in": "main memory"}),
+    ("cpu", {"prepared_on": "processor", "in_batches": False, "state_in": "main memory"})])
+def test_a_runs_report_names_where_its_start_was_made(tmp_path, place, made):
+    """Two starts of one configuration, card and processor, differ in the last digits: the report says which it was."""
+    import json
+    from datetime import datetime
+    from types import SimpleNamespace
+    from gpuwm import runtime
+    from test_real_init import _analyzed_hrrr_real_init
+    result = _analyzed_hrrr_real_init(8, state_backend=place, preprocess_backend="cpu")[0]
+    where = runtime.preparation_receipt({1: SimpleNamespace(initial_result=result), 2: SimpleNamespace(initial_result=None)})
+    assert where == {"d01": made}
+    exp = SimpleNamespace(name="t", start_time=datetime(2012, 3, 2, 12), run_seconds=60.0, domains=())
+    summary = SimpleNamespace(nan_free=True, completed_seconds=60.0, wrfout_paths=[], hydro_receipts=None, preparation=where)
+    report = json.loads(runtime._write_runtime_report(tmp_path, exp, summary, wall_seconds=1.0).read_text())
+    assert report["preparation"] == where

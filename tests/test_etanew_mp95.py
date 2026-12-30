@@ -235,3 +235,44 @@ def test_both_public_table_variants_share_the_lookup_loader():
     metadata=registry['components']['microphysics']['options']['etanew-mp95']['extensions']
     assert metadata['table']['sha256']==expanded.sha256
     assert metadata['table_variants']['original_rain']['sha256']==original.sha256
+
+
+WHOLE = ("etanew_restart_state", "etanew_tbpvs", "etanew_tbpvs0", "etanew_restart_dt")
+
+
+def test_a_run_in_tiles_starts_every_window_with_the_schemes_vectors(monkeypatch):
+    """The growth rates of the first step and the saturation tables have no rows and no columns.
+
+    A run in tiles or over several cards stopped before its first step on "carrier 'state/etanew_restart_state' has
+    shape (43,): no horizontal extent"; without the vectors each buffer would have made its own, which a run that is
+    carried on with another step length must not do."""
+    import sys
+    from types import SimpleNamespace
+
+    from tilestream.domain_words import DomainWords
+    from tilestream.global_inventory import global_keys
+    from tilestream.hoststore import manifest_from_arrays
+
+    sizes = dict(zip(WHOLE, (43, 7501, 7501, 1)))
+    rng = np.random.default_rng(95)
+    home = {f"state/{name}": rng.standard_normal(size).astype(np.float32) for name, size in sizes.items()}
+    assert global_keys((*home, "state/f_ice_phy", "state/qt")) == tuple(sorted(home))
+    kept = manifest_from_arrays({**home, "state/qt": np.zeros((12, 20, 24), np.float32)}, 12, 20, 24)
+    assert kept is not None
+
+    def buffer():
+        words = {name: np.zeros(size, np.float32) for name, size in sizes.items()}
+        return SimpleNamespace(existing_scratch=lambda slot: None, physics=None, **words)
+
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    tiles = [buffer(), buffer()]
+    words = DomainWords.of(home, tiles)
+    assert set(words.keys) == set(home)
+    for given in (1.0, 2.0):  # the start, then a checkpoint that is put into the store
+        for name in home:
+            home[name][...] *= np.float32(given)
+        words.begin()
+        for window in range(5):
+            words.before(window % 2)
+            for name in sizes:
+                np.testing.assert_array_equal(getattr(tiles[window % 2], name), home[f"state/{name}"])

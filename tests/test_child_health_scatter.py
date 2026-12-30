@@ -18,10 +18,13 @@ def test_health_survey_reads_the_failing_tile(monkeypatch, step_index):
     tree = ast.parse(inspect.getsource(child._run))
     decision, = [arg.value for arg in ast.walk(tree)
                  if isinstance(arg, ast.keyword) and arg.arg == "_defer_ephemeral_outputs"]
-    args = dict(step_index=step_index, health_steps=50, output_due=step_index == 750,
-                checkpoint_due={1000}, strips=None, steps=1000)
+    args = dict(step_index=step_index, health_due=step_index % 50 == 0, live=None, output_due=step_index == 750,
+                checkpoint_due={1000}, strips=None, child_files=None, steps=1000)
     defer = eval(compile(ast.Expression(decision), "<child step>", "eval"),
                  {"__builtins__": {}}, args)
+    # Files that follow the child read its store after every step.
+    assert not eval(compile(ast.Expression(decision), "<child step>", "eval"),
+                    {"__builtins__": {}}, dict(args, child_files=object()))
 
     # W triggers the health failure. The follow-up survey also needs
     # pressure and both inverse-density fields from this same step.

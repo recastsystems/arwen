@@ -147,10 +147,13 @@ def test_omitted_variant_with_explicit_aerosol_three_runs_wrfs_own_rrtmg(tmp_pat
     assert any("rte-rrtmgp" in notice for notice in report.notices)
 
 
-def test_explicit_modern_variant_with_aerosol_three_is_refused(tmp_path):
-    with pytest.raises(ValueError, match="legacy RRTMG"):
-        import_namelists(*_input(tmp_path, mp=28, settings=" aer_opt = 3,\n"),
-                         rrtmg_variant="rte-rrtmgp")
+def test_explicit_modern_variant_keeps_aerosol_three(tmp_path):
+    text, _ = import_namelists(*_input(tmp_path, mp=28, settings=" aer_opt = 3,\n"),
+                               rrtmg_variant="rte-rrtmgp")
+    output = tmp_path / "modern.toml"
+    output.write_text(text, encoding="utf-8")
+    run = load_experiment(output).root.run
+    assert run.aer_opt == 3 and run.ra_rrtmg_variant == "rte-rrtmgp"
 
 
 def test_generic_omitted_variant_is_wrfs_own_rrtmg(tmp_path):
@@ -175,14 +178,10 @@ def test_cli_preserves_variant_omission_and_explicit_modern(tmp_path, capsys, ex
     if explicit_modern:
         args += ["--rrtmg-variant", "rte-rrtmgp"]
     status = main(args)
-    captured = capsys.readouterr()
-    if explicit_modern:
-        assert status == 2 and "legacy RRTMG" in captured.err
-        assert not output.exists()
-    else:
-        assert status == 0
-        run = load_experiment(output).root.run
-        assert run.aer_opt == 3 and run.ra_rrtmg_variant == "rrtmg_legacy"
+    assert status == 0, capsys.readouterr().err
+    run = load_experiment(output).root.run
+    assert run.aer_opt == 3
+    assert run.ra_rrtmg_variant == ("rte-rrtmgp" if explicit_modern else "rrtmg_legacy")
 
 
 def test_shipped_gsd_full_recipe_selects_solar_albedo_and_keeps_corrected_cloud_form():

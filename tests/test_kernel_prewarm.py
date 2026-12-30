@@ -28,7 +28,8 @@ def _experiment(**run):
 
 def test_ncar_conus_namelist_warms_smag2d_and_diff_opt1():
     # NCAR's v4.4 CONUS benchmark: diff_opt = 1, km_opt = 4, no sixth order.
-    assert kernel_prewarm.modules_for(_experiment()) == ("smag2d", "diff_opt1")
+    assert kernel_prewarm.modules_for(_experiment()) == ("smag2d", "diff_opt1_wrf481")
+    assert kernel_prewarm.modules_for(_experiment(diff_opt1_version="wrf_471")) == ("smag2d", "diff_opt1")
 
 
 def test_diff_opt2_and_sixth_order():
@@ -107,9 +108,10 @@ def test_prewarm_refuses_a_unit_off_the_diffusion_route(monkeypatch):
 
 
 def test_every_warmed_unit_is_a_diffusion_route_unit():
-    from gpuwm.core import kernels
+    from gpuwm.core import kernels, wrf_later
 
-    assert set(kernel_prewarm.DIFFUSION_ROUTE_MODULES) <= set(kernels._DIFFUSION_MODULES)
+    # A later WRF release's unit is compiled by the route of the unit it is composed from.
+    assert set(map(wrf_later.kept, kernel_prewarm.DIFFUSION_ROUTE_MODULES)) <= set(kernels._DIFFUSION_MODULES)
 
 
 def test_a_failed_compile_is_recorded_not_raised(monkeypatch):
@@ -220,6 +222,7 @@ def test_the_forecast_column_is_open_so_the_helicity_diagnostic_runs(monkeypatch
         dt: float = 15.0
         nx: int = 500
         ny: int = 400
+        whole_nest: tuple | None = None
         terrain_opt: int = 1
         run_seconds: float = 21600.0
         clock_dt: float = 15.0
@@ -400,7 +403,11 @@ def test_kf_prewarm_uses_the_production_trigger_variant(monkeypatch, name, trigg
     assert calls == [(7, trigger)]
 
 
-def test_parallel_plan_covers_selected_physics_and_code_dependent_shapes():
+@pytest.mark.parametrize("mode", ["fast", "strict"])
+def test_parallel_plan_covers_selected_physics_and_code_dependent_shapes(monkeypatch, mode):
+    from gpuwm import numerics
+    from gpuwm.core import acoustic_columns
+    monkeypatch.setattr(numerics, "_mode", mode)
     experiment = _hrrr_recipe_experiment()
     jobs = kernel_prewarm.static_jobs(experiment)
     tiers = {(args[0], args[1]) for _, _, args in jobs
@@ -410,18 +417,75 @@ def test_parallel_plan_covers_selected_physics_and_code_dependent_shapes():
     for cfg in [experiment.domains[0].run, *kernel_prewarm.forecast_columns(experiment)]:
         dims = (("GPUWM_SHAPE_NZ", cfg.nz), ("GPUWM_SHAPE_NY", cfg.ny),
                 ("GPUWM_SHAPE_NX", cfg.nx))
-        assert ("acoustic", dims) in tiers
-        columns = (("GPUWM_SHAPE_NZ", cfg.nz), ("GPUWM_SHAPE_NY", 1),
-                   ("GPUWM_SHAPE_NX", cfg.ny * cfg.nx))
-        shaped = ("mynn_pbl", (("MYNN_GSD41", 1),) + columns)
-        # A column count whose 80 x (nz + 1) plume offsets pass int32 keeps
-        # the generic MYNN tier asserted above: NVRTC 12.9 segfaults on the
-        # shaped one (kernel_shape._COLUMN_VECTORS; full CONUS is 1.9 M
-        # columns, the crash starts at 536,871 at nz = 49).
-        if 80 * (cfg.nz + 1) * cfg.ny * cfg.nx > 2147483647:
-            assert shaped not in tiers
-        else:
-            assert shaped in tiers
+        # The mapped acoustic launches take the grid as arguments; the separate column kernels have it in their text.
+        assert (("acoustic", dims) in tiers) == (mode == "strict" or not acoustic_columns.chosen(cfg))
+        for name in ("diagnostics", "lbc_state"):
+            grids = [tier for tier in tiers if tier[0] == name
+                     and any(key.startswith("GPUWM_SHAPE") for key, _value in tier[1])]
+            assert bool(grids) == (mode == "strict"), name
+        for count in kernel_prewarm._mynn_launch_columns(cfg.nz, cfg.ny * cfg.nx):
+            columns = (("GPUWM_SHAPE_NZ", cfg.nz), ("GPUWM_SHAPE_NY", 1),
+                       ("GPUWM_SHAPE_NX", count))
+            mass = (("MYNN_COLUMN_MASS", 1),) if kernel_prewarm._mynn_column_mass(cfg) else ()
+            shaped = ("mynn_pbl", (("MYNN_GSD41", 1),) + mass + columns)
+            # A column count whose 80 x (nz + 1) plume offsets pass int32
+            # keeps the generic MYNN tier asserted above: NVRTC 12.9 segfaults
+            # on the shaped one (kernel_shape._COLUMN_VECTORS; the crash
+            # starts at 536,871 columns at nz = 49).
+            if 80 * (cfg.nz + 1) * count > 2147483647:
+                assert shaped not in tiers
+            else:
+                assert shaped in tiers
+
+
+@pytest.mark.parametrize("ny, nx, gib, launched", [
+    (466, 584, 32, {136072}),      # two equal pieces on a card that takes 147,456 columns at once
+    (200, 240, 32, {48000}),       # one launch
+    (3, 65537, 32, {98306, 98305}),  # an odd count: the last piece is one column shorter
+])
+def test_the_static_plan_names_the_column_counts_mynn_launches(monkeypatch, ny, nx, gib, launched):
+    """A plan that names the whole domain compiles texts no launch asks for and leaves the launched ones to step 1."""
+    from gpuwm.core import mynn_pbl_scratch as scratch
+
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    monkeypatch.setattr(scratch, "choose_mynn_column_chunk",
+                        lambda nz: scratch.mynn_column_chunk_for_memory(
+                            nz, total_bytes=gib << 30, free_bytes=(gib - 2) << 30, environ={}))
+    from gpuwm.core import arwen_plus
+    monkeypatch.setattr(arwen_plus, "on", lambda name: name == "ARWEN_PLUS_MYNN")
+    remembered = dict(scratch._RESOLVED)
+    counts = set(kernel_prewarm._mynn_launch_columns(49, ny * nx))
+    assert counts == launched
+    ncol, piece = ny * nx, scratch.mynn_column_pieces(ny * nx, 147456)
+    assert counts == {min(lo + piece, ncol) - lo for lo in range(0, ncol, piece)}
+    # The run's own choice stays its own: nothing is remembered here.
+    assert scratch._RESOLVED == remembered
+
+
+def test_the_static_plan_leaves_out_the_mynn_texts_no_launch_takes(monkeypatch):
+    """Each MYNN text costs 3 to 9 s of one core at a first start: the sibling plume unit runs only where MYNN mixes
+    the scalars, and the grid of the two transport kernels goes with the column mass where the run has it."""
+    import dataclasses
+
+    experiment = _hrrr_recipe_experiment()
+    root = experiment.domains[0]
+    def tiers(**settings):
+        run = dataclasses.replace(root.run, **settings)
+        selected = SimpleNamespace(domains=[SimpleNamespace(run=run)])
+        return {args for _label, _factory, args in kernel_prewarm._variant_jobs(
+            selected, {"mynn_pbl"})}, run
+    count = kernel_prewarm._mynn_launch_columns(root.run.nz, root.run.ny * root.run.nx)[0]
+    shape = (("GPUWM_SHAPE_NZ", root.run.nz), ("GPUWM_SHAPE_NY", 1), ("GPUWM_SHAPE_NX", count))
+    plain, mass = (("MYNN_GSD41", 1),), (("MYNN_GSD41", 1), ("MYNN_COLUMN_MASS", 1))
+    off, _run = tiers(mynn_column_mass=False)
+    on, _run = tiers(mynn_column_mass=True)
+    assert ("mynn_pbl", plain + shape) in off and ("mynn_pbl", mass + shape) not in off
+    assert ("mynn_pbl", mass + shape) in on and ("mynn_pbl", plain + shape) not in on
+
+    from gpuwm import config
+    assert "mynn_dmp_sibling" not in kernel_prewarm.static_modules(experiment)
+    monkeypatch.setattr(config, "mynn_mixscalars_driver_value", lambda run: 1)
+    assert "mynn_dmp_sibling" in kernel_prewarm.static_modules(experiment)
 
 
 def test_hrrr_recipe_prewarm_receipt_says_first_step_ready(monkeypatch):
@@ -524,6 +588,28 @@ def test_hrrr_recipe_column_carries_mosaic_fractions_and_orographic_statics():
     plain = dataclasses.replace(cfg, mosaic_lu=0, mosaic_soil=0, gwd_opt=0, topo_wind=0)
     assert warm_kernels._synthetic_mosaic_fractions(plain, grid) == {}
     assert warm_kernels._synthetic_orographic_static(plain, grid) == {}
+
+
+def test_pleim_xiu_land_gets_the_category_fractions_it_asks_for():
+    # sf_surface_physics = 7 on a real 3 km start: the column refused "PX land requires LANDUSEF and SOILCBOT
+    # category fractions", so none of the column's kernels was ready before the first step.
+    import dataclasses
+
+    import numpy as np
+
+    from gpuwm import warm_kernels
+    from gpuwm.core.pxlsm import px_dataset
+
+    cfg = warm_kernels.forecast_column_config(_hrrr_recipe_experiment().domains[0].run)
+    cfg = dataclasses.replace(cfg, mosaic_lu=0, mosaic_soil=0, sf_surface_physics=7, num_soil_layers=2,
+                              sf_sfclay_physics=7, bl_pbl_physics=7)
+    grid = (cfg.ny, cfg.nx)
+    fractions = warm_kernels._synthetic_mosaic_fractions(cfg, grid)
+    assert set(fractions) == {"landusef", "soilcbot"}
+    px_dataset(fractions["landusef"].shape[0])
+    assert fractions["soilcbot"].shape == (16, *grid)
+    for value in fractions.values():
+        assert value.dtype == np.float32 and np.allclose(value.sum(axis=0), 1.0)
 
 
 def test_the_columns_own_radiation_layer_count_is_in_the_static_plan(monkeypatch):
@@ -746,3 +832,21 @@ def test_the_static_plan_names_the_texts_the_mynn_launcher_loads(monkeypatch):
     assert ("MYNN_FAST_MATH", 1) in loaded[0][1]
     planned = {args for _label, _factory, args in kernel_prewarm.static_jobs(_hrrr_recipe_experiment())}
     assert loaded[0] in planned
+
+
+def test_the_column_gets_a_still_pattern_for_each_scheme_that_reads_one():
+    """A run with spp_conv = 1 said "kernel pre-warm failed" (requires a member pattern before physics.compute)."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from gpuwm.warm_kernels import _bind_still_patterns
+    bound = []
+    shapes = {"conv": (4, 16, 16), "pbl": (49, 16, 16), "lsm": (9, 16, 16)}
+    driver = SimpleNamespace(_spp_shapes=shapes, _spp_flags={"conv": 1, "pbl": 0, "lsm": 1}, bind_spp_patterns=bound.append)
+    _bind_still_patterns(driver, np)
+    assert {key: (value.shape, value.dtype, value.any()) for key, value in bound[0].items()} == {
+        key: (shapes[key], np.dtype("float32"), False) for key in ("conv", "lsm")}
+    driver._spp_flags = dict.fromkeys(shapes, 0)
+    _bind_still_patterns(driver, np)
+    assert len(bound) == 1

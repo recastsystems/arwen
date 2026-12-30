@@ -182,7 +182,7 @@ def _clean(monkeypatch):
     monkeypatch.setattr(numerics, "_mode", "fast")
     monkeypatch.setattr(arwen_plus, "_SAID", set())
     monkeypatch.setattr(arwen_plus, "_DOMAINS", [])
-    monkeypatch.setattr(arwen_plus, "_RUN_OFF", set())
+    monkeypatch.setattr(arwen_plus, "_RUN_OFF", frozenset())
 
 
 def _experiment(tmp_path, text=CASE, **shared):
@@ -244,7 +244,7 @@ for func in ("mynn_turbulence_columns", "mynn_dmp_mf_columns", "mynn_tendencies_
     mynn_pbl_gpu.mynn_pbl_kernel(func, "gsd_41")
 seen["mynn_defines"] = sorted({name for defines in captured for name, _ in defines})
 # The longwave's text goes through untouched (the same object).
-seen["longwave_same_object"] = rrtmg_lw._float_math(text) is text
+seen["longwave_same_object"] = rrtmg_lw._float_math(text, rrtmg_lw._binary32()) is text
 # HAILCAST takes the loader's kernels.
 asked = []
 kernels.get_kernel = lambda unit, name, shape=(): asked.append(unit) or (lambda *a, **k: None)
@@ -342,6 +342,8 @@ DYNAMICS = set(arwen_plus.DYNAMICS)
     ({"bl_mynn_tkeadvect": True}, {"ARWEN_PLUS_MYNN"}),
     ({"sf_surface_physics": 2}, {"ARWEN_PLUS_LAND"}),
     ({"ra_rrtmg_variant": "rte-rrtmgp"}, {"ARWEN_PLUS_RADIATION"}),
+    ({"ra_physics": 4, "ra_lw_physics": -1, "ra_sw_physics": -1}, {"ARWEN_PLUS_RADIATION"}),   # an imported namelist's
+    ({"ra_physics": 1, "ra_lw_physics": -1, "ra_sw_physics": -1}, {"ARWEN_PLUS_RADIATION"}),
     ({"km_opt": 2}, {"ARWEN_PLUS_MIXING"}),
     ({"h_mom_adv_order": 3}, {"ARWEN_PLUS_ADVECTION"}),
     ({"h_sca_adv_order": 3}, {"ARWEN_PLUS_ADVECTION", "ARWEN_PLUS_RK3_SLOW", "ARWEN_PLUS_SCALARS"}),
@@ -360,8 +362,49 @@ def test_a_domain_takes_the_parts_its_configuration_allows(change, lost, tmp_pat
     assert "ArWen+ on d01, 1 km: " in capsys.readouterr().err
 
 
+def test_a_terminal_does_not_get_the_line_of_the_parts(tmp_path, monkeypatch, capsys):
+    import sys
+    exp = _experiment(tmp_path)
+    monkeypatch.setenv(arwen_plus.ENV, "1")
+    monkeypatch.setattr(arwen_plus, "_SAID", set())
+    monkeypatch.setattr(type(sys.stderr), "isatty", lambda self: True, raising=False)
+    arwen_plus.say_domains(exp)
+    assert "ArWen+ on" not in capsys.readouterr().err and arwen_plus.default_record()["domains"]
+
+
+_MOIST = {"use_theta_m": 1, "specified": True, "mp_physics": 8, "bl_mynn_version": "wrf_461"}
+_AS_IMPORTED = {"ra_physics": 4, "ra_lw_physics": -1, "ra_sw_physics": -1}
+
+
+@pytest.mark.parametrize("change, said", [
+    (_MOIST, "longwave (ra_lw_physics = 4, not with moist theta)"),
+    ({**_MOIST, **_AS_IMPORTED}, "longwave (ra_lw_physics = 4, not with moist theta)"),
+    (_AS_IMPORTED, "longwave (ra_lw_physics = 4, set by ra_physics = 4; its part reads ra_lw_physics alone)"),
+    ({**_AS_IMPORTED, "ra_physics": 1}, "longwave (ra_lw_physics = 1)"),
+])
+def test_the_log_names_the_longwave_that_runs_and_why_it_is_the_ordinary_one(change, said, tmp_path, monkeypatch):
+    # Fault: a run whose namelist says 4 read "longwave (ra_lw_physics = -1)" in its log.
+    exp = _with(_experiment(tmp_path), **change)
+    monkeypatch.setenv(arwen_plus.ENV, "1")
+    monkeypatch.setenv("GPUWM_RRTMG_FAST", "0")         # beside the fused kernels the part has nothing to change
+    line = arwen_plus.domain_line(exp.domains[0])
+    assert said in line, line
+
+
+@pytest.mark.parametrize("change", [{}, _MOIST, _AS_IMPORTED])
+def test_the_line_leaves_the_longwave_out_beside_its_fused_kernels(change, tmp_path, monkeypatch):
+    # They take the same math library with the part and without it: 149 of 149 fields equal after 4 hours.
+    exp = _with(_experiment(tmp_path), **change)
+    monkeypatch.setenv(arwen_plus.ENV, "1")
+    monkeypatch.setenv("GPUWM_RRTMG_FAST", "1")
+    assert "longwave" not in arwen_plus.domain_line(exp.domains[0])
+    other = _with(exp, ra_physics=0, ra_lw_physics=1, ra_sw_physics=1)
+    assert "longwave (ra_lw_physics = 1)" in arwen_plus.domain_line(other.domains[0])
+
+
 @pytest.mark.parametrize("change, named", [
-    ({"use_theta_m": 1}, "use_theta_m = 1"),
+    ({"use_theta_m": 1, "damp_opt": 1}, "use_theta_m = 1 together with damp_opt = 1 beside diff_opt = 2"),
+    ({"use_theta_m": 1, "km_opt": 2}, "use_theta_m = 1 together with km_opt = 2"),
     ({"chem_sets": "smoke"}, "chem_sets = 'smoke'"),
     ({"dfi_opt": 3}, "dfi_opt"),
     ({"specified": False}, "boundaries other than specified or nested ones"),
@@ -379,6 +422,34 @@ def test_a_run_no_part_holds_is_refused_by_name_and_only_when_asked_for(change, 
     assert named in capsys.readouterr().err
 
 
+def test_a_domain_without_a_part_leaves_the_others_theirs_and_names_its_reason(tmp_path, monkeypatch, capsys):
+    """THE BREAKAGE: one domain that takes no part kept the whole run, its parent included, on the ordinary kernels."""
+    import copy
+    from dataclasses import replace
+
+    def changed(domain, **change):
+        run = copy.copy(domain.run)
+        for key, value in change.items():
+            object.__setattr__(run, key, value)
+        return replace(domain, run=run)
+
+    exp = _experiment(tmp_path, text=CASE + NEST)
+    d01, d02 = (changed(dc, use_theta_m=1, mp_physics=mp) for dc, mp in zip(exp.domains, (28, 10)))
+    monkeypatch.setattr(regional_speed, "fast_defaults_active", lambda *a: True)
+    for own, words in (({"km_opt": 2}, "km_opt = 2 (it takes 4)"), ({"mp_physics": 0}, "mp_physics = 0"),
+                       ({"nested": False}, "boundaries other than specified or nested ones"), ({}, None)):
+        monkeypatch.setattr(arwen_plus, "_SAID", set())
+        nest = changed(d02, **own)
+        run = replace(exp, domains=(d01, nest))
+        with arwen_plus.environment_scope():
+            arwen_plus.validate_experiment(run)
+            assert arwen_plus.requested()
+            assert all(arwen_plus.on(part, d01.run) for part in arwen_plus.DYNAMICS)
+            assert [arwen_plus.on(part, nest.run) for part in arwen_plus.DYNAMICS] == [words is None] * 5
+        said = [line for line in capsys.readouterr().err.splitlines() if "ArWen+ on d02" in line]
+        assert len(said) == 1 and (words is None or "every step of the dynamics (" in said[0] and words in said[0]), said
+
+
 def test_each_nest_takes_its_own_parts_and_says_so(tmp_path, monkeypatch, capsys):
     from dataclasses import replace
     exp = _experiment(tmp_path, text=CASE + NEST)
@@ -391,7 +462,7 @@ def test_each_nest_takes_its_own_parts_and_says_so(tmp_path, monkeypatch, capsys
     for words in ("d01, 1 km: advection, mixing, slow tendencies, acoustic step", "microphysics (mp_physics = 10)",
                   "cumulus (cu_physics = 1)", "boundary layer (bl_pbl_physics = 1)", "land (sf_surface_physics = 2)"):
         assert words in said[0], (words, said[0])
-    assert "TEMPO, MYNN, longwave, RUC land" in said[1] and "ordinary" not in said[1]
+    assert "TEMPO, MYNN, RUC land" in said[1] and "ordinary" not in said[1]
     d01, d02 = (dc.run for dc in exp.domains)
     assert all(arwen_plus.on(part, run) for part in arwen_plus.DYNAMICS for run in (d01, d02))
     assert not arwen_plus.on("ARWEN_PLUS_LAND", d01) and arwen_plus.on("ARWEN_PLUS_LAND", d02)
@@ -439,7 +510,7 @@ def test_go_refuses_before_anything_is_fetched(tmp_path, monkeypatch):
     from gpuwm import go_cli
     from gpuwm.cli import build_parser
     path = tmp_path / "moist_theta.toml"
-    path.write_text(CASE.replace("[shared]\n", "[shared]\nuse_theta_m = 1\n") + f'''
+    path.write_text(CASE.replace("[shared]\n", "[shared]\nuse_theta_m = 1\n").replace("damp_opt = 3", "damp_opt = 1") + f'''
 [fetch]
 source = "hrrr"
 cycle = "2026-05-26T16"
@@ -486,7 +557,7 @@ def member_session():
 def test_an_ensembles_members_take_one_decision_between_them(tmp_path, monkeypatch, capsys, member_session):
     """THE BREAKAGE THIS PREVENTS: members run in threads of one process and the switch is the process's.  A member
     whose configuration the parts do not hold would turn them off in the middle of another member's step."""
-    held, moist = _experiment(tmp_path), _with(_experiment(tmp_path), use_theta_m=1)
+    held, moist = _experiment(tmp_path), _with(_experiment(tmp_path), use_theta_m=1, damp_opt=1)
 
     @arwen_plus.hosts_members
     def run(experiments, packed=False):

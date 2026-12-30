@@ -493,10 +493,12 @@ void sase_solve_partial(const real* __restrict__ e,
                         double* __restrict__ partials,
                         real delta_a, real delta_b, real e_min,
                         int ny, int nx, int bw,
-                        int nblocks, long long ncell)
+                        int nblocks, long long first, long long ncell)
 {
+    // first: where the blocks begin.  0 is the whole field; a range of
+    // levels of a larger domain begins at that domain's own block.
     __shared__ double sdata[5][SASE_TPB];
-    long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long q = first + (long long)blockIdx.x * blockDim.x + threadIdx.x;
     double m[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     bool excluded = false;
     if (bw > 0 && q < ncell) {
@@ -1716,10 +1718,10 @@ void sase_w_sensor_partial(const real* __restrict__ w,
                            real n2_screen, real e_min,
                            double* __restrict__ partials,
                            int ny, int nx, int bw,
-                           int nblocks, long long ncell)
+                           int nblocks, long long first, long long ncell)
 {
     __shared__ double sdata[5][SASE_TPB];
-    long long qq = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long qq = first + (long long)blockIdx.x * blockDim.x + threadIdx.x;
     double m[5] = {0.0, 0.0, 0.0, 0.0, 0.0};
     if (qq < ncell) {
         int i = (int)(qq % nx);
@@ -2558,4 +2560,41 @@ void sase_diff_flux_diag(const real* __restrict__ phi,
     double kf = kfac * (0.5 * ((double)kv[qm] + (double)kv[q]));
     double grad = ((double)phi[q] - (double)phi[qm]) / h;
     out[q] = (real)(fac * (-(double)rho1[col] * kf * grad));
+}
+
+// The outer columns of a domain with lateral boundaries.  The sideways
+// operators above read the opposite edge there (PERIODIC).  A part of the
+// domain beside one edge does not hold the other: for the length of the
+// scheme's call its columns farthest from its edge hold the opposite ones,
+// so its own wrap finds them.
+//   mode 0  rim <- fields
+//   mode 1  kept <- fields, fields <- rim
+//   mode 2  fields <- kept
+// w has nz + 1 levels; of the last two fields the lowest level alone counts.
+extern "C" __global__
+void sase_rim(real* w, real* u, real* v, real* dz, real* theta, real* qv,
+              real* qc, real* qi, real* e, real* ust, real* hfx, real* qfx,
+              real* p, real* t, real* rim, real* kept,
+              const int* __restrict__ cell, const int* __restrict__ place,
+              int count, int nrim, int mode, int nz, int ncol)
+{
+    long long q = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    int levels = 9 * nz + 6;
+    if (q >= (long long)count * levels) return;
+    int level = (int)(q / count), n = (int)(q % count);
+    real* tall[8] = {u, v, dz, theta, qv, qc, qi, e};
+    real* flat[5] = {ust, hfx, qfx, p, t};
+    real* f = w;
+    int k = level;
+    if (level > nz) {
+        int rest = level - (nz + 1);
+        f = rest < 8 * nz ? tall[rest / nz] : flat[rest - 8 * nz];
+        k = rest < 8 * nz ? rest % nz : 0;
+    }
+    real* here = f + (size_t)k * ncol + cell[n];
+    real* there = rim + (size_t)level * nrim + place[n];
+    if (mode == 0) { *there = *here; return; }
+    if (mode == 2) { *here = kept[q]; return; }
+    kept[q] = *here;
+    *here = *there;
 }

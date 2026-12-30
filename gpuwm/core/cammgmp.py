@@ -58,8 +58,9 @@ from gpuwm.core.cam5_memory import CAMMGMP_R8_SLOTS_PER_LEVEL
 #: Device bytes one call may spend on the pools.
 from gpuwm.core.cam5_memory import CAMMGMP_WORKSPACE_BUDGET_BYTES
 #: The scheme's own level bounds: dropmixnuc forms zs(pver-1) from two
-#: layers, so one layer is meaningless; 512 bounds the pool, not physics.
-VERTICAL_LEVEL_BOUNDS = (2, 512)
+#: layers, so one layer is meaningless. The pool is sized from nz, so the
+#: upper bound is the deepest column the acoustic core admits.
+VERTICAL_LEVEL_BOUNDS = (2, 1024)
 
 #: Mass-level float32 inputs (nz, ny, nx), kernel order.
 from gpuwm.core.cam5_memory import CAMMGMP_MASS_INPUTS

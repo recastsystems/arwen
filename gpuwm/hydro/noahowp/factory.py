@@ -100,6 +100,31 @@ def _parent_fields(physics, mode):
     return fields
 
 
+#: The Noah-MP exchange's names of the parent's fields, and those its launches read.
+_PARENT_FIELDS = {"runsrf": "runsfxy", "infxsrt": "runsfxy", "runsub": "runsbxy", "soldrain": "soldrain",
+                  "sfcheadrt": "sfcheadrt", "smois": "smois", "sh2o": "sh2o", "ecan": "ecanxy", "etran": "etranxy",
+                  "edir": "edirxy"}
+_PARENT_READS = ("runsrf", "runsub", "soldrain", "ecan", "etran", "edir")
+#: The same of the exchange on accumulated runoff.
+_ACCUMULATED_FIELDS = {"sfcrunoff": "sfcrunoff", "udrunoff": "udrunoff", "ecan": "qfx", "smois": "smois", "sh2o": "sh2o"}
+_ACCUMULATED_READS = ("sfcrunoff", "udrunoff", "ecan")
+
+
+def _name_parent(component, fields, reads):
+    """Say what the component shares with the parent, for a parent that is stepped in parts (gpuwm.hydro.windows)."""
+    component.parent_fields = {short: "physics.fields." + name for short, name in fields.items()}
+    component.parent_reads = reads
+    return component
+
+
+def prepare_exchange_fields(physics):
+    """The fields :func:`prepare_exchange` adds to its parent, for the driver of one part of the domain."""
+    _parent_fields(physics, "coupled")
+
+
+prepare_terrain_exchange_fields = prepare_exchange_fields
+
+
 def _parent_inputs(fields, physics, settings, options):
     return dict(runsrf=fields["infxsrt"], runsub=fields["runsbxy"],
                 soldrain=fields["soldrain"], sfcheadrt=fields["sfcheadrt"],
@@ -138,7 +163,7 @@ def prepare_exchange(*, settings, options, state, physics, device_id, mode, comp
         weights=arrays["exchange_weights"], **_parent_inputs(fields, physics, settings, options))
     component.restart_identity["hydrofabric"] = fabric.restart_identity
     component.restart_identity["catchment_ids"] = list(fabric.catchment_ids)
-    return component
+    return _name_parent(component, _PARENT_FIELDS, _PARENT_READS)
 
 
 def prepare_accumulated_exchange(*, settings, options, state, physics, device_id, mode, components):
@@ -177,7 +202,7 @@ def prepare_accumulated_exchange(*, settings, options, state, physics, device_id
         numerics=settings.get("numerics", "fast"))
     component.restart_identity["hydrofabric"] = fabric.restart_identity
     component.restart_identity["catchment_ids"] = list(fabric.catchment_ids)
-    return component
+    return _name_parent(component, _ACCUMULATED_FIELDS, _ACCUMULATED_READS)
 
 
 def prepare_accumulated_exchange_memory(*, settings, options, context, components):
@@ -199,11 +224,11 @@ def prepare_terrain_exchange(*, settings, options, state, physics, device_id, mo
                for key in ("offsets", "indices", "weights")}
     if fields["runsfxy"].device.id != device_id:
         raise ValueError("terrain exchange parent differs from the prepared driver card")
-    return PreparedRasterExchange(
+    return _name_parent(PreparedRasterExchange(
         **mapping, **_parent_inputs(fields, physics, settings, options),
         destination_shape=options["destination_shape"],
         parent_grid_sha256=options["parent_grid_sha256"],
-        terrain_grid_sha256=options["terrain_grid_sha256"])
+        terrain_grid_sha256=options["terrain_grid_sha256"]), _PARENT_FIELDS, _PARENT_READS)
 
 
 def prepare_slab_memory(*, settings, options, context, components):

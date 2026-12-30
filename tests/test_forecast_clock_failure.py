@@ -1,10 +1,12 @@
 """A hosted forecast preserves a clock refusal in its terminal event."""
+import os
 from types import SimpleNamespace
 
 import pytest
 
 from conftest import requires_cupy
 from gpuwm.core.adaptive_clock import NestDivideRefusal
+from gpuwm.resume import KEEP_CHECKPOINTS_ENV
 
 
 @requires_cupy
@@ -46,6 +48,7 @@ def test_hosted_clock_refusal_keeps_its_type_message_and_exit_code(
                          observer=progress_callback)
 
     monkeypatch.setattr(runtime, "run_experiment", hosted)
+    monkeypatch.delenv(KEEP_CHECKPOINTS_ENV, raising=False)
     run_dir = tmp_path / "run"
     plan = load_plan(_write_plan(tmp_path, config, run_dir))
     with EventStream(run_dir / EVENTS_FILENAME, mirror=None) as events:
@@ -62,3 +65,5 @@ def test_hosted_clock_refusal_keeps_its_type_message_and_exit_code(
             "failed-run-receipt.json").is_file()
     # The standalone module retains its documented refusal return code.
     assert runner.main(arguments(tmp_path / "standalone-tree")) == 2
+    # Neither door leaves its number of checkpoints to the next forecast of this process, which then removed its own.
+    assert KEEP_CHECKPOINTS_ENV not in os.environ

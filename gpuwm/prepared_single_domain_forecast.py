@@ -12,6 +12,7 @@ the experiment through gpuwm's existing atomic writer and carry
 
 from __future__ import annotations
 
+from gpuwm.config_authority import read_config_tables, read_config_text
 from gpuwm.physics_registry import canonical_template_id
 
 import argparse
@@ -49,7 +50,7 @@ if str(REPO) not in sys.path:
 from gpuwm.core import bucket_totals, streaming  # noqa: E402
 from gpuwm.resume import (  # noqa: E402
     add_retention_argument, apply_retention_argument, newest_set_by_default)
-from gpuwm import __version__  # noqa: E402
+from gpuwm import __version__, stability_retry  # noqa: E402
 from gpuwm.config import EPSSM_AUTO, radiation_scheme_ids, suite_epssm  # noqa: E402
 from gpuwm.core.nssl2_contract import (  # noqa: E402
     CONTRACT_ID as NSSL2_CONTRACT_ID,
@@ -97,7 +98,10 @@ from gpuwm.ingest.prepared_cache import (  # noqa: E402
     PreparedCacheReader,
     refuse_old_southern_winds,
     PreparedHeadReader,
+    changed_after_preparing,
+    prepare_again_command,
     prepared_cache_identity,
+    say_forms_moved_since,
     undelayed_identity_defaults,
 )
 from gpuwm.native_wrf_contract import (  # noqa: E402
@@ -112,7 +116,7 @@ from gpuwm.progress_log import (  # noqa: E402
     ProgressOptions, add_progress_arguments)
 from gpuwm.ingest.memory_refusal import InitializationMemoryRefused  # noqa: E402
 from gpuwm.receipt_paths import receipt_basename  # noqa: E402
-from gpuwm.supervisor import atomic_write_json  # noqa: E402
+from gpuwm.supervisor import NewestRecord, atomic_write_json  # noqa: E402
 from gpuwm.physics_compat import (  # noqa: E402
     COMPOSITION_SUITE_PROFILE_IDS,
     KESSLER_PROFILE_ID,
@@ -895,6 +899,19 @@ _LBC_DYNAMICS_FIELDS = ("mu", "phi", "theta", "u", "v")
 _LBC_FIELDS = tuple(sorted((*_LBC_DYNAMICS_FIELDS, "qv")))
 
 
+def _driver_after_the_filter(before, state):
+    """The physics driver the forecast runs with: a digital filter ends with a new one.
+
+    The run's own reports read this one.  From the driver before the filter they told of rivers at their start,
+    however long the forecast was.  What the lakes started from was found before the filter; a pass only carries them.
+    """
+    driver = state.physics
+    lakes = getattr(before, "lake_initialization_receipt", None)
+    if lakes is not None:
+        driver.lake_initialization_receipt = lakes
+    return driver
+
+
 def _ring_hydrometeor_record(state, cfg):
     """:func:`gpuwm.ingest.lateral_bc.hydrometeor_ring_receipt` for the
     root's own boundary inventory, as the run record carries it."""
@@ -1112,7 +1129,8 @@ def runner_capabilities() -> dict[str, object]:
                 "FR_LAND and HSURF are once-per-cycle invariants, "
                 "broadcast after an invariance proof; soil is read from "
                 "land cells only and is missing over water",
-                "ICON-EU publishes no sea-ice fraction, so none is read",
+                "ICON-EU publishes no sea-ice fraction; it is read from "
+                "the newest GFS analysis at least 3 h older",
                 "the domain must lie inside lat 25.5625..70.875, lon "
                 "-24.625..63.1875, where every point the remap reads is "
                 "inside the published cells",
@@ -1132,10 +1150,9 @@ def runner_capabilities() -> dict[str, object]:
             "limitations": [
                 "initialises from DWD's native ICON-D2 mesh (GDT 101), "
                 "remapped by gdt101_remap onto the WPS domain plus a "
-                "0.25-degree halo at 0.02 degrees; pressure-level moisture "
-                "is derived from relative humidity",
-                "DWD's ICON-D2 pressure ladder stops at 200 hPa, so the "
-                "model top can be no higher than 200 hPa",
+                "0.25-degree halo at 0.02 degrees",
+                "the 65 native model levels reach about 60 hPa, so the "
+                "model top can be no higher than 60 hPa",
                 "the domain must lie inside lat 44.0..57.3, lon 0.0..17.3, "
                 "where every cell the remap reads is published",
                 "not yet accepted by unchanged stock WRF",
@@ -1204,9 +1221,9 @@ def runner_capabilities() -> dict[str, object]:
             "physics_profile_ids_semantics": source_profile_ids_semantics,
             "limitations": [
                 "initialises from GDPS's 15 km pressure-level product; "
-                "the soil column is the single 0-10 cm ISBA layer the "
-                "product publishes, anchored by skin and deep-soil "
-                "temperature",
+                "the top soil layer is the single 0-10 cm ISBA layer the "
+                "product publishes, and the layers below it are read from "
+                "GFS at the same valid time",
                 "orography, land mask and ice analysis are the "
                 "once-per-cycle analysis invariants, broadcast after an "
                 "invariance proof",
@@ -1225,9 +1242,9 @@ def runner_capabilities() -> dict[str, object]:
             "physics_profile_ids_semantics": source_profile_ids_semantics,
             "limitations": [
                 "initialises from HRDPS's 2.5 km pressure-level product "
-                "on its rotated lattice; the soil column is the single "
-                "0-10 cm layer the product publishes, anchored by skin "
-                "and deep-soil temperature",
+                "on its rotated lattice; the top soil layer is the single "
+                "0-10 cm layer the product publishes, and the layers below "
+                "it are read from GFS at the same valid time",
                 "the land mask and ice analysis are the analysis-lead "
                 "invariants, broadcast after an invariance proof",
                 "covers HRDPS's continental domain only",
@@ -1246,9 +1263,9 @@ def runner_capabilities() -> dict[str, object]:
             "physics_profile_ids_semantics": source_profile_ids_semantics,
             "limitations": [
                 "initialises from RDPS's 10 km pressure-level product on "
-                "its rotated lattice; the soil column is the single "
-                "0-10 cm layer the product publishes, anchored by skin "
-                "and deep-soil temperature",
+                "its rotated lattice; the top soil layer is the single "
+                "0-10 cm layer the product publishes, and the layers below "
+                "it are read from GFS at the same valid time",
                 "orography, land mask and ice analysis are the "
                 "once-per-cycle analysis invariants, broadcast after an "
                 "invariance proof",
@@ -1733,6 +1750,8 @@ class PreparedForecastInputs:
     #: The forcing offsets in seconds of a sub-hourly mapped preparation
     #: (a hex parent's 15-minute frames); ``None`` for whole-hour leads.
     forcing_offsets_seconds: tuple[int, ...] | None = None
+    #: The header of the prepared cache: what this start was prepared with, and by which release.
+    prepared_header: Mapping[str, object] | None = field(default=None, repr=False, compare=False)
 
     @property
     def forcing_seconds(self) -> tuple[int, ...]:
@@ -1826,15 +1845,26 @@ def _history_output_schedule(
         return float(-(-at // step_seconds) * step_seconds)
 
     begin = Fraction(float(begin_seconds))
-    periods = _history_period_count(float(Fraction(float(run_seconds))
-                                          - begin), cadence_seconds)         if begin else _history_period_count(run_seconds, cadence_seconds)
+    if step_seconds is not None:
+        # A begin on a 40/3 s step (920/3 s) is no binary fraction: taken as
+        # it comes, a frame that lies on a step moved on to the next one.
+        # A begin off the steps (a second interval of 1800.5 s) stays itself.
+        exact = begin.limit_denominator(Fraction(step_seconds).denominator)
+        begin = exact if float(exact) == float(begin_seconds) else begin
+    left = Fraction(float(run_seconds)) - begin
+    # A run that ends on this lattice's first alarm has that one frame: ten
+    # minute output for an hour, then hourly, in a two hour run.
+    periods = 0 if begin and not left else _history_period_count(
+        float(left), cadence_seconds)
     cadence = Fraction(float(cadence_seconds))
     records = []
     for index in range(periods + 1):
-        if (end_seconds is not None
-                and begin + index * cadence > Fraction(float(end_seconds))):
-            break
         offset_seconds = on_step(begin + index * cadence)
+        # The clock asks the end of the step a frame lands on: 7200 s at a
+        # 54 s step is written at 7236 s, which an end of 7200 s leaves out.
+        if (end_seconds is not None
+                and Fraction(offset_seconds) > Fraction(float(end_seconds))):
+            break
         if interval2_seconds and offset_seconds > change_seconds:
             break
         if quicklook is not None:
@@ -1844,9 +1874,8 @@ def _history_output_schedule(
                 continue
         valid_time = start_time + timedelta(seconds=offset_seconds)
         # A root step that is not whole seconds names its frame by the
-        # second it falls in, as WRF's 19-character stamp does.
-        if valid_time.microsecond != 0 and (
-                step_seconds is None or cadence % step_seconds == 0):
+        # second it falls in, as WRF's 19-character stamp and the writer do.
+        if valid_time.microsecond != 0 and step_seconds is None:
             raise ValueError(
                 "history cadence produces sub-second valid times that cannot "
                 "be represented by second-complete WRF history filenames")
@@ -2794,7 +2823,7 @@ def materialize_named_source_authorities(
         base_experiment_config, "base experiment config")
     base_wps_namelist = _require_file(
         base_wps_namelist, "base WPS namelist")
-    base_text = base_experiment_config.read_text(encoding="utf-8")
+    base_text = read_config_text(base_experiment_config)
     rendered, exp, validation = _render_materialized_experiment(
         base_text, source=source, profile=physics_profile,
         origin=str(base_experiment_config))
@@ -3036,6 +3065,10 @@ def _stability_diagnosis(sample: Mapping[str, object], state, run) -> str:
     )
 
 
+#: The writer of each progress file that steps replace.
+_BEATS: dict[Path, NewestRecord] = {}
+
+
 def _atomic_json(path: Path, payload, *, heartbeat: bool = False,
                  durable: bool = True) -> None:
     """Publish one JSON document atomically, via the supervisor's replace.
@@ -3049,8 +3082,22 @@ def _atomic_json(path: Path, payload, *, heartbeat: bool = False,
     doctrine: bounded 0.50 s retry for everyone, then durable receipts
     fail loudly while a heartbeat quarantines its temporary and the
     worker stays up.
+
+    A heartbeat that need not be durable is published off the stepping
+    thread (:class:`gpuwm.supervisor.NewestRecord`); any later document at
+    the same path waits for it, so no beat lands after a status.
     """
-    atomic_write_json(Path(path), _strict_json(payload),
+    path = Path(path)
+    if heartbeat and not durable:
+        beats = _BEATS.get(path)
+        if beats is None:
+            beats = _BEATS[path] = NewestRecord(path)
+        beats.put(_strict_json(payload))
+        return
+    beats = _BEATS.pop(path, None)
+    if beats is not None:
+        beats.settle()
+    atomic_write_json(path, _strict_json(payload),
                       _quarantine_on_permission_error=heartbeat,
                       durable=durable)
 
@@ -3629,271 +3676,31 @@ def _provenance_receipt() -> dict:
         return {"unavailable": f"{type(error).__name__}: {error}"}
 
 
-#: Attempts per identity resolution.  The failure this exists for is
-#: transient and environmental -- a ``git`` that does not spawn -- not a
-#: repository answering "no".  Two retries cost milliseconds on a
-#: healthy box and are not paid at all outside the one install shape
-#: that can degrade this way (see :func:`_runtime_provenance`).
-_IDENTITY_ATTEMPTS = 3
-#: An answer slower than this is not a git that failed to launch, so it is not asked for again.
-_SLOW_IDENTITY_SECONDS = 10.0
-
-#: The ``identity_source`` values a CHECKOUT can only reach by falling
-#: THROUGH the git branch of :func:`gpuwm.runtime_manifest.provenance`:
-#: that branch catches ``(OSError, SubprocessError)`` around its three
-#: ``git`` calls and continues down the ladder rather than raising, so
-#: one subprocess that fails to start re-answers the whole question from
-#: a lower rung.  The manifest rung is deliberately absent -- it is
-#: resolved BEFORE git and so is never a fall-through.
-_GIT_FALLTHROUGH_SOURCES = frozenset({
-    "installed-editable-source",
-    "installed-wheel-record",
-    "runtime-module-sha256-only",
-})
-
-#: The identity of a tree that is neither a manifest, nor a checkout,
-#: nor an installed distribution: a source tree someone copied into
-#: place.  The per-module digests in :func:`_runtime_source_identity`
-#: still bind what ran.
-_UNRESOLVED_PROVENANCE: Mapping[str, object] = MappingProxyType({
-    "git_commit": None, "git_tree": None, "git_status_short": None,
-    "identity_source": "runtime-module-sha256-only",
-    "distribution_manifest_sha256": None, "installed_wheel": None,
-    "installed_editable": None,
-})
-
-
 def _runtime_provenance() -> dict[str, object]:
-    """Which install is executing, asked so a git hiccup cannot rename it.
+    """Which install is executing (:func:`gpuwm.runtime_manifest.settled_provenance`).
 
-    One resolver for all three installs (``gpuwm.runtime_manifest``).
-    Its git branch, though, is the one place a healthy checkout can
-    answer as something else entirely.  ``provenance`` wraps its three
-    ``git`` calls in ``except (OSError, subprocess.SubprocessError):
-    pass`` and CONTINUES to the editable/wheel ladder, so a single
-    ``git rev-parse`` that fails to spawn moves ``identity_source``,
-    ``git_commit``, ``git_tree``, ``git_status_short`` and one of
-    ``installed_wheel`` / ``installed_editable`` in one step, with
-    nothing on disk changed.  That is the cheap event this run's receipt
-    was destroyed by; see :func:`_runtime_source_identity_change`.
-
-    So a checkout that did not answer ``"git"`` is asked again.  The
-    precondition is a FILESYSTEM one -- ``.git`` is a name on disk --
-    because :func:`gpuwm.runtime_manifest.git_checkout_root` answers the
-    same question by spawning git, and during the outage this exists for
-    it would answer "not a checkout" every time and skip the retry that
-    fixes it.  A wheel install has no ``.git`` and so pays nothing.
+    A tree that is neither a manifest, nor a checkout, nor an installed
+    distribution answers with the unresolved identity: the per-module digests in
+    :func:`_runtime_source_identity` still bind what ran.
     """
 
-    from gpuwm.runtime_manifest import IdentityError, provenance
-
-    identity: dict[str, object] = dict(_UNRESOLVED_PROVENANCE)
-    for attempt in range(_IDENTITY_ATTEMPTS):
-        asked = time.monotonic()
-        try:
-            identity = dict(provenance(REPO))
-        except IdentityError:
-            identity = dict(_UNRESOLVED_PROVENANCE)
-        if identity.get("identity_source") not in _GIT_FALLTHROUGH_SOURCES:
-            break
-        if not (REPO / ".git").exists():
-            # Not a checkout at all.  This rung's answer is the truth
-            # rather than a degraded one -- pip knows exactly which
-            # artifact it wrote, and RECORD says so -- so asking again
-            # would only buy the same answer three times.
-            break
-        if time.monotonic() - asked > _SLOW_IDENTITY_SECONDS:
-            # Git was launched and ran out of its time (a copied checkout on a busy machine
-            # reads every file again at each status).  Three such waits in a row passed the
-            # stall bound, and a finished forecast was stopped for its commit name.
-            break
-        if attempt + 1 < _IDENTITY_ATTEMPTS:
-            time.sleep(0.1 * (attempt + 1))
-    # A checkout that STILL did not answer "git" has now been asked
-    # _IDENTITY_ATTEMPTS times, so this is no longer a hiccup: git
-    # cannot be launched at all.  The rung that answered instead reports
-    # on the tree PIP WAS POINTED AT, which in a linked worktree is a
-    # different tree entirely -- measured here: the worktree executing
-    # is eada530d and the editable rung answered c1b32d0, the main
-    # checkout's HEAD.  Neither this module nor anything in
-    # ``source_sha256`` came out of that tree, so the top-level commit
-    # is re-read from REPO's own ``.git``.
-    if (identity.get("identity_source") in _GIT_FALLTHROUGH_SOURCES
-            and (REPO / ".git").exists()):
-        identity.update(_repo_head_identity())
-    return identity
-
-
-def _repo_head_identity() -> dict[str, object]:
-    """The git half of the identity, for REPO and no other tree.
-
-    ``git_commit`` is read out of ``.git`` bytes in a format git has not
-    changed in its lifetime, so a process that cannot SPAWN git can
-    still say which commit is executing.  Worktree-aware, which is what
-    matters here: ``.git`` is a FILE in a linked worktree and this
-    project's work happens almost entirely in them.
-
-    ``git_tree`` and ``git_status_short`` stay ``None``, and say so: the
-    tree id lives inside the commit object and the working tree cannot
-    be inspected without git at all.  The comparison reads ``None`` as
-    "this was not asked" rather than as an answer.
-    """
-
-    from gpuwm.provenance import git_dir_identity
+    from gpuwm.runtime_manifest import (
+        IdentityError, UNRESOLVED_PROVENANCE, settled_provenance)
 
     try:
-        head = git_dir_identity(REPO)
-    except Exception:                                   # noqa: BLE001
-        head = None
-    return {
-        "git_commit": None if head is None else str(head["commit_full"]),
-        "git_tree": None,
-        "git_status_short": None,
-    }
-
-
-def _tracked_status_lines(value: object) -> list[str] | None:
-    """``git status --short`` with its untracked (``??``) rows dropped.
-
-    ``None`` in, ``None`` out, because "nobody asked git" and "git found
-    nothing" are different statements and the caller reads the
-    difference.
-
-    Untracked files are not the forecast implementation.  A run that
-    writes anything inside the checkout creates them -- ``runs/`` is not
-    ignored, so a single scratch file lands in ``git status --short`` as
-    ``?? runs/...`` -- and comparing the raw list made such a run fail
-    its own receipt for having produced output.  Measured in this
-    worktree: 0 status lines before ``touch runs/probe``, 1 after.
-
-    What survives the filter is every TRACKED path git reports as
-    modified, added, deleted or renamed, which is the signal worth
-    keeping: it catches an edit to a tracked file anywhere in the tree,
-    including the many that ``source_sha256`` does not hash.
-    """
-
-    if value is None:
-        return None
-    return [str(line) for line in value if not str(line).startswith("??")]
-
-
-def _untracked_blind(value: object) -> object:
-    """One identity component with its untracked-file COUNT removed.
-
-    ``installed_editable`` carries ``git.untracked_files`` -- an integer
-    counting exactly the rows :func:`_tracked_status_lines` drops -- so
-    on an editable install one scratch file moves the identity twice.
-    ``git.dirty`` and ``git.dirty_files`` count TRACKED changes and are
-    left alone, on purpose: they are the same signal the filtered status
-    lines carry, arriving from the other install shape.
-    """
-
-    if not isinstance(value, Mapping):
-        return value
-    git = value.get("git")
-    if not isinstance(git, Mapping) or "untracked_files" not in git:
-        return value
-    return {**value,
-            "git": {key: item for key, item in git.items()
-                    if key != "untracked_files"}}
+        return settled_provenance(REPO)
+    except IdentityError:
+        return dict(UNRESOLVED_PROVENANCE)
 
 
 def _runtime_source_identity_change(
         before: Mapping[str, object], after: Mapping[str, object],
 ) -> str | None:
-    """Name the component that moved, or ``None`` if nothing did.
+    """The part of the implementation that moved during the run, or ``None``."""
 
-    A plain ``before != after`` conflated unrelated events, and the
-    cheap ones destroyed the expensive one.  A finished forecast --
-    every step integrated, every ``wrfout`` frame written and verified
-    -- loses its receipt to ``forecast runtime implementation changed
-    during run`` in two shapes that share no code with an implementation
-    change:
+    from gpuwm.runtime_manifest import implementation_change
 
-    * one ``git rev-parse`` failing to spawn at the end of the run,
-      which drops :func:`gpuwm.runtime_manifest.provenance` through its
-      git branch and re-answers ``identity_source``, ``git_commit``,
-      ``git_tree``, ``git_status_short`` and ``installed_wheel`` /
-      ``installed_editable`` from a lower rung, all at once (that one is
-      now also retried -- see :func:`_runtime_provenance` -- so reaching
-      this comparison degraded is rare);
-    * the run creating ONE untracked file inside the checkout, which
-      appends a ``??`` row to ``git_status_short`` and increments
-      ``installed_editable.git.untracked_files``.  ``runs/`` is not
-      ignored, so that is not an unusual run: it is a run that writes
-      where it was told to.
-
-    So the components are compared on their own terms:
-
-    * ``source_sha256`` is compared ALWAYS and strictly.  It is read
-      from bytes on disk, it hashes the ten modules that ARE this
-      forecast implementation, it cannot fail to resolve, and it is what
-      makes skipping anything else survivable.
-    * ``git_commit`` and ``git_tree`` are compared whenever BOTH ends
-      resolved them.  ``None`` means "this was not asked", which is an
-      unanswered question rather than a changed answer.
-      :func:`_runtime_provenance` guarantees both describe REPO, so they
-      stay comparable even when the rung underneath them changed.
-    * ``git_status_short`` is compared, both ends resolved, over TRACKED
-      paths only.
-    * ``distribution_manifest_sha256``, ``installed_wheel``,
-      ``installed_editable`` and ``installed_source_content`` are
-      compared only when the SAME rung answered at both ends.  A sealed
-      manifest, a wheel RECORD, an editable git tree and a source tree's
-      content answer different questions, and one rung's answer
-      measured against another's is not a comparison.
-    * ``identity_source`` is not compared at all.  It names which
-      RESOLVER answered, not which code is executing, and the only way
-      it moves while every digest above holds is the fall-through this
-      exists for.  An install genuinely replaced mid-run rewrites the
-      ten hashed modules and is caught by ``source_sha256``.
-
-    That is narrower than the old test in exactly one case: a commit
-    that lands mid-run, touches none of the ten hashed files and no
-    tracked file at all, AND coincides with a git failure at one end.
-    Every other real change still fails: a tracked edit to a hashed file
-    moves ``source_sha256``, a tracked edit anywhere else moves the
-    filtered ``git_status_short``, and a HEAD that moves while git works
-    moves ``git_commit``.
-    """
-
-    if before == after:
-        return None
-    # 1. The bytes on disk.  Always, strictly.
-    first = dict(before.get("source_sha256") or {})
-    second = dict(after.get("source_sha256") or {})
-    for name in sorted(set(first) | set(second)):
-        if first.get(name) != second.get(name):
-            return (f"source_sha256 {name} {first.get(name)} -> "
-                    f"{second.get(name)}")
-    # 2. The commit and the tree, whenever both ends resolved them.
-    #    _runtime_provenance guarantees both describe REPO and no other
-    #    tree, so they stay comparable even across a changed rung.
-    for field in ("git_commit", "git_tree"):
-        one, other = before.get(field), after.get(field)
-        if one is None or other is None:
-            continue
-        if one != other:
-            return f"{field} {one!r} -> {other!r}"
-    # 3. The rung's OWN artifact, only when the same rung answered at
-    #    both ends.  A wheel RECORD, an editable source tree and a
-    #    sealed manifest answer three different questions; comparing one
-    #    rung's answer against another's is not a comparison at all.
-    if before.get("identity_source") == after.get("identity_source"):
-        for field in ("distribution_manifest_sha256", "installed_wheel",
-                      "installed_editable", "installed_source_content"):
-            one = _untracked_blind(before.get(field))
-            other = _untracked_blind(after.get(field))
-            if one is None or other is None:
-                continue
-            if one != other:
-                return f"{field} {one!r} -> {other!r}"
-    # 4. The working tree, tracked paths only.
-    one = _tracked_status_lines(before.get("git_status_short"))
-    other = _tracked_status_lines(after.get("git_status_short"))
-    if one is not None and other is not None and one != other:
-        return f"git_status_short {one!r} -> {other!r}"
-    return None
+    return implementation_change(before, after)
 
 
 def _runtime_source_identity() -> dict[str, object]:
@@ -4885,7 +4692,7 @@ def _validate_physics(
 
 
 def _validate_front_door_physics_proof(
-        proof: Mapping[str, object], *, source: str, profile: str | None, cfg,
+        proof: Mapping[str, object], *, source: str, profile: str | None, cfg, prepare_again: str | None = None,
 ) -> dict[str, object] | None:
     """Verify v3's explicit physics receipt without rewriting v2 history.
 
@@ -4976,9 +4783,8 @@ def _validate_front_door_physics_proof(
             else "")
         raise ValueError(
             f"{label} v3 preparation proof physics selection differs from "
-            f"the hash-bound experiment/profile: {shown}. Prepare again with this build "
-            "to bind the current scheme implementations; the old prepared state "
-            "cannot be integrated under different physics.")
+            f"the hash-bound experiment/profile: {shown}. Prepare again: a prepared state cannot be "
+            "integrated under other physics" + (f". The command: {prepare_again}" if prepare_again else ""))
     return expected
 
 
@@ -5884,7 +5690,10 @@ def _validate_packaged_mapped_evidence(
                 "status": "PASS",
                 "field": "terrain_height",
                 "coordinate_match": "exact_equivalent_contiguous_subset",
-                "invariant_across_all_supplement_times": True,
+                # A storm-following source brings the ground under each of
+                # its grids; the receipt then lists them.
+                "invariant_across_all_supplement_times": not (
+                    isinstance(alignment, dict) and alignment.get("grids")),
             }
             if (not isinstance(alignment, dict)
                     or any(alignment.get(key) != value
@@ -6450,15 +6259,33 @@ def _validate_source_identity(
     return identity
 
 
+def _static_file_identity(path: Path) -> tuple[int, ...]:
+    """Track immutable static publication across receipt, decode and final hash."""
+    from gpuwm.held_file import identity
+    return identity(path)
+
+
+def _static_file_still(path: Path, held, same_bytes) -> tuple[int, ...]:
+    """The identity to hold from now on: a new status time alone, or an equal copy in its place, is no change."""
+    from gpuwm.held_file import still_held, what_moved
+    found = still_held(held, lambda: _static_file_identity(path), same_bytes)
+    if found is None:
+        raise RuntimeError("native static cache changed during preflight")
+    if found != held:
+        print(f"    {path.name} {what_moved(held, found)}; its checksum is unchanged and the run goes on", flush=True)
+    return found
+
+
 def _validate_artifact_record(
         record, *, expected_path: str, actual: Path, label: str,
+        verified_sha256: str | None = None,
 ) -> None:
     if not isinstance(record, dict) or set(record) != {"path", "bytes", "sha256"}:
         raise ValueError(f"{label} artifact record is malformed")
     expected = {
         "path": expected_path,
         "bytes": actual.stat().st_size,
-        "sha256": _sha256(actual),
+        "sha256": _sha256(actual) if verified_sha256 is None else verified_sha256,
     }
     if record != expected:
         raise ValueError(f"{label} artifact record differs from the supplied file")
@@ -6636,6 +6463,9 @@ def refuse_ring_without_numbers(cfg, reader, *, source: str,
     without their numbers, and the scheme sized them at its limits for the
     whole forecast; the same preparation's start lacks them too
     (gpuwm.boundary_fields RING_NUMBERS_SINCE names the release per scheme).
+    A ring that lacks the numbers of a scheme that sizes its own start (NSSL,
+    Milbrandt-Yau, NTU) is not refused: they are worked out as
+    it is read (gpuwm.ingest.edge_numbers.number_sealed_edge).
     Only a start is refused here: a resume is judged against its
     checkpoint's own identity.
     """
@@ -6985,7 +6815,7 @@ def _tolerated_absent_run_fields(
     was prepared for a different clock and is refused by name).
     """
     from gpuwm.ingest.prepared_cache import (
-        DEFAULT_TOLERANT_IDENTITY_FIELDS, _run_config_defaults)
+        AS_PREPARED, DEFAULT_TOLERANT_IDENTITY_FIELDS, _run_config_defaults)
 
     observed_run = {}
     if isinstance(observed, Mapping):
@@ -7003,14 +6833,15 @@ def _tolerated_absent_run_fields(
     for name in names:
         if name in observed_run or name not in run:
             continue
-        if run[name] != not_in_use[f"run.{name}"]:
+        as_prepared = run[name] in AS_PREPARED.get(f"run.{name}", ())
+        if run[name] != not_in_use[f"run.{name}"] and not as_prepared:
             continue
         overrides.append({
             "field": f"domain_config.run.{name}",
             "prepared_identity": "field-absent",
             "current_loader_default": run.pop(name),
             "model_state_or_physics_changed": False,
-            "reason": (
+            "reason": "prepared before this version; the start keeps the boundary data it has" if as_prepared else (
                 "the field joined RunConfig after this bundle was "
                 "prepared and holds its not-in-use value, which no code "
                 "read at preparation time"),
@@ -7030,15 +6861,21 @@ def _tolerated_absent_domain_fields(
     history window joining the document refused every bundle prepared
     before it on this route.  No map, no tolerance.
     """
-    from gpuwm.ingest.prepared_cache import DEFAULT_TOLERANT_IDENTITY_FIELDS
+    from gpuwm.ingest.prepared_cache import DEFAULT_TOLERANT_IDENTITY_FIELDS, GIVEN_AS_READ_IDENTITY_FIELDS
 
-    if not not_in_use:
-        return []
     observed_domain = {}
     if isinstance(observed, Mapping) and isinstance(
             observed.get("domain_config"), Mapping):
         observed_domain = observed["domain_config"]
-    overrides = []
+    overrides = [{
+        "field": f"domain_config.{name}",
+        "prepared_identity": "field-absent",
+        "current_loader_default": domain.pop(name),
+        "model_state_or_physics_changed": True,
+        "reason": "prepared before this version; the value is given to the start as it is read",
+    } for name, given in GIVEN_AS_READ_IDENTITY_FIELDS.items() if name not in observed_domain and domain.get(name) == given]
+    if not not_in_use:
+        return overrides
     for name in sorted(path for path in DEFAULT_TOLERANT_IDENTITY_FIELDS
                        if "." not in path):
         if (name in observed_domain or name not in domain
@@ -7093,7 +6930,7 @@ def _dropped_preparation_inert_fields(
     """
     from gpuwm.ingest.prepared_cache import (
         INERT_DIAGNOSTIC_IDENTITY_FIELDS, NON_TRAJECTORY_IDENTITY_FIELDS,
-        PREPARATION_INERT_RUN_FIELDS)
+        PREPARATION_INERT_RUN_FIELDS, with_wrf_scalar_mixing)
 
     paths = sorted(path for path in (PREPARATION_INERT_RUN_FIELDS
                                      | INERT_DIAGNOSTIC_IDENTITY_FIELDS
@@ -7113,6 +6950,20 @@ def _dropped_preparation_inert_fields(
     if not isinstance(observed_domain, dict):
         observed_domain = {}
     overrides = []
+    # The tree route settles this in compare_prepared_domain_config.  THE BREAKAGE: every start of 3.1.2 and 3.1.3 with
+    # scalar_pblmix = 0 passed the launch's own check and was refused here, after the forecast had begun.
+    mixed = table(with_wrf_scalar_mixing(observed_domain), "run.").get("scalar_pblmix")
+    prepared = table(observed_domain, "run.").get("scalar_pblmix", "field-absent")
+    if mixed is not None and mixed != prepared:
+        observed_domain["run"]["scalar_pblmix"] = mixed
+        overrides.append({
+            "field": "domain_config.run.scalar_pblmix",
+            "prepared_identity": prepared,
+            "current_loader_default": mixed,
+            "model_state_or_physics_changed": False,
+            "reason": ("no code on the preparation path reads it, and the run takes the value WRF settles whatever the "
+                       "start was prepared under"),
+        })
     for path in paths:
         name = path.removeprefix("run.")
         prepared = table(observed_domain, path).pop(name, "field-absent")
@@ -7134,7 +6985,7 @@ def _dropped_preparation_inert_fields(
 def _resolve_cache_identity_compatibility(
         *, source: str, observed: Mapping[str, object],
         expected: Mapping[str, object],
-        not_in_use: Mapping[str, object] | None = None,
+        not_in_use: Mapping[str, object] | None = None, prepare_again: str | None = None,
 ) -> tuple[Mapping[str, object], Mapping[str, object]]:
     if observed == expected:
         return expected, MappingProxyType({
@@ -7184,7 +7035,8 @@ def _resolve_cache_identity_compatibility(
     raise ValueError(
         "prepared cache identity differs from the requested source, static "
         "data, configuration, namelist, or allowed legacy default: "
-        + _describe_identity_difference(observed_cmp, compatible))
+        + _describe_identity_difference(observed_cmp, compatible)
+        + (f". Prepare again with: {prepare_again}" if prepare_again else ""))
 
 
 def _describe_identity_difference(observed, expected, limit: int = 8) -> str:
@@ -7422,6 +7274,7 @@ def preflight_prepared_forecast(
         runtime_run_overrides: Mapping[str, object] | None = None,
         runtime_history_variables: tuple[str, ...] | None = None,
         branch_config: Path | None = None,
+        _compile_preview=None,
 ) -> PreparedForecastInputs:
     """Validate every portable preparation authority without importing CuPy.
 
@@ -7573,19 +7426,6 @@ def preflight_prepared_forecast(
     # [perturbation] is applied by run_prepared_forecast to the restored
     # state; its refusal here was retired with that apply step.
     refuse_unrouted_spawn(source_exp, "prepared single-domain forecast")
-    # NO streaming refusal here.  This route wires a streamed-domain builder
-    # (streaming.builders_for_tree, below), so mode = 'on' is something it
-    # can do rather than something to refuse at admission.  The refusal that
-    # used to stand here outlived the wiring by a release: it was written
-    # when the route passed no builders, and it went on rejecting the one
-    # mode that asks for streaming unconditionally -- with a message saying
-    # the route "wires no streamed-domain builder" -- while mode = 'auto'
-    # went through the very builder it said did not exist.
-    # refuse_unrouted_streaming is still the right answer for a route that
-    # genuinely reads nothing -- see its docstring -- but `gpuwm run` is no
-    # longer such a route: it wires builders_for_tree on its tree arm and
-    # standalone_domain_builder on its single-domain arm, so its own copy
-    # of this refusal is gone too.
     layout = _resolve_prepared_layout(
         source=source, prepared_root=prepared_root, proof=proof,
         source_exp=source_exp, domain_bundle=domain_bundle)
@@ -7635,7 +7475,13 @@ def preflight_prepared_forecast(
         exp, physics_profile, run_seconds, history_interval_seconds,
         source=source, expert_acknowledgements=expert_acknowledgements)
     front_door_physics = _validate_front_door_physics_proof(
-        proof, source=source, profile=physics_profile, cfg=prepared_run)
+        proof, source=source, profile=physics_profile, cfg=prepared_run,
+        prepare_again=prepare_again_command(prepared_root, experiment_config))
+    # The forecast command alone may supply a CPU-only prediction. A
+    # preflight caller gets no compiler work and no device dependency.
+    if (_compile_preview is not None and len(source_exp.domains) == 1
+            and not devices and not devices_options and not hosts):
+        _compile_preview(exp, source, tiles=tiles)
     physics_receipt["execution_plan"] = _execution_plan_receipt(
         source_exp=source_exp, executed_exp=exp, profile=physics_profile,
         history_interval_seconds=history_interval_seconds)
@@ -7668,8 +7514,8 @@ def preflight_prepared_forecast(
             # explicit caller path is only a locator for those exact bytes.
             # Keep that actual path below so later mutation checks rehash it.
             if spec["sha256"] != _sha256(actual):
-                raise ValueError(
-                    f"supplied {role} differs from the portable source manifest")
+                raise ValueError(changed_after_preparing(
+                    role, actual, prepared_root, name=spec["name"], sha256=spec["sha256"]))
 
     forcing = forcing_axis(proof, source=source)
     # The whole-hour leads the native routes below compare with their
@@ -7823,10 +7669,30 @@ def preflight_prepared_forecast(
     else:
         grid = validate_native_lambert_contract(
             exp, wps_namelist, source_name=source.upper())
-    verify_native_static_receipt(
+    # The receipt verifier hashes the actual archive before accepting its
+    # geometry. Use that digest for the identity and artifact record. Keep
+    # the independent final hash below, and reject in-place changes and other
+    # bytes throughout this preflight. No digest crosses a call. Where only the
+    # status time moved, or an equal copy took the place of the file, the
+    # receipt is held against it and the fields are read once more.
+    static_id = _static_file_identity(static_path)
+    verified_static = verify_native_static_receipt(
         geometry_receipt_path, static_path, grid, exp.root.run)
     static = load_native_static_cache(
         static_path, grid, exp.root.run.ny, exp.root.run.nx)
+
+    def read_static_again(_):
+        nonlocal verified_static, static
+        try:
+            verified_static = verify_native_static_receipt(
+                geometry_receipt_path, static_path, grid, exp.root.run)
+        except ValueError:
+            return False
+        static = load_native_static_cache(
+            static_path, grid, exp.root.run.ny, exp.root.run.nx)
+        return True
+
+    static_id = _static_file_still(static_path, static_id, read_static_again)
     from gpuwm.static.orographic import require_prepared_terrain_drag
     require_prepared_terrain_drag(static, exp.root.run)
     from gpuwm.static.terrain_autosmooth import verify_receipt, run_line
@@ -7835,7 +7701,9 @@ def preflight_prepared_forecast(
         domain_id=exp.root.grid_id)
     if smoothing is not None:
         print(run_line(smoothing))
-    static_sha256 = _sha256(static_path)
+    static_sha256 = (verified_static or {}).get("cache", {}).get("sha256")
+    if static_sha256 is None:
+        static_sha256 = _sha256(static_path)
     geometry_sha256 = _sha256(geometry_receipt_path)
     header_sha256 = (None if cache_header_path is None
                      else _sha256(cache_header_path))
@@ -7977,7 +7845,8 @@ def preflight_prepared_forecast(
         _resolve_cache_identity_compatibility(
             source=source, observed=header_identity,
             expected=expected_identity,
-            not_in_use=undelayed_identity_defaults(exp)))
+            not_in_use=undelayed_identity_defaults(exp),
+            prepare_again=prepare_again_command(prepared_root, experiment_config)))
     if head is None:
         reader = PreparedCacheReader(
             prepared_cache_path, expected_identity=cache_identity)
@@ -8064,7 +7933,8 @@ def preflight_prepared_forecast(
             _validate_artifact_record(
                 artifacts.get("static_cache"),
                 expected_path=bundle_relative["static"],
-                actual=static_path, label="static cache")
+                actual=static_path, label="static cache",
+                verified_sha256=static_sha256)
             _validate_artifact_record(
                 artifacts.get("geometry_receipt"),
                 expected_path=bundle_relative["geometry_receipt"],
@@ -8205,6 +8075,10 @@ def preflight_prepared_forecast(
     file_sha256 = MappingProxyType({
         name: _sha256(path) for name, path in authority_paths.items()
     })
+    _static_file_still(static_path, static_id,
+                       lambda _: _sha256(static_path) == static_sha256)
+    if file_sha256["static"] != static_sha256:
+        raise RuntimeError("native static cache changed during preflight")
     if ((head is None and file_sha256["proof"] != proof_sha256)
             or ("source_manifest" in file_sha256
                 and file_sha256["source_manifest"] != source_manifest_sha256)):
@@ -8299,6 +8173,7 @@ def preflight_prepared_forecast(
         file_sha256=file_sha256, authority_paths=authority_paths,
         source_domain_count=len(source_exp.domains),
         source_member=source_member,
+        prepared_header=header,
         stream_head=(None if head is None else MappingProxyType(head)),
         preflight_arguments=preflight_arguments,
         clock_basis=clock_basis.get("basis"),
@@ -8442,6 +8317,27 @@ def _peak_rss_bytes() -> int:
     usage = resource.getrusage(resource.RUSAGE_SELF)
     scale = 1 if sys.platform == "darwin" else 1024
     return int(usage.ru_maxrss * scale)
+
+
+class _BesideTheEnd:
+    """One job on its own thread; :meth:`result` gives its value or its error."""
+
+    def __init__(self, job, name):
+        self._value = self._error = None
+
+        def run():
+            try:
+                self._value = job()
+            except BaseException as error:  # noqa: BLE001 - raised by result()
+                self._error = error
+        self._thread = threading.Thread(target=run, name=name, daemon=True)
+        self._thread.start()
+
+    def result(self):
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._value
 
 
 class _CheckpointPublisher:
@@ -8899,9 +8795,15 @@ def _free_device_bytes() -> tuple[int, int]:
     the larger figure.
     """
 
-    from gpuwm.core.preflight import device_free_and_total_bytes
+    from gpuwm.core.preflight import device_free_and_total_bytes, leased_on_card, live_device_local_memory_profile
 
-    return device_free_and_total_bytes()
+    free, total = device_free_and_total_bytes()
+    profile = live_device_local_memory_profile()
+    if profile is not None:
+        # What the run holds beside the state is priced with the CUDA context, which is on the card already. A memory
+        # lease holds that context as well, so it bounds the sum.
+        free = leased_on_card(profile.free_before_own_context(free, total))
+    return free, total
 
 
 def _retained_interval_count(reader) -> int | None:
@@ -9022,11 +8924,20 @@ def _stream_reserved_machine(machine, stream_head, *, device=0, identity=None):
         from gpuwm.core.preflight import host_available_bytes
 
         available = host_available_bytes()
+        room = getattr(machine, "phase_room", None)
+        if room is not None:
+            # Producer and forecast share available RAM. Keep the physical
+            # total intact for the system reserve and the page-lock limit.
+            current = room.available_bytes
+            if available is not None:
+                current = min(current, int(available))
+            return replace(machine.with_vram(reserved),
+                           host_available_bytes=_stream_host_budget(current, stream_head))
         if available is not None:
             host = min(host, int(available))
         host = _stream_host_budget(host, stream_head)
     return (machine if free == reserved and host == int(machine.host_bytes) else
-            replace(machine, vram_bytes=reserved, host_bytes=host))
+            replace(machine.with_vram(reserved), host_bytes=host))
 
 
 def _stream_reserved_options(options, machine, stream_head, *, device=0, identity=None):
@@ -9042,6 +8953,23 @@ def _stream_reserved_options(options, machine, stream_head, *, device=0, identit
         changes["host_budget_bytes"] = min(
             int(options.host_budget_bytes), int(machine.host_bytes))
     return replace(options, **changes) if changes else options
+
+
+def _whole_domain_map_factor(options, cfg, inputs):
+    """The tile options an adaptive step's halo is planned with, at the largest map factor of the whole domain.
+
+    A domain loaded straight into main memory has only one slab on the card to read a map factor from, and a halo
+    planned at the slab's is too narrow for the step the domain's own allows.
+    """
+    if options is None or not options.enabled or not getattr(cfg, "use_adaptive_time_step", False):
+        return options
+    grid = inputs.grid
+    if grid is None:
+        return options
+    from gpuwm.core.adaptive_clock import maximum_map_factor
+    return replace(options, acoustic_map_factor=maximum_map_factor(geography={
+        "msfu": np.asarray(grid.mapfac_u(), dtype=np.float32),
+        "msfv": np.asarray(grid.mapfac_v(), dtype=np.float32)}))
 
 
 def _stream_reserved_experiment(exp, machine, stream_head, *, device=0, identity=None):
@@ -9276,14 +9204,22 @@ class DevicesCardsTooSmall(_DevicesRefused):
     """The split's parts do not fit their cards (not the host)."""
 
 
-def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None):
+def _cards_stream_decision(exp, cfg, table, *, reason, stream_head=None, before_the_split=False):
     """:func:`gpuwm.core.streaming.decide_over_cards` on the cards as they are
     now: planned on the one with the least room, less what a preparation
-    still running beside this forecast needs on it."""
+    still running beside this forecast needs on it.
+
+    ``before_the_split``: the passes of a digital filter, before the domain is
+    divided.  A fire or the reports of the nudging run divided, but not in tiles
+    over several cards; their passes run in tiles on the first card alone.
+    """
     from gpuwm.core.device_probe import cuda_device_identity
     from tilestream.autoplan import Machine
 
     cards = tuple(dict.fromkeys(int(d) for d in exp.devices.local_device_ids()))
+    if before_the_split:
+        from tilestream.cards import cards_that_share
+        cards = cards_that_share(cfg, cards)
     reserved = bool(_stream_producer_reserve(stream_head))
     machine = min((_stream_reserved_machine(
         Machine.detect(device=dev, host_bytes=table.host_budget_bytes),
@@ -9421,6 +9357,9 @@ def _release_forecast_cards(stepper) -> dict:
     before = held()
     started = time.perf_counter()
     if run is not None and not getattr(run, "closed", True):
+        rivers = getattr(stepper, "_rivers", None)
+        if rivers is not None:
+            rivers.keep_for_the_end()
         run.close()
     for dev in devices:
         with cp.cuda.Device(dev):
@@ -9599,6 +9538,12 @@ def _choose_stream_init_road(mode: str, *, decision, reader, cfg=None,
         why = (f"--stream-init store was asked for, so the store is filled "
                f"slab by slab and no domain-shaped device array is "
                f"allocated; {priced_as}")
+    elif getattr(decision, "store", None) == "host":
+        # The resident road builds the whole domain on the card, copies it out and keeps it there for the forecast:
+        # 8.5 GB beside two windows of 3 GB each on a 700 x 630 x 49 domain, and a 14 GiB limit was exceeded.
+        road = "store"
+        why = (f"--stream-init auto: {priced_as}; the forecast steps out of host memory, so that store is filled "
+               f"slab by slab and the card holds the windows alone")
     elif pricing["fits"]:
         road = "resident"
         why = (f"--stream-init auto: {priced_as}, which fits inside the "
@@ -10256,55 +10201,23 @@ from gpuwm.hydro.runtime import forecast_scope as _hydro_forecast_scope
 from gpuwm.ingest.lake_state import skips_analysis_on_resume as _skips_lake_analysis_on_resume
 
 
-def _dfi_resident_experiment(exp, *, stream_init: str = "auto"):
-    """The experiment a digital-filter start runs: the whole domain resident.
+def _filter_tiling(exp, cfg, stream_decision, cards_decision, *, stream_head=None):
+    """The tiling the digital filter's passes run with, for a domain built in main memory.
 
-    Breakage this closes: ``gpuwm go`` on one domain with ``dfi_opt`` set
-    ran no filter and said nothing (rrfs-ens-hi m001 2026-12-08T06, 3 km
-    132 x 106: no DFI phase in progress.jsonl, history f00-f03 the same
-    bytes as the run without ``dfi_opt``).  This runner had no DFI call;
-    the tree and case-data routes call
-    :func:`gpuwm.core.dfi_initialization.initialize_tree`, and so does this
-    one now.
-
-    The signed passes keep the complete state on one card, so, as on the
-    tree route, ``[tiles]`` is set aside for the run (and said, when a
-    table asked for it).  The two roads that cannot hold the domain on one
-    card are refused by name before anything is restored: ``[devices]``
-    and ``--stream-init store``.  ``exp`` is returned unchanged when no
-    ``[tiles]`` table is configured.
+    The forecast's own, on one card or over several.  A domain that
+    ``[devices]`` splits has none: its passes stream over the same cards
+    (or over the first, ``before_the_split``) out of the store the parts are
+    then filled from.
     """
-
-    selector = int(exp.root.run.dfi_opt)
-    if getattr(getattr(exp, "devices", None), "enabled", False):
-        raise ValueError(
-            f"dfi_opt = {selector} (digital-filter initialization) needs the "
-            "whole domain resident on one card for its startup passes, and "
-            "[devices] splits it across cards.  The filter runs on one card: "
-            "drop [devices] for this run, or set dfi_opt = 0.")
-    if stream_init == "store":
-        raise ValueError(
-            "--stream-init store builds the domain straight into a pinned "
-            f"host store, and dfi_opt = {selector} (digital-filter "
-            "initialization) needs the whole domain resident on the card for "
-            "its startup passes.  Drop --stream-init store (the filter runs "
-            "on the resident road), or set dfi_opt = 0.")
-    tiles = getattr(exp, "tiles", None) or streaming.OFF
-    configured = [label for label, options in
-                  [("[tiles]", tiles)] + [(f"d{int(dc.grid_id):02d} tiles", dc.tiles)
-                                          for dc in exp.domains
-                                          if getattr(dc, "tiles", None) is not None]
-                  if getattr(options, "enabled", False)]
-    if configured:
-        print(f"prepared forecast: dfi_opt = {selector} runs its digital "
-              "filter on the whole domain resident on the card, so "
-              f"{', '.join(configured)} is set aside for this run (as on the "
-              "domain-tree route)", flush=True)
-    if not configured and all(getattr(dc, "tiles", None) is None
-                              for dc in exp.domains) and not tiles.enabled:
-        return exp
-    return replace(exp, tiles=streaming.OFF,
-                   domains=tuple(replace(dc, tiles=None) for dc in exp.domains))
+    if cards_decision is not None:
+        return cards_decision
+    if stream_decision is not None and stream_decision.stream:
+        return stream_decision
+    from gpuwm.core.devices import tiles_set_aside
+    table = tiles_set_aside(getattr(exp, "tiles", None), exp.domains) or streaming.StreamingOptions()
+    return _cards_stream_decision(
+        exp, cfg, replace(table, mode="on", store="host"), stream_head=stream_head, before_the_split=True,
+        reason=f"the passes of dfi_opt = {int(cfg.dfi_opt)} beside [devices]")
 
 
 @_hydro_forecast_scope
@@ -10373,11 +10286,15 @@ def run_prepared_forecast(
     _arwen_plus.activate()
     _arwen_plus.validate_experiment(inputs.experiment)
     if restart is not None:
-        # A resume continues its checkpoint's TEMPO generation.
+        # A resume continues its checkpoint's TEMPO generation, and keeps the settings the run began with.
         from dataclasses import replace as _replace_inputs
         from gpuwm.core.tempo import adopt_checkpoint_generation
-        inputs = _replace_inputs(inputs, experiment=adopt_checkpoint_generation(
-            inputs.experiment, restart))
+        from gpuwm.io.restart_continuation import keep_settings, named_in
+        inputs = _replace_inputs(inputs, experiment=keep_settings(
+            adopt_checkpoint_generation(inputs.experiment, restart), restart, named_in(inputs.experiment_config)))
+    header = getattr(inputs, "prepared_header", None)   # a start from WRF's own files has none
+    if header is not None:
+        say_forms_moved_since([(header, inputs.experiment.root.run)])
 
     from gpuwm.ensemble.runtime_context import current_session
     ensemble_session = current_session()
@@ -10393,23 +10310,19 @@ def run_prepared_forecast(
 
     if restart is None:
         refuse_start_without_ring_numbers(inputs)
-    # DIGITAL-FILTER INITIALIZATION (dfi_opt), on this route as on the tree
-    # and case-data routes: a fresh start only (a resume continues its
-    # checkpoint's filtered trajectory), on the resident road.
     if getattr(getattr(inputs.experiment, "devices", None), "enabled", False):
         from gpuwm.core.devices import choose_cards
         inputs = replace(inputs, experiment=choose_cards(
             inputs.experiment, log=lambda line: print(line, flush=True)))
         if inputs.experiment.devices.enabled:
-            from gpuwm.surface_series import held_where_divided
-            inputs = replace(inputs, experiment=held_where_divided(
-                inputs.experiment, (inputs.experiment.root.grid_id,), log=lambda line: print(line, flush=True)))
+            from gpuwm.core.devices import refuse_split_readers
+            refuse_split_readers(inputs.experiment, chosen=True)
+    # DIGITAL-FILTER INITIALIZATION (dfi_opt), on this route as on the tree
+    # and case-data routes: a fresh start only (a resume continues its
+    # checkpoint's filtered trajectory).  A domain whole on the card is
+    # filtered there; one built in main memory runs its passes in tiles
+    # (gpuwm.core.dfi_tiles).
     dfi_startup = bool(inputs.experiment.root.run.dfi_opt) and restart is None
-    if dfi_startup:
-        resident = _dfi_resident_experiment(inputs.experiment,
-                                            stream_init=stream_init)
-        if resident is not inputs.experiment:
-            inputs = replace(inputs, experiment=resident)
     # The single-domain regional route compiles the configuration's whole
     # recorded kernel set on every core now, the same call the domain-tree
     # runner makes (gpuwm.kernel_plan).  Without it this route never bound a
@@ -10430,6 +10343,12 @@ def run_prepared_forecast(
         inputs.experiment, output_directory, restart=restart,
         render_products=renderer_products(first_products, observer))
     _verify_thompson_runtime_environment(inputs.physics_receipt)
+    # The lake analysis is asked for now, beside the restore, and not with the card waiting for it.  An experimental dry
+    # start has no physics start and asks for none.
+    from gpuwm.ingest.lake_state import ask_ahead
+    ask_ahead(lambda: [] if inputs.source == "era5" and inputs.cache_identity.get("source_identity", {}).get(
+        "experimental_dry") is True else [(inputs.experiment.root.run, inputs.experiment.start_time, inputs.static,
+                                           inputs.landuse_identity, inputs.grid)])
 
     import cupy as cp
 
@@ -10443,7 +10362,7 @@ def run_prepared_forecast(
         GpuPeakMemoryWatcher, default_cupy_probes,
         nvidia_smi_process_probes, process_memory_receipt,
     )
-    from gpuwm.core.health import StateHealthValidator
+    from gpuwm.core.health import StabilityGateError, StateHealthValidator
     from gpuwm.core.model import (
         ExperimentState, ModelRuntimeStatus, execute_experiment,
     )
@@ -10539,8 +10458,9 @@ def run_prepared_forecast(
         # ERA5 preparations write beside the bundle (gpuwm/surface_series.py).
         from gpuwm.surface_series import bind_prepared_series
         args = (args[0], bind_prepared_series(
-            args[1], inputs.prepared_root, exp.root.grid_id, exp=exp,
-            sliced=domain_rows is not None and int(args[1].ny) != int(domain_rows)), *args[2:])
+            args[1], inputs.prepared_root, exp.root.grid_id, exp=exp), *args[2:])
+        from gpuwm.spectral_nudging.prepared import allocate_for
+        allocate_for(args[0].state, args[1], exp)
         return initialize_prepared_physics(
             *args, **kwargs, p_top=exp.vertical.p_top, column_chunk=exp.column_chunk,
             trace_gas_overrides=trace_gas_overrides)
@@ -10615,8 +10535,8 @@ def run_prepared_forecast(
         planning_machine, stream_head, identity=admission_identity)
     admission_machine = _stream_reserved_machine(
         admission_machine, stream_head, identity=admission_identity)
-    tiles_options = _stream_reserved_options(
-        tiles_options, admission_machine, stream_head, identity=admission_identity)
+    tiles_options = _whole_domain_map_factor(_stream_reserved_options(
+        tiles_options, admission_machine, stream_head, identity=admission_identity), cfg, inputs)
     # THE SHARED ADMISSION, not a second one.  This door used to price
     # from the restored cache's own retained lateral-boundary interval
     # count, which is the run's LEDGER question rather than the
@@ -10634,6 +10554,9 @@ def run_prepared_forecast(
     urban_line = urban_columns_line(urban_columns)
     if urban_line is not None:
         print(f"prepared forecast: {urban_line}", flush=True)
+    main_workspace = main_price = None
+    from gpuwm.tiles_flags import TilesUse
+    tiles_use = None
     devices_admission = None
     #: Set when the domain streams over the cards (tilestream.cards) instead
     #: of being split resident over them.
@@ -10648,34 +10571,70 @@ def run_prepared_forecast(
             stream_head=stream_head)
         if cards_decision is not None:
             print(f"prepared forecast: {cards_decision.explain()}", flush=True)
+            tiles_use = TilesUse.of(cfg, cards_decision_options(exp), cards_decision,
+                                    source=priced_boundary)
         resident_estimate = stream_decision = None
         init_road, init_receipt = _devices_init_road(exp)
     else:
         resident_estimate = streaming.cold_single_domain_admission(
             exp, machine=planning_machine, options=tiles_options,
             source=priced_boundary, urban_columns=urban_columns)
-        stream_decision = (streaming.cold_single_domain_decision(
-            exp, machine=planning_machine, cfg=cfg, options=tiles_options,
-            estimate=resident_estimate)
-                           if tiles_options.enabled else None)
-        # A PINNED TILING IS PRICED ON THIS CARD, before its buffers exist: the
-        # decision above takes it from the configuration alone, and buffers
-        # that cannot fit stopped in a CUDA out-of-memory while being built.
-        streaming.admit_pinned_road(cfg, tiles_options, stream_decision,
-                                    machine=admission_machine)
-        streaming.limit_tile_pool(tiles_options, stream_decision)
+        def decide_stream():
+            return streaming.cold_single_domain_decision(
+                exp, machine=planning_machine, cfg=cfg, options=tiles_options,
+                estimate=resident_estimate, boundary_bytes=streaming._boundary_series_host_bytes(
+                    cfg, forcing_intervals=_retained_interval_count(inputs.cache_reader), source=priced_boundary))
+
+        stream_decision = decide_stream() if tiles_options.enabled else None
+        # Before anything of this run lies on the card: a recording needs 2.5 to 5 GiB of it for a minute.
+        if streaming.record_before_the_plan([exp.root], {int(exp.root.grid_id): stream_decision}):
+            stream_decision = decide_stream()
+        tiles_use = streaming.admit_lone_tiles(
+            cfg, tiles_options, stream_decision, machine=admission_machine,
+            estimate=resident_estimate, source=priced_boundary)
         init_road, init_receipt = _choose_stream_init_road(
             stream_init, decision=stream_decision, reader=inputs.cache_reader,
             tile_budget_bytes=tiles_options.vram_budget_bytes, cfg=cfg, resident_estimate=resident_estimate, device_memory=(
                 None if admission_machine is None or
                 not _stream_producer_reserve(stream_head, identity=admission_identity) else
                 (int(admission_machine.vram_bytes), _free_device_bytes()[1])))
-    if stream_decision is not None and stream_decision.stream:
-        from gpuwm.surface_series import held_where_divided
-        exp = held_where_divided(exp, (exp.root.grid_id,), log=lambda line: print(line, flush=True))
-        cfg, inputs = exp.root.run, replace(inputs, experiment=exp)
+    if init_road != "store" and "gpuwm.early_compile" in sys.modules:
+        sys.modules["gpuwm.early_compile"].refine(exp, stream_decision)
+    store_budget = getattr(tiles_options, "host_budget_bytes", None)
+    if (init_road == "store" and stream_decision is not None
+            and getattr(admission_machine, "phase_room", None) is not None):
+        # Include the live forcing inventory and the rings which will be
+        # allocated after loading. A fixed tiling has no planner check.
+        envelope = streaming.streamed_envelope(
+            cfg, tiles_options, machine=admission_machine,
+            decision=stream_decision, resident_estimate=resident_estimate,
+            forcing_intervals=_retained_interval_count(inputs.cache_reader),
+            source=priced_boundary)
+        if envelope is not None and envelope.host_available_bytes is not None:
+            from tilestream.hostroom import decoded_restart_bytes
+
+            # This is a fresh OS reading after startup and static loading.
+            # A user limit, unlike MemAvailable, still applies to the total.
+            payload = decoded_restart_bytes(restart)
+            live = envelope.physical_host_bytes(restart_bytes=payload, live=True)
+            total = envelope.physical_host_bytes(restart_bytes=payload)
+            reason = admission_machine.host_refusal(live)
+            if reason:
+                raise streaming.StreamingRefused(reason)
+            if store_budget is not None and total > store_budget:
+                raise streaming.StreamingRefused(
+                    f"The forecast needs {total / 2**30:.2f} GiB of host RAM "
+                    f"against a configured {store_budget / 2**30:.2f} GiB budget.")
+            store_budget = max(0, envelope.host_budget_bytes -
+                               (live - envelope.store_bytes))
     if init_receipt is not None:
         print(f"prepared forecast: {init_receipt['why']}", flush=True)
+    if init_road == "store":
+        from gpuwm.core.fire_rows import fires_after_rows
+        from gpuwm.core.tiles_runtime import admit_whole_starts
+        admit_whole_starts(
+            exp, {}, set(), fires=fires_after_rows(exp, {int(exp.root.grid_id)}), machine=admission_machine,
+            source=priced_boundary, log=lambda line, **_: print(f"prepared forecast: {line}", flush=True))
     if init_road != "store":
         # A RESIDENT RELOAD IS ADMITTED TOO, before a byte is restored.  With
         # no [tiles] block (mode 'off') nothing above priced this domain, so
@@ -10691,6 +10650,13 @@ def run_prepared_forecast(
                 else _retained_interval_count(inputs.cache_reader)),
             source=priced_boundary, urban_columns=urban_columns,
             what="this prepared forecast, held resident on the card")
+        if (devices_admission is None and cards_decision is None
+                and (stream_decision is None or not stream_decision.stream)):
+            from gpuwm.core import resident_main
+            main_workspace, main_price = resident_main.whole_road(
+                exp, admission_machine, priced_boundary, resident_estimate,
+                urban_columns=urban_columns,
+                log=lambda line: print(f"note: {line}", flush=True))
 
     boundary_source = None
     boundary_stream_receipt = None
@@ -10813,31 +10779,30 @@ def run_prepared_forecast(
             cfg, tiles_options, resident_estimate=resident_estimate,
             machine=planning_machine).prepared_memory
         loader_terms = None if loader_memory is None else loader_memory.fixed_terms()
-        bundle = store_from_prepared_cache(
-            inputs.prepared_cache_path,
+        loader = dict(
             expected_identity=inputs.cache_identity,
             cfg=cfg, static=inputs.static,
             reader=(inputs.cache_reader if (boundary_source is not None
                     or inputs.cache_payload is not None)
                     else None),
+            rows_per_slab=(None if loader_terms is None else loader_terms["loader_rows"]),
+            column_chunk=exp.column_chunk,
+            boundary_source=boundary_source,
+            landuse_attrs=inputs.landuse_identity, grid=inputs.grid,
+            valid_time=exp.start_time,
+            constant_glw_wm2=declared_constant_glw(exp),
+            physics_initializer=initialize_cached_physics)
+        bundle = store_from_prepared_cache(
+            inputs.prepared_cache_path, **loader,
             # A prestaged boundary handle makes this a streamed head, which
             # reads the cache through its reader: the retained payload is
             # refused there (prepared_store: "a streamed head cannot reuse a
             # sealed retained payload", standby --devices 8 on a rented box,
             # 2026-10-21), so the store road drops it and reads from disk.
             cache_payload=(None if boundary_source is not None else inputs.cache_payload),
-            rows_per_slab=(None if loader_terms is None else loader_terms["loader_rows"]),
             retain_template_rows=(None if loader_terms is None else loader_terms["template_rows"]),
-            column_chunk=exp.column_chunk,
-            boundary_source=boundary_source,
-            landuse_attrs=inputs.landuse_identity, grid=inputs.grid,
-            valid_time=exp.start_time,
-            # The user's own pinned-host budget when [tiles] carries one, so
-            # the store's pre-allocation guard refuses against the number the
-            # operator set rather than against the machine's whole RAM.
-            budget_bytes=getattr(tiles_options, "host_budget_bytes", None),
-            constant_glw_wm2=declared_constant_glw(exp),
-            physics_initializer=initialize_cached_physics,
+            # Respect the user's cap and leave room for the forecast.
+            budget_bytes=store_budget,
             log=lambda line: print(line, flush=True))
         # Named for the resident road's key, because it is the same work
         # measured: get the prepared case off disk and onto the machine.
@@ -10849,6 +10814,10 @@ def run_prepared_forecast(
             bundle.receipt, inputs.cache_reader.content_sha256)
         _validate_store_direct_vertical_contract(
             inputs.cache_reader, cfg, bundle)
+        # Keep the whole slab loop and validation on the ordinary plan.
+        # Compile missing step programs beside health, attachment and output.
+        if "gpuwm.early_compile" in sys.modules:
+            sys.modules["gpuwm.early_compile"].refine(exp, stream_decision)
         if not inputs.cache_reader.metadata.get("surface_fields"):
             raise ValueError(
                 "prepared cache has no source-neutral canonical surface state")
@@ -10964,6 +10933,8 @@ def run_prepared_forecast(
         _canonical(checkpoint_identity).encode("utf-8")).hexdigest()
     model = ExperimentState(
         node, MappingProxyType({1: node}), schedule, None, fingerprint)
+    if main_workspace is not None or main_price is not None:
+        resident_main.hold(node.state, main_workspace, main_price, model=model, options=tiles_options)
     model._experiment_fingerprint_components = checkpoint_identity
     model._runtime_status = ModelRuntimeStatus()
     model._resumed = False
@@ -11003,14 +10974,22 @@ def run_prepared_forecast(
         from gpuwm.progress_log import publish_step_log
         publish_step_log(model, step_log)
         started = time.perf_counter()
+        if bundle is not None:
+            from gpuwm.core.dfi_tiles import StreamedFilter
+            from gpuwm.ingest.prepared_store import walk_prepared_slabs
+            model._streamed_filter = StreamedFilter(
+                bundle, lambda visit: walk_prepared_slabs(inputs.prepared_cache_path, bundle, visit, **loader),
+                _filter_tiling(exp, cfg, stream_decision, cards_decision, stream_head=stream_head),
+                log=lambda line: print(line, flush=True))
         dfi_passes = initialize_tree(model, start_time=exp.start_time,
                                      output_directory=outdir)
+        driver = _driver_after_the_filter(driver, bundle.template if bundle is not None else node.state)
         timing["dfi_initialization"] = time.perf_counter() - started
         dfi_receipt = {
             "dfi_opt": int(cfg.dfi_opt), "dfi_nfilter": int(cfg.dfi_nfilter),
             "forecast_start_seconds": float(node.clock.ticks / node.clock.tick_den),
             "passes": [{key: row.get(key) for key in
-                        ("backward", "start", "stop", "dt", "steps")}
+                        ("backward", "start", "stop", "dt", "steps", "tiles") if key in row}
                        for row in dfi_passes],
             "record": "dfi-initialization.json",
         }
@@ -11126,7 +11105,7 @@ def run_prepared_forecast(
         }
         history.append(_strict_json(sample))
         if gate_failed:
-            raise FloatingPointError(
+            raise StabilityGateError(
                 "prepared forecast stability threshold failed: "
                 + _stability_diagnosis(sample, current.state, current.cfg.run)
                 + f"; sample {sample}")
@@ -11288,6 +11267,8 @@ def run_prepared_forecast(
     else:
         steppers = streaming.steppers_for_tree(
             model, exp.tiles, machine=planning_machine, resident_estimate=resident_estimate,
+            # The road the domain was loaded for, not a second answer.
+            lone_decision=stream_decision,
             # ``store_domain_builder`` is ``prepared_domain_builder``'s
             # counterpart for a domain that was never resident: it reads the
             # geography, the lateral tables and the tile-state template off the
@@ -11322,27 +11303,16 @@ def run_prepared_forecast(
         else streaming.streaming_receipt(exp.tiles, streaming_decisions))
     if streaming_report:
         print(f"prepared forecast: {streaming_report['summary']}", flush=True)
-        in_tiles = streaming.tiles_in_plain_words(streaming_decisions)
+        if cards_decision is None and tiles_use is not None:    # the decision the run took, not the one before it
+            tiles_use = TilesUse.of(cfg, tiles_options, streaming_decisions.get(int(exp.root.grid_id)),
+                                    machine=admission_machine, estimate=resident_estimate, source=priced_boundary)
+        in_tiles = streaming.tiles_in_plain_words(streaming_decisions, tiles_use)
         if in_tiles:
             print(f"prepared forecast: {in_tiles}", flush=True)
+        slow = streaming.slow_tiles(streaming_decisions)
+        if slow:
+            print(f"warning: {slow}", flush=True)
     if bundle is not None:
-        # ``decide`` was consulted twice -- once above to choose the road,
-        # once inside ``steppers_for_tree`` -- and under ``auto`` it is a
-        # function of the free VRAM at the instant it was taken, so the two
-        # can legitimately disagree on a card whose memory moved in between.
-        # On this road a disagreement is fatal rather than cosmetic: the
-        # domain is in the store and there is no resident state for
-        # ``dycore.step`` to integrate, so a second answer of "resident"
-        # would step the slab template and publish it as the forecast.
-        # Checked, not assumed.
-        if int(node.cfg.grid_id) not in steppers:
-            raise RuntimeError(
-                "the store-direct road built this domain straight into a "
-                "pinned host store, and the streaming seam then decided this "
-                "grid should run RESIDENT -- there is no resident domain to "
-                "run.  [tiles] mode = 'auto' re-decides against the free VRAM "
-                "at the instant it is asked; pin the mode ([tiles] mode = "
-                "'on') for a run that must stream.")
         # THE MARKER, and it is what routes three whole-domain consumers to
         # the store instead of to the template.  ``attach`` sets it on the
         # state it takes over, and a store-direct attach has no such state --
@@ -11355,10 +11325,12 @@ def run_prepared_forecast(
         node.state._streamed_domain = steppers[int(node.cfg.grid_id)]
 
     if exp.nudging is not None:
-        if bundle is not None:
-            raise ValueError("NUDGING_FULL_HORIZONTAL_FFT: nudging needs a resident domain; tile-local FFTs change the requested wavelengths")
-        from gpuwm.spectral_nudging.prepared import allocate_held_tendencies, selected
-        allocate_held_tendencies(node.state, cfg, selected(exp))
+        if int(node.cfg.grid_id) in steppers:
+            reason = streaming.cannot_run_in_tiles(cfg, exp=exp, grid_id=node.cfg.grid_id, tile_nx=cfg.nx)
+            if reason:
+                raise streaming.StreamingRefused(reason)
+        from gpuwm.spectral_nudging.prepared import allocate_for
+        allocate_for(node.state, cfg, exp)
     with _checkpoint_restore_resources(writers, step_log):
         restart_info = _restore_single_checkpoint(model, restart)
         if restart_info is not None:
@@ -11375,7 +11347,7 @@ def run_prepared_forecast(
             initial_health = _strict_json(vars(health_validator_for_domain(
                 model, node).validate(phase="restored.d01")))
             if not initial_health["ok"]:
-                raise FloatingPointError(
+                raise StabilityGateError(
                     f"prepared forecast restored health failed: {initial_health}")
 
     # RADAR LATENT HEATING ([radar_heating], gpuwm.da.forecast_heating).
@@ -11400,7 +11372,8 @@ def run_prepared_forecast(
                 nudging_hook = PreparedTreeNudging(model, {node.cfg.grid_id: node}, inputs, steppers)
             else:
                 nudging_hook = PreparedNudging(node.state, cfg, exp,
-                    inputs.prepared_root, inputs.cache_identity['source_manifest_sha256'])
+                    inputs.prepared_root, inputs.cache_identity['source_manifest_sha256'],
+                    streamed=steppers.get(int(node.cfg.grid_id)))
             timing['nudging_setup'] = time.perf_counter() - started
 
     checkpoints = []
@@ -11471,13 +11444,17 @@ def run_prepared_forecast(
             except BaseException:
                 pending.abandon()
                 raise
-            return
-        publish()
+        else:
+            publish()
+        stability_retry.checkpoint_written(
+            ticks / tree.schedule.clock.tick_den, exp.run_seconds, checkpoint_publisher.wait)
 
     # The executor's restart hook drains the history writers before calling
     # a handler; this one orders the checkpoint after the history itself.
     restart_handler.orders_history_itself = True
     restart_handler.wait_durable = checkpoint_publisher.wait
+    from gpuwm.io.restart import reserve_checkpoint_memory
+    restart_handler.reserve_memory = reserve_checkpoint_memory
 
     # Armed immediately before integration and disarmed by the first
     # completed step: the compile this names is paid inside step 1, and
@@ -11516,23 +11493,46 @@ def run_prepared_forecast(
                 execution = _completed_execution_report(model)
                 stepping_ended = time.perf_counter()
             else:
-                execution = execute_experiment(
-                    model, output_directory=outdir, history_handler=history_handler,
-                    restart_handler=restart_handler,
-                    progress_callback=progress_callback,
-                    # The common validator follows the attached canonical store.
-                    # Preserve the default store cost; explicit diagnostics enable it.
-                    validate_state=(bundle is None or health_debug),
-                    health_debug=health_debug,
-                    skip_feedback_path=True,
-                    steppers=steppers,
-                    # ONE line per model time step, WRF's own bar.  Handed
-                    # the bound method rather than a wrapper so the log is
-                    # what the executor calls, and None when the log is off
-                    # so a silenced run pays nothing per step.
-                    step_observer=committed_step_observer,
-                    experiment=exp)
+                try:
+                    execution = execute_experiment(
+                        model, output_directory=outdir, history_handler=history_handler,
+                        restart_handler=restart_handler,
+                        progress_callback=progress_callback,
+                        # The common validator follows the attached canonical store.
+                        # Preserve the default store cost; explicit diagnostics enable it.
+                        validate_state=(bundle is None or health_debug),
+                        health_debug=health_debug,
+                        skip_feedback_path=True,
+                        steppers=steppers,
+                        # ONE line per model time step, WRF's own bar.  Handed
+                        # the bound method rather than a wrapper so the log is
+                        # what the executor calls, and None when the log is off
+                        # so a silenced run pays nothing per step.
+                        step_observer=committed_step_observer,
+                        experiment=exp)
+                except KeyboardInterrupt:
+                    # The inner checkpoint fence can wait on this queue
+                    # before the outer writers context sees the stop.
+                    writers.stop_history()
+                    raise
             stepping_ended = time.perf_counter()
+            # The inputs are read again, and a resident domain's digest is
+            # taken, while the writers finish the last files.
+            inputs_verified = None
+            if boundary_source is None:
+                inputs_verified = _BesideTheEnd(
+                    lambda: _verify_inputs_unchanged(inputs), "gpuwm-verify-inputs")
+            # Nothing below changes such a state: no store to read back, no hook
+            # to take off it.
+            resident_end = (bundle is None and steppers.get(int(node.cfg.grid_id)) is None
+                            and radar_heating_hook is None and nudging_hook is None)
+            if resident_end:
+                cp.cuda.Stream.null.synchronize()
+                started = time.perf_counter()
+                final_digest = canonical_state_digest(
+                    node.state, node.clock, scope="trajectory",
+                    before_hash=runtime._digest_progress(observer, node.cfg.grid_id))
+                timing["canonical_final_state_digest"] = time.perf_counter() - started
             # The last checkpoint is durable, or its failure is raised,
             # before anything below reports the run.
             checkpoint_publisher.wait()
@@ -11562,6 +11562,7 @@ def run_prepared_forecast(
             time.perf_counter() - forecast_started)
     except BaseException as error:
         _mark_failure_clock(error, node.clock)
+        stability_retry.mark(error, model)
         try:
             # A checkpoint already snapshotted still lands, so the failure
             # report and a relaunch can use it.
@@ -11586,7 +11587,7 @@ def run_prepared_forecast(
         # writer, because that writer can itself fail and the log must
         # still have terminated.
         said = error if stopped is None else stopped
-        step_log.close(status="FAIL",
+        step_log.close(status=stability_retry.closing_status(said),
                        error=f"{type(said).__name__}: {said}")
         if stopped is not None:
             raise stopped from error
@@ -11657,13 +11658,14 @@ def run_prepared_forecast(
             None if already_complete else steppers.get(int(node.cfg.grid_id)))(
                 node.state, cfg, boundary_width=cfg.spec_bdy_width))
         if not final_health["ok"]:
-            raise FloatingPointError(
-                f"prepared forecast final health failed: {final_health}")
-        started = time.perf_counter()
-        final_digest = canonical_state_digest(
-            node.state, node.clock, scope="trajectory",
-            before_hash=runtime._digest_progress(observer, node.cfg.grid_id))
-        timing["canonical_final_state_digest"] = time.perf_counter() - started
+            raise stability_retry.final_gate(
+                f"prepared forecast final health failed: {final_health}", node, node.clock)
+        if not resident_end:
+            started = time.perf_counter()
+            final_digest = canonical_state_digest(
+                node.state, node.clock, scope="trajectory",
+                before_hash=runtime._digest_progress(observer, node.cfg.grid_id))
+            timing["canonical_final_state_digest"] = time.perf_counter() - started
     else:
         # THE STORE-DIRECT FINAL READS, none of which may touch node.state.
         # There is nothing to refresh: ``refresh_state`` copies the store onto
@@ -11700,14 +11702,14 @@ def run_prepared_forecast(
                        "Courant terms, over the whole domain in the store"),
         }
         if not already_complete and not final_health["stability_fold"]["ok"]:
-            raise FloatingPointError(
+            raise stability_retry.final_gate(
                 f"prepared forecast final stability fold failed: "
                 f"{final_health['stability_fold']}; "
-                f"stability {final_stability}")
+                f"stability {final_stability}", node, node.clock)
         if not final_health["ok"]:
-            raise FloatingPointError(
+            raise stability_retry.final_gate(
                 f"prepared forecast final health failed: {final_health}; "
-                f"stability {final_stability}")
+                f"stability {final_stability}", node, node.clock)
         # THE DIGEST MUST BE TAKEN OVER THE STORE, or it is not this run's.
         # ``canonical_state_digest(node.state, ...)`` would hash the
         # slab-height template -- the right shape of answer over 1/16th of the
@@ -11818,7 +11820,10 @@ def run_prepared_forecast(
     runtime._finalizing_progress(observer, "verify-inputs",
         work_bytes=inputs.cache_reader.payload_bytes + sum(
             path.stat().st_size for path in inputs.authority_paths.values()))
-    _verify_inputs_unchanged(inputs)
+    if inputs_verified is not None:
+        inputs_verified.result()
+    else:
+        _verify_inputs_unchanged(inputs)
     if digest_thread is not None:
         digest_thread.join()
         if "error" in digest_box:
@@ -11935,6 +11940,8 @@ def run_prepared_forecast(
             # What differs from the run that wrote it: release, schemes, length.
             **({"differs": list(model._restart_differs)}
                if getattr(model, "_restart_differs", None) else {}),
+            **({} if stability_retry.current_receipt() is None else
+               {"step_retry": stability_retry.current_receipt()}),
             "already_complete": already_complete,
             "interval_seconds": float(exp.restart_interval_s),
             "checkpoints_written": checkpoints,
@@ -12235,7 +12242,8 @@ def run_prepared_forecast(
     from gpuwm.surface_ocean import domains_ocean_receipt
     report["ocean"] = domains_ocean_receipt([cfg])
     report["hydro_products"] = _hydro_products(
-        driver, _hydro_settings(), outdir=outdir, dx_m=float(cfg.dx))
+        driver, _hydro_settings(), outdir=outdir, dx_m=float(cfg.dx),
+        begin=getattr(bundle.template if bundle is not None else node.state, "domain_start_offset", 0.0))
     # The early render, collected before this process may exit.  Its
     # worker is a DAEMON thread -- it has to be, so a wedged render can
     # never hold a finished forecast open -- and a daemon thread is
@@ -12339,7 +12347,7 @@ def _clock_defaults(experiment_config: Path) -> tuple[float, float]:
     supplied, the exact-match guard is unchanged.
     """
 
-    raw = tomllib.loads(Path(experiment_config).read_text(encoding="utf-8"))
+    raw = read_config_tables(experiment_config)
     experiment = raw.get("experiment")
     domains = raw.get("domain")
     if not isinstance(experiment, Mapping) or not isinstance(domains, list):
@@ -12496,9 +12504,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Root hydrometeor envelope in km. Zero keeps the linear table.")
     from gpuwm.branch import add_branch_config_argument
     add_branch_config_argument(parser)
+    from gpuwm.tiles_flags import TABLE_METAVAR, add_argument as add_tiles_limit, table_argument
+    add_tiles_limit(parser)
     parser.add_argument(
-        "--tiles", default=None, metavar="JSON",
-        help=("the [tiles] table this forecast integrates under, as a "
+        "--tiles", type=table_argument, default=None, metavar=TABLE_METAVAR,
+        help=("off, auto or on as at the other commands, or the [tiles] "
+              "table this forecast integrates under, as a "
               "JSON object with the keys gpuwm.core.streaming."
               "StreamingOptions takes (mode/tile_nx/tile_ny/nbuffers/"
               "halo/store/write_mode/pipeline/vram_budget_bytes/"
@@ -12635,16 +12646,29 @@ def _streaming_options_argument(text: str | None):
     validator: an unknown key, a mode this build does not have, half a
     tiling, a tiling set while the mode is off -- all of them produce
     the sentence the config front door produces, rather than a second
-    vocabulary a user has to learn for the flag.
+    vocabulary a user has to learn for the flag.  A mode alone is the table
+    with that mode (:func:`gpuwm.tiles_flags.table_text`).
     """
 
     if text is None:
         return None
-    payload = json.loads(text)
-    if not isinstance(payload, dict):
-        raise ValueError(
-            f"--tiles must be a JSON object, got {type(payload).__name__}")
-    return streaming.StreamingOptions.from_mapping(payload, source="--tiles")
+    from gpuwm.tiles_flags import table_text
+
+    return streaming.StreamingOptions.from_mapping(table_text(text), source="--tiles")
+
+
+def _asked_tiles(args):
+    """``--tiles`` and ``--tiles-vram-gib`` as one :class:`StreamingOptions`, or ``None``; a limit alone stands in the
+    bound configuration's own ``[tiles]``."""
+    limit = getattr(args, "tiles_vram_gib", None)
+    if limit is None:
+        return _streaming_options_argument(args.tiles)
+    from gpuwm.config_authority import config_tables, read_config_authority
+    from gpuwm.tiles_flags import asked_table, domains_have_tables
+
+    bound = {} if args.tiles is not None else config_tables(read_config_authority(args.experiment_config).payload)
+    return streaming.StreamingOptions.from_mapping(asked_table(
+        args.tiles, limit, bound.get("tiles"), domain_tables=domains_have_tables(bound.get("domain"))), source="--tiles")
 
 
 def _sealed_binding(inputs: PreparedForecastInputs, *, outdir: Path,
@@ -12737,6 +12761,31 @@ def _rerun_on_seal(args, inputs: PreparedForecastInputs, reason: str, *,
         first_products = _route_owned_first_products(
             rerun_args, outdir=outdir, observer=observer, started=started)
     return sealed, first_products, rerun_args.restart
+
+
+def _go_on_shorter_steps(args, again, *, outdir: Path, observer, first_products, started):
+    """Clear the card after an attempt that lost stability, and arm the maps of the next one.
+
+    The frames already written stay in the run folder; the next attempt
+    writes the ones after its checkpoint again. Used by both runners
+    (:mod:`gpuwm.stability_retry`).
+    """
+
+    from gpuwm.first_products import halt_renders_and_wait
+    from gpuwm.prepared_domain_tree_forecast import _release_attempt_memory
+    from gpuwm.supervisor import restart_attempt
+
+    _release_attempt_memory()
+    # A hosting observer ends the renders it owns, and arms them again.
+    restart_attempt(observer, again.anew)
+    if first_products is None:
+        return None
+    if not halt_renders_and_wait(first_products):
+        print("prepared forecast: a render of the last attempt was still running after it was killed",
+              file=sys.stderr, flush=True)
+    return _route_owned_first_products(
+        argparse.Namespace(**{**vars(args), "restart": again.restart}),
+        outdir=outdir, observer=observer, started=started)
 
 
 #: The file in ``<outdir>/columns`` that says why a run wrote no column store.
@@ -13144,7 +13193,7 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
         if args.edge_hold is not None:
             runtime_run_overrides = dict(runtime_run_overrides or {},
                                          lbc_hydrometeor_envelope_km=args.edge_hold)
-        tiles = _streaming_options_argument(args.tiles)
+        tiles = _asked_tiles(args)
         from gpuwm.core.devices import DeviceOptions
         devices_options = (None if args.devices_table is None else
                            DeviceOptions.from_mapping(json.loads(args.devices_table),
@@ -13222,7 +13271,17 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
         # first thing a reader waiting on "why has nothing happened yet"
         # is actually waiting for.
         preflight_started = time.perf_counter()
+        preview = {}
+        if (os.environ.get("GPUWM_TILE_PRECOMPILE", "1") == "1" and args.restart is None
+                and not args.devices and not getattr(args, "hosts", None)):
+            from gpuwm import early_compile
+            from functools import partial
+            # Auto can only resolve the initialization road after admission.
+            # Defer its speculative jobs until that decision is available.
+            preview["_compile_preview"] = partial(
+                early_compile.begin, wait_for_store=args.stream_init in ("auto", "store"))
         inputs = preflight_prepared_forecast(
+            **preview,
             source=args.source, prepared_root=args.prepared_root,
             proof_sha256=args.proof_sha256,
             source_manifest_sha256=args.source_manifest_sha256,
@@ -13274,7 +13333,7 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
 
         from gpuwm.ingest.boundary_stream import StreamedClockChanged
 
-        def run(bound, products, restart):
+        def run(bound, products, restart, prestaged):
             with memory_gate_override(args.no_memory_gate):
                 return run_prepared_forecast(
                     bound, output_directory=outdir, observer=observer,
@@ -13284,8 +13343,8 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                     kernel_cache_census=kernel_cache_census,
                     restart=restart, health_debug=args.health_debug,
                     columns=columns,
-                    **({"prestaged_boundaries": prestaged_boundaries}
-                       if prestaged_boundaries is not None else {}))
+                    **({"prestaged_boundaries": prestaged}
+                       if prestaged is not None else {}))
 
         columns = _route_owned_columns(outdir=outdir, observer=observer, restart=args.restart,
                                        experiment=getattr(inputs, "experiment", None))
@@ -13294,23 +13353,39 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
         # happens without hosts.
         _multihost.begin(getattr(getattr(inputs, "experiment", None), "devices", None),
                          runner_argv=argv, outdir=outdir)
-        clock_changed = None
-        try:
-            report = run(inputs, first_products, args.restart)
-        except StreamedClockChanged as changed:
-            # Only the reason leaves this handler: the traceback holds the
-            # attempt's frames and, through them, its state on the card.
-            clock_changed = str(changed)
-        if clock_changed is not None:
+        restart, prestaged = args.restart, prestaged_boundaries
+        retry = stability_retry.StepRetry(getattr(inputs, "experiment", None), outdir, restart=restart, observer=observer)
+        while True:
+            clock_changed = again = None
+            try:
+                with retry.leg():
+                    report = run(retry.bound(inputs), first_products, restart, prestaged)
+                break
+            except StreamedClockChanged as changed:
+                # Only the reason leaves this handler: the traceback holds the
+                # attempt's frames and, through them, its state on the card.
+                clock_changed = str(changed)
+            except Exception as error:  # noqa: BLE001 - what is not the model state's failure goes on up
+                again = retry.after(error, _failure_clock(error, 0.0))
+                if again is None:
+                    raise
             _finish_owned_columns(columns, halt=True)
-            columns = None
-            inputs, first_products, restart = _rerun_on_seal(
-                args, inputs, clock_changed, outdir=outdir,
-                observer=observer, first_products=first_products,
-                started=started)
+            columns, prestaged = None, None
+            if clock_changed is not None:
+                inputs, first_products, restart = _rerun_on_seal(
+                    args, inputs, clock_changed, outdir=outdir,
+                    observer=observer, first_products=first_products,
+                    started=started)
+                retry = stability_retry.StepRetry(
+                    getattr(inputs, "experiment", None), outdir, restart=restart, observer=observer)
+            else:
+                restart = again.restart
+                first_products = _go_on_shorter_steps(
+                    args, again, outdir=outdir, observer=observer,
+                    first_products=first_products, started=started)
             columns = _route_owned_columns(outdir=outdir, observer=observer, restart=restart,
                                            experiment=getattr(inputs, "experiment", None))
-            report = run(inputs, first_products, restart)
+        retry.finished()
         if _multihost.session() is not None:
             codes = _multihost.end()
             failed_hosts = {host: code for host, code in codes.items() if code != 0}
@@ -13433,6 +13508,13 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
             print(f"prepared_single_domain_forecast: {error}",
                   file=sys.stderr)
             return 2
+        from tilestream.autoplan import CannotPlan
+
+        if isinstance(error, (CannotPlan, streaming.StreamingRefused)):
+            # No tiling for this card, or another program took the memory a tiling was planned on: what to do about it
+            # stands in the sentence, and 30 lines of traceback stood in front of it.
+            print(f"prepared_single_domain_forecast: refused: {error}", file=sys.stderr)
+            return 2
         if not preflight_complete and isinstance(error, (ValueError, OSError)):
             print(f"prepared_single_domain_forecast: refused: {error}", file=sys.stderr)
             return 2
@@ -13457,6 +13539,9 @@ def main(argv=None, *, observer=None, prestaged_boundaries=None,
                   file=sys.stderr)
             return SOURCE_BEHIND_EXIT_CODE
         raise
+    finally:
+        if "gpuwm.early_compile" in sys.modules:
+            sys.modules["gpuwm.early_compile"].discard()
     from gpuwm.card_release import give_back
     give_back(declare=False)
     columns_summary = _finish_owned_columns(columns)
@@ -13485,4 +13570,6 @@ def _wrf_reference_receipt(cfg) -> dict:
 
 
 if __name__ == "__main__":
+    from gpuwm.signal_report import keep_stops
+    keep_stops()
     raise SystemExit(main())

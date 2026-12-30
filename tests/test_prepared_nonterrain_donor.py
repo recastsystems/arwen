@@ -87,3 +87,23 @@ def test_nonterrain_donor_does_not_bypass_terrain_or_contributing_authorities(tm
     _write(fixture.proof, proof)
     with pytest.raises(ValueError, match=reason):
         _validate(fixture, proof, manifest)
+
+
+def test_a_source_whose_grid_moved_names_its_grids_in_place_of_one_ground(tmp_path):
+    # HAFS DOMAIN=storm: each time stands on its own grid over that grid's ground.
+    fixture, proof, manifest = _vegetation_fixture(tmp_path)
+    receipt = proof["source_composition"]
+    alignment = receipt["alignment"]
+
+    def seal():
+        _seal(receipt, "receipt_content_sha256")
+        _seal(proof, "proof_content_sha256")
+        _write(fixture.proof, proof)
+
+    alignment["invariant_across_all_supplement_times"] = False
+    seal()
+    with pytest.raises(ValueError, match="alignment receipt differs"):
+        _validate(fixture, proof, manifest)
+    alignment["grids"] = [{"valid_times": [time]} for time in alignment["matched_primary_valid_times"]]
+    seal()
+    _validate(fixture, proof, manifest)

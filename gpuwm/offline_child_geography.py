@@ -55,6 +55,7 @@ from typing import Mapping
 
 import numpy as np
 
+from gpuwm.config_authority import config_tables
 from gpuwm.core import constants as c
 from gpuwm.core import portable_math as pm
 
@@ -66,6 +67,24 @@ CHILD_TERRAIN_OWN = "own"
 CHILD_TERRAIN_PARENT = "parent"
 CHILD_TERRAIN_CHOICES = (CHILD_TERRAIN_OWN, CHILD_TERRAIN_PARENT)
 DEFAULT_CHILD_TERRAIN = CHILD_TERRAIN_OWN
+
+#: The child's pressure is the weight of its dry air and vapour, as WRF's
+#: ndown makes it (``rebalance``).  The default.
+CHILD_PRESSURE_BALANCED = "balanced"
+#: The child keeps its parent's pressure and geopotential, changed by its own
+#: terrain alone: rain, ice, cloud and a storm's own pressure stay, as WRF's
+#: moving nest keeps the interpolated geopotential.  ``--parent-pressure``.
+CHILD_PRESSURE_PARENT = "parent"
+#: As balanced, with the weight of rain, ice and cloud beside the vapour's, as
+#: WRF's balance of a cycled or vertically refined start sums every ``moist``
+#: species (dyn_em/start_em.F, ``rebalance_cycl``).  ``--all-water-pressure``.
+CHILD_PRESSURE_ALL_WATER = "all-water"
+CHILD_PRESSURE_CHOICES = (CHILD_PRESSURE_BALANCED, CHILD_PRESSURE_PARENT, CHILD_PRESSURE_ALL_WATER)
+#: Whose pressure a ``--follow`` child starts with, first segment and every
+#: move, where neither ``--[no-]parent-pressure`` nor its file says so.  Balanced
+#: columns at its edge leave out rain, ice and cloud: a 30 km nest on a storm then
+#: made the vortex near the ground 1.5 to 2.6 times as strong as a 50 km nest.
+FOLLOWED_CHILD_PRESSURE = CHILD_PRESSURE_BALANCED
 
 #: The receipt names of the two policies.  ``sint-parent-inherited`` is the
 #: string the route has always written, so a reader of an older report and
@@ -119,7 +138,7 @@ class ChildGeographyError(ValueError):
 # The [static] table of a child config
 # ---------------------------------------------------------------------------
 
-_STATIC_KEYS = ("terrain", "geog_root", "geog_data_res", "smooth_option",
+_STATIC_KEYS = ("terrain", "pressure", "geog_root", "geog_data_res", "smooth_option",
                 "smooth_passes", "smooth_precision", "highres")
 
 
@@ -144,6 +163,8 @@ class ChildStaticPolicy:
     #: tiles a child lacks in the default one are fetched for it
     #: (:func:`stage_child_geography`).  A named tree is read as it is.
     may_fetch: bool = False
+    #: One of :data:`CHILD_PRESSURE_CHOICES`, for a child on its own terrain.
+    pressure: str = CHILD_PRESSURE_BALANCED
 
     @property
     def own(self) -> bool:
@@ -155,6 +176,7 @@ class ChildStaticPolicy:
             "terrain": self.terrain,
             "terrain_policy": (OWN_TERRAIN_POLICY if self.own
                                else PARENT_TERRAIN_POLICY),
+            **({"pressure": self.pressure} if self.pressure != CHILD_PRESSURE_BALANCED else {}),
             "source": self.source,
             "geog_root": None if self.geog_root is None else str(self.geog_root),
             "geog_data_res": self.geog_data_res,
@@ -196,6 +218,14 @@ def parse_child_static_table(table, *, source: str) -> dict:
             f"{list(CHILD_TERRAIN_CHOICES)}, got {terrain!r}: 'own' builds "
             "the child's own static geography, 'parent' runs it on its "
             "parent's interpolated terrain.")
+    pressure = table.get("pressure", CHILD_PRESSURE_BALANCED)
+    if pressure not in CHILD_PRESSURE_CHOICES:
+        raise ValueError(
+            f"pressure in [static] of {source} must be one of "
+            f"{list(CHILD_PRESSURE_CHOICES)}, got {pressure!r}: 'balanced' "
+            "weighs the child's dry air and vapour, 'parent' keeps the "
+            "parent's pressure, changed by the child's terrain alone, "
+            "'all-water' weighs rain, ice and cloud too.")
     for key in ("geog_root", "geog_data_res"):
         if key in table and (not isinstance(table[key], str)
                              or not table[key].strip()):
@@ -220,19 +250,17 @@ def parse_child_static_table(table, *, source: str) -> dict:
 
 
 def _raw_static_table(child_config_path):
-    import io
-    import tomllib
-
     from gpuwm.config_authority import read_config_authority
 
     authority = read_config_authority(child_config_path)
-    raw = tomllib.load(io.BytesIO(authority.payload))
+    raw = config_tables(authority.payload)
     return raw.get("static")
 
 
 def load_child_static_policy(child_config_path, cfg, *,
                              terrain=None, geog_root=None,
-                             highres_cache=None) -> ChildStaticPolicy:
+                             highres_cache=None, pressure=None,
+                             moving=False) -> ChildStaticPolicy:
     """The static policy a child config and the door's flags resolve to.
 
     ``terrain``, ``geog_root`` and ``highres_cache`` are the door's flags
@@ -248,7 +276,9 @@ def load_child_static_policy(child_config_path, cfg, *,
     ``sf_urban_physics``/``use_wudapt_lcz`` of the child's own config.
     ``highres_cache`` is the folder the high-resolution tiles and land-cover
     rasters are read from and cached in (default: the declared block's
-    ``cache_root``, else the engine's per-user cache).
+    ``cache_root``, else the engine's per-user cache).  ``pressure`` is
+    ``--parent-pressure``; a ``moving`` child has a default of its own
+    (:func:`default_child_pressure`).
     """
 
     source = str(child_config_path)
@@ -263,16 +293,25 @@ def load_child_static_policy(child_config_path, cfg, *,
         if terrain != chosen:
             origin = "door flag"
         chosen = terrain
-    from gpuwm.static.orographic import required_static_fields
+    pressure = pressure or table.get("pressure") or default_child_pressure(moving)
+    from gpuwm import wrf_exact
 
-    drag_fields = required_static_fields(getattr(cfg, "topo_wind", 0),
-                                        getattr(cfg, "gwd_opt", 0))
+    if pressure != CHILD_PRESSURE_BALANCED and wrf_exact.ENABLED:
+        raise ValueError(
+            "GPUWM_WRF_EXACT=1 starts a child with the pressure WRF's ndown "
+            "gives it, the weight of its dry air and vapour. Omit "
+            f"--{pressure}-pressure and [static] pressure = \"{pressure}\", or run "
+            "without GPUWM_WRF_EXACT.")
+    from gpuwm.static.orographic import required_static_fields_for
+
+    drag_fields = required_static_fields_for(cfg)
     if drag_fields and chosen != CHILD_TERRAIN_OWN:
         raise ValueError(
             "the downscaled child's terrain drag needs its own WPS_GEOG "
             f"statistics {list(drag_fields)}, which parent-terrain "
             "interpolation does not supply. Use [static] terrain = \"own\" "
-            "and omit --parent-terrain, or set topo_wind = 0 and gwd_opt = 0.")
+            "and omit --parent-terrain, or set topo_wind = 0, gwd_opt = 0 "
+            "and kim_tofd = false.")
     root = geog_root if geog_root is not None else table.get("geog_root")
     if root is None:
         from gpuwm.geog_assets import default_geog_root
@@ -309,7 +348,14 @@ def load_child_static_policy(child_config_path, cfg, *,
         terrain=chosen, geog_root=root_path,
         geog_data_res=str(table.get("geog_data_res", "default")),
         smoothing=smoothing, highres=highres, source=origin,
-        declared=declared, may_fetch=root is None)
+        declared=declared, may_fetch=root is None, pressure=pressure)
+
+
+def default_child_pressure(moving: bool) -> str:
+    """Whose pressure a child starts with where nothing says so."""
+    from gpuwm import wrf_exact
+
+    return FOLLOWED_CHILD_PRESSURE if moving and not wrf_exact.ENABLED else CHILD_PRESSURE_BALANCED
 
 
 def child_land_cover_default(highres, cfg, *, declared: bool):
@@ -327,7 +373,20 @@ def child_land_cover_default(highres, cfg, *, declared: bool):
 
     if default_row_of(highres) is None or highres.fields != "terrain":
         return highres
-    return replace(highres, fields="auto", landcover_source="auto")
+    return replace(highres, fields="auto", landcover_source="auto", landcover_year=None)
+
+
+def begin_ground_digests(dx_m, *, highres_cache=None) -> None:
+    """Begin the digests of the land cover a following child at ``dx_m`` takes by default, before it is planned."""
+    from types import SimpleNamespace
+
+    from gpuwm.static.highres_fetch import begin_landcover_digests
+    from gpuwm.static.highres_production import default_static_highres
+
+    highres = child_land_cover_default(default_static_highres((dx_m,)), SimpleNamespace(dx=dx_m), declared=False)
+    if highres is not None and highres_cache is not None:
+        highres = replace(highres, cache_root=Path(highres_cache).resolve())
+    begin_landcover_digests(highres, dx_m)
 
 
 def static_table_text(policy: ChildStaticPolicy) -> str:
@@ -339,6 +398,8 @@ def static_table_text(policy: ChildStaticPolicy) -> str:
     """
 
     lines = ["", "[static]", f"terrain = {json.dumps(policy.terrain)}"]
+    if policy.pressure != CHILD_PRESSURE_BALANCED:
+        lines.append(f"pressure = {json.dumps(policy.pressure)}")
     if policy.source == "door flag" and policy.geog_root is not None:
         lines.append(f"geog_root = {json.dumps(str(policy.geog_root))}")
     return "\n".join(lines) + "\n"
@@ -409,6 +470,14 @@ def parent_projected_grid(parent_frame):
          dict(ref_lat=float(lat[0, 0]), ref_lon=float(lon[0, 0]),
               known_x=1.0, known_y=1.0)),
     )
+    whole = attrs.get("GPUWM_MOVING_REFERENCE")
+    if whole is not None:
+        # A window of a following child: the parent it was cut from, so every
+        # window puts one cell of ground at one place.
+        ref_lat, ref_lon, known_x, known_y = (float(value) for value in np.asarray(whole).reshape(-1))
+        anchors = (("the whole parent's reference point (GPUWM_MOVING_REFERENCE)",
+                    dict(ref_lat=ref_lat, ref_lon=ref_lon, known_x=known_x, known_y=known_y)),
+                   *anchors)
     misses = []
     for anchor, reference in anchors:
         grid = cls(**reference, **common)
@@ -458,6 +527,16 @@ class ChildGeography:
     landuse_attrs: Mapping[str, object]
     policy: ChildStaticPolicy
     receipt: Mapping[str, object]
+
+    @property
+    def keeps_parent_pressure(self) -> bool:
+        """The parent's own pressure, changed by the terrain alone (offline_child._onto_child_terrain)."""
+        return self.policy.pressure == CHILD_PRESSURE_PARENT
+
+    @property
+    def weighs_all_water(self) -> bool:
+        """Rain, ice and cloud weigh in the child's pressure too (offline_child._onto_child_terrain)."""
+        return self.policy.pressure == CHILD_PRESSURE_ALL_WATER
 
     @property
     def terrain(self) -> np.ndarray:
@@ -513,17 +592,17 @@ def require_geog_tree(policy: ChildStaticPolicy, grid=None, *, cfg=None) -> None
             "child's own static geography is built from; stage them with "
             f"`gpuwm fetch-geog`, or {PARENT_TERRAIN_REMEDY}")
     if cfg is not None:
-        from gpuwm.static.orographic import missing_datasets, required_static_fields
+        from gpuwm.static.orographic import missing_datasets, required_static_fields_for
 
-        names = required_static_fields(getattr(cfg, "topo_wind", 0),
-                                       getattr(cfg, "gwd_opt", 0))
+        names = required_static_fields_for(cfg)
         missing_drag = missing_datasets(names, root, selection.resolution_tokens)
         if missing_drag:
             raise ChildGeographyError(
                 "the downscaled child's terrain drag needs WPS_GEOG "
                 "datasets that are absent: "
                 + ", ".join(f"{name} ({path})" for name, path in missing_drag.items())
-                + ". Stage those datasets, or set topo_wind = 0 and gwd_opt = 0.")
+                + ". Stage those datasets, or set topo_wind = 0, gwd_opt = 0 "
+                "and kim_tofd = false.")
 
 
 def child_geography_note(policy: ChildStaticPolicy, grid, cfg
@@ -595,8 +674,25 @@ def _selection_to_fetch(policy: ChildStaticPolicy, grid, cfg):
     return with_terrain_drag_statics(_geog_selection(policy, grid), cfg)
 
 
+def _watch_selection(selection):
+    """The actual selected paths include nested soil and optional drag directories."""
+    from gpuwm.moving_publication import watch
+    from gpuwm.static.build import _DEFAULT_GEOG_DIRS
+    from gpuwm.static.orographic import orographic_paths
+
+    folders = {selection.path(field) for field in _DEFAULT_GEOG_DIRS}
+    if selection.orographic:
+        folders.update(orographic_paths(
+            selection.orographic, selection.root, selection.resolution_tokens).values())
+    if selection.lake_depth:
+        folders.add(selection.root / "lake_depth")
+    watch(selection.root)
+    for folder in folders:
+        watch(folder, *folder.iterdir())
+
+
 def build_child_geography(parent_frame, placement, cfg, policy, *,
-                          valid_time) -> ChildGeography:
+                          valid_time, _local_only=False) -> ChildGeography:
     """The child's own static geography, built at its own spacing.
 
     The engine's static builder on the child's own projected grid: the
@@ -610,12 +706,16 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
             "build_child_geography called for a parent-terrain child")
     started = time.perf_counter()
     grid, georeference = child_projected_grid(parent_frame, placement)
+    if _local_only and _selection_to_fetch(policy, grid, cfg) is not None:
+        return None  # The foreground owner handles missing WPS data.
     policy = stage_child_geography(policy, grid, cfg)
     from gpuwm.ingest import field_formula
     from gpuwm.static.build import build_static
     from gpuwm.static.orographic import with_terrain_drag_statics
 
     selection = with_terrain_drag_statics(_geog_selection(policy, grid), cfg)
+    if _local_only:
+        _watch_selection(selection)
     timing: dict[str, object] = {}
     fields = dict(build_static(grid, policy.geog_root, selection=selection,
                                timing_report=timing))
@@ -624,9 +724,13 @@ def build_child_geography(parent_frame, placement, cfg, policy, *,
     highres = policy.highres
     if highres is not None and highres.applies_to(grid):
         from gpuwm.static.highres_production import apply_highres_statics
+        def require_local(*args, **kwargs):
+            raise RuntimeError("uncached geography must be acquired by the foreground run")
+
         fields, highres_receipt = apply_highres_statics(
             fields, grid, config=highres, domain_id=int(cfg.grid_id),
-            case_date=valid_time.date(), landuse_attrs=landuse_attrs)
+            case_date=valid_time.date(), landuse_attrs=landuse_attrs,
+            **({"urlopen": require_local} if _local_only else {}))
         fields = dict(fields)
     for name in ("HGT_M", "LU_INDEX", "LANDMASK", "SCT_DOM", "GREENFRAC",
                  "TMN"):
@@ -737,10 +841,19 @@ class RebalancedColumns:
     theta_shift: np.ndarray  # t_init - t_init_int, per level and column
 
 
+def base_on_terrain(coord, terrain, p_top, base_temp, hypsometric_opt):
+    """The analytic base state of columns that stand on ``terrain``."""
+    from gpuwm.ingest import host_arrays
+    from gpuwm.ingest.real import _make_real_base_uncached
+
+    return _make_real_base_uncached(coord, terrain, float(p_top), float(base_temp), int(hypsometric_opt),
+                                    column_workers=host_arrays._threads(None, int(coord.dnw.size) * np.size(terrain)))
+
+
 def rebalance_to_child_terrain(*, theta, mu, qv, coord, p_top: float,
                                terrain_interpolated, terrain_child,
-                               base_temp: float, hypsometric_opt: int
-                               ) -> RebalancedColumns:
+                               base_temp: float, hypsometric_opt: int,
+                               condensate=None, _parent_theta=None) -> RebalancedColumns:
     """WRF v4.7.1 ndown ``rebalance`` (module_initialize_real.F:4982-5266).
 
     ``theta`` is ``T`` (potential temperature minus ``t0`` = 300 K), ``mu``
@@ -764,6 +877,12 @@ def rebalance_to_child_terrain(*, theta, mu, qv, coord, p_top: float,
     6. the geopotential perturbation integrated up from the new surface
        (:5210-5241), and the surface pressure (:5245-5251).
 
+    ``condensate`` is rain, ice and cloud per unit dry mass, or ``None``.
+    With it step 5 sums all water in the loading and keeps the vapour alone
+    in the equation of state: ``rebalance_cycl`` (WRF v4.6.1
+    dyn_em/start_em.F:2362-2410), which WRF runs for a cycled start and
+    demands for vertical nesting.
+
     DECLARED: float64 throughout where WRF computes in REAL, and the dry
     (``use_theta_m = 0``) equation-of-state branch, because the engine's
     ``T`` is dry potential temperature (the same branch
@@ -771,7 +890,6 @@ def rebalance_to_child_terrain(*, theta, mu, qv, coord, p_top: float,
     ``adjust_tempqv``).
     """
     from gpuwm.ingest import host_arrays
-    from gpuwm.ingest.real import _make_real_base_uncached
 
     nz = int(coord.dnw.size)
     if np.shape(theta)[0] != nz or np.shape(qv) != np.shape(theta):
@@ -783,14 +901,29 @@ def rebalance_to_child_terrain(*, theta, mu, qv, coord, p_top: float,
             "rebalance needs at least two levels for its surface pressure")
 
     def base(terrain):
-        return _make_real_base_uncached(coord, terrain, float(p_top), float(base_temp), int(hypsometric_opt),
-                                        column_workers=host_arrays._threads(None, nz * np.size(terrain)))
+        return base_on_terrain(coord, terrain, p_top, base_temp, hypsometric_opt)
 
     fine = base(terrain_child)
-    before = None if terrain_interpolated is terrain_child else base(terrain_interpolated).thb
-    theta_new, p, alt, ph, psfc, shift = host_arrays.rebalance(
-        theta, mu, qv, coord, fine, before,
-        (float(p_top), c.RD, c.P0, c.T0, -c.CV / c.CP, float(c.RVOVRD), c.G), int(hypsometric_opt))
+    before = _parent_theta
+    if terrain_interpolated is not terrain_child and before is None:
+        before = base(terrain_interpolated).thb
+    constants = (float(p_top), c.RD, c.P0, c.T0, -c.CV / c.CP, float(c.RVOVRD), c.G)
+    if condensate is None:
+        theta_new, p, alt, ph, psfc, shift = host_arrays.rebalance(
+            theta, mu, qv, coord, fine, before, constants, int(hypsometric_opt))
+    else:
+        if np.shape(condensate) != np.shape(theta):
+            raise ChildGeographyError(
+                f"rebalance needs the condensate on the child's grid {np.shape(theta)}, got {np.shape(condensate)}")
+        shift = np.zeros(np.shape(theta)) if before is None else fine.thb - before
+        theta_new = theta + shift
+        # The balance has one water for the weight and for the density. It
+        # gets all of it, and the theta that keeps the vapour's density.
+        water = np.add(qv, condensate, dtype=np.float64)
+        same = np.where(np.equal(condensate, 0.0), theta_new, (theta_new + c.T0) * (
+            (1.0 + c.RVOVRD * np.asarray(qv, dtype=np.float64)) / (1.0 + c.RVOVRD * water)) - c.T0)
+        _, p, alt, ph, psfc, _ = host_arrays.rebalance(
+            same, mu, water, coord, fine, None, constants, int(hypsometric_opt))
     return RebalancedColumns(base=fine, theta=theta_new, p=p, ph=ph,
                              alt=alt, psfc=psfc, theta_shift=shift)
 
@@ -813,7 +946,7 @@ _LAPSED_FIELDS = ("TSK", "TSLB")
 
 def surface_on_child_geography(parent_frame, *, placement, geography,
                                num_soil_layers: int, valid_time,
-                               terrain_child, psfc=None, ground_water=False):
+                               terrain_child, psfc=None, ground_water=()):
     """The child's land surface: its own land, the parent's state.
 
     The land identity is the child's own static build: ``LU_INDEX``,
@@ -832,7 +965,8 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
     """
 
     from gpuwm.ingest import host_arrays
-    from gpuwm.ingest.soil import _soil_temperature_elevation_delta
+    from gpuwm.ingest.soil import (_soil_temperature_elevation_delta,
+                                   deep_soil_temperature_in_use)
     from gpuwm.offline_child import (ChildSurfaceState,
                                      OfflineChildContractError,
                                      _ParentHistory, _require_finite,
@@ -866,9 +1000,9 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
             if "ISOILWATER" in dataset.ncattrs() else 14,
         }
         parent = {}
-        from gpuwm.offline_child import GROUND_WATER_FIELDS, _prefetch_records
-        ground = GROUND_WATER_FIELDS if ground_water else ()
-        fields = (("LU_INDEX", "HGT", "ICETHICK") + _STATE_FIELDS_WATER_FLAG
+        from gpuwm.offline_child import GROUND_WATER_FIELDS, _ground_under_the_ice, _prefetch_records
+        ground = tuple(ground_water)
+        fields = (("LU_INDEX", "HGT", "ICETHICK", "TMN") + _STATE_FIELDS_WATER_FLAG
                   + ground + _STATE_FIELDS_ICE_FLAG)
         _prefetch_records(dataset, (*fields, "ZS"))
         for name in fields:
@@ -882,6 +1016,7 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
             _require_finite(path, name, value, dims,
                             remedy=_DAMAGED_PARENT_HISTORY)
             parent[name] = value
+        _ground_under_the_ice(parent, dataset, parent_identity)
         parent_zs = (np.asarray(dataset.variables["ZS"][:]).reshape(-1)
                      if "ZS" in dataset.variables else None)
     child_identity = {"MMINLU": str(attrs["MMINLU"]).strip(),
@@ -944,6 +1079,19 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
         host_arrays.contiguous(terrain_child), toposoil, terrestrial)
     for name in _LAPSED_FIELDS:
         fields[name] = host_arrays.add_column(fields[name], delta)
+    # The child's own TMN with the repair a cold start gives it, before the
+    # soil below is anchored on it: its map has 0 on water, and in a geo_em
+    # file on islands it does not know.  Ice follows with the child's land
+    # use (offline_child_run._initialize_child_physics).
+    parent_deep = parent.get("TMN")
+    if parent_deep is not None:
+        parent_deep = host_arrays.add_column(surface_field_on_child(
+            "TMN", deep_soil_temperature_in_use(
+                parent_deep, land=host_arrays.compare(parent_deep, "finite"),
+                skin=parent["TSK"]), **common)[0], delta)
+    own_deep = deep_soil_temperature_in_use(
+        statics["TMN"], land=terrestrial, skin=fields["TSK"],
+        parent=parent_deep)
     # The 2 m seeds the first step replaces (offline_child_run.
     # _initialize_child_physics) move with the same lapse, so the analysis
     # frame does not show a canyon at its ridge-averaged parent's 2 m
@@ -960,7 +1108,7 @@ def surface_on_child_geography(parent_frame, *, placement, geography,
         "LANDMASK": landmask,
         "ISLTYP": host_arrays.rounded(statics["SCT_DOM"], 0.0, 1.0),
         "VEGFRA": greenness[0],
-        "TMN": host_arrays.contiguous(statics["TMN"]),
+        "TMN": host_arrays.contiguous(own_deep),
         "SHDMIN": greenness[1],
         "SHDMAX": greenness[2],
     })

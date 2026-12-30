@@ -1214,7 +1214,8 @@ def test_live_latitude_cache_matches_fresh_owners(env, monkeypatch):
     reused = RRTMGLegacyRadiation(
         START, np.zeros(shape, np.float32), env.lon.reshape(shape),
         p_top=env.p_top)
-    assert not getattr(reused, "geography_cache_dependencies", {})
+    # The monthly aerosol alone hangs on the place, and it says so: no ozone cache is declared or kept.
+    assert set(getattr(reused, "geography_cache_dependencies", {})) == {"aerodm"}
     assert not hasattr(reused, "_ozone_lat_interp")
     interp = wrf_ozone.ozn_latitude_time_int_device
     seen = []

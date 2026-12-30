@@ -53,7 +53,9 @@ def test_exhaustive_fallback_preserves_a_nonprefix_mixed_road(tmp_path, monkeypa
         calls.append(kwargs["forced_stream"])
         return original(*args, **kwargs)
     monkeypatch.setattr(st, "_decide_tree", counted)
-    result, rows = _walk(exp, free_gib=18)
+    # 17 GiB, not 18: with 18 the large child fits whole beside the root's windows, since only the domains that stay whole
+    # are charged a scratch arena.
+    result, rows = _walk(exp, free_gib=17)
     # The root and its large child stream while both small siblings remain
     # resident. Neither one changed choice nor a reverse-order cumulative
     # prefix finds this actual configured/host/coupling fit.
@@ -67,5 +69,5 @@ def test_exhaustive_fallback_preserves_a_nonprefix_mixed_road(tmp_path, monkeypa
                for node in siblings)
     assert not any(forced & {3, 4} for forced in calls)
     assert calls[-1] == frozenset({1, 2})
-    assert result.configured_mixed_envelope_bytes <= int(17.5 * GIB)
+    assert result.configured_mixed_envelope_bytes <= int(16.5 * GIB)
     assert result.host_spent_bytes <= 16 * GIB

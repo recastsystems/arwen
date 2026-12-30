@@ -14,6 +14,8 @@ import math
 from pathlib import Path
 
 SCHEMES = ("off", "auto", "fitch", "mav", "ewp", "jensen", "gad")
+#: Kernels are here, a proven forecast with them is not: every door refuses these.
+CLOSED_SCHEMES = ("ewp", "jensen", "gad")
 
 
 def _number(value, label, *, positive=False, nonnegative=False):
@@ -144,10 +146,23 @@ def fitch_induction(cfg, native_tables=True):
                and getattr(cfg, "windfarm_fitch_version", "wrf_471") == "wrf_480")
 
 
+def refuse_closed_scheme(scheme):
+    """The one sentence for a scheme this version does not run, at every door and before anything is set up.
+
+    A caller that builds its RunConfig itself passes no settings check: "gad"
+    then stopped in the first step with KeyError 'gad' (release check, 29 Dec 2026).
+    """
+    if scheme in CLOSED_SCHEMES:
+        raise ValueError(f'wind_farm_scheme = "{scheme}" is not available in this version; use "fitch", or "mav" with '
+                         + ("windfarm_ij = 1 or 2 and windfarm_wake_model = 1 for Jensen wakes as in WRF" if scheme == "jensen"
+                            else "windfarm_ij = 1 or 2 for wakes between the turbines of a cell as in WRF"))
+
+
 def validate_config(cfg):
     scheme = cfg.wind_farm_scheme
+    refuse_closed_scheme(scheme)
     if scheme not in ("off", "fitch", "mav", "fitch_legacy"):
-        raise ValueError("wind_farm_scheme supports off, fitch, mav or fitch_legacy; other schemes lack a qualified coupled run")
+        raise ValueError(f"wind_farm_scheme must be off, fitch, mav or fitch_legacy, got {scheme!r}")
     if scheme == "off":
         return
     if scheme == "fitch_legacy":
@@ -181,8 +196,6 @@ def validate_config(cfg):
     _number(getattr(cfg, "windfarm_tke_factor", .25), "windfarm_tke_factor", nonnegative=True)
     if cfg.bl_pbl_physics != 5:
         raise ValueError("Wind farms require MYNN (bl_pbl_physics=5): other PBL carriers do not receive the turbine TKE source")
-    if scheme == "gad" and (cfg.bl_pbl_physics != 0 or max(cfg.dx, cfg.dy) > 100 or cfg.diff_opt != 2 or cfg.km_opt not in (2, 3)):
-        raise ValueError("GAD requires an LES domain: bl_pbl_physics=0, diff_opt=2, km_opt=2/3 and horizontal spacing <=100 m")
     read_table(cfg.wind_farm_table, scheme, windfarm_ij=cfg.windfarm_ij)
 
 
@@ -219,3 +232,23 @@ def drop_inert_config(values):
     # The previous pin is today's engine: its headers and identities are unchanged.
     if values.get("wind_farm_scheme") != "fitch" or values.get("windfarm_fitch_version", "wrf_471") == "wrf_471":
         values.pop("windfarm_fitch_version", None)
+
+
+def farm_line(cfg, detection) -> str:
+    """The one line of a start on its wind farm; the full record is in the run's receipt (``wind_farm_detection``)."""
+    where = f"wind farm: d{int(cfg.grid_id):02d}"
+    count = int(detection.get("turbine_count") or 0)
+    if detection.get("enabled"):
+        return f"{where} runs with {count} turbine{'' if count == 1 else 's'} (wind_farm_scheme = {cfg.wind_farm_scheme})"
+    return f"{where} runs without its wind farm (wind_farm_scheme = {cfg.wind_farm_scheme}): {detection.get('reason')}"
+
+
+def automatic_farm_stays_off(cfg) -> str | None:
+    """Why ``wind_farm_scheme = "auto"`` installs no farm on this grid, or None."""
+    if not 1000 <= min(cfg.dx, cfg.dy) <= max(cfg.dx, cfg.dy) <= cfg.wind_farm_max_dx_m:
+        return (f"its grid spacing is {cfg.dx:g} m, and auto puts turbines on grids from 1000 m to "
+                f"wind_farm_max_dx_m = {cfg.wind_farm_max_dx_m:g} m")
+    if cfg.bl_pbl_physics != 5 or not cfg.bl_mynn_tkeadvect or cfg.bldt != 0:
+        return ("auto needs the MYNN boundary layer at every step with transported turbulence: bl_pbl_physics = 5, "
+                "bl_mynn_tkeadvect = true, bldt = 0")
+    return None

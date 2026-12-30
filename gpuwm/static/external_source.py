@@ -49,6 +49,7 @@ from typing import Mapping, MutableMapping
 
 import numpy as np
 
+from gpuwm.prep_output import shell_word
 from gpuwm.ingest import field_formula, host_arrays
 
 #: The table's schema string; anything else is refused.
@@ -536,7 +537,7 @@ def cache_roots(geog_root) -> tuple[Path, ...]:
 
 
 def fetch_command(row: StaticSourceRow, geog_root) -> str:
-    root = "" if geog_root is None else f" --root {geog_root}"
+    root = "" if geog_root is None else f" --root {shell_word(geog_root)}"
     return f"gpuwm fetch-geog --static-source {row.id}{root}"
 
 
@@ -936,7 +937,7 @@ def _require_window_reader(dataset, *, sampled=False, masked=False) -> None:
     import subprocess
     try:
         abi = subprocess.run([os.fspath(dataset._executable), "--abi"],
-                             capture_output=True, text=True, timeout=60).stdout
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60).stdout
     except OSError as error:
         abi = str(error)
     required = (MASKED_SAMPLE_ABI_TOKEN if masked else SAMPLE_ABI_TOKEN) if sampled         else WINDOW_ABI_TOKEN
@@ -1201,6 +1202,93 @@ def overlay_soil_cells(fields: MutableMapping[str, np.ndarray], grid, geog_root,
     print(f"static source {row.id}: took the soil types of the nearest source cell on "
           f"{taken} of {land_cells} land cells ({changed} changed type)",
           flush=True)
+    return fields
+
+
+def parent_takes_deep_soil(setting: StaticSourceSetting | None, wps_namelist,
+                           namelist: Mapping[str, list], slot: int, *, inside: bool = False) -> bool:
+    """Does a domain above ``slot`` (from 0) of a WPS namelist take its
+    deep-ground climate from ``setting``'s file?  ``inside`` asks for a nest
+    within ``slot`` that the namelist does not list."""
+    if setting is None or "SOILTEMP" not in setting.engine_names():
+        return False
+    from .projection import grids_from_wps_namelist
+    try:
+        grids = grids_from_wps_namelist(wps_namelist)
+        while slot > 0 or inside:
+            slot = slot if inside else int(namelist["parent_id"][slot]) - 1
+            inside = False
+            if source_window(setting, grids[slot]) is not None:
+                return True
+    except ValueError:
+        pass  # the build of the domain above says what is wrong with it
+    return False
+
+
+#: How far a land cell of a nest looks for land of the file, in the file's
+#: cells, where the four around it are all water.
+_DEEP_SOIL_REACH_CELLS = 8
+
+
+def overlay_parent_deep_soil(fields: MutableMapping[str, np.ndarray], grid, geog_root,
+                             setting: StaticSourceSetting, *,
+                             report: MutableMapping[str, object] | None = None,
+                             ) -> MutableMapping[str, np.ndarray]:
+    """Give a nest the deep-ground climate its parent runs on.
+
+    The file's ``SOILTEMP`` (a climate at sea level) between its land cells,
+    then ``TMN`` lowered to this grid's own terrain.  Defect this closes: a
+    nest at another spacing than the file took the default climatology beside
+    a parent on the file's, 1.5 K apart in the deep ground near Detroit.
+
+    Water cells, and land with no land of the file near it, keep the value the
+    build gave them.
+    """
+    from gpuwm.netcdf_bridge import Dataset
+
+    from .build import deep_soil_temperature_at_terrain
+    row = setting.row
+    try:
+        path = resolve_local_file(row, geog_root)
+    except FileNotFoundError:
+        print(f"static source {row.id}: its file is not staged, so the deep ground of this "
+              f"nest runs on the default climatology; {fetch_command(row, geog_root)} adds it",
+              flush=True)
+        if report is not None:
+            report["static_source_deep_soil"] = {"id": row.id, "status": "NOT_STAGED"}
+        return fields
+    x, y = source_grid(row).latlon_to_ij(*grid.latlon_mass())
+    # As overlay_soil_cells: the same ground reads the same value from every
+    # placement of a moving nest.
+    x, y = host_arrays.rounded(x, 1.0, 1e6), host_arrays.rounded(y, 1.0, 1e6)
+    g = row.grid_map
+    first, count = [], []
+    for places, size in ((x, int(g["e_we"]) - 1), (y, int(g["e_sn"]) - 1)):
+        low = min(max(int(np.floor(places.min())) - _DEEP_SOIL_REACH_CELLS, 0), size - 1)
+        high = min(max(int(np.ceil(places.max())) + _DEEP_SOIL_REACH_CELLS, low), size - 1)
+        first.append(low)
+        count.append(high - low + 1)
+    served, dataset = row.served(), Dataset(path)
+
+    def window(name):
+        values = dataset.variables[served[name]].read_window(
+            i0=first[0], ni=count[0], j0=first[1], nj=count[1])
+        return host_arrays.contiguous(values.reshape(values.shape[-2:]), np.float32)
+
+    sampled, found = host_arrays.sample_land(
+        window("SOILTEMP")[None], window("LANDMASK") > 0.5,
+        x - first[0], y - first[1], _DEEP_SOIL_REACH_CELLS)
+    old = np.asarray(fields["SOILTEMP"])
+    take = field_formula.compute("(land > 0.5) & found", land=fields["LANDMASK"], found=found)
+    fields["SOILTEMP"] = host_arrays.choose(take, sampled[0], old, dtype=old.dtype)
+    fields["TMN"] = deep_soil_temperature_at_terrain(
+        fields["SOILTEMP"], fields["HGT_M"], fields["LANDMASK"])
+    if report is not None:
+        report["static_source_deep_soil"] = {
+            "id": row.id, "status": "APPLIED", "sha256": row.sha256, "path": str(path),
+            "sampling": "between the file's land cells",
+            "land_cells": field_formula.count("land > 0.5", land=fields["LANDMASK"]),
+            "taken_cells": host_arrays.flagged(take)}
     return fields
 
 

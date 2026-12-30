@@ -141,6 +141,29 @@ def test_many_rows_in_one_launch_give_one_launch_per_row_word_for_word():
 
 @pytest.mark.gpu
 @requires_gpu
+def test_without_the_early_return_no_column_depends_on_another():
+    """The default's path: WRF's words in every row that convects somewhere, and any cut of a row gives the same words."""
+    from gpuwm.core.tiedtke import column_step
+    width, kinds = 12, ("convective", "stable", "convective", "stable", "convective")
+    inputs = _columns([kind for kind in kinds for _ in range(width)])
+    nz, nc = inputs["t3d"].shape
+    cfg = dict(dt=60.0, itimestep=2, stepcu=1, f_qc=True, f_qi=True)
+    words = lambda out: {n: cp.asnumpy(a).reshape(-1, cp.asnumpy(a).shape[-1]) for n, a in out.items()}
+    wrf = words(column_step(inputs, **cfg, outputs=_outputs(nz, nc), row_width=width))
+    free = words(column_step(inputs, **cfg, outputs=_outputs(nz, nc), row_width=width, early_return=False))
+    convects = np.repeat([kind == "convective" for kind in kinds], width)
+    for cut in (width - 1, 2 * width + 3):
+        parts = [words(column_step(_columns_of(inputs, lo, hi), **cfg, outputs=_outputs(nz, hi - lo), early_return=False))
+                 for lo, hi in ((0, cut), (cut, nc))]
+        for n in free:
+            assert free[n].tobytes() == np.concatenate([part[n] for part in parts], axis=1).tobytes(), (n, cut)
+    for n in free:
+        assert free[n][:, convects].tobytes() == wrf[n][:, convects].tobytes(), n
+    assert float(free["raincv"][:, ~convects].max()) == 0.0
+
+
+@pytest.mark.gpu
+@requires_gpu
 def test_row_width_must_divide_the_launch():
     from gpuwm.core.tiedtke import column_step
     inputs = _columns(["convective"] * 10, nz=8)
@@ -219,3 +242,17 @@ def test_cu6_starts_beside_a_cloud_scheme_without_ice(mp_physics):
     tendencies = driver.compute(state, cfg)
     assert driver.call_counts["cumulus"] == 1
     assert bool(cp.isfinite(tendencies.rtheta).all()) and bool(cp.isfinite(tendencies.rqv).all())
+
+
+@pytest.mark.gpu
+@requires_gpu
+def test_four_windows_that_cut_the_rows_give_the_whole_domains_words(monkeypatch):
+    """96 columns in windows of 48 with their rims, 16 steps with given edges, against the same domain whole."""
+    from gpuwm.core.tiedtke import row_decides
+    from tilestream import suite_gate
+    for name in ("GATE_TILE", "GATE_HOME", "GPUWM_NUMERICS", "GPUWM_WRF_LIBMVEC"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GPUWM_RECORDED_TRANSFERS", "0")
+    assert not row_decides()
+    row = suite_gate.run_forced("cu6")
+    assert row["windows"] == 4 and not row["differing"] and row["equal"]

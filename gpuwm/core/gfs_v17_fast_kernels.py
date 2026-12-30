@@ -1894,9 +1894,10 @@ class UgwpGfsF32:
         settings0 = U.GfsV17DragSettings()
         pmb = ak[: self.nlev] + settings0.pref * bk[: self.nlev]
         zu = -7000.0 * np.log(pmb / settings0.pref)
+        from gpuwm.ingest.host_arrays import mean
         own_area = cp.asnumpy(_bind.need(f, "cell_area", s))
         area = gfs_v17_whole_mesh.cell_area(own_area)
-        self.settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(area.mean())), **(drag_overrides or {}))
+        self.settings = U.GfsV17DragSettings.for_mesh(float(np.sqrt(mean(area))), **(drag_overrides or {}))
         # A variable-resolution mesh: each column's own ladder row (U.column_rows; None keeps the one row above).
         self.rows = U.column_rows(np.asarray(own_area).reshape(-1)[: self.ncol], area, drag_overrides)
         self.tables = U.ngw_tables(zu, self.settings)
@@ -2387,8 +2388,9 @@ class NoahmpGfsCompactF32:
                 raise ValueError(
                     f"NoahmpGfsCompactF32 dry mask size {int(dry_arr.size)} != ncol {self.ncol}"
                 )
-            dry_np = cp.asnumpy(dry_arr).reshape(-1) != 0
-            land_np = np.flatnonzero(dry_np).astype(np.int32)
+            from gpuwm.ingest.field_formula import flags
+            from gpuwm.ingest.host_arrays import places
+            land_np = places(flags(dry_arr))
             land_idx_new = cp.asarray(land_np)
             n_land_new = int(land_np.size)
         d_args_new = cp.asarray(rec.view(np.uint8))
@@ -2498,7 +2500,9 @@ class SiceCompactF32:
         self._const = so._const(np.dtype(np.float32))[()]
         slmsk = cp.asnumpy(_bind.need(f, "sea_land_ice_mask", "sfc_sice"))
         fice = cp.asnumpy(_bind.need(f, "sea_ice_area_fraction_of_sea_area_fraction", "sfc_sice"))
-        ice_np = np.flatnonzero((slmsk == 2) | (fice > 0.0)).astype(np.int32)
+        from gpuwm.ingest.field_formula import compute
+        from gpuwm.ingest.host_arrays import places
+        ice_np = places(compute("(surface == 2) | (ice > 0.0)", surface=slmsk, ice=fice))
         self._ice_idx = cp.asarray(ice_np)
         self._n_ice = int(ice_np.size)
 
@@ -2510,7 +2514,9 @@ class SiceCompactF32:
         cp = self.cp
         slmsk = cp.asnumpy(_bind.need(f, "sea_land_ice_mask", "sfc_sice"))
         fice = cp.asnumpy(_bind.need(f, "sea_ice_area_fraction_of_sea_area_fraction", "sfc_sice"))
-        ice_np = np.flatnonzero((slmsk == 2) | (fice > 0.0)).astype(np.int32)
+        from gpuwm.ingest.field_formula import compute
+        from gpuwm.ingest.host_arrays import places
+        ice_np = places(compute("(surface == 2) | (ice > 0.0)", surface=slmsk, ice=fice))
         self._ice_idx = cp.asarray(ice_np)
         self._n_ice = int(ice_np.size)
 

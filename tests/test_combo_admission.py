@@ -79,11 +79,16 @@ def test_hail_table_refusal_obeys_native_write_controls(tmp_path, monkeypatch):
     monkeypatch.setenv('GPUWM_THOMPSON_HAIL_TABLE_ROOT', str(tmp_path))
     cfg = SimpleNamespace(mp_physics=38, force_read_thompson=False,
                           write_thompson_mp38table=False)
-    assert 'write_thompson_mp38table=true' in microphysics_lookup_table_precondition(cfg)
+    # The run stages the absent set itself, whatever WRF's write flag says:
+    # `gpuwm go` refused here what `gpuwm run` of the same file ran.
+    assert microphysics_lookup_table_precondition(cfg) is None
     cfg.write_thompson_mp38table = True
     assert microphysics_lookup_table_precondition(cfg) is None
     cfg.force_read_thompson = True
     assert 'force_read_thompson=true' in microphysics_lookup_table_precondition(cfg)
+    cfg.force_read_thompson = False
+    (tmp_path / 'qr_acr_qg_mp38V1.dat').write_bytes(b'other bytes')
+    assert 'invalid Thompson tables' in microphysics_lookup_table_precondition(cfg)
 
 def test_farms_is_admitted_after_its_native_port():
     cfg = RunConfig(nx=12, ny=12, nz=49, dx=12000, dy=12000, ztop=20000, dt=60, run_seconds=21600)
@@ -121,3 +126,31 @@ def test_p3_two_category_native_rounded_endpoint_keeps_the_unit_guard():
             low, high = bands[name]
             assert not low <= np.float32(4.99) / 1000 <= high
             assert not low <= np.float32(25) * 1000 <= high
+
+
+@pytest.mark.parametrize("mp_physics", [50, 51, 52, 53])
+def test_the_band_of_a_p3_form_holds_the_table_it_reads(mp_physics):
+    import numpy as np
+    from gpuwm.config import P3_VARIANTS
+    from gpuwm.core.p3_tables import load_lookup_table_1, p3_table_root
+    from gpuwm.core.rrtmgp import (P3_ICE_RADIUS_TABLE_COLUMN, cloud_optics_scheme,
+                                   effective_radius_bands, radius_band_scheme)
+    assert set(P3_VARIANTS) == {50, 51, 52, 53}
+    table, _ = load_lookup_table_1(
+        p3_table_root(), three_moment=P3_VARIANTS[mp_physics].three_moment_ice)
+    largest = np.float32(table[..., P3_ICE_RADIUS_TABLE_COLUMN - 1].max()) * np.float32(1e6)
+    bands = effective_radius_bands(
+        radius_band_scheme(mp_physics, cloud_optics_scheme(mp_physics)))
+    for name in ("effi", "effs"):
+        low, high = bands[name]
+        assert low <= 1.0 and largest <= high < largest * 1.000002
+        # Metres, millimetres and nanometres still fall out.
+        assert not low <= np.float32(4.99) / 1000 <= high
+        assert not low <= np.float32(30) * 1000 <= high
+
+
+def test_the_other_schemes_keep_their_band():
+    from gpuwm.core.rrtmgp import radius_band_scheme
+    assert radius_band_scheme(40, "morrison") == "morrison_aero"
+    for mp_physics, scheme in ((6, "wsm6"), (8, "thompson"), (18, "nssl"), (55, "p3")):
+        assert radius_band_scheme(mp_physics, scheme) == scheme

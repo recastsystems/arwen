@@ -108,6 +108,36 @@ def test_geographic_inventory_accepts_host_grid_arrays(tmp_path):
     assert int(farm.col[0].get())==8*24+8
 
 
+@pytest.mark.parametrize("suite", ["farm-mav", "farm-fitch480"])
+def test_turbines_by_latitude_take_a_map_in_host_memory(tmp_path, suite):
+    """The breakage this prevents: every start from wrfinput files with WRF's own table by latitude and longitude
+    stopped, because such a start brings its map in host memory."""
+    import dataclasses
+    import shutil
+    from pathlib import Path
+
+    from gpuwm.core.wind_farm import attach_wind_farm
+    from gpuwm.static.lambert import LambertGrid
+    from tilestream import harness, suite_gate
+
+    base = suite_gate.suite_config(suite)
+    grid = LambertGrid(e_we=base.nx + 1, e_sn=base.ny + 1, dx=base.dx, dy=base.dy, **harness.REAL74_PROJECTION)
+    lat, lon = (np.asarray(value, dtype=np.float32) for value in grid.latlon_mass())
+    cells = [(12, 11), (48, 40), (83, 66)]
+    mav = suite == "farm-mav"
+    table = tmp_path / ("windturbines-ll.txt" if mav else "windturbines.txt")
+    table.write_text("".join(f"{lat[j, i]:.5f} {lon[j, i]:.5f} 1{' 1' if mav else ''}\n" for i, j in cells))
+    shutil.copy(Path(base.wind_farm_table).with_name("wind-turbine-1.tbl"), tmp_path)
+    cfg = dataclasses.replace(base, map_proj=1, windfarm_ij=2 if mav else 0, wind_farm_table=str(table))
+    shape = (base.nz, base.ny, base.nx)
+    height = cp.broadcast_to(100 * cp.arange(base.nz + 1, dtype=cp.float32)[:, None, None],
+                             (base.nz + 1, base.ny, base.nx)).copy()
+    for brought in (np.asarray, cp.asarray):
+        farm, _ = attach_wind_farm(cfg, shape, latitude=brought(lat), longitude=brought(lon), projection=grid,
+                                   z_interface=height)
+        assert farm.col.get().tolist() == [j * base.nx + i for i, j in cells]
+
+
 @pytest.mark.parametrize("advect", [False, True])
 def test_whole_mynn_sparse_coupling(tmp_path, monkeypatch, advect):
     from test_mynn_mixscalars_inert_gpu import _config, _run
@@ -162,7 +192,7 @@ def test_pitching_toward_feather_unloads_the_actuator_disk(tmp_path):
         farm.sample(a, {}); i32, f32 = np.int32, np.float32
         farm.launch('wind_gad', 40*576, (i32(576), i32(40), i32(24), farm.dx, farm.dy, f32(15.), farm.ptr, farm.members, farm.turbines,
             farm.meta, farm.curves, farm.blades, farm.polars, farm.pm, farm.hub, zi, a['u'], a['v'], f32(1e-6), i32(100),
-            farm.du, farm.dv, farm.dw, farm.failures))
+            farm.du, farm.dv, farm.dw, farm.failures, *map(i32, farm.origin)))
         assert int(farm.failures.sum()) == 0
         return -float(cp.sum(farm.du, dtype=cp.float64))*15*15*5*1.225e-3
     # wind, the rotor's own pitch there, thrust by blade element momentum theory (kN)

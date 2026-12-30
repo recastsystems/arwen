@@ -78,7 +78,9 @@ def test_standalone_and_live_doors_use_woof_definitions_and_grid_winds(tmp_path,
         assert not grib2_export.BINARY.probe(Path("stale-exporter"))[0]
     monkeypatch.setattr(grib2_export.subprocess, "run", lambda *a, **k:
         SimpleNamespace(returncode=0, stdout=grib2_export.ABI_MARKER))
-    assert grib2_export.BINARY.probe(Path("woof-exporter"))[0]
+    exporter = tmp_path / "woof-exporter"
+    exporter.write_bytes(grib2_export.ABI_MARKER.encode() + bridges.BRIDGE_ICE_WORDS["rw_grib2export"])
+    assert grib2_export.BINARY.probe(exporter)[0]
 
 
 def test_rust_abi_literal_matches_the_python_marker():

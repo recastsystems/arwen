@@ -31,8 +31,10 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import threading
 import time
 
 
@@ -62,9 +64,12 @@ class _InProcessWorker:
             return False
         if self.mask is not None and mask != self.mask:
             return False
-        # the child's environment is this process's own with the lease's mask, and nothing else
-        return {k: v for k, v in env.items() if k != "CUDA_VISIBLE_DEVICES"} == \
-            {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+        # the child's environment is this process's own with the lease's mask, the pid it ends with and the lines the
+        # door has printed, and nothing else
+        from gpuwm.explain import SAID_ENV
+        from gpuwm.parent_death import PARENT_ENV
+        own = ("CUDA_VISIBLE_DEVICES", PARENT_ENV, SAID_ENV)
+        return {k: v for k, v in env.items() if k not in own} == {k: v for k, v in os.environ.items() if k not in own}
 
     def run(self, *args, **kwargs):
         if not self._claims(args, kwargs):
@@ -79,6 +84,14 @@ class _InProcessWorker:
         os.environ["CUDA_VISIBLE_DEVICES"] = mask
         sys.argv = [wrfinput_forecast.__file__, *command[3:]]
         self.active = False
+        # The door holds a first Ctrl-C back while its child ends by itself; here the forecast is this process, so it
+        # gets the signal at once, as before.
+        held = signal.getsignal(signal.SIGINT)
+        held = held if callable(held) and threading.current_thread() is threading.main_thread() else None
+        if held is not None:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+        from gpuwm.signal_report import keep_stops
+        no_longer = keep_stops()
         try:
             code = wrfinput_forecast.main(command[3:])
             rc = 0 if code is None else int(code)
@@ -90,6 +103,9 @@ class _InProcessWorker:
             traceback.print_exc()        # what a child's unhandled exception printed; its status was 1
             rc = 1
         finally:
+            no_longer()
+            if held is not None:
+                signal.signal(signal.SIGINT, held)
             sys.stdout.flush()
             sys.stderr.flush()
             self.active = True
@@ -156,7 +172,8 @@ def _release_device_memory(pinned_baseline=None):
         import cupy
         cupy.get_default_memory_pool().free_all_blocks()
         if not _keep_pinned(pinned_baseline):
-            cupy.get_default_pinned_memory_pool().free_all_blocks()
+            from gpuwm.core.optional_pinned import free_idle
+            free_idle(cupy)
     except Exception:
         pass
 
@@ -255,6 +272,9 @@ def _run_leg(worker, argv, log_path):
             worker.active = False
             if rc == 0:
                 _forget_beside()
+            soil_service = sys.modules.get("gpuwm.static.soilgrids_service")
+            if soil_service is not None:        # a refusal counts for one run
+                soil_service.forget()
             sys.argv = saved_argv
             sys.stdout.flush()
             sys.stderr.flush()

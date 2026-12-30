@@ -202,7 +202,7 @@ def test_native_mrf_restart_rebuilds_hol_and_normalizes_kpbl(monkeypatch):
     monkeypatch.setattr(wrfrst, "_warm_start_driver_counters", lambda *args: None)
     monkeypatch.setattr(wrfrst, "_record_eos_checks", lambda *args: None)
     report = wrfrst.apply_warm_start_physics(
-        SimpleNamespace(), SimpleNamespace(), SimpleNamespace(raw=raw), cfg)
+        SimpleNamespace(), SimpleNamespace(fields={}), SimpleNamespace(raw=raw), cfg)
     np.testing.assert_array_equal(fields["fields/kpbl"], [[0, 1, 11, 49]])
     np.testing.assert_array_equal(fields["fields/hol"], 0)
     assert "top-down to bottom-up" in report.filled["fields/kpbl"]
@@ -236,7 +236,7 @@ def test_native_handoff_adds_hail_outputs_without_erasing_active_stones(
     monkeypatch.setattr(wrfrst, "_warm_start_driver_counters", lambda *args: None)
     monkeypatch.setattr(wrfrst, "_record_eos_checks", lambda *args: None)
     call = lambda: wrfrst.apply_warm_start_physics(
-        SimpleNamespace(), SimpleNamespace(), SimpleNamespace(raw=raw),
+        SimpleNamespace(), SimpleNamespace(fields={}), SimpleNamespace(raw=raw),
         _cfg(diff_opt=2))
     if native_active:
         with pytest.raises(ValueError, match="scratch/hailcast_dhail2"):

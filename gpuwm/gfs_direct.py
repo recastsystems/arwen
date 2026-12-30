@@ -14,17 +14,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Sequence as _ABCSequence
 from types import MappingProxyType, SimpleNamespace
-from typing import Mapping, Sequence
+from typing import Callable, Mapping, Sequence
 
 import numpy as np
 
-from gpuwm import __version__
+from gpuwm import __version__, start_files
 from gpuwm.boundary_fields import source_boundary_species
 from gpuwm.bridges import decode_failure_message
 from gpuwm.explain import warn
+from gpuwm.ingest.wrfinput_startup import fill_start_vertical_velocity
 from gpuwm.vertical_adaptation import (
     adapt_experiment_for_statics,
     vertical_coordinate_receipt as _vertical_coordinate_receipt,
@@ -36,6 +38,7 @@ from gpuwm.era5_direct import (
     _sha256,
     _static_from_geog,
     _survey_static_catalog,
+    _staged_static_sha256,
     _write_geometry_receipt,
     _write_static_cache,
 )
@@ -92,6 +95,8 @@ from gpuwm.ingest.preprocess_backend import (
     release_backend_memory,
     resolve_preprocess_backend,
 )
+from gpuwm.ingest.preparation_workers import direct_forcing_plan, write_direct_head
+from gpuwm.ingest.static_archive import archive_scope, start_archive, place_archive
 from gpuwm.ingest.real import initialize_real
 from gpuwm.ingest.land_state import land_state_context
 from gpuwm.ingest.start_air import correct_route_start
@@ -200,9 +205,11 @@ _IMPLEMENTATION_PATHS = (
     "gpuwm/ingest/horiz.py",
     "gpuwm/ingest/cpu_backend.py",
     "gpuwm/ingest/preprocess_backend.py",
+    "gpuwm/ingest/preparation_workers.py",
     "gpuwm/ingest/soil.py",
     "gpuwm/ingest/real.py",
     "gpuwm/ingest/lateral_bc.py",
+    "gpuwm/ingest/boundary_real.py",
     "gpuwm/ingest/prepared_cache.py",
     "gpuwm/ingest/nest_init.py",
     "gpuwm/static/lambert.py",
@@ -297,7 +304,7 @@ def _git_source_identity() -> dict[str, object]:
     def run(*arguments: str) -> str:
         completed = subprocess.run(
             ["git", "-C", str(root), *arguments], check=True,
-            text=True, capture_output=True, timeout=10)
+            text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=10)
         return completed.stdout.strip()
 
     # A wheel's version/build hash come from package metadata. A tree id
@@ -555,6 +562,31 @@ def _source_coverage_receipt(snapshot: Era5Snapshot, grid, lake_mask) -> dict[st
     return result
 
 
+def _decoded_source_coverage(snapshots, grid, lake_mask):
+    """Reuse the lake search only for identical donor support.
+
+    Ordinary bridge leads have one grid and the same optional longitude
+    permutation. The coverage receipt reads only the land mask and the
+    finiteness of skin temperature. Compare those planes before the common
+    permutation, keeping just the preceding pair. In particular, do not
+    bring every lead's pressure fields into RAM before publishing the start.
+    """
+    from copy import deepcopy
+
+    previous = None
+    receipts = {}
+    shape = snapshots.ny, snapshots.nx
+    for index, hour in enumerate(snapshots.hours):
+        root = snapshots.root / f"f{hour:03d}"
+        support = (_read_f32(root / "LANDSEA.f32le", shape).tobytes(),
+                   np.isfinite(_read_f32(root / "SKINTEMP.f32le", shape)).tobytes())
+        if support != previous:
+            receipt = _source_coverage_receipt(snapshots[index], grid, lake_mask)
+            previous = support
+        receipts[f"f{hour:03d}"] = deepcopy(receipt)
+    return receipts
+
+
 def _announce_lake_source_water(past_crop, *, lake_cells):
     """One line when a lake's nearest GFS water could lie past the crop.
 
@@ -761,6 +793,76 @@ def _read_f32(path: Path, shape: tuple[int, ...]) -> np.ndarray:
     return owned(value.reshape(shape), workers=4)
 
 
+#: Names the box round the domains to the bridge (gfs_grib2_bridge.rs WINDOW_ENV).
+_PRESSURE_WINDOW = "GPUWM_GFS_BRIDGE_PRESSURE_WINDOW"
+
+
+def _pressure_window_environment(latitudes, longitudes) -> dict[str, str]:
+    """The box the bridge writes pressure-level arrays around, or nothing.
+
+    Every target point's own latitude and longitude, the longitudes
+    unwrapped about the first one: a domain over 180 degrees is one box.
+    Points round or beside a pole, whose stencils cross it, have no such box
+    and keep the whole levels.
+    """
+
+    from gpuwm.ingest.field_formula import greatest, smallest
+
+    south = min(smallest("x", x=value) for value in latitudes)
+    north = max(greatest("x", x=value) for value in latitudes)
+    middle = float(np.asarray(longitudes[0]).flat[0])
+    turned = [np.mod(np.asarray(value, dtype=np.float64) - middle + 180.0, 360.0) for value in longitudes]
+    west = min(smallest("x", x=value) for value in turned) + middle - 180.0
+    east = max(greatest("x", x=value) for value in turned) + middle - 180.0
+    if not all(np.isfinite((south, north, west, east))) or east - west > 180.0 or max(north, -south) > 89.0:
+        return {}
+    return {_PRESSURE_WINDOW: ",".join(
+        repr(float(value)) for value in (south, north, west, east))}
+
+
+_WHOLE_LEAD = threading.Lock()
+
+
+def _decode_whole_lead(*, bridge, decoded, cycle_time, hour, path, sha256,
+                       environment) -> Era5Snapshot:
+    """A lead of ``decoded`` with whole levels, for the reader its window does not serve."""
+
+    gate = _parse_gate(decoded / "gate.tsv")
+    levels = gate["pressure_levels_pa"]
+    process = dict(item.split(":") for item in gate["forecast_generating_process_ids"].split(","))
+    root = decoded.parent / f"whole-f{hour:03d}"
+    with _WHOLE_LEAD:
+        if not root.exists():
+            table = decoded.parent / f"whole-f{hour:03d}.tsv"
+            table.write_text(f"{hour}\t{path}\t{process[str(hour)]}\n", encoding="utf-8")
+            completed = subprocess.run(
+                [str(bridge), "--series", str(table), str(root),
+                 cycle_time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "--pressure-levels-pa", levels, "--lead-batch"],
+                check=False, text=True, encoding="utf-8", errors="replace", capture_output=True,
+                env={name: value for name, value in environment.items() if name != _PRESSURE_WINDOW})
+            if completed.returncode != 0:
+                raise GfsRouteError(decode_failure_message("GFS Rust bridge", completed.stderr))
+    return _load_bridge_snapshots(
+        root, cycle_time, ((hour, path),), {hour: sha256},
+        expected_levels_hpa=tuple(float(value) / 100.0 for value in levels.split(",")),
+        expected_snow_convention=environment["GPUWM_GFS_SNOW_CONVENTION"])[0]
+
+
+def _gate_pressure_window(gate, shape):
+    """The part of each level the bridge wrote, or ``None`` for all of it."""
+
+    if "pressure_window" not in gate:
+        return None
+    from gpuwm.ingest.atmospheric_window import AtmosphericWindow
+
+    try:
+        south, north, west, east = (int(value) for value in gate["pressure_window"].split(","))
+        return AtmosphericWindow(shape, (south, north), (west, east))
+    except ValueError as error:
+        raise ValueError(f"GFS bridge gate has a malformed pressure window: {error}") from None
+
+
 #: The five masses a GFS pgrb2.0p25 lead publishes, in the bridge's order.
 _HYDROMETEORS = ("QC", "QI", "QR", "QS", "QG")
 
@@ -862,6 +964,7 @@ def _load_bridge_snapshots(
     expected_source_sha256: Mapping[int, str] | None = None,
     expected_levels_hpa: tuple[float, ...] | None = None,
     expected_snow_convention: str | None = None,
+    whole_lead: Callable[[int], Era5Snapshot] | None = None,
 ) -> tuple[Era5Snapshot, ...]:
     gate = _parse_gate(root / "gate.tsv")
     if (expected_snow_convention is not None
@@ -928,6 +1031,9 @@ def _load_bridge_snapshots(
     ny = int(gate["ny"])
     if int(gate["num_data_points"]) != nx * ny:
         raise ValueError("GFS bridge grid point count differs from nx*ny")
+    window = _gate_pressure_window(gate, (ny, nx))
+    if window is not None and whole_lead is None:
+        raise ValueError("GFS bridge wrote a pressure window this reader did not ask for")
     dx = float(gate["dx"])
     dy = float(gate["dy"])
     if dx != 0.25 or dy != 0.25:
@@ -998,7 +1104,8 @@ def _load_bridge_snapshots(
         levels_hpa=levels_hpa, latitude=latitude, longitude=longitude,
         ny=ny, nx=nx,
         source_depth=gate.get("snow_convention") == "wps-source-depth",
-        hydrometeors=hydrometeors, lead_fields=lead_fields)
+        hydrometeors=hydrometeors, lead_fields=lead_fields,
+        window=window, whole_lead=whole_lead)
 
 
 def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
@@ -1006,8 +1113,8 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
                      *, with_fields: bool = True,
                      source_depth: bool = False,
                      hydrometeors: tuple[str, ...] | None = None,
-                     lead_fields: Mapping[str, frozenset[int]] = MappingProxyType({})
-                     ) -> Era5Snapshot:
+                     lead_fields: Mapping[str, frozenset[int]] = MappingProxyType({}),
+                     window=None, whole_lead=None) -> Era5Snapshot:
     """One decoded lead read off the bridge's verified arrays.
 
     ``with_fields=False`` is the lead's grid alone (axes, valid time), for
@@ -1017,6 +1124,8 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
     The water on sea ice is the published one again (sea_ice_as_published).
     ``hydrometeors``: the masses this decode wrote (:func:`_gate_hydrometeors`).
     ``lead_fields``: the leads that hold each of :data:`_LEAD_FIELDS` (:func:`_gate_lead_fields`).
+    ``window``: the part of each level the arrays hold (:func:`_gate_pressure_window`);
+    ``whole_lead(hour)`` is then the lead with whole levels, for a reader that needs them.
     """
 
     fields: dict[str, np.ndarray] = {}
@@ -1029,7 +1138,7 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
         from gpuwm.ingest.host_parallel import map_ordered
 
         time_root = Path(root) / f"f{hour:03d}"
-        reads = ([(name, (levels_hpa.size, ny, nx))
+        reads = ([(name, (levels_hpa.size, *((ny, nx) if window is None else window.shape)))
                   for name in (*_THREE_D, *(hydrometeors or ()))]
                  + [(name, (ny, nx)) for name in
                     (*_TWO_D, *(name for name, held in lead_fields.items() if hour in held))])
@@ -1041,13 +1150,21 @@ def _bridge_snapshot(root: Path, cycle: datetime, hour: int, levels_hpa,
         if source_depth:
             fields["SNOW"] = sea_ice_as_published(fields["SNOW"], fields["LANDSEA"])
             fields["SNOWH"] = source_snow_depth(fields["SNOW"], fields["SNOWH"])
-    return Era5Snapshot(
+    snapshot_class, options = Era5Snapshot, {}
+    if with_fields and window is not None:
+        from gpuwm.ingest.atmospheric_window import PRESSURE_LEVEL_FIELDS, WindowedAtmosphericSnapshot
+
+        snapshot_class = WindowedAtmosphericSnapshot
+        options = {"window": window, "windowed_names": PRESSURE_LEVEL_FIELDS,
+                   "full_factory": lambda: whole_lead(hour)}
+    return snapshot_class(
         valid_time=cycle + timedelta(hours=hour),
         levels_hpa=levels_hpa,
         latitude=latitude,
         longitude=longitude,
         fields=fields,
         analyzed_species=hydrometeors,
+        **options,
     )
 
 
@@ -1070,7 +1187,8 @@ class _BridgeSnapshots(_ABCSequence):
 
     def __init__(self, *, root, cycle, hours, levels_hpa, latitude,
                  longitude, ny, nx, transform=None, source_depth=False,
-                 hydrometeors=None, lead_fields=MappingProxyType({})):
+                 hydrometeors=None, lead_fields=MappingProxyType({}),
+                 window=None, whole_lead=None):
         self.root = Path(root)
         self.cycle = cycle
         self.hours = tuple(int(hour) for hour in hours)
@@ -1083,7 +1201,10 @@ class _BridgeSnapshots(_ABCSequence):
         self.source_depth = bool(source_depth)
         self.hydrometeors = hydrometeors
         self.lead_fields = dict(lead_fields)
+        self.window = window
+        self.whole_lead = whole_lead
         self._cache: dict[int, Era5Snapshot] = {}
+        self._cache_lock = threading.Lock()
 
     def _derived(self, hours, transform):
         return _BridgeSnapshots(
@@ -1091,7 +1212,8 @@ class _BridgeSnapshots(_ABCSequence):
             levels_hpa=self.levels_hpa, latitude=self.latitude,
             longitude=self.longitude, ny=self.ny, nx=self.nx,
             transform=transform, source_depth=self.source_depth,
-            hydrometeors=self.hydrometeors, lead_fields=self.lead_fields)
+            hydrometeors=self.hydrometeors, lead_fields=self.lead_fields,
+            window=self.window, whole_lead=self.whole_lead)
 
     def mapped(self, transform) -> "_BridgeSnapshots":
         """The same leads with ``transform`` applied after any earlier one."""
@@ -1144,20 +1266,22 @@ class _BridgeSnapshots(_ABCSequence):
             index += len(self.hours)
         if not 0 <= index < len(self.hours):
             raise IndexError(index)
-        cached = self._cache.get(index)
-        if cached is not None:
-            self._cache[index] = self._cache.pop(index)
-            return cached
+        with self._cache_lock:
+            cached = self._cache.get(index)
+            if cached is not None:
+                self._cache[index] = self._cache.pop(index)
+                return cached
         snapshot = _bridge_snapshot(
             self.root, self.cycle, self.hours[index], self.levels_hpa,
             self.latitude, self.longitude, self.ny, self.nx,
             source_depth=self.source_depth, hydrometeors=self.hydrometeors,
-            lead_fields=self.lead_fields)
+            lead_fields=self.lead_fields, window=self.window, whole_lead=self.whole_lead)
         if self.transform is not None:
             snapshot = self.transform(snapshot)
-        self._cache[index] = snapshot
-        while len(self._cache) > _SNAPSHOT_CACHE_LEADS:
-            self._cache.pop(next(iter(self._cache)))
+        with self._cache_lock:
+            self._cache[index] = snapshot
+            while len(self._cache) > _SNAPSHOT_CACHE_LEADS:
+                self._cache.pop(next(iter(self._cache)))
         return snapshot
 
     def __iter__(self):
@@ -1446,7 +1570,7 @@ def _decode_series_bounded(command, *, series: Path, records, decoded: Path,
         if window.available_bytes is not None:
             env = {**(os.environ if env is None else env),
                    "GPUWM_GFS_BRIDGE_THREADS": str(int(threads))}
-        return subprocess.run(argv, check=False, text=True,
+        return subprocess.run(argv, check=False, text=True, encoding="utf-8", errors="replace",
                               capture_output=True, env=env)
 
     if window.leads >= len(records):
@@ -1495,7 +1619,7 @@ def _decode_series_bounded(command, *, series: Path, records, decoded: Path,
         [str(bridge), "--merge-batches", str(decoded),
          cycle_time.strftime("%Y-%m-%d %H:%M:%S"),
          *(str(path) for path in batches)],
-        check=False, text=True, capture_output=True, env=environment)
+        check=False, text=True, encoding="utf-8", errors="replace", capture_output=True, env=environment)
     if merged.returncode != 0:
         return merged
     for batch in batches:
@@ -1580,7 +1704,7 @@ class _PostedGfsSeries:
             environment = {**(os.environ if environment is None
                               else environment),
                            "GPUWM_GFS_BRIDGE_THREADS": str(int(threads))}
-        completed = subprocess.run(command, check=False, text=True,
+        completed = subprocess.run(command, check=False, text=True, encoding="utf-8", errors="replace",
                                    capture_output=True, env=environment)
         if completed.returncode != 0:
             raise GfsRouteError(decode_failure_message(
@@ -1592,7 +1716,11 @@ class _PostedGfsSeries:
         loaded = _load_bridge_snapshots(
             decoded, self.cycle_time, batch, expected,
             expected_levels_hpa=levels,
-            expected_snow_convention=(self.environment or {}).get("GPUWM_GFS_SNOW_CONVENTION"))
+            expected_snow_convention=(self.environment or {}).get("GPUWM_GFS_SNOW_CONVENTION"),
+            whole_lead=lambda hour: _decode_whole_lead(
+                bridge=self.bridge, decoded=decoded,
+                cycle_time=self.cycle_time, hour=hour, path=dict(batch)[hour],
+                sha256=expected[hour], environment=self.environment))
         if self.levels_pa_csv is None:
             # Every later batch decodes on the first batch's ladder, as the
             # one decode of the series derives its ladder from its first
@@ -1692,7 +1820,7 @@ class _PostedGfsSeries:
         command = [str(self.bridge), "--merge-batches", str(output),
                    self.cycle_time.strftime("%Y-%m-%d %H:%M:%S"),
                    *(str(path) for path in self.batches)]
-        completed = subprocess.run(command, check=False, text=True,
+        completed = subprocess.run(command, check=False, text=True, encoding="utf-8", errors="replace",
                                    capture_output=True, env=self.environment)
         if completed.returncode != 0:
             raise GfsRouteError(decode_failure_message(
@@ -1905,13 +2033,25 @@ class _PreparePhases:
         self._phases = tuple(phases)
         self._started = time.perf_counter()
         self._index = 0
+        self._lock = threading.Lock()       # a download tells from its own thread
+        self._entered: tuple[str, dict] = ("", {})
 
     def enter(self, phase: str, **fields) -> None:
         try:
             self._index = self._phases.index(phase) + 1
         except ValueError:
             self._index = 0
-        self._publish(phase, **fields)
+        with self._lock:
+            self._entered = (phase, fields)
+            self._publish(phase, **fields)
+
+    def detail(self, text: str | None) -> None:
+        """What the phase waits for just now (a download and how far it is), or None once it goes on."""
+
+        with self._lock:
+            phase, fields = self._entered
+            if phase:
+                self._publish(phase, **fields, **({"detail": text} if text else {}))
 
     def _publish(self, phase: str, **fields) -> None:
         payload = {
@@ -2023,6 +2163,7 @@ def front_door_physics_selection(
 
 
 @preprocess_math_call
+@archive_scope()
 def prepare_gfs_wrf(
     *,
     series: Path,
@@ -2208,6 +2349,7 @@ def prepare_gfs_wrf(
     # both numbers existing.
     total_started = time.perf_counter()
     progress = _PreparePhases(prepare_progress_path(output_root))
+    start_files.watch(progress.detail)
     progress.enter("verify_inputs", files=len(roles))
     verify_started = time.perf_counter()
     if posted is None:
@@ -2255,6 +2397,8 @@ def prepare_gfs_wrf(
     verify_inputs_seconds = time.perf_counter() - verify_started
 
     exp = load_experiment(Path(experiment_config))
+    from gpuwm.static.corridor import completed_corridor_selection
+    statics_corridor = completed_corridor_selection(exp, statics_corridor)
     physical_input = physical_output = physical_stream = None
     if physical_input_store is not None or physical_input_provider is not None:
         from gpuwm.ensemble.posted_preparation import require_exclusive_native_consumer
@@ -2400,71 +2544,82 @@ def prepare_gfs_wrf(
             source_top_pressure_pa=source_top_pressure_pa,
         )
         grid = grids[0]
-    landuse_attrs = None
-    # THE 14.1 SECONDS.  MEASURED, 2026-08-16: at the documented normal
-    # size this block was 40% of the prepare stage and the largest
-    # single item in it, and proof.json named it nowhere -- the only
-    # timing that existed was `static.build_static` under the opt-in
-    # GPUWM_PERF_TIMING env var, which under the fixed-means-default law
-    # is a deep-dive diagnostic and not instrumentation.  The number is
-    # taken here, unconditionally, with a plain perf_counter pair
-    # exactly like the four keys the receipt already had.  The env var
-    # is untouched and still does what it always did.
-    static_started = time.perf_counter()
-    progress.enter("static_build",
-                   cells=int(cfg.ny) * int(cfg.nx),
-                   source=("geog" if static_input is None else "prebuilt"))
-    if static_input is None:
-        static, root_static_receipt, landuse_attrs = _static_from_geog(
-            Path(wps_namelist), Path(geog_root), grid, cfg,
-            static_highres=static_highres)
-        root_static_provider = "native-wps-geog"
-    else:
-        root_static_receipt = _verify_static_receipt(
-            Path(static_receipt), Path(static_input), grid, cfg)
-        static = _load_static(Path(static_input), grid, cfg.ny, cfg.nx)
-        root_static_provider = "prebuilt-hash-bound-cache"
-        if geog_root is not None:
-            # The prebuilt NPZ is numeric fields only, so the land-use
-            # table has to come from the GEOG index beside it.
-            from gpuwm.hrrr_native_static import verified_static_catalog
-            from gpuwm.static.build import geog_selection_from_catalog
-            from gpuwm.static.terrain_smoothing import (
-                selection_carrier_kwargs)
+    from gpuwm.ingest.direct_start import geography_and_decode
 
-            catalog, _ = verified_static_catalog(
-                Path(wps_namelist), Path(geog_root), (1,),
-                **selection_carrier_kwargs(static_highres))
-            landuse_attrs = geog_selection_from_catalog(
-                catalog, 1).landuse_global_attrs()
-    static, root_static_receipt = apply_prepared_highres(
-        static, grid, config=static_highres, domain_id=1,
-        case_date=exp.start_time.date(), landuse_attrs=landuse_attrs,
-        baseline_receipt=root_static_receipt, run=cfg)
-    # The land-height check reads the terrain the run will integrate: a
-    # declared high-resolution terrain gives the islands the baseline
-    # dataset holds at 0 m their height.
-    require_land_terrain(static["HGT_M"], static["LANDMASK"])
-    # Both roads, one key: "build it from the geography tree" and "load
-    # and verify the prebuilt cache" are two answers to one question,
-    # and a receipt that timed only the first would go quiet on exactly
-    # the runs that chose the second.
-    static_build_seconds = time.perf_counter() - static_started
+    def geography(exp=exp, cfg=cfg):
+        landuse_attrs = None
+        # THE 14.1 SECONDS.  MEASURED, 2026-08-16: at the documented normal
+        # size this block was 40% of the prepare stage and the largest
+        # single item in it, and proof.json named it nowhere -- the only
+        # timing that existed was `static.build_static` under the opt-in
+        # GPUWM_PERF_TIMING env var, which under the fixed-means-default law
+        # is a deep-dive diagnostic and not instrumentation.  The number is
+        # taken here, unconditionally, with a plain perf_counter pair
+        # exactly like the four keys the receipt already had.  The env var
+        # is untouched and still does what it always did.
+        static_started = time.perf_counter()
+        progress.enter("static_build",
+                       cells=int(cfg.ny) * int(cfg.nx),
+                       source=("geog" if static_input is None else "prebuilt"))
+        if static_input is None:
+            static, root_static_receipt, landuse_attrs = _static_from_geog(
+                Path(wps_namelist), Path(geog_root), grid, cfg,
+                static_highres=static_highres)
+            root_static_provider = "native-wps-geog"
+        else:
+            root_static_receipt = _verify_static_receipt(
+                Path(static_receipt), Path(static_input), grid, cfg)
+            static = _load_static(Path(static_input), grid, cfg.ny, cfg.nx)
+            root_static_provider = "prebuilt-hash-bound-cache"
+            if geog_root is not None:
+                # The prebuilt NPZ is numeric fields only, so the land-use
+                # table has to come from the GEOG index beside it.
+                from gpuwm.hrrr_native_static import verified_static_catalog
+                from gpuwm.static.build import geog_selection_from_catalog
+                from gpuwm.static.terrain_smoothing import (
+                    selection_carrier_kwargs)
 
-    # THE COORDINATE, BEFORE ANYTHING IS BUILT ON IT.  The root terrain
-    # exists now and every other terrain this run can touch is derivable
-    # from the same geography, so this is the last moment at which the
-    # vertical coordinate is still a decision rather than an assumption.
-    # Past here the root coordinate, the children's shared one, the
-    # exported WRF input and the prepared caches all carry whatever was
-    # chosen here.
-    exp, vertical_adaptation = adapt_experiment_for_statics(
-        exp, grids, root_terrain=static["HGT_M"],
-        static_catalog=_survey_static_catalog(
-            exp, wps_namelist, geog_root, static_highres),
-        static_highres=static_highres, announce=_announce_adaptation,
-        statics_corridor=statics_corridor)
-    cfg = exp.root.run
+                catalog, _ = verified_static_catalog(
+                    Path(wps_namelist), Path(geog_root), (1,),
+                    **selection_carrier_kwargs(static_highres))
+                landuse_attrs = geog_selection_from_catalog(
+                    catalog, 1).landuse_global_attrs()
+        static, root_static_receipt = apply_prepared_highres(
+            static, grid, config=static_highres, domain_id=1,
+            case_date=exp.start_time.date(), landuse_attrs=landuse_attrs,
+            baseline_receipt=root_static_receipt, run=cfg)
+        # The land-height check reads the terrain the run will integrate: a
+        # declared high-resolution terrain gives the islands the baseline
+        # dataset holds at 0 m their height.
+        require_land_terrain(static["HGT_M"], static["LANDMASK"])
+        # Both roads, one key: "build it from the geography tree" and "load
+        # and verify the prebuilt cache" are two answers to one question,
+        # and a receipt that timed only the first would go quiet on exactly
+        # the runs that chose the second.
+        static_build_seconds = time.perf_counter() - static_started
+        # The day's ice map for the lakes this domain has, beside the decode.
+        from gpuwm.ingest.lake_ice import ask_ahead as ask_for_lake_ice
+        ask_for_lake_ice(
+            case_policy["gfs_lake_ice"], exp.start_time, lat=grid.latlon_mass()[0],
+            lake_mask=static["LU_INDEX"] == int((landuse_attrs or {}).get("ISLAKE", MODIS_LAKE_CATEGORY)))
+
+        # THE COORDINATE, BEFORE ANYTHING IS BUILT ON IT.  The root terrain
+        # exists now and every other terrain this run can touch is derivable
+        # from the same geography, so this is the last moment at which the
+        # vertical coordinate is still a decision rather than an assumption.
+        # Past here the root coordinate, the children's shared one, the
+        # exported WRF input and the prepared caches all carry whatever was
+        # chosen here.
+        exp, vertical_adaptation = adapt_experiment_for_statics(
+            exp, grids, root_terrain=static["HGT_M"],
+            static_catalog=_survey_static_catalog(
+                exp, wps_namelist, geog_root, static_highres),
+            static_highres=static_highres, announce=_announce_adaptation,
+            statics_corridor=statics_corridor)
+        cfg = exp.root.run
+
+        return (static, root_static_receipt, landuse_attrs, root_static_provider,
+                exp, vertical_adaptation, cfg, static_build_seconds)
 
     # One descriptor per decoded array is held for the whole bundle
     # write, and the array count is forcing-times x fields-per-time --
@@ -2479,8 +2634,6 @@ def prepare_gfs_wrf(
     if refusal is not None:
         raise ValueError(refusal)
 
-    decode_started = time.perf_counter()
-    progress.enter("decode", forcing_times=len(records))
     # ignore_cleanup_errors: when the body fails for a reason that also
     # stops the scratch tree being removed -- descriptor exhaustion is
     # exactly that, since rmtree needs one per directory it walks -- the
@@ -2505,6 +2658,19 @@ def prepare_gfs_wrf(
             **{switch: "source" for _row, switch in _LEAD_FIELDS.values()}}
         if preprocess_workers is not None:
             bridge_environment["GPUWM_GFS_BRIDGE_THREADS"] = str(int(preprocess_workers))
+        # Only the pressure levels around the domains are kept, where every
+        # reader of the series below is the interpolation to those domains.
+        # An overlay, a moved vortex and the ensemble stores read or keep
+        # the series themselves and take whole levels.  The rule is one for a
+        # posted and a complete series, whose decoder receipts are the same.
+        from gpuwm.ensemble.posted_preparation import current_posted_preparation
+        pressure_window = (
+            _pressure_window_environment(target_latitudes, target_longitudes)
+            if (water_overlay is None and vortex_init == "off"
+                and physical_input is None and physical_output_store is None
+                and physical_input_provider is None and physical_member_index is None
+                and current_posted_preparation() is None
+                and getattr(exp, "nudging", None) is None) else {})
         posted_series = None
         if posted is not None:
             posted_series = _PostedGfsSeries(
@@ -2513,7 +2679,7 @@ def prepare_gfs_wrf(
                 levels_pa_csv=(None if expected_levels_hpa is None
                                else ",".join(format(level * 100.0, "g")
                                              for level in expected_levels_hpa)),
-                environment=bridge_environment,
+                environment={**bridge_environment, **pressure_window},
                 orient=lambda snapshot: orient_global_source_longitudes(
                     snapshot, *target_longitudes,
                     target_latitudes=target_latitudes))
@@ -2537,16 +2703,31 @@ def prepare_gfs_wrf(
         # Bounded by this host's RAM: a series wider than the window is
         # decoded in lead batches whose receipts merge to the one decode's
         # (_decode_series_bounded); a series that fits is the one run.
-        completed = (None if posted_series is not None else
-                     _decode_series_bounded(
-                         bridge_command, series=Path(series), records=records,
-                         decoded=decoded, scratch=Path(temporary),
-                         bridge=Path(bridge), cycle_time=cycle_time,
-                         levels_pa_csv=(None if expected_levels_hpa is None
-                                        else ",".join(
-                                            format(level * 100.0, "g")
-                                            for level in expected_levels_hpa)),
-                         environment=bridge_environment))
+        def read_analysis(_parallel):
+            # The reader keeps its threads beside the geography.  THE
+            # BREAKAGE: it was held to one there, geography was through
+            # after 1 to 3 s, and the reader stayed on that one thread:
+            # 30 s instead of 9 s for four files, 0.5 GB together.
+            if posted_series is not None:
+                return None
+            return _decode_series_bounded(
+                bridge_command, series=Path(series), records=records,
+                decoded=decoded, scratch=Path(temporary),
+                bridge=Path(bridge), cycle_time=cycle_time,
+                levels_pa_csv=(None if expected_levels_hpa is None else ",".join(
+                    format(level * 100.0, "g") for level in expected_levels_hpa)),
+                environment={**bridge_environment, **pressure_window})
+
+        setup, completed, bridge_seconds = geography_and_decode(
+            geography, read_analysis, workers=host_step_workers(preprocess),
+            cells=cfg.nx * cfg.ny,
+            independent=static_input is None and posted_series is None)
+        (static, root_static_receipt, landuse_attrs, root_static_provider,
+         exp, vertical_adaptation, cfg, static_build_seconds) = setup
+        # Count actual decoding time, excluding any time spent waiting for
+        # static fields. Overlapping stage durations need not sum to wall.
+        decode_started = time.perf_counter() - bridge_seconds
+        progress.enter("decode", forcing_times=len(records))
         if posted_series is not None:
             # As posted, the decode reads the leads posted so far: through
             # the start time here (one batch), then each lead as the build
@@ -2575,7 +2756,11 @@ def prepare_gfs_wrf(
             decoded_snapshots = _load_bridge_snapshots(
                 decoded, cycle_time, records, expected_source_sha256,
                 expected_levels_hpa=expected_levels_hpa,
-                expected_snow_convention=SnowChoices.from_policy(case_policy).gfs_decoder)
+                expected_snow_convention=SnowChoices.from_policy(case_policy).gfs_decoder,
+                whole_lead=lambda hour: _decode_whole_lead(
+                    bridge=Path(bridge), decoded=decoded,
+                    cycle_time=cycle_time, hour=hour, path=dict(records)[hour],
+                    sha256=expected_source_sha256[hour], environment=bridge_environment))
         # A whole-band request (a box spanning the globe) decodes to a ring
         # stored with an arbitrary cut at longitude 0.  Re-cut it opposite
         # the target before anything indexes it; a regional crop, a box over
@@ -2644,7 +2829,10 @@ def prepare_gfs_wrf(
                 for hour, snapshot in hours_and_snapshots
             }
 
-        if posted_series is None:
+        if (posted_series is None and water_overlay is None
+                and vortex_init == "off" and type(snapshots) is _BridgeSnapshots):
+            coverage_receipt = _decoded_source_coverage(snapshots, grid, lake_mask)
+        elif posted_series is None:
             coverage_receipt = coverage_of(zip(source_hours, snapshots))
         else:
             # The leads decoded so far; the seal writes every lead's.
@@ -2685,8 +2873,8 @@ def prepare_gfs_wrf(
             # The complete hierarchy join also builds the selected nests'
             # full-domain analyses. A start-only child head cannot supply them.
             chain_tree = False
-        # ONE forcing time is ever resident.  A single domain builds the
-        # start time FIRST, publishes it in the prepared head and releases
+        # A single domain builds the start time first, publishes it in
+        # the prepared head and releases
         # it, then writes each boundary interval as soon as its two times
         # exist (gpuwm.ingest.boundary_stream).  A chained tree does the
         # same, and its seal re-reads every start state from the head
@@ -2799,29 +2987,54 @@ def prepare_gfs_wrf(
                         physical_output_store, grid_identity=_geometry_contract(grid, cfg),
                         source_identity=dict(native_source_identity), field_contract=field_contract)
 
-        def build_forcing_time(index):
+        # A pending decode, overlay receipts, member replacement and native
+        # stores all have ordered side effects, even with a worker override.
+        from gpuwm.ensemble.posted_preparation import current_posted_preparation
+        independent_times = (posted_series is None and water_overlay is None
+                             and physical_input is None and physical_output_store is None
+                             and current_posted_preparation() is None
+                             and getattr(exp, "nudging", None) is None)
+
+        pending_archive = None
+
+        def build_forcing_time(index, *, backend=preprocess, defer_surface=None):
             # One forcing time's build, unchanged.  A single domain and a
             # chained tree call it start first
             # (gpuwm.ingest.boundary_stream); an unchained hierarchy keeps
             # the start time last.
-            nonlocal physical_stream
+            nonlocal physical_stream, pending_archive
             source = snapshots[index]
             if index == 0 and case_policy["cloud_fields"] == "source":
                 _announce_hydrometeors(source.analyzed_species)
+            from gpuwm.ensemble.posted_preparation import (
+                current_posted_preparation, replace_current_native_snapshot)
             if physical_input is None:
-                met = interpolate_era5_to_lambert(
-                    source, grid,
+                from gpuwm.ingest.boundary_real import map_direct_time
+                met = map_direct_time(
+                    interpolate_era5_to_lambert, source, grid, cfg=cfg, forcing=forcing,
+                    boundary_species=boundary_species,
+                    compact=(index != 0 and nudging_writer is None and posted_series is None
+                             and physical_output_store is None and water_overlay is None
+                             and current_posted_preparation() is None),
                     target_landmask=interpolation_landmask,
                     relative_humidity_convention="gfs_mixed",
-                    backend=preprocess,
+                    backend=backend,
                     inland_water_search=lake_skin_search,
                     inland_statics=inland_statics,
                     target_lake=lake_mask,
+                    **({"water_temperature_statics": water_statics}
+                       if case_policy["water_temperature_policy"] == "wps_water" else {}),
                 )
             else:
                 met = physical_input.read(index)
+                if case_policy["water_temperature_policy"] == "wps_water":
+                    from gpuwm.ingest.water_temperature import assemble_horizontal_water_temperature
+                    met = assemble_horizontal_water_temperature(
+                        met, water_statics, workers=host_step_workers(backend))
             terrain_blend.before_initialize(
                 met.fields.get("SOURCE_OROGRAPHY"))
+            if index == 0 and independent_times and len(exp.domains) == 1:
+                pending_archive = start_archive(output_root, static, grid, cfg, backend)
             if index == 0 and (physical_input is not None or physical_output_store is not None):
                 static_identity = physical_static_identity(
                     native_static_export_fields(static, grid),
@@ -2856,8 +3069,6 @@ def prepare_gfs_wrf(
                     decoded_leads={str(hour): _sha256(batch / "decoded-sha256.tsv")})
             if physical_output is not None:
                 physical_output.write(met)
-            from gpuwm.ensemble.posted_preparation import (
-                current_posted_preparation, replace_current_native_snapshot)
             if current_posted_preparation() is not None:
                 met = replace_current_native_snapshot(met, grid=grid, cfg=cfg,
                     static_fields=static, landuse_attrs=landuse_attrs,
@@ -2874,17 +3085,16 @@ def prepare_gfs_wrf(
             coord = make_vertical_coord(
                 cfg.nz, hybrid_opt=cfg.hybrid_opt, etac=cfg.etac,
                 eta_levels=exp.vertical.eta_levels)
-            initialized = initialize_real(
-                met, cfg, coord, static["HGT_M"], grid=grid,
-                landmask=static["LANDMASK"],
+            from gpuwm.ingest.boundary_real import initialize_direct_time
+            initialized = initialize_direct_time(
+                initialize_real, met, cfg, coord, static, grid=grid,
+                forcing=forcing, need_whole=nudging_writer is not None,
                 p_top=exp.vertical.p_top, sfcp_to_sfcp=case_policy["sfcp_to_sfcp"],
-                preprocess_backend=preprocess,
+                preprocess_backend=backend,
                 state_backend="preprocess", boundary_only=index != 0,
                 boundary_species=boundary_species)
-            initialized.state.set_map_coriolis(
-                static["MAPFAC_M"], static["MAPFAC_U"], static["MAPFAC_V"],
-                static["F"], static["E"], sina=static["SINALPHA"],
-                cosa=static["COSALPHA"])
+            if index == 0:
+                fill_start_vertical_velocity(initialized, cfg)
             if nudging_writer is not None:
                 nudging_writer.write(index, initialized)
             if surface_writer is not None and index != 0:
@@ -2892,14 +3102,21 @@ def prepare_gfs_wrf(
                 # written before the boundary interval ending on it is
                 # published.  The start's record is its own open water and
                 # ice, written beside the soil below.
-                surface_writer.write(index, met.fields, water_temperature=(
-                    None if water_statics is None else assemble_for_route(
-                        water_statics, mapped_sst=None,
-                        mapped_skin=_as_host_float64(met.fields["SKINTEMP"]),
-                        ice_fraction=next((_as_host_float64(met.fields[key])
-                                           for key in ("XICE", "SEAICE")
-                                           if key in met.fields), None),
-                        workers=host_step_workers(preprocess)).values))
+                def publish_surface():
+                    surface_writer.write(index, met.fields, water_temperature=(
+                        met.water_temperature if case_policy["water_temperature_policy"] == "wps_water" else
+                        None if water_statics is None else assemble_for_route(
+                            water_statics, mapped_sst=None,
+                            mapped_skin=_as_host_float64(met.fields["SKINTEMP"]),
+                            ice_fraction=next((_as_host_float64(met.fields[key])
+                                               for key in ("XICE", "SEAICE")
+                                               if key in met.fields), None),
+                            workers=host_step_workers(backend)).values))
+
+                if defer_surface is None:
+                    publish_surface()
+                else:
+                    defer_surface.append(publish_surface)
             return met, initialized
 
         # The plan's times as posted (each snapshot's valid time is the
@@ -2924,7 +3141,7 @@ def prepare_gfs_wrf(
                 met, initialized = build_forcing_time(index)
                 if index == 0:
                     initialized, _start_air_receipt = correct_route_start(
-                        initialized, grid=grid, cfg=cfg, valid_time=times[0], source="gfs")
+                        initialized, grid=grid, cfg=cfg, valid_time=times[0], source="gfs", exp=exp)
                 forcing.add_state(initialized.state, index=index)
                 if index == 0:
                     initial_met = met
@@ -2936,21 +3153,22 @@ def prepare_gfs_wrf(
             attach_lateral_boundaries(initial_result.state, boundaries)
         else:
             # START FIRST: the start time makes the head, the later times
-            # are built after it is published, one resident at a time
+            # are built after it is published, within the worker budget
             # (a single domain, or a chained tree).
             initial_met, initial_result = build_forcing_time(0)
             # The start's low-level vapour from HRRR's analysis where it
             # covers the domain (gpuwm/ingest/start_air.py), before the first
             # boundary record is made from the start.
             initial_result, _start_air_receipt = correct_route_start(
-                initial_result, grid=grid, cfg=cfg, valid_time=times[0], source="gfs")
+                initial_result, grid=grid, cfg=cfg, valid_time=times[0], source="gfs", exp=exp)
             forcing.add_state(initial_result.state, index=0)
             boundaries = None
         # The chem processes' preparation-time arrays (dust statics, sulfur
         # lat/lon), before the head is published; nothing on a chem-off
         # state (gpuwm/core/chem_statics.py).
         from gpuwm.core.chem_statics import attach_chem_statics
-        attach_chem_statics(initial_result.state, grid, geog_root, None)
+        attach_chem_statics(initial_result.state, grid, geog_root, None,
+                            dust_opt=int(cfg.dust_opt))
         # Use the same WPS water interpolation that supplied lake ice.  The
         # old nearest-water override was a workaround for mapping lakes as
         # land and could replace a valid water-side interpolated temperature.
@@ -2962,7 +3180,9 @@ def prepare_gfs_wrf(
                      for receipt in coverage_receipt.values()), default=0),
                 lake_cells=int(np.count_nonzero(lake_mask)))
         water_temperature = None
-        if water_statics is not None:
+        if case_policy["water_temperature_policy"] == "wps_water":
+            water_temperature = initial_met.water_temperature
+        elif water_statics is not None:
             from gpuwm.ingest.horiz import _as_host_float64
 
             assembly_skin = _as_host_float64(
@@ -3027,6 +3247,7 @@ def prepare_gfs_wrf(
                                   "lake_ice": lake_ice_receipt}
         from gpuwm.core.landuse import (
             ruc_fractional_seaice as _ruc_fractional_seaice,
+            ice_fraction_floor_of as _ice_fraction_floor_of,
             seaice_threshold_of as _seaice_threshold_of)
         soil = preprocess_land_surface_soil(
             soil_fields,
@@ -3036,6 +3257,7 @@ def prepare_gfs_wrf(
             # v4.1.21 fork).
             fractional_seaice=_ruc_fractional_seaice(cfg),
             seaice_threshold=_seaice_threshold_of(cfg),
+            ice_fraction_floor=_ice_fraction_floor_of(cfg),
             sf_surface_physics=int(cfg.sf_surface_physics),
             num_soil_layers=int(cfg.num_soil_layers),
             flag_sm_adj=int(getattr(cfg, "flag_sm_adj", 0)),
@@ -3059,7 +3281,7 @@ def prepare_gfs_wrf(
                 snapshots[0], grid, experiment_config),
             # Where and when, for a same-model soil donor (gpuwm/ingest/
             # land_state.py: HRRR's RUC soil for a RUC run over CONUS).
-            land_state=land_state_context(grid, times[0]),
+            land_state=land_state_context(grid, times[0], forcing=start_files.folders(series)),
             route=_WATER_ROUTE)
         if surface_writer is not None:
             # Record 0 is the start's own open water and ice, so the first
@@ -3097,8 +3319,11 @@ def prepare_gfs_wrf(
             wrf_output = staging / "wrf-native-input"
             if posted_series is None:
                 shutil.copy2(Path(input_manifest), portable_source_manifest)
-            _write_static_cache(static_cache, static)
-            _write_geometry_receipt(geometry_receipt, grid, cfg, static_cache)
+            if pending_archive is None:
+                _write_static_cache(static_cache, static)
+                staged_geometry = _write_geometry_receipt(geometry_receipt, grid, cfg, static_cache)
+            else:
+                staged_geometry = place_archive(pending_archive, static_cache, geometry_receipt)
             if statics_corridor is not None and len(exp.domains) < 2:
                 raise ValueError(
                     "--statics-corridor prepares child-resolution statics "
@@ -3231,6 +3456,7 @@ def prepare_gfs_wrf(
                         exp=exp, grids=grids, cfg=cfg, snapshots=snapshots,
                         times=times, hours=hours,
                         build_forcing_time=build_forcing_time,
+                        independent_times=independent_times,
                         forcing=forcing, preprocess=preprocess,
                         preprocess_receipt=preprocess_receipt,
                         initial_result=initial_result,
@@ -3340,7 +3566,7 @@ def prepare_gfs_wrf(
                     encoding="utf-8")
                 os.replace(staging, Path(output_root))
                 return proof
-            static_cache_sha256 = _sha256(static_cache)
+            static_cache_sha256 = _staged_static_sha256(static_cache, staged_geometry)
             identity = prepared_cache_identity(
                 bridge_manifest_sha256=manifest_digest,
                 source_manifest_sha256=manifest_digest,
@@ -3447,7 +3673,8 @@ def prepare_gfs_wrf(
                 urban_columns=prepared_head_urban_columns(exp, static))
             progress.enter("write_prepared_cache")
             cache_started = time.perf_counter()
-            writer.write_head(
+            build_forcing_time = write_direct_head(
+                writer, build_forcing_time, preprocess, independent=independent_times,
                 initial_result=initial_result, met=initial_met,
                 surface=_canonical_surface(soil),
                 metadata={
@@ -3487,9 +3714,12 @@ def prepare_gfs_wrf(
             progress.enter("initialize_all_times",
                            forcing_times=len(records))
             boundaries_started = time.perf_counter()
+            build, workers = direct_forcing_plan(
+                build_forcing_time, len(snapshots), preprocess, writer,
+                independent=independent_times)
             writer.stream_forcing_times(
-                count=len(snapshots), build_forcing_time=build_forcing_time,
-                forcing=forcing, times=times,
+                count=len(snapshots), build_forcing_time=build,
+                forcing=forcing, times=times, workers=workers,
                 release=lambda: release_backend_memory(preprocess))
             verify_overlay_sequence(snapshots)
             initialize_seconds += time.perf_counter() - boundaries_started
@@ -3791,7 +4021,8 @@ def _prepare_chained_gfs_tree(c) -> dict[str, object]:
             urban_columns=prepared_head_urban_columns(
                 exp, c.static, child_results=tree_head.child_results))
         head_started = time.perf_counter()
-        writer.write_head(
+        first_or_build = write_direct_head(
+            writer, c.build_forcing_time, c.preprocess, independent=c.independent_times,
             initial_result=c.initial_result, met=c.initial_met,
             surface=_canonical_surface(c.soil),
             metadata=dict(binding.metadata),
@@ -3846,9 +4077,12 @@ def _prepare_chained_gfs_tree(c) -> dict[str, object]:
         c.progress.enter("initialize_all_times",
                          forcing_times=len(c.snapshots))
         boundaries_started = time.perf_counter()
+        build, workers = direct_forcing_plan(
+            first_or_build, len(c.snapshots), c.preprocess, writer,
+            independent=c.independent_times)
         writer.stream_forcing_times(
-            count=len(c.snapshots), build_forcing_time=c.build_forcing_time,
-            forcing=c.forcing, times=c.times,
+            count=len(c.snapshots), build_forcing_time=build,
+            forcing=c.forcing, times=c.times, workers=workers,
             release=lambda: release_backend_memory(c.preprocess))
         # Every forcing time has been consumed.
         c.verify_overlay_sequence(c.snapshots)
@@ -4292,9 +4526,8 @@ def _parser() -> argparse.ArgumentParser:
         help="also seal child-resolution statics over the ground each "
              "child can reach (the moving-nest corridor); bare flag covers "
              "every child domain, or pass comma-separated child grid ids "
-             "(e.g. 2,3).  Required before the prepared tree runner will "
-             "honor a [relocation] follow source; omitted, the bundle is "
-             "byte-for-byte unchanged")
+             "(e.g. 2,3).  Added by itself where the experiment moves a "
+             "nest or starts one during the run")
     return parser
 
 
@@ -4302,8 +4535,8 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if (args.as_posted is None) == (args.input_manifest_sha256 is None):
-        print("rw-wps --source gfs: pass --input-manifest-sha256 for a "
-              "fetched window, or --as-posted POSTING_DIR for one the seal "
+        print("rw-wps --source gfs: pass --source-sha256s-sha256 "
+              "(--input-manifest-sha256 of this module) for a fetched window, or --as-posted POSTING_DIR for one the seal "
               "binds, not both and not neither.", file=sys.stderr)
         return 2
     statics_corridor = args.statics_corridor

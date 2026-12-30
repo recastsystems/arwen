@@ -21,6 +21,8 @@ from __future__ import annotations
 import threading
 from pathlib import Path
 
+from gpuwm.core.settled import by_card
+
 UNIT = "lbc_nest"
 #: Effective compile options of the composed unit (see the module docstring).
 OPTIONS = ("-std=c++17", "-ftz=true")
@@ -75,14 +77,15 @@ def one_pass_source(lbc_state_source: str) -> str:
 
 
 _STRIP_BODY = r"""
-// A strip of 32 columns (or rows for W/E), up to seven active
-// distances, and one halo on each side. Form each coupled departure
-// once for all five points. Along W/E, neighbouring threads run along
-// the short, contiguous direction in both the table and the field.
+// Each block covers 32 points along the edge and eight distances.
+// Group zero owns distances 0..6. Each subsequent group overlaps the
+// previous two rows, using its local rows 0 and 7 as read-only halos.
+// The first group alone writes its local row 0 (always specified).
 {
     __shared__ real diff[8][34];
     int k = blockIdx.z;
-    int side = blockIdx.y;
+    int side = blockIdx.y & 3;
+    int group = blockIdx.y >> 2;
     bool row = side < 2;
     bool high = side & 1;
     bool owned = (relax_sides & (1 << side)) != 0;
@@ -92,7 +95,8 @@ _STRIP_BODY = r"""
     if (base >= along) return;
     int lane = threadIdx.x;
     int x = row ? (lane & 31) : (lane >> 3);
-    int d = row ? (lane >> 5) : (lane & 7);
+    int local = row ? (lane >> 5) : (lane & 7);
+    int d = group * 6 + local;
     const real* vals = row ? (high ? north : south) : (high ? east : west);
     const real* rates = row ? (high ? north_t : south_t) : (high ? east_t : west_t);
 
@@ -105,12 +109,13 @@ _STRIP_BODY = r"""
         int j = row ? r : q, i = row ? q : r;
         size_t b = row ? ((size_t)k * width + d) * nx + i
                        : ((size_t)k * ny + j) * width + d;
-        diff[d][p] = lbc_value(vals, rates, b, dtbc)
+        diff[local][p] = lbc_value(vals, rates, b, dtbc)
                    - coupled_current(kind, k, j, i, mub2d, mup, u, v, w, thp, thb, php,
                                      scalar, c1h, c2h, c1f, c2f, msft, msfu, msfv,
                                      has_msf, thb_3d, ny, nx);
     }
     __syncthreads();
+    if (local == 7 || (group && local == 0)) return;
     int q = base + x;
     int trim = row ? d : d + 1;  // south and north own corners
     // The outer specified ring still belongs to all four sides. For
@@ -143,8 +148,8 @@ _STRIP_BODY = r"""
         field_tend[idx] = __fadd_rn(field_tend[idx], zero);
         return;
     }
-    real f0 = diff[d][x+1];
-    real sum = diff[d][x] + diff[d][x+2] + diff[d-1][x+1] + diff[d+1][x+1];
+    real f0 = diff[local][x+1];
+    real sum = diff[local][x] + diff[local][x+2] + diff[local-1][x+1] + diff[local+1][x+1];
     real result = 0.0f;
     result += fcx[d] * f0 - gcx[d] * (sum - 4.0f * f0);
     if (divide_msf) result = __fdiv_rn(result, msft[(size_t)j * nx + i]);
@@ -168,7 +173,8 @@ def unit_source() -> str:
             + (_KDIR / "lbc_nest.cu").read_text(encoding="utf-8"))
 
 
-def get_kernel(func: str):
+@by_card(rests_on=lambda: (id(_MODULES),))
+def get_kernel(func: str, *, rk_stage=False):
     """``func`` from the composed unit, compiled once per card."""
     import cupy as cp
     from gpuwm import numerics
@@ -189,7 +195,7 @@ def get_kernel(func: str):
             and launch_observer.OBSERVER is None and numerics.mode() == "fast"):
         from gpuwm.core import arwen_plus
         if arwen_plus.on("ARWEN_PLUS_ACOUSTIC"):
-            return _strip_launch(_strip_kernel(key), ordinary)
+            return _strip_launch(_strip_kernel(key), ordinary, rk_stage=rk_stage)
     return launch_observer.observed(ordinary, f"gpuwm.core.lbc_nest_units:{UNIT}", func)
 
 
@@ -209,15 +215,22 @@ def _strip_kernel(key):
     return mod.get_function("relax_dry_strip")
 
 
-def _strip_launch(strip, ordinary):
-    """The original walker handles narrow tiles and wider relaxation zones."""
-    def launch(grid, block, args):
-        width, spec, relax, apply = map(int, args[-15:-11])
-        nz, ny, nx = map(int, args[-5:-2])
-        if (apply and 1 <= spec <= relax <= 7
-                and width > relax and min(nx, ny) > 2 * relax and nz <= 65535):
-            strip(((max(nx, ny) + 31) // 32, 4, nz), (256,), args)
-        else:
-            ordinary(grid, block, args)
+def _strip_launch(strip, ordinary, *, rk_stage=False):
+    """Only the joined RK tail opts into multiple strips across the frame."""
+    def choose(grid, block, words):
+        """The kernel, grid and block for a launch whose last fifteen arguments are ``words``."""
+        width, spec, relax, apply = map(int, words[-15:-11])
+        nz, ny, nx = map(int, words[-5:-2])
+        groups = max(1, (relax + 4) // 6)
+        if (apply and 1 <= spec <= relax and (groups == 1 or rk_stage)
+                and width > relax and min(nx, ny) > 2 * relax
+                and nz <= 65535 and 4 * groups <= 65535):
+            return strip, ((max(nx, ny) + 31) // 32, 4 * groups, nz), (256,)
+        return ordinary, grid, block
 
+    def launch(grid, block, args):
+        kernel, grid, block = choose(grid, block, args)
+        kernel(grid, block, args)
+
+    launch.choose = choose
     return launch

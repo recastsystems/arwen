@@ -67,6 +67,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from gpuwm.ingest.host_arrays import flagged, scan
+
 
 #: GRIB2 shape-of-earth code 6, the spherical radius NCEP and DWD stamp on
 #: the regional products this module describes.  Declared because a window
@@ -90,6 +92,14 @@ def source_sphere_radius_m(declared_m: float, shape_of_earth: int = 6) -> float:
         return GRIB_SPHERICAL_EARTH_RADIUS_M
     return float(declared_m)
 
+
+
+def _off_the_grid(x, y, nx, ny) -> np.ndarray:
+    """Which one-based places lie off a grid of ``nx`` by ``ny`` points; one that is no number does."""
+    from gpuwm.ingest.field_formula import compute
+
+    return compute("~((x >= 1.0) & (x <= last_x) & (y >= 1.0) & (y <= last_y))",
+                   x=x, y=y, last_x=float(nx), last_y=float(ny))
 
 
 @dataclass(frozen=True)
@@ -124,14 +134,17 @@ class RegularLatLonWindow:
         """LONGITUDE on the branch this window is written on."""
 
         centre = 0.5 * (float(self.west) + float(self.east))
-        longitude = np.asarray(longitude, dtype=np.float64)
-        return centre + ((longitude - centre + 180.0) % 360.0) - 180.0
+        from gpuwm.ingest.field_formula import compute
+
+        return compute("centre + ((lon - centre + 180.0) % 360.0) - 180.0",
+                       lon=np.asarray(longitude, dtype=np.float64), centre=centre)
 
     def outside(self, latitude, longitude) -> np.ndarray:
-        latitude = np.asarray(latitude, dtype=np.float64)
-        shifted = self._shift(longitude)
-        return ((latitude < self.south) | (latitude > self.north)
-                | (shifted < self.west) | (shifted > self.east))
+        from gpuwm.ingest.field_formula import compute
+
+        return compute("(lat < south) | (lat > north) | (lon < west) | (lon > east)",
+                       lat=np.asarray(latitude, dtype=np.float64), lon=self._shift(longitude),
+                       south=float(self.south), north=float(self.north), west=float(self.west), east=float(self.east))
 
     def locate(self, latitude: float, longitude: float) -> str:
         shifted = float(self._shift(longitude))
@@ -224,12 +237,12 @@ class LambertGridWindow:
         ring_y = np.concatenate((np.full(i.size, 1.0),
                                  np.full(i.size, float(self.ny)), j, j))
         latitude, longitude = grid.ij_to_latlon(ring_x, ring_y)
-        if not (np.isfinite(latitude).all() and np.isfinite(longitude).all()):
+        lat, lon = scan(latitude), scan(longitude)
+        if lat.non_finite or lon.non_finite:
             raise ValueError(
                 f"the declared {self.nx}x{self.ny} Lambert coverage window "
                 "produced a non-finite envelope")
-        return (float(latitude.min()), float(longitude.min()),
-                float(latitude.max()), float(longitude.max()))
+        return lat.least, lon.least, lat.greatest, lon.greatest
 
     def _ij(self, latitude, longitude):
         x, y = self.grid().latlon_to_ij(
@@ -238,11 +251,7 @@ class LambertGridWindow:
         return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
 
     def outside(self, latitude, longitude) -> np.ndarray:
-        x, y = self._ij(latitude, longitude)
-        inside = (np.isfinite(x) & np.isfinite(y)
-                  & (x >= 1.0) & (x <= float(self.nx))
-                  & (y >= 1.0) & (y <= float(self.ny)))
-        return ~inside
+        return _off_the_grid(*self._ij(latitude, longitude), self.nx, self.ny)
 
     def locate(self, latitude: float, longitude: float) -> str:
         x, y = self._ij(float(latitude), float(longitude))
@@ -280,11 +289,7 @@ class _DeclaredProjectedWindow:
         return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
 
     def outside(self, latitude, longitude) -> np.ndarray:
-        x, y = self._ij(latitude, longitude)
-        inside = (np.isfinite(x) & np.isfinite(y)
-                  & (x >= 1.0) & (x <= float(self.nx))
-                  & (y >= 1.0) & (y <= float(self.ny)))
-        return ~inside
+        return _off_the_grid(*self._ij(latitude, longitude), self.nx, self.ny)
 
     def _ring(self):
         i = np.arange(1, int(self.nx) + 1, dtype=np.float64)
@@ -297,17 +302,18 @@ class _DeclaredProjectedWindow:
 
     def envelope(self) -> tuple[float, float, float, float]:
         latitude, longitude = self._ring()
-        if not (np.isfinite(latitude).all() and np.isfinite(longitude).all()):
+        lat, lon = scan(latitude), scan(longitude)
+        if lat.non_finite or lon.non_finite:
             raise ValueError(
                 f"the declared {self.nx}x{self.ny} {self.family_words} coverage "
                 "window produced a non-finite envelope")
-        south, north = float(latitude.min()), float(latitude.max())
+        south, north = lat.least, lat.greatest
         # A grid that holds its pole reaches it: the boundary ring alone
         # would stop short of it.  (Mercator's poles lie at infinity.)
         for pole in self._poles():
             if not bool(self.outside(pole, 0.0)):
                 south, north = min(south, pole), max(north, pole)
-        return (south, float(longitude.min()), north, float(longitude.max()))
+        return south, lon.least, north, lon.greatest
 
     def locate(self, latitude: float, longitude: float) -> str:
         x, y = self._ij(float(latitude), float(longitude))
@@ -618,7 +624,7 @@ def _root_coverage_gap(projection: dict, nx: int, ny: int, *, source: str,
         return None
     latitude, longitude = root.latlon_c()
     outside = points_outside(window, latitude, longitude)
-    if not bool(outside.any()):
+    if not flagged(outside):
         return None
     index = int(np.argmax(outside))
     bad_lat = float(np.asarray(latitude).reshape(-1)[index])
@@ -630,6 +636,57 @@ def _root_coverage_gap(projection: dict, nx: int, ny: int, *, source: str,
         f"{int(outside.sum())} of the root's {outside.size} cell corners "
         f"are outside it.  {source}'s grid is centred at "
         f"({centre_lat:.2f}, {centre_lon:.2f})")
+
+
+def soil_lender_lead_refusal(experiment, source, *, now=None) -> str | None:
+    """Why RUC cannot start this late in SOURCE's forecast, or ``None``.
+
+    ECCC's GEM sources publish one soil layer and borrow the ones below it
+    from GFS, which is read to a declared lead
+    (:mod:`gpuwm.ingest.deep_soil_donor`).  RUC cannot start from the one
+    layer.  Breakage it prevents: a GDPS start past that lead was
+    refused by its preparation, after the whole window was downloaded.
+    """
+
+    from datetime import datetime, timedelta, timezone
+
+    from gpuwm.ingest.deep_soil_donor import DEEP_DONOR_KEY, donor_candidates, has_deep_donor
+
+    start = getattr(experiment, "start_time", None)
+    if start is None or not any(
+            int(getattr(domain.run, "sf_surface_physics", 0) or 0) == 3
+            for domain in getattr(experiment, "domains", None) or ()):
+        return None
+    from gpuwm.physics_menu import _source_soil_contract
+    from gpuwm.source_adapters import get_source_adapter
+
+    try:
+        contract = _source_soil_contract(get_source_adapter(source).source_id)
+    except ValueError:  # an unknown source is refused by name elsewhere
+        return None
+    if not has_deep_donor(contract) or len(contract["source_layers"]) > 1:
+        return None
+    donor = contract[DEEP_DONOR_KEY]
+    now = datetime.now(timezone.utc) if now is None else now
+    if start.tzinfo is not None:
+        start = start.astimezone(timezone.utc).replace(tzinfo=None)
+    # A start off the hour is not this question's: the hour it falls in is.
+    start = start.replace(minute=0, second=0, microsecond=0)
+    try:
+        donor_candidates(donor, start, now)
+        return None
+    except ValueError as error:
+        reason = str(error)
+    step, reach = int(donor["cycle_hours"]), int(donor["max_lead_hours"])
+    newest = now.replace(hour=now.hour // step * step, minute=0, second=0, microsecond=0)
+    # The cycle before the newest, which may not be posted yet.
+    latest = newest + timedelta(hours=reach - step)
+    return (f"the RUC land surface (sf_surface_physics = 3) cannot start from {source} at "
+            f"{start:%Y-%m-%d %H}Z: {source} publishes one soil layer and borrows the ones below it, "
+            f"and they are not there ({reason}).  Left to the preparation, it is refused only "
+            "after the whole window is downloaded.  Next: start at or before "
+            f"{latest:%Y-%m-%d %H}Z, or set sf_surface_physics = 2 (Noah), "
+            "or start from another source, such as gfs")
 
 
 def config_source_coverage_refusal(experiment, source,
@@ -669,6 +726,9 @@ def config_source_coverage_refusal(experiment, source,
     projection = getattr(experiment, "projection", None)
     if projection is None or not isinstance(source, str) or not source.strip():
         return None
+    lead_refusal = soil_lender_lead_refusal(experiment, source)
+    if lead_refusal is not None:
+        return lead_refusal
     try:
         window = source_coverage_window(source)
     except ValueError:

@@ -100,6 +100,27 @@ def test_the_config_loader_keeps_an_authored_connected_spp_switch(tmp_path):
     assert all(domain.run.spp_pbl == 1 for domain in experiment.domains)
 
 
+def grell_freitas(*more):
+    """Grell-Freitas on both domains, on 16 layers (it takes 12 or more)."""
+    eta = INPUT_TEXT[INPUT_TEXT.index(" eta_levels"):INPUT_TEXT.index(" p_top_requested")]
+    return ((" cu_physics = 1, 0,", "\n".join((" cu_physics = 3, 3,", *more))), (" e_vert = 9, 9,", " e_vert = 17, 17,"),
+            (eta, " eta_levels = " + ", ".join(str(1 - k / 16) for k in range(17)) + ",\n"))
+
+
+@pytest.mark.parametrize("named", [(" cu_gf_version = 'wrf_461',",), (" lightning_option = 11, 11,",)], ids=["key", "lightning"])
+def test_the_convection_pattern_reaches_grell_freitas_from_a_namelist(tmp_path, named):
+    """spp_conv = 1 ended the import in "SimpleNamespace has no attribute cu_gf_version" (3.1.2 too)."""
+    text, _ = imported(tmp_path, " spp_conv = 1, 1,", grell_freitas(*named))
+    experiment = build_experiment(tomllib.loads(text), source="convection pattern")
+    assert [(d.run.cu_physics, d.run.cu_gf_version, d.run.spp_conv) for d in experiment.domains] == [(3, "wrf_461", 1)] * 2
+
+
+def test_the_convection_pattern_names_the_grell_freitas_that_takes_it(tmp_path):
+    with pytest.raises(ValueError, match="&stoch spp_conv = .*requires cu_gf_version=wrf_461") as caught:
+        imported(tmp_path, " spp_conv = 1, 1,", grell_freitas())
+    assert 'cu_gf_version = "wrf_461"' in str(caught.value)
+
+
 # ---- the translation ---------------------------------------------------------
 
 def test_sppt_controls_and_original_seed_labels_reach_the_provider():

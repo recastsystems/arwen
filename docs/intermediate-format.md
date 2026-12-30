@@ -110,9 +110,10 @@ ignored, because a dropped key runs a default under the name of your value.
 `height`, `soil_depth`, `embedded_levels`.
 
 - NetCDF **requires** `selector`; the coordinate variable's `units` attribute
-  must equal `units` exactly.
-- If `levels` is non-empty it must equal the file's coordinate values exactly.
-  A mismatch is refused, not interpolated.
+  must be `units`, in one of the spellings named under `units.source` (§2.5).
+- If `levels` is non-empty every one of them must be in the files. A missing
+  level is refused, not interpolated; levels the files carry beside them are not
+  read.
 - `era_ladders` (GRIB only, optional) lists the whole ladders other
   publications of the same product carry, each drawn from `levels`:
   `"era_ladders": [[5000, 10000, ..., 100000]]` beside a `levels` that also
@@ -156,8 +157,15 @@ ignored, because a dropped key runs a default under the name of your value.
 - `kind: "embedded_metadata"` reads the time from GRIB sections. **GRIB only.**
 - `kind: "dimension"` is **NetCDF only and mandatory there.** The dimension
   must have a coordinate variable of the same name.
-- `units` must equal the variable's `units` attribute exactly. CF decoding is
-  `netCDF4.num2date` against the **declared** units, not a guessed one.
+- `units` is a CF reference time, and so must be the variable's own `units`
+  attribute. The times are decoded with the file's unit and epoch, so `hours
+  since 1900-01-01` here reads a file written in `seconds since 1970-01-01`.
+- **Forecast files** that hold one initialization and an axis of lead times
+  add `"lead": {"selector": {"name": "lead_time"}, "units": "hours"}`, and their
+  fields carry both axes: `"source_axes": ["time", "lead", "vertical", "y", "x"]`.
+  Each valid time is initialization plus lead, one initialization a file. The
+  lead is counted in the file's own unit, `days`, `hours`, `minutes` or
+  `seconds`; the declared one must be one of these too.
 - **Calendar:** only `standard`, `gregorian` and `proleptic_gregorian` are
   accepted. `noleap`, `360_day`, `all_leap`, `julian` and the rest are refused
   by name — a climate calendar cannot be initialised into a real forecast
@@ -189,16 +197,17 @@ Keyed by **canonical name** (§3). Each entry:
 | Key | Meaning |
 |---|---|
 | `selectors` | Ordered list. NetCDF selectors take `name` and/or `standard_name`; at least one is required. `name` may be a single spelling or an **ordered list of accepted spellings of the same variable**. Each selector must resolve to **exactly one** variable; see §2.5.1. On a GRIB pressure-level or single-plane field the order is a preference: a record answers the first selector it matches, so a later selector stands in only at a level no earlier one published. A GRIB selector may carry `scale`, the factor that takes its records to `units.source` (geopotential listed beside geopotential height, `"scale": 0.10197162129779283`). |
-| `selector_stack_axis` | NetCDF only. Stacks several single-layer variables into one axis (`"soil"` for `stl1..stl4`). |
-| `units.source` | Must equal the variable's `units` attribute **exactly**, as a string. No unit parsing, no equivalence: `"m s**-1"` does not match `"m s-1"`. |
+| `selector_stack_axis` | NetCDF only. Stacks several single-layer variables, or several layers of one variable (§2.5.3), into one axis (`"soil"` for `stl1..stl4`). |
+| `units.source` | Must equal the variable's `units` attribute as a string: `"m s**-1"` does not match `"m s-1"`. The only spellings taken for one another are `hPa`, `mb`, `mbar`, `millibar(s)`; `m`, `meter(s)`, `metre(s)`, and `cm` and `mm` likewise; and `(0-1)` with or without blanks. No value is converted. |
 | `units.scale` / `units.offset` | Applied as `value * scale + offset` to reach `units.target`. |
-| `source_axes` | The file's axis order, from `time`, `member`, `vertical`, `y`, `x`, `soil`. |
+| `source_axes` | The file's axis order, from `time`, `lead`, `member`, `vertical`, `y`, `x`, `soil`. |
 | `target_axes` | The canonical order ArWen wants. A transpose, never a regrid. |
 | `location` | `mass`, `u_face`, `v_face`, `surface`, `soil`. |
 | `staggering` | `none`, `x`, `y`, `z`. |
 | `missing` | `{"kind":"reject"}` refuses any gap; `{"kind":"value","value":0.0}` fills; `{"kind":"attribute","name":"_FillValue"}` reads the marker from a named attribute (NetCDF only). |
 | `published_levels` | GRIB only, optional, hydrometeor mass mixing ratios only (`cloud_water_mixing_ratio`, `rain_water_mixing_ratio`, `cloud_ice_mixing_ratio`, `snow_mixing_ratio`, `graupel_or_hail_mixing_ratio`). `{"levels": [...], "absent": "zero"}` names the declared `vertical.levels` the publisher writes the field on; a file missing one of those still refuses by name, and on every other declared level the field is zero (a record there is read when a file carries one). One ladder is chosen for every stacked field, so without it a mass published on part of the ladder would refuse the file or take temperature, humidity and wind off the levels above it. GFS/GDAS pgrb2.0p25 writes its five masses on 22 of its 33 isobaric levels (50 to 1000 hPa without 70 hPa) and its packaged mapping declares exactly those. The field keeps `{"kind":"reject"}` and a zero unit offset, and `levels` must be a strict subset of `vertical.levels`. |
 | `derivation` | Names a `derivations` entry instead of `selectors`. |
+| `time_binding` | Optional, directly selected surface fields only. `"cycle_invariant"` says the field does not change (terrain, land mask): it may come at one time, in a file of its own or without a time axis (NetCDF `source_axes` then `["y", "x"]`; the file itself still needs the time coordinate of §2.3, of any date), and serves every valid time the other fields have. Where it comes more than once the values must be equal. In GRIB, and in NetCDF files with a lead axis, all files must be of one cycle. Without it a field is needed at every valid time. |
 | `when_absent` | GRIB2 `terrain_height` only, beside its `selectors`: how terrain is derived when the composition's terrain files carry no terrain record at all. See §2.6. |
 
 `scale_factor` / `add_offset` **packing is honoured automatically** — the
@@ -284,6 +293,42 @@ change what a current file decodes to), two aliases that can name one
 record, and a `reads_as` that no field or more than one field reads.  The
 preparation receipt counts the records read this way per field under
 `source_composition.record_aliases`.
+
+#### 2.5.3 Soil in one variable with a depth axis (`layer_dimension`)
+
+NetCDF only. Where the four soil layers are one variable,
+`tsoil(time, depth, lat, lon)`, instead of four, each selector takes one layer
+of it by the value on the file's own depth coordinate:
+
+```jsonc
+"soil_temperature": {
+  "selectors": [
+    { "format": "netcdf", "name": "tsoil",
+      "layer_dimension": "depth", "layer_value": 0.05, "layer_units": "m" },
+    { "format": "netcdf", "name": "tsoil",
+      "layer_dimension": "depth", "layer_value": 0.25, "layer_units": "m" },
+    …                              // one selector a layer, shallow to deep
+  ],
+  "selector_stack_axis": "soil",
+  "units":       { "source": "K", "target": "K" },
+  "source_axes": ["time", "soil", "y", "x"],
+  "target_axes": ["soil", "y", "x"],
+  "location":    "soil", "staggering": "none",
+  "missing":     { "kind": "reject" }
+}
+```
+
+- The three keys come together. `layer_dimension` is the name of the dimension,
+  which must have a coordinate variable of the same name; `layer_value` is one of
+  that variable's values, exactly as the file has it; `layer_units` is `m`, `cm`
+  or `mm`, and the coordinate's `units` attribute must be that unit.
+- A layer is found by its value, never by its place, so a file written deep to
+  shallow reads the same. A value the file does not have is refused, with the
+  values it has.
+- The value says which layer, not how thick it is: the layer bounds are
+  `adapt.soil_policy.source_layers_m`, one `[top, bottom]` a selector. Files
+  label a layer by its top, middle or bottom; each value must lie within its own
+  bounds, ends included.
 
 ### 2.6 `derivations`
 
@@ -415,7 +460,7 @@ a precise claim, not hedging.
 
 **Verified against your actual bytes:** every selector resolves to exactly one
 record or variable; declared source units match the file's `units` attribute
-exactly; axis rank and order; the vertical inventory equals the file's;
+(§2.5); axis rank and order; every declared level is in the files;
 cadence and valid-time uniqueness; the grid family is regular lat/lon;
 soil-selector order matches declared depths position by position; the decoder
 actually executes end to end on your files; and every document, input file and
@@ -442,8 +487,8 @@ run that ingests nothing while exiting 0 is treated as a defect, not a result.
   when neither the name nor the standard name identifies anything.
 - A selector matching **more than one** variable, naming every candidate.
   Ambiguity is never resolved by picking one.
-- Declared units differing from the file's `units` attribute, by exact string.
-- A vertical inventory differing from the file's coordinate values.
+- Declared units differing from the file's `units` attribute (§2.5).
+- A declared level the files do not have.
 - Duplicate valid times; a grid or vertical coordinate that changes between
   files in one series.
 - An unsupported calendar, by name.
@@ -482,7 +527,9 @@ A NetCDF source is refused when:
    descriptor is the authority for *which* variable is latitude, but the file
    is the evidence for what that variable holds.
 
-4. **Values leave the valid range** (|lat| > 90, |lon| > 360).
+4. **Values leave the valid range**: a latitude beyond 90 degrees, or a
+   longitude beyond 360. A region over the meridian the file counts from may
+   run on past it (`359, 360, 361`), as long as it spans no more than 360.
 
 Rotated poles, Lambert conformal, polar stereographic, Mercator, Gaussian
 grids, unstructured meshes and curvilinear (2-D lat/lon) grids are **not
@@ -508,13 +555,23 @@ rw-wps --source mapped --source-format netcdf \
   --composition ./my-adapter/adapter.composition.json \
   --mapping     ./my-adapter/adapter.mapping.json \
   --input /data/f000.nc --input /data/f006.nc \
+  --supplement adapt_in_band_terrain=/data/f000.nc \
+  --supplement adapt_in_band_terrain=/data/f006.nc \
+  --provenance adapt_authority_provenance=./my-adapter/adapter.provenance.json \
+  --source-manifest ./my-adapter/adapter.inputs.json \
+  --source-manifest-sha256 "$(sha256sum ./my-adapter/adapter.inputs.json | cut -d' ' -f1)" \
   --wps-namelist namelist.wps --geog-root /data/geog \
   --experiment-config my-case.toml --output-root ./prepared
 ```
 
 Step 2 writes `adapter.mapping.json`, `adapter.composition.json`,
 `adapter.provenance.json` and `adapter.inputs.json` into a new directory, and
-prints a `runtime_bindings` object giving the exact arguments step 3 needs.
+prints a `runtime_bindings` object giving the exact arguments step 3 needs. The
+terrain is read from the input files themselves, so every input is named once
+more under the role `adapt_in_band_terrain`; `input_manifest.sha256` in the same
+output is the digest of `adapter.inputs.json`. For GRIB2 input add
+`--grib2-inventory` and `--grib2-dump` with the two paths under
+`runtime_bindings.decoders`: the manifest binds those executables.
 
 `configs/rw-wps-era5-netcdf.mapping.json` in the repository is a complete
 worked mapping for a pressure-level NetCDF source; `docs/` also carries
@@ -524,7 +581,9 @@ worked mapping for a pressure-level NetCDF source; `docs/` also carries
 > **Note on producer drift.** `configs/rw-wps-era5-netcdf.mapping.json` now
 > accepts both the legacy and the current Copernicus spellings — `level` and
 > `pressure_level`, `time` and `valid_time`, `SWVL1` and `swvl1` — because
-> files of both vintages are still in the wild. A variable that is renamed
+> files of both vintages are still in the wild. Their units are read the same
+> way: any CF reference time (`seconds since 1970-01-01` as well as the declared
+> hours since 1900), `(0 - 1)` for `(0-1)`, `millibars` for `hPa`. A variable that is renamed
 > again but keeps its `standard_name` still resolves, and the rescue is
 > reported so you can add the new spelling (§2.5.1).
 

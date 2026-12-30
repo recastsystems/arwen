@@ -25,6 +25,8 @@ import os
 
 import numpy as np
 
+from gpuwm.ingest.field_formula import compute, count, greatest, smallest
+from gpuwm.ingest.host_arrays import all_finite, contiguous, on_card
 from gpuwm.ingest.soil_contract import (
     MAPPED_SOIL_MOISTURE,
     MAPPED_SOIL_TEMPERATURE,
@@ -215,6 +217,12 @@ class HorizontalSnapshot:
             object.__setattr__(self, "soil_no_source_land", mask)
 
 
+def _steps_apart(axis, step) -> int:
+    """How many steps of an axis are not ``step``, by ``numpy.allclose``'s measure (1e-11 of it and 1e-12)."""
+    return count("abs((upper - lower) - step) > allowed", upper=axis[1:], lower=axis[:-1], step=step,
+                 allowed=1.0e-12 + 1.0e-11 * abs(step))
+
+
 def _regular_coordinates(latitude, longitude, target_lat, target_lon, *,
                          axis_space=None, target_geographic=None):
     """Validate axes and return zero-based target coordinates in float64.
@@ -227,37 +235,37 @@ def _regular_coordinates(latitude, longitude, target_lat, target_lon, *,
     """
     latitude = np.asarray(latitude, dtype=np.float64)
     longitude = np.asarray(longitude, dtype=np.float64)
-    target_lat = np.asarray(target_lat, dtype=np.float64)
-    target_lon = np.asarray(target_lon, dtype=np.float64)
+    target_lat = contiguous(target_lat)
+    target_lon = contiguous(target_lon)
     if latitude.ndim != 1 or longitude.ndim != 1:
         raise ValueError("source latitude and longitude must be 1-D")
     if latitude.size < 2 or longitude.size < 2:
         raise ValueError("source axes must each contain at least two points")
     if target_lat.shape != target_lon.shape:
         raise ValueError("target latitude and longitude shapes differ")
-    if not (np.isfinite(latitude).all() and np.isfinite(longitude).all()
-            and np.isfinite(target_lat).all() and np.isfinite(target_lon).all()):
+    latitude, longitude = contiguous(latitude), contiguous(longitude)
+    if not (all_finite(latitude) and all_finite(longitude)
+            and all_finite(target_lat) and all_finite(target_lon)):
         raise ValueError("coordinates must be finite")
-    dlat = np.diff(latitude)
-    dlon = np.diff(longitude)
-    if dlat[0] == 0.0 or dlon[0] == 0.0:
+    dlat, dlon = float(latitude[1] - latitude[0]), float(longitude[1] - longitude[0])
+    if dlat == 0.0 or dlon == 0.0:
         raise ValueError("source axes must be strictly monotonic")
-    if not np.allclose(dlat, dlat[0], rtol=1.0e-11, atol=1.0e-12):
+    if _steps_apart(latitude, dlat):
         raise ValueError("source latitude axis must be uniform")
-    if not np.allclose(dlon, dlon[0], rtol=1.0e-11, atol=1.0e-12):
+    if _steps_apart(longitude, dlon):
         raise ValueError(
             "source longitude axis must be uniform (a single jump inside "
             "the axis usually means the source was rotated across the "
             "antimeridian seam; keep the crop's longitudes continuous, "
             "extending past +/-180 where the crop crosses it)")
     lon_mid = 0.5 * (longitude[0] + longitude[-1])
-    unwrapped_lon = target_lon + 360.0 * np.round((lon_mid - target_lon) / 360.0)
-    y = (target_lat - latitude[0]) / dlat[0]
-    x = (unwrapped_lon - longitude[0]) / dlon[0]
+    y = compute("(lat - first) / step", lat=target_lat, first=float(latitude[0]), step=dlat)
+    x = compute("(lon + 360.0 * round((middle - lon) / 360.0) - first) / step", lon=target_lon,
+                middle=float(lon_mid), first=float(longitude[0]), step=dlon)
     eps = 2.0e-10
-    outside = ((x < -eps) | (x > longitude.size - 1 + eps)
-               | (y < -eps) | (y > latitude.size - 1 + eps))
-    if bool(np.any(outside)):
+    reach = {"x": x, "y": y, "least": -eps, "right": longitude.size - 1 + eps, "top": latitude.size - 1 + eps}
+    if count("(x < least) | (x > right) | (y < least) | (y > top)", **reach):
+        outside = compute("(x < least) | (x > right) | (y < least) | (y > top)", **reach)
         # Its own class, not a bare ValueError: the preparation doors own
         # this refusal and print it as two sentences, and they can only
         # do that if a genuine defect in the same call is distinguishable
@@ -265,8 +273,8 @@ def _regular_coordinates(latitude, longitude, target_lat, target_lon, *,
         raise SourceCoverageRefusal(_outside_source_grid_message(
             latitude, longitude, target_lat, target_lon, y, x, outside,
             axis_space=axis_space, target_geographic=target_geographic))
-    return np.clip(y, 0.0, latitude.size - 1.0), np.clip(
-        x, 0.0, longitude.size - 1.0)
+    return (compute("clip(y, 0.0, last)", y=y, last=latitude.size - 1.0),
+            compute("clip(x, 0.0, last)", x=x, last=longitude.size - 1.0))
 
 
 def _regular_longitude_index(longitude, target_lon):
@@ -274,11 +282,9 @@ def _regular_longitude_index(longitude, target_lon):
     computes it -- same midpoint unwrap, same origin, same divisor."""
 
     longitude = np.asarray(longitude, dtype=np.float64)
-    target_lon = np.asarray(target_lon, dtype=np.float64)
-    lon_mid = 0.5 * (longitude[0] + longitude[-1])
-    unwrapped = target_lon + 360.0 * np.round(
-        (lon_mid - target_lon) / 360.0)
-    return (unwrapped - longitude[0]) / (longitude[1] - longitude[0])
+    return compute("(lon + 360.0 * round((middle - lon) / 360.0) - first) / step", lon=contiguous(target_lon),
+                   middle=float(0.5 * (longitude[0] + longitude[-1])), first=float(longitude[0]),
+                   step=float(longitude[1] - longitude[0]))
 
 
 def global_longitude_period_columns(longitude, *, tolerance=1.0e-9):
@@ -382,14 +388,11 @@ def source_coordinate_transform(snapshot):
     ny = int(parameters["ny"])
 
     def transform(lat, lon):
-        x, y = source.latlon_to_ij(
-            np.asarray(lat, dtype=np.float64),
-            np.asarray(lon, dtype=np.float64))
+        x, y = source.latlon_to_ij(contiguous(lat), contiguous(lon))
         # Declared-grid coordinates (Lambert or rotated) are one-based;
         # axis zero sits on the first grid point, so the axis value of
         # point i is (i-1)*dx.
-        y_index = np.asarray(y, dtype=np.float64) - 1.0
-        x_index = np.asarray(x, dtype=np.float64) - 1.0
+        y_index, x_index = (compute("float64(at) - 1.0", at=at) for at in (y, x))
         if parameters.get("same_grid_pairing") == "identity":
             lattice = lattice_identity(
                 y_index, x_index, nx=nx, ny=ny,
@@ -398,7 +401,8 @@ def source_coordinate_transform(snapshot):
                 / EARTH_RADIUS_M)
             if lattice is not None:
                 y_index, x_index = lattice
-        return (y_index * dy / unit, x_index * dx / unit)
+        return tuple(compute("at * step / unit", at=at, step=step, unit=unit)
+                     for at, step in ((y_index, dy), (x_index, dx)))
 
     return transform, True
 
@@ -536,6 +540,50 @@ def orient_global_source_longitudes(snapshot, *target_longitudes,
     if cut is None:
         return snapshot
     return recut_global_ring(snapshot, cut)
+
+
+def orient_forcing_times(snapshots, grids):
+    """Every forcing time re-cut by :func:`orient_global_source_longitudes` clear of ``grids``.
+
+    A series that is no whole globe, or whose cut no grid crosses, comes back
+    as the same objects.  A grid that only comes near the cut started before
+    without the re-cut, so its series is left as it is too: turned, every
+    interpolation weight of that run moved a little, and the sea of a grid
+    just west of the cut changed from the skin temperature to the SST.
+    """
+
+    snapshots = tuple(snapshots)
+    if all(global_longitude_period_columns(snapshot.longitude) is None for snapshot in snapshots):
+        return snapshots
+    pairs = tuple(pair for grid in grids
+                  for pair in (grid.latlon_mass(), grid.latlon_u(), grid.latlon_v()))
+    latitudes, longitudes = zip(*pairs)
+
+    def reach(axis):
+        """The least and the greatest column of the grids' points on an axis, NaN where one has none."""
+        columns = [_regular_longitude_index(axis, value) for value in longitudes]
+        return (np.min([smallest("x", x=x) for x in columns]), np.max([greatest("x", x=x) for x in columns]))
+
+    def turned(snapshot):
+        # _regular_coordinates' own bounds: every point inside them is mapped as stored.
+        least, most = reach(snapshot.longitude)
+        if least >= -2.0e-10 and most <= snapshot.longitude.size - 1 + 2.0e-10:
+            return snapshot
+        cut = global_source_cut(snapshot.latitude, snapshot.longitude, *longitudes, target_latitudes=latitudes)
+        if cut is None:
+            return snapshot
+        # The cut opposite the domain leaves its eastern half more than half a
+        # turn east of the first column, where the water temperature assembly
+        # finds no donor.  A quarter turn on, the whole domain is within reach.
+        quarter = cut.period // 4
+        axis = cut.longitude + quarter * (cut.longitude[1] - cut.longitude[0])
+        axis = axis - 360.0 * np.floor((axis[0] + 180.0) / 360.0)
+        least, most = reach(axis)
+        if not cut.halo and least >= 1.0 and most < cut.period // 2 - 2:
+            cut = replace(cut, start=(cut.start + quarter) % cut.period, longitude=axis)
+        return recut_global_ring(snapshot, cut)
+
+    return tuple(turned(snapshot) for snapshot in snapshots)
 
 
 @dataclass(frozen=True)
@@ -929,7 +977,7 @@ def _float32_gpu(value):
     """Round device binary64 values without flushing binary32 subnormals."""
     cp = _cupy()
     if isinstance(value, np.ndarray) or not isinstance(value, cp.ndarray):
-        return cp.asarray(value, dtype=cp.float32)
+        return on_card(value)
     if value.dtype != cp.float64:
         return value.astype(cp.float32, copy=False)
     from gpuwm.core.kernels import get_kernel
@@ -2082,6 +2130,15 @@ def _announce_masked_repairs(repairs, *, shape, valid_time, operators):
         file=sys.stderr)
 
 
+def _finish_plan_uploads(engine):
+    # A plan built on one forcing worker may be read immediately on a
+    # different worker's CUDA stream. Fence the initial coordinate uploads
+    # once, before exposing the plan in the shared setup cache.
+    xp = getattr(engine, "array_module", np)
+    if xp is not np:
+        xp.cuda.get_current_stream().synchronize()
+
+
 def _horizontal_domain_setup(snapshot, targets, engine):
     from gpuwm.ingest.preparation_setup import array_key, current_setup
     import json
@@ -2138,7 +2195,9 @@ def _horizontal_domain_setup(snapshot, targets, engine):
             owner.horizontal.clear()
             owner.backends.clear()
             owner.backends[id(engine)] = engine
-            owner.horizontal[key] = build()
+            prepared = build()
+            _finish_plan_uploads(engine)
+            owner.horizontal[key] = prepared
         return owner.horizontal[key]
 
 
@@ -2368,12 +2427,15 @@ class DailyMeanAirTemperature:
     ``T2`` over the forcing times in the first ``hours`` (24) after the
     start, read once and only when a domain has inland water beyond the
     source reach.  A forcing shorter than a day averages what it has, and
-    the receipt names the window either way.
+    the receipt names the window either way.  ``start`` is the run's start
+    where the series can hold earlier times (a case's own forcing file); the
+    first time of the series otherwise.
     """
 
-    def __init__(self, snapshots, *, hours=24.0):
+    def __init__(self, snapshots, *, hours=24.0, start=None):
         self._snapshots = snapshots
         self._hours = float(hours)
+        self.start = start
         self._value = None
         self._by_grid = {}
         self._grid_keys = {}
@@ -2405,9 +2467,9 @@ class DailyMeanAirTemperature:
         if self._value is None:
             times = tuple(getattr(self._snapshots, "valid_times", None)
                           or (item.valid_time for item in self._snapshots))
-            start = min(times)
+            start = min(times) if self.start is None else self.start
             chosen = [index for index, when in enumerate(times)
-                      if (when - start).total_seconds() < self._hours * 3600.0]
+                      if 0.0 <= (when - start).total_seconds() < self._hours * 3600.0]
             day = len(chosen)
             chosen = self._posted(chosen)
             reader = getattr(self._snapshots, "surface_field_values", None)
@@ -2486,13 +2548,13 @@ class DailyMeanAirTemperature:
     def _same_grid_mean(self, shape, snapshot):
         times = tuple(getattr(self._snapshots, "valid_times", None)
                       or (item.valid_time for item in self._snapshots))
-        start = min(times)
+        start = min(times) if self.start is None else self.start
         reader = getattr(self._snapshots, "surface_field_values", None)
         total, used = None, []
         key = self._grid_key(snapshot)
         posted = set(self._posted(list(range(len(times)))))
         for index, when in enumerate(times):
-            if (when - start).total_seconds() >= self._hours * 3600.0:
+            if not 0.0 <= (when - start).total_seconds() < self._hours * 3600.0:
                 continue
             if index not in posted or self._grid_keys[index] != key:
                 continue
@@ -2531,7 +2593,7 @@ class DailyMeanAirTemperature:
 _INLAND_AIR_PROVIDERS: list = []
 
 
-def with_inland_air_temperature(statics, snapshots, *, hours=None):
+def with_inland_air_temperature(statics, snapshots, *, hours=None, start=None):
     """``statics`` carrying the forcing series' daily-mean 2 m air temperature.
 
     One :class:`DailyMeanAirTemperature` per forcing series, shared by the
@@ -2548,12 +2610,16 @@ def with_inland_air_temperature(statics, snapshots, *, hours=None):
     it prevents: the hex-global row's 0 reached the root only, and each
     child of an as-posted tree from it still waited for the parent's
     f023.
+
+    ``start`` is the run's start, for a series that can begin before it.
+    Breakage it prevents: a case whose forcing file begins days before its
+    start gave its nests' inland water the mean of the file's first day.
     """
     if statics is None or snapshots is None:
         return statics
     if hours is None:
         for series, window, provider in reversed(_INLAND_AIR_PROVIDERS):
-            if series is snapshots:
+            if series is snapshots and (provider is None or start in (None, provider.start)):
                 return (statics if provider is None else
                         replace(statics, inland_air_temperature=provider))
     window = 24.0 if hours is None else float(hours)
@@ -2562,10 +2628,11 @@ def with_inland_air_temperature(statics, snapshots, *, hours=None):
         del _INLAND_AIR_PROVIDERS[:-2]
         return statics
     for series, chosen, provider in _INLAND_AIR_PROVIDERS:
-        if series is snapshots and chosen == window and provider is not None:
+        if (series is snapshots and chosen == window and provider is not None
+                and start in (None, provider.start)):
             break
     else:
-        provider = DailyMeanAirTemperature(snapshots, hours=window)
+        provider = DailyMeanAirTemperature(snapshots, hours=window, start=start)
         _INLAND_AIR_PROVIDERS.append((snapshots, window, provider))
         del _INLAND_AIR_PROVIDERS[:-2]
     return replace(statics, inland_air_temperature=provider)
@@ -2582,6 +2649,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                 inland_statics=None,
                                 target_lake=None,
                                 snow_statics=None,
+                                boundary_targets=None,
                                 ) -> HorizontalSnapshot:
     """Interpolate every field in ``snapshot`` to mass/U/V Lambert points.
 
@@ -2686,6 +2754,13 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 if isinstance(snapshot, WindowedAtmosphericSnapshot) else values)
 
     source_fields = snapshot.fields
+    # A direct boundary frame maps atmospheric volumes to the points its
+    # vertical build consumes. Surface, ice, soil and masked searches keep
+    # the original plans, grids and full-source inputs.
+    vertical_mass, vertical_u, vertical_v = mass_plan, u_plan, v_plan
+    if boundary_targets is not None:
+        vertical_mass, vertical_u, vertical_v = boundary_targets.plans(
+            engine, snapshot, ((mass_ty, mass_tx), (u_ty, u_tx), (v_ty, v_tx)), window_checks)
     if inland_statics is None:
         inland_statics = water_temperature_statics
     masked_names = _MATCH_SURFACE_FIELDS | _WATER_FIELDS | _LAND_FIELDS
@@ -2758,12 +2833,16 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             raise ValueError(f"{missing} is required for vector wind interpolation")
         u_source = operand(u_name, source_fields[u_name])
         v_source = operand(v_name, source_fields[v_name])
-        ue_u = u_plan.apply(u_source, method="parabolic", source_support=True)
-        ve_u = u_plan.apply(v_source, method="parabolic", source_support=True)
-        ue_v = v_plan.apply(u_source, method="parabolic", source_support=True)
-        ve_v = v_plan.apply(v_source, method="parabolic", source_support=True)
+        up, vp = (vertical_u, vertical_v) if u_name == "U" else (u_plan, v_plan)
+        ue_u = up.apply(u_source, method="parabolic", source_support=True)
+        ve_u = up.apply(v_source, method="parabolic", source_support=True)
+        ue_v = vp.apply(u_source, method="parabolic", source_support=True)
+        ve_v = vp.apply(v_source, method="parabolic", source_support=True)
         sina_u, cosa_u = lambert_rotation(grid, "u")
         sina_v, cosa_v = lambert_rotation(grid, "v")
+        if u_name == "U" and boundary_targets is not None:
+            sina_u, cosa_u, sina_v, cosa_v = map(
+                boundary_targets.pack, (sina_u, cosa_u, sina_v, cosa_v))
         out[u_output] = engine.rotate_earth_to_grid(
             ue_u, ve_u, sina_u, cosa_u)[0]
         out[v_output] = engine.rotate_earth_to_grid(
@@ -2771,6 +2850,7 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
         operators[u_output] = operators[v_output] = "parabolic"
 
     handled: set[str] = set()
+    wps_water = getattr(water_temperature_statics, "policy", None) == "wps_water"
     wps_leaf_water = () if beyond_wps() else (leaf_water.WPS_FIELD,)
     for name, raw in source_fields.items():
         if name in handled:
@@ -3076,8 +3156,9 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                 specific_humidity_undershoot_floor = (
                     parabolic_undershoot_floor(
                         mapped_from, _device=getattr(engine, "name", None) == "cuda"))
-            out[output_name] = mass_plan.apply(
-                mapped_from, method=method, source_support=True)
+            plan = (vertical_mass if boundary_targets is not None
+                    and boundary_targets.maps(output_name, field) else mass_plan)
+            out[output_name] = plan.apply(mapped_from, method=method, source_support=True)
             if name in coastal_names:
                 # Preserve the exact FP32 geometry of the original regular
                 # operator, including source-support crops' exact shifts.
@@ -3216,10 +3297,31 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             snapshot, mass_ty, mass_tx, lake_targets)
         # wrf_compat asks for stock WRF byte for byte, and stock WRF's
         # ungrib never reads the lake model's ice; every other policy gets it.
+        ice_targets = lake_targets
+        extra_water = {}
+        if wps_water:
+            from gpuwm.ingest.water_temperature import _water_nearby
+
+            def raw(name):
+                return _as_host_float64(snapshot.fields[name]) if name in snapshot.fields else None
+
+            if lake_water is not None:
+                # Use the raw analysis. A zero sea-ice observation and
+                # metgrid's zero fill must remain distinguishable here.
+                rows, cols = masked_target_coordinates()
+                _, marine = _water_nearby(
+                    raw("SST"), raw("SEAICE" if "SEAICE" in snapshot.fields else "XICE"),
+                    rows, cols, mass_lat, snapshot.longitude, lake_targets)
+                ice_targets = lake_targets & ~marine
+            extra_water = dict(
+                source_skin=raw("SKINTEMP"), source_landsea=raw("LANDSEA"),
+                source_lake_water=raw("LAKE_WATER_TEMP"),
+                lowest_air=_as_host_float64(out["TT"][int(np.argmax(snapshot.levels_hpa))])
+                if "TT" in out else _as_host_float64(out["T2"]))
         lake_ice = (None if water_temperature_statics.policy == "wrf_compat"
-                    else map_lake_ice(snapshot, mass_ty, mass_tx, lake_targets))
+                    else map_lake_ice(snapshot, mass_ty, mass_tx, ice_targets))
         assembly = assemble_for_route(
-            water_temperature_statics,
+            water_temperature_statics, **extra_water,
             mapped_sst=(None if "SST" not in out
                         else _as_host_float64(out["SST"])),
             mapped_skin=_as_host_float64(out["SKINTEMP"]),
@@ -3243,6 +3345,9 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             workers=(masked_chain[1] if masked_chain is not None
                      else host_step_workers(engine)))
         water_temperature = assembly.values
+        if water_temperature_statics.policy == "wps_water":
+            # Retain the water below the ice separately from the ice skin.
+            out["SST"] = engine.float32(water_temperature)
         water_temperature_source = assembly.provider
         water_temperature_receipt = assembly.receipt
         if lake_water is not None:
@@ -3260,6 +3365,8 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
             # ice change; the soil route reads SKINTEMP on ice cells only.
             fraction = lake_ice.fraction
             known = np.isfinite(fraction)
+            if wps_water:
+                known &= fraction >= LAKE_ICE_COVER_THRESHOLD
             xice = (_as_host_float64(out["XICE"]) if "XICE" in out
                     else np.zeros(fraction.shape, dtype=np.float64))
             raised = known & (fraction > xice)
@@ -3299,7 +3406,8 @@ def interpolate_era5_to_lambert(snapshot: Era5Snapshot, grid: ProjectedGrid, *,
                                                **settled)}.items():
             out[name] = engine.float32(values)
 
-    return HorizontalSnapshot(
+    mapped_snapshot = HorizontalSnapshot if boundary_targets is None else boundary_targets.snapshot
+    return mapped_snapshot(
         valid_time=snapshot.valid_time,
         levels_hpa=snapshot.levels_hpa,
         fields=out,

@@ -346,7 +346,7 @@ def test_native_restart_allocates_clouds_before_binding_w0avg(monkeypatch,aercu,
     monkeypatch.setattr(wrfrst,'_recompose_held_tendencies',lambda *a:None)
     monkeypatch.setattr(wrfrst,'_warm_start_driver_counters',lambda *a:None)
     monkeypatch.setattr(wrfrst,'_record_eos_checks',lambda *a:None)
-    report=wrfrst.apply_warm_start_physics(state,SimpleNamespace(cumulus_callable=adapter),restored,SimpleNamespace(cu_physics=11,diff_opt=0,aercu_opt=aercu,kf_edrates=edrates,mean_diag=0,lightning_option=0))
+    report=wrfrst.apply_warm_start_physics(state,SimpleNamespace(cumulus_callable=adapter,fields={}),restored,SimpleNamespace(cu_physics=11,diff_opt=0,aercu_opt=aercu,kf_edrates=edrates,mean_diag=0,lightning_option=0))
     assert len(report.filled)==34-len(inactive)
     assert len(report.rebuilt)==1+len(inactive)
     for key,schema in MSKF_OUTPUT_FIELDS.items():

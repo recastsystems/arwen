@@ -33,9 +33,8 @@ def test_time_scalars_are_the_fortrans():
     from gpuwm.core import gfs_radiation as gr
     o = _oracle()
     idate4, jdate8 = _times(o)
-    from gpuwm.core import gfs_radiation_fix as grf
-    d = grf.ensure_radiation_data_dir()
-    solc0 = gr.solar_constant_noaa(gr._pinned(d, "solarconstant_noaa_an.txt"), jdate8[0])
+    # NOAA's table lies beside the columns: a computer that never ran this radiation has no copy of its own.
+    solc0 = gr.solar_constant_noaa(gr._pinned(ORACLE.parent, "solarconstant_noaa_an.txt"), jdate8[0])
     r1, sdec, cdec, slag = gr.solar_position(jdate8)
     assert solc0 / (r1 * r1) == float(o["ref_solcon"])
     assert (sdec, cdec, slag) == (float(o["ref_sdec"]), float(o["ref_cdec"]), float(o["ref_slag"]))
@@ -47,7 +46,10 @@ def test_time_scalars_are_the_fortrans():
 def test_k_distribution_reduced_as_init_abs_coeffs_reduces_it():
     from gpuwm.core import gfs_radiation as gr
     from gpuwm.core import gfs_radiation_fix as grf
-    d = grf.ensure_radiation_data_dir()
+    try:
+        d = grf.ensure_radiation_data_dir(auto_fetch=False)
+    except FileNotFoundError as absent:             # 24 MB of tables a run fetches at its first use; a test asks nobody
+        pytest.skip(f"the k-distribution tables are not on this computer: {absent}")
     lw = gr.load_gas_table(gr._pinned(d, "rrtmgp-data-lw-g128-210809.nc"), "lw")
     sw = gr.load_gas_table(gr._pinned(d, "rrtmgp-data-sw-g112-210809.nc"), "sw")
     assert (lw["ngpt"], lw["nbnd"], sw["ngpt"], sw["nbnd"]) == (128, 16, 112, 14)

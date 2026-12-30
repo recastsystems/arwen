@@ -13,6 +13,7 @@ from typing import Mapping
 import numpy as np
 
 from gpuwm.forecast_initialization import DomainInitialization
+from gpuwm.netcdf_bridge import NetcdfFileError
 from gpuwm.progress_log import ProgressOptions, add_progress_arguments
 
 
@@ -38,6 +39,34 @@ def restart_adjustable_namelist_key(key: str) -> bool:
     key = str(key).strip().lower()
     return (key in CONFIG_DIAGNOSTIC_FIELDS
             or _RESTART_ADJUSTABLE_NAMELIST_KEY.fullmatch(key) is not None)
+
+
+def receipt_without_restart_adjustable(payload: dict, namelist: Path) -> dict:
+    """``payload``, an import receipt, without the namelist entries a ``--restart`` may change.
+
+    One rule for the wrfinput and the met_em door.  The namelist binds by its
+    parsed values, not by its bytes; every other entry stays as it is."""
+    from gpuwm.namelist_import import parse_namelist
+
+    files = payload.get('source_files') or {}
+    if _sha(namelist) != files.get('namelist_input'):
+        raise RuntimeError(f'{namelist}: changed after its import receipt was written')
+    kept = {group.lower(): {key.lower(): values for key, values in entries.items()
+                            if not restart_adjustable_namelist_key(key)}
+            for group, entries in parse_namelist(namelist).items()}
+    files['namelist_input'] = {'restart_identity': hashlib.sha256(json.dumps(
+        kept, sort_keys=True, separators=(',', ':'), default=str).encode('utf-8')).hexdigest()}
+    translation = payload.get('namelist_translation')
+    if isinstance(translation, dict):
+        for name, entries in list(translation.items()):
+            if isinstance(entries, list):
+                translation[name] = [
+                    entry for entry in entries
+                    if not (isinstance(entry, dict)
+                            and restart_adjustable_namelist_key(entry.get('key', '')))]
+    # The formatted rendering of the translation above, counts included.
+    payload.pop('namelist_translation_text', None)
+    return payload
 
 
 def _sha(path: Path) -> str:
@@ -131,24 +160,6 @@ def wrf_initial_result(restored, state):
     return WrfInitialState(state, coord, base)
 
 
-def restored_rows(restored, first: int, rows: int):
-    """``restored`` reduced to ``rows`` of its rows, from ``first``.
-
-    A field is windowed by the file's own shape: its second-to-last extent
-    is the domain's rows, or one more on the y faces.  Coordinates, profiles
-    and constants pass whole.
-    """
-    ny, nx = np.asarray(restored.raw["MU"]).shape
-    raw = {}
-    for name, value in restored.raw.items():
-        shape = np.shape(value)
-        if len(shape) >= 2 and shape[-1] in (nx, nx + 1) and shape[-2] in (ny, ny + 1):
-            stop = int(first) + int(rows) + (shape[-2] - ny)
-            value = value[..., int(first):stop, :]
-        raw[name] = value
-    return replace(restored, raw=MappingProxyType(raw))
-
-
 def landuse_rows(landuse, first: int, rows: int, ny: int):
     """A land-use start reduced to ``rows`` of its rows, from ``first``."""
     if landuse is None:
@@ -165,6 +176,11 @@ class WrfInitialization:
     def __init__(self, inputs: WrfTreeInputs):
         self.inputs = inputs
         self.lateral_boundaries = inputs.boundaries
+        from gpuwm.experiment import delayed_domain_ids
+        #: The nests that start later than d01, each from its own file (or, on
+        #: a warm start, already running).  None reads a boundary record at its
+        #: start, so no start has to be a forcing time.
+        self.live_born_children = delayed_domain_ids(inputs.experiment)
         # Resolve a potentially large first-use public-data build before
         # restore_domain allocates resident forecast state on the card.
         for domain, bundle in zip(inputs.experiment.domains, inputs.domains):
@@ -181,7 +197,7 @@ class WrfInitialization:
         from gpuwm.ingest.wrfinput import restore_domain_state
         from gpuwm.ingest.lateral_bc import attach_lateral_boundaries
 
-        state = restore_domain_state(bundle.restored, domain.run,
+        state = restore_domain_state(bundle.restored, domain.run, starts_the_run=self._starts_the_run(domain),
                                      scratch_arena=scratch_arena,
                                      dycore_state_workspace=dycore_state_workspace)
         if domain.run.dfi_opt:
@@ -192,6 +208,32 @@ class WrfInitialization:
             return self._initialize_physics(state, domain, grid, bundle, bundle.restored,
                                             bundle.landuse, start_time)
         return DomainInitialization(wrf_initial_result(bundle.restored, state), initialize)
+
+    def restore_delayed_domain(self, node, bundle, *, start_time, experiment,
+                               scratch_arena=None, dycore_state_workspace=None):
+        """Bring a nest that starts later than d01 to life at its start, from its own file.
+
+        The file is read as at a start together with d01: ``bundle`` holds it
+        with the blended terrain and the adjusted temperature and vapour of
+        med_nest_initial already.  The radiation calendar counts from the
+        run's start, as every domain's clock does.
+        """
+        started = self.restore_domain(
+            node.cfg, node.grid, bundle, start_time=experiment.start_time,
+            scratch_arena=scratch_arena, dycore_state_workspace=dycore_state_workspace)
+        self._say_birth(node, bundle, start_time)
+        return started
+
+    def restore_delayed_store(self, node, bundle, restore, *, start_time):
+        """:meth:`restore_delayed_domain` for a nest in host memory."""
+        started = restore(None)
+        self._say_birth(node, bundle, start_time)
+        return started
+
+    @staticmethod
+    def _say_birth(node, bundle, start_time):
+        print(f'wrfinput: d{int(node.cfg.grid_id):02d} started at {start_time:%Y-%m-%d_%H:%M:%S} from its own '
+              f'{bundle.restored.path.name}.', flush=True)
 
     def _initialize_physics(self, state, domain, grid, bundle, restored, landuse, start_time):
         """The start-up physics of ``state`` from ``restored``: a domain, or some of its rows."""
@@ -223,37 +265,47 @@ class WrfInitialization:
 
     @staticmethod
     def loads_store_direct(exp) -> bool:
-        """Whether a streamed run of ``exp`` loads its file straight to host memory.
+        """Whether nothing has the domains of ``exp`` whole on the card for their start (:meth:`starts_whole_for`)."""
+        return not WrfInitialization.starts_whole_for(exp)
 
-        The file is then read onto the card a few rows at a time, and no
-        state of the domain's own size is ever built there.  What starts
+    @staticmethod
+    def starts_whole_for(exp) -> str:
+        """What keeps the domains of ``exp`` in tiles load their files straight to host memory.
+
+        A file is then read onto the card a few rows at a time, and no
+        state of its domain's own size is ever built there.  A nest starts
+        the same way: its blended terrain and adjusted temperature are in
+        the rows already, its first feedback goes from store to store, and
+        :meth:`finish_nest_start` works on the stores.  What starts
         from the whole domain, or changes it before the first step, keeps
-        the restore on the card: a nest's start and its first feedback, a
-        digital filter pass, a refreshed sea surface, trajectories, an
-        initial perturbation, a fire, wind farms, a monthly cumulus aerosol
-        and nudging.  Strict numerics loads straight to host memory too: a
+        the restore on the card: an
+        initial perturbation, a monthly cumulus aerosol
+        and nudging.  A fire's own grid is laid over the finished rows
+        (:mod:`gpuwm.core.fire_rows`), and a digital filter runs in tiles
+        from the store (:mod:`gpuwm.core.dfi_tiles`).  Strict numerics loads straight to host memory too: a
         slab's restore keeps WRF's T carrier on thb = 300 as the whole
         domain's does, and WRF's P beside it, row for row.
         """
-        from gpuwm.core.trajectory_contract import active as trajectory_active
-        from gpuwm.hydro.runtime import current_settings
-        run = exp.root.run
-        if (current_settings() or {}).get("enabled"):
-            # Runoff is exchanged with the resident parent's own fields.
-            return False
-        return not (
-            len(exp.domains) != 1
-            or run.dfi_opt or run.sst_update or run.aercu_opt
-            or run.madwrf_opt or run.madwrf_cldinit
-            or int(run.ifire) or run.wind_farm_scheme != "off"
-            or trajectory_active(run)
-            or getattr(exp, "perturbation", None) is not None
-            or getattr(exp, "nudging", None) is not None)
+        from gpuwm.core.tiles_runtime import whole_start_words
+        names = ("aercu_opt", "ifire")
+        for domain in exp.domains:
+            if words := whole_start_words(domain.run, names):
+                return words
+        if getattr(exp, "perturbation", None) is not None:
+            return "an initial perturbation ([perturbation])"
+        if getattr(exp, "nudging", None) is not None:
+            return "nudging to an analysis ([nudging])"
+        return ""
 
     #: Rows built on either side of a slab's own and thrown away.  WRF's
     #: start-up vertical velocity reads the wind and the terrain one row
     #: either side, and the terrain slopes one row.
     STORE_HALO_ROWS = 2
+
+    #: ``slabs_again(visit)`` builds the slabs of the last store again
+    #: (:func:`gpuwm.ingest.prepared_store.walk_slab_states`); kept for a
+    #: domain with a digital filter only.
+    slabs_again = None
 
     def store_domain(self, domain, grid, bundle, *, start_time, rows_per_slab,
                      budget_bytes, finish_slab):
@@ -262,8 +314,13 @@ class WrfInitialization:
         ``finish_slab(state, driver, cfg, grid)`` is the tree runner's part
         of a restore, applied to each slab.
         """
-        from gpuwm.ingest.prepared_store import store_from_slab_states
-        from gpuwm.ingest.wrfinput import (restore_domain_state, wrf_coordinate_and_base,
+        from functools import partial
+
+        from gpuwm.config import piece_of
+        from gpuwm.core.fire_rows import fire_after_rows
+        from gpuwm.ingest.prepared_store import store_from_slab_states, walk_slab_states
+        from gpuwm.ingest.wrfinput_sfire import fire_static_fields
+        from gpuwm.ingest.wrfinput import (restore_domain_state, restored_rows, wrf_coordinate_and_base,
                                            wrf_start_base_state)
         from tilestream.realdata import window_grid
 
@@ -272,42 +329,91 @@ class WrfInitialization:
         coord, base = wrf_coordinate_and_base(
             bundle.restored, hypsometric,
             cold_start=wrf_start_base_state(bundle.restored.raw, hypsometric))
+        from gpuwm.core import sea_windows, wind_windows
+        from gpuwm.hydro.windows import rows_of
+        # The turbines are placed once, on the whole domain; every slab works those on its rows.
+        raw = bundle.restored.raw
+        wind_farm = wind_windows.place_farm(cfg, grid, latitude=raw.get('XLAT'), longitude=raw.get('XLONG'),
+                                            static=raw)
+        from gpuwm.fddaobs import forecast as observations
+        # So are the reports of observation nudging: the first slab brings the domain's corner.
+        reports = observations.ComingInParts.of(cfg)
+        # One ocean for the domain, made once every slab's fields stand in the store.
+        from gpuwm.ocean import windows as ocean_windows
+        ocean = ocean_windows.awaited(cfg, lambda: (raw['XLAT'], raw['XLONG']))
+        sea = sea_windows.DomainSea.in_slabs(cfg)
 
         def slab_state(first, rows):
             restored = restored_rows(bundle.restored, first, rows)
-            slab = replace(domain, run=replace(cfg, ny=int(rows)))
+            slab = replace(domain, run=piece_of(cfg, ny=int(rows)))
             slab_grid = window_grid(grid, 0, first, int(cfg.nx), int(rows))
-            state = restore_domain_state(restored, slab.run)
-            driver = self._initialize_physics(
-                state, slab, slab_grid, bundle, restored,
-                landuse_rows(bundle.landuse, first, rows, int(cfg.ny)), start_time)
+            state = restore_domain_state(restored, slab.run, starts_the_run=self._starts_the_run(domain))
+            place = wind_windows.Place.rows(first, int(rows), int(cfg.nx))
+            with (wind_windows.within(wind_farm, place), sea_windows.within(sea, place),
+                  observations.within(reports, place), rows_of(grid), ocean_windows.within(ocean, place)):
+                driver = self._initialize_physics(
+                    state, slab, slab_grid, bundle, restored,
+                    landuse_rows(bundle.landuse, first, rows, int(cfg.ny)), start_time)
             self._finish_slab_start(state, driver, slab, restored)
             finish_slab(state, driver, slab, slab_grid)
             return state
 
-        return store_from_slab_states(
-            cfg, coord=coord, base=base,
-            boundaries=self.inputs.boundaries if domain.parent_id == 0 else None,
-            slab_state=slab_state, halo_rows=self.STORE_HALO_ROWS,
-            rows_per_slab=rows_per_slab, budget_bytes=budget_bytes,
-            column_chunk=self.inputs.experiment.column_chunk,
-            source=str(bundle.restored.path))
+        plan = []
+        with fire_after_rows(cfg) as after_rows:
+            lay_fire = after_rows and partial(after_rows, static=fire_static_fields(bundle.restored, cfg))
+            store = store_from_slab_states(
+                cfg, coord=coord, base=base,
+                boundaries=self.inputs.boundaries if domain.parent_id == 0 else None,
+                slab_state=slab_state, halo_rows=self.STORE_HALO_ROWS,
+                rows_per_slab=rows_per_slab, budget_bytes=budget_bytes,
+                column_chunk=self.inputs.experiment.column_chunk,
+                after_rows=lay_fire, source=str(bundle.restored.path), plan=plan)
+        if ocean is not None:
+            ocean_windows.made_from_store(ocean, cfg, grid, store.store, store.geography, latitude=raw['XLAT'],
+                                          longitude=raw['XLONG'], start_time=start_time)
+
+        def slabs_again(visit):
+            with fire_after_rows(cfg):
+                walk_slab_states(cfg, store, visit, slab_state=slab_state, halo_rows=self.STORE_HALO_ROWS, plan=plan)
+            return lay_fire
+
+        if cfg.dfi_opt:
+            self.slabs_again = slabs_again
+        return store
 
     def _finish_slab_start(self, state, driver, slab, restored):
         """What a slab's start adds to its physics once it is built: nothing
         for a cold start from wrfinput."""
 
-    def finish_nest_start(self, node, bundle):
+    def start_store_view(self, domain, bundle, view):
+        """Give the view of a domain in host memory what its start holds beside the store.
+
+        Strict numerics with moist theta writes the file's own dry T in the
+        first frame; the slabs each hold their rows of it.
+        """
+        if int(getattr(domain.run, "use_theta_m", 0)):
+            view._wrf_start_history_t = np.asarray(bundle.restored.raw["T"], dtype=np.float32)
+
+    def _starts_the_run(self, domain) -> bool:
+        return int(domain.grid_id) not in self.live_born_children
+
+    def _starts_with_its_parent(self, domain) -> bool:
+        exp = self.inputs.experiment
+        return exp.domain_start_time(domain.grid_id) == exp.domain_start_time(domain.parent_id)
+
+    def finish_nest_start(self, node, bundle, *, late=False):
         """The rest of med_nest_initial once the tree holds this nest.
 
         WRF feeds the nest back into its parent BEFORE the nest's own
         start_domain (share/mediation_integrate.F:774-794), so the
         restriction reads the file's MU and press_adj moves the nest's MU
         only after it.  The tree runner calls this after the nest's
-        initial feedback (none at feedback = 0).
+        initial feedback (none at feedback = 0): at the run's start, and with
+        ``late`` at the start of a nest that starts later, whose place in the
+        tree was only held until then.
         """
         start = getattr(bundle, 'nest_start', None)
-        if start is None:
+        if start is None or late != (int(node.cfg.grid_id) in self.live_born_children):
             return
         from gpuwm.ingest.wrfinput_nest_initial import (
             apply_press_adj, restart_parent_domain)
@@ -318,7 +424,7 @@ class WrfInitialization:
         if wrf_exact:
             from gpuwm.ingest.wrfinput_nest_initial import finish_strict_nest_start
             finish_strict_nest_start(node, start, parent_bundle.restored)
-        if int(self.inputs.experiment.feedback) == 1:
+        if int(self.inputs.experiment.feedback) == 1 and self._starts_with_its_parent(node.cfg):
             restart_parent_domain(node.parent, parent_bundle.restored)
 
     def attach_step_forcings(self, nodes, steppers):
@@ -360,33 +466,14 @@ class WrfInitialization:
         other input file and receipt entry binds exactly as before.  The run
         length of a resumed run is ``--run-seconds``, not a namelist edit.
         """
-        from gpuwm.namelist_import import parse_namelist
-
         content = self.inputs.artifact_paths['preparation_receipt'].read_bytes()
         if hashlib.sha256(content).hexdigest() != self.inputs.authority_sha256['preparation_receipt']:
             raise RuntimeError('WRF import receipt changed before checkpoint identity was bound')
         payload = json.loads(content)
         if not isinstance(payload, dict) or payload.get('schema') != 'gpuwm-wrf-input-import-v1':
             raise ValueError('WRF-input checkpoint identity requires the verified WRF import receipt')
-        namelist = Path(self.inputs.artifact_paths['namelist_input'])
-        files = payload.get('source_files') or {}
-        if _sha(namelist) != files.get('namelist_input'):
-            raise RuntimeError(f'{namelist}: changed after its import receipt was written')
-        kept = {group.lower(): {key.lower(): values for key, values in entries.items()
-                                if not restart_adjustable_namelist_key(key)}
-                for group, entries in parse_namelist(namelist).items()}
-        files['namelist_input'] = {'restart_identity': hashlib.sha256(json.dumps(
-            kept, sort_keys=True, separators=(',', ':'), default=str).encode('utf-8')).hexdigest()}
-        translation = payload.get('namelist_translation')
-        if isinstance(translation, dict):
-            for name, entries in list(translation.items()):
-                if isinstance(entries, list):
-                    translation[name] = [
-                        entry for entry in entries
-                        if not (isinstance(entry, dict)
-                                and restart_adjustable_namelist_key(entry.get('key', '')))]
-        # The formatted rendering of the translation above, counts included.
-        payload.pop('namelist_translation_text', None)
+        payload = receipt_without_restart_adjustable(
+            payload, Path(self.inputs.artifact_paths['namelist_input']))
         authority = {'schema': 'gpuwm-wrf-input-restart-authority-v1', 'preparation': payload}
         return hashlib.sha256(json.dumps(authority, sort_keys=True, separators=(',', ':'),
                                          allow_nan=False).encode('utf-8')).hexdigest()
@@ -416,6 +503,12 @@ def wrfinput_window_seconds(run, run_seconds):
     from gpuwm.ingest.preflight import check_forcing_window
     clock = getattr(run, 'restart_clock', None)
     total = float(run_seconds) + (0.0 if clock is None else clock.elapsed_seconds)
+    if getattr(run, 'delayed_nests', ()):
+        from types import SimpleNamespace
+        from gpuwm.metem_forecast import refuse_nest_after_window
+        waiting = tuple(nest for nest in run.delayed_nests
+                        if clock is None or nest.start_time > clock.valid_time)
+        refuse_nest_after_window(SimpleNamespace(experiment=run.experiment, delayed_nests=waiting), total)
     return check_forcing_window(total,
         coverage_seconds=run.coverage.coverage_seconds,
         source='gpuwm run --wrfinput', last_valid_time=run.coverage.end)
@@ -436,7 +529,7 @@ class WrfRestartInitialization(WrfInitialization):
         super().__init__(inputs)
         self.warm_start_clocks = MappingProxyType({
             int(bundle.grid_id): bundle.restored.warm_start.clock
-            for bundle in inputs.domains})
+            for bundle in inputs.domains if _restarted(bundle)})
         self.overlay_reports: dict[int, object] = {}
         self._slab_overlays: dict[int, list] = {}
 
@@ -451,6 +544,8 @@ class WrfRestartInitialization(WrfInitialization):
         same carriers for the same reasons, and the EOS checks are taken
         once over the store's pressure and inverse density.
         """
+        if not _restarted(bundle):
+            return super().store_domain(domain, grid, bundle, **kwargs)
         gid = int(domain.grid_id)
         self._slab_overlays[gid] = []
         loaded = super().store_domain(domain, grid, bundle, **kwargs)
@@ -471,6 +566,8 @@ class WrfRestartInitialization(WrfInitialization):
 
     def _finish_slab_start(self, state, driver, slab, restored):
         from gpuwm.ingest.wrfrst import apply_warm_start_physics
+        if getattr(restored, "warm_start", None) is None:
+            return
         self._slab_overlays[int(slab.grid_id)].append(apply_warm_start_physics(
             state, driver, restored, slab.run, eos_checks=False))
 
@@ -496,6 +593,8 @@ class WrfRestartInitialization(WrfInitialization):
             domain, grid, bundle, start_time=start_time,
             scratch_arena=scratch_arena,
             dycore_state_workspace=dycore_state_workspace)
+        if not _restarted(bundle):
+            return initialized
         cold = initialized.initialize_physics
         state = initialized.state
 
@@ -512,7 +611,14 @@ class WrfRestartInitialization(WrfInitialization):
         return DomainInitialization(initialized.initial_result, initialize)
 
     def domain_content_sha256(self, bundle):
+        if not _restarted(bundle):
+            return super().domain_content_sha256(bundle)
         return bundle.authority_sha256['wrfrst']
+
+
+def _restarted(bundle) -> bool:
+    """Whether a domain goes on from a WRF restart file, or starts from its wrfinput later in the run."""
+    return getattr(bundle.restored, "warm_start", None) is not None
 
 
 def wrfinput_urban_columns(run) -> dict[int, int] | None:
@@ -589,7 +695,7 @@ def admit_wrf_forecast(run, exp):
 
 def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                     soil_source=None, boundary_pair_file=None,
-                    admit_forecast=None) -> WrfTreeInputs:
+                    admit_forecast=None, nest_ground=None) -> WrfTreeInputs:
     """Validate the complete CPU handoff and bind the exact input bytes.
 
     ``admit_forecast(run, exp)`` is the forecast door's own question about
@@ -607,8 +713,10 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     from gpuwm.experiment import build_experiment
     from gpuwm.ingest.wrfinput import read_wrfinput, read_wrfbdy
     from gpuwm.prepared_domain_tree_forecast import resolve_execution_plan
-    from gpuwm.static.corridor import config_declares_follow_source
     from gpuwm.static.projection import grids_from_projection_config
+    from gpuwm.static.wrf_ground import (MovingGround, fine_grounds, planned_start, sea_to_follow, with_months,
+                                         wrfinput_ground)
+    from gpuwm.wrfinput_door import surface_input_streams
 
     config = run.toml_text
     if run_seconds is not None:
@@ -620,12 +728,14 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         if count != 1:
             raise ValueError('resolved experiment does not carry exactly one run_seconds')
     exp = build_experiment(tomllib.loads(config), source=str(run.namelist_input))
-    if config_declares_follow_source(exp):
-        raise ConfigurationRefused('moving nests require terrain and land-surface coverage for their future positions; this WRF directory contains only the initial footprints. Supply a prepared statics corridor through native preparation')
+    moving_ground = MovingGround(exp)
     if admit_forecast is not None:
         admit_forecast(run, exp)
     grids = tuple(grids_from_projection_config(exp))
     warm = getattr(run, 'restart_paths', None) is not None
+    moving_ground.fine = fine_grounds(moving_ground, nest_ground, directory=run.wrfbdy_path.parent, grids=grids,
+                                      files={**run.wrfinput_paths, **run.restart_paths} if warm else run.wrfinput_paths)
+    refuse_ground_above_the_coordinate(exp, moving_ground)
     paths = {'adapter_code': Path(__file__).resolve(),
              'state_adapter_code': Path(__file__).with_name('ingest') / 'wrfinput.py',
              'surface_adapter_code': Path(__file__).with_name('ingest') / 'wrfinput_noahmp.py',
@@ -636,6 +746,8 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         paths['warm_start_code'] = Path(__file__).with_name('ingest') / 'wrfrst.py'
         paths.update({f'wrfrst_d{gid:02d}': path
                       for gid, path in run.restart_paths.items()})
+        paths.update({f'wrfinput_d{domain.grid_id:02d}': run.wrfinput_paths[domain.grid_id]
+                      for domain in exp.domains if domain.grid_id not in run.restart_paths})
     else:
         paths.update({f'wrfinput_d{gid:02d}': path
                       for gid, path in run.wrfinput_paths.items()})
@@ -653,35 +765,10 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                 name = name.replace('<date>', exp.start_time.strftime('%Y-%m-%d_%H:%M:%S'))
                 paths[f'wrffdda_d{domain.grid_id:02d}'] = Path(run.namelist_input).parent / name
     original_hashes = {name: _sha(path) for name, path in paths.items()}
-    # WRF's standard auxinput4 stream is required when its selector is on.
-    # Discover it by domain metadata, never by a model or case identifier.
-    surface_sources = {}
-    surface_intervals = {}
-    time_control = parse_namelist(run.namelist_input).get('time_control', {})
+    surface_sources, surface_intervals = surface_input_streams(exp, run.namelist_input)
     for domain in exp.domains:
-        if domain.run.sst_update:
-            io_forms = time_control.get('io_form_auxinput4', [0])
-            if not int(io_forms[min(domain.grid_id-1, len(io_forms)-1)]):
-                raise ValueError('sst_update=1 requires io_form_auxinput4 != 0, as in WRF module_check_a_mundo.F')
-            declared = time_control.get('auxinput4_inname', ['wrflowinp_d<domain>'])
-            pattern = str(declared[min(domain.grid_id-1, len(declared)-1)])
-            pattern = pattern.replace('<domain>', f'{domain.grid_id:02d}').replace('<date>', '*')
-            requested = Path(pattern)
-            parent = requested.parent if requested.is_absolute() else run.namelist_input.parent/requested.parent
-            sources = tuple(sorted(parent.glob(requested.name)))
-            if not sources or any(not source.is_file() for source in sources):
-                raise ValueError(f'sst_update=1 needs auxinput4 files matching {pattern}; without the stream the forecast would hold its initial SST')
-            surface_sources[domain.grid_id] = sources
-            def interval_value(key):
-                values = time_control.get(key, [0])
-                return int(values[min(domain.grid_id-1, len(values)-1)])
-            interval = sum(interval_value(key)*factor for key, factor in (
-                ('auxinput4_interval', 60), ('auxinput4_interval_d', 86400),
-                ('auxinput4_interval_h', 3600), ('auxinput4_interval_m', 60),
-                ('auxinput4_interval_s', 1)))
-            if interval_value('auxinput4_interval_y') or interval <= 0:
-                raise ValueError('sst_update=1 requires a positive auxinput4 interval in days, hours, minutes or seconds')
-            surface_intervals[domain.grid_id] = interval
+        if domain.grid_id in surface_sources:
+            sources = surface_sources[domain.grid_id]
             for index, source in enumerate(sources):
                 key = f'surface_input_d{domain.grid_id:02d}_{index:04d}'
                 paths[key] = source
@@ -702,7 +789,8 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                       'south_north':cfg.ny,'south_north_stag':cfg.ny+1,
                       'bottom_top':cfg.nz,'bottom_top_stag':cfg.nz+1,
                       'soil_layers_stag':soil_layer_count(cfg)}
-        if warm:
+        restarted = warm and domain.grid_id in run.restart_paths
+        if restarted:
             from gpuwm.ingest.wrfrst import read_wrfrst
             restored = read_wrfrst(run.restart_paths[domain.grid_id],
                                    expected_dimensions=dimensions, cfg=cfg,
@@ -710,7 +798,7 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         else:
             restored = read_wrfinput(run.wrfinput_paths[domain.grid_id], expected_dimensions=dimensions, cfg=cfg,
                                     **({} if soil_source is None else {'soil_source': soil_source}))
-        if domain.parent_id != 0 and not warm:
+        if domain.parent_id != 0 and not restarted:
             # wrf.exe starts an input-file nest by med_nest_initial, not
             # from the file's words: blended terrain, T/QVAPOR at the
             # blended mass, press_adj (gpuwm/ingest/wrfinput_nest_initial.py).
@@ -734,7 +822,10 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                 use_theta_m=int(getattr(cfg, "use_theta_m", 0)))
             nest_starts[domain.grid_id] = nest_start
             restored = nest_start.restored
-            if int(exp.feedback) == 1:
+            # A nest that starts later than its parent leaves the parent's
+            # start alone: the parent runs on its own ground until then.
+            if (int(exp.feedback) == 1 and domain.spawn is None
+                    and exp.domain_start_time(domain.grid_id) == exp.domain_start_time(domain.parent_id)):
                 restored_by_id[domain.parent_id] = feed_back_file_fields(
                     restored_by_id[domain.parent_id], restored,
                     i_parent_start=domain.i_parent_start,
@@ -750,6 +841,7 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
     for domain in exp.domains:
         cfg = domain.run
         restored = restored_by_id[domain.grid_id]
+        restarted = warm and domain.grid_id in run.restart_paths
         nest_start = nest_starts.get(domain.grid_id)
         attrs = restored.global_attributes
         names = ('MMINLU', 'NUM_LAND_CAT', 'ISWATER', 'ISLAKE', 'ISICE', 'ISURBAN', 'ISOILWATER')
@@ -762,8 +854,8 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
             urban_legend=int(getattr(cfg, 'sf_urban_physics', 0)) > 0,
             landmask=restored.raw['LANDMASK'], snow=restored.raw['SNOW'],
             xice=restored.raw.get('XICE', restored.raw.get('SEAICE')),
-            valid_time=(run.restart_clock.valid_time if warm
-                        else domain.start_time or exp.start_time),
+            valid_time=(run.restart_clock.valid_time if restarted
+                        else planned_start(exp, domain.grid_id)),
             cen_lat=float(attrs['CEN_LAT']),
             mminlu=str(attrs['MMINLU']), iswater=int(attrs['ISWATER']),
             islake=int(attrs['ISLAKE']), isice=int(attrs['ISICE']),
@@ -776,8 +868,17 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
             albbck_monthly=restored.raw.get('ALBBCK'),
             snoalb=restored.raw.get('SNOALB'))
         static = {name:restored.raw[name] for name in ('LANDMASK','LU_INDEX','ISLTYP','MAPFAC_M','MAPFAC_U','MAPFAC_V','F','E')}
+        if moving_ground.moves:
+            # What a nest is built again from after a move, under the names every other door has for it.
+            static.update({name: value for name, value in with_months(wrfinput_ground(restored.raw)).items()
+                           if name not in static})
         static['HGT_M'] = restored.raw['HGT']
-        state_key = ('wrfrst' if warm else 'wrfinput')
+        if domain.grid_id in moving_ground.plans:
+            static['HGT_M'] = moving_ground.start_terrain(
+                domain.grid_id, restored.raw['HGT'] if nest_start is None else nest_start.ht_fine,
+                next(bundle for bundle in bundles if bundle.grid_id == domain.parent_id).static_fields['HGT_M'],
+                blended=restored.raw['HGT'])
+        state_key = ('wrfrst' if restarted else 'wrfinput')
         bundles.append(WrfDomainBundle(domain.grid_id, restored, MappingProxyType(static),
                        MappingProxyType({state_key: original_hashes[f'{state_key}_d{domain.grid_id:02d}']}),
                        landuse, WrfLanduseIdentity(MappingProxyType(land_attrs)),
@@ -826,6 +927,9 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         cadence = step
     from gpuwm.ingest.wrfinput_radar import prepare as prepare_radar_tendency
     radar_tendencies = prepare_radar_tendency(run, exp)
+    if radar_tendencies:
+        from gpuwm.core.streaming import with_radar_slots
+        exp = with_radar_slots(exp, max(len(each.slots) for each in radar_tendencies.values()))
     for name, path in paths.items():
         if _sha(path) != original_hashes[name]:
             raise ValueError(f'{path}: changed while its input fields were read')
@@ -834,12 +938,18 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
         documents={'experiment.toml': config.encode('utf-8')})
     directory.mkdir(parents=True, exist_ok=reused)
     surface_analyses = {}
+    late_starts = {nest.grid_id: nest.start_time for nest in getattr(run, 'delayed_nests', ())}
+    late_starts.update({domain.grid_id: planned_start(exp, domain.grid_id) for domain in exp.domains
+                        if getattr(domain, 'spawn', None) is not None})
     for gid, sources in surface_sources.items():
         from gpuwm.surface_analysis import prepare_analysis
         output = directory / f'surface-d{gid:02d}'
         manifest = output / 'manifest.json'
         if not reused:
-            manifest = prepare_analysis(run.wrfinput_paths[gid], [('wrf-lower-boundary', source) for source in sources], output, interval_seconds=surface_intervals[gid])
+            # A restart's folder need hold no wrfinput: its own file is on the
+            # same grid.  The start file's sea ice comes first where it is there.
+            manifest = prepare_analysis(run.wrfinput_paths.get(gid) or run.restart_paths[gid], [('wrf-lower-boundary', source) for source in sources], output, interval_seconds=surface_intervals[gid],
+                                        domain_start=late_starts.get(gid))
         surface_analyses[gid] = manifest
         for artifact in sorted(output.iterdir()):
             if artifact.is_file():
@@ -907,11 +1017,30 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
             'dtbc_seconds': clock.dtbc_seconds,
             'declared_changes': list(run.restart_notes),
             'read_checks': {f'd{bundle.grid_id:02d}': dict(bundle.restored.warm_start.checks)
-                            for bundle in bundles},
+                            for bundle in bundles if _restarted(bundle)},
             'variable_dispositions': {
                 f'd{bundle.grid_id:02d}': dict(bundle.restored.warm_start.dispositions)
-                for bundle in bundles},
+                for bundle in bundles if _restarted(bundle)},
         }
+    corridors = None
+    if moving_ground.moves:
+        corridors, receipt['moving_ground'] = moving_ground.corridors(
+            {bundle.grid_id: {**wrfinput_ground(bundle.restored.raw), 'HGT_M': bundle.static_fields['HGT_M']}
+             for bundle in bundles},
+            {bundle.grid_id: bundle.geog_selection.landuse_global_attrs() for bundle in bundles})
+        from gpuwm.ingest.wrfinput import wrf_base_at
+        for bundle in bundles:
+            if bundle.grid_id in corridors:
+                corridors[bundle.grid_id] = replace(corridors[bundle.grid_id], base_at=wrf_base_at(
+                    bundle.restored, int(getattr(exp.domain(bundle.grid_id).run, 'hypsometric_opt', 2))))
+        links, said = sea_to_follow(
+            exp, surface_analyses, directory=directory, fractional=fractional_seaice,
+            domains={bundle.grid_id: (grid, bundle.static_fields, bundle.geog_selection.landuse_global_attrs(),
+                                      (bundle.restored.raw['XLAT'], bundle.restored.raw['XLONG']))
+                     for bundle, grid in zip(bundles, grids)})
+        surface_analyses.update(links)
+        for line in (*moving_ground.lines(receipt['moving_ground']), *said):
+            print(f'WRF import: {line}', flush=True)
     write_document(receipt_path, json_bytes(receipt), reused=reused)
     paths.update(experiment_config=config_path, preparation_receipt=receipt_path)
     hashes = {name:_sha(path) for name,path in paths.items()}
@@ -925,6 +1054,7 @@ def prepare_wrf_run(run, directory: Path, *, run_seconds: float | None = None,
                          resolve_execution_plan(exp), MappingProxyType(hashes),
                          MappingProxyType(paths), boundaries,
                          radar_tendencies=MappingProxyType(radar_tendencies),
+                         statics_corridor=corridors,
 surface_analyses=MappingProxyType(surface_analyses))
 
 
@@ -1031,6 +1161,53 @@ def worker_exit_status(code):
     return min(255, 128 - code) if code < 0 else code
 
 
+def run_forecast_worker(command, env):
+    """Run a WRF-input door's forecast worker; returns its exit code.
+
+    THE BREAKAGES THIS PREVENTS.  ``subprocess.run`` answers a Ctrl-C by
+    killing the worker a quarter of a second later, while it writes the
+    restart file in flight and its last history: the first Ctrl-C now waits
+    for the worker, which got the same signal, as long as ``gpuwm go`` waits
+    for its stage, and a second one ends the wait.  And a door killed by pid
+    left its worker running with the card held: the worker now ends with the
+    door (gpuwm.parent_death), as ``gpuwm go``'s and ``gpuwm run``'s do.
+    """
+    import os
+    import signal
+    import subprocess
+    import threading
+
+    from gpuwm.explain import said_environment
+    from gpuwm.parent_death import child_environment
+    from gpuwm.signal_report import is_plain_interrupt
+    from gpuwm.supervisor import INTERRUPTED_WORKER_WAIT_SECONDS
+
+    env = {**env, **child_environment(), **said_environment()}
+    if (os.name != 'posix' or threading.current_thread() is not threading.main_thread()
+            or not is_plain_interrupt(signal.getsignal(signal.SIGINT))):
+        return subprocess.run(command, env=env, check=False).returncode
+    waiting = []
+
+    def first(_number, _frame):
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        limit = threading.Timer(INTERRUPTED_WORKER_WAIT_SECONDS,
+                                os.kill, (os.getpid(), signal.SIGINT))
+        limit.daemon = True
+        waiting.append(limit)
+        limit.start()
+
+    before = signal.signal(signal.SIGINT, first)
+    try:
+        code = subprocess.run(command, env=env, check=False).returncode
+    finally:
+        for limit in waiting:
+            limit.cancel()
+        signal.signal(signal.SIGINT, before)
+    if waiting:
+        raise KeyboardInterrupt
+    return code
+
+
 #: Where a WRF-input door's pictures go when no ``--render-dir`` was
 #: given.  Named once, and claimed once: the early render of the first
 #: committed frame and the finalize render at the end have to file into
@@ -1135,15 +1312,52 @@ def arm_door_first_products(plan: dict, *, outdir, started):
     off for ``none``, on otherwise.
     """
 
-    from types import SimpleNamespace
-
     from gpuwm import prepared_single_domain_forecast as prepared_single
 
     return prepared_single._route_owned_first_products(
-        SimpleNamespace(render_products=plan['render_products'],
-                        render_dir=plan['render'],
-                        restart=plan.get('restart')),
-        outdir=Path(outdir), observer=None, started=started)
+        _first_products_arguments(plan), outdir=Path(outdir), observer=None, started=started)
+
+
+def _first_products_arguments(plan):
+    from types import SimpleNamespace
+    return SimpleNamespace(render_products=plan['render_products'], render_dir=plan['render'],
+                           restart=plan.get('restart'))
+
+
+def run_door_tree(inputs, *, plan, outdir, restart, started, initialization, **options):
+    """The forecast of a door that reads WRF's own files, with its early maps; the maps' owner of the last attempt.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm go`` and ``gpuwm run CONFIG`` go back to a checkpoint and on with shorter steps
+    when a forecast loses stability (:mod:`gpuwm.stability_retry`); from wrfinput and met_em files a run whose nest
+    moves or starts late, or whose step is fixed, ended there. ``initialization`` makes the start of each attempt from
+    its inputs; an analysis (``--analysis``) goes on from a checkpoint as it does in a run carried on by hand.
+    """
+
+    from gpuwm import prepared_single_domain_forecast as prepared_single, stability_retry
+    from gpuwm.prepared_domain_tree_forecast import run_prepared_tree
+
+    first_products = arm_door_first_products(plan, outdir=outdir, started=started)
+    retry = stability_retry.StepRetry(getattr(inputs, 'experiment', None), outdir, restart=restart)
+    while True:
+        try:
+            bound = retry.bound(inputs)
+            with retry.leg():
+                run_prepared_tree(bound, output_directory=outdir, restart=restart,
+                                  initialization=initialization(bound), **options,
+                                  **({} if first_products is None else {'first_products': first_products}))
+            retry.finished()
+            return first_products
+        except BaseException as error:
+            again = (retry.after(error, prepared_single._failure_clock(error, 0.0))
+                     if isinstance(error, Exception) else None)
+            if again is None:
+                stop_door_renders(first_products, error)
+                raise
+        # Outside the handler: its traceback held the attempt's arrays on the card.
+        restart, bound = again.restart, None
+        first_products = prepared_single._go_on_shorter_steps(
+            _first_products_arguments(plan), again, outdir=Path(outdir), observer=None,
+            first_products=first_products, started=started)
 
 
 def stop_door_renders(first_products, error: BaseException) -> None:
@@ -1228,6 +1442,10 @@ def door_products_exit(plan: dict, *, drawn: bool, door: str) -> int:
     return code
 
 
+WRF_VERSION_HELP = ("WRF inputs: run the scheme versions of this WRF release, such as 4.6.1. Without it real.exe's "
+                    "files run the release their TITLE names, and this engine's own files run its own versions")
+
+
 def parse_scheme_selectors(items):
     """``--scheme KEY=VALUE`` items as a dict (None when absent)."""
     if not items:
@@ -1243,6 +1461,24 @@ def parse_scheme_selectors(items):
     return selectors
 
 
+def refuse_ground_above_the_coordinate(exp, moving_ground):
+    """Fine ground a nest reaches, against the vertical coordinate its wrfinput files were made with."""
+    from gpuwm.vertical_adaptation import TerrainField, survey_vertical_coordinate
+    grounds = [TerrainField(f'd{gid:02d} ground it moves over', terrain, float(exp.domain(gid).run.base_temp))
+               for gid, terrain in moving_ground.highest()]
+    vertical = exp.vertical
+    if not grounds or not vertical.eta_levels:
+        return
+    found = survey_vertical_coordinate(np.asarray(vertical.eta_levels, dtype=np.float64), vertical.hybrid_opt,
+                                       vertical.etac, vertical.p_top, grounds)
+    if found is not None and found.adapted:
+        from gpuwm.config import ConfigurationRefused
+        raise ConfigurationRefused(
+            f'the fine ground a nest reaches is too high for etac = {vertical.etac:g}, which the wrfinput files are '
+            f'made with: {found.sentence()}. Make the files again with etac = {found.etac:g} or less in &dynamics, or '
+            'take --nest-ground parent')
+
+
 def build_parser(*, prog=None):
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument('--wrfinput', type=Path, required=True, help='real.exe directory with wrfinput, wrfbdy and namelist.input')
@@ -1251,13 +1487,19 @@ def build_parser(*, prog=None):
     parser.add_argument('--rrtmg-variant', choices=('rrtmg_legacy','rte-rrtmgp'), default=None, help='preserve WRF RRTMG by default; choose rte-rrtmgp explicitly to change radiation')
     from gpuwm.ingest.lake_state import add_lake_state_arguments
     add_lake_state_arguments(parser)
+    from gpuwm.static.wrf_ground import add_nest_ground_argument
+    add_nest_ground_argument(parser)
     from gpuwm.wrfinput_door import add_edge_advection_argument, add_edge_hold_argument
     add_edge_hold_argument(parser)
     add_edge_advection_argument(parser)
     parser.add_argument('--thompson-version', choices=('wrf_461','wrf_44'), default=None,
                         help="classic Thompson generation; default: the one the files' producer TITLE names")
+    from gpuwm.namelist_import import wrf_version_argument
+    parser.add_argument('--wrf-version', type=wrf_version_argument, default=None, metavar='VERSION',
+                        help=WRF_VERSION_HELP)
     parser.add_argument('--cu-gf-version', choices=('gfl_873b414','wrf_461'), default=None,
-                        help="cu_physics=3: the previous pin GFDRV (default) or WRF v4.8.0 Grell-Freitas-Li")
+                        help="cu_physics=3: wrf_461 is the Grell-Freitas of WRF before 4.8, gfl_873b414 that of WRF 4.8.0 and "
+                             "4.8.1; default: the one of the release the files' TITLE names, else gfl_873b414")
     parser.add_argument('--scheme', action='append', default=None, metavar='KEY=VALUE',
                         help="name one scheme generation selector the run uses (repeatable), e.g. "
                              "bl_mynn_version=wrf_480; it wins over the release the files' TITLE "
@@ -1295,8 +1537,8 @@ def build_parser(*, prog=None):
     parser.add_argument('--tiles', choices=METEM_TILES_MODES, default=None,
                         help="run each domain in tiles, one after another: 'auto' when the card cannot "
                              "hold it whole, 'on' always, 'off' never. Default: auto")
-    parser.add_argument('--tiles-vram-gib', type=float, default=None, metavar='GIB',
-                        help='with --tiles: the card memory the tile planner may use; absent, all of its free memory')
+    from gpuwm.tiles_flags import add_argument as add_tiles_limit
+    add_tiles_limit(parser)
     # THE BREAKAGE IT PREVENTS: this module is a door of its own (a leg
     # executor leg's argv, `python -m gpuwm.wrfinput_forecast`), and without
     # the flag a leg could not skip the priced envelope that `gpuwm run
@@ -1333,15 +1575,14 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                      io_mode="history", health_debug=False, gpu_uuid=None,
                      exclusive_gpu=True, rrtmg_variant=None,
                      thompson_version=None, urban_ucm_generation=None, cu_gf_version=None,
-                     urban_controls=None, scheme_selectors=None,
+                     urban_controls=None, scheme_selectors=None, wrf_version=None,
                      render_products=None, render_dir=None,
                      progress_options=None, relaunched=False, allow_shared_gpu=False,
                      output_owner=None, soil_source=None, ensemble_request=None,
                      restart_from=None, benchmark=False, analysis=None,
                      checkpoint_at=None, lake_state=None, lake_state_path=None, edge_hold=None,
-                     edge_advect_minutes=None, tiles=None, tiles_vram_gib=None):
+                     edge_advect_minutes=None, tiles=None, tiles_vram_gib=None, nest_ground=None):
     import os
-    import subprocess
     import sys
     import time
     from gpuwm.go_cli import admit_render_products
@@ -1408,11 +1649,14 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                     urban_controls[key] = defaults[key]
     from gpuwm.ensemble.calibration_admission import refuse_native_random
     refuse_native_random(directory)
+    from gpuwm.tiles_flags import effective_mode
+    tiles = effective_mode(tiles, tiles_vram_gib)
     run = resolve_wrfinput_run(directory, rrtmg_variant=rrtmg_variant,
                                restart_from=restart_from,
                                urban_ucm_generation=urban_ucm_generation, urban_controls=urban_controls,
                                cu_gf_version=cu_gf_version,
                                scheme_selectors=scheme_selectors,
+                               **({} if wrf_version is None else {"wrf_version": wrf_version}),
                                lake_state=lake_state, lake_state_path=lake_state_path,
                                **({} if edge_advect_minutes is None else
                                   {"edge_advect_minutes": edge_advect_minutes}),
@@ -1420,9 +1664,18 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                **({} if tiles is None else {"tiles": tiles}),
                                **({} if tiles_vram_gib is None else {"tiles_vram_gib": tiles_vram_gib}),
                                **({} if thompson_version is None else {"thompson_version":thompson_version}))
+    if restart is not None:
+        from gpuwm.wrfinput_door import SCHEME_SELECTORS, keep_checkpoint_settings
+        run = keep_checkpoint_settings(run, restart, stated={
+            *(scheme_selectors or ()), *(urban_controls or ()),
+            *(() if cu_gf_version is None else ('cu_gf_version',)),
+            *(() if rrtmg_variant is None else ('ra_rrtmg_variant',)),
+            *(() if wrf_version is None else (*SCHEME_SELECTORS, 'hailcast_version', 'bl_mynn_mixaerosols'))})
     if not relaunched:
         from gpuwm.namelist_import import announce_import_warnings
         announce_import_warnings(getattr(run, 'substitution_report', None), DOOR)
+        for nest in getattr(run, 'delayed_nests', ()):
+            print(f'{DOOR}: {nest.sentence(run.experiment.start_time)}.', flush=True)
     lake_state_note = getattr(run, 'lake_state_note', None)
     if lake_state_note is not None and not relaunched:
         print(f'{DOOR}: {lake_state_note}.', flush=True)
@@ -1489,10 +1742,15 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                 command += ['--cu-gf-version', cu_gf_version]
             for key, value in (scheme_selectors or {}).items():
                 command += ['--scheme', f'{key}={value}']
+            if wrf_version is not None:
+                command += ['--wrf-version', wrf_version]
             if urban_ucm_generation is not None:
                 command += ['--urban-ucm-generation', urban_ucm_generation]
             for key,value in (urban_controls or {}).items():
                 command += ['--'+key.replace('_','-'), str(value)]
+            if nest_ground is not None:
+                from gpuwm.static.wrf_ground import nest_ground_word
+                command += ['--nest-ground', nest_ground_word(nest_ground)]
             if soil_source is not None:
                 from gpuwm.filesystem_paths import canonical_path
                 command += ['--soil-source', str(canonical_path(soil_source))]
@@ -1535,7 +1793,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
             hidden = inherited_mask is not None and inherited_mask.strip() in ('', '-1')
             lease = (nullcontext(inherited_mask) if hidden else input_device_lease(
                 request, gpu_uuid=gpu_uuid, run_id=f'wrf-input-{os.getpid()}',
-                allow_shared_gpu=allow_shared_gpu,
+                allow_shared_gpu=allow_shared_gpu, tiles_of=(run.experiment, pricing),
                 reservation_bytes=priced_reservation_bytes(run.experiment, **pricing)))
             with lease as cuda_mask:
                 # Priced against THIS run's reservation through the same
@@ -1547,8 +1805,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                     # summary (benchmark_timing.DOOR_MARKS_ENV).
                     env[benchmark_timing.DOOR_MARKS_ENV] = benchmark_timing.door_marks(
                         marks, spawn=time.time())
-                status = worker_exit_status(subprocess.run(
-                    command, env=env, check=False).returncode)
+                status = worker_exit_status(run_forecast_worker(command, env))
             if benchmark and status == 0:
                 benchmark_timing.report(
                     outdir, process_start=benchmark_timing.process_start_unix())
@@ -1556,7 +1813,6 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         if gpu_uuid is not None:
             raise ValueError('--gpu-uuid requires the default fresh worker; remove --no-supervise')
         from gpuwm.go_cli import GoStageFailed
-        from gpuwm.prepared_domain_tree_forecast import run_prepared_tree
         from gpuwm.filesystem_paths import io_path
         worker_output = io_path(outdir)
         # NV recipe dry run, D5: step 1 compiled the dycore's diffusion
@@ -1585,6 +1841,7 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
         inputs = prepare_wrf_run(run, worker_output/'input', run_seconds=run_seconds,
                                  admit_forecast=admit_wrf_forecast,
                                  **({} if soil_source is None else {'soil_source': soil_source}),
+                                 **({} if nest_ground is None else {'nest_ground': nest_ground}),
                                  **({} if plan_document is None or not plan_document.get('boundary_pair_file')
                                     else {'boundary_pair_file': plan_document['boundary_pair_file']}))
         if marks is not None:
@@ -1596,24 +1853,20 @@ def run_wrf_forecast(directory, outdir, *, run_seconds=None, restart=None,
                                 init=inputs.experiment.start_time,
                                 can_draw=missing is None,
                                 restart=None if restart is None else io_path(restart))
-        with production_run_scope(request, output_directory=worker_output, render_products=render_products):
-            first_products = arm_door_first_products(plan, outdir=worker_output, started=started)
-            try:
-                with checkpoint_schedule.selected(checkpoint_instants):
-                    run_prepared_tree(inputs, output_directory=worker_output, io_mode=io_mode,
-                                    restart=None if restart is None else io_path(restart),
-                                    health_debug=health_debug,
-                                    progress_options=progress_options,
-                                    initialization=_door_initialization(
-                                        (WrfRestartInitialization(inputs)
-                                         if getattr(run, 'restart_paths', None) is not None
-                                         else WrfInitialization(inputs)),
-                                        analysis_plan, worker_output),
-                                    **({} if first_products is None
-                                       else {'first_products': first_products}))
-            except BaseException as error:
-                stop_door_renders(first_products, error)
-                raise
+        from gpuwm.ensemble.door import request_with_the_namelists_patterns
+        from gpuwm.ensemble.run_patterns import patterns_of_the_namelist
+        written = inputs.prepared_root/'experiment.toml'
+        request = request_with_the_namelists_patterns(request, written)
+        with (production_run_scope(request, output_directory=worker_output, render_products=render_products),
+              patterns_of_the_namelist(request, written, restart=restart)):
+            begins = (WrfInitialization if getattr(run, 'restart_paths', None) is None
+                      else WrfRestartInitialization)
+            with checkpoint_schedule.selected(checkpoint_instants):
+                first_products = run_door_tree(
+                    inputs, plan=plan, outdir=worker_output, started=started,
+                    restart=None if restart is None else io_path(restart),
+                    initialization=lambda bound: _door_initialization(begins(bound), analysis_plan, worker_output),
+                    io_mode=io_mode, health_debug=health_debug, progress_options=progress_options)
             if marks is not None:
                 if prewarm is not None:
                     marks.values['kernel_prewarm'] = prewarm.receipt()
@@ -1642,6 +1895,20 @@ def analysis_request(args):
     return request_from_args(args)
 
 
+def said_in_one_sentence() -> tuple:
+    """The errors a WRF-file door prints as its own sentence, with exit 2; anything else is a fault and keeps its traceback.
+
+    THE BREAKAGE (30 Dec 2026): another program filled the card between the check of ``gpuwm run --met-em`` and its start 25 s
+    later, and the run ended in 73 lines of three chained tracebacks, exit 1, with the sentence that says what works last.
+    """
+    from tilestream.autoplan import CannotPlan
+
+    from gpuwm.core.streaming import StreamingRefused
+    from gpuwm.ingest.memory_refusal import InitializationMemoryRefused
+
+    return ValueError, OSError, NetcdfFileError, CannotPlan, StreamingRefused, InitializationMemoryRefused
+
+
 def main(argv=None, *, in_process=False, prog=None):
     """The door.  ``in_process=True`` runs the forecast in this process (the
     worker's body, as ``gpuwm run --no-supervise`` does) instead of a fresh
@@ -1663,9 +1930,11 @@ def main(argv=None, *, in_process=False, prog=None):
         from gpuwm.core.resident_admission import memory_gate_override, shared_gpu_scope
         with memory_gate_override(args.no_memory_gate), shared_gpu_scope(args.allow_shared_gpu):
             return _run_from_args(args, request, in_process=in_process)
-    except (ValueError, OSError) as error:
+    except Exception as error:
+        if not isinstance(error, said_in_one_sentence()):
+            raise
         import sys
-        print(f'{DOOR}: {error}', file=sys.stderr)
+        print(f'{DOOR}: {error.sentence() if isinstance(error, NetcdfFileError) else error}', file=sys.stderr)
         return 2
 
 
@@ -1678,6 +1947,7 @@ def _run_from_args(args, request, *, in_process):
                            thompson_version=args.thompson_version,
                            cu_gf_version=args.cu_gf_version,
                            scheme_selectors=parse_scheme_selectors(args.scheme),
+                           wrf_version=args.wrf_version,
                            urban_ucm_generation=args.urban_ucm_generation,
                            urban_controls={key:getattr(args,key) for key in ("urban_treeoption","urban_ttscheme","urban_fvg","urban_table_dir") if getattr(args,key) is not None},
                            render_products=args.render_products,
@@ -1692,6 +1962,7 @@ def _run_from_args(args, request, *, in_process):
                            lake_state=args.lake_state, lake_state_path=args.lake_state_path,
                            edge_hold=args.edge_hold,
                            edge_advect_minutes=args.edge_advect_minutes,
+                           **({} if args.nest_ground is None else {"nest_ground": args.nest_ground}),
                            **({} if args.tiles is None else {"tiles": args.tiles}),
                            **({} if args.tiles_vram_gib is None else
                               {"tiles_vram_gib": args.tiles_vram_gib}),
@@ -1699,4 +1970,8 @@ def _run_from_args(args, request, *, in_process):
 
 
 if __name__ == '__main__':
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Asked for: a stop, not a crash with a traceback.
+        raise SystemExit(130) from None

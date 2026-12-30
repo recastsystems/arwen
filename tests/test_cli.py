@@ -181,8 +181,10 @@ def test_real_case_config_name_is_required(monkeypatch, tmp_path, capsys):
         cli, "load_config", lambda path: SimpleNamespace(case=""))
     rc = cli.main(["static", str(tmp_path / "missing-case.toml")])
     assert rc == 2
-    err = capsys.readouterr().err
-    assert err.startswith("gpuwm static:") and "case" in err
+    # An installation whose bridges come from the wheel says so first (gpuwm.bridges).
+    said = [line for line in capsys.readouterr().err.splitlines()
+            if not line.startswith("gpuwm: using verified fallback bridges: ")]
+    assert said[0].startswith("gpuwm static:") and "case" in "\n".join(said)
 
 
 @pytest.mark.parametrize("failed_query", ["identity", "processes", "pmon"])
@@ -199,7 +201,7 @@ def test_run_reports_failed_gpu_preflight_before_launching_worker(
     monkeypatch.setattr(capabilities, "require_for_command", lambda _: None)
     monkeypatch.setattr(provenance_gate, "announce", lambda _: None)
     monkeypatch.setattr(case_data, "load_experiment_case",
-                        lambda *args, **kwargs: (object(), object()))
+                        lambda *args, **kwargs: (SimpleNamespace(domains=()), object()))
     monkeypatch.setattr(supervisor, "resolved_input_hashes",
                         lambda *args, **kwargs: {})
     monkeypatch.setattr(supervisor, "default_lock_path",
@@ -308,3 +310,115 @@ def test_other_mistakes_show_their_line_and_good_files_pass(tmp_path):
     config.write_text("[shared]\nnz = 40\n")
     assert why_unreadable(config) is None
     assert why_unreadable(tmp_path / "absent.toml") is None
+
+
+@pytest.mark.parametrize("encoding, words", [("utf-16", "looks like UTF-16"), ("latin-1", "line 1 holds")])
+@pytest.mark.parametrize("command", ["go", "check", "run"])
+def test_a_config_saved_by_a_windows_editor_is_named_with_its_cure(tmp_path, capsys, command, encoding, words):
+    from gpuwm.cli import main
+    config = tmp_path / "storm.toml"
+    config.write_bytes("# Zürich\r\n[experiment]\r\nname = 'a'\r\n".encode(encoding))
+    assert main([command, str(config)]) == 2
+    said = capsys.readouterr().err
+    assert str(config) in said and words in said and "save it again as UTF-8" in said
+
+
+def test_a_byte_order_mark_is_no_mistake(tmp_path):
+    from gpuwm.toml_document import why_unreadable
+    config = tmp_path / "storm.toml"
+    config.write_bytes("# Zürich\r\n[experiment]\r\nname = 'a'\r\n".encode("utf-8-sig"))
+    assert why_unreadable(config) is None
+    config.write_bytes(b"\xef\xbb\xbf[shared]\r\nnz = forty\r\n")
+    assert "nz = forty" in why_unreadable(config)
+
+
+def test_windows_line_ends_are_no_mistake(tmp_path):
+    from gpuwm.toml_document import why_unreadable
+    config = tmp_path / "storm.toml"
+    config.write_bytes(b"[shared]\r\nnz = 40\r\n")
+    assert why_unreadable(config) is None
+
+
+@pytest.mark.parametrize("command", ["go", "check", "run"])
+@pytest.mark.parametrize("name, first", [
+    ("namelist.input", "time_control"), ("namelist.input.may", "time_control"), ("namelist.wps", "share")])
+def test_a_namelist_in_place_of_a_config_names_the_next_command(tmp_path, capsys, command, name, first):
+    from gpuwm.cli import build_parser, main
+    namelist = tmp_path / name
+    namelist.write_text(f" ! my case\n &{first}\n max_dom = 1,\n /\n")
+    assert main([command, str(namelist)]) == 2
+    said = capsys.readouterr().err
+    typed = said.split("gpuwm import-namelist ")[1].splitlines()[0].split()
+    args = build_parser().parse_args(["import-namelist", *typed])
+    pair = (tmp_path / "namelist.wps", tmp_path / (name if first == "time_control" else "namelist.input"))
+    assert (str(args.wps), str(args.input)) == tuple(map(str, pair))
+    assert args.source == "gfs" and str(args.output) == "storm.toml" and "gpuwm go storm.toml" in said
+
+
+@pytest.mark.parametrize("words, then", [
+    (("ensemble", "--members", "5"), "ensemble"), (("ensemble",), "ensemble"), (("resume",), "go"), (("branch",), "go"),
+    (("fetch-geog", "--list", "--config"), "go")])
+def test_every_command_that_reads_an_experiment_names_a_namelist_and_another_encoding(tmp_path, capsys, words, then):
+    """They said "Invalid statement (at line 1, column 1)", without the file or the next step."""
+    from gpuwm.cli import main
+    namelist = tmp_path / "namelist.input"
+    namelist.write_text("&time_control\n max_dom = 1,\n/\n")
+    after = ("--outdir", str(tmp_path / "new")) if words[0] == "branch" else ()
+    assert main([*words, str(namelist), *after]) == 2
+    said = capsys.readouterr().err
+    assert "is a WRF namelist" in said and "gpuwm import-namelist" in said and f"gpuwm {then} storm.toml" in said
+    other = tmp_path / "storm.toml"
+    other.write_bytes("[experiment]\nname = 'M\u00e9xico'\n".encode("latin-1"))
+    assert main([*words, str(other), *after]) == 2
+    said = capsys.readouterr().err
+    assert f"{other} is not UTF-8 text: line 2" in said and "save it again as UTF-8" in said and "Next:" in said
+    data = tmp_path / "wrfinput_d01"
+    data.write_bytes(b"\x89HDF\r\n\x1a\n\0\0")
+    assert main([*words, str(data), *after]) == 2
+    said = capsys.readouterr().err
+    assert f"{data} is not a text file" in said and "save it again" not in said
+
+
+@pytest.mark.parametrize("command, beside", [
+    ("go", "wrfinput_d01"), ("run", "wrfinput_d01"), ("go", "met_em.d01.2024-05-21_18:00:00.nc")])
+def test_the_namelist_of_a_wrf_run_folder_starts_that_folder(tmp_path, monkeypatch, command, beside):
+    if sys.platform == "win32" and ":" in beside:
+        pytest.skip("no such file name there")
+    asked = []
+    monkeypatch.setattr(cli, "_dispatch_argv", lambda tokens: asked.append(tokens) or 0)
+    namelist = tmp_path / "namelist.input"
+    namelist.write_text("&time_control\n/\n")
+    (tmp_path / beside).write_bytes(b"CDF")
+    assert cli.main([command, str(namelist), "--explain"]) == 0
+    assert asked == [[command, str(tmp_path), "--explain"]]
+
+
+def test_check_names_the_command_for_a_wrf_run_folder_and_leaves_other_files_alone(tmp_path):
+    from gpuwm.toml_document import why_a_namelist
+    namelist = tmp_path / "namelist.input"
+    namelist.write_text("&time_control\n/\n")
+    (tmp_path / "wrfinput_d01").write_bytes(b"CDF")
+    assert f"gpuwm go {tmp_path.as_posix()}" in why_a_namelist(namelist)
+    # another model's namelist, a configuration under another name and an absent file are not WRF's
+    for text in ("&nhyd_model\n/\n", "[experiment]\nname = 'a'\n"):
+        namelist.write_text(text)
+        assert why_a_namelist(namelist) is None
+    assert why_a_namelist(tmp_path / "absent") is None
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no such file name there")
+def test_run_sends_a_folder_of_met_em_files_to_the_command_that_takes_it(tmp_path, capsys):
+    """`gpuwm run FOLDER` asks for wrfinput_d01, which such a folder does not hold."""
+    (tmp_path / "namelist.input").write_text("&time_control\n/\n")
+    (tmp_path / "met_em.d01.2024-05-21_18:00:00.nc").write_bytes(b"CDF")
+    assert cli.main(["run", str(tmp_path / "namelist.input")]) == 2
+    assert f"gpuwm go {tmp_path}" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes there")
+def test_a_named_pipe_in_place_of_a_config_is_refused_and_not_waited_for(tmp_path):
+    os.mkfifo(tmp_path / "pipe")
+    said = subprocess.run([sys.executable, "-m", "gpuwm", "check", str(tmp_path / "pipe")],
+                          cwd=Path(__file__).parents[1],
+                          capture_output=True, text=True, timeout=300)
+    assert said.returncode == 2 and str(tmp_path / "pipe") in said.stderr

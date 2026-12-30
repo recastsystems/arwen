@@ -4,6 +4,14 @@
 // Copyright (c) 2017-2023, Arm Limited. SPDX-License-Identifier: MIT
 // Full text: licenses/LICENSE-Arm-optimized-routines-MIT.txt.
 // Finite arguments whose results are finite and normal only: that is what the lookup tables ask for.
+//
+// A double's bits are added to and subtracted from in two 32-bit halves here, never as one 64-bit whole number: every
+// constant of the source has 32 zero bits below, so the upper half alone changes and the words are the source's.
+// THE BREAKAGE THIS PREVENTS (29 Dec 2026, RTX 5070 Ti and RTX 5090, compute capability 12.0): NVRTC 12.9.86, the compiler
+// of gpuwm[gpu], and 12.8.93 made the 64-bit `ix - 0x3fe6955500000000` of one inlined gl_pow a floating-point addition
+// of the same bits (DADD ..., -6.354167938232421875), and the `ix - 0x3fe6000000000000` of one gl_log a DADD of -6.5.
+// Graupel's mass and fall speed were 0 in every bin, so the card's tables failed their pins and 315 to 330 MiB were
+// downloaded.  Writing the sum as ((high - c) << 32 | low) is no way out: the compiler folds it back into the 64-bit one.
 #ifndef GPUWM_GLIBC_LIBM64_CUH
 #define GPUWM_GLIBC_LIBM64_CUH
 GL_TABLE unsigned long long gl_exp_tab[256] = {
@@ -300,31 +308,32 @@ GL_TABLE unsigned long long gl_logf_tab[32] = {
 };
 
 GL_FN double gl_exp_tail(double x, double xtail, int hastail) {
-    unsigned abstop = (unsigned)(gl_u(x) >> 52) & 0x7ffu;
+    unsigned abstop = gl_high(x) >> 20 & 0x7ffu;
     int special = 0;
     if (abstop - 0x3c9u >= 0x408u - 0x3c9u) {
         if (abstop - 0x3c9u >= 0x80000000u) return 1.0 + x;
-        if (abstop >= 0x409u) return (gl_u(x) >> 63) ? 0.0 : gl_d(0x7ff0000000000000ULL);
+        if (abstop >= 0x409u) return (gl_high(x) >> 31) ? 0.0 : gl_d(0x7ff0000000000000ULL);
         special = 1;
     }
     const double shift = gl_d(0x4338000000000000ULL);
     double kd = GL_FMA(gl_d(0x40671547652b82feULL), x, shift);
-    unsigned long long ki = gl_u(kd);
+    unsigned ki = gl_low(kd);
     kd = kd - shift;
     double r = GL_FMA(kd, gl_d(0xbd0cf79abc9e3b3aULL), GL_FMA(kd, gl_d(0xbf762e42fefa0000ULL), x));
     if (hastail) r = r + xtail;
-    unsigned idx = 2u * (unsigned)(ki % 128ULL);
-    unsigned long long sbits = gl_exp_tab[idx + 1] + (ki << 45);
+    unsigned idx = 2u * (ki % 128u);
+    unsigned long long entry = gl_exp_tab[idx + 1];
+    unsigned high = (unsigned)(entry >> 32) + (ki << 13), low = (unsigned)entry;
     double tail = gl_d(gl_exp_tab[idx]);
     double r2 = r * r;
     double tmp = GL_FMA(r2, GL_FMA(r, gl_d(0x3fc555555555543cULL), gl_d(0x3fdffffffffffdbdULL)), tail + r);
     tmp = GL_FMA(r2 * r2, GL_FMA(r, gl_d(0x3f81111167a4d017ULL), gl_d(0x3fa55555cf172b91ULL)), tmp);
     if (special) {
-        if ((ki & 0x80000000ULL) == 0) {
-            double scale = gl_d(sbits - (1009ULL << 52));
+        if ((ki & 0x80000000u) == 0) {
+            double scale = gl_halves(high - (1009u << 20), low);
             return gl_d(0x7f00000000000000ULL) * GL_FMA(scale, tmp, scale);
         }
-        double scale = gl_d(sbits + (1022ULL << 52));
+        double scale = gl_halves(high + (1022u << 20), low);
         // glibc's build does not fuse here: the product is used again in the next block
         double y = scale + scale * tmp;
         if (y < 1.0) {
@@ -336,15 +345,15 @@ GL_FN double gl_exp_tail(double x, double xtail, int hastail) {
         }
         return gl_d(0x0010000000000000ULL) * y;
     }
-    double scale = gl_d(sbits);
+    double scale = gl_halves(high, low);
     return GL_FMA(scale, tmp, scale);
 }
 GL_FN double gl_exp(double x) { return gl_exp_tail(x, 0.0, 0); }
 
 GL_FN double gl_log(double x) {
-    unsigned long long ix = gl_u(x);
-    if (ix - 0x3fee000000000000ULL < 0x3ff1090000000000ULL - 0x3fee000000000000ULL) {
-        if (ix == 0x3ff0000000000000ULL) return 0.0;
+    unsigned hx = gl_high(x);
+    if (hx - 0x3fee0000u < 0x3ff10900u - 0x3fee0000u) {
+        if (x == 1.0) return 0.0;
         double r = x - 1.0, r2 = r * r, r3 = r * r2;
         double c = GL_FMA(r3, gl_d(0xbfb5521375d145cdULL), GL_FMA(r2, gl_d(0x3fb78182f7afd085ULL), GL_FMA(r, gl_d(0xbfb999eb43b068ffULL), gl_d(0x3fbc7184282ad6caULL))));
         double b = GL_FMA(r3, c, GL_FMA(r2, gl_d(0xbfbfffffa4423d65ULL), GL_FMA(r, gl_d(0x3fc24924a344de30ULL), gl_d(0xbfc55555556745a7ULL))));
@@ -357,10 +366,10 @@ GL_FN double gl_log(double x) {
         double y = GL_FMA(r3, a, lo);
         return y + hi;
     }
-    unsigned long long tmp = ix - 0x3fe6000000000000ULL;
-    int i = (int)((tmp >> 45) % 128ULL);
-    int k = (int)((long long)tmp >> 52);
-    double z = gl_d(ix - (tmp & (0xfffULL << 52)));
+    unsigned tmp = hx - 0x3fe60000u;
+    int i = (int)((tmp >> 13) % 128u);
+    int k = (int)tmp >> 20;
+    double z = gl_halves(hx - (tmp & 0xfff00000u), gl_low(x));
     double r = GL_FMA(z, gl_d(gl_log_tab[2 * i]), -1.0);
     double kd = (double)k;
     double w = GL_FMA(kd, gl_d(0x3fe62e42fefa3800ULL), gl_d(gl_log_tab[2 * i + 1]));
@@ -372,13 +381,13 @@ GL_FN double gl_log(double x) {
 }
 
 GL_FN double gl_pow(double x, double y) {
-    unsigned long long ix = gl_u(x);
+    unsigned hx = gl_high(x);
     if (x == 0.0) return 0.0;
     if (y == 0.0) return 1.0;
-    unsigned long long tmp = ix - 0x3fe6955500000000ULL;
-    int i = (int)((tmp >> 45) % 128ULL);
-    int k = (int)((long long)tmp >> 52);
-    double z = gl_d(ix - (tmp & (0xfffULL << 52)));
+    unsigned tmp = hx - 0x3fe69555u;
+    int i = (int)((tmp >> 13) % 128u);
+    int k = (int)tmp >> 20;
+    double z = gl_halves(hx - (tmp & 0xfff00000u), gl_low(x));
     double kd = (double)k;
     double r = GL_FMA(z, gl_d(gl_pow_tab[3 * i]), -1.0);
     double t1 = GL_FMA(kd, gl_d(0x3fe62e42fefa3800ULL), gl_d(gl_pow_tab[3 * i + 1]));
@@ -397,6 +406,11 @@ GL_FN double gl_pow(double x, double y) {
     double ehi = y * head;
     double elo = GL_FMA(y, tail, GL_FMA(y, head, -ehi));
     return gl_exp_tail(ehi, elo, 1);
+}
+
+GL_FN double gl_exp2f_scale(unsigned ki) {
+    unsigned long long entry = gl_exp2f_tab[ki % 32u];
+    return gl_halves((unsigned)(entry >> 32) + (ki << 15), (unsigned)entry);
 }
 
 GL_FN float gl_powf(float x, float y) {
@@ -418,10 +432,10 @@ GL_FN float gl_powf(float x, float y) {
     double xd = (double)y * a;
     const double shift = gl_d(0x42e8000000000000ULL);
     double kd = xd + shift;
-    unsigned long long ki = gl_u(kd);
+    unsigned ki = gl_low(kd);
     kd = kd - shift;
     r = xd - kd;
-    double s = gl_d(gl_exp2f_tab[ki % 32ULL] + (ki << 47));
+    double s = gl_exp2f_scale(ki);
     z = GL_FMA(gl_d(0x3fac6af84b912394ULL), r, gl_d(0x3fcebfce50fac4f3ULL));
     r2 = r * r;
     double v = GL_FMA(gl_d(0x3fe62e42ff0c52d6ULL), r, 1.0);
@@ -433,10 +447,10 @@ GL_FN float gl_expf(float x) {
     const double scale = gl_d(0x40471547652b82feULL);
     const double shift = gl_d(0x4338000000000000ULL);
     double kd = GL_FMA(scale, (double)x, shift);
-    unsigned long long ki = gl_u(kd);
+    unsigned ki = gl_low(kd);
     kd = kd - shift;
     double r = GL_FMA(scale, (double)x, -kd);
-    double s = gl_d(gl_exp2f_tab[ki % 32ULL] + (ki << 47));
+    double s = gl_exp2f_scale(ki);
     double z = GL_FMA(gl_d(0x3ebc6af84b912394ULL), r, gl_d(0x3f2ebfce50fac4f3ULL));
     double r2 = r * r;
     double y = GL_FMA(gl_d(0x3f962e42ff0c52d6ULL), r, 1.0);

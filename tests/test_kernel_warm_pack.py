@@ -172,14 +172,14 @@ def test_unbound_requests_and_shared_header_trees_are_checked_once(tmp_path, mon
     header = headers / 'host.h'
     # A macro naming a header outside the roots is computed: never bound (a literal include is, by its bytes).
     header.write_text('#define OUTSIDE "../outside.h"\n')
-    from pathlib import Path
-    original = Path.read_bytes
+    from gpuwm.io import files_ahead
+    original = files_ahead.begin
     reads = []
-    def read(path):
-        if path == header:
-            reads.append(path)
-        return original(path)
-    monkeypatch.setattr(Path, 'read_bytes', read)
+    def read(paths, **asked):
+        paths = [str(path) for path in paths]
+        reads.extend(path for path in paths if path == str(header))
+        return original(paths, **asked)
+    monkeypatch.setattr(files_ahead, 'begin', read)
     images = WarmImages(tmp_path / 'cache', {}, 'shape', '120')
     args = dict(source='one', options=['-I' + str(headers)])
     with pytest.warns(RuntimeWarning, match='may escape'):

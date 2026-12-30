@@ -40,9 +40,10 @@ has and has not been verified.
 
 Practicalities:
 
-- Python 3.11+; install the checkout's companion first with
-  `pip install -e gpuwm-data` (the engine requires the companion of its
-  own version, which PyPI does not carry until that version is published),
+- Python 3.11+; install the checkout's companions first with
+  `pip install -e gpuwm-data -e gpuwm-kernels -e gpuwm-kernels-startup -e gpuwm-native`
+  (the engine requires the companions of its own version, which PyPI does
+  not carry until that version is published),
   then `pip install -e '.[gpu-cu12,render,dev]'`
   (`gpu-cu13` instead on a CUDA-13-only box);
   build each native Rust workspace the installers build with

@@ -240,8 +240,9 @@ def test_non_periodic_window_never_exceeds_the_domain():
 # --------------------------------------------------------------------------
 
 def test_halo_comes_from_halo_radius_and_moves_with_sound_steps():
-    """CONTROL: a planner that hardcodes 16 passes at ns=4 and fails here."""
-    for ns, want in ((4, 16), (6, 19), (8, 22)):
+    """CONTROL: a planner that hardcodes 17 passes at ns=4 and fails here."""
+    # 10 + 3 * ns // 2, and the cell the limited transport reads.
+    for ns, want in ((4, 10 + 6 + 1), (6, 10 + 9 + 1), (8, 10 + 12 + 1)):
         cfg = A._config_for_rung(2048, 2048, 49, "dry", time_step_sound=ns)
         p = A.plan(cfg, M4090)
         assert p.halo == want == H.halo_radius(cfg), (ns, p.halo)
@@ -492,7 +493,8 @@ def test_a_domain_too_small_to_tile_names_geometry_not_vram():
     assert p.mode == "resident", p.explain()
     # CONTROL 2, the inversion itself: a LARGER domain, same machine, same
     # forced tiling, plans.  The boundary is the domain size, not the card.
-    bigger = A._config_for_rung(64, 64, 49, "dry", periodic=False,
+    # Two tiles an axis need half the axis to be no wider than the axis less two halos: 4 * 17 = 68 cells.
+    bigger = A._config_for_rung(68, 68, 49, "dry", periodic=False,
                                 specified=True)
     p2 = A.plan(bigger, M5090, prefer_resident=False)
     assert p2.mode == "tiled", p2.explain()

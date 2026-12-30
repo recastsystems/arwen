@@ -32,6 +32,9 @@ import json
 from pathlib import Path
 
 import numpy as np
+from gpuwm.core.device_cache import cuda_cache
+
+from gpuwm.core import column_lanes
 
 _DATA = Path(__file__).resolve().parents[1] / "data" / "wsm_family"
 #: Compile options of every WSM-family unit, default and strict alike.
@@ -67,8 +70,8 @@ class FamilyRow:
     conservative_surface_define: str = ""
 
     @property
-    def vertical_level_bounds(self) -> tuple[int, int]:
-        return (self.min_levels, max(self.level_tiers))
+    def vertical_level_bounds(self) -> tuple[int, None]:
+        return (self.min_levels, None)
 
     @property
     def state_species(self) -> tuple[str, ...]:
@@ -167,13 +170,16 @@ def level_tier(mp_physics: int, nz: int) -> int:
 
     One CUDA thread owns a column, so the tier sizes its per-thread arrays;
     compiling a tier rather than ``nz`` keeps a nested tree with several
-    level counts to at most two modules.
+    level counts to at most two modules.  A column above the deepest tier
+    compiles its own depth and runs from a workspace
+    (gpuwm.core.column_lanes).
     """
     r = row(mp_physics)
     nz = int(nz)
-    lo, hi = r.vertical_level_bounds
-    if not lo <= nz <= hi:
-        raise ValueError(f"{r.label} requires {lo} <= nz <= {hi}, got {nz}")
+    if nz < r.min_levels:
+        raise ValueError(f"{r.label} requires nz >= {r.min_levels}, got {nz}")
+    if nz > max(r.level_tiers):
+        return column_lanes.capacity(r.unit, nz)
     tier = next(t for t in sorted(r.level_tiers) if nz <= t)
     if _FORCED_TIER is not None:
         if _FORCED_TIER not in r.level_tiers:
@@ -186,7 +192,8 @@ def level_tier(mp_physics: int, nz: int) -> int:
 
 def local_frame_bytes(mp_physics: int, nz: int) -> int:
     """Driver-measured ceiling for the tier this domain launches."""
-    return dict(row(mp_physics).local_frame_bytes)[level_tier(mp_physics, nz)]
+    r = row(mp_physics)
+    return dict(r.local_frame_bytes)[min(level_tier(mp_physics, nz), max(r.level_tiers))]
 
 
 def preparation_slots(mp_physics: int) -> tuple[str, ...]:
@@ -207,7 +214,7 @@ def module_key(unit: str, kmax_define: str, tier: int,
 def _module(unit: str, kmax_define: str, tier: int, device: int,
             extra_define: str = "", fast_f32: bool = False):
     import cupy as cp
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.core.kernels import module_source_int_defines
     from gpuwm.kernel_compile_notice import observe_module_compile
@@ -246,7 +253,7 @@ def _function(r: FamilyRow, symbol: str, nz: int,
                    cp.cuda.runtime.getDevice(), extra, fast_f32).get_function(symbol)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _device_words(mp_physics: int, device: int):
     import cupy as cp
     with cp.cuda.Device(device):
@@ -298,14 +305,13 @@ def launch_column(mp_physics: int, *, theta, qv, species: dict, rho, pii,
     surface_names = [f"{c}nc{v}" for c in r.precip for v in ("", "v")] + ["sr"]
     _check({n: surface.get(n) for n in surface_names}, (ny, nx))
     coef, _rf, _rd = _device_words(r.mp_physics, cp.cuda.runtime.getDevice())
-    blocks = (ny * nx + _COLUMN_TPB - 1) // _COLUMN_TPB
     args = ((theta, qv) + tuple(species[n] for n in r.kernel_species)
             + (rho, pressure, pii, dz)
             + tuple(surface[n] for n in surface_names)
             + (effc, effi, effs, coef, np.float32(dt),
                np.int32(nz), np.int32(ny), np.int32(nx)))
-    _function(r, r.column_kernel, nz, conservative_surface)(
-        (blocks,), (_COLUMN_TPB,), args)
+    column_lanes.launch(_function(r, r.column_kernel, nz, conservative_surface),
+                        r.unit, nz, ny * nx, args, block=_COLUMN_TPB)
 
 
 def launch_refl10cm(mp_physics: int, *, qv, species: dict, t, pressure,
@@ -321,11 +327,10 @@ def launch_refl10cm(mp_physics: int, *, qv, species: dict, t, pressure,
     fields.update({n: species.get(n) for n in r.refl_species})
     _check(fields, shape)
     coef, rf, rd = _device_words(r.mp_physics, cp.cuda.runtime.getDevice())
-    blocks = (ny * nx + _COLUMN_TPB - 1) // _COLUMN_TPB
     args = ((qv,) + tuple(species[n] for n in r.refl_species)
             + (t, pressure, coef, rf, rd, refl,
                np.int32(nz), np.int32(ny), np.int32(nx)))
-    _function(r, r.refl_kernel, nz)((blocks,), (_COLUMN_TPB,), args)
+    column_lanes.launch(_function(r, r.refl_kernel, nz), r.unit, nz, ny * nx, args, block=_COLUMN_TPB)
 
 
 def check_volume(fields, shape):

@@ -36,12 +36,12 @@ def build_lake_fields(grid, geog_root, *, landuse_path, halo=None,
 
     dataset = Path(geog_root) / "lake_depth"
     if not (dataset / "index").is_file():
-        raise FileNotFoundError(
+        from gpuwm.geog_assets import MissingGeography, fetch_command
+        raise MissingGeography(
             "sf_lake_physics=1 with use_lakedepth=1 requires the WPS_GEOG "
             f"lake_depth dataset at {dataset}; no bathymetry can be inferred "
-            "from land use. Run gpuwm fetch-geog --datasets lake_depth "
-            "--source ncar --root with this GEOG root, or explicitly "
-            "choose use_lakedepth=0.")
+            f"from land use. Run {fetch_command(['lake_depth'], geog_root)}, "
+            "or explicitly choose use_lakedepth=0.")
     bridge = rust_bridge.route("build_orographic")
     if bridge is None or not hasattr(grid, "_rust_sampling_handle"):
         raise RuntimeError(

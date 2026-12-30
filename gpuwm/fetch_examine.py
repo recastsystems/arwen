@@ -333,7 +333,7 @@ def _outgrown(names) -> str:
 
 
 def examine_gfs(folder, *, source, cycle, area, hours, mode_of, levels_of=None,
-                hosts=()) -> Found:
+                lacks=None, hosts=()) -> Found:
     """The GFS or GDAS files of ``folder`` that match this request.
 
     ``mode_of(folder)`` is the byte transport the fetch would take there, and
@@ -341,7 +341,9 @@ def examine_gfs(folder, *, source, cycle, area, hours, mode_of, levels_of=None,
     receipt says was published.  A crop carries neither its area nor, in its
     name, its date, so one no receipt claims matches only beside crops the
     receipt does claim, with the same number of records.  Whole objects are
-    held to the host's index.
+    held to the host's index.  ``lacks(path, receipt)`` names what this
+    request reads and a file of selected records does not hold: such a file
+    carries the same name whatever model top it was cut for.
     """
 
     from gpuwm import fetch
@@ -388,6 +390,9 @@ def examine_gfs(folder, *, source, cycle, area, hours, mode_of, levels_of=None,
         source, host).url(fetch.gfs_object_key(cycle, key, source)))
     counts = {entry.get("grib2_messages") for entry in claims.values()}
 
+    def missing_in(path):
+        return [] if lacks is None else lacks(path, receipt)
+
     def crop(path):
         entry = claims.get(path.name)
         if entry is not None:
@@ -413,8 +418,12 @@ def examine_gfs(folder, *, source, cycle, area, hours, mode_of, levels_of=None,
             if (path.stat().st_size != entry.get("bytes")
                     or fetch.existing_file_digest(path) != entry.get("sha256")):
                 return None, CHANGED
-            if lacking:
-                return None, _outgrown(lacking)
+            missing = missing_in(path) if mode == fetch.GFS_RECORDS_MODE else []
+            missing = [name for name in missing if name not in lacking]
+            if lacking or missing:
+                found.short[path.name] = (entry, lacking + missing)
+                return None, "; ".join(([_outgrown(lacking)] if lacking else [])
+                                       + ([fetch.short_file_words(missing)] if missing else []))
             return entry, None
         observed = message_lengths(path)
         rows, host = index.rows(hour)
@@ -426,6 +435,10 @@ def examine_gfs(folder, *, source, cycle, area, hours, mode_of, levels_of=None,
         remaining = iter(_index_lengths(rows))
         if claims and all(any(want is None or want == have for want in remaining)
                           for have in observed):
+            missing = missing_in(path)
+            if missing:
+                found.short[path.name] = ({}, missing)
+                return None, fetch.short_file_words(missing)
             return {}, None  # records this folder's fetch cut from the object
         return None, (f"its messages are not the ones {host} publishes for "
                       f"{cycle:%Y-%m-%dT%H}Z f{hour:03d}")

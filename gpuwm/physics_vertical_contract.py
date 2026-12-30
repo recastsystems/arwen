@@ -13,7 +13,7 @@ import math
 
 import numpy as np
 
-KFCUP_VERTICAL_LEVEL_BOUNDS = (8, 128)
+KFCUP_VERTICAL_LEVEL_BOUNDS = (8, None)  # the column lives in a workspace sized from nz (gpuwm.core.kf)
 
 # The one component bound that is OWNED elsewhere: WDM6's ceiling is the
 # deepest ``WDM6_KMAX`` tier its constants module compiles, and that module
@@ -92,26 +92,26 @@ MYNN_VERTICAL_LEVEL_BOUNDS = (5, None)
 #: ``nz >= 4`` -- the counter-gradient and entrainment layers the scheme
 #: indexes need four levels to exist.
 YSU_VERTICAL_LEVEL_BOUNDS = (4, None)
-#: Shin-Hong, the same pair for the same two reasons (``SHINHONG_KMAX``, and
-#: the scheme shares YSU's column indexing).  Held as its own name rather
-#: than aliased to YSU's: the two kernels are separate translation units a
-#: future change could size differently.
-SHINHONG_VERTICAL_LEVEL_BOUNDS = (4, 128)
-#: MYJ.  ``MYJ_KMAX`` in ``kernels/myjpbl.cu`` for the ceiling; the floor is
-#: where VDIFQ's tridiagonal chain still has interior rows and MIXLEN's
-#: profile smoothing can read ``REL(K-1)``/``REL(K+1)``.
-MYJ_VERTICAL_LEVEL_BOUNDS = (4, 128)
-#: QNSE (bl_pbl_physics=4) and its mass flux.  ``QNSE_KMAX`` in
-#: ``kernels/qnsepbl.cu`` for the ceiling; the floor is MYJ's for MYJ's
-#: reasons (VDIFQ's interior rows, MIXLEN's REL(K-1)/REL(K+1)), which the
-#: mass flux's IKE-1 updraft loop also needs.
-QNSE_VERTICAL_LEVEL_BOUNDS = (4, 128)
-#: SASE.  ``SASE_KMAX`` in ``kernels/sase.cu``, which is the same number as
-#: ``gpuwm.core.sase_limits.MAX_COLUMN_LEVELS`` and ``gpuwm.config
-#: .SASE_MAX_NZ``: the implicit vertical solve keeps three FP64 columns of
-#: that depth in per-thread local memory.  The floor is where the solve stops
-#: being an identity -- one interior face needs two levels.
-SASE_VERTICAL_LEVEL_BOUNDS = (2, 128)
+#: Shin-Hong, the same pair for the same two reasons: no ceiling, because a
+#: column deeper than the shipped ``SHINHONG_KMAX`` (128) compiles its own
+#: (gpuwm.core.shinhong.shinhong_level_defines), and the scheme shares YSU's
+#: column indexing.  Held as its own name rather than aliased to YSU's: the
+#: two kernels are separate translation units a future change could size
+#: differently.
+SHINHONG_VERTICAL_LEVEL_BOUNDS = (4, None)
+#: MYJ.  No ceiling: a column deeper than the shipped ``MYJ_KMAX`` (128) runs
+#: from a workspace (gpuwm.core.column_lanes).  The floor is where VDIFQ's
+#: tridiagonal chain still has interior rows and MIXLEN's profile smoothing
+#: can read ``REL(K-1)``/``REL(K+1)``.
+MYJ_VERTICAL_LEVEL_BOUNDS = (4, None)
+#: QNSE (bl_pbl_physics=4) and its mass flux.  No ceiling, as MYJ; the floor
+#: is MYJ's for MYJ's reasons (VDIFQ's interior rows, MIXLEN's
+#: REL(K-1)/REL(K+1)), which the mass flux's IKE-1 updraft loop also needs.
+QNSE_VERTICAL_LEVEL_BOUNDS = (4, None)
+#: SASE.  No ceiling: a column deeper than the shipped ``SASE_KMAX`` (128)
+#: compiles its own (gpuwm.core.sase_limits.level_tier).  The floor is where
+#: the solve stops being an identity -- one interior face needs two levels.
+SASE_VERTICAL_LEVEL_BOUNDS = (2, None)
 #: UW moist turbulence (bl_pbl_physics=9).  No ceiling: the CAM automatic
 #: arrays live in a per-column global workspace sized from nz at launch
 #: (gpuwm/core/uwpbl.py), so no level count is compiled in.  The floor is
@@ -141,11 +141,11 @@ EEPS_VERTICAL_LEVEL_BOUNDS = (3, None)
 #: below four levels the search is empty and the height reads ZL(0).
 GFS_PBL_VERTICAL_LEVEL_BOUNDS = (4, None)
 
-#: BouLac (bl_pbl_physics=8).  ``BOULAC_KMAX`` in ``kernels/boulac.cu`` for
-#: the ceiling: one thread holds the column in per-thread local memory, the
-#: MYJ shape.  The floor is where SHEAR and BUOY, which live on the interior
-#: levels kts+1..kte-1 (module_bl_boulac.F:787, :820), have a level at all.
-BOULAC_VERTICAL_LEVEL_BOUNDS = (3, 128)
+#: BouLac (bl_pbl_physics=8).  No ceiling: a column deeper than the shipped
+#: ``BOULAC_KMAX`` (128) runs from a workspace (gpuwm.core.column_lanes).
+#: The floor is where SHEAR and BUOY, which live on the interior levels
+#: kts+1..kte-1 (module_bl_boulac.F:787, :820), have a level at all.
+BOULAC_VERTICAL_LEVEL_BOUNDS = (3, None)
 
 #: ACM2 (bl_pbl_physics=7).  No ceiling: the column arrays live in a
 #: global workspace sized from nz at launch (gpuwm/core/acm2pbl.py), so no
@@ -153,6 +153,11 @@ BOULAC_VERTICAL_LEVEL_BOUNDS = (3, 128)
 #: exist: AI(2) and DZFI(KTE-1) are read on every column and the
 #: free-convection test compares THETAV(1) with THETAV(2) under KLPBL > 3.
 ACM2_VERTICAL_LEVEL_BOUNDS = (4, None)
+#: Orographic drag (gwd_opt = 1 and 3).  ``TD_KMAX`` in
+#: ``kernels/terrain_drag.cu`` is 128; a deeper column compiles its own
+#: (``gpuwm.core.terrain_drag._DEEP_KMAX``), which refuses a column above
+#: the last of them at the first call of the forecast.
+TERRAIN_DRAG_VERTICAL_LEVEL_BOUNDS = (None, 1024)
 KF_VERTICAL_LEVEL_BOUNDS = (8, None)  # deeper columns compile their own KF_KMAX (gpuwm.core.kf)
 MSKF_VERTICAL_LEVEL_BOUNDS = (8, None)  # deeper columns compile their own MSKF_KMAX (gpuwm.core.mskf)
 # Grell-Freitas: the inversion-layer search clamps kend to ktf-8 and its
@@ -161,8 +166,10 @@ MSKF_VERTICAL_LEVEL_BOUNDS = (8, None)  # deeper columns compile their own MSKF_
 # the kernel recompiles its level bound above GF_KMAX=40 through the
 # integer-define tier, so there is no fixed upper bound to declare.
 GF_VERTICAL_LEVEL_BOUNDS = (12, None)
-KESSLER_VERTICAL_LEVEL_BOUNDS = (None, 256)
-LIN_VERTICAL_LEVEL_BOUNDS = (2, 512)
+# No microphysics scheme ends below 1024 levels, the deepest column the acoustic core admits: a unit with arrays of a
+# fixed length is compiled with longer ones (tests/test_microphysics_depth.py lists every scheme).
+KESSLER_VERTICAL_LEVEL_BOUNDS = (None, 1024)
+LIN_VERTICAL_LEVEL_BOUNDS = (2, 1024)
 #: Ferrier-Aligo (mp_physics=5): the kernel streams the column top-down and
 #: keeps no level array (gpuwm/core/kernels/fer_hires.cu), so there is no
 #: ceiling; two levels are the least EGCP01DRV's top-level override and one
@@ -184,13 +191,15 @@ THOMPSON_VERTICAL_LEVEL_BOUNDS = (2, 1024)
 #: THOMPSON_VERTICAL_LEVEL_BOUNDS because the two schemes' kernels are
 #: separate translation units that a future change could size differently.
 THOMPSON_AEROSOL_VERTICAL_LEVEL_BOUNDS = (2, 1024)
-#: UDM and RCON: 1024 since 3.0.18 -- above 256 levels their column arrays
+#: UDM and RCON: 1024 since 3.0.18 -- above 64 levels their column arrays
 #: move to a device workspace (gpuwm.core.column_workspace).
 UDM_VERTICAL_LEVEL_BOUNDS = (2, 1024)
 RCON_VERTICAL_LEVEL_BOUNDS = (2, 1024)
-MORRISON_VERTICAL_LEVEL_BOUNDS = (2, 256)
-MORRISON_AERO_VERTICAL_LEVEL_BOUNDS = (2, 256)
-NSSL2_VERTICAL_LEVEL_BOUNDS = (3, 256)
+MORRISON_VERTICAL_LEVEL_BOUNDS = (2, 1024)
+MORRISON_AERO_VERTICAL_LEVEL_BOUNDS = (2, 1024)
+#: NSSL two-moment (mp_physics=18): above 256 levels the fallout compiles
+#: its column arrays at a deeper capacity (gpuwm.core.nssl2_contract).
+NSSL2_VERTICAL_LEVEL_BOUNDS = (3, 1024)
 #: Milbrandt-Yau two-moment (mp_physics=9).  The same pair
 #: ``gpuwm.core.milbrandt2.VERTICAL_LEVEL_BOUNDS`` enforces at the first
 #: call (``MY2_KMAX`` per-thread column bound, floor where the sedimentation
@@ -199,41 +208,38 @@ NSSL2_VERTICAL_LEVEL_BOUNDS = (3, 256)
 #: configuration on a host with no device -- and because until this row
 #: existed the gate SKIPPED mp=9 silently, so a 300-level Milbrandt-Yau run
 #: passed ``gpuwm check`` and died on its first microphysics call.
-MILBRANDT2_VERTICAL_LEVEL_BOUNDS = (3, 256)
+MILBRANDT2_VERTICAL_LEVEL_BOUNDS = (3, 1024)
 #: TEMPO (named scheme, gpuwm.microphysics_schemes): its sedimentation
 #: reads k-2..k+1 (semi-Lagrangian wi stencil) and needs nz >= 3; the GPU
-#: runtime compiles its column arrays for the domain's nz, capped here.
-TEMPO_VERTICAL_LEVEL_BOUNDS = (3, 256)
-#: WDM6 (mp_physics=16): the deepest compiled ``WDM6_KMAX`` tier, imported
-#: from the CuPy-free constants module at the top of this file rather than
-#: retyped as 80 (``WDM6_VERTICAL_LEVEL_BOUNDS``).
+#: runtime compiles its column arrays for the domain's nz.
+TEMPO_VERTICAL_LEVEL_BOUNDS = (3, 1024)
 #: P3 one-category (mp_physics=50 and 51).  No per-thread column ceiling: the port
 #: works on global ``(ncol, nk)`` workspaces (kbot=0, ktop=nk-1) and compiles
 #: no level tier, so like Grell-Freitas the row is a floor with no declared
 #: ceiling.  The floor is the dycore's own: one level is a column.
 P3_VERTICAL_LEVEL_BOUNDS = (1, None)
 #: WSM7 (mp_physics=24): the floor the PLM remap needs (a layer above and
-#: below) and the deepest compiled ``WSM7_KMAX`` tier, read from the
-#: scheme's row in gpuwm/data/wsm_family/schemes.json rather than retyped.
+#: below), read from the scheme's row in gpuwm/data/wsm_family/schemes.json,
+#: and no ceiling (gpuwm.core.column_lanes), as the other WSM and WDM schemes.
 WSM7_VERTICAL_LEVEL_BOUNDS = _wsm_family_bounds(24)
 #: Goddard GCE (mp_physics=97): the row's own pair
 #: (gpuwm.core.mp_column_schemes), read rather than retyped.  Floor 2: the
 #: column kernel reads the second level's density (module_mp_gsfcgce.F:
-#: 1560); ceiling 256: the reflectivity unit's REFL_KMAX.
+#: 1560).
 from gpuwm.core.mp_column_schemes import (  # noqa: E402
     MP_COLUMN_SCHEMES as _TABLE_ROWS)
 GSFCGCE_VERTICAL_LEVEL_BOUNDS = _TABLE_ROWS[97].vertical_level_bounds
 #: SBU-YLin (mp_physics=13).  ``kernels/sbu_ylin.cu`` keeps ten per-level
 #: working arrays in a fixed local frame compiled at the tiers the
-#: registry's ``column_kernel`` row lists (64, 128, 256); a deeper column
-#: is refused by the launcher.  One level is a column (the sedimentation
-#: loops simply have no interior face).
-SBU_YLIN_VERTICAL_LEVEL_BOUNDS = (1, 256)
+#: registry's ``column_kernel`` row lists (64, 128, 256), and above them at
+#: those of ``gpuwm.core.thompson_deep``.  One level is a column (the
+#: sedimentation loops simply have no interior face).
+SBU_YLIN_VERTICAL_LEVEL_BOUNDS = (1, 1024)
 #: NTU multi-moment (mp_physics=56): two levels for the sedimentation
 #: flux, and the deepest compiled column tier of the kernel's per-column
 #: work arrays (``gpuwm.core.ntu.KMAX_TIERS``); a deeper column would
 #: overrun them and is refused by ``gpuwm.core.ntu.kmax_for``.
-NTU_VERTICAL_LEVEL_BOUNDS = (2, 256)
+NTU_VERTICAL_LEVEL_BOUNDS = (2, 1024)
 #: New Tiedtke (cu_physics=16).  ``kernels/ntiedtke.cu`` skips ``k >= nz-2``
 #: and loops ``k = nz-2 .. 1`` (the transcription of ``jk = klevm1, 2, -1``),
 #: so a column needs four levels before the cloud-base search has one
@@ -293,6 +299,16 @@ WRF_LW_UPPER_DELTA_P_PA = 400.0
 #: refuses a chunk past it.  Bound to the solver's constants by
 #: ``tests/test_physics_vertical_preflight.py::test_the_rrtmgp_receipt_bound_is_the_solvers_index_bound``.
 RRTMGP_DEFAULT_CHUNK_INDEX_BOUND_LAYERS = 2683
+#: The spectral points of the two tables that route solves, longwave first.
+RRTMGP_GPOINTS = (256, 224)
+
+
+def widest_rrtmgp_chunk(nz: int, p_top: float, *, longwave: bool = True, shortwave: bool = True) -> int:
+    """The most columns one chunk may hold at this depth: the solver's own bound, before any device work."""
+    used = (longwave, shortwave)
+    upper = max(n for n, on in zip(rrtmgp_above_model_layer_counts(p_top), used) if on)
+    points = max(n for n, on in zip(RRTMGP_GPOINTS, used) if on)
+    return (2**31 - 1) // ((int(nz) + upper + 1) * points)
 #: Layer counts the legacy longwave march is compiled at, ascending.  Its four
 #: per-thread columns take 16 B a layer.  128 is the literal in
 #: rrtmg_lw_chain.cu, so a run of 128 layers or fewer compiles the text it
@@ -369,6 +385,6 @@ GFDLETA_VERTICAL_LEVEL_BOUNDS = (1, 81)
 KEPS_VERTICAL_LEVEL_BOUNDS = (4, None)
 
 # CAM column pools scale dynamically with vertical extent.
-CAMMGMP_VERTICAL_LEVEL_BOUNDS = (2, 512)
+CAMMGMP_VERTICAL_LEVEL_BOUNDS = (2, 1024)
 CAMZM_VERTICAL_LEVEL_BOUNDS = (4, None)
 UWSHCU_VERTICAL_LEVEL_BOUNDS = (3, None)

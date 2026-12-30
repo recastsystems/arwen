@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from conftest import requires_gpu
 
 from gpuwm.core.nest_interp import mask_donor_index
 from gpuwm.ingest.moved_ground import LAPSE, MovedColumns, STATICS, capture_columns
@@ -184,3 +185,125 @@ def test_without_a_parent_record_the_nearest_old_column_still_fills():
     out = stage_relocation_continuation(captured, new, statics((NY, NX)))
     assert out.ground is None and (out.land["tsk"] == 300).all() and (out.columns.values["qke"] == 1).all()
     assert isinstance(out.columns, MovedColumns)
+
+
+def test_sea_ice_the_threshold_made_moves_as_sea_ice():
+    """seaice_threshold makes ice of freezing water whose XICE stays 0; a rebuilt nest cannot see that in XICE."""
+    from gpuwm.ingest.moved_ground import threshold_sea_ice
+    from gpuwm.ingest.nest_spawn_init import spawn_land_state_from_parent
+    sea, ours = statics((PNY, PNX), np.full((PNY, PNX), SEA)), statics((NY, NX), np.full((NY, NX), SEA))
+    soil = np.full((PNY, PNX), 14, np.int32)
+    soil[:, 34:] = 16
+    parent = {"isltyp": soil, "xice": np.zeros((PNY, PNX), np.float32),
+              "xland": np.where(soil == 16, 1.0, 2.0).astype(np.float32)}
+    mine = np.where(np.arange(NX) < 5, 16, 14) * np.ones((NY, 1), np.int32)
+    run = SimpleNamespace(seaice_threshold=271.4, sf_surface_physics=3)
+    runs_as = np.where(mine == 16, 1.0, 2.0).astype(np.float32)
+    assert threshold_sea_ice(SimpleNamespace(), mine, runs_as, ours["LANDMASK"]) is None
+    assert not threshold_sea_ice(run, mine, runs_as, np.ones((NY, NX))).any()    # a glacier's soil is 16 as well
+    assert not threshold_sea_ice(run, mine, np.full((NY, NX), 2.0), ours["LANDMASK"]).any()    # nor a lake model's ice
+    ice = threshold_sea_ice(run, mine, runs_as, ours["LANDMASK"])
+    from gpuwm.ingest.moved_ground import ParentGround
+    node = SimpleNamespace(cfg=SimpleNamespace(grid_id=1), state=SimpleNamespace(
+        physics=SimpleNamespace(fields=parent), ht=sea["HGT_M"]))
+    new = nest(TO, seaice_threshold=271.4, sf_surface_physics=3)
+    out = stage_relocation_continuation(
+        {"grid_id": 2, "i_parent_start": FROM[0], "j_parent_start": FROM[1], "columns": {},
+         "fields": {"sea_ice_cells": ice}, "static_fields": {}}, new, ours, parent_node=node,
+        parent_ground=lambda cells: ParentGround(new, node, ours, sea, ATTRS, new=cells))
+    got = out.land["sea_ice_cells"]
+    (dst_j, src_j), (dst_i, src_i) = out.plan.window((NY, NX))
+    reached = np.ones((NY, NX), bool)
+    reached[dst_j, dst_i] = False
+    _, cx = coordinates()
+    assert np.array_equal(got[dst_j, dst_i], ice[src_j, src_i])
+    assert (got[reached & (cx > 34.5)] == 1).all() and (got[reached & (cx < 32.5)] == 0).all()
+    born = spawn_land_state_from_parent(new, node, static_fields=ours, parent_static_fields=sea, landuse_attrs=ATTRS)
+    assert np.array_equal(born["fields"]["sea_ice_cells"] >= 0.5, cx > 33.4)
+
+
+def test_a_noahmp_nest_keeps_the_ice_in_its_half_thawed_soil_at_a_move(monkeypatch):
+    """NOAHMP_INIT, which the rebuilt driver runs, makes all water of a layer at the freezing point liquid: every move
+    took the ice out of half-thawed soil in the whole nest."""
+    from gpuwm.core.noahmp_driver import LandUseIdentity, noahmp_init_column
+    levels = lambda value, shape: np.full((4, *shape), value, np.float32)
+    theirs = {"smois": levels(0.30, (PNY, PNX)), "sh2o": levels(0.12, (PNY, PNX)), "tslb": levels(273.16, (PNY, PNX))}
+    out, reached = moved(theirs, statics((NY, NX)), statics((PNY, PNX)), sf_surface_physics=4)
+    identity = LandUseIdentity(isice=15, isurban=13, iswater=17, isbarren=16, natural=14, lcz=tuple(range(51, 62)))
+    start = noahmp_init_column(
+        nsoil=4, dzs=(0.1, 0.3, 0.6, 1.0), fndsnowh=True, identity=identity, vegtyp=GRASS, soiltyp=LOAM, xice=0.0,
+        tsk=273.16, lai=1.0, bexp=5.25, smcmax=0.439, psisat=0.355, sla=50.0, snow=0.0, snowh=0.0,
+        tslb=np.full(4, 273.16), smois=np.full(4, 0.30), zsnsoxy=np.zeros(7), tsnoxy=np.zeros(3), snicexy=np.zeros(3),
+        snliqxy=np.zeros(3), cropcat=0)
+    assert np.allclose(start.sh2o, 0.30)
+    rebuilt = {"sh2o": np.broadcast_to(start.sh2o[:, None, None], (4, NY, NX)).copy()}
+    out.columns.install(SimpleNamespace(fields=rebuilt))
+    assert (rebuilt["sh2o"][:, ~reached] == out.land["sh2o"][:, ~reached]).all()
+    assert (rebuilt["sh2o"][:, reached] == start.sh2o[0]).all()        # new ground starts as the scheme starts it
+    slab = {"sh2o": np.zeros((4, 7, NX), np.float32)}
+    out.columns.install(SimpleNamespace(fields=slab), (slice(20, 27), slice(None)))
+    assert (slab["sh2o"][:, ~reached[20:27]] == -999.0).all()
+    # WRF keeps what NOAHMP_INIT writes at a move, and so does its exact mode.
+    import gpuwm.wrf_exact as wrf_exact
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    out, _ = moved(theirs, statics((NY, NX)), statics((PNY, PNX)), sf_surface_physics=4)
+    assert "sh2o" not in out.columns.values
+
+
+def messy_move(put, put_parent):
+    """A move over coasts, a lake, heights and soils, the nest's arrays held by ``put``, its parent's by the other."""
+    from gpuwm.core.physics_continuation import shift_carriers
+    from gpuwm.ingest.moved_ground import ParentGround
+    rng = np.random.default_rng(11)
+    kinds = [rng.choice([GRASS, SEA, LAKE], shape, p=(0.7, 0.25, 0.05)) for shape in ((NY, NX), (PNY, PNX))]
+    ours, theirs = (statics(kind.shape, kind, (900 * rng.random(kind.shape)).astype(np.float32),
+                            rng.choice([SAND, LOAM], kind.shape).astype(np.float32)) for kind in kinds)
+    theirs["LU_INDEX"][:, 38:] = theirs["LU_INDEX"][:, 38:].clip(max=GRASS)     # no water to be had in the east
+    layers = {"tslb": (9,), "smois": (9,), "sh2o": (9,), "qke": (5,)}
+    names = ("tsk", "canwat", "xice", "tslb", "smois", "sh2o", "qke", "acrunoff", "hfx", "znt")
+
+    def fields(shape):
+        made = {name: rng.random((*layers.get(name, ()), *shape), np.float32) for name in names}
+        return {**made, "kpbl": rng.integers(1, 40, shape).astype(np.int32)}
+
+    mine, parents, rebuilt = fields((NY, NX)), fields((PNY, PNX)), fields((NY, NX))
+    del parents["hfx"]                                        # what the parent does not hold comes from old columns
+    mine, rebuilt = ({name: put(value) for name, value in made.items()} for made in (mine, rebuilt))
+    parents["qke"][0] *= 10.0 ** rng.integers(-45, -34, (PNY, PNX))       # smaller than the card can tell from zero
+    parents = {name: put_parent(value) for name, value in parents.items()}
+    land = ("tsk", "canwat", "xice", "tslb", "smois", "sh2o")
+    parent = SimpleNamespace(state=SimpleNamespace(physics=SimpleNamespace(fields=parents), ht=put_parent(theirs["HGT_M"])))
+    driver = SimpleNamespace(fields=mine)
+    captured = {"grid_id": 2, "i_parent_start": FROM[0], "j_parent_start": FROM[1], "static_fields": {},
+                "columns": capture_columns(driver, (NY, NX), skip=land), "fields": {name: mine[name] for name in land}}
+    new = nest(TO, nested=True, spec_zone=1)
+    out = stage_relocation_continuation(
+        captured, new, ours, parent_node=parent,
+        parent_ground=lambda cells: ParentGround(new, parent, ours, theirs, ATTRS, new=cells))
+    out.columns.install(SimpleNamespace(fields=rebuilt))
+    # The schemes' own carriers: a flux, a level field and a running total, which starts at zero on new ground.
+    carried = shift_carriers({name: mine[name] for name in ("hfx", "qke", "acrunoff", "kpbl")}, out.plan, out.fill,
+                             ground=out.ground)
+    return {**{"land " + k: v for k, v in out.land.items()}, **{"carried " + k: v for k, v in carried.items()},
+            **rebuilt}, out.ground.receipt()
+
+
+@requires_gpu
+def test_a_nest_on_the_card_gets_the_words_a_nest_in_host_memory_gets():
+    import cupy as cp
+    (host, receipt), (card, card_receipt) = (messy_move(put, cp.asarray) for put in (np.asarray, cp.asarray))
+    assert receipt == card_receipt and receipt["same_kind_nearest"] > 0
+    assert set(host) == set(card) and len(host) == 21
+    for name, value in host.items():
+        assert isinstance(card[name], cp.ndarray), name
+        got = card[name].get()
+        assert got.dtype == value.dtype and got.tobytes() == value.tobytes(), name
+
+
+@requires_gpu
+def test_a_parent_in_main_memory_gives_the_words_a_parent_on_the_card_gives():
+    import cupy as cp
+    (host, receipt), (card, card_receipt) = (messy_move(put, put) for put in (np.asarray, cp.asarray))
+    assert receipt == card_receipt
+    for name, value in host.items():
+        assert card[name].get().tobytes() == value.tobytes(), name

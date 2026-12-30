@@ -27,15 +27,15 @@ def _cfg(**kw):
     return RunConfig(**base)
 
 
-def test_the_default_is_the_wrf_480_generation():
+def test_the_default_is_the_newest_generation():
     cfg = _cfg()
-    assert SHINHONG_DEFAULT_GENERATION == "wrf_480"
-    assert cfg.shinhong_version == "wrf_480"
+    assert SHINHONG_DEFAULT_GENERATION == "wrf_481"
+    assert cfg.shinhong_version == "wrf_481"
     # WRF 4.8.0 Registry.EM_COMMON defaults.
     assert cfg.shinhong_nonlocal_flux is True
     assert cfg.shinhong_scu_mixing is False
     assert cfg.shinhong_ke_dissipation is False
-    assert set(SHINHONG_GENERATIONS) == {"wrf_480", "wrf_461"}
+    assert set(SHINHONG_GENERATIONS) == {"wrf_481", "wrf_480", "wrf_461"}
 
 
 def test_unknown_generation_is_refused_by_name():
@@ -91,10 +91,11 @@ def test_restart_echo_drops_the_defaults_and_keeps_a_choice():
 
 def test_restart_identity_names_the_generation_and_options():
     from gpuwm.io.restart import physics_algorithm_identities
-    ident = physics_algorithm_identities(_cfg())["pbl"]
+    assert physics_algorithm_identities(_cfg())["pbl"] == "shinhong-wrf-v4.8.1-v1-n"
+    ident = physics_algorithm_identities(_cfg(shinhong_version="wrf_480"))["pbl"]
     assert ident == "shinhong-wrf-v4.8.0-v1-n"
     ident = physics_algorithm_identities(
-        _cfg(shinhong_scu_mixing=True, shinhong_ke_dissipation=True))["pbl"]
+        _cfg(shinhong_version="wrf_480", shinhong_scu_mixing=True, shinhong_ke_dissipation=True))["pbl"]
     assert ident == "shinhong-wrf-v4.8.0-v1-nsd"
     old = physics_algorithm_identities(_cfg(shinhong_version="wrf_461"))["pbl"]
     from gpuwm.checkpoint_identity import PBL_ALGORITHM_IDENTITIES

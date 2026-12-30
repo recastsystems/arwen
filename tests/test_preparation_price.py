@@ -411,6 +411,7 @@ def card(monkeypatch):
     monkeypatch.setattr(backend, "_gpu_runtime_installed", lambda: True)
     monkeypatch.setattr(backend, "_ANNOUNCED_AUTO_REASONS", set())
     monkeypatch.delenv("GPUWM_NATIVE_DISTRIBUTION_MANIFEST", raising=False)
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess",
                         lambda **_: dict(reading))
     return SimpleNamespace(reading=reading, allocations=allocations)
@@ -427,7 +428,7 @@ def test_auto_keeps_cuda_waiting_for_memory_or_refuses_impossible_capacity(
         waits.append(seconds)
         card.reading.update(ROOMY_CARD)
     monkeypatch.setattr(time, "sleep", release)
-    if route != "mapped" and price.need_bytes > SMALL_CARD["total_bytes"]:
+    if price.route not in pp.BATCHED_ROUTES and price.need_bytes > SMALL_CARD["total_bytes"]:
         with pytest.raises(backend.PreparationDeviceRefused, match="out-of-memory"):
             backend.resolve_preprocess_backend("auto", price=price)
         assert waits == []
@@ -435,9 +436,10 @@ def test_auto_keeps_cuda_waiting_for_memory_or_refuses_impossible_capacity(
         chosen = backend.resolve_preprocess_backend("auto", price=price)
         assert chosen.name == "cuda"
         assert chosen.selection["device_fit"]["fits"] is True
-        if route == "mapped":
+        if price.route in pp.BATCHED_ROUTES:
             assert isinstance(chosen, BoundedCudaPreprocessBackend)
             assert chosen.selection["chunking"]["retained_arrays"] == "host"
+            assert waits == []
         else:
             assert waits == [1.0]
             assert "waiting for" in capsys.readouterr().err
@@ -450,13 +452,14 @@ def test_explicit_cuda_is_refused_by_name_before_anything_is_allocated(
     card.reading.update(SMALL_CARD)
     price = _route_prices()[route]
     # Occupied memory waits. Refusal is for insufficient total capacity,
-    # including a mapped build whose smallest bounded batch cannot fit.
+    # including a build in batches whose smallest batch cannot fit.
     card.reading.update(free_bytes=128 * 1024**2, total_bytes=128 * 1024**2)
     with pytest.raises(backend.PreparationDeviceRefused) as refused:
         backend.resolve_preprocess_backend("cuda", price=price)
     message = str(refused.value)
     assert "refused before anything was allocated" in message
-    assert "--preprocess-backend cpu" in message
+    # `gpuwm run --met-em` does not take the option, so its refusal does not name it.
+    assert ("--preprocess-backend" in message) == (route != "met_em")
     assert "out-of-memory" in message and price.stage in message
     assert price.summary() in message
     assert isinstance(refused.value, MemoryError)
@@ -470,13 +473,14 @@ def test_a_card_with_room_still_prepares_on_the_card(route, requested, card):
     price = _route_prices()[route]
     chosen = backend.resolve_preprocess_backend(requested, price=price)
     assert chosen.name == "cuda"
-    if route == "mapped":
-        assert isinstance(chosen, BoundedCudaPreprocessBackend)
+    # A mapped build leaves the card to a forecast beside it; the others build whole where there is room.
+    assert isinstance(chosen, BoundedCudaPreprocessBackend) == (route == "mapped")
     assert chosen.selection["device_fit"]["fits"] is True
     assert card.allocations == []
 
 
 def test_an_unread_card_keeps_the_choice_and_says_so(card, monkeypatch):
+    monkeypatch.setattr(device_probe, "_card_in_use", lambda device: None)   # a stand-in card: no word from the real one
     monkeypatch.setattr(device_probe, "device_memory_probe_subprocess",
                         lambda **_: None)
     price = _route_prices()["gfs"]
@@ -591,13 +595,12 @@ def test_every_door_decides_before_its_first_device_allocation(
 def test_every_card_door_defaults_to_auto():
     from gpuwm import offline_child_run, twentycrv3_wrf
     from gpuwm.ingest.case_store import CaseStoreRequest
-    from gpuwm.preprocess_policy import preprocess_backend_choice
+    from gpuwm.preprocess_policy import resolve_preprocess_backend
 
     assert twentycrv3_wrf._parser().get_default("preprocess_backend") == "auto"
     assert offline_child_run._parser().get_default("preprocess_backend") == "auto"
     assert CaseStoreRequest(Path("x")).backend == "auto"
-    assert preprocess_backend_choice(source="met_em") == ("auto", None)
-    assert preprocess_backend_choice(source="hrrr-prs") == ("auto", None)
+    assert resolve_preprocess_backend() == "auto"
     assert inspect.signature(
         twentycrv3_wrf.prepare_20crv3_wrf).parameters[
             "preprocess_backend"].default == "auto"
@@ -667,12 +670,13 @@ history_interval_s = 3600.0
 """
 
 
-def test_go_does_not_admit_using_a_load_dependent_cpu_fallback(
+def test_go_admits_a_streamed_run_whose_preparation_goes_through_the_card_in_batches(
         tmp_path, monkeypatch):
-    """A streamed forecast that fits the card beside a preparation that does
-    not: ``gpuwm go`` used to refuse the WHOLE run on the preparation's card
-    price, although the door (backend auto) prepares it on the CPU.  The
-    gate now prices that road, and weighs the CPU preparation's host term."""
+    """A streamed forecast that fits the card beside a preparation that would
+    not in one piece: ``gpuwm go`` refused the WHOLE run on that price,
+    although the door holds the arrays in main memory and sends batches to
+    the card.  The gate prices that road and its host term, and never counts
+    on a preparation that moves to the CPU with the load."""
     from gpuwm import go_cli
     from gpuwm.core import preflight, streaming
 
@@ -693,13 +697,15 @@ def test_go_does_not_admit_using_a_load_dependent_cpu_fallback(
         machine=go_cli._planner_machine(probe))
     assert on_card.preprocess_backend == "auto"
     assert on_card.streamed is not None
-    assert on_card.forecast_envelope_bytes < free < on_card.ingest_envelope_bytes
+    assert on_card.forecast_envelope_bytes < free
+    assert on_card.ingest.in_batches and on_card.ingest_envelope_bytes < 2 * GIB
+    assert on_card.ingest.host_preprocess_bytes > free
 
     monkeypatch.setattr(preflight, "device_memory_probe_subprocess",
                         lambda *a, **k: dict(probe))
     verdict = go_cli.memory_gate({"config": str(config), "source": "era5",
                                   "cadence": 6})
-    assert verdict["refuse"] is True, verdict["verdict"]
+    assert verdict["refuse"] is False, verdict["verdict"]
     assert verdict["phases"].preprocess_backend == "auto"
     assert "may prepare on the CPU" not in verdict["verdict"]
     assert verdict["preparation_on_cpu"] is None
@@ -717,8 +723,9 @@ def test_a_door_that_resolved_before_its_decode_reads_the_card_again(card):
     card.reading.clear()
     card.reading.update(SMALL_CARD)
     for route in ("gfs", "era5"):
-        with pytest.raises(backend.PreparationDeviceRefused, match="3.0 GiB free"):
-            backend.admit_preparation(chosen, _route_prices()[route])
+        weighed = backend.admit_preparation(chosen, _route_prices()[route])
+        assert isinstance(weighed, BoundedCudaPreprocessBackend), route
+        assert weighed.selection["device_fit"]["free_bytes"] == SMALL_CARD["free_bytes"], route
         assert chosen.name == "cuda", route
     assert card.allocations == []
 
@@ -740,8 +747,8 @@ def test_a_preparation_already_on_the_cpu_is_never_priced(card):
     assert backend.decide_preparation_device("cpu", price) == ("cpu", None)
     assert calls == []
     card.reading.update(SMALL_CARD)
-    with pytest.raises(backend.PreparationDeviceRefused):
-        backend.resolve_preprocess_backend("auto", price=price)
+    chosen = backend.resolve_preprocess_backend("auto", price=price)
+    assert isinstance(chosen, BoundedCudaPreprocessBackend)
     assert calls == ["priced"]
     card.reading.clear()
     card.reading.update(ROOMY_CARD)
@@ -876,8 +883,8 @@ history_interval_s = 3600.0
 
 def test_an_explicit_cuda_gfs_preparation_is_refused_before_the_decoder_runs(
         card, monkeypatch, tmp_path):
-    """A98, driven through the GFS door on a stand-in card with 3 GiB
-    free: the refusal comes from the floor, and the decoder is never
+    """A98, driven through the GFS door on a stand-in card that cannot hold
+    one batch: the refusal comes from the floor, and the decoder is never
     invoked and the card never allocated."""
     from gpuwm import gfs_direct
 
@@ -899,7 +906,7 @@ def test_an_explicit_cuda_gfs_preparation_is_refused_before_the_decoder_runs(
         def receipt(self):
             return {"backend": "cuda", "selection": dict(self.selection)}
 
-    card.reading.update(SMALL_CARD)
+    card.reading.update(free_bytes=GIB // 2, total_bytes=GIB // 2)
     monkeypatch.setattr(gfs_direct, "_load_bridge_snapshots", decoder)
     monkeypatch.setattr(gfs_direct, "resolve_preprocess_backend",
                         lambda *args, **kwargs: _StandInCuda())
@@ -969,3 +976,10 @@ def test_mp28_prices_host_columns_and_lazy_temperature_uploads():
     closure = (12 + 16) * cells + 112 * min(cells, 1048576)
     assert "real_columns" not in terms
     assert terms["setup_residual"] >= closure
+
+
+def test_the_margin_beside_other_programs_is_the_preflight_s():
+    from gpuwm.core import preflight
+    from gpuwm.ingest import preparation_price
+
+    assert preparation_price.EXTERNAL_MARGIN_BYTES == preflight.EXTERNAL_MARGIN_BYTES

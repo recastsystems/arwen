@@ -108,6 +108,7 @@ def _hrrr_grid(tmp_path, monkeypatch, capsys, grid, *extra, host_gib=128):
 
     monkeypatch.setattr(streaming, "_host_total_bytes", lambda: host_gib * dw.GIB)
     monkeypatch.setattr(autoplan, "this_host_share", lambda total: (autoplan.PINNED_FRACTION, None))
+    monkeypatch.setattr(autoplan, "_host_memavailable", lambda *_, **__: host_gib * dw.GIB)
     out = tmp_path / "arwen.toml"
     rc = cli_main(["domain", "--point", "38.5,-97.5", "--grid", grid, "--root-dx", "3", "--source", "hrrr",
                    "--vram-gib", "16", "--cycle", "2026-10-31T12", "--hours", "2",
@@ -129,12 +130,23 @@ def test_a_grid_that_runs_in_tiles_is_offered_tiles(tmp_path, monkeypatch, capsy
 
 
 def test_a_grid_too_large_even_in_tiles_is_not_offered_tiles(tmp_path, monkeypatch, capsys):
-    """Its ingest is one piece and over the budget, however small the forecast's tiles are."""
+    """Its ingest is one piece and over the budget, however small the forecast's tiles are.
+
+    The native HRRR start builds its state in batches where the card is short, so that road is closed here:
+    with it every HRRR grid takes tiles on this card (the test below)."""
+    from gpuwm.ingest import preparation_price
+    monkeypatch.setattr(preparation_price, "prices_native_batches", lambda route: False)
     line = _hrrr_grid(tmp_path, monkeypatch, capsys, "1200x1000")
     assert "or give --tiles auto" not in line
     refusal = re.search(r"--tiles auto does not take this size on this card either: it needs ([0-9.]+) GiB at its "
                         r"ingest peak", line)
     assert refusal and float(refusal.group(1)) > 14.54, line
+
+
+def test_a_grid_whose_start_is_built_in_batches_is_offered_tiles(tmp_path, monkeypatch, capsys):
+    line = _hrrr_grid(tmp_path, monkeypatch, capsys, "1200x1000")
+    offer = re.search(r"or give --tiles auto, which runs this size on this card in tiles: it needs ([0-9.]+) GiB", line)
+    assert offer and float(offer.group(1)) <= 14.54, line
 
 
 def test_a_grid_whose_tiles_the_computer_memory_cannot_hold_is_not_offered_tiles(tmp_path, monkeypatch, capsys):

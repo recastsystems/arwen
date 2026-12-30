@@ -30,7 +30,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 import zipfile
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
@@ -75,6 +75,7 @@ class _NumpyCupyShim:
 
     ndarray = np.ndarray
     float32 = np.float32
+    int32 = np.int32
     # PhysicsDriver._couple_pbl_slot asks the runtime whether it is HIP
     # (c896f599e1, the AMD backend); this stand-in is the CUDA one.
     cuda = SimpleNamespace(runtime=SimpleNamespace(is_hip=False))
@@ -95,6 +96,9 @@ class _NumpyCupyShim:
     def ascontiguousarray(value):
         return np.ascontiguousarray(value)
 
+    zeros_like = staticmethod(np.zeros_like)
+    roll = staticmethod(np.roll)
+    concatenate = staticmethod(np.concatenate)
     isfinite = staticmethod(np.isfinite)
     any = staticmethod(np.any)
     maximum = staticmethod(np.maximum)
@@ -585,7 +589,7 @@ def test_every_source_scratch_slot_is_classified():
                         assert restart.classify_scratch_slot(f"mp_{species}{suffix}") == "serialize"
             continue
         if prefix == "udm_":
-            # These are the four bounded diagnostics allocated by udm.apply;
+            # These are the bounded diagnostics allocated by udm.apply (the echo's name until 3.1.3 among them);
             # thermodynamic scratch is classified separately by literal name.
             for name in ("re_cloud", "re_ice", "re_snow", "refl_10cm"):
                 assert restart.classify_scratch_slot(prefix + name) == "rebuild"
@@ -887,6 +891,122 @@ def test_mixed_phase_kf_held_inventory_is_eager_before_first_due_call(
     assert validate_inventory_growth(
         before_inventory, after_inventory, domain="d01", ticks=900
     ) == after_inventory
+
+
+def test_a_run_with_deng_shallow_convection_resumes_its_own_checkpoint(
+        monkeypatch, tmp_path):
+    """Deng (shcu_physics=5) returns a rain rate; the composition hangs it on
+    the PBL stack, whose members the checkpoint names and the resume counts."""
+    import gpuwm.core.physics as physics
+
+    cfg = _cfg(moist=True, mp_physics=8, bl_pbl_physics=2, sf_sfclay_physics=2,
+               shcu_physics=5, icloud_bl=0, bldt=0.0)
+    state, driver = _shim_driver_state(cfg, monkeypatch)
+    _fill_setup(state)
+    # One step as the driver takes it: MYJ replaces its stack, Deng hands
+    # over its rates, the composition sums them (gpuwm/core/deng.py).
+    full = lambda value: np.full(state.p.shape, value, dtype=np.float32)
+    faces = lambda: (np.zeros_like(state.u), np.zeros_like(state.v))
+    driver.pbl_tendencies = physics.PhysicsTendencies(
+        *faces(), full(1), full(1), full(1), rqi=full(1))
+    driver.pbl_tendencies.materialize(
+        physics._composed_optional_tendency_components(cfg))
+    driver.shallow_tendencies = physics.PhysicsTendencies(
+        *faces(), full(2), full(2), full(2), rqr=full(3))
+    driver._compose_tendencies(cfg)
+    np.testing.assert_array_equal(driver.tendencies.rqr, full(3))
+    path = restart.write_restart(tmp_path / "deng.npz", state, cfg)
+
+    fresh, resumed = _shim_driver_state(cfg, monkeypatch)
+    _fill_setup(fresh)
+    restart.restore_restart(path, fresh, cfg)
+    np.testing.assert_array_equal(resumed.pbl_tendencies.rqr, full(3))
+    from gpuwm.core.preflight import physics_array_shapes
+    assert physics_array_shapes(cfg)["pbl_tendencies/rqr"] == state.p.shape
+
+
+def test_shallow_convection_alone_does_not_pile_up_on_a_held_pbl_stack(
+        monkeypatch, tmp_path):
+    """With bldt > 0 and neither radiation nor cumulus, the shallow rates
+    were summed into the held PBL stack itself: once more every step."""
+    import gpuwm.core.physics as physics
+    from gpuwm.core.preflight import physics_array_shapes
+
+    cfg = _cfg(moist=True, mp_physics=8, bl_pbl_physics=1, sf_sfclay_physics=1,
+               shcu_physics=3, bldt=5.0)
+
+    def step(state, driver):
+        full = np.full(state.p.shape, 2, dtype=np.float32)
+        driver.shallow_tendencies = physics.PhysicsTendencies(
+            np.zeros_like(state.u), np.zeros_like(state.v), full, full, full)
+        driver._compose_tendencies(cfg)
+        np.testing.assert_array_equal(driver.tendencies.rtheta, full)
+        assert not driver.pbl_tendencies.rtheta.any()
+
+    state, driver = _shim_driver_state(cfg, monkeypatch)
+    _fill_setup(state)
+    for _ in range(3):
+        step(state, driver)
+    path = restart.write_restart(tmp_path / "shallow.npz", state, cfg)
+    fresh, resumed = _shim_driver_state(cfg, monkeypatch)
+    _fill_setup(fresh)
+    restart.restore_restart(path, fresh, cfg)
+    for _ in range(3):
+        step(fresh, resumed)
+    assert physics_array_shapes(cfg)["tendencies/rtheta"] == state.p.shape
+
+
+@pytest.mark.parametrize("carried", [True, False], ids=["this-build", "older"])
+def test_cam_deep_convections_held_number_rates_survive_a_checkpoint(
+        monkeypatch, tmp_path, carried):
+    """cu_physics=7 holds droplet and ice number rates between cumulus calls;
+    a run resumed between two calls went on without them until the next one."""
+    import gpuwm.core.cam5_runtime as cam
+
+    monkeypatch.setattr(cam, "cp", _NumpyCupyShim)
+    cfg = _cfg(moist=True, mp_physics=10, bl_pbl_physics=2, sf_sfclay_physics=2,
+               cu_physics=7, cudt_minutes=5.0, bldt=0.0)
+
+    def build():
+        state, driver = _shim_driver_state(cfg, monkeypatch)
+        _fill_setup(state)
+        cam.initialize_fields(driver.fields, cfg)       # as initialize_physics does
+        driver.cumulus_callable = cam.CAMDeepConvection()
+        return state, driver
+
+    state, driver = build()
+    state.mup[...] = np.float32(120.0)
+    driver.fields["cam_held_rqcncuten"][...] = np.float32(7.0)
+    driver.fields["cam_held_rqincuten"][...] = np.float32(3.0)
+    driver.recouple_cumulus_tendencies(state, cfg)
+    held = driver.cumulus_tendencies.extra_scalars
+    assert set(held) == {"nc", "ni"} and held["nc"].any() and held["ni"].any()
+    state.mup[...] = np.float32(121.0)          # the mass moves on, the held rate does not
+    path = restart.write_restart(tmp_path / "cam.npz", state, cfg)
+    if not carried:
+        path = _rewrite_restart_archive(path, tmp_path / "older.npz", lambda payload, _header: [
+            payload.pop(key) for key in list(payload) if "cumulus_tendencies/extra_scalars" in key])
+
+    fresh, resumed = build()
+    # The streamed reader fills its host store from the same file.
+    from tilestream import physics_inventory, restart_stream
+    prefix = "driver/cumulus_tendencies/extra_scalars/"
+    store = {key: value.copy() for key, value in
+             physics_inventory.carrier_manifest(fresh).items()}
+    restart_stream.validate_streamed_restart(
+        path, store, cfg, template_state=fresh, scalars={},
+        setup=restart_stream.capture_domain_setup(fresh)).apply()
+    restart.restore_restart(path, fresh, cfg)
+    again = getattr(resumed.cumulus_tendencies, "extra_scalars", None) or {}
+    assert set(again) == {"nc", "ni"}
+    for name, rate in held.items():
+        assert store[prefix + name].tobytes() == again[name].tobytes(), name
+        if carried:
+            assert again[name].tobytes() == rate.tobytes(), name
+        else:
+            np.testing.assert_allclose(again[name], rate, rtol=1e-2)
+    from gpuwm.core.preflight import physics_array_shapes
+    assert physics_array_shapes(cfg)["cumulus_tendencies/extra_scalars/nc"] == state.p.shape
 
 
 def test_current_restart_rejects_missing_canonical_kf_phase_member(
@@ -1641,6 +1761,39 @@ def test_nssl2_restart_contract_pins_exact_canonical_inventory(
     assert not (manifest & restart.NSSL2_LEGACY_RESTART_ALIASES)
     assert header["driver"]["microphysics_updates"] == 2
     assert header["elapsed_seconds"] == 2 * cfg.dt
+
+
+def test_nssl2_restart_brings_the_archive_of_a_nest_that_has_moved(
+        monkeypatch, tmp_path):
+    """A moved nest's checkpoint holds the rain of the ground it has left.
+
+    The state it is restored into has no such archive, and the count of the
+    arrays refused the checkpoint: "MP18 scratch inventory mismatch".
+    """
+    from gpuwm.core.nest_accumulation import META, PREFIX, install
+
+    cfg, moved, driver = _nssl2_restart_fixture(monkeypatch, seed=7)
+    _advance_nssl2_restart_fixture(moved, driver, cfg, 2)
+    archive = {PREFIX + slot: np.full((cfg.ny, cfg.nx + 3), 2.5, np.float32)
+               for slot in restart.NSSL2_RESTART_PRECIPITATION_SLOTS
+               if slot in ("mp_rainnc", "mp_snownc", "mp_graupelnc", "mp_hailnc")}
+    archive[META] = np.array([3, 0, 0, 0], np.int64)
+    install(moved, archive)
+    path = restart.write_restart(tmp_path / "moved.npz", moved, cfg)
+
+    _, resumed, _ = _nssl2_restart_fixture(monkeypatch, seed=99)
+    restart.restore_restart(path, resumed, cfg)
+    assert _nssl2_restart_bytes(resumed) == _nssl2_restart_bytes(moved)
+    np.testing.assert_array_equal(resumed._scratch[META], [3, 0, 0, 0])
+
+    # Any other array too many is refused as before.
+    header = restart.read_restart_header(path)
+    with np.load(path) as saved:
+        stored = {key: saved[key] for key in header["array_manifest"]}
+    stored["scratch/mp_unknown"] = stored["scratch/mp_rainnc"]
+    with pytest.raises(restart.RestartMismatchError, match="extra .'scratch/mp_unknown'."):
+        restart._validate_nssl2_stored_restart_state(
+            header, stored, resumed, cfg, path, 2 * cfg.dt)
 
 
 def test_nssl2_split_run_restart_continuation_is_bitwise(
@@ -2860,6 +3013,17 @@ def _unwind_v7_inverse_binding(header):
             header[name] = _V6_SETUP_HASHES.get(header[name], header[name])
 
 
+@dataclass
+class _DomainCfg:
+    """The part of a DomainConfig a restart reads; a dataclass, as that is."""
+    grid_id: int
+    parent_id: int
+    run: RunConfig
+    i_parent_start: int
+    j_parent_start: int
+    start_time: object = None
+
+
 def _sealed_tree_fixture(monkeypatch, *, forcing_count: int,
                          run_seconds: float, payload_seed: int,
                          nwp_diagnostics: int = 0, run_overrides=None):
@@ -2904,8 +3068,8 @@ def _sealed_tree_fixture(monkeypatch, *, forcing_count: int,
     root_state._lateral_boundary_device = SimpleNamespace(
         rolling=False, clock=root_clock)
     root = SimpleNamespace(
-        cfg=SimpleNamespace(
-            grid_id=1, parent_id=0, run=root_cfg, start_time=None,
+        cfg=_DomainCfg(
+            grid_id=1, parent_id=0, run=root_cfg,
             i_parent_start=1, j_parent_start=1),
         state=root_state, clock=root_clock, parent=None, children=[],
         coupler=None, _started=True)
@@ -2917,8 +3081,8 @@ def _sealed_tree_fixture(monkeypatch, *, forcing_count: int,
             self.valid = False
 
     child = SimpleNamespace(
-        cfg=SimpleNamespace(
-            grid_id=2, parent_id=1, run=child_cfg, start_time=None,
+        cfg=_DomainCfg(
+            grid_id=2, parent_id=1, run=child_cfg,
             i_parent_start=20, j_parent_start=18),
         state=child_state, clock=clock(2), parent=root, children=[],
         coupler=Coupler(), _started=True)
@@ -3012,6 +3176,66 @@ def test_a_nested_runs_checkpoint_still_refuses_another_radiation(monkeypatch, t
         run_overrides=dict(ra_physics=1, ra_lw_physics=-1, ra_sw_physics=-1, cu_physics=0, cudt_minutes=5.0))
     with pytest.raises(restart.RestartMismatchError, match="ra_lw_physics"):
         restart.restore_tree_restart(root_path, resumed)
+
+
+def _two_way_tree(monkeypatch, payload_seed, children=None):
+    """The sealed tree fixture with a base its nests have fed back into d01."""
+    from gpuwm.state_serialization_contract import (
+        FEEDBACK_BASE_ATTRS, FEEDBACK_TERRAIN_ATTRS, retain_feedback_setup)
+    model, start = _sealed_tree_fixture(
+        monkeypatch, forcing_count=2, run_seconds=7200.0, payload_seed=payload_seed,
+        run_overrides=dict(terrain_opt=1))
+    if children is not None:
+        names = FEEDBACK_BASE_ATTRS + FEEDBACK_TERRAIN_ATTRS
+        state = model.root.state
+        retain_feedback_setup(state, {name: getattr(state, name) for name in names})
+        for index, name in enumerate(names):
+            getattr(state, name)[...] += np.float32(index + 1)
+        state.set_base_geopotential(state.phb)
+        state._feedback_base_children = children
+    return model, start
+
+
+def test_a_two_way_nest_inside_a_nest_resumes_from_its_checkpoint(monkeypatch, tmp_path):
+    """Three domains with ``feedback = 1``: d02's key in d01's header names d03 too, and every resume was refused
+    ("malformed strict feedback child position")."""
+    from gpuwm.core.nest import NestCoupler
+    d02 = SimpleNamespace(state=SimpleNamespace(_feedback_base_children={'3': [5, 6]}))
+    key = NestCoupler._feedback_base_key(SimpleNamespace(
+        registrations={'m': SimpleNamespace(i_parent_start=20, j_parent_start=18)}, child_node=d02))
+    assert key == [20, 18, {'3': [5, 6]}]
+    source, start = _two_way_tree(monkeypatch, 31, {'2': key})
+    path = restart.write_tree_restart(tmp_path, source, start + timedelta(seconds=3600))
+    resumed, _ = _two_way_tree(monkeypatch, 91)
+    restart.restore_tree_restart(path, resumed)
+    np.testing.assert_array_equal(resumed.root.state.phb, source.root.state.phb)
+    assert resumed.root.state._feedback_base_children == {'2': key}
+    # The coupler knows the base is there, so the next feedback does not write it again.
+    assert resumed.node(2).coupler._wrf_base_fed_back == key
+
+    # A nest that is not where the checkpoint had it is still refused.
+    moved, _ = _two_way_tree(monkeypatch, 91)
+    moved.node(2).cfg.i_parent_start = 21
+    with pytest.raises(restart.RestartMismatchError):
+        restart.restore_tree_restart(path, moved)
+
+
+def test_a_run_whose_two_way_nest_has_retired_resumes_from_its_checkpoint(monkeypatch, tmp_path):
+    """The parent keeps the base a retired nest fed back, and names the nest: every later checkpoint was refused
+    ("strict feedback base child placement disagrees with the restored tree")."""
+    from gpuwm.runtime import _detach_retired_children
+    source, start = _two_way_tree(monkeypatch, 31, {'2': [20, 18], '3': [5, 6]})
+    retired = SimpleNamespace(cfg=SimpleNamespace(grid_id=3), parent=source.root, children=[],
+                              state=SimpleNamespace(), _started=True)
+    source.root.children.append(retired)
+    source.nodes_by_grid_id[3] = retired
+    source._prepared_by_grid_id = {}
+    assert _detach_retired_children(source, [3], None, None) == [3]
+    path = restart.write_tree_restart(tmp_path, source, start + timedelta(seconds=3600))
+    resumed, _ = _two_way_tree(monkeypatch, 91)
+    restart.restore_tree_restart(path, resumed)
+    np.testing.assert_array_equal(resumed.root.state.phb, source.root.state.phb)
+    assert resumed.node(2).coupler._wrf_base_fed_back == [20, 18]
 
 
 def test_reproducible_single_domain_restart_keeps_unique_generation_paths(
@@ -3125,8 +3349,11 @@ def test_tree_restart_past_the_stop_tick_refuses_and_names_the_remedy(
 #: construction, so it is excluded here, and the digests below keep the
 #: values they were pinned at before it existed.  Nothing else about the
 #: header moved with it.
+#:
+#: ``boundary_intervals`` says again, one digest for each interval, what
+#: ``setup_fingerprint`` binds as a whole and stays in the digests below.
 _VOLATILE_CHECKPOINT_HEADER = ("created", "producer", "checkpoint_set_id",
-                               "written_mode")
+                               "written_mode", "boundary_intervals")
 
 #: The terrain clock every digest below was pinned under.  From 2.8.8 the
 #: default is "local_face", which the echo and the restart identity bind
@@ -3141,8 +3368,13 @@ _VOLATILE_CHECKPOINT_HEADER = ("created", "producer", "checkpoint_set_id",
 #: test_the_wrf480_solar_default_moves_only_the_solar_binding below.
 #: And the model top: from 3.0.20 (4acdea8bad3) a file that says nothing
 #: leaves it open, and every digest below was pinned with it sealed.
+#: And the edge rows' pull of the column mass: from 3.1.4 the default is
+#: WRF 4.8.1's ("wrf_481"), which a run with an edge writes down.  That it
+#: moves its own entry and nothing else is
+#: test_the_wrf481_mass_relaxation_default_moves_only_its_own_binding below.
 _PINNED_UNDER_MEASURED_CLOCK = {"terrain_clock": "measured",
                                 "solar_generation": "wrf_461",
+                                "mu_relax_version": "wrf_480",
                                 "top_lid": True}
 
 #: The format stamp every historical digest in this file and its two
@@ -3313,14 +3545,15 @@ def _member_names(path) -> list[str]:
 #: every older reconstruction unwinds the same members
 #: (_digest_without_config_keys unwind_hailcast).
 #:
-#: RE-PINNED for tc/nest's fixed-frame nest accumulation archive (2.9.7):
-#: a nested domain's echo carries nest_accumulation_archive at its default
-#: True, so the child's header and its two derived physics hashes move; the
-#: root is not nested and keeps its digest.  The attribution is
-#: test_the_checkpoint_pins_moved_for_the_nest_archive_and_nothing_else:
-#: dropping that key recovers the previous child digest
-#: (_PRE_NEST_ARCHIVE_CHILD_DIGEST), and every older reconstruction unwinds it
-#: (_digest_without_config_keys unwind_nest_archive).
+#: tc/nest's fixed-frame nest accumulation archive (2.9.7) was on by default
+#: until 3.1.3, and a nested domain's echo carried
+#: nest_accumulation_archive = True.  RE-PINNED when the parent's rain became
+#: the rule on new ground: the echo leaves the key out again, so the child's
+#: digest without the later hailcast_version key is the one from before the
+#: archive, to the bit (_PRE_HAILCAST_VERSION_CHILD_DIGEST =
+#: _PRE_NEST_ARCHIVE_CHILD_DIGEST).  A nest that keeps nest-only totals still
+#: echoes the key, and dropping it gives the same digest:
+#: test_the_echo_of_nest_only_rain_totals_is_one_key_and_nothing_else.
 #:
 #: RE-PINNED for the HAILCAST generation header key (fix/hailcast-resume,
 #: 2.9.11): every checkpoint records header["hailcast_version"], the stone
@@ -3333,14 +3566,13 @@ def _member_names(path) -> list[str]:
 _LIFECYCLE_FREE_ROOT_DIGEST = \
     "302d86acaf0d77d3d25e8f755de77ab95098c77e32cd58176626268020d330e8"
 _LIFECYCLE_FREE_CHILD_DIGEST = \
-    "43d111c85cd641c28611e414d07dfb955a81f4e52c5ebb11d95e62ad5190d989"
+    "97da1667a8d8b11af62dd9d248fb18eb24f73620210a275fe82d50a880b5598a"
 #: The pair above before the hailcast_version header key.
 _PRE_HAILCAST_VERSION_ROOT_DIGEST = \
     "72c1bf64128f7686fb82e04d6430d3140a899faa3c6aba319bfe73e1f01ef5e8"
-_PRE_HAILCAST_VERSION_CHILD_DIGEST = \
-    "c63b17c9cb1bb4966f81f9f9ca15ca448629c483356ad828f3f824596d8c62d3"
 _PRE_NEST_ARCHIVE_CHILD_DIGEST = \
     "cce75c2551272396fa9cdbbb69701612922d73ce5e006054cb2a510546d05354"
+_PRE_HAILCAST_VERSION_CHILD_DIGEST = _PRE_NEST_ARCHIVE_CHILD_DIGEST
 
 #: The pair above before the HAILCAST slots joined the checkpoint.
 _PRE_HAILCAST_ROOT_DIGEST = \
@@ -3457,7 +3689,7 @@ def _digest_without_config_keys(path, keys, *, config_overrides=None,
 
     ``unwind_nest_archive`` (default on: every digest this reconstructs
     predates tc/nest) drops ``nest_accumulation_archive`` from the echo, which
-    a nested domain writes at its default True.
+    a nested domain writes when it keeps nest-only rain totals.
 
     ``unwind_hailcast_version`` (default on: every digest this reconstructs
     predates fix/hailcast-resume) drops the ``hailcast_version`` header key,
@@ -3623,6 +3855,39 @@ def test_the_local_face_default_moves_only_the_clock_binding(
                 != old["physics_setup"].get(key)} == {"configuration_sha256"}
 
 
+def test_the_wrf481_mass_relaxation_default_moves_only_its_own_binding(
+        monkeypatch, tmp_path):
+    """From 3.1.4 the default mu_relax_version is "wrf_481" and it binds.
+
+    THE CONCRETE BREAKAGE THIS PREVENTS: a checkpoint-format change riding
+    in under that default, hidden because the digests above are pinned
+    under "wrf_480"; and a checkpoint of the older generation resumed under
+    the newer one with nothing in it to tell them apart.
+    """
+    default = _written_sealed_tree_members(monkeypatch, tmp_path / "default", None)
+    older = _written_sealed_tree_members(
+        monkeypatch, tmp_path / "older", {"mu_relax_version": "wrf_480"})
+    assert sorted(default) == sorted(older) == ["d01", "d02"]
+    for member in default:
+        live, live_arrays = default[member]
+        old, old_arrays = older[member]
+        assert live_arrays == old_arrays
+        assert live["config"]["mu_relax_version"] == "wrf_481"
+        assert "mu_relax_version" not in old["config"]
+        moved = {key for key in set(live) | set(old)
+                 if key not in _VOLATILE_CHECKPOINT_HEADER
+                 and live.get(key) != old.get(key)}
+        assert moved == {"config", "physics_setup",
+                         "physics_setup_fingerprint"}
+        assert {key for key in set(live["config"]) | set(old["config"])
+                if live["config"].get(key) != old["config"].get(key)} \
+            == {"mu_relax_version"}
+        assert {key for key in set(live["physics_setup"])
+                | set(old["physics_setup"])
+                if live["physics_setup"].get(key)
+                != old["physics_setup"].get(key)} == {"configuration_sha256"}
+
+
 def test_the_wrf480_solar_default_moves_only_the_solar_binding(
         monkeypatch, tmp_path):
     """From 2.9.0 the default solar generation is "wrf_480" and it binds.
@@ -3698,20 +3963,52 @@ def test_a_lifecycle_free_tree_checkpoint_is_byte_identical(
         _LIFECYCLE_FREE_CHILD_DIGEST
 
 
-def test_the_checkpoint_pins_moved_for_the_nest_archive_and_nothing_else(
+def test_the_echo_of_nest_only_rain_totals_is_one_key_and_nothing_else(
         monkeypatch, tmp_path):
-    """tc/nest's archive key moved the nested child's echo, not the format."""
+    """The archive key moves the nested child's echo, not the format."""
     source, start = _sealed_tree_fixture(
         monkeypatch, forcing_count=2, run_seconds=3600.0, payload_seed=31,
-        run_overrides=_PINNED_UNDER_MEASURED_CLOCK)
+        run_overrides={**_PINNED_UNDER_MEASURED_CLOCK, "nest_accumulation_archive": True})
     restart.write_tree_restart(tmp_path, source, start + timedelta(seconds=3600))
     child_path = next(p for p in tmp_path.glob("gpuwmrst_d02_*.npz"))
     assert restart.read_restart_header(child_path)["config"][
         "nest_accumulation_archive"] is True
-    assert _canonical_member_digest(child_path) == _LIFECYCLE_FREE_CHILD_DIGEST
-    assert _LIFECYCLE_FREE_CHILD_DIGEST != _PRE_NEST_ARCHIVE_CHILD_DIGEST
+    assert _canonical_member_digest(child_path) != _LIFECYCLE_FREE_CHILD_DIGEST
     assert _digest_without_config_keys(
         child_path, (), unwind_hailcast=False) == _PRE_NEST_ARCHIVE_CHILD_DIGEST
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_a_nests_run_goes_on_with_the_rain_totals_it_began_with(
+        monkeypatch, tmp_path, capsys, stored):
+    """THE BREAKAGE THIS PREVENTS: nest-only totals were the default until 3.1.3, so a nest's checkpoint of that
+    version was refused, or went on with half of its ground on one rule and half on the other."""
+    def tree(seed, nest_only):
+        source, start = _sealed_tree_fixture(
+            monkeypatch, forcing_count=2, run_seconds=7200.0, payload_seed=seed,
+            run_overrides={"nest_accumulation_archive": nest_only})
+        _bind_tree_identity(source)
+        return source, start
+
+    from gpuwm.io.restart_continuation import checkpoint_settings
+
+    source, start = tree(31, stored)
+    root_path = restart.write_tree_restart(tmp_path / "a", source, start + timedelta(seconds=3600))
+    asked, _ = tree(61, not stored)
+    # What the configuration does not name is taken from the checkpoint before the model is built (keep_settings) ...
+    _, before = checkpoint_settings(root_path, {2: asked.node(2).cfg.run})
+    assert before[2]["nest_accumulation_archive"] is stored
+    # ... and what it names is taken and said, never refused: no value of the forecast reads it.
+    restart.restore_tree_restart(root_path, asked)
+    assert asked.node(2).cfg.run.nest_accumulation_archive is not stored
+    assert "the rain totals of d02" in "".join(capsys.readouterr())
+    resumed, _ = tree(61, stored)
+    restart.restore_tree_restart(root_path, resumed)
+    assert "the rain totals of d02" not in "".join(capsys.readouterr())
+    # Its own next checkpoint says so too, so a second resume keeps it.
+    restart.write_tree_restart(tmp_path / "b", resumed, start + timedelta(seconds=3600))
+    echo = restart.read_restart_header(next((tmp_path / "b").glob("gpuwmrst_d02_*.npz")))["config"]
+    assert echo.get("nest_accumulation_archive", False) is stored
 
 
 def test_the_checkpoint_pins_moved_for_the_moist_cq_default_and_nothing_else(
@@ -3888,7 +4185,10 @@ def test_a_lifecycle_free_tree_checkpoint_names_no_lifecycle_key(
     assert "nest_lifecycle" not in header
     assert "relocation" not in header
     assert sorted(header) == [
-        "array_manifest", "case", "checkpoint_set_id", "config", "created",
+        "array_manifest",
+        # One digest for each boundary interval, so a run that is given
+        # fewer of them can be compared (restart_continuation.boundary_intervals).
+        "boundary_intervals", "case", "checkpoint_set_id", "config", "created",
         "domain_ids", "domain_lifecycle", "domain_start_ticks",
         "domain_start_time", "driver", "dtbc_fp32_bits", "elapsed_seconds",
         "elapsed_ticks", "experiment_fingerprint", "format_version",
@@ -4775,6 +5075,37 @@ def test_a_leg_cadence_mismatch_refuses_and_names_both(
     assert "360" in message and "900" in message
 
 
+@pytest.mark.parametrize("cadence_s, refused", [(None, False), (900.0, True)])
+def test_a_follower_without_a_dormant_slot_may_change_the_history_interval(
+        monkeypatch, tmp_path, cadence_s, refused):
+    """No slot, no legs: the stored cadence is the root's history interval,
+    which docs/public/RESTARTS.md lets a resume change.  A [relocation]
+    cadence_seconds set at the resume is another matter: it is when the
+    tracker looks, and stays refused."""
+    from dataclasses import replace as _replace
+
+    model, start = _lifecycle_tree_fixture(monkeypatch, spawn=False)
+    history_s = float(model.root.cfg.run.output_interval_s)
+    model._spawn_leg_seconds = history_s
+    root_path = restart.write_tree_restart(
+        tmp_path, model, start + timedelta(seconds=3600))
+    live, _ = _lifecycle_tree_fixture(monkeypatch, spawn=False)
+    assert history_s != 900.0
+    live._spawn_leg_seconds = 900.0
+    exp = live._declared_experiment
+    publish_declared_experiment(live, _replace(exp, relocation=_replace(
+        exp.relocation, enabled=True, grid_id=2, cadence_seconds=cadence_s,
+        follow=_legacy_follow_config())))
+
+    if refused:
+        with pytest.raises(restart.RestartMismatchError, match="stops every"):
+            restart.read_tree_lifecycle_header(root_path, live)
+        return
+    peek = restart.read_tree_lifecycle_header(root_path, live)
+    assert peek.spawn is None
+    assert sorted(peek.followers) == ["2"]
+
+
 def test_a_leg_cadence_absent_on_either_side_is_tolerated(
         monkeypatch, tmp_path):
     """``None`` says a route ran no leg walk and therefore states no
@@ -5281,6 +5612,10 @@ def test_cli_run_passes_restart_through(monkeypatch, tmp_path, capsys):
     from types import SimpleNamespace
 
     import gpuwm.cli as cli
+    from gpuwm import forecast_gpu
+
+    # The command asks for a card before it reads the configuration; this test starts no forecast.
+    monkeypatch.setattr(forecast_gpu, "forecast_gpu_gap", lambda *a, **k: None)
 
     calls = []
     cfg = SimpleNamespace(case="real74_d01")

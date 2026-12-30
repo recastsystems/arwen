@@ -343,6 +343,97 @@ def test_a_deeper_child_starts_with_its_parents_vertical_balance(
 
 
 # --------------------------------------------------------------------------
+# The parent's levels on another hybrid coordinate.
+# --------------------------------------------------------------------------
+
+def _acceleration_on(coordinate, znw, *, mu, phi, theta, qv):
+    hy = compute_hybrid_coeffs(np.asarray(znw, dtype=np.float64), *coordinate, float(c.P0), P_TOP)
+    full = hy["c3f"] * mu + hy["c4f"] + P_TOP
+    half = hy["c3h"] * mu + hy["c4h"] + P_TOP
+    alt = np.diff(phi) / (half * np.log(full[:-1] / full[1:]))
+    pressure = c.P0 * (c.RD * theta * (1.0 + c.RVOVRD * qv) / (c.P0 * alt)) ** (c.CP / c.CV)
+    weight = (half[:-1] - half[1:]) * (1.0 + 0.5 * (qv[:-1] + qv[1:]))
+    return c.G * ((pressure[:-1] - pressure[1:]) / weight - 1.0)
+
+
+@pytest.mark.parametrize("parent, child", [((2, 0.2), (0, 0.2)), ((1, 0.0), (2, 0.2)), ((2, 0.2), (2, 0.4))])
+@pytest.mark.parametrize("levels", [None, 20])
+def test_a_child_on_another_hybrid_coordinate_holds_its_parents_column(tmp_path, parent, child, levels):
+    """The child's levels lie at other pressures: mass, water and balance are the parent's all the same."""
+    path = tmp_path / "parent.nc"
+    parent_znw = _deep_history(path, datetime(1974, 4, 3, 12), nz=16, hybrid_opt=parent[0], etac=parent[1])
+    child_znw = np.asarray(parent_znw, dtype=np.float32).astype(np.float64) if levels is None else _ladder(levels, 2.0)
+    eta = None if levels is None else child_znw
+    cfg = _cfg(child_znw.size - 1, eta_levels=eta, hybrid_opt=child[0], etac=child[1], hypsometric_opt=2)
+    asked = dict(source_mp_physics=8, backend="cpu", child_eta_levels=eta, child_cfg=cfg)
+    initial = interpolate_parent_initial_state(path, _placement(), **asked)
+    assert (initial.receipt["hybrid_opt"], initial.receipt["etac"]) == child
+    remap = initial.receipt["vertical_remap"]
+    assert (remap["parent_hybrid_opt"], remap.get("levels")) == (parent[0], "the parent's" if levels is None else None)
+    initial_with_evidence = interpolate_parent_initial_state(
+        path, _placement(), physics_binding=_physics_binding(tmp_path), backend="cpu", child_eta_levels=eta,
+        child_cfg=cfg)
+    state = build_offline_child_domain_state(initial_with_evidence, cfg, array_module=np)
+
+    # The coordinate the state integrates on is the child's own.
+    hy = compute_hybrid_coeffs(child_znw, *child, float(c.P0), P_TOP)
+    np.testing.assert_allclose(np.asarray(state.c1h), hy["c1h"], rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(np.asarray(state.pb)[:, 2, 2], hy["c3h"] * MUB + hy["c4h"] + P_TOP, rtol=1e-6)
+
+    mu = np.asarray(state.total_mu(), dtype=np.float64)
+    before = dry_mass_edges(parent_znw, hybrid_opt=parent[0], etac=parent[1], p_top=P_TOP, mu=mu)
+    after = dry_mass_edges(child_znw, hybrid_opt=child[0], etac=child[1], p_top=P_TOP, mu=mu)
+    with netCDF4.Dataset(path) as dataset:
+        column = {name: np.asarray(dataset[name][0, :, 5, 5], dtype=np.float64)
+                  for name in ("PHB", "PH", "T", "QVAPOR")}
+    held = column_integral(before, np.broadcast_to(column["QVAPOR"][:, None, None], (16, 6, 6)))
+    given = column_integral(after, np.asarray(state.qv, dtype=np.float64))
+    assert np.abs((given - held) / held).max() < 1e-6
+
+    # A start that falls would be 9.8 here; the parent's own departure is all there is.
+    fields = {name: np.asarray(initial.fields[name], dtype=np.float64)[:, 2, 2] for name in ("PHB", "PH", "T")}
+    qv = np.asarray(initial.microphysics["qv"], dtype=np.float64)[:, 2, 2]
+    theirs = _acceleration_on(parent, parent_znw, mu=MUB, phi=column["PHB"] + column["PH"],
+                              theta=column["T"] + 300.0, qv=column["QVAPOR"])
+    ours = _acceleration_on(child, child_znw, mu=MUB, phi=fields["PHB"] + fields["PH"],
+                            theta=fields["T"] + 300.0, qv=qv)
+    assert np.abs(ours).max() < 2.0 * np.abs(theirs).max() + 0.05
+
+    # The edge is coupled with the child's coordinate and lies on the start.
+    frame = interpolate_parent_boundary_snapshot(path, _placement(), **asked)
+    half, full = (hy["c1h"] * MUB + hy["c2h"])[:, None, None], (hy["c1f"] * MUB + hy["c2f"])[:, None, None]
+    np.testing.assert_allclose(np.asarray(frame.fields["phi"], dtype=np.float64) / full, initial.fields["PH"],
+                               rtol=0, atol=0.05)
+    for name, start in (("theta", initial.fields["T"]), ("qv", initial.microphysics["qv"])):
+        np.testing.assert_allclose(np.asarray(frame.fields[name], dtype=np.float64) / half, start, rtol=2e-6, atol=3e-5)
+
+
+@pytest.mark.parametrize("parent, child", [((0, 0.2), (1, 0.4)), ((2, 0.2), (2, float(np.float32(0.2))))])
+def test_two_names_of_one_coordinate_move_nothing(tmp_path, parent, child):
+    """Options 0 and 1 are the same coordinate and read no etac; a history holds etac as FP32."""
+    path = tmp_path / "parent.nc"
+    _deep_history(path, datetime(1974, 4, 3, 12), nz=8, hybrid_opt=parent[0], etac=parent[1])
+    states = []
+    for option, bend in (parent, child):
+        cfg = _cfg(8, hybrid_opt=option, etac=bend)
+        initial = interpolate_parent_initial_state(
+            path, _placement(), physics_binding=_physics_binding(tmp_path), backend="cpu", child_cfg=cfg)
+        assert initial.receipt["vertical_remap"] is None
+        states.append(build_offline_child_domain_state(initial, cfg, array_module=np))
+    for name in _BASELINE_MATCHED_LADDER:
+        assert np.array_equal(*(np.asarray(getattr(state, name)) for state in states)), name
+
+
+def test_a_state_prepared_on_the_parents_coordinate_is_not_built_on_another(tmp_path):
+    path = tmp_path / "parent.nc"
+    _deep_history(path, datetime(1974, 4, 3, 12), nz=8)
+    initial = interpolate_parent_initial_state(
+        path, _placement(), physics_binding=_physics_binding(tmp_path), backend="cpu")
+    with pytest.raises(OfflineChildContractError, match="hybrid_opt=1.*prepared"):
+        build_offline_child_domain_state(initial, _cfg(8, hybrid_opt=1), array_module=np)
+
+
+# --------------------------------------------------------------------------
 # The three parameters that must stay shared.
 # --------------------------------------------------------------------------
 
@@ -664,3 +755,15 @@ def test_a_masked_value_in_a_later_frame_is_refused_before_the_child_steps(
     assert message.startswith(f"{later}/T has 1 missing or non-finite value")
     assert "south_north=4, west_east=4" in message
     assert "restored or regenerated" in message
+
+
+@pytest.mark.parametrize("own_levels", [False, True])
+@pytest.mark.parametrize("coordinate", [dict(etac=0.3), dict(hybrid_opt=0)])
+def test_the_reader_of_the_ground_under_the_child_moves_it_to_its_coordinate(
+        tmp_path, monkeypatch, coordinate, own_levels):
+    """The columns under the child alone give the words of the whole parent on the child's own coordinate too."""
+    import test_parent_window as window
+
+    monkeypatch.setattr(window, "_cfg", lambda nz, **how: _cfg(nz, **how, **coordinate))
+    contract, placement = window._archive(tmp_path)
+    window._compare(contract, placement, "cpu", remap=own_levels)

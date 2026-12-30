@@ -211,12 +211,36 @@ def stored_sinalpha(sinalpha, longitude, *, map_proj, truelat1, stand_lon):
     default stores the true angle, which the field already is where its sign
     is not geogrid's.
     """
-    if (int(map_proj) not in (1, 2) or float(truelat1) >= 0.0
-            or _stores_geogrids_rotation()):
+    if _stores_geogrids_rotation():
+        return sinalpha
+    return earth_sinalpha(sinalpha, longitude, map_proj=map_proj, truelat1=truelat1, stand_lon=stand_lon)
+
+
+def earth_sinalpha(sinalpha, longitude, *, map_proj, truelat1, stand_lon):
+    """A file's SINALPHA as the sine that turns its winds to east and north,
+    ``u_east = u COSALPHA - v SINALPHA``, in every numerics mode.
+
+    geogrid's field has the northern sign on a southern Lambert or polar grid
+    too, and WRF and strict numerics carry it into wrfout; one with the true
+    sign comes back as it is. The Rust readers have the same rule
+    (``netcrust::earth_sine``, wrf-core's ``earth_sine``).
+    """
+    if int(map_proj) not in (1, 2) or float(truelat1) >= 0.0:
         return sinalpha
     west = _wrap180(float(stand_lon) - np.asarray(longitude, dtype=np.float64))
     geogrids = float(np.sum(np.asarray(sinalpha, dtype=np.float64) * west)) > 0.0
     return -np.asarray(sinalpha) if geogrids else sinalpha
+
+
+def dataset_sinalpha(dataset, record=0):
+    """SINALPHA of one record of an open wrfout, through :func:`earth_sinalpha`."""
+    sina = np.asarray(dataset.variables["SINALPHA"][record])
+    held = {name: getattr(dataset, name, None) for name in ("MAP_PROJ", "TRUELAT1", "STAND_LON")}
+    if None in held.values() or "XLONG" not in dataset.variables:
+        return sina
+    return np.asarray(earth_sinalpha(
+        sina, np.asarray(dataset.variables["XLONG"][record]), map_proj=held["MAP_PROJ"],
+        truelat1=held["TRUELAT1"], stand_lon=held["STAND_LON"]))
 
 
 class ProjectedGrid:
@@ -493,12 +517,36 @@ class ProjectedGrid:
         bridge = rust_bridge.route("projection arrays")
         if bridge is None:
             return None
+        held = self.__dict__.get("_held_arrays")
+        if held is not None and all((stagger, kind) in held for kind in kinds):
+            # A copy each: a caller may write into what it asked for.
+            return tuple(held[stagger, kind].copy() for kind in kinds)
         handle = self._rust_handle(bridge)
         ny, nx = self._stagger_shape(stagger)
         if len(kinds) > 1:
             return bridge.grid_arrays(handle, stagger, kinds, ny, nx)
         return tuple(bridge.grid_array(handle, stagger, kind, ny, nx)
                      for kind in kinds)
+
+    def hold_arrays(self) -> None:
+        """Work out what one placement of a nest asks of its grid, in one call, and answer from it until
+        :meth:`release_arrays`: every field at the mass points, coordinates and map factor at the U and V points.
+
+        A move asked for them in a dozen calls, each of which worked the coordinates out again: a seventh of the
+        move, with the card idle.  Without the library nothing is held and every array is made when it is asked for.
+        """
+        from . import rust_bridge
+        bridge = rust_bridge.route("projection arrays")
+        if bridge is not None:
+            held = bridge.grid_set(self._rust_handle(bridge), [
+                (stagger, kind, self._stagger_shape(stagger))
+                for stagger, kinds in ((0, range(7)), (1, range(3)), (2, range(3))) for kind in kinds])
+            if held is not None:
+                self.__dict__["_held_arrays"] = held
+
+    def release_arrays(self) -> None:
+        """Let the arrays of :meth:`hold_arrays` go."""
+        self.__dict__.pop("_held_arrays", None)
 
     def native_static_geometry(self):
         """Generate the static geometry using one mass-coordinate pass.
@@ -717,6 +765,11 @@ class ProjectedGrid:
                 f"a translated extent needs at least one cell per axis, "
                 f"got e_we={e_we}, e_sn={e_sn}")
         cls = type(base)
+        if issubclass(cls, _TranslatedGridMixin):
+            # A nest born inside a nest that had moved: ``nest`` gave it its
+            # parent's class.  Named breakage: its first shift wrapped that
+            # class once more, a TypeError in the middle of the forecast.
+            cls = next(k for k in cls.__mro__[1:] if not issubclass(k, _TranslatedGridMixin) and k is not _TranslatedGridMixin)
         translated_cls = _TRANSLATED_GRID_CLASSES.get(cls)
         if translated_cls is None:
             translated_cls = type(
@@ -1083,8 +1136,9 @@ def grids_from_wps_namelist(path) -> list[ProjectedGrid]:
     proj = str(v.get("map_proj", ["lambert"])[0]).lower()
     cls = projection_class(proj)
     max_dom = int(v.get("max_dom", [1])[0])
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text
-    domain_ids_from_wps_text(Path(path).read_text(encoding="utf-8-sig"), max_dom)
+    domain_ids_from_wps_text(read_namelist_text(path), max_dom)
     # Absent keys are a refusal that names them, not a KeyError traceback:
     # every door that reads the WPS twin (gpuwm go --dry-run's geography
     # check, fetch-geog --config) turns ValueError into a sentence and

@@ -1,4 +1,4 @@
-"""The exposed-strip failure, including A -> B -> A and checkpoint carry."""
+"""Nest-only rain totals (``nest_accumulation_archive = true``), including A -> B -> A and checkpoint carry."""
 from types import SimpleNamespace
 import numpy as np
 
@@ -75,35 +75,39 @@ def test_exposed_strips_zero_and_return_retains_nest_totals(tmp_path):
     assert capture(state)[META] is archive2[META]
 
 
-def test_legacy_off_policy_keeps_parent_seed_and_old_restart_echo():
+def test_new_ground_takes_the_parents_rain_and_the_choice_is_no_restart_mismatch():
+    """THE DEFECT: by default the ground a nest moved onto started at zero rain, and with feedback = 1 the next feedback
+    put that zero over the parent's own total."""
     from gpuwm.core.nest_accumulation import relocate
     from gpuwm.core.physics_continuation import parent_strip_accumulations
     from gpuwm.config import RunConfig
-    from gpuwm.io.restart import configuration_echo, _require_config_match, RestartMismatchError
-    import pytest
+    from gpuwm.io.restart import configuration_echo, _require_config_match
     run = RunConfig(nx=12, ny=12, nz=4, dx=3000., dy=3000.,
-                    ztop=20000., dt=10., run_seconds=3600.,
-                    nested=True, nest_accumulation_archive=False)
+                    ztop=20000., dt=10., run_seconds=3600., nested=True)
     cfg = SimpleNamespace(run=run, parent_grid_ratio=3,
                           i_parent_start=4, j_parent_start=4)
     parent = SimpleNamespace(state=SimpleNamespace(
-        existing_scratch=lambda name: np.full((run.ny, run.nx), 12., np.float32)),
+        existing_scratch={'mp_rainnc': np.full((run.ny, run.nx), 12., np.float32)}.get),
         cfg=SimpleNamespace(run=run))
     values = {'mp_rainnc': np.zeros((run.ny, run.nx), np.float32)}
-    legacy, _ = parent_strip_accumulations(parent, cfg, values)
+    parents, _ = parent_strip_accumulations(parent, cfg, values)
     archive, seed, _ = relocate({}, values, move(10, 12), 1, parent, cfg)
     assert not archive
-    np.testing.assert_array_equal(seed['mp_rainnc'], legacy['mp_rainnc'])
+    np.testing.assert_array_equal(seed['mp_rainnc'], 12.)
+    np.testing.assert_array_equal(seed['mp_rainnc'], parents['mp_rainnc'])
     echo = configuration_echo(run)
     assert 'nest_accumulation_archive' not in echo
-    _require_config_match(echo, run, 'legacy')
+    # A checkpoint of either rule is taken up under either setting: the nest keeps the checkpoint's
+    # (keep_settings, tests/test_a_run_keeps_its_settings.py).
     from dataclasses import replace
-    run = replace(run, nest_accumulation_archive=True)
-    with pytest.raises(RestartMismatchError, match='nest_accumulation_archive'):
-        _require_config_match(echo, run, 'legacy')
+    nest_only = replace(run, nest_accumulation_archive=True)
+    assert configuration_echo(nest_only)['nest_accumulation_archive'] is True
+    for stored in (run, nest_only):
+        for live in (run, nest_only):
+            _require_config_match(configuration_echo(stored), live, 'either')
 
 
-def test_archive_policy_reuses_prepared_initial_state_but_not_restart():
+def test_archive_policy_reuses_prepared_initial_state():
     from gpuwm.ingest.prepared_cache import (
         compare_prepared_domain_config, effective_prepared_domain_config)
     old = {'run': {'nx': 160, 'nested': True}}
@@ -115,7 +119,7 @@ def test_archive_policy_reuses_prepared_initial_state_but_not_restart():
             assert effective_prepared_domain_config(cached) == effective_prepared_domain_config(live)
 
 
-def test_old_checkpoint_physics_fingerprint_rebuilds_legacy_archive_policy():
+def test_the_physics_fingerprint_of_a_checkpoint_does_not_depend_on_the_rain_rule():
     from dataclasses import replace
     from gpuwm.config import RunConfig
     from gpuwm.io.restart import (
@@ -128,5 +132,5 @@ def test_old_checkpoint_physics_fingerprint_rebuilds_legacy_archive_policy():
     rebuilt = _run_config_from_header(old_echo)
     assert rebuilt is not None and rebuilt.nest_accumulation_archive is False
     assert _configuration_fingerprint(rebuilt) == _configuration_fingerprint(run)
-    assert _configuration_fingerprint(rebuilt) != _configuration_fingerprint(
+    assert _configuration_fingerprint(rebuilt) == _configuration_fingerprint(
         replace(run, nest_accumulation_archive=True))

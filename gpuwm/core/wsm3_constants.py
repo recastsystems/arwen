@@ -68,17 +68,19 @@ WSM3_SHALLOW_KMAX = 64
 WSM3_DEEP_KMAX = 80
 WSM3_KERNEL_LEVEL_TIERS = (WSM3_SHALLOW_KMAX, WSM3_DEEP_KMAX)
 #: ``(minimum, maximum)`` levels WSM3 admits: 2 (its interface interpolation
-#: reads a layer above and below) up to the deepest compiled tier.
-WSM3_VERTICAL_LEVEL_BOUNDS = (2, WSM3_DEEP_KMAX)
+#: reads a layer above and below) and no maximum: a column above the deepest
+#: tier runs from a workspace (gpuwm.core.column_lanes).
+WSM3_VERTICAL_LEVEL_BOUNDS = (2, None)
 
 
 def wsm3_level_tier(nz: int) -> int:
     """Return the ``WSM3_KMAX`` tier ``wsm3.cu`` compiles for ``nz``."""
     nz = int(nz)
-    minimum, maximum = WSM3_VERTICAL_LEVEL_BOUNDS
-    if not minimum <= nz <= maximum:
-        raise ValueError(
-            f"WSM3 requires {minimum} <= nz <= {maximum}, got {nz}")
+    if nz < WSM3_VERTICAL_LEVEL_BOUNDS[0]:
+        raise ValueError(f"WSM3 requires nz >= {WSM3_VERTICAL_LEVEL_BOUNDS[0]}, got {nz}")
+    if nz > WSM3_KERNEL_LEVEL_TIERS[-1]:
+        from gpuwm.core.column_lanes import capacity
+        return capacity("wsm3", nz)
     return next(tier for tier in WSM3_KERNEL_LEVEL_TIERS if nz <= tier)
 
 

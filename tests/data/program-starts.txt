@@ -1,0 +1,362 @@
+# Every place that starts a program without gpuwm.offline.run or popen, by the reason why it need not ask GPUWM_OFFLINE.
+# FILE::FUNCTION, and how often it is named there when that is more than once.  tests/test_every_door_asks.py reads this file.
+# "asks before: NAME" and "works here: PROGRAM WORD" are held against the source.
+
+[a command the user wrote or named, or that the caller hands over]
+gpuwm/ad/regional/gates.py::_reference
+gpuwm/ad/regional/gates.py::_reference_many
+gpuwm/cells/titan.py::run_titan
+gpuwm/gui/assistant/local.py::Local._start
+gpuwm/gui/jobs.py::Runner._complete
+gpuwm/machine_agent.py::cmd_install_run
+gpuwm/machine_agent.py::cmd_supervise
+gpuwm/machine_agent.py::spawn
+gpuwm/mcp/_jobwrap.py::main
+gpuwm/nwpsuite/admitted.py::
+gpuwm/nwpsuite/run.py::SuiteRunner._health
+gpuwm/nwpsuite/run.py::SuiteRunner.tick
+gpuwm/nwpsuite/status.py::publish_status
+gpuwm/nwpsuite/worker.py::main
+gpuwm/ocean/waves/prepared_run.py::run
+gpuwm/product_publish.py::LocalPublisher.publish
+gpuwm/remote_worker.py::run_worker
+gpuwm/timeline/parallelism.py::watch
+
+[a look at the program itself: its version, its interface or what it lists]
+gpuwm/awips_export.py::_print_list
+gpuwm/awips_export.py::require_binary
+gpuwm/cells/titan.py::titan_version
+gpuwm/doctor.py::_exec_probe
+gpuwm/doctor.py::_history_grib2_check.probe
+gpuwm/doctor.py::_hydro_door_tool_checks
+gpuwm/doctor.py::_hydro_proj_checks
+gpuwm/fetch.py::_stream_capable
+gpuwm/go_cli.py::_reference_compare_stage
+gpuwm/grib2_export.py::Binary.probe
+gpuwm/grib2_export.py::main
+gpuwm/grib2_export.py::probe_post_device
+gpuwm/hydro/door.py::probe 2
+gpuwm/mapped_engine_bridge.py::declared_capabilities
+gpuwm/ml_export.py::Binary.probe
+gpuwm/mpas_mesh.py::MpasBridge.probe
+gpuwm/netcdf_bridge.py::_probe_reader
+gpuwm/obs/frontdoor.py::FrontDoor.probe 2
+gpuwm/obs/nexrad.py::probe_nexrad_bin 2
+gpuwm/point_forecast.py::renderer
+gpuwm/render.py::catalog_main
+gpuwm/render_compare.py::compare_main 2
+gpuwm/runplan.py::_read_render_catalog
+gpuwm/rustwx.py::canonical_radar_binary
+gpuwm/rustwx.py::ensemble_neighbourhood_native
+gpuwm/rustwx.py::ensemble_percentile_unavailable
+gpuwm/rustwx.py::probe_renderer 2
+gpuwm/rustwx.py::require_ensemble_diagnostic_reducer
+gpuwm/rustwx.py::require_matched_renderer_pair
+gpuwm/rustwx.py::require_simulated_radar_binary
+gpuwm/rustwx_fetch.py::_idle_capable
+gpuwm/rustwx_fetch.py::probe_fetch_bin 2
+gpuwm/rustwx_lanes.py::_probe
+gpuwm/rustwx_lanes.py::list_ensemble_fields
+gpuwm/rustwx_static.py::probe_static_bin 2
+gpuwm/scoreboard.py::abi_line
+gpuwm/simulated_radar.py::site_catalog
+gpuwm/simulated_radar_capabilities.py::_probe
+gpuwm/simulated_radar_capabilities.py::native_capabilities
+gpuwm/soundings.py::device
+gpuwm/soundings.py::probe
+gpuwm/static/external_source.py::_require_window_reader
+gpuwm/tc_accumulator.py::go_scope.invoke
+gpuwm/tuning_collect.py::collect
+gpuwm/verify/ensemble/native.py::_checked
+
+[a native program of this package without a network library in it]
+gpuwm/aeronet_verify.py::main
+gpuwm/awips_export.py::invoke
+gpuwm/composition_source.py::import_files
+gpuwm/core/cumulus_aerosol.py::load_native_monthly_aerosol
+gpuwm/ensemble/ice_accretion.py::main 2
+gpuwm/era5_member.py::_invoke
+gpuwm/fire_danger.py::_native
+gpuwm/fire_danger_state.py::main
+gpuwm/fire_danger_state.py::run
+gpuwm/gfs_direct.py::_PostedGfsSeries._decode_batch
+gpuwm/gfs_direct.py::_PostedGfsSeries.merge
+gpuwm/gfs_direct.py::_decode_series_bounded
+gpuwm/gfs_direct.py::_decode_series_bounded.run
+gpuwm/gfs_direct.py::_decode_whole_lead
+gpuwm/grib2_export.py::invoke
+gpuwm/hydro/acquire.py::_dem_tiles
+gpuwm/hydro/acquire.py::_partition_archives
+gpuwm/hydro/door.py::_materialize
+gpuwm/hydro/door.py::materialize
+gpuwm/hydro/forecast_products.py::publish
+gpuwm/hydro/initial_state.py::run_stage
+gpuwm/hydrofabric.py::prepare
+gpuwm/hydrofabric.py::prepare_cell_overlap
+gpuwm/ingest/grib.py::_decode_bridge_partials
+gpuwm/ingest/grib.py::inspect_era5_forcing_times
+gpuwm/live_renderer.py::_Worker._ready
+gpuwm/live_renderer.py::_Worker.run 2
+gpuwm/mapped_engine_bridge.py::_run_window_engine
+gpuwm/mapped_engine_bridge.py::engine_record_inventory
+gpuwm/mapped_engine_bridge.py::run_engine 2
+gpuwm/mapped_source.py::_grib1_records
+gpuwm/mapped_source.py::_grib2_inventory
+gpuwm/mapped_source.py::_grib2_records
+gpuwm/ml_export.py::run_binary
+gpuwm/moving_downscale.py::draw_run_windows
+gpuwm/moving_downscale.py::draw_window_starts
+gpuwm/mpas_mesh.py::_run_mesh
+gpuwm/native_wrf_distribution.py::_run_frozen_copy
+gpuwm/ncep_suite/hiresw.py::_hour
+gpuwm/ncep_suite/hiresw.py::post
+gpuwm/ncep_suite/href.py::write_products
+gpuwm/netcdf_bridge.py::_run
+gpuwm/nextgen_products.py::run_nextgen_products 2
+gpuwm/obs/scorecard.py::_command_main_locked
+gpuwm/ocean/door.py::native_main
+gpuwm/ocean/door.py::render_ocean
+gpuwm/ocean/surge/driver.py::_call
+gpuwm/ocean/surge/tests/test_physics.py::execute
+gpuwm/ocean/waves/cli.py::main
+gpuwm/ocean/waves/cli.py::run
+gpuwm/output_formats.py::HistoryOutputs._invoke
+gpuwm/pair_compose.py::_compose_pairs_rust
+gpuwm/point_forecast.py::read_points
+gpuwm/prep_output.py::run_tool
+gpuwm/remote_native_plots.py::_render
+gpuwm/remote_processed.py::_convert
+gpuwm/remote_processed_v2.py::_convert
+gpuwm/render_quick.py::run
+gpuwm/rustwx.py::_catalog_listing
+gpuwm/rustwx.py::_verification_run
+gpuwm/rustwx.py::canonical_radar_scene
+gpuwm/rustwx.py::compose_ensemble_sheet
+gpuwm/rustwx.py::estimate_simulated_radar
+gpuwm/rustwx.py::read_ensemble_diagnostic_rows
+gpuwm/rustwx.py::reduce_ensemble_diagnostics
+gpuwm/rustwx.py::run_cf_renderer
+gpuwm/rustwx.py::run_cyclone_product_renderer
+gpuwm/rustwx.py::run_ensemble_product_renderer 2
+gpuwm/rustwx.py::run_hubwind_renderer
+gpuwm/rustwx.py::run_renderer_difference
+gpuwm/rustwx.py::run_renderer_series
+gpuwm/rustwx.py::run_solar_product_renderer
+gpuwm/rustwx.py::simulate_radar
+gpuwm/rustwx_lanes.py::run_ensemble_renderer
+gpuwm/rustwx_lanes.py::run_obsgrid_renderer
+gpuwm/rustwx_static.py::run_static
+gpuwm/scoreboard.py::run_request
+gpuwm/simulated_radar.py::LiveSimulatedRadar._render_snapshot
+gpuwm/simulated_radar.py::serving
+gpuwm/snow_lap_deposition.py::produce
+gpuwm/soundings.py::_draw
+gpuwm/soundings.py::write_columns 2
+gpuwm/soundings.py::write_series 2
+gpuwm/source_intermediate.py::_compose_and_export
+gpuwm/source_normalization.py::_run
+gpuwm/storm_diagnostics.py::main
+gpuwm/storm_merge.py::run_merge
+gpuwm/surface_analysis.py::prepare_analysis
+gpuwm/tc/intermediate.py::export
+gpuwm/tc_tracks.py::run
+gpuwm/tuning.py::numerical
+gpuwm/tuning_collect.py::native_call
+gpuwm/verify/advect_oracle.py::generate_reference
+gpuwm/verify/ensemble/grib.py::decode_many
+gpuwm/verify/ensemble/native.py::run
+gpuwm/wind_inputs.py::inventory_table
+gpuwm/wind_inputs.py::table_bytes
+gpuwm/wind_legacy.py::read_spec
+
+[a program of this package in Python: it asks at its own doors]
+gpuwm/ad/cli.py::sensitivity_suite_main
+gpuwm/ad/regional/realcase.py::make 2
+gpuwm/cf_archive_fetch.py::_mirror_read
+gpuwm/command_output.py::run_adapter_command
+gpuwm/command_output.py::run_streamed
+gpuwm/compose_source.py::main 2
+gpuwm/core/device_probe.py::_device_memory_probe
+gpuwm/core/devices.py::probe_devices
+gpuwm/cycle/mpas_bridge.py::launch
+gpuwm/cycle/mpas_bridge.py::probe_card
+gpuwm/doctor.py::_ProbeAhead.__init__
+gpuwm/doctor.py::_import_probe
+gpuwm/doctor.py::_json_probe
+gpuwm/doctor.py::_non_git_import_check
+gpuwm/doctor.py::_nvrtc_header_probe
+gpuwm/earth2_diagnose.py::main
+gpuwm/earth2_diagnostics.py::run_diagnostic
+gpuwm/earth2_env.py::probe
+gpuwm/earth2_job.py::
+gpuwm/earth2_job.py::_command
+gpuwm/earth2_members.py::acquire_batch
+gpuwm/earth2_run.py::_donor
+gpuwm/earth2_run.py::run_model
+gpuwm/ensemble/automatic_preparation.py::AutomaticPreparationOwner._launch
+gpuwm/ensemble/automatic_static.py::build_shared_static
+gpuwm/ensemble/cyclone_products.py::render_roster
+gpuwm/ensemble/cyclone_products.py::render_roster.export_member
+gpuwm/ensemble/kernel_warm.py::EnsembleKernelWarm._run
+gpuwm/ensemble/product_consumer.py::DiagnosticProductConsumer.run_owned
+gpuwm/ensemble/roster_door.py::run_groups.start_child
+gpuwm/ensemble/source_preparation.py::PostedPreparationFactory.prepare_member.prepare
+gpuwm/ensemble/wofs_recipe.py::runtime_member_provider.provider
+gpuwm/first_products.py::_run_render
+gpuwm/free_threading.py::keep_gil_disabled
+gpuwm/free_threading.py::run_bound_child
+gpuwm/go_cli.py::SpeedHooks.warm_kernels_spawn
+gpuwm/go_cli.py::_run_stage._wait
+gpuwm/ingest/stream_resume.py::continue_prefix
+gpuwm/late_source.py::Producer.__init__
+gpuwm/leg_server.py::_InProcessWorker.__init__
+gpuwm/leg_server.py::serve
+gpuwm/live_renderer.py::_Warm._keep
+gpuwm/machine_agent.py::cmd_render_loop
+gpuwm/machine_agent.py::gpuwm_version
+gpuwm/mcp/doors.py::run_door
+gpuwm/mcp/jobs.py::JobManager._spawn
+gpuwm/model_presets.py::main 2
+gpuwm/multi_run.py::_execute_group
+gpuwm/native_wrf_distribution.py::netcdf_library_identity
+gpuwm/ncep_suite/hiresw.py::run 2
+gpuwm/ncep_suite/sref.py::products
+gpuwm/ncep_suite/sref.py::run
+gpuwm/nests/plan.py::dry_run
+gpuwm/nests/run.py::Nests.__init__
+gpuwm/nwpsuite/cli.py::runtime_main
+gpuwm/nwpsuite/prepare.py::main
+gpuwm/nwpsuite/run.py::SuiteRunner._start_worker
+gpuwm/prefetch.py::_command_job.run
+gpuwm/race.py::live_race
+gpuwm/remote_native_plots.py::ensure
+gpuwm/remote_preparation_v2.py::ensure
+gpuwm/remote_processed.py::ensure
+gpuwm/remote_processed_v2.py::_launch_worker
+gpuwm/remote_worker.py::_launch_review
+gpuwm/runplan.py::_staged_chem_fetch
+gpuwm/speedrun_cli.py::run_course
+gpuwm/stream.py::ProductionBackend.run_command
+gpuwm/supervisor.py::supervise_experiment
+gpuwm/table_kernels/__init__.py::build_in_child
+gpuwm/tui_cli.py::tui_main
+gpuwm/tuning.py::run.worker
+gpuwm/tuning_prepare.py::prepare_group 2
+gpuwm/tuning_report.py::maps
+gpuwm/verification_visuals.py::_finish_run
+gpuwm/wrfinput_forecast.py::run_forecast_worker 2
+tilestream/bigdomain_render.py::render_rust
+tilestream/packed_records.py::main
+tilestream/ranks_gate.py::run_wrong_card_control
+tilestream/render_case_rust.py::main
+tilestream/rrtmgp_bench.py::run_trial_subprocess
+tilestream/step_record.py::begin
+
+[a tool of this computer: git, the card's driver, the process table, a compiler]
+gpuwm/ad/gfs_v17/analytical/samf_ad_fast.py::_compile_nvcc_cubin_path
+gpuwm/ad/gfs_v17/host_build.py::library
+gpuwm/ad/gfsv17_drag_photochem/host_probe.py::library
+gpuwm/bridge_assets.py::native_input_difference 2
+gpuwm/bridges.py::_inputs_match_stamped_revision 2
+gpuwm/cds_credentials.py::_private_windows_file 2
+gpuwm/cds_credentials.py::save
+gpuwm/core/gpu_mem_watch.py::_run_nvidia_smi_text
+gpuwm/core/mynn471_gpu.py::image
+gpuwm/core/mynn480_gpu.py::image
+gpuwm/early_hint.py::_host_sample
+gpuwm/earth2_job.py::_gpu_sample 2
+gpuwm/ensemble/mass_launcher.py::_mps_answers
+gpuwm/ensemble/mass_launcher.py::member_sharing 2
+gpuwm/ensemble/mass_launcher.py::member_sharing.stop
+gpuwm/ensemble/roster_door.py::visible_cards
+gpuwm/first_products.py::_kill
+gpuwm/forecast_supervisor.py::ForecastWatchdog.terminate
+gpuwm/gfs_direct.py::_git_source_identity.run
+gpuwm/gui/assistant/local.py::gpu_memory_of
+gpuwm/hip_backend.py::compile_aot
+gpuwm/hip_backend.py::compile_shared
+gpuwm/hip_rust.py::driver
+gpuwm/ingest/grib.py::build_rust_bridge
+gpuwm/ingest/preprocess_backend.py::_card_holders
+gpuwm/ingest/preprocess_backend.py::_mask_to_the_least_busy_card
+gpuwm/io/nc_writer_bridge.py::_rebuild_checkout_library 2
+gpuwm/machine_agent.py::cards 4
+gpuwm/machine_agent.py::process_start
+gpuwm/mapped_source.py::_build_grib2_tools
+gpuwm/multi_run.py::start_card_mps
+gpuwm/multi_run.py::stop_card_mps
+gpuwm/namelist_contract.py::_engine_identity
+gpuwm/ocean/waves/validation/growth_swell_smoke.py::main
+gpuwm/ocean/waves/validation/memory_smoke.py::main
+gpuwm/ocean/waves/validation/published_growth.py::run
+gpuwm/prepared_domain_tree_forecast.py::_git_head_query
+gpuwm/proc_identity.py::_ps_start
+gpuwm/proc_identity.py::_windows_end
+gpuwm/provenance.py::_git_identity
+gpuwm/race.py::machine.capture
+gpuwm/report_bundle.py::_gpu_environment
+gpuwm/report_bundle.py::_nvidia_driver_version
+gpuwm/runtime_manifest.py::_git
+gpuwm/runtime_manifest.py::git_checkout_root
+gpuwm/speedrun_cli.py::_git
+gpuwm/storm_detect.py::execute.monitor
+gpuwm/supervisor.py::_run_nvidia_smi
+gpuwm/supervisor.py::git_commit
+gpuwm/tc_tracks_gpu.py::main.sample
+gpuwm/thompson_density_tables.py::linux_build_command
+gpuwm/thompson_density_tables.py::prepare_reference_runtime
+gpuwm/thompson_fork_build.py::_command
+gpuwm/timeline/parallelism.py::CardSampler.__init__
+gpuwm/verify/cases/real74_d02.py::_git_commit
+gpuwm/verify/kfcup_host.py::host_library
+gpuwm/verify/n5s_metrics.py::evaluator_commit
+gpuwm/verify/obs/cross_reader.py::resolve_evaluator_commit
+gpuwm/verify/t0_state_digest.py::resolve_evaluator_commit
+gpuwm/verify_exact/cli.py::_engine_identity 2
+tilestream/link_rates.py::_slot_width
+tilestream/linux_probe.py::nvidia_smi
+tilestream/node_probe.py::gpu_pci_addresses
+tilestream/test_decomp_gate.py::cuda_context_pids
+tilestream/test_gather.py::_vram_used_mib
+
+[asks before: fetch_asset_from_url]
+gpuwm/rcon_tables.py::build_rcon_tables
+gpuwm/thompson_density_tables.py::build_hail_table
+gpuwm/thompson_fork_build.py::build_canonical_fork_tables
+
+[asks before: offline.on in engine_command]
+gpuwm/render_compare.py::compare_main.work
+
+[asks before: offline.refuse]
+gpuwm/earth2_env.py::_run
+gpuwm/geog_assets.py::produce_dataset
+
+[asks before: switch.on]
+gpuwm/rustwx.py::verification_reference
+
+[asks before: wave_inputs.hold]
+gpuwm/ocean/automatic.py::run_preparation
+gpuwm/ocean/waves/data/__init__.py::invoke
+
+[the user's own computers]
+gpuwm/core/multihost.py::LaunchSession.start 2
+gpuwm/core/multihost.py::_ssh_hostname
+gpuwm/gui/cloud.py::_run
+gpuwm/gui/machines.py::Machine.ensure_agent
+gpuwm/gui/machines.py::Machine.popen 2
+gpuwm/gui/machines.py::Machine.run
+gpuwm/remote_artifacts.py::_download
+gpuwm/remote_cli.py::_transport
+gpuwm/remote_input_transfer.py::upload
+
+[works here: rw_fetch cyclone-score]
+gpuwm/tc_tracks.py::scores
+
+[works here: rw_nexrad grid-ref]
+gpuwm/obs/radar_tten_grid.py::grid_reflectivity
+
+[works here: rw_zarr dump-record]
+gpuwm/zarr_bridge.py::regular_netcdf_record
+
+[works here: rw_zarr reach-archive]
+gpuwm/hydro_archive.py::_launch

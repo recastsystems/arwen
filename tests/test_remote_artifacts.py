@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import sys
@@ -720,3 +721,48 @@ def test_the_committed_output_door_takes_its_own_cache_and_window():
         "--after-sequence", "4"])
     assert options.remote_action == "sync-outputs" and options.domain == 2
     assert options.cache_root == "local outputs" and options.after_sequence == 4
+
+
+def touched(path):
+    """A hard link that comes and goes, as a backup or a runner that publishes by links leaves it: a new status time only."""
+    before, other = path.stat().st_ctime_ns, path.with_name("another-name")
+    while path.stat().st_ctime_ns == before:
+        os.link(path, other)
+        other.unlink()
+
+
+def rewritten_behind_its_old_time(path):
+    before = path.stat()
+    path.write_bytes(b"X" * before.st_size)
+    while path.stat().st_ctime_ns == before.st_ctime_ns:
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert path.stat().st_mtime_ns == before.st_mtime_ns
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows reports the creation time as the status time")
+@pytest.mark.parametrize("act", [touched, rewritten_behind_its_old_time])
+def test_only_a_write_while_the_frame_is_read_ends_its_discovery(case, monkeypatch, act):
+    real, done = ra._file_sha, []
+
+    def hashing(path):
+        digest = real(path)
+        if Path(path) == case.frame and not done:
+            done.append(act(case.frame))
+        return digest
+    monkeypatch.setattr(ra, "_file_sha", hashing)
+    if act is touched:
+        assert catalog(case)["frames"][0]["sha256"] == hashlib.sha256(case.raw).hexdigest()
+    else:
+        with pytest.raises(ValueError, match="changed while hashing"):
+            catalog(case)
+    assert done
+
+
+def test_a_frame_is_held_against_the_checksum_its_writer_published(case):
+    case.event["sha256"] = hashlib.sha256(case.raw).hexdigest()
+    case.events.write_bytes(encoded(case.event))
+    assert catalog(case)["frames"][0]["sha256"] == case.event["sha256"]
+    rewritten_behind_its_old_time(case.frame)
+    with pytest.raises(ValueError, match="not the ones its writer published"):
+        catalog(case)

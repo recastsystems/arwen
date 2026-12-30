@@ -191,3 +191,74 @@ def test_short_reservation_only_allocates_the_overflow(monkeypatch):
     assert np.shares_memory(out['first'], reserved.data)
     assert np.all(out['second'] == 2)
     stage.release()
+
+
+def test_drained_history_storage_belongs_to_last_checkpoint(monkeypatch):
+    from concurrent.futures import Future
+
+    requested = []
+
+    def pin(n):
+        requested.append(n)
+        return bytearray(n)
+
+    calls, fields = _fake_cupy(monkeypatch, pin)
+    closed, order = [], []
+    reserved = SimpleNamespace(data=np.empty(256, 'u1'), pinned=True,
+                               close=lambda: closed.append("unpin"))
+    with child_history.ChildHistory() as history:
+        history._reserve = Future()
+        history._reserve.set_result(reserved)
+        previous = Future()
+        previous.set_result(None)
+        history._pending = previous, lambda: order.append("first")
+        history._waiting = (lambda: order.append("write"),
+                            lambda: order.append("last"), lambda: None)
+        history.finish_downloads()
+        assert order == ["first", "write", "last"]
+        assert history._reserve is None and not closed
+        stage = staging.StagedSnapshot(reserved=history.checkpoint_buffer())
+        result = stage.stage(fields, None)
+        stage.wait()
+        assert np.shares_memory(result["first"], reserved.data)
+        assert requested == [16]
+        assert np.all(result["first"] == 1) and np.all(result["second"] == 2)
+        assert calls == [False, False]
+        stage.release()
+    assert closed == ["unpin"]
+
+
+def test_final_publication_failure_never_lends_the_download():
+    from concurrent.futures import Future
+
+    closed = []
+    error = OSError("write failed")
+    # The failed publication remains pending. The exit drain must
+    # propagate that same refusal even if a caller caught it once.
+    with pytest.raises(OSError) as exit_error, child_history.ChildHistory() as history:
+        history._reserve = Future()
+        history._reserve.set_result(SimpleNamespace(close=lambda: closed.append(True)))
+        failed = Future()
+        failed.set_exception(error)
+        history._pending = failed, lambda: pytest.fail("announced a failed frame")
+        with pytest.raises(OSError) as drain_error:
+            history.finish_downloads()
+        assert drain_error.value is error
+        assert history.checkpoint_buffer() is None and not closed
+    assert exit_error.value is error
+    assert closed == [True]
+
+
+def test_last_checkpoint_keeps_prior_independent_storage():
+    from concurrent.futures import Future
+
+    closed = []
+    with child_history.ChildHistory() as history:
+        for name in ("_reserve", "_restart"):
+            ticket = Future()
+            ticket.set_result(SimpleNamespace(close=lambda n=name: closed.append(n)))
+            setattr(history, name, ticket)
+        prior = history.checkpoint_buffer()
+        history.finish_downloads()
+        assert history.checkpoint_buffer() is prior and history._reserve is not None
+    assert sorted(closed) == ["_reserve", "_restart"]

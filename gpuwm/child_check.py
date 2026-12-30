@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from gpuwm.config_authority import config_tables
 
 
 def is_child_config(path) -> bool:
@@ -20,7 +21,6 @@ def is_child_config(path) -> bool:
     A RunConfig file with the ``[static]`` table, which only a child's
     carries (:func:`gpuwm.config.load_config`).
     """
-    import tomllib
 
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import is_experiment_toml_bytes
@@ -28,7 +28,7 @@ def is_child_config(path) -> bool:
     payload = read_config_authority(path).payload
     if is_experiment_toml_bytes(payload):
         return False
-    return "static" in tomllib.loads(payload.decode("utf-8"))
+    return "static" in config_tables(payload)
 
 
 #: What this file alone cannot answer, and the command that does.
@@ -69,7 +69,9 @@ def _card(args):
                 downscale_pricing.MEASURED_BASIS)
     if args.vram_gib is not None:
         free = min(free, int(args.vram_gib * GIB))
-    return free, args.vram_gib, None, declared
+    from gpuwm.core.preflight import card_local_memory_profile
+    return free, args.vram_gib, (
+        None if args.vram_gib is None else card_local_memory_profile(args.vram_gib)), declared
 
 
 def child_check_main(args) -> int:
@@ -94,19 +96,24 @@ def child_check_main(args) -> int:
             f"{', '.join(given)} is for a forecast of its own: give the card "
             "with --vram-gib or --free-gib, or none to use this computer's")
     cfg = resolve_child_run_config(path)
-    tiles = resolve_child_streaming_options(path, None)
+    from gpuwm.ingest.start_maps import child_maps_refusal
+    lacking = child_maps_refusal(cfg)
+    if lacking is not None:
+        raise ValueError(lacking)
+    tiles = resolve_child_streaming_options(path, getattr(args, "tiles", None),
+                                            getattr(args, "tiles_vram_gib", None))
     devices = resolve_child_device_options(
         path, getattr(args, "devices", None), tiles=tiles)
     tiles, _ = tiles_beside_split(devices, tiles)
     free, vram_gib, profile, basis = _card(args)
     machine = downscale_pricing.declared_machine(
-        free_bytes=free, device_profile=profile,
+        free_bytes=free, device_profile=profile, measured=basis == downscale_pricing.MEASURED_BASIS,
         name=getattr(profile, "name", None) or "declared card")
     code, pricing = 0, None
     try:
         pricing = downscale_pricing.price_child(
             cfg, tiles, machine=machine, basis=basis, vram_gib=vram_gib,
-            profile=profile, choose_road=not devices.enabled)
+            profile=profile, choose_road=not devices.enabled, review=True)
     except CannotPlan as error:
         answer = {"how": "refused", "tiles": None, "sentence": str(error),
                   "short_of": ("computer memory" if error.resource == "host"
@@ -117,7 +124,7 @@ def child_check_main(args) -> int:
     if answer["how"] == "refused":
         code = 5 if answer["short_of"] == "computer memory" else 4
     elif answer["how"] == "unknown":
-        code = 2
+        code = 2                    # not priced here, or only some cards of this size hold it
     if args.json:
         print(json.dumps({
             "config": str(path), "kind": "downscaled_child",
@@ -125,6 +132,8 @@ def child_check_main(args) -> int:
                            "nz": int(cfg.nz), "dx": float(cfg.dx),
                            "dt": float(cfg.dt)},
             "free_bytes": free, "basis": basis, "would_run": answer,
+            "estimate": (downscale_pricing.ESTIMATE if basis == downscale_pricing.DECLARED_BASIS
+                         else None),
             "peak_envelope_bytes": (None if pricing is None
                                     else pricing.peak_envelope_bytes),
             "streaming": None if pricing is None else pricing.plan_entry(),
@@ -137,5 +146,12 @@ def child_check_main(args) -> int:
           f"{cfg.nz} cells at {cfg.dx:g} m, priced as gpuwm downscale prices "
           f"it, for {card} with {free / 1024 ** 3:.2f} GiB free.")
     print(f"gpuwm check: {answer['sentence']}")
+    if basis == downscale_pricing.DECLARED_BASIS and answer["how"] != "unknown":
+        print(f"gpuwm check: {downscale_pricing.ESTIMATE}")
+    from gpuwm.core.rrtmgp import ordinary_solver_line
+    # The parent's own top is only known at the start; the price above assumes the same one.
+    deep = ordinary_solver_line(cfg, 10000.0, top_words="a model top at 100 hPa")
+    if deep:
+        print(f"gpuwm check: {deep}")
     print(f"gpuwm check: {_NOT_CHECKED}")
     return code

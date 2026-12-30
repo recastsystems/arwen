@@ -1296,8 +1296,18 @@ class NtPipeline:
         import cupy as cp
         import numpy as np
 
+        from gpuwm.core import health_ledger
+
         pending = self._llo3_pending
         self._llo3_pending = None
+        ledger = health_ledger.active()
+        if ledger is not None:
+            # 2: a label below klev and none at klev, in any chunk.
+            unsound = (cp.stack(pending).reshape(-1) == 2).any()
+            ledger.record("new tiedtke llo3", unsound.astype(cp.uint32).reshape(1),
+                          lambda _flags: self._check_llo3(False, True))
+            self.stages._llo3_mask.fill(0)
+            return
         try:
             masks = cp.asnumpy(cp.stack(pending))
             for mask in masks:

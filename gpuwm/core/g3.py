@@ -76,6 +76,10 @@ SFC_OUT = ("raincv_g3", "pratec_g3", "htop", "hbot", "mass_flux", "edt_out",
 ISFC_OUT = ("k22_shallow", "kbcon_shallow", "ktop_shallow", "ktop_deep")
 APR = ("apr_gr", "apr_w", "apr_mc", "apr_st", "apr_as", "apr_capma",
        "apr_capme", "apr_capmi")
+#: Level fields and words a column of one call beside its workspace: inputs, outputs, the four rates that leave it, and
+#: the three sums its forcing is made of.
+LAUNCH_FIELDS = len(LEV_IN) + len(LEV_OUT) + 4 + 3
+LAUNCH_WORDS = len(SFC_IN) + len(SFC_OUT) + len(ISFC_OUT) + 3
 
 #: Launch block.  The workspace is indexed by the thread id within a tile.
 G3_BLOCK = 64
@@ -106,6 +110,31 @@ def spread_band(nx: int, ny: int) -> tuple[int, int, int, int]:
     return 4, nx - 5, 4, ny - 5
 
 
+def _sides(first: int, count: int, domain: int) -> list[tuple[int, int, list[int]]]:
+    """The rows (or columns) of a window on each side of the edges of a periodic domain, as ``(a, b, order)``.
+
+    ``a..b`` lie on one side.  ``order`` is how the column kernel must find them: the array ends where the domain
+    ends, and the row from across the edge stands at its far end, where the kernel's wrap looks for it.
+    """
+    starts = [0, *(k for k in range(1, count) if (first + k) % domain == 0)]
+    sides = []
+    for a, b in zip(starts, [*(k - 1 for k in starts[1:]), count - 1]):
+        order = list(range(a, b + 1))
+        if len(order) < domain and a > 0:
+            order = [*order, a - 1]
+        elif len(order) < domain and b < count - 1:
+            order = [b + 1, *order]
+        sides.append((a, b, order))
+    return sides
+
+
+def bind_window(state, spec) -> None:
+    """Tell a window's Grell 3D where the window lies in a periodic domain (see ``run_g3``'s ``window``)."""
+    scheme = getattr(getattr(state, "physics", None), "cumulus_callable", None)
+    if isinstance(scheme, Grell3D):
+        scheme.window = (spec.ci0, spec.cj0, spec.nx, spec.ny)
+
+
 def _module(module=None, dimensions=(1, 3, 3, 16, 144), closed_column=False):
     if module is not None:
         return module
@@ -119,7 +148,8 @@ def _module(module=None, dimensions=(1, 3, 3, 16, 144), closed_column=False):
         ("G3_MAXENS", "G3_MAXENS2", "G3_MAXENS3", "G3_ENSDIM"), dimensions[1:])) + closed)
 
 
-_SLOT_COUNT: dict[int, int] = {}
+#: Address of a module -> (the module, its count): held, so the address is no other module's.
+_SLOT_COUNT: dict[int, tuple] = {}
 
 
 def g3_slot_count(module=None) -> int:
@@ -127,12 +157,12 @@ def g3_slot_count(module=None) -> int:
     import cupy as cp
 
     mod = _module(module)
-    key = id(mod)
-    if key not in _SLOT_COUNT:
+    held = _SLOT_COUNT.get(id(mod))
+    if held is None or held[0] is not mod:
         out = cp.zeros(1, dtype=cp.int32)
         mod.get_function("g3_slot_count")((1,), (1,), (out,))
-        _SLOT_COUNT[key] = int(out.get()[0])
-    return _SLOT_COUNT[key]
+        held = _SLOT_COUNT[id(mod)] = (mod, int(out.get()[0]))
+    return held[1]
 
 
 def g3_tile_columns(nz: int, nband: int, slots: int,
@@ -177,7 +207,7 @@ def run_g3(*, lev_in, w, sfc_in, kpbl, apr, dt, dx, ishallow, avedx,
            ichoice, fqi, periodic_x=False, periodic_y=False, xf_ens=None,
            pr_ens=None, module=None, workspace_bytes=G3_WORKSPACE_BYTES,
            ws=None, maxiens=1, maxens=3, maxens2=3, maxens3=16, ensdim=144,
-           closed_column=False) -> G3Step:
+           closed_column=False, window=None) -> G3Step:
     """One cumulus call over a whole domain.
 
     ``lev_in`` is (len(LEV_IN), nz, ny, nx) float32 with ``rthften`` the
@@ -186,6 +216,12 @@ def run_g3(*, lev_in, w, sfc_in, kpbl, apr, dt, dx, ishallow, avedx,
     ``kpbl`` (ny, nx) int32, WRF's one-based KPBL; ``apr`` (8, ny, nx) is
     accumulated in place.  ``xf_ens``/``pr_ens`` carry their previous
     values outside the band (WRF never writes them there).
+
+    ``window`` = (first column, first row, nx, ny of the domain): the arrays are
+    a window of a periodic domain and may go across its edge.  There the domain
+    does two things of its own: a column takes itself in place of the neighbour
+    across the edge as a member of its forcing ensemble (:397-426), and the four
+    columns beside the edge get no heating from the spread.
     """
     import cupy as cp
 
@@ -210,12 +246,17 @@ def run_g3(*, lev_in, w, sfc_in, kpbl, apr, dt, dx, ishallow, avedx,
         xf_ens = cp.zeros((ensdim, ny, nx), dtype=DTYPE)
     if pr_ens is None:
         pr_ens = cp.zeros((ensdim, ny, nx), dtype=DTYPE)
-    ib, ie, jb, je = g3_band(nx, ny, periodic_x, periodic_y)
-    nband = max(0, ie - ib + 1) * max(0, je - jb + 1)
     slots = g3_slot_count(mod)
     rthcuten = cp.zeros((nz, ny, nx), dtype=DTYPE)
     rqvcuten = cp.zeros((nz, ny, nx), dtype=DTYPE)
-    if nband > 0:
+
+    def columns(lev_in, w, sfc_in, kpbl, apr, lev, sfc, isfc, xf_ens, pr_ens):
+        nonlocal ws
+        ny, nx = kpbl.shape
+        ib, ie, jb, je = g3_band(nx, ny, periodic_x, periodic_y)
+        nband = max(0, ie - ib + 1) * max(0, je - jb + 1)
+        if nband == 0:
+            return
         tile = g3_tile_columns(nz, nband, slots, workspace_bytes)
         need = slots * (nz + 1) * tile
         if ws is None or ws.size < need:
@@ -230,6 +271,22 @@ def run_g3(*, lev_in, w, sfc_in, kpbl, apr, dt, dx, ishallow, avedx,
                 np.int32(je), np.int32(ishallow), np.int32(avedx),
                 np.int32(ichoice), np.int32(fqi), DTYPE(dt), DTYPE(dx), XLV,
                 CP, G, R_V))
+
+    given = (lev_in, w, sfc_in, kpbl, apr, lev, sfc, isfc, xf_ens, pr_ens)
+    across, along = [(0, nx - 1, None)], [(0, ny - 1, None)]
+    if window is not None:
+        across, along = _sides(window[0], nx, window[2]), _sides(window[1], ny, window[3])
+    if len(across) == len(along) == 1:
+        columns(*given)
+    else:
+        for c, d, rows in along:
+            for a, b, order in across:
+                j, i = cp.asarray(rows)[:, None], cp.asarray(order)
+                side = [cp.ascontiguousarray(value[..., j, i]) for value in given]
+                columns(*side)
+                j, i = rows.index(c), order.index(a)
+                for value, part in zip(given[4:], side[4:]):
+                    value[..., c:d + 1, a:b + 1] = part[..., j:j + d - c + 1, i:i + b - a + 1]
     rqccuten = cp.array(lev[LEV_OUT.index("rqccuten_g3")])
     rqicuten = cp.array(lev[LEV_OUT.index("rqicuten_g3")])
     raincv = cp.array(sfc[SFC_OUT.index("raincv_g3")])
@@ -257,6 +314,17 @@ def run_g3(*, lev_in, w, sfc_in, kpbl, apr, dt, dx, ishallow, avedx,
                 np.int32(ny), np.int32(nz), np.int32(sib), np.int32(sie),
                 np.int32(sjb), np.int32(sje), np.int32(avedx), np.int32(fqi),
                 DTYPE(dt), *closed))
+        if window is not None:
+            column, row = ((first + cp.arange(count)) % domain for first, count, domain in
+                           ((window[0], nx, window[2]), (window[1], ny, window[3])))
+            sib, sie, sjb, sje = spread_band(window[2], window[3])
+            beside = ((row < sjb) | (row > sje))[:, None] | ((column < sib) | (column > sie))[None, :]
+            for value, held in ((rthcuten, 0.0), (rqvcuten, 0.0), *(((cut, 0.0),) if closed_column else ()),
+                                (rqccuten, lev[LEV_OUT.index("rqccuten_g3")]),
+                                (rqicuten, lev[LEV_OUT.index("rqicuten_g3")]),
+                                (raincv, sfc[SFC_OUT.index("raincv_g3")]),
+                                (pratec, sfc[SFC_OUT.index("pratec_g3")])):
+                value[...] = cp.where(beside, held, value)
         if closed_column:
             mod.get_function("g3_rain_share")(
                 ((nx * ny + G3_BLOCK - 1) // G3_BLOCK,), (G3_BLOCK,),
@@ -282,6 +350,8 @@ class Grell3D:
     def __init__(self):
         self._driver = None
         self._ws = None
+        #: Where this window lies in a periodic domain (:func:`bind_window`); None on a whole domain.
+        self.window = None
 
     @property
     def diagnostics(self):
@@ -372,7 +442,7 @@ class Grell3D:
         from gpuwm.core.gf_closed_column import closes_column, ice_heat, onto_model_layers
         closed = closes_column(cfg)
         step = run_g3(
-            closed_column=closed, lev_in=lev_in, w=state.w[:nz], sfc_in=sfc_in,
+            closed_column=closed, window=self.window, lev_in=lev_in, w=state.w[:nz], sfc_in=sfc_in,
             kpbl=cp.asarray(kpbl, dtype=cp.int32), apr=diag["apr"],
             dt=float(_model_clock_dt(cfg)), dx=float(cfg.dx),
             ishallow=int(cfg.ishallow), avedx=int(cfg.cugd_avedx),

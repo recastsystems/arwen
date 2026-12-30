@@ -46,6 +46,13 @@ def test_the_definition_reads_the_documented_truthiness(monkeypatch):
     assert local_gpu.no_local_gpu() is True
 
 
+@pytest.mark.parametrize("word", ["false", "False", "no", "off", "OFF", " ", " 0 "])
+def test_a_word_for_off_leaves_the_card_in_use(monkeypatch, word):
+    """GPUWM_NO_LOCAL_GPU=false hid the card from every command."""
+    monkeypatch.setenv(local_gpu.NO_LOCAL_GPU_ENV, word)
+    assert local_gpu.no_local_gpu() is False
+
+
 def test_the_probe_honors_the_variable_before_spawning(monkeypatch):
     """No subprocess, no numbers, and the reason names the variable."""
 

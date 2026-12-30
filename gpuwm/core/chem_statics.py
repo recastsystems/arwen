@@ -172,13 +172,21 @@ def attach_solar_geometry(state, grid) -> None:
 
 
 def attach_chem_statics(state, grid, geog_root, geog_selection=None, *,
-                        static_fields=None) -> None:
-    """Write every chem process's preparation-time arrays onto ``state``."""
+                        static_fields=None, dust_opt: int = 1) -> None:
+    """Write every chem process's preparation-time arrays onto ``state``.
+
+    With ``dust_opt = 0`` nothing emits dust (its rows may still come from a
+    source), so geography without the dust datasets leaves them unwritten.
+    """
     if getattr(state, "chem", None) is None:
         return
     if static_fields is not None and any(
             name in static_fields for name in STATIC_VARIABLES):
         attach_dust_static_fields(state, static_fields)
     elif geog_root is not None:
-        attach_dust_statics(state, grid, geog_root, geog_selection)
+        try:
+            attach_dust_statics(state, grid, geog_root, geog_selection)
+        except FileNotFoundError:
+            if dust_opt:
+                raise
     attach_solar_geometry(state, grid)

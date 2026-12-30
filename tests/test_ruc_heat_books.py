@@ -363,6 +363,18 @@ def test_every_other_run_compiles_the_text_it_compiled():
     from gpuwm.core.kernels import _KDIR
     assert not ruc_tier.heat_books()
     pinned = {"ruc.cu": "f435298be63975bee606873f5aba969e4faae0ed1a506a8da9a973cca9dc10e2", "ruc_fused_sfctmp.cuh": "767102b293783e84887b0c5ffec1e7409a35cf014f61f157a6a9b5c057126d2f", "ruc_fused_driver.cuh": "15cafbf6c76d3b369145143e1eff9774870c679e164a41e540571f4e607a99f8"}
+    # Explicitly check both sources, including in a run with hail melt enabled.
+    # Keep every original digest and require the driver to match in both.
+    hail = {
+        "ruc.cu": "da35951b46743216a8fad24bd7b5c0585bff7905a94eddf438f233206d5d562c",
+        "ruc_fused_sfctmp.cuh": "c7fd8ed7e15ebc20c0c29368740a70a8f619c4e9cacd0322ba8cc566d4c492ba",
+        "ruc_fused_driver.cuh": pinned["ruc_fused_driver.cuh"],
+    }
     for name, digest in pinned.items():
-        text = ruc_tier.resolve_ruc_guards((_KDIR / name).read_text(encoding="utf-8"), fused=True)
-        assert hashlib.sha256(text.encode()).hexdigest() == digest, name
+        raw = (_KDIR / name).read_text(encoding="utf-8")
+        with ruc_tier.ruc_hail_melt_scope(False):
+            text = ruc_tier.resolve_ruc_guards(raw, fused=True)
+            assert hashlib.sha256(text.encode()).hexdigest() == digest, name
+        with ruc_tier.ruc_hail_melt_scope(True):
+            text = ruc_tier.resolve_ruc_guards(raw, fused=True)
+            assert hashlib.sha256(text.encode()).hexdigest() == hail[name], name

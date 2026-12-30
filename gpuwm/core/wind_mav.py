@@ -17,7 +17,7 @@ ENSEMBLES = {1: ((1, 0),), 2: ((2, 0),), 3: ((3, 0),),
 
 class MavWorkspace:
     def __init__(self, shape, col, xt, yt, hub, diameter, area, nv, ws, tc, pc, stc, stc2,
-                 *, dx, dt, correction=.25, model=2, overlap=4, tkeadvect=True):
+                 *, dx, dt, correction=.25, model=2, overlap=4, tkeadvect=True, grids=True):
         self.shape = tuple(shape)
         nz, ny, nx = self.shape
         self.nc, self.nt = ny*nx, int(col.size)
@@ -50,13 +50,16 @@ class MavWorkspace:
         self.active_columns = cp.ascontiguousarray(cp.flatnonzero(counts),cp.int32)
         self.hub = cp.zeros((nt,10),cp.float32)
         self.turbine_power = cp.zeros(nt,cp.float32)
-        self.power = cp.zeros((ny,nx),cp.float32)
-        self.tke_rate = cp.zeros(shape,cp.float32)
-        self.tke_increment = cp.zeros(shape,cp.float32)
-        self.zm = cp.empty(shape,cp.float32)
+        # Without ``grids`` the farm is the table of a domain that comes up in parts (gpuwm.core.wind_windows).
+        self.looked = False
+        room = shape if grids else (1,1,1)
+        self.power = cp.zeros(room[1:],cp.float32)
+        self.tke_rate = cp.zeros(room,cp.float32)
+        self.tke_increment = cp.zeros(room,cp.float32)
+        self.zm = cp.empty(room,cp.float32)
         self.dx,self.dt,self.correction = map(np.float32,(dx,dt,correction))
         self.tkeadvect = int(tkeadvect)
-        self.kernels = {name:get_kernel('wind_mav',name) for name in ('mav_wake','mav_rotor','mav_accumulate','mav_mass_height')}
+        self.get_kernels()
         from gpuwm.wrf_exact import ENABLED
         self.strict = ENABLED
         self.accum_grid = (int(self.active_columns.size),) if ENABLED else (int(self.active_columns.size), nz)
@@ -65,9 +68,26 @@ class MavWorkspace:
         if self.block>1024:
             raise ValueError('MAV rotor vertical grid exceeds the CUDA block limit of 1024 mass levels')
 
+    def get_kernels(self):
+        self.kernels = {name:get_kernel('wind_mav',name) for name in ('mav_wake','mav_rotor','mav_accumulate','mav_mass_height')}
+
     def apply(self, atmosphere, land, co, si, du, dv, qke, adv, *, step_seconds=None, z_mass=None):
-        nz,ny,nx=self.shape
         if step_seconds is not None:self.dt=np.float32(step_seconds)
+        if not self.looked:self.wakes(atmosphere,land,co,si,z_mass=z_mass)
+        self.kernels['mav_accumulate'](self.accum_grid,(self.accum_block,),
+            (self.active_columns,self.ptr,self.members,self.rotor,self.powers,du,dv,qke,adv,
+             self.tke_rate,self.tke_increment,self.power,self.turbine_power,self.ul,self.ui,self.weights,self.hub,
+             np.int32(self.nc),np.int32(self.shape[0]),np.int32(self.nt),np.int32(self.arms),np.int32(self.models),
+             np.int32(self.tkeadvect),self.dt))
+
+    def take(self, ids):
+        """These turbines alone, on a copy that works a part of the domain and is handed their wakes and rotors."""
+        self.hub=cp.zeros((int(ids.size),10),cp.float32);self.turbine_power=cp.zeros(int(ids.size),cp.float32)
+        self.accum_grid=(int(self.active_columns.size),) if self.strict else (int(self.active_columns.size),self.shape[0])
+
+    def wakes(self, atmosphere, land, co, si, *, z_mass=None):
+        """The graph of wakes over the whole farm, and every rotor in it."""
+        nz=self.shape[0]
         if z_mass is None and self.strict:
             self.kernels['mav_mass_height'](((nz*self.nc+127)//128,),(128,),
                 (atmosphere['z_interface'],self.zm,np.int32(self.nc),np.int32(nz)))
@@ -82,15 +102,10 @@ class MavWorkspace:
              diameter,hub,area,col,nv,ws,tc,pc,stc,stc2,self.weights,self.rotor,self.powers,self.status,
              np.int32(self.nc),np.int32(nz),np.int32(self.nt),self.dt,np.float32(1/(self.dx*self.dx)),self.correction),
             shared_mem=nz*4)
-        self.kernels['mav_accumulate'](self.accum_grid,(self.accum_block,),
-            (self.active_columns,self.ptr,self.members,self.rotor,self.powers,du,dv,qke,adv,
-             self.tke_rate,self.tke_increment,self.power,self.turbine_power,self.ul,self.ui,self.weights,self.hub,
-             np.int32(self.nc),np.int32(nz),np.int32(self.nt),np.int32(self.arms),np.int32(self.models),
-             np.int32(self.tkeadvect),self.dt))
 
 
 class MavFarm(MavWorkspace):
-    def __init__(self,cfg,shape,*,prepared,latitude=None,longitude=None,msf=None,z_interface=None,projection=None):
+    def __init__(self,cfg,shape,*,prepared,latitude=None,longitude=None,msf=None,z_interface=None,projection=None,grids=True):
         from gpuwm.core.wind_farm import WindCost
         data,digest=prepared
         rows=data['turbines'];nt=len(rows);nz,ny,nx=shape
@@ -121,14 +136,15 @@ class MavFarm(MavWorkspace):
             cp.asarray([s['standing_ct'] for s in specs],cp.float32),
             cp.asarray([s['cutout_ct'] for s in specs],cp.float32),dx=cfg.dx,dt=cfg.dt,
             correction=cfg.windfarm_tke_factor,model=cfg.windfarm_wake_model,
-            overlap=cfg.windfarm_overlap_method,tkeadvect=cfg.bl_mynn_tkeadvect)
+            overlap=cfg.windfarm_overlap_method,tkeadvect=cfg.bl_mynn_tkeadvect,grids=grids)
         self.data,self.table_sha256,self.scheme=data,digest,'mav'
         self.ids=[r['id'] for r in rows];self.farm_ids=list(dict.fromkeys(r['farm_id'] for r in rows))
         self.farm_index=cp.asarray([self.farm_ids.index(r['farm_id']) for r in rows],cp.int32)
         self.cost=WindCost();self.replay=None
         self.options=dict(wake_model=cfg.windfarm_wake_model,overlap_method=cfg.windfarm_overlap_method,
                           tke_factor=cfg.windfarm_tke_factor,coordinate_mode=cfg.windfarm_ij)
-        self.co=cp.ones((ny,nx),cp.float32);self.si=cp.zeros((ny,nx),cp.float32)
+        plane=(ny,nx) if grids else (1,1)
+        self.co=cp.ones(plane,cp.float32);self.si=cp.zeros(plane,cp.float32)
 
     def apply_mynn(self,atmosphere,fields,rates,*,step_seconds=None,cosa=None,sina=None):
         self.cost.begin()
@@ -143,10 +159,13 @@ class MavFarm(MavWorkspace):
         return None
 
     def history_fields(self):
+        return {'POWER':self.power,'TKE_WINDFARM':self.tke_increment,'WIND_TKE_SOURCE':self.tke_rate,
+            'WIND_TKE_SOURCE_MAX':cp.max(self.tke_rate,axis=0),**MavFarm.turbine_rows(self)}
+
+    def turbine_rows(self):
         wind=cp.ascontiguousarray(self.hub[:,0]);power=self.turbine_power
         count=cp.bincount(self.farm_index,minlength=len(self.farm_ids))
-        return {'POWER':self.power,'TKE_WINDFARM':self.tke_increment,'WIND_TKE_SOURCE':self.tke_rate,
-            'WIND_TKE_SOURCE_MAX':cp.max(self.tke_rate,axis=0),
+        return {
             'TURBINE_POWER':power,'TURBINE_HUB_WIND':wind,
             'TURBINE_FARM_INDEX':(self.farm_index+1).astype(cp.float32),
             'TURBINE_HUB_HEIGHT':self.metadata[2],

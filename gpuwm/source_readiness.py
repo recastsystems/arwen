@@ -487,6 +487,38 @@ def need_answer(window: Window, need: Need, *, probe=None,
     return lead_answer(window, lead, probe=probe, now=now, objects=objects)
 
 
+#: How long the one question put to each host before a whole window is asked waits for its answer.
+HOST_ASK_S = 10.0
+
+
+def no_host_heard(window: Window, need: Need, *, probe=None, now: datetime | None = None) -> bool:
+    """True when no host that carries ``need`` can be reached at all.
+
+    One short question a host.  An HTTP answer of any kind is a host that was heard; only a failed
+    connection on every one counts.  Breakage it prevents: ``gpuwm go --dry-run`` without a network
+    asked every hour of the window three times over, with pauses: 3.6 minutes without a word
+    for 6 hours of GFS at 1 h spacing.
+    """
+    from gpuwm import fetch
+
+    if need.source != window.source or _first_probe_for(fetch._head_answer if probe is None else probe) is None:
+        return False
+    lead = window.start_lead if need.lead is None else need.lead
+    asked = False
+    for rung in _ladder(window, now=now):
+        try:
+            urls = lead_urls(window, lead, rung.name, objects=need.objects or None)
+        except ValueError:
+            continue
+        if not urls:
+            return False
+        asked = True
+        if (fetch_endpoints.object_answer(urls[0], timeout=HOST_ASK_S, max_wait_s=HOST_ASK_S, missing_path=True)
+                is not None or not isinstance(fetch_endpoints.last_answer(urls[0]), str)):
+            return False
+    return asked
+
+
 # --------------------------------------------------------------------------
 # The readiness document
 # --------------------------------------------------------------------------
@@ -857,9 +889,15 @@ def readiness(source: str, cycle: datetime | str, hours: int, *,
     answers: dict[int | None, str] = {}
     answered = []
     waiting = False
+    # A whole window is one question an hour; without a network one question a host settles them all.
+    unheard = (not no_probe and not as_posted and len(needs) > 1
+               and no_host_heard(window, needs[0], probe=probe, now=checked))
     for need in needs:
         if no_probe:
             answer = {"answer": None, "endpoint": None}
+        elif unheard:
+            answer = {"answer": NOT_HEARD, "endpoint": None, "url": None}
+            answered.append((need, answer))
         else:
             answer = need_answer(window, need, probe=probe, now=checked)
             answered.append((need, answer))
@@ -999,8 +1037,10 @@ def resolve_startable_cycle(source: str, *, start_hour: int = 0, hours: int,
     ladder = fetch_endpoints.serving_ladder(
         source, cycle=windows[0].cycle, now=now, pinned=transport)
     donors_seen: dict[tuple, bool] = {}
+    walk = fetch.LatestWalk()
     for rung in ladder:
         for window in windows:
+            silent = False
             needs = start_needs(window, nest_start_leads=nest_start_leads)
             complete = True
             for need in needs:
@@ -1018,12 +1058,18 @@ def resolve_startable_cycle(source: str, *, start_hour: int = 0, hours: int,
                 lead = window.start_lead if need.lead is None else need.lead
                 urls = lead_urls(window, lead, rung.name,
                                  objects=need.objects or None)
-                found, _url = _ask(urls, probe)
+                found, asked = _ask(urls, probe)
+                silent = walk.gave_up(asked, found)
                 if found is not True:
                     complete = False
                     break
             if complete:
                 return window.cycle
+            if silent:
+                break
+    unreached = walk.unreached(source)
+    if unreached is not None:
+        raise RuntimeError(unreached)
     tried = " or ".join(entry.name for entry in ladder)
     raise RuntimeError(
         f"no {source.upper()} cycle whose start needs (f{start_hour:03d} and "

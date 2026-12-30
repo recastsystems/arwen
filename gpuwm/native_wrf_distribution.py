@@ -37,6 +37,7 @@ from gpuwm.bridges import BRIDGE_ABI_MARKERS as _SHARED_BRIDGE_ABI_MARKERS
 from gpuwm.bridges import BRIDGE_ENV as _SHARED_BRIDGE_ENV
 from gpuwm.bridges import CRATE_RELATIVE as _DECODER_WORKSPACE
 from gpuwm.bridges import RUSTWX_CRATE_RELATIVE as _RENDERER_WORKSPACE
+from gpuwm.bridges import legacy_bridge_dir
 from gpuwm.bridges import quiet_loader_errors
 from gpuwm.gpu_stack_identity import gpu_cuda_stack_identity
 from gpuwm.runtime_manifest import RUNTIME_SCHEMA
@@ -175,6 +176,8 @@ CUDA_KERNEL_SOURCES = (
     "real_init.cu",
     "real_init_common.cuh",
     "real_init_math.cu",
+    "real_rh_balance.cuh",
+    "nest_base.cu",
     "portable_libm64.cuh",
     "glibc_flt32.cuh",
     "thompson_cold_start.cu",
@@ -557,36 +560,75 @@ def _run_frozen_copy(frozen: Path) -> subprocess.CompletedProcess:
         delay = min(delay * 2, 0.25)
 
 
+def _probe_folders():
+    """Where a private copy may run: the temporary folder, then gpuwm's own.
+
+    Many servers mount ``/tmp`` noexec.  The program itself was in its place
+    and runnable, and every source prepared through the mapped engine
+    (``gfs-pressure`` among them, not ``gfs``) stopped at its identity check.
+    The folder gpuwm stages programs in must run programs anyway.
+    """
+
+    yield None
+    try:
+        own = legacy_bridge_dir()
+        own.mkdir(parents=True, exist_ok=True)
+    except (OSError, RuntimeError):
+        return
+    yield own
+
+
 def _probe_frozen_copy(payload: bytes, mode: int, name: str,
                        binary_format: str, path: Path) -> tuple[int, str]:
     """Execute a private copy of exact bridge bytes with no argument."""
 
-    with tempfile.TemporaryDirectory(prefix=f"gpuwm-{name}-identity-") as directory:
-        frozen = Path(directory) / (
-            f"{name}.exe" if binary_format == "pe" else name
-        )
-        frozen.write_bytes(payload)
-        frozen.chmod(mode)
+    denied = None
+    for folder in _probe_folders():
         try:
-            completed = _run_frozen_copy(frozen)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError(
-                f"native bridge identity probe timed out: {path}"
-            ) from error
-        except OSError as error:
-            if _ETXTBSY is not None and error.errno == _ETXTBSY:
-                why = (f"the copy stayed busy ({error.strerror}) for "
-                       f"{_PROBE_BUSY_SECONDS:.0f} s: another process kept "
-                       "it open for writing")
-            elif error.errno in (None, errno.EACCES, errno.EPERM):
-                why = "the temporary filesystem may be mounted noexec"
-            else:
-                why = error.strerror or str(error)
-            raise RuntimeError(
-                "native bridge frozen-copy identity probe could not execute; "
-                f"{why}: {path}"
-            ) from error
-    return completed.returncode, completed.stdout + completed.stderr
+            directory = tempfile.TemporaryDirectory(
+                prefix=f"gpuwm-{name}-identity-", dir=folder)
+        except OSError:
+            if folder is None:
+                raise
+            break
+        with directory:
+            frozen = Path(directory.name) / (
+                f"{name}.exe" if binary_format == "pe" else name
+            )
+            try:
+                frozen.write_bytes(payload)
+                frozen.chmod(mode)
+            except OSError:
+                if folder is None:
+                    raise
+                break
+            try:
+                completed = _run_frozen_copy(frozen)
+            except subprocess.TimeoutExpired as error:
+                raise RuntimeError(
+                    f"native bridge identity probe timed out: {path}"
+                ) from error
+            except OSError as error:
+                if error.errno in (None, errno.EACCES, errno.EPERM):
+                    denied = denied or error
+                    continue
+                if _ETXTBSY is not None and error.errno == _ETXTBSY:
+                    why = (f"the copy stayed busy ({error.strerror}) for "
+                           f"{_PROBE_BUSY_SECONDS:.0f} s: another process kept "
+                           "it open for writing")
+                else:
+                    why = error.strerror or str(error)
+                raise RuntimeError(
+                    "native bridge frozen-copy identity probe could not "
+                    f"execute; {why}: {path}"
+                ) from error
+        return completed.returncode, completed.stdout + completed.stderr
+    raise RuntimeError(
+        "native bridge frozen-copy identity probe could not execute; the "
+        "temporary filesystem may be mounted noexec "
+        f"({tempfile.gettempdir()}); set TMPDIR to a folder that may run "
+        f"programs: {path}"
+    ) from denied
 
 
 def bridge_identity(path: Path, name: str) -> dict[str, Any]:

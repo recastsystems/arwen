@@ -73,6 +73,8 @@ def _families(cfg):
                         else "thompson-fork" if _get(cfg, "thompson_version", "wrf_461") == "wrf_39_noaa"
                         else "thompson28" if mp == 28 else "thompson")
     selected += {5: ["ferrier"], 29: ["rcon"], 30: ["fast-sbm"], 50: ["p3"], 900: ["tempo"]}.get(mp, [])
+    if mp == 30 and int(_get(cfg, "sbm_diagnostics")) == 1:
+        selected.append("fast-sbm-radar")
     if mp == 53:
         selected.append("p3-3mom")
     surface = int(_get(cfg, "sf_surface_physics"))
@@ -163,6 +165,12 @@ def _files(family, cfg):
     if family == "rcon":
         from gpuwm.core.rcon import table_root, TABLE_FILENAME, TABLE_BYTES, TABLE_SHA256
         return [TableFile(family, table_root()/TABLE_FILENAME, TABLE_BYTES, TABLE_SHA256)]
+    if family == "ishmael":
+        from gpuwm.core.ishmael import ISHMAEL_TABLE_ASSETS, table_root as ishmael_root
+        return [TableFile(family, ishmael_root() / a.filename, a.bytes, a.sha256) for a in ISHMAEL_TABLE_ASSETS]
+    if family == "cam3":
+        from gpuwm.table_assets import CAM3_TABLE_ASSETS, cam3_table_root
+        return [TableFile(family, cam3_table_root() / a.filename, a.bytes, a.sha256) for a in CAM3_TABLE_ASSETS]
     if family == "p3-3mom":
         from gpuwm.core.p3_tables import (
             TABLE_1_3MOM_ASSET, TABLE_1_3MOM_PACKAGED_SIZE,
@@ -237,6 +245,16 @@ def _files(family, cfg):
         original = None
         if family.startswith("urban") and _get(cfg, "urban_table_dir", "") and relative.endswith(".TBL"):
             original = Path(_get(cfg, "urban_table_dir")) / Path(relative).name
+            if original.is_file():
+                # The user's own table is not the bundled one, so it is its
+                # own identity here; the parser checks its rows and bounds.
+                # THE BREAKAGE THIS PREVENTS: every table in urban_table_dir
+                # that differs from the bundled one was refused as corrupt
+                # before the run, which left the setting with no use.
+                raw = original.read_bytes()
+                files.append(TableFile(family, original, len(raw),
+                                       hashlib.sha256(raw).hexdigest(), relative))
+                continue
         if row.get("generated"):
             from gpuwm.table_assets import generated_table_root
             path = generated_table_root(family) / Path(relative).name
@@ -396,17 +414,50 @@ def _refuse(report):
 
 
 #: Families whose tables come over the network (or a long local build) the first time.
-DOWNLOADED_FAMILIES = ("thompson", "thompson28", "thompson-fork", "thompson38", "tempo")
+DOWNLOADED_FAMILIES = ("thompson", "thompson28", "thompson-fork", "thompson38", "tempo", "rcon", "ishmael", "cam3")
+
+#: Schemes whose own loader checks and stages its set, so :func:`_families` (what every load hashes)
+#: leaves them out.  THE BREAKAGE THIS ROW CLOSES: `gpuwm fetch-tables CONFIG.toml` said "everything
+#: this forecast reads is staged" for mp_physics = 38 and 55 and fetched nothing, and the run then
+#: stopped without a network for want of up to 980 MB.
+SELF_STAGED_FAMILIES = {38: "thompson38", 55: "ishmael"}
+
+
+def _self_staged(config_or_schemes):
+    if isinstance(config_or_schemes, (str, list, tuple, set, frozenset)):
+        return []
+    runs = ([domain.run for domain in config_or_schemes.domains]
+            if hasattr(config_or_schemes, "domains") else [config_or_schemes])
+    # CAM radiation (3) fetched its set when the forecast built its radiation, with the card held.
+    return ([(SELF_STAGED_FAMILIES[mp], run) for run in runs
+             if (mp := _get(run, "mp_physics")) in SELF_STAGED_FAMILIES]
+            + [("cam3", run) for run in runs
+               if 3 in (_get(run, "ra_lw_physics"), _get(run, "ra_sw_physics"))])
 
 
 def not_yet_here(config_or_schemes) -> tuple[TableFile, ...]:
     """The tables a run still has to download, from their names alone; no file is read or hashed."""
     files = {}
-    for family, cfg in _requests(config_or_schemes):
+    for family, cfg in [*_requests(config_or_schemes), *_self_staged(config_or_schemes)]:
         if family in DOWNLOADED_FAMILIES:
             for item in _files(family, cfg):
                 files.setdefault(item.path, item)
+            if family == "tempo":
+                from gpuwm.tempo_assets import corrected_missing
+                corrected = corrected_missing()
+                if corrected is not None:
+                    path, asset = corrected
+                    files.setdefault(path, TableFile(family, path, asset.bytes, asset.sha256))
     return tuple(item for item in files.values() if not item.path.is_file())
+
+
+def stage_missing(families, *, source_dir=None) -> None:
+    """Fetch, make or copy what ``families`` lack of what a run reads, TEMPO's corrected rain-snow table included."""
+    if source_dir is None:
+        _ensure_for_load(families)
+    if "tempo" in families:
+        from gpuwm.tempo_assets import stage_corrected
+        stage_corrected(source_dir=source_dir)
 
 
 def ensure(config_or_schemes, fetch: bool = True) -> TableStatus:
@@ -446,6 +497,12 @@ def _ensure(config_or_schemes, *, fetch=True, for_load=False):
             elif family == "thompson38":
                 from gpuwm.thompson_density_tables import ensure_thompson_hail_tables
                 ensure_thompson_hail_tables()
+            elif family == "ishmael":
+                from gpuwm.core.ishmael import require_tables
+                require_tables()
+            elif family == "cam3":
+                from gpuwm.table_assets import cam3_table_root, ensure_cam3_tables
+                ensure_cam3_tables(cam3_table_root())
             elif family == "rcon":
                 from gpuwm.rcon_tables import ensure_rcon_tables, why_not_here
                 if why_not_here() is None:
@@ -514,27 +571,37 @@ def _copy(item, source, replace):
     else:
         fetch_asset_from_dir(item.path.parent,
                              TableAsset(item.path.name, item.bytes, item.sha256),
-                             source.parent, replace_damaged=replace)
+                             source.parent, replace_damaged=replace, source_name=source.name)
     print(f"gpuwm fetch-tables: {item.scheme}: verified and installed {item.path}", file=sys.stderr)
 
 
 def stage_schemes(schemes, *, source_dir=None, replace_damaged=False):
     """CLI staging leg, using the same pins and atomic installer as Thompson."""
+    named = [family for family, _ in _requests(schemes)]
     if source_dir is None:
-        return ensure(schemes)
+        report = ensure(schemes)
+        stage_missing([family for family in named if family == "tempo"])
+        return report
     report = status(schemes)
     if report.corrupt and not replace_damaged:
         _refuse(report)
     for item in (*report.missing, *report.corrupt):
         source_root = Path(source_dir)
         candidates = [source_root / item.relative] if item.relative else []
-        candidates += [source_root / item.scheme / item.path.name, source_root / item.path.name]
+        # A copy of another computer's table folder keeps its subfolders, and the release publishes the fork set under
+        # a prefix, because the classic set has files of the same names.
+        candidates += [source_root / item.scheme / item.path.name, source_root / item.path.parent.name / item.path.name]
+        if item.scheme == "thompson-fork":
+            from gpuwm.thompson_fork_assets import published_asset_name
+            candidates.append(source_root / published_asset_name(item.path.name))
+        candidates.append(source_root / item.path.name)
         source = next((p for p in candidates if p.is_file()), candidates[-1])
         if not source.is_file():
             raise MissingTableAssets(f"{item.scheme} needs {item.path.name}: absent from --from directory {source_root}")
         _copy(item, source, replace_damaged)
     report = status(schemes)
     _refuse(report)
+    stage_missing([family for family in named if family == "tempo"], source_dir=source_dir)
     return report
 
 

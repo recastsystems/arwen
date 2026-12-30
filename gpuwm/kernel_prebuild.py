@@ -16,6 +16,9 @@ options, and the remaining arguments of CuPy's cached compile
 RawKernel and elementwise or reduction kernel reaches) and of the engine's
 direct NVRTC route (:func:`gpuwm.nvrtc_ptx_cache.compile_using_nvrtc`).
 The sources are recorded, not only their digests: a prebuild needs the text.
+Every door records, and a kernel that a pack or a cache answers is recorded too,
+so the caches need not be empty.  ``{pid}`` in FILE is the process's number: a
+run with helper processes writes one file each.
 
 BUILD.  ``python -m gpuwm.kernel_prebuild build FILE --arch 86,89,120
 --cache-dir DIR`` replays each record through the same functions with the
@@ -49,7 +52,6 @@ RECEIPT_SCHEMA = "gpuwm.kernel-prebuild/v1"
 
 _LOCK = threading.Lock()
 _SEEN: set[str] = set()
-_INSTALLED = False
 
 
 def _append(path: Path, row: dict) -> None:
@@ -64,13 +66,17 @@ def _append(path: Path, row: dict) -> None:
 
 
 def install_recorder(path=None) -> bool:
-    """Start recording compiles to ``path`` (default: ``GPUWM_KERNEL_RECORD``)."""
-    global _INSTALLED
-    path = path or os.environ.get(ENV_RECORD, "").strip()
-    if not path or _INSTALLED:
-        return bool(path) and _INSTALLED
-    target = Path(path)
+    """Start recording compiles to ``path`` (default: ``GPUWM_KERNEL_RECORD``).
+
+    Called again after the packs' bridge is laid over the compiler, it records outside the bridge; a request seen
+    at both places is written once."""
+    path = str(path or os.environ.get(ENV_RECORD, "")).strip()
+    if not path:
+        return False
+    target = Path(path.replace("{pid}", str(os.getpid())))
     import cupy.cuda.compiler as compiler
+    if getattr(compiler._compile_with_cache_cuda, "_gpuwm_kernel_recorder", False):
+        return True
 
     from gpuwm import nvrtc_ptx_cache
 
@@ -120,9 +126,12 @@ def install_recorder(path=None) -> bool:
         return direct(source, options, arch, filename, name_expressions,
                       log_stream, cache_in_memory, jitify, method)
 
+    recording_cached._gpuwm_kernel_recorder = True
+    recording_cached.__wrapped__ = cached
     compiler._compile_with_cache_cuda = recording_cached
-    nvrtc_ptx_cache.compile_using_nvrtc = recording_direct
-    _INSTALLED = True
+    if not getattr(direct, "_gpuwm_kernel_recorder", False):
+        recording_direct._gpuwm_kernel_recorder = True
+        nvrtc_ptx_cache.compile_using_nvrtc = recording_direct
     return True
 
 

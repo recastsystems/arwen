@@ -484,3 +484,25 @@ def solve_updated(state, q, wwI, mu_new, dt: float, *, ring: int) -> None:
         (q, q, q, np.int32(0), DTYPE(0.0), wwI, state.c1h, state.c2h, mu_new, mu_new,
          state.rdnw, DTYPE(dt), DTYPE(1.0), DTYPE(0.0), state.msft, np.int32(state.has_msf), np.int32(1),
          np.int32(nz), np.int32(ny), np.int32(nx), np.int32(1), np.int32(ring)))
+
+
+#: The scalars a list holds. The define also asks kernels/ieva.cu for the list's kernel, in a unit of its own.
+IEVA_LIST = 256
+
+
+def solve_updated_rows(state, rows, wwI, mu_new, dt: float, *, ring: int) -> None:
+    """:func:`solve_updated` for each scalar of ``rows``; past a handful, all in one launch."""
+    from gpuwm.core import joined_planes
+    if not (4 < len(rows) <= IEVA_LIST and joined_planes.allowed()
+            and all(isinstance(q, cp.ndarray) and q.dtype == DTYPE and q.flags.c_contiguous for q in rows)):
+        for q in rows:
+            solve_updated(state, q, wwI, mu_new, dt, ring=ring)
+        return
+    nz, ny, nx = state.p.shape
+    words = np.zeros(IEVA_LIST, dtype=np.uint64)
+    words[:len(rows)] = [q.data.ptr for q in rows]
+    get_kernel_int_defines("ieva", "ieva_update_list", (("IEVA_KMAX", level_tier(nz)), ("IEVA_LIST", IEVA_LIST)))(
+        _blocks(ny * nx), (_TPB,),
+        (words.view(np.dtype(("V", words.nbytes))), np.int32(len(rows)), wwI, state.c1h, state.c2h,
+         cp.ascontiguousarray(mu_new, dtype=DTYPE), state.rdnw, DTYPE(dt), state.msft, np.int32(state.has_msf),
+         np.int32(nz), np.int32(ny), np.int32(nx), np.int32(ring)))

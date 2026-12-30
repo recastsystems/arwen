@@ -1,6 +1,7 @@
 """Auto selection must use the same configured admission as its caller."""
 from dataclasses import asdict, replace
 import json
+import re
 
 import pytest
 
@@ -94,7 +95,8 @@ def test_exact_phase_estimate_is_forwarded_once_with_actual_operands(monkeypatch
     monkeypatch.setattr(ap.Machine, "detect", lambda **kw: pytest.fail("second device observation"))
     phases = pf.estimate_phases(exp, source=None, machine=machine,
         forcing_intervals=47, profile=pf.MEASURED_LOCAL_MEMORY_PROFILE, column_chunk=91)
-    assert len(calls) == 1
+    # A second estimate prices the whole domain with its step's memory shared; it takes no operands of the phases.
+    assert [kwargs.get("forcing_intervals") for _, kwargs in calls].count(47) == 1
     assert calls[0][0] is exp
     assert calls[0][1]["forcing_intervals"] == 47
     assert calls[0][1]["profile"] is pf.MEASURED_LOCAL_MEMORY_PROFILE
@@ -337,7 +339,7 @@ def test_auto_ordinary_dispatch_takes_one_admission_before_the_fetch(tmp_path, m
         return marker
     monkeypatch.setattr(pf, "estimate_experiment", price)
     def choose(cfg, options, **kwargs):
-        assert kwargs == {"machine": machine, "resident_estimate": marker}
+        assert kwargs == {"machine": machine, "resident_estimate": marker, "boundary_bytes": None}
         events.append("decide")
         return st.StreamingDecision(True, "test", 8, 8, 2, 16)
     monkeypatch.setattr(st, "decide", choose)
@@ -355,7 +357,10 @@ def test_auto_ordinary_dispatch_takes_one_admission_before_the_fetch(tmp_path, m
     assert len(priced) == 1, "the route priced its admission more than once"
 
 
-def test_all_streamed_tree_still_prices_retained_global_workspaces():
+def test_an_all_streamed_tree_is_not_charged_the_work_space_of_whole_domains():
+    # build_experiment and the prepared tree make the shared scratch arena and the dycore workspace for the domains that
+    # stay on the card. Read on an RTX 5080: two nested domains of 49 levels, 5,118 MiB whole, held 3,218 MiB with both in
+    # tiles, less than one window of each beside the 2,049 MiB of the full arena.
     # On 13.5 GiB the only all-streamed road tiles the child at 4.86x
     # redundancy, which auto reached through the retired fallback that
     # lifted the planner's limit.  The limit now binds auto, so this
@@ -366,15 +371,46 @@ def test_all_streamed_tree_still_prices_retained_global_workspaces():
     estimate = _windows_estimate(exp)
     nodes = st._config_tree_nodes(exp.domains)
     empty = st._resident_subset_envelope(estimate, nodes, set())
-    assert empty > estimate.scratch_arena_bytes + estimate.dycore_state_workspace_bytes
-    assert empty == replace(estimate, domains=(), legacy_call_peak_by_domain=()).peak_envelope_bytes
+    assert empty == replace(estimate, domains=(), legacy_call_peak_by_domain=(), scratch_arena_bytes=0,
+                            dycore_state_workspace_bytes=0).peak_envelope_bytes
+    both = {int(node.cfg.grid_id) for node in nodes}
+    assert st._resident_subset_envelope(estimate, nodes, both) == estimate.peak_envelope_bytes
+    for one in both:
+        kept = tuple(node.cfg for node in nodes if int(node.cfg.grid_id) == one)
+        arena = pf.shared_scratch_arena_bytes(kept, tuple(node.cfg for node in nodes))
+        assert 0 < arena <= estimate.scratch_arena_bytes
+        assert empty < st._resident_subset_envelope(estimate, nodes, {one}) < estimate.peak_envelope_bytes
     rows = {}
     result = st.decide_tree(nodes, exp.tiles,
         machine=ap.Machine(int(13.5 * GIB), 256 * GIB), decisions=rows,
         resident_estimate=estimate)
-    assert all(row.stream for row in rows.values())
-    assert result.configured_mixed_envelope_bytes >= empty
-    assert result.configured_mixed_envelope_bytes <= 13 * GIB
+    # With the parent's work space gone from the price the child stays whole beside a parent in tiles.
+    assert rows[1].stream and not rows[2].stream
+    assert result.resident_subset_envelope_bytes == st._resident_subset_envelope(estimate, nodes, {2})
+    assert empty < result.configured_mixed_envelope_bytes <= 13 * GIB
+
+
+def test_whole_domains_keep_the_planes_of_the_fused_steps_in_their_price(monkeypatch):
+    """Before: the estimate held them and the price of the domains that stay whole did not, in fast numerics."""
+    from pathlib import Path
+
+    from gpuwm import numerics
+    from gpuwm.core import arwen_plus, regional_speed
+    from gpuwm.experiment import load_experiment
+
+    monkeypatch.setattr(numerics, "_mode", "fast")
+    monkeypatch.setenv(numerics.ENV, "fast")
+    monkeypatch.setenv(regional_speed.FAST_DEFAULTS_ENV, "1")       # a process inside ArWen's doors
+    monkeypatch.delenv(arwen_plus.ENV, raising=False)
+    exp = load_experiment(Path(__file__).resolve().parents[1] / "configs" / "gfs_wrf_hierarchy_proof.toml")
+    estimate = pf.estimate_experiment(exp)
+    assert estimate.scratch_arena_bytes > pf.shared_scratch_arena_bytes(exp.domains)    # the planes are in it
+    nodes = st._config_tree_nodes(exp.domains)
+    both = {int(node.cfg.grid_id) for node in nodes}
+    assert st._resident_subset_envelope(estimate, nodes, both) == estimate.peak_envelope_bytes
+    with arwen_plus.priced_for(exp):                      # as the run has it settled
+        settled = {one: st._resident_subset_envelope(estimate, nodes, {one}) for one in both}
+    assert settled == {one: st._resident_subset_envelope(estimate, nodes, {one}) for one in both}
 
 
 def test_auto_honours_the_redundancy_limit_and_real_shortages_stay_errors():
@@ -406,6 +442,50 @@ def test_auto_honours_the_redundancy_limit_and_real_shortages_stay_errors():
         st.decide(cfg, auto, machine=replace(machine, vram_bytes=1),
                   allow_resident=False)
     assert "redundancy" not in shortage.value.detail
+
+
+def test_tiles_the_user_asked_for_run_past_the_limit_and_say_what_they_cost():
+    """A small domain with ``mode = "on"`` was refused at any budget; the automatic choice still stops."""
+    cfg = _exp(48).root.run
+    machine = ap.Machine(32 * GIB, 256 * GIB)
+    asked = st.StreamingOptions(mode="on")
+    decision = st.decide(cfg, asked, machine=machine)
+    assert decision.stream and decision.redundancy > ap.MAX_REDUNDANCY
+    line = st.tiles_in_plain_words({1: decision})
+    assert (f"overlap by {decision.halo} cells on every side, so each step does the work of the whole domain "
+            f"{decision.redundancy:.1f} times") in line
+    # It names what would cost less: here only the whole domain, since no larger tile exists at this size.
+    assert decision.detail["costs_less"] == [
+        'The domain fits on this card whole, which does it once ([tiles] mode = "auto")']
+    assert 'times. The domain fits on this card whole, which does it once ([tiles] mode = "auto")' in line
+    # Tiles pinned smaller than they need be: the planner's own.
+    medium = _exp(200).root.run
+    pinned = st.decide(medium, replace(asked, tile_nx=20, tile_ny=20, nbuffers=1), machine=machine)
+    assert pinned.redundancy > ap.MAX_REDUNDANCY
+    assert pinned.detail["costs_less"][0].startswith("Without tile_nx, tile_ny and nbuffers in [tiles] it is ")
+    assert st.slow_tiles({1: pinned}).endswith("as long as in one piece. " + pinned.detail["costs_less"][0] + ".")
+    # Tiles kept small by the budget the user set.
+    wide, budget = _exp(700).root.run, int(6.6 * GIB)
+    small = st.decide(wide, replace(asked, vram_budget_bytes=budget), machine=machine)
+    assert small.redundancy > ap.MAX_REDUNDANCY
+    said = re.match(r"With a budget of ([0-9.]+) GiB \(.* it is at most ([0-9.]+) times$", small.detail["costs_less"][0])
+    larger = st.decide(wide, replace(asked, vram_budget_bytes=int(float(said[1]) * GIB)), machine=machine)
+    assert larger.redundancy <= float(said[2]) + .05 and float(said[2]) <= ap.MAX_REDUNDANCY
+    # A start and a check warn of it, with the budget and how much faster by work alone.
+    warned = st.slow_tiles({1: small})
+    assert f"does the work of the whole domain {small.redundancy:.0f} times" in warned
+    assert f"A budget of {said[1]} GiB (--tiles-vram-gib) makes this at least " in warned and warned.endswith("times faster.")
+    assert st.slow_tiles({1: larger}) is None
+    full = st.decide(wide, asked, machine=replace(machine, vram_bytes=budget))
+    assert "budget" not in st.slow_tiles({1: full})
+    assert full.detail["costs_less"] == ["More free memory on the card allows larger tiles and less of it"]
+    with pytest.raises(ap.CannotPlan) as limited:
+        st.decide(cfg, replace(asked, max_redundancy=4.0), machine=machine)
+    assert limited.value.detail["limit"] == 4.0
+    # Within the limit nothing changes: the same tiling, and no word of it.
+    large = _exp(400).root.run
+    within = st.decide(large, asked, machine=machine)
+    assert within.redundancy < ap.MAX_REDUNDANCY and "times" not in st.tiles_in_plain_words({1: within})
 
 
 def test_tree_public_dispatch_preserves_cold_machine_and_domain_options(tmp_path, monkeypatch):

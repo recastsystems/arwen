@@ -118,7 +118,7 @@ which of the two limits it was up against.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
@@ -285,7 +285,7 @@ def tile_boundaries(boundaries, spec, cfg):
         intervals.append(BoundaryInterval(
             interval.start_seconds, interval.end_seconds, fields))
     return LateralBoundaries(tuple(intervals), boundaries.spec_bdy_width,
-                             boundaries.spec_zone, boundaries.relax_zone)
+                             boundaries.spec_zone, boundaries.relax_zone, domain_shape=(ny, nx))
 
 
 def tile_boundary_binder(boundaries, specs, cfg, *, verbose=None):
@@ -552,6 +552,7 @@ def prepare_low_water(config_path: str, *, verbose=print):
     import cupy as cp
 
     from gpuwm.case_data import load_experiment_case
+    from gpuwm.config import piece_of
     from gpuwm.core.diagnostics import update_diagnostics
     from gpuwm.core.landuse import (initialize_landuse,
                                     reconciled_soil_category,
@@ -570,13 +571,14 @@ def prepare_low_water(config_path: str, *, verbose=print):
     from gpuwm.ingest.preprocess_backend import (CudaPreprocessBackend,
                                                  release_backend_memory)
     from gpuwm.ingest.real import initialize_real
+    from gpuwm.static.build import monthly_interp_to_date
     from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
     from gpuwm.ingest.soil_downscale import soil_mesh_plan_from_case
     from gpuwm.ingest.soil_contract import MAPPED_SOIL_TEMPERATURE
     from gpuwm.runtime import (GeogSelection, PreparedRealCase,
                                _cached_static_build, experiment_grid,
                                forcing_schedule, forcing_snapshots,
-                               monthly_interp_to_date, radiation_scheme_ids,
+                               radiation_scheme_ids,
                                vertical_coord_for)
 
     exp, data = load_experiment_case(config_path)
@@ -677,14 +679,20 @@ def prepare_low_water(config_path: str, *, verbose=print):
         workers=host_step_workers(backend))
     from gpuwm.core.landuse import (
         ruc_fractional_seaice as _ruc_fractional_seaice,
+        ice_fraction_floor_of as _ice_fraction_floor_of,
         seaice_threshold_of as _seaice_threshold_of)
+    from gpuwm.ingest.soil import soil_source_orography
+    soil_orography = soil_source_orography(None, soil_fields)
     soil = preprocess_land_surface_soil(
         soil_fields, sf_surface_physics=int(cfg.sf_surface_physics),
         fractional_seaice=_ruc_fractional_seaice(cfg),
         seaice_threshold=_seaice_threshold_of(cfg),
+        ice_fraction_floor=_ice_fraction_floor_of(cfg),
         soil_type=reconciled_soil_type,
         deep_soil_temperature=static["TMN"],
-        landmask=static["LANDMASK"], terrain=None, source_orography=None,
+        landmask=static["LANDMASK"],
+        # The orography the forcing carries inside itself, for WRF's lapse of the soil and skin temperature.
+        terrain=static["HGT_M"] if soil_orography is not None else None, source_orography=soil_orography,
         water_temperature=water.values,
         water_temperature_policy=water_policy,
         # Same source, same interpolation, same defect: the tiles
@@ -719,6 +727,7 @@ def prepare_low_water(config_path: str, *, verbose=print):
         **usemonalb_landuse_inputs(cfg, static, start_time))
     from gpuwm.ingest.ruc_mosaic import ruc_mosaic_physics_inputs
     from gpuwm.ingest.lake_physics import lake_physics_inputs
+    from gpuwm.core.noahmp_runtime import start_leaf_area
     driver = initialize_physics(
         state, cfg, landuse=landuse, tsk=soil.tsk,
         soil_temperature=soil.soil_temperature,
@@ -731,13 +740,14 @@ def prepare_low_water(config_path: str, *, verbose=print):
         lake_input_skin=soil_fields.get("SKINTEMP"),
         radiation=radiation, radiation_start_time=start_time,
         radiation_latitude=lat, radiation_longitude=lon,
+        **start_leaf_area(cfg, lai),
         **ruc_mosaic_physics_inputs(
             cfg, static, landuse_attrs=landuse_attrs, xice=soil.xice,
             fractional_seaice=ruc_fractional_seaice(cfg)),
         **lake_physics_inputs(cfg, static))
     from gpuwm.core.landuse import surface_snow_albedo
     driver.fields["snoalb"][...] = cp.asarray(
-        surface_snow_albedo(cfg, static, driver.noah_params),
+        surface_snow_albedo(cfg, static, driver.noah_params, ivgtyp=driver.fields.get("ivgtyp")),
         dtype=cp.float32)
     driver.fields["lai"][...] = cp.asarray(lai, dtype=cp.float32)
     driver.fields["shdmin"][...] = cp.asarray(
@@ -952,14 +962,16 @@ def prepare_slabbed(config_path: str, *, rows_per_slab: int = 64,
     from gpuwm.ingest.cpu_backend import host_step_workers
     from gpuwm.ingest.preprocess_backend import (CudaPreprocessBackend,
                                                  release_backend_memory)
+    from gpuwm.config import piece_of
     from gpuwm.ingest.real import initialize_real
+    from gpuwm.static.build import monthly_interp_to_date
     from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
     from gpuwm.ingest.soil_downscale import soil_mesh_plan_from_case
     from gpuwm.ingest.soil_contract import MAPPED_SOIL_TEMPERATURE
     from gpuwm.runtime import (GeogSelection, PreparedRealCase,
                                _cached_static_build, experiment_grid,
                                forcing_schedule, forcing_snapshots,
-                               monthly_interp_to_date, radiation_scheme_ids,
+                               radiation_scheme_ids,
                                vertical_coord_for)
     from tilestream import driver as _driver
     from tilestream import gather as _gather
@@ -1022,7 +1034,7 @@ def prepare_slabbed(config_path: str, *, rows_per_slab: int = 64,
                 snapshots[valid_time], gw,
                 source_orography_catalog=catalog,
                 target_landmask=landmask[slab.g0:slab.g1])
-            slab_cfg = replace(cfg, ny=slab.built_rows)
+            slab_cfg = piece_of(cfg, ny=slab.built_rows)
             result = initialize_real(
                 met, slab_cfg, coord, terrain[slab.g0:slab.g1],
                 source_orography=None, p_top=exp.vertical.p_top,
@@ -1092,14 +1104,20 @@ def prepare_slabbed(config_path: str, *, rows_per_slab: int = 64,
         workers=host_step_workers(backend))
     from gpuwm.core.landuse import (
         ruc_fractional_seaice as _ruc_fractional_seaice,
+        ice_fraction_floor_of as _ice_fraction_floor_of,
         seaice_threshold_of as _seaice_threshold_of)
+    from gpuwm.ingest.soil import soil_source_orography
+    soil_orography = soil_source_orography(None, soil_fields)
     soil = preprocess_land_surface_soil(
         soil_fields, sf_surface_physics=int(cfg.sf_surface_physics),
         fractional_seaice=_ruc_fractional_seaice(cfg),
         seaice_threshold=_seaice_threshold_of(cfg),
+        ice_fraction_floor=_ice_fraction_floor_of(cfg),
         soil_type=reconciled_soil_type,
         deep_soil_temperature=static["TMN"],
-        landmask=static["LANDMASK"], terrain=None, source_orography=None,
+        landmask=static["LANDMASK"],
+        # The orography the forcing carries inside itself, for WRF's lapse of the soil and skin temperature.
+        terrain=static["HGT_M"] if soil_orography is not None else None, source_orography=soil_orography,
         water_temperature=water.values,
         water_temperature_policy=water_policy,
         # Same source, same interpolation, same defect: the tiles
@@ -1134,6 +1152,7 @@ def prepare_slabbed(config_path: str, *, rows_per_slab: int = 64,
         **usemonalb_landuse_inputs(cfg, static, start_time))
     from gpuwm.ingest.ruc_mosaic import ruc_mosaic_physics_inputs
     from gpuwm.ingest.lake_physics import lake_physics_inputs
+    from gpuwm.core.noahmp_runtime import start_leaf_area
     driver = initialize_physics(
         state, cfg, landuse=landuse, tsk=soil.tsk,
         soil_temperature=soil.soil_temperature,
@@ -1146,13 +1165,14 @@ def prepare_slabbed(config_path: str, *, rows_per_slab: int = 64,
         lake_input_skin=soil_fields.get("SKINTEMP"),
         radiation=radiation, radiation_start_time=start_time,
         radiation_latitude=lat, radiation_longitude=lon,
+        **start_leaf_area(cfg, lai),
         **ruc_mosaic_physics_inputs(
             cfg, static, landuse_attrs=landuse_attrs, xice=soil.xice,
             fractional_seaice=ruc_fractional_seaice(cfg)),
         **lake_physics_inputs(cfg, static))
     from gpuwm.core.landuse import surface_snow_albedo
     driver.fields["snoalb"][...] = cp.asarray(
-        surface_snow_albedo(cfg, static, driver.noah_params),
+        surface_snow_albedo(cfg, static, driver.noah_params, ivgtyp=driver.fields.get("ivgtyp")),
         dtype=cp.float32)
     driver.fields["lai"][...] = cp.asarray(lai, dtype=cp.float32)
     driver.fields["shdmin"][...] = cp.asarray(
@@ -1591,12 +1611,13 @@ def composite_reflectivity(case: CaseStores, *, slab_rows: int = 64,
     # and the refusal above stay host-side and cost no context.
     import cupy as cp
 
+    from gpuwm.config import piece_of
     from gpuwm.core.refl import compute_refl_10cm
     from gpuwm.core.state import DomainState
 
     out = (np.empty((ny, nx), dtype=np.float32) if column_max
            else np.empty((nz, ny, nx), dtype=np.float32))
-    cfg_slab = replace(cfg, ny=rows)
+    cfg_slab = piece_of(cfg, ny=rows)
     pool = cp.get_default_memory_pool()
 
     for j0 in range(0, ny, rows):

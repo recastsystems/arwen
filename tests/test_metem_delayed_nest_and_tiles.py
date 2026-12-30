@@ -127,7 +127,70 @@ def _case(tmp_path, monkeypatch, *, d02_hour=15, stream=2, d02_files=("15",), ma
     return directory
 
 
+# ---- the WRF release whose code a scheme runs --------------------------------
+
+def _versions(run):
+    return {(domain.run.shinhong_version, domain.run.diff_opt1_version) for domain in run.experiment.domains}
+
+
+def test_a_met_em_run_takes_the_scheme_versions_it_is_asked_for(tmp_path, monkeypatch):
+    """``shinhong_version`` was refused as "not a WRF key" and ``--wrf-version`` as an option of --wrfinput alone."""
+    directory = _case(tmp_path, monkeypatch)
+    assert _versions(metem_door.resolve_metem_run(directory)) == {("wrf_481", "wrf_481")}
+    assert _versions(metem_door.resolve_metem_run(directory, wrf_version="4.8.0")) == {("wrf_480", "wrf_480")}
+    assert _versions(metem_door.resolve_metem_run(directory, wrf_version="4.7.1")) == {("wrf_461", "wrf_480")}
+    namelist = directory / "namelist.input"
+    text = namelist.read_text(encoding="utf-8")
+    namelist.write_text(text.replace("&physics", "&physics\n shinhong_version = 'wrf_480',"), encoding="utf-8")
+    assert _versions(metem_door.resolve_metem_run(directory)) == {("wrf_480", "wrf_481")}
+    assert _versions(metem_door.resolve_metem_run(directory, wrf_version="4.7.1")) == {("wrf_480", "wrf_480")}
+    namelist.write_text(text.replace("&physics", "&physics\n shinhong_version = 'wrf_47',"), encoding="utf-8")
+    with pytest.raises(ValueError, match="shinhong_version = .*must be one of"):
+        metem_door.resolve_metem_run(directory)
+
+
+def test_the_release_reaches_the_met_em_run_its_worker_and_its_check(tmp_path, monkeypatch, capsys):
+    from gpuwm import cli, metem_forecast
+    asked = []
+    monkeypatch.setattr(metem_forecast, "run_metem_forecast", lambda *a, **k: asked.append(k.get("wrf_version")) or 0)
+    assert cli.main(["run", "--met-em", str(tmp_path), "--wrf-version", "4.8.0", "--outdir", str(tmp_path / "o")]) == 0
+    assert metem_forecast.main(["--met-em", str(tmp_path), "--wrf-version", "4.8.0", "--outdir", str(tmp_path / "o")]) == 0
+
+    def resolve(directory, **options):
+        asked.append(options.get("wrf_version"))
+        raise ValueError("far enough")
+    monkeypatch.setattr(metem_door, "resolve_metem_run", resolve)
+    assert cli.main(["check", "--met-em", str(tmp_path), "--wrf-version", "4.8.0"]) == 2
+    assert asked == ["4.8.0"] * 3
+    config = tmp_path / "run.toml"
+    config.write_text("", encoding="utf-8")
+    assert cli.main(["check", str(config), "--wrf-version", "4.8.0"]) == 2
+    assert "set the versions in CONFIG" in capsys.readouterr().err
+
+
 # ---- GAP 1: WRF's delayed nest ----------------------------------------------
+
+def test_check_prices_the_radiation_the_met_em_run_is_asked_for(tmp_path, monkeypatch, capsys):
+    """THE BREAKAGE: 449 x 369 x 122 on 16 GB. ``run --rrtmg-variant rte-rrtmgp`` went whole, and ``check``, which had no
+    such option, priced the older radiation and answered with tiles."""
+    from gpuwm import cli
+
+    seen = []
+
+    def resolve(directory, **asked):
+        seen.append(asked)
+        raise ValueError("far enough")
+
+    monkeypatch.setattr("gpuwm.metem_door.resolve_metem_run", resolve)
+    assert cli.main(["check", "--met-em", str(tmp_path), "--rrtmg-variant", "rte-rrtmgp"]) == 2
+    assert cli.main(["check", "--met-em", str(tmp_path)]) == 2
+    assert seen == [{"rrtmg_variant": "rte-rrtmgp"}, {}]
+    config = tmp_path / "case.toml"
+    config.write_text("")
+    capsys.readouterr()
+    assert cli.main(["check", str(config), "--rrtmg-variant", "rte-rrtmgp"]) == 2
+    assert "set ra_rrtmg_variant in CONFIG" in capsys.readouterr().err
+
 
 def test_a_delayed_stream_2_nest_is_accepted_and_born_from_its_parent(tmp_path, monkeypatch):
     directory = _case(tmp_path, monkeypatch)
@@ -261,10 +324,164 @@ def test_a_concurrent_nest_is_unchanged(tmp_path, monkeypatch):
     assert "[tiles]" not in run.toml_text
 
 
+def test_a_nest_the_namelist_does_not_run_leaves_its_met_em_unread(tmp_path, monkeypatch):
+    """max_dom lowered to 1 in a directory that still holds d02's met_em."""
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, stream=0, d02_files=("12", "15"))
+    namelist = directory / "namelist.input"
+    both = namelist.read_text()
+    namelist.write_text(both.replace("max_dom = 2", "max_dom = 1"))
+    run = metem_door.resolve_metem_run(directory)
+    assert [domain.grid_id for domain in run.experiment.domains] == [1]
+    assert tuple(run.paths) == (1,)
+    # A nest that runs and has no met_em is named, not a temporary namelist.wps.
+    namelist.write_text(both)
+    for path in directory.glob("met_em.d02*"):
+        path.unlink()
+    with pytest.raises(ValueError, match=r"has no met_em\.d02.*set max_dom = 1"):
+        metem_door.resolve_metem_run(directory)
+
+
+def test_a_namelist_with_a_latin1_comment_starts_the_same_run(tmp_path, monkeypatch):
+    directory = _case(tmp_path, monkeypatch)
+    plain = metem_door.resolve_metem_run(directory)
+    namelist = directory / "namelist.input"
+    namelist.write_bytes(b"! caf\xe9\n" + namelist.read_bytes())
+    commented = metem_door.resolve_metem_run(directory)
+    assert repr(commented) == repr(plain)
+
+
+def test_a_namelist_that_cannot_be_read_is_refused_by_its_name(tmp_path, monkeypatch):
+    directory = _case(tmp_path, monkeypatch)
+    namelist = directory / "namelist.input"
+    namelist.unlink()
+    namelist.mkdir()
+    with pytest.raises(ValueError, match=r"namelist\.input"):
+        metem_door.resolve_metem_run(directory)
+
+
+@pytest.mark.parametrize("keys", [
+    " num_moves = 1, move_id = 2, move_interval = 30, move_cd_x = 1, move_cd_y = 0,\n",
+    " vortex_interval = 15, 15, track_level = 50000,\n"])
+def test_a_nest_that_moves_is_planned_from_met_em(tmp_path, monkeypatch, capsys, keys):
+    """The met_em door refused every nest that moves: its files hold the ground of its first place only."""
+    from gpuwm import cli
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, stream=0, d02_files=("12", "15"))
+    namelist = directory / "namelist.input"
+    namelist.write_text(namelist.read_text().replace("&domains\n", "&domains\n" + keys))
+    relocation = metem_door.resolve_metem_run(directory).experiment.relocation
+    assert relocation.enabled and relocation.grid_id == 2
+    assert bool(relocation.moves) == ("num_moves" in keys) == (relocation.follow is None)
+    cli.combined_check_main(_check_args("--met-em", str(directory)))
+    said = capsys.readouterr()
+    assert "moving nests need" not in said.err + said.out
+
+
+def test_a_moving_nest_with_a_sea_series_passes_the_check(tmp_path, monkeypatch, capsys):
+    from gpuwm import cli
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, stream=0, d02_files=("12", "15"))
+    namelist = directory / "namelist.input"
+    namelist.write_text(namelist.read_text().replace(
+        "&domains\n", "&domains\n vortex_interval = 15, 15, track_level = 50000,\n").replace(
+        "&physics\n", "&physics\n sst_update = 1,\n"))
+    cli.combined_check_main(_check_args("--met-em", str(directory)))
+    said = capsys.readouterr()
+    assert "d02, which moves" not in said.err + said.out
+
+
+def test_a_late_nest_is_asked_whether_the_nest_around_it_has_moved(tmp_path, monkeypatch):
+    """THE BREAKAGE: such a nest was laid down where its parent stood by then, on the ground of where it had been.
+    What the question answers goes on, text and experiment both."""
+    from gpuwm.static import wrf_ground
+    asked, theirs = [], []
+
+    def born(exp, text, files):
+        asked.append((files, (exp.domain_start_time(2) - exp.start_time).total_seconds()))
+        theirs.append(text + "# born\n")
+        return exp, theirs[-1]
+    monkeypatch.setattr(wrf_ground, "born_where_the_parent_stands", born)
+    run = metem_door.resolve_metem_run(_case(tmp_path, monkeypatch))
+    assert asked == [("met_em", 10800.0)]
+    assert run.toml_text == theirs[-1]
+
+
 def test_the_root_still_needs_met_em_at_its_own_start(tmp_path, monkeypatch):
     directory = _case(tmp_path, monkeypatch, d01_files=("15", "18"))
-    with pytest.raises(ValueError, match="met_em must start at the namelist start"):
+    with pytest.raises(ValueError, match=r"needs .*met_em\.d01\.2026-03-02_12:00:00\.nc, which is not there"):
         metem_door.resolve_metem_run(directory)
+
+
+def _hours(run, gid=1):
+    return [metem_door.parse_met_em_name(path)[1].hour for path in run.paths[gid]]
+
+
+def test_d01_starts_inside_its_met_em_series_as_real_exe_does(tmp_path, monkeypatch):
+    # metgrid wrote from 06Z, namelist.input starts at 12Z.
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, d02_files=("12",),
+                      d01_files=("06", "09", "12", "15", "18"))
+    run = metem_door.resolve_metem_run(directory)
+    assert _hours(run) == [12, 15, 18]
+    assert run.coverage_seconds == 21600
+
+
+def test_met_em_files_between_the_forcing_times_stay_unread(tmp_path, monkeypatch):
+    # Hourly met_em with interval_seconds = 10800.
+    hours = tuple(f"{hour:02d}" for hour in range(12, 19))
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, d02_files=hours, d01_files=hours)
+    run = metem_door.resolve_metem_run(directory)
+    assert _hours(run) == _hours(run, 2) == [12, 15, 18]
+
+
+@pytest.mark.parametrize("files, missing", [
+    (("12", "18"), "15"), (("12", "15"), "18"), (("12",), "15"), (("12", "13", "14"), "15")])
+def test_the_met_em_time_a_run_needs_and_lacks_is_named(tmp_path, monkeypatch, files, missing):
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, d02_files=("12",), d01_files=files)
+    with pytest.raises(ValueError) as refused:
+        metem_door.resolve_metem_run(directory)
+    message = str(refused.value)
+    assert f"{directory / f'met_em.d01.2026-03-02_{missing}:00:00.nc'}, which is not there" in message
+    assert "interval_seconds = 10800" in message and "Run metgrid.exe for that time" in message
+
+
+def test_a_missing_met_em_is_spelled_as_the_files_beside_it(tmp_path, monkeypatch):
+    # nocolons = .true., the only spelling a Windows folder can hold.
+    directory = _case(tmp_path, monkeypatch, d02_hour=15, d02_files=("12", "15"), d01_files=("12",))
+    for path in directory.glob("met_em.*"):
+        path.rename(path.with_name(path.name.replace(":", "_")))
+    with pytest.raises(ValueError, match=r"needs .*met_em\.d01\.2026-03-02_15_00_00\.nc, which"):
+        metem_door.resolve_metem_run(directory)
+    (directory / "met_em.d02.2026-03-02_15_00_00.nc").unlink()
+    for hour in ("15", "18"):
+        (directory / f"met_em.d01.2026-03-02_{hour}_00_00.nc").write_bytes(b"")
+    with pytest.raises(ValueError, match=r"needs .*met_em\.d02\.2026-03-02_15_00_00\.nc, which"):
+        metem_door.resolve_metem_run(directory)
+
+
+def test_a_layout_refusal_names_the_met_em_files_not_a_temporary_file(tmp_path, monkeypatch):
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, d02_files=("12",))
+    namelist = directory / "namelist.input"
+    namelist.write_text(namelist.read_text(encoding="utf-8").replace("e_we = 121", "e_we = 131"),
+                        encoding="utf-8")
+    with pytest.raises(ValueError) as refused:
+        metem_door.resolve_metem_run(directory)
+    message = str(refused.value)
+    assert "gpuwm-metgrid-" not in message and "namelist.wps" not in message
+    assert f"the met_em files say [121, 151] but {namelist} says [131, 151]" in message
+    assert "set in &domains of namelist.input: e_we = 121, 151" in message
+
+
+def test_analysis_nudging_is_refused_with_the_folder(tmp_path, monkeypatch):
+    """The forecast found no analyses only once its state was on the card."""
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, d02_files=("12",))
+    namelist = directory / "namelist.input"
+    plain = namelist.read_text(encoding="utf-8")
+    fdda = ("&fdda\n grid_fdda = 1, 0, gfdda_inname = 'wrffdda_d<domain>', gfdda_interval_m = 180, 0,"
+            " gfdda_end_h = 6, 0, io_form_gfdda = 2, guv = {0}, 0., gt = {0}, 0., gq = {0}, 0.,\n/\n&dynamics")
+    namelist.write_text(plain.replace("&dynamics", fdda.format("0.0003")), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"namelist\.input: grid_fdda is on for d01, .*grid_fdda = 0"):
+        metem_door.resolve_metem_run(directory)
+    # Coefficients of zero nudge nothing, in WRF as here.
+    namelist.write_text(plain.replace("&dynamics", fdda.format("0.")), encoding="utf-8")
+    metem_door.resolve_metem_run(directory)
 
 
 def test_the_synthesized_wps_namelist_can_leave_the_start_to_namelist_input():
@@ -388,20 +605,7 @@ def test_the_met_em_initializer_offers_the_store_direct_restore(monkeypatch):
     domain = SimpleNamespace(grid_id=1)
     assert door.store_physics(SimpleNamespace(sst_update=0), domain, bundle) == {
         "fractional_seaice": True, "isoilwater": 14}
-    with pytest.raises(ValueError, match="d01 would stream: sst_update = 1"):
-        door.store_physics(SimpleNamespace(sst_update=1), domain, bundle)
     assert door.store_landuse_attrs(bundle) == {"MMINLU": "MODIFIED_IGBP_MODIS_NOAH"}
-
-
-@pytest.mark.parametrize("key,value", [("dfi_opt", 3), ("sst_update", 1)])
-def test_tiles_on_refuses_what_no_tile_can_run(key, value):
-    run = dict(dfi_opt=0, sst_update=0)
-    exp = SimpleNamespace(domains=(SimpleNamespace(grid_id=1, run=SimpleNamespace(**run)),))
-    metem_door.refuse_unstreamable(exp)
-    run[key] = value
-    exp = SimpleNamespace(domains=(SimpleNamespace(grid_id=1, run=SimpleNamespace(**run)),))
-    with pytest.raises(ValueError, match=f"--tiles on: .*{key} = {value}"):
-        metem_door.refuse_unstreamable(exp)
 
 
 def _fallback_tree(**run):
@@ -419,11 +623,14 @@ def test_a_tree_that_does_not_fit_streams_store_direct_when_a_nest_starts_late(c
     gib = 2**30
     refusal = SimpleNamespace(free_bytes=10 * gib, need_bytes=20 * gib, terms={"model state": 6 * gib})
     plain = tree._external_door_streams(_fallback_tree(), object(), refusal)
-    assert plain.tiles.mode == "auto" and plain.tiles.vram_budget_bytes == 4 * gib
+    # Whole for the start, then in host memory: the steps have the whole card.
+    assert plain.tiles.mode == "auto" and plain.tiles.vram_budget_bytes is None
+    no_start = SimpleNamespace(free_bytes=5 * gib, need_bytes=20 * gib, terms={"model state": 6 * gib})
+    assert tree._external_door_streams(_fallback_tree(), object(), no_start) is None
     late = tree._external_door_streams(_fallback_tree(), object(), refusal, store_direct=True)
     assert late.tiles.mode == "auto" and late.tiles.vram_budget_bytes is None
-    # A tile cannot bind the whole domain's SST planes: the card's refusal stands.
-    assert tree._external_door_streams(_fallback_tree(sst_update=1), object(), refusal) is None
+    # Windows load their own cut of the sea temperature records, so an update asks for no whole domain.
+    assert tree._external_door_streams(_fallback_tree(sst_update=1), object(), refusal).tiles.mode == "auto"
 
 
 def _check_args(*tokens):
@@ -453,10 +660,8 @@ def test_check_met_em_prices_the_tiles_the_run_would_write(monkeypatch, tmp_path
     assert seen[-1] == {"tiles": "auto", "tiles_vram_gib": 12.0}
     assert cli.combined_check_main(_check_args("--met-em", str(tmp_path))) == 2
     assert seen[-1] == {}
-    config = tmp_path / "x.toml"
-    config.write_text("")
-    assert cli.combined_check_main(_check_args(str(config), "--tiles", "auto")) == 2
-    assert "a CONFIG is priced with its own [tiles] table" in capsys.readouterr().err
+    assert cli.combined_check_main(_check_args("--met-em", str(tmp_path), "--tiles-vram-gib", "12")) == 2
+    assert seen[-1]["tiles_vram_gib"] == 12.0
 
 
 def test_tiles_vram_gib_bounds_the_planner_in_the_same_table(tmp_path, monkeypatch):
@@ -464,8 +669,8 @@ def test_tiles_vram_gib_bounds_the_planner_in_the_same_table(tmp_path, monkeypat
     run = metem_door.resolve_metem_run(directory, tiles="auto", tiles_vram_gib=12.5)
     assert f'[tiles]\nmode = "auto"\nvram_budget_bytes = {int(12.5 * 2**30)}' in run.toml_text
     assert run.experiment.tiles.vram_budget_bytes == int(12.5 * 2**30)
-    with pytest.raises(ValueError, match="give --tiles too"):
-        metem_door.with_tiles_table("x = 1\n", None, vram_gib=4.0)
+    alone = metem_door.resolve_metem_run(directory, tiles_vram_gib=12.5).experiment.tiles
+    assert (alone.mode, alone.vram_budget_bytes) == ("on", int(12.5 * 2**30))
     with pytest.raises(ValueError, match="positive number of GiB"):
         metem_door.with_tiles_table("x = 1\n", "on", vram_gib=0.0)
 
@@ -505,3 +710,88 @@ def test_the_door_reserves_the_streamed_peak_for_a_tiled_run(monkeypatch):
     plain = SimpleNamespace(tiles=None)
     assert supervisor.priced_reservation_bytes(tiled) == 11 * gib
     assert supervisor.priced_reservation_bytes(plain) == 28 * gib
+
+
+def test_terrain_drag_without_its_statistics_is_refused_at_plan_review(tmp_path, monkeypatch):
+    """The run stopped for them at its physics start, after the whole preparation."""
+    from gpuwm.static.orographic import drag_static_fields
+    directory = _case(tmp_path, monkeypatch)
+    namelist = directory / "namelist.input"
+    namelist.write_text(namelist.read_text().replace("gwd_opt = 0,", "gwd_opt = 3, 3,"))
+    with pytest.raises(ValueError, match=r"gwd_opt = 3, .* needs \['VARLS'"):
+        metem_door.resolve_metem_run(directory)
+    held = metem_door._metadata
+
+    def with_statistics(path):
+        item = held(path)
+        item.variables.update({name: (1, item.ny, item.nx) for name in drag_static_fields(0, 3)})
+        return item
+
+    monkeypatch.setattr(metem_door, "_metadata", with_statistics)
+    run = metem_door.resolve_metem_run(directory)
+    assert [domain.run.gwd_opt for domain in run.experiment.domains] == [3, 3]
+
+
+def test_sst_update_needs_every_domains_files_to_the_end():
+    """A nest with met_em at its start alone ran one interval and stopped there."""
+    from datetime import datetime
+    from gpuwm.metem_forecast import refuse_short_nest_surface_series
+    def run(sst_update, *hours):
+        domains = [SimpleNamespace(grid_id=gid, parent_id=gid - 1, run=SimpleNamespace(sst_update=sst_update))
+                   for gid in (1, 2)]
+        names = lambda gid, times: tuple(Path(f"met_em.d0{gid}.2026-03-02_{hour}:00:00.nc") for hour in times)
+        return SimpleNamespace(
+            experiment=SimpleNamespace(start_time=datetime(2026, 3, 2, 12), run_seconds=6 * 3600., domains=domains),
+            interval_seconds=10800, paths={1: names(1, (12, 15, 18)), 2: names(2, hours)})
+    with pytest.raises(ValueError, match="d02's own met_em files .* end at 2026-03-02_12"):
+        refuse_short_nest_surface_series(run(1, 12))
+    refuse_short_nest_surface_series(run(1, 12), 3 * 3600)
+    # One that moves, or is born from its parent, follows d01's files: its own are read at its start alone.
+    for word in ("follow", "spawn"):
+        followed = run(1, 12)
+        setattr(followed.experiment.domains[1], word, object())
+        refuse_short_nest_surface_series(followed)
+    refuse_short_nest_surface_series(run(1, 12, 15, 18))
+    refuse_short_nest_surface_series(run(0, 12))
+
+
+def test_the_check_refuses_a_nests_short_surface_series_and_qnbca_as_the_run_does(
+        tmp_path, monkeypatch, capsys):
+    """`gpuwm check --met-em` priced such a directory with exit 0; the run
+    then refused it (and, before that, stopped in mid run)."""
+    from gpuwm import cli
+    directory = _case(tmp_path, monkeypatch, d02_hour=12, stream=0, d02_files=("12",))
+    namelist = directory / "namelist.input"
+    plain = namelist.read_text()
+    namelist.write_text(plain.replace("run_hours = 4", "run_hours = 6").replace("end_hour = 16, 16", "end_hour = 18, 18")
+                        .replace("&physics\n", "&physics\n sst_update = 1,\n")
+                        .replace("&time_control\n", "&time_control\n io_form_auxinput4 = 2, auxinput4_inname = 'wrflowinp_d<domain>',"
+                                 " auxinput4_interval = 180, 180,\n"))
+    assert cli.combined_check_main(_check_args("--met-em", str(directory))) == 2
+    assert "d02's own met_em files through the whole run" in capsys.readouterr().err
+    namelist.write_text(plain.replace("mp_physics = 8, 8", "mp_physics = 28, 28"))
+    held = metem_door._metadata
+
+    def with_black_carbon(path):
+        item = held(path)
+        item.global_attributes["FLAG_QNBCA"] = 1
+        return item
+
+    monkeypatch.setattr(metem_door, "_metadata", with_black_carbon)
+    assert cli.combined_check_main(_check_args("--met-em", str(directory))) == 2
+    assert "FLAG_QNBCA=1" in capsys.readouterr().err
+
+
+def test_the_check_says_that_noahmp_irrigation_and_tile_drainage_do_nothing_from_met_em(
+        tmp_path, monkeypatch, capsys):
+    """opt_irr and opt_tdrn ran on maps of zeros, so on no cell, without a word."""
+    from gpuwm import cli
+    directory = _case(tmp_path, monkeypatch, max_dom=1)
+    namelist = directory / "namelist.input"
+    text = namelist.read_text().replace("sf_surface_physics = 2", "sf_surface_physics = 4")
+    namelist.write_text(text + " &noah_mp\n opt_irr = 1,\n opt_tdrn = 1,\n /\n")
+    monkeypatch.setattr(cli, "check_main", lambda args: 0, raising=False)
+    cli.combined_check_main(_check_args("--met-em", str(directory)))
+    said = capsys.readouterr().err
+    assert "d01: opt_irr = 1 does nothing" in said and "IRFRACT" in said, said
+    assert "d01: opt_tdrn = 1 does nothing" in said and "TD_FRACTION" in said

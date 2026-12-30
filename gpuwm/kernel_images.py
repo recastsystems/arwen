@@ -21,17 +21,24 @@ folder or ``file://`` URL holding the file, read in place).  It then stands in
 for the shipped ``firstrun`` pack of that compiler, under the same identity,
 source, option, header-tree and image checks (``gpuwm.kernel_aot.Pack``).
 
+The download runs beside the start, which goes on with the shipped images.
+Only a kernel they do not hold waits for the file, while bytes arrive and until
+20 s after the download began (:func:`settle`); then it compiles. The processes
+of one run share one download, and one cut short is resumed by the next run.
+
 Missing, offline, unpublished or not matching its pin: one line says so and
 the run uses the shipped images and compiles the rest at first use, as before.
 ``GPUWM_AOT=off`` and an explicit ``GPUWM_AOT_PACK`` fetch nothing.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 from pathlib import Path
 import sys
 import threading
+import time
 
 PINS_SCHEMA = "gpuwm-kernel-image-pins-v1"
 PINS_FILENAME = "kernel-image-pins.json"
@@ -41,16 +48,71 @@ FETCH_ENV = "GPUWM_KERNEL_IMAGES_FETCH"
 OFFLINE_ENV = "GPUWM_OFFLINE"
 RETRY_SECONDS_ENV = "GPUWM_KERNEL_IMAGES_RETRY_SECONDS"
 DEFAULT_UNAVAILABLE_TTL_SECONDS = 3600
+#: How long after a download began a kernel that is not shipped still waits for it, and how long for its first byte.
+_WAIT_SECONDS = 20
+_FIRST_BYTE_SECONDS = 5
+#: How long its bytes are watched before their speed says whether the file comes within that time.
+_SPEED_SECONDS = 1
 
 _LOCK = threading.Lock()
+_NOTICE_LOCK = threading.Lock()
+_ENDING = threading.Event()
 _RESOLVED: dict = {}
 _SAID: set = set()
+
+
+def _notice(text):
+    """One line on standard error.
+
+    The download ends on a thread of its own, maybe while the run ends. An interpreter that closes standard error
+    under a thread's print aborts, so the lines stop where the exit begins."""
+    with _NOTICE_LOCK:
+        if _ENDING.is_set():
+            return
+        try:
+            print(f"gpuwm: {text}", file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # a closed terminal does not stop a run
+
+
+@atexit.register
+def _ending():
+    with _NOTICE_LOCK:
+        _ENDING.set()
 
 
 def _say(key, text):
     if key not in _SAID:
         _SAID.add(key)
-        print(f"gpuwm: {text}", file=sys.stderr, flush=True)
+        _notice(text)
+
+
+#: The lines of a download, by a part of each.
+_DOWNLOAD_LINES = ("fetching the ready-made GPU kernels", "fetched kernel images for", "could not be fetched")
+
+
+def relay_download(process, log) -> None:
+    """Say here what a child process whose output goes to the file ``log`` downloads, line by line as it writes them.
+
+    ``gpuwm go`` keeps the output of its kernel pre-warm in a log of its own. The 91 MB file it loads belongs on the
+    run's output, as every download."""
+    def follow():
+        try:
+            with open(log, encoding="utf-8", errors="replace") as text:
+                rest = ""
+                while True:
+                    ended = process.poll() is not None
+                    *lines, rest = (rest + text.read()).split("\n")
+                    for line in lines:
+                        if line.startswith("gpuwm: ") and any(part in line for part in _DOWNLOAD_LINES):
+                            _notice(line.removeprefix("gpuwm: "))
+                    if ended:
+                        return
+                    time.sleep(0.25)
+        except OSError:
+            pass  # the log says it all the same
+
+    threading.Thread(target=follow, name="gpuwm-kernel-images-relay", daemon=True).start()
 
 
 def pins_path() -> Path:
@@ -124,7 +186,6 @@ def _is_negatively_cached(release, key: str, url: str) -> dict | None:
     ttl = _unavailable_ttl()
     if ttl <= 0.0:
         return None
-    import time
     marker = _unavailable_marker(release, key)
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
@@ -141,7 +202,6 @@ def _is_negatively_cached(release, key: str, url: str) -> dict | None:
 def _record_unavailable(release, key: str, url: str, reason: str) -> None:
     if _unavailable_ttl() <= 0.0:
         return
-    import time
     marker = _unavailable_marker(release, key)
     try:
         marker.parent.mkdir(parents=True, exist_ok=True)
@@ -171,6 +231,24 @@ def _source(pin, release):
     if not release:
         return None, None
     return None, f"{bridges.REPOSITORY_URL}/releases/download/{release}/{pin['filename']}"
+
+
+#: What a run compiles by itself, and for how long, when it has not got the file that holds a unit family for its card
+#: (``unit_families`` of a pin: the wheels' own unit packs hold the family's images for the other cards).
+UNIT_COMPILES = {"firstrun": "a first start compiles its kernels for this card, 14 to 45 minutes of processor time "
+                             "shared by its cores, once",
+                 "gfdleta": "a run with ra_physics = 99 compiles the GFDL eta radiation for this card, about a minute, once"}
+
+
+def _unit_compiles(pin) -> str:
+    """``"; "`` and those sentences for the cards in this machine; empty when the wheels hold everything of the kind."""
+    families = pin.get("unit_families") or {}
+    if not families:
+        return ""
+    from gpuwm.cards import installed_architectures
+    here = set(installed_architectures())
+    return "".join("; " + UNIT_COMPILES.get(family, family + " kernels compile for this card")
+                   for family, architectures in sorted(families.items()) if here & set(architectures))
 
 
 def _verified(path, pin) -> bool:
@@ -225,9 +303,169 @@ def card_bundle_path(identity, card):
     return bundle_path(identity, card=card)
 
 
+class _Coming:
+    """One download of this process: when it began, where its bytes go, and whom to tell when the file is here."""
+
+    def __init__(self, partial, expected):
+        self.partial, self.expected, self.told = partial, expected, []
+        self.seen = None                         # when a missing kernel first saw bytes of it, and how many
+        self.began = time.monotonic()
+        self.over = threading.Event()            # the file is here and handed over, or it does not come
+
+    def left(self) -> float:
+        """Seconds a missing kernel still waits for it: none once its speed says that it does not come in time."""
+        spent = time.monotonic() - self.began
+        if spent < _FIRST_BYTE_SECONDS:
+            return _FIRST_BYTE_SECONDS - spent
+        try:
+            size = self.partial.stat().st_size
+        except OSError:
+            size = 0
+        if size == 0:
+            return 0.0
+        now, left = time.monotonic(), _WAIT_SECONDS - spent
+        if self.seen is None:
+            self.seen = now, size
+        since, before = self.seen
+        if now - since >= _SPEED_SECONDS and (self.expected - size) * (now - since) > left * (size - before):
+            return 0.0
+        return max(0.0, left)
+
+
+_COMING: list = []
+#: Files that came, for a caller of :func:`when_here` that read the packs before and asks after.
+_CAME: list = []
+_COMING_LOCK = threading.Lock()
+
+
+def when_here(take) -> bool:
+    """Call ``take(path)`` for each file this process is still fetching, once it is here; whether there is one.
+
+    ``take`` runs on the download's thread, so the start does not wait for it."""
+    with _COMING_LOCK:
+        came = list(_CAME)
+        for coming in _COMING:
+            coming.told.append(take)
+        waits = bool(_COMING)
+    for path in came:
+        take(path)
+    return waits or bool(came)
+
+
+def settle() -> bool:
+    """For a kernel no shipped image serves: wait while a file that may hold it is arriving; whether one was awaited."""
+    with _COMING_LOCK:
+        coming = list(_COMING)
+    for one in coming:
+        while not one.over.is_set() and (left := one.left()) > 0.0:
+            one.over.wait(min(left, 0.25))
+    return bool(coming)
+
+
+def _my_turn(path, ready):
+    """Wait until this process is the one that downloads, or ``ready()``: the locked file, or None without one.
+
+    A run is several processes on one cache folder, and each finds the file missing. A file system without locks
+    lets each fetch for itself, as before."""
+    from gpuwm.kernel_cache_lock import _BUSY, _lock
+    handle = open(path, "a+b", buffering=0)
+    try:
+        while not ready():
+            try:
+                _lock(handle)
+                return handle
+            except OSError as error:
+                if error.errno not in _BUSY:
+                    break
+            time.sleep(0.25)
+    except BaseException:
+        handle.close()
+        raise
+    handle.close()
+    return None
+
+
+def _fetch_for_run(*, url, cached, pin, key, release, where, remedy, starting):
+    """Download to the verified cache on a thread. ``starting`` names the download; the one process that makes it says it."""
+    from contextvars import copy_context
+    from gpuwm import bridge_assets, progress
+    from gpuwm.kernel_cache_lock import give
+
+    # One name for all processes, so that a download cut short is resumed.
+    coming = _Coming(cached.with_name(f".{cached.name}.part"), pin["bytes"])
+    with _COMING_LOCK:
+        _COMING.append(coming)
+
+    def words(text):
+        _notice(text.removeprefix("gpuwm fetch-bridges: "))
+
+    def download():
+        lock = _my_turn(cached.with_name(f".kernel-images-{key[:16]}.lock"), cached.is_file)
+        try:
+            if cached.is_file() and _verified(cached, pin):
+                return
+            told = _is_negatively_cached(release, key, url)
+            if told is not None:                 # another process of this run has just been refused
+                raise bridge_assets.AnotherBuildError(str(told.get("reason")))
+            if lock is None:                     # no locks here: a name of its own
+                coming.partial = cached.with_name(f".{cached.name}.{os.getpid()}.part")
+            partial = coming.partial
+            resumed = partial.exists()
+            _say(("fetching", key), starting)
+            # Its events go to Studio; on the terminal the two lines, begun and fetched, are enough beside a start.
+            with progress.TransferMonitor("gpuwm: ready-made GPU kernels", enabled=False) as monitor:
+                monitor.start(pin["filename"], expected_bytes=pin["bytes"], path=partial)
+                bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=words)
+            if not _verified(partial, pin):
+                partial.unlink(missing_ok=True)
+                raise (bridge_assets.BridgeAssetError if resumed else bridge_assets.AnotherBuildError)(
+                    f"{url} does not match its pin")
+            os.replace(partial, cached)
+        except (OSError, bridge_assets.BridgeAssetError) as error:
+            refused = "HTTP 404" in str(error) or isinstance(error, bridge_assets.AnotherBuildError)
+            if refused or lock is None:
+                try:
+                    coming.partial.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if refused:
+                _record_unavailable(release, key, url, str(error))
+            raise
+        finally:
+            give(lock)
+
+    def fetch():
+        here = False
+        try:
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            download()
+            _unavailable_marker(release, key).unlink(missing_ok=True)
+            here = True
+            _say(("fetched", key), f"fetched kernel images for {where} into {cached.parent}; later runs read them there")
+        except (OSError, bridge_assets.BridgeAssetError) as error:
+            _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
+        finally:
+            with _COMING_LOCK:
+                told = coming.told if here else []
+                coming.told = []
+                if here:
+                    _CAME.append(cached)
+                    _RESOLVED[key] = cached      # packs read from now on hold it
+            try:
+                for take in told:
+                    take(cached)
+            finally:
+                with _COMING_LOCK:
+                    _COMING.remove(coming)
+                coming.over.set()
+
+    threading.Thread(target=copy_context().run, args=(fetch,),
+                     name="kernel-images", daemon=True).start()
+
+
 def bundle_path(identity, *, fetch=True, pins=None, card=None):
-    """The verified whole first-run pack for ``identity`` on this machine, fetching it once; else None.
-    ``card`` as in :func:`bundle_pin`."""
+    """The verified whole first-run pack for ``identity`` on this machine, else None; missing, it is fetched once.
+    ``card`` as in :func:`bundle_pin`. The fetch runs beside the caller: :func:`when_here` hands the file over."""
     from gpuwm.kernel_pack import binding_digest
     compiler_key = binding_digest(identity)
     key = compiler_key if card is None else f"{card}-{compiler_key}"
@@ -256,7 +494,7 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
             _RESOLVED[key] = cached
             return cached
         local, url = _source(pin, pins["release"])
-        remedy = ("; kernels the shipped images do not hold compile at first use. An offline site, or one ahead of "
+        remedy = (f"; kernels the shipped images do not hold compile at first use{_unit_compiles(pin)}. An offline site, or one ahead of "
                   f"this release's published assets, sets GPUWM_BRIDGE_ASSET_URL_BASE to a folder holding {pin['filename']}")
         if local is not None:
             if local.is_file() and _verified(local, pin):
@@ -286,34 +524,13 @@ def bundle_path(identity, *, fetch=True, pins=None, card=None):
                  f"kernel images for {where}: {prior_404['reason']} (remembered; asked again within the hour)" + remedy)
             _RESOLVED[key] = None
             return None
-        from gpuwm import bridge_assets, progress
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        partial = cached.with_name(f".{cached.name}.{os.getpid()}.part")
-        # One line before the bytes move, then size, share and speed while they do.
-        _say(("fetching", key), f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, once")
-        try:
-            with progress.TransferMonitor("gpuwm: ready-made GPU kernels") as monitor:
-                monitor.start(pin["filename"], expected_bytes=pin["bytes"], path=partial)
-                bridge_assets.download_bundle(url, partial, expected_bytes=pin["bytes"], progress=lambda _text: None)
-            if not _verified(partial, pin):
-                raise bridge_assets.AnotherBuildError(f"{url} does not match its pin")
-            os.replace(partial, cached)
-            _unavailable_marker(pins["release"], key).unlink(missing_ok=True)
-        except (OSError, bridge_assets.BridgeAssetError) as error:
-            partial.unlink(missing_ok=True)
-            err_text = str(error)
-            # Another build under this name stays one until the page changes: remembered like a missing file,
-            # so that every new process does not fetch it again.
-            if "HTTP 404" in err_text or isinstance(error, bridge_assets.AnotherBuildError):
-                _record_unavailable(pins["release"], key, url, err_text)
-            _say(("fetch", key), f"kernel images for {where} could not be fetched ({error})" + remedy)
-            _RESOLVED[key] = None
-            return None
-        _say(("fetched", key), f"fetched kernel images for {where} into {cached.parent}; later runs read them there")
-        _RESOLVED[key] = cached
-        return cached
+        _RESOLVED[key] = None                    # before the thread, which puts the file here
+        _fetch_for_run(url=url, cached=cached, pin=pin, key=key, release=pins["release"], where=where, remedy=remedy,
+                       starting=f"fetching the ready-made GPU kernels for {compiler}, {pin['bytes'] / 1e6:.0f} MB, "
+                                "once, beside this start")
+        return _RESOLVED[key]
 
 
 __all__ = ["CACHE_SUBDIR", "DEFAULT_UNAVAILABLE_TTL_SECONDS", "FETCH_ENV", "IMAGE_URL_BASE_ENV",
            "OFFLINE_ENV", "PINS_FILENAME", "PINS_SCHEMA", "RETRY_SECONDS_ENV",
-           "bundle_path", "bundle_pin", "cache_directory", "load_pins", "on_this_machine", "pins_path"]
+           "bundle_path", "bundle_pin", "cache_directory", "load_pins", "on_this_machine", "pins_path", "settle", "when_here"]

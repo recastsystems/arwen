@@ -38,7 +38,7 @@ def workspace_bytes(nz, ncol):
 
 def column_step(inputs, *, dt, itimestep=2, stepcu=1, f_qc=True, f_qi=True,
                 workspace=None, outputs=None, row_width=None, refused=None,
-                guess=1, libmvec=False, referee_glibc=None, closed_budget=False):
+                guess=1, libmvec=False, referee_glibc=None, closed_budget=False, early_return=True):
     """Launch the complete original driver on bottom-up float32 columns.
 
     znu is shared (nz,), surfaces are (ncol,), levels (nz,ncol), interfaces
@@ -60,6 +60,10 @@ def column_step(inputs, *, dt, itimestep=2, stepcu=1, f_qc=True, f_qi=True,
     NCAR's 12 km CONUS grid against 5.4 ms with the early return), while a
     wrong early-return guess costs those columns a second ascent. On that
     grid every row holds an active column, so nothing is recomputed.
+
+    early_return False runs every column past F:960 in one launch, whatever
+    the columns beside it do (:func:`row_decides`); row_width then says
+    nothing but the libmvec lanes.
 
     libmvec selects the referee build. False is gfortran at -O0 (or any
     build that does not vectorize tiecnv), the scalar expf everywhere, as
@@ -147,7 +151,9 @@ def column_step(inputs, *, dt, itimestep=2, stepcu=1, f_qc=True, f_qi=True,
         kernel = load_module("tiedtke").get_function("tiedtke_column")
         tpb = 32
     grid = ((ncol + tpb - 1) // tpb,)
-    if ncol == 1 or width == 1:
+    if not early_return:
+        kernel(grid, (tpb,), args(1))
+    elif ncol == 1 or width == 1:
         # A one-column row's predicate is its own column's: one launch.
         kernel(grid, (tpb,), args(0))
     else:
@@ -177,6 +183,22 @@ def column_step(inputs, *, dt, itimestep=2, stepcu=1, f_qc=True, f_qi=True,
     elif bool(bad):
         raise ValueError(REFUSAL)
     return outputs
+
+
+def row_decides() -> bool:
+    """Whether a column's words depend on the rest of its WRF row.
+
+    WRF returns from its cumulus after the first ascent where no column of
+    the whole i row convects (module_cu_tiedtke.F:960); where one does,
+    every column of the row goes on.  So the answer of a quiet column moved
+    with the width of the domain and of WRF's own tiles, and a window of
+    part of a row could not know it.  The default goes on in every column:
+    WRF's answer in each row that convects somewhere, and in no column does
+    it depend on another.  Strict numerics keeps the row, and so does the
+    stock vectorized referee, whose lanes are places in the row.
+    """
+    from gpuwm import numerics
+    return numerics.strict_promised() or stock_vector_referee()
 
 
 def stock_vector_referee():
@@ -304,10 +326,11 @@ class Tiedtke:
         itimestep = int(np.floor((float(state.elapsed_seconds) - epoch) / cfg.dt + 0.5)) + 1
         # WRF calls tiecnv once per j row. The early-return predicate must
         # never combine different rows or split a row across independent
-        # tiles; column_step decides it per row of width nx. A row is one
+        # tiles; column_step decides it per row of width nx, where the row
+        # decides at all (row_decides). A row is one
         # WRF tile row of a single-process run, so under the stock
         # vectorized referee its F:588 lanes are that build's.
-        libmvec = stock_vector_referee()
+        libmvec, by_row = stock_vector_referee(), row_decides()
         # The arenas are drawn from the pool for this call, as GF's are:
         # every word is written before it is read inside one launch, so
         # nothing in them crosses a step. DomainState.scratch slots would
@@ -338,13 +361,18 @@ class Tiedtke:
                        cu_act_flag=cp.empty(n, dtype=cp.int32))
             column_step(chunk, dt=dt, itimestep=itimestep, f_qi=f_qi,
                         workspace=workspace, outputs=out, row_width=nx,
-                        refused=refused, libmvec=libmvec,
+                        refused=refused, libmvec=libmvec, early_return=by_row,
                         closed_budget=bool(getattr(cfg, "tiedtke_closed_budget", False)))
             if not whole:
                 for name in LEVEL_OUTPUTS:
                     result[name][:, lo:hi] = out[name]
                 rain[lo:hi] = out["raincv"]
-        if bool(refused):
+        from gpuwm.core.health_ledger import deferred_note, read_status
+
+        def late(_bits):
+            raise ValueError(REFUSAL + deferred_note())
+
+        if read_status(refused.astype(cp.uint32).reshape(1), site="tiedtke refused column", describe=late):
             raise ValueError(REFUSAL)
         if dry_mass:
             rates_per_dry_air(result, inputs["qv3d"], dt)

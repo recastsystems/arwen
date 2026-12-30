@@ -2,14 +2,14 @@
 
 ``python -m tilestream.test_io`` compares a checkpoint written out of the
 streamed store against one written by ``restart.write_restart`` from the
-same resident state.  The resident writer stamps ``written_mode`` (which
-memory road wrote the file) and the streamed writer does not, so the gate
-reported four equivalent checkpoints as different on the header alone.
+same resident state.  Each stamps ``written_mode`` (which memory road
+wrote the file) with its own road, so the gate would report equivalent
+checkpoints as different on the header alone.
 
 ``written_mode`` is provenance, never identity
 (``gpuwm.io.restart.written_mode_note``), so the comparison exempts it
-beside ``created`` and instead checks the streamed file does not claim the
-resident road.  This suite pins that verdict on plain dicts: it is the same
+beside ``created`` and instead checks the streamed file names the streamed
+road.  This suite pins that verdict on plain dicts: it is the same
 function the gate calls, and it runs anywhere.
 """
 
@@ -38,7 +38,8 @@ def _mono_header() -> dict:
 def _streamed_header() -> dict:
     header = _mono_header()
     header["created"] = "2026-09-29T00:00:07+00:00"
-    del header[restart.WRITTEN_MODE_HEADER_KEY]
+    header[restart.WRITTEN_MODE_HEADER_KEY] = restart.written_mode_note(
+        restart.STREAMED_WRITTEN_MODE, _CFG, store="host")
     return header
 
 
@@ -46,18 +47,16 @@ def test_the_written_mode_stamp_is_provenance_not_a_header_difference():
     record = test_io.header_equivalence(_mono_header(), _streamed_header())
     assert record["keys_equal"] is True
     assert record["values_equal"] is True, record["value_diff"]
-    assert record["written_mode_ok"] is True
-    assert record["streamed_written_mode"] is None
-
-
-def test_a_streamed_stamp_naming_the_streamed_road_is_accepted():
-    streamed = _streamed_header()
-    streamed[restart.WRITTEN_MODE_HEADER_KEY] = restart.written_mode_note(
-        restart.STREAMED_WRITTEN_MODE, _CFG, store="host")
-    record = test_io.header_equivalence(_mono_header(), streamed)
-    assert record["values_equal"] is True, record["value_diff"]
     assert record["streamed_written_mode"] == restart.STREAMED_WRITTEN_MODE
     assert record["written_mode_ok"] is True
+
+
+def test_a_streamed_file_that_names_no_road_is_caught():
+    streamed = _streamed_header()
+    del streamed[restart.WRITTEN_MODE_HEADER_KEY]
+    record = test_io.header_equivalence(_mono_header(), streamed)
+    assert record["values_equal"] is True, record["value_diff"]
+    assert record["written_mode_ok"] is False
 
 
 def test_a_streamed_file_claiming_the_resident_road_is_caught():

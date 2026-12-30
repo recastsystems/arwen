@@ -191,6 +191,15 @@ class EclipseRadiation:
         self.base_diagnostics = None
         self.steps = 0
 
+    @property
+    def latitude_deg(self):
+        """The plane the shadow is computed on, for the tile gather."""
+        return self.geometry.latitude
+
+    @property
+    def longitude_deg(self):
+        return self.geometry.longitude
+
     def bind(self, driver):
         """Allocate stable checkpoint-owned storage before the first step."""
         import cupy as cp

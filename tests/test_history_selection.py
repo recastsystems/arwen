@@ -697,3 +697,24 @@ def test_a_folder_with_light_files_is_a_parent_by_its_whole_ones(tmp_path, capsy
     assert "3 whole history files and 2 light ones" in said.out + said.err
     # Files named one by one are taken as they are named; the check speaks.
     assert _discover_parent_series(paths, None) == paths
+
+
+def test_an_added_field_the_run_does_not_make_is_named(tmp_path, capsys):
+    """29 Dec 2026: ``PMSL_M`` is a known name, so the check passed, and two runs held no sea-level pressure."""
+    from pathlib import Path
+
+    from gpuwm.experiment import load_experiment
+
+    source = Path(__file__).resolve().parents[1] / "configs" / "gfs_12km_quickstart.toml"
+    text = source.read_text(encoding="utf-8")
+    text = text[:text.index("[output]")] if "[output]" in text else text
+    path = tmp_path / "named.toml"
+
+    def said(names):
+        path.write_text(text + f"\n[output]\nfull_history_interval_s = 3600\nbetween_history_add = {names}\n", encoding="utf-8")
+        load_experiment(path)
+        return "".join(capsys.readouterr())
+    words = said('["PMSL_M", "T2"]')
+    assert "[output] between_history_add of d01" in words and "names PMSL_M, which this run does not make" in words
+    assert "The nearest names it makes: " in words and "PSFC" in words and "names T2" not in words
+    assert "does not make" not in said('["T2", "PSFC", "Times"]')

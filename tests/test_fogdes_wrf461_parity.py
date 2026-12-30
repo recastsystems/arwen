@@ -33,6 +33,7 @@ ORACLE = (Path(__file__).resolve().parents[1] / "gpuwm" / "data" / "fogdes"
 CASES = ("modis20_gs1", "modis21_gs2", "usgs24_gs1", "usgs24_gs2",
          "usgs28_gs2")
 QCGMIN = np.float32(1.0e-8)
+ORACLE_481 = Path(__file__).resolve().parent / "data/oracles/fogdes481/columns.npz"
 
 
 def _case(name: str) -> dict[str, np.ndarray]:
@@ -46,7 +47,7 @@ def _ulp(a, b) -> np.ndarray:
                                         np.asarray(b, np.float32)))
 
 
-def run_port(case: dict[str, np.ndarray], *, module=None) -> dict[str, np.ndarray]:
+def run_port(case: dict[str, np.ndarray], *, module=None, version="wrf_480") -> dict[str, np.ndarray]:
     """The port over every recorded step of one oracle case, on the device.
 
     Each step starts from the oracle's recorded cloud water and recorded
@@ -85,7 +86,7 @@ def run_port(case: dict[str, np.ndarray], *, module=None) -> dict[str, np.ndarra
             ivgtyp=ivgtyp, lai=lai, wspd=wspd, vdfg=vdfg, fgdp=fgdp,
             dfgdp=dfgdp, dtbl=dtbl, categories=categories, module=module)
         fog.settling_tendency(grav_settling=gs, qc=qc, dz=dz, vdfg=vdfg,
-                              dqc=dqc, module=module)
+                              dqc=dqc, module=module, version=version)
         out["vdfg"][:, step] = cp.asnumpy(vdfg)
         out["dfgdp"][:, step] = cp.asnumpy(dfgdp)
         out["fgdp"][:, step] = cp.asnumpy(fgdp)
@@ -122,6 +123,37 @@ def test_rqcblten_matches_wrf_at_every_mass_level(name):
     ulp = _ulp(port, wrf)
     assert int(ulp.max()) == 0, (name, int(ulp.max()),
                                  np.argwhere(ulp > 0)[:5].tolist())
+
+
+@requires_gpu
+@pytest.mark.parametrize("name", CASES)
+def test_wrf481_settling_is_wrf_481_and_480_is_not(name):
+    """tests/data/oracles/fogdes481/columns.npz: the same columns through WRF
+    v4.8.1's own two routines, unmodified (tools/fogdes_wrf461_oracle/build.sh
+    with FOGDES_SOURCES=SOURCES-4.8.1.sha256; GNU 13.3, glibc 2.39, -O0 and
+    WRF's flags agree).  Each step starts from WRF's cloud water, so the two
+    versions see the same column."""
+    with np.load(ORACLE_481) as file:
+        case = {key.partition(".")[2]: file[key] for key in file.files if key.startswith(name + ".")}
+    kte = int(case["kte"])
+    later, kept = (run_port(case, version=version) for version in ("wrf_481", "wrf_480"))
+    for field in ("vdfg", "dfgdp", "fgdp"):
+        assert not _ulp(later[field], case[field]).any(), field
+        assert not _ulp(kept[field], case[field]).any(), field
+    wrf = case["rqcblten"][:, :kte, :]
+    assert not _ulp(later["rqcblten"], wrf).any()
+    assert _ulp(kept["rqcblten"], wrf).any()
+
+
+def test_a_moved_statement_of_the_kept_text_is_refused():
+    """A mend cannot drop out of the later unit unseen."""
+    from gpuwm.core import wrf_later
+    for name, (kept, _, edits) in wrf_later.UNITS.items():
+        source = wrf_later.source(kept)
+        assert wrf_later.source(name) == wrf_later.edited(name, source) != source
+        for statement, _, _ in edits:
+            with pytest.raises(RuntimeError, match="moved"):
+                wrf_later.edited(name, source.replace(statement, ""))
 
 
 @requires_gpu
@@ -184,6 +216,13 @@ def test_real_physics_driver_runs_both_calls_on_bldt_and_carries_state():
     expected = cp.zeros_like(state.qc)
     fog.settling_tendency(grav_settling=1, qc=before['qc'], dz=before['dz'],
                           vdfg=driver.fields['vdfg'], dqc=expected)
+    later = cp.zeros_like(state.qc)
+    fog.settling_tendency(grav_settling=1, qc=before['qc'], dz=before['dz'],
+                          vdfg=driver.fields['vdfg'], dqc=later, version="wrf_481")
+    assert bool(cp.any(later != expected))
+    source = lambda settling: settling.setup_identity()["source_sha256"]
+    assert source(fog.build_fog_settling(cfg, "USGS")) == source(fog.FogSettling(1, None, "wrf_481"))
+    assert source(fog.FogSettling(1, None, "wrf_480")) != source(fog.FogSettling(1, None, "wrf_481"))
     assert int(cp.count_nonzero(expected).item()) > 0
     held = driver.fields['fgdp'].copy()
     count = driver.call_counts['sfclay']

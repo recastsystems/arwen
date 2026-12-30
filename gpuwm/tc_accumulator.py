@@ -9,6 +9,7 @@ from pathlib import Path
 import json
 import math
 import time
+from gpuwm.config_authority import read_config_tables
 
 _ACTIVE = ContextVar("gpuwm_go_cyclone", default=None)
 PRODUCTS = ("max-wind", "gust", "min-pressure", "track", "rain")
@@ -39,18 +40,11 @@ def load_request(path, config):
         raise GoRefusal("--cyclone-products unknown request keys: " + ", ".join(unknown)
                         + "; these would otherwise be silently ignored")
     products = validate_swath_request(request)
-    import tomllib
-    payload = tomllib.loads(Path(config).read_text())
+    payload = read_config_tables(config)
     domains = payload.get("domain", [])
     grid_id = request.get("grid_id", 2 if len(domains) > 1 else 1)
     if type(grid_id) is not int or grid_id not in {d["grid_id"] for d in domains}:
         raise GoRefusal(f"--cyclone-products grid_id {grid_id!r} is absent from CONFIG; no committed steps could be observed")
-    # [tiles] mode = "auto" (what cyclone-setup authors) keeps a domain resident whenever
-    # it fits the card; only a domain the forecast actually streams lacks the complete
-    # every-step plane, and committed_step refuses that one by name.  "on" streams every
-    # domain, so it can never supply the plane.
-    if payload.get("tiles", {}).get("mode", "off") not in ("off", "auto"):
-        raise GoRefusal("--cyclone-products requires resident columns: [tiles] mode = 'on' streams every domain, and a streamed state holds only one tile and cannot supply a complete every-step pressure/gust plane; use mode 'auto' or 'off'")
     if payload.get("ensemble", {}).get("members", 1) > 1:
         raise GoRefusal("--cyclone-products ordinary go currently binds one trajectory; multiple members would overwrite its single-track receipt. Use the branch ensemble cyclone product route")
     request = {**request, "grid_id": grid_id, "products": products}
@@ -109,8 +103,7 @@ def _ensemble_call(args):
             return True
     config = getattr(args, "config", None)
     if config is not None and Path(config).is_file():
-        import tomllib
-        value = tomllib.loads(Path(config).read_text()).get("ensemble", {})
+        value = read_config_tables(config).get("ensemble", {})
         if isinstance(value, dict):
             return (value.get("members", 1) > 1 or value.get("recipe") is not None
                     or bool(value.get("trajectories")))
@@ -126,8 +119,6 @@ def go_scope(function):
             return function(args, **kwargs)
         from gpuwm.go_cli import GoRefusal
         request = load_request(path, args.config)
-        if getattr(args, "tiles", None) not in (None, 'off', 'auto'):
-            raise GoRefusal("--cyclone-products requires --tiles off or auto: --tiles on streams every domain, and a streamed state cannot supply a complete every-step pressure/gust plane")
         if getattr(args, "prepare_only", False) or getattr(args, "readiness", False) or getattr(args, "no_probe", False):
             raise GoRefusal("--cyclone-products needs forecast steps; this stage-only command would produce none")
         print(f"go: cyclone products {', '.join(request['products'])}; d{request['grid_id']:02d}; every committed step on a fixed Earth grid")
@@ -154,7 +145,7 @@ def go_scope(function):
         capture = Capture(request)
         token = _ACTIVE.set(capture)
         try:
-            with member_output_scope(MemberOutputCapture(capture, 0, keep_member_files=True,
+            with member_output_scope(MemberOutputCapture(capture, 0, keep_member_files=True, ordinary_run=True,
                                                         initialize_callback=capture.initialize)):
                 code = function(args, **kwargs)
                 if not code:
@@ -192,11 +183,6 @@ class Capture:
     def committed_step(self, *, node, model):
         if node.cfg.grid_id != self.request['grid_id']:
             return
-        if getattr(node.state, '_streamed_domain', None) is not None:
-            raise RuntimeError(
-                f"--cyclone-products: [tiles] mode 'auto' streamed d{node.cfg.grid_id:02d} on this card, "
-                "and a streamed state holds only one tile, so it cannot supply the complete every-step "
-                "pressure/gust plane; run with --tiles off or on a card where the domain fits resident")
         if self.common is None:
             from gpuwm.ensemble.cyclone_products import CommonWind
             self.common = CommonWind(self.request)
@@ -209,8 +195,10 @@ class Capture:
         if common.last_seconds == float(node.state.elapsed_seconds):
             return
         started = time.perf_counter()
-        common.observe(node=node, model=model)
-        gust, pressure = diagnose(node.state)
+        from gpuwm.core.ground_planes import ground_of
+        ground = ground_of(node.state)
+        common.observe(node=node, model=model, ground=ground)
+        gust, pressure = diagnose(ground)
         sampled_gust, sampled_pressure = common.sample(gust), common.sample(pressure)
         gust_valid = common.inside & cp.isfinite(sampled_gust)
         pressure_valid = common.inside & cp.isfinite(sampled_pressure)
@@ -227,11 +215,10 @@ class Capture:
             self.native_key = common.key
         lat, lon = self.native_coordinates
         index = cp.argmin(cp.where(cp.isfinite(pressure), pressure, cp.inf))
-        fields = node.state.physics.fields
         from gpuwm.tc.intensity import wind_within_radius
         self.fixes.append(cp.stack((cp.asarray(float(node.state.elapsed_seconds)),
             lat.ravel()[index], lon.ravel()[index], pressure.ravel()[index],
-            wind_within_radius(node.state, lat, lon, index), cp.max(gust))))
+            wind_within_radius(ground, lat, lon, index), cp.max(gust))))
         self.diagnostic_seconds += time.perf_counter()-started
 
     def finish(self):
@@ -270,7 +257,7 @@ class Capture:
 
 
 def diagnose(state):
-    """Launch rw-post-seeded surface-gust and pressure kernels on live columns."""
+    """The rw-post similarity gust and the sea-level pressure, from ground planes alone (a state or ground_planes' view)."""
     import cupy as cp
     import numpy as np
     fields = state.physics.fields
@@ -280,23 +267,21 @@ def diagnose(state):
     missing = [k for k in required if k not in fields]
     if missing:
         raise ValueError(f"every-step cyclone gust lacks surface physics carriers: {missing}")
-    p = cp.ascontiguousarray(state.p, dtype=cp.float32)
-    nz, ny, nx = p.shape
-    phi = cp.ascontiguousarray(state.php + (state.phb[:, None, None] if state.phb.ndim == 1 else state.phb), dtype=cp.float32)
-    theta = cp.ascontiguousarray(state.total_theta(), dtype=cp.float32)
-    qv = cp.zeros_like(p) if state.qv is None else cp.ascontiguousarray(state.qv, dtype=cp.float32)
-    gust, pressure = cp.empty((ny, nx), cp.float32), cp.empty((ny, nx), cp.float32)
+    ground = [cp.ascontiguousarray(fields[k], dtype=cp.float32) for k in required]
+    ny, nx = ground[0].shape
+    gust, unused = cp.empty((ny, nx), cp.float32), cp.empty((ny, nx), cp.float32)
     from gpuwm.certify.kernel_manifest import record_module
     module = cp.RawModule(code=CUDA, options=())
     record_module('gpuwm.tc_accumulator:fields', source=CUDA, options=(),
                   module=module)
     kernel = module.get_function('tc_fields')
-    kernel(((nx*ny+255)//256,), (256,), (p, theta, qv, phi,
-        *(cp.ascontiguousarray(fields[k], dtype=cp.float32) for k in required),
-        np.int32(nx*ny), np.int32(nz), gust, pressure))
+    # The kernel's own pressure reduction climbs the column; the products take theirs from the ground planes. With one
+    # level it is left out, and no 3-D field is asked for: a domain in tiles has none on the card.
+    column = ground[required.index('psfc')]
+    kernel(((nx*ny+255)//256,), (256,), (column, column, column, column, *ground,
+        np.int32(nx*ny), np.int32(1), gust, unused))
     from gpuwm.tc.intensity import surface_pressure_hpa
-    pressure = surface_pressure_hpa(state)
-    return gust, pressure
+    return gust, surface_pressure_hpa(state)
 
 
 # Seeded from this tree's rw-post group_e/column.rs (similarity gust) and

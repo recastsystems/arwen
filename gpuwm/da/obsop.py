@@ -282,9 +282,9 @@ CLEAR_AIR_FLOOR_DBZ: dict[int, float] = {
     5: -20.0,
     51: -36.98970031738281,
     52: -36.98970031738281,
-    # NTU (mp=56): WOOF's own 10 cm operator over the scheme's predicted
-    # distributions (gpuwm/core/kernels/ntu.cu ntu_refl_cell) floors at
-    # the -35 dBZ family value in every cell.
+    # NTU (mp=56): gpuwm/core/ntu.py observed_reflectivity floors at the
+    # -35 dBZ family value in every cell, for WOOF's own 10 cm operator over
+    # the scheme's distributions and for WRF v4.8.1's (whose own is -60).
     56: -35.0,
 }
 CLEAR_AIR_FLOOR_DBZ[15] = -20.0
@@ -993,7 +993,7 @@ STATE_REFLECTIVITY_OPERATORS: dict[int, str] = {
     51: "gpuwm.core.p3_device:reflectivity",
     52: "gpuwm.core.p3_device:reflectivity",
     53: "gpuwm.core.p3_device:reflectivity",
-    56: "gpuwm.core.ntu:reflectivity",
+    56: "gpuwm.core.ntu:observed_reflectivity",
 }
 
 

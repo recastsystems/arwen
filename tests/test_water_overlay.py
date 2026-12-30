@@ -5,6 +5,7 @@ tested before the feature: no overlay must mean the exact same objects,
 fingerprints, manifests, and catalogs as a tree without the feature.
 """
 
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -224,6 +225,7 @@ def _under_the_anchor_clock(exp):
         domain, run=replace(domain.run, terrain_clock="measured",
                             solar_generation="wrf_461",
                             top_lid=True,   # every start had a lid until 3.0.20
+                            mu_relax_version="wrf_480",     # "wrf_481" from 3.1.4
                             hydrometeor_handover_numbers=False,
                             nest_accumulation_archive=False))
         for domain in exp.domains))
@@ -235,6 +237,9 @@ def _under_the_anchor_clock(exp):
         assert "terrain_clock" not in historical_domain["run"]
         assert current_domain["run"].pop("solar_generation") == "wrf_480"
         assert "solar_generation" not in historical_domain["run"]
+        # 3.1.4: WRF 4.8.1's pull of the column mass, written down by a domain with an edge.
+        assert current_domain["run"].pop("mu_relax_version", "wrf_481") == "wrf_481"
+        assert "mu_relax_version" not in historical_domain["run"]
         for key in ("hydrometeor_handover_numbers", "nest_accumulation_archive"):
             assert current_domain["run"].pop(key, None) in (None, True), key
             assert key not in historical_domain["run"], key
@@ -580,6 +585,43 @@ def test_uncovered_water_keeps_era5(tmp_path):
     assert receipt["fallback_cells"] == int(fallback.sum())
 
 
+@pytest.mark.parametrize("name", ["SEAICE", "XICE"])
+def test_sea_ice_keeps_its_own_skin_under_an_analysis_of_the_water(name):
+    """OSTIA and OISST go on under the ice at -1.8 C; the ice above it is as cold as the source says."""
+    snapshot = make_snapshot()
+    water = np.asarray(snapshot.fields["LANDSEA"]) < 0.5
+    ice = np.zeros(water.shape)
+    rows, cols = np.nonzero(water)
+    ice[rows[:3], cols[:3]] = (1.0000153, 0.5, 0.2)
+    skin = np.array(snapshot.fields["SKINTEMP"], dtype=np.float64)
+    skin[rows[:3], cols[:3]] = 248.0
+    snapshot = replace(snapshot, fields={**snapshot.fields, "SKINTEMP": skin, name: ice})
+    overlay = WaterTemperatureOverlay(
+        path=Path("ostia"), source_format="netcdf", variable="analysed_sst", declared_units="K",
+        latitude=np.array([-90.0, 90.0]), longitude=np.array([-180.0, 180.0]),
+        temperature_k=np.full((2, 2), 271.35), valid=np.ones((2, 2), dtype=bool))
+    result, receipt = apply_water_temperature_overlay(snapshot, overlay)
+    np.testing.assert_array_equal(result.fields["SKINTEMP"][rows[:3], cols[:3]], [248.0, 248.0, 271.35])
+    np.testing.assert_allclose(result.fields["SKINTEMP"][rows[3:], cols[3:]], 271.35, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(result.fields["SST"][water], 271.35, rtol=0, atol=1e-9)
+    assert receipt["ice_cells_keeping_their_skin"] == 2
+
+
+@pytest.mark.parametrize("with_sst", [False, True])
+def test_open_water_beside_the_ice_is_not_colder_than_it_freezes(with_sst, monkeypatch):
+    """The skin of a cell between ice and water is a mix; a source without an SST (GFS) has only that for its water."""
+    monkeypatch.setattr("gpuwm.numerics.peek", lambda: "fast")    # strict numerics keep the mapped water
+    from gpuwm.ingest.water_temperature import assemble_water_temperature
+    skin = np.array([[248.0, 260.0, 271.35, 280.0, 262.0, 250.0]])
+    values, _, receipt = assemble_water_temperature(
+        mapped_sst=np.array([[0.0, 0.0, 271.0, 279.0, 0.0, 0.0]]) if with_sst else None, mapped_skin=skin,
+        target_land=np.array([[False] * 5 + [True]]), target_lake=np.array([[False] * 4 + [True, False]]),
+        ice_fraction=np.array([[0.9, 0.3, 0.0, 0.0, 0.1, 0.0]]), policy="external_overlay")
+    np.testing.assert_array_equal(
+        values[0, 1:], [271.35, 271.0, 279.0, 273.15, 250.0] if with_sst else [271.35, 271.35, 280.0, 273.15, 250.0])
+    assert receipt["raised_to_freezing"]["cells"] == 2
+
+
 def test_zero_360_longitude_overlay_is_unwrapped(tmp_path):
     snapshot = make_snapshot()
     latitude = np.arange(39.9, 44.11, 0.05)
@@ -631,6 +673,21 @@ def test_masked_bilinear_outside_bbox_is_not_covered():
     values, covered = masked_bilinear_sample(
         overlay, np.array([2.0, 0.5]), np.array([0.5, 0.5]))
     assert list(covered) == [False, True]
+
+
+@pytest.mark.parametrize("first, cut", [(0.125, 0.0), (-179.875, 180.0), (-179.875, -180.0)])
+def test_a_global_overlay_covers_its_own_cut(first, cut):
+    """The source column on the cut kept its old water beside replaced neighbours."""
+    longitude = first + 0.25 * np.arange(1440)
+    overlay = WaterTemperatureOverlay(
+        path=Path("synthetic"), source_format="netcdf", variable="sst",
+        declared_units="K", latitude=np.array([0.0, 1.0]), longitude=longitude,
+        temperature_k=np.tile(290.0 + np.cos(np.deg2rad(longitude)), (2, 1)),
+        valid=np.ones((2, 1440), dtype=bool))
+    target = cut + np.array([-0.25, 0.0, 0.25])
+    values, covered = masked_bilinear_sample(overlay, np.full(3, 0.5), target)
+    assert covered.all()
+    np.testing.assert_allclose(values, 290.0 + np.cos(np.deg2rad(target)), atol=1.0e-5)
 
 
 # ---------------------------------------------------------------------------

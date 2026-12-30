@@ -847,20 +847,29 @@ def _validate_mapping_fields(
                     f"{name} binds {len(sliced)} of {len(selectors)} soil "
                     "selectors to a layer value; bind all of them or none"
                 )
+            # A file labels a layer by its top, its middle or its bottom.
+            # Any of them lies within the layer, and depths that do so and
+            # increase leave one order for the selectors.
+            above = -math.inf
             for index, (selector, bounds) in enumerate(
                 zip(selectors, source_bounds)
             ):
                 if not sliced:
                     break
                 depth = layer_slice_depth_metres(selector)
-                if depth is None or not math.isclose(
-                    depth, bounds[0], rel_tol=0.0, abs_tol=1e-9,
-                ):
+                if not bounds[0] - 1e-9 <= depth <= bounds[1] + 1e-9:
                     raise ValueError(
                         f"{name} selector {index} addresses layer depth "
-                        f"{depth!r} m, which is not the soil contract layer "
-                        f"top {bounds[0]!r} m"
+                        f"{depth!r} m, which is not within the soil contract "
+                        f"layer {bounds[0]!r} to {bounds[1]!r} m"
                     )
+                if depth <= above:
+                    raise ValueError(
+                        f"{name} selector {index} addresses layer depth "
+                        f"{depth!r} m, which is not below the {above!r} m of "
+                        "the selector before it"
+                    )
+                above = depth
 
     soil_count = target.get("soil_layer_count")
     if isinstance(soil_count, bool) or not isinstance(soil_count, int) \
@@ -897,7 +906,7 @@ def validate_soil_layer_contract(
             "temperature_field", "moisture_field", "depth_units",
             "source_layers", "source_nodes", "target_layers", "remap",
             "missing", "moisture_provenance", "selector_depth_binding",
-            "deep_donor", "deep_donor_layers",
+            "deep_donor", "deep_donor_layers", "source_soil_model",
         },
         required={
             "temperature_field", "moisture_field", "depth_units",
@@ -1377,7 +1386,7 @@ def _scaled_depths(depths: tuple[float, ...]) -> tuple[tuple[int, ...], int]:
         "interpolation denominator")
 
 
-def ruc_soil_remap_policy(value: object) -> dict[str, object]:
+def ruc_soil_remap_policy(value: object, *, minimum_layers: int = 2) -> dict[str, object]:
     """Return the DECLARED RUC remap policy for one mapped soil contract.
 
     This is the RUC target the Noah comparison in
@@ -1426,6 +1435,10 @@ def ruc_soil_remap_policy(value: object) -> dict[str, object]:
     * a ladder two of whose depths collapse onto one integer at every
       declared scale -- see :func:`_scaled_depths`.
 
+    ``minimum_layers`` is 1 for the slab and Pleim-Xiu starts, which read these
+    samples too but build no moisture anchor from them: each takes the soil
+    temperature of the level nearest 30 cm, and one layer has one.
+
     Returns the policy row extended with ``contract`` (the fully validated
     contract) and ``sample_depths``/``depth_scale_per_m`` (the integer
     sample depths the remap runs on).
@@ -1452,7 +1465,7 @@ def ruc_soil_remap_policy(value: object) -> dict[str, object]:
         )
 
     bounds = soil_layer_bounds(contract, "source_layers")
-    if len(bounds) < 2:
+    if len(bounds) < minimum_layers:
         raise ValueError(
             f"mapped soil declares {len(bounds)} source layer(s) {bounds!r}; "
             "the RUC layer arm needs at least two.  "

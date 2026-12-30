@@ -46,6 +46,8 @@ from pathlib import Path
 
 import numpy as np
 
+from gpuwm.core.device_cache import cached_ready
+
 #: The table WRF reads at module_mp_fer_hires.F:2969.
 TABLE_NAME = "ETAMPNEW_DATA.expanded_rain"
 #: SHA-256 of WRF v4.6.1 ``run/ETAMPNEW_DATA.expanded_rain`` (d66e442f).
@@ -202,8 +204,8 @@ def device_tables(dtph: float, *, no_fmad: bool = False):
 
     key = (cp.cuda.runtime.getDevice(),
            int(np.float32(dtph).view(np.uint32)), str(table_root()), no_fmad)
-    tab = _DEVICE_TABLES.get(key)
-    if tab is None:
+
+    def build():
         if not np.isfinite(dtph) or dtph <= 0.0:
             raise ValueError(f"Ferrier init step must be positive, got {dtph}")
         tab = cp.asarray(host_table_words(load_table()))
@@ -211,8 +213,8 @@ def device_tables(dtph: float, *, no_fmad: bool = False):
             ((NX + 255) // 256,), (256,), (tab,))
         get_kernel("fer_hires", "fer_hires_init_scalars")(
             (1,), (1,), (tab, np.float32(dtph)))
-        _DEVICE_TABLES[key] = tab
-    return tab
+        return tab
+    return cached_ready(cp, _DEVICE_TABLES, key, build)
 
 
 def launch_fer_hires(th, qv, qc, qr, qi, qt, f_ice, f_rain, f_rimef,

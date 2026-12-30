@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 import ctypes
 import numpy as np
+from gpuwm.core.device_cache import cuda_cache
 
 TABLE_SHA256 = "0e0a377955e78f6762d6d1a3318d9715fc8fffbd213b9645be88523e1fa2bce8"
 TABLE_WORDS = 283703
@@ -133,7 +134,7 @@ def _band_index():
     return np.searchsorted(np.asarray(FIVE_BAND_EDGES_UM[1:-1]), centres, side="right")
 
 
-@lru_cache(maxsize=32)
+@cuda_cache(maxsize=32, ready=True)
 def _device_spectrum(device, option, bands, ice=DEFAULT_ICE_RI, dust=DEFAULT_DUST_OPTICS):
     """Device packets for the kernel's ``spec`` argument.
 
@@ -201,7 +202,7 @@ def _five_band(device, mu, spec, ice=DEFAULT_ICE_RI, dust=DEFAULT_DUST_OPTICS):
     return tuple(out)
 
 
-@lru_cache(maxsize=32)
+@cuda_cache(maxsize=32, ready=True)
 def _lap_five_band(device, option, ice=DEFAULT_ICE_RI, dust=DEFAULT_DUST_OPTICS):
     """LAP optics rows (OC, five dust bins) averaged over the five bands with
     the same direct and diffuse weights _five_band gives the snow table:
@@ -289,7 +290,7 @@ def _host_dust_rows():
     return values
 
 
-@lru_cache(maxsize=8)
+@cuda_cache(maxsize=8, ready=True)
 def _device_table(device, ice=DEFAULT_ICE_RI, dust=DEFAULT_DUST_OPTICS):
     """One device table per (ice set, dust set), built once at first use.
     A non-default dust set replaces only the in-table dust row; the kernel
@@ -312,7 +313,7 @@ def frame_module():
     preflight.PRODUCTION_LOADED_KERNEL_UNITS routes the census here instead.
     """
     import cupy as cp
-    source = (Path(__file__).with_name("kernels")/"snow_papers.cu").read_text()
+    source = (Path(__file__).with_name("kernels")/"snow_papers.cu").read_text(encoding="utf-8")
     return _module(cp.cuda.Device().id), source
 
 
@@ -320,7 +321,7 @@ def frame_module():
 def _module(device):
     import cupy as cp
     from gpuwm.core.noahmp_kernel_sources import _compile_loaded_module
-    source = (Path(__file__).with_name("kernels")/"snow_papers.cu").read_text()
+    source = (Path(__file__).with_name("kernels")/"snow_papers.cu").read_text(encoding="utf-8")
     with cp.cuda.Device(device):
         return _compile_loaded_module(source, ("-std=c++17", "--ftz=false"), "snow_papers")
 
@@ -551,7 +552,7 @@ def _lap_host_table():
     return values
 
 
-@lru_cache(maxsize=8)
+@cuda_cache(maxsize=8, ready=True)
 def _lap_device(device):
     import cupy as cp
     with cp.cuda.Device(device):
@@ -566,7 +567,7 @@ def _lap_module(device):
     from gpuwm.core.noahmp_kernel_sources import _compile_loaded_module
     kernels = Path(__file__).with_name("kernels")
     # snow_papers.cu is reused verbatim; snow_lap.cu adds the LAP kernels.
-    source = (kernels/"snow_papers.cu").read_text() + "\n" + (kernels/"snow_lap.cu").read_text()
+    source = (kernels/"snow_papers.cu").read_text(encoding="utf-8") + "\n" + (kernels/"snow_lap.cu").read_text()
     with cp.cuda.Device(device):
         return _compile_loaded_module(source, ("-std=c++17", "--ftz=false"), "snow_lap")
 

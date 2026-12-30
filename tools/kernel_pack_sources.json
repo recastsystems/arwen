@@ -29,6 +29,39 @@
    ],
    "mode": "door"
   },
+  "00a349a18bab6bf8a839ab62659d6861cc54d269d9316569f252e84d09c8ac6c": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7734
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
   "018b5529c88425cea904edd4b2cfee3151a6c39efb1475dbf7f1df95c5171d25": {
    "call": [
     "literal",
@@ -65,6 +98,44 @@
    ],
    "mode": "door"
   },
+  "0365520fbccdd7d171002331fb2d7c469abb3f62ad8f720653cd9eb3f7f4f5fe": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      360
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      360
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "0377feac6306cebec71f83fb6ef7bdf23249dc38d57f072529fad916bb4f17ce": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     360,
+     360
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "046f9023f0a56facbe4474c5b66170755ed20dc6f0a69e15dcdd8c55280a12b4": {
    "call": [
     "scalar_pack",
@@ -75,45 +146,26 @@
    ],
    "mode": "door"
   },
-  "047b4710d0a599b1d55bb2bfc1806ae223ff59961895dcf757db26482aa7b790": {
-   "call": [
-    "joined_acoustic",
-    true,
-    false,
-    false,
-    49,
-    347,
-    265
-   ],
-   "mode": "door"
-  },
-  "05146c7bd08093c00373b9b14bd3554d0799d4881d9ba9045d12b48e68f78622": {
+  "04b96018288176046ad527f8c502655aab6e0d236be3b4367c0c087ba735cddd": {
    "call": [
     "call",
-    "core.rk_stage_fused",
-    "source",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
     [
-     49,
-     331,
-     255
-    ],
-    false,
-    true
-   ],
-   "mode": "door"
-  },
-  "0516aa1c8233ec2abc7b851fdcc12309ca005d72f8e6337f6c3d05fdd6f1b433": {
-   "call": [
-    "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     331,
-     255
-    ],
-    true,
-    true
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      333
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      333
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -129,13 +181,25 @@
    "kernel": "6b9ab098ff98a8fcd6da6593405055cdd4cfddbe1031e0542b5fa60ddf7deab8",
    "mode": "door"
   },
-  "056f846d9bed1a9399f687f9a32d727e4ee527d7b55533728a21618a981eafdc": {
+  "05f7774465acdc4e8b9193aecda56cd8cc06c73c2dd9ebc01248e48225be3d96": {
    "call": [
     "defines",
-    "mynn_pbl_v61",
+    "mynn_pbl",
     [
      [
+      "MYNN_GSD41",
+      1
+     ],
+     [
       "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
       1
      ],
      [
@@ -147,24 +211,22 @@
       49
      ],
      [
-      "GPUWM_SHAPE_NY",
+      "MYNN_RUNTIME_COLUMNS",
       1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      7662
      ]
     ]
    ],
-   "mode": "door"
+   "mode": "door-plus"
   },
   "06a42fc941ba5e47a56e5a5e62e0531ea331efd85cdc64b31944a9158f1ef3b2": {
    "call": [
     "call",
     "core.rrtmg_lw",
-    "_gpu_module"
+    "_gpu_module",
+    128,
+    true
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
   "06e452921a52e9c7a6fc57eeb6ba56a3dbf8f4920f7c3630621ac863eb96bbba": {
    "call": [
@@ -186,6 +248,13 @@
       1
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "08953956fcbb79d014ecfde32b04733233b4a86156ba689848c7d0a137f62770": {
+   "call": [
+    "tempo",
+    "radii"
    ],
    "mode": "door"
   },
@@ -220,35 +289,6 @@
    ],
    "mode": "door"
   },
-  "0945677c1a899341d4750f9a51a58e3d903123ac9b11965e9dfa56183ae02818": {
-   "call": [
-    "defines",
-    "mynn_pbl_v61",
-    [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      7674
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "09a8565214c8550d78b4d3eb0ff3009aeafc1cc8fb9fceaa5b007883370928cb": {
    "call": [
     "module",
@@ -256,7 +296,70 @@
    ],
    "mode": "door"
   },
-  "0ae3ea8d5a517e704b915b615f846083beaace3337d69b9ffbfad1f294bad269": {
+  "09f192b68d057c4a8bcdc2354010ae33598e650f82ae45740d28d4171fd51bc9": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "fogdes_wrf481"
+   ],
+   "mode": "door"
+  },
+  "0b0c6a983c58f88a6de5d6193aa52d7e1b4c5c966a1b789f77029fe719922e10": {
+   "call": [
+    "module",
+    "sfclay_dx2d"
+   ],
+   "mode": "door"
+  },
+  "0b4f82442f25dd8724e5e9dbe7d3213c2d6937c112f38b9087b797d9ee7da229": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     49,
+     630,
+     699
+    ],
+    false,
+    false
+   ],
+   "mode": "door"
+  },
+  "0b81bb2a5eaf08851496f6e77e8186f924963b0417f446a0a762261997fb0c0e": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     450,
+     450
+    ],
+    true
+   ],
+   "mode": "door"
+  },
+  "0c999772a7501e5dc39e2660adb78e43481086f66266e981748c9fbd868e47a3": {
+   "call": [
+    "module",
+    "rrtmg_legacy_solar"
+   ],
+   "mode": "door"
+  },
+  "0cdf027df63eff2c3c1982f17d35bbe172e8881c5fd54a7e0fd64632b24d3131": {
+   "call": [
+    "call",
+    "core.dycore",
+    "_omega_column_kernel",
+    false
+   ],
+   "kernel": "65bc48f52015d709dd0d6a7a285ef23f580a9959320d7dd924cc7b5873c21d89",
+   "mode": "door"
+  },
+  "0d05b5999cc28b593c2173dc684e8173fd0ca3328d77762eb0acea8c9680b2d4": {
    "call": [
     "defines",
     "mynn_pbl",
@@ -282,48 +385,12 @@
       49
      ],
      [
-      "GPUWM_SHAPE_NY",
+      "MYNN_RUNTIME_COLUMNS",
       1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      35280
      ]
     ]
    ],
    "mode": "door-plus"
-  },
-  "0b4f82442f25dd8724e5e9dbe7d3213c2d6937c112f38b9087b797d9ee7da229": {
-   "call": [
-    "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     630,
-     699
-    ],
-    false,
-    false
-   ],
-   "mode": "door"
-  },
-  "0c999772a7501e5dc39e2660adb78e43481086f66266e981748c9fbd868e47a3": {
-   "call": [
-    "module",
-    "rrtmg_legacy_solar"
-   ],
-   "mode": "door"
-  },
-  "0cdf027df63eff2c3c1982f17d35bbe172e8881c5fd54a7e0fd64632b24d3131": {
-   "call": [
-    "call",
-    "core.dycore",
-    "_omega_column_kernel",
-    false
-   ],
-   "kernel": "65bc48f52015d709dd0d6a7a285ef23f580a9959320d7dd924cc7b5873c21d89",
-   "mode": "door"
   },
   "0d1afae168a1291efaacd2c444a1d00c64cc905abb96e8d76d240f6399fabb0d": {
    "call": [
@@ -333,6 +400,27 @@
      [
       "THOMPSON_AA_WRF39",
       1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "0d6efe604c9fe549e8e55fced0bba11f98bdeda8a338f21f95df74e57566115e": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      50
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      672
      ]
     ]
    ],
@@ -350,9 +438,10 @@
     "call",
     "core.rrtmg_lw",
     "_gpu_module_fast",
-    128
+    128,
+    true
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
   "0e51ecf64dc477bd9f7b5b97502824d4452d4f2832dfafc1d90fc75e26e18a7a": {
    "call": [
@@ -390,6 +479,34 @@
    ],
    "mode": "door"
   },
+  "0f4af5c5ce6d8598e59c8b2bb152249aff61c4f2f3e8e5fe64d16709b2c9e14c": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     450,
+     450
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "0f99bfe22a5a9cb2b2aaec3fc252f3a3c317d93a6f0d0e5e74aebdfbc69bd997": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    2,
+    false
+   ],
+   "mode": "door"
+  },
   "0fb0f6b288f449bbc64b3573f57ebb1115a3ff0585d542c6652bc448626c2114": {
    "call": [
     "call",
@@ -398,20 +515,45 @@
    ],
    "mode": "door"
   },
+  "0fbc5f67cc9745073d303bcdf8fd206e5b4f8fb5c5de72528da55724ade4c80b": {
+   "call": [
+    "defines",
+    "mynn_pbl_v61",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "0ff6a6b036e2b35f3cac408e6e8914e3a52740c0ac1d6aaf0b9512f1c4023509": {
+   "call": [
+    "call",
+    "core.les_mixing",
+    "_march_module",
+    6,
+    32,
+    8
+   ],
+   "mode": "door"
+  },
+  "1075177a9e46b430a444f6602d490ff0dcf1d1052f2a46bdccd48b8887dbacb1": {
+   "call": [
+    "mean_uv",
+    false,
+    false,
+    true,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "11529e11dae894c1e8edc2eede452de61c601c804b49d1580f88bc39ba46b1bc": {
    "call": [
     "module",
     "thompson_aerosol_cold"
-   ],
-   "mode": "door"
-  },
-  "1158ef656fe0b01c239f1487cb87fcf6bf656aa9ae33989b71e195cbde1c2101": {
-   "call": [
-    "adjoint",
-    "f64",
-    35,
-    [],
-    "Thompson"
    ],
    "mode": "door"
   },
@@ -427,6 +569,54 @@
     "literal",
     "gpuwm/core/mynn_pbl_runtime.py",
     "mynn_copy_columns"
+   ],
+   "mode": "door"
+  },
+  "11fcbe7ed8001f48f242697b4a014918017bed0212e47f4ad3695326727e2b33": {
+   "call": [
+    "call",
+    "core.mixing_ordered",
+    "source"
+   ],
+   "mode": "door"
+  },
+  "12351844c26953935faa956506523fd71a40260eb33295164d6740e9c6e7ebd5": {
+   "call": [
+    "defines",
+    "mynn_pbl_v61",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "124d7d1c24054e78630b4fcf2eca38906ef8b7b88cd3ee3d8304bd810721aa84": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     240,
+     240
+    ],
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -451,24 +641,11 @@
    ],
    "mode": "door"
   },
-  "1324f1cea3af777bef9d732175d0ff2be44642e3aa7b47570d0ec910dce849c4": {
-   "call": [
-    "module",
-    "nest_microphysics"
-   ],
-   "mode": "door"
-  },
-  "1418b9ad6d82850c57c027c0ea4c6164a829313e207b780a8c41e677103d0d20": {
+  "14cfb558436bf0552c69af039fb539d7ae9f9c9e400ed373ed8f82caca598399": {
    "call": [
     "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     331,
-     255
-    ],
-    true,
+    "core.acoustic_columns",
+    "_streamed_step",
     false
    ],
    "mode": "door"
@@ -489,6 +666,52 @@
    "kernel": "ba2ba89766975da63979d86720207288ef0ecf6f4ab0c05590588eee2b1b2b32",
    "mode": "door"
   },
+  "1606cca5e4ee5cd1e03c5164a36331bf23160ba59afeeb7ac77ddc0ea7a7c798": {
+   "call": [
+    "call",
+    "core.arwen_plus_mixing",
+    "_smag_module",
+    true
+   ],
+   "mode": "door"
+  },
+  "1685f59a4212f034a71c7e3b789ede55f5c3110eaa09dd07c7b68978858853d3": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      11986
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
   "169ce10cd3624f7f97d6765b49d7d91c9a49816d8f365986336fffeed3c0c9dc": {
    "call": [
     "call",
@@ -496,6 +719,30 @@
     "_validation_batch_kernel",
     "mynn_pbl_nonfinite",
     28
+   ],
+   "mode": "door"
+  },
+  "16a68859b516c85f94049b7f04e5d190df0673147120472c0f6b83996811a5b7": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     49,
+     630,
+     700
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "1795c5ff3ca0cd0e5bc569e6ed4a3c466931d165b5d643cb492a6dfcf29c14f6": {
+   "call": [
+    "composed",
+    "composed:nest_force_fast_interp"
    ],
    "mode": "door"
   },
@@ -564,68 +811,6 @@
     "rrtmgp_gas"
    ],
    "mode": "door-binary64"
-  },
-  "19ac713680d0e700da4225d96a8c0124fffe5e0ae5dfe9cc7d60cd012109cecf": {
-   "call": [
-    "defines",
-    "mynn_pbl",
-    [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "MYNN_COLUMN_MASS",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      20480
-     ]
-    ]
-   ],
-   "mode": "door-plus"
-  },
-  "19d5f683d271cd88be954ea1926c5f93af2ed9cc8a1d2f432c59e3ee4fd0804f": {
-   "call": [
-    "defines",
-    "acoustic",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      160
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      200
-     ]
-    ]
-   ],
-   "mode": "door"
   },
   "19f6f965adeed19ee08273434ee447951e58734dc3a8b1e45e7f99c8519627de": {
    "call": [
@@ -698,6 +883,33 @@
    ],
    "mode": "door"
   },
+  "1b3f7e84d84bc30f93cbb73e3c274db895d614116163e7406c97912bb13059ea": {
+   "call": [
+    "pitched",
+    "mynn_pbl_v61",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ]
+    ],
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
   "1b53325672020df4cf76802bef6f8553893b35745b3b1d670b32589021e2d5c8": {
    "call": [
     "module",
@@ -712,6 +924,13 @@
    ],
    "mode": "door"
   },
+  "1c046f37ccf0fc4127adbc708488832352598d727eca388df8e4a98d54353317": {
+   "call": [
+    "composed",
+    "composed:ensemble_gust"
+   ],
+   "mode": "door"
+  },
   "1c5433fea7b4e70f9333ce8dc9f8f9b699177ecf49dd55ea2b6ecbc2fe34c469": {
    "call": [
     "call",
@@ -722,17 +941,18 @@
    ],
    "mode": "door"
   },
-  "1c672a1ec8b6b69a59e05d7c5ed08b2a295dbffa1d20c34102155c3684a4a7b8": {
-   "call": [
-    "module",
-    "nest_microphysics"
-   ],
-   "mode": "door-binary64"
-  },
   "1c9e7b188824b46bbb4ba7afb3102509fd5284228900afa2fe9f1befda0ef341": {
    "call": [
     "module",
     "gfdleta_table_runtime"
+   ],
+   "mode": "door"
+  },
+  "1cb413a15ed6638252d66ddf748133cd47a52581ff084734af8b3ae3c8d997af": {
+   "call": [
+    "constant",
+    "core.tendency_coupling",
+    "_COMPOSED_SOURCE"
    ],
    "mode": "door"
   },
@@ -775,19 +995,6 @@
    ],
    "mode": "door"
   },
-  "1d6adbeb2aa372ab59547ca635cf901173709d51e59baaa759ac98b2a015381b": {
-   "call": [
-    "fast",
-    "rrtmgp_mcica",
-    [
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "1d8969ab13c91da49cfeb88b2fa6d9846eb33940ed13df4875c039088d986d59": {
    "call": [
     "constant",
@@ -800,6 +1007,27 @@
    "call": [
     "module",
     "lbc_time"
+   ],
+   "mode": "door"
+  },
+  "1d9b81886dc394e6d12c2a9980975e70624539e0f037b87474df8958153818fa": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      284
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      354
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -828,45 +1056,31 @@
    ],
    "mode": "door-plus"
   },
-  "1e6549b1dfc90197a36bab1ec5674db326f0596c49dd89d9a40a7e4aa182d39a": {
+  "1e3a315ded97761983d6ddcdff5f0c16c9d0264ace6773be29504ae9cdfaaebb": {
    "call": [
     "defines",
-    "mynn_pbl",
+    "advection",
     [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
      [
       "GPUWM_SHAPE_NZ",
       49
      ],
      [
       "GPUWM_SHAPE_NY",
-      1
+      284
      ],
      [
       "GPUWM_SHAPE_NX",
-      7663
+      354
      ]
     ]
    ],
    "mode": "door"
   },
-  "1e7ef92a0b0b5fe9b353d0dc03103aff2e9785cb23ac83354335b2e183885f63": {
+  "1e91a65da5b9a138793a55619733b60d83879dae65866d0e86ee786caff28d88": {
    "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      63
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
+    "composed",
+    "composed:nest_microphysics_fast"
    ],
    "mode": "door"
   },
@@ -898,6 +1112,27 @@
    ],
    "mode": "door"
   },
+  "20c0f4a80f02ce45d596e6472fbcf3d1084509cacd1fe2874a8057ce6ceb6bd8": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      51
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "20e57a9f0a8657f52d3c9b1a771e168c050486923435db5e978d938b10472215": {
    "call": [
     "defines",
@@ -923,6 +1158,51 @@
    ],
    "mode": "door"
   },
+  "2105c3c34b7c7c27fafc09ea583b4410dc5356983343e9753e1e2ce552e699ca": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      77
+     ],
+     [
+      "RRTMGP_REGULAR_LW",
+      1
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "211f642fec53b5408a001e7f8db76ace956b3cbdb174363cab51f26cc489c7b0": {
+   "call": [
+    "call",
+    "core.les_diff6",
+    "_wide_module",
+    0,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "212494926706a5d8925949fb286d7d56b812be8ecd99072e27e61f1c399a147a": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481"
+   ],
+   "mode": "door"
+  },
   "2199b1a665bcdd95b21eafe82c0e8a9988eedfec35d06f7631054882aa556768": {
    "call": [
     "call",
@@ -939,35 +1219,9 @@
    ],
    "mode": "door"
   },
-  "2292cca646e826a960d15e54f334e87a57248efff484089ff97373190ac69825": {
+  "22b6915f76173910016aee3731f7934aeb92e4325bc660eeb039bad0739a120a": {
    "call": [
-    "defines",
-    "mynn_surface",
-    [
-     [
-      "MYNN_SFCLAY_GSL_WRF39",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      35280
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
-  "233391c535605271d70b32dc5ce85321cb0ed633340dae3fe2cd3ebcf08ab6ba": {
-   "call": [
-    "module",
-    "lbc_flow"
+    "strip"
    ],
    "mode": "door"
   },
@@ -980,6 +1234,75 @@
    ],
    "mode": "door"
   },
+  "238586651716572d1cd908bf1f1a1d456c5056326e70cde14ae5834480d82294": {
+   "call": [
+    "module",
+    "nest_microphysics"
+   ],
+   "mode": "door-binary64"
+  },
+  "23950a0067e5657aa037f58a96023e636e261f6a44f87f8a08a25c6ee3c2614c": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     333,
+     333
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "23966f9a19dddea6eacec650e67704996cdf1d5ed64f6d70a3ad0b0e28226960": {
+   "call": [
+    "defines",
+    "diagnostics",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      284
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      354
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "23deddc073b7d70a0dc17267eb23639b5e37d8f610170605b0ba197de9dd4277": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "mapped_deformation",
+    0
+   ],
+   "mode": "door"
+  },
+  "23fb4ae6ce5dd36622ec20f9bc8f1f0ef771c11121f94b88dc37a4ba283df231": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_rolling_sweep",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "2479f49ddd72be6f9a8026bbdf42a915ab208fc51474059d4a01a27e9710368b": {
    "call": [
     "module",
@@ -987,22 +1310,34 @@
    ],
    "mode": "door"
   },
-  "256126349159ce86073484b8cd37a31bb17a986decb2f2629979e7059e515a34": {
+  "255232e29cf4892a5265328106f3b4294b58b61b6614ac3f65502e61ef683c3c": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    2,
+    false,
+    "diff_opt1_wrf481"
+   ],
+   "mode": "door"
+  },
+  "25a3a54e353e1c4cf3f4c7db73d8c6eb7b616c6777b7f9a7261fa3c610bc3b7a": {
    "call": [
     "defines",
-    "mynn_surface",
+    "acoustic",
     [
      [
       "GPUWM_SHAPE_NZ",
-      1
+      49
      ],
      [
       "GPUWM_SHAPE_NY",
-      1
+      284
      ],
      [
       "GPUWM_SHAPE_NX",
-      84405
+      354
      ]
     ]
    ],
@@ -1015,12 +1350,28 @@
    ],
    "mode": "door"
   },
-  "25fa88607133f21054944d5bb0a63bc6e5cffdea9fbb98d74c2286d2b85e6e74": {
+  "265b03a67b566f0cc64eed736b0c305e95e45d0b33cee948e21e3023f85bd874": {
    "call": [
+    "call",
+    "core.wrf_later",
     "module",
-    "tke_budget"
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      240
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      240
+     ]
+    ]
    ],
-   "mode": "door-binary64"
+   "mode": "door"
   },
   "2664ec22d88925221ba76dd44120ed505b7b1dadae8f62c75671586384faaae0": {
    "call": [
@@ -1052,10 +1403,139 @@
    ],
    "mode": "door"
   },
-  "295baa730d4390dcf78887ad82569fcef9dc60d7e1e37f0bc1cef863bcfc1332": {
+  "2778ecf77e2f503bedc1a0a1e51375ad469e1c019dba34c6c332c47b5097bb73": {
    "call": [
-    "module",
-    "ieva"
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      438
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      548
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "27e0d95cadc2fe9fb7249c2cbf01148dea0451d6d9ffbd0a56b31d0975b992ea": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      50
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "2872c71e27703216a40b2cbbce2691dac8ba3d38d017f3c5ad63b106e4b829c3": {
+   "call": [
+    "call",
+    "core.les_diff6",
+    "_wide_module",
+    0,
+    false,
+    true
+   ],
+   "mode": "door"
+  },
+  "2880138c6fa0aa5a3790ec142e94511bccb6de0ca259c983e8802dfe37fb056a": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      12002
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "2922d154a896303e9ed698c61af005fb062573a60c0473582a4498ec4eb0ff89": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    1,
+    false,
+    "diff_opt1_wrf481"
+   ],
+   "mode": "door"
+  },
+  "2a12972435ed1039b5b813bbd04cf34852e0dddcd45c00aac7a355b440f314fc": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      672
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "2a559ea3871fa29293f403eca88d64f6d0d42e3f1aeab3a739503e020d5fb0c2": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -1065,6 +1545,27 @@
     "composed:rrtmg_sw"
    ],
    "mode": "door-binary64"
+  },
+  "2c81a85ce0fb6e28eab4750fccd6e2a124f47456d7adbb1f9a7ba3f9391603d0": {
+   "call": [
+    "defines",
+    "diagnostics",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      672
+     ]
+    ]
+   ],
+   "mode": "door"
   },
   "2cd3ac393680426755120014a48c78f5918c555781555323fef6d1da7030b8c1": {
    "call": [
@@ -1077,7 +1578,20 @@
    ],
    "mode": "door"
   },
-  "2d16fcf7b19bb0914f72910d2799908744fcd4c365cc49106d4678e1e6423b12": {
+  "2d972c063b44c1d173b417ad5ccd49cc2596771f29eba95c017ef8325489020b": {
+   "call": [
+    "no_ftz",
+    "mskf",
+    [
+     [
+      "KF_CLOSED_HEAT",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "2eded44316d8c1a9de653d6c4eda4d82ef69ce01421567428a057b1a69f06112": {
    "call": [
     "defines",
     "mynn_pbl",
@@ -1112,24 +1626,11 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      35280
+      11986
      ]
     ]
    ],
    "mode": "door-plus"
-  },
-  "2d972c063b44c1d173b417ad5ccd49cc2596771f29eba95c017ef8325489020b": {
-   "call": [
-    "no_ftz",
-    "mskf",
-    [
-     [
-      "KF_CLOSED_HEAT",
-      1
-     ]
-    ]
-   ],
-   "mode": "door"
   },
   "2ef09713f78dd27527a1edad29e06469a336c37d713d300ae9f2edf9b7673f19": {
    "call": [
@@ -1145,78 +1646,24 @@
    ],
    "mode": "door"
   },
-  "2f8c6e2a1ce6661dabcc7770b03992b21e8324b5c33da9151ca16d523a4fd484": {
+  "2f5679f600990561ba84f9b674f192fdaa47adb7370db835277bfa5f4f33d890": {
    "call": [
-    "defines",
-    "lbc_state",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      128
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      160
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
-  "2fa650f48bbbded4798d0bbe3b4476bf11b926dc3a80f9095e51c953925ddc33": {
-   "call": [
-    "defines",
+    "pitched",
     "mynn_pbl",
     [
      [
-      "MYNN_GSD41",
-      1
-     ],
-     [
       "MYNN_FAST_MATH",
       1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      20480
      ]
-    ]
+    ],
+    []
    ],
    "mode": "door-plus"
   },
-  "303e8c4e700590a0e085fbf9fb58e8545618304e6486e02b4b17b2afa562e739": {
+  "2f627b6fb20dc73820de436eba6d6e585401174100913a96cfdef76c8f370319": {
    "call": [
-    "defines",
-    "lbc_state",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      331
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      255
-     ]
-    ]
+    "module",
+    "sfclay"
    ],
    "mode": "door"
   },
@@ -1257,59 +1704,32 @@
    ],
    "mode": "door-plus"
   },
-  "31637574b07f74f9d1017475a9a51008628a6a3da2f8a7a2b193f580ff434455": {
+  "312b92b2ec8c00a0306896162cceecd5b507647223147c8582b054c60a1deb1e": {
    "call": [
-    "defines",
-    "lbc_state",
+    "call",
+    "core.rk_stage_fused",
+    "source",
     [
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      112
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      140
-     ]
-    ]
+     64,
+     405,
+     405
+    ],
+    true,
+    true
    ],
    "mode": "door"
   },
-  "3203c6536a4b0d4a11a446345b703bd143a90f48aed13b8adc1a8d88f550d46f": {
+  "3171e821a2626430cce0bdb11a46f75b4a36c24eda3b05a29195c6354c6c7374": {
    "call": [
-    "defines",
-    "mynn_pbl",
-    [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      15680
-     ]
-    ]
+    "call",
+    "core.coordinate_filter",
+    "_kernel",
+    0,
+    16,
+    true,
+    "diff_opt1_wrf481"
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
   "32138ced67acd9ddde1a1d39c802345d910926e881ee69a7216efc9018627918": {
    "call": [
@@ -1325,6 +1745,40 @@
    ],
    "mode": "door"
   },
+  "32bae368ea9e2c23d0e1502a2c81368201f10198c8ad81d23dec118e7cfb1942": {
+   "call": [
+    "call",
+    "core.mynn_scalar_mix_gpu",
+    "_batch_source"
+   ],
+   "mode": "door"
+  },
+  "330ab433e58e25af666ec8c2292cb8174f7dd600abcc7680d885715f97366f3e": {
+   "call": [
+    "call",
+    "core.les_mixing",
+    "_march_module",
+    5,
+    32,
+    8
+   ],
+   "mode": "door"
+  },
+  "333e147f6667c7eb32a27ea09087447e689db59546f7e9a734eede51542b315c": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     300,
+     300
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
   "33cb57ec95df054d07096762fa852a4a3665b9cfd7934ef43ad60c8616fb0d88": {
    "call": [
     "call",
@@ -1336,6 +1790,52 @@
     true
    ],
    "kernel": "cb07438afa0813c30acaaa6b05988636a3fbb287cecf9abd1f5c474c5a7c455c",
+   "mode": "door"
+  },
+  "3471f2463a09dcbdc53491a1b6f162ce15a3e5130faae633dc16c84173c528b3": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      62
+     ],
+     [
+      "RRTMGP_REGULAR_LW",
+      1
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "3475836cc0904334b29b1dd74564673390736e89750932a26e8e419fe626ae49": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      300
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      300
+     ]
+    ]
+   ],
    "mode": "door"
   },
   "3521864d13ba52f25615aa0469c2c3085110fbda1b7a8cf54cdf8ea89141ad72": {
@@ -1411,17 +1911,98 @@
    ],
    "mode": "door-binary64"
   },
-  "37755b8cd48515ffd41c8b1bec85eedae0d9ed8be4dc9d5a74be808a7a95d57c": {
+  "3700ce714ffaa0ceed7525cbc64265c58994efdbccf92dd1255b31a30cac924a": {
    "call": [
-    "fast",
-    "rrtmgp_rte",
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     402,
+     402
+    ],
+    true
+   ],
+   "mode": "door"
+  },
+  "3753e44cbc8e2ea7ebf7eb827d0ce538e139fce62b4984f01ef4380471b4473f": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     264,
+     264
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "3838521f63686a7f7f49ee88ebac389822942146306e938ac2aeeb613ff125e7": {
+   "call": [
+    "defines",
+    "mynn_pbl",
     [
      [
-      "RRTMGP_MAX_LAYERS",
-      64
+      "MYNN_GSD41",
+      1
      ],
      [
-      "RRTMGP_FAST_MATH",
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7734
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "394c9627ce0c61dddc71cfebc91393d05f2fc81a5c9540f5e82638272e7d6bd5": {
+   "call": [
+    "pitched",
+    "mynn_pbl_v61",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ]
+    ],
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
       1
      ]
     ]
@@ -1475,9 +2056,24 @@
    ],
    "mode": "door"
   },
-  "3b9116b1ab2845098cd23e2d507452af92aa72aabae19abe490f9f77f35c5c43": {
+  "3aefca58a2ce7f344f2ff37ee57a47f490ea5ae1e753c7b6ef33d00a0088a303": {
    "call": [
-    "strip"
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      439
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      548
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -1494,16 +2090,33 @@
    ],
    "mode": "door"
   },
-  "3d61d77af12a99e3347917a34f9962c83b72e6a83d651c3486256e6f249ce1a4": {
+  "3c659829129c3cdd4d66153848a3767cff2afdd1256b0dcfbae7fd4c77acd4ee": {
    "call": [
-    "defines",
-    "ieva",
+    "call",
+    "core.myjpbl",
+    "_column_kernel",
+    "myjpbl",
+    "myjpbl_column",
+    true,
+    true,
+    49
+   ],
+   "mode": "door"
+  },
+  "3def410c221cb912b537b09e6ebc947e56102a421844e3bdb02db1c2b26fce0a": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
     [
-     [
-      "IEVA_KMAX",
-      65
-     ]
-    ]
+     64,
+     264,
+     264
+    ],
+    false,
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -1577,6 +2190,62 @@
    ],
    "mode": "door"
   },
+  "3f71a88a90f883505fc95d20c9386ab939e1d82f32eaed47fb56b0a6ba40b005": {
+   "call": [
+    "constant",
+    "core.rk_stage_fused",
+    "_AUX_STAGE_C_CUDA"
+   ],
+   "mode": "door"
+  },
+  "3fbc85711dcf87efac590026d17623edc42a8d504095aa36bdb572e5e1637368": {
+   "call": [
+    "defines",
+    "mynn_dmp_sibling",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      11986
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "404962d4b7c3174a306b66eff94c07a092c4abae538db7afc3b04abf813a7f30": {
+   "call": [
+    "module",
+    "joined_planes"
+   ],
+   "mode": "door"
+  },
+  "4086e26600821ad5e6fc0fee8b07e02f68c250e119633d301c603291d4d20872": {
+   "call": [
+    "joined_acoustic",
+    true,
+    false,
+    false,
+    49,
+    168,
+    180
+   ],
+   "mode": "door"
+  },
+  "40d8eb09301ef2a4260bd4d9bd65ced18b9138f70c84ad454e9465b52231ac96": {
+   "call": [
+    "call",
+    "core.arwen_plus_mixing",
+    "_diff6_module"
+   ],
+   "mode": "door"
+  },
   "40e9e6cb687a54a8f1489aa6d92aa496ed6a646e3a506b4a34030dcbd5d00a16": {
    "call": [
     "module",
@@ -1588,6 +2257,14 @@
    "call": [
     "module",
     "noah_mosaic"
+   ],
+   "mode": "door"
+  },
+  "40ebf5162129e339df90f943d60713430c8bf3dc3f269105435f380f1d68629d": {
+   "call": [
+    "call",
+    "ingest.lateral_outflow",
+    "_joined_columns"
    ],
    "mode": "door"
   },
@@ -1622,6 +2299,16 @@
    ],
    "mode": "door"
   },
+  "419d80b686111882190889ef46f80287d4d91246ec81bb32cc1df3b31447d7f8": {
+   "call": [
+    "call",
+    "core.nssl2_fast",
+    "_source",
+    "nssl2_driver_support",
+    4
+   ],
+   "mode": "door"
+  },
   "419fa02214e2d90aa6bce3bd32c1b3275f78b1fa84bc990dc77489caa899b6c9": {
    "call": [
     "module",
@@ -1636,59 +2323,34 @@
    ],
    "mode": "door"
   },
-  "428e92b10d9c3d44b255aff3fa14f60e8dd968b29a24a87b4c5331dca7ab32f0": {
+  "4234d10ab78e9b4d9268af060fb2d29d462b6447d955b10b4b795677b27caf53": {
    "call": [
-    "defines",
-    "mynn_pbl",
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
     [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "MYNN_COLUMN_MASS",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      32000
-     ]
-    ]
+     "nssl2_gs_supersaturation",
+     "nssl2_fused_gs",
+     64
+    ],
+    {
+     "windowed": true
+    }
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
-  "432a56150f8b7a3c12ec30e7495192ab5b972bfd8a9c06197dbc7146c6637faf": {
+  "42912f971510573d3b57c11c4e4e28643e19e74821ed333ca95fa683f7940258": {
    "call": [
     "call",
-    "core.rk_stage_fused",
-    "source",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
     [
-     49,
-     347,
-     265
+     64,
+     333,
+     333
     ],
-    false,
-    false
+    true
    ],
    "mode": "door"
   },
@@ -1707,26 +2369,18 @@
    ],
    "mode": "door"
   },
-  "4439b4776b84a1e3d56c28b38b07982a1cb6b8f8f759be927cf93265100ee7fb": {
+  "4463acdd80d2119548ad6c67857dc7e355b907732a3dc5c7bc3fdb3cd2695736": {
    "call": [
-    "defines",
-    "mynn_surface",
+    "fast",
+    "rrtmgp_rte",
     [
      [
-      "MYNN_SFCLAY_GSL_WRF39",
-      1
+      "RRTMGP_MAX_LAYERS",
+      153
      ],
      [
-      "GPUWM_SHAPE_NZ",
+      "RRTMGP_FAST_MATH",
       1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      32000
      ]
     ]
    ],
@@ -1739,14 +2393,6 @@
     "_nonpositive"
    ],
    "kernel": "ba2ba89766975da63979d86720207288ef0ecf6f4ab0c05590588eee2b1b2b32",
-   "mode": "door"
-  },
-  "44a5cad4d5fbaca58734665b4f4c4fd41f92520bce32aae54b5cebec1d56ee02": {
-   "call": [
-    "call",
-    "table_kernels",
-    "source"
-   ],
    "mode": "door"
   },
   "44e59a0fa3f8c8c5c8be0680f83e7566611d0c9443c8d8ac68899e8e71e0ebce": {
@@ -1766,6 +2412,27 @@
    ],
    "mode": "door"
   },
+  "45664d371e570e879f7138f4b53a1dec24ca62c4362907d7efc1f725ebf3b058": {
+   "call": [
+    "defines",
+    "mynn_dmp_sibling",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      12002
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
   "45963ecbc73cb36c614f58da6ebd752841f61cb7866af20423f2382aa95527d8": {
    "call": [
     "adjoint",
@@ -1775,6 +2442,46 @@
     "elementwise"
    ],
    "mode": "door"
+  },
+  "45f74e34f26330f0d185cc9d6201f9cb55be472068d9e8c716922f26f4dab40d": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     333,
+     333
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
+  "46dcc5def1d78e26c980a9ea9efc30b9c1e46c3d779bda0832dcbf37c13af455": {
+   "call": [
+    "defines",
+    "mynn_pbl_v61",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
   },
   "473195892fa50a988adc1035b048ee89cad7c236c90d05cc8a807f03d06c37a8": {
    "call": [
@@ -1793,6 +2500,23 @@
    "call": [
     "composed",
     "composed:terrain_drag"
+   ],
+   "mode": "door"
+  },
+  "47ea3fd287feedfa9946a6dedd124dcc06ad4b87891de0251b2151146058ef10": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      64
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -1819,6 +2543,23 @@
    ],
    "mode": "door-plus"
   },
+  "48dbb41a97b1fb75d090eec9ea40aae3969ce78b6ff341195da5093dd2414336": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     405,
+     405
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "48f8b781d3c46d085fc8b46ac050e29d1d710b9a029c75998cf910f48aeef363": {
    "call": [
     "module",
@@ -1838,6 +2579,34 @@
      [
       "THOMPSON_AA_GRAPH_STEP",
       1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "4bbd973036ca2f4f38de36dfe5d44272fcc89f5b27c41ccfdee68a1f002eb948": {
+   "call": [
+    "module",
+    "microphysics_validation"
+   ],
+   "mode": "door"
+  },
+  "4bd23bbe78ddcb8b4cf8ca34a04cfd3c56ee2ea60e48dabb13e1efa84f30ef9b": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      438
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      548
      ]
     ]
    ],
@@ -1891,27 +2660,15 @@
    ],
    "mode": "door"
   },
-  "4e2efb07c6703d37bc4af43ee803547bed391f54c31931e037a2c6fcc202f365": {
+  "4e59777ea9fcf06596a514c7d920d722d35358bb85e7d54f2aa778d51c69e76b": {
    "call": [
-    "module",
-    "sfclay"
-   ],
-   "mode": "fast"
-  },
-  "4eb06755740ce3be3bb7b564f601a569d92d6510dcfcb2aab968e5471447218f": {
-   "call": [
-    "fast",
-    "rrtmgp_rte",
-    [
-     [
-      "RRTMGP_MAX_LAYERS",
-      50
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
-     ]
-    ]
+    "joined_acoustic",
+    true,
+    false,
+    false,
+    49,
+    284,
+    354
    ],
    "mode": "door"
   },
@@ -1961,6 +2718,37 @@
    ],
    "mode": "door"
   },
+  "4f59dc786027eff229b08ba2442a8dea50a26fcb5c8804cb38daa21e50b5f1b7": {
+   "call": [
+    "defines",
+    "advection",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      438
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      548
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "4fb6728b7ebefeff58cc4b0e74ba405423165c77ed3279b0dec736ed9bce2937": {
+   "call": [
+    "call",
+    "core.les_wind",
+    "_module",
+    32,
+    8
+   ],
+   "mode": "door"
+  },
   "505e5ce3a03a28482fc4d520dd60b82682e290885c1ffeb1920b87b1b18fb67e": {
    "call": [
     "module",
@@ -1989,6 +2777,17 @@
    ],
    "mode": "door"
   },
+  "5215018b4d1c4447dc21743beff126089b035b879fe2ae0f22fa4dd6cdfb2454": {
+   "call": [
+    "mean_uv",
+    true,
+    false,
+    true,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "528ee22b26bf2f38f57c4338d611dae88f7e3684a505b39be54509c9638c6369": {
    "call": [
     "defines",
@@ -2007,6 +2806,21 @@
       166050
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "53616f669e603e36222169ea2272a124f0f06394ee421d49d1621015bad8ce5b": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     402,
+     402
+    ],
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -2038,6 +2852,13 @@
    ],
    "mode": "door"
   },
+  "54734e53ac763bcb9e8ada48d9276e0ab469667df3558b59cdf9ae15cbdcd6ed": {
+   "call": [
+    "module",
+    "lbc_flow"
+   ],
+   "mode": "door"
+  },
   "5524940f27ad7451d813c958fdd8bdb82764c4004dfe8074b95e91d83f2a89e0": {
    "call": [
     "module",
@@ -2045,22 +2866,33 @@
    ],
    "mode": "door"
   },
-  "55c8c249e7300dcdd4c9a5edb5d46f9ce834d6eb21212d237109cacaaed402dc": {
+  "55922cc8b790405663afe75ad3b6a10f2c8a47e047078861ff5681437f92e0dc": {
+   "call": [
+    "call",
+    "core.rk_stage_fused_dry",
+    "march_source",
+    5,
+    5,
+    7
+   ],
+   "mode": "door"
+  },
+  "55fdaa65eb2f3bcaddceccf7b367dea4d8bed7ea3ba450ca22bfa7e4802519df": {
    "call": [
     "defines",
-    "lbc_state",
+    "advection",
     [
      [
       "GPUWM_SHAPE_NZ",
-      1
+      49
      ],
      [
       "GPUWM_SHAPE_NY",
-      347
+      536
      ],
      [
       "GPUWM_SHAPE_NX",
-      265
+      672
      ]
     ]
    ],
@@ -2078,6 +2910,27 @@
     ],
     true,
     true
+   ],
+   "mode": "door"
+  },
+  "56513054376d4daa593c01ff764e7b68f141232d0274570a32e7b71547fdfde9": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      438
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      549
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -2118,6 +2971,20 @@
    ],
    "mode": "door"
   },
+  "57ee56fbfb6d81d5a0e44dcbd6f7717197942650e49d806c7fbb643d0f89d987": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_registry_fall",
+     "nssl2_sediment_all_parallel_64",
+     52
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "5814f94a881b6124fef6d83d2224646cfe0fbf0f8ca9e2077a33e6c1e25ba4be": {
    "call": [
     "module",
@@ -2125,17 +2992,46 @@
    ],
    "mode": "door"
   },
-  "599aeba9c894a6f220339a016ae7dba44aeea015792d2acd37c96615d553971e": {
+  "59b43671993536a0f48153121f44a7a8828cf6ff8b037fd41d777731ad7377aa": {
    "call": [
-    "joined_acoustic",
-    true,
-    true,
-    false,
-    49,
-    128,
-    160
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7728
+     ]
+    ]
    ],
-   "mode": "door"
+   "mode": "door-plus"
   },
   "5a3af9e067795531725e5fe87afd0f49fce379d4f36b054317472ed56b8306b9": {
    "call": [
@@ -2156,6 +3052,15 @@
    ],
    "mode": "door"
   },
+  "5b3c2c7b8e4b19dc9443e0a19116139ad8caaa08325b4804bcb3442eee333e89": {
+   "call": [
+    "literal_kernel",
+    "gpuwm/ingest/lateral_bc.py",
+    "gpuwm_held_mass_heat"
+   ],
+   "kernel": "1a09d22dd583891df4fedf0c2991e74ed37192764957f637b85ba98a52eaa350",
+   "mode": "door"
+  },
   "5be3b7f6be119686e3458d5e32b72ff3cf1b5d54ae4fb35c04cce633e92505af": {
    "call": [
     "module",
@@ -2170,6 +3075,13 @@
    ],
    "mode": "door"
   },
+  "5c4ecfd5f1900c3ba0178bdb9333522400b4465c05233de9e0bc9cbf70409686": {
+   "call": [
+    "module",
+    "myjsfc"
+   ],
+   "mode": "door"
+  },
   "5d0e7356e7bef98a6d7200ce7ac8d3204e3756761211343dacb9791eb459c488": {
    "call": [
     "module",
@@ -2181,6 +3093,38 @@
    "call": [
     "module",
     "nwp_windows"
+   ],
+   "mode": "door"
+  },
+  "5d81c67a50641f1979d0d2cb8abcdb6c27bffb45720196f0d4bbb2c9b4130931": {
+   "call": [
+    "call",
+    "core.les_diff6",
+    "_wide_module",
+    0,
+    false,
+    false
+   ],
+   "mode": "door"
+  },
+  "5db0654c02bd7510b21d96b62f7ba3f381f61a04a9a9173c033ad8e80033cb9b": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      62
+     ],
+     [
+      "RRTMGP_REGULAR_LW",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -2201,16 +3145,6 @@
    ],
    "mode": "door"
   },
-  "5e903734960e76a249f2a60ebbbc48a1ca8dbc921e4bc9853d43492f8d589b0e": {
-   "call": [
-    "adjoint",
-    "f32",
-    35,
-    [],
-    "surface layer"
-   ],
-   "mode": "door"
-  },
   "5eac6c1d672997df599c3ee8dc59f5d6aa8539525638f98b1c1e3846ce1c87e3": {
    "call": [
     "module",
@@ -2218,26 +3152,22 @@
    ],
    "mode": "door"
   },
-  "5eb38c614f1a5c8b188f2f1f9a7c9cc4613dd4ac4dc04076a00e120c8cf333d2": {
+  "601272808e6ace25cbebded7db5ede7c4fa00debaa8d69ce612910cfebd50ff2": {
    "call": [
-    "defines",
-    "mynn_surface",
+    "fast",
+    "rrtmgp_rte",
     [
      [
-      "MYNN_SFCLAY_GSL_WRF39",
+      "RRTMGP_MAX_LAYERS",
+      64
+     ],
+     [
+      "RRTMGP_REGULAR_LW",
       1
      ],
      [
-      "GPUWM_SHAPE_NZ",
+      "RRTMGP_FAST_MATH",
       1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      15680
      ]
     ]
    ],
@@ -2247,6 +3177,27 @@
    "call": [
     "module",
     "rrtmgp_gas"
+   ],
+   "mode": "door"
+  },
+  "60fb3b0fa3c47c07053ff427c15b2693202c1ffd90cdd6047f8d416d427fefd4": {
+   "call": [
+    "module",
+    "fast_sbm"
+   ],
+   "mode": "door"
+  },
+  "61109fb5efa0827fcf9236df4ff7cb28589f4f106f2401c552eda6579388c2bb": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_registry_fall_diagnostic_ccn",
+     "nssl2_sediment_all_parallel_64",
+     64
+    ],
+    {}
    ],
    "mode": "door"
   },
@@ -2263,6 +3214,32 @@
     "ad.regional.families.lbc_outflow.handlers",
     "_module",
     "ad"
+   ],
+   "mode": "door"
+  },
+  "62c85ad140ebc2438fe3a1ed7c4c047b65900eb2a822e2561774d20a5bcda0fc": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    1,
+    false
+   ],
+   "mode": "door"
+  },
+  "630acda53ea7b2d1368eedbb6157af633959bceb17bd2605ba17522de15f4df9": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     270,
+     270
+    ],
+    true
    ],
    "mode": "door"
   },
@@ -2292,6 +3269,44 @@
    "kernel": "ba2ba89766975da63979d86720207288ef0ecf6f4ab0c05590588eee2b1b2b32",
    "mode": "door"
   },
+  "638739c659b32188bc2ddcc841900c83e2ac4ffe95e3815c34dc0ae62f673d0b": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      270
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      270
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "646150157add8f0e22e12fbc549d6cee62a0e0d2eab9f2c811785f0d82f4a1ed": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_noted",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "64c16e571a4426685bf6c0a35889dfc8951740b20af685a45ec1f3143e2f3190": {
    "call": [
     "call",
@@ -2317,6 +3332,76 @@
    "kernel": "7f5078c1748d706a190a3a7a518e69311d4061da34eb5c7f5548ed3bd4acbf7a",
    "mode": "door"
   },
+  "66085d1fbd42a96564ab481d547927c3af0707de1744dfe19ae0069d358513b3": {
+   "call": [
+    "defines",
+    "mynn_dmp_sibling",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16373
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "664ec91f5ab49ebb5d0e8bcf247bb850b6d09697e0668e91da163f1e06f5e454": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    3,
+    false,
+    "diff_opt1_wrf481"
+   ],
+   "mode": "door"
+  },
+  "6742f88277b23b0c7ffbe158f09465a05aaed6a7f6653bc343b4dacdbf5e58b4": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     49,
+     168,
+     180
+    ],
+    false,
+    true
+   ],
+   "mode": "door"
+  },
+  "6744108567553edea28a60a31402837cf3070b7cac9b4201395c9d2b66ab5687": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      50
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      284
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      354
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "678bb399d3b7b1e03850ba68a67ec29020d2e09b200bc072efab95710ee34821": {
    "call": [
     "adjoint",
@@ -2334,49 +3419,25 @@
    ],
    "mode": "adjoint"
   },
-  "68cacdd21a6b29c426696b25bb91fe56619a996ab62b8ba723d94e36ed5331f9": {
-   "call": [
-    "literal",
-    "gpuwm/core/noah_forcing.py",
-    "noah_forcing"
-   ],
-   "mode": "door"
-  },
-  "69bc3e15c179c2651654665e9c1413a2929f0de7ac99969b0c156deb419ea250": {
-   "call": [
-    "joined_acoustic",
-    true,
-    true,
-    false,
-    49,
-    160,
-    200
-   ],
-   "mode": "door"
-  },
-  "6ac0f79803cdd47e573d6396a904897af89a7213ca613992639940044e4f4471": {
-   "call": [
-    "module",
-    "nssl2_diagnostics"
-   ],
-   "mode": "door"
-  },
-  "6b13def7d0da909550bfb799298c1bf053618f0e7a00838399ad341ebaa0993b": {
-   "call": [
-    "call",
-    "core.dycore",
-    "_diff6_interior",
-    0
-   ],
-   "mode": "door"
-  },
-  "6bcef8ee2f9b1e7901c02138aedffda66e352c887719000a5dfff886bb4ab0fa": {
+  "681df5d83c067c7e4d6d10b2c1c6b66d091a21cc8a8d1fd735689c84fda1c901": {
    "call": [
     "defines",
     "mynn_pbl",
     [
      [
+      "MYNN_GSD41",
+      1
+     ],
+     [
       "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
       1
      ],
      [
@@ -2389,9 +3450,56 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      7662
+      12002
      ]
     ]
+   ],
+   "mode": "door-plus"
+  },
+  "68cacdd21a6b29c426696b25bb91fe56619a996ab62b8ba723d94e36ed5331f9": {
+   "call": [
+    "literal",
+    "gpuwm/core/noah_forcing.py",
+    "noah_forcing"
+   ],
+   "mode": "door"
+  },
+  "6ac0f79803cdd47e573d6396a904897af89a7213ca613992639940044e4f4471": {
+   "call": [
+    "module",
+    "nssl2_diagnostics"
+   ],
+   "mode": "door"
+  },
+  "6adba74ffd33e0a0f20d298d7b6949835bbcde89140e9055e896ff0d561e889f": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      360
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      360
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "6b13def7d0da909550bfb799298c1bf053618f0e7a00838399ad341ebaa0993b": {
+   "call": [
+    "call",
+    "core.dycore",
+    "_diff6_interior",
+    0
    ],
    "mode": "door"
   },
@@ -2417,6 +3525,14 @@
     "Smagorinsky branches"
    ],
    "mode": "fast"
+  },
+  "6d35c5cd0983088a276d75b93edeec51e1894063837314a930edf55bb0ce0316": {
+   "call": [
+    "literal",
+    "gpuwm/core/arwen_plus_tempo.py",
+    "tempo_arwen_prep_f32"
+   ],
+   "mode": "door"
   },
   "6d416898b02ba8deccb22bcfb48a5f122f1d83618a8b9cc04dcb5bd41af76765": {
    "call": [
@@ -2444,6 +3560,34 @@
    "kernel": "f26456e16978b18d3c691755ba233e438c7b80e03e71e7dfbab110818be6858c",
    "mode": "door"
   },
+  "6d6e9934305a7af2e7dd3553616632ea23f8a7e9f6ade275f57b3031314d5e63": {
+   "call": [
+    "module",
+    "real_rh_balance"
+   ],
+   "mode": "door"
+  },
+  "6de3bfa6616f8bbe14e48b06d58007fea52a0acc33abbe1654a419422e8210ae": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      240
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      240
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "6e26246055bfb88e4552b948e12f39df966db785590d21b0eb84da6423db1b6b": {
    "call": [
     "module",
@@ -2451,24 +3595,18 @@
    ],
    "mode": "door-plus"
   },
-  "6f098f70e9688d51772809ffd1308f570d698259da7b148b062e916ba0fb950e": {
+  "6fb2d627c92baa39832a1acd64c7466177c8e391c747eb7dd1211162f06a2ec2": {
    "call": [
-    "defines",
-    "advection",
+    "call",
+    "core.rk_stage_fused",
+    "source",
     [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      128
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      160
-     ]
-    ]
+     64,
+     450,
+     450
+    ],
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -2500,23 +3638,41 @@
    ],
    "mode": "door"
   },
-  "7166c110ca1f599876dc3c44d19d5e8e21113076f96f9f6418fba9aca3b000f6": {
+  "71506880e70b805a1bc33cf1d10f074d23b2b171d01921c5e48912934e0afdf7": {
    "call": [
-    "joined_acoustic",
-    true,
-    false,
-    false,
-    49,
-    331,
-    255
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      333
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      333
+     ]
+    ]
    ],
    "mode": "door"
   },
-  "71d692dd2af05ebbb7214566b4100e083d2f8e18a605615e9a9874a096fce671": {
+  "71c3acad05b3ca37db23635a2058a4248dd15c69dbe088734930b4839c374701": {
    "call": [
-    "call",
-    "core.arwen_plus_mixing",
-    "_diff6_module"
+    "defines",
+    "ieva",
+    [
+     [
+      "IEVA_KMAX",
+      65
+     ],
+     [
+      "IEVA_LIST",
+      256
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -2531,24 +3687,65 @@
    "kernel": "a760d7b2ed843e4a4493b186ccd4072c26a70eb7faabb935a647901e75b8ac00",
    "mode": "door"
   },
-  "72b7511f7688d3c3eb29bb9e5819038681876755b491a06972faad0555b1b53a": {
+  "72f1cf198079fb0047e8a91242035d60371019bdfb19301dd3692389f84c625a": {
+   "call": [
+    "module",
+    "tke_budget"
+   ],
+   "mode": "door"
+  },
+  "73a5929e3628d9b2e5a48b0239618765d66c4c8a41d77b7d8b58aba3ff68967f": {
+   "call": [
+    "literal",
+    "gpuwm/core/gfl.py",
+    "gfl_pack_lanes"
+   ],
+   "mode": "door"
+  },
+  "73e9c4abcf2fe34c7d8fe08727be61f5e0d238bbadb6888a250f860b538ffe21": {
+   "call": [
+    "mean_uv",
+    true,
+    true,
+    true,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "749882fe7d94af2bc30f29bb81c2b250a9c6fac06791e13cc0fb1fd599c00add": {
    "call": [
     "defines",
-    "lbc_state",
+    "diagnostics",
     [
      [
       "GPUWM_SHAPE_NZ",
-      1
+      49
      ],
      [
       "GPUWM_SHAPE_NY",
-      168
+      438
      ],
      [
       "GPUWM_SHAPE_NX",
-      210
+      548
      ]
     ]
+   ],
+   "mode": "door"
+  },
+  "749b606e89d0932652a19862677ce75a52b5148d9de2a9af97d7f56fb78c8f98": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     402,
+     402
+    ],
+    true,
+    false
    ],
    "mode": "door"
   },
@@ -2581,49 +3778,18 @@
    ],
    "mode": "door"
   },
-  "7770b919deeabac959b6107c533700815c69b3161cff13d03a3d9ac2c21f6686": {
+  "78761da74d5bf66a37d1aca0d754af25a361066d0f0b080aa5048e94f91fbcc7": {
    "call": [
-    "defines",
-    "mynn_surface",
+    "call",
+    "core.rk_stage_fused",
+    "source",
     [
-     [
-      "MYNN_SFCLAY_GSL_WRF39",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      20480
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
-  "78a58662193d4980899375a956005311311a96306dbe15263d5d43fb8924cf95": {
-   "call": [
-    "defines",
-    "acoustic",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      112
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      140
-     ]
-    ]
+     64,
+     405,
+     405
+    ],
+    true,
+    false
    ],
    "mode": "door"
   },
@@ -2641,10 +3807,50 @@
    ],
    "mode": "door"
   },
+  "795698f71339a058f746c5c4a96232489c10ec2f47893a5994340f72412b0a67": {
+   "call": [
+    "call",
+    "core.arwen_plus_advection",
+    "_mapped_momentum",
+    0,
+    true
+   ],
+   "mode": "door"
+  },
   "796bcb26860c14468d7e3a2ec985a2f80514549d6bb8ca34150a9426ea98b328": {
    "call": [
     "composed",
     "composed:scalar_pack[3]"
+   ],
+   "mode": "door"
+  },
+  "7a25f873ae9d256939d9f5c920612a208172934d2c50716e76218f3cee4d9c2c": {
+   "call": [
+    "defines",
+    "mynn_dmp_sibling",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7734
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "7ba00242dcb0409e7c9c464f8cf7c9994000517c66cca8f2556870883b8d78c5": {
+   "call": [
+    "call",
+    "core.acoustic_columns",
+    "_streamed_step",
+    true
    ],
    "mode": "door"
   },
@@ -2663,50 +3869,6 @@
    ],
    "mode": "door"
   },
-  "7ca13abac2c6839b50d1b3661cb6e60e7df1a55242fe05ae14d10078655e140c": {
-   "call": [
-    "defines",
-    "mynn_pbl",
-    [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "MYNN_COLUMN_MASS",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      20480
-     ]
-    ]
-   ],
-   "mode": "door-plus"
-  },
-  "7d88eb0f2ef04e2a53768092e45ca681565aeb92c40be3bc8d5073423b6dcd5e": {
-   "call": [
-    "module",
-    "joined_planes"
-   ],
-   "mode": "door"
-  },
   "7e2275b221d54c7040e9c21b96f23dff6ca4be93c6cb20b688d4b72c6d8011ed": {
    "call": [
     "module",
@@ -2714,24 +3876,14 @@
    ],
    "mode": "door"
   },
-  "7e24d5a4924e57c391b3fd9f8579c7e2a1730af32f57ad2ffd1413cdb1931faa": {
+  "7e472e73a3b2ca032eb4c393f0db4d36fbca784fa8656d20ec10531ec307560f": {
    "call": [
-    "defines",
-    "acoustic",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      331
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      255
-     ]
-    ]
+    "call",
+    "core.coordinate_filter",
+    "_kernel",
+    0,
+    16,
+    true
    ],
    "mode": "door"
   },
@@ -2743,10 +3895,19 @@
    ],
    "mode": "door"
   },
-  "7e5fa7ed604885de3b6f23784e7487039c62a44ed5580a624121b5be3d7dc105": {
+  "7e740f244c8f00beebc0910b71a4eab255dc9eb32877ff68b85aedd61c4649ef": {
+   "call": [
+    "literal_kernel",
+    "gpuwm/core/nssl2_diagnostics.py",
+    "nssl2_initial_rimed_size"
+   ],
+   "kernel": "f880a35dbca539cb1ed14dd85b5719d64446cc0ccdf11264a5e5505ff9fa9e12",
+   "mode": "door"
+  },
+  "7e7e1b40d4ba18d9f6dbf706053bdcc506dacbd07112f95e43e34adda08d6937": {
    "call": [
     "defines",
-    "acoustic",
+    "lbc_state",
     [
      [
       "GPUWM_SHAPE_NZ",
@@ -2754,11 +3915,11 @@
      ],
      [
       "GPUWM_SHAPE_NY",
-      128
+      537
      ],
      [
       "GPUWM_SHAPE_NX",
-      160
+      672
      ]
     ]
    ],
@@ -2770,6 +3931,23 @@
     "core.arwen_plus_rk3_slow",
     "bounded_coordinate_kernel",
     0
+   ],
+   "mode": "door"
+  },
+  "7eb4dc1393b4bb5af4f3889b28bb3fd2fcfd71a19ce644521422c49341972952": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      77
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -2796,6 +3974,21 @@
    ],
    "mode": "door"
   },
+  "7fecd05ac4d39a40dd83416d21166c2423d59c617b7d1a4ce71a76d4d6229438": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     270,
+     270
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
   "805b6443811fe547816b8ba2fd1c0752147f757e28f4b29201c8582d734713c1": {
    "call": [
     "literal",
@@ -2804,12 +3997,52 @@
    ],
    "mode": "door"
   },
-  "8294040fa082271661d0173ed1ab1c2089b623597688f8d1bb20c3f8381078be": {
+  "80b167d93e4cc87f25b45127cef2a469409db01d983fd4795bf3b44b9d0c7a94": {
    "call": [
-    "ruc_fused",
-    9,
-    "wrf_45",
-    "wrf_45"
+    "call",
+    "core.les_head",
+    "_module",
+    32,
+    8,
+    0
+   ],
+   "mode": "door"
+  },
+  "820293b5b56619bb9fda954d8ab2977f5bf346ea6a67cbcb87b82357b3e11773": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     264,
+     264
+    ],
+    true
+   ],
+   "mode": "door"
+  },
+  "821080027bb9c37bdfc50704c2e04b6103458c0c5bb4cdd9e904c998c97572e8": {
+   "call": [
+    "literal",
+    "gpuwm/core/arwen_plus_mynn.py",
+    "arwen_plus_scalar_pblmix_fused"
+   ],
+   "mode": "door"
+  },
+  "827c0c2c1bae68faeb6ce9703a488b2448f0f2a5f43036c54b7dd9548dd81be0": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     49,
+     630,
+     700
+    ],
+    true
    ],
    "mode": "door"
   },
@@ -2819,6 +4052,54 @@
     "real_init_math"
    ],
    "mode": "door"
+  },
+  "82dae30c2cc6dd3fded4812982ee87de25f83d69bd1a4796956c5dcb6ab69498": {
+   "call": [
+    "tempo",
+    "fused"
+   ],
+   "mode": "door"
+  },
+  "8302c0fd953f375ae0ad0eb45ffcab614488f74adebc475bd51fdbf1d71105c1": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16359
+     ]
+    ]
+   ],
+   "mode": "door-plus"
   },
   "8347852549f6026be2c26dd6ad3591b825ee2071db249f749021cb98a04455d8": {
    "call": [
@@ -2880,10 +4161,35 @@
    ],
    "mode": "door"
   },
+  "85cd37a1e4fd6662e199f9183a5a098f7d66ac566e98473907dae73f59fe4c31": {
+   "call": [
+    "call",
+    "core.physics",
+    "_moist_prep_kernel",
+    [
+     "qv",
+     "qc",
+     "qr",
+     "qi",
+     "qs",
+     "qg"
+    ],
+    false
+   ],
+   "kernel": "3b10d44404d1cceab5402f551c2cc88f3dc03424d916583d4118395289ae02de",
+   "mode": "door"
+  },
   "85d3fa5d2d00f36c7201a71a7c18b9abff9cf53cae65cc82ca97492be50053f8": {
    "call": [
     "module",
     "bandwidth_glue"
+   ],
+   "mode": "door"
+  },
+  "8610b0f6d49371a12f41fe01c3f1c31b203276e10227ed4872a31e569e166591": {
+   "call": [
+    "composed",
+    "composed:smag_deform_fast"
    ],
    "mode": "door"
   },
@@ -2916,6 +4222,23 @@
    ],
    "mode": "door-binary64"
   },
+  "87a687a257fff5695294eddb414d435c04687fd2b43e3b8a1ccf0c7331d2f9b4": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      62
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "87ef41ee13b585e56b5ac5ef5ba4455b8305dff68894215f4c511505e044e5f2": {
    "call": [
     "call",
@@ -2925,10 +4248,75 @@
    "kernel": "ec66b2ce3a0b169d816d9df3792ffe08f0ff1884c77401b494dfef5ff4fa771f",
    "mode": "door"
   },
-  "881e8db08dda5e2f3189df3175b3c49b8d66eabb4f863af6db0fa9e3039842b4": {
+  "8871af480b918082a00518ffb6eed1f6e2d429efc91a166badba42d9f6afe7b1": {
    "call": [
     "module",
-    "sfclay_dx2d"
+    "gfdleta_column"
+   ],
+   "mode": "door"
+  },
+  "88b82632652d444aad7de05740b827625ddd8697ea6d0a84abab30afd12f9276": {
+   "call": [
+    "call",
+    "core.rk_stage_fused_dry",
+    "march_source",
+    3,
+    3,
+    7
+   ],
+   "mode": "door"
+  },
+  "88d18bc1cb0228402013fa2b6c064b989dd62206ece67c55f32e24d8ef9c78da": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_registry_fall_diagnostic_ccn",
+     "nssl2_sediment_all_parallel_64",
+     52
+    ],
+    {
+     "windowed": true
+    }
+   ],
+   "mode": "door"
+  },
+  "88e1aa7eea59113c5bd7529c31a030123f14119ce8deb8d0d11c9b7e2d1cc5fe": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      672
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "8927ee0334b6b876477d6a3449c6c2c140d8d8262568c86c2236ce57b2484aac": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     270,
+     270
+    ],
+    false,
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -2970,6 +4358,51 @@
    "kernel": "17a7dfe0880030360518d0333b13564db3c94c1b831046bc44ee39abd3ef4747",
    "mode": "door"
   },
+  "8a76a200f9760607b76f5d89f61a813a91514f900d1d7cda08827e67e97d60aa": {
+   "call": [
+    "call",
+    "core.diagnostics",
+    "_preparation_module"
+   ],
+   "mode": "door"
+  },
+  "8abdbd7e153108b2dbe6edabb58ca6e1e9c6f6de07c4860283c83b15313d303d": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16373
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
   "8ae63e21302aad40b6655a43b0cf3991ba51bf44b4af9d6404700002e4813db4": {
    "call": [
     "literal",
@@ -2978,32 +4411,79 @@
    ],
    "mode": "door"
   },
-  "8b283d26fffd6d08587fe58e3231f479f5b3e661e0ec9eb1f8862c27fc2dc6d6": {
+  "8c29b0f627e6bde39be1b3abb0c21e59ead735079323408672de86d2130d8855": {
    "call": [
-    "defines",
-    "acoustic",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      347
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      265
-     ]
-    ]
+    "ruc_fused",
+    9,
+    "wrf_45",
+    "wrf_461"
    ],
    "mode": "door"
+  },
+  "8c5c34e3f63ddd6146c96f5eb28285216e6be8a522880f00f09e23946a48a25b": {
+   "call": [
+    "module",
+    "sfclay"
+   ],
+   "mode": "fast"
   },
   "8cd9c7eb78c0429e8ee14730e95249921225dd29648e158312f4d2855f2bc5cd": {
    "call": [
     "literal",
     "gpuwm/core/ruc_fused.py",
     "ruc_latch_refusal"
+   ],
+   "mode": "door"
+  },
+  "8dba4d2c00bb79cfb84477cc7eb1b5bd4bb8bc568b72bc30f4dd763a96653631": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16359
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "8dc287855db9e4df07505a6e82e827aba9591337db22ff5331a2f7d915c5a8c7": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_rolling_sweep",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "window": true
+    }
    ],
    "mode": "door"
   },
@@ -3028,17 +4508,91 @@
    ],
    "mode": "door"
   },
-  "8f3a2fb5c4ed3b30956afafb9e5b73054ae27094b76defd62c7b520f1a1c584c": {
+  "8f09267d144d951288dd93f1d1f8d08653ab3c57c74a1c1427021fb17d06b323": {
    "call": [
-    "joined_acoustic",
-    true,
-    true,
-    false,
-    49,
-    112,
-    140
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      264
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      264
+     ]
+    ]
    ],
    "mode": "door"
+  },
+  "8f87981502523b59df975d565f2e78b0d4c81ece52535a79ef0cf213311caf56": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "907ddd66ae5c459b1852fa53e63e6be507f846a25f5a72f40b08bf85a60e9114": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      285
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      354
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "90869a640d2cec82e6cb2f0618b37191992ee74082bae8d4486f503f64734ae1": {
+   "call": [
+    "defines",
+    "mynn_dmp_sibling",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16359
+     ]
+    ]
+   ],
+   "mode": "door-plus"
   },
   "90c48b98a08fa87fc1cabfe41cb0ba7c6ef52e74817f4502c08d494ecacfb905": {
    "call": [
@@ -3060,13 +4614,6 @@
    ],
    "mode": "door"
   },
-  "91baecb690067f21910004d25d5c07be5e307fdb02aa2c4288e6936832b6f807": {
-   "call": [
-    "composed",
-    "composed:nest_microphysics_fast"
-   ],
-   "mode": "door"
-  },
   "91fdec18008d529ec285073d8dbf915b64a7f475044161242095ed2849a16034": {
    "call": [
     "call",
@@ -3083,6 +4630,21 @@
     ]
    ],
    "kernel": "a95b4f5345a30ae75362fb36aa26ed64068055f56a7a62ffd842da5974a13a2a",
+   "mode": "door"
+  },
+  "9242799a0289a417e99ca66e26052447a1588f40828659cd3edf4853cac295ec": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     49,
+     630,
+     700
+    ],
+    true,
+    false
+   ],
    "mode": "door"
   },
   "92a49f36d372798e7d8ad8c2f8613f1cf87343dc1270bdcc6355dd5628f533c4": {
@@ -3132,6 +4694,13 @@
    ],
    "mode": "door"
   },
+  "937d49e91ef384872f54903d453b20a17025b2adea6ede5517f88978581748d7": {
+   "call": [
+    "module",
+    "nest"
+   ],
+   "mode": "door-binary64"
+  },
   "938419a99b3ffc2a13cf46f2773ef050d795e077916ab3a76b69d0ff70f9cec2": {
    "call": [
     "defines",
@@ -3153,30 +4722,32 @@
    ],
    "mode": "door-binary64"
   },
-  "940284239d89860890c592c5e850c2891a5f0960d03698573a77f020e2b5ad77": {
+  "93d7a7b5fa66111265bea02f66bf99625292d40c0e9c05f67eb2eeef71a716c7": {
    "call": [
-    "module",
-    "microphysics_validation"
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      264
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      264
+     ]
+    ]
    ],
    "mode": "door"
   },
-  "947aa5d9f1c2dc4dd6b129a8e867a5214ccb00cec5fcb96703a10216786016d9": {
+  "93e976099d2fae2b26ae39fc80d080cd55ffae6337bd4c9af64a0f58d5b62574": {
    "call": [
     "defines",
-    "mynn_pbl",
+    "mynn_dmp_sibling",
     [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
      [
       "GPUWM_SHAPE_NZ",
       49
@@ -3187,32 +4758,97 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      32000
+      7728
      ]
     ]
    ],
    "mode": "door-plus"
   },
-  "9528d4f10ab1fdaa8acf7f3f8d0b9200923e423585a42a7627553646965cd761": {
+  "946e6b2f7feba204a1bc4e60372bfa9806173628e33ba4ba40287f7c044fae44": {
    "call": [
-    "joined_acoustic",
-    true,
-    false,
-    false,
-    49,
-    168,
-    210
+    "defines",
+    "refl",
+    [
+     [
+      "REFL_KMAX",
+      50
+     ]
+    ]
    ],
    "mode": "door"
   },
-  "954b4283f84f00e22d3641b473142887654d02161f30cb53d631147799001b42": {
+  "97821f83aadd18d35942c5f3940a3c042e94ab81b4de36bdf320506a45f08bcf": {
    "call": [
     "module",
-    "gfdleta_column"
+    "nwp_hail"
    ],
    "mode": "door"
   },
-  "96250d8b3a65afb2566376ee60c8ebef8fe2524a1e45151e67b4c179a6671528": {
+  "9834f0af0ea0b8a979d243f9e0e0dbd6c9d9c136bae86ba031729c7abe67bac7": {
+   "call": [
+    "literal_kernel",
+    "gpuwm/ingest/lateral_bc.py",
+    "gpuwm_relaxed_mass_heat"
+   ],
+   "kernel": "6c2a3ebb8dbbbe3eebf272a561df18ea03fd01ac61d0644632f81c0ed4c03856",
+   "mode": "door"
+  },
+  "9896da49e89b4b335b5af6f6d3655d825d01e7b8d2c8e97710161956165f64a5": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     450,
+     450
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
+  "9913a560c54339301ac1770a14399773a160f22f37979e1ddfed40b772481a2a": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "MYNN_BOULAC_DOWN_SIGN",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "9939b2b3394defb95d474416384dfaab4996cd3a826e7d12231677775d1ddc69": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      405
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      405
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "996452ebf5ae51fc9fe1f9c0e9562df8164c78c7bf38cc1632286ebfdc74eb83": {
    "call": [
     "defines",
     "mynn_pbl",
@@ -3243,61 +4879,23 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      32000
+      7728
      ]
     ]
    ],
    "mode": "door-plus"
   },
-  "97821f83aadd18d35942c5f3940a3c042e94ab81b4de36bdf320506a45f08bcf": {
-   "call": [
-    "module",
-    "nwp_hail"
-   ],
-   "mode": "door"
-  },
-  "9834f0af0ea0b8a979d243f9e0e0dbd6c9d9c136bae86ba031729c7abe67bac7": {
-   "call": [
-    "literal_kernel",
-    "gpuwm/ingest/lateral_bc.py",
-    "gpuwm_relaxed_mass_heat"
-   ],
-   "kernel": "6c2a3ebb8dbbbe3eebf272a561df18ea03fd01ac61d0644632f81c0ed4c03856",
-   "mode": "door"
-  },
-  "99406fe6a4504c6e72ebc87cba9f654117380992904c565d2ce6242b27fdc043": {
-   "call": [
-    "defines",
-    "mynn_pbl_v61",
-    [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      7663
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "99e6e7e37a05b05a189ee95451ae5d6a0eb0eccff1eec9db90afb10ede379780": {
    "call": [
     "module",
     "wsm6"
+   ],
+   "mode": "door"
+  },
+  "9a3c23a5ceac9d8a46b534ef3ca2125569c0668d694e02d39ea63a2e5c90602e": {
+   "call": [
+    "module",
+    "nest_microphysics"
    ],
    "mode": "door"
   },
@@ -3315,6 +4913,27 @@
    ],
    "mode": "door"
   },
+  "9b73b2d54fa7f0cade9029d27b233471c8e70fa5faf64f9dd749a3e786cb5146": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      65
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "9b92ad160956e4e34bf6f56a7494de6f5d7e3f6dcbe1893158fcbc57b37eb4b2": {
    "call": [
     "defines",
@@ -3328,15 +4947,6 @@
    ],
    "mode": "door"
   },
-  "9bf27281d3d3004c45745517aef30bdcab1d7ac8ba70a8f0e53bdd6ff2af43d2": {
-   "call": [
-    "call",
-    "core.arwen_plus_mixing",
-    "_smag_module",
-    true
-   ],
-   "mode": "door"
-  },
   "9c3aeac6d52543731797c380a963cc9fa8365a4e8d24ccee399994d3f1846937": {
    "call": [
     "call",
@@ -3347,25 +4957,33 @@
    ],
    "mode": "door"
   },
-  "9c4a2abcb143595b378e78101246cbf5c2c642da40c617eed556eb29942ec066": {
+  "9d737e59ce15d6b1516d8b1c7a236403dd7e6b6acbb5be6186eae2c3f726f590": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     240,
+     240
+    ],
+    true
+   ],
+   "mode": "door"
+  },
+  "9ed9f2902e2b47d25af4b58d5677e89347fd11d67af20dcb3937f5f24402ad47": {
    "call": [
     "call",
     "core.rk_stage_fused",
     "source",
     [
-     49,
-     331,
-     255
+     64,
+     264,
+     264
     ],
-    false,
+    true,
     false
-   ],
-   "mode": "door"
-  },
-  "9ee4fc3af31fe2dbdb987c037b7e1808027c6b60f2b8cf171e6b9e35f97bdbfc": {
-   "call": [
-    "module",
-    "sfclay"
    ],
    "mode": "door"
   },
@@ -3416,31 +5034,6 @@
    ],
    "mode": "door"
   },
-  "a091964d19c040bd6ccc6153dccde956936855849e595cae2cafd8f1b157664c": {
-   "call": [
-    "defines",
-    "mynn_pbl",
-    [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      16310
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "a0a8e710c007a257bb6eec86be2ff45556a3f53b7042e7724cb512b875004f69": {
    "call": [
     "composed",
@@ -3456,6 +5049,36 @@
    ],
    "mode": "door"
   },
+  "a1a48ff53e0d70158a56147793d1225cbd3dac7b49fe115db524e2be71301050": {
+   "call": [
+    "literal_kernel",
+    "gpuwm/core/nssl2_diagnostics.py",
+    "nssl2_initial_fixed_size"
+   ],
+   "kernel": "5a6b83e36ff917c57cc760977b4d00e9208c470dd2d02b2b0be5a3303f3b766c",
+   "mode": "door"
+  },
+  "a1bdb38b1520ed8cb6275858fb7b4e95204757bed21e8ed06ed3bcb43f0ea7ad": {
+   "call": [
+    "call",
+    "table_kernels",
+    "source"
+   ],
+   "mode": "door"
+  },
+  "a1c6f7dedb142841bc52cae00fb30abe1825ad9670b7ef70a6959b600767d2e5": {
+   "call": [
+    "fast",
+    "rrtmgp_mcica",
+    [
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "a22c2caa70c28a76e92bb6e1b9eb22fd2dab39200767927b198fe8d009dfcd38": {
    "call": [
     "module",
@@ -3467,6 +5090,67 @@
    "call": [
     "module",
     "ruc"
+   ],
+   "mode": "door"
+  },
+  "a3c36987f33d30de3324db7493317e8721798e289105ff4144193e99d26fb526": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      65
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "a3ed270f274b4054a7fc2cfa4661d194f68a1b43298a5de0a51755e6b0a5487c": {
+   "call": [
+    "call",
+    "core.wdm6",
+    "_wdm7_later",
+    [
+     [
+      "WDM6_KMAX",
+      64
+     ],
+     [
+      "WDM_HAIL",
+      1
+     ],
+     [
+      "WDM7_POSITIVE_RAIN_TRANSPORT",
+      1
+     ]
+    ],
+    "wrf_481"
+   ],
+   "mode": "door"
+  },
+  "a3f7bd78d511df88ab631728965f5423cd6f1660c92eab431c3da4e5abfed036": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      450
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      450
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -3509,6 +5193,27 @@
    ],
    "mode": "door"
   },
+  "a69542bcdbe232c0da83af6c456a98a6569a966fad3e709514bf80bd31fd541d": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      673
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "a6e4d639a6ebce3d9628705baabb0400f3299d0d29666f28f322b4be4f164c16": {
    "call": [
     "call",
@@ -3519,20 +5224,6 @@
    ],
    "mode": "door"
   },
-  "a73cf473793b7e482d43d697488abda9a88e58486e1364d82f3513722d6f01d5": {
-   "call": [
-    "module",
-    "thompson_cold_start"
-   ],
-   "mode": "door"
-  },
-  "a75c9c459e756f16d3a64ac79709fea385d8b6c49dda71bb427a9d2af442f997": {
-   "call": [
-    "module",
-    "tke_budget"
-   ],
-   "mode": "door"
-  },
   "a7bac0cb407ef6308a116f6cdc1f46a70c7a412e715b6710fb4a87b3d71c333e": {
    "call": [
     "module",
@@ -3540,10 +5231,60 @@
    ],
    "mode": "door"
   },
+  "a932f89b56845461cd60705d978c4b5d1b121c08efcc7aa9a2a929ba094958eb": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      402
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      402
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "a973df6953b0d72b0d9879f14a31d42976569ffef551de1d26e6d9636db7eb9c": {
+   "call": [
+    "call",
+    "core.ntu",
+    "module_source",
+    64
+   ],
+   "mode": "door"
+  },
   "a995ae9f4e06a290dcd8569ed46608959646196b73e16841892c5fe6d0b7b2ee": {
    "call": [
     "module",
     "mynn_surface"
+   ],
+   "mode": "door"
+  },
+  "aa219362c9290c2d269436d5e933077eaf55c3dd2d1163f4cd05a0c017ca6e6c": {
+   "call": [
+    "call",
+    "core.rk_stage_fused_dry",
+    "seed_source"
+   ],
+   "mode": "door"
+  },
+  "aa44ececd27a88b13d4a5183c6722090e9702df6098f9b11bb035270c753d349": {
+   "call": [
+    "adjoint",
+    "f64",
+    35,
+    [],
+    "Thompson"
    ],
    "mode": "door"
   },
@@ -3593,6 +5334,13 @@
    ],
    "mode": "door-plus"
   },
+  "ab18588729b56c259b0ff91caf19253778e50f01a7c8a67cf655e79c413964a4": {
+   "call": [
+    "module",
+    "thompson_cold_start"
+   ],
+   "mode": "door"
+  },
   "ac64fbf8b7c507bc266d0e325fe9b4ddf8da8c384e0ce958086a3ff72b2ae4c7": {
    "call": [
     "defines",
@@ -3630,12 +5378,80 @@
    ],
    "mode": "door-plus"
   },
+  "acc55f3203d145ee00d356c9942cb82862c7eb1c8caa61f446f45a5f1619d443": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      405
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      405
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "addc7526cb8df7217e0a0c5cafe5d3387e11377393c80e74aeecd3e5cc12ebb9": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_middle",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
+  "af215129fe3a6141c12133ac91760c91d6d2bb58415d9e96a6fbf938e3cd9c1d": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      450
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      450
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "af290ea316d449f062e8ecfc85df9f3b85652e81ef2f3addfbe17edf3650d53a": {
    "call": [
     "module",
     "mskf"
    ],
    "mode": "strict"
+  },
+  "afdf50a6eaeb54652da9002c69ae930393a3e80455d9784acc1ea5c4d9c72392": {
+   "call": [
+    "module",
+    "gfdleta_column"
+   ],
+   "mode": "strict-2.43"
   },
   "b03a2a8ba0b926989d56d4f5ee5563cf2079336481f1b3b9b80a1e3aac0843d8": {
    "call": [
@@ -3652,38 +5468,26 @@
    ],
    "mode": "door"
   },
-  "b0bf80ea0d9c0db2e0a4e824cf87e1849db6a890918e3fb8014ae458554549bd": {
+  "b0eb83d5a37f971c2cbc270ff73b2478231337957e10c1d9efedfb0caf524a91": {
    "call": [
     "defines",
-    "mynn_pbl",
+    "lbc_state",
     [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
      [
       "GPUWM_SHAPE_NZ",
       49
      ],
      [
       "GPUWM_SHAPE_NY",
-      1
+      284
      ],
      [
       "GPUWM_SHAPE_NX",
-      35280
+      355
      ]
     ]
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
   "b1009d57f41e03db88cf9177e839563b347d9d82074dd6b5cbe9f46b7d2703f0": {
    "call": [
@@ -3692,6 +5496,16 @@
     "_DRY_P8W"
    ],
    "kernel": "a13522d355ea106556b0925f3137569821ef965eac801917e30608e73ac50acd",
+   "mode": "door"
+  },
+  "b104208cf9eac529bf2742263adea91f2804f745ff0786497527552eacd43d50": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "bounded_coordinate_kernel",
+    0,
+    "diff_opt1_wrf481"
+   ],
    "mode": "door"
   },
   "b112716ce32f59ef7ee54518c8d1958f1d86250153e951f7d7781f14bce66027": {
@@ -3722,27 +5536,6 @@
    ],
    "mode": "door-binary64"
   },
-  "b12d14312ff9f155470bcdf6ae50e12b3ded4feec657fa9d9e7ec830518a42aa": {
-   "call": [
-    "defines",
-    "acoustic",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      168
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      210
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "b1a60daecc5473be5fd24a3ce4e62765ab171c2d9a96c93c4225c9d60140a4c8": {
    "call": [
     "module",
@@ -3757,6 +5550,29 @@
     "_source",
     "nssl2_fused_gs",
     1
+   ],
+   "mode": "door"
+  },
+  "b2ee75c2196cb77aba8e6fa75b0ad8de60b9e5f0a989d3f7f7cd3ebc415d24c9": {
+   "call": [
+    "pitched",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ]
+    ],
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -3843,10 +5659,20 @@
    ],
    "mode": "door-plus"
   },
-  "b45af9f5a6566c13aac20e12abbd613f0a7f95751bdbe05b2b251d2459c43414": {
+  "b513f7e8cb4bd57ad4dc574be5ae0eb5c78deab9522c7cef6e767d08e1585b38": {
    "call": [
-    "module",
-    "radar_receiver"
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_joined_stage",
+     1,
+     false,
+     5,
+     false,
+     true
+    ],
+    {}
    ],
    "mode": "door"
   },
@@ -3919,10 +5745,35 @@
    ],
    "mode": "door"
   },
+  "b7a7731d7c8f910f4de3f49d175f94286ec88584ceb7c131326106fc9172925f": {
+   "call": [
+    "tempo",
+    "columns"
+   ],
+   "mode": "door"
+  },
+  "b7b1cff8f1cad0e8efa96bdacec9772537b298aa5d97cf7c4212c1c94e15585d": {
+   "call": [
+    "module",
+    "ieva"
+   ],
+   "mode": "door"
+  },
   "b7cfd235b3443af7f615de1ca09b8aa02d3ca44802ec851e74d5cb0f8852634a": {
    "call": [
     "module",
     "pd_vertical_sl"
+   ],
+   "mode": "door"
+  },
+  "b7dc108c1ab8caf79d51bce62c280d992aea6af2f017dc7e34a49d7323564e78": {
+   "call": [
+    "call",
+    "core.les_head",
+    "_module",
+    32,
+    8,
+    1
    ],
    "mode": "door"
   },
@@ -3968,16 +5819,6 @@
    ],
    "mode": "door"
   },
-  "b9d14bd1ef53b1123c71504eb1bbe4f1b4c8acc3ba0b9af7630ff0f0a37e59f3": {
-   "call": [
-    "adjoint",
-    "f32",
-    35,
-    [],
-    "Thompson"
-   ],
-   "mode": "door"
-  },
   "b9d88f69e23de47a9c248d83a7792ff15beab855fb537a7ff6b70944e7f9dd53": {
    "call": [
     "call",
@@ -3985,6 +5826,74 @@
     "get_sumflux_kernel",
     "copy_sumflux_vec4"
    ],
+   "mode": "door"
+  },
+  "bb0bd9d420e3b75b4991b869a107b2d020e38d8151d3cd20624651253f5a6e79": {
+   "call": [
+    "call",
+    "core.shinhong",
+    "_shinhong481"
+   ],
+   "mode": "door"
+  },
+  "bb0efdf37f15925bb7abcef20cc458b9bd25ab2e5d076b2368092c2cee0ff40a": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      12002
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "bb376799880decb70242cf05c9a5e776d8abc12076d75d93204eaaf8886a6c63": {
+   "call": [
+    "call",
+    "core.physics",
+    "_moist_prep_kernel",
+    [
+     "qv",
+     "qc",
+     "qr",
+     "qi",
+     "qs",
+     "qg",
+     "qh"
+    ],
+    true
+   ],
+   "kernel": "ed1c266661d4c8f85d126f2c5d92e1e7db838c3b73d3304ee6b735cfa80997bc",
    "mode": "door"
   },
   "bb7471f11ead9cc509a24bfb641332eac0cc5533a062f457319d8928002c0195": {
@@ -4008,6 +5917,36 @@
    ],
    "mode": "door"
   },
+  "bc096bfedc73e438c10be52aed0550268f4c12add7002a2d82c82c7668de3bd1": {
+   "call": [
+    "call",
+    "core.tiedtke_budget",
+    "get_kernel",
+    true
+   ],
+   "mode": "door"
+  },
+  "bc5621714de2e8d7fefb8e8328b31b97b236a263803696b41c3caed478cc38e8": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      536
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      672
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "bc91d4c527fc8f370f3d5598f0379c7e096d9fa9b5306d5d78cc4f2647fcdeea": {
    "call": [
     "module",
@@ -4022,12 +5961,78 @@
    ],
    "mode": "fast"
   },
-  "bd7b278a10d51fb24d454c0e55146169fa40c94555e19b5357163c0f3556e12e": {
+  "bcd230f42884a6f5a88f29a698c3b1823d978a557627218918ea22b08305c2a9": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      51
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "bd1530e1defba143f6c9ff90091396cb8d42a5f6201420341a3c434ae44f5fe0": {
    "call": [
     "call",
-    "core.thompson_fast_pow",
-    "_module",
-    "thompson_f32_fast_pow"
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     402,
+     402
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "bd2177df97c63ea4728cdf7364a340dbf27251287d166c7d7ffc55de792ba7b0": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     360,
+     360
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
+  "bd27842f0b57704c43f02a961e2f8ec7fac4e56413c8a28e502ef15ea67d06f6": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     49,
+     168,
+     180
+    ],
+    false
+   ],
+   "mode": "door"
+  },
+  "bdb59078d78dcba82448aec4690958e89f71596f365c982f2ac53650161235ee": {
+   "call": [
+    "call",
+    "core.rk_stage_fused_dry",
+    "march_source",
+    3,
+    3,
+    6
    ],
    "mode": "door"
   },
@@ -4073,6 +6078,30 @@
    ],
    "mode": "door"
   },
+  "bec01d7ae9283b511319404cd00aca226608224cd47023d5a1be98a20899f6ca": {
+   "call": [
+    "joined_uv_pairs",
+    true,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "bf4ee3604ee058ebb55e69341f73e3e4df689972ec09048999513f8c0fd4a714": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     240,
+     240
+    ],
+    true,
+    false
+   ],
+   "mode": "door"
+  },
   "bf76449662a72111ec8733ee93404ec17c5f06cb6a352db8aa1f11d607f40a87": {
    "call": [
     "defines",
@@ -4098,6 +6127,13 @@
    "call": [
     "module",
     "wsm6r"
+   ],
+   "mode": "door"
+  },
+  "c0073e4b544487a5e0fa94394b0d4c7d25c6a44dff13dc67966e243395fa8a05": {
+   "call": [
+    "module",
+    "radar_receiver"
    ],
    "mode": "door"
   },
@@ -4129,6 +6165,16 @@
    ],
    "mode": "door"
   },
+  "c1c022cda095f9f67a904aa42f7880c5b05968612984574acdf001dab16ede6a": {
+   "call": [
+    "call",
+    "core.arwen_plus_advection",
+    "_mapped_momentum",
+    0,
+    false
+   ],
+   "mode": "door"
+  },
   "c264b285b45181384f3660db5878a910ffb2f76d7914565c494d660ef43cfcfc": {
    "call": [
     "literal",
@@ -4141,6 +6187,20 @@
    "call": [
     "module",
     "nssl2_nucond"
+   ],
+   "mode": "door"
+  },
+  "c2fed149170de416f1c67f92abd7cf2fbfc5fc20ddf6fb7b6d3dbe39cb94f723": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_gs_supersaturation",
+     "nssl2_fused_gs",
+     64
+    ],
+    {}
    ],
    "mode": "door"
   },
@@ -4210,6 +6270,27 @@
    ],
    "mode": "door"
   },
+  "c55c3bd98d49612eb3d3221b3eb57fe7ba630b018637ca78f3c92b453a7dbec8": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      284
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      354
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "c6212785956b530fca3351607dfca7d36012cc393bd0489935cad7ae4424e589": {
    "call": [
     "defines",
@@ -4252,27 +6333,6 @@
    ],
    "mode": "door"
   },
-  "c7c5b306278eaf03f72ffd7b4d81ab2972dd90a02f978e4ca6afa3725c5dbe2b": {
-   "call": [
-    "defines",
-    "mynn_surface",
-    [
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      91955
-     ]
-    ]
-   ],
-   "mode": "door"
-  },
   "c7ce207d91095d7ab9604c497a1c34729f213d1036c31224fd5d23712dce076f": {
    "call": [
     "defines",
@@ -4301,6 +6361,18 @@
    ],
    "mode": "door"
   },
+  "c8f726d3b1245c3f13f31f01609ea6cc3e9653d5d04d41c8d5dc2938363c1e70": {
+   "call": [
+    "joined_acoustic",
+    true,
+    false,
+    false,
+    49,
+    630,
+    700
+   ],
+   "mode": "door"
+  },
   "c90ec77d952603227b208bc16456ff37ec2d1becd32b348ad78981e417e62bff": {
    "call": [
     "call",
@@ -4308,6 +6380,16 @@
     "_kernel",
     0,
     16
+   ],
+   "mode": "door"
+  },
+  "c937f39cd981731ce713166c64e98741438dff1d67a97677eaca6df8e393bd2b": {
+   "call": [
+    "call",
+    "core.acoustic_columns",
+    "_streamed_step",
+    false,
+    "acoustic_wrf481"
    ],
    "mode": "door"
   },
@@ -4329,10 +6411,90 @@
    ],
    "mode": "door"
   },
+  "ca3a534a253581db3dab0e70d3ab4560525fe424e20a8e0f61a6ee3bebb80dc1": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     360,
+     360
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "ca4532bbfa196119baf5d30bd220109a3f2b331df6ad0a901c44670b1a1122ec": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7728
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "ca7636dbb9360320e998d49709a38ada99ec443a9691705d6aab64b69ea5d320": {
+   "call": [
+    "call",
+    "core.rk_stage_fused_dry",
+    "march_source",
+    5,
+    5,
+    6
+   ],
+   "mode": "door"
+  },
   "ca9152de8158c9e78a9c5e12d4170123ec143bf7cfb3a930eea503eea502a03f": {
    "call": [
     "module",
     "nssl2_fused_gs"
+   ],
+   "mode": "door"
+  },
+  "caeb1188c8fca08b6b6160ee151e1b82dfcd253cc7b05a25af7b105197f327fa": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      630
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      700
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -4348,17 +6510,25 @@
    ],
    "mode": "door"
   },
-  "cb7234e0c33832e0a94e95cc2c3ef027d6e44470aed6c83ac686d349f4ec76df": {
+  "cb82b8c6df178ebe20691838a5b14718b24c4a5bd68bce803eaf8e7b67e32270": {
    "call": [
     "defines",
-    "mynn_pbl_v61",
+    "mynn_pbl",
     [
+     [
+      "MYNN_GSD41",
+      1
+     ],
      [
       "MYNN_FAST_MATH",
       1
      ],
      [
-      "MYNN_FILL_HEAT_ONCE",
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
       1
      ],
      [
@@ -4371,11 +6541,11 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      7665
+      16359
      ]
     ]
    ],
-   "mode": "door"
+   "mode": "door-plus"
   },
   "cb9c16c58061a93bc7434a6532307ed5e96eaf3a93c2994435959eaf8e61d40e": {
    "call": [
@@ -4410,6 +6580,44 @@
    ],
    "mode": "door"
   },
+  "cc304fc2f0662804b42f4ce7ba381d91456d8bbf33af3ae82b3bae7ef5afe28f": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      63
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "cc7d78dbc66ddc9afbd99a0b365d1d73b55a3003eb475a4241f99e70ea179f4e": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      630
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      700
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "cc8a29ac1e58b20750bb2c05cb1bbc446ba04f1de3a97e3cce64335eefa53863": {
    "call": [
     "defines",
@@ -4423,14 +6631,6 @@
    ],
    "mode": "door"
   },
-  "ccef701f1f1ddc3fda00b3e023a28874c32e62e1b63b5a02adebd7de47bb51f6": {
-   "call": [
-    "literal",
-    "gpuwm/core/gfl.py",
-    "gfl_pack_lanes"
-   ],
-   "mode": "door"
-  },
   "cd4535542c1ddc5dacead2908a898eb20328a267f913f627a5ce0d9298c981ed": {
    "call": [
     "spec",
@@ -4440,18 +6640,14 @@
    "kernel": "e5e714d9fd2c1034d28ad4ae61a2869e0c464b44e62a36ea3207538831977721",
    "mode": "door"
   },
-  "ce2eaf0af590bdf45b3b9d6172a7dd40726ca51f8e8d7fef5d13de5e385b311f": {
+  "cdd742d17b1cd2d8ec0bbac8231a901dd0cee128a202ff928e14275c5bb1a296": {
    "call": [
-    "fast",
-    "rrtmgp_rte",
+    "defines",
+    "refl",
     [
      [
-      "RRTMGP_MAX_LAYERS",
-      62
-     ],
-     [
-      "RRTMGP_FAST_MATH",
-      1
+      "REFL_KMAX",
+      64
      ]
     ]
    ],
@@ -4464,21 +6660,6 @@
    ],
    "mode": "door"
   },
-  "ce922972ab2768020a633f5684b6b53a5c01616fbce7f0b9fdbc7760311a22eb": {
-   "call": [
-    "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     347,
-     265
-    ],
-    false,
-    true
-   ],
-   "mode": "door"
-  },
   "cea476cd413f7c952a8b16ecbf7a90b9cd67f5bc9c3f24141dde763222b6ed68": {
    "call": [
     "module",
@@ -4486,22 +6667,46 @@
    ],
    "mode": "door"
   },
-  "cff549855b405e470f42ab3a42e019167ca82190d67fc748d865649429f2ab91": {
+  "cebb0d3e283045bde67823704e297ca578e18b100baabdba6840da0939e0462b": {
    "call": [
-    "call",
-    "core.rk_increments",
-    "_thermal_module",
-    0
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      63
+     ],
+     [
+      "RRTMGP_REGULAR_LW",
+      1
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
-  "d035d375c452592dbeffd1b42a5e1c2edfede011ebfad57e7a6584a969e1c8a0": {
+  "cfaac4ad92d585dd1f8fb53eccce762c7acd8c3c29128f8c5b18e187ea344eac": {
    "call": [
     "defines",
     "mynn_pbl",
     [
      [
+      "MYNN_GSD41",
+      1
+     ],
+     [
       "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
       1
      ],
      [
@@ -4514,18 +6719,48 @@
      ],
      [
       "GPUWM_SHAPE_NX",
-      7674
+      11986
      ]
     ]
    ],
+   "mode": "door-plus"
+  },
+  "cfe3ef6e698715049f6d4bd70617c06bf5631351cd10cfa32171ef6703886c50": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_middle",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "window": true
+    }
+   ],
    "mode": "door"
   },
-  "d11f469fe56dc1f6b14978edb56f76a81b59caa9841c1910cc58c37a35394402": {
+  "cff549855b405e470f42ab3a42e019167ca82190d67fc748d865649429f2ab91": {
    "call": [
     "call",
-    "core.arwen_plus_rk3_slow",
-    "mapped_deformation",
+    "core.rk_increments",
+    "_thermal_module",
     0
+   ],
+   "mode": "door"
+  },
+  "d0b2e00458038312e51781ba006a686a26d474a11ba55e2c47bb542168b4df03": {
+   "call": [
+    "call",
+    "core.coordinate_filter",
+    "_dry_kernel",
+    0,
+    3,
+    false
    ],
    "mode": "door"
   },
@@ -4539,28 +6774,28 @@
    "kernel": "4d52b4d32b18cfeda9376cc4eceab52ad98c843cd4670576d1c2efefe1ee6b1c",
    "mode": "door"
   },
-  "d31ee4184df9162e6cb60ead315e47ce1fe9fb80cca7a2931a037f42eb1d449c": {
+  "d33043b2c272ac1d0df1bdfd8bc941a66ac4d1d8feb8e5f10b86c3b7565c0d2e": {
    "call": [
-    "defines",
-    "mynn_pbl",
+    "adjoint",
+    "f32",
+    35,
+    [],
+    "surface layer"
+   ],
+   "mode": "door"
+  },
+  "d38f01ed4a51405d67cb86096d9677296093d039663394e498fba3df0a7aadf6": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
     [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      7665
-     ]
-    ]
+     64,
+     360,
+     360
+    ],
+    true
    ],
    "mode": "door"
   },
@@ -4568,6 +6803,20 @@
    "call": [
     "module",
     "acoustic"
+   ],
+   "mode": "door"
+  },
+  "d3efb6d86d3a69b3e360d723c91c20327875088e13ae734e243c15302db0eb76": {
+   "call": [
+    "pitched",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ]
+    ],
+    []
    ],
    "mode": "door"
   },
@@ -4616,6 +6865,15 @@
    ],
    "mode": "door"
   },
+  "d553bf3bd45ab422cdc852b71422dd1dbac37d4314050aafeba4be2408968495": {
+   "call": [
+    "call",
+    "core.acoustic_columns",
+    "_stage_source",
+    "acoustic_wrf481"
+   ],
+   "mode": "door"
+  },
   "d554d9e441d1dd96f7bdd88e808352c87bdd52b6758ed4cee67e9d44d1ba7c5e": {
    "call": [
     "defines",
@@ -4646,6 +6904,17 @@
    ],
    "mode": "door"
   },
+  "d59a37b7a66421371b120444fc0e2ab4d058a60ede5aa56f781f91735b86e07e": {
+   "call": [
+    "mean_uv",
+    false,
+    true,
+    true,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "d5b716294578079afb85512cf73e9b38e6ec3b3fc4dffba572d585d89b3f1fd0": {
    "call": [
     "composed",
@@ -4669,50 +6938,6 @@
     false
    ],
    "kernel": "0bda26109eded60e17dd0b3663179b5c1a73545afbf71c3affd0eaa2e43a4e46",
-   "mode": "door"
-  },
-  "d6de84438f5537e5df0ad6b252a6587fc5dd56ff490455e6b68d5edec0c74af1": {
-   "call": [
-    "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     347,
-     265
-    ],
-    true,
-    true
-   ],
-   "mode": "door"
-  },
-  "d6ed98a47b48e5b27da02532e42082c74394b23e1a38caff92b40ba70906b7a3": {
-   "call": [
-    "defines",
-    "mynn_pbl_v61",
-    [
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      16310
-     ]
-    ]
-   ],
    "mode": "door"
   },
   "d89a99fb41c5b7f69a3cb8d791dd0fc63290e11af7f5b5454f8908d68e94e1a6": {
@@ -4751,10 +6976,65 @@
    ],
    "mode": "door-plus"
   },
+  "d92c7703e08c4d7ccc8e5ec1acfc75f10bad90437854c659445dcc680ea4f021": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      7734
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "d96f7c34f6e7d1d45e43f92a4c08c83a95724dc4aabd139fb90a83fa8cfbe0c6": {
+   "call": [
+    "ruc_fused",
+    9,
+    "wrf_45",
+    "wrf_45"
+   ],
+   "mode": "door"
+  },
   "d9a82219ee6d750287f5eea377b519f7a7efb5f64c4def4ccac590467f103799": {
    "call": [
     "composed",
     "direct:rrtmg_legacy_prep"
+   ],
+   "mode": "door"
+  },
+  "d9cf1730783c2bbdd47b593988997276f0a6edb2592c97897d3b3d813d347f52": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "diff_opt1_wrf481"
    ],
    "mode": "door"
   },
@@ -4763,6 +7043,17 @@
     "joined_acoustic",
     true,
     false,
+    false
+   ],
+   "mode": "door"
+  },
+  "db45e515a0803cfe0d93c5aa7322db0a4d445da59bc803d57bfe87e714b0fcdd": {
+   "call": [
+    "call",
+    "core.les_diff6",
+    "_wide_module",
+    0,
+    true,
     false
    ],
    "mode": "door"
@@ -4818,12 +7109,52 @@
    ],
    "mode": "door"
   },
-  "dca406d0b86992f15e1a4f809c8c48bf68dd26a5da12cf6f6190386371f197c5": {
+  "dc393633c2772383032a9ebd3373659fa77ad24a3c70a34d04a4524fb971525a": {
    "call": [
-    "module",
-    "gfdleta_column"
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_banded_first",
+     1,
+     false,
+     3,
+     true,
+     false
+    ],
+    {}
    ],
-   "mode": "strict-2.43"
+   "mode": "door"
+  },
+  "dc6e40190d78fd34560bfae096fb0d4b9f246224ff4086ea7e17f97deee37a64": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     270,
+     270
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "dca2b4026b9804b6a8e3e4f064e13adac13fee7bcff7ba955897bf396e503bd7": {
+   "call": [
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     300,
+     300
+    ],
+    true
+   ],
+   "mode": "door"
   },
   "dd1b0eb1092118a4efdc13877810486c1e7b8c54b481fa9f5fed75b34dac577c": {
    "call": [
@@ -4835,22 +7166,22 @@
    ],
    "mode": "door"
   },
-  "dd39bd2bdfd40ff545a2aff0c49f7a0128c191da3a29c1b4fcc9f5f1dc2baa14": {
+  "dd8cfc5c71858eef8dbc1eb0bbc86e1e93353d6d53971c0c048439af71751d33": {
    "call": [
     "defines",
-    "lbc_state",
+    "acoustic",
     [
      [
       "GPUWM_SHAPE_NZ",
-      1
+      49
      ],
      [
       "GPUWM_SHAPE_NY",
-      160
+      438
      ],
      [
       "GPUWM_SHAPE_NX",
-      200
+      548
      ]
     ]
    ],
@@ -4934,6 +7265,27 @@
    ],
    "mode": "door"
   },
+  "df2bb292d08f2c127a2d3248a6ca571a401a5451763a0a6903c291302413adcc": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      168
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      180
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "df414e0803a5f65374ff191272339bd304c1b9f8ff4bf79b7027d32da98fb5b0": {
    "call": [
     "defines",
@@ -4968,18 +7320,20 @@
    ],
    "mode": "door"
   },
-  "dfc7fec1241a88dfb9dc2ccae371f95e333c6af85dd54c1d42b2fa56549bf873": {
+  "dfecceb23e5f54d48579c34163ee554cec9971a9e396705d702db547558c36cf": {
+   "call": [
+    "constant",
+    "ingest.lateral_bc",
+    "_INTERIOR_ZERO"
+   ],
+   "mode": "door"
+  },
+  "e0017da2d91f41d870ebe0cd304c077809586ca20b3a0da96c897c85113dac20": {
    "call": [
     "call",
-    "core.rk_stage_fused",
-    "source",
-    [
-     49,
-     347,
-     265
-    ],
-    true,
-    false
+    "core.thompson_fast_pow",
+    "_module",
+    "thompson_f32_fast_pow"
    ],
    "mode": "door"
   },
@@ -5008,6 +7362,16 @@
    "call": [
     "module",
     "morrison"
+   ],
+   "mode": "door"
+  },
+  "e207381cbbb4b8cdcf4195404f40168cc2c19c2d6c89a9de638e21d00f2aaa64": {
+   "call": [
+    "adjoint",
+    "f32",
+    35,
+    [],
+    "Thompson"
    ],
    "mode": "door"
   },
@@ -5040,6 +7404,39 @@
     false
    ],
    "mode": "door"
+  },
+  "e2cee54cf5a67d5a62c5016082ed149192a93de71d1ac21628c2481fd3057bca": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16373
+     ]
+    ]
+   ],
+   "mode": "door-plus"
   },
   "e2e0518f5c2f80add0be3aa74fdded91042a72c0497ae292267845ba97ed61bc": {
    "call": [
@@ -5110,10 +7507,30 @@
    ],
    "mode": "door"
   },
-  "e5638f4740c7f3e250af9d697aada592b96a58a4fbeb90f9b52703de741ec9fa": {
+  "e3c049328c050466ee8953ab8f30a60ca7a1b81a1c150bff1108601b3480894a": {
    "call": [
-    "composed",
-    "composed:nest_force_fast_interp"
+    "call",
+    "core.rk_increments",
+    "_mapped_kernel",
+    0,
+    [
+     64,
+     405,
+     405
+    ],
+    true
+   ],
+   "mode": "door"
+  },
+  "e55178f5a90cedc8fbe0e20d6354dbf8faa25c251594b7a55c4a21453b8675a4": {
+   "call": [
+    "joined_acoustic",
+    true,
+    false,
+    false,
+    49,
+    438,
+    548
    ],
    "mode": "door"
   },
@@ -5121,6 +7538,23 @@
    "call": [
     "composed",
     "composed:thompson_f32_fast_pow"
+   ],
+   "mode": "door"
+  },
+  "e5dbb555a8506748a12613dc4b7c44e2a77970d12cff21dbc87c7fb0a038f91f": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      141
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -5141,6 +7575,15 @@
     "_nonpositive"
    ],
    "kernel": "ba2ba89766975da63979d86720207288ef0ecf6f4ab0c05590588eee2b1b2b32",
+   "mode": "door"
+  },
+  "e66e0f17c893e6296d3a85df41eae72f545cec4821922428f3e1617e77c4b534": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "km5_wrf481"
+   ],
    "mode": "door"
   },
   "e68cbf0414c26c4345614e9af610e5bb71c5d3cff0f61fd2fa72676013176598": {
@@ -5203,10 +7646,36 @@
    ],
    "mode": "door"
   },
+  "e915a1f65e69c8a83e9ac5dc00dc1f875ac2cdbf498e555089bbec43a3818bc4": {
+   "call": [
+    "module",
+    "severe_diagnostics"
+   ],
+   "mode": "door"
+  },
   "e9e36904aecd0f00ed0d475e78a707abe733bdab58708042dcc7783808d23240": {
    "call": [
     "module",
     "thompson_aerosol_warm"
+   ],
+   "mode": "door"
+  },
+  "ea0c358511d953ac664ef669735552e259f524259cff6ad6afccca544f2f95ad": {
+   "call": [
+    "keywords",
+    "core.scalar_pack",
+    "_kernel",
+    [
+     "scalar_pack_stage",
+     4,
+     false,
+     3,
+     true,
+     false
+    ],
+    {
+     "ring_rate": true
+    }
    ],
    "mode": "door"
   },
@@ -5238,6 +7707,20 @@
    ],
    "mode": "door"
   },
+  "eace64d8af68202bf04859d73acfe4b35d73c74284bea314144f7528661a3b75": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_registry_fall_diagnostic_ccn",
+     "nssl2_sediment_all_parallel_64",
+     52
+    ],
+    {}
+   ],
+   "mode": "door"
+  },
   "eaf7d2364423e35e43befaf95520b934d6406580943febdbf1e5c32c99d393ee": {
    "call": [
     "module",
@@ -5245,11 +7728,17 @@
    ],
    "mode": "strict-2.43"
   },
-  "ebcd91213679afdd26415e8d52d44eebd3630761548b766d147e75e5818b0cd6": {
+  "ec842c7e2c6b6d1efa5e80591aa8f7efd242a9dd9334a12292196c14cb487b9d": {
    "call": [
-    "composed",
-    "composed:smag_deform_fast"
+    "call",
+    "core.moist",
+    "_update_scalar_kernel",
+    true,
+    false,
+    false,
+    false
    ],
+   "kernel": "8ad966c6980ae13e0599c5664481cf65ee4f9527d59e4fbed2550e13a08c4a51",
    "mode": "door"
   },
   "ece1d812a56ff44a5379371b5b8c82f3795d536163d51f8311b26df43ef31250": {
@@ -5273,10 +7762,112 @@
    ],
    "mode": "door"
   },
+  "ecfc38a9dac29f98c1a0840b488d7533714c8ac19c0ef9e25c662bddf911a3ee": {
+   "call": [
+    "pitched",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_FAST_MATH",
+      1
+     ]
+    ],
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "MYNN_RUNTIME_COLUMNS",
+      1
+     ]
+    ]
+   ],
+   "mode": "door-plus"
+  },
+  "ed45ae53358dbc721336f7d0d523cf572948caab495ed03d36d39ef370f9df96": {
+   "call": [
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
+    [
+     "nssl2_storm_diagnostic_ccn",
+     "nssl2_nucond_storm",
+     64
+    ],
+    {
+     "windowed": true
+    }
+   ],
+   "mode": "door"
+  },
+  "eda3eff940e327bb0e3509dd8ebfe8289979afb0cbfa025c940eb9bf761b2737": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      270
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      270
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "ee06e027ebd3c88eaca5ac663a82c185a6b328b3f5baa32360524127c46690b3": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     240,
+     240
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "ef358038ad24967ccfab48a8ef022fab368626d65627722d43769165999f5b6f": {
    "call": [
     "module",
     "solar_albedo"
+   ],
+   "mode": "door"
+  },
+  "ef3d1b3b351a8c5c31914c718ff46d8e2b827ed5844a20130c94cc5a809624b7": {
+   "call": [
+    "call",
+    "core.wrf_later",
+    "module",
+    "acoustic_wrf481",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      300
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      300
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -5312,6 +7903,21 @@
    ],
    "mode": "door"
   },
+  "f04db63f84e27f9836fe1ac7e9382f9a00288e76d8ccd5645cd567a0a691d8d1": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     49,
+     630,
+     700
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
+  },
   "f153bc2bf368b3a8c635bedcf44b589171aa7168e9ed7f928ddc1072d7b88424": {
    "call": [
     "composed",
@@ -5326,6 +7932,27 @@
    ],
    "mode": "door"
   },
+  "f24288e5de44e491fba1110b2aebd772c99e97bfd386178c9c11e792f87749cf": {
+   "call": [
+    "fast",
+    "rrtmgp_rte",
+    [
+     [
+      "RRTMGP_MAX_LAYERS",
+      50
+     ],
+     [
+      "RRTMGP_COMPACT_VMR",
+      1
+     ],
+     [
+      "RRTMGP_FAST_MATH",
+      1
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
   "f2531485b2a631dd47d96f26c935ad3b0231f25920d747b735fd9d7a8335bf80": {
    "call": [
     "scalar_pack",
@@ -5336,42 +7963,35 @@
    ],
    "mode": "door"
   },
-  "f36e3111312f06b9386a9ef7a3e9b9519ff10ef1ec3c559f1451b44ea461b31b": {
+  "f2e5de398c69f228fd45c2a027b79f843c2a01893d6bed0ce8395525374a5413": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     333,
+     333
+    ],
+    false,
+    true,
+    true
+   ],
+   "mode": "door"
+  },
+  "f35a876dcfce59b429ec3813569634a21c5a2404bc7b24e9a51a30e09c65c4d9": {
    "call": [
     "defines",
-    "mynn_pbl",
+    "ieva",
     [
      [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "MYNN_COLUMN_MASS",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      15680
+      "IEVA_KMAX",
+      65
      ]
     ]
    ],
-   "mode": "door-plus"
+   "mode": "door"
   },
   "f3d861766643e63b19223504adb07a0c0e22434e3a08f02c387c85ae77d200cd": {
    "call": [
@@ -5386,46 +8006,30 @@
    "kernel": "27d791fc7fc333e717176993151198e35a927eba099b331fbb061ae2d1357a59",
    "mode": "door"
   },
-  "f3fb91647746523d246071b84b432f104ccd999d70e10d06a90a538706648fbe": {
+  "f4443a4d77b733dc3132306bad55d1f0ed81321e43398e68dde36ec414ff6c7c": {
    "call": [
-    "defines",
-    "mynn_pbl",
-    [
-     [
-      "MYNN_GSD41",
-      1
-     ],
-     [
-      "MYNN_FAST_MATH",
-      1
-     ],
-     [
-      "ARWEN_PLUS_MYNN",
-      1
-     ],
-     [
-      "MYNN_COLUMN_MASS",
-      1
-     ],
-     [
-      "MYNN_FILL_HEAT_ONCE",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NZ",
-      49
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      15680
-     ]
-    ]
+    "call",
+    "core.nssl2_fast",
+    "_source",
+    "nssl2_driver_support",
+    1
    ],
-   "mode": "door-plus"
+   "mode": "door"
+  },
+  "f4648445c8f861bfc662c77c2d472fd64ae7d3e1222b46989f0c90cfa4976a1a": {
+   "call": [
+    "call",
+    "core.rk_stage_fused",
+    "source",
+    [
+     64,
+     300,
+     300
+    ],
+    true,
+    true
+   ],
+   "mode": "door"
   },
   "f46bbc6b6a9e42c570572ce9edf0bafb60d911961af160c64d3128633f7917ae": {
    "call": [
@@ -5475,10 +8079,27 @@
    "kernel": "ed591c4fd2e1bd78ac86b202e56fc76e2effea1960bbf97b31ffb8ae7708edfa",
    "mode": "door"
   },
-  "f777bb07921f383aad986ffa3768ca7f6a189910a458cb3e5c0d4dc11c9a0b99": {
+  "f6b986f7d44fc712109f93d27b10a59071c6eccb21e0b7bec8bf3456615f5614": {
    "call": [
     "module",
     "nest"
+   ],
+   "mode": "door"
+  },
+  "f763b32a4d64284046991aaafacf8af9afaf31e5f93ebf031027db27ccde5109": {
+   "call": [
+    "call",
+    "core.arwen_plus_rk3_slow",
+    "_moist_unit",
+    0,
+    [
+     64,
+     300,
+     300
+    ],
+    false,
+    true,
+    true
    ],
    "mode": "door"
   },
@@ -5530,6 +8151,37 @@
    ],
    "mode": "door"
   },
+  "f8463bb5eec956dfe80591d927b63db8251f7c315b6ca96120962932d2037dfd": {
+   "call": [
+    "defines",
+    "lbc_state",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      50
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      438
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      548
+     ]
+    ]
+   ],
+   "mode": "door"
+  },
+  "f8bba352c5751d1f4b6646d976e5a9466f1c0656835251bd31a43906d74de985": {
+   "call": [
+    "call",
+    "core.udm",
+    "_module_later",
+    64,
+    "wrf_481"
+   ],
+   "mode": "door"
+  },
   "f9ce4175be6008bc4b068bd9a9443899d62b81f3c05da89c25dc91b792e58f31": {
    "call": [
     "joined_acoustic",
@@ -5538,6 +8190,47 @@
     false
    ],
    "mode": "door"
+  },
+  "f9f8e6e03a19add8ccc2f55eca58f35b28275026cff93ddcd5630d92e9bb444e": {
+   "call": [
+    "defines",
+    "mynn_pbl",
+    [
+     [
+      "MYNN_GSD41",
+      1
+     ],
+     [
+      "MYNN_FAST_MATH",
+      1
+     ],
+     [
+      "ARWEN_PLUS_MYNN",
+      1
+     ],
+     [
+      "MYNN_COLUMN_MASS",
+      1
+     ],
+     [
+      "MYNN_FILL_HEAT_ONCE",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      1
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      16373
+     ]
+    ]
+   ],
+   "mode": "door-plus"
   },
   "fa6272cf81debbeefdbb54d8d1a0a564c9f788f07d60087ef8e6c0b15491a30b": {
    "call": [
@@ -5558,12 +8251,24 @@
    "kernel": "4f74682fbe0782893c698c86a129669b1f4d8f657afe33bd8e9d795469b73385",
    "mode": "door"
   },
-  "faf2d52b594e3cb20ead4e05506bd3d4e9dab3dce08d7bfacfee168a2de616f4": {
+  "fbd7ab7bb7c1e255092576404eac70bb3529fb6cfa85d9e6880f3ab48fa1996c": {
    "call": [
-    "ruc_fused",
-    9,
-    "wrf_45",
-    "wrf_461"
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      49
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      168
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      180
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -5578,6 +8283,27 @@
    "call": [
     "module",
     "nssl2"
+   ],
+   "mode": "door"
+  },
+  "fc67717e96ded6328998d7ab8b8a5b17596ae7d751339ab04b59ab44f00da600": {
+   "call": [
+    "defines",
+    "acoustic",
+    [
+     [
+      "GPUWM_SHAPE_NZ",
+      64
+     ],
+     [
+      "GPUWM_SHAPE_NY",
+      402
+     ],
+     [
+      "GPUWM_SHAPE_NX",
+      402
+     ]
+    ]
    ],
    "mode": "door"
   },
@@ -5602,24 +8328,17 @@
    ],
    "mode": "door"
   },
-  "fd739a6c5350bfb7c4364b7f00dd8410ba06ba3ddb8e2a8b94c1d18b6dececa5": {
+  "fdde8623eae04cf9e800e213a1de41f4802edf6f931fc9d9c538aeb557a89ea7": {
    "call": [
-    "defines",
-    "mynn_surface",
+    "keywords",
+    "core.nssl2_fast",
+    "kernel",
     [
-     [
-      "GPUWM_SHAPE_NZ",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NY",
-      1
-     ],
-     [
-      "GPUWM_SHAPE_NX",
-      440370
-     ]
-    ]
+     "nssl2_storm_diagnostic_ccn",
+     "nssl2_nucond_storm",
+     64
+    ],
+    {}
    ],
    "mode": "door"
   },
@@ -5637,6 +8356,18 @@
    ],
    "mode": "door"
   },
+  "ffcec566e487c086914563cae9ce1252c64efa361b78e1bbb4b8b8d158f38f97": {
+   "call": [
+    "joined_acoustic",
+    true,
+    false,
+    false,
+    49,
+    536,
+    672
+   ],
+   "mode": "door"
+  },
   "ffd98f649418ca608af9034c31e57522d001dda06ce2cce9284d7fd504fffa25": {
    "call": [
     "literal_kernel",
@@ -5644,6 +8375,24 @@
     "gpuwm_theta_m_mp_finish"
    ],
    "kernel": "58bcf73f7abef00a0d4d6ffee0a5efdbdc56e34dec23d87cac515420fb4e1e7e",
+   "mode": "door"
+  },
+  "ffec3c661ce23a691f59c658e6d2a0eb1d37de8e7e0022841d686b31eb2a5513": {
+   "call": [
+    "call",
+    "core.physics",
+    "_moist_prep_kernel",
+    [
+     "qv",
+     "qc",
+     "qr",
+     "qi",
+     "qs",
+     "qg"
+    ],
+    true
+   ],
+   "kernel": "1318488f5c547391979456597937ee6a89c0908d73a71ff742bfc276cd288e04",
    "mode": "door"
   }
  }

@@ -120,10 +120,11 @@ class _PinnedTables:
 def _device_owner(boundaries):
     import cupy as cp
     from gpuwm.ingest.lateral_bc import attach_lateral_boundaries
-    owner = SimpleNamespace(_scratch={})
+    held = {}       # by itself: a function that names its owner would keep the tables until Python looks for rings
+    owner = SimpleNamespace(_scratch=held)
     def scratch(shape, slot):
         result = cp.empty(shape, dtype=cp.float32)
-        owner._scratch[slot] = result
+        held[slot] = result
         return result
     owner.scratch = scratch
     attach_lateral_boundaries(owner, boundaries, every_interval=True)

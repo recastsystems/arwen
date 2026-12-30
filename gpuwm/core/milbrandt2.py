@@ -45,20 +45,21 @@ import numpy as np
 
 from gpuwm.config import RunConfig
 from gpuwm.core import constants as c
-from gpuwm.core.kernels import get_kernel
+from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.milbrandt2_constants import ck_vector_device
 from gpuwm.core.state import DTYPE, DomainState
+from gpuwm.core.thompson_deep import MAX_LEVELS, capacity_defines
 
 _CELL_TPB = 64
 _COLUMN_TPB = 32
 _SHALLOW_KMAX = 64
-_KMAX = 256
 
 #: Fewest / most vertical levels the CUDA translation unit accepts.  The
 #: floor is 3: ``moist_physics_prep_em``'s surface extrapolation reads two
 #: mass levels and the sedimentation flux divergence reads ``k+1`` up to
-#: ``ktop+1``, which needs a level above the highest active one.
-VERTICAL_LEVEL_BOUNDS = (3, _KMAX)
+#: ``ktop+1``, which needs a level above the highest active one.  Above 256
+#: levels the fallout compiles longer arrays (gpuwm.core.thompson_deep).
+VERTICAL_LEVEL_BOUNDS = (3, MAX_LEVELS)
 
 #: The six mass and six number moments the scheme prognoses, in the order
 #: ``gpuwm/core/moist.py`` transports them.
@@ -168,7 +169,8 @@ def launch_milbrandt2(
     geometry = get_kernel("milbrandt2", "milbrandt2_geometry")
     cold = get_kernel("milbrandt2", "milbrandt2_cold")
     warm = get_kernel("milbrandt2", "milbrandt2_warm")
-    sediment = get_kernel(
+    deep = capacity_defines("MY2_KMAX_GENERIC", nz)
+    sediment = get_kernel_int_defines("milbrandt2", "milbrandt2_sediment_256", deep) if deep else get_kernel(
         "milbrandt2",
         "milbrandt2_sediment_64" if nz <= _SHALLOW_KMAX
         else "milbrandt2_sediment_256")

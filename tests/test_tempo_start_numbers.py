@@ -216,6 +216,35 @@ def test_exact_mode_keeps_real_exes_zeros_for_tempo():
     assert "cold_start_moment_closure" not in result.hydrometeor_initialization
 
 
+def test_a_gfs_v17_start_takes_only_the_species_the_profile_carries(monkeypatch):
+    """THE BREAKAGE: tempo_profile = "gfs_v17" holds no droplet number, aerosol or
+    graupel number.  A start from HRRR, which publishes a droplet number, stopped
+    with a TypeError on it, and the receipt of any HRRR start was refused."""
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    from hrrr_single_domain_benchmark import _initial_hrrr_microphysics_receipt
+    from gpuwm.core.device_inventory import state_array_shapes
+    from gpuwm.core.nest_fields import nest_field_kinds
+    from gpuwm.ingest.wrfinput import active_moisture_map
+    from test_real_init import _analyzed_hrrr_real_init
+
+    numbers = {name + end: value for name, value in (("QNC", 2.0e8), ("QNI", 1.0e4), ("QNR", 1.0e3))
+               for end in ("", "_SFC")}
+    for extra in (None, numbers):
+        result, cfg = _analyzed_hrrr_real_init(
+            900, extra_fields=extra, tempo_profile="gfs_v17", tempo_hailhyperaware=False)
+        state = result.state
+        assert getattr(state, "nc", None) is None
+        assert (np.asarray(state.nr) > 0).any() and (np.asarray(state.ni) > 0).any()
+        assert _initial_hrrr_microphysics_receipt(state, cfg, result.hydrometeor_initialization)
+        moisture = active_moisture_map(cfg)
+        assert "QNRAIN" in moisture and "QNCLOUD" not in moisture
+        for name in (*moisture.values(), "nr", "ni"):
+            assert getattr(state, name, None) is not None, name
+        absent = {"nc", "ng", "volg", "nwfa", "nifa", "nwfa2d"}
+        assert not absent & (set(nest_field_kinds(cfg)) | set(state_array_shapes(cfg)))
+
+
 def test_the_ring_number_belongs_to_its_own_frames_mass():
     from gpuwm.core.thompson_entry import R1
     from gpuwm.ingest.lateral_bc import StateBoundaryFrames
@@ -311,9 +340,9 @@ def test_a_resume_keeps_the_boundary_its_checkpoint_ran_on(tmp_path, monkeypatch
 
 
 @requires_gpu
-def test_the_device_closure_gives_the_host_closures_numbers():
+def test_the_store_of_a_domain_in_tiles_starts_from_the_card_states_numbers():
     import cupy as cp
-    host, _ = _start()
+    host, _ = _start(state_backend="store")
     device, _ = _start(state_backend="cuda")
     for _, number in PAIRS:
         assert np.asarray(getattr(host.state, number)).any()
@@ -322,9 +351,9 @@ def test_the_device_closure_gives_the_host_closures_numbers():
             np.asarray(getattr(host.state, number)), err_msg=number)
     for moment in ("ng", "volg"):
         assert np.asarray(getattr(host.state, moment)).any()
-        np.testing.assert_allclose(
+        np.testing.assert_array_equal(
             cp.asnumpy(getattr(device.state, moment)),
-            np.asarray(getattr(host.state, moment)), rtol=3e-7, err_msg=moment)
+            np.asarray(getattr(host.state, moment)), err_msg=moment)
 
 
 def _tempo_state_with_a_clean_block(cp):

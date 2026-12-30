@@ -408,13 +408,15 @@ def test_the_near_miss_line_quotes_a_step_that_holds_the_measured_one():
     and 6x12 above.  3.0.20 moved the envelope's split between the resident
     and tiled terms: read the same way on that tree, 8x9 is declined from
     +240 to +260 MiB, 6x9 below and 6x12 above, so the card is priced 250
-    MiB above the envelope, a 262 MiB shortfall.)
+    MiB above the envelope, a 262 MiB shortfall.  3.1.4 prices what one
+    window hands the next on the card, about 20 MiB here: 8x9 is declined
+    from +260 to +290 MiB, 6x9 below and 6x12 above, so 270 MiB.)
     """
     exp = _wide()
     options = streaming.options_for_domain(exp.root, exp.tiles)
     estimate = streaming.cold_single_domain_admission(
         exp, machine=_card_5070ti(16), options=options)
-    free = (estimate.peak_envelope_bytes + 250 * 1024 ** 2) / GIB
+    free = (estimate.peak_envelope_bytes + 270 * 1024 ** 2) / GIB
     decision, _ = _decide(exp, free, _card_5070ti(free))
     assert not decision.stream, decision.explain()
     declined = decision.detail["tile_road_declined"]

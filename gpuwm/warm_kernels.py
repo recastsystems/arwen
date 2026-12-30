@@ -280,9 +280,7 @@ def forecast_column_config(run):
     implicit-advection, MYNN and Thompson-fork variants compiled in step 1.
     """
 
-    from dataclasses import replace
-
-    from gpuwm.config import validate_run_config
+    from gpuwm.config import resized, validate_run_config
 
     dt = float(run.dt)
     common = dict(terrain_opt=0, run_seconds=dt * _STEPS, clock_dt=dt,
@@ -320,9 +318,9 @@ def forecast_column_config(run):
         common.update(sst_update=0, surface_analysis="")
     if bool(getattr(run, "specified", False) or getattr(run, "nested", False)):
         extent = max(_NX, 2 * int(run.spec_bdy_width) + 4)
-        return validate_run_config(replace(
+        return validate_run_config(resized(
             run, nx=extent, ny=extent, specified=True, **common))
-    return validate_run_config(replace(
+    return validate_run_config(resized(
         run, nx=_NX, ny=_NY, **{**common, "open_x": True, "open_y": True},
         specified=False))
 
@@ -334,7 +332,10 @@ def _run_profile(profile: str, levels: int) -> str:
     downward longwave the column ran on.
     """
 
-    return run_column(_profile_config(profile, levels))
+    longwave = run_column(_profile_config(profile, levels))
+    from gpuwm.io import history_deflate
+    history_deflate.warm()
+    return longwave
 
 
 def column_p_top(cfg) -> float:
@@ -408,18 +409,37 @@ def _initialize_column_physics(*args, **kwargs):
     from gpuwm.hydro.runtime import settings_scope
 
     with settings_scope({"enabled": False, "activation_reason": "synthetic_kernel_probe"}):
-        return initialize_physics(*args, **kwargs)
+        driver = initialize_physics(*args, **kwargs)
+    _bind_still_patterns(driver)
+    return driver
+
+
+def _bind_still_patterns(driver, xp=None):
+    """The random patterns the run's schemes read (spp_conv, spp_pbl, spp_lsm), all zero: a kernel's source knows no pattern.
+
+    THE BREAKAGE (3.1.4): without them the column stopped with "spp_conv=1 requires a member pattern", the start said "kernel
+    pre-warm failed" and the run built its kernels in the first step.
+    """
+    if xp is None:
+        import cupy as xp
+    patterns = {key: xp.zeros(driver._spp_shapes[key], dtype=xp.float32) for key, on in getattr(driver, "_spp_flags", {}).items() if on}
+    if patterns:
+        driver.bind_spp_patterns(patterns)
 
 
 #: The synthetic column's dominant categories: initialize_physics's own
 #: ivgtyp / isltyp defaults.
 _SYNTHETIC_IVGTYP = 10
 _SYNTHETIC_ISLTYP = 6
+#: The categories of the static fields' own land-use map (MODIS with lakes) and soil map.
+_MODIS_CATEGORIES = 21
+_STATSGO_CATEGORIES = 16
 
 
 def _synthetic_mosaic_fractions(cfg, grid) -> dict:
-    """LANDUSEF / SOILCTOP for a RUC mosaic suite: all of each cell in its
-    dominant category, one row per RUC table category.
+    """LANDUSEF / SOILCTOP for a RUC mosaic suite, LANDUSEF / SOILCBOT for
+    Pleim-Xiu land: all of each cell in its dominant category, one row per
+    table category.
 
     A real road reads them from the static fields; the column has none, and
     initialize_physics refuses a mosaic run without them ("RUC mosaic needs
@@ -429,6 +449,11 @@ def _synthetic_mosaic_fractions(cfg, grid) -> dict:
     option, so the values do not change what compiles.
     """
 
+    if int(cfg.sf_surface_physics) == 7:
+        # Pleim-Xiu land reads the fractions of every run, mosaic or not, and
+        # the soil's from the lower layer (SOILCBOT).
+        return {name: _all_in_one_category(rows, dominant, grid) for name, rows, dominant in (
+            ("landusef", _MODIS_CATEGORIES, _SYNTHETIC_IVGTYP), ("soilcbot", _STATSGO_CATEGORIES, _SYNTHETIC_ISLTYP))}
     if int(cfg.sf_surface_physics) != 3 or not (cfg.mosaic_lu or cfg.mosaic_soil):
         return {}
     from gpuwm.core.ruc import load_ruc_parameters
@@ -440,10 +465,14 @@ def _synthetic_mosaic_fractions(cfg, grid) -> dict:
              len(bundle.vegetation_for("MODIFIED_IGBP_MODIS_NOAH").rows), _SYNTHETIC_IVGTYP),
             (cfg.mosaic_soil, "soilctop", len(bundle.soil.rows), _SYNTHETIC_ISLTYP)):
         if switch:
-            fractions = np.zeros((rows, *grid), dtype=np.float32)
-            fractions[dominant - 1] = 1.0
-            out[name] = fractions
+            out[name] = _all_in_one_category(rows, dominant, grid)
     return out
+
+
+def _all_in_one_category(rows, dominant, grid):
+    fractions = np.zeros((rows, *grid), dtype=np.float32)
+    fractions[dominant - 1] = 1.0
+    return fractions
 
 
 #: The synthetic column's sub-grid orographic statistics (m for VAR*, a

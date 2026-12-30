@@ -1269,6 +1269,38 @@ def test_hmix_k_diag_preflight_itemizes_two_resident_mass_planes():
                    for name in pf.physics_array_shapes(unmixed))
 
 
+@pytest.mark.parametrize("cu_physics", (3, 5))
+def test_a_grell_scheme_under_sase_reads_the_boundary_layer_level(
+        monkeypatch, cu_physics):
+    """Grell-Freitas reads the column at KPBL, one-based, and divides by the
+    temperature there.  SASE left KPBL at its allocated 0, so the scheme read
+    the word before the column for every boundary-layer quantity."""
+    import dataclasses
+
+    from gpuwm.core import terrain_drag
+
+    calls = []
+    physics, state, cfg, driver = _sase_shim_driver(monkeypatch, calls)
+    cfg = dataclasses.replace(cfg, cu_physics=cu_physics)
+    height = np.full((cfg.ny, cfg.nx), np.float32(1700.0))
+    monkeypatch.setattr(physics, "launch_bulk_richardson_zi",
+                        lambda *a, **kw: height)
+
+    def level(dz, pblh):
+        centers = np.cumsum(dz, axis=0) - 0.5 * dz
+        return (1 + np.argmax(centers >= pblh, axis=0)).astype(np.int32)
+
+    monkeypatch.setattr(terrain_drag, "pbl_top_from_height", level)
+    before = driver.fields["pblh"].copy()
+    atmosphere = physics._prepare_atmosphere(state)
+    driver._run_sase(atmosphere, cfg)
+    want = level(atmosphere["dz"], height)
+    assert want.min() >= 1
+    np.testing.assert_array_equal(driver.fields["kpbl"], want)
+    # The height the surface layer reads is the one it was calibrated on.
+    np.testing.assert_array_equal(driver.fields["pblh"], before)
+
+
 def test_hmix_k_diag_records_the_governed_field_the_closure_used(
         monkeypatch):
     """The recorded momentum row IS the step's own km_h, and the scalar
@@ -1467,7 +1499,13 @@ def test_sase_moist_n2_is_not_exempt_from_the_restart_config_match(tmp_path):
         {"nwp_diagnostics", "tke_budget", "sase_flux_diag", "hmix_k_diag",
          "surface_energy_diag", "thompson_cloud_surface_booking",
          "hailcast_opt", "haildt", "hailcast_version", "uh_layers",
-         "enable_severe_diagnostics", "severe_diagnostics_start_minutes"}), (
+         "enable_severe_diagnostics", "severe_diagnostics_start_minutes",
+         "sbm_diagnostics", "nest_accumulation_archive"}), (
+        # nest_accumulation_archive: where a nest's rain totals start on new
+        # ground; no scheme reads a total, and a resumed nest keeps its
+        # checkpoint's rule (tests/test_nest_new_ground_rain.py).
+        # sbm_diagnostics only writes Fast SBM's own output fields
+        # (tests/test_fast_sbm_radar.py).
         # tests/test_severe_restart.py verifies unchanged forecast fields
         # across both transitions. Enabling the diagnostics starts new
         # windows. A checkpoint written with them on must carry every plane.
@@ -12019,18 +12057,15 @@ def test_the_documented_configuration_is_the_one_the_loader_admits(tmp_path):
         refused.append(name)
     assert refused == list(mutations)
 
-    # The nz ceiling the page states is the local-memory bound of the
-    # implicit solve, so it is checked against the same number.
-    from gpuwm.config import SASE_MAX_NZ
-    from gpuwm.core.sase_limits import MAX_COLUMN_LEVELS
+    # No ceiling on nz: a column above the shipped 128 compiles its own.
+    from gpuwm.core.sase_limits import MAX_COLUMN_LEVELS, level_tier
 
-    assert SASE_MAX_NZ == MAX_COLUMN_LEVELS == 128
-    assert f"`nz <= {SASE_MAX_NZ}`" in section[1]
-    tall = tmp_path / "too_tall.toml"
-    tall.write_text(text.replace("nz = 64", f"nz = {SASE_MAX_NZ + 1}", 1),
-                    encoding="utf-8")
-    with pytest.raises(ValueError):
-        load_config(tall)
+    assert "`nz <= " not in section[1]
+    assert level_tier(64) == level_tier(128) == MAX_COLUMN_LEVELS == 128
+    assert level_tier(129) == 160 and level_tier(200) == 224
+    tall = tmp_path / "tall.toml"
+    tall.write_text(text.replace("nz = 64", "nz = 200", 1), encoding="utf-8")
+    assert load_config(tall).nz == 200
 
 
 def test_the_real_data_path_the_page_prints_is_two_edits_and_no_more():

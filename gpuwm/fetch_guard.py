@@ -920,6 +920,18 @@ class LocalWriteFailed(Exception):
         self.error = error
 
 
+def whole(response) -> None:
+    """Refuse a body that ended before its end, once it has been read.
+
+    ``http.client`` ends a cut body that is read in blocks like a whole one.  THE BREAKAGE THIS CLOSES (30 Dec 2026):
+    six doors renamed what they had got to the file's own name, and every later run took the short file for the whole one.
+    Two readers of GRIB indexes went on with the records a cut index still named.
+    """
+    left = getattr(response, "length", None)
+    if isinstance(left, int) and left > 0:
+        raise ConnectionError(f"the connection closed {left} bytes before the end of the file")
+
+
 def receive(response, dest: Path, mode: str, *, block_bytes: int,
             on_bytes=None) -> None:
     """Stream an HTTP ``response`` into ``dest``; a failed write is local.

@@ -39,6 +39,8 @@ RADAR_SNAPSHOT_FIELDS = (
 def inloop_enabled():
     return os.environ.get("GPUWM_RADAR_INLOOP") == "1"
 
+from gpuwm.clocks import WATCH_GAP_SECONDS
+from gpuwm.prep_output import shell_word
 from gpuwm.simulated_radar_config import (
     FIELDS, FORMATS, MANIFEST_SCHEMA, OFF, REFUSAL_LABEL, REQUEST_SCHEMA,
     SCAN_STRATEGIES, RadarSite, SimulatedRadarOptions, declared_key_rows,
@@ -554,9 +556,14 @@ class LiveSimulatedRadar:
         self._stop_native()
 
     def _monitor(self):
+        looked = time.monotonic()
         while not self._monitor_stop.wait(self._progress_interval):
             self._volume_progress()
             with self._lock:
+                slept = time.monotonic() - looked > self._progress_interval + WATCH_GAP_SECONDS
+                looked = time.monotonic()
+                if slept:       # this computer slept, and the radar work with it
+                    self._last_volume_progress = looked
                 stalled = self._active and time.monotonic() - self._last_volume_progress > self._idle_timeout
             if stalled:
                 error = TimeoutError(f"Simulated radar completed no volume for {self._idle_timeout:g} s; "
@@ -895,7 +902,7 @@ class LiveSimulatedRadar:
               f"history file(s) have no radar volume: {names}. "
               f"{self.outdir / 'radar' / 'manifest.json'} lists the volumes that "
               "were completed; `gpuwm simulated-radar HISTORY ... --config CONFIG.toml "
-              f"--outdir {self.outdir}` scans the rest.", file=sys.stderr)
+              f"--outdir {shell_word(self.outdir)}` scans the rest.", file=sys.stderr)
 
     def __enter__(self):
         return self
@@ -937,7 +944,7 @@ def site_catalog():
     """
     from gpuwm import rustwx
     result = subprocess.run([str(rustwx.require_simulated_radar_binary()), "--site-catalog"],
-                            capture_output=True, text=True, timeout=60, env=rustwx.renderer_env())
+                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, env=rustwx.renderer_env())
     if result.returncode:
         raise rustwx.SimulatedRadarRefusal(result.stderr.strip())
     catalog = json.loads(result.stdout)
@@ -1022,7 +1029,7 @@ def serving(outdir, address):
     listen = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     # It ends when this pipe closes, so a killed command leaves no server.
     process = subprocess.Popen([str(rustwx.require_simulated_radar_binary()), "--serve", str(outdir), "--listen", listen],
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=rustwx.renderer_env())
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=rustwx.renderer_env())
     try:
         line = process.stdout.readline()
         if not line:

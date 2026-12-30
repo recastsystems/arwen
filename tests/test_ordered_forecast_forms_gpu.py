@@ -148,8 +148,7 @@ def test_sparse_nssl_matches_ordinary(fast, monkeypatch, kind, nz, moist):
             expected = {"nssl2_scatter_radii" if radar else "nssl2_nucond_scatter"}
             # the solve takes the supersaturations the ice preparation has just computed, where that ran
             expected |= {"nssl2_prepare_ice", "nssl2_gs_supersaturation"} if step and not radar else {"nssl2_fused_gs"}
-            if nz <= 64:
-                expected.add("nssl2_registry_fall" if step else "nssl2_driver_support")
+            expected.add("nssl2_registry_fall" if step else "nssl2_driver_support")     # each up to 128 levels
             assert set(calls) == expected
 
 
@@ -222,14 +221,17 @@ def _several_cells(state, cfg, rw, dt):
 @pytest.mark.parametrize("mp,nz", [(8, 49), (8, 65), (18, 49), (28, 49), (28, 6)])
 def test_ordered_pack_matches_single_species(fast, monkeypatch, mp, nz):
     import cupy as cp
-    from gpuwm.core import dycore, ieva, moist, scalar_pack
+    from gpuwm.core import arwen_plus, dycore, ieva, moist, scalar_pack
 
     monkeypatch.setenv("ARWEN_PLUS", "1")
+    if mp == 28:
+        # The ordinary order of terms is the downscale child's; a forecast of its own takes the quicker joined kernels.
+        monkeypatch.setattr(arwen_plus, "_CHILD_PARTS", arwen_plus._CHILD_SETS[0][0])
     kernel = scalar_pack._kernel
     launches = []
 
-    def trace(name, count, weno=False, order=0, ordered=False, occupied=False):
-        call = kernel(name, count, weno, order, ordered, occupied)
+    def trace(name, count, weno=False, order=0, ordered=False, occupied=False, *args, **form):
+        call = kernel(name, count, weno, order, ordered, occupied, *args, **form)
 
         def logged(*args):
             launches.append((name, count, order, ordered, occupied))

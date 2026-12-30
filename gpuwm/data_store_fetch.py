@@ -17,7 +17,7 @@ import shutil
 
 from gpuwm import chem_table
 from gpuwm.chem_table import SourceRow, _freeze as freeze, _thaw as thaw
-from gpuwm import cds_credentials
+from gpuwm import cds_credentials, offline
 from gpuwm.source_credentials import (SourceCredential, CredentialLocation,
     credential_present, credential_facts, credential_location_display)
 from gpuwm.filesystem_paths import publish_new, replace_file_with_retry
@@ -293,6 +293,8 @@ def _http_get(url, headers=None, attempts=4):
                 return response.read()
         except OSError as error:
             last = error
+            if attempt + 1 == attempts or offline.refused(error):
+                break
             time.sleep(1.5 * (attempt + 1))
     raise ValueError(f'{url}: {last}')
 
@@ -469,6 +471,7 @@ def fetch(plan, *, cache_root=None, progress=print, client_factory=None, files=N
             elif r.acquisition.get('kind') == 'noaa_index':
                 index_range_download(r, part, progress=progress, opener=client_factory)
             else:
+                offline.refuse(f"{r.group} of {r.acquisition['site']}")      # its client opens connections of its own
                 try:
                     initializing = True
                     factory = client_factory

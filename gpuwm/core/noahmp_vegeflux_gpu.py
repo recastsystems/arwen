@@ -19,11 +19,11 @@ mis-fold FP32 ties at compile time.
 
 from __future__ import annotations
 
-from functools import lru_cache
 from typing import Sequence
 
 import numpy as np
 
+from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.noahmp_kernel_sources import compile_runtime_unit, runtime_unit
 import gpuwm.core.noahmp_libm as _libm
 import gpuwm.core.noahmp_vegeflux as _host
@@ -126,11 +126,14 @@ def _copy_constant(module, name: str, value: np.ndarray) -> None:
     target[...] = cp.asarray(value)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None, ready=True)
 def _module_on(_device: int, use_device_libm: bool = False,
                atan_profile: str = "glibc_2_39", selected_options: bool = False,
                melt_reset_esat: bool = False, fast_libm: bool = False):
     """The VEGE_FLUX translation unit on ONE card, constants uploaded.
+
+    The constants are copied on the stream of the window that asks first;
+    another window's launch waits for them.
 
     ``_device`` is a cache key and nothing else: it is the CURRENT device,
     which is where ``compile()`` loads and where ``_copy_constant`` writes.

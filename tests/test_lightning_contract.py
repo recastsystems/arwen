@@ -271,3 +271,16 @@ def test_native_monthly_input_rank_wall_is_named():
 
 # Release census replacements (reviewed against the merged sources).
 # Census: test_no_ftz_no_fma_shared_compile_route is covered by test_fast_default_and_strict_shared_compile_route.
+
+
+def test_a_store_gives_the_clock_of_its_checkpoint():
+    """In tiles the clock of the start went on after a restart, and no lightning came any more."""
+    import numpy as np
+    from gpuwm.core.lightning import next_activation, restored_clock
+    store = {"scratch/ltng_ltngacttime": np.array([1260.0], np.float32),
+             "scratch/ltng_calendar": np.array([1974, 4, 3, 12, 0, 0], np.int32)}
+    clock = restored_clock(store)
+    assert clock == {"activation": 1260.0, "calendar": [1974, 4, 3, 12, 0, 0]}
+    assert next_activation(clock["activation"], 1200.0, 60.0, 60.0) == 1320.0
+    assert next_activation(0.0, 1200.0, 60.0, 60.0) is None     # the clock of the start: never again
+    assert restored_clock({}) is None

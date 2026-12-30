@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import ctypes
+import os
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -157,3 +159,152 @@ def test_native_hash_abi_rejects_zero_workers(native_hasher):
         array.ctypes.data, array.nbytes, ctypes.addressof(prefix), 8))
     digests = (ctypes.c_ubyte * 32)()
     assert native_hasher(jobs, 1, 0, digests) == 2
+
+
+# ------------------------- a file that was touched or replaced, with the bytes as they were (gpuwm.held_file)
+
+
+def _hard_link(path):
+    os.link(path, path.with_suffix(".link"))
+
+
+def _link_come_and_gone(path):
+    _hard_link(path)
+    path.with_suffix(".link").unlink()
+
+
+def _read_only(path):
+    path.chmod(0o440)
+
+
+def _access_time(path):
+    now = path.stat()
+    os.utime(path, ns=(now.st_atime_ns + 10**9, now.st_mtime_ns))
+
+
+def _equal_copy(path):
+    copy = path.with_suffix(".copy")
+    copy.write_bytes(path.read_bytes())
+    copy.replace(path)
+
+
+def _flip_last_byte(path):
+    with path.open("r+b") as stream:
+        stream.seek(-1, 2)
+        byte = stream.read(1)
+        stream.seek(-1, 2)
+        stream.write(bytes([byte[0] ^ 1]))
+
+
+def _flip_behind_the_old_write_time(path):
+    was = path.stat()
+    _flip_last_byte(path)
+    os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
+
+
+def _status_time_alone(path, change):
+    """Runs ``change`` and holds that the status time of ``path``, and it alone, is new."""
+    before = path.stat()
+    time.sleep(0.05)            # the clock of the file system moves in steps
+    change(path)
+    after = path.stat()
+    for name in ("st_dev", "st_ino", "st_size", "st_mtime_ns"):
+        assert getattr(before, name) == getattr(after, name)
+    assert after.st_ctime_ns != before.st_ctime_ns
+
+
+_posix = pytest.mark.skipif(os.name == "nt", reason="Windows reports the creation time as the status time")
+
+
+@pytest.mark.parametrize("order", ["C", "F"])
+@pytest.mark.parametrize("change", [pytest.param(_hard_link, marks=_posix), pytest.param(_link_come_and_gone, marks=_posix),
+                                    pytest.param(_read_only, marks=_posix), pytest.param(_access_time, marks=_posix),
+                                    _equal_copy])
+def test_a_touched_or_replaced_file_with_the_same_bytes_goes_on(native_hasher, tmp_path, monkeypatch, capsys, change, order):
+    arrays = [np.asarray(np.arange(48, dtype=np.float32).reshape(6, 8) + n, order=order) for n in range(3)]
+    reader = _reader(tmp_path / "touched", arrays)
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)      # silent, as the preflight builds it
+    capsys.readouterr()
+    held = payload["field/0"]
+    for index in (0, 1):
+        path = reader.path / f"a{index:05d}.npy"
+        change(path) if change is _equal_copy else _status_time_alone(path, change)
+    assert payload["field/0"].tobytes() == held.tobytes() == arrays[0].tobytes()
+    assert payload.verified_array("field/1").tobytes() == arrays[1].tobytes()
+    assert payload.copying_reader().read_array("field/2").tobytes() == arrays[2].tobytes()
+    said = capsys.readouterr().out.splitlines()
+    assert len(said) == 1 and "a00000.npy" in said[0] and "goes on" in said[0]
+    # The checksum was taken once for each touched file: from here on only the identity is looked at.
+    monkeypatch.setattr(payload, "_holds_its_digest", lambda *_: pytest.fail("read again"))
+    for key in reader.arrays:
+        payload.verified_array(key)
+
+
+def test_a_copy_in_the_place_of_a_file_is_the_one_watched_from_then_on(native_hasher, tmp_path):
+    reader = _reader(tmp_path / "followed", [np.arange(48, dtype=np.float32)])
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)
+    path = reader.path / "a00000.npy"
+    _equal_copy(path)
+    first = payload["field/0"]
+    assert payload["field/0"] is first
+    time.sleep(0.05)
+    _flip_last_byte(path)
+    with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
+        payload["field/0"]
+
+
+def test_an_equal_copy_does_not_hide_a_change_of_the_mapped_file(native_hasher, tmp_path):
+    reader = _reader(tmp_path / "covered", [np.arange(48, dtype=np.float32)])
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)
+    path = reader.path / "a00000.npy"
+    good = path.read_bytes()
+    _flip_last_byte(path)               # the bytes the run has mapped
+    copy = path.with_suffix(".copy")
+    copy.write_bytes(good)
+    copy.replace(path)
+    with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
+        payload["field/0"]
+
+
+@_posix
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_a_changed_byte_behind_an_old_write_time_is_refused(native_hasher, tmp_path, capsys, order):
+    array = np.asarray(np.arange(48, dtype=np.float32).reshape(6, 8), order=order)
+    reader = _reader(tmp_path / "hidden", [array])
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)
+    capsys.readouterr()
+    _status_time_alone(reader.path / "a00000.npy", _flip_behind_the_old_write_time)
+    for _ in range(2):          # and it stays refused
+        with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
+            payload["field/0"]
+    assert not capsys.readouterr().out
+
+
+def test_a_new_write_time_is_refused_without_reading_the_file(native_hasher, tmp_path, monkeypatch):
+    reader = _reader(tmp_path / "written", [np.arange(48, dtype=np.float32)])
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)
+    time.sleep(0.05)
+    _flip_last_byte(reader.path / "a00000.npy")
+    monkeypatch.setattr(payload, "_holds_its_digest", lambda *_: pytest.fail("a new write time needs no reading"))
+    with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
+        payload["field/0"]
+
+
+@_posix
+def test_a_file_touched_without_end_is_refused(native_hasher, tmp_path, monkeypatch):
+    """Every look meets another new status time: refused after a few, not read for ever."""
+    from gpuwm import held_file
+    reader, rounds = _reader(tmp_path / "restless", [np.arange(48, dtype=np.float32)]), []
+    payload = prepared_store._CachePayload(reader, log=lambda _: None)
+    holds, path = payload._holds_its_digest, reader.path / "a00000.npy"
+
+    def touched_again(key, found):
+        rounds.append(key)
+        _status_time_alone(path, _link_come_and_gone)
+        return holds(key, found)
+
+    monkeypatch.setattr(payload, "_holds_its_digest", touched_again)
+    _status_time_alone(path, _read_only)
+    with pytest.raises(prepared_cache.PreparedCacheCorruptError, match="changed during mapped use"):
+        payload["field/0"]
+    assert len(rounds) == held_file.ROUNDS

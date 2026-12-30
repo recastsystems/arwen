@@ -35,7 +35,7 @@ def _module_present(name):
 def _probe(binary, flag, expected, env):
     try:
         result = subprocess.run([str(binary), flag], capture_output=True,
-                                text=True, timeout=10, env=env)
+                                text=True, encoding="utf-8", errors="replace", timeout=10, env=env)
     except (OSError, subprocess.SubprocessError) as error:
         return {"available": False, "status": "probe_failed", "detail": str(error),
                 "expected": expected}
@@ -70,7 +70,7 @@ def native_capabilities():
         features = {"status": "unavailable"}
         try:
             result = subprocess.run([str(binary), "--capabilities"], capture_output=True,
-                                    text=True, timeout=10, env=env)
+                                    text=True, encoding="utf-8", errors="replace", timeout=10, env=env)
             value = json.loads(result.stdout)
             if (result.returncode == 0 and isinstance(value, dict)
                     and value.get("schema") == "rw-simradar.capabilities/v1"
@@ -152,14 +152,10 @@ def describe():
     }
     for model, distribution, module, commit, entrypoint, requirements in (
         # gpuwm-hex has no radar option on its forecast door and no
-        # hexcore.simulated_radar module (wave2/hex, 21 Dec 2026); the commit
-        # this row used to name is in no hex history.  What it has is a radar
-        # column stream: GPUWM_HEX_RADAR_MINUTES=5|10 makes the forecast write
-        # the columns rw_mpas_convert field_set=full reads between histories
-        # (hexcore/forecast_start.py radar_streams), for a radar consumer.
+        # hexcore.simulated_radar module (21 Dec 2026); the commit this row
+        # used to name is in no hex history.
         ("hex", "gpuwm-hex", "hexcore.simulated_radar", None,
-         "none: gpuwm-hex forecast takes no radar option; GPUWM_HEX_RADAR_MINUTES=5 or 10 "
-         "writes radar column frames between histories for a radar consumer",
+         "none: gpuwm-hex forecast takes no radar option",
          ["a gpuwm-hex forecast option that forwards a radar request (gpuwm-hex has none)",
           "rw_mpas_convert field_set=full with the run mesh and initial vertical coordinate",
           "engine/companion compatibility admission for the installed artifacts"]),

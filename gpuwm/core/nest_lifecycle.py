@@ -8,6 +8,7 @@ schedule: it changes the domain set used to build the *next* leg.
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -522,24 +523,22 @@ def follower_label(grid_id, source=None) -> str:
 def validate_follow_tracks(domains, relocation, source, run_seconds=None):
     """Apply the existing track admission contract to each independent follower.
 
-    AT LOAD, which is the point.  The per-domain followers went through
-    their own cadence check inside the runner build, so a config whose
-    follow cadence the parent stash cannot serve was accepted by
-    ``gpuwm check``, accepted by a dry run, and refused only once the
-    runners were being built.  The refusal itself is unchanged and so is
-    the way out it names -- set ``cadence_seconds`` to a whole multiple of
-    the watched parent's ``history_interval_s`` -- it simply arrives while
-    the configuration is still the thing in front of the reader.  Both
-    doors call THIS function's refusals, so neither can admit what the
-    other refuses.
+    AT LOAD, which is the point: a refusal arrives while the configuration
+    is still the thing in front of the reader, and both doors call THIS
+    function's refusals, so neither can admit what the other refuses.  How
+    often a follower looks is free of its parent's history interval
+    (:mod:`gpuwm.core.signal_looks`).
     """
     from dataclasses import replace
     from pathlib import Path
     from gpuwm.experiment import (RelocationConfig, _refuse_unservable_track,
-                                   _refuse_unservable_follow_cadence,
-                                   _with_report_levels, _REL_TOL)
+                                   _with_report_levels, move_before_start,
+                                   say_next_step, say_step_cadence)
 
-    root_dt = float(domains[0].run.dt)
+    root = domains[0]
+    root_dt = (Fraction(root.time_step)
+               + Fraction(root.time_step_fract_num, root.time_step_fract_den))
+    adaptive = bool(getattr(root.run, "use_adaptive_time_step", False))
     base = Path(source).resolve().parent
     used = {}
 
@@ -557,40 +556,36 @@ def validate_follow_tracks(domains, relocation, source, run_seconds=None):
         follow = dc.follow
         if follow is not None and follow.moves:
             # A nest on its own list of moves: the rows of [[relocation.move]],
-            # with that table's refusals (strictly increasing, on whole root
-            # steps, inside the run).
+            # with that table's rules (strictly increasing, inside the run,
+            # taken on the first root step at or after their time).
             label = follower_label(dc.grid_id, source)
             RelocationConfig(enabled=True, grid_id=dc.grid_id, moves=follow.moves,
                              cadence_seconds=follow.cadence_seconds,
                              max_move_parent_cells=follow.max_move_parent_cells,
                              min_overlap_fraction=follow.min_overlap_fraction)
+            say_step_cadence(f"{label}: cadence_seconds", follow.cadence_seconds,
+                             root_dt, adaptive=adaptive, what="the nest is looked at")
             for move in follow.moves:
-                steps = float(move.at_seconds) / root_dt
-                if abs(steps - round(steps)) > _REL_TOL * max(1.0, abs(steps)):
-                    raise ValueError(
-                        f"{label}: moves at_seconds = {move.at_seconds} is not a "
-                        f"whole number of root steps (root dt = {root_dt} s); it "
-                        "can never fire.")
-                if run_seconds is not None and float(move.at_seconds) >= float(run_seconds):
+                taken = say_next_step(f"{label}: moves at_seconds", move.at_seconds,
+                                      root_dt, adaptive=adaptive, what="the nest moves")
+                if run_seconds is not None and taken >= float(run_seconds):
                     raise ValueError(
                         f"{label}: moves at_seconds = {move.at_seconds} is at or "
                         f"past the end of the run (run_seconds = {run_seconds}); "
                         "it can never fire.")
+                early = move_before_start(domains, dc.grid_id, move.at_seconds)
+                if early is not None:
+                    raise ValueError(f"{label}: moves {early}.")
         elif follow is not None:
             label = follower_label(dc.grid_id, source)
+            say_step_cadence(f"{label}: cadence_seconds", follow.cadence_seconds,
+                             root_dt, adaptive=adaptive, what="the nest is looked at")
             reserve(follow.track, label)
             policy = RelocationConfig(enabled=True, grid_id=dc.grid_id,
                 follow=follow.tracker, track=follow.track,
                 cadence_seconds=follow.cadence_seconds,
                 max_move_parent_cells=follow.max_move_parent_cells,
                 min_overlap_fraction=follow.min_overlap_fraction)
-            # The knobs this refusal names live in the follower's own
-            # tables here, not in a [relocation] the configuration may
-            # not have at all.
-            _refuse_unservable_follow_cadence(policy, domains, label,
-                                              root_dt=root_dt,
-                                              table=FOLLOWER_TABLE,
-                                              follow_table=FOLLOWER_TABLE)
             # ONLY WHERE THERE IS A TRACK.  The track refusals read the
             # block they are about -- output_level, the emission interval
             # -- so asking them about a follower that declares no
@@ -601,7 +596,7 @@ def validate_follow_tracks(domains, relocation, source, run_seconds=None):
             # gpuwm/experiment.py, which asks only when track is present.
             if follow.track is not None:
                 _refuse_unservable_track(policy, domains, label, root_dt=root_dt,
-                    whole_root_steps=lambda t: abs(t/root_dt-round(t/root_dt)) <= _REL_TOL*max(1.,abs(t/root_dt)))
+                                         adaptive=adaptive)
                 policy = _with_report_levels(policy, label)
             dc = replace(dc, follow=replace(follow, tracker=policy.follow))
         resolved.append(dc)
@@ -668,3 +663,4 @@ def merged_retirements(live, *, birth_times, t: float) -> list[dict]:
                          "overlap_fraction": overlap,
                          "merge_overlap": min(fractions)})
     return rows
+

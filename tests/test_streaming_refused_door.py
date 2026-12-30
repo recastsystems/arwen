@@ -1,4 +1,4 @@
-"""Concrete streaming operation refusals survive the public CLI boundary."""
+"""A refusal of [tiles] reaches the user of the command line as the loader wrote it."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import textwrap
 from gpuwm import cli
 
 
-def _nested_tiles_on_config(tmp_path):
-    """A streamed child requiring the unimplemented moving-store rebuild."""
-    path = tmp_path / "nested_tiles_on.toml"
+def _narrow_halo_config(tmp_path):
+    """Tiles whose margin is narrower than what one step reads past the edge of a tile."""
+    path = tmp_path / "narrow_halo.toml"
     path.write_text(textwrap.dedent("""\
         [experiment]
         name = "synth"
@@ -38,17 +38,9 @@ def _nested_tiles_on_config(tmp_path):
 
         [tiles]
         mode = "on"
-        store = "device"
+        halo = 2
         tile_nx = 96
         tile_ny = 96
-
-        [relocation]
-        enabled = true
-        grid_id = 2
-        [[relocation.move]]
-        at_seconds = 120.0
-        di_parent_cells = 1
-        dj_parent_cells = 0
 
         [[domain]]
         grid_id = 1
@@ -78,16 +70,14 @@ def _nested_tiles_on_config(tmp_path):
 
 
 def test_check_prints_the_streaming_refusal_and_exits_2(tmp_path, capsys):
-    path = _nested_tiles_on_config(tmp_path)
+    path = _narrow_halo_config(tmp_path)
     code = cli.main(["check", str(path)])
     err = capsys.readouterr().err
     assert code == 2, err
-    # The core's own sentence, verbatim subject matter: the refusal names
-    # the concrete missing moving-store operation.
-    assert "moving a streamed child" in err and "host store" in err
-    # The remedy paragraph survives at the boundary instead of being
-    # buried under stack frames.
-    assert "remedy" in err
+    # The core's own sentence: the key, the domain and what would go wrong.
+    assert "[tiles] halo = 2 is too narrow for d01" in err and "would be wrong" in err
+    # What to do instead survives at the boundary and is not buried under stack frames.
+    assert "Leave halo out of the" in " ".join(err.split())
     # A refusal is one message, never a traceback.
     assert "Traceback (most recent call last)" not in err
 
@@ -99,7 +89,7 @@ def test_the_refusal_text_is_the_loaders_own(tmp_path, capsys):
     from gpuwm.core.streaming import StreamingRefused
     from gpuwm.domain_wizard import experiment_from_text
 
-    path = _nested_tiles_on_config(tmp_path)
+    path = _narrow_halo_config(tmp_path)
 
     with pytest.raises(StreamingRefused) as caught:
         experiment_from_text(path.read_text(encoding="utf-8"),

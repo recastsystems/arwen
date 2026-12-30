@@ -7,15 +7,23 @@ operations; only small coefficient assets live on the host.
 from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 import numpy as np
+from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.thompson_contract import TableAsset, read_validated_table_asset
 
 TABLE_ROOT = Path(__file__).resolve().parents[1] / 'data/wrf_radiation/gsfcsw'
 TABLE_ASSET = TableAsset('coefficients.f32',9896,'a23e21798425039a82cf799f81c638a9f6bb7b0562c586829f05bdff10abc533')
+#: Layers the shipped unit's workspace holds.  A deeper column compiles the
+#: same unit with every slot of the workspace as long as its own column needs.
 MAX_LAYERS = 128
 WORKSPACE_WORDS = 32677
 COLUMN_CHUNK = 4096
+#: The bounds a slot of the workspace takes, with L = the interfaces it holds
+#: (129 in the shipped unit): elements there, multiple of L, elements beside.
+_SLOT_EXTENTS = {1: (0, 1), 3: (0, 3), 129: (1, 0), 130: (1, 1), 131: (1, 2),
+                 258: (2, 0), 260: (2, 2), 520: (4, 4), 1430: (11, 11)}
 
 def workspace_columns(columns):
     return min((int(columns)+31)//32*32,COLUMN_CHUNK)
@@ -23,6 +31,63 @@ def workspace_columns(columns):
 def workspace_bytes(columns):
     """Bounded call workspace, also charged by forecast preflight."""
     return workspace_columns(columns)*WORKSPACE_WORDS*4
+
+def deep_source(source, nlay):
+    """``source`` with a workspace for ``nlay`` layers, and its words a column.
+
+    A slot holds 2*n+16 words for n elements and its pointer stands n+8 words
+    in (tools/gsfcsw_wrf461_oracle/generate.py).  Only those lengths, the
+    offsets behind them and the zero column of the entry change; no statement
+    of the scheme does.  At 128 layers the text comes back as it was.
+    """
+    import re
+    interfaces=int(nlay)+1
+    moved=0
+    def slot(match):
+        nonlocal moved
+        head,offset,middle,shift,tail=match.groups()
+        extent=int(shift)-8
+        if extent not in _SLOT_EXTENTS or int(offset)%32:
+            raise RuntimeError('unexpected slot in the GSFC workspace')
+        per,beside=_SLOT_EXTENTS[extent]
+        wanted=per*interfaces+beside
+        text=f'{head}{int(offset)+32*moved}{middle}{wanted+8}{tail}'
+        moved+=2*(wanted-extent)
+        return text
+    def table(match):
+        return f'{match[1]}{int(match[2])+32*moved}{match[3]}'
+    lines=[]; slots=0
+    for line in source.split('\n'):
+        line,n=re.subn(r'^(    gsfc_ptr<\w+> \w+_storage = gsfc_ptr<\w+>\(\(\w+ \*\)\(workspace \+ )(\d+)(\),32\); gsfc_ptr<\w+> \w+ = \w+_storage \+ )(\d+)(;)$',slot,line)
+        if not n:
+            # The 75-level ozone climatology keeps its length.
+            line,n=re.subn(r'^(    gsfc_ptr<real> p = gsfc_ptr<real>\(\(real \*\)\(workspace \+ )(\d+)(\),32\);)$',table,line)
+        slots+=n
+        lines.append(line)
+    text='\n'.join(lines)
+    if slots!=len(re.findall(r'\(workspace \+ \d',text)):
+        raise RuntimeError('unread slot in the GSFC workspace')
+    words=WORKSPACE_WORDS+moved
+    for old,new in ((f'#define GSFC_WORKSPACE_WORDS {WORKSPACE_WORDS}\n',f'#define GSFC_WORKSPACE_WORDS {words}\n'),
+                    ('float zero[129] = {}',f'float zero[{interfaces}] = {{}}')):
+        if text.count(old)!=1:
+            raise RuntimeError('the GSFC entry moved')
+        text=text.replace(old,new)
+    return text,words
+
+@lru_cache(maxsize=None)
+def _deep_text(nlay):
+    from gpuwm.core.kernels import module_source
+    return deep_source(module_source('gsfcsw'),nlay)
+
+@cuda_cache(maxsize=None)
+def _deep_module(nlay):
+    from gpuwm.core.kernels import MODULE_KEY_ROOT, compile_noftz_module
+    return compile_noftz_module('gsfcsw',_deep_text(nlay)[0],f'{MODULE_KEY_ROOT}:gsfcsw[GSFC_LAYERS={nlay}]')
+
+def launch_columns(columns,words):
+    """Columns of one launch of a deeper unit: as many as the bytes of the shipped unit's workspace hold."""
+    return max(32,workspace_columns(columns)*WORKSPACE_WORDS//words//32*32)
 
 def load_tables(root=None):
     """Refuse changed coefficient words before a physics call."""
@@ -45,8 +110,8 @@ def packed_columns(inputs,nlay,*,warm_rain=False,f_qi=True,f_qndrop=False,
     """
     import cupy as cp
     from gpuwm.core.kernels import load_module
-    if isinstance(nlay,bool) or not isinstance(nlay,(int,np.integer)) or not 2<=nlay<=MAX_LAYERS:
-        raise ValueError('GSFC shortwave requires 2 to 128 layers; larger columns exceed its allocated CUDA workspace')
+    if isinstance(nlay,bool) or not isinstance(nlay,(int,np.integer)) or nlay<2:
+        raise ValueError('GSFC shortwave requires at least 2 layers')
     if not 1<=int(julday)<=366: raise ValueError('julday must be 1 to 366')
     if not np.isfinite(solcon) or solcon<=0 or not np.isfinite(center_lat) or abs(center_lat)>90:
         raise ValueError('solcon must be positive and center_lat must be a valid latitude')
@@ -62,11 +127,18 @@ def packed_columns(inputs,nlay,*,warm_rain=False,f_qi=True,f_qndrop=False,
         if incoming.shape!=(a.shape[0],nlay):
             raise ValueError('incoming GSFC heating must have shape (ncol,nlay)')
         out[:,:nlay]=incoming
-    kernel=load_module('gsfcsw').get_function('gsfcsw_columns_kernel')
-    width=min(a.shape[0],COLUMN_CHUNK)
-    if workspace is None:
-        workspace=cp.empty((workspace_columns(width),WORKSPACE_WORDS),dtype=cp.float32)
-    if workspace.dtype!=cp.float32 or not workspace.flags.c_contiguous or workspace.size<workspace_columns(width)*WORKSPACE_WORDS:
+    width,words=min(a.shape[0],COLUMN_CHUNK),WORKSPACE_WORDS
+    if nlay<=MAX_LAYERS:
+        module=load_module('gsfcsw')
+    else:
+        module,words=_deep_module(int(nlay)),_deep_text(int(nlay))[1]
+        width=min(a.shape[0],launch_columns(a.shape[0],words))
+    kernel=module.get_function('gsfcsw_columns_kernel')
+    need=workspace_columns(width)*words
+    if workspace is None or (nlay>MAX_LAYERS and workspace.size<need):
+        # 32 columns are the least of a launch: a domain that small may need more than the shipped size.
+        workspace=cp.empty(need,dtype=cp.float32)
+    if workspace.dtype!=cp.float32 or not workspace.flags.c_contiguous or workspace.size<need:
         raise ValueError('GSFC workspace is too small or not contiguous float32')
     for first in range(0,a.shape[0],width):
         count=min(width,a.shape[0]-first)
@@ -112,7 +184,7 @@ class GSFCSWShortwaveRadiation:
         self.latitude_deg=cp.ascontiguousarray(self.latitude_deg,dtype=cp.float32)
         self.longitude_deg=cp.ascontiguousarray(self.longitude_deg,dtype=cp.float32)
         if self.latitude_deg.shape!=self.longitude_deg.shape: raise ValueError('radiation geography shapes differ')
-        if self.icloud not in (0,1,2): raise ValueError('icloud must be 0, 1 or 2')
+        if self.icloud not in (0,1,2,3): raise ValueError('icloud must be 0, 1, 2 or 3')
         self.center_lat=(float(cp.asnumpy(cp.mean(self.latitude_deg))) if self.center_lat is None else float(self.center_lat))
         if not np.isfinite(self.center_lat) or abs(self.center_lat)>90:
             raise ValueError("GSFC center latitude must be finite and within 90 degrees")
@@ -123,7 +195,8 @@ class GSFCSWShortwaveRadiation:
         import cupy as cp
         from gpuwm.core.physics import RadiationResult,_physics_period_seconds
         from gpuwm.core.dudhia import wrf_solar_geometry
-        from gpuwm.core.rrtmgp import cal_cldfra1, cal_cldfra2
+        from gpuwm.core.rrtmgp import cal_cldfra1
+        from gpuwm.core.cloud_fraction import settled_cloud_fraction
         from gpuwm.core.rrtmg_legacy import legacy_cloud_fraction_flags
         t=atmosphere['temperature']; nz,ny,nx=t.shape
         def cols(a): return cp.ascontiguousarray(a.transpose(1,2,0).reshape(ny*nx,a.shape[0]))
@@ -134,8 +207,9 @@ class GSFCSWShortwaveRadiation:
         f_qi,f_qs=legacy_cloud_fraction_flags(int(cfg.mp_physics))
         if self.icloud:
             qs=getattr(state,'qs',None)
-            if self.icloud == 2:
-                cf=grid(cal_cldfra2(cols(qc),cols(qi),f_qc=int(cfg.mp_physics)!=0,f_qi=f_qi))
+            cf=settled_cloud_fraction(fields,cols(qc),cols(qi),icloud=self.icloud,mp_physics=cfg.mp_physics,f_qi=f_qi,columns=cols)
+            if cf is not None:
+                cf=grid(cf)
             else:
                 cf=grid(cal_cldfra1(cols(atmosphere['qv']),cols(qc),cols(qi),cols(zero if qs is None else qs),cols(t),cols(atmosphere['pressure']),f_qc=int(cfg.mp_physics)!=0,f_qi=f_qi,f_qs=f_qs,mp_physics=int(cfg.mp_physics),f_ice_phy=cols(state.f_ice_phy) if int(cfg.mp_physics)==95 else None))
         else:

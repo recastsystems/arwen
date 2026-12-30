@@ -22,10 +22,22 @@ def _write(path, state, cfg):
         template_state=state, check_pinned=False)
 
 
-def _validate(path, state, cfg, store, scalars):
+def _validate(path, state, cfg, store, scalars, **more):
     return restart_stream.validate_streamed_restart(
         path, store, cfg, setup=restart_stream.capture_domain_setup(state),
-        template_state=state, scalars=scalars)
+        template_state=state, scalars=scalars, **more)
+
+
+def _with_member(path, monkeypatch, name, held):
+    """A checkpoint that holds one member the stepper keeps outside its store, and the run that reads it."""
+    cfg = _specified()
+    state = _clear_out_state(cfg, monkeypatch)
+    state.elapsed_seconds = 3600.
+    info = restart_stream.write_streamed_restart(
+        path, _store(state), cfg, scalars=physics_inventory.carrier_scalars(state),
+        setup=restart_stream.capture_domain_setup(state), template_state=state, check_pinned=False,
+        restart_only={name: held})
+    return state, cfg, _store(state), info.path
 
 
 def test_tile_checkpoint_before_seal_reads_only_the_ready_prefix(tmp_path, monkeypatch):
@@ -134,3 +146,29 @@ def test_tile_checkpoint_after_seal_uses_ordinary_full_setup(tmp_path, monkeypat
     assert set(expected) == set(actual)
     for key in expected:
         np.testing.assert_array_equal(actual[key], expected[key])
+
+
+@pytest.mark.parametrize("name, held, slot", [
+    ("hydro/routing/step", np.array(3, np.int64), ((), np.dtype(np.int64))),
+    ("hydro/exchange/status", np.zeros(5, np.int32), ((5,), np.dtype(np.int32))),
+    ("hydro/exchange/status", np.zeros(1, np.int32), ((1,), np.dtype(np.int32)))])
+def test_a_member_the_stepper_restores_comes_back_in_its_own_shape(tmp_path, monkeypatch, name, held, slot):
+    """THE BREAKAGE: rivers carried on in tiles or over cards stopped with "tuple index out of range" on their counters."""
+    state, cfg, store, path = _with_member(tmp_path / 'one.npz', monkeypatch, name, held)
+    validated = _validate(path, state, cfg, store, physics_inventory.carrier_scalars(state), restart_only_slots={name: slot})
+    back = validated.restart_only[name]
+    assert back.shape == held.shape and back.dtype == held.dtype and (back == held).all()
+
+
+def test_only_the_theta_of_a_parent_is_cut_to_its_lowest_level(tmp_path, monkeypatch):
+    from gpuwm.core.rasm import HELD_THETA
+    levels = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    state, cfg, store, path = _with_member(tmp_path / 'theta.npz', monkeypatch, HELD_THETA, levels)
+    validated = _validate(path, state, cfg, store, physics_inventory.carrier_scalars(state),
+                          restart_only_slots={HELD_THETA: ((1, 3, 4), np.dtype(np.float32))})
+    np.testing.assert_array_equal(validated.restart_only[HELD_THETA], levels[:1])
+    name = "hydro/exchange/status"      # the rivers of another network, which has more catchments than this one
+    state, cfg, store, path = _with_member(tmp_path / 'rivers.npz', monkeypatch, name, np.zeros(5, np.int32))
+    with pytest.raises(restart_stream.RestartRefused, match="this run restores it as"):
+        _validate(path, state, cfg, store, physics_inventory.carrier_scalars(state),
+                  restart_only_slots={name: ((1,), np.dtype(np.int32))})

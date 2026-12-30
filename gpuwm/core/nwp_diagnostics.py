@@ -63,7 +63,10 @@ def prepare(state, cfg):
     if not active(cfg) and not cfg.diag_print:
         return
     from gpuwm.core.kernels import get_kernel
-    state._native_nwp_prepared = True
+    # Set where this package fills and resets the maxima. THE BREAKAGE THIS PREVENTS: diag_print alone set it
+    # too, and with nwp_diagnostics = 0 nobody made HAIL_MAXK1 and HAIL_MAX2D (zeros in every frame), or, with
+    # NSSL and the other schemes gpuwm.core.hail sizes, nobody reset them after a frame.
+    state._native_nwp_prepared = active(cfg)
     s = state.existing_scratch
     n = cfg.ny*cfg.nx
     phb3 = np.int32(state.phb.ndim == 3)
@@ -150,6 +153,58 @@ def hourly_reflectivity_due(cfg) -> bool:
     return cfg.mp_physics in REFL_10CM_MICROPHYSICS
 
 
+#: ``refl_10cm_due`` of a step whose file is none of the output interval: the one at a run's last step.
+FILE_BESIDE_THE_INTERVAL = 2
+
+
+def reads_held_reflectivity(cfg) -> bool:
+    """Whether REFD_MAX reads, at every step, the reflectivity of the last step that had a file (strict numerics
+    without ``do_radar_ref``), and not each step's own."""
+    return bool(getattr(cfg, "nwp_diagnostics", 0) and not cfg.gsd_diagnostics and not hourly_reflectivity_due(cfg))
+
+
+def reflectivity_due(cfg, due, of_the_interval):
+    """The flag of a step.  THE BREAKAGE: a strict run stopped between two files computed reflectivity for the file at its
+    last step and took it into REFD_MAX, so the next file of the run carried on held a maximum the unbroken run has not."""
+    return FILE_BESIDE_THE_INTERVAL if due and not of_the_interval and reads_held_reflectivity(cfg) else due
+
+
+def held_reflectivity(state, refl_10cm_due):
+    """Before microphysics: the lowest level REFD_MAX goes on reading at a step whose file is beside the interval,
+    and, in a run whose storm trackers look between two files, at every step without a file."""
+    from gpuwm.core.signal_looks import FILE_ECHO_SLOT
+    kept = state.existing_scratch(FILE_ECHO_SLOT)
+    if kept is not None:
+        return None if refl_10cm_due and refl_10cm_due != FILE_BESIDE_THE_INTERVAL else kept
+    if refl_10cm_due != FILE_BESIDE_THE_INTERVAL:
+        return None
+    refl = state.existing_scratch("refl_10cm")
+    return state.existing_scratch("nwp_zero") if refl is None else refl[0].copy()
+
+
+def keep_file_reflectivity(state, held):
+    """Behind the maxima of a step with a file: its lowest level, for the steps up to the next one."""
+    from gpuwm.core.signal_looks import FILE_ECHO_SLOT
+    kept = state.existing_scratch(FILE_ECHO_SLOT)
+    refl = None if kept is None or held is not None else state.existing_scratch("refl_10cm")
+    if refl is not None:
+        kept[...] = refl[0]
+
+
+def reflectivity_beside(state, refl_10cm_due):
+    """Before the step of a file beside the interval: what puts that level back once the file is written, so the
+    checkpoint holds the one REFD_MAX goes on reading.  ``None`` for every other step."""
+    if refl_10cm_due != FILE_BESIDE_THE_INTERVAL:
+        return None
+    from gpuwm.core.streaming import live_scratch
+    held = [view[0].copy() for view in live_scratch(state, "refl_10cm")]
+
+    def put_back():
+        for place, view in enumerate(live_scratch(state, "refl_10cm")):
+            view[0] = held[place] if place < len(held) else 0.0
+    return put_back
+
+
 def window_weight(start_s, dt, interval_s, *, since_frame=None, fixed_step=False):
     """The share of the history interval so far that this step covers.
 
@@ -184,8 +239,8 @@ def window_weight(start_s, dt, interval_s, *, since_frame=None, fixed_step=False
     return dt / (before + dt)
 
 
-def update(state, cfg):
-    """Native end-of-step reset, non-PSD windows, then scheme-specific PSD."""
+def update(state, cfg, held=None):
+    """Native end-of-step reset, non-PSD windows, then scheme-specific PSD.  ``held``: :func:`held_reflectivity`."""
     if not active(cfg):
         return
     from gpuwm.core.kernels import get_kernel
@@ -194,7 +249,7 @@ def update(state, cfg):
     zero = s("nwp_zero")
     qg = getattr(state, "qg", None)
     rho = s("nwp_rho")
-    refl = s("refl_10cm")
+    refl = s("refl_10cm") if held is None else held
     fields = getattr(state.physics, "fields", {})
     n = cfg.ny*cfg.nx
     minutes = cfg.output_interval_s / 60
@@ -246,6 +301,7 @@ def update(state, cfg):
     # before it reads any species, so density stands in for the absent qg.
     update_psd(rho if qg is None else qg, rho, s("hail_maxk1"), s("hail_max2d"),
                mp_physics=mp, **kw)
+    keep_file_reflectivity(state, held)
     # Preserve the existing extended run maxima without changing native windows.
     import cupy as cp
     for name in ('hail_maxk1', 'hail_max2d'):

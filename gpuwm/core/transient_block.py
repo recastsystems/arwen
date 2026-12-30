@@ -43,6 +43,8 @@ import numpy as np
 ALIGN = 512
 #: The block grows in whole MiB, so a few bytes of drift do not reallocate it.
 GROW_QUANTUM = 1 << 20
+#: How the names of the older RRTMG's leases begin.
+RADIATION = "rrtmg_"
 
 
 def _round_up(n: int, unit: int) -> int:
@@ -57,7 +59,16 @@ class TransientBlock:
         self.buffer = None
         #: The most bytes any lease has asked for (carved plus overflow).
         self.high_water = 0
+        #: The same without the radiation's leases (:meth:`give_back_radiation`).
+        self.beside_radiation = 0
         self.active = None
+        #: Whether cumulus works here between the boundary layer and the dynamics (gpuwm.core.gfl_lanes.work_in_block).
+        self.lends_cumulus = False
+        #: Whether arrays cut from the buffer outlive their lease (gpuwm.core.resident_workspace.bind,
+        #: gpuwm.core.step_scratch): the buffer then stays on the card whatever is dropped here.
+        self.keeps_views = False
+        #: Whether the radiation's leases make the block larger (:meth:`radiation_may_grow`).
+        self.radiation_grows = True
         #: Receipt counters: block reallocations and bytes served from the pool.
         self.grows = 0
         self.overflow_bytes = 0
@@ -66,7 +77,8 @@ class TransientBlock:
     def capacity(self) -> int:
         return 0 if self.buffer is None else int(self.buffer.nbytes)
 
-    def lease(self, owner: str, need: int = 0) -> "Lease":
+    def lease(self, owner: str, need: int = 0, *, guest: bool = False) -> "Lease":
+        """The block for one scheme call; a ``guest`` takes it as large as it is and asks for no size of its own."""
         if self.active is not None and self.active.owner == owner:
             # A scheme never nests its own calls: a lease of the same owner
             # still open is one an exception left behind; its views are dead.
@@ -77,20 +89,76 @@ class TransientBlock:
                 f"{self.active.owner!r} holds it; two schemes would write the "
                 "same bytes (gpuwm.core.transient_block)")
         want = max(int(self.high_water), int(need))
-        if want > self.capacity:
-            self.buffer = None
-            if self.xp.__name__ == "cupy":
-                self.xp.get_default_memory_pool().free_all_blocks()
-                # An ensemble member allocates from its own pool, and the
-                # block just dropped went back there.
-                own = getattr(getattr(self.xp.cuda.get_allocator(), "__self__", None), "pool", None)
-                if own is not None:
-                    own.free_all_blocks()
+        radiation = owner.startswith(RADIATION)
+        if not radiation and not guest:
+            self.beside_radiation = max(self.beside_radiation, int(need))
+        guest = guest or (radiation and not self.radiation_grows)
+        if want > self.capacity and not guest:
+            self._drop()
             self.buffer = self.xp.empty(_round_up(want, GROW_QUANTUM), dtype=np.uint8)
             self.grows += 1
-        lease = Lease(self, owner)
+        lease = Lease(self, owner, guest)
         self.active = lease
         return lease
+
+    def radiation_may_grow(self, grows: bool) -> None:
+        """Whether the radiation's calls set the block's size, or work in what the other schemes made it.
+
+        THE BREAKAGE: 320 x 280 x 129 in tiles on 5,120 MiB. The first radiation call came before the step had made its
+        arrays, took one wave and left a block of 1,852 MiB for the whole run. The microphysics' tables, counted in the
+        plan, had no room in the same step. A later call that made the block larger would have cost the old buffer
+        too: the step's arrays cut from it keep it on the card. So the calls of a deep column take what the block has,
+        and the rest from the pool, which gives unused memory back where a later request finds no room.
+        """
+        self.radiation_grows = bool(grows)
+
+    def _drop(self) -> None:
+        self.buffer = None
+        if self.xp.__name__ == "cupy":
+            self.xp.get_default_memory_pool().free_all_blocks()
+            # An ensemble member allocates from its own pool, and the
+            # block just dropped went back there.
+            own = getattr(getattr(self.xp.cuda.get_allocator(), "__self__", None), "pool", None)
+            if own is not None:
+                own.free_all_blocks()
+
+    def ask(self, nbytes: int) -> None:
+        """Have room for ``nbytes`` from the next lease on, for a scheme that takes what the block has."""
+        self.high_water = max(int(self.high_water), int(nbytes))
+        self.beside_radiation = max(self.beside_radiation, int(nbytes))
+
+    def give_back_radiation(self) -> None:
+        """Give back what only the radiation asked for, before a call that takes fewer columns at a time.
+
+        THE BREAKAGE: 320 x 280 x 129 in tiles on 6,144 MiB. The first radiation call grew the block to 1,852 MiB, found
+        no room for its next array and was made again in fewer columns, beside the same 1,852 MiB: the run ended in its
+        first step at the least width too.
+        """
+        if self.active is not None and self.active.owner.startswith(RADIATION):
+            self.active.close()                     # Left behind by the call that failed.
+        if self.active is None:
+            self.high_water = self.beside_radiation
+            if self.capacity > _round_up(self.high_water, GROW_QUANTUM):
+                self._drop()
+
+    def step_aside(self) -> bool:
+        """Give the whole buffer back for one radiation call, which then holds only what it takes itself.
+
+        THE BREAKAGE: 320 x 280 x 129 in tiles on 6,144 MiB. MYNN's pieces had made the block 988 MiB, the narrowest
+        radiation call used a third of it and put 762 MiB of its own beside it. The plan counts the larger of the two
+        phases, not both, and the run ended 28 MiB short at its second radiation call.
+        """
+        if self.active is not None and self.active.owner.startswith(RADIATION):
+            self.active.close()                     # Left behind by the call that failed.
+        if self.active is not None or self.keeps_views:
+            return False
+        self.high_water = 0
+        self._drop()
+        return True
+
+    def come_back(self) -> None:
+        """After such a call: the next lease has the room the other schemes asked for again."""
+        self.high_water = max(int(self.high_water), int(self.beside_radiation))
 
     def receipt(self) -> dict:
         return {"capacity_bytes": self.capacity, "high_water_bytes": int(self.high_water),
@@ -100,9 +168,11 @@ class TransientBlock:
 class Lease:
     """One scheme call's borrowing of a :class:`TransientBlock`."""
 
-    def __init__(self, block: TransientBlock, owner: str):
+    def __init__(self, block: TransientBlock, owner: str, guest: bool = False):
         self.block = block
         self.owner = owner
+        #: A lease that leaves the block's size alone: an array the block has no room for takes no place in it.
+        self.guest = guest
         self.offset = 0
         self.closed = False
 
@@ -112,9 +182,11 @@ class Lease:
             raise RuntimeError(f"transient block: {self.owner!r} took from a closed lease")
         nbytes = int(nbytes)
         start = _round_up(self.offset, ALIGN)
-        self.offset = start + nbytes
         block = self.block
-        if self.offset <= block.capacity:
+        fits = block.buffer is not None and start + nbytes <= block.capacity      # An empty array fits in no block too.
+        if fits or not self.guest:
+            self.offset = start + nbytes
+        if fits:
             return block.buffer[start:start + nbytes]
         block.overflow_bytes += nbytes
         return block.xp.empty(nbytes, dtype=np.uint8)
@@ -133,6 +205,8 @@ class Lease:
         self.closed = True
         block = self.block
         block.high_water = max(int(block.high_water), int(self.offset))
+        if not self.owner.startswith(RADIATION) and not self.guest:
+            block.beside_radiation = max(block.beside_radiation, int(self.offset))
         if block.active is self:
             block.active = None
 

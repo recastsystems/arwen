@@ -28,13 +28,16 @@ them on a storm-scale nest and leave its parent alone. Then run the file as
 any other: `gpuwm go my-domain.toml`. The log names each option that is on. None
 of the three changes the prepared start or boundaries.
 
-A run streamed in tiles (`[tiles]`) refuses `pbl3d_opt` and `cloud_shadow_3d`
-by name: both read neighbouring columns a tile does not hold. A run split across
-cards (`[devices]`) refuses `cloud_shadow_3d`, whose ray to a low sun crosses
-more columns than a slab's halo, and runs `pbl3d_opt`: its terms reach one column
-either way and QKE crosses the seam every step, so a split run gives the
-resident run's numbers (Norway, 3 km, 300 x 240, 30 min: every field of the
-history equal). `p3_wet_ice_refl` reads one cell at a time and runs in both.
+A run streamed in tiles (`[tiles]`) refuses `cloud_shadow_3d` by name: its ray to
+a low sun crosses more columns than a tile holds. `pbl3d_opt` runs in tiles: its
+terms reach one column either way. A run split across
+cards (`[devices]`) runs both. The terms of `pbl3d_opt` reach one column either
+way and QKE crosses the seam every step, so a split run gives the resident run's
+numbers (Norway, 3 km, 300 x 240, 30 min: every field of the history equal). For
+`cloud_shadow_3d`, whose ray to a low sun crosses more columns than a slab's
+halo, the cards put the whole domain's cloud together at each radiation call
+([MULTIGPU.md](public/MULTIGPU.md)); `[devices] hosts` refuses it.
+`p3_wet_ice_refl` reads one cell at a time and runs in both.
 Packed ensembles run members with any of the three on the ordinary member
 driver.
 

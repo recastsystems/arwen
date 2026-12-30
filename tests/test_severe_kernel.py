@@ -1,4 +1,5 @@
 """What the severe weather fields mean, checked on columns with a known answer. No card."""
+import copy
 import dataclasses
 
 import numpy as np
@@ -87,6 +88,44 @@ def test_helicity_is_wrf_s_up_heli_max_of_the_step(step, monkeypatch, own):
         assert np.array_equal(-out[least], turned), least
         seen += (most > 0).sum()
     assert seen > 20
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_one_launch_folds_every_layer_as_wrf_s_smoother_and_copies_do(step, monkeypatch, own):
+    """Two windows of 2-5 km and the 0-1, 0-2 and 0-3 km maxima over three steps, words and boundary rows of the host's fold;
+    the severe set makes the same fields from the shared columns as from its own."""
+    monkeypatch.setattr(uh_diag, "own_hemisphere", lambda: own)
+    rng = np.random.default_rng(12)
+    layers = {"both": (2000.0, 5000.0), "01": (0.0, 1000.0), "02": (0.0, 2000.0), "03": (0.0, 3000.0)}
+    ours, hosts = ({name: np.zeros(SHAPE[1:], "f4") for name in layers} for _ in range(2))
+    late, rose = np.zeros(SHAPE[1:], "f4"), 0
+    for number in range(3):
+        state = uneven(rng, top=9000.0)            # 300 m levels: three lie wholly in 0-1 km
+        cfg = host.config(SHAPE)
+        columns, low = np.empty((4, *SHAPE[1:]), "f4"), np.empty(SHAPE[1:], "f4")
+        severe.helicity_columns(state, cfg, columns, low)
+        alone = np.empty_like(columns)
+        severe.helicity_columns(state, cfg, alone)
+        assert np.array_equal(columns[:3], alone[:3])
+        before = {name: plane.copy() for name, plane in ours.items()}
+        severe.helicity_maxima(state, cfg, columns, low, ours["both"], late if number else None, ours["01"], ours["02"], ours["03"])
+        for name, (bottom, top) in layers.items():
+            uh, use = uh_diag.cal_helicity_uh_columns_np(
+                state.u, state.v, state.w, state.php, state.phb, state.msfu, state.msfv, state.ht, state.dn, state.dnw,
+                state.fnm, state.fnp, state.cf1, state.cf2, state.cf3, 1e-3, 1e-3, bottom_m=bottom, top_m=top)
+            uh_diag.apply_uh_smoother_max_np(uh, use, hosts[name], state.f)
+            assert np.array_equal(ours[name], hosts[name]), (number, name)
+            rose += (ours[name] > before[name]).sum()
+        if not number:
+            assert not late.any()
+            first = ours["both"].copy()
+    assert rose > 60 and (late > 0).any() and np.array_equal(np.maximum(first, late), ours["both"])
+    shared, single = uneven(np.random.default_rng(13)), uneven(np.random.default_rng(13))
+    severe.helicity_columns(shared, host.config(SHAPE), columns, low)
+    severe.update(shared, host.config(SHAPE), columns)
+    severe.update(single, host.config(SHAPE))
+    for slot in severe.HISTORY:
+        assert np.array_equal(shared._scratch[slot], single._scratch[slot], equal_nan=True), slot
 
 
 def map_gust(z, thv, u, v, e, u10, ust, thvg, wthv):
@@ -291,7 +330,9 @@ def test_only_the_first_frame_gets_a_gust_of_its_own():
     assert severe.at_start(state)
     wind = np.full(SHAPE[1:], 5.0, "f4")
     resumed = dict(U10=wind, V10=wind, GUST10=wind, MAX_GUST10=0 * wind)
-    assert severe.fill_start(resumed) is resumed and severe.fill_start({"U10": wind}) == {"U10": wind}
+    from tilestream.harness import make_config
+    cfg = make_config(40, 40)
+    assert severe.fill_start(resumed, cfg) is resumed and severe.fill_start({"U10": wind}, cfg) == {"U10": wind}
 
 
 def test_a_split_run_carries_the_helicity_s_reach():
@@ -303,9 +344,8 @@ def test_a_split_run_carries_the_helicity_s_reach():
     assert stage_halo_radius(on) >= 3 + on.time_step_sound + UH_DIAGNOSTIC_HALO_CELLS
 
 
-def test_a_chain_of_segments_gives_the_extremes_of_the_unbroken_run(step, monkeypatch):
+def test_a_chain_of_segments_gives_the_extremes_of_the_unbroken_run(step):
     """A following child's segments each start their clock at 0; the maxima count from the chain's start."""
-    monkeypatch.setattr(severe, "_ran_before", 0.0)
     dt, every, segment, total = 6.0, 5, 10, 60       # a frame every 30 s, a segment every minute, six minutes
     x = np.arange(SHAPE[2]) * 1000.0
 
@@ -322,12 +362,12 @@ def test_a_chain_of_segments_gives_the_extremes_of_the_unbroken_run(step, monkey
             if state is None or (chained and n % segment == 0):
                 earlier = state
                 state = host.state(SHAPE, wind=(15.0, 4.0), qg=0.0, qng=4e3, u10=6.0, v10=1.0, elapsed=0.0)
-                severe.ran_before(n * dt if chained else 0.0)
+                before = n * dt if chained else 0.0
                 if earlier is not None:              # what the warm start carries, the extremes are the frame's
                     for slot in severe.FILTER_SLOTS:
                         state.scratch(SHAPE[1:], slot)[:] = earlier._scratch[slot]
             weather(state, n)
-            out = step(state, severe_diagnostics_start_minutes=2.0)
+            out = step(state, severe_diagnostics_start_minutes=2.0, ran_before=before)
             if (n + 1) % every == 0:
                 frames.append({name: plane.copy() for name, plane in out.items()})
                 for slot in severe.RESET_SLOTS:
@@ -348,17 +388,46 @@ def test_a_chain_of_segments_gives_the_extremes_of_the_unbroken_run(step, monkey
 
 
 
+def test_two_following_nests_of_one_process_count_from_their_own_starts():
+    """THE BREAKAGE: the time a chain had run stood in the module, so the segment that began last set it for every nest of
+    the process, and the first one to end set it to 0.  Asked in turn and side by side, as whole nest, window and copy."""
+    import threading
+    from types import SimpleNamespace
+    from gpuwm.config import piece_of
+    from tilestream.harness import make_config
+    fresh = dataclasses.replace(make_config(60, 40), severe_diagnostics_start_minutes=15.0)
+    later = dataclasses.replace(fresh, ran_before=3600.0)
+    state = SimpleNamespace(elapsed_seconds=60.0)
+    expected, wrong = ((fresh, False), (later, True)), []
+    together = threading.Barrier(2, timeout=30)
+
+    def ask(cfg, counts):
+        for form in (cfg, dataclasses.replace(cfg, dt=1.0), piece_of(cfg, nx=30, ny=20), copy.deepcopy(cfg)):
+            together.wait()
+            if severe.counting(state, form) is not counts:
+                wrong.append((form.ran_before, form.nx))
+
+    threads = [threading.Thread(target=ask, args=case) for case in expected]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not wrong
+    for cfg, counts in expected * 2:
+        assert severe.counting(state, cfg) is counts
+    assert fresh == dataclasses.replace(later, ran_before=0.0) == later      # no setting: no comparison sees it
+
+
 def test_only_the_first_segment_of_a_chain_gets_a_start_gust(monkeypatch):
     """A later segment's first file is not the start of the forecast, on the whole and on the tiled route."""
-    monkeypatch.setattr(severe, "_ran_before", 0.0)
     wind = np.full(SHAPE[1:], 5.0, "f4")
     frame = dict(U10=wind, V10=wind, GUST10=0 * wind, MAX_GUST10=0 * wind)
-    severe.ran_before(900.0)
-    assert severe.fill_start(frame) is frame
-    severe.ran_before(0.0)
+    from tilestream.harness import make_config
+    first = make_config(40, 40)
+    assert severe.fill_start(frame, dataclasses.replace(first, ran_before=900.0)) is frame
     monkeypatch.setitem(__import__("sys").modules, "cupy", None)
     with pytest.raises(ImportError):                   # the start itself is made on the card
-        severe.fill_start(frame)
+        severe.fill_start(frame, first)
 
 
 def test_a_split_domain_gives_the_same_words(step):

@@ -258,7 +258,8 @@ def test_the_default_suites_radiation_is_the_one_that_needed_a_recipe():
     # The second entry is the column-cumulus table's adapter (New SAS,
     # cu_physics = 96), whose constructor requires its row's cu_physics; this
     # audit caught it the day its suite joined the template walk.
-    assert by_recipe == {"RRTMGLegacyRadiation", "ColumnCumulus", "Cam3Radiation"}, (
+    # Kain-Fritsch: the previous scheme is the same class with another number.
+    assert by_recipe == {"RRTMGLegacyRadiation", "ColumnCumulus", "Cam3Radiation", "KainFritsch"}, (
         f"recipes now cover {sorted(by_recipe)}; every other shipped adapter "
         "is a dataclass or empty-constructible, and a new entry here is a "
         "new scheme that could not be rebuilt without one")
@@ -303,3 +304,36 @@ def test_a_registry_column_cumulus_twin_keeps_its_row(monkeypatch):
     assert type(twin) is type(domain) and twin is not domain
     assert twin.spec is domain.spec and twin._driver is None
     assert twin.restart_identity() == domain.restart_identity()
+
+
+@pytest.mark.parametrize("module_name, class_name", [
+    ("gpuwm.core.radiation_composition", "ColumnTableRadiation"),
+    ("gpuwm.core.flg_radiation", "FLGRadiation"),
+    ("gpuwm.core.flg_composition", "NativeFLGComposition")])
+def test_every_radiation_scheme_a_namelist_can_select_can_be_tiled(module_name, class_name):
+    """Goddard (5) and Fu-Liou-Gu (7) are in no named suite: a run in tiles stopped after its preparation."""
+    pytest.importorskip("cupy")
+    adapter = getattr(importlib.import_module(module_name), class_name)
+    assert streaming.twin_support(adapter) == streaming.TWIN_BY_RECIPE
+    recipe = streaming._TWIN_RECIPES[f"{module_name}:{class_name}"]
+    declared = {p.name for p in inspect.signature(adapter).parameters.values()
+                if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+    assert declared <= recipe.reproduces
+
+
+@pytest.mark.parametrize("scheme, edrates", [(1, False), (99, False), (99, True)])
+def test_a_tile_runs_the_kain_fritsch_scheme_the_domain_runs(scheme, edrates):
+    """``cu_physics = 99`` stopped every run in tiles: a tile's copy was built as the newer scheme."""
+    kf = pytest.importorskip("gpuwm.core.kf")
+    domain = kf.KainFritsch(scheme, kf_edrates=edrates)
+    twin = streaming._tile_scheme(domain, None, None)
+    assert twin is not domain and (twin.scheme, twin.kf_edrates) == (scheme, edrates)
+
+
+def test_the_3d_turbulence_terms_do_not_keep_a_domain_whole():
+    from gpuwm.config import RunConfig
+    keys = dict(nx=96, ny=80, nz=40, dx=3000.0, dy=3000.0, ztop=20000.0, dt=15.0,
+                run_seconds=3600.0, moist=True, km_opt=4)
+    assert streaming.cannot_run_in_tiles(RunConfig(**keys, pbl3d_opt=1)) is None
+    # Nor does the sun's slanted ray: the windows put the domain's cloud together first (tilestream.whole_values).
+    assert streaming.cannot_run_in_tiles(RunConfig(**keys, cloud_shadow_3d=1)) is None

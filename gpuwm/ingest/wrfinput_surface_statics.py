@@ -78,9 +78,9 @@ def surface_static_dispositions(cfg) -> Mapping[str, str]:
 
 
 def _read_mass_2d(restored, names) -> dict[str, np.ndarray]:
-    """``names`` from the file behind ``restored``, each (ny, nx) float32."""
+    """``names`` from the file behind ``restored``, each float32 on the rows it holds."""
     from gpuwm import netcdf_bridge
-    from gpuwm.ingest.wrfinput import _read_numeric
+    from gpuwm.ingest.wrfinput import _read_numeric, rows_held
 
     shape = (int(restored.dimensions["south_north"]),
              int(restored.dimensions["west_east"]))
@@ -101,7 +101,7 @@ def _read_mass_2d(restored, names) -> dict[str, np.ndarray]:
                     "so it would be read onto the wrong columns")
             if not np.all(np.isfinite(value)):
                 raise ConfigurationRefused(f"{restored.path} {name} holds non-finite words")
-            out[name] = value
+            out[name] = rows_held(restored, value)
     return out
 
 

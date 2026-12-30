@@ -281,6 +281,7 @@ def door_reconciled_soil_category(static, fields: Mapping[str, object],
         iswater=int(landuse_attrs["ISWATER"]),
         islake=int(landuse_attrs["ISLAKE"]),
         isice=int(landuse_attrs["ISICE"]),
+        isoilwater=int(landuse_attrs.get("ISOILWATER", 14)),
         soil_temperature=reconciler_soil_temperature(fields),
         sst=reconciler_sst(fields))
 
@@ -1099,6 +1100,50 @@ def _announce_soil_temperature_repair(receipt):
             file=sys.stderr)
 
 
+#: What a temperature 3 m down can be; a TMN outside it is no measurement.
+DEEP_SOIL_RANGE_K = (170.0, 400.0)
+
+
+def deep_soil_temperature_in_use(mapped, *, land, skin, ice=None, held=None, parent=None):
+    """TMN as a land model may run on it, from the static map's: for a start, a move, a birth and a downscaled child.
+
+    The map (``SOILTEMP`` lowered to the terrain) holds 0 on water, so under sea and lake ice too.  A geo_em file can
+    hold 0 on the land of an island its coarse source does not know; the static build here fills such land itself.
+    real.exe runs on none of that: land outside 170..400 K takes the skin temperature, water its own
+    (module_initialize_real.F), and ice 271.4 K.
+
+    THE BREAKAGE THIS PREVENTS: a moved or newborn nest and a downscaled child took the map as it was.  RUC writes TMN
+    into its lowest soil level at every step, so the ice of a moved or newborn nest stood on 0 K and the run stopped at
+    its next check (a two-way nest handed the 0 to its parent first).  Noah and Noah-MP keep their own 271.36 K under
+    sea ice and read this one on land alone.
+
+    ``held`` is the TMN the nest already runs on, kept wherever it is a temperature: WRF shifts TMN with a nest.
+    ``parent`` is the parent's TMN on this grid: land without a value on its own map takes it before the skin, which
+    an afternoon heats 20 K above the ground below.  Every rule is a cell's own, so one tile of a nest gets what the
+    whole nest gets.
+    """
+    if mapped is None:
+        return None
+    from gpuwm.ingest.ice_snow import ICE_BOTTOM_K
+
+    mapped, skin = _host(mapped), _host(skin)
+    if skin.shape != mapped.shape:
+        skin = np.full(mapped.shape, skin)
+
+    def usable(value):
+        return host_arrays.compare(value, "within", *DEEP_SOIL_RANGE_K)
+
+    deep = skin
+    if parent is not None:
+        parent = _host(parent)
+        deep = host_arrays.choose(host_arrays.every(land, usable(parent)), parent, deep)
+    deep = host_arrays.choose(host_arrays.every(land, usable(mapped)), mapped, deep)
+    if held is not None:
+        held = _host(held)
+        deep = host_arrays.choose(usable(held), held, deep)
+    return deep if ice is None else host_arrays.choose(ice, ICE_BOTTOM_K, deep)
+
+
 def _count_land_deep_soil_repair(deep, land, valid_deep, tsk):
     """Receipt for the TMN = TSK substitution, LAND cells only.
 
@@ -1597,7 +1642,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     # module_initialize_real.F repairs an unreasonable land TMN from TSK and
     # sets water TMN to the selected SST/TSK before module_soil_pre consumes it.
     deep_repair = _count_land_deep_soil_repair(deep, land, valid_deep, tsk)
-    deep = host_arrays.choose(host_arrays.every(land, valid_deep), deep, tsk)
+    deep = deep_soil_temperature_in_use(deep, land=land, skin=tsk)
     # dyn_em/module_initialize_real.F:517-543 reconciles the independently
     # optional SNOW (kg m-2 SWE) and SNOWH (m physical depth) fields.  Its
     # fixed 5:1 liquid-to-snow depth ratio is a 200 kg m-3 initial density.
@@ -1769,7 +1814,7 @@ def preprocess_noah_soil(fields: Mapping[str, object], *, soil_type,
     soil_m = host_arrays.choose(terrestrial, soil_m, 1.0, dtype=soil_m.dtype)
     # LSMSCHEME adjust_for_seaice_post builds four equispaced layers through
     # a 3 m ice column (module_soil_pre.F:289-300).
-    tmn = host_arrays.choose(sea_ice, 271.4, deep)
+    tmn = deep_soil_temperature_in_use(deep, land=land, skin=tsk, ice=sea_ice)
     ice_midpoints = (np.arange(len(target_depths), dtype=np.float64) + 0.5) * (3.0 / len(target_depths))
     soil_t = host_arrays.choose(
         sea_ice, tsk_tmn_soil_profile(ice_midpoints, tsk, tmn), soil_t, dtype=soil_t.dtype)

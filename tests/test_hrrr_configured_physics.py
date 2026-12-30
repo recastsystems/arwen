@@ -163,6 +163,76 @@ def test_the_root_of_a_mixed_sase_tree_prepares_with_a_shared_sase_selector(
     assert actual.root.run.sase_moist_n2 is tree.root.run.sase_moist_n2
 
 
+#: What the LES closure writes on a nest (gpuwm.domain_wizard.LES_CLOSURE).
+_LES_NEST = {"bl_pbl_physics": 0, "km_opt": 3, "diff_opt": 2, "mix_isotropic": 1, "mix_upper_bound": 0.1, "isfflx": 1}
+
+
+@pytest.mark.parametrize("root, nest, shared", [
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"spp_pbl": 1}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"tke_budget": 1}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"bl_mynn_mixscalars": 1}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"bl_mynn_mixaerosols": 1}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"bl_mynn_edmf": 0}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"bl_mynn_closure": 2.5}),
+    ({"bl_pbl_physics": 5, "sf_sfclay_physics": 5}, _LES_NEST, {"pbl3d_opt": 1}),
+    ({"cu_physics": 11, "cudt_minutes": 0.0}, {"cu_physics": 0}, {"kf_edrates": 1}),
+    ({"cu_physics": 0}, {"cu_physics": 11, "cudt_minutes": 0.0}, {"kf_edrates": 1}),
+    ({"cu_physics": 2, "cudt_minutes": 0.0}, {"cu_physics": 0}, {"bmj_rad_feedback": True}),
+    ({"cu_physics": 3, "cudt_minutes": 0.0}, {"cu_physics": 0}, {"lightning_option": 11})])
+def test_a_shared_setting_reaches_the_domains_whose_scheme_reads_it(tmp_path, root, nest, shared):
+    """An LES or storm-scale nest refused the whole tree for its parent's scheme settings.
+
+    A [shared] setting only one scheme reads reaches the domains that run it, the others keep its default, and the
+    root cut out of the tree prepares as it runs in it.  Where no domain reads it, the refusal stays."""
+    raw, target = _native_tables()
+    raw["shared"].update(cu_physics=0, **shared)
+    raw["domain"][0].update(root)
+    raw["domain"].append({
+        "grid_id": 2, "parent_id": 1, "i_parent_start": 18, "j_parent_start": 18,
+        "parent_grid_ratio": 3, "parent_time_step_ratio": 3, "nx": 30, "ny": 30,
+        "history_interval_s": 300.0, "specified": False, "nested": True, **nest})
+    tree = build_experiment(copy.deepcopy(raw), source="mixed tree")
+    (key, value), = shared.items()
+    reader, other = (tree.domains if not nest.get("cu_physics") else reversed(tree.domains))
+    assert getattr(reader.run, key) == value
+    assert getattr(other.run, key) == type(other.run).__dataclass_fields__[key].default
+    config = tmp_path / "experiment.toml"
+    config.write_text(render_experiment_document(raw), encoding="utf-8")
+    actual, _ = resolve_root_experiment(target=target, vertical=tree.vertical,
+        namelist_input=tmp_path / "namelist.input", start_time=tree.start_time,
+        run_seconds=tree.run_seconds, experiment_config=config)
+    assert asdict(actual.root.run) == asdict(tree.root.run)
+    raw["domain"][0].update(bl_pbl_physics=1, sf_sfclay_physics=1, cu_physics=0)
+    raw["domain"][1].update(bl_pbl_physics=0, km_opt=3, cu_physics=0)
+    with pytest.raises((ValueError, NotImplementedError), match=key):
+        build_experiment(raw, source="no reader")
+
+
+@pytest.mark.parametrize("pbl, mynn, diffused", [((5, 11), (1, 0), (0, 1)), ((1, 5), (0, 1), (1, 0))])
+def test_scalar_mixing_beside_mynns_own_prepares_the_root_as_its_tree_runs_it(tmp_path, pbl, mynn, diffused):
+    """[shared] scalar_pblmix = 1 and bl_mynn_mixscalars = 1 on a tree with MYNN and another PBL: each domain mixes its
+    numbers once, and the root cut out of the tree is not refused for holding both."""
+    raw, target = _native_tables()
+    raw["shared"].update(cu_physics=0, scalar_pblmix=1, bl_mynn_mixscalars=1, sf_sfclay_physics=1)
+    raw["domain"][0]["bl_pbl_physics"] = pbl[0]
+    raw["domain"].append({
+        "grid_id": 2, "parent_id": 1, "i_parent_start": 18, "j_parent_start": 18,
+        "parent_grid_ratio": 3, "parent_time_step_ratio": 3, "nx": 30, "ny": 30,
+        "history_interval_s": 300.0, "specified": False, "nested": True, "bl_pbl_physics": pbl[1]})
+    tree = build_experiment(copy.deepcopy(raw), source="mixed tree")
+    assert tuple(domain.run.bl_mynn_mixscalars for domain in tree.domains) == mynn
+    assert tuple(domain.run.scalar_pblmix for domain in tree.domains) == diffused
+    config = tmp_path / "experiment.toml"
+    config.write_text(render_experiment_document(raw), encoding="utf-8")
+    actual, _ = resolve_root_experiment(target=target, vertical=tree.vertical,
+        namelist_input=tmp_path / "namelist.input", start_time=tree.start_time,
+        run_seconds=tree.run_seconds, experiment_config=config)
+    assert asdict(actual.root.run) == asdict(tree.root.run)
+    raw["domain"][0]["bl_pbl_physics"] = raw["domain"][1]["bl_pbl_physics"] = 5
+    both = build_experiment(raw, source="MYNN on every domain")
+    assert {(domain.run.bl_mynn_mixscalars, domain.run.scalar_pblmix) for domain in both.domains} == {(1, 0)}
+
+
 def _grell_tree_tables(*, root_cu, child_cu, shared=None, root=None,
                        child=None):
     """A route tree whose root and nest run the given cumulus schemes."""
@@ -815,9 +885,10 @@ def test_a_native_single_domain_perturbation_is_deferred_to_its_runner(tmp_path)
         "gpuwm.prepared_single_domain_forecast")
 
 
-@pytest.mark.parametrize("source", ["hrrr", "rap-native"])
+@pytest.mark.parametrize("source, quoted", [
+    ("hrrr", False), ("rap-native", False), ("hrrr", True)])
 def test_the_root_preparation_fills_the_source_generations_before_splitting_fetch(
-        tmp_path, source):
+        tmp_path, source, quoted):
     """A bare operational-fork configuration prepares with the fork pair.
 
     The root preparation splits ``[fetch]`` off before it loads, so the
@@ -833,8 +904,11 @@ def test_the_root_preparation_fills_the_source_generations_before_splitting_fetc
     assert exp.root.run.thompson_fork_snow_fall == "blend"
     # (The fixture authors its surface layer through the hrrr recipe, so
     # only the two Thompson keys are bare here; the fill writes all three.)
-    config.write_text(config.read_text(encoding="utf-8")
-                      + f'\n[fetch]\nsource = "{source}"\n', encoding="utf-8")
+    text = config.read_text(encoding="utf-8")
+    if quoted:      # the forecast's loader reads "28" as 28, so this one does
+        assert "mp_physics = 28" in text
+        text = text.replace("mp_physics = 28", 'mp_physics = "28"')
+    config.write_text(text + f'\n[fetch]\nsource = "{source}"\n', encoding="utf-8")
     actual, _ = resolve_root_experiment(target=target, vertical=exp.vertical,
         namelist_input=namelist, start_time=exp.start_time, run_seconds=exp.run_seconds,
         experiment_config=config, wps_namelist=wps)

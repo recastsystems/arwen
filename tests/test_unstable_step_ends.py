@@ -23,6 +23,8 @@ UNITS = sorted({path.relative_to(KERNELS).as_posix()
 
 
 BOUND = re.compile(rf"min\({pass_bound.MOST}, |< {pass_bound.MOST};")
+#: Our own text, compiled outside strict numerics only: its count is written with the bound.
+WRITTEN_WITH_IT = {"fast_sbm_cells.cuh"}
 
 
 def _unbounded(text):
@@ -32,7 +34,7 @@ def _unbounded(text):
 @pytest.mark.parametrize("unit", UNITS)
 def test_every_count_a_fall_speed_sets_is_bounded(unit):
     text = (KERNELS / unit).read_text(encoding="utf-8")
-    assert _unbounded(text), "the file holds WRF's text"
+    assert bool(_unbounded(text)) != (unit in WRITTEN_WITH_IT), "the file holds WRF's text"
     bounded = pass_bound._bounded(text)
     assert not _unbounded(bounded)
     assert bounded.count("\n") == text.count("\n")

@@ -238,7 +238,8 @@ P3_ICE_RADIUS_TABLE_COLUMN = 6
 
 
 @lru_cache(maxsize=None)
-def p3_ice_radius_band_um(root: str | None = None) -> tuple[float, float]:
+def p3_ice_radius_band_um(root: str | None = None, *,
+                          three_moment: bool = False) -> tuple[float, float]:
     """P3's ice-radius band, READ OFF the shipped lookup table.
 
     THE BREAKAGE THIS CLOSES, measured on a real forecast.  A 6 h GFS run
@@ -271,12 +272,19 @@ def p3_ice_radius_band_um(root: str | None = None) -> tuple[float, float]:
     from the scheme, and it keeps the whole point of the check: P3 returns
     metres and gpuwm converts to microns, so an unconverted metres emission
     reads about 1.4e-6 and is still refused by the lower bound.
+
+    ``three_moment`` reads the table of three-moment ice (mp_physics=53),
+    which has one more axis, the shape of the size distribution, and wider
+    spectra: its largest radius is 26031 um where the other table ends at
+    21495.  Judged by the wrong table, a cold start whose ice carries no
+    number yet stopped at its first radiation call.
     """
 
     from gpuwm.core.p3_tables import load_lookup_table_1, p3_table_root
 
-    itab, _ = load_lookup_table_1(p3_table_root() if root is None else root)
-    column = itab[:, :, :, P3_ICE_RADIUS_TABLE_COLUMN - 1]
+    itab, _ = load_lookup_table_1(p3_table_root() if root is None else root,
+                                  three_moment=three_moment)
+    column = itab[..., P3_ICE_RADIUS_TABLE_COLUMN - 1]
     # The metres -> microns conversion is done HERE the way the writer does
     # it (gpuwm/core/p3.py: ``diag["effi"] * cp.float32(1.0e6)``), in
     # float32.  A float64 multiply of the same table entry can land one ULP
@@ -286,6 +294,24 @@ def p3_ice_radius_band_um(root: str | None = None) -> tuple[float, float]:
     scale = np.float32(1.0e6)
     return (float(np.float32(column.min()) * scale),
             float(np.float32(column.max()) * scale))
+
+
+def radius_band_scheme(mp_physics: int, scheme: str) -> str:
+    """The row of :func:`effective_radius_bands` that judges a scheme's radii.
+
+    A P3 package goes by the table it reads (gpuwm.config.P3_VARIANTS); every
+    other scheme but Morrison's aerosol form by its cloud-optics name."""
+
+    from gpuwm.config import P3_VARIANTS
+
+    if mp_physics == 40:
+        return "morrison_aero"
+    variant = P3_VARIANTS.get(mp_physics)
+    if variant is None:
+        return scheme
+    if variant.three_moment_ice:
+        return "p3_3mom"
+    return "p3_2cat" if variant.n_cat == 2 else "p3"
 
 
 def effective_radius_bands(scheme: str) -> dict[str, tuple[float, float]]:
@@ -334,9 +360,15 @@ def effective_radius_bands(scheme: str) -> dict[str, tuple[float, float]]:
         bands = dict(EFFECTIVE_RADIUS_PLAUSIBLE_UM)
         bands["effi"] = (bands["effi"][0], float(maximum))
         return bands
-    if scheme not in ("p3", "p3_2cat"):
+    if scheme not in ("p3", "p3_2cat", "p3_3mom"):
         return dict(EFFECTIVE_RADIUS_PLAUSIBLE_UM)
-    lower, upper = p3_ice_radius_band_um()
+    lower, upper = p3_ice_radius_band_um(three_moment=scheme == "p3_3mom")
+    if scheme == "p3_3mom":
+        # The radius is read between table entries, one step per axis:
+        # a + f*(b - a) with 0 <= f <= 1 rounds to at most max(a, b)*(1+u)^3.
+        # Four axes and the conversion to microns: (1+u)^13 on the endpoint.
+        upper = float(np.nextafter(np.float32(upper * (1.0 + 2.0**-24)**13),
+                                   np.float32(np.inf)))
     if scheme == "p3_2cat":
         # WRF's two-category wrapper returns fl(fl(a+b) /
         # fl(fl(a/r1)+fl(b/r2))), then the adapter converts m to um.
@@ -668,7 +700,7 @@ _MP_CLOUD_OPTICS_SCHEME.update({
 # the radii from a gamma distribution that is not this scheme's", which
 # was true and was the argument for a row of the scheme's own, not for
 # refusing the pairing.  P3's entry went the same way before it.
-_NO_CLOUD_OPTICS_COUPLING: dict[int, str] = {2: "Lin supplies no effective radii to this adapter; borrowing another scheme would change its cloud distribution", 30: "the spectral effective-radius integration has not been qualified; reusing bulk radii would replace the size-distribution optics"}
+_NO_CLOUD_OPTICS_COUPLING: dict[int, str] = {2: "Lin supplies no effective radii to this adapter; borrowing another scheme would change its cloud distribution", 30: "not in this version, the drop and ice sizes from its bins are not qualified for RTE+RRTMGP"}
 _NO_CLOUD_OPTICS_COUPLING[96] = "MAD-WRF declares no effective radii or particle moments; use native legacy RRTMG calculated radii"
 _NO_CLOUD_OPTICS_COUPLING[13] = "SBU-YLin supplies no effective radii or number moments; use native legacy RRTMG"
 _NO_CLOUD_OPTICS_COUPLING.update({
@@ -808,6 +840,60 @@ STANDALONE_PLANCK_MAX_LAYERS = 128
 #: chunk.  Breakage it prevents: a wrapped index writes another column's
 #: fluxes.
 RRTMGP_INDEX_LIMIT = 2**31
+
+
+#: Block memory of the paired fast solvers. ``rrtmgp_fused_sw_pair`` holds
+#: 256 bytes a layer and 96 more, ``rrtmgp_fused_lw_pair`` 224 a layer, and a
+#: block has 48 KiB. Both sit in one compiled unit, so the shortwave kernel
+#: decides for both: the compiler refuses the whole unit at 192 layers.
+PAIRED_BLOCK_BYTES_PER_LAYER = 256
+PAIRED_BLOCK_BYTES = 96
+PAIRED_BLOCK_LIMIT = 48 * 1024
+
+
+def paired_solver_fits(layers: int) -> bool:
+    """Whether the paired unit compiles for a column of ``layers`` layers.
+
+    The count includes the layers above the model top. A deeper column takes
+    the ordinary solver unit (:func:`_rte_kernel`), which holds its columns in
+    thread memory and has no such bound.
+    """
+    return (PAIRED_BLOCK_BYTES_PER_LAYER * int(layers) + PAIRED_BLOCK_BYTES
+            <= PAIRED_BLOCK_LIMIT)
+
+
+def paired_radiation(nz: int, p_top: float, *, longwave: bool = True,
+                     shortwave: bool = True) -> bool:
+    """Whether every active spectrum of this column takes the paired solver.
+
+    The run asks for each spectrum by itself. The prices that hold the paired
+    solver's arrays ask here, so a column that leaves the pair in either
+    spectrum keeps the general price.
+    """
+    from gpuwm.core import rrtmg_fast
+    if not rrtmg_fast.enabled(rrtmgp=True):
+        return False
+    upper = rrtmgp_above_model_layer_counts(p_top)
+    return all(paired_solver_fits(int(nz) + extra)
+               for extra, active in zip(upper, (longwave, shortwave)) if active)
+
+
+def ordinary_solver_line(cfg, p_top: float, *, top_words: str = "this model top") -> str:
+    """A sentence for a column too deep for the paired solver, in model levels, or an empty string."""
+    from gpuwm.config import radiation_scheme_ids
+    from gpuwm.core import rrtmg_fast
+    from gpuwm.physics_compat import RRTMG_VARIANT_LEGACY, rrtmg_variant
+    active = tuple(int(one) == 4 for one in radiation_scheme_ids(cfg))
+    if (not any(active) or rrtmg_variant(cfg) == RRTMG_VARIANT_LEGACY
+            or not rrtmg_fast.enabled(rrtmgp=True)
+            or paired_radiation(cfg.nz, p_top, longwave=active[0], shortwave=active[1])):
+        return ""
+    upper = rrtmgp_above_model_layer_counts(p_top)
+    layers = (PAIRED_BLOCK_LIMIT - PAIRED_BLOCK_BYTES) // PAIRED_BLOCK_BYTES_PER_LAYER
+    levels = layers - max(extra for extra, on in zip(upper, active) if on)
+    return (f"above {levels} levels with {top_words} the radiation takes its ordinary kernels, "
+            f"because the fast paired ones hold at most {layers} layers with those above the top. "
+            "One radiation call takes about a fifth longer with them.")
 
 
 def check_index_extent(ncol: int, nlay: int, ngpt: int) -> None:
@@ -1436,7 +1522,8 @@ def _clear_upper_fields(values, upper_nlay, *, xp, names=None):
 
 def _array(value, dtype):
     """Materialize a masked/NetCDF value as a C-contiguous plain array."""
-    return np.ascontiguousarray(np.asarray(value, dtype=dtype))
+    from gpuwm.ingest.host_arrays import contiguous
+    return contiguous(np.atleast_1d(value), dtype)
 
 
 def _packed_variable(variable, dimensions, dtype):
@@ -1549,7 +1636,7 @@ def _upload_once(owner, upload):
         cached = owner._device.get(dev)
         if cached is None:
             values = upload(cp)
-            ready = cp.cuda.Event()
+            ready = cp.cuda.Event(disable_timing=True)
             ready.record()
             values["_upload_ready"] = ready
             values["_upload_stream"] = cp.cuda.get_current_stream().ptr
@@ -1991,7 +2078,7 @@ class GasTables:
         return self.flavor.shape[0]
 
     def packed_arrays(self) -> dict[str, np.ndarray]:
-        return {name: value for name, value in vars(self).items()
+        return {name: value for name, value in vars(self).copy().items()
                 if isinstance(value, np.ndarray)}
 
     def to_device(self) -> DeviceTables:
@@ -1999,7 +2086,7 @@ class GasTables:
         (:func:`_upload_once`)."""
         def upload(cp):
             values: dict[str, object] = {}
-            for name, value in vars(self).items():
+            for name, value in vars(self).copy().items():
                 if isinstance(value, np.ndarray):
                     dtype = (cp.float32 if np.issubdtype(value.dtype,
                                                          np.floating)
@@ -2049,7 +2136,7 @@ class CloudTables:
             return {name: (cp.ascontiguousarray(cp.asarray(value,
                                                              dtype=cp.float32))
                            if isinstance(value, np.ndarray) else value)
-                    for name, value in vars(self).items()
+                    for name, value in vars(self).copy().items()
                     if not name.startswith("_")}
         return _upload_once(self, upload)
 
@@ -2223,8 +2310,9 @@ def load_gas_tables(kind: str) -> GasTables:
                                          np.float64),
             )
         else:
-            rayleigh = np.stack((nc.variables["rayl_lower"][:],
-                                 nc.variables["rayl_upper"][:]), axis=0)
+            from gpuwm.ingest.host_arrays import stack
+            rayleigh = stack([_array(nc.variables[name][:], np.float64)
+                              for name in ("rayl_lower", "rayl_upper")])
             from gpuwm.wrf_exact import ENABLED
             if ENABLED:
                 quiet = _array(nc.variables["solar_source_quiet"][:], np.float32)
@@ -2243,7 +2331,7 @@ def load_gas_tables(kind: str) -> GasTables:
                 solar = quiet + (mg - 0.1495954) * facular \
                     + (sb - 0.00066696) * sunspot
             kwargs.update(
-                rayleigh=_array(rayleigh, np.float64),
+                rayleigh=rayleigh,
                 solar_source=_array(solar, np.float64),
                 tsi_default=_scalar(nc.variables["tsi_default"]),
             )
@@ -3772,6 +3860,26 @@ def fused_path_counters() -> dict[str, int]:
     return dict(_FUSED_PATH_COUNTERS)
 
 
+def _index_safe_chunk(engine, width: int, layers: int, gpoints: int) -> int:
+    """Bound only the automatic fast promotion, counting the extra interface.
+
+    A larger user-requested width still goes through check_index_extent.
+    Keep the configured workspace size and price intact. A shorter last
+    chunk uses exactly the same slice and copy rules as a short tail.
+    """
+    if width != FUSED_FAST_COLUMN_CHUNK or not (
+            getattr(engine, "_automatic_fast_chunk", False)
+            or engine.column_chunk == DEFAULT_COLUMN_CHUNK):
+        return width
+    words = (int(layers) + 1) * int(gpoints)
+    if width * words < RRTMGP_INDEX_LIMIT:
+        return width
+    if os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip():
+        return width
+    # If even one full column is too large the normal guard will refuse.
+    return max(1, (RRTMGP_INDEX_LIMIT - 1) // words)
+
+
 def _fused_column_chunk(engine: "RRTMGPRadiation") -> int:
     env_chunk = os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip()
     if env_chunk:
@@ -3782,6 +3890,146 @@ def _fused_column_chunk(engine: "RRTMGPRadiation") -> int:
     if int(engine.column_chunk) == DEFAULT_COLUMN_CHUNK:
         return FUSED_FAST_COLUMN_CHUNK
     return int(engine.column_chunk)
+
+
+#: Columns a piece of the ordinary solver may have in a plan, widest first. The last one is what a plan without a choice
+#: counts and what a run without a plan takes.
+ORDINARY_COLUMN_CHUNKS = (FUSED_FAST_COLUMN_CHUNK, 25000, 12500, 6250, DEFAULT_COLUMN_CHUNK)
+#: The width the door's plan gave each domain of this process: (grid id, nx, ny, nz) to columns. A window of a domain
+#: has another nx and ny, so it never takes the width of the whole one.
+_PLANNED_COLUMNS: dict = {}
+#: Domains whose piece was cut below its plan, each said once.
+_SAID_CUT: set = set()
+
+
+def _domain_key(cfg) -> tuple:
+    return tuple(int(getattr(cfg, name, 0) or 0) for name in ("grid_id", "nx", "ny", "nz"))
+
+
+def plan_ordinary_columns(widths) -> None:
+    """Pin the planned widths of this process's domains, ``widths`` being (domain configuration, columns) pairs.
+
+    The door does it once its admission has priced them (gpuwm.core.streaming.admit_resident_road). The plan of the
+    forecast before this one in the same process goes.
+    """
+    _PLANNED_COLUMNS.clear()
+    _SAID_CUT.clear()
+    _PLANNED_COLUMNS.update({_domain_key(cfg): int(width) for cfg, width in widths if width})
+
+
+def planned_ordinary_columns(cfg) -> int | None:
+    return _PLANNED_COLUMNS.get(_domain_key(cfg))
+
+
+def _ordinary_column_chunk(engine: "RRTMGPRadiation", layers: int, cfg=None) -> int:
+    """Columns at a time for a solve outside the pair.
+
+    The ordinary solver keeps whole (column, layer, g-point) cubes. The
+    automatic 50,000 columns belong to the paired kernels, which keep none,
+    so every solve outside them takes the width its plan was made for: the
+    one the door picked for this domain, or the default one.
+
+    THE BREAKAGE: with the chemistry's aerosols in the call it took the 50,000 columns on every card. 30,240 columns of
+    49 levels held 12.5 GB where the plan had 7.0 GB for the run, and stopped for memory on an 8 GB card.
+    """
+    if (getattr(engine, "_automatic_fast_chunk", False)
+            and int(engine.column_chunk) == FUSED_FAST_COLUMN_CHUNK):
+        planned = None if cfg is None or not paired_solver_fits(layers) else planned_ordinary_columns(cfg)
+        return planned or DEFAULT_COLUMN_CHUNK
+    return engine.column_chunk
+
+
+#: Of what the card can still give, the share one piece of an ordinary solve may take. The pool's free blocks count as
+#: free, and not every one of them is as long as an array of the solve.
+ORDINARY_FREE_SHARE = 0.5
+#: Columns a piece is made of: no piece is smaller, and a cut one is a multiple of it.
+ORDINARY_COLUMN_QUANTUM = 64
+
+
+def ordinary_piece_bytes_per_column(layers: int, gpoints: int, *, aerosols: bool = False) -> int:
+    """Card bytes a column holds in the ordinary solver, at most: float32 cubes over the g-points, the last piece's
+    still bound while the next one's are made, and in the shortwave the longwave's last one beside them. With the
+    chemistry's aerosols the longwave has one more, the optical depth finalized with them, and both have the aerosols'
+    own optics, seven arrays over 16 bands."""
+    cubes = (3 if aerosols else 2) if gpoints == 256 else 5
+    # A byte a g-point for the cloud mask, twice; 128 words a layer for the profiles, gases and bands.
+    return int(layers) * (4 * cubes * 256 + 2 * int(gpoints) + 4 * 128 + (4 * 7 * 16 if aerosols else 0))
+
+
+def _width_the_card_can_give(engine: "RRTMGPRadiation", width: int, layers: int, gpoints: int, *,
+                             aerosol_columns: int = 0, cfg=None) -> int:
+    """``width``, cut to what the card can still give where the width is the automatic one of a solve outside the pair.
+
+    A window of a nest is planned with less room than the 3,125 columns of a deep column take. A column's words do not
+    depend on the piece it is in, so a smaller piece is the same forecast.
+
+    A call with the chemistry's aerosols, ``aerosol_columns`` of them, has the width of its plan and room for it. It is
+    cut only where the card cannot give one piece any more, and never widened: what a run holds is what was planned.
+    """
+    if (not getattr(engine, "_automatic_fast_chunk", False)
+            or not (aerosol_columns or (width == DEFAULT_COLUMN_CHUNK and not paired_solver_fits(layers)))
+            or os.environ.get("GPUWM_RRTMGP_COLUMN_CHUNK", "").strip()):
+        return width
+    import cupy as cp
+    from gpuwm.core.rrtm_lw import _stream_is_capturing
+    from gpuwm.core.rrtmg_sw import sw_batch_free_device_bytes
+    if _stream_is_capturing(cp):        # the card may not be asked inside a capture
+        return width
+    free = sw_batch_free_device_bytes(cp)
+    if free is None:
+        return width
+    a_column = ordinary_piece_bytes_per_column(layers, gpoints, aerosols=aerosol_columns > 0)
+    if aerosol_columns and min(width, aerosol_columns) * a_column <= free:
+        return width
+    fits = int(free * ORDINARY_FREE_SHARE) // a_column
+    if fits >= width:
+        return width
+    cut = max(ORDINARY_COLUMN_QUANTUM, fits - fits % ORDINARY_COLUMN_QUANTUM)
+    key = _domain_key(cfg)
+    if key not in _SAID_CUT:
+        _SAID_CUT.add(key)
+        print(f"d{key[0]:02d}: radiation in pieces of {cut:,} columns instead of the planned {width:,}: the card has "
+              f"{free / 2**20:,.0f} MiB left for them; the forecast is the same, the call takes longer", flush=True)
+    return cut
+
+
+def _fitting_ordinary_chunk(engine: "RRTMGPRadiation", width: int, layers: int, gpoints: int, *,
+                            aerosol_columns: int = 0, cfg=None) -> int:
+    """:func:`_width_the_card_can_give`, and never more than what fitted after a call had no room."""
+    width = _width_the_card_can_give(engine, width, layers, gpoints, aerosol_columns=aerosol_columns, cfg=cfg)
+    most = getattr(engine, "_most_columns", None)
+    if most is not None:
+        width = min(width, most)
+    engine._piece_taken = max(getattr(engine, "_piece_taken", 0), width)
+    return width
+
+
+def _in_pieces_that_fit(method):
+    """A call of :class:`RRTMGPRadiation` the card had no room for, made again in half the width.
+
+    What fitted stays with the adapter; the plan of the run and its price do not change. The resident step's blocks
+    share the domain's own memory and are priced as they are: they are not repeated.
+    """
+    from functools import wraps
+
+    @wraps(method)
+    def call(self, **given):
+        if getattr(self, "_column_batch", None) is not None:
+            return method(self, **given)
+        import cupy as cp
+        from gpuwm.core.radiation_width import in_a_width_that_fits, leave_card_room
+        nz, ny, nx = given["atmosphere"]["pressure"].shape
+
+        def solve(most):
+            self._most_columns, self._piece_taken = most, 0
+            return method(self, **given)
+        result, _ = in_a_width_that_fits(solve, getattr(self, "_most_columns", None), cp=cp,
+                                         least=ORDINARY_COLUMN_QUANTUM, taken=lambda: min(self._piece_taken, ny * nx))
+        top = getattr(given.get("state"), "p_top", None)
+        if top is not None and not paired_radiation(nz, float(top)):    # whole cubes, taken from the pool
+            leave_card_room(cp)
+        return result
+    return call
 
 
 def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False,
@@ -3825,11 +4073,126 @@ def _mcica_cloud_masks_bits(play, cldfra, ngpt, permuteseed, *, validate=False,
     return mask_bits
 
 
-def _get_fused_tables(tables: GasTables, is_lw: bool) -> dict:
+def _pack_fused_minor(ngpt, offsets, slots, starts, limits):
+    """Pack (scaling slot, coefficient) and verify the stride within each row.
+
+    The standard tables advance one scaling slot and sixteen coefficients
+    per term. Rows may independently be empty or start at any slot.
+    """
+    words = np.empty(slots.shape[0], dtype=np.uint32)
+    regular = True
+    for g in range(ngpt):
+        first, stop = int(offsets[g]), int(offsets[g + 1])
+        for q in range(first, stop):
+            m = int(slots[q])
+            kk = int(starts[m]) + (g - int(limits[m, 0]))
+            words[q] = np.uint32((m << 16) | (kk & 0xFFFF))
+            if q > first and int(words[q]) != int(words[q - 1]) + 0x10010:
+                regular = False
+    return words, regular
+
+
+# Per spectrum: paired terms, shared recipes, verified contiguous map.
+_MINOR_LAYOUT = {'lw': (True, True, True), 'sw': (True, False, True)}
+
+
+def _regular_minor_inputs(tables, side, *, pair, reuse):
+    """Check the full packed map, then derive optional small lookup arrays.
+
+    The fused tables are immutable after construction. A custom table can
+    have another order or reuse a coefficient row. Keep that on the general
+    solver, including a row with a gap in its active minor slots.
+    """
+    ngpt = tables.ngpt
+    offsets = getattr(tables, "minor_gpt_start_" + side)
+    slots = getattr(tables, "minor_gpt_list_" + side)
+    starts = getattr(tables, "kminor_start_" + side)
+    limits = getattr(tables, "minor_limits_gpt_" + side)
+    words, regular = _pack_fused_minor(ngpt, offsets, slots, starts, limits)
+    nk = getattr(tables, "kminor_" + side).shape[2]
+    if not regular or nk % 16 or ngpt % 16:
+        return None
+    counts = np.diff(offsets)
+    ceiling = 11 if tables.kind == "lw" else 5
+    if np.min(counts) < 0 or np.max(counts) > ceiling:
+        return None
+
+    # Each g-point within a band must visit the same minor terms with
+    # its own offset inside each term's 16 consecutive coefficients.
+    gather = np.full(nk, -1, dtype=np.int32) if pair else None
+    if pair:
+        for g in range(ngpt):
+            first, stop = int(offsets[g]), int(offsets[g+1])
+            lane = g % 16
+            for j, packed in enumerate(words[first:stop]):
+                old = int(packed) & 65535
+                if old >= nk or old % 16 != lane:
+                    return None
+                # Two consecutive terms occupy a 32-float row in
+                # lane-major order. An unpaired final term is unchanged.
+                dst = old
+                if j % 2 or j + 1 < stop - first:
+                    dst = old - (j % 2)*16 + lane + j % 2
+                if dst >= nk or dst < 0 or gather[dst] >= 0:
+                    return None
+                gather[dst] = old
+        if np.any(gather < 0):
+            return None
+
+    tags = None
+    if reuse:
+        # Low 12 bits encode one unique scale recipe per lane. Two
+        # five-bit indices map the original slots to the producing lanes.
+        fields = (getattr(tables, "idx_minor_" + side),
+                  getattr(tables, "idx_minor_scaling_" + side),
+                  getattr(tables, "minor_scales_with_density_" + side),
+                  getattr(tables, "scale_by_complement_" + side))
+        recipes = [(int(i), max(0, int(j)), int(d), int(c))
+                   for i, j, d, c in zip(*fields, strict=True)]
+        unique = sorted(set(recipes), key=lambda x: (-x[2], -x[1], x[0], x[3]))
+        if len(unique) > 32 or len(recipes) > 64:
+            return None
+        tags = np.zeros(len(recipes), dtype=np.int32)
+        for lane, (i, j, d, c) in enumerate(unique):
+            if not (0 <= i <= 19 and j <= 19 and d in (0, 1) and c in (0, 1)):
+                return None
+            tags[lane] = i | j << 5 | d << 10 | c << 11
+        for slot, spec in enumerate(recipes):
+            tags[slot % 32] |= unique.index(spec) << (12 if slot < 32 else 17)
+    return gather, tags
+
+
+def _fast_minor_plan(tables):
+    """Return the verified pair of per-region plans, or retain dense indexing."""
+    prior = getattr(tables, "_minor_plan", None)
+    if prior is not None:
+        return prior
+    k = tables.kind
+    pair, reuse, regular = _MINOR_LAYOUT[k]
+    if not regular and not pair and not reuse:
+        return ()
+    shape = (tables.nflav, tables.ngpt, tables.ntemp, tables.neta, tables.nband,
+             tables.kminor_lower.shape[2], tables.kminor_upper.shape[2],
+             len(tables.idx_minor_lower), len(tables.idx_minor_upper))
+    if shape != {"lw": (10, 256, 14, 9, 16, 960, 544, 60, 34),
+                 "sw": (9, 224, 14, 9, 14, 544, 384, 34, 24)}[k]:
+        return None
+    plan = tuple(_regular_minor_inputs(tables, side, pair=pair, reuse=reuse)
+                 for side in ("lower", "upper"))
+    if any(row is None for row in plan):
+        return None
+    tables._minor_plan = plan
+    return plan
+
+
+def _get_fused_tables(tables: GasTables, is_lw: bool, *, compact=False) -> dict:
     import cupy as cp
     dev = tables.to_device()
     dev_id = cp.cuda.runtime.getDevice()
-    cache_key = (dev_id, bool(is_lw))
+    plan = _fast_minor_plan(tables) if compact else ()
+    if compact and plan is None:
+        raise ValueError("minor layout changed during a fused call")
+    cache_key = (dev_id, bool(is_lw)) + (("packed",) if plan else ())
     with _TABLE_UPLOAD_LOCK:
         cached = tables._fused_device.get(cache_key)
         if cached is None:
@@ -3840,33 +4203,34 @@ def _get_fused_tables(tables: GasTables, is_lw: bool) -> dict:
             else:
                 kmaj = cp.ascontiguousarray(cp.transpose(dev.kmajor, (2, 1, 0, 3)), dtype=DTYPE)
             # Transpose kminor [ntemp, neta, nk] -> [neta, ntemp, nk]
-            kmin_lo = cp.ascontiguousarray(cp.transpose(dev.kminor_lower, (1, 0, 2)), dtype=DTYPE)
-            kmin_up = cp.ascontiguousarray(cp.transpose(dev.kminor_upper, (1, 0, 2)), dtype=DTYPE)
-            # Pack (m << 16) | kk per (gpt, q) entry into one uint32!
-            ngpt = int(tables.ngpt)
-            def _pack_minor(mstart_np, mlist_np, starts_np, limits_np):
-                out = np.empty(mlist_np.shape[0], dtype=np.uint32)
-                for g in range(ngpt):
-                    q0, q1 = int(mstart_np[g]), int(mstart_np[g + 1])
-                    for q in range(q0, q1):
-                        m = int(mlist_np[q])
-                        kk = int(starts_np[m]) + (g - int(limits_np[m, 0]))
-                        out[q] = np.uint32((m << 16) | (kk & 0xFFFF))
-                return cp.asarray(out)
-            mp_lo = _pack_minor(
-                tables.minor_gpt_start_lower, tables.minor_gpt_list_lower,
-                tables.kminor_start_lower, tables.minor_limits_gpt_lower,
-            )
-            mp_up = _pack_minor(
-                tables.minor_gpt_start_upper, tables.minor_gpt_list_upper,
-                tables.kminor_start_upper, tables.minor_limits_gpt_upper,
-            )
+            def coefficients(raw, row):
+                transposed = cp.transpose(raw, (1, 0, 2))
+                if plan and plan[row][0] is not None:
+                    transposed = cp.take(transposed, cp.asarray(plan[row][0]), axis=2)
+                return cp.ascontiguousarray(transposed, dtype=DTYPE)
+
+            kmin_lo = coefficients(dev.kminor_lower, 0)
+            kmin_up = coefficients(dev.kminor_upper, 1)
+            idx_lo, idx_hi = dev.idx_minor_lower, dev.idx_minor_upper
+            if plan and plan[0][1] is not None:
+                idx_lo, idx_hi = cp.asarray(plan[0][1]), cp.asarray(plan[1][1])
+            lo, regular_lo = _pack_fused_minor(
+                int(tables.ngpt), tables.minor_gpt_start_lower,
+                tables.minor_gpt_list_lower, tables.kminor_start_lower,
+                tables.minor_limits_gpt_lower)
+            hi, regular_hi = _pack_fused_minor(
+                int(tables.ngpt), tables.minor_gpt_start_upper,
+                tables.minor_gpt_list_upper, tables.kminor_start_upper,
+                tables.minor_limits_gpt_upper)
+            mp_lo, mp_up = cp.asarray(lo), cp.asarray(hi)
             ready = cp.cuda.Event()
             ready.record()
             cached = {
                 "kmaj": kmaj,
+                "idx_lo": idx_lo, "idx_hi": idx_hi,
                 "kmin_lo": kmin_lo,
                 "kmin_up": kmin_up,
+                "regular": regular_lo and regular_hi,
                 "mp_lo": mp_lo,
                 "mp_up": mp_up,
                 "_upload_ready": ready,
@@ -3904,6 +4268,43 @@ def _fused_cloud_inputs(tables, clwp, ciwp, reliq, dgice):
             DTYPE(tables.diamice_lwr), DTYPE(tables.ice_step_size))
 
 
+class _CompactVMR(NamedTuple):
+    """One template of trace slots and a water/ozone pair per cell."""
+    values: object
+
+
+def _compact_gases(tables, trace, levels, cp):
+    # Use this only with the matching packed RTE module. A custom trace
+    # can replace water or ozone and must keep the dense representation.
+    # McICA needs four seed levels. Above 128 the CUDA unit switches
+    # to the separate, dense-only LW implementation.
+    if (tables.ngas != 19 or tables.gas_index.get("h2o") != 1
+            or tables.gas_index.get("o3") != 3 or not 4 <= levels <= 128
+            or any(i in (1, 3) for i, _ in trace)):
+        return False
+    return (not WRF_EXACT
+            and cp.cuda.Device().compute_capability == "120"
+            and _fast_minor_plan(tables) is not None)
+
+
+def _fill_compact_vmr(cp, fill, qv, ozone, indices, values, out):
+    """Reuse the ordinary fill for both casts and override precedence."""
+    cells = int(qv.size)
+    count = 20 + 2 * cells
+    packed = (cp.empty(count, dtype=DTYPE) if out is None
+              else out.reshape(-1)[:count])
+    scale = DTYPE(0.028964 / 0.018016)
+    # Use the first cell to seed all the trace slots. Neither of its two
+    # varying values in this row is subsequently read.
+    fill((1,), (256,), (qv, ozone, indices, values, packed, scale,
+                       np.int32(1), np.int32(3), np.int32(values.size),
+                       np.int32(1), np.int32(20)))
+    fill(((2*cells+255)//256,), (256,), (
+        qv, ozone, indices, values, packed[20:], scale, np.int32(0),
+        np.int32(1), np.int32(0), np.int32(cells), np.int32(2)))
+    return _CompactVMR(packed)
+
+
 def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
                       metadata, emiss, cld, mask_bits, *, validate: bool = False):
     import cupy as cp
@@ -3915,7 +4316,9 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
     tlay = _device_profile(tlay, (ncol, nlay), "tlay")
     tlev = _device_profile(tlev, (ncol, nlay + 1), "tlev")
     tsfc = _device_profile(tsfc, (ncol,), "tsfc")
-    vmr = _device_profile(vmr, (ncol, nlay, tables.ngas + 1), "vmr")
+    compact = isinstance(vmr, _CompactVMR)
+    vmr = (_device_profile(vmr.values, (20 + 2*ncol*nlay,), "vmr") if compact
+           else _device_profile(vmr, (ncol, nlay, tables.ngas + 1), "vmr"))
     if validate:
         _validate_host_range("play", play, float(np.min(tables.press_ref)),
                              float(np.max(tables.press_ref)), "Pa")
@@ -3924,7 +4327,7 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
             _validate_host_range(name, value, float(np.min(tables.temp_ref)),
                                  float(np.max(tables.temp_ref)), "K")
     dev = tables.to_device()
-    ft = _get_fused_tables(tables, True)
+    ft = _get_fused_tables(tables, True, compact=compact)
     nlev = nlay + 1
     ngpt = int(tables.ngpt)
     check_index_extent(ncol, nlay, ngpt)
@@ -3940,7 +4343,15 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
     flux_dn = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_up = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_dn = cp.empty((ncol, nlev), dtype=DTYPE)
-    kernel = _rte_kernel("rrtmgp_fused_lw_pair", nlay)
+    # This specialization changes address arithmetic only. Other
+    # tables, grids and targets retain the general packed lookup.
+    regular = (ft["regular"] and (compact or nlay in (62, 64))
+               and (tables.ngas, tables.nflav, ngpt, ntemp, neta, tables.nband,
+                    nk_lo, nk_up, nminor_lo, nminor_up)
+               == (19, 10, 256, 14, 9, 16, 960, 544, 60, 34)
+               and cp.cuda.Device().compute_capability == "120")
+    kernel = (_rte_kernel("rrtmgp_fused_lw_pair", nlay, regular_lw=regular, compact_vmr=True)
+              if compact else _rte_kernel("rrtmgp_fused_lw_pair", nlay, regular_lw=regular))
     _FUSED_PATH_COUNTERS["fused_lw_launches"] += 1
     kernel(
         (int(ncol),), (ngpt,),
@@ -3959,7 +4370,7 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
             ft["kmin_lo"], ft["kmin_up"],
             dev.minor_scales_with_density_lower, dev.minor_scales_with_density_upper,
             dev.scale_by_complement_lower, dev.scale_by_complement_upper,
-            dev.idx_minor_lower, dev.idx_minor_upper,
+            ft["idx_lo"], ft["idx_hi"],
             dev.idx_minor_scaling_lower, dev.idx_minor_scaling_upper,
             dev.minor_gpt_start_lower, ft["mp_lo"],
             dev.minor_gpt_start_upper, ft["mp_up"],
@@ -3981,7 +4392,7 @@ def _fused_lw_gas_rte(tables: GasTables, play, plev, tlay, tlev, tsfc, vmr,
 
 def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
                       mu0, alb_dir, alb_dif, inc_flux, cld, mask_bits, *,
-                      validate: bool = False):
+                      validate: bool = False, aerosol=None):
     import cupy as cp
     play = cp.ascontiguousarray(cp.asarray(play, dtype=DTYPE))
     if play.ndim != 2:
@@ -3989,7 +4400,9 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
     ncol, nlay = play.shape
     plev = _device_profile(plev, (ncol, nlay + 1), "plev")
     tlay = _device_profile(tlay, (ncol, nlay), "tlay")
-    vmr = _device_profile(vmr, (ncol, nlay, tables.ngas + 1), "vmr")
+    compact = isinstance(vmr, _CompactVMR)
+    vmr = (_device_profile(vmr.values, (20 + 2*ncol*nlay,), "vmr") if compact
+           else _device_profile(vmr, (ncol, nlay, tables.ngas + 1), "vmr"))
     if validate:
         _validate_host_range("play", play, float(np.min(tables.press_ref)),
                              float(np.max(tables.press_ref)), "Pa")
@@ -3997,7 +4410,7 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
         _validate_host_range("tlay", tlay, float(np.min(tables.temp_ref)),
                              float(np.max(tables.temp_ref)), "K")
     dev = tables.to_device()
-    ft = _get_fused_tables(tables, False)
+    ft = _get_fused_tables(tables, False, compact=compact)
     nlev = nlay + 1
     ngpt = int(tables.ngpt)
     check_index_extent(ncol, nlay, ngpt)
@@ -4013,7 +4426,14 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
     flux_dir = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_up = cp.empty((ncol, nlev), dtype=DTYPE)
     clr_dn = cp.empty((ncol, nlev), dtype=DTYPE)
-    kernel = _rte_kernel("rrtmgp_fused_sw_pair", nlay)
+    kernel = _rte_kernel("rrtmgp_fused_sw_pair", nlay, compact_vmr=compact, aerosol=aerosol is not None)
+    if aerosol is not None:
+        # RRTMG's band-major arrays, the model layers from the ground up; the kernel finds its band in them.
+        shape = tuple(aerosol[0].shape)
+        if len(shape) != 3 or shape[:2] != (ncol, 14) or shape[2] > nlay or any(
+                a.shape != shape or a.dtype != DTYPE or not a.flags.c_contiguous for a in aerosol):
+            raise ValueError(f"shortwave aerosol needs float32 (column, 14 bands, layer) arrays, got {shape}")
+        aerosol = (*aerosol, np.int32(shape[2]))
     _FUSED_PATH_COUNTERS["fused_sw_launches"] += 1
     kernel(
         (int(ncol),), (ngpt,),
@@ -4030,7 +4450,7 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
             ft["kmin_lo"], ft["kmin_up"],
             dev.minor_scales_with_density_lower, dev.minor_scales_with_density_upper,
             dev.scale_by_complement_lower, dev.scale_by_complement_upper,
-            dev.idx_minor_lower, dev.idx_minor_upper,
+            ft["idx_lo"], ft["idx_hi"],
             dev.idx_minor_scaling_lower, dev.idx_minor_scaling_upper,
             dev.minor_gpt_start_lower, ft["mp_lo"],
             dev.minor_gpt_start_upper, ft["mp_up"],
@@ -4048,6 +4468,7 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
             np.int32(nk_lo), np.int32(nk_up),
             np.int32(tables.gas_index["h2o"]),
             np.int32(nminor_lo), np.int32(nminor_up),
+            *(aerosol or ()),
         ),
     )
     return (
@@ -4055,7 +4476,57 @@ def _fused_sw_gas_rte(tables: GasTables, play, plev, tlay, vmr, metadata,
         FluxResult(flux_up=clr_up, flux_dn=clr_dn),
     )
 
+
 _RESIDENT_STEP = ContextVar("rrtmgp_resident_step", default=None)
+#: Bytes the user holds this run to on the card, or None for all of it.
+_CARD_BUDGET = ContextVar("rrtmgp_card_budget", default=None)
+
+
+@contextmanager
+def card_budget(budget_bytes):
+    """Tell the blocked radiation call how much of the card the run may hold.
+
+    A domain held whole has no limit on its pool. Its budget is a price
+    at admission, so only this call can keep unused blocks within it.
+    """
+    token = _CARD_BUDGET.set(budget_bytes)
+    try:
+        yield
+    finally:
+        _CARD_BUDGET.reset(token)
+
+
+def _unused_blocks_must_go(engine, cfg, p_top) -> bool:
+    """Whether the pool gives its unused blocks back around one blocked call.
+
+    Giving them back makes the step wait for the card, and the next
+    launches ask for all of it again: 0.2 to 0.7 s a call for 450 x 369 x
+    49 points. It is needed at the first call, whose table uploads split
+    the unused blocks of the boundary layer, and where the call does not
+    fit the room that is left. The call needs what the storage plan
+    prices for it, less the blocks the pool already holds unused. The
+    room is the free memory less the usual margin, or what is left of a
+    smaller budget or pool limit.
+    """
+    if not getattr(engine, "_blocked_once", False):
+        engine._blocked_once = True
+        return True
+    import cupy as cp
+    from gpuwm.core.preflight import EXTERNAL_MARGIN_BYTES
+    from gpuwm.core.resident_workspace import radiation_bytes
+
+    pool = cp.get_default_memory_pool()
+    held = int(pool.total_bytes())
+    room = int(cp.cuda.runtime.memGetInfo()[0]) - EXTERNAL_MARGIN_BYTES
+    if pool.get_limit():
+        room = min(room, int(pool.get_limit()) - held)
+    budget = _CARD_BUDGET.get()
+    if budget is not None:
+        # The same reserve for the context and the kernels' own memory
+        # as the pool limit of a run in tiles.
+        room = min(room, int(budget) - 1024**3 - held)
+    need = int(radiation_bytes(cfg, float(p_top))) - int(pool.free_bytes())
+    return room < max(0, need)
 
 
 @contextmanager
@@ -4186,6 +4657,7 @@ class RRTMGPRadiation:
             if rrtmg_fast.enabled(rrtmgp=True):
                 # GPUWM_RRTMG_FAST (3.0.12): 50,000-column chunks for the fused kernels.
                 self.column_chunk = FUSED_FAST_COLUMN_CHUNK
+                self._automatic_fast_chunk = True
         if self.column_chunk < 1:
             raise ValueError("column_chunk must be positive")
         if self.validation_mode not in ("fused", "full"):
@@ -4325,6 +4797,19 @@ class RRTMGPRadiation:
         self._microphysics_columns_cache = (key, columns)
         return columns
 
+    def cut_to(self, cut, shape):
+        """A copy for part of a window (gpuwm.core.radiation_columns): the ring without microphysics stays the
+        window's."""
+        from copy import copy
+        local = copy(self)
+
+        def ring(cfg, ny, nx):
+            columns = self._microphysics_columns(cfg, *shape)
+            return None if columns is None else cut(columns.reshape(shape)).reshape(-1)
+
+        local._microphysics_columns = ring
+        return local
+
     @staticmethod
     def _field_from_state(state, names, fallback):
         for name in names:
@@ -4334,10 +4819,15 @@ class RRTMGPRadiation:
         return fallback
 
     @_ad_seam('rrtmgp.RRTMGPRadiation._gas_vmr')
-    def _gas_vmr(self, tables, play, qv, *, validate=True, out=None, ozone_mmr=None):
+    def _gas_vmr(self, tables, play, qv, *, validate=True, out=None, ozone_mmr=None,
+                 compact=False):
         """Build the (ncol, nlay, ngas + 1) volume-mixing-ratio cube.
 
-        ONE kernel writes the whole cube.  It used to be five-plus CuPy
+        For the compact fused path the same fill writes one trace row and
+        one water/ozone pair per layer. The dense fallback always populates
+        the full workspace, including unused slots.
+
+        One kernel writes the dense cube.  It used to be five-plus CuPy
         expressions -- a zero fill, a scaled h2o write, an ozone write and
         one write per well-mixed trace gas -- each a strided store into the
         last axis, each its own launch.  This runs once per chunk per band,
@@ -4364,12 +4854,14 @@ class RRTMGPRadiation:
                 cp, tables, play, qv, validate=validate, out=out, ozone_mmr=ozone_mmr)
 
         shape = (*play.shape, tables.ngas + 1)
-        # Every slot is written by the kernel below -- the zero fill is part
+        # Every dense slot is written by the kernel below -- the zero fill is part
         # of it -- so a fresh allocation need not be zeroed, and a reused
         # workspace slot is still completely overwritten before its first
         # read, exactly as RRTMGP_WORKSPACE_LIFETIME_AUDIT records.
-        vmr = (cp.empty(shape, dtype=DTYPE) if out is None
-               else _workspace_output(out, shape, "vmr"))
+        if out is None:
+            vmr = None if compact else cp.empty(shape, dtype=DTYPE)
+        else:
+            vmr = _workspace_output(out, shape, "vmr")
         # qv is kg water / kg dry air; RRTMGP consumes mole / mole dry air.
         if validate:
             _require_finite_nonnegative(qv=qv)
@@ -4395,6 +4887,12 @@ class RRTMGPRadiation:
             for gas, value in self.trace_vmr.items()
             if tables.gas_index.get(gas) is not None)
         trace_index, trace_value = _trace_vmr_device(trace, xp=cp)
+        if compact and qv.size and _compact_gases(tables, trace, play.shape[1], cp):
+            return _fill_compact_vmr(
+                cp, get_kernel("rrtmgp_gas", "rrtmgp_gas_vmr_fill"),
+                qv, ozone, trace_index, trace_value, vmr)
+        if vmr is None:
+            vmr = cp.empty(shape, dtype=DTYPE)
         ncells = int(play.shape[0]) * int(play.shape[1])
         threads = 256
         get_kernel("rrtmgp_gas", "rrtmgp_gas_vmr_fill")(
@@ -4621,8 +5119,6 @@ class RRTMGPRadiation:
         def allocate(name, value):
             if value is None:
                 return None
-            if isinstance(value, dict):
-                return {k: allocate(k, v) for k, v in value.items()}
             view = None
             if slab is not None and name in outputs:
                 view = slab[outputs.index(name)]
@@ -4658,8 +5154,10 @@ class RRTMGPRadiation:
                     "qc", "qr", "qi", "qs", "effc", "effi", "effs")})
             piece = local(atmosphere=air, fields=surface, state=part, cfg=cfg)
             if result is None:
+                # Dicts are taken apart here: a function that calls itself would hold the slab after the call.
                 result = RadiationResult(**{
-                    k: allocate(k, v) for k, v in vars(piece).items()})
+                    k: {name: allocate(name, row) for name, row in v.items()} if isinstance(v, dict) else allocate(k, v)
+                    for k, v in vars(piece).items()})
 
             for k, v in vars(piece).items():
                 if isinstance(v, dict):
@@ -4671,16 +5169,23 @@ class RRTMGPRadiation:
         self.update_count += 1
         return result
 
+    @_in_pieces_that_fit
     @_ad_seam('rrtmgp.RRTMGPRadiation.__call__')
     def __call__(self, *, atmosphere, fields, state, cfg):
         batch = getattr(self, "_column_batch", None)
-        if batch is None and _RESIDENT_STEP.get() is state:
+        if batch is None and state is not None and _RESIDENT_STEP.get() is state:
             from gpuwm.core import regional_speed, rrtmg_fast
             from gpuwm.core.rrtm_lw import _stream_is_capturing
             import cupy as cp
 
             nz, ny, nx = atmosphere["pressure"].shape
+            from gpuwm.core.resident_workspace import active
             slab = state._scratch.get("nssl2_driver_state")
+            # For the separately priced Thompson suite the same paired
+            # solver takes the same 50k columns, with private destinations.
+            # Keep fresh outputs until copied by PhysicsDriver.
+            promised = active(state) and ny * nx > FUSED_FAST_COLUMN_CHUNK
+            private = promised and cfg.mp_physics == 8 and slab is None
             if (ny * nx > FUSED_FAST_COLUMN_CHUNK
                     and self.column_chunk == FUSED_FAST_COLUMN_CHUNK
                     and self.latitude_deg.shape == (ny, nx)
@@ -4689,13 +5194,13 @@ class RRTMGPRadiation:
                     and getattr(self, "chunk_workspace", None) is None
                     and getattr(state, "p_top", None) is not None
                     and getattr(state, "_scratch_arena", None) is None
-                    and isinstance(slab, cp.ndarray) and slab.dtype == np.float32
-                    and slab.shape == (16, nz, ny, nx) and slab.flags.c_contiguous
+                    and (private or (isinstance(slab, cp.ndarray) and slab.dtype == np.float32
+                                     and slab.shape == (16, nz, ny, nx) and slab.flags.c_contiguous))
                     and not getattr(state, "_registered_mass_slots", ())
                     and getattr(state, "qi2", None) is None
                     and not cfg.cu_physics and not cfg.shcu_physics
                     and not cfg.cu_rad_feedback and not cfg.aer_ra_feedback
-                    and not cfg.oz_phys_2015 and cfg.icloud == 1
+                    and not cfg.oz_phys_2015 and cfg.icloud == 1 and not cfg.aer_opt
                     and atmosphere.get("cumulus_feedback") is None
                     and regional_speed.fast_defaults_active()
                     and not WRF_EXACT and not regional_speed._adjoint_attached()
@@ -4706,16 +5211,27 @@ class RRTMGPRadiation:
                 # PBL blocks and pin the remaining pieces in the pool.
                 pool = cp.get_default_memory_pool()
                 stream = cp.cuda.get_current_stream()
-                pool.free_all_blocks(stream=stream)
+                tight = _unused_blocks_must_go(self, cfg, state.p_top)
+                if tight:
+                    pool.free_all_blocks(stream=stream)
                 result = self._blocked_call(
                     atmosphere=atmosphere, fields=fields, state=state, cfg=cfg,
                     width=self.column_chunk, slab=slab)
-                pool.free_all_blocks(stream=stream)
+                if tight:
+                    pool.free_all_blocks(stream=stream)
                 return result
+            if promised:
+                raise ValueError("resident radiation differs from its priced column layout")
         pressure = atmosphere["pressure"]
         nz, ny, nx = pressure.shape
         from gpuwm.core.chem_radiation import prepare, solve_lw, solve_sw
+        from gpuwm.core.chem_radiation import shortwave as chem_shortwave
         chem_aerosols = prepare(state, cfg)
+        from gpuwm.core import shortwave_aerosol
+        # WRF's aer_opt: the shortwave alone, by the optics of the older RRTMG path.
+        sw_aerosol = (shortwave_aerosol.prepare(self, atmosphere=atmosphere, fields=fields, state=state, cfg=cfg)
+                      if self.shortwave else None)
+        sw_chem = chem_shortwave(chem_aerosols, sw_aerosol)
         full_validation = self.validation_mode == "full"
         if self.latitude_deg.shape != (ny, nx):
             raise ValueError("radiation latitude/longitude must match state grid")
@@ -4729,8 +5245,9 @@ class RRTMGPRadiation:
             # stand-alone Planck kernel must fit its pfrac array.
             ngpt = max(self.lw_tables.ngpt if self.longwave else 0,
                        self.sw_tables.ngpt if self.shortwave else 0)
-            check_index_extent(min(int(self.column_chunk), ny * nx),
-                               nz + active_upper, ngpt)
+            admission_chunk = _index_safe_chunk(
+                self, int(self.column_chunk), nz + active_upper, ngpt)
+            check_index_extent(min(admission_chunk, ny * nx), nz + active_upper, ngpt)
             standalone_planck = self.longwave and (
                 self.staged_solvers or WRF_EXACT)
             if standalone_planck and nz + lw_upper > STANDALONE_PLANCK_MAX_LAYERS:
@@ -4751,7 +5268,7 @@ class RRTMGPRadiation:
         import cupy as cp
 
         preflight = getattr(self, "_slice_frame", None)
-        if batch is None:
+        if batch is None and preflight is None:
             frames = self._preflight(atmosphere, state, cfg, ny * nx)
             if frames is not None:
                 preflight = frames[0]
@@ -4779,6 +5296,8 @@ class RRTMGPRadiation:
                                  DTYPE(RRTMGP_TOA_PRESSURE_PA))
         _bound_top_interfaces(plev)
         profile_p_top = max(p_top, RRTMGP_TOA_PRESSURE_PA)
+        if declared_p_top is None:
+            lw_upper, sw_upper = rrtmgp_above_model_layer_counts(profile_p_top)
         # The interface temperatures are interpolated at the layers' own pressures; only the gas optics reads the
         # bounded ones.  Two adjacent layers bounded onto the same pressure would otherwise divide by zero (the
         # 60 km 127-layer globe at +3 h: "tlev range contains non-finite values").
@@ -4807,8 +5326,7 @@ class RRTMGPRadiation:
         # cloud radiated as clear sky.
         scheme = cloud_optics_scheme(mp_physics,
             nssl_2moment_on=getattr(cfg,"nssl_2moment_on",1))
-        radius_scheme = ("morrison_aero" if mp_physics == 40 else
-                         "p3_2cat" if mp_physics == 52 else scheme)
+        radius_scheme = radius_band_scheme(mp_physics, scheme)
         # The snow radiative treatment is bound to the compatibility
         # receipt token (fail closed on unknown values): -v2 selects the
         # WRF option-4 snow discount, -v1 and native 'none' keep the
@@ -5044,7 +5562,15 @@ class RRTMGPRadiation:
         if feedback is not None:
             from gpuwm.core.cumulus_feedback import merge_cumulus_feedback
             packed={key:self._columns(value) for key,value in feedback.items()}
-            background={target:self._columns(getattr(state,source)) for target,source in (("effc","efcg"),("effi","efig"),("effs","efsg"))} if cfg.aercu_opt>0 else None
+            background=None
+            if cfg.aercu_opt>0:
+                # Zero where the microphysics has seen no particle, everywhere before its first call.  Without the
+                # sizes it gives such cells elsewhere the first radiation call stopped every cold start.
+                from gpuwm.core.morrison_aero import NO_PARTICLE_RADII_UM
+                background={}
+                for target,source in (("effc","efcg"),("effi","efig"),("effs","efsg")):
+                    radius=self._columns(getattr(state,source))
+                    background[target]=cp.where(radius>0,radius,DTYPE(NO_PARTICLE_RADII_UM[target]))
             qc_cols,qi_cols,qs_cols,cldfra,blended=merge_cumulus_feedback(
                 qc_cols,qi_cols,qs_cols,cldfra,packed,aerosol=cfg.aercu_opt>0,
                 radii=background if cfg.aercu_opt>0 else None)
@@ -5209,15 +5735,26 @@ class RRTMGPRadiation:
                          for index, name in enumerate(boundary_names)}
         from gpuwm.core import rrtmg_fast
         _fast_rrtmg = rrtmg_fast.enabled(rrtmgp=True)
+        # Decide the mode once here, outside the cloud sampler and both
+        # spectral loops. The fill still checks each table and profile.
+        compact_vmr = (_fast_rrtmg and not WRF_EXACT
+                       and rrtmg_fast.compact_vmr_defaults())
         _use_fused_lw = (
             self.longwave
             and _fast_rrtmg
             and chem_aerosols is None
             and not self.staged_solvers
             and int(self.lw_tables.ngpt) == 256
+            and paired_solver_fits(nz + lw_upper)
         )
         lw_chunk_cols = (_fused_column_chunk(self) if _use_fused_lw
-                         else self.column_chunk)
+                         else _ordinary_column_chunk(self, nz + lw_upper, cfg))
+        if self.longwave:
+            lw_chunk_cols = _index_safe_chunk(
+                self, lw_chunk_cols, nz + lw_upper, self.lw_tables.ngpt)
+            lw_chunk_cols = _fitting_ordinary_chunk(
+                self, lw_chunk_cols, nz + lw_upper, self.lw_tables.ngpt, cfg=cfg,
+                aerosol_columns=0 if chem_aerosols is None else ncol)
         if batch is None or batch.first:
             _FUSED_PATH_COUNTERS["radiation_calls"] += 1
         if self.longwave:
@@ -5248,7 +5785,7 @@ class RRTMGPRadiation:
             if _use_fused_lw:
                 vmr_lw = self._gas_vmr(
                     self.lw_tables, lw_profile.play, lw_profile.qv,
-                    validate=full_validation,
+                    validate=full_validation, compact=compact_vmr,
                     out=None if batch is None else batch.vmr(lw_profile, self.lw_tables),
                     ozone_mmr=(None if ozone_cols is None else ozone_cols[sl]))
                 cld_lw = _fused_cloud_inputs(
@@ -5483,12 +6020,21 @@ class RRTMGPRadiation:
         _use_fused_sw = (
             self.shortwave
             and _fast_rrtmg
-            and chem_aerosols is None
+            and sw_chem is None
             and not self.staged_solvers
             and int(self.sw_tables.ngpt) == 224
+            and paired_solver_fits(nz + sw_upper)
         )
         sw_chunk_cols = (_fused_column_chunk(self) if _use_fused_sw
-                         else self.column_chunk)
+                         else _ordinary_column_chunk(self, nz + sw_upper, cfg))
+        if sw_aerosol is not None:
+            sw_chunk_cols = min(int(sw_chunk_cols), shortwave_aerosol.COLUMN_CHUNK)
+        if self.shortwave:
+            sw_chunk_cols = _index_safe_chunk(
+                self, sw_chunk_cols, nz + sw_upper, self.sw_tables.ngpt)
+            sw_chunk_cols = _fitting_ordinary_chunk(
+                self, sw_chunk_cols, nz + sw_upper, self.sw_tables.ngpt, cfg=cfg,
+                aerosol_columns=0 if sw_chem is None else sw_ncol)
         if self.shortwave:
             if batch is None or batch.first:
                 _FUSED_PATH_COUNTERS["sw_calls"] += 1
@@ -5528,7 +6074,7 @@ class RRTMGPRadiation:
             if _use_fused_sw:
                 vmr_sw = self._gas_vmr(
                     self.sw_tables, sw_profile.play, sw_profile.qv,
-                    validate=full_validation,
+                    validate=full_validation, compact=compact_vmr,
                     out=None if batch is None else batch.vmr(sw_profile, self.sw_tables),
                     ozone_mmr=(None if ozone_cols is None else ozone_cols[sl]))
                 cld_sw = _fused_cloud_inputs(
@@ -5545,7 +6091,8 @@ class RRTMGPRadiation:
                     self.sw_tables, sw_profile.play, sw_profile.plev,
                     sw_profile.tlay, vmr_sw, chunk_metadata,
                     mu_chunk, albedo, albedo, inc, cld_sw, mask_sw,
-                    validate=full_validation)
+                    validate=full_validation,
+                    aerosol=None if sw_aerosol is None else sw_aerosol.rrtmg(sl))
                 del mask_sw
             elif workspace is None:
                 vmr_sw = self._gas_vmr(
@@ -5566,9 +6113,9 @@ class RRTMGPRadiation:
                     sw_profile.tlay, vmr_sw,
                     metadata=chunk_metadata, validate=full_validation,
                     zero_g_sentinel=True)
-                if chem_aerosols is not None:
+                if sw_chem is not None or sw_aerosol is not None:
                     flux, clear = solve_sw(
-                        chem_aerosols, sl, self.sw_tables, gas_sw, cld_sw,
+                        sw_chem or sw_aerosol, sl, self.sw_tables, gas_sw, cld_sw,
                         mask_sw, mu_chunk, albedo, inc)
                 elif self.staged_solvers:
                     clear = _sw_rte(
@@ -5623,9 +6170,9 @@ class RRTMGPRadiation:
                     albedo_surface[sl], solar, mu[sl], sw_profile.play.shape[1],
                     out=(work["albedo_gpt"], work["inc_gpt"], work["mu0"]), xp=cp)
                 # Clear sky first, on fresh outputs (see the LW branch).
-                if chem_aerosols is not None:
+                if sw_chem is not None or sw_aerosol is not None:
                     flux, clear = solve_sw(
-                        chem_aerosols, sl, self.sw_tables, gas_sw, cld_sw,
+                        sw_chem or sw_aerosol, sl, self.sw_tables, gas_sw, cld_sw,
                         mask_sw, mu_chunk, albedo, inc,
                         out=(work["flux_up"], work["flux_dn"], work["flux_dir"]))
                 else:
@@ -5689,6 +6236,11 @@ class RRTMGPRadiation:
                     sw_dir_sfc.reshape(ny, nx))
             result.swddif = cp.ascontiguousarray(
                 (sw_dn[:, 0] - sw_dir_sfc).reshape(ny, nx))
+        if sw_aerosol is not None:
+            if sw_ncol < ncol:
+                # The night columns: no shortwave, but WRF's history carries their aerosol too.
+                sw_aerosol.rest(cp.flatnonzero(~daylight.reshape(-1).astype(bool)))
+            sw_aerosol.publish(result)
         if not self.longwave:
             result.glw = fields["glw"]
             result.olr = None
@@ -6397,7 +6949,7 @@ def lw_rte(tau, lay_source, lev_source, sfc_source, sfc_emis,
         out=None, incident_out=None)
 
 
-def _rte_kernel(func: str, nlay: int):
+def _rte_kernel(func: str, nlay: int, *, regular_lw=False, compact_vmr=False, aerosol=False):
     """One RTE kernel, compiled for this run's layer count.
 
     The column arrays are declared ``[RRTMGP_MAX_LAYERS]``; leaving that at
@@ -6409,9 +6961,15 @@ def _rte_kernel(func: str, nlay: int):
     from gpuwm.core.kernels import get_kernel_int_defines
     from gpuwm.core import rrtmg_fast
     defines = (("RRTMGP_MAX_LAYERS", int(nlay)),)
-    if rrtmg_fast.enabled(rrtmgp=True):
+    if rrtmg_fast.enabled(rrtmgp=True) and paired_solver_fits(nlay):
         # GPUWM_RRTMG_FAST (3.0.12): the unit's fast form (gpuwm.core.physics_fast).
         from gpuwm.core import physics_fast
+        if regular_lw:
+            defines += (("RRTMGP_REGULAR_LW", 1),)
+        if compact_vmr:
+            defines += (("RRTMGP_COMPACT_VMR", 1),)
+        if aerosol:
+            defines += (("RRTMGP_AEROSOL", 1),)
         return physics_fast.get_kernel(
             "rrtmgp_rte", func, defines + (("RRTMGP_FAST_MATH", 1),))
     return get_kernel_int_defines("rrtmgp_rte", func, defines)

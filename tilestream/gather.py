@@ -123,6 +123,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from tilestream import host_rows
+
 
 KINDS: tuple[str, ...] = ("mass", "u", "v", "w")
 
@@ -271,6 +273,10 @@ def is_pinned(array) -> bool:
     return int(attrs.type) == _CUDA_MEMORY_TYPE_HOST
 
 
+#: ``memcpyHostToHost`` of the CUDA and the HIP runtime.
+_HOST_TO_HOST = 0
+
+
 def _memcpy_kind(src_is_device: bool, dst_is_device: bool) -> int:
     rt = _runtime()
     if src_is_device and dst_is_device:
@@ -291,12 +297,12 @@ _has_pageable_fallback = False
 
 
 class _PageableOwner(np.ndarray):
-    """Only a refused transfer allocation may enter the blocking copy path."""
+    """Only a transfer allocation may enter the blocking copy path."""
 
 
 def pageable_fallback(array) -> bool:
     """Recognise our own storage, including a ring view, without trusting copies."""
-    while isinstance(array, np.ndarray):
+    while isinstance(array, (np.ndarray, host_rows._Owner)):
         if isinstance(array, _PageableOwner):
             return True
         array = array.base
@@ -306,16 +312,23 @@ def pageable_fallback(array) -> bool:
 def transfer_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
     """Exact storage for a sweep or ring. Never claim an unlocked array is pinned."""
     import cupy as cp
-    from tilestream.hoststore import alloc_pinned_array
+    from tilestream import hoststore
 
-    try:
-        return alloc_pinned_array(shape, dtype)
-    except Exception as exc:
-        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
-        if require_pinned or not allocation_refused(exc, cp):
-            raise
-        warn_fallback("Could not lock tile memory. Ordinary host arrays "
-                      "will use blocking copies and slow the forecast.")
+    size = int(np.prod(shape, dtype=np.int64)) * np.dtype(dtype).itemsize
+    with hoststore.transfer_lock:
+        room = hoststore.transfer_pin_room(size)
+        if size <= room:
+            try:
+                return hoststore.alloc_pinned_array(shape, dtype)
+            except Exception as exc:
+                from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+                if require_pinned or not allocation_refused(exc, cp):
+                    raise
+                warn_fallback("Could not lock tile memory. Ordinary host arrays "
+                              "will use blocking copies and slow the forecast.")
+        elif require_pinned:
+            raise hoststore.HostMemoryExhausted(
+                f"Transfer needs {size:,} pinned bytes, only {room:,} remain.")
     # Keep the marker on the owner only. Ordinary copies of this array
     # must remain subject to the usual external-storage checks.
     global _has_pageable_fallback
@@ -348,21 +361,28 @@ def pinned_empty(shape, dtype, *, require_pinned=False) -> np.ndarray:
     count = 1
     for s in shape:
         count *= s
-    try:
-        mem = cp.cuda.alloc_pinned_memory(max(count * dtype.itemsize, 1))
-    except Exception as exc:
-        from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
-        if not allocation_refused(exc, cp):
-            raise
-        warn_fallback("Could not lock a pooled tile buffer. Trying an exact "
-                      "allocation or slower synchronous transfers.")
+    from tilestream import hoststore
+    size = max(count * dtype.itemsize, 1)
+    with hoststore.transfer_lock:
+        if hoststore.pool_rounded_bytes(size) <= hoststore.transfer_pin_room(size):
+            try:
+                mem = cp.cuda.alloc_pinned_memory(size)
+            except Exception as exc:
+                from gpuwm.io.checkpoint_staging import allocation_refused, warn_fallback
+                if not allocation_refused(exc, cp):
+                    raise
+                warn_fallback("Could not lock a pooled tile buffer. Trying an exact "
+                              "allocation or slower synchronous transfers.")
+            else:
+                owner = np.frombuffer(mem, dtype=dtype, count=count)
+                hoststore.record_pooled_transfer(owner, size)
+                out = owner.reshape(shape)
+                assert is_pinned(out), "cupy.alloc_pinned_memory returned unpinned memory"
+                return out
         # The pool rounds to a power of two. An exact-size block may still fit.
         buf = transfer_empty(shape if count else (1,), dtype,
                              require_pinned=require_pinned)
         return buf if count else buf[:0].reshape(shape)
-    out = np.frombuffer(mem, dtype=dtype, count=count).reshape(shape)
-    assert is_pinned(out), "cupy.alloc_pinned_memory returned unpinned memory"
-    return out
 
 
 def pinned_empty_like(array) -> np.ndarray:
@@ -530,6 +550,17 @@ def domain_extents(arrays: Mapping[str, Any], *,
             "nz=cfg.nz explicitly rather than letting the minimum leading "
             f"extent ({nz}) stand in for it.")
     return nz, ny, nx
+
+
+def _mass_extents(found: tuple[int, int], told: tuple[int | None, int | None]) -> tuple[int, int]:
+    """The mass rows and columns: what the window says, where the arrays bear it out.
+
+    :func:`domain_extents` takes the smallest extent it finds. A selection of
+    ``v`` fields alone has one row more than the grid in every array, one of
+    ``u`` fields alone one column more, and each would pass for a mass field
+    of a larger domain.
+    """
+    return tuple(t if t is not None and f == t + 1 else f for f, t in zip(found, told))
 
 
 def classify(shape: Sequence[int], nz: int, ny: int, nx: int, *,
@@ -843,6 +874,23 @@ def _check_destination_rects(rects, shape, *, require_full: bool,
             "horizontal shape matches the plan's tile_ny/tile_nx + 2*halo.")
 
 
+def _row_pitch(array):
+    """The sole non-dense layout admitted here is an owned host row view."""
+    if array.ndim < 2:
+        return None
+    if array.flags.c_contiguous:
+        return int(array.shape[-1]) * int(array.dtype.itemsize)
+    if host_rows.pitched(array):
+        # logical() only trims the right edge of a C-order allocation.
+        # All leading axes therefore still advance by full padded planes.
+        backing = array.base.base
+        if (backing.flags.c_contiguous and array.strides == backing.strides
+                and array.shape[:-1] == backing.shape[:-1]
+                and array.shape[-1] < backing.shape[-1]):
+            return int(array.strides[-2])
+    raise SpecError("array is not C-contiguous or a managed host row view")
+
+
 class _FieldCopy:
     """One (field, segment) 3-D block copy, resolved except for base pointers."""
 
@@ -855,15 +903,15 @@ class _FieldCopy:
     def __init__(self, name, kind, itemsize, memkind,
                  src_shape, dst_shape,
                  src_y0, src_x0, dst_y0, dst_x0,
-                 height, width, depth):
+                 height, width, depth, *, src_pitch=None, dst_pitch=None):
         self.name = name
         self.kind = kind
         self.itemsize = itemsize
         self.memkind = memkind
-        self.src_pitch = int(src_shape[-1]) * itemsize
+        self.src_pitch = int(src_shape[-1]) * itemsize if src_pitch is None else int(src_pitch)
         self.src_xsize = int(src_shape[-1])
         self.src_ysize = int(src_shape[-2])
-        self.dst_pitch = int(dst_shape[-1]) * itemsize
+        self.dst_pitch = int(dst_shape[-1]) * itemsize if dst_pitch is None else int(dst_pitch)
         self.dst_xsize = int(dst_shape[-1])
         self.dst_ysize = int(dst_shape[-2])
         self.src_x = int(src_x0) * itemsize
@@ -1084,7 +1132,10 @@ def _batch_memcpy3d_fn():
         ops["flags"] = 0
     except Exception as exc:
         from gpuwm.io.checkpoint_staging import allocation_refused
-        if not allocation_refused(exc, cp):
+        from tilestream.hoststore import HostMemoryExhausted
+        # The ordinary copy path needs no pinned self-test buffers. A
+        # store may already have spent the entire pin allowance.
+        if not isinstance(exc, HostMemoryExhausted) and not allocation_refused(exc, cp):
             raise
         return None
     def probe_copy():
@@ -1119,17 +1170,27 @@ def _batch_memcpy3d_fn():
     return fn
 
 
+def _east_tail(c):
+    """Require an aligned owned rectangle ending at the domain's right edge."""
+    end = c.dst_x + c.w_bytes
+    return (c.itemsize in (4, 8) and c.w_bytes % host_rows.LINE != 0
+            and c.dst_x % host_rows.LINE == c.dst_pitch % host_rows.LINE == 0
+            and end == c.dst_xsize * c.itemsize and end < c.dst_pitch)
+
+
 class _HostBatch:
     """Batch H2D or D2H pitched 3-D copies via CUDA 13 ``cudaMemcpy3DBatchAsync``."""
 
-    __slots__ = ("_fn", "copies", "names", "_cache")
+    __slots__ = ("_fn", "copies", "names", "_cache", "_tail", "padding_bytes")
 
     @classmethod
     def build(cls, copies):
-        if len(copies) < 2:
+        if not copies or (len(copies) == 1 and not _east_tail(copies[0])):
             return None
         rt = _runtime()
         expected = copies[0].memkind
+        if len(copies) == 1 and expected != rt.memcpyDeviceToHost:
+            return None
         if expected not in (rt.memcpyHostToDevice, rt.memcpyDeviceToHost,
                             rt.memcpyDeviceToDevice):
             return None
@@ -1145,13 +1206,18 @@ class _HostBatch:
         self.copies = copies
         self.names = tuple(dict.fromkeys(c.name for c in copies))
         self._cache: dict = {}
+        self._tail = any(_east_tail(c) for c in copies)
+        self.padding_bytes = 0
 
     def _prepare(self, src, dst):
         dst_spans = []
         for name in self.names:
             b = dst[name]
             p = array_pointer(b)
-            dst_spans.append((p, p + int(b.nbytes), name))
+            # Include the entire backing, even the final row's padding,
+            # in the ordered-alias test. Device arrays are still dense.
+            size = b.base.base.nbytes if host_rows.pitched(b) else b.nbytes
+            dst_spans.append((p, p + int(size), name))
         aliases = _overlapping_fields(dst_spans)
         if aliases:
             fast = [c for c in self.copies if c.name not in aliases]
@@ -1169,17 +1235,21 @@ class _HostBatch:
             sp, sy = c.src_pitch, c.src_ysize
             dp, dy = c.dst_pitch, c.dst_ysize
             w, h, z = c.w_bytes, c.height, c.depth
+            if ((sp != c.src_xsize * c.itemsize and _row_pitch(src[c.name]) != sp)
+                    or (dp != c.dst_xsize * c.itemsize and _row_pitch(dst[c.name]) != dp)):
+                raise SpecError("pitched transfer plan reused with a different layout")
             s_ptr = array_pointer(src[c.name]) + c.src_y * sp + c.src_x
             d_ptr = array_pointer(dst[c.name]) + c.dst_y * dp + c.dst_x
-            if w == sp == dp and h == sy == dy and z > 1:
-                plane = w * h
+            if w == sp == dp:
+                # Rows without a gap on either side are one row a level. Given as rows, a window of 144 of 348 rows of
+                # 434 cells came up at 6.6 GB/s and went down at 11.8 (RTX 5090); as one row a level at 45 and 32.
                 ops["src_ptr"][i] = s_ptr
                 ops["dst_ptr"][i] = d_ptr
-                ops["src_row_len"][i] = plane
+                ops["src_row_len"][i] = sp * sy
                 ops["src_layer_h"][i] = z
-                ops["dst_row_len"][i] = plane
+                ops["dst_row_len"][i] = dp * dy
                 ops["dst_layer_h"][i] = z
-                ops["width"][i] = plane
+                ops["width"][i] = w * h
                 ops["height"][i] = z
                 ops["depth"][i] = 1
             else:
@@ -1194,27 +1264,85 @@ class _HostBatch:
                 ops["depth"][i] = z
         return ops, int(ops.ctypes.data), len(fast), ordered
 
+    def _commands(self, src, dst, stage):
+        ops, addr, count, ordered = self._prepare(src, dst)
+        if not count:
+            return (), ordered, 0
+        if stage:
+            # Mask follows the actual batch order after ordered aliases
+            # were excluded. No permission can be inferred from an aligned
+            # address alone. Preserve exact source widths in all cases.
+            excluded = set(ordered)
+            allowed = []
+            for c in self.copies:
+                if c in excluded:
+                    continue
+                b = dst[c.name]
+                allowed.append(
+                    _east_tail(c) and host_rows.pitched(b)
+                    and b.flags.writeable and b.strides[-2] == c.dst_pitch
+                    and b.shape[-1] * b.itemsize == c.dst_x + c.w_bytes
+                    and c.src_x + c.w_bytes <= c.src_pitch)
+            if any(allowed):
+                batches = host_rows.padded_batches(ops, stage, allowed)
+                commands = tuple((a, int(a.ctypes.data), len(a))
+                                 for pair in batches for a in pair if len(a))
+                traffic = sum(int(op["width"]) * int(op["height"]) * int(op["depth"])
+                              for _, writes in batches for op in writes)
+                logical = sum(c.nbytes for c in self.copies if c not in excluded)
+                return commands, ordered, traffic - logical
+        return ((ops, addr, count),), ordered, 0
+
     def issue(self, src, dst, stream):
-        """Submit all non-aliased copies in one CUDA 13 batch call."""
+        """Queue exact copies, or a sequence of pack/write batches on one stream."""
+        commands, ordered = self.resolve(src, dst, stream)
+        for _ops, addr, count in commands:
+            err = self._fn(count, addr, 0, int(stream.ptr))
+            if err:
+                raise RuntimeError(f"cuMemcpy3DBatchAsync_v2 failed: {err}")
+        return ordered
+
+    @staticmethod
+    def stage(stream):
+        """The staging buffer that rounds the last bytes of a host row up, or None without room for it."""
+        try:
+            return host_rows.scratch(stream)
+        except MemoryError:
+            return None
+        except Exception as exc:
+            import cupy as cp
+            from gpuwm.io.checkpoint_staging import allocation_refused
+            if not allocation_refused(exc, cp):
+                raise
+            return None
+
+    def resolve(self, src, dst, stream):
+        """``(batches to start, copies left for the caller)``: nothing is issued here."""
+        self.padding_bytes = 0
         if not hasattr(stream, "ptr") or not stream.ptr:
-            return self.copies
+            return (), self.copies
         rt = _runtime()
         host = src if self.copies[0].memkind == rt.memcpyHostToDevice else dst
         # A cached plan can see new buffers. Recheck our markers before any
         # pointer-cache hit so fallback views never enter a raw DMA batch.
         if _has_pageable_fallback and any(pageable_fallback(host[n]) for n in self.names):
-            return self.copies
+            return (), self.copies
         device = rt.getDevice()
         if device != _BATCH_MEMCPY3D_DEVICE:
-            return self.copies
-        key = (device, tuple((array_pointer(src[n]), array_pointer(dst[n]))
-                             for n in self.names))
+            return (), self.copies
+        stage = 0
+        if self._tail and self.copies[0].memkind == rt.memcpyDeviceToHost:
+            scratch = self.stage(stream)
+            if scratch is not None:
+                stage = int(scratch.data.ptr)
+        key = (device, stage, tuple((array_pointer(src[n]), array_pointer(dst[n]), id(host[n]))
+                                   for n in self.names))
         entry = self._cache.get(key)
         if entry is None:
             if any(not is_pinned(host[n]) for n in self.names):
-                return self.copies
+                return (), self.copies
             try:
-                entry = self._prepare(src, dst)
+                entry = self._commands(src, dst, stage)
                 if len(self._cache) >= 8:
                     self._cache.clear()
                 self._cache[key] = entry
@@ -1224,13 +1352,9 @@ class _HostBatch:
                 from gpuwm.io.checkpoint_staging import warn_fallback
                 warn_fallback("Could not allocate tile batch descriptors. "
                               "Individual copies may slow stepping.")
-                return self.copies
-        ops, addr, count, ordered = entry
-        if count:
-            err = self._fn(count, addr, 0, int(stream.ptr))
-            if err:
-                raise RuntimeError(f"cuMemcpy3DBatchAsync_v2 failed: {err}")
-        return ordered
+                return (), self.copies
+        commands, ordered, self.padding_bytes = entry
+        return commands, ordered
 
 
 def _remaining_rects(h: int, w: int, cuts: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
@@ -1256,10 +1380,42 @@ def _remaining_rects(h: int, w: int, cuts: list[tuple[int, int, int, int]]) -> l
     return keep
 
 
+def _halo_inputs(plan, src, dst, keys):
+    """Retain freshly scattered owned points for a fixed pair of host windows.
+
+    Plan construction has already checked the source and destination shapes.
+    A U/V closing face belongs to the last window, never both seam owners.
+    Keep every copy not covered by a single physical (unwrapped) rectangle.
+    """
+    if (not keys or plan.direction != "gather" or plan.spec.periodic_x
+            or plan.spec.periodic_y):
+        return plan
+    out = []
+    from tilestream.rings import geometry_kind
+    for c in plan.copies:
+        if c.name not in keys:
+            out.append(c)
+            continue
+        size = c.itemsize
+        target = dst[c.name]
+        h, w = target.shape[-2:]
+        if ((c.dst_y, c.dst_x, c.height, c.w_bytes) != (0, 0, h, w * size)
+                or c.memkind != _runtime().memcpyHostToDevice):
+            return plan
+        y, x = plan.spec.interior_in_tile(geometry_kind(c.kind))
+        for y0, y1, x0, x1 in _remaining_rects(h, w, [(y.start, y.stop, x.start, x.stop)]):
+            out.append(_FieldCopy(
+                c.name, c.kind, size, c.memkind, src[c.name].shape, target.shape,
+                c.src_y + y0, c.src_x // size + x0, y0, x0, y1-y0, x1-x0, c.depth,
+                src_pitch=c.src_pitch, dst_pitch=c.dst_pitch))
+    return TilePlan("gather", plan.spec, out, (plan.signature, "halo", keys), plan.field_names)
+
+
 def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
-                      dst: Mapping[str, Any], ops, ring_fields: frozenset[str]) -> "TilePlan":
-    """Return a validated gather plan skipping cells overwritten by ``ops``."""
-    if not ops or plan.direction != "gather":
+                      dst: Mapping[str, Any], ops, ring_fields: frozenset[str], *,
+                      interior_only: frozenset[str] = frozenset()) -> "TilePlan":
+    """Gather owned diagnostics and skip cells overwritten by ring patches."""
+    if not (ops or interior_only) or plan.direction != "gather":
         return plan
     rt = _runtime()
     if any(c.memkind != rt.memcpyHostToDevice for c in plan.copies):
@@ -1271,13 +1427,29 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
         cuts_by_kind.setdefault(o.band.kind, []).append(
             (o.ty0, o.ty0 + o.h, o.tx0, o.tx0 + o.w)
         )
-    if not cuts_by_kind:
+    if not cuts_by_kind and not interior_only:
         return plan
 
     out: list[_FieldCopy] = []
     changed = False
     for c in plan.copies:
         name = c.name
+        if name in interior_only:
+            spec = plan.spec
+            # Interior windows are disjoint. Their own prior accumulators
+            # are still in the store even after a neighbour has scattered.
+            if (c.kind != "mass" or spec.periodic_x or spec.periodic_y
+                    or c.depth != 1 or c.dst_x or c.dst_y
+                    or c.w_bytes != spec.cnx * c.itemsize or c.height != spec.cny
+                    or c.src_x != spec.ci0 * c.itemsize or c.src_y != spec.cj0):
+                return plan
+            out.append(_FieldCopy(
+                name, c.kind, c.itemsize, c.memkind, src[name].shape, dst[name].shape,
+                spec.j0, spec.i0, spec.j0 - spec.cj0, spec.i0 - spec.ci0,
+                spec.interior_ny, spec.interior_nx, 1,
+                src_pitch=c.src_pitch, dst_pitch=c.dst_pitch))
+            changed = True
+            continue
         if name not in ring_fields:
             out.append(c)
             continue
@@ -1296,12 +1468,13 @@ def _trim_host_gather(plan: "TilePlan", src: Mapping[str, Any],
                 src[name].shape, dst[name].shape,
                 c.src_y + y, c.src_x // size + x,
                 y, x, z - y, r - x, c.depth,
+                src_pitch=c.src_pitch, dst_pitch=c.dst_pitch,
             ))
     if not changed:
         return plan
     return TilePlan(
         "gather", plan.spec, out,
-        (plan.signature, "ring-trimmed"), plan.field_names,
+        (plan.signature, "ring-trimmed", interior_only), plan.field_names,
     )
 
 
@@ -1331,13 +1504,24 @@ class TilePlan:
         self._parms = _Memcpy3DParms()
         self._parms_addr = ctypes.addressof(self._parms)
 
+    @property
+    def physical_nbytes(self):
+        """Host bytes on the latest issue, including any aligned write tail."""
+        return self.nbytes + (self._host_batch.padding_bytes if self._host_batch else 0)
+
     def __repr__(self) -> str:
         return (f"<TilePlan {self.direction} fields={len(self.field_names)} "
                 f"blocks={len(self.copies)} bytes={self.nbytes}>")
 
     def execute(self, src: Mapping[str, Any], dst: Mapping[str, Any],
-                stream=None, *, use_device_windows: bool = True) -> None:
+                stream=None, *, use_device_windows: bool = True, host_now: bool = False) -> None:
         """Issue every block copy in stream order, blocking on fallback arrays.
+
+        ``host_now`` copies the blocks between two host arrays with the processor, at once.  It is for geography:
+        nothing writes the source, and the copy lies in ordinary memory (``driver._own_scheme_geography``), whose
+        uploads take their bytes before they return.  In the stream such a copy holds the host until the card has
+        done everything queued before it (34 ms a window on a 12 km domain whose radiation keeps its latitudes in
+        host memory).
 
         ``src``/``dst`` are the inventories the plan was built for, or any
         inventories with the identical structure -- only base pointers are
@@ -1365,29 +1549,57 @@ class TilePlan:
         for copy in copies:
             src_arr = src[copy.name]
             dst_arr = dst[copy.name]
+            blocking = False
+            if copy.memkind == _HOST_TO_HOST:
+                if host_now:
+                    _copy_on_host(copy, src_arr, dst_arr)
+                    continue
+                blocking = not (is_pinned(src_arr) and is_pinned(dst_arr))
+            src_pitch, src_rows, src_x, src_y = copy.src_pitch, copy.src_ysize, copy.src_x, copy.src_y
+            dst_pitch, dst_rows, dst_x, dst_y = copy.dst_pitch, copy.dst_ysize, copy.dst_x, copy.dst_y
+            src_size, dst_size, width, rows, planes = copy.src_xsize, copy.dst_xsize, copy.w_bytes, copy.height, copy.depth
+            if width == src_pitch == dst_pitch:
+                # As in _HostBatch: rows without a gap are one row a level, 52 GB/s instead of 7 (RTX 5070 Ti). The
+                # geography of a window as wide as the domain comes this way at every visit.
+                src_x, src_y, dst_x, dst_y = src_y * src_pitch, 0, dst_y * dst_pitch, 0
+                src_size = src_pitch = src_pitch * src_rows
+                dst_size = dst_pitch = dst_pitch * dst_rows
+                width, src_rows, dst_rows, rows, planes = width * rows, planes, planes, planes, 1
             parms.srcPtr.ptr = ctypes.c_void_p(array_pointer(src_arr))
-            parms.srcPtr.pitch = copy.src_pitch
-            parms.srcPtr.xsize = copy.src_xsize
-            parms.srcPtr.ysize = copy.src_ysize
-            parms.srcPos.x = copy.src_x
-            parms.srcPos.y = copy.src_y
+            parms.srcPtr.pitch = src_pitch
+            parms.srcPtr.xsize = src_size
+            parms.srcPtr.ysize = src_rows
+            parms.srcPos.x = src_x
+            parms.srcPos.y = src_y
             parms.srcPos.z = 0
             parms.dstPtr.ptr = ctypes.c_void_p(array_pointer(dst_arr))
-            parms.dstPtr.pitch = copy.dst_pitch
-            parms.dstPtr.xsize = copy.dst_xsize
-            parms.dstPtr.ysize = copy.dst_ysize
-            parms.dstPos.x = copy.dst_x
-            parms.dstPos.y = copy.dst_y
+            parms.dstPtr.pitch = dst_pitch
+            parms.dstPtr.xsize = dst_size
+            parms.dstPtr.ysize = dst_rows
+            parms.dstPos.x = dst_x
+            parms.dstPos.y = dst_y
             parms.dstPos.z = 0
-            parms.extent.width = copy.w_bytes
-            parms.extent.height = copy.height
-            parms.extent.depth = copy.depth
+            parms.extent.width = width
+            parms.extent.height = rows
+            parms.extent.depth = planes
             parms.kind = copy.memkind
-            if _has_pageable_fallback and (
+            if blocking or _has_pageable_fallback and (
                     pageable_fallback(src_arr) or pageable_fallback(dst_arr)):
                 _blocking_3d(rt, addr, stream_ptr)
             else:
                 memcpy3d(addr, stream_ptr)
+
+
+def _copy_on_host(copy, src, dst) -> None:
+    """One block of ``copy`` between two host arrays, by the processor."""
+    def block(array, x, y, pitch, rows):
+        return np.ndarray((copy.depth, copy.height, copy.w_bytes), np.uint8, buffer=array,
+                          offset=y*pitch + x, strides=(rows*pitch, pitch, 1))
+
+    from gpuwm.ingest.host_arrays import put
+
+    put(block(dst, copy.dst_x, copy.dst_y, copy.dst_pitch, copy.dst_ysize),
+        block(src, copy.src_x, copy.src_y, copy.src_pitch, copy.src_ysize))
 
 
 def _memkind_tag(array) -> str:
@@ -1401,9 +1613,9 @@ def _memkind_tag(array) -> str:
 def _signature(direction: str, src: Mapping[str, Any],
                dst: Mapping[str, Any]) -> tuple:
     return (direction,
-            tuple((n, tuple(a.shape), a.dtype.str, _memkind_tag(a))
+            tuple((n, tuple(a.shape), a.dtype.str, _row_pitch(a), _memkind_tag(a))
                   for n, a in src.items()),
-            tuple((n, tuple(a.shape), a.dtype.str, _memkind_tag(a))
+            tuple((n, tuple(a.shape), a.dtype.str, _row_pitch(a), _memkind_tag(a))
                   for n, a in dst.items()))
 
 
@@ -1463,13 +1675,19 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
     # cfg.nz) and the inventory may therefore hold layered fields whose
     # leading axis is not vertical.  See :func:`domain_extents`.
     layers_ok = nz is not None
-    nz, ny, nx = domain_extents(domain_arrays, nz=nz)
-    tnz, tny, tnx = domain_extents(tile_arrays, nz=nz if layers_ok else None)
+    # A row of turbines or of points (a key of the domain's own) is no row of the grid.
+    on_the_grid = lambda arrays: ({key: value for key, value in arrays.items() if key not in global_keys}
+                                  if global_keys else arrays)
+    nz, ny, nx = domain_extents(on_the_grid(domain_arrays), nz=nz)
+    tnz, tny, tnx = domain_extents(on_the_grid(tile_arrays), nz=nz if layers_ok else None)
     if domain_shape is not None:
         # A selection containing only staggered fields cannot identify the
         # mass extent by inventory minima.
         ny, nx = domain_shape
         tny, tnx = spec.cny, spec.cnx
+    else:
+        ny, nx = _mass_extents((ny, nx), (getattr(spec, "ny", None), getattr(spec, "nx", None)))
+        tny, tnx = _mass_extents((tny, tnx), (getattr(spec, "cny", None), getattr(spec, "cnx", None)))
     if tnz != nz:
         raise SpecError(
             f"tile vertical extent {tnz} != domain {nz}; tiling is horizontal only")
@@ -1493,12 +1711,11 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
         if src_arr.dtype != dst_arr.dtype:
             raise SpecError(
                 f"{name}: dtype {src_arr.dtype} != {dst_arr.dtype}")
+        src_pitch, dst_pitch = _row_pitch(src_arr), _row_pitch(dst_arr)
+        # Between two host arrays no bus is crossed: ordinary memory is as good.
+        host_only = not is_device_array(src_arr) and not is_device_array(dst_arr)
         for arr, role in ((src_arr, "source"), (dst_arr, "destination")):
-            if not arr.flags.c_contiguous:
-                raise SpecError(
-                    f"{name}: {role} array is not C-contiguous; the pitched "
-                    "copy math assumes a dense C-order layout")
-            _check_host(arr, name, role, allow_pageable)
+            _check_host(arr, name, role, allow_pageable or host_only)
 
         from tilestream.fire_inventory import fire_field_layout, fire_transfer_segments, fire_wind_segments
         fire_layout = fire_field_layout(name, dom_arr.shape, ny, nx)
@@ -1564,7 +1781,8 @@ def build_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
                 name, kind, itemsize, memkind,
                 src_arr.shape, dst_arr.shape,
                 sy0, sx0, dy0, dx0,
-                height=sy1 - sy0, width=sx1 - sx0, depth=depth))
+                height=sy1 - sy0, width=sx1 - sx0, depth=depth,
+                src_pitch=src_pitch, dst_pitch=dst_pitch))
 
         _check_destination_rects(
             dst_rects, dst_arr.shape,
@@ -1606,7 +1824,7 @@ def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
               nz: int | None = None, global_keys=(), domain_shape=None) -> TilePlan:
     """Cached :func:`build_plan`, keyed by a structural signature.
 
-    The signature covers every field's name, shape, dtype and memory class on
+    The signature covers each field's name, shape, dtype, pitch and memory class on
     both sides, so a cached plan can only be reused where it is exactly
     valid.  Base pointers are NOT part of the plan, so two tile buffers of
     identical shape (the double-buffered pipeline) share one entry.  ``nz``
@@ -1632,8 +1850,7 @@ def make_plan(src_arrays: Mapping[str, Any], dst_arrays: Mapping[str, Any],
 def gather_tile(store, tile_state, spec, stream=None, *,
                 allow_pageable: bool = False, require_full_gather: bool = True,
                 names=None, inventory_fn=None, nz: int | None = None, global_keys=(),
-                use_device_windows: bool = True
-                ) -> TilePlan:
+                use_device_windows: bool = True, host_now: bool = False) -> TilePlan:
     """Full-domain ``store`` -> ``tile_state`` (halo included).
 
     Copies, for every field in the persisted inventory, the horizontal
@@ -1663,13 +1880,14 @@ def gather_tile(store, tile_state, spec, stream=None, *,
         select("gather", tile_state, src, dst, stream)
     plan = make_plan(src, dst, spec, "gather", allow_pageable=allow_pageable,
                      require_full_gather=require_full_gather, nz=nz, global_keys=global_keys)
-    plan.execute(src, dst, stream, use_device_windows=use_device_windows)
+    plan.execute(src, dst, stream, use_device_windows=use_device_windows, host_now=host_now)
     if "fields/lakemask" in dst:
         lake = getattr(getattr(tile_state, "physics", None), "lake", None)
         if lake is not None:
             # No device read here. Rebuild sparse work only on the compute
             # stream, after the caller's transfer event has completed.
-            lake.invalidate_columns()
+            from gpuwm.core.lake import lake_cells
+            lake.invalidate_columns(lake_cells(src, spec))
     return plan
 
 

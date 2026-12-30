@@ -71,6 +71,65 @@ def test_runtime_binds_shape_time_masks_and_content(tmp_path):
     with pytest.raises(ValueError, match="changed"):
         SurfaceAnalysis(path, shape=(1,2), start_time="2024-01-01", cfg=cfg, **coords)
 
+@pytest.mark.gpu
+@requires_gpu
+def test_the_stream_of_a_nest_that_starts_later_holds_from_its_own_start(tmp_path):
+    """Its stream begins at the nest's start; the run's start, from which its clock counts, lies before it."""
+    path = fixture_manifest(tmp_path)
+    cfg, coords = SimpleNamespace(), dict(latitude=np.asarray([[42,42]]), longitude=np.asarray([[0,1]]))
+    early = "2023-12-31T23:00:00Z"
+    with pytest.raises(ValueError, match="starts after the model time"):
+        SurfaceAnalysis(path, shape=(1,2), start_time=early, cfg=cfg, **coords)
+    document = json.loads(path.read_text())
+    path.write_text(json.dumps({**document, "domain_start": "2024-01-01T00:00:00"}))
+    bound = SurfaceAnalysis(path, shape=(1,2), start_time=early, cfg=cfg, **coords)
+    assert bound.start == bound.next_update
+    path.write_text(json.dumps({**document, "domain_start": "2023-12-31T23:30:00"}))
+    with pytest.raises(ValueError, match="starts after the model time"):
+        SurfaceAnalysis(path, shape=(1,2), start_time=early, cfg=cfg, **coords)
+
+def _three_times(tmp_path, first):
+    """A sea of 280 K at 0 h, 283 K at 6 h and 286 K at 12 h, from ``first`` on, for a nest that starts at 6.5 h."""
+    path = fixture_manifest(tmp_path)
+    document, records = json.loads(path.read_text()), []
+    for index in range(first, 3):
+        data = np.full((1, 2), 280 + 3*index, dtype="<f4").tobytes()
+        (tmp_path/f"{index}.f32").write_bytes(data)
+        records.append({**row(f"2024-01-01T{6*index:02d}:00:00Z"), "interval_seconds": 21600, "filename": f"{index}.f32",
+                        "sha256": hashlib.sha256(data).hexdigest()})
+    path.write_text(json.dumps({**document, "records": records, "domain_start": "2024-01-01T06:30:00"}))
+    return path
+
+@pytest.mark.parametrize("first", [0, 1])
+@pytest.mark.parametrize("parts", [False, True])
+def test_a_nest_that_starts_later_starts_with_the_sea_of_its_own_start(tmp_path, first, parts):
+    """Its clock counts from the run's start: the first step loads the record that holds at 6.5 h, not the run's first."""
+    from gpuwm.core.sea_windows import DomainSea
+    sea = SurfaceAnalysis(_three_times(tmp_path, first), shape=(1,2), start_time="2024-01-01", cfg=SimpleNamespace(),
+                          latitude=np.asarray([[42,42]]), longitude=np.asarray([[0,1]]), whole=False)
+    def loads(hour):
+        if parts:
+            return [float(planes[0][0, 0]) for _row, planes in domain.due(3600*hour)]
+        return [float(sea.plane(one)[0, 0]) for one in sea.due(3600*hour)]
+    domain = DomainSea(sea)
+    assert loads(6.5) == [283.0]
+    assert loads(6.75) == loads(11.75) == []        # it holds until the next one
+    assert loads(12) == [286.0]
+
+def test_the_manifest_names_the_start_of_a_later_nest(tmp_path, monkeypatch):
+    import subprocess
+    from datetime import datetime
+    from gpuwm import netcdf_bridge, prep_output, surface_analysis
+    monkeypatch.setattr(netcdf_bridge, "resolve_netcdf_bin", lambda: "rw_netcdf")
+    monkeypatch.setattr(prep_output, "run_tool", lambda *_a, **_k: SimpleNamespace(stdout="surface_analysis_v4"))
+    def rust(command, check):
+        output = Path(command[-1]); output.mkdir(); (output/"manifest.json").write_text('{"shape": [1, 2]}')
+    monkeypatch.setattr(subprocess, "run", rust)
+    def prepared(name, **late):
+        return json.loads(surface_analysis.prepare_analysis(tmp_path/"grid", [], tmp_path/name, **late).read_text())
+    assert prepared("a") == {"shape": [1, 2]}
+    assert prepared("b", domain_start=datetime(2024, 1, 1, 6)) == {"shape": [1, 2], "domain_start": "2024-01-01T06:00:00"}
+
 def test_inactive_arm_does_not_bind_or_read():
     from gpuwm.surface_analysis import bind_surface_analysis
     driver = SimpleNamespace()
@@ -112,3 +171,26 @@ def test_enabled_surface_source_keeps_binding_its_restart_identity():
         _require_config_match(header, replace(cfg, surface_analysis="different-source.json"), "checkpoint")
     with pytest.raises(RestartMismatchError, match="sst_update"):
         _require_config_match(header, replace(cfg, sst_update=0), "checkpoint")
+
+
+def test_rw_wps_wrflowinp_runs_as_the_page_writes_it(tmp_path, monkeypatch, capsys):
+    # docs/surface-analysis.md: the installed rw-wps refused its own
+    # documented command ("unrecognized arguments: wrflowinp ...").
+    from gpuwm import source_cli, surface_analysis
+    inputs = [tmp_path/"met_em.d01.TIME1.nc", tmp_path/"met_em.d01.TIME2.nc"]
+    output = tmp_path/"wrflowinp_d01"
+    argv = ["wrflowinp", "--input", str(inputs[0]), "--input", str(inputs[1]),
+            "--sf-surface-physics", "3", "--output", str(output)]
+    with pytest.raises(SystemExit) as stop:
+        source_cli.main(argv)
+    assert stop.value.code == 2
+    assert f"no such file: {inputs[0]}" in capsys.readouterr().err
+    for path in inputs:
+        path.write_bytes(b"met_em")
+    asked = []
+    monkeypatch.setattr(surface_analysis, "produce_wrflowinp",
+                        lambda files, out, *, surface_physics: asked.append(
+                            (files, out, surface_physics)) or {"status": "written"})
+    assert source_cli.main(argv) == 0
+    assert asked == [(inputs, output, 3)]
+    assert json.loads(capsys.readouterr().out) == {"status": "written"}

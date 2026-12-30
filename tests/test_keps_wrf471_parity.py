@@ -55,6 +55,23 @@ def test_real_input_replay_with_native_undefined_witness(name):
 
 
 @pytest.mark.gpu
+def test_a_column_with_a_negative_length_is_kept():
+    """Two columns, layers of equal theta under thinner ones: WRF's downward length (the line of module_bl_boulac.F:606, exact
+    mode's) goes below zero, its root is not a number, and WRF goes on with dmin. The record is the pinned module's under
+    a newer compiler than the captures', so it is met to its round-off (3e-7 of a value) and not to the word."""
+    pytest.importorskip('cupy')
+    from tools.keps_wrf471_oracle.replay import replay
+    from gpuwm.wrf_exact import ENABLED
+    if not ENABLED:
+        pytest.skip('runs under GPUWM_WRF_EXACT=1 (test_real_input_replay_in_a_wrf_exact_child)')
+    path = Path(__file__).parent / 'data/oracles/keps/negative-length.bin.xz'
+    expected = read_capture(path)[2]
+    for field, row in replay(path)['fields'].items():
+        assert row['gpu_nonfinite'] == row['native_nonfinite'] == 0, (field, row)
+        assert row['max_abs_finite'] <= 3e-7 * max(1.0, float(np.abs(expected[field]).max())), (field, row)
+
+
+@pytest.mark.gpu
 def test_real_input_replay_in_a_wrf_exact_child():
     """A default process cannot select WRF-exact arithmetic after import, so
     every GPU leg runs the seven-capture word witness in a WRF-exact child."""
@@ -64,5 +81,6 @@ def test_real_input_replay_in_a_wrf_exact_child():
     from gpuwm.wrf_exact import ENABLED
     if ENABLED:
         pytest.skip('this process is WRF-exact: the witness ran in place')
-    _numerics_child.run(__file__, ['test_real_input_replay_with_native_undefined_witness'],
+    _numerics_child.run(__file__, ['test_real_input_replay_with_native_undefined_witness',
+                                   'test_a_column_with_a_negative_length_is_kept'],
                         'strict', '1')

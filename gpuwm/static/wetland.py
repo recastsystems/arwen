@@ -86,20 +86,43 @@ def glo90_tiles(south, north, west, east, root: Path | None = None) -> list[Path
 def build(lat, lon, dx_m: float):
     """``(fsatmx, wcap_mm, receipt)`` on the mass-point grid of ``lat``/``lon``."""
     from gpuwm.static import rust_bridge as bridge
-    lat64 = np.ascontiguousarray(np.asarray(lat, dtype=np.float64))
-    lon64 = np.ascontiguousarray(np.asarray(lon, dtype=np.float64))
+    from gpuwm.ingest.field_formula import greatest, smallest
+    from gpuwm.ingest.host_arrays import compare, contiguous, flagged, neither, put_flagged, take_flagged
+
+    lat64, lon64 = contiguous(lat), contiguous(lon)
     if lat64.shape != lon64.shape:
         raise ValueError("wetland static: lat/lon shapes differ")
-    key = hashlib.sha256(lat64.tobytes() + lon64.tobytes()
-                         + np.float64(dx_m).tobytes() + ALGORITHM.encode()).hexdigest()[:24]
+    key = hashlib.sha256(lat64)
+    for part in (lon64, np.float64(dx_m).tobytes(), ALGORITHM.encode()):
+        key.update(part)
+    key = key.hexdigest()[:24]
     cached = cache_root() / "wetland-static" / f"{key}.npz"
     if cached.is_file():
         with npfiles.load(cached) as z:
             return z["fsatmx"], z["wcap"], json.loads(str(z["receipt"]))
+    west, east = (reach("lon", lon=lon64) for reach in (smallest, greatest))
+    if east - west > 180.0:
+        # Over the date line the least and the greatest longitude bound the
+        # whole circle, not the domain: Fiji asked for every GLO-90 tile round
+        # the globe between its latitudes.  Each side is built from its own box.
+        beyond = compare(lon64, "below", 0.0)
+        fields = np.zeros((2, *lat64.shape), dtype=np.float32)
+        sides = []
+        for side in (beyond, neither(beyond)):
+            *found, receipt = build(take_flagged(lat64, side), take_flagged(lon64, side), dx_m)
+            for field, values in zip(fields, found):
+                put_flagged(field, side, values)
+            sides.append((flagged(side), receipt))
+        fsatmx, wcap = fields
+        joined = dict(sides[0][1], dem_tiles=sum(r["dem_tiles"] for _, r in sides))
+        for name in ("glwd_cell_coverage", "dem_cell_coverage"):
+            joined[name] = sum(n * r[name] for n, r in sides) / lat64.size
+        return fsatmx, wcap, joined
     pad = 0.6 * dx_m / 111195.0
-    coslat = max(0.01, math.cos(math.radians(float(np.abs(lat64).max()))))
-    south, north = float(lat64.min()) - pad, float(lat64.max()) + pad
-    west, east = float(lon64.min()) - pad / coslat, float(lon64.max()) + pad / coslat
+    coslat = max(0.01, math.cos(math.radians(greatest("abs(lat)", lat=lat64))))
+    south, north = smallest("lat", lat=lat64) - pad, greatest("lat", lat=lat64) + pad
+    west = max(-180.0, west - pad / coslat)
+    east = min(180.0, east + pad / coslat)
     glwd, glwd_receipt = glwd_area_pct_window(south, north, west, east)
     dems = glo90_tiles(south, north, west, east)
     if glwd is None:

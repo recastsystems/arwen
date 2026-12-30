@@ -24,6 +24,9 @@ HOST = r'''
 #define GL_FMA(a, b, c) std::fma(a, b, c)
 GL_FN unsigned long long gl_u(double x) { unsigned long long u; memcpy(&u, &x, 8); return u; }
 GL_FN double gl_d(unsigned long long u) { double x; memcpy(&x, &u, 8); return x; }
+GL_FN unsigned gl_high(double x) { return (unsigned)(gl_u(x) >> 32); }
+GL_FN unsigned gl_low(double x) { return (unsigned)gl_u(x); }
+GL_FN double gl_halves(unsigned high, unsigned low) { return gl_d((unsigned long long)high << 32 | low); }
 GL_FN unsigned gl_uf(float x) { unsigned u; memcpy(&u, &x, 4); return u; }
 GL_FN float gl_f(unsigned u) { float x; memcpy(&x, &u, 4); return x; }
 #include "glibc_libm64.cuh"

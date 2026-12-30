@@ -52,10 +52,8 @@ def launch(fields, tsk, *, julian, dt, year, annual=True, module=None):
         (fields["nday"], fields["nyear"], *args))
 
 
-def advance(fields, *, start_time, elapsed_seconds, dt):
-    if start_time is None:
-        raise ValueError("tmn_update=1 requires the forecast start time: without it daily and yearly means update at the wrong calendar boundary")
-    valid = start_time + timedelta(seconds=float(elapsed_seconds))
+def _julian(valid):
+    """grid%julian of ``valid``, as the kernel takes it."""
     hour = (valid.hour + valid.minute/60. + valid.second/3600.
             + valid.microsecond/3.6e9)
     # grid%julian, the day tmnupdate is handed, is 0.0 at 00Z on 1 January:
@@ -64,8 +62,24 @@ def advance(fields, *, start_time, elapsed_seconds, dt):
     # year-end test, and TYR became the sum of the few days run so far over
     # one more than their number: half the soil temperature a day into a run
     # started on 30 December.
-    julian = np.float32(np.float32(valid.timetuple().tm_yday + hour/24.) - np.float32(1))
-    launch(fields, fields["tsk"], julian=julian, dt=dt, year=valid.year,
+    return np.float32(np.float32(valid.timetuple().tm_yday + hour/24.) - np.float32(1))
+
+
+def day_ends(start_time, elapsed_seconds, dt) -> bool:
+    """Whether the step that starts at ``elapsed_seconds`` closes a day: ``tmn_day`` of the kernel, on the host.
+
+    Only that step reads and moves TLAG, the daily means of the last LAGDAY days."""
+    julian = _julian(start_time + timedelta(seconds=float(elapsed_seconds)))
+    day = np.float32(np.floor(float(julian) + 0.5))
+    since = np.float32(np.float32(np.float32(julian - day) * np.float32(24)) * np.float32(3600))
+    return bool(abs(since) <= np.float32(np.float32(dt) / np.float32(2)))
+
+
+def advance(fields, *, start_time, elapsed_seconds, dt):
+    if start_time is None:
+        raise ValueError("tmn_update=1 requires the forecast start time: without it daily and yearly means update at the wrong calendar boundary")
+    valid = start_time + timedelta(seconds=float(elapsed_seconds))
+    launch(fields, fields["tsk"], julian=_julian(valid), dt=dt, year=valid.year,
            annual=_annual_mean_due(start_time, valid))
 
 

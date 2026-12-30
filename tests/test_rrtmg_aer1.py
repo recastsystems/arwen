@@ -15,11 +15,10 @@ def test_aer1_legacy_admission():
     validate_radiation_driver_options(cfg)
 
 
-def test_aer1_modern_refusal_names_mapping():
+def test_aer1_runs_under_the_default_radiation_too():
     from gpuwm.config import RunConfig, validate_radiation_driver_options
     cfg = RunConfig(nx=8, ny=8, nz=8, dx=1000., dy=1000., ztop=10000., dt=5., run_seconds=10., aer_opt=1, ra_lw_physics=4, ra_sw_physics=4, ra_rrtmg_variant="rte-rrtmgp")
-    with pytest.raises(ValueError, match="six-type.*mapping|mapping.*six-type"):
-        validate_radiation_driver_options(cfg)
+    validate_radiation_driver_options(cfg)
 
 
 def test_aer1_climatology_one_bit_is_refused(tmp_path):
@@ -143,3 +142,36 @@ def test_aer1_climatology_encoding_round_trips_and_the_shipped_asset_decodes_to_
         decoded = decode_aer1_climatology(source["climatology_xz"], pin["shape"])
     assert list(decoded.shape) == pin["shape"]
     assert hashlib.sha256(decoded.tobytes()).hexdigest() == pin["sha256"]
+
+
+def test_monthly_aerosol_follows_the_columns_a_gather_puts_in(monkeypatch):
+    """A streamed domain's buffer serves many tiles: the gather overwrites the
+    adapter's latitudes in place, and the aerosol must follow them.  It was
+    kept on the state, so every later tile ran under the first one's."""
+    import sys
+    import types
+    import numpy as np
+    from gpuwm.core import rrtmg_legacy
+    from gpuwm.io.restart import (RADIATION_CALLABLE_ARRAYS, RADIATION_CALLABLE_CONTAINERS,
+                                  _callable_state_check)
+    monkeypatch.setitem(sys.modules, "cupy", types.SimpleNamespace(asarray=np.asarray, ndarray=np.ndarray))
+    calls = []
+
+    def climatology(lat, lon, tables):
+        calls.append(1)
+        return np.stack([lat, lon], axis=1).copy()
+    monkeypatch.setattr(rrtmg_legacy._aer3, "aer1_climatology_device", climatology)
+    adapter = object.__new__(rrtmg_legacy.RRTMGLegacyRadiation)
+    adapter._sw_tables = types.SimpleNamespace(aer1_climatology=None)
+    adapter.latitude_deg = np.full((2, 3), 35.0, np.float32)
+    adapter.longitude_deg = np.full((2, 3), -97.0, np.float32)
+    first = adapter._aer1_monthly()
+    assert adapter._aer1_monthly() is first and len(calls) == 1
+    adapter.latitude_deg[...] = 48.0            # the next tile, in place
+    assert np.all(adapter._aer1_monthly()[:, 0] == 48.0) and len(calls) == 2
+    adapter.longitude_deg[...] = 11.0
+    assert np.all(adapter._aer1_monthly()[:, 1] == 11.0) and len(calls) == 3
+    _callable_state_check(types.SimpleNamespace(aerodm=adapter.aerodm,
+                                                _aer1_latitude=adapter._aer1_latitude,
+                                                _aer1_longitude=adapter._aer1_longitude),
+                          RADIATION_CALLABLE_ARRAYS, RADIATION_CALLABLE_CONTAINERS, "radiation")

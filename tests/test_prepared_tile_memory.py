@@ -70,13 +70,13 @@ def test_user_geometries_stream_with_the_same_candidate_and_admission(shape, fre
 
 
 def test_explicit_tiles_use_the_same_inventory_without_changing_the_config():
-    exp = experiment(mode="on", tile_nx=1, tile_ny=1, nbuffers=2)
-    machine, estimate, fp = priced(exp)
+    exp = experiment(mode="on", tile_nx=18, tile_ny=18, nbuffers=2)
+    machine, estimate, fp = priced(exp, 8.0)
     env = st.streamed_envelope(exp.root.run, exp.tiles, machine=machine,
                               resident_estimate=estimate)
     assert exp.tiles.resident_context is not None
-    assert (env.tile_nx, env.tile_ny, env.nbuffers, env.halo) == (1, 1, 2, 18)
-    assert env.peak_vram_bytes == fp.vram_bytes(37 * 37 * 49, 2)
+    assert (env.tile_nx, env.tile_ny, env.nbuffers, env.halo) == (18, 18, 2, 18)
+    assert env.peak_vram_bytes == fp.vram_bytes(54 * 54 * 49, 2, (54, 54)) <= fp.vram_bytes(54 * 54 * 49, 2)
     assert env.peak_vram_bytes < machine.vram_bytes - pf.EXTERNAL_MARGIN_BYTES
 
 
@@ -510,3 +510,102 @@ def test_every_decline_states_its_basis_and_none_is_silent():
         held = None if context is None else context.experiment
         assert ptm.supported(held, candidate, opts) is (
             ptm.route_decline(held, candidate, opts) is None)
+
+
+@pytest.fixture
+def fast_steps(monkeypatch):
+    """The process as the doors run a forecast by default."""
+    from gpuwm import numerics
+    monkeypatch.setattr(numerics, "_mode", None)
+    monkeypatch.setenv("GPUWM_NUMERICS", "fast")
+    monkeypatch.setenv("GPUWM_FAST_DEFAULTS", "1")
+    for name in ("GPUWM_WRF_EXACT", "GPUWM_FWD_SPEED_ALL"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _main_domain(lw, sw, **tiles):
+    exp = _with_run(experiment(200, 160, mode="on", root_dx_m=3000.0, **tiles), nz=129, mp_physics=8,
+                    ra_lw_physics=lw, ra_sw_physics=sw)
+    return exp, replace(exp.tiles, resident_context=st.ResidentAdmissionContext(experiment=exp))
+
+
+def test_a_main_domain_on_rrtm_and_dudhia_is_planned_from_its_own_arrays(fast_steps):
+    """200 x 160 x 129 on RRTM and Dudhia was planned with the fused rung, 9.71 GiB, and refused on 8,000 MiB."""
+    exp, options = _main_domain(1, 1)
+    machine, estimate, fp = priced(replace(exp, tiles=options), 8000 / 1024)
+    model = fp.prepared_memory
+    assert model is not None and model.radiation_storage_bytes(122 * 160) == 0
+    names = {item.name for item in model._domain(122, 160, tile_buffer=True).items}
+    assert any(name.startswith("classic_rrtm/") for name in names) and "dudhia/layer_envelope" in names
+    decision = st.decide(exp.root.run, options, machine=machine, resident_estimate=estimate)
+    assert decision.stream and decision.resident_bytes <= decision.budget_bytes
+
+
+@pytest.mark.parametrize("lw,sw", [(0, 2), (7, 7)])
+def test_the_older_goddard_shortwave_and_fu_liou_gu_are_planned_from_their_own_arrays(fast_steps, lw, sw):
+    """450 x 369 x 49 at 6.75 GiB went over its limit with the one and stopped for want of memory with the other."""
+    from gpuwm.core.flg_radiation import flg_radiation_vram_bytes
+
+    exp, options = _main_domain(lw, sw)
+    machine, estimate, fp = priced(replace(exp, tiles=options), 9000 / 1024)
+    model = fp.prepared_memory
+    assert model is not None
+    listed = {item.name for item in model._domain(122, 160, tile_buffer=True).items}
+    storage = model.radiation_storage_bytes(122 * 160)
+    if sw == 2:
+        assert "radiation/gsfc_workspace" in listed and storage == 0
+    else:
+        assert storage == flg_radiation_vram_bytes(122 * 160, 129) > 0
+    decision = st.decide(exp.root.run, options, machine=machine, resident_estimate=estimate)
+    assert decision.stream and decision.resident_bytes <= decision.budget_bytes
+
+
+def test_goddard_has_a_plan_within_an_8_gb_card():
+    """450 x 369 x 49 at 6.75 GiB on an RTX 5080: held 14,902 MiB before, 6,544 MiB with its own price."""
+    from gpuwm.core.prepared_tile_memory import LISTED_RADIATION
+    assert 5 in LISTED_RADIATION and pf.GODDARD_BINARY32_FRAME[0] + 49 * pf.GODDARD_BINARY32_FRAME[1] < 34000
+
+
+def test_a_tile_pays_for_the_cam_workers_it_runs(monkeypatch):
+    """The tile's price and the tile's own scheme take one width; a whole domain keeps the wider one."""
+    import types
+    import gpuwm.core.streaming as streaming
+    from gpuwm.core.cam3_memory import DEFAULT_WORKERS, TILE_WORKERS, allocation_shapes, worker_count
+
+    exp, options = _main_domain(3, 3)
+    window = replace(exp.root.run, nx=122, ny=160)
+    for tile, limit in ((True, TILE_WORKERS), (False, DEFAULT_WORKERS)):
+        items = {item.name: item.shape for item in pf.estimate_domain(
+            replace(exp.root, run=window), tile_buffer=tile).items if item.name.startswith("cam3/")}
+        assert items["cam3/workspace"] == allocation_shapes(window.nz, 160, 122, limit)["cam3/workspace"][1]
+        assert items["cam3/workspace"][0] == worker_count(122 * 160, limit)
+    monkeypatch.setattr(streaming, "_tile_geography_like", lambda value, like: value)
+    whole = types.SimpleNamespace(start_time=None, latitude_deg=0, longitude_deg=0, tables=types.SimpleNamespace(root=None),
+                                  column_chunk=DEFAULT_WORKERS, most_columns=DEFAULT_WORKERS, icloud=1, longwave=True,
+                                  shortwave=True)
+    twin = streaming._twin_cam3(whole, lambda *args, **said: said, 0, 0)
+    assert twin["column_chunk"] == TILE_WORKERS and twin["most_columns"] == DEFAULT_WORKERS
+    from gpuwm.core.radiation_composition import at_tile_width
+    recorder = type("Cam3Radiation", (), {"column_chunk": DEFAULT_WORKERS})()
+    at_tile_width(recorder)
+    assert recorder.column_chunk == recorder.most_columns == TILE_WORKERS
+    assert "column_chunk" in streaming._TWIN_RECIPES["gpuwm.core.cam3:Cam3Radiation"].volatile
+    whole.column_chunk = 512
+    assert streaming._twin_cam3(whole, lambda *args, **said: said, 0, 0)["column_chunk"] == 512
+
+
+@pytest.mark.parametrize("lw,sw,listed", [(1, 1, True), (1, 0, True), (0, 1, True), (0, 0, False),
+                                          (7, 7, True), (0, 2, True), (1, 2, True),
+                                          (5, 5, True), (1, 5, True), (3, 3, True), (99, 99, True)])
+def test_only_a_radiation_whose_arrays_are_listed_leaves_the_fused_rung(fast_steps, lw, sw, listed):
+    exp, options = _main_domain(lw, sw)
+    assert ptm.supported(exp, exp.root.run, options) is listed
+
+
+def test_a_tiling_set_by_hand_and_the_strict_modes_keep_the_fused_rung(fast_steps, monkeypatch):
+    exp, options = _main_domain(1, 1, tile_nx=100, tile_ny=80)
+    assert not ptm.supported(exp, exp.root.run, options)
+    exp, options = _main_domain(1, 1)
+    assert ptm.supported(exp, exp.root.run, options)
+    monkeypatch.setenv("GPUWM_WRF_EXACT", "1")
+    assert not ptm.supported(exp, exp.root.run, options)

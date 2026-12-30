@@ -296,7 +296,7 @@ class _TerrainCpuState:
         return None
 
 
-def _fake_diagnostics(state, _hyp, *, preparation=False):
+def _fake_diagnostics(state, _hyp, *, preparation=False, **_kwargs):
     """A pure function of the state, identical in every arm (the
     preparation rounding switch has no arithmetic to choose here)."""
     state.p = np.asarray(state.pb, F32).copy()
@@ -441,6 +441,36 @@ def test_initializer_blends_terrain_but_takes_no_t0_column_correction(
     np.testing.assert_array_equal(state.mup0, state.mup)
     # RK seeds re-taken after the re-derivation.
     np.testing.assert_array_equal(state.thp0, state.thp)
+
+
+def test_a_moved_wdm_nest_keeps_its_parents_ccn_on_the_new_ground(monkeypatch):
+    """The driver's rebuild ran WDM's first-step fill (module_mp_wdm6.F:219,
+    itimestep == 1) again at every move, so the new strip held ccn_conc
+    where the parent's CCN was already used up.  WRF interpolates QNCCN
+    there (Registry ``d``) and its itimestep counts on."""
+    from gpuwm.core import microphysics, physics
+
+    parent_node, parent_grid = _terrain_parent()
+    parent_node.state.nn = np.full_like(parent_node.state.qv, 3.0e7)
+    ref_dc = _child_dc(4, 4)
+    for run in (parent_node.cfg.run, ref_dc.run):
+        run.moist, run.mp_physics, run.wdm6_ccn_conc = True, 16, 1.0e8
+        run.madwrf_opt, run.madwrf_cldinit = 0, 0
+
+    class State(_TerrainCpuState):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.nn = np.full_like(self.qv, 1.0e8)
+
+    initialize = _cpu_initializer(monkeypatch, parent_node, ref_dc,
+                                  parent_grid.nest(4, 4, 1, _CNX + 1, _CNY + 1))
+    monkeypatch.setattr(ni, "DomainState", State)
+    monkeypatch.setattr(microphysics, "cp", np)
+    # A nest placed on wholly new ground is a birth, and takes the fill.
+    for build, expected in ((initialize, 3.0e7), (initialize.new_placement, 1.0e8)):
+        state = build(ref_dc, parent_node).state
+        physics.microphysics_cold_start(state, ref_dc.run)
+        np.testing.assert_allclose(state.nn, expected, rtol=1e-6)
 
 
 def test_initializer_base_channel_is_placement_stable_on_shared_ground(

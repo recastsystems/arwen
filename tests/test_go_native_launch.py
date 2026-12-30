@@ -164,6 +164,37 @@ def test_any_row_that_declares_a_coverage_is_reviewed_on_the_go_chain(
     assert not (tmp_path / "uncreated").exists()
 
 
+@pytest.mark.parametrize("nest", [
+    ("follow = { field = \"pressure\", threshold = 1100.0, level_hpa = 0.0, radius_km = 60.0, "
+     "search_margin_cells = 20, min_shift_cells = 2, max_shift_cells = 12, cooldown_seconds = 1800.0, "
+     "cadence_seconds = 1800.0, max_move_parent_cells = 12, min_overlap_fraction = 0.5 }"),
+    "start_time = {later}"], ids=["moving", "late"])
+def test_a_moving_or_late_nest_with_the_forcings_sea_is_admitted(
+        tmp_path, nest):
+    """``gpuwm domain`` writes sst_update = 1 for a GFS run longer than a day; a moving or late-starting nest added to
+    the file was refused, and follows the forcing's sea now."""
+    from datetime import timedelta
+
+    from gpuwm.experiment import load_experiment
+
+    config = emit(tmp_path, source="gfs")
+    later = load_experiment(config).start_time + timedelta(hours=1)
+    text = config.read_text(encoding="utf-8")
+    text = re.sub(r"(?m)^\[shared\]$", "[shared]\nsst_update = 1", text, count=1)
+    head, fetch = text.split("[fetch]")
+    text = (f"{head}[[domain]]\ngrid_id = 2\nparent_id = 1\ni_parent_start = 30\n"
+            "j_parent_start = 30\nparent_grid_ratio = 3\nparent_time_step_ratio = 3\n"
+            "nx = 60\nny = 60\nhistory_interval_s = 3600.0\ncu_physics = 0\n"
+            + nest.replace("{later}", later.isoformat()) + f"\n\n[fetch]{fetch}")
+    config.write_text(text, encoding="utf-8")
+    go_cli.plan_from_config(config, outdir=tmp_path / "uncreated")
+    plan = runplan.build_plan(
+        {"schema": runplan.PLAN_SCHEMA, "name": "sea", "route": "prepared",
+         "config": {"path": str(config)}, "output_root": str(tmp_path / "uncreated")},
+        source="test", base_dir=tmp_path, sha256="0" * 64)
+    runplan.resolve_plan(plan, require_inputs=False)
+
+
 def test_registered_plan_review_reads_products_with_the_engine_tokenizer(
         tmp_path, monkeypatch, capsys):
     """The registered route admits a section term whole and names a typo.
@@ -610,8 +641,8 @@ def test_each_stage_says_the_configuration_warning_and_the_terminal_shows_it_onc
 
 def test_a_launch_relays_a_warning_every_stage_repeats_once(
         tmp_path, monkeypatch, capsys):
-    """The whole door: two stages say one warning, the terminal shows it
-    once, and the launch log keeps both copies."""
+    """The whole door: two stages say one warning, and the terminal and
+    the launch log hold it once."""
     from gpuwm import stage_cli
 
     allow_launch_resources(monkeypatch)
@@ -655,7 +686,7 @@ def test_a_launch_relays_a_warning_every_stage_repeats_once(
                  "--products", "none"]) == 0
     terminal = capsys.readouterr()
     assert (terminal.out + terminal.err).count(_ADVISORY) == 1
-    assert (out / "launch.log").read_text().count(_ADVISORY) >= 2
+    assert (out / "launch.log").read_text().count(_ADVISORY) == 1
 
 
 _UNDRAWN = {"undrawn_family_count": 2, "undrawn_families": [

@@ -2,7 +2,7 @@
 Reuses the repository's checked Fortran expression parser. Unknown statements
 fail generation. Every emitted statement names its upstream line.
 
-Two generations (gpuwm.core.hail, ``hailcast_version``):
+Three generations (gpuwm.core.hail, ``hailcast_version``):
   wrf_461      WRF v4.6.1 phys/module_diag_hailcast.F (upstream/).
   wrf_39_noaa  The operational HRRR v4 branch, NOAA-EMC/HRRR tag v4.1.21
                (commit 40ee6058c2fc6624cbfbbe8cf1c20c59e6a45827),
@@ -10,6 +10,10 @@ Two generations (gpuwm.core.hail, ``hailcast_version``):
                (upstream_hrrr_v4121/). It predates Adams-Selin's 2019-2022
                ventilation, heat-budget and melting changes (Reynolds number
                of the melting stone, stone density and surface temperature).
+  wrf_481      WRF v4.8.1 phys/module_diag_hailcast.F: v4.6.1's file with one
+               line changed (:650), held here as that change. The pin is the
+               SHA-256 of v4.8.1's own file, so the change is that file's.
+               The forecast composes it (gpuwm.core.wrf_later, hail_wrf481).
 """
 import hashlib
 import importlib.util
@@ -38,10 +42,21 @@ FORMS = {
                         title="NOAA-EMC/HRRR v4.1.21 (WRFV3.9) HAILCAST",
                         notice="tools/hail_wrf461/upstream/LICENSE.txt"),
 }
+FORMS["wrf_481"] = dict(FORMS["wrf_461"], title="WRF v4.8.1 HAILCAST",
+                        pin="21f99c1b9200a18c7ba4b0bdb07fa48941d5e2d3df0c21f55e1792b98ee18920",
+                        change=(b"icefactor = (1-(242.155-TCA(k))/5.)", b"icefactor = (1-(242.155-TCA(k))/7.)"))
+def upstream(form="wrf_461"):
+    """The generation's own Fortran file, checked against its pin."""
+    f = FORMS[form]; text = f["source"].read_bytes()
+    if "change" in f:
+        assert text.count(f["change"][0])==1, "Upstream changed"
+        text = text.replace(*f["change"])
+    assert hashlib.sha256(text).hexdigest()==f["pin"], "Upstream changed"
+    return text.decode()
 def statements(form="wrf_461"):
     f = FORMS[form]; first, last = f["lines"]
     carry = ""
-    for n, raw in enumerate(f["source"].read_text().splitlines(), 1):
+    for n, raw in enumerate(upstream(form).splitlines(), 1):
         if not first <= n <= last:
             continue
         line = raw.split("!",1)[0].strip().lower()
@@ -84,8 +99,7 @@ def one_way_out(text):
             raise ValueError(f"HAILCAST: {written} found {found} times, {count} expected")
     return text
 def generate(form="wrf_461"):
-    f = FORMS[form]
-    assert hashlib.sha256(f["source"].read_bytes()).hexdigest()==f["pin"], "Upstream changed"
+    f = FORMS[form]; upstream(form)
     routines=[]; current=None
     for n,line in statements(form):
         m=re.match(r"subroutine\s+(\w+)\s*\((.*)\)",line)

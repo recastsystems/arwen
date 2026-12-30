@@ -13,9 +13,40 @@ from gpuwm.ingest import field_formula, host_arrays
 _ROUNDING_PERCENT = 1.0e-3
 
 
-def _climatology(static, valid_time):
+def climatology(static, valid_time):
+    """GREENFRAC of the season, in percent."""
     from gpuwm.static.build import monthly_interp_to_date
     return field_formula.compute("100.0 * share", share=monthly_interp_to_date(static["GREENFRAC"], valid_time))
+
+
+def of_the_analysis(node) -> bool:
+    """Whether the forecast ``node`` belongs to started from an analyzed fraction.
+
+    The outer domain answers, which never moves: its start marked its driver
+    (``PhysicsDriver.vegetation_analyzed``), and every nest starts from the
+    same source.  A nest that moves or is born during the run asks here
+    whether its vegetation is the source's, to be carried and taken from its
+    parent, or the climatology its own statics hold.
+    """
+    from gpuwm.core.streamed_state import callable_state
+    while getattr(node, "parent", None) is not None:
+        node = node.parent
+    driver = getattr(callable_state(getattr(node, "state", None)), "physics", None)
+    return bool(getattr(driver, "vegetation_analyzed", False))
+
+
+def yearly_range_on_card(fields, static) -> None:
+    """The least and the greatest GREENFRAC of the year, in percent, into a driver's ``shdmin`` and ``shdmax``.
+
+    A wrfinput holds the two themselves and no months.
+    """
+    import cupy as cp
+    if "SHDMIN" in static and "SHDMAX" in static:
+        for name in ("shdmin", "shdmax"):
+            fields[name][...] = cp.asarray(np.asarray(static[name.upper()], dtype=np.float32))
+        return
+    for name, share in zip(("shdmin", "shdmax"), host_arrays.column_extremes(static["GREENFRAC"])):
+        fields[name][...] = cp.asarray(field_formula.compute("100.0 * share", share=share, dtype=np.float32))
 
 
 def initial_vegetation_fraction(met, static, valid_time):
@@ -30,7 +61,7 @@ def initial_vegetation_fraction(met, static, valid_time):
     """
     field = met.fields.get("VEGFRA")
     if field is None:
-        return _climatology(static, valid_time)
+        return climatology(static, valid_time)
     host = field.get() if hasattr(field, "get") else field
     values = np.asarray(host)
     if values.shape != np.shape(static["LANDMASK"]):
@@ -46,7 +77,7 @@ def initial_vegetation_fraction(met, static, valid_time):
     replaced = values.size - host_arrays.flagged(analyzed)
     repaired = field_formula.compute(
         "where(analyzed, clip(where(isfinite(values), values, 0.0), 0.0, 100.0), climatology)", analyzed=analyzed,
-        values=values, climatology=_climatology(static, valid_time), dtype=values.dtype)
+        values=values, climatology=climatology(static, valid_time), dtype=values.dtype)
     parts = []
     if rounded:
         parts.append(f"{rounded} cell(s) within {_ROUNDING_PERCENT:g} % of the "

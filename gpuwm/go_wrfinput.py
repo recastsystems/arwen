@@ -35,8 +35,8 @@ def launch_if_selected(args):
     return launch(args)
 
 
-def supplied_options(tokens):
-    """Retain explicit default-valued flags for the native directory door."""
+def supplied_options(tokens, *, strict=True):
+    """The options a command line named, those given at their default value included."""
     import argparse
     from gpuwm.go_cli import _add_go_arguments
     parser = argparse.ArgumentParser(add_help=False)
@@ -49,7 +49,7 @@ def supplied_options(tokens):
     for action in parser._actions:
         action.default = argparse.SUPPRESS
     parser._defaults.clear()
-    return frozenset(vars(parser.parse_args(tokens)))
+    return frozenset(vars(parser.parse_args(tokens) if strict else parser.parse_known_args(tokens)[0]))
 
 
 def launch_if_global_directory(args, *, observer=None):
@@ -87,7 +87,8 @@ def launch_if_global_directory(args, *, observer=None):
         print(f'go: validated native global namelist {directory}; forecast not started')
         return 0
     from gpuwm.global_forecast import run
-    output=getattr(args,'outdir',None) or Path(directory).with_name(Path(directory).name+'-go')
+    from gpuwm.wrfinput_go import default_root
+    output=getattr(args,'outdir',None) or default_root(directory)
     from datetime import datetime
     from gpuwm import run_stamp
     _, receipt = import_global_namelist(Path(directory)/"namelist.input")

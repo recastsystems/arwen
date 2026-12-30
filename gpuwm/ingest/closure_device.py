@@ -13,6 +13,24 @@ from gpuwm.core import thompson_entry as te
 from gpuwm.core.kernels import get_kernel
 
 
+def card_of_this_run() -> bool:
+    """Whether this process has a card to make the numbers of a domain in tiles on, as a whole domain's are made."""
+    from gpuwm.local_gpu import no_local_gpu
+    if no_local_gpu():
+        return False
+    try:
+        import cupy as cp
+        return cp.cuda.runtime.getDeviceCount() > 0
+    except Exception:       # no CuPy or no driver: the processors make them
+        return False
+
+
+def give_back() -> None:
+    """Return the card memory of a closure over host fields: the forecast's own store and buffers come next."""
+    import cupy as cp
+    cp.get_default_memory_pool().free_all_blocks()
+
+
 def make_temperature_provider(theta, pressure):
     """Keep supplied f64 fields on card, lazily, and evaluate only seed indices."""
     import cupy as cp
@@ -332,6 +350,10 @@ def thompson_cold_start_moment_closure(state, state_xp, cfg, inverse_density,
 
     pairs = cold_start_number_pairs(cfg)
     size = inverse_density.size
+    if isinstance(inverse_density, np.ndarray):
+        # The closure works on these words alone: round them once here, not on the card again for every species.
+        from gpuwm.ingest import host_arrays
+        inverse_density = host_arrays.contiguous(inverse_density, np.float32)
     alt_flat = inverse_density.ravel()
     # Count inverse-density refusals over the whole domain before changing it.
     invalid_count = 0
@@ -405,7 +427,7 @@ def thompson_cold_start_moment_closure(state, state_xp, cfg, inverse_density,
         droplet_rows_refused = 0
         for start in range(0, size, chunk_cells):
             stop = min(size, start + chunk_cells)
-            chunk = SimpleNamespace(**{k: cp.asarray(v[start:stop]) for k, v in fields.items()})
+            chunk = SimpleNamespace(**{k: cp.asarray(fields[k][start:stop]) for k in (q, n)})
             t = (lambda idx, start=start: temperature(idx + start)) if callable(temperature) else (
                 None if temperature is None else temperature.ravel()[start:stop])
             lm = (None if land is None else cp.asarray(land.flat[start:stop]) if host_state

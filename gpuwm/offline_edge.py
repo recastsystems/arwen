@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 import itertools
 import math
@@ -11,6 +11,7 @@ import zlib
 
 import numpy as np
 
+from gpuwm.config_authority import config_tables
 from gpuwm.offline_child import child_condensate as carried
 
 SIDES = ("west", "east", "south", "north")
@@ -37,9 +38,8 @@ def add_transport_argument(parser):
 
 def child_transport(args, path):
     if getattr(args, "transport_from_config", False):
-        import tomllib
         from gpuwm.config_authority import read_config_authority
-        raw = tomllib.loads(read_config_authority(path).payload.decode())
+        raw = config_tables(read_config_authority(path).payload)
         return raw.get("run", {}).get("lbc_child_transport", "linear")
     return getattr(args, "child_transport", "linear")
 
@@ -65,6 +65,15 @@ class EdgePlan:
     @property
     def seconds(self):
         return float(self.step)
+
+    def span(self, i, starts=None):
+        """Seconds at both ends of record ``i``; ``starts`` are the parent frames' own where they are uneven."""
+        if starts is None:
+            return float(i*self.step), float((i+1)*self.step)
+        frame, part = divmod(i, self.divisions)
+        first, last = (Fraction(value).limit_denominator(10**6) for value in starts[frame:frame+2])
+        step = (last-first) / self.divisions
+        return float(first + part*step), float(first + (part+1)*step)
 
     def record(self):
         return dict(vars(self), key=KEY, interval_seconds=self.seconds)
@@ -157,7 +166,7 @@ def _sample(field, x, y, xp):
 
 def motion_donor(frame, snapshot, cfg, contract, xp):
     """Keep only the steering flow and transported fields of two frames."""
-    from gpuwm.offline_child import (_ParentHistory, _read_record, _scheme_wrf_to_state,
+    from gpuwm.offline_child import (_ParentHistory, _own_coordinate, _read_record, _scheme_wrf_to_state,
                                      _vertical_coefficients)
 
     names = carried(cfg, snapshot.fields)
@@ -179,7 +188,9 @@ def motion_donor(frame, snapshot, cfg, contract, xp):
         # advect the already remapped fields on the fine grid.
         if cfg.eta_levels is not None or cfg.mp_physics != contract.source_mp_physics:
             return wind, {n: snapshot.fields[n] for n in names}, False
-        coeffs, *_ = _vertical_coefficients(raw, ds)
+        coeffs, hybrid_opt, etac, _ = _vertical_coefficients(raw, ds)
+        if _own_coordinate(cfg, hybrid_opt, etac) is not None:
+            return wind, {n: snapshot.fields[n] for n in names}, False
         mu = read("MU") + read("MUB")
         mass = (xp.asarray(coeffs["c1h"], dtype='f')[:, None, None]*mu
                 + xp.asarray(coeffs["c2h"], dtype='f')[:, None, None])
@@ -304,8 +315,9 @@ class MotionIntervals:
     validate = None
     _current = None
 
-    def __init__(self, plan, names, *, memory_bytes=256 << 20):
+    def __init__(self, plan, names, *, memory_bytes=256 << 20, starts=None):
         self.plan = plan
+        self.starts = starts
         self.names = names
         self.anchors = []
         self.bounds = []
@@ -321,8 +333,7 @@ class MotionIntervals:
 
     def append(self, frame):
         k = len(self) + 1
-        step = Fraction(self.plan.parent_seconds).limit_denominator(10**6) / self.plan.divisions
-        self.bounds.append((float((k-1)*step), float(k*step)))
+        self.bounds.append(self.plan.span(k-1, self.starts))
         if k % self.plan.divisions:
             self.offsets[k] = []
             for side in SIDES:
@@ -369,6 +380,7 @@ class MotionIntervals:
 def prepare_edge(snapshots, contract, placement, cfg, plan, width, backend):
     """Prepare each pair once, before any resident or tiled device attach."""
     from gpuwm.ingest.lateral_bc import extract_lateral_side
+    from gpuwm.offline_child import uneven_starts
 
     records = []
     prev = donor = None
@@ -380,11 +392,14 @@ def prepare_edge(snapshots, contract, placement, cfg, plan, width, backend):
             names = carried(cfg, curr["west"])
             source = np.zeros((len(names), len(SIDES)))
             served = np.zeros_like(source)
-            intervals = MotionIntervals(plan, names)
+            starts = uneven_starts(contract)
+            intervals = MotionIntervals(plan, names, starts=starts)
         intervals.anchors.append(curr)
         nxt = motion_donor(frame, snapshot, cfg, contract, xp)
         if prev is not None:
-            inner = moving_frames(prev, curr, (donor, nxt), placement, plan, width, xp)
+            between = plan if starts is None else replace(
+                plan, parent_seconds=starts[len(intervals.anchors)-1] - starts[len(intervals.anchors)-2])
+            inner = moving_frames(prev, curr, (donor, nxt), placement, between, width, xp)
             begin, finish = totals(prev, names), totals(curr, names)
             left = begin
             for k, right in enumerate(itertools.chain(inner, (curr,))):
@@ -395,7 +410,7 @@ def prepare_edge(snapshots, contract, placement, cfg, plan, width, backend):
                 span = min(end, cfg.run_seconds)-start
                 if span <= 0:
                     continue
-                w = 0.5*span/plan.seconds
+                w = 0.5*span/between.seconds
                 t = (k+w)/plan.divisions
                 source += span*((1-t)*begin + t*finish)
                 following = totals(right, names)

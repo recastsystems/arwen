@@ -67,4 +67,95 @@ def test_every_real_preparation_route_attaches_the_chem_statics(route):
     from pathlib import Path
     source = (Path(__file__).resolve().parents[1] / route).read_text(
         encoding="utf-8")
-    assert "attach_chem_statics(initial_result.state, grid," in source, route
+    call = source[source.index("attach_chem_statics(initial_result.state, grid,"):]
+    # Without dust_opt a run that emits no dust stops for want of its geography.
+    assert "dust_opt=int(cfg.dust_opt))" in call[:160], route
+
+
+def test_a_prepared_nest_carries_its_own_chem_statics(monkeypatch):
+    """GFS, ERA5, HRRR and mapped trees prepare their nests in one place."""
+    from gpuwm import native_hierarchy
+    from gpuwm.static import build, extra_fields
+
+    table = load_sets(chem_names("gocart_simple"), ())
+    grid = _Grid()
+    child = SimpleNamespace(state=_state(table), grid=grid, static_fields={},
+                            domain=SimpleNamespace(
+                                grid_id=2, run=SimpleNamespace(dust_opt=1)))
+    chem_off = SimpleNamespace(state=SimpleNamespace(chem=None))
+    monkeypatch.setattr(native_hierarchy, "initialize_child_chain_parallel",
+                        lambda *args, **kwargs: (child, chem_off))
+    monkeypatch.setattr(
+        build, "geog_selection_from_catalog",
+        lambda _catalog, grid_id: SimpleNamespace(
+            root="geog", landuse=f"landuse_d{grid_id:02d}"))
+
+    def sample(on, root, specs):
+        assert on is grid and root == "geog"
+        masks = {row["water_mask"]["dataset_path"] for row in specs
+                 if "water_mask" in row}
+        assert masks <= {"landuse_d02"}
+        return {"EROD": np.full((3, 3, 4), 0.25),
+                "CLAYFRAC": np.full((3, 4), 0.2),
+                "SANDFRAC": np.full((3, 4), 0.5)}
+
+    monkeypatch.setattr(extra_fields, "build_extra_fields", sample)
+    initial = SimpleNamespace(state=object())
+    root = SimpleNamespace(state=initial.state,
+                           cfg=SimpleNamespace(grid_id=1))
+    exp = SimpleNamespace(domains=(SimpleNamespace(grid_id=1),) * 3)
+    native_hierarchy.initialize_native_hierarchy_children(
+        exp=exp, root_node=root, catalog=SimpleNamespace(),
+        root_initial_result=initial)
+
+    dust = {a.name: a for a in chem_dust.ALLOCATES}
+    assert np.all(getattr(child.state,
+                          process_attr(dust["dust_statics_ready"])) == 1)
+    assert np.all(getattr(child.state, process_attr(dust["dust_erod_3"])) == 0.25)
+    sulfur = {a.name: a for a in chem_sulfur.ALLOCATES}
+    np.testing.assert_array_equal(
+        getattr(child.state, process_attr(sulfur["sulfur_xlat"])),
+        grid.latlon_mass()[0].astype(np.float32))
+
+
+def test_a_run_that_emits_no_dust_needs_no_dust_geography(tmp_path):
+    """dust_opt = 0 with dust rows filled by CAMS: HRRR forecasts ran without erod."""
+    state = _state(load_sets(chem_names("gocart_simple"), ()))
+    with pytest.raises(FileNotFoundError, match="fetch-geog --datasets"):
+        attach_chem_statics(state, _Grid(), tmp_path, dust_opt=1)
+    attach_chem_statics(state, _Grid(), tmp_path, dust_opt=0)
+    sulfur = {a.name: a for a in chem_sulfur.ALLOCATES}
+    assert np.all(getattr(state, process_attr(sulfur["sulfur_xlat"])) > 0)
+
+
+def test_the_hrrr_root_carries_its_chem_statics(monkeypatch, tmp_path):
+    """The native HRRR route samples from the folders its static receipt names."""
+    import json
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1]
+              / "tools/hrrr_single_domain_benchmark.py").read_text(encoding="utf-8")
+    assert "root_result.state, grid, args.static_receipt," in source
+    from gpuwm.hrrr_native_static import attach_receipt_chem_statics
+    from gpuwm.static import extra_fields
+
+    receipt = tmp_path / "static.json"
+    receipt.write_text(json.dumps({
+        "geog_root": str(tmp_path),
+        "geog_selection": {"landuse": str(tmp_path / "landuse_30s")}}))
+
+    def sample(_grid, root, specs):
+        assert root == tmp_path
+        assert {row["water_mask"]["dataset_path"] for row in specs
+                if "water_mask" in row} <= {"landuse_30s"}
+        return {"EROD": np.full((3, 3, 4), 0.25),
+                "CLAYFRAC": np.full((3, 4), 0.2),
+                "SANDFRAC": np.full((3, 4), 0.5)}
+
+    monkeypatch.setattr(extra_fields, "build_extra_fields", sample)
+    state = _state(load_sets(chem_names("gocart_simple"), ()))
+    attach_receipt_chem_statics(state, _Grid(), receipt)
+    dust = {a.name: a for a in chem_dust.ALLOCATES}
+    sulfur = {a.name: a for a in chem_sulfur.ALLOCATES}
+    assert np.all(getattr(state, process_attr(dust["dust_statics_ready"])) == 1)
+    assert np.all(getattr(state, process_attr(sulfur["sulfur_xlat"])) > 0)

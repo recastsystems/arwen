@@ -1,6 +1,7 @@
 """Incremental ocean ABI driver. Field arithmetic runs in the kernels of kernels/device.cu."""
 from __future__ import annotations
 
+import hashlib
 import math
 
 import numpy as np
@@ -71,6 +72,7 @@ class DeviceSurgeSolver:
         self._spacing = [cp.empty(grid.shape, cp.float32) for _ in range(2)]
         self._zero = cp.zeros(grid.shape, cp.float32)
         self.diagnostics = cp.zeros(4, cp.int32)  # nonfinite, negative depth, CFL, invalid forcing
+        self.time_seconds = 0.  # how long the water has moved, for a checkpoint
         self._outputs = SurgeOutputs(cp.empty(grid.shape, cp.float32), cp.empty(grid.shape, cp.float32))
         self.forcing = self.waves = None
         self._launch = _gpu.kernels("device.cu")
@@ -111,6 +113,32 @@ class DeviceSurgeSolver:
         self._inputs.update(bound)
         self.waves = waves
 
+    def _restart_arrays(self):
+        """What the next step reads that no input gives: the water and its momentum, and what its products show."""
+        return {"water": self._state[0], "eta": self._outputs.eta, "inundation": self._outputs.inundation,
+                "counts": self.diagnostics}
+
+    def restart_state(self):
+        digest = hashlib.sha256()
+        for key in ("bed", "wet", "lat", "ca", "sa"):
+            digest.update(self.cp.asnumpy(self._inputs[key]).tobytes())
+        for plane in self._spacing:
+            digest.update(self.cp.asnumpy(plane).tobytes())
+        return {"arrays": self._restart_arrays(), "metadata": {
+            "schema": "gpuwm.surge.restart/v1", "time_seconds": float(self.time_seconds),
+            # The options stand in the parameters, the substep in the depth, the waves' speed bound and max_dt.
+            "source_parameter_sha256": hashlib.sha256(
+                self.parameters.tobytes() + np.float64(self.internal_dt).tobytes()).hexdigest(),
+            "backend": "surge", "geometry_sha256": digest.hexdigest()}}
+
+    def restore_state(self, payload):
+        arrays, targets = payload["arrays"], self._restart_arrays()
+        if set(arrays) != set(targets):
+            raise ValueError("surge restart array inventory differs")
+        for key, target in targets.items():
+            self.cp.copyto(target, arrays[key])
+        self.time_seconds = float(payload["metadata"]["time_seconds"])
+
     def _planes(self):
         """Device addresses of every bound plane; the structure is copied at each launch."""
         names = ('bed', 'wet', 'lat', 'ca', 'sa', 'psfc', 'tau_x', 'tau_y', 'hs', 'tp', 'direction')
@@ -130,6 +158,7 @@ class DeviceSurgeSolver:
         if self.cp.cuda.runtime.getDevice() != self.device:
             raise ValueError("surge solver must be used on its creation device")
         self._launch("device_clock", 1, (self._clock, np.float32(dt/pieces)), 1)
+        self.time_seconds += float(dt)
         # A step writes its result into the third state; exchanging the two buffers replaces a copy.
         here = self._planes()
         self._state[0], self._state[2] = self._state[2], self._state[0]

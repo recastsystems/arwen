@@ -134,6 +134,7 @@ include docs/release-1.9-assembly-notes.md
 # The request schemas `gpuwm hydro products` (3b4fda48e6) and `gpuwm ocean`'s
 # prepare and forcing doors (93d5f27995) name in their help lines.
 include docs/nextgen-products.md docs/ocean/README.md
+include docs/PRODUCTION-STABILITY-RECOVERY.md
 include docs/SNOW-PAPERS.md docs/analysis-bundle-wrf.md docs/background-contract.md
 include docs/cumulus-bmj.md docs/cumulus-cu6.md docs/cumulus-cu99.md docs/cumulus-osas.md
 include docs/dev/GUI-API.md docs/dynamics-options.md docs/intermediate-format.md

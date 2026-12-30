@@ -108,10 +108,9 @@ def as_posted_support() -> dict[str, object]:
 
 
 def _door_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
-    if extra:
-        env.update(extra)
-    return env
+    from gpuwm.runtime_manifest import child_module_env
+
+    return {**child_module_env(), **(extra or {})}
 
 
 def _is_banner_or_pointer(line: str) -> bool:

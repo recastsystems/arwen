@@ -24,6 +24,8 @@ extern "C" __global__ void fddaobs_clock(long long*step,Frame*f,const float*time
  }
  ++*step;
 }
+// The weights and the surface ratios last from call to call, so they lie like every field of the domain, one number
+// a mass cell: a tile or a card takes its columns of them. (The weights: FDDAOBS_SAVWT, defined ahead of kernels.cu.)
 extern "C" __global__ void fddaobs_pack(
  const float*u,const float*v,const float*thp,const float*thb,const float*q,
  const float*p,const float*basep,const float*ppnative,const float*ph,const float*phb,
@@ -31,7 +33,7 @@ extern "C" __global__ void fddaobs_pack(
  const float*msfu,const float*msfv,const float*u10,const float*v10,const float*th2,
  const float*regime,const float*pblh,const int*kpbl,
  float*ub,float*vb,float*tb,float*qv,float*pb,float*pp,float*z,
- float*ur,float*vr,float*tr,float*mu,float*muu,float*muv,float*mx,float*my,
+ float*ur,float*vr,float*tr,float*uratx,float*vratx,float*tratx,float*mu,float*muu,float*muv,float*mx,float*my,
  float*mux,float*muy,float*vx,float*vy,float*ht,float*rg,float*pbl,int*kp,
  float*au,float*av,float*at,float*aq,int nx,int ny,int nk,int base3,int pb3,
  int phb3,int exactp,int native_regime,int sfclay,int stepbl,const Frame*frame){
@@ -52,7 +54,8 @@ extern "C" __global__ void fddaobs_pack(
   vr[fh]=!sfclay?0.f:fabsf(v10[h])>1.e-10f?va/v10[h]:1.2f;
   float temp=theta*powf(p[b]/100000.f,287.f/1004.5f);
   tr[fh]=!sfclay?0.f:temp*powf(100000.f*.001f/(p[b]/1000.f),287.f/1004.5f)/th2[h];
-  }
+  if(i<nx&&j<ny){uratx[h]=ur[fh];vratx[h]=vr[fh];tratx[h]=tr[fh];}
+  }else{ur[fh]=uratx[h];vr[fh]=vratx[h];tr[fh]=tratx[h];}
   mu[fh]=mub[h]+mup[h];ht[fh]=terrain[h];pbl[fh]=pblh[h];kp[fh]=kpbl[h];
   int left=jj*nx+max(0,i-1),south=max(0,j-1)*nx+ii;
   muu[fh]=i==0||i==nx?mu[fh]:.5f*(mub[h]+mup[h]+mub[left]+mup[left]);

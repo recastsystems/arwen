@@ -91,6 +91,7 @@ def _strings(var):
 # k-distribution, reduced to the active gases as init_abs_coeffs reduces it
 # --------------------------------------------------------------------------------------------
 def load_gas_table(path, kind):
+    from gpuwm.ingest.host_arrays import contiguous, stack, take_levels
     from gpuwm.io import ncdata as netCDF4
     nc = netCDF4.Dataset(path)
     nc.set_auto_mask(False)
@@ -113,7 +114,7 @@ def load_gas_table(path, kind):
     for i, n in enumerate(gas_red, start=1):
         idx = gas_full.index(n) + 1                    # 1-based position in the full list
         vred[:, i, :] = vmr_ref[:, idx, :]
-    kmajor = np.ascontiguousarray(np.transpose(g("kmajor").astype(np.float64), (3, 1, 2, 0)))  # [g][p][e][t]
+    kmajor = contiguous(np.transpose(g("kmajor"), (3, 1, 2, 0)))  # [g][p][e][t]
     ngpt, np1, neta, _ = kmajor.shape
     npres = np1 - 1
     gas_minor = _strings(nc.variables["gas_minor"])
@@ -126,18 +127,17 @@ def load_gas_table(path, kind):
         scal = _strings(nc.variables[f"scaling_gas_{atm}"])
         comp = g(f"scale_by_complement_{atm}").astype(np.int64) != 0
         kst = g(f"kminor_start_{atm}").astype(np.int64)
-        kmin = g(f"kminor_{atm}").astype(np.float64)    # [t][e][c]
+        kmin = contiguous(g(f"kminor_{atm}").T)         # [c][e][t]
         present = [gas_minor[ident.index(m)] in avail for m in mg]
         tot = sum(int(lims[i, 1] - lims[i, 0] + 1) for i in range(len(mg)) if present[i])
-        newk = np.empty((tot, kmin.shape[1], kmin.shape[0]))   # [c][e][t]
+        held = np.empty(tot, np.int64)                  # the contributor of the file at each place of the reduced table
         L, D, C, I, S, K = [], [], [], [], [], []
         n_elim = 0
         for i, m in enumerate(mg):
             ng = int(lims[i, 1] - lims[i, 0] + 1)
             if present[i]:
                 ks = int(kst[i]) - n_elim
-                for j in range(ng):
-                    newk[ks + j - 1] = kmin[:, :, int(kst[i]) + j - 1].T
+                held[ks - 1:ks - 1 + ng] = np.arange(ng) + int(kst[i]) - 1
                 L.append(lims[i]); D.append(int(dens[i])); C.append(int(comp[i])); K.append(ks)
                 gname = gas_minor[ident.index(m)]
                 I.append(gas_red.index(gname) + 1)
@@ -146,7 +146,7 @@ def load_gas_table(path, kind):
                 n_elim += ng
         return dict(lims=np.asarray(L, np.int32).reshape(-1, 2), dens=np.asarray(D, np.int32),
                     compl=np.asarray(C, np.int32), idx=np.asarray(I, np.int32), scal=np.asarray(S, np.int32),
-                    kstart=np.asarray(K, np.int32), k=np.ascontiguousarray(newk))
+                    kstart=np.asarray(K, np.int32), k=take_levels(kmin, held))
 
     minors = [reduce_minor("lower"), reduce_minor("upper")]
     # key species reduced, flavors, g-point flavors
@@ -184,14 +184,13 @@ def load_gas_table(path, kind):
              press_ref_trop=math.exp(math.log(press_ref_trop)), minors=minors,
              gas_src=np.asarray([GAS_SRC_CODE[n] for n in gas_red], np.int32))
     if kind == "lw":
-        T["pfrac"] = np.ascontiguousarray(np.transpose(g("plank_fraction").astype(np.float64), (3, 1, 2, 0)))
+        T["pfrac"] = contiguous(np.transpose(g("plank_fraction"), (3, 1, 2, 0)))
         T["totplnk"] = np.ascontiguousarray(g("totplnk").astype(np.float64))      # [b][T]
         T["nplanck"] = T["totplnk"].shape[1]
         T["totplnk_delta"] = (tmax - tmin) / (T["nplanck"] - 1)
         T["opt_angle_fit"] = np.ascontiguousarray(g("optimal_angle_fit").astype(np.float64))  # [b][2]
     else:
-        T["krayl"] = np.ascontiguousarray(np.stack([np.transpose(g("rayl_lower").astype(np.float64), (2, 1, 0)),
-                                                    np.transpose(g("rayl_upper").astype(np.float64), (2, 1, 0))]))
+        T["krayl"] = stack([contiguous(np.transpose(g(name), (2, 1, 0))) for name in ("rayl_lower", "rayl_upper")])
         q = g("solar_source_quiet").astype(np.float64)
         fa = g("solar_source_facular").astype(np.float64)
         ss = g("solar_source_sunspot").astype(np.float64)
@@ -444,8 +443,9 @@ class GfsRadiation:
 
     # -------- struct packing (ctypes-compatible layout through numpy structured bytes)
     def _arr(self, a, dt=None):
+        from gpuwm.ingest.host_arrays import contiguous
         cp = self.cp
-        a = np.ascontiguousarray(a, dtype=dt if dt is not None else self.dt)
+        a = contiguous(np.atleast_1d(a), dt if dt is not None else self.dt)
         d = cp.asarray(a)
         self._dev.append(d)
         return d

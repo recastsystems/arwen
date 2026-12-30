@@ -63,7 +63,7 @@ def _handoff(out: Path, argv, *, posted=True, unbound=()) -> None:
     _write(out / fetch_routes.PREP_ARGUMENTS_NAME, document)
 
 
-def _run(tmp_path, monkeypatch, *, fetch, prep, forecast=None):
+def _run(tmp_path, monkeypatch, *, fetch, prep, forecast=None, options=None):
     """Drive the staged chain with the fetch, preparation and forecast observed."""
 
     import gpuwm.go_cli as go_cli
@@ -107,7 +107,8 @@ def _run(tmp_path, monkeypatch, *, fetch, prep, forecast=None):
     plan = load_plan(_staged_plan(tmp_path, tmp_path / "run",
                                   intent={"source": "gem-gdps", "cycle": CYCLE},
                                   run_options={"geog_root": str(geog),
-                                               "render_products": "none"}))
+                                               "render_products": "none",
+                                               **(options or {})}))
     plan.run_dir.mkdir(parents=True, exist_ok=True)
     with EventStream(plan.run_dir / EVENTS_FILENAME, mirror=None) as events:
         code = execute_plan(plan, events=events)
@@ -194,6 +195,50 @@ def test_a_window_the_fetch_finds_whole_is_prepared_whole(
     assert seen["prepare"][seen["prepare"].index(
         "--author-input-manifest") + 1] == str(
             plan.run_dir / "chain" / "inputs.json")
+
+
+@requires_cupy
+@pytest.mark.parametrize("transform", ["merge", "vortex"])
+def test_a_storm_merge_or_vortex_start_fetches_its_window_first(
+        tmp_path, monkeypatch, transform):
+    """The preparation changes the start inside a finished window and refuses
+    one still posting, so ``gpuwm go --storm-merge`` from a source that posts
+    lead by lead stopped at that refusal unless --whole-cycle was given."""
+
+    vitals = tmp_path / "vitals.json"
+    vitals.write_text("{}", encoding="utf-8")
+    option, arguments = {
+        "merge": ("storm_merge_arguments", [
+            "--storm-merge", "hafs-a", "--storm-center", "20.5,-60",
+            "--storm-merge-input", str(tmp_path / "donor.grb2")]),
+        "vortex": ("vortex_arguments", [
+            "--vortex-init", "relocate", "--vortex-vitals", str(vitals)]),
+    }[transform]
+    argv = ["--source", "gem-gdps", "--input-list", "inputs.txt",
+            "--author-input-manifest", "inputs.json"]
+    seen = {}
+
+    def fetch(arguments, run_dir, **_kwargs):
+        out = Path(arguments[arguments.index("--out") + 1])
+        _schedule(out)
+        _handoff(out, argv)
+        # The later leads move well after the start needs are down.
+        time.sleep(1.0)
+        seen["fetch_ended"] = time.monotonic()
+        return {"source": "gem-gdps"}
+
+    def prep(arguments):
+        seen["prepare"], seen["prep_started"] = list(arguments), time.monotonic()
+        prep_root = Path(arguments[arguments.index("--output-root") + 1])
+        prep_root.mkdir(parents=True, exist_ok=True)
+        (prep_root / "proof.json").write_text("{}", encoding="utf-8")
+
+    code, _staged, _events, _plan = _run(
+        tmp_path, monkeypatch, fetch=fetch, prep=prep, options={option: arguments})
+    assert code == 0
+    assert arguments[0] in seen["prepare"]
+    assert "--as-posted" not in seen["prepare"]
+    assert seen["fetch_ended"] <= seen["prep_started"]
 
 
 @requires_cupy
@@ -357,6 +402,10 @@ def test_the_chain_names_what_keeps_it_whole_window_first():
         {"source": "hrrr-prs"}, tree) is None
     assert "member" in runplan._staged_beside_refusal(
         {"source": "gefs"}, one)
+    # Nudging analyses bind the whole download; the preparation refused.
+    assert "nudging" in runplan._staged_beside_refusal(
+        {"source": "hrrr-prs"},
+        SimpleNamespace(domains=(object(),), nudging=object()))
     assert "normalizes" in runplan._staged_beside_refusal(
         {"source": "icon-global"}, one)
     # A separate initial analysis (the HRRR recipe's initial_source, the
@@ -449,6 +498,16 @@ def test_a_source_that_normalizes_its_inputs_whole_does_not_prepare_as_posted():
     refusal = source_cli.as_posted_refusal("icon-d2")
     assert refusal is not None and "normalizes every input file" in refusal
     assert not source_cli.prepares_as_posted("icon-global")
+
+
+def test_a_source_that_derives_its_terrain_from_the_first_lead_is_prepared_whole():
+    from gpuwm import go_cli
+
+    # ECMWF ENS members carry no orography: their as-posted preparation, a
+    # plain go's default, was refused after its fetch and first decode.
+    refusal = source_cli.as_posted_refusal("ecmwf-ens")
+    assert refusal is not None and "derives its terrain from the window's first valid time" in refusal
+    assert not go_cli.posts_beside_preparation({"source": "ecmwf-ens", "as_posted": None, "domains": 1})
 
 
 def test_the_sources_that_prepare_as_they_post_are_the_rolling_rows():
@@ -700,3 +759,66 @@ def test_a_forecast_failure_before_a_later_lead_keeps_its_failure(
         assert warnings and timeout_message in warnings[-1]["message"]
     else:
         assert "secondary_source_behind" not in final
+
+
+# ---------------------------------------------------------------------------
+# A nested run from a REFS member
+# ---------------------------------------------------------------------------
+
+@requires_cupy
+@pytest.mark.parametrize("ladder, separate", [(None, True), ("12-3", False)])
+def test_a_nested_run_from_a_refs_member_starts_from_its_own_window(
+        tmp_path, monkeypatch, ladder, separate):
+    """Breakage: a member's start is fetched apart (the deterministic run
+    lends its cloud), and the preparation takes a separate start on one
+    domain only, so every nested run from rrfs-ens downloaded its window and
+    then stopped in the preparation."""
+
+    from gpuwm import forcing_member
+
+    monkeypatch.setattr(forcing_member, "verify_handoff",
+                        lambda *_args, **_kwargs: None)
+    fetched, prepared = [], []
+
+    class Start:
+        seconds = 0.0
+
+        def __init__(self, arguments, run_dir, **_kwargs):
+            fetched.append(arguments)
+            self.destination = run_dir / "chain" / "initial-inputs.json"
+
+        def wait(self):
+            pass
+
+        def result(self):
+            return {}, self.destination
+
+    monkeypatch.setattr(runplan, "_InitialFetch", Start)
+    monkeypatch.setattr(runplan, "_run_fetch", lambda arguments, run_dir, **_kw: (
+        _handoff(Path(arguments[arguments.index("--out") + 1]),
+                 ["--source", "rrfs-ens", "--input-list", "inputs.txt"],
+                 posted=False), {"source": "rrfs-ens"})[1])
+
+    class Stop(Exception):
+        pass
+
+    def prep(arguments):
+        prepared.append(list(arguments))
+        raise Stop
+
+    monkeypatch.setattr(runplan, "_run_prep", prep)
+    geog = tmp_path / "GEOG"
+    geog.mkdir()
+    plan = load_plan(_staged_plan(
+        tmp_path, tmp_path / "run",
+        intent={"source": "rrfs-ens", "cycle": "2026-12-08T06",
+                "point": "39.0,-97.0",
+                **({} if ladder is None else {"ladder": ladder})},
+        run_options={"geog_root": str(geog), "render_products": "none"}))
+    plan.run_dir.mkdir(parents=True, exist_ok=True)
+    with EventStream(plan.run_dir / EVENTS_FILENAME, mirror=None) as events:
+        execute_plan(plan, events=events)
+    said = read_events(plan.run_dir / EVENTS_FILENAME)
+    assert prepared, said[-1]
+    assert bool(fetched) is separate
+    assert ("--initial-inputs" in prepared[0]) is separate

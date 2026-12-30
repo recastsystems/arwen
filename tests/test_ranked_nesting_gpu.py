@@ -11,7 +11,7 @@ pytestmark = pytest.mark.gpu
 
 
 def _trajectory(monkeypatch, *, mode, control=None, steps=6, feedback=1,
-                first_feedback="before the slabs"):
+                first_feedback="before the slabs", child_mp=None):
     import cupy as cp
     from gpuwm.core import nest_stream, streaming
     from gpuwm.core.devices import DeviceOptions
@@ -30,6 +30,9 @@ def _trajectory(monkeypatch, *, mode, control=None, steps=6, feedback=1,
                             run_seconds=steps*6., radt_minutes=.5,
                             cudt_minutes=.5)
     child_cfg = moving.child_cfg(cfg, nx=48, ny=48)
+    if child_mp is not None:
+        from dataclasses import replace
+        child_cfg = replace(child_cfg, mp_physics=child_mp)
     boundaries = moving.domain_boundaries(cfg, seconds=21600.)
     state, geography = moving.build_parent(cfg, boundaries=boundaries)
     experiment = executor.experiment(cfg, child_cfg, steps=steps)
@@ -98,6 +101,7 @@ def _trajectory(monkeypatch, *, mode, control=None, steps=6, feedback=1,
         monkeypatch.setattr(nest_stream, "_copy_owned_sides", stale_tables)
     elif control == "no_feedback":
         monkeypatch.setattr(NestCoupler, "_restrict_windowed", lambda *a: None)
+        monkeypatch.setattr(NestCoupler, "_restrict_rows", lambda *a: [])      # its direct copies as well
     elif control is not None:
         raise ValueError(control)
     try:
@@ -198,6 +202,7 @@ def test_rank_window_words_match_scatter_with_poisoned_halos(monkeypatch, period
     from tilestream.ranks import RankedRun
 
     run = RankedRun.__new__(RankedRun)
+    run._domain_words = None
     run.nz, run.ny, run.nx = 3, 19, 23
     run.specs = multigpu.plan_split(run.nx, run.ny, 2, gx=grid[1], gy=grid[0],
                                     periodic=periodic)
@@ -347,6 +352,7 @@ def test_ranked_transition_windows_match_resident_words(base3d):
     if base3d:
         state.thb = cp.ascontiguousarray(cp.broadcast_to(state.thb[:, None, None], state.qv.shape))
     run = RankedRun.__new__(RankedRun)
+    run._domain_words = None
     run.nz, run.ny, run.nx = state.qv.shape
     run.specs = multigpu.plan_split(run.nx, run.ny, 0, gx=2, gy=1, periodic=False)
     run.devices = [int(cp.cuda.Device().id)] * 2

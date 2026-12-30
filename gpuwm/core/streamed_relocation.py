@@ -10,6 +10,9 @@ import gc
 
 import numpy as np
 
+#: Set to 1, a move that leaves something behind names who holds it: seconds a move, for looking into a fault.
+OWNERS_ENV = "GPUWM_MOVE_OWNERS"
+
 
 def mark_reconstruction_nodes(nodes, exp):
     """Give reporting and execution the same moving-subtree capacity scope.
@@ -30,28 +33,109 @@ def mark_reconstruction_nodes(nodes, exp):
 
     roots = moving_grid_ids(exp)
     for node in nodes:
-        ancestor = node
+        ancestor, node._tile_ledger_exp = node, exp
         while ancestor is not None:
             if int(ancestor.cfg.grid_id) in roots:
                 node._streamed_reconstruction_required = True
                 node._reconstruction_p_top = float(exp.vertical.p_top)
                 break
             ancestor = getattr(ancestor, "parent", None)
+    # A nest that waits for its birth is built the same way when it runs in
+    # windows (gpuwm.ingest.streamed_spawn), whether or not it moves later.
+    from gpuwm.experiment import dormant_domain_ids
+    waiting = set(dormant_domain_ids(exp))
+    for node in nodes:
+        if int(node.cfg.grid_id) in waiting:
+            node._born_in_windows = True
+            node._reconstruction_p_top = float(exp.vertical.p_top)
 
 
 def reconstruction_claim(node, decision, options):
     """The tile owner plus its one retained reconstruction slab, in bytes."""
-    from gpuwm.core.streaming import radiation_footprint
+    from gpuwm.core.streaming import radiation_footprint, window_cells
     cfg = node.cfg.run
-    cells = (int(decision.tile_nx)+2*int(decision.halo)) * (int(decision.tile_ny)+2*int(decision.halo)) * int(cfg.nz)
+    cells = window_cells(cfg, decision) * int(cfg.nz)
     fp = radiation_footprint(cfg, options)
     transient = _radiation_transient(cfg, fp, cells//int(cfg.nz), node._reconstruction_p_top)
     # A slab contains no more horizontal cells than one compute window.
     # Its full inventory remains as metadata beside the live tile owner.
     cap = int(np.ceil((fp.marginal_bytes(cells, int(decision.nbuffers)+1)+transient)/512))*512
+    live = _live_bytes(node, decision, cells//int(cfg.nz))
+    if live is not None:
+        cap = min(cap, int(np.ceil(live/512))*512)
     decision.detail["reconstruction_default_allocator_bytes"] = cap
     decision.detail["reconstruction_radiation_call_bytes"] = transient
     return cap
+
+
+def _ledger(node):
+    """The ledger of blocks of one domain as a main domain in tiles, or None where it does not cover the suite."""
+    exp = getattr(node, "_tile_ledger_exp", None)
+    if exp is None:
+        return None
+    held = getattr(node, "_tile_ledger", None)
+    if held is None or held[0] is not exp:
+        from dataclasses import replace
+        from gpuwm.core.preflight import MEASURED_LOCAL_MEMORY_PROFILE
+        from gpuwm.core.prepared_tile_memory import PreparedTileMemory
+        from gpuwm.core.streaming import StreamingOptions
+        dc, options = node.cfg, StreamingOptions(mode="on")
+        # Its windows take the steps of a main domain's; its edges come with the corridor, which is priced beside this.
+        alone = replace(dc, grid_id=1, parent_id=0, spawn=None, retire=None, rearm=None, follow=None,
+                        run=replace(dc.run, specified=True, nested=False))
+        held = node._tile_ledger = exp, PreparedTileMemory(
+            replace(exp, domains=(alone,), tiles=options), MEASURED_LOCAL_MEMORY_PROFILE, 1, options=options), {}
+    return held[1] if held[1].root_route else None
+
+
+def _windows(model, dc, decision):
+    """(x, y) cells of a window, and what the windows of a domain hold in the pool with all that is kept beside them."""
+    nx, ny, nz = int(dc.run.nx), int(dc.run.ny), int(dc.run.nz)
+    window = (min(nx, int(decision.tile_nx)+2*int(decision.halo)), min(ny, int(decision.tile_ny)+2*int(decision.halo)))
+    terms = model.terms(window[0]*window[1]*nz, int(decision.nbuffers), window)
+    return window, terms["buffers_bytes"] + sum(size for name, size in terms.items() if name in LIVE_ROWS)
+
+
+def windows_at_rest_bytes(node, decision):
+    """What the windows of a domain that stands still hold at most, block by block, or None where no ledger covers it."""
+    from gpuwm.core.root_tile_price import held_bytes
+    model = _ledger(node)
+    return None if model is None else held_bytes(model, _windows(model, node.cfg, decision)[1], int(decision.nbuffers))
+
+
+def _live_bytes(node, decision, columns):
+    """What the windows of a moving nest and the one slab it keeps hold at most, block by block, or None.
+
+    THE BREAKAGE: every window, and the slab as one more, was charged what a whole domain of as many cells takes, with a
+    radiation call on top. A nest of 150 x 132 x 49 with one window of 86 x 80 on the card reserved 5,472 MiB and used
+    856, so a card of 10 GiB refused the nest. None where the ledger of a main domain in tiles does not cover the suite.
+    """
+    model, dc = _ledger(node), node.cfg
+    if model is None:
+        return None
+    # Kept beside the ledger: a plan asks for the same windows again and again, and this is half of the time it takes.
+    known, windows = node._tile_ledger[2], (decision.tile_nx, decision.tile_ny, decision.halo, decision.nbuffers, columns)
+    if windows not in known:
+        known[windows] = _priced_live_bytes(node, model, dc, decision, columns)
+    return known[windows]
+
+
+def _priced_live_bytes(node, model, dc, decision, columns):
+    from gpuwm.core import root_tile_price as ledger
+    from gpuwm.core.uh_diag import declared_tracker_slots
+    nx, ny, nbuffers = int(dc.run.nx), int(dc.run.ny), int(decision.nbuffers)
+    window, own = _windows(model, dc, decision)
+    slab = sum(item.nbytes for item in ledger.itemize(model, nx, max(8, min(ny, columns//nx))).items
+               if item.category in ("state", "physics", "lbc"))
+    followers = len(declared_tracker_slots(node._tile_ledger_exp).get(int(dc.grid_id), ()))
+    return ledger.held_bytes(model, own + slab
+                             + 4*followers*(nbuffers*window[0]*window[1] + columns), nbuffers)
+
+
+#: What a domain in tiles has in the pool beside its buffers. Context, kernels and their stack are not in the reservation.
+LIVE_ROWS = frozenset("fixed/%s_bytes" % name for name in (
+    "template_resident", "forcing_bank", "packed_forcing", "neighbour_strips", "window_bands", "pbl_tendency", "k_tables",
+    "second_k_tables", "physics_tables", "single_tables", "packing"))
 
 
 def _radiation_transient(cfg, footprint, columns, p_top):
@@ -121,7 +205,17 @@ class StreamedChildReconstruction:
         self.device_budget_bytes = int(device_budget_bytes)
         self.host_budget_bytes = int(host_budget_bytes)
         self.rows_per_slab = rows_per_slab
-        self.bundle = None
+        self.bundle = self._outgoing = None
+        # Read here, while the outgoing owner is open: closing it drops its
+        # store.  The planning view names a split domain's planes without
+        # gathering them.
+        from gpuwm.core.signal_looks import FILE_ECHO_SLOT
+        from gpuwm.core.uh_diag import UH_FOLLOW_WINDOW_PREFIX
+        planned = getattr(stream, "_planning_store", None)
+        held = planned() if callable(planned) else getattr(stream, "store", None)
+        self.follower_windows = tuple(sorted(
+            name[len("scratch/"):] for name in held or ()
+            if name.startswith("scratch/" + UH_FOLLOW_WINDOW_PREFIX) or name == "scratch/" + FILE_ECHO_SLOT))
         self.reservation = getattr(stream, "_reconstruction_reservation", None)
         if self.reservation is not None and self.reservation.budget_bytes != self.device_budget_bytes:
             raise StreamingRefused("repeated relocation must reuse its admitted device reservation")
@@ -151,7 +245,10 @@ class StreamedChildReconstruction:
         template = self.stream.template if self.stream.template is not None else node.state
         facade = self._facade(template, node.cfg.run, self.stream.store,
                               self.stream._geography, self.stream.scalars)
-        fields = {name: getattr(facade, name) for name in tuple(relocatable_attrs())+_DONOR_ALIGNMENT_FIELDS
+        # With moist theta the outgoing nest's t_1 (thp0) moves too, as for a
+        # nest held whole: the next step converts its physics heating with it.
+        thermal = SimpleNamespace(use_theta_m=getattr(node.cfg.run, "use_theta_m", 0))
+        fields = {name: getattr(facade, name) for name in tuple(relocatable_attrs(thermal))+_DONOR_ALIGNMENT_FIELDS
                   if getattr(facade, name, None) is not None}
         # Borrow the immutable outgoing host arrays. This object outlives the
         # closed tile owner, and no operation writes its carrier store.
@@ -159,9 +256,17 @@ class StreamedChildReconstruction:
             node.state, "_setup_feedback_base", None))
 
     def release_outgoing(self, node):
+        from gpuwm.core.kept_on_card import leave
         from gpuwm.core.nest_relocation import release_state_arrays
         from gpuwm.core.streamed_state import CanonicalStoreState
+        from gpuwm.core.streaming import release_stability
+        ledger = getattr(self.stream.tiled_run, "step_ledger", None)
+        if ledger is not None:
+            # THE BREAKAGE: with one buffer the windows tell their checks to the domain's own ledger. It is read one
+            # step later and goes on after this place, so it kept the arrays of the last step, and with them the block.
+            ledger.drain()
         self.stream.tiled_run.close()
+        self._outgoing = node.state
         if isinstance(node.state, CanonicalStoreState):
             node.state._scratch.clear()
             node.state._view_cache.clear()
@@ -175,15 +280,51 @@ class StreamedChildReconstruction:
             if name in vars(node.state):
                 setattr(node.state, name, None)
         self.stream._template = None
+        record = self.stream._start_record
+        if getattr(record, "template", None) is not None:
+            # The run's record of this nest gets the new slab in move_start_record. THE BREAKAGE: until then it held the one
+            # before, 164 MiB for a nest of 300 x 300, and with it the whole block the last move was built in.
+            vars(record)["template"] = None
         self.stream._frame = self.stream._setup = self.stream._statics_setup = None
+        release_stability(self.stream)
         # Retire donor-device bindings as well as rolling tables. Geometry is
         # rebuilt by the common commit after the new placement is installed.
+        node.coupler.let_tables_go()
         node.coupler.registrations = node.coupler._build_registrations()
         node.coupler._geometry_bound = False
         node.coupler._last_tables = None
         node.coupler._prepared_feedback = None
         gc.collect()
+        leave([piece for block in self._blocks_left() for piece in block.pieces])
+        self._tell_what_is_left(node)
         return {"tile_owner_closed": True, "state": released}
+
+    def _tell_what_is_left(self, node):
+        """One line where something of the placement the nest has left still lives in the block it was built in.
+
+        The least of it keeps the whole block: a run in which it grows at each move ends for want of memory, moves
+        after the one that began it.  Who holds it is looked for only where :data:`OWNERS_ENV` asks.
+        """
+        import os
+        blocks = self._blocks_left()
+        left = [block.left() for block in blocks]
+        self.left_behind, self.left_owners = sum(left), ()
+        if self.left_behind:
+            import sys
+            held = ""
+            if os.environ.get(OWNERS_ENV, "").strip().lower() in ("1", "true", "yes", "on"):
+                self.left_owners = tuple(dict.fromkeys(name for block in blocks for name in block.owners()))
+                held = f", held by {'; '.join(self.left_owners)}"
+            kept = sum(block.pool.total_bytes() for block, size in zip(blocks, left) if size)
+            print(f"nest move: {self.left_behind/1024:.0f} KiB of a place d{int(node.cfg.grid_id):02d} has left stay on "
+                  f"the card{held}, and with them the {kept/2**30:.2f} GiB they lie in", file=sys.stderr, flush=True)
+
+    def _blocks_left(self):
+        return [] if self.reservation is None else [self.reservation]
+
+    def _scratch_home(self):
+        """Where the tables and strips of the new place's coupler are kept: a context to allocate them in."""
+        return self.reservation.activate
 
     def initialize(self, new_dc, parent_node, *, new_placement=False):
         import cupy as cp
@@ -192,6 +333,15 @@ class StreamedChildReconstruction:
         parent = canonical_parent_node(parent_node)
         footprint = self.initializer.prepare_footprint(new_dc, parent)
         prepare = self.preparer.prepare_windows(new_dc, parent, footprint)
+        # The windows of the followers nested on this domain, as at its first
+        # build: a store's planes are fixed by what its slabs carry.
+        windows = self.follower_windows
+
+        def prepare_slab(initialized, slab_domain, window):
+            prepare(initialized, slab_domain, window)
+            for slot in windows:
+                initialized.state.scratch(
+                    (int(slab_domain.run.ny), int(slab_domain.run.nx)), slot)
         # A move with no overlap builds each slab by the initializer's
         # nest-birth form (relocate_child's new placement).
         build = (new_placement_initializer(self.initializer) if new_placement
@@ -199,19 +349,20 @@ class StreamedChildReconstruction:
         if self.reservation is None:
             self.reservation = ReconstructionReservation(self.device_budget_bytes)
         decision = self.stream.decision
-        cells = int(decision.tile_nx+2*decision.halo)*int(decision.tile_ny+2*decision.halo)
+        from gpuwm.core.streaming import window_cells
+        cells = window_cells(new_dc.run, decision)
         rows = (max(1, min(int(new_dc.run.ny), cells//int(new_dc.run.nx)))
                 if self.rows_per_slab is None else int(self.rows_per_slab))
         self.bundle = store_from_reconstruction(
             lambda dc, node, **kw: build(dc, node, footprint=footprint, **kw),
             new_dc, parent, rows_per_slab=rows,
             device_budget_bytes=self.device_budget_bytes, host_budget_bytes=self.host_budget_bytes,
-            prepare=prepare, reservation=self.reservation)
+            prepare=prepare_slab, reservation=self.reservation)
         from gpuwm.core.nest_accumulation import install
         install(self.bundle.template, prepare.precipitation_archive)
-        reservation = self.reservation
+        home = self._scratch_home()
         def scratch(shape, slot, dtype=None):
-            with reservation.activate():
+            with home():
                 return cp.zeros(shape, dtype=np.float32 if dtype is None else dtype)
         state = self._facade(self.bundle.template, new_dc.run, self.bundle.store,
                              self.bundle.geography, self.bundle.scalars, scratch_allocator=scratch)
@@ -238,28 +389,59 @@ class StreamedChildReconstruction:
 
     def commit(self, node):
         from gpuwm.core.streaming import store_domain_builder
+        record = self._release_first()
         with self.reservation.activate():
             replacement = store_domain_builder(self.bundle, node=node, clock=node.clock)(
                 None, node.cfg.run, self.stream.decision)
-        self.stream.rebind_after_reconstruction(replacement, state=node.state)
+        self._install(replacement, node, record)
         self.stream._reconstruction_reservation = self.reservation
         self.bundle = None
 
+    def _release_first(self):
+        """The old placement's store goes before the new windows are made; the run's record of the nest comes back."""
+        from gpuwm.core.streaming import release_outgoing_store, release_store_view
+        record = self.stream._start_record
+        release_outgoing_store(self.stream)
+        release_store_view(self._outgoing)
+        self._outgoing = None
+        return record
 
-def ranked_reconstruction_price(cfg, window_columns, p_top):
-    """``(rows per slab, bytes)`` a split nest's move takes on the first card, and keeps until the next move.
+    def _install(self, replacement, node, record):
+        from gpuwm.core.streaming import move_start_record
+        self.stream.rebind_after_reconstruction(replacement, state=node.state)
+        if record is not None:
+            move_start_record(record, self.bundle)
+            self.stream._start_record = record
 
-    The nest is built again in row slabs of a quarter of one rank's window, and of no more than 65536 columns, so
-    the arena stays small beside the ranks.  The last slab stays as the domain's template: the arena holds two, the
-    template and the slab or the tile in work.
+
+#: The fewest rows a split nest's move builds at a time.
+LEAST_ROWS = 8
+#: Constants and one-dimensional columns beside the slabs of a move.
+MOVE_BLOCK_FIXED_BYTES = 32 * 2**20
+
+
+def ranked_reconstruction_price(cfg, window_columns, *, rows=None):
+    """``(rows per slab, bytes)`` of the block a split nest is built again in on the first card, asked for in one piece.
+
+    The nest is built again in row slabs of a quarter of one rank's window, and of no more than 65536 columns.  The
+    last slab stays as the domain's template until the next move: the block holds that one, the slab or the tile in
+    work, and as much again for what the interpolation works in.  ``rows`` prices thinner slabs.
+
+    THE BREAKAGE: the slabs were priced as buffers that step, a GiB of step memory each, with a radiation call on top.
+    A move steps nothing and calls no radiation.  A nest of 150 x 132 x 49 asked for 5.06 GiB and used 0.05.
     """
     from gpuwm.core.streaming import radiation_footprint
     nx, ny, nz = int(cfg.nx), int(cfg.ny), int(cfg.nz)
-    rows = max(min(8, ny), min(ny, int(window_columns)//4//nx, 65536//nx))
-    columns = (nx+2) * (rows+2)
-    fp = radiation_footprint(cfg)
-    needed = fp.marginal_bytes(columns*nz, 2) + _radiation_transient(cfg, fp, columns, p_top)
-    return rows, int(np.ceil(needed/512))*512
+    if rows is None:
+        rows = max(min(LEAST_ROWS, ny), min(ny, int(window_columns)//4//nx, 65536//nx))
+    slab = float(radiation_footprint(cfg).store_bytes_per_cell) * (nx+2) * (rows+2) * nz
+    return rows, int(np.ceil((3*slab + MOVE_BLOCK_FIXED_BYTES)/512))*512
+
+
+def move_table_bytes(dc, parent):
+    """The nest coupler's tables and boundary strips on the first card, which outlive the block of a move."""
+    from gpuwm.core.preflight import nest_slot_shapes
+    return 4*sum(int(np.prod(shape)) for shape in nest_slot_shapes(dc, int(dc.run.spec_bdy_width), parent).values())
 
 
 class RankedChildReconstruction(StreamedChildReconstruction):
@@ -270,8 +452,10 @@ class RankedChildReconstruction(StreamedChildReconstruction):
     """
 
     def __init__(self, stream, node, *, initializer, preparer):
-        rows, budget = ranked_reconstruction_price(
-            node.cfg.run, max(spec.cnx*spec.cny for spec in stream.tiled_run.specs), float(node.state.p_top))
+        import cupy as cp
+        self._window_columns = max(spec.cnx*spec.cny for spec in stream.tiled_run.specs)
+        self._allocator = cp.cuda.get_allocator()
+        rows, budget = ranked_reconstruction_price(node.cfg.run, self._window_columns)
         held = (*stream._planning_store().values(), *(stream._geography or {}).values())
         super().__init__(stream, initializer=initializer, preparer=preparer, device_budget_bytes=budget,
                          host_budget_bytes=2*sum(int(getattr(value, "nbytes", 0)) for value in held),
@@ -283,9 +467,37 @@ class RankedChildReconstruction(StreamedChildReconstruction):
 
     def release_outgoing(self, node):
         released = super().release_outgoing(node)
+        self.stream._move_blocks = [block for block in self._blocks_left() if not block.give_back()]
         self.reservation = None
         self._free_cards()
+        self._cut_to_free(node)
         return released
+
+    def _blocks_left(self):
+        return [*getattr(self.stream, "_move_blocks", ()), *super()._blocks_left()]
+
+    def _scratch_home(self):
+        import cupy as cp
+        from functools import partial
+        return partial(cp.cuda.using_allocator, self._allocator)
+
+    def _cut_to_free(self, node):
+        """Thinner slabs where the first card has less in one piece than the block asks for; no word depends on them."""
+        from gpuwm.core.streaming import StreamingRefused
+        cfg = node.cfg.run
+        least, free = min(LEAST_ROWS, int(cfg.ny)), self._free_on_first_card()
+        while self.device_budget_bytes > free and self.rows_per_slab > least:
+            self.rows_per_slab, self.device_budget_bytes = ranked_reconstruction_price(
+                cfg, self._window_columns, rows=max(least, self.rows_per_slab//2))
+        if self.device_budget_bytes > free:
+            raise StreamingRefused(
+                f"d{int(node.cfg.grid_id):02d} cannot move: building it again takes {self.device_budget_bytes/2**30:.2f} GiB "
+                f"in one piece on card {self.cards[0]}, and the card has {free/2**30:.2f} GiB free")
+
+    def _free_on_first_card(self):
+        import cupy as cp
+        with cp.cuda.Device(self.cards[0]):
+            return int(cp.cuda.runtime.memGetInfo()[0])
 
     def _free_cards(self):
         """Hand each card's idle pool back: the arena here and the new ranks are allocated from the driver."""
@@ -305,8 +517,11 @@ class RankedChildReconstruction(StreamedChildReconstruction):
         # The new ground has map factors of its own, and the halo follows them.
         decision = streaming.ranked_decision(
             node.cfg.run, self.options, max_map_factor=maximum_map_factor(geography=self.bundle.geography))
+        record = self._release_first()
         replacement = streaming.ranked_domain_builder(
             self.bundle, node=node, clock=node.clock, options=self.options, **self.limits)(
                 None, node.cfg.run, decision)
-        self.stream.rebind_after_reconstruction(replacement, state=node.state)
+        self._install(replacement, node, record)
+        # The next move asks this block what still lives in it, and gives it back.
+        self.stream._move_blocks = [*getattr(self.stream, "_move_blocks", ()), self.reservation]
         self.bundle = self.reservation = None

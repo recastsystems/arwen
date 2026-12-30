@@ -20,6 +20,7 @@ import sys
 import tempfile
 import warnings
 
+from gpuwm import kept_digests
 from gpuwm.compiler_metadata import _atomic, _digest
 
 
@@ -28,20 +29,20 @@ def _files(root):
     root = Path(root).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"header root is not a directory: {root}")
-    rows = []
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        # Unknown directory-link layouts need the real cold probe, not an
-        # incomplete hash. File symlinks are followed and their bytes bound.
-        for name in dirs:
-            if (Path(directory) / name).is_symlink():
-                raise ValueError("linked header directory requires a cold probe")
-        for name in sorted(files):
-            path = Path(directory) / name
-            rows.append((str(path.relative_to(root)),
-                         hashlib.sha256(path.read_bytes()).hexdigest()))
-    if not rows:
+    # Unknown directory-link layouts need the real cold probe, not an
+    # incomplete hash. File symlinks are followed and their bytes bound.
+    linked = "linked header directory requires a cold probe"
+    before = sorted(kept_digests.tree(root, linked_folder=linked))
+    if not before:
         raise ValueError(f"empty header tree: {root}")
-    return {"root": str(root), "files": sorted(rows)}
+    # The bytes are read again when a file is new, changed or gone since they were last read.
+    digests = kept_digests.get("header-files", str(root), before)
+    if digests is None:
+        from gpuwm.io import files_ahead
+        digests, _marks = files_ahead.begin([f"{root}/{name}" for name, _state in before]).sums()
+        if sorted(kept_digests.tree(root, linked_folder=linked)) == before:
+            kept_digests.put("header-files", str(root), before, digests, file_states=[row[1] for row in before])
+    return {"root": str(root), "files": [(name, digest) for (name, _state), digest in zip(before, digests)]}
 
 
 def binding(cp, source):

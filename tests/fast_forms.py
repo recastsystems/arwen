@@ -44,6 +44,12 @@ words = lambda *tests: tuple(("words", t) for t in tests)
 native = lambda *tests: tuple(("native", t) for t in tests)
 
 FORMS = {
+    "Offline LES selection": Form(("core/les_fast.py", "GPUWM_LES_FAST"),
+        "individual opt-ins for the qualified LES scalar, stress and transport paths",
+        "asked", words("test_les_transport_gpu.py::test_les_tke_matches_all_three_ordinary_updates"),
+        "The transport test compares the TKE updates. The paired stress checks use "
+        "test_les_scalar_stress_gpu.py, test_les_thermal_gpu.py and test_les_momentum_gpu.py. "
+        "Keep additional joint members off until whole-child word comparisons pass."),
     # -- the dynamics ----------------------------------------------------------------------------------------------
     "dycore kernels": Form(
         ("core/dycore_fast.py", "core/kernels/dycore_slow_fast.cu", "core/kernels/eos_fast.cu",
@@ -60,7 +66,8 @@ FORMS = {
                                        "test_fused_finish_layout_gpu.py::test_dry_stage_with_or_without_physics"))),
     "ArWen+ mixing": Form(("core/arwen_plus_mixing.py", "ARWEN_PLUS_MIXING"),
                           "smag2d.cu's Smagorinsky mixing and diff6.cu's sixth-order filter, a launch an operator and a field",
-                          "plain", (MIXING,)),
+                          "plain", (MIXING, *words("test_mix_scalars_shared_gpu.py::test_shared_words",
+                                                   "test_mix_scalars_shared_gpu.py::test_without_filter"))),
     "ArWen+ acoustic": Form(("core/arwen_plus_acoustic.py", "ARWEN_PLUS_ACOUSTIC"),
                             "acoustic.cu with its sine and constants in binary64 and the stage-mean fluxes in launches of their own",
                             "plain", (STEP,)),
@@ -69,9 +76,25 @@ FORMS = {
         "separate mapped tendencies, stage seed, damping and lateral relaxation", "plain",
         words("test_joined_rk_proof_gpu.py::test_mapped_rk_stage_matches_plain",
               "test_joined_rk_proof_gpu.py::test_vertical_damping_changes_the_tendency")),
+    "Joined RK stages of dry theta": Form(
+        ("core/rk_stage_fused_dry.py",),
+        "the launches of a stage: seed, geopotential, advection, slow forcing and boundary relaxation", "plain",
+        words("test_rk_stage_fused_dry_gpu.py::test_a_step_ends_in_the_same_words")),
     "ArWen+ packed scalars": Form(("core/scalar_pack.py", "core/kernels/scalar_pack.cu", "ARWEN_PLUS_SCALARS"),
                                   "moist.py's transport of one scalar at a time", "plain",
-                                  (STEP, *words("test_ordered_forecast_forms_gpu.py::test_ordered_pack_matches_single_species"))),
+                                  (STEP, *words(
+                                      "test_ordered_forecast_forms_gpu.py::test_ordered_pack_matches_single_species",
+                                      "test_scalar_joined_sweep_gpu.py::test_joined_words",
+                                      "test_scalar_joined_sweep_gpu.py::test_joined_sparse_blocks",
+                                      "test_scalar_activity.py::test_dry_scalar_blocks_match_the_ordinary_step",
+                                      "test_scalar_activity.py::test_dry_scalar_window",
+                                      "test_scalar_dry_blocks_thompson.py::"
+                                      "test_thompson_keeps_its_words_without_the_dry_blocks",
+                                      "test_scalar_dry_blocks_les.py::"
+                                      "test_the_stages_that_skip_dry_blocks_give_the_words_of_the_dense_ones",
+                                      "test_fast_sbm_joined_scalars.py::test_a_step_ends_in_the_words_of_a_launch_for_each_scalar",
+                                      "test_packed_moisture_rate.py::"
+                                      "test_full_mixing_keeps_the_ordinary_words_and_diff_opt_1_the_packed_ones"))),
     "joined acoustic launches": Form(("core/acoustic_fusion.py",), "acoustic.cu's launches one by one", "plain",
                                      words("test_acoustic_fusion.py::test_joined_substeps_write_the_separate_words")),
     "nest boundary interpolation": Form(("GPUWM_NEST_FAST_INTERP",),
@@ -109,10 +132,16 @@ FORMS = {
     "ArWen+ TEMPO": Form(("core/arwen_plus_tempo.py", "ARWEN_PLUS_TEMPO"), "TEMPO's preparation, column and return, a launch each",
                          "plain", (MICRO, ("columns", "test_tempo_gfs_trace_rain.py::"
                                            "test_arwen_plus_columns_keep_the_fall_speed_of_an_emptied_evaporating_level"))),
+    "FAST_SBM in parts": Form(
+        ("core/fast_sbm_condense.py", "core/kernels/fast_sbm_cells.cuh", "core/kernels/fast_sbm_condense.cuh",
+         "core/kernels/fast_sbm_condense_fast.cuh", "core/kernels/fast_sbm_nucl_fast.cuh", "core/kernels/fast_sbm_sure.cuh"),
+        "fast_sbm_driver.cuh's walk over whole columns, with its binary64 collisions, nucleation and condensation", "scheme",
+        words("test_fast_sbm_cells.py::test_every_word_is_the_one_of_the_walk_over_columns")),
     "Sparse NSSL launches": Form(
         ("core/nssl2_fast.py",),
         "ordinary gather, fallout, GS, condensation, radius calculation and scatter", "plain",
-        words("test_ordered_forecast_forms_gpu.py::test_sparse_nssl_matches_ordinary")),
+        words("test_ordered_forecast_forms_gpu.py::test_sparse_nssl_matches_ordinary",
+              "test_nssl2_storm_gpu.py::test_resident_storm_mp18_words")),
     "NSSL two-moment processes": Form(
         ("core/nssl2_fused_gs.py", "core/kernels/nssl2_fused_gs.cu", "core/kernels/nssl2_fused_gs_default.cu",
          "nssl2_fused_gs", "nssl2_prepare_fused_gs"),
@@ -122,6 +151,9 @@ FORMS = {
                      (("columns", "test_small_fast_forms_gpu.py::test_the_hailstones"),
                       *words("test_hail_diagnostic.py::test_one_stone_a_thread_gives_the_ordinary_launchs_bits"))),
     # -- land, boundary layer, convection --------------------------------------------------------------------------
+    "Resident Shin-Hong 4.8 sweep": Form(
+        ("core/kernels/fast/shinhong_480.cu.diff",), "shinhong.cu and shinhong_480.cu", "scheme",
+        words("test_shinhong_storm_gpu.py::test_storm_column_words")),
     "MYNN": Form(("core/kernels/fast/mynn_pbl.cu.diff", "GPUWM_REGIONAL_MYNN_SCRATCH"), "mynn_pbl.cu", "plain",
                  (MYNN, SUITE,
                   ("columns", "test_mynn_remaining_gpu.py::test_partial_block_and_updraft"),
@@ -214,6 +246,10 @@ NOT_FORMS = {
                      "core/kernels/fast_sbm_coll.cuh", "core/kernels/fast_sbm_column.cuh", "core/kernels/fast_sbm_common.cuh",
                      "core/kernels/fast_sbm_core.cuh", "core/kernels/fast_sbm_driver.cuh", "core/kernels/fast_sbm_init.cuh",
                      "core/kernels/fast_sbm_nucl.cuh"), "WRF's scheme called Fast SBM (mp_physics=30)"),
+    **dict.fromkeys(("core/fast_sbm_radar.py", "core/kernels/fast_sbm_radar.cu", "core/kernels/fast_sbm_radar.cuh",
+                     "fast_sbm_radar_contract.py"),
+                    "WRF's radar operator for Fast SBM, the only text of it: test_fast_sbm_radar.py::"
+                    "test_every_numerics_mode_writes_wrfs_rows holds it to WRF's Fortran"),
     "core/kernels/wrf_atan_f32.cuh": "WRF's own binary32 arctangent",
     "core/fp32_ulp.py": "measures how far two binary32 texts part",
     "det_sum_f32": "a sum the adjoint's recorder checks itself with",
@@ -227,7 +263,7 @@ NOT_FORMS = {
 #: column switches (a map factor, a hail or aerosol flag, an output left out), guards on an index past the launch, inputs that
 #: are not finite, and entries only an ensemble or a nest calls.  The receipt names each.  The number may fall, never rise.
 UNEXPLAINED = {
-    "core/arwen_plus_acoustic.py": 4, "core/arwen_plus_advection.py": 2, "core/arwen_plus_mixing.py": 29,
+    "core/arwen_plus_acoustic.py": 4, "core/arwen_plus_advection.py": 2, "core/arwen_plus_mixing.py": 23,
     "core/arwen_plus_mynn.py": 27, "core/arwen_plus_rk3_slow.py": 17, "core/arwen_plus_tempo.py": 41,
     "core/cam3_fast.py": 1, "core/kernels/dycore_slow_fast.cu": 18,
     "core/kernels/fast/gf.cu.diff": 54, "core/kernels/fast/mynn_pbl.cu.diff": 50,
@@ -237,4 +273,10 @@ UNEXPLAINED = {
     "core/kernels/rrtmg_fast_lw.cu": 2, "core/kernels/rrtmg_fast_sw.cu": 4, "core/kernels/ruc_fused_driver.cuh": 4,
     "core/kernels/ruc_fused_sfctmp.cuh": 3, "core/kernels/scalar_pack.cu": 6, "core/kernels/smag_deform_fast.cu": 8,
     "core/ruc_fused.py": 1, "core/tempo_fast.py": 26, "core/thompson_f32.py": 1,
+    # Fast SBM: the storm columns of its own tests, counted when its parts came in.
+    "core/kernels/fast_sbm_cells.cuh": 21,
+    "core/kernels/fast_sbm_condense.cuh": 16,
+    "core/kernels/fast_sbm_condense_fast.cuh": 64,
+    "core/kernels/fast_sbm_nucl_fast.cuh": 38,
+    "core/kernels/fast_sbm_sure.cuh": 37,
 }

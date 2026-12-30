@@ -202,20 +202,21 @@ def test_ecmwf_index_rows_are_read_in_file_order():
 
 
 def test_the_second_archive_answers_when_the_first_does_not(tmp_path, monkeypatch):
+    from gpuwm import start_files
     from gpuwm.ingest import deep_soil_donor
 
     asked = []
 
-    def fetch(donor, url, cycle, lead, root, *, filename):
+    def pieces(file, url, heads):
         asked.append(url)
-        if "storage.googleapis" not in url:
-            raise OSError("503 Slow Down")
-        return tmp_path / "x", {"url": url}
+        raise ValueError("no such file")
 
-    monkeypatch.setattr(deep_soil_donor, "_fetch_from", fetch)
-    _path, receipt = deep_soil_donor._fetch(
-        _aifs_contract()["deep_donor"], datetime(2026, 12, 20, 0), 6, tmp_path)
-    assert len(asked) == 2 and receipt["url"] == (
+    monkeypatch.setenv("GPUWM_FETCH_LOCK_ROOT", str(tmp_path / "locks"))
+    monkeypatch.delenv("GPUWM_OFFLINE", raising=False)
+    monkeypatch.setattr(start_files, "_pieces_at", pieces)
+    with pytest.raises(start_files.StartFileUnavailable, match="no such file"):
+        deep_soil_donor._fetch(_aifs_contract()["deep_donor"], datetime(2026, 12, 20, 0), 6, tmp_path)
+    assert len(asked) == 2 and asked[1] == (
         "https://storage.googleapis.com/ecmwf-open-data/20261220/00z/ifs/0p25/oper/20261220000000-6h-oper-fc.grib2")
 
 
@@ -261,3 +262,153 @@ def test_a_ruc_start_without_the_lender_keeps_two_published_layers(monkeypatch, 
     else:
         out, contract, receipt = call()
         assert out is fields and "deep_donor" not in contract and "no network" in receipt["fallback"]
+
+
+def test_aifs_water_is_converted_for_ruc_without_the_lender_too(monkeypatch):
+    """Offline, HTESSEL's water reached RUC as published."""
+
+    from gpuwm.ingest import deep_soil_donor, ruc_soil
+    from gpuwm.ingest.land_state import convert_source_soil_moisture
+    from gpuwm.ingest.soil_contract import (MAPPED_SOIL_MOISTURE, MAPPED_SOIL_TEMPERATURE,
+                                            validate_soil_layer_contract)
+
+    def unavailable(*_args, **_kwargs):
+        raise RuntimeError("no network")
+
+    monkeypatch.setattr(deep_soil_donor, "extend_mapped_soil_fields", unavailable)
+    soil = np.full((1, 1), 6)
+    options = dict(sf_surface_physics=3, soil_type=soil, landmask=np.ones((1, 1)))
+    whole = {MAPPED_SOIL_MOISTURE: np.full((4, 1, 1), 0.3, np.float32)}
+    expected, _ = convert_source_soil_moisture(
+        whole, soil_layer_contract=deep_soil_donor.effective_soil_layer_contract(_aifs_contract()), **options)
+    own = {MAPPED_SOIL_TEMPERATURE: np.full((2, 1, 1), 285.0, np.float32),
+           MAPPED_SOIL_MOISTURE: np.full((2, 1, 1), 0.3, np.float32)}
+    fields, contract, _ = ruc_soil._apply_deep_soil_donor(
+        own, _aifs_contract(), scheme=3, context=None, landmask=None)
+    validate_soil_layer_contract(contract)
+    moved, receipt = convert_source_soil_moisture(fields, soil_layer_contract=contract, **options)
+    assert receipt["source_soil_model"] == "htessel"
+    np.testing.assert_array_equal(moved[MAPPED_SOIL_MOISTURE], expected[MAPPED_SOIL_MOISTURE][:2])
+    assert abs(float(moved[MAPPED_SOIL_MOISTURE][0, 0, 0]) - 0.3) > 0.01
+
+
+def test_a_start_past_the_lenders_last_lead_is_not_called_older_than_its_archive():
+    from gpuwm.ingest.deep_soil_donor import donor_candidates
+
+    with pytest.raises(ValueError, match="372 h after its newest cycle .* read to 360 h"):
+        donor_candidates(_aifs_contract()["deep_donor"], datetime(2027, 1, 12, 12), datetime(2026, 12, 28, 6))
+
+
+def _published_reach(source, cycle_hour=0):
+    """The last lead of ``source``'s 00Z ladder in the fetch table."""
+
+    import json
+    from pathlib import Path
+
+    from gpuwm import fetch_routes
+
+    table = Path(fetch_routes.__file__).with_name("authorities") / "rw-wps-fetch-routes.v1.json"
+    rows = json.loads(table.read_text(encoding="utf-8"))["routes"]
+    ladder = next(row for row in rows[source]["ladders"] if cycle_hour in (row["cycle_hours"] or [cycle_hour]))
+    return int(ladder["steps"][-1][0])
+
+
+@pytest.mark.parametrize("source, lender", (
+    ("gem-gdps", "gfs-pressure"), ("aifs", "ecmwf-open-data")))
+def test_the_lender_is_read_as_far_as_the_source_runs(source, lender):
+    """GDPS runs to 240 h and GFS to 384, and GFS's soil was read to 120: later starts had none below 10 cm.
+
+    AIFS and ECMWF's own forecast of 00Z and 12Z both run to 360 h, and its soil was read to 240."""
+
+    reach = _gem_contract(source)["deep_donor"]["max_lead_hours"]
+    assert _published_reach(source) <= reach <= _published_reach(lender)
+
+
+@pytest.mark.parametrize("hours, surface, source, refused", (
+    (396, 3, "gem-gdps", True),    # past GFS's 384 h: no layers below GDPS's one
+    (396, 3, "gem", True),         # its other name
+    (228, 3, "gem-gdps", False),   # GDPS's own last starts
+    (-2400, 3, "gem-gdps", False),  # an old start reads the GFS cycle of its own day
+    (396, 2, "gem-gdps", False),   # Noah carries the one layer down
+    (372, 3, "aifs", False)))      # two layers of its own are enough for RUC
+def test_a_ruc_start_past_the_soil_lenders_reach_is_refused_before_the_download(
+        hours, surface, source, refused):
+    """A start past the lender's reach was refused by its preparation, after the download."""
+
+    from datetime import timedelta, timezone
+    from types import SimpleNamespace
+
+    from gpuwm.source_coverage import config_source_coverage_refusal
+
+    cycle = datetime.now(timezone.utc).replace(tzinfo=None, minute=0, second=0, microsecond=0)
+    root = SimpleNamespace(run=SimpleNamespace(sf_surface_physics=surface, nx=100, ny=100, dx=3000.0))
+    experiment = SimpleNamespace(
+        projection=SimpleNamespace(map_proj="lambert", ref_lat=45.0, ref_lon=-95.0, truelat1=45.0,
+                                   truelat2=45.0, stand_lon=-95.0),
+        start_time=cycle + timedelta(hours=hours), root=root, domains=(root,))
+    said = config_source_coverage_refusal(experiment, source)
+    assert (said is not None) == refused
+    if refused:
+        assert "one soil layer" in said and "Next: start at or before" in said
+        newest = cycle.replace(hour=cycle.hour // 6 * 6)
+        assert f"{newest + timedelta(hours=378):%Y-%m-%d %H}Z, or set" in said  # both lender cycles reach it
+
+
+def _gem_start(monkeypatch, *, scheme, levels, water=0.2, lender=True):
+    """A start of GDPS's one layer on two land cells, GFS's layers below it read or not."""
+
+    from gpuwm.ingest import deep_soil_donor
+    from gpuwm.ingest.land_state import LandStateContext
+    from gpuwm.ingest.ruc_soil import preprocess_land_surface_soil
+    from gpuwm.ingest.soil_contract import MAPPED_SOIL_MOISTURE, MAPPED_SOIL_TEMPERATURE
+
+    shape = (1, 2)
+
+    def sample(contract, **_):
+        if not lender:
+            raise RuntimeError("no network")
+        layers = (len(contract["deep_donor"]["layers"]),) + shape
+        return deep_soil_donor.DeepSoil(
+            np.full(layers, 280.0, np.float32), np.full(layers, 0.25, np.float32), np.ones(shape, bool),
+            {"source_id": "gfs", "cycle": "x", "lead_hours": 0, "layers_m": [1, 2, 3], "points": 2,
+             "points_with_donor_land": 2})
+
+    monkeypatch.setattr(deep_soil_donor, "sample_deep_soil", sample)
+
+    class Grid:
+        def latlon_mass(self):
+            return np.full(shape, -40.0), np.full(shape, 175.0)
+
+    fields = {"LANDSEA": np.ones(shape), "SKINTEMP": np.full(shape, 275.0), "SEAICE": np.zeros(shape),
+              "SNOW": np.zeros(shape), "SNOWH": np.zeros(shape),
+              MAPPED_SOIL_TEMPERATURE: np.full((1,) + shape, 278.0, np.float32),
+              MAPPED_SOIL_MOISTURE: np.full((1,) + shape, water, np.float32)}
+    return preprocess_land_surface_soil(
+        fields, sf_surface_physics=scheme, num_soil_layers=levels, soil_type=np.array([[6, 16]]),
+        deep_soil_temperature=np.full(shape, 285.0), soil_layer_contract=_gem_contract("gem-gdps"),
+        landmask=np.ones(shape), land_state=LandStateContext(Grid(), datetime(2026, 7, 1)))
+
+
+@pytest.mark.parametrize("scheme, levels", ((1, 5), (7, 2)))
+def test_a_slab_or_pleim_xiu_start_without_the_lender_runs_on_the_one_layer(monkeypatch, capsys, scheme, levels):
+    """It was announced as carried down, then refused for a need only RUC has."""
+
+    state = _gem_start(monkeypatch, scheme=scheme, levels=levels, lender=False)
+    assert "carries the source's own deepest layer down" in capsys.readouterr().err
+    assert state.soil_temperature.shape[0] == levels and np.isfinite(state.soil_temperature).all()
+    np.testing.assert_allclose(state.deep_soil_temperature, 278.0)  # the one layer is the level nearest 30 cm
+    if scheme == 7:
+        np.testing.assert_allclose(state.soil_moisture, 0.2, atol=1e-6)
+
+
+@pytest.mark.parametrize("levels", (9, 6))
+def test_a_wet_layer_over_drier_soil_does_not_pass_one_at_the_surface(monkeypatch, levels):
+    """A top layer of 1 (land ice) over GFS's 0.25 drew 1.19 at 0 m, past the bound a start is held to."""
+
+    from gpuwm.core.health import rule_for_field
+
+    state = _gem_start(monkeypatch, scheme=3, levels=levels, water=1.0)
+    ceiling = rule_for_field("surface.smois").upper
+    assert ceiling == 1.0
+    assert float(np.max(state.soil_moisture)) <= ceiling
+    assert float(np.max(state.liquid_moisture)) <= ceiling

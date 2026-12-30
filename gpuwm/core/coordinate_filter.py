@@ -202,23 +202,28 @@ void __launch_bounds__(256, 5) coordinate_filter_dry(
 }
 """
 
+def _unit(cfg):
+    from gpuwm.core.wrf_later import chosen
+    return chosen("diff_opt1", cfg)
+
+
 @lru_cache(maxsize=32)
-def _kernel(device, count, save=False):
-    from gpuwm.core import kernels
-    code = kernels.module_source("diff_opt1") + f"\n#define MIX_ROWS {count}\n#define SAVE_SOURCES {int(save)}\n" + _CUDA
+def _kernel(device, count, save=False, unit="diff_opt1"):
+    from gpuwm.core import kernels, wrf_later
+    code = wrf_later.source(unit) + f"\n#define MIX_ROWS {count}\n#define SAVE_SOURCES {int(save)}\n" + _CUDA
     module = kernels.compile_diffusion_source(
-        code, f"coordinate_filter_occ[{count},{int(save)}]", kernels.module_options("diff_opt1"))
+        code, f"coordinate_filter_occ[{count},{int(save)}]{unit.removeprefix('diff_opt1')}", kernels.module_options("diff_opt1"))
     return module.get_function("coordinate_filter")
 
 
 @lru_cache(maxsize=32)
-def _dry_kernel(device, stag, is_theta):
-    from gpuwm.core import kernels
-    code = (kernels.module_source("diff_opt1")
+def _dry_kernel(device, stag, is_theta, unit="diff_opt1"):
+    from gpuwm.core import kernels, wrf_later
+    code = (wrf_later.source(unit)
             + f"\n#define DRY_STAG {int(stag)}\n#define DRY_IS_THETA {int(bool(is_theta))}\n"
             + _DRY_CUDA)
     module = kernels.compile_diffusion_source(
-        code, f"coordinate_filter_dry[{stag},{int(bool(is_theta))}]",
+        code, f"coordinate_filter_dry[{stag},{int(bool(is_theta))}]{unit.removeprefix('diff_opt1')}",
         kernels.module_options("diff_opt1"))
     return module.get_function("coordinate_filter_dry")
 
@@ -234,7 +239,7 @@ def launch_dry(state, cfg, field, xk, mut, c1, c2, base, d6_field, dest,
     coef = np.float32(factor) * np.float32(0.015625) / (np.float32(2.0) * np.float32(dt))
     d6_thb = state.thb if (is_theta and state.thb.ndim == 3) else np.uint64(0)
     device = int(cp.cuda.Device().id)
-    _dry_kernel(device, stag, is_theta)(
+    _dry_kernel(device, stag, is_theta, _unit(cfg))(
         grid, (32, 8, 1),
         (field, xk, mut, c1, c2, base, state.msft, state.msfu, state.msfv,
          d6_field, d6_thb, dest,
@@ -267,18 +272,20 @@ def launch(state, cfg, rows, kh, mut, factor, dt, *, snapshot=None):
         for live, saved in snapshot:
             saved[...] = live
         snapshot = None
-    record_occ = (_sp._USE_STAGE_OCCUPANCY and len(batches) == 1 and len(rows) <= 16
+    ticket = _sp._COLLECT.get()
+    record_occ = (ticket is not None and ticket.state is state
+                  and len(batches) == 1 and len(rows) == 16
                   and not cp.cuda.get_current_stream().is_capturing())
     occ_q = occ_f = np.uint64(0)
     if record_occ:
-        nblk = max(gx32 * gy8, ((nx + 30) // 31) * ((ny + 6) // 7)) * nz
+        nblk = gx32 * gy8 * nz
         prev = _sp._OCC.get(state)
         occ = prev[0] if prev is not None else None
         if occ is None or occ.shape != (5, nblk) or occ.device.id != device:
             occ = cp.empty((5, nblk), dtype=cp.uint32)
         occ_q, occ_f = occ[0], occ[1]
         batch = batches[0]
-        _sp._OCC[state] = (
+        ticket.entry = (
             occ,
             (
                 (nz, ny, nx),
@@ -288,9 +295,8 @@ def launch(state, cfg, rows, kh, mut, factor, dt, *, snapshot=None):
             ),
         )
     else:
-        prev = _sp._OCC.get(state)
-        if prev is not None:
-            _sp._OCC[state] = (prev[0], None)
+        if ticket is not None and ticket.state is state:
+            ticket.entry = None
     # Kh, masses and map factors are disjoint from the tendency rows.
     # Read them once for the whole NSSL inventory when it fits.
     for batch in batches:
@@ -303,4 +309,4 @@ def launch(state, cfg, rows, kh, mut, factor, dt, *, snapshot=None):
             pointers = _by_value(live, dest, src)
         else:
             pointers = _by_value(src, dest)
-        _kernel(device, len(batch), bool(snapshot))(grid, (32, 8, 1), (pointers, *args, occ_q, occ_f))
+        _kernel(device, len(batch), bool(snapshot), _unit(cfg))(grid, (32, 8, 1), (pointers, *args, occ_q, occ_f))

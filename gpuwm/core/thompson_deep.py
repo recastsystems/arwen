@@ -16,6 +16,9 @@ their order and the compile options are the unit's own, so a column the
 (tests/test_thompson_deep_columns.py).  At 256 levels or fewer nothing here
 runs: every unit compiles exactly the string it compiled before.
 
+The fallout of the other schemes with arrays of a fixed length (mp_physics 1,
+9, 10, 13, 40, 56) takes its capacity above 256 levels from here too.
+
 Every route the shipped capacity has is served at the deeper one: the
 ordinary units, the algebraic-power unit (``GPUWM_THOMPSON_FAST_POW``, a
 fast-numerics default), the binary32 units (``GPUWM_THOMPSON_F32``), the
@@ -54,7 +57,7 @@ def capacity(nz: int) -> int:
         if nz <= tier:
             return tier
     raise ValueError(
-        f"Thompson fallout holds at most {MAX_LEVELS} levels, got nz={nz}: "
+        f"the fallout holds at most {MAX_LEVELS} levels, got nz={nz}: "
         "each fallout thread keeps its column in per-thread arrays of the "
         "compiled capacity, and a deeper column would write past them")
 

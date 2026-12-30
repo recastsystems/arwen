@@ -35,6 +35,7 @@ from collections.abc import Mapping
 import cupy as cp
 import numpy as np
 
+from gpuwm.core import column_lanes
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 from gpuwm.core.state import DTYPE
 from gpuwm.physics_vertical_contract import (
@@ -102,12 +103,8 @@ def launch_boulac(columns: Mapping, surface: Mapping, tke, *, dt: float,
         raise refuse_vertical_levels(
             "BouLac PBL", BOULAC_VERTICAL_LEVEL_BOUNDS, nz,
             breakage=(
-                "the kernel holds at most "
-                f"{BOULAC_VERTICAL_LEVEL_BOUNDS[1]} levels per column "
-                "(BOULAC_KMAX in kernels/boulac.cu) -- raise the define and "
-                "re-measure rather than truncating -- and below three levels "
-                "the shear and buoyancy terms, which live on the interior "
-                "levels kts+1..kte-1, do not exist."))
+                "below three levels the shear and buoyancy terms, which live "
+                "on the interior levels kts+1..kte-1, do not exist."))
     if isinstance(idiff, bool) or not isinstance(idiff, (int, np.integer)):
         raise TypeError("BouLac idiff must be an integer")
     flag_bep = bep is not None
@@ -158,18 +155,18 @@ def launch_boulac(columns: Mapping, surface: Mapping, tke, *, dt: float,
     n = int(np.prod(shape))
     if n == 0:
         return _aliased(out)
-    blocks = (n + _TPB - 1) // _TPB
-    defines = (BOULAC_DOWN_SIGN_DEFINE if down_sign else ()) + (BOULAC_CG_CLOSED_DEFINE if column_heat else ())
+    defines = (column_lanes.defines("boulac", nz)
+               + (BOULAC_DOWN_SIGN_DEFINE if down_sign else ()) + (BOULAC_CG_CLOSED_DEFINE if column_heat else ()))
     kernel = (get_kernel_int_defines("boulac", "boulac_column", defines)
               if defines else get_kernel("boulac", "boulac_column"))
-    kernel((blocks,), (_TPB,),
+    column_lanes.launch(kernel, "boulac", nz, n,
            tuple(column_arrays) + (tke,) + tuple(surface_arrays)
            + (frc, out["pblh"])
            + tuple(out[name] for name in BOULAC_COLUMN_OUTPUTS)
            + tuple(out[name] for name in BOULAC_FLUX_OUTPUTS)
            + tuple(bep_arrays)
            + (DTYPE(dt), DTYPE(cp_air), DTYPE(g), np.int32(flag_bep),
-              np.int32(idiff), np.int32(nz), np.int32(n)))
+              np.int32(idiff), np.int32(nz), np.int32(n)), block=_TPB)
     return _aliased(out)
 
 

@@ -57,7 +57,7 @@ def _native(*command: str) -> str:
     """Run one step of rw_fire_indices; returns what it said, and raises its own sentence where it failed."""
     from gpuwm import rustwx
     from gpuwm.fire_danger_state import binary
-    done = subprocess.run([str(binary()), *command], capture_output=True, text=True,
+    done = subprocess.run([str(binary()), *command], capture_output=True, text=True, encoding="utf-8", errors="replace",
                           env=_with_compiler(rustwx.renderer_env()))
     if done.returncode:
         raise ValueError((done.stderr or done.stdout).strip().splitlines()[-1].removeprefix("fire indices: "))

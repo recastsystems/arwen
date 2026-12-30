@@ -6742,7 +6742,7 @@ M471Ptr<real> envm_sqv__=m471_array<real>(m471_work,(288*(MYNN471_NZ-49)+30400),
 M471Ptr<real> edmf_chem__=m471_array<real>(m471_work,(288*(MYNN471_NZ-49)+30600),m471_n);
     
     real bb;
-    integer overshoot, ic, k50;
+    integer overshoot, ic, k50 = 1;
     real dl, cn;
     integer ip;
     real wa, pk, wb, wc, uk, un, vn, wn, xl, pt, vk;

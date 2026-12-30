@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from gpuwm import go_cli, supervisor
+from gpuwm import clocks, go_cli, supervisor
 
 
 @pytest.fixture
@@ -79,6 +79,7 @@ def test_go_forecast_kills_stalled_finalization(forecast_command, monkeypatch):
 def test_watchdog_bounds_each_nonterminal_phase(tmp_path, monkeypatch, phase):
     from gpuwm import forecast_supervisor
 
+    monkeypatch.setattr(clocks, "WATCH_GAP_SECONDS", float("inf"))      # one look stands for many here
     now = [0.]
     monkeypatch.setattr(forecast_supervisor.time, "monotonic", lambda: now[0])
     watch = forecast_supervisor.ForecastWatchdog(
@@ -237,6 +238,7 @@ def test_a_history_write_that_never_ends_is_still_stopped(write_probe):
 def test_a_write_hands_back_the_status_it_interrupted(tmp_path, monkeypatch):
     from gpuwm import forecast_supervisor
 
+    monkeypatch.setattr(clocks, "WATCH_GAP_SECONDS", float("inf"))      # one look stands for many here
     now = [0.]
     monkeypatch.setattr(forecast_supervisor.time, "monotonic", lambda: now[0])
     watch = forecast_supervisor.ForecastWatchdog(

@@ -803,7 +803,7 @@ def test_the_tree_runner_uses_the_shared_radiation_workspace_predicate():
 
     source = Path(
         inspect.getfile(runner)).read_text(encoding="utf-8")
-    assert "if uses_modern_rrtmgp_workspace(exp)" in source, (
+    assert "if builds_shared_radiation_workspace(exp, estimate)" in source, (
         "the tree runner must ask the shared helper")
     assert "if any(radiation_scheme_ids(domain.run) == (4, 4)" not in source
 
@@ -921,7 +921,7 @@ def test_the_tree_preflight_checks_tables_before_the_hierarchy(tmp_path,
 
 
 # ---------------------------------------------------------------------------
-# [relocation] on the prepared route: the corridor lift and its refusals
+# [relocation] on the prepared route: the corridor, sealed or built at start
 # ---------------------------------------------------------------------------
 
 _RELOCATION_FOLLOW_TOML = """
@@ -1008,39 +1008,69 @@ _D02_CORRIDOR_SET = {
 }
 
 
+@pytest.mark.parametrize("sealed", [None, "d09"])
 @pytest.mark.parametrize("source", _DOCUMENTS)
-def test_follow_source_without_a_corridor_refuses_with_the_remedy(
-        tmp_path, monkeypatch, source):
-    """The corridor-less refusal survives, and names its remedy.
+def test_a_follow_source_without_its_corridor_builds_it_at_the_start(
+        tmp_path, monkeypatch, source, sealed):
+    """A bundle that seals no corridor, or not the mover's, still runs.
 
-    Same sentence whichever chain prepared the bundle: the remedy is a
-    flag both preparation doors now spell identically.
+    Same answer whichever chain prepared the bundle: the ground is built
+    from the geography its own document names, on the ground the child
+    already stands on, and the bundle stays as it was sealed.
     """
 
+    from gpuwm.static import run_corridor
+
     prepared, receipt, config = _synthetic_prepared_tree(tmp_path, monkeypatch)
     _with_relocation(config, _RELOCATION_FOLLOW_TOML)
+    if sealed is not None:
+        _bind_corridor(receipt, {
+            "schema": "gpuwm-statics-corridor-set-v1", "status": "READY",
+            "domains": {sealed: {"cache": {"path": f"{sealed}.npz"}}}})
     document = _as_document(prepared, receipt, source)
-    with pytest.raises(ValueError) as excinfo:
-        _preflight(prepared, document, config)
-    message = str(excinfo.value)
-    assert "cannot rebuild a relocated child's statics" in message
-    assert "--statics-corridor" in message
-    assert "gpuwm run" in message
+    before = {path: path.read_bytes() for path in prepared.rglob("*")
+              if path.is_file()}
+    geography, corridor, asked = object(), object(), {}
+
+    def find(exp, *, preparation, prepared_root, wanted, **_kwargs):
+        asked["wanted"] = tuple(wanted)
+        assert prepared_root == prepared and "artifact_receipt" in preparation
+        return geography
+
+    def build(*, grid_ids, geography, held, prepared_root, **_kwargs):
+        asked.update(built=tuple(grid_ids), geography=geography, held=held)
+        return {2: (corridor, tmp_path / "beside" / "d02.npz")}
+
+    monkeypatch.setattr(run_corridor, "find_geography", find)
+    monkeypatch.setattr(run_corridor, "corridors_at_start", build)
+    inputs = _preflight(prepared, document, config)
+    assert inputs.statics_corridor == {2: corridor}
+    assert inputs.statics_corridor_cache_path == [
+        tmp_path / "beside" / "d02.npz"]
+    assert asked["wanted"] == asked["built"] == (2,)
+    assert asked["geography"] is geography
+    # d02 is there from the start: its corridor holds the ground it has.
+    assert asked["held"][2].fields is inputs.domains[1].static_fields
+    assert asked["held"][2].window == (90, 90, 90, 90)
+    assert before == {path: path.read_bytes() for path in prepared.rglob("*")
+                      if path.is_file()}
 
 
-@pytest.mark.parametrize("source", _DOCUMENTS)
-def test_follow_source_with_an_uncovered_child_names_the_coverage(
-        tmp_path, monkeypatch, source):
+def test_without_static_geography_the_start_says_what_to_do(
+        tmp_path, monkeypatch):
+    """The one thing the run cannot make: named before the bundles are read."""
+
+    import gpuwm.geog_assets as assets
+
     prepared, receipt, config = _synthetic_prepared_tree(tmp_path, monkeypatch)
     _with_relocation(config, _RELOCATION_FOLLOW_TOML)
-    _bind_corridor(receipt, {
-        "schema": "gpuwm-statics-corridor-set-v1",
-        "status": "READY",
-        "domains": {"d09": {"cache": {"path": "d09.npz"}}},
-    })
-    document = _as_document(prepared, receipt, source)
-    with pytest.raises(ValueError, match=r"covers only \['d09'\]"):
-        _preflight(prepared, document, config)
+    monkeypatch.setattr(assets, "default_geog_root",
+                        lambda: tmp_path / "no-geography")
+    monkeypatch.setattr(runner, "prepared_identity_refusal", None)
+    with pytest.raises(ValueError, match="d02 moves or starts") as caught:
+        _preflight(prepared, receipt, config)
+    for words in ("GPUWM_WPS_GEOG", "gpuwm fetch-geog", "no-geography"):
+        assert words in str(caught.value)
 
 
 @pytest.mark.parametrize("source", _DOCUMENTS)

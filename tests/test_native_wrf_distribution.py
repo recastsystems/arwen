@@ -1172,14 +1172,16 @@ chosen = backend.resolve_preprocess_backend("auto", price=price)
 from gpuwm.ingest.bounded_cuda import BoundedCudaPreprocessBackend
 assert isinstance(chosen, BoundedCudaPreprocessBackend), chosen.selection
 assert "certified" in chosen.selection["reason"], chosen.selection
-assert chosen.selection["device_load"]["free_bytes"] == 30 * GIB, chosen.selection
+# The probe read 30 GiB beside its own CUDA context; the price holds that context, so the figure has it back.
+free = 30 * GIB + 64 * 1536 * 2304
+assert chosen.selection["device_load"]["free_bytes"] == free, chosen.selection
 fit = chosen.selection["device_fit"]
 assert fit["fits"] is True, fit
 assert fit["need_bytes"] < price.need_bytes, fit
 assert fit["unchunked_need_bytes"] == price.need_bytes, fit
 assert fit["need_bytes"] == sum(fit["terms"].values()), fit
 assert chosen.selection["chunking"]["retained_arrays"] == "host"
-assert fit["free_bytes"] == 30 * GIB, fit
+assert fit["free_bytes"] == free, fit
 
 import gpuwm.core.device_probe as probe
 assert Path(probe.__file__).resolve().is_relative_to(root)
@@ -1345,6 +1347,26 @@ def test_standalone_staging_refuses_an_unstaged_module_imported_from_its_package
     assert "unresolved internal imports" in message
     assert "'module': 'gpuwm.core.pace'" in message
     assert "'path': 'gpuwm/core/streaming.py'" in message
+
+
+def test_the_staging_refuses_a_reachable_import_of_the_streamed_forecast(tmp_path):
+    """A preparation asked for ``tilestream.hostroom`` on a card short of memory, and the package carries no tilestream."""
+    import tools.build_rw_wps_release as release
+
+    package = tmp_path / "gpuwm" / "ingest"
+    package.mkdir(parents=True)
+    admission = package / "preprocess_backend.py"
+    inside = "    from tilestream.hostroom import host_room\n"
+    admission.write_text("def admit(price):\n" + inside, encoding="utf-8")
+    assert release._tilestream_imports(tmp_path) == [
+        "gpuwm/ingest/preprocess_backend.py:2: admit does not ask forecast_installed first"]
+    admission.write_text("def admit(price):\n    if not forecast_installed():\n        return\n" + inside, encoding="utf-8")
+    assert release._tilestream_imports(tmp_path) == []
+    (package / "elsewhere.py").write_text("def ask():\n" + inside, encoding="utf-8")
+    (package / "prepared_store.py").write_text("import tilestream\n", encoding="utf-8")
+    assert release._tilestream_imports(tmp_path) == [
+        "gpuwm/ingest/elsewhere.py:2: this module is not known to import it",
+        "gpuwm/ingest/prepared_store.py:1: at module scope"]
 
 
 def test_standalone_scan_reads_from_gpuwm_import_verify(tmp_path):
@@ -2022,8 +2044,32 @@ def test_bridge_identity_translates_noexec_probe_error(tmp_path, monkeypatch):
             PermissionError("noexec")
         ),
     )
-    with pytest.raises(RuntimeError, match="temporary filesystem may be mounted noexec"):
+    monkeypatch.setenv("GPUWM_BRIDGE_DIR", str(tmp_path / "bridges"))
+    with pytest.raises(RuntimeError, match="temporary filesystem may be mounted noexec.*set TMPDIR"):
         bridge_identity(bridge, "grib2_inventory")
+
+
+def test_bridge_identity_runs_its_copy_beside_a_noexec_temporary_folder(tmp_path, monkeypatch):
+    # /tmp mounted noexec, as many servers have it: a mapped source (gfs-pressure) stopped although the program itself could run.
+    import tempfile
+
+    bridge = tmp_path / "grib2_inventory"
+    _fake_executable_bridge(bridge, _BRIDGE_ABI_MARKERS["grib2_inventory"])
+    noexec, own = tmp_path / "noexec", tmp_path / "bridges"
+    noexec.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(noexec))
+    monkeypatch.setenv("GPUWM_BRIDGE_DIR", str(own))
+
+    def run(argv, **_kwargs):
+        if noexec in Path(argv[0]).parents:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        assert own in Path(argv[0]).parents
+        return SimpleNamespace(returncode=2, stdout="",
+                               stderr="usage: grib2_inventory INPUT.grib2 [--decode]")
+
+    monkeypatch.setattr("gpuwm.native_wrf_distribution.subprocess.run", run)
+    assert bridge_identity(bridge, "grib2_inventory")["no_arg_returncode"] == 2
+    assert not list(own.iterdir()) and not list(noexec.iterdir())
 
 
 def _busy(*_args, **_kwargs):

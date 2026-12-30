@@ -27,6 +27,7 @@ The properties that actually matter, each a section below:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 from types import SimpleNamespace
 
@@ -1039,6 +1040,102 @@ def test_a_stale_file_in_the_runs_own_directory_is_still_truncated(tmp_path):
     (tmp_path / "track.csv").write_text("stale garbage\n", encoding="utf-8")
     _writer(tmp_path).close()
     assert _lines(tmp_path) == [tw.CSV_HEADER]
+
+
+def test_a_resume_into_the_runs_own_folder_continues_its_track(tmp_path):
+    """``gpuwm resume`` writes where the run wrote: the rows up to the
+    checkpoint stay, and the rows after it are written once."""
+    first = _writer(tmp_path)
+    for t in (0.0, 900.0, 1800.0, 2700.0):
+        first.emit(None, t=t, parent_state=None)
+    first.close()
+    before = _lines(tmp_path)
+    assert len(before) == 5
+    second = _writer(tmp_path)          # resumed from the 1800 s checkpoint
+    assert _lines(tmp_path) == before
+    for t in (1800.0, 2700.0, 3600.0):
+        second.emit(None, t=t, parent_state=None)
+    second.close()
+    after = _lines(tmp_path)
+    assert after[:5] == before
+    assert [row[:19] for row in after[1:]] == [
+        "2025-10-24_12:00:00", "2025-10-24_12:15:00", "2025-10-24_12:30:00",
+        "2025-10-24_12:45:00", "2025-10-24_13:00:00"]
+
+
+@pytest.mark.parametrize("restart", [None, "checkpoint"])
+def test_a_new_forecast_in_a_used_folder_begins_its_track_anew(
+        tmp_path, monkeypatch, restart):
+    """``gpuwm run`` twice into one folder, the second with a later start: the
+    track is the second forecast's alone.  A resume keeps the rows."""
+    from gpuwm import runtime
+
+    earlier = _writer(tmp_path)
+    earlier.emit(None, t=0.0, parent_state=None)
+    earlier.close()
+    (tmp_path / "track.fixes.jsonl").write_text(
+        '{"lead_hours": 0.0}\n', encoding="utf-8")
+    exp = SimpleNamespace(
+        relocation=SimpleNamespace(track=TrackConfig("track.csv")),
+        domains=(SimpleNamespace(follow=None),))
+
+    class Reached(Exception):
+        pass
+
+    def build(_exp, _data, _model, outdir):
+        TrackWriter(TrackConfig("track.csv"), outdir=outdir,
+                    initial_time=INIT + dt.timedelta(hours=6)).emit(
+                        None, t=0.0, parent_state=None)
+        raise Reached
+
+    monkeypatch.setattr(runtime, "build_real_relocation_runners", build)
+    with pytest.raises(Reached):
+        runtime._run_built_experiment(exp, None, tmp_path, None, restart=restart)
+    held = ["2025-10-24_12:00:00"] if restart else []
+    assert [row[:19] for row in _lines(tmp_path)[1:]] == [
+        *held, "2025-10-24_18:00:00"]
+    assert (tmp_path / "track.fixes.jsonl").exists() == bool(restart)
+
+
+def test_a_resume_writes_the_fixes_beside_its_track_once(tmp_path, monkeypatch):
+    """The .fixes.jsonl and .atcf rows after the checkpoint are not doubled."""
+    from gpuwm.tc import field_products
+
+    sample = field_products.diagnose
+    monkeypatch.setattr(field_products, "diagnose", lambda *args, **kwargs: dict(
+        sample(*args, **kwargs), vmax10_kt=97.0))
+    config = TrackConfig("track.csv", storm_id="AL132025")
+    state = _state()
+
+    def leg(*hours):
+        writer = _writer(tmp_path, config)
+        for hour in hours:
+            writer.emit(_fix(), t=hour * 3600.0, parent_state=state,
+                        parent_grid=_Grid())
+        receipt = writer.close()
+        assert receipt["records"] == len(hours)
+
+    leg(0, 1, 2, 3)
+    leg(2, 3, 4)
+    fixes = [json.loads(row)["lead_hours"]
+             for row in _lines(tmp_path, "track.fixes.jsonl")]
+    assert fixes == [0.0, 1.0, 2.0, 3.0, 4.0]
+    leads = [int(row.split(",")[5]) for row in _lines(tmp_path, "track.atcf")]
+    assert leads == [hour for hour in range(5) for _radius in range(3)]
+
+
+def test_a_nest_birth_does_not_erase_the_track_of_the_live_follower(tmp_path):
+    """Each birth builds every follower's writer again and keeps the live
+    one; building the spare one must leave the live file alone."""
+    live = _writer(tmp_path)
+    live.emit(None, t=0.0, parent_state=None)
+    _writer(tmp_path)                   # the spare of the factory
+    live.emit(None, t=900.0, parent_state=None)
+    live.close()
+    raw = (tmp_path / "track.csv").read_bytes()
+    assert b"\0" not in raw
+    assert [row[:19] for row in _lines(tmp_path)[1:]] == [
+        "2025-10-24_12:00:00", "2025-10-24_12:15:00"]
 
 
 def test_an_absolute_path_holding_another_runs_rows_refuses(tmp_path):

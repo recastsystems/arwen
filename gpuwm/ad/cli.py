@@ -156,8 +156,8 @@ def _precision_argument(p, default: str):
                         "(docs/adjoint.md, 'Single-precision derivative')")
 
 
-def _regularisation_arguments(p, trace_ice):
-    """``trace_ice``: the default of ``--trace-ice``; None is 1e-6 with Thompson (``options.sensitivity_default``)."""
+def _regularisation_arguments(p, trace_cut):
+    """``trace_cut``: the default of ``--trace-cut``; None is 1e-6 with Thompson (``options.sensitivity_default``)."""
     g = p.add_argument_group(
         "experimental derivative-only options (regional; the forecast is untouched)")
     g.add_argument("--diff6-limiter-width", type=float, default=0.0, metavar="W",
@@ -166,12 +166,15 @@ def _regularisation_arguments(p, trace_ice):
     g.add_argument("--cloud-fraction", choices=("live", "held"), default="live",
                    help="live (default): radiation's cloud fraction is differentiated; held: an approximation "
                         "that omits the sensitivity of radiation to cloud fraction")
-    word = ("0, the default, is the exact derivative" if trace_ice is not None else
+    word = ("0, the default, is the exact derivative" if trace_cut is not None else
             "the default is 1e-6 with Thompson; 0 is the exact derivative")
-    g.add_argument("--trace-ice", type=float, default=trace_ice, metavar="Q",
-                   help="where a cell holds less than Q kg/kg of cloud ice, take Thompson's derivative to it at Q "
-                        f"({word}, which can grow without bound over long moist windows; 1e-6 is the amount checked; "
-                        "docs/adjoint.md)")
+    g.add_argument("--trace-cut", type=float, default=trace_cut, metavar="Q",
+                   help="between two steps, drop the derivative to cloud, rain, ice, snow and graupel in cells that hold "
+                        f"less than Q kg/kg ({word}, which can grow without bound over long moist windows; 1e-6 is the "
+                        "amount checked; docs/adjoint.md)")
+    g.add_argument("--trace-ice", type=float, default=None, metavar="Q",
+                   help="the older form: where a cell holds less than Q kg/kg of cloud ice, take Thompson's derivative to it "
+                        "at Q (off; naming it leaves --trace-cut off unless that is named too; docs/adjoint.md)")
 
 
 def _gfs_v17_arguments(p):
@@ -337,7 +340,8 @@ def _regularisation(args, door: str):
     from gpuwm.ad.regional.options import Regularisation
     try:
         return Regularisation(diff6_limiter_width=args.diff6_limiter_width, cloud_fraction=args.cloud_fraction,
-                              trace_ice=args.trace_ice or 0.0)
+                              trace_ice=args.trace_ice or 0.0,
+                              trace_cut=args.trace_cut or 0.0)
     except ValueError as exc:
         print(f"gpuwm {door}: {exc}")
         return None
@@ -382,8 +386,8 @@ def adjoint_test_main(args) -> int:
     if getattr(args, "ad_grad_prec", None) is not None:
         print("gpuwm adjoint-test: --ad-grad-prec belongs to a regional case, not the kernel self-test")
         return 2
-    if args.diff6_limiter_width != 0.0 or args.cloud_fraction != "live" or args.trace_ice != 0.0:
-        print("gpuwm adjoint-test: --diff6-limiter-width, --cloud-fraction and --trace-ice belong to a regional case, "
+    if args.diff6_limiter_width != 0.0 or args.cloud_fraction != "live" or args.trace_ice or args.trace_cut:
+        print("gpuwm adjoint-test: --diff6-limiter-width, --cloud-fraction, --trace-ice and --trace-cut belong to a regional case, "
               "not the kernel self-test")
         return 2
     # The usage refusals come before the card is asked for its architecture: a wrong
@@ -549,7 +553,7 @@ def sensitivity_main(args) -> int:
         if at is not None and box is not None:
             raise ValueError("give --at or --box, not both")
         result = door.sensitivity(case, args.steps, args.measure, slots=args.slots, regularisation=reg,
-                                  default_trace_ice=args.trace_ice is None,
+                                  default_trace_cut=args.trace_ice is None and args.trace_cut is None,
                                   minutes=args.minutes, at=at, radius_km=args.radius_km, box=box,
                                   maps=args.maps is not None,
                                   held=held, checkpoints=args.checkpoints,

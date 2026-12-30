@@ -528,7 +528,7 @@ def test_an_authored_following_nest_configuration_carries_the_route_files(
 #: here: it is read off the refusal the door raises, because a remedy
 #: copied into a test is a remedy nobody measured.
 _PROBE_VALUE = {"bldt": 0.5, "diff_6th_opt": 0, "isfflx": 0,
-                "mp_physics": 6, "sf_sfclay_physics": 1}
+                "mp_physics": 6}
 
 #: The route-held keys that are per-domain keys of the schema: the ones
 #: whose per-domain edit reaches the route's own refusal and its measured
@@ -540,8 +540,9 @@ PER_DOMAIN_ROUTE_KEYS = tuple(_PROBE_VALUE)
 #: ROUTE_SHARED_DOMAIN_KEYS at the fork-lane merges: bbf87e3e7 (the GSL
 #: surface layer), 08af6a3cd (the fork dynamics and its clock), 88f7ab4d2
 #: (RUC) and 9540c1857 (the Thompson fork), and ysu_version at the WRF 4.8
-#: YSU generation (7bbbb29d2, golden/wrf-fixes), and shinhong_version at the
-#: WRF 4.8.0 Shin-Hong generation (b91254f8cf).  Every one but terrain_clock is
+#: YSU generation (7bbbb29d2, golden/wrf-fixes), shinhong_version at the
+#: WRF 4.8.0 Shin-Hong generation (b91254f8cf), and ruc_hail_melt with the
+#: hail that RUC counts as dense ice.  Every one but terrain_clock is
 #: a [shared] key of the schema, so the door refuses a one-domain edit of
 #: it with the schema's own tree-wide sentence before the route is asked;
 #: terrain_clock is no physics key of the schema at all, and the route
@@ -551,7 +552,7 @@ TREE_WIDE_ROUTE_KEYS = ("mynn_sfclay_variant", "ysu_version", "shinhong_version"
                         "diff_6th_form", "upper_wind_limiter_form",
                         "mp_zero_out", "mp_zero_out_thresh",
                         "mp_zero_out_all", "ruc_irrigation", "ruc_snow",
-                        "ruc_qvg_cold_start", "ruc_2m_diagnostic",
+                        "ruc_hail_melt", "ruc_qvg_cold_start", "ruc_2m_diagnostic",
                         "thompson_version", "thompson_fork_snow_fall")
 
 #: The per-domain route keys with no tree-wide way out on this emission.
@@ -719,12 +720,10 @@ def test_the_way_out_the_refusal_names_publishes_a_candidate_that_runs(
 def test_the_second_step_is_named_only_where_the_route_needs_one(tmp_path):
     """Which keys need more than the scope, measured one door call each.
 
-    The three with a tree-wide way out are carried tree-wide by the
-    namelist columns alone.  Selecting another moist suite keeps CQ
-    enabled, so the surface-layer edit no longer requires a second
-    setting to repair a profile's retired CQ-off guard.  mp_physics needs
-    the route's Thompson generation stated with it (the HRRR route runs
-    the fork generation, which names Thompson kernels only).  bldt has no
+    The ones with a tree-wide way out are carried tree-wide by the
+    namelist columns alone.  mp_physics needed
+    the route's Thompson generation stated with it until the import kept
+    the generation the pair's own comment states.  bldt has no
     tree-wide way out on the GSD MYNN emission (NO_TREE_WIDE_WAY_OUT), so
     it names no step at all.
     """
@@ -740,12 +739,8 @@ def test_the_second_step_is_named_only_where_the_route_needs_one(tmp_path):
         beyond[key] = None if remedy is None else sorted(set(remedy) - {key})
 
     assert beyond == {"bldt": None, "diff_6th_opt": [], "isfflx": [],
-                      "mp_physics": ["thompson_fork_snow_fall", "thompson_version"],
-                      "sf_sfclay_physics": []}
+                      "mp_physics": []}
     assert _all_domains_publishes(
-        base, tmp_path, {"sf_sfclay_physics": _PROBE_VALUE["sf_sfclay_physics"]},
-        "sf_sfclay_physics-alone")
-    assert not _all_domains_publishes(
         base, tmp_path, {"mp_physics": _PROBE_VALUE["mp_physics"]},
         "mp_physics-alone")
 
@@ -757,7 +752,7 @@ def test_a_per_domain_key_the_route_does_carry_still_reaches_its_namelist(
     base = _emit(tmp_path)
     candidate = tmp_path / "per-domain.toml"
     result = _edit(base, candidate, {"kind": "set_physics", "grid_id": 2,
-                                     "settings": {"radt": 6.0}})
+                                     "settings": {"radt": 6.0, "sf_sfclay_physics": 1}})
 
     assert result["created"]
     paths = route_input_paths(candidate)
@@ -765,6 +760,7 @@ def test_a_per_domain_key_the_route_does_carry_still_reaches_its_namelist(
         encoding="utf-8"))
     assert [float(value) for value in tables["physics"]["radt"]][1] == 6.0
     assert [float(value) for value in tables["physics"]["radt"]][0] != 6.0
+    assert tables["physics"]["sf_sfclay_physics"][:2] == [5, 1]
     verify_round_trip(load_experiment(candidate), paths["wps_namelist"],
                       paths["namelist_input"])
 
@@ -868,12 +864,10 @@ def test_every_all_domains_remedy_a_cell_carries_is_driven(tmp_path):
     from gpuwm import companion_physics
 
     base = _emit(tmp_path)
-    # A draft whose own All domains edit publishes.  It was mp_physics=6
-    # until 4193eb0da: on the GSD MYNN emission the parser refuses that at
-    # every domain (NO_TREE_WIDE_WAY_OUT), so no cell beside it could hold
-    # the remedy and this cell measured nothing.
+    # A draft whose own All domains edit publishes; the surface layer, which
+    # stood here, is one the route takes per domain now.
     action = {"kind": "set_physics", "grid_id": 2,
-              "settings": {"sf_sfclay_physics": 1}}
+              "settings": {"isfflx": 0}}
     installed = {component["id"]: {option["id"]: option["settings"]
                                    for option in component["options"]}
                  for component in companion_domains.physics_components()}

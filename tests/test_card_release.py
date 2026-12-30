@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -23,6 +24,8 @@ def _no_queue(monkeypatch):
                  card_release.PREFIX_ENV, *card_release.CPU_ONLY):
         monkeypatch.setenv(name, "set-so-it-is-restored")
         monkeypatch.delenv(name)
+    # CUDA_VISIBLE_DEVICES is one of the names taken away here, so give_back() would open the real card.
+    monkeypatch.setitem(sys.modules, "cupy", _fake_cupy([0]))
 
 
 class _Pool:
@@ -72,6 +75,21 @@ def test_every_card_this_run_used_is_freed_and_no_other_is_opened(monkeypatch, c
     assert cp.pools[0].held == 0 and cp.touched == [0]
     assert "card free: 3.0 GiB handed back" in capsys.readouterr().out
     assert "CUDA_VISIBLE_DEVICES" not in os.environ
+
+
+def test_the_next_piece_of_one_command_finds_the_card_free(monkeypatch, capsys):
+    """A following child's second segment was priced on what the first one's pool had left."""
+    cp = _fake_cupy([7 * 2**30, 0])
+    monkeypatch.setitem(__import__("sys").modules, "cupy", cp)
+    assert card_release.free_between_runs() == 7 * 2**30
+    assert "CPU work" not in capsys.readouterr().out
+
+    def broken():
+        raise RuntimeError("driver")
+
+    monkeypatch.setattr(card_release, "_free_pools", broken)
+    assert card_release.free_between_runs() == 0            # said, and the chain goes on
+    assert "RuntimeError: driver" in capsys.readouterr().err
 
 
 def test_recorded_step_graphs_go_with_the_domain(monkeypatch):

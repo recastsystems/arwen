@@ -78,6 +78,8 @@ def _install():
             if hasattr(module, name):
                 setattr(module, name, loader)
     wsm_family._module = _family_unit
+    wdm6._wdm7_later = lru_cache(maxsize=None)(
+        lambda defines, version: _host("wdm7", wdm6._wdm7_module_source(defines, version)))
     wsm6.wsm6_tile_columns = lambda kernel, columns: columns
     for function in [f for f in vars(udm).values() if callable(f) and getattr(f, "__module__", "") == udm.__name__]:
         text = inspect.getsource(function)

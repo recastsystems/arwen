@@ -39,6 +39,49 @@ def test_listing_newest_creation_and_untrusted_links():
     assert list(source.parse_listing(text,row.grid["listing"]).values()) == [newer]
 
 
+def test_a_kept_listing_serves_a_run_without_a_network(monkeypatch, tmp_path, capsys):
+    import os
+    from urllib.error import HTTPError, URLError
+
+    from gpuwm import fetch_routes
+    row, hour = chem_table.catalog().sources["rave-3km"], datetime(2025, 1, 8, 6, tzinfo=timezone.utc)
+    text = (Path(__file__).parent / "data/chem/source-listing.html").read_text()
+    monkeypatch.setattr(fetch_routes, "_download_object", lambda url, path, magic: Path(path).write_text(text))
+    _, first = source.listing(row, hour, tmp_path)
+    kept, = tmp_path.glob("*.html")
+    os.utime(kept, (0, 0))              # far older than the table keeps it
+
+    def refused(url, path, magic):
+        raise URLError("no network")
+    monkeypatch.setattr(fetch_routes, "_download_object", refused)
+    assert source.listing(row, hour, tmp_path)[1] == first and "1970-01-01 00:00 UTC is used" in capsys.readouterr().err
+    with pytest.raises(URLError):       # the newest hour there is cannot come from an old copy
+        source.listing(row, hour, tmp_path, refresh=True)
+    with pytest.raises(URLError):
+        source.listing(row, hour, tmp_path / "empty")
+
+    def gone(url, path, magic):
+        raise HTTPError(url, 404, "not found", None, None)
+    monkeypatch.setattr(fetch_routes, "_download_object", gone)
+    assert source.listing(row, hour, tmp_path)[1] == {}
+
+
+def test_a_file_that_is_nowhere_is_named(monkeypatch, tmp_path):
+    from gpuwm import fetch_routes
+    row = SimpleNamespace(name="Fires", grid={"listing": {"url": "https://fires.example/%Y%m/", "cache_s": 3600}})
+    hour = datetime(2023, 7, 14, 18, tzinfo=timezone.utc)
+
+    def refused(url, path, magic):
+        raise OSError("no name for the host")
+    monkeypatch.setattr(fetch_routes, "_download_object", refused)
+    with pytest.raises(OSError, match="(?s)Fires: the list of its hourly files could not be read from https://fires.example/202307/ .*no name for the host.*not in") as said:
+        source.listing(row, hour, tmp_path)
+    assert str(tmp_path) in str(said.value)
+    monkeypatch.setattr(source, "listing", lambda *a, **k: ("https://fires.example/202307/", {hour: "fires-18.nc"}))
+    with pytest.raises(OSError, match="Fires: the file of 2023-07-14 18 UTC, fires-18.nc, could not be read from https://fires.example/202307/fires-18.nc"):
+        source.fetch_hour(row, hour, tmp_path)
+
+
 def test_newest_posted_month_boundary(monkeypatch):
     row = chem_table.catalog().sources["rave-3km"]
     last = datetime(2025,1,31,23,tzinfo=timezone.utc)
@@ -203,6 +246,34 @@ def test_the_next_posted_hour_is_read_ahead_and_served_from_the_read():
     frames.at("rave-3km", "PM25", datetime(2025, 1, 8, 9, tzinfo=timezone.utc))
     # 10 Z is posted but past the run's end: never read.
     assert len(ingested) == 4 and not frames._pending
+
+
+def test_a_whole_day_of_hours_is_read_a_few_at_a_time():
+    """The first fire step of a run goes through the 24 hours before its start."""
+    import threading
+
+    from gpuwm.chem_emission_frames import _TOGETHER
+
+    ingested = []
+    frames = _frames(ingested)
+    day = [datetime(2025, 1, 8, h, tzinfo=timezone.utc) for h in range(24)]
+    frames.end_time = day[-1]
+    frames._posted["rave-3km"] = frozenset(day)
+    good, met, seen = frames._ingest, threading.Barrier(_TOGETHER), threading.Event()
+
+    def slow(row, path, fields, **kw):
+        if path.name != "rave-3km-2025010800.nc" and not seen.is_set():
+            met.wait(timeout=30)                     # nobody passes before the others are reading too
+            seen.set()
+        return good(row, path, fields, **kw)
+
+    frames._ingest = slow
+    with frames.together():
+        for hour in day:
+            frames.at("rave-3km", "PM25", hour)
+            frames.at("rave-3km", "FRP_MEAN", hour)
+    assert sorted(name for name, _ in ingested) == [f"rave-3km-20250108{h:02d}.nc" for h in range(24)]
+    assert seen.is_set() and frames._ahead == 1 and not frames._pending
 
 
 def test_a_failed_read_ahead_is_read_again_on_request():

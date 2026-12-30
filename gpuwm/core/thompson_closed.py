@@ -147,8 +147,9 @@ def patched(file_name: str, source: str) -> str:
         out = micro_w30.apply_unified_diff(out, (_DIR / speed_name).read_text(encoding="utf-8"),
                                            label=speed_name[:-len(".diff")], directory="closed", switch=ENV)
     if file_name == "thompson.cu":
-        from gpuwm.core import regional_speed
-        if regional_speed.fast_defaults_active() and default_fix_holds():
+        # Under the adjoint's tape and in its reference process as well: only stores of a zero over a zero are left out, so
+        # the numbers are the same, and the forward the tape records is the forecast's own text.
+        if door_fix_holds():
             out = _avoid_zero_stores(out)
     return out
 

@@ -264,7 +264,10 @@ def test_refused_on_nests_devices_and_tiles(monkeypatch, env_var):
         devices=types.SimpleNamespace(enabled=False),
         tiles=types.SimpleNamespace(enabled=True),
     )
-    with pytest.raises(devices.DevicesRefused, match=f"{env_var}=1.*refused on \\[tiles\\]"):
+    if env_var == "GPUWM_SPARSE_RADIATION":  # the one switch that holds planes of the whole domain
+        with pytest.raises(devices.DevicesRefused, match=f"{env_var}=1.*refused on \\[tiles\\]"):
+            ssf.validate_experiment_door(tiles_exp)
+    else:
         ssf.validate_experiment_door(tiles_exp)
 
 

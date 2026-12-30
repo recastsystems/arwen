@@ -192,6 +192,13 @@ def test_every_entry_names_a_real_workspace_and_package(entry) -> None:
         "`cargo test --offline` has no vendored source to resolve against; "
         "the leg would fail on a box with no crates.io cache and pass on "
         "one that had it")
+    if "/" in entry.package:
+        # A vendored crate the workspace excludes is named by its folder.
+        excluded = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["exclude"]
+        assert entry.package in excluded and (root / entry.package / "Cargo.toml").is_file(), entry.package
+        assert entry.invocation()[5].startswith("path+file:///")
+        assert entry.invocation()[5].endswith(f"/{entry.workspace}/{entry.package}")
+        return
     members = _members(entry.workspace)
     assert entry.package in members, (
         f"{entry.package} is listed in tools/battery/cargo_gates.txt but is "
@@ -375,7 +382,7 @@ def test_the_runner_builds_offline_locked_invocations(monkeypatch) -> None:
     for entry in _entries():
         argv = entry.invocation()
         assert argv[:4] == ["cargo", "test", "--locked", "--offline"], argv
-        assert argv[4:6] == ["-p", entry.package], argv
+        assert argv[4:6] == ["-p", _runner().package_spec(entry.workspace, entry.package)], argv
         assert argv[6:] == list(entry.args), argv
 
 

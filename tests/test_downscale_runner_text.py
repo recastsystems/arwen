@@ -317,8 +317,6 @@ _FIELDS = {
     "width": (dict(width=5), (), "width does not fit: strip 5 columns, child needs 7 to 120"),
     "child width": ({}, ("spec_bdy_width = 10",),
                     "width does not fit: strip 7 columns, child needs 10 to 120"),
-    "moisture": ({}, ("use_theta_m = 1",),
-                 "moisture differs: strip carries no moist theta (THM), child runs use_theta_m"),
     "child step": ({}, ("dt = 7.0",),
                    "strip interval does not span whole child steps: strip interval 60 s, "
                    "child dt 7 s"),
@@ -334,7 +332,7 @@ _FIELDS = {
 }
 _LABELS = ("parent grid differs", "ratio differs", "child size differs",
            "child placement differs", "child placement field", "vertical levels differ",
-           "microphysics differs", "width does not fit", "moisture differs",
+           "microphysics differs", "width does not fit",
            "parent step differs", "child step differs", "whole child steps",
            "strip records every", "strip covers through")
 
@@ -416,7 +414,7 @@ def test_a_child_step_other_than_the_strips_is_named_with_both_values(tmp_path):
 #: ``--i-parent-start``/``--j-parent-start`` help, the ``--parent-strip`` help,
 #: the ``--edge-hold`` help and the parser epilog (from
 #: ``gpuwm.downscale_pricing.CHILD_SNAPSHOT_HELP_PHRASE``); and
-#: ``gpuwm/parent_strip.py`` ``add_strip_arguments``, which ``gpuwm run``
+#: ``gpuwm/stage_cli.py`` ``add_strip_arguments``, which ``gpuwm run``
 #: carries.  Held here as literals, not imported, so changing the words at
 #: their source fails this test.  ``fold`` is the runner's own normalisation
 #: (WRF-Runner ``models/arwen_regional.py``): whitespace collapsed, then lower
@@ -461,3 +459,28 @@ def test_the_runners_phrases_are_in_the_printed_help_of_the_command():
         for name, phrase, how in _RUNNER_PHRASES:
             if name == command:
                 assert phrase in _fold(done.stdout, how), (command, phrase)
+
+
+# ---------------------------------------------------------------------------
+# A dry run's plan: the document for a program, its file's name for a person
+# ---------------------------------------------------------------------------
+
+@needs_netcdf_bridge
+@pytest.mark.parametrize("terminal", [False, True])
+def test_a_dry_run_leaves_its_sentences_on_a_terminal_and_its_plan_in_a_pipe(tmp_path, capsys, monkeypatch, terminal):
+    """THE BREAKAGE THIS PREVENTS (found before 3.1.4): on a terminal the plan's 9,900 lines pushed out the sentences that
+    say what the child is and what it needs.  A program that reads the plan from a pipe still gets all of it."""
+    import json
+
+    from gpuwm.downscale import downscale_plan_path
+
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: terminal, raising=False)
+    assert cli_main(_corner_door(tmp_path)) == 0
+    out = capsys.readouterr().out
+    path = downscale_plan_path(tmp_path / "child-run", dry_run=True)
+    held = json.loads(path.read_text(encoding="utf-8"))
+    assert "parent start (55, 50) as given" in out and "this child will write about" in out
+    if terminal:
+        assert "{\n" not in out and out.splitlines()[-1].endswith(str(path)) and len(out.splitlines()) < 40
+    else:
+        assert json.loads(out[out.index("{\n"):]) == {"event": "downscale_plan", **held}

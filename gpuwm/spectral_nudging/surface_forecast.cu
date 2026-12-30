@@ -132,9 +132,9 @@ extern "C" __global__ void sf_pack(const float *u,const float *v,
     }
 }
 
-// The native arrays are mass-coupled IN PLACE after fddagd_driver, even
-// between FDDA calls. Carry that representation, including FGDTZERO's
-// native (ITIMESTEP-1) clearing predicate, through restart/checkpoint.
+// The native arrays are mass-coupled IN PLACE after fddagd_driver, on every
+// step, and sf_uncouple takes the mass out again at the step's end. FGDTZERO
+// keeps its native (ITIMESTEP-1) clearing predicate.
 extern "C" __global__ void sf_couple(const int *control,const float *raw,
     const float *mup,const float *mub,const float *c1,const float *c2,
     const float *msfu,const float *msfv,const float *msft,
@@ -176,6 +176,38 @@ extern "C" __global__ void sf_couple(const int *control,const float *raw,
         held_t[q]=t=mass*t;held_q[q]=v=mass*v;
         if(i==0 || i==nx-1 || j==0 || j==ny-1){t=0.f;v=0.f;}
         rt[q]=has_msf && !strict?t/msft[a]:t;rq[q]=v;
+    }
+}
+
+// phy_prep_part2 (solve_em.F, after the last acoustic stage): the held rates
+// leave a step without the mass, m s-2 and K s-1, and only the interior faces
+// had one. History, checkpoints and the next step read them so.
+// THE BREAKAGE THIS PREVENTS (3.1.2): with fgdt longer than a step a held rate
+// took another factor of the mass, about 90000, on every step between two calls.
+extern "C" __global__ void sf_uncouple(const float *mup,const float *mub,
+    const float *c1,const float *c2,float *held_u,float *held_v,float *held_t,
+    float *held_q,int nz,int ny,int nx) {
+    int q=blockIdx.x*blockDim.x+threadIdx.x;
+    if(q<nz*ny*(nx+1)) {
+        int i=q%(nx+1),j=q/(nx+1)%ny,k=q/((nx+1)*ny);
+        if(i>0 && i<nx) {
+            int a=j*nx+i-1,b=a+1;
+            float mu=.5f*((mup[a]+mub[a])+(mup[b]+mub[b]));
+            held_u[q]/=c1[k]*mu+c2[k];
+        }
+    }
+    if(q<nz*(ny+1)*nx) {
+        int i=q%nx,j=q/nx%(ny+1),k=q/(nx*(ny+1));
+        if(j>0 && j<ny) {
+            int a=(j-1)*nx+i,b=a+nx;
+            float mu=.5f*((mup[a]+mub[a])+(mup[b]+mub[b]));
+            held_v[q]/=c1[k]*mu+c2[k];
+        }
+    }
+    if(q<nz*ny*nx) {
+        int i=q%nx,j=q/nx%ny,k=q/(nx*ny),a=j*nx+i;
+        float mass=c1[k]*(mup[a]+mub[a])+c2[k];
+        held_t[q]/=mass;held_q[q]/=mass;
     }
 }
 

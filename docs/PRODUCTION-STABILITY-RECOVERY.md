@@ -1,4 +1,34 @@
-# Prepared nested forecast recovery
+# Forecasts that lose stability
+
+Two answers work together. A nested run on the adaptive clock is rewound in
+place, as the next section describes. Every other run goes back in its runner
+(`gpuwm/stability_retry.py`): one domain, a fixed step, a nest that moves or
+starts during the run, `gpuwm run`, and a run that has no checkpoint yet.
+
+- The run returns to its newest checkpoint before the failure, or to its start
+  when it has none, and goes on in the same process with half the step. A second
+  failure there takes the checkpoint before that one, when the run keeps more
+  than the newest (`--keep-checkpoints`), and a quarter of the step; a third ends
+  the run with the original error. Checkpoints of an earlier run into the same
+  folder are left alone.
+- At the first checkpoint 1,800 s of model time past the failure, with two hours
+  or more still to run, the run takes its own step again. A fixed step that does
+  not divide the checkpoint interval waits for a checkpoint it has a step for.
+  If the run fails once more after that, it keeps the shorter step to its end.
+- Hours already written stay, and are written again from the checkpoint on.
+- Checkpoints written on shorter steps carry the run's own settings, so a plain
+  restart from one goes on with the run's own step.
+- `evidence/step-retry.json` and `step_retry` in `report.json` record each
+  attempt: the time, the error, the steps and the checkpoint. The step log of an
+  attempt that goes on ends with `RETRYING`.
+- Only a state out of bounds is answered this way. When a scheme stops the run
+  over its input, the state is read first: a broken one is answered, and a sound
+  one ends the run with the scheme's own error. These end at the failure: a run
+  whose state is out of bounds before its first step under `gpuwm run`, strict
+  numerics, ensemble members, downscaled children (`gpuwm downscale`), runs over
+  several machines, and every run with `GPUWM_STABILITY_RECOVERY=off`.
+
+## Prepared nested runs on the adaptive clock
 
 The prepared nested runner automatically retries a typed full-state health
 failure from the run's last committed restart. There are at most two retries,

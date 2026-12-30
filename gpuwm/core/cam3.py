@@ -5,7 +5,7 @@ from pathlib import Path
 import json,os
 import numpy as np
 from gpuwm.core.cam3_tables import cached_tables
-from gpuwm.core.cam3_memory import DEFAULT_WORKERS, worker_count, column_parameters
+from gpuwm.core.cam3_memory import BLOCK_THREADS, DEFAULT_WORKERS, worker_bytes, worker_count, column_parameters
 
 def absorption_due(elapsed,dt,period,frequency,*,first,adaptive=False,ra_call_offset=0):
     """WRF radiation_driver STEPABS and adaptive boundary rules."""
@@ -28,18 +28,21 @@ def _absorption_clock(state,cfg):
     return domain_elapsed(state)
 
 class Cam3Radiation:
-    # Workers come from cam3_memory.worker_count at DEFAULT_WORKERS, the
-    # count preflight prices; callers do not impose the RRTMGP chunk.
+    # Workers come from cam3_memory.worker_count at column_chunk, the
+    # count preflight prices (DEFAULT_WORKERS, a tile TILE_WORKERS); callers
+    # do not impose the RRTMGP chunk.  A call takes up to most_columns where
+    # the card has room for them: the width of a call is not in its numbers.
     sizes_own_columns=True
     publishes_olr=True
     publishes_cldfra=True
-    def __init__(self,start_time,latitude_deg,longitude_deg,*,table_root=None,column_chunk=DEFAULT_WORKERS,icloud=1,longwave=True,shortwave=True):
+    def __init__(self,start_time,latitude_deg,longitude_deg,*,table_root=None,column_chunk=DEFAULT_WORKERS,most_columns=None,icloud=1,longwave=True,shortwave=True):
         import cupy as cp
         self.start_time=start_time;self.latitude_deg=cp.ascontiguousarray(cp.asarray(latitude_deg),dtype=cp.float32);self.longitude_deg=cp.ascontiguousarray(cp.asarray(longitude_deg),dtype=cp.float32)
         if self.latitude_deg.shape!=self.longitude_deg.shape:raise ValueError('CAM radiation geography must share one grid')
         self.longwave=bool(longwave);self.shortwave=bool(shortwave);self.publishes_olr=self.longwave
         self.icloud=int(icloud);self.column_chunk=min(int(column_chunk or DEFAULT_WORKERS),DEFAULT_WORKERS);self.update_count=0;self._abs_time=None;self._retained={};self._state=None;self._input_constants={}
         if self.column_chunk<1:raise ValueError('CAM column chunk must be positive')
+        self.most_columns=max(self.column_chunk,min(int(most_columns or self.column_chunk),DEFAULT_WORKERS))
         if table_root is None:table_root=os.environ.get('GPUWM_CAM_TABLE_ROOT',str(Path.home()/'.gpuwm/tables/cam3'))
         from gpuwm.table_assets import stage_cam3_tables, CAM3_TABLE_ASSETS
         root=Path(table_root).expanduser()
@@ -72,7 +75,8 @@ class Cam3Radiation:
         from gpuwm.core.kernels import get_kernel
         from gpuwm.core.physics import RadiationResult,_physics_period_seconds
         from gpuwm.core.swint import calendar_scalars
-        from gpuwm.core.rrtmgp import cal_cldfra1, cal_cldfra2
+        from gpuwm.core.rrtmgp import cal_cldfra1
+        from gpuwm.core.cloud_fraction import settled_cloud_fraction
         from gpuwm.core.rrtmg_legacy import legacy_cloud_fraction_flags
         t=atmosphere['temperature'];nz,ny,nx=t.shape;ncol=ny*nx
         if self.latitude_deg.shape!=(ny,nx):raise ValueError('CAM geography must match the model grid')
@@ -91,9 +95,8 @@ class Cam3Radiation:
             self._state=cp.asarray(self.tables.initialized_state(physical,int(cp.asnumpy(mxaer)[0]),fast=not is_strict()))
         zero=cp.zeros_like(t);species={name:getattr(state,name,None) for name in ('qc','qr','qi','qs','qg')};species={name:(zero if value is None else value) for name,value in species.items()}
         f_qi,f_qs=legacy_cloud_fraction_flags(int(cfg.mp_physics))
-        if self.icloud == 2:
-            cloud=cal_cldfra2(self._columns(species['qc']),self._columns(species['qi']),f_qc=int(cfg.mp_physics)!=0,f_qi=f_qi)
-        else:
+        cloud=settled_cloud_fraction(fields,self._columns(species['qc']),self._columns(species['qi']),icloud=self.icloud,mp_physics=cfg.mp_physics,f_qi=f_qi,columns=self._columns)
+        if cloud is None:
             cloud=cal_cldfra1(self._columns(atmosphere['qv']),self._columns(species['qc']),self._columns(species['qi']),self._columns(species['qs']),self._columns(t),self._columns(atmosphere['pressure']),f_qc=True,f_qi=f_qi,f_qs=f_qs,mp_physics=int(cfg.mp_physics),f_ice_phy=self._columns(state.f_ice_phy) if int(cfg.mp_physics)==95 else None)
         from gpuwm.core.mynn_radiation import merge_mynn_bl_clouds, mynn_bl_cloud_active, resolved_cloud_kept, wrf_itimestep, phase_elapsed
         if self.icloud == 1 and mynn_bl_cloud_active(cfg.bl_pbl_physics,cfg.icloud_bl):
@@ -149,9 +152,15 @@ class Cam3Radiation:
                 if name in inputs:
                     supplied=inputs[name];value[:,:supplied.shape[1]]=supplied
             buffers.append(value);outputs[name]=value
-        workers=worker_count(ncol,self.column_chunk)
         from gpuwm.core.cam3_launch import launch_columns
-        launch_columns(nz,self._state,buffers,workers,refresh=recompute and self.longwave,shortwave=self.shortwave,longwave=self.longwave)
+        from gpuwm.core.radiation_width import in_a_width_that_fits
+        refresh=recompute and self.longwave
+        width=self._columns_at_once(cp,ncol,nz,refresh)
+        # launch_columns allocates all it needs before its first launch, so a call without room has written nothing.
+        _,took=in_a_width_that_fits(lambda most:launch_columns(nz,self._state,buffers,worker_count(ncol,most),refresh=refresh,shortwave=self.shortwave,longwave=self.longwave),width,least=BLOCK_THREADS,cp=cp)
+        if took<width:self.most_columns=took;self.column_chunk=min(self.column_chunk,took)
+        # A wider block than the plan's goes back whole, before an array of the step is cut from it and holds it.
+        if width>worker_count(ncol,self.column_chunk):cp.get_default_memory_pool().free_all_blocks()
         for name in ('abstot_3d','absnxt_3d','emstot_3d'):
             grid=outputs[name].reshape(ny,nx,-1).transpose(2,0,1)
             if name not in self._retained:self._retained[name]=cp.ascontiguousarray(grid)
@@ -168,6 +177,27 @@ class Cam3Radiation:
         for name in CAM_FIELDS_3D:
             if (self.longwave if name in ('cemiss','rthratenlwc') else self.shortwave): fields[name][...] = layer(name)
         return RadiationResult(boundary_fluxes={name:surface(name) for name in RADIATION_BOUNDARY_FLUXES if (self.longwave if name.startswith('lw') else self.shortwave)},rthratenlw=layer('rthratenlw'),rthratensw=layer('rthratensw'),swdown=surface('swdnb'),glw=surface('glw'),gsw=surface('gsw'),coszen=cosine.reshape(ny,nx),olr=surface('olr') if self.longwave else None,cldfra=cp.ascontiguousarray(cloud.reshape(ny,nx,nz).transpose(2,0,1)),swddir=surface('swddir'),swddif=surface('swddif'))
+    def _columns_at_once(self,cp,ncol,nz,refresh):
+        """The planned number of columns, or more of them where the card has room now.
+
+        450 x 369 x 49 in tiles at 6.75 GiB left 1.1 GB of its budget unused, and each radiation call of a tile took
+        0.44 s in the planned 2,048 columns, 0.19 s in 8,192. The pool's limit is the budget less what the plan put
+        outside the pool, so a wider call stays within the budget.
+        """
+        planned,most=worker_count(ncol,self.column_chunk),worker_count(ncol,self.most_columns)
+        if most<=planned:return planned
+        from gpuwm.core.radiation_width import _stands_still
+        from gpuwm.core.rrtmg_legacy import DRIVER_ROOM_BYTES
+        from gpuwm.core.rrtmg_sw import sw_batch_free_device_bytes
+        if _stands_still(cp):return planned
+        each=worker_bytes(nz,refresh=refresh);free=sw_batch_free_device_bytes(cp)
+        if free is None or free<(planned+3*BLOCK_THREADS)*each:return planned
+        # Whole blocks only: what a block in use has left over cannot hold a new one.
+        pool=cp.get_default_memory_pool();pool.free_all_blocks()
+        room,limit=int(cp.cuda.runtime.memGetInfo()[0])-DRIVER_ROOM_BYTES,int(pool.get_limit())
+        if limit:room=min(room,limit-int(pool.total_bytes()))
+        fits=room//each-2*BLOCK_THREADS
+        return planned if fits<=planned else worker_count(ncol,min(most,fits))
     def wrf_warm_start_rebuild(self):
         """Native WRF does not restart-write CAM's three absorption arrays.
 
@@ -256,3 +286,27 @@ class Cam3Radiation:
     def restart_identity(self):
         from gpuwm.table_assets import CAM3_TABLE_ASSETS
         return {'algorithm':'wrf-v4.6.1-cam3-v1','table_assets':{a.filename:a.sha256 for a in CAM3_TABLE_ASSETS},'icloud':self.icloud,'spectra':{'lw':self.longwave,'sw':self.shortwave},'above_atmosphere_policy':'CAM model column'}
+
+def laid_as_planes(stored,arrays):
+    """Lay the CAM members of a domain computed whole in the planes that a tiled domain's store holds, in place.
+
+    A whole run writes the absorption tables by column and the clock as two numbers, and no tables before its first
+    longwave call. THE BREAKAGE THIS PREVENTS: a run with CAM radiation stopped whole could not go on in tiles, "restart
+    member radiation/owned/0/absorption_clock is (2,)/float64 but the store slot is (2, ny, nx)". Returns the clocks as
+    streaming_scalars gives them, by component; none for a file that already holds planes.
+    """
+    clocks={}
+    for key in [key for key in arrays if key.startswith('radiation/owned/') and key.endswith('/absorption_clock')]:
+        clock=stored.get(key)
+        if clock is None or clock.shape!=(2,):continue
+        prefix=key[:-len('absorption_clock')];ny,nx=arrays[key].shape[-2:];time,count=float(clock[0]),int(clock[1])
+        for member in (prefix+name for name in sorted(Cam3Radiation._retained_names)):
+            target=arrays.get(member)
+            if target is None:continue
+            if member not in stored:
+                if count==0:stored[member]=np.zeros(target.shape,np.float32)
+            elif stored[member].shape==(ny*nx,target.shape[0]):
+                stored[member]=np.ascontiguousarray(stored[member].reshape(ny,nx,-1).transpose(2,0,1))
+        stored[key]=np.repeat(clock,ny*nx).reshape(2,ny,nx)
+        clocks[prefix.split('/')[2]]={'abs_time':None if time==-1. else time,'update_count':count}
+    return clocks

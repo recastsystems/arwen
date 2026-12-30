@@ -1,5 +1,5 @@
-"""Platform wheels carry every native tool but the on-demand observation-stream
-doors, which stay in the bundle and its pins and are staged on first use."""
+"""gpuwm-native carries every program a forecast calls from files at hand; the others stay in the
+release's bundle and its pins and are staged on first use."""
 
 from __future__ import annotations
 
@@ -18,46 +18,27 @@ from gpuwm import bridge_assets, bridges, native_package
 stage_wheel_bridges = pytest.importorskip("tools.stage_wheel_bridges")
 
 REPO = Path(__file__).resolve().parents[1]
-#: The three doors 2.8.9 took out of the wheel and 3ce594640e restored.  2.9.11
-#: (PyPI per-file limit) puts simulated radar and ML export back on demand, now
-#: staged by their own first door; the global worker's packer stays carried.
-THREE = {"rw_simradar", "rw_mlexport", "rw_globe_pack"}
+#: What the wheel does not carry, each by its reason.  Everything else a forecast calls from files at hand is carried:
+#: until 3.1.4 a run with a wind farm, observation nudging or the column store stopped without a network.
 RESTORED = {"rw_globe_pack"}
-DOORS = THREE - RESTORED
-#: 2.9.1: the six observation-stream doors are on demand (PyPI per-file limit);
-#: 2.9.2 adds rw_madis and the radar feed listings (rw_radar_feeds), also on demand.
-STREAM_DOORS = {"rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_prepbufr", "rw_madis",
-                "rw_radar_feeds",
-                # 2.9.3 (PyPI per-file limit): the five front doors, the sounding renderer, the gauge verifier.
-                "rw_mrms", "rw_stage4", "rw_asos", "rw_goes", "rw_opera", "rw_soundings", "rw_nextgen_verify",
-                # 2.9.3 improve-1: the default-on hydro door's five provider tools.
-                "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric", "nextgen-reservoir-prepare", "rw_hydro_init",
-                # 2.9.4 capability lanes: ocean preparation (cap-waves-couple), ocean SST
-                # verification (cap-slab-ocean), ice observation binding (cap-fzra).
-                "rw_ocean", "rw_ocean_verify", "rw_ice_verify",
-                # cap-surge: storm-surge bathymetry ingest and products.
-                "rw_bathy",
-                # 2.9.4 (PyPI per-file limit): verification and post-run doors no forecast reaches.
-                "rw_hail", "rw_airnow", "rw_scoreboard", "rw_tc_fields", "rw_fire_indices",
-                # Post-2.9.4: native Rust coupled hydro output, fetched on first use.
-                "rw_nextgen_output",
-                # 2.9.9 (PyPI per-file limit): the fixed-ladder probability renderer, which no forecast reaches.
-                "rw_probgrid",
-                # 2.9.10 (PyPI per-file limit): the opt-in Icechunk writer and the gpuwm-hex RRFS init binaries.
-                "rw_icechunk", "rw_mpas_init_v831", "rw_mpas_gsl_oro",
-                # 2.9.11 (PyPI per-file limit): opt-in simulated radar, ML export, the wind-farm
-                # table decoder and the opt-in hydro door's payload library, each staged by its first use.
-                "rw_simradar", "rw_mlexport", "rw-wind-table", "nextgen_hydrofabric",
-                # 3.0 opt-in doors (FDDA, waves, TC verification) and, for the PyPI per-file
-                # limit (SIZE-01), the opt-in history GRIB2, ODIM, TC and aerosol tools and the
-                # gpuwm-hex-side MPAS tools, each fetched on first use.
-                "rw_fddaobs", "rw_waves_data", "rw_waves_coupled_prepare", "rw_tc_rmw_score", "tc-verify",
-                "rw_history_grib2", "rw_odim", "rw_mpas_static", "rw_mpas_lbc",
-                "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh",
-                "rw_storm_merge", "rw_tc_vitals", "public-aerosol-build",
-                "aerosol-grid",
-                # 3.0.10: the opt-in NCEP suite doors (HiresW, HREF/SREF products, the field-set writer).
-                "rw_rrfs_upp", "rw_ncep_products", "rw_href"}
+DOORS = {"rw_simradar", "rw_icechunk"}      # 19 and 10 MB compressed, each for one opt-in output, refused before the run
+STREAM_DOORS = DOORS | {
+    # the preparation of a hydro fabric, whose first use downloads 4.6 GB of inputs
+    "rw_hydro_world", "rw_hydro_params", "rw_hydrofabric", "nextgen-reservoir-prepare", "rw_hydro_init",
+    # observations: fetched from their networks
+    "rw_igra2", "rw_amv", "rw_ndbc", "rw_gnssro", "rw_wis2", "rw_prepbufr", "rw_madis", "rw_radar_feeds", "rw_mrms",
+    "rw_stage4", "rw_asos", "rw_goes", "rw_opera", "rw_odim", "rw_hail", "rw_airnow",
+    # scores of a finished run against observations
+    "rw_nextgen_verify", "rw_ocean_verify", "rw_ice_verify", "rw_scoreboard", "rw_tc_rmw_score", "tc-verify",
+    # commands of their own after a run: the NCEP suite and the probability maps
+    "rw_rrfs_upp", "rw_ncep_products", "rw_href", "rw_probgrid",
+    # MPAS: the gpuwm-hex wheel brings its own
+    "rw_mpas_static", "rw_mpas_lbc", "rw_mpas_convert", "rw_mpas_geometry", "rw_mpas_mesh"}
+#: What a forecast calls when one of its options is on: the breakage above, by name.
+OF_A_FORECAST = {"rw-wind-table", "rw_fddaobs", "aerosol-grid", "public-aerosol-build", "rw_storm_merge", "rw_tc_vitals",
+                 "rw_soundings", "rw_history_grib2", "rw_ocean", "rw_waves_data", "rw_waves_coupled_prepare", "rw_bathy",
+                 "nextgen_hydrofabric", "rw_nextgen_output", "rw_tc_fields", "rw_mlexport", "rw_fire_indices",
+                 "rw_mpas_init_v831", "rw_mpas_gsl_oro"}   # the last two: a gpuwm-hex start in the shape of the RRFS
 PLATFORMS = ("linux-x86_64", "win-x86_64")
 REVISION = "a" * 40
 FETCH = "gpuwm fetch-bridges"
@@ -67,6 +48,11 @@ INSTALL = "pip install gpuwm-native==9.9.9"
 # ---------------------------------------------------------------------------
 # The declaration
 # ---------------------------------------------------------------------------
+
+def test_what_a_forecast_calls_is_carried():
+    """THE BREAKAGE (3.1.3): a run with a wind farm on a machine without a network stopped at rw-wind-table."""
+    assert OF_A_FORECAST <= {a.name for a in bridge_assets.wheel_artifacts()}
+
 
 def test_the_globe_packer_stays_restored_and_the_two_doors_are_on_demand():
     assert RESTORED <= {a.name for a in bridge_assets.wheel_artifacts()}
@@ -223,9 +209,9 @@ def test_the_bundle_and_its_pins_still_carry_every_artifact(tmp_path, monkeypatc
     assert pinned_platform == platform
     assert [row["artifact"] for row in record["binaries"]] == [
         a.name for a in bridge_assets.BUNDLED_ARTIFACTS]
-    assert THREE <= {row["artifact"] for row in record["binaries"]}
+    assert DOORS <= {row["artifact"] for row in record["binaries"]}
 
-    # A bundle without one of the three is still refused: fetch-bridges could not deliver it.
+    # A bundle without one of them is still refused: fetch-bridges could not deliver it.
     slim = tmp_path / archive.name
     with zipfile.ZipFile(archive) as source, zipfile.ZipFile(slim, "w") as target:
         dropped = bridge_assets.artifact_filename(restored_artifacts()[0], platform)
@@ -312,13 +298,11 @@ def pip_install(tmp_path, monkeypatch):
     # A local install.sh build must not satisfy this simulated pip install.
     monkeypatch.setattr(rustwx, "crate_dir",
                         lambda: tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE)
-    for name in ("GPUWM_RW_SIMRADAR", "GPUWM_RW_MLEXPORT", "GPUWM_RW_GLOBE_PACK"):
+    for name in ("GPUWM_RW_SIMRADAR", "GPUWM_RW_ICECHUNK", "GPUWM_RW_MLEXPORT", "GPUWM_RW_GLOBE_PACK"):
         monkeypatch.delenv(name, raising=False)
     # No test here downloads: a door's first-use fetch is recorded and refused.
     fetched = []
     monkeypatch.setattr(bridges, "fetch_on_demand", lambda name: fetched.append(name) or False)
-    from gpuwm import ml_export
-    monkeypatch.setattr(ml_export, "fetch_on_demand", lambda name: fetched.append(name) or False)
     return fetched
 
 
@@ -366,13 +350,13 @@ def test_the_remedy_for_any_other_carried_program_is_the_same(pip_install):
 # ---------------------------------------------------------------------------
 
 def _absent_checks(monkeypatch):
-    from gpuwm import doctor, ml_export, rustwx
+    from gpuwm import doctor, output_formats, rustwx
 
     monkeypatch.setattr(rustwx, "simulated_radar_binary", lambda: None)
-    monkeypatch.setattr(ml_export.Binary, "find", lambda self: None)
+    monkeypatch.setattr(output_formats, "find_binary", lambda row=None: None)
     monkeypatch.setattr(bridges, "find_artifact", lambda env_var, filename: None)
     return {"rw_simradar": doctor._simulated_radar_check(),
-            "rw_mlexport": doctor._ml_export_check(),
+            "rw_icechunk": doctor._icechunk_check(),
             "rw_globe_pack": doctor._globe_pack_check()}
 
 
@@ -411,25 +395,26 @@ def _no_bundle_for_this_platform(monkeypatch, tmp_path):
 
 def _a_source_checkout(monkeypatch, tmp_path):
     # The crate's Cargo.toml is a checkout's evidence (bridges.sources_present).
-    crate = tmp_path / "site-packages" / bridges.RUSTWX_CRATE_RELATIVE
-    crate.mkdir(parents=True)
-    (crate / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    for relative in (bridges.RUSTWX_CRATE_RELATIVE, "tools/rw_icechunk"):
+        crate = tmp_path / "site-packages" / relative
+        crate.mkdir(parents=True)
+        (crate / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
 
 
-def _a_bundle_without_the_three(monkeypatch, tmp_path):
+def _a_bundle_without_them(monkeypatch, tmp_path):
     pins = bridge_assets.load_pins()
     platform, = pins.platforms
     bundle = pins.platforms[platform]
     slim = bridge_assets.BundlePin(
         platform=bundle.platform, filename=bundle.filename, bytes=bundle.bytes,
         sha256=bundle.sha256,
-        binaries=tuple(pin for pin in bundle.binaries if pin.artifact not in THREE))
+        binaries=tuple(pin for pin in bundle.binaries if pin.artifact not in DOORS | RESTORED))
     monkeypatch.setattr(bridge_assets, "load_pins", lambda path=None: bridge_assets.BridgePins(
         release=pins.release, platforms={platform: slim}))
 
 
 @pytest.mark.parametrize("install", [
-    _no_bundle_for_this_platform, _a_source_checkout, _a_bundle_without_the_three])
+    _no_bundle_for_this_platform, _a_source_checkout, _a_bundle_without_them])
 def test_doctor_does_not_name_the_fetch_where_it_cannot_install_the_artifact(
         pip_install, monkeypatch, tmp_path, install):
     """Reading the roster flag alone, doctor called the absence opt-in and
@@ -442,7 +427,7 @@ def test_doctor_does_not_name_the_fetch_where_it_cannot_install_the_artifact(
     install(monkeypatch, tmp_path)
     checks = _absent_checks(monkeypatch)
     assert checks["rw_simradar"].severity == doctor.SEVERITY_UNREACHABLE
-    assert checks["rw_mlexport"].severity == doctor.SEVERITY_UNREACHABLE
+    assert checks["rw_icechunk"].severity == doctor.SEVERITY_UNREACHABLE
     assert checks["rw_globe_pack"].severity == doctor.SEVERITY_DEGRADED
     for name, check in checks.items():
         assert "fetched on demand" not in check.detail, (name, check.detail)
@@ -472,10 +457,10 @@ def test_doctor_still_reports_a_mispointed_or_stale_on_demand_artifact(pip_insta
 
 def test_every_on_demand_artifact_has_a_doctor_line_of_its_own():
     """The sweep for artifacts without a check reports absence as degraded,
-    which is why each of the three is covered by name."""
+    which is why each of them is covered by name."""
     from gpuwm import doctor
 
-    assert THREE <= set(doctor._CHECKED_ARTIFACTS)
+    assert DOORS | RESTORED <= set(doctor._CHECKED_ARTIFACTS)
 
 
 # ---------------------------------------------------------------------------
@@ -508,7 +493,17 @@ def test_a_forecast_asking_for_radar_refuses_with_the_fetch_before_it_starts(pip
     assert pip_install == ["rw_simradar"]
 
 
-def test_the_ml_export_door_refuses_with_the_fetch(pip_install, monkeypatch, tmp_path, capsys):
+def test_an_icechunk_store_is_refused_with_the_fetch_before_the_run(pip_install, monkeypatch):
+    from gpuwm import output_formats
+
+    row, = output_formats.selected("icechunk")
+    with pytest.raises(ValueError) as refusal:
+        output_formats.require_binary(row)
+    assert pip_install == ["rw_icechunk"]
+    assert _door_fetch("rw_icechunk") in str(refusal.value) and "fetched on demand" in str(refusal.value)
+
+
+def test_the_ml_export_door_refuses_with_the_package_that_holds_its_program(pip_install, monkeypatch, tmp_path, capsys):
     from gpuwm import ml_export
 
     monkeypatch.setattr(ml_export.Binary, "find", lambda self: None)
@@ -520,9 +515,8 @@ def test_the_ml_export_door_refuses_with_the_fetch(pip_install, monkeypatch, tmp
         finalize=False, list=False, json=False)
     assert ml_export.main(args) == ml_export.EXIT_NOT_STAGED
     said = capsys.readouterr().err
-    assert pip_install == ["rw_mlexport"]
-    assert "rw_mlexport" in said and "fetched on demand" in said
-    assert _first_command(said.split("\n", 1)[1]) == _door_fetch("rw_mlexport")
+    assert "rw_mlexport" in said and "fetched on demand" not in said
+    assert _first_command(said.split("\n", 1)[1]) == INSTALL
 
 
 def test_the_radar_door_runs_what_its_first_use_staged(pip_install, monkeypatch, tmp_path):

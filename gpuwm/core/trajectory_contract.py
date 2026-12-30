@@ -22,6 +22,11 @@ def active(cfg):
     return enabled(cfg) and cfg.dm_has_traj
 
 
+def follows_points(cfg):
+    """Whether there is a point to follow: WRF permits the switch without a point file."""
+    return getattr(cfg, 'traj_opt', 0) == 1 and bool(cfg.dm_has_traj) and bool(parse_points(cfg.trajectory_input))
+
+
 def drop_inactive(values):
     if not values.get('traj_opt', 0):
         for key in CONTROLS:
@@ -39,6 +44,28 @@ def validate(cfg):
         points = parse_points(cfg.trajectory_input)
         if len(points) > cfg.num_traj:
             raise ValueError('trajectory point count exceeds the native num_traj allocation')
+
+
+def door_refusals(experiment):
+    """``(domain label, sentence)`` for each domain whose points a door that
+    prepares its own initial state cannot follow.
+
+    The points are placed by the grid, projection and start of a wrfinput
+    file (``Trajectories``), so only the doors that read those attach them.
+    A one-domain run from GFS, ERA5 or HRRR wrote TRAJ_I..TRAJ_LAT as zeros
+    and no ``wrfout_traj_dNN``; a nested one, and a met_em one, stopped after
+    the preparation.  With no points WRF follows nothing either.
+    """
+    said = []
+    for domain in getattr(experiment, 'domains', ()) or ():
+        cfg = getattr(domain, 'run', None)
+        if (getattr(cfg, 'traj_opt', 0) == 1 and active(cfg)
+                and parse_points(cfg.trajectory_input)):
+            said.append((f'd{int(domain.grid_id):02d}',
+                'traj_opt = 1 follows points only in a run started from wrfinput files; this one prepares its own '
+                'start and would write no trajectories. Next: start from wrfinput files (gpuwm run --wrfinput), or '
+                'set dm_has_traj = false on this domain'))
+    return tuple(said)
 
 
 def _indexed_components(text):

@@ -48,7 +48,7 @@
     "flg_workspace_generated.cuh": "148b2495ba260e47202913976219f13ad4743bd2519b2aa6107fa2eb540e14f7",
     "flt32_log10_tanh.cuh": "d2f5ba8b49577e28a97f80816373aed05da64fd26e561b24aa455d7f71d84cf2",
     "gfdleta_co2_init.cuh": "b6568fbc35ca2c5332aa80520dd109fa63cb56334ed3f55d4fc93424f8b6e66c",
-    "gfdleta_column.cuh": "5bbb62d7c4d53a730935f154395d78ac34e60acee2ef28f5938e45e04fccd881",
+    "gfdleta_column.cuh": "6a3a9d7257c100619c2d30ca70c226de664d5e67ec95dda106a35266fbc4f1ba",
     "gfdleta_support.cuh": "62f0b09cefadc90d301cb73d9fd822d358a75268edc4ea903383259ea1be44dd",
     "gfdleta_table_coefficients.cuh": "71b943d0c3ca596a3764cf6e64a7c6ca6e82406bac1b9255629aa20809b37c7e",
     "gsd_hail_bins.cuh": "55646c988bc37b59911385010843d1f48b1644e659390876f3f0581c923c9bed",
@@ -83,7 +83,8 @@
     "wdm_family_refl.cuh": "2d48c5c4d3c3aea9377ac4935ea3e3138b51f90597b2090fbbf0706ed0a83df7",
     "wdm_shared.cuh": "3afcb6e3b919e638dc609ef4aa2a87d38648b3fcb28b51080d8cd897e4fcd886",
     "wrf471_log10f.cuh": "3002e8e4f3d30f16e34193bb048c3dec8e97df9d7c0be452cc8a1251c6be9f90",
-    "wrf_atan_f32.cuh": "79c01f284aef7799c29388fb7b8ec9bc049dea8525f96419ac797eb47bf1dfff"
+    "wrf_atan_f32.cuh": "79c01f284aef7799c29388fb7b8ec9bc049dea8525f96419ac797eb47bf1dfff",
+    "fast_sbm_radar.cuh": "85c3bd4e9994f827c6a81c6d74b1317ab1c89af47f71ba42cbb7d6dd5eb8a596"
   },
   "loader_headers": {
     "afwa_buoyancy": [
@@ -430,6 +431,9 @@
       "gfs_physcons.cuh",
       "satmedmf_common.cuh",
       "satmedmf_column_gfsv17.cuh"
+    ],
+    "fast_sbm_radar": [
+      "fast_sbm_radar.cuh"
     ]
   },
   "modules": {
@@ -439,14 +443,14 @@
     "afwa_severe": "a6261f1227d03fd27ad2a598362d6349fc2d99b05d480e4b32f54b63159a7747",
     "avgflx": "318d5ad7a5a969c42cb4be59403817e123927370f7ad65be1fe6a59ba5185611",
     "bmj": "3f4695153f27e9340f5ada6d931781695a25412d722c20efd860fad79b6758a6",
-    "boulac": "4a66dc4e01857af206f0f88283fcb9618de55ed6a1de65ce3c14c2c1139aa969",
+    "boulac": "2fbb7e42cdf0598d9c9156d56e6f13dbb1245db42366dfbf53beadd47531124c",
     "cam3_emissivity": "9f5da2d6acb4418130e0bde876a2a611e0496bcb20b7f509d59caf7792cd4251",
     "cam3_paths": "6f54ba1ae7f5b417e5db38086abad4e719c8968385ba51c8df6b5a824c893658",
     "cam3_prepare": "4f4590d7ee30d6a32ce276a441fe8bb3ae0c0acfb98ed51ae2e2c594354e689e",
     "cammgmp": "c2e54bac8e25a9d05b685464ad6484813d6fd148cc8540dcbfb80d7113bdfb76",
     "camzm": "014cd83469ecca52a4c357df30ec3039b8ab07bf2b140455d750f977d8170c8c",
     "chem_ledger": "b5d47493bc53b8ce243799b3513bbd6c8b42a22133a055587af36519e9a6528e",
-    "chem_radiation": "171ca03a6063038e78547fabb6f780e98ee304066c6cf6c9ce797802c0f7c7d1",
+    "chem_radiation": "b94e5996d39bb96e6a2c8d3edf8b35d1f5d8a18edf800e9ee19769b26089a08a",
     "cldfra3": "137f7a20037dcbf35a8aa399a5384a0bc74b7a6ee1fbfb8fc5f4a9ae5693f826",
     "clwrf": "d4d67cd46a1b3360827867495af4de93720ab285377e5e674c05038ef29c9bc1",
     "cu_osas": "ef79a95c3c590e60c4c5ee93a52ab2ec197f545f12202fa574f3d874db112093",
@@ -470,7 +474,7 @@
     "g3": "33a55e0162fc263714d45dee3a5dbe22e7c0c8c133c064f7c608183ea4c9b9b3",
     "gd": "ceac04579f93194acc73639cff9fcd902f1c8cb775567d3d02b512796377d69f",
     "gfdleta_co2_init": "6195598659c5ea10a2c16df4618108503477011454cb599151a1ea6ebab84582",
-    "gfdleta_column": "fbe01d546ce8e2173735b230acd9a6cd3202f77c4e8114230603cb9adb6d417b",
+    "gfdleta_column": "11b8764f0d298950cd3de1ccc9c4d2a31fa46ede0edf5f9cf89cb620f330c46b",
     "gfdleta_init": "5f7c351c4c1bf93c05370c148d86aaa9299a68408db2bdfcf5891e43121e9a0e",
     "gfdleta_lw_helpers": "2e4d443cff450f6ae239b4669f60f6247ad9f2d3177a0c2376c7c38588a3bd38",
     "gfdleta_math_probe": "819195367953060145da784ea317ef43e97fdbbd5c3f638a40b04b0b801cdf51",
@@ -498,8 +502,8 @@
     "ice_accretion": "f9f5b5a5272e2a2e5f65ef42cecad4da1de2f505711c57e0605d18e8c5399506",
     "idealized_forcing": "c7775230fd90cb1beba4e11ef8b84473836239cbd02bd8757dd7b6a077f6f59c",
     "ishmael": "c918dd51c3d1c3c9f86a9998c7834f8958889d91579b26b72d550ad87f2321ed",
-    "joined_planes": "4e60b7d8961b47d8d839003b7bba1c09c67e3bb63b9ff860ae341a3dd24e3bb1",
-    "keps": "c6761df0891856de0c9d1df4693314f426e884f023ed4bb2916cca607da528fd",
+    "joined_planes": "6a3e32102ab7c532dc069d6faf18bc1f48a3110abcdcedc535d46cd157614aaf",
+    "keps": "e738de5f7676a23198eea265c49efcb229082aac498c3c32e91364199c11b447",
     "kf_old": "c45177ccb995111a164fe5c4cb192af2569dcd82d5dffd757a7b851333161211",
     "kfcup": "ac818bd529d5587753f7a9d95ae0e9d418f272cf22a0a281c311ff80800a102a",
     "km5": "cf985470ddee3ea81d8541fbd528556d933e7e32143046cb587ff62430ec8d08",
@@ -553,7 +557,7 @@
     "shcu_nscv": "16e5bf41636a92d5457169db58c04002744f02341b7491cf3d727bdc2d9e0a18",
     "slab": "b8eec66caf0178220a5cf9e44b43c8b54be6e62b9c18b697a3b6320309e7ddda",
     "smag2d_wfaces": "0b2e88e8ccff6941a963ad07e3ddb5870877ede92cfff5a4ff871b29b0fef3f3",
-    "smag_deform_fast": "cbb9b1c9a2dcb9979f730f23cbc617f4ad447ebb8d0d83b4e37dffd63785c7d4",
+    "smag_deform_fast": "9ab1c29e01aa4525533b84df26fc9b5942352f89521838e467ce90cfb638e67f",
     "soil_points": "50ec337be67c7f2d15bd031608622ccb72c503523cc8eeeb0040243eb31b888b",
     "solar_eclipse": "61705513ff6b75df038761c71206e8d36f2d692a271a729f56c695ca5d5be5f4",
     "ssib": "10b96633be3049e8ba3083d5e8d37296bb281609a309e31306720e2916701add",
@@ -570,7 +574,7 @@
     "thompson_collision": "ece293feeb829ed442cf9874ce53115747345ca4a666cec1be41f258e6646237",
     "tmn_update": "9d35432ae4d7ad964091bae18b8bf6f212fdd90d4812873f06b0f18a6d67bb00",
     "tracer_pblmix": "cdb14d0d02cddac606cb629de9ff493aca57f72e1aa13df7ad617d811902bf29",
-    "trajectory": "74410b0ec272b14913dc88c6a51ea3883502f65526bb12df83bc4e1be293ecc0",
+    "trajectory": "c67bf97bdfee2fc31c8bce35787e4195f39886af7165b299a36f3f5a4e37030c",
     "tslist": "c89d38fb171fe43cb49fc70f6c566204da5575e8ee3bfb6754b4002b52eb28bf",
     "uwshcu": "46a9a3af1141e03ab6caeca99b2f07091bd56a8022e7344b247324851155c026",
     "vortex_init": "a8ddf0abf9b2daa5f028a5bf72476f01dae1133d1b74e0b2eb1f96367e60e8a3",
@@ -578,11 +582,12 @@
     "wdm7": "7d87be41bedf51f765b074b073481ae04c4ff6113cbb242fe53f4ef80730fa06",
     "wdm7_refl": "42022831b01da3584d7ba433cc30d3912c51cce464413055fcbdf74b779c579a",
     "wind_legacy": "eb84aa81b09309f3854436c447e2196729d5c19ba5d0afb83845e8d99d3288b8",
-    "wind_mav": "4cd218af32f39ac364b37df612c123583cb99845769c3280ef3b7fc65dbfe9af",
+    "wind_mav": "37d8d6900d8aad6c77cb61cf35d04ab2abc68412dfe111af156bfaecd1fe4843",
     "wrf_stock_aer3": "b6b0f8a3ea265bf539b494cd0dfd905fce4cd8147e2b883063148335c3063a36",
     "wsm3": "df13c530aac2f4a2f44d3ddc42ed8e1a09d1424f0a920934b37c586286ead2b0",
     "wsm5": "fb45f70d05af84b026f7ccae18e3d6aec700c86566ec63eb88d2f10a0af74c97",
-    "wsm6r": "0551464ba27713acf90df5ece69ef3c9ab9cedb191ef838ed63fe506d48d0c2c"
+    "wsm6r": "0551464ba27713acf90df5ece69ef3c9ab9cedb191ef838ed63fe506d48d0c2c",
+    "fast_sbm_radar": "7e73e247ab571fe6b1ae1ec523210d9c53ce566d31fb0767a775ac2860e8e161"
   },
   "schema": "gpuwm-kernel-source-pins-v1"
 }

@@ -297,7 +297,7 @@ def engine_record_inventory(
             "".join(f"{path}\n" for path in paths), encoding="utf-8")
         command = [str(binary), "inventory", "--input-list", str(input_list)]
         completed = subprocess.run(
-            command, capture_output=True, text=True, check=False,
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         )
     if completed.returncode != 0:
         refusal = parse_refusal(completed.stderr or "")
@@ -348,7 +348,7 @@ def declared_capabilities(engine: Path | None = None) -> dict[str, list[str]]:
     binary = Path(engine) if engine is not None else require_engine()
     completed = subprocess.run(
         [str(binary), "capabilities"],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
     )
     if completed.returncode != 0:
         refusal = parse_refusal(completed.stderr or "")
@@ -698,10 +698,9 @@ def read_composition_evidence(directory: str | Path) -> dict[str, object]:
 
 
 def _axis_bytes(values: Any) -> bytes:
-    import numpy as np
+    from gpuwm.ingest.host_arrays import contiguous
 
-    return np.ascontiguousarray(
-        np.asarray(values, dtype=np.float64)).astype(STREAM_DTYPE).tobytes()
+    return bytes(memoryview(contiguous(values)).cast("B"))
 
 
 def _stream_sha256(payload: bytes) -> str:
@@ -1882,7 +1881,7 @@ def run_engine(
     if grids or lead_batch or memory_budget_bytes is not None:
         from gpuwm.ingest.atmospheric_window import WINDOW_SCHEMA
         capability = subprocess.run([str(binary), "capabilities"],
-                                    capture_output=True, text=True, check=False)
+                                    capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
         if capability.returncode != 0:
             raise RuntimeError(f"mapped writer capability query failed: {capability.stderr.strip()}")
         declared = json.loads(capability.stdout)
@@ -1950,7 +1949,7 @@ def run_engine(
                                        **({"full_initial_frame": True} if full_initial_frame else {}))
     else:
         completed = subprocess.run(
-            command, capture_output=True, text=True, check=False,
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             env=environment,
         )
     for line in (completed.stderr or "").splitlines():

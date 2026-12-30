@@ -58,6 +58,28 @@ def test_python_option_and_off_are_explicit(tmp_path):
     validate_config(off)
 
 
+@pytest.mark.parametrize("scheme", ["ewp", "jensen", "gad"])
+def test_a_scheme_wrf_does_not_have_is_refused_with_what_works_instead(tmp_path, scheme):
+    """The refusal said "other schemes lack a qualified coupled run", which names neither the reason nor a way on."""
+    cfg = config(wind_farm_scheme=scheme, wind_farm_table=str(tmp_path / "farm.json"), bl_pbl_physics=5,
+                 bl_mynn_tkeadvect=True)
+    with pytest.raises(ValueError) as refused:
+        validate_config(cfg)
+    said = str(refused.value)
+    assert said.startswith(f'wind_farm_scheme = "{scheme}" is not available in this version; use "fitch", or "mav" with ')
+    assert "\n" not in said and ". " not in said, "one sentence"
+    assert ("windfarm_wake_model = 1" in said) is (scheme == "jensen")
+    with pytest.raises(ValueError, match="must be off, fitch, mav or fitch_legacy, got 'fich'"):
+        validate_config(replace(cfg, wind_farm_scheme="fich"))
+
+
+def test_the_jensen_wakes_the_refusal_names_are_taken(tmp_path):
+    path = wrf_table(tmp_path).with_name("windturbines-xy.txt")
+    path.write_text("0 0 1 1\n400 0 1 1\n")
+    validate_config(config(wind_farm_scheme="mav", wind_farm_table=str(path), windfarm_ij=1,
+                           windfarm_wake_model=1, bl_pbl_physics=5, bl_mynn_tkeadvect=True))
+
+
 @pytest.mark.parametrize("options,reason", [
     ({"bl_pbl_physics": 1}, "other PBL carriers"),
     ({"bldt": 1}, "held PBL tendency"),
@@ -219,6 +241,26 @@ def test_namelist_indices_stay_local_to_enabled_domains(tmp_path, feedback, sele
             assert "windfarm_ij" not in domain and "wind_farms" not in domain
 
 
+@pytest.mark.parametrize("selection", ["1,1", "0,1", "1,2"])
+def test_fitch_reads_its_geographic_file_for_mode_two_as_wrf_does(tmp_path, selection):
+    """The breakage this prevents: a WRF namelist with windfarm_opt = 1 and windfarm_ij = 2 was refused, also one with MAV
+    in another domain, which needs the 2; WRF opens windturbines.txt for every mode of Fitch but 1."""
+    import re
+    from gpuwm.namelist_import import import_namelists
+    from test_namelist_import import INPUT_TEXT, _pair
+    text = INPUT_TEXT.replace(
+        "&physics", f"&physics\n windfarm_opt={selection},\n windfarm_ij=2,\n bl_mynn_tkeadvect=.true.,.true.,")
+    text = re.sub(r"bl_pbl_physics\s*=.*", "bl_pbl_physics = 5,5,", text)
+    wrf_table(tmp_path)
+    (tmp_path / "windturbines.txt").write_text("35.0 -97.0 1\n")
+    (tmp_path / "windturbines-ll.txt").write_text("35.0 -97.0 1 1\n")
+    written, _ = import_namelists(*_pair(tmp_path, inp=text), name="wind-mode")
+    for domain, scheme in zip(tomllib.loads(written)["domain"], selection.split(",")):
+        assert domain.get("windfarm_ij") == {"0": None, "1": None, "2": 2}[scheme]
+        assert domain.get("wind_farms") == {
+            "0": None, "1": str(tmp_path / "windturbines.txt"), "2": str(tmp_path / "windturbines-ll.txt")}[scheme]
+
+
 def test_index_mode_binds_restart_but_default_and_off_keep_old_identity():
     from dataclasses import asdict
     from gpuwm.wind_table import drop_inert_config
@@ -283,3 +325,182 @@ def test_mixed_native_domains_apply_global_induction_only_to_fitch(tmp_path, sel
             assert "windfarm_induction" not in domain
             assert domain["windfarm_deg"] == [12.5, 67.0][i]
             assert domain["wind_farms"].endswith("windturbines-xy.txt")
+
+
+# The four schemes at the doors a user has, whole and in tiles, on the first domain and on a nest.
+
+CLOSED = ("ewp", "jensen", "gad")
+
+
+def _sentence(scheme):
+    return f'wind_farm_scheme = "{scheme}" is not available in this version; use "fitch", or "mav" with '
+
+
+@pytest.fixture(scope="module")
+def forecast_file(tmp_path_factory):
+    """The file ``gpuwm domain`` writes for a GFS forecast with MYNN, which a farm needs.
+
+    No ``importorskip("cupy")`` here: in a fixture it marks every test of the file for the card, and all 117 left the
+    processor leg."""
+    from conftest import CUPY_INSTALLED
+    if not CUPY_INSTALLED:
+        pytest.skip("cupy is not installed")
+    from test_go_chain import _emit
+    return _emit(tmp_path_factory.mktemp("farm"), "myarea",
+                 profile="thompson-mp28-mynn-gsd41-mynn-ruc-grell-freitas-rrtmg-legacy-v1")
+
+
+def _farm_file(forecast_file, tmp_path, scheme, where):
+    text = forecast_file.read_text(encoding="utf-8")
+    table = tmp_path / "farm.json"
+    table.write_text(json.dumps(dict(
+        schema="gpuwm-wind-farm.v1", types=dict(t=dict(curve=[[3, .8, .1], [10, .8, .4], [25, .1, .05]])),
+        turbines=[dict(id="a", type="t", hub_height_m=100., rotor_diameter_m=120., latitude=35., longitude=-97.)])))
+    table_key = "wind_farms" if where == "short form" else "wind_farm_table"
+    keys = f'wind_farm_scheme = "{scheme}"\n{table_key} = {json.dumps(str(table))}\n'
+    if where == "nest":
+        text = text.rstrip() + (
+            "\n\n[[domain]]\ngrid_id = 2\nparent_id = 1\nparent_grid_ratio = 3\nparent_time_step_ratio = 3\n"
+            "i_parent_start = 20\nj_parent_start = 20\nnx = 60\nny = 60\nhistory_interval_s = 3600.0\n"
+            "specified = false\nnested = true\n") + keys
+    else:
+        assert text.count("\n[shared]\n") == 1
+        text = text.replace("\n[shared]\n", "\n[shared]\n" + keys)
+    path = tmp_path / "farm.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _door(door, path, out):
+    command, _, tiles = door.partition(" in ")
+    argv = {"check": ["check", str(path)], "go": ["go", str(path), "--outdir", str(out)],
+            "run": ["run", str(path), "--outdir", str(out)]}[command]
+    return argv + (["--tiles", "on"] if tiles else [])
+
+
+@pytest.fixture
+def a_card(monkeypatch):
+    """The doors as on a machine with a card; none is used."""
+    from gpuwm import capabilities, forecast_gpu, go_cli
+    monkeypatch.setattr(forecast_gpu, "forecast_gpu_gap", lambda *args, **kwargs: None)
+    monkeypatch.setattr(capabilities, "require_for_command", lambda command: None)
+    monkeypatch.setattr(go_cli, "_take_the_freest_card", lambda *args, **kwargs: None)
+    monkeypatch.setenv("GPUWM_FETCH_STORE", "off")
+    monkeypatch.setenv("GPUWM_OFFLINE", "1")
+
+
+@pytest.mark.parametrize("where", ["shared", "nest", "short form"])
+@pytest.mark.parametrize("door", ["check", "check in tiles", "go", "go in tiles", "run", "run in tiles"])
+@pytest.mark.parametrize("scheme", CLOSED)
+def test_every_door_refuses_a_closed_scheme_at_the_start(
+        a_card, forecast_file, tmp_path, capsys, monkeypatch, scheme, door, where):
+    """``wind_farms = TABLE`` beside a closed scheme became "fitch" without a word (29 Dec 2026)."""
+    import subprocess
+    from gpuwm.cli import main
+    path = _farm_file(forecast_file, tmp_path, scheme, where)
+
+    def nothing_starts(*args, **kwargs):
+        raise AssertionError(f"a program was started before the refusal: {args}")
+
+    monkeypatch.setattr(subprocess, "Popen", nothing_starts)
+    capsys.readouterr()
+    try:
+        code = main(_door(door, path, tmp_path / "out"))
+    except SystemExit as stopped:
+        code = stopped.code
+    printed = capsys.readouterr()
+    said = printed.err + printed.out
+    assert code == 2, said
+    assert said.count(_sentence(scheme)) == 1 and "Traceback" not in said, said
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("where", ["shared", "nest", "short form"])
+def test_fitch_passes_the_same_doors(forecast_file, tmp_path, where):
+    from gpuwm.experiment import load_experiment
+    experiment = load_experiment(_farm_file(forecast_file, tmp_path, "fitch", where))
+    assert [domain.run.wind_farm_scheme for domain in experiment.domains] == (
+        ["off", "fitch"] if where == "nest" else ["fitch"])
+
+
+@pytest.mark.parametrize("door", ["check", "check in tiles", "go", "go in tiles"])
+def test_a_fitch_forecast_is_planned_at_every_door(a_card, forecast_file, tmp_path, capsys, door):
+    from gpuwm.cli import main
+    argv = _door(door, _farm_file(forecast_file, tmp_path, "fitch", "shared"), tmp_path / "out")
+    argv += ["--free-gib", "23", "--vram-gib", "24"] if door.startswith("check") else ["--dry-run"]
+    assert main(argv) == 0, capsys.readouterr().err
+
+
+@pytest.mark.parametrize("where", ["shared", "nest"])
+@pytest.mark.parametrize("door", ["run", "run in tiles"])
+def test_a_fitch_run_gets_as_far_as_its_first_program(a_card, forecast_file, tmp_path, capsys, monkeypatch, door, where):
+    """``gpuwm run`` has no dry run: the first program it starts is the proof that no door stopped it."""
+    import subprocess
+    from gpuwm.cli import main
+    started = []
+
+    def first_program(command, *args, **kwargs):
+        started.append(command)
+        raise OSError("far enough")
+
+    path = _farm_file(forecast_file, tmp_path, "fitch", where)
+    # The processor leg refuses every forecast at its door; conftest hides the card from the process besides.
+    monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
+    monkeypatch.setattr(subprocess, "Popen", first_program)
+    try:
+        main(_door(door, path, tmp_path / "out"))
+    except (SystemExit, OSError):
+        pass
+    said = capsys.readouterr()
+    assert started and "wind_farm_scheme" not in said.err, said.err
+
+
+@pytest.mark.parametrize("scheme", CLOSED)
+def test_a_farm_of_a_closed_scheme_is_never_set_up(scheme):
+    """A caller with a RunConfig of its own, whole and in parts: "gad" stopped in the first step with KeyError 'gad'."""
+    pytest.importorskip("cupy")
+    from gpuwm.core.wind_farm import attach_wind_farm
+    from gpuwm.core.wind_windows import place_farm
+    cfg = SimpleNamespace(wind_farm_scheme=scheme, wind_farm_table="absent.json", nz=3, ny=4, nx=4)
+    for start in (lambda: attach_wind_farm(cfg, (3, 4, 4)), lambda: place_farm(cfg, None, latitude=0, longitude=0)):
+        with pytest.raises(ValueError) as refused:
+            start()
+        assert str(refused.value).startswith(_sentence(scheme))
+
+
+@pytest.mark.parametrize("domain", [False, True])
+@pytest.mark.parametrize("scheme", CLOSED)
+def test_the_wind_farms_option_does_not_run_fitch_in_place_of_a_closed_scheme(tmp_path, scheme, domain):
+    original = tmp_path / "forecast.toml"
+    key = f'wind_farm_scheme = "{scheme}"\n'
+    original.write_text('[experiment]\nname="demo"\n[shared]\nbl_pbl_physics=5\n' + ("" if domain else key)
+                        + "[[domain]]\ngrid_id=1\n" + (key if domain else ""))
+    with pytest.raises(ValueError) as refused:
+        prepare_launch(SimpleNamespace(config=original, wind_farms=str(wrf_table(tmp_path))))
+    assert str(refused.value).startswith(_sentence(scheme))
+    args = SimpleNamespace(config=original, wind_farms="off")
+    prepare_launch(args)
+    assert scheme not in Path(args.config).read_text()
+
+
+def test_a_misspelt_scheme_beside_a_table_is_named(tmp_path):
+    cfg = config(wind_farms=str(wrf_table(tmp_path)), wind_farm_scheme="fich", bl_pbl_physics=5, bl_mynn_tkeadvect=True)
+    with pytest.raises(ValueError, match="must be off, fitch, mav or fitch_legacy, got 'fich'"):
+        validate_config(cfg)
+
+
+def test_a_start_says_in_one_sentence_what_its_wind_farm_does():
+    """It was a line of JSON; the record stays whole in the run's receipt."""
+    from gpuwm.wind_table import automatic_farm_stays_off, farm_line
+
+    runs = SimpleNamespace(grid_id=2, wind_farm_scheme="fitch")
+    assert farm_line(runs, dict(enabled=True, turbine_count=631)) == (
+        "wind farm: d02 runs with 631 turbines (wind_farm_scheme = fitch)")
+    assert "with 1 turbine (" in farm_line(runs, dict(enabled=True, turbine_count=1))
+    for changes, says in ((dict(dx=9000, dy=9000, bl_pbl_physics=5), "its grid spacing is 9000 m"),
+                          (dict(dx=3000, dy=3000, bl_pbl_physics=1), "bl_pbl_physics = 5, bl_mynn_tkeadvect = true, bldt = 0")):
+        cfg = SimpleNamespace(**dict(dict(grid_id=1, wind_farm_scheme="auto", wind_farm_max_dx_m=3000.0,
+                                          bl_mynn_tkeadvect=True, bldt=0), **changes))
+        line = farm_line(cfg, dict(enabled=False, reason=automatic_farm_stays_off(cfg)))
+        assert line.startswith("wind farm: d01 runs without its wind farm (wind_farm_scheme = auto): ") and says in line
+        assert "{" not in line

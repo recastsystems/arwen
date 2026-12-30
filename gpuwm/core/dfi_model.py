@@ -22,8 +22,31 @@ SCALAR_NAMES = ('QNDROP', 'QNICE', 'QNICE2', 'QNICE3', 'CWM', 'QNSNOW',
     'QNWFA', 'QNIFA', 'QNBCA')
 
 
+#: A pass keeps the sea temperature and ice of the start: the forcing's records begin there, and a pass steps before it.
+START_SEA = dict(sst_update=0, surface_analysis='')
+
+
 def backward_configuration(cfg, *, dt, moist_adv_opt=0):
-    """WRF dfi_bck_init's model selectors; construction is setup only."""
+    """WRF dfi_bck_init's model selectors; construction is setup only.
+
+    The hourly maxima (nwp_diagnostics) are off as well: they start again on
+    the forecast's first step, and the share of the history interval a step
+    covers has no meaning backward in time.  A backward pass as long as the
+    history interval divided by zero there.
+
+    WRF leaves the fire on.  It begins every pass without a burning cell and
+    ignites at times counted from the start, all of them ahead of a pass that
+    runs backward: it gives the air nothing, and is not stepped here.  The
+    updates of the skin, of the sea and of the deep soil, the solar
+    diagnostics and the wind farms are part of the surface, boundary layer
+    and radiation drivers that WRF does not enter.  The nudging toward
+    reports stays on, as in WRF (:func:`begin_backward`).  Shallow convection
+    stays on in WRF too and does nothing: every start sets the boundary
+    layer's depth and the surface fluxes to zero (phy_init), and in this pass
+    nothing writes them.  UW leaves a column whose boundary layer lies in the
+    lowest layer (kinv = 1), GRIMS one with wstar below 0.001 m/s, NSCV one
+    without a surface heat flux.  So it is off here.
+    """
     from dataclasses import fields
     from gpuwm.config import _DfiBackwardRunConfig, validate_km_opt
     if dt >= 0:
@@ -33,11 +56,60 @@ def backward_configuration(cfg, *, dt, moist_adv_opt=0):
         ra_lw_physics=0,ra_sw_physics=0,sf_surface_physics=0,
         sf_sfclay_physics=0,sf_urban_physics=0,bl_pbl_physics=0,cu_physics=0,
         damp_opt=0,gwd_opt=0,diff_6th_opt=0,km_opt=1,diff_opt=0,
-        sf_ocean_physics=0,fractional_seaice=0,cu_diag=0,
-        use_adaptive_time_step=False,moist_adv_opt=moist_adv_opt)
-    result = _DfiBackwardRunConfig(**values)
+        sf_ocean_physics=0,fractional_seaice=0,cu_diag=0,nwp_diagnostics=0,
+        shcu_physics=0,ifire=0,sst_skin=0,tmn_update=0,solar_diagnostics=0,
+        windturbines_spec='none',wind_farms='',wind_farm_scheme='off',
+        use_adaptive_time_step=False,moist_adv_opt=moist_adv_opt,**START_SEA)
+    result = _DfiBackwardRunConfig(**values, whole_nest=cfg.whole_nest, settled_suite=cfg.settled_suite)
     validate_km_opt(result)
     return result
+
+
+def pass_configuration(cfg, phase, dt, moist_adv_opt):
+    """The configuration one phase of the filter steps with; a forward one keeps the forecast's own schemes, over the
+    ocean and the sea of the start."""
+    from dataclasses import replace
+    if phase.backward:
+        return backward_configuration(cfg, dt=dt, moist_adv_opt=moist_adv_opt)
+    return replace(cfg, dt=dt, clock_dt=dt, use_adaptive_time_step=False, sf_ocean_physics=0,
+                   **START_SEA, **ignitions_of_a_pass(cfg, float(phase.start)))
+
+
+#: An ignition line that ends at the very moment 0 of the model's time: WRF reads the number 0 as "not given".
+_END_AT_ZERO = 1e-30
+
+
+def ignitions_of_a_pass(cfg, start):
+    """The ignition times of a pass that begins ``start`` seconds after the analysis, or {} where they stay.
+
+    WRF's fire takes its time from the number of the step (``time_start =
+    itimestep * dt``, module_fr_fire_driver.F), and ``dfi_fwd_init`` sets
+    that number to 0: an ignition 60 s after the start burns 60 s into the
+    pass, wherever the pass begins.
+    """
+    if not start or int(getattr(cfg, 'ifire', 0) or 0) != 2:
+        return {}
+    moved = {}
+    for line in range(1, 6):
+        begins = getattr(cfg, f'fire_ignition_start_time{line}')
+        ends = getattr(cfg, f'fire_ignition_end_time{line}') or begins
+        moved[f'fire_ignition_start_time{line}'] = begins+start
+        moved[f'fire_ignition_end_time{line}'] = (ends+start) or _END_AT_ZERO
+    return moved
+
+
+def begin_backward(state, cfg, driver):
+    """No physics from here on; WRF's nudging toward reports goes on, with the boundary layer ``driver`` holds.
+
+    first_rk_step_part2 calls fddaobs_driver at every step up to fdda_end,
+    whichever way the pass runs, and with the negative time step the nudging
+    leads away from the reports, as the whole step leads back in time.
+    """
+    state.physics = None
+    if cfg.obs_nudge_opt:
+        from gpuwm.fddaobs import forecast as observations
+        with observations.started_again(state, cfg, float(state.elapsed_seconds)):
+            observations.attach(state, cfg, driver, start_time=None, latitude=None, longitude=None)
 
 
 class DfiPhysicsInitialization:
@@ -58,10 +130,23 @@ class DfiPhysicsInitialization:
     def __init__(self, state, inputs):
         self.state, self.inputs = state, inputs
         self.driver = state.physics
+        #: The records of the forcing's sea the first driver was bound to; no pass reads them, the forecast does.
+        self.sea = getattr(self.driver,'surface_analysis',None)
         self.base = {name:getattr(state,name).copy() for name in
                      ('phb','pb','alb','mub2d','thb','dphb_resid')}
         self.radii = {name:getattr(state,name).copy() for name in
                       ('effc','effi','effs') if getattr(state,name,None) is not None}
+
+    def retain_base(self):
+        """Take the base as it is now, for :meth:`restore_base`.
+
+        A two-way nest gives its outer domain its ground at the start, after
+        this was built.  With the base from before that, the filter put the
+        outer domain's own back under the nest's terrain height, and the nest
+        gives its base once only: the two stayed apart for the whole forecast.
+        """
+        for name,value in self.base.items():
+            value[...] = getattr(self.state,name)
 
     def restore_base(self, cfg):
         from gpuwm.core.dycore import update_diagnostics
@@ -87,8 +172,13 @@ class DfiPhysicsInitialization:
         state._dfi_physics_epoch = float(epoch)
         remember = getattr(state,'_dfi_remember_physics',False)
         state._dfi_remember_physics = False
+        from gpuwm.core.sea_windows import again
+        from gpuwm.fddaobs import forecast as observations
+        from gpuwm.ocean.seaice import behind_the_filter
         try:
-            driver = initialize_physics(state,cfg,**inputs)
+            with (again(self.sea), observations.started_again(state,cfg,float(epoch)),
+                  behind_the_filter(self.driver.fields)):
+                driver = initialize_physics(state,cfg,**inputs)
         finally:
             state._dfi_remember_physics = remember
         # Native phy_init leaves these existing grid diagnostics intact.
@@ -105,6 +195,7 @@ class DfiPhysicsInitialization:
         # "this road seeded no LAI field before the first land-surface step".
         if getattr(cfg,'rdlai2d',False) and 'lai' in surface and 'lai' in driver.fields:
             driver.fields['lai'][...] = surface['lai']
+        driver.vegetation_analyzed = getattr(self.driver,'vegetation_analyzed',False)
         for name,value in self.radii.items():
             getattr(state,name)[...] = value
         self.driver = driver
@@ -237,3 +328,4 @@ class ModelDfiState:
                 raise ValueError('DFI phase initialization changed surface inventory: '+name)
             self.native.fields[name] = surface[name]
         self.native._setup_descriptors(cp)
+

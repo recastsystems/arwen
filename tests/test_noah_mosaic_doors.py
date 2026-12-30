@@ -463,3 +463,24 @@ def test_missing_parent_fractions_refused_before_interpolation(
     err = capsys.readouterr().err
     assert rc == 2 and started == []
     assert "no LANDUSEF" in err and "--parent-terrain" in err, err[-2000:]
+
+
+def test_every_door_hands_the_tiles_the_sea_ice_split_of_its_land_use():
+    """fractional_seaice = 1: a cell 30 % ice is ice to the land use (0.02), so its tiles are ice as well.
+
+    The run route handed the tiles False (0.5), and such a cell kept its tiles of open water under an ice category.
+    """
+    import ast
+    import inspect
+
+    from gpuwm import offline_child_run, runtime
+    from gpuwm.ingest import hrrr_physics
+
+    settings = {}
+    for module in (runtime, offline_child_run, hrrr_physics):
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "attach_noah_mosaic_to_driver":
+                given = next(k.value for k in node.keywords if k.arg == "fractional_seaice")
+                settings[f"{module.__name__}:{node.lineno}"] = ast.unparse(given)
+    assert len(settings) == 4
+    assert set(settings.values()) == {"ruc_fractional_seaice(cfg)", "fractional_seaice"}, settings

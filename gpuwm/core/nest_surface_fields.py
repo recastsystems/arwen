@@ -26,7 +26,17 @@ class SurfaceFeedback:
         return ("fields/" + self.name,)
 
 
+#: The lake model's rows of Registry/registry.lake, all ``u=(copy_fcnm)``: here two stacks of planes hold them.
+LAKE_COLUMNS = ("lake_columns", "lake_static")
+
 SURFACE_FEEDBACK = tuple(SurfaceFeedback(*row) for row in (
+    # Registry.EM:8-9, not .EM_COMMON.  THE BREAKAGE THE MASKS PREVENT: XLAND and LU_INDEX of the nest came up and
+    # LAKEMASK did not, so a lake of the nest on the parent's land gave off water vapour as sea water does, and the
+    # parent's lake model ran on under cells the nest has as land.
+    ('landmask', 'copy_fcnm', 'm', 8),
+    ('lakemask', 'copy_fcnm', 'm', 9),
+    ('lake_columns', 'copy_fcnm', 'm', 4),
+    ('lake_static', 'copy_fcnm', 'm', 4),
     ('lu_index', 'copy_fcnm', 'm', 57),
     ('shdmax', 'copy_fcnm', 'm', 768),
     ('shdmin', 'copy_fcnm', 'm', 769),

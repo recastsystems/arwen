@@ -135,3 +135,24 @@ def test_complex_checkpoint_words_are_exact_and_require_complete_array_inventory
     wrong_member = StochasticPhysicsBinding(Hook(), member_id=0, recipe_sha256="a" * 64)
     with pytest.raises(ValueError, match="another member"):
         restore_checkpoint_payload(wrong_member, metadata, arrays, array_module=np)
+
+
+def test_a_checkpoint_s_spectra_go_when_the_caller_lets_them_go():
+    """The encoder names itself: each checkpoint's arrays stayed until Python looked for rings."""
+    import gc
+    import weakref
+    from gpuwm.ensemble.stochastic_execution import checkpoint_payload
+
+    spectra = np.zeros((4, 3), np.complex64)
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        metadata, arrays = checkpoint_payload(SimpleNamespace(snapshot=lambda: {"noise": [spectra.copy()]}), array_module=np)
+        (words,), kept = arrays.values(), metadata["binding" if "binding" in metadata else "noise"]
+        assert words.shape == (4, 3, 2) and kept
+        gone = weakref.ref(words)
+        del words, arrays
+        assert gone() is None
+    finally:
+        if was:
+            gc.enable()

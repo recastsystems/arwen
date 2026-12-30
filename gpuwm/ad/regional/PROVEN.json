@@ -52,6 +52,42 @@
     ]
    }
   },
+  "acoustic_held_mass": {
+   "proven_on": [
+    "sm_89",
+    "sm_120"
+   ],
+   "checks": [
+    "29 Dec 2026, 3.1.4: gpuwm adjoint-test with mu_relax_version wrf_481, every verdict PASS, on an RTX 4090 (sm_89) and an RTX 5090 (sm_120), each under CUDA 12 and 13: storm32-msf in double, and the kernel check of advance_mu_th_msf and advance_w_phi_msf against central differences (tools/ad/regional/msf_kernel_check.py)",
+    "29 Dec 2026, the same tree with the earlier relaxation (storm32-relax480, mu_relax_version wrf_480): PASS on both cards under CUDA 12 and 13; storm32, which has no map factors: PASS on the RTX 4090 under both"
+   ],
+   "files": {
+    "headers/ad_dual_rev.cuh": "85b7d2826f5e72d66f3dc0352d0d8ff62cbf0eb771edb4e6d6a34315ee3dfcbe",
+    "regional/families/acoustic_adv/acoustic_col_ad.py": "e9466bae6276e337e6ee543b1bca67ddc76ff1fbfe59e83ec934876ee2a6d61b",
+    "regional/families/acoustic_held_mass/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "regional/families/acoustic_held_mass/handlers.py": "66b6e75771e8aab6e60849aba81b99eb43c7042f6d74df204baf84921246f1f5",
+    "regional/precision.py": "90ed762bb1fe1f25fa142ba2e79ef4857c82975ff5ea6793189aa2448ce7e456"
+   },
+   "proven_with": {
+    "sm_89": [
+     12,
+     13
+    ],
+    "sm_120": [
+     12,
+     13
+    ]
+   },
+   "single": {
+    "proven_on": [
+     "sm_89",
+     "sm_120"
+    ],
+    "checks": [
+     "29 Dec 2026, gpuwm adjoint-test storm32-msf --ad-grad-prec f32 on an RTX 4090 (sm_89) and an RTX 5090 (sm_120), each under CUDA 12 and 13, every verdict PASS; the cloud optics kernel's words that change branch are left out of its difference and counted (gates.KERNEL_SWITCHES)"
+    ]
+   }
+  },
   "diff_lbc": {
    "proven_on": [
     "sm_89",
@@ -277,7 +313,8 @@
     "3 Dec 2026, 3.0.9 2f4228f4ee, re-recorded after the public adjoint patch (b72df86c36, bytes restored by 3a98960952) changed headers/ad_dual_rev.cuh: on an RTX 4090 (sm_89) and an RTX PRO 6000 Blackwell (sm_120), each under CUDA 12 (NVRTC 12.9) and CUDA 13 (NVRTC 13.4), the six regional card files (test_ad_regional_gpu, _held_gpu, _msf_gpu, _realdomain_gpu, _wrfinput_gpu, _les_gpu) passed 18 of 21 per card and major (sm_120 under CUDA 12: the map-factor file rerun, 2 of 2, after its tool was missing from the first copy); the two wrfinput tests skip without GPUWM_AD_WRFINPUT and test_regional_gates_real_domain_one_step stops at its own check for GPUWM_AD_REAL_CASES or GPUWM_WPS_GEOG, neither set. sm_90 was not run on a card: every regional unit those runs compiled that includes the header (10: thompson_mp 1, pbl_sfclay_noah 2, les 7) builds byte-identical CUBIN with the header at 47e70d697a and at this tip, for sm_89, sm_90 and sm_120 under NVRTC 13.4 and for sm_89 and sm_120 under NVRTC 12.9; acoustic_adv, diff_lbc, dycore_core, elementwise_glue and rrtmgp_rad do not include the header",
     "4 Dec 2026, gf/eng-ad-transpose-3010 at 91b8d39147 (the 3.0.11 regional rule fixes: LES colour strides, word-table destinations, Smagorinsky binary32 branches, RRTMGP gradient destinations, Thompson table order, Noah constant tables): on an RTX 4090 (sm_89) and an RTX 5070 Ti (sm_120), each under CUDA 12 (NVRTC 12.9) and CUDA 13 (NVRTC 13.4), one pytest process per file, the six regional card files (test_ad_regional_gpu, _held_gpu, _msf_gpu, _realdomain_gpu, _wrfinput_gpu, _les_gpu) passed 18 of 21 per card and major and the four card files of these fixes (test_ad_regional_les_scatter_gpu, _word_tables_gpu, _smag_branches_gpu, _tables_and_grads_gpu) 40 of 40. The two wrfinput tests skip without GPUWM_AD_WRFINPUT. test_regional_gates_real_domain_one_step was run with GPUWM_AD_REAL_CASES (storm48 and storm48calm, made through the door, sha256 as on 26 Nov 2026) and did not pass for want of card memory: on the 16 GB sm_120 card its finite-difference reference process ran out of card memory beside the adjoint process, and the 24 GB sm_89 card's lease cannot hold it. sm_89 under CUDA 12: test_regional_gates_release_size first ran out of a 5.5 GB per-process CuPy cap set for the run, then passed alone without it. sm_90 was not run on a card since these files changed, so it is no longer listed",
     "15 Dec 2026, fold/3016-adjoint-fp32 (the single-precision build, --ad-grad-prec f32): the double build is unchanged. Each derivative source preprocesses without AD_SINGLE to the tokens it had at f80efe356d (31 of 31, so under any NVRTC), and each module compiles to the same PTX as there (NVRTC 13.4, compute_120). Two-step double gradients of storm32, storm32-radstep and a 48 x 48 x 50 map-factor storm, every field seeded, are byte-identical to f80efe356d's on an RTX 4090 (sm_89) and an RTX 5070 Ti (sm_120) under CUDA 13",
-    "15 Dec 2026, fold check of fold/3016-adjoint-fp32 with e-prep a2c53c8e0e merged: recorded again for regional/precision.py and pbl_sfclay_noah/handlers.py, which changed after the single-precision record (the single build's tape options and tape length only), and for thompson_mp's generated twin, which e-prep regenerated with only its forward-source hash comment moved. The double build is unchanged: every derivative module compiles to the same PTX at this tip as at a2c53c8e0e (NVRTC 13.4, compute_120, 28 of 28; diff6_lbc_ad.cu's PTX varies between compiles of the same source and options, and one of three matched), the twin before and after compiles to the same CUBIN on sm_89 and sm_120, and the double gradient of one step of the real 192 x 192 x 50 storm192, every field seeded, is the same 196,564,992 bytes as a2c53c8e0e's on a 32 GB sm_120 card under CUDA 13"
+    "15 Dec 2026, fold check of fold/3016-adjoint-fp32 with e-prep a2c53c8e0e merged: recorded again for regional/precision.py and pbl_sfclay_noah/handlers.py, which changed after the single-precision record (the single build's tape options and tape length only), and for thompson_mp's generated twin, which e-prep regenerated with only its forward-source hash comment moved. The double build is unchanged: every derivative module compiles to the same PTX at this tip as at a2c53c8e0e (NVRTC 13.4, compute_120, 28 of 28; diff6_lbc_ad.cu's PTX varies between compiles of the same source and options, and one of three matched), the twin before and after compiles to the same CUBIN on sm_89 and sm_120, and the double gradient of one step of the real 192 x 192 x 50 storm192, every field seeded, is the same 196,564,992 bytes as a2c53c8e0e's on a 32 GB sm_120 card under CUDA 13",
+    "30 Dec 2026, recorded again without a run on a card, because no compiled program moved: the forward core/kernels/sfclay.cu changed its text (sm_120 builds it from called functions, every other architecture keeps the program it had), and in this family only sfclay_ad.cu, sfclay_tl.cu and sfclay_ad_meta.json moved, by the comment with the forward source's sha256, blank lines and the metadata's copy of that sha256. Both units, compiled with the handlers' own options from the recorded files and from these, give the same CUBIN byte for byte, 16 of 16. First 12 digits of each sha256, double and then single build: NVRTC 13.4.92, sm_120: adjoint 4aa1db0d31b6 and 8b89685a6de8, tangent e19611dcdcb8 and 84214e467fdf; NVRTC 12.9.86, sm_120: adjoint c8fbf8526701 and e64137277d00, tangent a4436cf15a6c and b0865861f5fc; NVRTC 13.4.92, sm_89: adjoint 8e013ea2cd76 and 6585bad71043, tangent 12e9a4425a09 and a5a4a5d30581; NVRTC 12.9.86, sm_89: adjoint fb001c44493d and 55604b69f347, tangent b3d15ca56bb0 and 262a8dab4656. The gates named above were not run again"
    ],
    "files": {
     "headers/ad_dual_rev.cuh": "85b7d2826f5e72d66f3dc0352d0d8ff62cbf0eb771edb4e6d6a34315ee3dfcbe",
@@ -286,9 +323,9 @@
     "regional/families/pbl_sfclay_noah/generated/noah_column_ad.cu": "36a21579a1a21bc3e496a67623d7caa75e5904dc1ca0344e0b68cb8b43248fd9",
     "regional/families/pbl_sfclay_noah/generated/noah_column_ad_meta.json": "d3e14c626dd2cc6f683455873d132b1cc5c36bf91fed3042f5f60b48e1d9477a",
     "regional/families/pbl_sfclay_noah/generated/noah_column_tl.cu": "9fa6313f6d4beeec560f14fd3238823c463474f9efbb2688221342e88e8c0cfd",
-    "regional/families/pbl_sfclay_noah/generated/sfclay_ad.cu": "da1ab441e63aac274e10dfa21d56519d198c85b253b92c594dc0d1b037ef11d9",
-    "regional/families/pbl_sfclay_noah/generated/sfclay_ad_meta.json": "f8a3054d5cb6b02cbe6860430a2d165fd6083aabad1a9c3c023a2ca905b16a72",
-    "regional/families/pbl_sfclay_noah/generated/sfclay_tl.cu": "1d2c8c4ada0b4265ae35f6358a1bf57a05d343b25cf775395a34e3c8a7be11ba",
+    "regional/families/pbl_sfclay_noah/generated/sfclay_ad.cu": "c6999b4b9347f2b32ad6da92149e5f0942de1097882889fdbfc5ba39b7c14d37",
+    "regional/families/pbl_sfclay_noah/generated/sfclay_ad_meta.json": "81fb4151eb7246d85580c89459d696abdf00d207a6ccb477d5da005c8a56f179",
+    "regional/families/pbl_sfclay_noah/generated/sfclay_tl.cu": "63faec76f33bf93b46ce758e9b24982f2dba771a342497149950b04abfb9910a",
     "regional/families/pbl_sfclay_noah/generated/ysu_480_ad.cu": "5b363121aa9d98c97315ef3825eaccd5e180fdf652e707b32993e44823f3bdd6",
     "regional/families/pbl_sfclay_noah/generated/ysu_480_ad_meta.json": "b51ac44382b316ab671510f695c5020de9cda16808858fa5716eca8733cf649a",
     "regional/families/pbl_sfclay_noah/generated/ysu_480_tl.cu": "168d3eb7853545909b67c88844de35c85bf1c33c9c770b837b44cb6df38846c0",
@@ -313,7 +350,8 @@
     ],
     "checks": [
      "15 Dec 2026, gpuwm adjoint-test --ad-grad-prec f32 --directions white-dyn on an RTX 5070 Ti (sm_120) under CUDA 13, every verdict PASS: storm32 --steps 1,2, storm32-msf, storm32-diff6off, les48-smag-kessler and les48-tke-thompson --steps 1. Per launched kernel: the dot test in float32 roundings of its terms (at most 0.5 of one), the single adjoint against the double at the same cotangents (within 1e-3 in relative L2, the boundary layer 5.0e-3 against its bar of 1e-2), and central differences of the engine kernel against the single tangent-linear (44 to 76 kernels a case pass, none fails, the rest not judged). Held switches and 2-slot checkpoints on the card and in host memory on storm32. Not run under CUDA 12",
-     "15 Dec 2026, fold check at the tip with e-prep a2c53c8e0e merged, CUDA 13. On a 24 GB sm_89 card tests/test_ad_regional_precision_gpu.py passed (storm32 --steps 1,2: 88 kernels, single against double 2.8e-4 at most, kernel differences 74 pass and none fails, windows 2.0e-4 and 1.9e-4) and les48-smag-kessler PASS. On a 32 GB sm_120 card les48-smag-kessler PASS; les48-tke-thompson, storm32-msf and storm32-diff6off passed every single-precision gate (single against double at most 6.1e-5, 1.1e-3 and 8.7e-3, the last two within what four units in the last place of the inputs move the double adjoint by; kernel differences 51, 77 and 74 pass, none fails) beside a G1 failure of the forward that e-prep's double derivative shows in the same bytes. At 192 x 192 x 50 on the sm_120 card: kernel differences 69 pass and 2 fail in single and in double alike (hail_duration, rain sedimentation), the per-kernel transpose test holds for the three largest kernels, and the window is 3.5e-3 (1 step) and 3.4e-2 (6 steps) from the double gradient, which itself moves by 8.2e-2 from a start four units in the last place away"
+     "15 Dec 2026, fold check at the tip with e-prep a2c53c8e0e merged, CUDA 13. On a 24 GB sm_89 card tests/test_ad_regional_precision_gpu.py passed (storm32 --steps 1,2: 88 kernels, single against double 2.8e-4 at most, kernel differences 74 pass and none fails, windows 2.0e-4 and 1.9e-4) and les48-smag-kessler PASS. On a 32 GB sm_120 card les48-smag-kessler PASS; les48-tke-thompson, storm32-msf and storm32-diff6off passed every single-precision gate (single against double at most 6.1e-5, 1.1e-3 and 8.7e-3, the last two within what four units in the last place of the inputs move the double adjoint by; kernel differences 51, 77 and 74 pass, none fails) beside a G1 failure of the forward that e-prep's double derivative shows in the same bytes. At 192 x 192 x 50 on the sm_120 card: kernel differences 69 pass and 2 fail in single and in double alike (hail_duration, rain sedimentation), the per-kernel transpose test holds for the three largest kernels, and the window is 3.5e-3 (1 step) and 3.4e-2 (6 steps) from the double gradient, which itself moves by 8.2e-2 from a start four units in the last place away",
+     "30 Dec 2026, recorded again without a run on a card, because no compiled program moved: the forward core/kernels/sfclay.cu changed its text (sm_120 builds it from called functions, every other architecture keeps the program it had), and in this family only sfclay_ad.cu, sfclay_tl.cu and sfclay_ad_meta.json moved, by the comment with the forward source's sha256, blank lines and the metadata's copy of that sha256. Both units, compiled with the handlers' own options from the recorded files and from these, give the same CUBIN byte for byte, 16 of 16. First 12 digits of each sha256, double and then single build: NVRTC 13.4.92, sm_120: adjoint 4aa1db0d31b6 and 8b89685a6de8, tangent e19611dcdcb8 and 84214e467fdf; NVRTC 12.9.86, sm_120: adjoint c8fbf8526701 and e64137277d00, tangent a4436cf15a6c and b0865861f5fc; NVRTC 13.4.92, sm_89: adjoint 8e013ea2cd76 and 6585bad71043, tangent 12e9a4425a09 and a5a4a5d30581; NVRTC 12.9.86, sm_89: adjoint fb001c44493d and 55604b69f347, tangent b3d15ca56bb0 and 262a8dab4656. The gates named above were not run again"
     ]
    }
   },
@@ -370,13 +408,14 @@
     "sm_120"
    ],
    "checks": [
-    "24 Dec 2026, gpuwm 3.1.0 at 00cff334a2, strict: on an RTX PRO 6000 Blackwell (sm_120) under CUDA 13 (NVRTC 13.4) and CUDA 12 (12.9), and on an RTX 4090 (sm_89) under CUDA 13 (13.4): tests/test_ad_regional_gpu.py 10 of 10 (storm48-real and storm48calm-real one step among them), test_ad_regional_held_gpu.py 2 of 2, test_ad_regional_les_gpu.py 1 of 1, test_ad_regional_msf_gpu.py 2 of 2, test_ad_regional_outflow_edge_gpu.py 5 of 5 and test_ad_regional_precision_gpu.py 2 of 2. On the RTX 4090 under CUDA 12 (12.9) the same but storm48-real, 21 of 22: its finite-difference reference runs found no card memory beside other jobs"
+    "28 Dec 2026, gpuwm 3.1.3 (the TEMPO and Thompson sources at 00145c6982), strict: on an RTX 5090 (sm_120) under CUDA 13 (NVRTC 13.4) and CUDA 12 (12.9), and on an RTX 4090 (sm_89) under CUDA 13 (13.4): tests/test_ad_regional_gpu.py 10 of 10 (storm48-real and storm48calm-real one step among them), test_ad_regional_held_gpu.py 2 of 2, test_ad_regional_les_gpu.py 1 of 1, test_ad_regional_msf_gpu.py 2 of 2, test_ad_regional_outflow_edge_gpu.py 5 of 5 and test_ad_regional_precision_gpu.py 2 of 2. On the RTX 4090 under CUDA 12 (12.9) 20 of 22: the two real-domain cases were not run there; they passed on the same card under CUDA 13 and on the RTX 5090 under CUDA 12",
+    "30 Dec 2026, after the line of the generated sources that names their forward's sum changed and no other: both forms (WRF's limiter and the closed one) in double and in single, compiled for sm_89 and for sm_120 with NVRTC 13.4 and with NVRTC 12.9, are byte for byte the programs of the sources proven above (8 of 8); and on an RTX 5090 (sm_120), strict, under CUDA 13 and CUDA 12, gpuwm adjoint-test storm32 --steps 1,2 --directions white-dyn --ad-grad-prec f64: passed, G2 89 kernels hold"
    ],
    "files": {
     "headers/ad_dual_rev.cuh": "85b7d2826f5e72d66f3dc0352d0d8ff62cbf0eb771edb4e6d6a34315ee3dfcbe",
     "regional/families/thompson_mp/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "regional/families/thompson_mp/generated/thompson_ad_generated.cu": "469cd5735c8073c4d2d8dbc6ec17737ed6471a44a3fbe1270761ec6fd088efe4",
-    "regional/families/thompson_mp/generated/thompson_ad_generated_closed.cu": "0816f9007b2be0242cc3169dcc51c05f3dd26bbb039bcb07d3829c461d503395",
+    "regional/families/thompson_mp/generated/thompson_ad_generated.cu": "f5fdd34793ab9d15a2cdd30e455c0ce78c27306c59185fdcc8d78b086b57288d",
+    "regional/families/thompson_mp/generated/thompson_ad_generated_closed.cu": "aa44ececd27a88b13d4a5183c6722090e9702df6098f9b11bb035270c753d349",
     "regional/families/thompson_mp/generated/thompson_ad_manifest.json": "99bda152c3315b649c5c54e456643e6ec6c40074aa3afa8934a9dc528d95bb9a",
     "regional/families/thompson_mp/generated/thompson_ad_manifest_closed.json": "99bda152c3315b649c5c54e456643e6ec6c40074aa3afa8934a9dc528d95bb9a",
     "regional/families/thompson_mp/handlers.py": "832c3c3ce60bec6d051e04f79e6a6b886611f5242fdf06bab2b5b1aa4d6525b8",
@@ -399,7 +438,8 @@
      "sm_120"
     ],
     "checks": [
-     "24 Dec 2026, --ad-grad-prec f32 on an RTX 4090 (sm_89) and an RTX PRO 6000 Blackwell (sm_120), each under CUDA 13 (NVRTC 13.4) and CUDA 12 (12.9): tests/test_ad_regional_precision_gpu.py 2 of 2"
+     "28 Dec 2026, --ad-grad-prec f32 on an RTX 4090 (sm_89) and an RTX 5090 (sm_120), each under CUDA 13 (NVRTC 13.4) and CUDA 12 (12.9): tests/test_ad_regional_precision_gpu.py 2 of 2",
+     "30 Dec 2026, after the line of the generated sources that names their forward's sum changed and no other: both forms (WRF's limiter and the closed one) in double and in single, compiled for sm_89 and for sm_120 with NVRTC 13.4 and with NVRTC 12.9, are byte for byte the programs of the sources proven above (8 of 8); and on an RTX 5090 (sm_120), strict, under CUDA 13 and CUDA 12, gpuwm adjoint-test storm32 --steps 1,2 --directions white-dyn --ad-grad-prec f32: passed, G2 89 kernels hold"
     ]
    }
   }

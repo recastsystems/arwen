@@ -12,6 +12,14 @@ from a successful run.
 All-off controls retain the ordinary path, imported TOML bytes and state words.
 WRF `nens` is a random-stream label and never sets the ensemble member count.
 
+`gpuwm run --met-em DIR` and `gpuwm run --wrfinput DIR` run a namelist with `sppt`, `skebs` or `spp_conv/pbl/lsm` as one
+forecast: its files lie where every run puts them, and one line at the start names the patterns that act. A run begun
+without them (3.1.2 and 3.1.3 left `sppt` and `skebs` out at these two doors) and carried on with `--restart` goes on
+without them and says so. `--members 1` runs the same forecast as an ensemble of one.
+
+`spp_conv`, `spp_pbl` or `spp_lsm = 1` in a configuration without `[ensemble]` is one forecast too, with WRF's default
+sizes. A configuration written by `gpuwm import-namelist` declares an ensemble of one member and keeps its `wrfout` files.
+
 For example, an experiment can declare:
 
 ```toml

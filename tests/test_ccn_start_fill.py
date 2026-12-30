@@ -129,3 +129,50 @@ def test_a_scheme_without_a_ccn_scalar_is_untouched():
     state = _state(cfg)
     assert ccn_start_fill(state, cfg) == {}
     assert getattr(state, "qnn", None) is None
+
+
+@pytest.mark.parametrize("cccn", [0.5e9, 1.0e9])
+def test_the_nssl_fill_and_a_packed_members_inflow_take_the_namelists_nssl_cccn(cccn, monkeypatch):
+    """start_em.F:1754-1758: ccn_conc = nssl_cccn/1.225 at the start, and flow_dep_bdy_qnn brings the
+    same number in through every inflow edge.  A run started from real.exe's all-zero QNCCN, and the
+    edges of a packed ensemble, took the default's whatever the namelist said."""
+    from dataclasses import replace
+    import ast
+    import inspect
+    import textwrap
+
+    from types import SimpleNamespace
+
+    from gpuwm.core import microphysics, physics
+    from gpuwm.ensemble import batch_moist
+
+    cfg = validate_run_config(replace(_cfg(18), nssl_cccn=cccn))
+    word = np.float32(np.float32(cccn) / np.float32(1.225))
+    monkeypatch.setattr(microphysics, "cp", np)
+    monkeypatch.setattr(microphysics, "_scheme_init", lambda state, cfg: {})
+    state = SimpleNamespace(qnn=np.zeros((2, 3, 4), np.float32))
+    receipt = physics.microphysics_cold_start(state, cfg)
+    assert (state.qnn == word).all() and receipt["ccn_start_fill"]["value"] == float(word)
+    # A start that carries its own number keeps it.
+    state.qnn[...] = 7.0
+    assert physics.microphysics_cold_start(state, cfg) == {} and (state.qnn == 7.0).all()
+
+    # The packed stage's own inflow statement, evaluated as it stands.
+    stage = ast.parse(textwrap.dedent(inspect.getsource(batch_moist)))
+    found = [node for node in ast.walk(stage) if isinstance(node, ast.If)
+             and ast.unparse(node.test) == "qnn_name in names"]
+    assert len(found) == 1
+    scope = {"cfg": cfg, "qnn_name": "qnn"}
+    exec(compile(ast.Module(body=found[0].body[:2], type_ignores=[]), "stage", "exec"), scope)
+    assert np.float32(scope["inflow"]) == word
+
+
+@pytest.mark.parametrize("selection, expected", [
+    ({"mp_physics": 18}, 0.5e9), ({"mp_physics": 18, "nssl_cccn": 0.5e9}, 0.5e9),
+    ({"mp_physics": 18, "nssl_cccn": 1.0e9}, 1.0e9)])
+def test_an_hrrr_start_is_checked_against_the_namelists_nssl_cccn(selection, expected):
+    """The state starts at nssl_cccn / 1.225; the check after the download asked the default's word of every run."""
+    from gpuwm.ingest.microphysics_cold_start import cold_start_contract
+
+    value = np.float32(expected) / np.float32(1.225)
+    assert cold_start_contract(selection)[1]["qnn"] == (float(value), int(value.view(np.uint32)))

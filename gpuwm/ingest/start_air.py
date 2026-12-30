@@ -148,46 +148,26 @@ def _fetch(row, cycle: datetime, root: Path) -> Path:
 def fetch_records(row, cycle: datetime, root: Path, wanted, name: str) -> Path:
     """The ``(variable, level)`` records ``wanted`` of a table row's file at ``cycle``, by byte ranges through its NOAA
     index, kept as ``name`` in the cache."""
+    from gpuwm import start_files
     from tools import download_hrrr_native_subset as transport
 
-    url = row["transport"]["url"].format(cycle=cycle)
-    folder = root / row["id"] / f"{cycle:%Y%m%d%H}"
-    destination = folder / name
-    if _complete_grib(destination):
-        return destination
-    folder.mkdir(parents=True, exist_ok=True)
-    headers = transport._head(url)
-    size = int(headers["content-length"])
-    payload, _ = transport._request_bytes(url + row["transport"]["index_suffix"])
-    rows = transport._parse_index(payload, size)
-    found = {key: [] for key in wanted}
-    for index, entry in enumerate(rows):
-        key = (entry.variable, entry.level)
-        if key in found:
-            found[key].append(index)
-    bad = {f"{v}:{lev}": len(hits) for (v, lev), hits in found.items() if len(hits) != 1}
-    if bad:
-        raise ValueError(f"{row['id']}: the analysis index does not hold each record once: {bad}")
-    selected = tuple(sorted(hits[0] for hits in found.values()))
-    ranges = transport._coalesce(rows, selected, size)
-    staging = Path(tempfile.mkdtemp(prefix=".start-air-", dir=folder))
-    try:
-        parts = []
-        for number, byte_range in enumerate(ranges):
-            part = staging / f"{number:04d}.part"
-            transport._download_range(url, byte_range, part, 5)
-            parts.append(part)
-        assembled = staging / name
-        with assembled.open("xb") as output:
-            for part in parts:
-                with part.open("rb") as stream:
-                    shutil.copyfileobj(stream, output, 8 * 1024 * 1024)
-        if not _complete_grib(assembled):
-            raise ValueError(f"{row['id']}: the assembled records are not a complete GRIB2 stream")
-        os.replace(assembled, destination)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
-    return destination
+    def select(rows):
+        found = {key: [] for key in wanted}
+        for index, entry in enumerate(rows):
+            key = (entry.variable, entry.level)
+            if key in found:
+                found[key].append(index)
+        bad = {f"{v}:{lev}": len(hits) for (v, lev), hits in found.items() if len(hits) != 1}
+        if bad:
+            raise ValueError(f"the analysis index does not hold each record once: {bad}")
+        return tuple(sorted(hits[0] for hits in found.values()))
+
+    spec = row["transport"]
+    return start_files.fetch(start_files.StartFile(
+        kind="ice" if name == "ice.grib2" else "air", what=f"{spec['what']} of {cycle:%Y-%m-%d %H} UTC", why=spec["why"],
+        urls=tuple(url.format(cycle=cycle) for url in (spec["url"], *spec.get("mirrors", ()))),
+        path=root / row["id"] / f"{cycle:%Y%m%d%H}" / name,
+        records=start_files.Records(transport._parse_index, select, lambda url: url + spec["index_suffix"])))
 
 
 def _decode(row, path: Path):
@@ -457,10 +437,18 @@ def correct_start_air(result, *, grid, valid_time: datetime, source, spec_bdy_wi
     return result, receipt
 
 
-def correct_route_start(result, *, grid, cfg, valid_time: datetime, source):
-    """:func:`correct_start_air` with the domain's relaxation width from its configuration: ``(result, receipt)``."""
-    return correct_start_air(result, grid=grid, valid_time=valid_time, source=source,
-                             spec_bdy_width=int(getattr(cfg, "spec_bdy_width", 5)))
+def correct_route_start(result, *, grid, cfg, valid_time: datetime, source, exp=None):
+    """:func:`correct_start_air` with the domain's relaxation width from its configuration: ``(result, receipt)``.
+
+    Only the outermost domain is corrected; where ``exp`` has nests that start from the source, the run says so."""
+    result, receipt = correct_start_air(result, grid=grid, valid_time=valid_time, source=source,
+                                        spec_bdy_width=int(getattr(cfg, "spec_bdy_width", 5)))
+    # A spawned nest is born from its live parent, not from the source.
+    nests = sum(getattr(dc, "spawn", None) is None for dc in (() if exp is None else exp.domains[1:]))
+    if nests and "vapour_cells_changed" in receipt:
+        _note(f"the outermost domain only: the {nests} nest(s) in it start with the source's own low-level water "
+              "vapour", warning=True)
+    return result, receipt
 
 
 __all__ = ["blend_column_vapour", "correct_route_start", "correct_start_air", "donor_mixing_ratio", "horizontal_weight", "load_rows",

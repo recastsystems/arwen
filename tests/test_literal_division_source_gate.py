@@ -229,7 +229,7 @@ def test_3_0_port_source_exceptions_keep_non_ftz_routes(monkeypatch, strict):
     # dfi_reset: gpuwm.core.dfi compiles it preserving subnormals.
     dfi_py = (REPO_ROOT / "gpuwm/core/dfi.py").read_text(encoding="utf-8")
     assert "options = ('-std=c++17', '--ftz=false')" in dfi_py
-    assert ("compile_module_preserving_subnormals(n, module_source(n), options)"
+    assert ("compile_module_preserving_subnormals(name, module_source(name), options)"
             in dfi_py)
     assert "dfi_reset.cu" in FTZ_FALSE_SOURCES
     # global_*: every production load is kernels.load_module_no_ftz.

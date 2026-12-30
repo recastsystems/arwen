@@ -10,9 +10,9 @@ flags it was given, ``resume`` with the newest checkpoint of the run as well.
 from __future__ import annotations
 
 import argparse
-import tomllib
 from pathlib import Path
 
+from gpuwm.config_authority import config_tables
 from gpuwm import run_stamp
 from gpuwm.resume import LATEST, discover_checkpoint_sets, resolve_resume_checkpoint
 
@@ -37,7 +37,7 @@ def _prepared_payload(path) -> dict | None:
         raw = read_config_authority(path).payload
         if not is_experiment_toml_bytes(raw):
             return None
-        payload = tomllib.loads(raw.decode("utf-8"))
+        payload = config_tables(raw)
     except (OSError, ValueError):
         return None
     return None if "case_data" in payload else payload
@@ -66,7 +66,27 @@ def _checkpoint_folder(run: Path) -> tuple[int, Path] | None:
 
 
 def newest_go_run(config, outdir) -> tuple[Path, Path] | None:
-    """``(run folder, checkpoint folder)`` of the newest checkpoint a go run left, or None.
+    """``(run folder, checkpoint folder)`` of the newest checkpoint a go run left, or None."""
+
+    return next(iter(go_runs(config, outdir)), None)
+
+
+def _run_with(folder) -> Path | None:
+    """The run folder whose checkpoint folder (:data:`_CHECKPOINT_FOLDERS`) ``folder`` is, or None.
+
+    The run's event log tells it where the names alone do not.  Breakage it prevents: the rest of a run under
+    ``--run-stamp off --outdir forecast`` went into the folder above ``forecast``, where a later resume misses it.
+    """
+
+    folder = Path(folder).resolve()
+    runs = [folder.parents[len(parts) - 1] for parts in
+            (Path(leaf).parts for leaf in sorted(_CHECKPOINT_FOLDERS, key=len, reverse=True))
+            if folder.parts[-len(parts):] == parts]
+    return next((run for run in runs if (run / "events.jsonl").is_file()), next(iter(runs), None))
+
+
+def go_runs(config, outdir) -> list[tuple[Path, Path]]:
+    """``(run folder, checkpoint folder)`` of every go run that left a checkpoint, the newest first.
 
     ``outdir`` may be the run folder (``run-...``), the case folder that holds the
     run folders, or a folder that holds the case folder; the case folder
@@ -77,10 +97,9 @@ def newest_go_run(config, outdir) -> tuple[Path, Path] | None:
     config, outdir = Path(config), Path(outdir)
     stem = f"{config.stem}-go"
     # A checkpoint folder named directly answers through the run that owns it.
-    for leaf in sorted(_CHECKPOINT_FOLDERS, key=len, reverse=True):
-        parts = Path(leaf).parts
-        if outdir.resolve().parts[-len(parts):] == parts and discover_checkpoint_sets(outdir):
-            return outdir.resolve().parents[len(parts) - 1], outdir
+    run = _run_with(outdir)
+    if run is not None and discover_checkpoint_sets(outdir):
+        return [(run, outdir)]
     for base in (outdir, outdir / stem, config.parent / stem):
         if not base.is_dir():
             continue
@@ -88,23 +107,70 @@ def newest_go_run(config, outdir) -> tuple[Path, Path] | None:
                         if child.is_dir() and run_stamp.is_run_folder(child))]
         held = [(found, run) for run in runs if (found := _checkpoint_folder(run)) is not None]
         if held:
-            (_, folder), run = max(held, key=lambda item: item[0][0])
-            return run, folder
-    return None
+            return [(run, folder) for (_, folder), run in
+                    sorted(held, key=lambda item: item[0][0], reverse=True)]
+    return []
+
+
+def _whole_checkpoint(runs):
+    """``(run folder, its newest whole checkpoint)`` of the newest of ``runs`` that holds one.
+
+    THE BREAKAGE THIS PREVENTS: a run resumed into a folder of its own and stopped while it wrote its first
+    checkpoint left one torn set there.  Resuming again was refused for it, with the whole checkpoint of the run
+    before in the folder beside it.  A run of another start is another forecast: it is not looked at.
+    """
+
+    def start(run):
+        owner = run_stamp.owning_run(run)
+        return None if owner is None else (run_stamp.parse_stamp(owner) or {}).get("init")
+
+    runs = [row for row in runs if start(row[0]) == start(runs[0][0])]
+    refused = None
+    for run, folder in runs:
+        try:
+            resolution = resolve_resume_checkpoint(folder)
+        except ValueError as error:
+            refused = refused or error
+            print(f"resume: {folder} holds no whole checkpoint, so the run before it is looked at: {error}"
+                  if len(runs) > 1 else f"resume: {folder} holds no whole checkpoint", flush=True)
+            continue
+        for note in resolution.skipped:
+            print(f"resume: skipped newer checkpoint {note}", flush=True)
+        return run, resolution.checkpoint
+    raise refused
 
 
 def continue_line(config, run) -> str | None:
-    """How a run that ended early goes on: its checkpoint's forecast time and the command, or None without one."""
+    """How a run that ended early goes on: its checkpoint's forecast time and the command, or None without one.
 
-    from gpuwm.go_cli import printable
+    A run stopped while it drew its maps has a checkpoint at its last hour, and
+    ``gpuwm resume`` refuses that as finished: what is left is the drawing, into
+    the folder the run draws in itself (``png`` beside its forecast folder).
+    """
+
+    from gpuwm.go_cli import _checkpoint_run_record, _drawing_line, printable
 
     try:
         found = _checkpoint_folder(Path(run))
         if found is None:
             return None
         held = resolve_resume_checkpoint(found[1]).checkpoint_set
+        elapsed, length = _checkpoint_seconds(held.handle)
     except (OSError, ValueError):
         return None
+    if elapsed is not None and length is not None and elapsed >= length:
+        frames = next((folder for folder in (found[1] / "wrfout", found[1])
+                       if next(folder.glob("wrfout_d*"), None) is not None), None)
+        plan = (_checkpoint_run_record(held.handle) or {}).get("plan") or {}
+        ran = plan.get("run_options") or {}
+        products = str(ran.get("render_products") or "")
+        if frames is None or products.strip().lower() == "none":
+            return None
+        # The line a finished run gives for maps it could not draw: its own products, section, folder and scales.
+        return (f"go: the forecast itself is finished, to {held.valid_time:%Y-%m-%d %H:%M} UTC. Draw its maps: "
+                + _drawing_line({"run": found[1], "wrfout_dir": frames, "render": found[1].parent / "png",
+                                 "render_products": products, "render_section": ran.get("render_section"),
+                                 "config": plan.get("config_source") or config}))
     return (f"go: this forecast can go on from its checkpoint at {held.valid_time:%Y-%m-%d %H:%M} UTC: "
             + printable(["gpuwm", "resume", config, "--outdir", run]))
 
@@ -200,10 +266,41 @@ def _checkpoint_seconds(checkpoint) -> tuple[float | None, float | None]:
     return (float(elapsed) if isinstance(elapsed, (int, float)) else None), stored_run_seconds(header)
 
 
+def _configured_seconds(config) -> float | None:
+    """``[experiment].run_seconds`` of ``config``, or None where it names none."""
+
+    from gpuwm.config_authority import read_config_authority
+
+    try:
+        table = config_tables(read_config_authority(config).payload).get("experiment")
+        return float(table["run_seconds"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _longer_hours(args, config, checkpoint) -> float | None:
-    """How many hours the forecast is to reach, where that is past its run's end, or None."""
+    """How many hours the forecast is to reach, where that is past its run's end or ``config``'s, or None.
+
+    THE BREAKAGE THIS PREVENTS: ``gpuwm resume CONFIG --hours 24`` of a 12 h forecast that stopped at hour 15 left a
+    run of 24 h.  The same line again went on under CONFIG, whose end is hour 12, and was refused as finished.
+    """
+
+    from gpuwm.go_cli import _checkpoint_run_record, printable
 
     elapsed, length = _checkpoint_seconds(checkpoint)
+    own = _configured_seconds(config)
+
+    # As typed: with the folder this run was found in, the checkpoint it was named by, and a path with a space in quotes.
+    named = str(getattr(args, "from_checkpoint", LATEST))
+    again = printable(["gpuwm", "resume", config, *([] if named == LATEST else ["--from", named]),
+                       *([] if Path(args.outdir) == Path("out/run") else ["--outdir", args.outdir])])
+
+    def finished() -> ValueError:
+        return ValueError(
+            f"this forecast is finished: {Path(checkpoint).name} is its last hour "
+            f"({length / 3600.0:g} h). Next: run it longer with "
+            f"{again} --hours N, N past {length / 3600.0:g}.")
+
     hours = getattr(args, "hours", None)
     if hours is None:
         # A configuration edited to a longer run asks for the same thing.
@@ -211,18 +308,24 @@ def _longer_hours(args, config, checkpoint) -> float | None:
         hours = float(asked) / 3600.0 if isinstance(asked, (int, float)) else None
         if hours is None or length is None or hours * 3600.0 <= length:
             if elapsed is not None and length is not None and elapsed >= length:
-                raise ValueError(
-                    f"this forecast is finished: {Path(checkpoint).name} is its last hour "
-                    f"({length / 3600.0:g} h). Next: run it longer with "
-                    f"gpuwm resume {config} --hours N, N past {length / 3600.0:g}.")
-            return None
+                raise finished()
+            if own is None or length is None or own >= length:
+                return None
+            # The newest run is the one --hours made longer: it goes on to its own end, not to CONFIG's.
+            source = ((_checkpoint_run_record(Path(checkpoint)) or {}).get("plan") or {}).get("config_source")
+            return length / 3600.0 if source and LONGER_FOLDER in Path(source).parts else None
     if length is None:
         raise ValueError(f"{checkpoint} does not record how long its forecast was, so it cannot be "
-                         f"run longer. Next: start a longer forecast with gpuwm go {config}.")
+                         f"run longer. Next: start a longer forecast with {printable(['gpuwm', 'go', config])}.")
     if hours * 3600.0 < length:
         raise ValueError(f"--hours {hours:g} is before the end of this forecast ({length / 3600.0:g} h). "
                          "Next: leave --hours out to finish it, or give a later hour.")
-    return None if hours * 3600.0 == length else float(hours)
+    if hours * 3600.0 == length:
+        if elapsed is not None and elapsed >= length:
+            raise finished()
+        if own in (None, length):
+            return None
+    return float(hours)
 
 
 def _longer_command(args, config, checkpoint, *, case: Path, hours: float) -> list[str] | None:
@@ -278,18 +381,38 @@ def _longer_command(args, config, checkpoint, *, case: Path, hours: float) -> li
     return command + _runs_own_words(ran, options)
 
 
+#: The recorded run options a continuation carries on, in ``go``'s spelling, each with
+#: the value that is ``go``'s own and needs no word.
+_RUNS_OWN_OPTIONS = (("render_products", "--products", None), ("render_section", "--section", None),
+                     ("keep_checkpoints", "--keep-checkpoints", 1), ("publish_root", "--publish-root", None),
+                     ("publish_cmd", "--publish-cmd", None), ("devices", "--devices", None),
+                     ("forecast_tiles", "--tiles", None), ("forecast_tiles_vram_gib", "--tiles-vram-gib", None),
+                     ("edge_hold", "--edge-hold", None))
+
+
 def _runs_own_words(ran: dict, options: list[str]) -> list[str]:
-    """What the run was asked to draw and write, for the command that goes on from it.
+    """What the run was asked to draw, write and keep, for the command that goes on from it.
 
     THE BREAKAGE THIS PREVENTS: a run started with ``--products refl`` and stopped was
     resumed with every product drawn, because only the resume's own options were passed on.
+    One started with an ``xsec:`` product and its ``--section`` could not be resumed at all:
+    the product was carried, the line was not, and go refused the product without its line.
     """
 
+    # A resume that says "whole on the card" takes no tile limit along, and one that names a limit runs in tiles.
+    if ("--tiles", "off") in zip(options, options[1:]):
+        ran = {**ran, "forecast_tiles_vram_gib": None}
+    if "--tiles-vram-gib" in options and ran.get("forecast_tiles") == "off":
+        ran = {**ran, "forecast_tiles": None}
     words = []
-    if ran.get("render_products") and "--products" not in options:
-        words += ["--products", str(ran["render_products"])]
+    for key, flag, usual in _RUNS_OWN_OPTIONS:
+        value = ran.get(key)
+        if value is not None and value != "" and value != usual and flag not in options:
+            words.append(f"{flag}={value}")     # joined: a line can begin with a minus sign
     if ran.get("grib2") and "--grib2" not in options:
         words.append("--grib2")
+    if ran.get("verify_visuals") is False and "--no-verify-visuals" not in options:
+        words.append("--no-verify-visuals")
     return words
 
 
@@ -300,7 +423,7 @@ def resume_command(args, config) -> list[str] | None:
     its inputs: ``run --restart`` continues those where they are.
     """
 
-    from gpuwm.go_cli import _checkpoint_run_record, _run_folder_authority
+    from gpuwm.go_cli import _checkpoint_run_record, _run_folder_authority, printable
 
     config, outdir = Path(config), Path(args.outdir)
     prepared_route = _prepared_payload(config) is not None
@@ -309,29 +432,30 @@ def resume_command(args, config) -> list[str] | None:
         return None
     if named:
         checkpoint = resolve_resume_checkpoint(outdir, args.from_checkpoint).checkpoint.resolve()
-        run = run_stamp.owning_run(checkpoint)
-        run = checkpoint.parent if run is None else Path(run)
+        # A run of `gpuwm go --run-stamp off` has no stamped folder. Breakage it prevents: its rest was sent into the
+        # checkpoint's own folder, which go refuses.
+        run = Path(run_stamp.owning_run(checkpoint) or _run_with(checkpoint.parent) or checkpoint.parent)
     else:
-        found = newest_go_run(config, outdir)
-        if found is None:
+        runs = go_runs(config, outdir)
+        if not runs:
             if not prepared_route:
                 return None
             raise ValueError(
                 f"no gpuwmrst_d*.npz checkpoint under {outdir} or "
                 f"{config.parent / (config.stem + '-go')}, so there is no forecast to continue. A "
                 "run writes them every restart_interval_s. Next: name the run folder with "
-                f"--outdir RUN_DIR, or start the forecast with gpuwm go {config}.")
-        run, folder = found
-        resolution = resolve_resume_checkpoint(folder)
-        for note in resolution.skipped:
-            print(f"resume: skipped newer checkpoint {note}", flush=True)
-        checkpoint = resolution.checkpoint
+                f"--outdir RUN_DIR, or start the forecast with {printable(['gpuwm', 'go', config])}.")
+        run, checkpoint = _whole_checkpoint(runs)
         if (not prepared_route and _checkpoint_run_record(checkpoint) is None
                 and _run_folder_authority(run) is None):
             return None
     # The forecast of a --prepare-only preparation lies in <run folder>/forecast, the folder a stopped run names.
     # Breakage it prevents: the rest was sent into that folder, over the checkpoint it goes on from, and refused.
+    # A run started with --run-stamp off has no such name, but its folder holds the run's manifest, above chain/run.
+    # Breakage it prevents: the same refusal for every run without a stamp.
     owner = run_stamp.owning_run(run)
+    if owner is None:
+        owner = next((folder for folder in [run, *run.parents][:4] if (folder / "run-manifest.json").is_file()), None)
     case = run if owner is None else owner.parent
     longer = _longer_hours(args, config, checkpoint)
     if longer is not None:

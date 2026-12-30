@@ -62,6 +62,12 @@ _ROUTE_NAMES = ("initial state", "boundary snapshot", "child surface",
 def _good_frame(tmp_path) -> Path:
     path = tmp_path / "wrfout_d01_1974-04-03_12_00_00"
     _deep_history(path, datetime(1974, 4, 3, 12), nz=8)
+    # A packed field sends the land surface to the helper program, as every file went before parent_window.
+    with netCDF4.Dataset(path, "a") as dataset:
+        field = (dataset["TSK"] if "TSK" in dataset.variables else
+                 dataset.createVariable("TSK", "f4", ("Time", "south_north", "west_east")))
+        field.scale_factor = 1.0
+        field[:] = 280.0
     return path
 
 

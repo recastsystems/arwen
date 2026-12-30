@@ -316,3 +316,30 @@ def test_the_device_leg_reads_the_pool_and_never_memgetinfo(monkeypatch,
 
     report = capfd.readouterr().err
     assert "11.00 GiB held by this process's CuPy pool" in report
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the test sends itself a POSIX signal")
+def test_a_stop_that_python_drops_is_delivered_again(tmp_path):
+    """THE BREAKAGE (30 Dec 2026): Ctrl-C on ``gpuwm downscale --follow`` fell into the clean-up of a weak reference, where
+    Python drops every exception.  The run said that it stops, and went on for two more places to its end."""
+    script = tmp_path / "stopped.py"
+    script.write_text(
+        "import os, signal, time, weakref\n"
+        "from gpuwm.signal_report import report_on_signal\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"     # a suite in the background hands on "ignored"
+        "class Thing: pass\n"
+        "def cleaned(_):\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "    for _ in range(1000): pass\n"
+        "thing = Thing(); held = weakref.ref(thing, cleaned)\n"
+        "try:\n"
+        "    with report_on_signal('gpuwm downscale', stoppable=True):\n"
+        "        del thing\n"
+        "        time.sleep(20)\n"
+        "        print('went on')\n"
+        "except KeyboardInterrupt:\n"
+        "    print('stopped')\n", encoding="utf-8")
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+    assert done.stdout == "stopped\n", done.stderr
+    assert done.stderr.count("SIGINT (signal 2)") == 1 and "Exception ignored" not in done.stderr

@@ -860,15 +860,29 @@ def kernel_source(directory: Path, snow_moments: str = "upstream") -> str:
 def float_blob(blob, layout):
     """The binary64 tempo_init blob as binary32; a value that does not fit is refused by name."""
     import numpy as np
+    from gpuwm.ingest import host_arrays
 
-    with np.errstate(over="ignore"):
-        out = np.asarray(blob, dtype=np.float64).astype(np.float32)
-    bad = ~np.isfinite(out) & np.isfinite(np.asarray(blob, dtype=np.float64))
-    if bad.any():
+    blob = host_arrays.contiguous(blob)
+    out = np.empty(blob.shape, dtype=np.float32)
+    if not host_arrays.copy_float32(out, blob):
+        raise TypeError(f"TEMPO fast: the tables are {blob.dtype} {blob.shape}, not one line of binary64 values")
+    if not host_arrays.all_finite(out):
+        infinite = lambda part: part.size and not host_arrays.all_finite(part)
         names, o = [], 0
         for name, n in layout:
-            if bad[o:o + n].any():
+            # An infinity TEMPO itself stores stays one; a value that only binary32 cannot hold is refused.
+            if infinite(out[o:o + n]) and _overflows(blob[o:o + n], out[o:o + n]):
                 names.append(name)
             o += n
-        raise ValueError("TEMPO fast: table values overflow binary32 in " + ", ".join(names))
+        if names:
+            raise ValueError("TEMPO fast: table values overflow binary32 in " + ", ".join(names))
     return out
+
+
+def _overflows(wide, narrow) -> bool:
+    """Whether more of ``narrow`` than of ``wide`` is not finite."""
+    import numpy as np
+    from gpuwm.ingest import host_arrays
+
+    most = float(np.finfo(np.float64).max)
+    return host_arrays.outside(narrow, -most, most) > host_arrays.outside(wide, -most, most)

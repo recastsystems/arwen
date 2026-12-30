@@ -1,5 +1,4 @@
 """A refused include tree stays a compiler fallback without repeated scans."""
-from pathlib import Path
 import pytest
 from gpuwm.kernel_dependencies import include_tree_dependencies
 
@@ -12,11 +11,12 @@ def test_refused_tree_is_scanned_once_and_stays_refused(tmp_path, monkeypatch):
     (root / 'escape.h').write_text('#define OUTSIDE "../outside.h"\n#include OUTSIDE\n')
     (tmp_path / 'outside.h').write_text('int outside;\n')
     scans = []
-    original = Path.rglob
-    def counted(path, pattern):
-        scans.append(path)
-        return original(path, pattern)
-    monkeypatch.setattr(Path, 'rglob', counted)
+    from gpuwm import kernel_dependencies
+    original = kernel_dependencies._tree_rows
+    def counted(folder, *rest):
+        scans.append(folder)
+        return original(folder, *rest)
+    monkeypatch.setattr(kernel_dependencies, '_tree_rows', counted)
     snapshots = {}
     for _ in range(3):
         with pytest.raises(ValueError, match='escape include roots'):

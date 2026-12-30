@@ -48,7 +48,7 @@
   },
   "composition": {
     "name": "rw-wps-aifs-single-grib2.composition.json",
-    "sha256": "dcbd1b9ca4fb60544f969f6c495d9bde38cb93fd60673b737b298efa906a84e5"
+    "sha256": "9dca70374b96f63640ed3f6b5348610e00434a5fc177adfae058f65b98fde152"
   },
   "contributing_sources": [
     {

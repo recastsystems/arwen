@@ -385,7 +385,7 @@ def _child_call(monkeypatch, cfg, statics):
 
     def landuse_init(*args, **kwargs):
         seen["landuse"] = kwargs
-        return None
+        return SimpleNamespace(ivgtyp=args[0])
 
     def mosaic_inputs(cfg, static, **kwargs):
         seen["mosaic"] = kwargs

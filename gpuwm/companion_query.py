@@ -8,9 +8,9 @@ import contextlib
 import hashlib
 import json
 import sys
-import tomllib
 from pathlib import Path
 from datetime import date, datetime, time
+from gpuwm.config_authority import config_tables
 
 
 def inspect_configuration(path: Path) -> dict:
@@ -20,7 +20,7 @@ def inspect_configuration(path: Path) -> dict:
     path = path.resolve(strict=True)
     payload = path.read_bytes()
     exp = load_experiment(path)
-    raw = tomllib.loads(payload.decode("utf-8-sig"))
+    raw = config_tables(payload)
     domains = native_domain_outlines(exp)
     if hashlib.sha256(path.read_bytes()).digest() != hashlib.sha256(payload).digest():
         raise ValueError("The configuration changed while its map outline was being read; refresh it.")

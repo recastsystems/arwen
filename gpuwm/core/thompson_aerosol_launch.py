@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-from functools import lru_cache
 
 import numpy as np
 
+from gpuwm.core.device_cache import cuda_cache
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
+from gpuwm.core.settled import by_card
 from gpuwm.core.state import DTYPE
 
 
@@ -120,7 +121,7 @@ def hail_aware_scope(enabled: bool):
         _HAIL_AWARE.reset(token)
 
 
-@lru_cache(maxsize=None)
+@cuda_cache(maxsize=None)
 def _hail_module(name: str, deep: tuple[tuple[str, int], ...] = ()):
     """Compile the hail image with its measured noncontracting arithmetic.
 
@@ -147,6 +148,7 @@ def _hail_module(name: str, deep: tuple[tuple[str, int], ...] = ()):
     return module
 
 
+@by_card(rests_on=lambda: (_HAIL_AWARE.get(), _ACTIVE_VERSION.get(), get_kernel, get_kernel_int_defines))
 def aerosol_kernel(module: str, func: str,
                    deep: tuple[tuple[str, int], ...] = ()):
     """``get_kernel(module, func)`` compiled for the active generation.

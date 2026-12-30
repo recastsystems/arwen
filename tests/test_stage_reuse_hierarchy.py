@@ -274,6 +274,30 @@ def test_runplan_reuses_preparation_across_forecast_controls(
     assert second["verified_prepared_arrays"] > 0
 
 
+@pytest.mark.parametrize("line", ["epssm = 0.3", "slope_rad = 1", 'lbc_outflow = "forcing"', "target_cfl = 1.1"])
+def test_a_one_domain_preparation_is_made_again_for_an_edited_forecast_setting(tmp_path, monkeypatch, line):
+    """Its forecast is bound to the config the preparation read, so a reused one runs the old setting or refuses."""
+    monkeypatch.setattr(stage_reuse, "engine_source_identity", lambda: dict(ENGINE))
+    config = _write_two_domain_config(tmp_path)
+    head, first, _child = config.read_text().split("[[domain]]")
+    config.write_text(head + "[[domain]]" + first)
+    assert len(load_experiment(config).domains) == 1
+    root = tmp_path / "prepared"
+    calls = []
+
+    def prepare():
+        calls.append("prepare")
+        _domain(root, 1)
+
+    arguments = ["--experiment-config", str(config)]
+    _prepare_stage(root, arguments=arguments, stated={}, run=prepare)
+    assert _prepare_stage(root, arguments=arguments, stated={}, run=prepare)["decision"] == stage_reuse.REUSE
+    config.write_text(config.read_text().replace("[shared]", "[shared]\n" + line))
+    load_experiment(config)
+    assert _prepare_stage(root, arguments=arguments, stated={}, run=prepare)["decision"] == stage_reuse.REBUILD
+    assert calls == ["prepare", "prepare"]
+
+
 @pytest.mark.parametrize("mutation", ["vertical", "physics", "geometry", "initial-bubble"])
 def test_scientific_preparation_changes_remain_bound(bound_tree, tmp_path, mutation):
     config = _write_two_domain_config(tmp_path)

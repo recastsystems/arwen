@@ -6,10 +6,14 @@ uses the common WOOF compiler route and shared float32 math routines.
 """
 from __future__ import annotations
 import numpy as np
+from gpuwm.core import column_lanes
 from gpuwm.core.kernels import get_kernel, get_kernel_int_defines
 
 
-VERTICAL_LEVEL_BOUNDS = (2, 512)
+#: The depths of the frame form. A deeper column runs from a workspace: with 512 levels the arrays in the frame
+#: reserve 18 GiB on a 16 GB card.
+LEVEL_TIERS = tuple(depth for depth in (128, 256) if depth <= column_lanes.LIN_FRAME_LEVELS)
+VERTICAL_LEVEL_BOUNDS = (2, 1024)
 
 
 def launch_lin(theta, qv, qc, qr, qi, qs, qg, rho, pii, pressure, z, dz, ht,
@@ -19,8 +23,8 @@ def launch_lin(theta, qv, qc, qr, qi, qs, qg, rho, pii, pressure, z, dz, ht,
     if len(theta.shape) != 3:
         raise ValueError(f"Lin fields must be 3-D, got {theta.shape}")
     nz, ny, nx = theta.shape
-    if nz < 2 or nz > 512:
-        raise ValueError(f"Lin needs 2..512 levels to retain complete sedimentation, got {nz}")
+    if nz < 2 or nz > VERTICAL_LEVEL_BOUNDS[1]:
+        raise ValueError(f"Lin needs 2..{VERTICAL_LEVEL_BOUNDS[1]} levels to retain complete sedimentation, got {nz}")
     if not np.isfinite(dt) or dt <= 0:
         raise ValueError(f"dt must be finite and positive, got {dt}")
     volumes = (theta,qv,qc,qr,qi,qs,qg,rho,pii,pressure,z,dz)
@@ -31,14 +35,15 @@ def launch_lin(theta, qv, qc, qr, qi, qs, qg, rho, pii, pressure, z, dz, ht,
     for a in surfaces:
         if a.shape != (ny,nx) or a.dtype != np.float32 or not a.flags.c_contiguous:
             raise ValueError("Lin surfaces must be contiguous float32 (ny,nx)")
-    capacity = next(tier for tier in (128,256,512) if tier >= nz)
+
+    capacity = next((tier for tier in LEVEL_TIERS if tier >= nz), None) or column_lanes.capacity("lin", nz)
     if kernel is None:
         kernel = (get_kernel("lin", "lin_column") if capacity == 128 else
                   get_kernel_int_defines("lin", "lin_column", (("LIN_KMAX", capacity),)))
     ncol = ny*nx
-    kernel(((ncol+31)//32,), (32,),
-           (*volumes, ht, rainnc, rainncv, snownc, snowncv, graupelnc,
-            graupelncv, sr, np.float32(dt), np.int32(nz), np.int32(ncol)))
+    column_lanes.launch(kernel, "lin", nz, ncol,
+                        (*volumes, ht, rainnc, rainncv, snownc, snowncv, graupelnc,
+                         graupelncv, sr, np.float32(dt), np.int32(nz), np.int32(ncol)), block=32)
 
 
 import cupy as cp
@@ -79,13 +84,14 @@ def launch_refl10cm_lin(qv, qr, qs, qg, t, p, refl):
     from gpuwm.core.refl import _device_tables, radar_init, _check_fields
     nz, ny, nx = refl.shape
     _check_fields(dict(qv=qv,qr=qr,qs=qs,qg=qg,t=t,p=p,refl=refl),refl.shape)
-    if nz > 512:
-        raise ValueError("Lin radar columns above 512 levels cannot retain the melting-level scan")
+    if nz > VERTICAL_LEVEL_BOUNDS[1]:
+        raise ValueError(f"Lin radar columns above {VERTICAL_LEVEL_BOUNDS[1]} levels cannot retain the melting-level scan")
     rc=radar_init(0)
-    kernel=get_kernel_int_defines("lin_refl", "refl10cm_lin_column", (("REFL_KMAX",nz),))
-    kernel(((ny*nx+31)//32,),(32,),
-           (qv,qr,qs,qg,t,p,_device_tables(),np.float64(rc.k_w),
-            np.float64(rc.m_w_0.real),np.float64(rc.m_w_0.imag),
-            np.float64(rc.m_i_0.real),np.float64(rc.m_i_0.imag),
-            np.float64(209.4393310546875),np.float64(4.0e6),refl,
-            np.int32(nz),np.int32(ny),np.int32(nx)))
+    kernel=get_kernel_int_defines("lin_refl", "refl10cm_lin_column",
+                                  column_lanes.defines("lin_refl", nz) or (("REFL_KMAX",nz),))
+    column_lanes.launch(kernel, "lin_refl", nz, ny*nx,
+                        (qv,qr,qs,qg,t,p,_device_tables(),np.float64(rc.k_w),
+                         np.float64(rc.m_w_0.real),np.float64(rc.m_w_0.imag),
+                         np.float64(rc.m_i_0.real),np.float64(rc.m_i_0.imag),
+                         np.float64(209.4393310546875),np.float64(4.0e6),refl,
+                         np.int32(nz),np.int32(ny),np.int32(nx)), block=32)

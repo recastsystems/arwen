@@ -252,6 +252,72 @@ def test_fast_deformation_is_the_ordinary_one_to_rounding(bx, by, phb3d, moist):
     assert moved, "the fast deformation gave the ordinary words: the fast unit did not run"
 
 
+def _mapped_smag_source():
+    """The text arwen_plus_rk3_slow.mapped_deformation compiles, and its options."""
+    from gpuwm.core import dycore_fast, kernels
+    return (kernels._preamble().replace("size_t", "int") + "typedef int SmagIndex;\n"
+            + (dycore_fast._KDIR / "smag_deform_fast.cu").read_text(encoding="utf-8"),
+            (*dycore_fast.FAST_UNIT_OPTIONS, "-DGPUWM_SMAG_MAPPED=1"))
+
+
+def test_the_d22_slope_sum_keeps_a_form_for_each_kind_of_card():
+    """Why smag_deform_fast.cu writes the sum ``tmpzy22`` twice, behind ``__CUDA_ARCH__ >= 1000``.
+
+    The text names every product that is joined with a sum.  The names hold what NVRTC 13.4.92 chose when the text left it
+    the choice, so that a forecast kept its words.  In this one sum it chose by the kind of card: for sm_100 and sm_120 it
+    joined two of the four products, for sm_75 to sm_90 none.  THE BREAKAGE THIS PREVENTS: one form for every card, which
+    moves the last digit of D22, and with it every forecast, on one of the two kinds."""
+    pytest.importorskip("cupy")
+    from tools.literal_division_census import compile_ptx
+    source, options = _mapped_smag_source()
+    switch = "__CUDA_ARCH__ >= 1000"
+    assert source.count(f"#if {switch}\n") == 1
+    ptx = lambda text, arch: compile_ptx(text, (*options, "--fmad=false", f"-arch=compute_{arch}",
+                                                "--device-as-default-execution-space"))
+    joined, apart = source.replace(switch, "1"), source.replace(switch, "0")
+    try:
+        found = {arch: ptx(source, arch) for arch in (89, 90, 100, 120)}
+    except (AttributeError, OSError) as missing:
+        pytest.skip(f"no NVRTC here: {missing}")
+    for arch, program in found.items():
+        assert program == ptx(joined if arch >= 100 else apart, arch), f"sm_{arch} takes the other kind's sum"
+    assert ptx(joined, 89).count("fma.rn") > ptx(apart, 89).count("fma.rn")
+
+
+@requires_gpu
+@pytest.mark.gpu
+@pytest.mark.parametrize("seed", [3, 4])
+def test_the_two_deformation_programs_write_the_same_words(seed):
+    """The ordinary program and the one ArWen+ takes on a mapped domain, on the same fields, word for word.
+
+    THE BREAKAGE THIS PREVENTS: both are compiled from smag_deform_fast.cu, each by itself.  While the text left open which
+    products join a sum, NVRTC 12.9.86 (the compiler of CUDA 12) joined others in the one than in the other: D11, D22 and D12
+    parted in the last digit, and so did a forecast with ArWen+ from one without it.  The third arm forbids the compiler to join
+    anything by itself: other words there mean that the text has a sum of products that is not written out."""
+    import cupy as cp
+    from gpuwm.core import dycore_fast, kernels
+    nz, ny, nx = 30, 83, 97
+    arrays = _smag_fields(nz, ny, nx, phb3d=True, seed=seed)
+    arrays[3] = cp.asarray(np.random.default_rng(seed).normal(0.0, 60.0, (nz + 1, ny, nx)).astype(np.float32))
+    scalars = [np.float32(1 / 3000.0), np.float32(1 / 3000.0), np.float32(3000.0), np.float32(3000.0),
+               np.float32(1.6), np.float32(-0.7), np.float32(0.1), np.int32(1)]
+    dims = [np.int32(n) for n in (nz, ny, nx, 1, 1, 1)]
+    source, options = _mapped_smag_source()
+    build = lambda extra: kernels._load_module_preserving_subnormals(
+        "smag_deform_mapped", source, (*options, *extra)).get_function("wrf_smag_deform_fast")
+    words = {}
+    for name, kernel in (("ordinary", dycore_fast.get_kernel("smag_deform_fast", "wrf_smag_deform_fast")),
+                         ("mapped", build(())), ("mapped, nothing joined by the compiler", build(("--fmad=false",)))):
+        out = [cp.full((nz, ny, nx), np.nan, cp.float32) for _ in range(3)]
+        kernel(((nx + 31) // 32, (ny + 7) // 8, nz), (32, 8, 1), tuple(arrays + scalars + out + dims))
+        words[name] = [cp.asnumpy(a) for a in out]
+    for name, found in words.items():
+        for tensor, ordinary, other in zip(("d11", "d22", "d12"), words["ordinary"], found):
+            assert np.isfinite(ordinary).all() and np.ptp(ordinary) > 0, tensor
+            parted = int((ordinary.view(np.uint32) != other.view(np.uint32)).sum())
+            assert parted == 0, f"{name}: {parted} of {other.size} words of {tensor} differ from the ordinary program"
+
+
 def _pd_case(seed):
     """A last-stage positive-definite step of one species on a specified-boundary domain."""
     import cupy as cp

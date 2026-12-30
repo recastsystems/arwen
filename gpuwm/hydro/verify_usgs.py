@@ -4,7 +4,9 @@ import argparse
 import os
 from pathlib import Path
 import shutil
-import subprocess
+import sys
+
+from gpuwm import offline
 
 
 def _binary() -> str:
@@ -63,7 +65,11 @@ def _execute(args: argparse.Namespace) -> int:
         tail = [table, args.source, args.out]
     else:
         tail = [args.observations, args.out]
-    return subprocess.run([_binary(), command, *map(str, tail)], check=False).returncode
+    try:
+        return offline.run([_binary(), command, *map(str, tail)], program="rw_nextgen_verify", check=False).returncode
+    except offline.NotAsked as error:
+        print(f"gpuwm hydro verify-usgs: {error}", file=sys.stderr)
+        return 2
 
 
 #: Where each command writes, and what each of its own options is: one line of

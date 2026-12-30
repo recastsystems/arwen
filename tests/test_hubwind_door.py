@@ -192,3 +192,28 @@ def test_the_frames_token_names_a_span_a_digest_or_a_record():
     digest = hubwind._frames_token([], ["/x/wrfout_d01_a"])
     assert digest.startswith("frames") and digest != hubwind._frames_token([], ["/x/wrfout_d01_b"])
     assert hubwind._frames_token([], ["/x/a"], "-1").endswith("-t-1")
+
+
+def test_the_light_frames_between_the_hours_do_not_end_the_render(tmp_path, monkeypatch):
+    """`gpuwm render RUN/wrfout_* --products all` on a run with [output] full_history_interval_s: the light frames
+    hold no winds on levels, and one of them in the hub-height request ended the render with no map at all."""
+    whole, light = (tmp_path / f"wrfout_d01_2026-12-10_13_{minute}_00" for minute in ("00", "15"))
+    for frame in (whole, light):
+        frame.write_bytes(b"x")
+    monkeypatch.setattr(rendering, "_file_variables",
+                        lambda path: set(hubwind._HUB_FIELDS) if path == whole else {"T2", "HGT"})
+    monkeypatch.setattr(rendering, "require_renderer", lambda: Path("/native/renderer"))
+    monkeypatch.setattr(rendering, "_history_series_record", lambda path: ("one place", ()))
+    monkeypatch.setattr(rendering, "_grid_spacing_m", lambda path: 3000.0)
+    monkeypatch.setattr(hubwind, "_publish_hubwind_receipt", lambda *a: None)
+    asked, ordinary = [], []
+    monkeypatch.setattr(rustwx, "run_hubwind_renderer", lambda renderer, manifest, theme=None: asked.append(
+        json.loads(Path(manifest).read_text(encoding="utf-8"))["inputs"]) or {"maps": [], "receipt": "r"})
+    monkeypatch.setattr(rendering, "render_main", lambda args: ordinary.append(args.wrfout) or 0)
+    args = SimpleNamespace(
+        wrfout=[str(whole), str(light)], products="all", list_products=False, pair=None, compare=None, diff=None,
+        engine="rust", hubwind_config=None, size="auto", timeidx="all", out=str(tmp_path / "png"), run_stamp="off",
+        theme=None)
+    assert hubwind.render(args) == 0
+    assert asked == [[str(whole.resolve())]]
+    assert ordinary == [[str(whole), str(light)]]

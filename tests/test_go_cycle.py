@@ -237,6 +237,28 @@ def test_go_cycle_latest_is_resolved_under_the_posting_rule(tmp_path, monkeypatc
     assert not seen["options"].get("as_posted")
 
 
+@pytest.mark.parametrize("typed, read", [
+    ("2026-12-20T00Z", "2026-12-20T00"), ("2026-12-20T06:00", "2026-12-20T06"),
+    ("2026-12-20T00:00:00Z", "2026-12-20T00"), ("2026-12-20T12+00:00", "2026-12-20T12"),
+    ("2026-12-20T00", "2026-12-20T00"), ("latest", "latest"),
+    # Not one UTC hour: left as typed, for the command to refuse.
+    ("2026-12-20T00:30Z", "2026-12-20T00:30Z"), ("2026-12-20T00-06:00", "2026-12-20T00-06:00"),
+    ("2026-12-20", "2026-12-20")])
+@pytest.mark.parametrize("words", [
+    ["go", "c.toml", "--cycle"], ["go", "--center=35,-97", "--init"], ["fetch", "--source", "gfs", "--cycle"],
+    ["domain", "--point=35,-97", "--out", "c.toml", "--cycle"],
+    ["domain", "--point=35,-97", "--out", "c.toml", "--cycle", "2026-12-20T00", "--boundary-cycle"]])
+def test_a_cycle_typed_as_gpuwm_prints_it_is_read(monkeypatch, words, typed, read):
+    """gpuwm prints 2026-12-20T00Z, and every command refused a cycle copied from there."""
+    from gpuwm import capabilities, provenance_gate
+    seen = []
+    monkeypatch.setattr(provenance_gate, "announce", lambda *args: None)
+    monkeypatch.setattr(capabilities, "require_for_command", lambda *args: None)
+    monkeypatch.setattr(cli, "_dispatch", lambda args: seen.append(args) or 0)
+    assert cli.main([*words, typed]) == 0
+    assert getattr(seen[0], words[-1][2:].replace("-", "_")) == read
+
+
 # ---------------------------------------------------------------------------
 # run-plan run_options.cycle
 # ---------------------------------------------------------------------------

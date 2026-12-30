@@ -17,7 +17,8 @@ import pytest
 
 from gpuwm import prep_output, stage_cli
 from gpuwm.cli import main as cli_main
-from host_shell_words import powershell, powershell_words, run_powershell
+from host_shell_words import (host_shell_words, powershell, powershell_words,
+                              run_powershell)
 from test_stage_seams import _authority, _single_domain_bundle, _tree_bundle
 
 
@@ -109,3 +110,71 @@ def test_the_windows_sim_line_parses_to_the_runner_argv(tmp_path, monkeypatch,
         assert words[words.index("--wps-namelist") + 1] == str(wps)
     assert words[words.index("--outdir") + 1].startswith(str(output))
     assert not output.exists()
+
+
+# A synced folder with a space, a second download of one file, a name with a hash.
+_FOLDER = "Meine F\u00e4lle #1 (alt)"
+
+
+def _command_in(text: str, start: str, *, end: str) -> list[str]:
+    """The words the reader's shell finds in the printed command that begins with ``start``."""
+
+    return host_shell_words(text[text.index(start):].split(end, 1)[0])
+
+
+def test_the_named_table_command_takes_the_configuration_as_one_word(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from gpuwm import tables
+    from gpuwm.core import preflight
+
+    monkeypatch.setattr(tables, "not_yet_here", lambda schemes: [
+        SimpleNamespace(path=SimpleNamespace(name="freezeH2O.dat"), bytes=1, scheme="thompson-fork")])
+    config = f"{_FOLDER}/case(1).toml"
+    preflight._note_unstaged_tables(SimpleNamespace(domains=()), config)
+    assert _command_in(capsys.readouterr().err, "gpuwm fetch-tables", end="`") == [
+        "gpuwm", "fetch-tables", config]
+
+
+def test_a_refusal_and_its_explain_line_name_a_folder_as_one_word(tmp_path):
+    from types import SimpleNamespace
+
+    from gpuwm import explain
+    from gpuwm.static.external_source import fetch_command
+
+    root = tmp_path / _FOLDER
+    assert _command_in(fetch_command(SimpleNamespace(id="x"), root), "gpuwm", end="\n") == [
+        "gpuwm", "fetch-geog", "--static-source", "x", "--root", str(root)]
+    typed = ["check", "case(1).toml", "--free-gib", "20"]
+    with explain.explain_scope(False):
+        explain.set_invocation(typed)
+        assert _command_in(explain.reinvocation(), "gpuwm", end="\n") == ["gpuwm", *typed]
+
+
+def test_a_config_without_a_source_gets_a_go_line_that_runs():
+    from gpuwm import go_cli
+
+    config = f"{_FOLDER}/case(1).toml"
+    with pytest.raises(go_cli.GoRefusal) as refused:
+        go_cli._prepare_only_launch(None, config=config, payload={})
+    assert _command_in(str(refused.value), "gpuwm go", end=" (or") == [
+        "gpuwm", "go", config, "--source", "gfs"]
+
+
+def test_a_recipe_domain_prints_next_commands_that_run(tmp_path, capsys):
+    out = tmp_path / _FOLDER / "case(1).toml"
+    assert cli_main(["domain", "--recipe", "hrrr", "--cycle", "2026-07-14T00", "--hours", "6", "--out", str(out)]) == 0
+    line = capsys.readouterr().out
+    assert _command_in(line, "gpuwm check", end=";") == ["gpuwm", "check", str(out)]
+
+
+def test_one_word_is_spelled_for_the_shell_it_is_printed_in(monkeypatch):
+    monkeypatch.setattr(prep_output, "host_shell", lambda: "powershell")
+    assert prep_output.shell_word("C:\\cases\\a.toml") == "C:\\cases\\a.toml"
+    assert prep_output.shell_word("C:\\my cases\\case(1).toml") == '"C:\\my cases\\case(1).toml"'
+    # What double quotes would change keeps the single ones.
+    assert prep_output.shell_word("C:\\my $HOME\\a.toml") == "'C:\\my $HOME\\a.toml'"
+    assert prep_output.shell_word("C:\\my cases\\") == "'C:\\my cases\\'"
+    monkeypatch.setattr(prep_output, "host_shell", lambda: "posix")
+    assert prep_output.shell_word("cases/a.toml") == "cases/a.toml"
+    assert prep_output.shell_word("cases/case(1).toml") == "'cases/case(1).toml'"

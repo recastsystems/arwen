@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
 import struct
@@ -300,6 +300,8 @@ class ClassicTableSet:
     root: Path
     arrays: Mapping[str, np.ndarray]
     assets: tuple[TableAsset, ...] = CLASSIC_TABLE_ASSETS
+    #: SHA-256 of each array's bytes (first index fastest) where the reading took them; empty where it did not.
+    array_sha256: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
     @property
     def payload_bytes(self) -> int:
@@ -409,9 +411,9 @@ def read_validated_table_asset(path: str | Path, asset: TableAsset, *,
     actual_sha256 = _sha256_file(current)
     data = current.read_bytes()
     if _file_state(current) != before:
-        raise ValueError(
-            f"{label} {current} changed while being read; "
-            f"refusing mixed lookup coefficients; {recovery}")
+        # A second link to the file, or the same table put in its place, moves the file's state and none of its bytes:
+        # the bytes in hand decide.
+        actual_sha256 = hashlib.sha256(data).hexdigest()
     if len(data) != asset.bytes:
         raise ValueError(
             f"{label} {current} has {len(data)} bytes; "
@@ -455,12 +457,12 @@ def read_sequential_records(
     Fortran shapes.  ``order='F'`` is essential: WRF's first index is the
     contiguous dimension, while NumPy otherwise assumes the last one is.
 
-    ``data``, when given, is the file's content already in memory (``path``
+    ``data``, when given, is the file's content already in memory, as bytes or a read-only view (``path``
     then only names it in messages); its native-endian records come back
     as read-only views of those bytes instead of copies.
     """
     source = Path(path)
-    if data is not None and not isinstance(data, bytes):
+    if data is not None and not (isinstance(data, bytes) or isinstance(data, memoryview) and data.readonly):
         raise TypeError("sequential record data must be immutable bytes")
     if marker_bytes not in (4, 8):
         raise ValueError("Fortran record markers must be 4 or 8 bytes")
@@ -533,8 +535,40 @@ def read_classic_table_directory(path: str | Path) -> dict[str, np.ndarray]:
     return tables
 
 
+def _table_files(root: Path, version: str):
+    """``(records of each generated file, the assets this folder is held to)`` of a table set."""
+    try:
+        generated_files, assets, _set_id = TABLE_SETS_BY_VERSION[version]
+    except KeyError:
+        raise ValueError(
+            f"no Thompson table set for thompson_version={version!r}; "
+            f"known: {sorted(TABLE_SETS_BY_VERSION)}") from None
+    return generated_files, _as_held(root, assets)
+
+
+def _asset_records(generated_files, asset: TableAsset) -> tuple[TableRecord, ...]:
+    return (AUXILIARY_TABLE_RECORDS if asset.filename == AUXILIARY_TABLE_FILE
+            else generated_files[asset.filename])
+
+
+def begin_classic_tables(path: str | Path, version: str = "wrf_461"):
+    """Start reading a table set beside the caller (gpuwm.io.files_ahead), for :func:`load_validated_classic_tables`:
+    every asset's bytes and SHA-256, and each record's SHA-256 and finite check."""
+    from gpuwm.io import files_ahead
+    root = Path(path).resolve()
+    generated_files, assets = _table_files(root, version)
+    parts = []
+    for asset in assets:
+        at, pieces = 0, []
+        for record in _asset_records(generated_files, asset):
+            pieces.append((at + 4, record.payload_bytes))    # behind the record's 4-byte marker
+            at += record.payload_bytes + 8
+        parts.append(pieces)
+    return files_ahead.begin([root / asset.filename for asset in assets], keep=True, parts=parts, threads=4)
+
+
 def load_validated_classic_tables(
-        path: str | Path, version: str = "wrf_461") -> ClassicTableSet:
+        path: str | Path, version: str = "wrf_461", *, begun=None) -> ClassicTableSet:
     """Verify canonical bytes, parse every record, and freeze host arrays.
 
     Each asset is read once, checked against its pinned size and SHA-256 and
@@ -545,33 +579,40 @@ def load_validated_classic_tables(
     ``version`` is RunConfig.thompson_version: ``"wrf_461"`` reads the WRF
     v4.6.1 set, ``"wrf_39_noaa"`` the operational WRF 3.9 fork's
     (:data:`FORK_GENERATED_TABLE_FILES`, :data:`FORK_TABLE_ASSETS`).
+
+    ``begun`` is the reading :func:`begin_classic_tables` started of this folder;
+    the pins, the record markers and the finite check are the same.
     """
     root = Path(path).resolve()
-    try:
-        generated_files, assets, _set_id = TABLE_SETS_BY_VERSION[version]
-    except KeyError:
-        raise ValueError(
-            f"no Thompson table set for thompson_version={version!r}; "
-            f"known: {sorted(TABLE_SETS_BY_VERSION)}") from None
-    assets = _as_held(root, assets)
+    generated_files, assets = _table_files(root, version)
     from gpuwm.ingest import host_arrays
+    digests: dict[str, str] = {}
 
-    def parse(asset: TableAsset) -> dict[str, np.ndarray]:
-        data = read_validated_table_asset(root, asset)
-        records = (AUXILIARY_TABLE_RECORDS
-                   if asset.filename == AUXILIARY_TABLE_FILE
-                   else generated_files[asset.filename])
+    def parse(index: int) -> dict[str, np.ndarray]:
+        asset = assets[index]
+        records = _asset_records(generated_files, asset)
+        held = None if begun is None else begun[index]
+        if held is None or (held.size, held.sha256) != (asset.bytes, asset.sha256):
+            # Read here; a wrong file is refused here by its name.
+            data, finite = read_validated_table_asset(root, asset), None
+        else:
+            data, finite = held.data, [good for _sha, good in held.parts]
         current = read_sequential_records(
             root / asset.filename, records, data=data)
-        for name, array in current.items():
-            if not host_arrays.all_finite(array.T):
+        for place, (name, array) in enumerate(current.items()):
+            if not (host_arrays.all_finite(array.T) if finite is None else finite[place]):
                 raise ValueError(
                     f"Thompson table {name} contains non-finite values")
             array.flags.writeable = False
+            if finite is not None:
+                digests[name] = held.parts[place][0]
         return current
 
-    with ThreadPoolExecutor(max_workers=len(assets)) as pool:
-        groups = list(pool.map(parse, assets))
+    if begun is None:
+        with ThreadPoolExecutor(max_workers=len(assets)) as pool:
+            groups = list(pool.map(parse, range(len(assets))))
+    else:
+        groups = [parse(index) for index in range(len(assets))]
     arrays: dict[str, np.ndarray] = {}
     for current in groups:
         overlap = arrays.keys() & current.keys()
@@ -579,7 +620,8 @@ def load_validated_classic_tables(
             raise RuntimeError(f"duplicate Thompson table names: {overlap}")
         arrays.update(current)
     frozen = MappingProxyType(dict(arrays))
-    result = ClassicTableSet(root=root, arrays=frozen, assets=assets)
+    result = ClassicTableSet(root=root, arrays=frozen, assets=assets,
+                             array_sha256=MappingProxyType(digests))
     expected_payload = sum(
         record.payload_bytes
         for records in generated_files.values() for record in records
@@ -623,6 +665,7 @@ __all__ = [
     "TableRecord",
     "WRF_REFERENCE_COMMIT",
     "WRF_REFERENCE_VERSION",
+    "begin_classic_tables",
     "load_validated_classic_tables",
     "read_generated_table_directory",
     "read_classic_table_directory",

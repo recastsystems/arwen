@@ -24,7 +24,7 @@ MEASURED = frozenset("""
     gsd_reflectivity gsfc4ice_column gsfc4ice_consat gsfcsw_columns_kernel gwdo480_column gwdo_column
     gwdo_gsl_column hail_duration hail_prepare hail_psd hail_psd_moments hailcast_columns hailcast_columns_wrf39
     horizontal_divide horizontal_regular horizontal_rh_water horizontal_rotate ieva_mut_new ieva_solve_ph
-    ieva_solve_s ieva_solve_u ieva_solve_v ieva_solve_w ieva_ww_split k_canwater k_expf_sweep k_infil k_powf_sweep
+    ieva_solve_s ieva_solve_u ieva_solve_v ieva_solve_w ieva_update_list ieva_ww_split k_canwater k_expf_sweep k_infil k_powf_sweep
     k_soilwater k_srt k_sstep k_vegeflux_masked k_water k_water_expf k_water_powf kessler_column kf_column
     kf_w0avg_update lin_column madwrf_cldinit madwrf_nudge mfshconv_column microphysics_edge_field milbrandt2_zet
     mo_exner mo_finalize mo_process mo_sediment_64 mp8_to_mp18_mass_diagnosed_field mrf_column myjpbl_column
@@ -41,7 +41,8 @@ MEASURED = frozenset("""
     ntiedtke_cudlfsn ntiedtke_cudtdqn ntiedtke_cududvn ntiedtke_cuflxn ntiedtke_cuinin ntiedtke_cutypen
     ntiedtke_fused ntiedtke_ke_dissipation ntiedtke_mfub ntiedtke_midlevel ntiedtke_momentum_profile
     ntiedtke_momentum_rescale ntiedtke_post_conversion ntiedtke_post_run ntiedtke_prep ntiedtke_updraft_scale
-    nwp_hail p3k_reflectivity p3k_reflectivity_3mom qnsepbl_column qnsesfc_column refl10cm_thompson_column
+    nwp_hail p3k_reflectivity p3k_reflectivity_3mom qnsepbl_column qnsesfc_column refl10cm_lin_column
+    refl10cm_thompson_column
     refl10cm_wdm5_column refl10cm_wdm6_column rlw_probe rrtmg_aer3_sw_optics rrtmgp_append_lw_profile
     rrtmgp_append_profile_fp32 rrtmgp_clear_upper_layers rrtmgp_cloud_optics rrtmgp_gas_vmr_fill
     rrtmgp_interpolation_prepass rrtmgp_prepare_sw_inputs rrtmgp_solver_temperatures rrtmgp_store_model_flux_pair
@@ -73,7 +74,7 @@ MEASURED = frozenset("""
     thompson_rain_evaporation_with_density_history_and_presence thompson_rain_sediment_levels_64_with_presence
     thompson_set_graph_dt thompson_set_graph_dt_active
     thompson_snow_sediment_levels_64_with_rain_profile_and_presence thompson_warm_frozen_source_network
-    tiedtke_column tke_budget_accumulate topo_wind_static ucm_column_test ucm_noah_after_lsm ucm_noahmp_after_lsm
+    tiedtke_column topo_wind_static ucm_column_test ucm_noah_after_lsm ucm_noahmp_after_lsm
     ucm_overrides upper_wind_limiter urban_bep_class_init urban_bep_column urban_bep_couple urban_bep_sfcdiag
     urban_bep_view_init wdm5_column wdm6_column wdm7_column wsm3_column wsm5_column wsm5_refl10cm_column
     wsm6_refl10cm_column wsm6r_column wsm6r_effective_radii ysu_column
@@ -97,8 +98,8 @@ BESIDE = frozenset("""
     nssl2_graupel_sediment_64 nssl2_graupel_sediment_cached_256 nssl2_gs_init_tables nssl2_hail_sediment_256
     nssl2_hail_sediment_64 nssl2_hail_sediment_cached_256 nssl2_ice_sediment_256 nssl2_ice_sediment_64
     nssl2_rain_sediment_256 nssl2_rain_sediment_64 nssl2_snow_sediment_256 nssl2_snow_sediment_64 p3k_probe_infix
-    p3k_probe_rn p3k_reflectivity_c2 pxlsm_initialize_sh2o refl10cm_kessler_cell refl10cm_lin_column
-    refl10cm_morrison_aero_column refl10cm_morrison_column refl10cm_wsm6_column relocation_nearest_donor rlw_cldprmc
+    p3k_probe_rn p3k_reflectivity_c2 pxlsm_initialize_sh2o refl10cm_kessler_cell
+    refl10cm_morrison_aero_column refl10cm_morrison_column refl10cm_wsm6_column rlw_cldprmc
     rlw_cldprmc_coalesced rlw_inatm rlw_inatm_coalesced rlw_rtrn_accum rlw_rtrn_accum_coalesced rlw_rtrn_accum_rows
     rlw_rtrn_cloudy_layers rlw_rtrn_final rlw_rtrn_final_coalesced rlw_rtrn_march rlw_rtrn_march_accum_fused
     rlw_rtrn_march_accum_ordered rlw_rtrn_march_coalesced rlw_rtrn_march_inline rlw_rtrn_prol

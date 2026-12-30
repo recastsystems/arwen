@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE))
 import double_build as dbl  # noqa: E402
 
 from gpuwm.ad import observer  # noqa: E402
+from gpuwm.ad.regional.recorder import _module_name  # noqa: E402
 
 TARGETS = ("advance_mu_th_msf", "advance_w_phi_msf")
 T_START = time.time()
@@ -67,7 +68,8 @@ class Cap:
             self._pend = None
             post = [a.copy(order="K") if isinstance(a, cp.ndarray) else None for a in kargs]
             keys = [(int(a.data.ptr), a.shape, a.strides) if isinstance(a, cp.ndarray) else None for a in kargs]
-            self.caps[nm] = {"grid": grid, "block": block, "pre": pre, "post": post, "keys": keys}
+            self.caps[nm] = {"grid": grid, "block": block, "pre": pre, "post": post, "keys": keys,
+                             "unit": _module_name(kernel.module_key)}
 
 
 CAP = Cap()
@@ -154,7 +156,12 @@ from gpuwm.ad.regional.recorder import DEFAULT_OUT_INDICES  # noqa: E402
 
 _BWD, _JVP, _OUTIDX = session.load_handlers()
 import gpuwm.core.kernels as _kmod  # noqa: E402
+from gpuwm.core import wrf_later  # noqa: E402
 _SRC = (pathlib.Path(_kmod.__file__).parent / "acoustic.cu").read_text(encoding="utf-8")
+#: the unit each launch ran, the kept text or a later WRF release's (gpuwm.core.wrf_later); a handler of its own goes first
+UNIT = {_n: CAP.caps[_n]["unit"] for _n in TARGETS}
+for _table in (_BWD, _JVP):
+    _table.update({_n: _table.get(f"{UNIT[_n]}::{_n}", _table[_n]) for _n in TARGETS})
 #: constants of the window: the map factors (geometry) and the vertical coordinate; the handlers take
 #: no derivative with respect to them, so the Taylor test holds them fixed
 HELD_NAMES = ("msft", "msfu", "msfv", "dnw", "rdnw", "fnm", "fnp", "c1h", "c2h", "c1f", "c2f", "rdn")
@@ -167,14 +174,14 @@ for _n in TARGETS:
     receipt["kernels"][_n] = {"outputs_registered": sorted(_names[i] for i in _outs),
                               "outputs_in_signature": sorted(_writable),
                               "outputs_match_signature": {_names[i] for i in _outs} == set(_writable),
-                              "handler": f"{_BWD[_n].__module__}.{_BWD[_n].__name__}"}
+                              "unit": UNIT[_n], "handler": f"{_BWD[_n].__module__}.{_BWD[_n].__name__}"}
 
 
 def forward_handle(name):
-    from gpuwm.core import kernels, acoustic
+    from gpuwm.core import acoustic
     if name == "advance_w_phi_msf":
         return acoustic._w_phi_kernel(name, nz, ny, nx)
-    return kernels.get_kernel("acoustic", name, (nz, ny, nx))
+    return acoustic._mass_kernel(cfg, name, (nz, ny, nx))
 
 
 _DBL = {}
@@ -182,8 +189,7 @@ _DBL = {}
 
 def double_handle(name):
     if name not in _DBL:
-        from gpuwm.core.kernels import module_source
-        src, replaced, unmapped, left = dbl.to_double(module_source("acoustic"))
+        src, replaced, unmapped, left = dbl.to_double(wrf_later.source(UNIT[name]))
         m = cp.RawModule(code=src, options=("-std=c++17",))
         _DBL[name] = (m.get_function(name), {"helpers_replaced": replaced, "unmapped": unmapped,
                                              "bits_left": left})

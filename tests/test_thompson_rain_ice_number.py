@@ -224,3 +224,15 @@ def test_a_nan_or_huge_temperature_takes_ice_row_one_without_an_invalid_cast():
             numbers = make_ice_number(q, temperature)
     assert numbers.shape == (3,)
     assert np.isfinite(reference).all()
+
+
+def test_a_trace_that_is_zero_per_volume_has_no_drops():
+    """Breakage this prevents (3.1.0): rain of 1.4e-45 kg/kg in thin air is zero per volume; its number was not a number
+    and the start was refused."""
+    trace = np.float32(1.4e-45)
+    assert trace > 0 and trace * np.float32(0.05) == 0
+    mass = np.array([trace * np.float32(0.05), 0.0, 1.0e-4], dtype=np.float32)
+    for temperature in (247.0, 272.0, 280.0):
+        number = make_rain_number(mass, np.float32(temperature))
+        assert number[0] == number[1] == 0
+        assert number[2] == F(_fortran_make_rain_number(1.0e-4, temperature)) > 0

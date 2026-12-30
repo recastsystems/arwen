@@ -13,7 +13,7 @@ from conftest import requires_gpu
 # tables. There is no source-model-dependent runtime path.
 def trajectory(monkeypatch, *, mode, feedback, steps=6,
                checkpoint_dir=None, restart_from=None, lifecycle=False,
-               cumulus=True):
+               cumulus=True, child_mp=None):
     import cupy as cp
     from tilestream import test_moving_nest as moving
     from tilestream import test_nest_executor as executor
@@ -29,6 +29,9 @@ def trajectory(monkeypatch, *, mode, feedback, steps=6,
         **(dict(cudt_minutes=.5) if cumulus else
            dict(cu_physics=0, cudt_minutes=0.)))
     ccfg = moving.child_cfg(pcfg, nx=48, ny=48)
+    if child_mp is not None:
+        from dataclasses import replace
+        ccfg = replace(ccfg, mp_physics=child_mp)
     boundaries = moving.domain_boundaries(pcfg, seconds=21600.)
     state, geo = moving.build_parent(pcfg, boundaries=boundaries)
     exp = executor.experiment(pcfg, ccfg, steps=steps)

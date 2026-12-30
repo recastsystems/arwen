@@ -101,6 +101,38 @@ def test_a_300_s_birth_lands_at_300_s_under_hourly_history(monkeypatch, run_s):
     assert min(t for gid, t in frames if gid == 2) == 300.0
 
 
+def test_a_nest_born_during_the_run_smooths_its_parent_as_the_file_asks(monkeypatch):
+    """``[experiment] smooth_option`` reached the nests of the start and not one born later: its feedback left the
+    parent unsmoothed, and said nothing."""
+    dexp = replace(_case(run_s=600.0, root_history_s=600.0), feedback=1, smooth_option=2)
+    model, runner = _tree(monkeypatch, dexp, stepped=[])
+    _walk(model, dexp, runner)
+    assert runner.birth_times == {2: 300.0}
+    coupler = model.node(2).coupler
+    assert (coupler.feedback, coupler.smooth_option) == (1, 2)
+
+
+@pytest.mark.parametrize("at_s, change_s, expected", [
+    (300.0, 1200.0, [300.0, 600.0, 1200.0, 2100.0, 3000.0]),
+    (1500.0, 1200.0, [1500.0, 2100.0, 3000.0]),
+    # No frame of the first interval between the birth and the change.
+    (900.0, 1080.0, [900.0, 1980.0, 2880.0])])
+def test_a_born_nest_changes_its_history_interval_with_the_run(monkeypatch, at_s, change_s, expected):
+    """Breakage: ``history_interval_change_s`` was counted from the birth, so
+    the frames after it fell off the parent's times and the last was lost."""
+    dexp = _case(run_s=3000.0, root_history_s=600.0, child_history_s=600.0, at_s=at_s)
+    dexp = replace(dexp, domains=tuple(replace(dc, run=replace(
+        dc.run, history_interval2_s=900.0, history_interval_change_s=change_s))
+        for dc in dexp.domains))
+    frames = []
+    model, runner = _tree(monkeypatch, dexp, stepped=[])
+    _walk(model, dexp, runner, history_handler=lambda _model, node, _ticks: frames.append(
+        (int(node.cfg.grid_id), float(node.clock.elapsed_seconds))))
+    outer = [t for gid, t in frames if gid == 1]
+    assert outer == [0.0, 600.0] + ([1200.0, 2100.0, 3000.0] if change_s == 1200.0 else [1980.0, 2880.0])
+    assert [t for gid, t in frames if gid == 2] == expected
+
+
 def test_at_s_zero_is_born_one_root_step_in(monkeypatch):
     dexp = _case(run_s=1200.0, root_history_s=3600.0, at_s=0.0)
     model, runner = _tree(monkeypatch, dexp, stepped=[])
@@ -137,6 +169,165 @@ def test_a_resume_on_the_birth_instant_births_the_nest_there(monkeypatch):
     _walk(model, dexp, runner)
     assert runner.birth_times == {2: 300.0} and runner.spawns_executed == 1
     assert stepped.count(1) == 15 and stepped.count(2) == 45
+
+
+def _asked_and_window(monkeypatch, dexp, *, carried_from=None, window_at_stop=None, at=()):
+    """Every boundary asked, the window at each time in ``at`` before it is asked, and what the runner did.
+
+    Each root step puts its own end time into the window at its own cell.
+    """
+    model, runner = _tree(monkeypatch, dexp, stepped=[])
+    root = model.root
+    window = root.state.scratch((int(root.cfg.run.ny), int(root.cfg.run.nx)), uh_diag.UH_SPAWN_WINDOW_SLOT)
+
+    def step(state, cfg, **_k):
+        if cfg.grid_id == 1:
+            count = int(round(float(root.clock.elapsed_seconds) / ROOT_STEP))
+            window[count % window.shape[0], 0] = np.float32((count + 1) * ROOT_STEP)
+
+    monkeypatch.setattr("gpuwm.core.dycore.step", step)
+    asked, held = [], {}
+    ask = runner.on_leg_boundary
+
+    def watched(tree, **kwargs):
+        asked.append(kwargs["t"])
+        held[kwargs["t"]] = np.array(window)
+        return ask(tree, **kwargs)
+
+    monkeypatch.setattr(runner, "on_leg_boundary", watched)
+    if carried_from is not None:
+        window[...] = window_at_stop
+        _carry_to(model, carried_from)
+    _walk(model, dexp, runner, restart_handler=None)
+    return asked, held, runner
+
+
+def _with_watch(dexp, **spawn):
+    slot = replace(dexp.domains[1], grid_id=3, run=replace(dexp.domains[1].run, grid_id=3),
+                   spawn=SpawnConfig(trigger="uh", **spawn))
+    return replace(dexp, domains=(*dexp.domains, slot))
+
+
+def _window_after(steps, shape):
+    window = np.zeros(shape, dtype=np.float32)
+    for count in range(steps):
+        window[count % shape[0], 0] = np.float32((count + 1) * ROOT_STEP)
+    return window
+
+
+def test_a_run_carried_on_from_before_a_timed_birth_keeps_the_window(monkeypatch):
+    """The straight run goes from the start to the birth in one leg.  A run carried on at a tick between them took a
+    boundary there and emptied the window, so the checkpoint at the birth differed in this one array."""
+    dexp = _case(run_s=1200.0, root_history_s=300.0, at_s=600.0)
+    asked, held, runner = _asked_and_window(monkeypatch, dexp)
+    assert asked == [600.0] and runner.birth_times == {2: 600.0}
+    again, kept, carried = _asked_and_window(
+        monkeypatch, dexp, carried_from=300.0, window_at_stop=_window_after(5, held[600.0].shape))
+    assert again == asked and carried.birth_times == runner.birth_times
+    np.testing.assert_array_equal(kept[600.0], held[600.0])
+
+
+@pytest.mark.parametrize("earliest_s", [0.0, 900.0])
+def test_a_watch_beside_a_timed_nest_is_asked_alike_after_a_stop(monkeypatch, earliest_s):
+    """A nest that waits for rotation reads the window, so the straight run takes every tick, also before the watch
+    opens.  A run carried on from before both births takes the same ones, and the watch sees the same window."""
+    dexp = _with_watch(_case(run_s=1500.0, root_history_s=300.0, at_s=600.0),
+                       threshold=1.0e6, earliest_s=earliest_s, latest_s=1500.0)
+    asked, held, runner = _asked_and_window(monkeypatch, dexp)
+    assert asked == [300.0, 600.0, 900.0, 1200.0]
+    again, kept, carried = _asked_and_window(
+        monkeypatch, dexp, carried_from=300.0, window_at_stop=held[300.0])
+    assert again == asked and carried.birth_times == runner.birth_times == {2: 600.0}
+    for t in asked:
+        np.testing.assert_array_equal(kept[t], held[t])
+
+
+def _overlapping(merge_overlap=0.5, *, second_at=(None, None), watched=False):
+    """Two timed nests, born at 300 and 600 s, and on wish a third that waits for rotation and never sees it."""
+    dexp = _case(run_s=2700.0, root_history_s=300.0, at_s=300.0,
+                 retire=RetireConfig(trigger="time", at_s=1800.0, merge_overlap=merge_overlap))
+    first = dexp.domains[1]
+    second = replace(first, grid_id=3, run=replace(first.run, grid_id=3),
+                     i_parent_start=second_at[0] or first.i_parent_start,
+                     j_parent_start=second_at[1] or first.j_parent_start,
+                     spawn=SpawnConfig(trigger="time", at_s=600.0),
+                     retire=RetireConfig(trigger="time", at_s=1800.0))
+    third = replace(first, grid_id=4, run=replace(first.run, grid_id=4), retire=None,
+                    spawn=SpawnConfig(trigger="uh", threshold=1.0e6, earliest_s=0.0, latest_s=2700.0))
+    return replace(dexp, domains=(dexp.domains[0], first, second, *((third,) if watched else ())))
+
+
+def _lives(monkeypatch, dexp, *stops):
+    """What ended when and why, the births, the steps of d02 and d03, and the boundaries asked."""
+    stepped, asked = [], []
+    model, runner = _tree(monkeypatch, dexp, stepped=stepped)
+    root = model.root
+    root.state.scratch((int(root.cfg.run.ny), int(root.cfg.run.nx)), uh_diag.UH_SPAWN_WINDOW_SLOT)
+    ask = runner.on_leg_boundary
+    monkeypatch.setattr(runner, "on_leg_boundary", lambda tree, **k: (asked.append(k["t"]), ask(tree, **k))[1])
+    for until in stops:
+        _walk(model, replace(dexp, run_seconds=until), runner)
+        model._resumed = True                           # as a checkpoint of this time is carried on
+    ends = {row["grid_id"]: (row["t"], row.get("stop_reason")) for receipt in runner.receipts
+            for row in receipt.get("lifecycle_receipts", ()) if row.get("retire")}
+    return (ends, runner.birth_times, stepped.count(2), stepped.count(3)), asked
+
+
+@pytest.mark.parametrize("stop", [600.0, 900.0, 1200.0])
+def test_a_stop_changes_nothing_for_merged_nests(monkeypatch, stop):
+    straight, _asked = _lives(monkeypatch, _overlapping(), 2700.0)
+    assert _lives(monkeypatch, _overlapping(), stop, 2700.0)[0] == straight
+
+
+@pytest.mark.parametrize("watched", [False, True])
+def test_the_younger_of_two_timed_nests_merges_at_the_next_boundary(monkeypatch, watched):
+    """The walk ran past it when no other nest asked for boundaries, and the merger never came."""
+    (ends, _births, _d02, _d03), asked = _lives(monkeypatch, _overlapping(watched=watched), 2700.0)
+    assert ends == {3: (900.0, "merged"), 2: (2100.0, "time")}
+    assert watched or asked == [300.0, 600.0, 900.0, 2100.0]
+
+
+@pytest.mark.parametrize("case", ["no merge_overlap", "too little overlap"])
+def test_no_boundary_is_added_where_nothing_can_merge(monkeypatch, case):
+    if case == "no merge_overlap":
+        dexp = _overlapping(None)
+    else:
+        first = _overlapping().domains[1]
+        dexp = _overlapping(1.0, second_at=(first.i_parent_start + 1, None))
+    (ends, _births, _d02, _d03), asked = _lives(monkeypatch, dexp, 2700.0)
+    assert {gid: why for gid, (_t, why) in ends.items()} == {2: "time", 3: "time"}
+    assert asked == [300.0, 600.0, 2100.0, 2400.0]
+
+
+def test_a_run_that_names_no_merge_overlap_keeps_its_births_and_ends(monkeypatch):
+    """Two timed nests over the same ground, as the walk treated them before it looked for mergers."""
+    from gpuwm.core.spawn_runner import SpawnRunner
+
+    now = _lives(monkeypatch, _overlapping(None), 2700.0)
+    assert now[0][0] == {2: (2100.0, "time"), 3: (2400.0, "time")} and now[0][1] == {2: 300.0, 3: 600.0}
+    monkeypatch.setattr(SpawnRunner, "_merger_due", lambda self, t: False)
+    assert _lives(monkeypatch, _overlapping(None), 2700.0) == now
+
+
+def test_the_nests_of_storm_nests_and_nest_at_are_looked_at_everywhere_already():
+    """They name merge_overlap by themselves, also those born at a set time: their end reads a window that is emptied at
+    each look, so the walk takes every boundary and no merger of theirs moves."""
+    from gpuwm import storm_nests
+    from gpuwm.core.storm_tracking import STASH_BACKED_FIELDS
+
+    for detector in storm_nests.DETECTORS:
+        written = storm_nests._retire({**storm_nests.DEFAULTS, "detector": detector})
+        assert written["trigger"] in STASH_BACKED_FIELDS and written["merge_overlap"]
+
+
+def test_a_run_that_follows_a_nest_owes_every_tick_at_a_stop(monkeypatch):
+    from gpuwm.runtime import resume_boundary_due
+
+    dexp = _case(run_s=1800.0, root_history_s=300.0, at_s=900.0)
+    model, runner = _tree(monkeypatch, dexp, stepped=[])
+    for t, cadence, owed in ((600.0, None, False), (600.0, 300.0, True), (900.0, None, True), (660.0, 300.0, False)):
+        _carry_to(model, t)
+        assert resume_boundary_due(model, runner, leg=300.0, total=1800.0, relocation_cadence_s=cadence) is owed
 
 
 def test_a_field_watch_is_not_asked_between_two_ticks_of_its_lattice(monkeypatch):
@@ -180,6 +371,17 @@ def test_a_birth_time_inside_a_root_step_takes_the_next_root_step():
         dexp, on_child_built=lambda *_a: None, array_module=np)
     assert runner.next_timed_instant(0.0) == 360.0
     assert not runner.timed_action_owed(300.0) and runner.timed_action_owed(360.0)
+
+
+@pytest.mark.parametrize("at_s, born", [(120.0, 360.0), (300.0, 360.0), (420.0, 420.0)])
+def test_a_birth_inside_the_digital_filter_waits_for_the_first_step_of_the_forecast(at_s, born):
+    """THE BREAKAGE: dfi_opt = 1 begins the forecast in the middle of its pass, here at 300 s.  A birth due before that
+    was past already, and the nest was born at the next history time of the outer domain, here never."""
+    dexp = _case(run_s=1200.0, root_history_s=3600.0, at_s=at_s)
+    root = replace(dexp.domains[0], run=replace(dexp.domains[0].run, dfi_opt=1, dfi_fwdstop_seconds=600))
+    runner = SpawnRunner.from_experiment(
+        replace(dexp, domains=(root, dexp.domains[1])), on_child_built=lambda *_a: None, array_module=np)
+    assert runner.next_timed_instant(300.0) == born
 
 
 def test_a_fractional_root_step_keeps_the_declared_instant():
@@ -250,3 +452,41 @@ def test_the_outer_boundary_follows_the_model_time_through_every_leg(monkeypatch
     assert [held for held, _dtbc, _now in seen] == [now for _held, _dtbc, now in seen]
     assert seen[-1][0] == 1200.0 - ROOT_STEP and seen[-1][1] == 1200.0
     assert runner.birth_times == ({} if at_s is None else {2: 300.0})
+
+
+@pytest.mark.parametrize("at_s, start_s", [(0.0, 0), (300.0, 600)])
+def test_a_parent_strip_runs_on_through_the_birth_of_a_nest(monkeypatch, tmp_path, at_s, start_s):
+    """Breakage: every leg sealed the strips as if the run had ended there, and
+    a nest born one step in (``--nest-at``), or before the strip starts, stopped
+    the run at its birth with "parent strip did not capture two snapshots"."""
+    import json
+
+    from gpuwm import parent_strip as ps
+
+    dexp = _case(run_s=1200.0, root_history_s=3600.0, at_s=at_s)
+    model, runner = _tree(monkeypatch, dexp, stepped=[])
+    model.root.state.physics = None
+    monkeypatch.setattr(ps.StripOutput, "_fields", staticmethod(_Counted))
+    monkeypatch.setenv(ps._ENV, json.dumps(dict(
+        boxes=[((20, 18, 45, 45, 3), 0)], points=[], steps=2,
+        delay=start_s, automatic=False, child_dt=None)))
+    _walk(model, dexp, runner, output_directory=tmp_path)
+    assert runner.birth_times == {2: max(at_s, ROOT_STEP)}
+    [path] = (tmp_path / "wrfout").glob("*.gstrip")
+    header = ps._header(path)
+    assert not header.get("live")
+    assert [row[0] for row in header["index"]] == list(range(int(start_s // 60), 21, 2))
+    assert model._open_strips is None
+
+
+class _Counted:
+    """Any history field of the parent, on its mass or staggered grid."""
+
+    def __init__(self, state, _stepper):
+        self.state = state
+
+    def __getitem__(self, name):
+        shape = {"U": self.state.u, "V": self.state.v, "W": self.state.w,
+                 "PH": self.state.php, "PHB": self.state.php, "MU": self.state.mup,
+                 "MUB": self.state.mup}.get(name, self.state.thp).shape
+        return np.ones(shape, dtype=np.float32)

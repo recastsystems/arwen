@@ -90,12 +90,14 @@ No case is named here; WPS_GEOG is a public static dataset, not a case.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 from pathlib import Path
+import shlex
 import shutil
 import sys
 import tarfile
@@ -104,7 +106,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from gpuwm import fetch_guard
+from gpuwm.config_authority import read_config_tables
+from gpuwm import fetch_guard, offline
 from gpuwm.timeline.ledger import span
 
 GEOG_FETCH_MANIFEST_SCHEMA = "gpuwm-geog-fetch-manifest-v1"
@@ -208,7 +211,10 @@ class GeogArchive:
     reads it. Defect: an HRRR start on a projection of its own (every
     ``gpuwm domain --source hrrr --point``) builds on HRRR's BNU soil
     texture, and the tree ``--datasets wrf`` staged -- the one command the
-    web page names -- was refused by ``gpuwm go`` for that pair.
+    web page names -- was refused by ``gpuwm go`` for that pair. Again when
+    the default suite gained lakes and terrain drag: the tree lacked
+    ``lake_depth`` and ``orogwd3_10m``, which every written configuration
+    reads.
 
     ``available_sources`` lists the hosts that carry these exact bytes.
     The first serves requests whose preferred host does not carry the file.
@@ -501,14 +507,15 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
         "143cd195ae91f64011a43eae52ca00228709672c6a2ba614cb437eeb4cd41160",
         933120263, in_mandatory_bundle=False, required_by=_MESH_ONLY,
         pin_date="2026-10-14"),
-    # CLM lake physics reads depth only when sf_lake_physics=1. This NCAR
-    # archive is outside the mandatory bundle; the mirror carries it.
+    # CLM lake physics reads depth only when sf_lake_physics=1, which the
+    # default suite sets, so ``--datasets wrf`` brings it (staged_for). This
+    # NCAR archive is outside the mandatory bundle; the mirror carries it.
     # Pinned from the official TLS download on 2026-10-03.
     GeogArchive(
         "lake_depth", "lake_depth.tar.bz2", 2425674,
         "7f016173f4999e67d9757bddb9e80f1b1f3794bfe820fd78b215eb599d59fd76",
         1884949370, in_mandatory_bundle=False,
-        required_by=(), optional_for=_WRF_ONLY),
+        required_by=(), optional_for=_WRF_ONLY, staged_for=_WRF_ONLY),
     # GSL terrain drag reads all twenty children together. Verified from
     # the official TLS archive on 2026-10-12; optional to the baseline.
     # In the default fetch because the packaged CONUS HRRR recipe
@@ -516,6 +523,7 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
     # Defect (2.9.3 door 6): it was fetch_by_default=False, so `gpuwm setup
     # --with-geog` staged a tree `gpuwm go` then refused for that recipe
     # ("missing geography indexes ... orogwd3_10m/conls/index").  14 MB.
+    # The default suite's gwd_opt reads it too: staged_for.
     GeogArchive(
         "orogwd3_10m", "orogwd3_10m.tar.bz2", 14957055,
         "0ffb24427670e4114a8a64dc7106c260152e35ad0f3176e1da4149ed9eb10c84",
@@ -524,7 +532,7 @@ GEOG_ARCHIVES: tuple[GeogArchive, ...] = (
               for stat in ("con", "var", "oa1", "oa2", "oa3", "oa4",
                            "ol1", "ol2", "ol3", "ol4")),
         in_mandatory_bundle=False, required_by=(), optional_for=_WRF_ONLY,
-        fetch_by_default=True, pin_date="2026-10-12"),
+        staged_for=_WRF_ONLY, fetch_by_default=True, pin_date="2026-10-12"),
     # TLS pins measured 2026-09-30 on www2.mmm.ucar.edu. These products
     # are absent from the mandatory bundle, and the mirror does not
     # republish them (mirror_hold: FAO-derived soil fractions; a source
@@ -687,6 +695,32 @@ MANDATORY_BUNDLE_DATASETS: frozenset[str] = frozenset(
 
 class GeogFetchError(RuntimeError):
     """An operational fetch failure with its remedy in the message."""
+
+
+class MissingGeography(FileNotFoundError, ValueError):
+    """A dataset the static fields read is not in the WPS_GEOG tree.
+
+    A ``ValueError`` as well, because the command line prints that as one
+    sentence with exit 2.  Breakage it prevents: ``gpuwm static`` on a tree
+    an earlier release fetched (no ``lake_depth``, no ``orogwd3_10m``) ended
+    in a traceback.
+    """
+
+
+def fetch_command(datasets, root) -> str:
+    """The command that puts ``datasets`` under the tree at ``root``."""
+    from gpuwm.prep_output import shell_word
+    return f"gpuwm fetch-geog --datasets {','.join(datasets)} --root {shell_word(root)}"
+
+
+def how_to_stage(datasets, root) -> str:
+    """The sentence that ends a refusal for ``datasets``: fetch-geog's command, or where NCAR has what it does not."""
+    known = {archive.dataset for archive in GEOG_ARCHIVES}
+    if other := [name for name in datasets if name not in known]:
+        return (f"Unpack {', '.join(other)} there from NCAR's WPS geography page; "
+                "gpuwm fetch-geog does not download "
+                + ("them." if len(other) > 1 else "it."))
+    return f"Run: {fetch_command(datasets, root)}"
 
 
 class GeogResumeRefused(GeogFetchError):
@@ -874,6 +908,24 @@ def _child_members(archive: GeogArchive, children) -> list[str] | None:
         return None
     return [name for name in tiles.members
             if len(parts := name.split("/")) > 2 and parts[1] in children]
+
+
+def _children_read(plan: dict) -> dict[str, tuple[str, ...]]:
+    """``{dataset: children}`` for the containers a configuration's plan reads only part of.
+
+    THE BREAKAGE: over the two soil folders ``--datasets wrf`` had staged,
+    ``--config`` downloaded the 864 MB soil archive for five that no
+    regional forecast reads.
+    """
+
+    subsets = {}
+    for dataset in plan["datasets"]:
+        read = {path.partition("/")[2] for path in plan.get("paths", ())
+                if path.startswith(f"{dataset}/")}
+        children = tuple(child for child in archive_for(dataset).index_subdirs if child in read)
+        if _child_members(archive_for(dataset), children) is not None:
+            subsets[dataset] = children
+    return subsets
 
 
 def part_sizes(dataset: str, children=None) -> tuple[int, int]:
@@ -1094,10 +1146,9 @@ def geog_root_from_tables(raw, *, base_dir: Path) -> Path:
 
 def config_geog_root(config: Path) -> Path:
     """Resolve a configuration's geography root beside its TOML file."""
-    import tomllib
 
     config = Path(config).resolve()
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     return geog_root_from_tables(raw, base_dir=config.parent)
 
 
@@ -1228,6 +1279,14 @@ def validate_dataset_dir(root: Path, dataset: str, *,
         return True, f"{directory} present, index parses"
     receipt = installed_receipt(root, dataset)
     if receipt is None:
+        # A folder this command did not unpack (a WPS user's own, a copy).
+        # THE BREAKAGE (to 3.1.3): with its index there and tiles missing it
+        # was called valid and skipped, so the repair `gpuwm doctor` names
+        # for missing tiles did nothing.
+        if lacking := _published_tiles_lacking(root, dataset, subdirs):
+            return False, (f"{directory} lacks {len(lacking):,} of its tiles, "
+                           f"or holds them cut short: {', '.join(lacking[:3])}"
+                           + (", ..." if len(lacking) > 3 else ""))
         return True, (f"{directory} present, index parses (no local "
                       f"{GEOG_FETCH_MANIFEST_NAME} entry to check the "
                       "tile corpus against)")
@@ -1241,6 +1300,109 @@ def validate_dataset_dir(root: Path, dataset: str, *,
             "(a tile is missing, truncated, or added)")
     return True, (f"{directory} present, index parses, {files} tiles / "
                   f"{total:,} B match the recorded install")
+
+
+def _published_tiles_lacking(root: Path, dataset: str, subdirs=()) -> list[str]:
+    """The published tiles a folder without a record of ours lacks, or holds in another size."""
+    from gpuwm.geog_area import lacking_tiles
+
+    return [tile for name in (subdirs or ("",))
+            for tile in lacking_tiles(root, f"{dataset}/{name}".rstrip("/"))]
+
+
+def cut_down_detail(root: Path, dataset: str, *,
+                    children: tuple[str, ...] | None = None) -> str | None:
+    """What is left of a dataset somebody cut down, or ``None``.
+
+    Cut down: its index reads well and it holds fewer files than the record
+    of its install, as a folder does whose far tiles were deleted to save
+    room.  A folder with all its files and a short one among them is damage.
+    A folder without such a record is held against the published tiles, a
+    short one included: nobody knows how it came to be so, and only a tile
+    under the run's own domains stops anything (:func:`_tiles_lacking_under`).
+    """
+    ok, _ = validate_dataset_dir(root, dataset, check_receipt=False, children=children)
+    if not ok:
+        return None
+    receipt = installed_receipt(root, dataset)
+    if receipt is None:
+        lacking = _published_tiles_lacking(root, dataset, children or archive_for(dataset).index_subdirs)
+        return (f"{root / dataset} lacks {len(lacking):,} of its tiles, or holds them cut short"
+                if lacking else None)
+    files, total = dataset_corpus(root, dataset)
+    if files >= receipt["files"]:
+        return None
+    return (f"{root / dataset} holds {files} of the {receipt['files']} files that were "
+            f"installed ({total:,} of {receipt['bytes']:,} B)")
+
+
+def _tiles_lacking_under(config_path: Path, root: Path, datasets) -> list[str]:
+    """The tiles of ``datasets`` a run of ``config_path`` reads and ``root`` lacks."""
+    from gpuwm import geog_area
+
+    return [name for need in geog_area.needs(config_path) if need.archive.dataset in datasets
+            for name in geog_area._absent(need, root)]
+
+
+def is_users_own(root: Path, dataset: str) -> bool:
+    """Whether ``dataset`` under ``root`` holds files that gpuwm has no record of installing.
+
+    Such a folder is a person's own (a WPS user's tree, a copy) and is never
+    moved, renamed or replaced.  THE BREAKAGE THIS PREVENTS: ``gpuwm
+    fetch-geog`` over a WPS user's tree with one tile missing renamed their
+    folder to ``<name>.rejected-...`` and put a download of ours in its place.
+    """
+
+    path = Path(root) / dataset
+    if installed_receipt(Path(root), dataset) is not None:
+        return False
+    return any(path.iterdir()) if path.is_dir() else path.exists()
+
+
+def own_folder_text(root: Path, datasets, *, config=None, children=None) -> str:
+    """What a person can do about folders of their own that lack tiles: the tiles, and the two commands."""
+    said = []
+    for name in datasets:
+        ok, detail = validate_dataset_dir(root, name, children=(children or {}).get(name))
+        subdirs = ((children or {}).get(name) or archive_for(name).index_subdirs)
+        lacking = [] if ok else _published_tiles_lacking(root, name, subdirs)
+        if lacking:
+            detail = (f"{Path(root) / name} lacks {len(lacking):,} of its tiles, or holds them cut short: "
+                      + ", ".join(tile.rpartition("/")[2] for tile in lacking[:20])
+                      + (f" and {len(lacking) - 20:,} more" if len(lacking) > 20 else ""))
+        said.append(detail)
+    return ("; ".join(said) + ".  gpuwm did not download "
+            + ("these folders" if len(said) > 1 else "this folder")
+            + ", so nothing in it was changed.  Next, one of:\n" + own_folder_commands(root, datasets, config=config))
+
+
+def own_folder_commands(root: Path, datasets, *, config=None) -> str:
+    """The commands that fetch what a person's own folder lacks without touching it."""
+    file, tables = "CONFIG.toml", {}
+    if config is not None:
+        file = _shell_word(config)
+        try:
+            tables = read_config_tables(config)
+        except (OSError, ValueError):
+            pass    # the command that reads it names what is wrong
+    whole = f"--datasets {','.join(datasets)}" if config is None else f"--config {file}"
+    read_by = f"gpuwm go {file} --geog-root NEW_FOLDER reads it"
+    lines = []
+    # An ArWen Global experiment and a [case_data] configuration read whole datasets: --tiles is refused for them.
+    if "case_data" in tables:
+        read_by = f"write geog_root = NEW_FOLDER in the [case_data] table of {Path(config).name}"
+    elif config is not None and is_global_config(tables):
+        read_by = f"set {WPS_GEOG_ENV} to it"
+    else:
+        lines += [f"  gpuwm fetch-geog --config {file} --root {_shell_word(root)} --tiles",
+                  f"  # fetches only the tiles under that run's domains, into {Path(root) / 'regional'}, "
+                  "where gpuwm go reads them"]
+    return "\n".join([*lines, f"  gpuwm fetch-geog {whole} --root NEW_FOLDER",
+                      f"  # downloads whole datasets into another folder; {read_by}, or copy the missing tiles from it"])
+
+
+def _shell_word(value) -> str:
+    return shlex.quote(str(value).replace("\\", "/"))
 
 
 def _quarantine(path: Path, progress, label: str) -> Path:
@@ -1857,14 +2019,54 @@ def _published(root: Path, dataset: str, provenance: dict):
     return f"produced:{dataset}", entry, None, dataset, 1
 
 
+def shipped_dataset_fault(dataset: str) -> str | None:
+    """What is wrong with this package's own copy of ``dataset``, or ``None`` when every file is as recorded."""
+    shipped = SHIPPED_GEOG / dataset
+    try:
+        recorded = dict(json.loads((shipped / PRODUCED_PROVENANCE_NAME).read_text(encoding="utf-8"))["sha256"])
+    except (KeyError, OSError, TypeError, ValueError):
+        return f"{shipped} lacks a readable {PRODUCED_PROVENANCE_NAME}"
+    if lacking := [name for name in recorded if not (shipped / name).is_file()]:
+        return f"{shipped} lacks {', '.join(lacking)}"
+    changed = [name for name, digest in recorded.items()
+               if hashlib.sha256((shipped / name).read_bytes()).hexdigest() != digest]    # 139 kB, no program needed
+    return f"{shipped / changed[0]} does not match its recorded sha256" if changed else None
+
+
+def shipped_dataset_whole(dataset: str) -> bool:
+    """Whether this package carries ``dataset`` with every file as recorded, so that staging it reads no network."""
+    return shipped_dataset_fault(dataset) is None
+
+
+def stage_finished_dataset(root: Path, dataset: str, *, progress=print):
+    """Put a :data:`GEOG_PRODUCERS` dataset into ``root``: this package's copy when it is whole, else built anew.
+
+    THE BREAKAGE (to 3.1.3): the folder in the package counted because it was there.  With a tile gone (an
+    installation cut short, a full disk) its rest was copied into the person's geography and counted as whole there,
+    so every later run stopped in the static fields, a new installation included."""
+    try:
+        if (done := stage_shipped_dataset(root, dataset, progress=progress)) is not None:
+            return done
+    except GeogFetchError as damaged:
+        size = GEOG_PRODUCERS[archive_for(dataset).producer].read_bytes
+        progress(f"{damaged}.  Building it from its source instead ({_human_size(size)} to read)")
+        try:
+            return produce_dataset(root, dataset, progress=progress)
+        except (GeogFetchError, OSError, RuntimeError, ValueError) as error:
+            raise GeogFetchError(f"{damaged}.  Building it from its source did not work: {error}") from error
+    return produce_dataset(root, dataset, progress=progress)
+
+
 def stage_shipped_dataset(root: Path, dataset: str, *, progress=print):
     """Copy the finished dataset this package carries into ``root``; None when the package has none.
 
     Its ``PROVENANCE.json`` names the source, licence, attribution and tile hashes; every file is checked against
     those hashes before the folder is renamed into place."""
     shipped = SHIPPED_GEOG / dataset
-    if not (shipped / PRODUCED_PROVENANCE_NAME).is_file():
+    if not shipped.is_dir():
         return None
+    if (fault := shipped_dataset_fault(dataset)) is not None:
+        raise GeogFetchError(f"{fault}; reinstall gpuwm")
     provenance = json.loads((shipped / PRODUCED_PROVENANCE_NAME).read_text(encoding="utf-8"))
     work = root / ARCHIVE_SUBDIR / f"{dataset}.produce"
     shutil.rmtree(work, ignore_errors=True)
@@ -1907,6 +2109,7 @@ def produce_dataset(root: Path, dataset: str, *, progress=print):
 
     archive = archive_for(dataset)
     producer = GEOG_PRODUCERS[archive.producer]
+    offline.refuse(f"{dataset}, which is built from {producer.source},")
     work = root / ARCHIVE_SUBDIR / f"{dataset}.produce"
     if work.exists():
         shutil.rmtree(work)
@@ -1923,7 +2126,7 @@ def produce_dataset(root: Path, dataset: str, *, progress=print):
     process = subprocess.Popen(
         [os.fspath(executable), producer.command, os.fspath(request_path),
          os.fspath(built)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     tail: list[str] = []
     assert process.stderr is not None and process.stdout is not None
     for line in process.stderr:
@@ -2080,14 +2283,20 @@ def fetch_geog(*, root: Path, datasets: tuple[str, ...], source: str,
                bundle: bool = False, keep_archives: bool = False,
                allow_drift: bool = False, rebuild: bool = False, progress=print,
                urlopen_fn=_default_urlopen,
-               children: dict[str, tuple[str, ...]] | None = None) -> int:
+               children: dict[str, tuple[str, ...]] | None = None,
+               leave_standing: bool = False, config: Path | None = None) -> int:
     """Stage ``datasets`` under ``root``; the fetch-geog engine.
 
     Returns the count of datasets newly staged (0 = everything was
     already present and valid).  ``rebuild`` builds each produced dataset
     from its source again, staged or not, instead of copying the package's.
     ``children`` (:func:`parse_children`) stages only those folders of a
-    container, by byte range.
+    container, by byte range.  With ``leave_standing`` no folder that is
+    there is set aside: a cut-down one (:func:`cut_down_detail`) stays as it
+    is, and any other refused one is named after the rest is staged.
+    A folder gpuwm did not install (:func:`is_users_own`) is never set aside:
+    without ``leave_standing`` one that lacks something ends the call before
+    any download, with the tiles and the commands (which name ``config``).
 
     One writer per geog root: the classification, the archive
     downloads, the extractions and every manifest publication run under
@@ -2102,7 +2311,8 @@ def fetch_geog(*, root: Path, datasets: tuple[str, ...], source: str,
         return _fetch_geog_locked(
             root=root, datasets=datasets, source=source, bundle=bundle,
             keep_archives=keep_archives, allow_drift=allow_drift, rebuild=rebuild,
-            progress=progress, urlopen_fn=urlopen_fn, children=children)
+            progress=progress, urlopen_fn=urlopen_fn, children=children,
+            leave_standing=leave_standing, config=config)
 
 
 # GMTED EAST OF 180.  The WPS_GEOG GMTED2010 30" terrain stores 0 m on land
@@ -2192,8 +2402,16 @@ def _repair_standing_terrain(root: Path, *, progress) -> None:
     A shared archive another account staged and this one may only read (its
     modes, or a read-only mount) keeps its tiles as they are, with a line
     that says so: the readers still read them, and the datasets this call
-    staged are whole.
+    staged are whole.  A person's own folder (:func:`is_users_own`) keeps its
+    tiles too: the repair replaces files, and theirs are not ours to replace.
     """
+    if is_users_own(root, GMTED_DATASET):
+        if not (root / GMTED_E180_MARK).is_file():
+            progress(f"fetch-geog {GMTED_DATASET}: gpuwm did not download this folder, so its tiles stay as they "
+                     "are; land just east of 180 degrees that they store as 0 m (Taveuni, Tonga, the Aleutians) "
+                     f"is read as 0 m.  gpuwm fetch-geog --datasets {GMTED_DATASET} --root NEW_FOLDER loads "
+                     "them with those heights")
+        return
     try:
         repair_gmted_east_of_180(root, progress=progress)
     except OSError as error:
@@ -2207,21 +2425,50 @@ def _repair_standing_terrain(root: Path, *, progress) -> None:
 def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
                        bundle: bool, keep_archives: bool, allow_drift: bool,
                        progress, urlopen_fn, rebuild: bool = False,
-                       children: dict[str, tuple[str, ...]] | None = None) -> int:
+                       children: dict[str, tuple[str, ...]] | None = None,
+                       leave_standing: bool = False, config: Path | None = None) -> int:
     """The fetch-geog engine, with the geog-root lock already held."""
 
     children = {} if bundle else dict(children or {})
     needed: list[str] = []
+    refused: list[str] = []
+    own: list[str] = []
+    left: list[str] = []
     for name in datasets:
         ok, detail = validate_dataset_dir(root, name, children=children.get(name))
         if ok and not (rebuild and archive_for(name).producer):
             progress(f"fetch-geog {name}: {detail} -- skipped")
+        elif leave_standing and (root / name).is_dir() and any((root / name).iterdir()):
+            cut = cut_down_detail(root, name, children=children.get(name))
+            if cut is None:
+                if is_users_own(root, name):
+                    own.append(name)
+                else:
+                    refused.append(detail)
+            else:
+                left.append(name)
+                print(f"fetch-geog {name}: {cut}; left as it is", file=sys.stderr, flush=True)
+        elif is_users_own(root, name):
+            own.append(name)
         else:
             needed.append(name)
+    if own and not leave_standing:
+        raise GeogFetchError(own_folder_text(root, own, config=config, children=children))
+    if refused or own:
+        # The rest first: one folder in a bad state keeps no other from its place.
+        if needed:
+            _fetch_geog_locked(root=root, datasets=tuple(needed), source=source, bundle=bundle,
+                               keep_archives=keep_archives, allow_drift=allow_drift, rebuild=rebuild,
+                               progress=progress, urlopen_fn=urlopen_fn, children=children)
+        said = ("; ".join(refused) + ".  It was left where it is; gpuwm fetch-geog without "
+                "--leave-standing sets it aside and loads the whole dataset") if refused else ""
+        raise GeogFetchError("\n".join(filter(None, (
+            said, own and own_folder_text(root, own, config=config, children=children)))))
+    datasets = tuple(name for name in datasets if name not in left)
     if not needed:
         # Asked for or not (see the end of this function): terrain that stands here without its repair gets it.
         _repair_standing_terrain(root, progress=progress)
-        progress(f"fetch-geog: all {len(datasets)} requested datasets "
+        progress(f"fetch-geog: all {len(datasets)} {'other ' if left else ''}requested datasets "
                  f"already staged and valid at {root}")
         return 0
     if not os.access(root, os.W_OK):
@@ -2415,8 +2662,7 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
         return archive.filename, entry, None, name, 1
 
     def stage_produced(name):
-        return ((None if rebuild else stage_shipped_dataset(root, name, progress=progress))
-                or produce_dataset(root, name, progress=progress))
+        return (produce_dataset if rebuild else stage_finished_dataset)(root, name, progress=progress)
 
     if bundle:
         for name in produced:
@@ -2476,6 +2722,32 @@ def _fetch_geog_locked(*, root: Path, datasets: tuple[str, ...], source: str,
     return staged
 
 
+def _archive_owners() -> dict[str, str]:
+    """``{dataset folder: the archive that holds it}`` for everything fetch-geog stages."""
+    owners = {archive.dataset: archive.dataset for archive in GEOG_ARCHIVES}
+    for archive in GEOG_ARCHIVES:
+        for child in archive.index_subdirs:
+            owners[f"{archive.dataset}/{child}"] = archive.dataset
+    return owners
+
+
+def unpublished_paths(required) -> list[str]:
+    """The dataset folders of ``required`` that ``fetch-geog`` has no archive of (the '5m' and 'lowres' sets)."""
+    owners = _archive_owners()
+    return sorted(path for path in required if path not in owners)
+
+
+def unpublished_text(missing, root, config_path) -> str:
+    """What to do about datasets a run's ``geog_data_res`` names and nothing here fetches."""
+    config_path = Path(config_path)
+    return (f"{', '.join(missing)}: named by this run's geog_data_res, not in {root}, "
+            "and not among the datasets gpuwm fetch-geog downloads.  Unpack them there "
+            "from NCAR's WPS geography page (the '5m' and 'lowres' sets are its "
+            "low-resolution download), or write geog_data_res = 'default' in the WPS "
+            f"namelist of {config_path.name} "
+            f"({config_path.stem}.namelist.wps where it stands beside it)")
+
+
 def archive_names_for_paths(required) -> set[str]:
     """Resolve dataset children using the archive table's container metadata.
 
@@ -2483,10 +2755,7 @@ def archive_names_for_paths(required) -> set[str]:
     fetcher stages its whole container. Comparing those names directly refused
     a supported full-physics recipe before any input preparation.
     """
-    owners = {archive.dataset: archive.dataset for archive in GEOG_ARCHIVES}
-    for archive in GEOG_ARCHIVES:
-        for child in archive.index_subdirs:
-            owners[f"{archive.dataset}/{child}"] = archive.dataset
+    owners = _archive_owners()
     missing = set(required) - set(owners)
     if missing:
         raise GeogFetchError(f"selected datasets {sorted(missing)} have no archive pins; fetching another resolution would change the static fields")
@@ -2513,12 +2782,12 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
                                              source_window, takes_soil_cells)
     from gpuwm.static.projection import grids_from_wps_namelist, grids_from_projection_config
     from gpuwm.static.highres_production import resolve_static_highres
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text
     from types import SimpleNamespace
-    import tomllib
 
     config_path = Path(config_path).resolve()
-    raw = tomllib.loads(config_path.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config_path)
     data = optional_case_data_from_tables(raw, source=str(config_path), base_dir=config_path.parent)
     fetch = raw.get("fetch", {})
     carrier = resolve_static_highres(raw, source=str(fetch.get("source") or "configuration"), base_dir=config_path.parent)
@@ -2530,6 +2799,8 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
     # --config staged the wrong land use and LAI for an imported
     # operational namelist (modis_15s, modis_lai) and go's preflight passed
     # a tree its preparation then could not build from.
+    from gpuwm.companion_domains import renew_imported_wps
+    renew_imported_wps(config_path)
     beside = config_path.with_name(f"{config_path.stem}.namelist.wps")
     if data is None and beside.is_file():
         data = SimpleNamespace(geog_root=Path("."), wps_namelist=beside,
@@ -2538,7 +2809,7 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
         data = SimpleNamespace(geog_root=data.geog_root, wps_namelist=data.wps_namelist,
                                static_highres=carrier)
         grids = grids_from_wps_namelist(data.wps_namelist)
-        ids = domain_ids_from_wps_text(Path(data.wps_namelist).read_text(encoding="utf-8-sig"), len(grids))
+        ids = domain_ids_from_wps_text(read_namelist_text(data.wps_namelist), len(grids))
     else:
         # The run door emits default WPS selectors for a declarative experiment.
         grids = grids_from_projection_config(experiment)
@@ -2548,6 +2819,9 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
     reading: dict[str, set[int]] = {}
     binding: dict[str, set[int]] = {}
     for domain_id, grid in zip(ids, grids):
+        if domain_id not in domains:
+            # A WPS namelist may list more domains than the configuration runs.
+            continue
         before, required = required, set()
         if data is not None:
             selection = GeogSelection.from_case_data(data, domain_id=domain_id, own_recipe=False)
@@ -2606,7 +2880,10 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
             reading.setdefault(name, set()).add(domain_id)
         required |= before
     folders = sorted(required)
-    required = archive_names_for_paths(required)
+    # THE BREAKAGE: a run whose geog_data_res names '5m' ended `gpuwm go` and
+    # `gpuwm check` in a traceback here, also over a tree that holds the sets.
+    unpublished = unpublished_paths(required)
+    required = archive_names_for_paths(required - set(unpublished))
     datasets = [a.dataset for a in GEOG_ARCHIVES if a.dataset in required]
     from gpuwm.static.external_source import static_source_row
     soils -= statics  # The whole file holds its soil block.
@@ -2623,6 +2900,7 @@ def geography_for_run(config_path: Path, *, footprints: bool = False) -> dict:
                 "domains_reading": {name: sorted({ground(i) for i in where}) for name, where in reading.items()},
                 "domains_binding_index": {name: sorted(where) for name, where in binding.items()}}
     return {"datasets": datasets, "paths": folders, "static_sources": sorted(statics), **more,
+            **({"unpublished": unpublished} if unpublished else {}),
             "static_soil": sorted(soils),
             "archive_bytes": sum(archive_for(name).archive_bytes for name in datasets),
             "static_bytes": (sum(static_source_row(name).bytes for name in statics)
@@ -2770,10 +3048,8 @@ def fetch_geog_main(args) -> int:
     if tiles and (config_path is None or args.bundle):
         raise GeogFetchError("--tiles goes with --config FILE, and not with --bundle")
     if config_path is not None:
-        import tomllib
-
         config_path = resolve_run_config(config_path)
-        raw = tomllib.loads(Path(config_path).read_text(encoding="utf-8-sig"))
+        raw = read_config_tables(config_path)
         if tiles and (is_global_config(raw) or "case_data" in raw):
             raise GeogFetchError("--tiles is for the runs gpuwm go prepares; an ArWen Global experiment and a "
                                  "configuration with [case_data] read whole datasets: leave --tiles out")
@@ -2794,6 +3070,9 @@ def fetch_geog_main(args) -> int:
         else:
             plan = geography_for_run(Path(config_path))
             root = Path(args.root) if args.root is not None else config_geog_root(Path(config_path))
+            absent = [name for name in plan.get("unpublished", ()) if not (root / name / "index").is_file()]
+            if absent and not print_only:
+                raise GeogFetchError(unpublished_text(absent, root, config_path))
             if tiles:
                 return _fetch_tiles(Path(config_path), plan, root, print_only)
         if print_only:
@@ -2805,10 +3084,28 @@ def fetch_geog_main(args) -> int:
             fetch_static_source(source_id, root)
         for source_id in plan.get("static_soil", ()):
             fetch_soil_cells(source_id, root)
+        parts = _children_read(plan)
         fetch_geog(root=root, datasets=tuple(plan["datasets"]),
                    source=resolve_source(args.source, args.bundle),
                    bundle=args.bundle, keep_archives=args.keep_archives,
-                   allow_drift=args.allow_upstream_drift)
+                   allow_drift=args.allow_upstream_drift,
+                   leave_standing=getattr(args, "leave_standing", False), children=parts,
+                   config=Path(config_path))
+        cut = [name for name in plan["datasets"] if getattr(args, "leave_standing", False)
+               and cut_down_detail(root, name, children=parts.get(name)) is not None]
+        lacking = _tiles_lacking_under(config_path, root, cut) if cut and not is_global_config(raw) else []
+        if own := sorted({name.split("/")[0] for name in lacking if is_users_own(root, name.split("/")[0])}):
+            under = [name for name in lacking if name.split("/")[0] in own]
+            raise GeogFetchError(
+                f"under the domains of {Path(config_path).name}: {', '.join(under[:20])}"
+                f"{', ...' if len(under) > 20 else ''}.\n"
+                + own_folder_text(root, own, config=Path(config_path), children=parts))
+        if lacking:
+            raise GeogFetchError(
+                f"{root} was cut down and lacks {len(lacking)} tile(s) under the domains of "
+                f"{Path(config_path).name}: {', '.join(lacking[:3])}{', ...' if len(lacking) > 3 else ''}.  "
+                "Nothing was set aside; gpuwm fetch-geog --config without --leave-standing "
+                f"loads {', '.join(sorted({name.split('/')[0] for name in lacking}))} whole")
         return 0
     static_source = getattr(args, "static_source", None)
     if static_source is not None:
@@ -2882,6 +3179,11 @@ def register_cli(subparsers) -> None:
         "--tiles", action="store_true",
         help="with --config: fetch only the tiles under its domains, into <root>/regional, as gpuwm go does by "
              "itself; for a computer that goes offline before the run")
+    parser.add_argument(
+        "--leave-standing", action="store_true",
+        help="with --config: set no dataset folder aside that is there; one whose tiles were cut down stays as it "
+             "is, and a tile it lacks under the domains is named (gpuwm fetch --prefetch uses this). A folder "
+             "gpuwm did not download is never moved or replaced, with or without this")
     parser.add_argument(
         "--root", type=Path, default=None, metavar="DIR",
         help="geog root to stage into (default: $GPUWM_WPS_GEOG when set, "

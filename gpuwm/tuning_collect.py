@@ -16,8 +16,8 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.tuning import digest, read_json, verify_packet, write_json
 
 FRAME = re.compile(r"^wrfout_(d\d{2})_(\d{4}-\d{2}-\d{2})[_T](\d{2})[:_-](\d{2})[:_-](\d{2})(?:\.nc)?$")
@@ -42,8 +42,7 @@ def domain_table(packet):
     if not jobs:
         raise ValueError("the packet has no forecast jobs")
     config = Path(packet) / jobs[0]["config"]
-    with config.open("rb") as stream:
-        rows = tomllib.load(stream)["domain"]
+    rows = read_config_tables(config)["domain"]
     domains = {}
     pending = list(rows)
     while pending:

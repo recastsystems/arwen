@@ -14,9 +14,10 @@ multiply-adds contracted, its tangent and its reverse rounded one remap differen
 off on one level of 9834 and 6793, and rain number in 9644 was 5e-6 apart, 9.3 of the 11.5 roundings that failed the
 whole-step check of 19 Dec 2026. Without contraction the largest of the three gaps is 4e-10.
 
-The check (strict numerics, the fast twin): one random direction
+The check (the fast twin, strict and fast numerics): one random direction
 over everything (random, pair and squares forms), every output row and every input column, inside 4 float32
-roundings, for two seeds.
+roundings, for two seeds. In fast numerics the 18 columns also need a second pass of the graupel remap with a longer
+tape: that pass wrote to scratch memory already given back, and the reverse stopped with an illegal address.
 """
 import json
 import os
@@ -115,9 +116,10 @@ def _cuda():
 
 
 @pytest.mark.skipif(not _cuda(), reason="needs a CUDA card")
+@pytest.mark.parametrize("numerics", ("strict", "fast"))
 @pytest.mark.parametrize("fixture", FIXTURES, ids=lambda path: path.stem)
-def test_fast_tempo_reverse_is_the_transpose_on_the_witness_columns(fixture):
-    env = dict(os.environ, GPUWM_NUMERICS="strict", GPUWM_HEX_NUMERICS="strict", GPUWM_GFS_V17_ANALYTICAL_AD="1")
+def test_fast_tempo_reverse_is_the_transpose_on_the_witness_columns(fixture, numerics):
+    env = dict(os.environ, GPUWM_NUMERICS=numerics, GPUWM_HEX_NUMERICS=numerics, GPUWM_GFS_V17_ANALYTICAL_AD="1")
     p = subprocess.run([sys.executable, "-c", SCRIPT, str(fixture)], env=env, capture_output=True, text=True,
                        timeout=3600)
     lines = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
@@ -137,3 +139,38 @@ def test_fast_tempo_reverse_is_the_transpose_on_the_witness_columns(fixture):
             over += [f"seed {seed} {group[:-1]} {k} {x:+.2f}" for k, x in r[group].items() if abs(x) > 4]
     print(json.dumps(res))
     assert not over, "over 4 float32 roundings: " + "; ".join(over)
+
+
+HEAT = r'''
+import json, sys
+import numpy as np
+import cupy as cp
+from gpuwm.ad.tempo_gfs.phase2 import TempoPhase2
+SPECIES = ("qv", "qc", "qr", "qi", "qs", "qg", "ni", "nr")
+z = np.load(sys.argv[1])
+nz = z["theta"].shape[0]
+p, zi, w = (cp.asarray(z[k][:, :1]) for k in ("pressure", "z_interface", "w_interface"))
+P = TempoPhase2(nz, 60.0, inner_seconds=0.0, mp_tend_lim=10.0)
+warm = p > 70000.0
+theta = (cp.where(warm, 276.15, 240.0) / P._exner(p)).astype(cp.float32)
+q = {k: cp.zeros((nz, 1), cp.float32) for k in SPECIES}
+q["qv"][:] = cp.where(warm, 4.0e-3, 1.0e-4)
+q["qc"][:] = q["qs"][:] = cp.where(warm, 1.0e-3, 0.0)
+mine = P.forward(theta, p, zi, w, dict(q))["theta"]
+ref = P.forward_runtime(theta, p, zi, w, dict(q))["theta"]
+print("RESULT " + json.dumps({"twin": type(P.tw).__name__, "closed": int(P.ctx["rain_snow_closed_flag"][0]),
+                              "gap": float(cp.abs(mine - ref).max()), "change": float(cp.abs(ref - theta).max())}))
+'''
+
+
+@pytest.mark.skipif(not _cuda(), reason="needs a CUDA card")
+def test_the_twin_warms_a_melting_layer_as_the_forecast_does():
+    """Snow collects cloud water at 3 C: closed, that water gives its heat of fusion, in the twin as in the forecast."""
+    env = dict(os.environ, GPUWM_NUMERICS="fast", GPUWM_HEX_NUMERICS="fast", GPUWM_GFS_V17_ANALYTICAL_AD="1")
+    p = subprocess.run([sys.executable, "-c", HEAT, str(FIXTURES[0])], env=env, capture_output=True, text=True, timeout=3600)
+    lines = [x for x in p.stdout.splitlines() if x.startswith("RESULT ")]
+    assert p.returncode == 0 and lines, p.stdout[-4000:] + p.stderr[-4000:]
+    res = json.loads(lines[-1][len("RESULT "):])
+    print(res)
+    assert res["twin"] == "Tempo325AnalyticalF32Twin" and res["closed"] == 2 and res["change"] > 0.05
+    assert res["gap"] < 1.0e-3, res

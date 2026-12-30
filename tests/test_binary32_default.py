@@ -23,6 +23,7 @@ KERNELS = Path(kernels.__file__).resolve().parent
 #: would keep the ordinary text of that unit and say so in one line.
 STILL_BINARY64 = {
     "ftz_probe": "asks the card how it rounds a binary64 word to binary32; no forecast loads it",
+    "nest_base": "a nest's base state when it is born or moves, in the words of the processor's binary64 route",
     "temf_sfclay": "its log10 works on the bits of a binary64 word",
 }
 

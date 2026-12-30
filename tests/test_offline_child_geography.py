@@ -212,6 +212,162 @@ def test_rebalance_on_its_own_terrain_changes_nothing(fixture):
     assert np.array_equal(again.psfc, first.psfc)
 
 
+@pytest.mark.parametrize("raised", (False, True))
+def test_a_moved_nest_keeps_the_parents_pressure_departures(fixture, raised):
+    """Rain, ice and a storm's own pressure stay on newly covered ground; only the terrain's change is added.
+
+    Breakage this prevents: ``rebalance`` counts dry air and vapour alone, so the strip a moving nest newly covered
+    began 0.7 to 0.9 hPa below the ground beside it and shook the whole nest.
+    """
+    from gpuwm.offline_child import _parent_departures, _with_parent_departures
+    stem = next(s for s in _stems(fixture, "") if f"{s}/in/ht_fine" in fixture.files and f"{s}/in/t_2" in fixture.files)
+    case_in, _ = _case(fixture, stem)
+    ground = case_in("ht").astype(np.float64)
+    before = _rebalance(case_in, terrain_child=ground, terrain_interpolated=ground)
+    after = _rebalance(case_in) if raised else before
+    storm = 90.0 * np.linspace(1.0, 0.0, before.p.shape[0])[:, None, None] * np.ones_like(before.p)
+    lift = 40.0 * np.linspace(0.0, 1.0, before.ph.shape[0])[:, None, None] * np.ones_like(before.ph)
+    parent = {"P": (before.p + storm).astype(np.float32), "PH": (before.ph + lift).astype(np.float32)}
+    kept = _with_parent_departures(after, *_parent_departures(parent, before))
+    np.testing.assert_allclose(kept.p - after.p, storm, atol=0.02)
+    np.testing.assert_allclose(kept.ph - after.ph, lift, atol=0.05)
+    np.testing.assert_allclose(kept.psfc - after.psfc, storm[0], atol=0.02)
+    if not raised:
+        np.testing.assert_allclose(kept.ph, parent["PH"], atol=1e-6)
+    assert kept.theta is after.theta and kept.base is after.base
+
+
+@pytest.mark.parametrize("table, flag, moving, how, said", [
+    ("", None, False, "", "balanced"),                  # a child that stays: as before
+    ("", "parent", False, "", "parent"),
+    ('pressure = "parent"', None, False, "", "parent"),
+    ('pressure = "parent"', "balanced", False, "", "balanced"),     # --no-parent-pressure
+    ("", None, True, "", "balanced"),                     # a followed nest, from its first segment on
+    ("", "balanced", True, "", "balanced"),
+    ('pressure = "balanced"', None, True, "", "balanced"),
+    ("", None, True, "exact", "balanced")])             # WRF-exact arithmetic: ndown's rebalance
+def test_whose_pressure_a_child_starts_with(tmp_path, monkeypatch, table, flag, moving, how, said):
+    from gpuwm import wrf_exact
+    from gpuwm.offline_child_geography import ChildGeography, static_table_text
+    from gpuwm.offline_child import resolve_child_run_config
+    monkeypatch.setattr(wrf_exact, "ENABLED", "exact" in how)
+    config = _child_toml(tmp_path, f"\n[static]\n{table}\n")
+    policy = load_child_static_policy(config, resolve_child_run_config(config), pressure=flag, moving=moving)
+    assert policy.pressure == said
+    assert ("pressure" in policy.receipt()) is (said == "parent") is ("pressure" in static_table_text(policy))
+    assert ChildGeography(grid=None, fields={}, landuse_attrs={}, policy=policy, receipt={}).keeps_parent_pressure is (
+        said == "parent")
+
+
+def test_the_parents_pressure_is_refused_where_it_cannot_be(tmp_path, monkeypatch):
+    from gpuwm import wrf_exact
+    from gpuwm.offline_child import resolve_child_run_config
+    config = _child_toml(tmp_path, '\n[static]\npressure = "mine"\n')
+    with pytest.raises(ValueError, match="'balanced', 'parent'"):
+        load_child_static_policy(config, resolve_child_run_config(config))
+    config = _child_toml(tmp_path, '\n[static]\npressure = "parent"\n')
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    with pytest.raises(ValueError, match="GPUWM_WRF_EXACT=1.*--parent-pressure"):
+        load_child_static_policy(config, resolve_child_run_config(config))
+
+
+def _rebalance_cycl(case_in, columns, qv, condensate):
+    """WRF v4.6.1 dyn_em/start_em.F:2362-2475 as it stands there, ``use_theta_m`` 0, on ``columns``' base and theta."""
+    from gpuwm.core import constants as c
+    base, mu = columns.base, case_in("mu_2").astype(np.float64)
+    c1f, c2f, c3f, c4f, c1h, c2h, c3h, c4h, dnw, rdnw, rdn = (
+        np.asarray(case_in(key), dtype=np.float64) for key in
+        ("c1f", "c2f", "c3f", "c4f", "c1h", "c2h", "c3h", "c4h", "dnw", "rdnw", "rdn"))
+    n, top = qv.shape[0], float(case_in("p_top"))
+    p, alt, ph = np.empty(qv.shape), np.empty(qv.shape), np.empty((n + 1, *qv.shape[1:]))
+    for k in range(n - 1, -1, -1):
+        over = min(k + 1, n - 1)
+        qtot = sum(0.5 * (one[k] + one[over]) for one in (qv, *condensate))
+        qvf2 = 1.0 / (1.0 + qtot)
+        qvf1 = qtot * qvf2
+        load = c1f[k + 1] * mu + qvf1 * (c1f[k + 1] * base.mub + c2f[k + 1])
+        p[k] = -0.5 * load / rdnw[k] / qvf2 if k == n - 1 else p[k + 1] - load / qvf2 / rdn[k + 1]
+        alt[k] = (c.RD / c.P0) * (columns.theta[k] + c.T0) * (1.0 + c.RVOVRD * qv[k]) * (
+            (p[k] + base.pb[k]) / c.P0) ** (-c.CV / c.CP)
+    dry = base.mub + mu
+    if int(case_in("hypsometric_opt")) == 1:
+        ph[0] = 0.0
+        for k in range(n):
+            ph[k + 1] = ph[k] - dnw[k] * ((c1h[k] * dry + c2h[k]) * (alt[k] - base.alb[k]) + c1h[k] * mu * base.alb[k])
+    else:
+        ph[0] = base.phb[0]
+        for k in range(n):
+            upper, lower = c3f[k + 1] * dry + c4f[k + 1] + top, c3f[k] * dry + c4f[k] + top
+            ph[k + 1] = ph[k] + alt[k] * (c3h[k] * dry + c4h[k] + top) * np.log(lower / upper)
+        ph -= base.phb
+    whole = (ph + base.phb)[:3] / c.G
+    z0, z1, z2 = whole[0], 0.5 * (whole[0] + whole[1]), 0.5 * (whole[1] + whole[2])
+    w1 = (z0 - z2) / (z1 - z2)
+    return p, alt, ph, w1 * (p[0] + base.pb[0]) + (1.0 - w1) * (p[1] + base.pb[1])
+
+
+def test_all_water_weighs_as_wrfs_cycled_start(fixture):
+    """Rain, ice and cloud weigh, the vapour alone makes the air lighter, and the dry mass and theta stay ndown's."""
+    for stem in _stems(fixture, "rebalance-"):
+        case_in, _ = _case(fixture, stem)
+        qv = _jki(case_in("qv")).astype(np.float64)
+        level = np.linspace(0.0, 1.0, qv.shape[0])[:, None, None]
+        across = np.linspace(0.0, 1.0, qv.shape[2])
+        rain = 0.012 * (1.0 - level) ** 2 * across * np.ones_like(qv)
+        ice = 0.004 * np.sin(np.pi * level) * across * np.ones_like(qv)
+        plain, got = _rebalance(case_in), _rebalance(case_in, condensate=rain + ice)
+        assert np.array_equal(got.theta, plain.theta) and np.array_equal(got.theta_shift, plain.theta_shift)
+        for name, want in zip(("p", "alt", "ph", "psfc"), _rebalance_cycl(case_in, plain, qv, (rain, ice))):
+            np.testing.assert_allclose(getattr(got, name), want, rtol=1e-11, atol=1e-6, err_msg=f"{stem} {name}")
+        # What the lowest level gains is the weight of the water above it.
+        dry = plain.base.mub + case_in("mu_2").astype(np.float64)
+        edge = case_in("c3f").astype(np.float64)[:, None, None] * dry + case_in("c4f").astype(np.float64)[:, None, None]
+        weight = ((rain + ice) * -np.diff(edge, axis=0)).sum(axis=0)
+        gain = got.psfc - plain.psfc
+        assert gain[:, -1].min() > 100.0
+        np.testing.assert_allclose(gain, weight, rtol=0.1, atol=1.0, err_msg=stem)
+        # A column with no water in it is ndown's, word for word.
+        for name in ("p", "alt", "ph"):
+            assert np.array_equal(getattr(got, name)[..., 0], getattr(plain, name)[..., 0])
+
+
+def test_all_water_and_none_of_it_is_ndowns(fixture):
+    case_in, _ = _case(fixture, "rebalance-h59-hyps2-canyon")
+    plain = _rebalance(case_in)
+    dry = _rebalance(case_in, condensate=np.zeros_like(plain.theta))
+    for name in ("theta", "p", "ph", "alt", "psfc"):
+        assert np.array_equal(getattr(dry, name), getattr(plain, name))
+    with pytest.raises(ChildGeographyError, match="condensate on the child's grid"):
+        _rebalance(case_in, condensate=np.zeros((2, 2, 2)))
+
+
+def test_all_water_is_asked_for_by_the_flag_or_the_file(tmp_path, monkeypatch):
+    from argparse import Namespace
+    from gpuwm import downscale, moving_downscale, wrf_exact
+    from gpuwm.offline_child import OfflineChildContractError, resolve_child_run_config
+    from gpuwm.offline_child_geography import ChildGeography
+
+    config = _child_toml(tmp_path, '\n[static]\npressure = "all-water"\n')
+    cfg = resolve_child_run_config(config)
+    policy = load_child_static_policy(config, cfg, moving=True)
+    assert policy.pressure == "all-water" == policy.receipt()["pressure"]
+    assert 'pressure = "all-water"' in static_table_text(policy)
+    ground = ChildGeography(grid=None, fields={}, landuse_attrs={}, policy=policy, receipt={})
+    assert ground.weighs_all_water and not ground.keeps_parent_pressure
+    # The runner always gives --no-parent-pressure; the new flag beside it wins.
+    for said, water, want in ((None, False, None), (False, False, "balanced"), (True, False, "parent"),
+                              (None, True, "all-water"), (False, True, "all-water")):
+        flags = Namespace(parent_pressure=said, all_water_pressure=water)
+        assert downscale._flag_pressure(flags) == want
+    with pytest.raises(OfflineChildContractError, match="Give one of them"):
+        downscale._flag_pressure(Namespace(parent_pressure=True, all_water_pressure=True))
+    kind = moving_downscale._kind_of_start(Namespace(child_config=config))
+    assert kind["all_water_pressure"] == "True" and kind["parent_pressure"] == "False"
+    monkeypatch.setattr(wrf_exact, "ENABLED", True)
+    with pytest.raises(ValueError, match="GPUWM_WRF_EXACT=1.*--all-water-pressure"):
+        load_child_static_policy(config, cfg)
+
+
 def test_blend_is_wrfs(fixture):
     """Outside the blend band the result is a copy, bit for bit; inside it
     WRF's float32 weighted sum is within its own rounding of the port's."""
@@ -553,3 +709,38 @@ def test_a_soil_column_the_child_cannot_start_from_is_named_from_the_header(
     text = parent_soil_refusal(path, child)
     assert (text is not None) == refused
     assert not refused or f"{parent} soil levels" in text and f"uses {child}" in text
+
+
+def test_reused_parent_theta_preserves_each_rebalance_word(fixture):
+    for stem in _stems(fixture, "rebalance-"):
+        case, _ = _case(fixture, stem)
+        ground = case("ht").astype(np.float64)
+        parent = _rebalance(case, terrain_child=ground, terrain_interpolated=ground)
+        expected = _rebalance(case)
+        actual = _rebalance(case, _parent_theta=parent.base.thb)
+        for name in ("theta", "p", "ph", "alt", "psfc", "theta_shift"):
+            left, right = (np.asarray(getattr(row, name)) for row in (expected, actual))
+            assert left.dtype == right.dtype and left.shape == right.shape
+            assert left.tobytes() == right.tobytes(), (stem, name)
+
+
+@pytest.mark.parametrize("hybrid", (0, 2))
+@pytest.mark.parametrize("hypsometric", (1, 2))
+def test_parent_reference_is_identical_on_sloped_ground(hybrid, hypsometric):
+    levels = 16
+    coord = make_vertical_coord(levels, hybrid_opt=hybrid, etac=0.2,
+                                eta_levels=np.linspace(1.0, 0.0, levels + 1))
+    finalize_vertical_coord(coord, 5000.)
+    terrain = np.linspace(0., 800., 30).reshape(5, 6)
+    theta = np.linspace(-2., 42., levels * terrain.size).reshape(levels, *terrain.shape).astype("f")
+    args = dict(theta=theta, mu=terrain * 0.03, qv=np.full_like(theta, 0.001),
+                coord=coord, p_top=5000., terrain_interpolated=terrain,
+                base_temp=290., hypsometric_opt=hypsometric)
+    parent = rebalance_to_child_terrain(terrain_child=terrain, **args)
+    fine = terrain[::-1].copy()
+    expected = rebalance_to_child_terrain(terrain_child=fine, **args)
+    actual = rebalance_to_child_terrain(terrain_child=fine, _parent_theta=parent.base.thb, **args)
+    for name in ("theta", "p", "ph", "alt", "psfc", "theta_shift"):
+        left, right = (np.asarray(getattr(row, name)) for row in (expected, actual))
+        assert left.dtype == right.dtype and left.shape == right.shape
+        assert left.tobytes() == right.tobytes(), name

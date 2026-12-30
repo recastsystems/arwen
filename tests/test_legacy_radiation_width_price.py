@@ -19,8 +19,10 @@ The peak is the OKC run's own (15 Dec 2026, an RTX 5090, GPUWM_RRTMG_FAST=0 so t
 from __future__ import annotations
 
 import ast
+import sys
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -148,11 +150,13 @@ def test_the_free_figure_a_door_read_through_its_own_context_still_finds_the_tak
     """With 10.60 GiB free on the card, `gpuwm check` read 10.11 GiB: its
     own CUDA context held the rest, and the forecast found it free again
     and took four waves (10.40 GiB).  Asked with 10.11 alone, the call's
-    rule answers two waves."""
+    rule answers two waves; the door gives the reading with that context
+    added back (DeviceLocalMemoryProfile.free_before_own_context)."""
     exp = _okc_shape()
     dc = exp.domains[0]
     profile = pf.card_local_memory_profile(None)
-    seen = _phases(exp, 10.11).forecast
+    assert profile.own_context_bytes > 0
+    seen = _phases(exp, 10.11 + profile.own_context_bytes / GIB).forecast
     beside = seen.envelope_intercept_bytes + seen.resident_bytes
     terms = dict(ncol=dc.run.nx * dc.run.ny, nz=dc.run.nz, p_top=exp.vertical.p_top,
                  ncol_day=None, base=2048,
@@ -240,6 +244,47 @@ def test_the_live_call_and_the_price_ask_one_rule():
     assert legacy.legacy_wide_chunk_width(ncol=22500, free_bytes=None, **kw) is None
 
 
+@pytest.mark.parametrize("levels", (64, 129, 300))
+def test_a_call_without_room_for_one_wave_takes_the_widest_part_of_it_that_fits(levels):
+    """200 x 200 x 129 in two windows: one wave asked for 1.2 GB more than the pool could give, and the run stopped."""
+    call = dict(ncol=32096, nz=levels, p_top=5000.0, ncol_day=None, resident_threads=84 * 1536)
+    price = lambda width=None: legacy.legacy_radiation_vram_bytes(column_chunk=width, **call)
+    width = lambda room: legacy.legacy_narrow_chunk_width(base=1024, room_bytes=room, **call)
+    assert price() > price(1024) > price(512) > price(256) == legacy.legacy_least_call_bytes(
+        ncol=32096, nz=levels, p_top=5000.0, resident_threads=84 * 1536)
+    assert width(None) is None and width(price()) is None      # one wave fits: the call goes on as before
+    assert [width(price() - 1), width(price(1024) - 1), width(price(512)), width(price(512) - 1), width(0)] == [
+        1024, 512, 512, 256, 256]
+
+
+@pytest.mark.parametrize("levels,kept", ((64, 0), (107, 0), (108, 1), (200, 1)))
+def test_a_deep_call_does_not_take_the_last_of_the_card(monkeypatch, levels, kept):
+    """160 x 160 x 200 on 7,168 MiB: the call filled the card to 7 MiB, and what the driver makes itself had no room."""
+    from gpuwm.core import rrtmg_sw
+    room, keep, mib = SimpleNamespace(bytes=0), kept * legacy.DRIVER_ROOM_BYTES, 2 ** 20
+    pool = SimpleNamespace(free_all_blocks=lambda: None, get_limit=lambda: 0, total_bytes=lambda: 0)
+    monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(get_default_memory_pool=lambda: pool, cuda=SimpleNamespace(
+        get_current_stream=lambda: SimpleNamespace(ptr=0), runtime=SimpleNamespace(memGetInfo=lambda: (room.bytes, 0)))))
+    monkeypatch.setattr(rrtmg_sw, "sw_batch_free_device_bytes", lambda cp: room.bytes)
+    monkeypatch.setattr(legacy, "_cuda_sw", lambda tables: SimpleNamespace(_fused_sw_ok=lambda: False))
+    monkeypatch.setattr("gpuwm.core.rrtmg_fast.sw_fused_limit", lambda: 0)
+    monkeypatch.setattr(legacy._lw, "LW_BATCH_COLUMN_CHUNK", 1024)
+    monkeypatch.setattr(legacy, "legacy_radiation_vram_bytes", lambda *, column_chunk=None, **_: (column_chunk or 1024) * mib)
+    engine = SimpleNamespace(_C=None, longwave=True, shortwave=True, o3input=2, aer_opt=0, _sw_tables=None)
+
+    def width(free):
+        room.bytes = free
+        return legacy.RRTMGLegacyRadiation._narrow_chunk(engine, 32096, levels, 5000.0, None)
+    assert [width(512 * mib + keep), width(512 * mib + keep - 1), width(0)] == [512, 256, 256]
+
+
+def test_the_live_call_asks_the_narrow_rule_first():
+    tree = ast.parse((ROOT / "gpuwm/core/rrtmg_legacy.py").read_text(encoding="utf-8"))
+    method = {node.name: ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    assert method["_wide_chunk"].index("_narrow_chunk(") < method["_wide_chunk"].index("legacy_wide_chunk_width(")
+    assert "legacy_narrow_chunk_width(" in method["_narrow_chunk"]
+
+
 #: The same case on the route fast numerics take by default since 3.0.13, GPUWM_RRTMG_FAST's fused
 #: kernels: the whole-process peak (NVML, this process) on an RTX 5090, 15 Dec 2026, 6 h, rc 0.
 FAST_PEAK = 5_716_836_352
@@ -275,3 +320,183 @@ def test_every_road_to_the_ordinary_modules_keeps_their_price(fast_numerics, mon
     monkeypatch.setenv(name, value)
     envelope = _phases(_okc_shape(), 30.9).forecast_envelope_bytes
     assert PEAK < envelope < 1.10 * PEAK
+
+
+def _deep_shape(levels):
+    from dataclasses import replace
+    cfg = replace(_okc_shape().root.run, nx=200, ny=160, nz=levels, run_seconds=3600.0)
+    return experiment_from_run_config(cfg, datetime(2023, 3, 31, 18))
+
+
+def _whole(exp, free_bytes):
+    return pf.estimate_experiment(exp, profile=pf.card_local_memory_profile(None), card_free_bytes=int(free_bytes))
+
+
+@pytest.mark.parametrize("levels", (129, 200, 300))
+def test_a_whole_domain_above_107_levels_is_priced_at_the_piece_its_card_gives(fast_numerics, levels):
+    """Where one wave does not fit, the price steps down as the call does, and never below what the call takes at least.
+
+    Breakage: 200 x 160 x 200 with the older RRTMG was refused on 12,000 MiB at 13.35 GiB. The run held 8.8 GiB.
+    """
+    exp = _deep_shape(levels)
+    run = exp.root.run
+    least = legacy.legacy_least_call_bytes(
+        ncol=run.nx * run.ny, nz=run.nz, p_top=exp.vertical.p_top, fast=None,
+        resident_threads=pf.card_local_memory_profile(None).resident_thread_capacity)
+    wave = pf.estimate_experiment(exp, profile=pf.card_local_memory_profile(None))
+    margin = pf.EXTERNAL_MARGIN_BYTES
+    tight = _whole(exp, wave.peak_envelope_bytes + margin - 1)
+    assert least <= tight.workspace_bytes < wave.workspace_bytes
+    assert tight.peak_envelope_bytes < wave.peak_envelope_bytes
+    # The widest piece that fits, not the narrowest.
+    assert _whole(exp, tight.peak_envelope_bytes + margin).peak_envelope_bytes == tight.peak_envelope_bytes
+    smallest = _whole(exp, 1 << 30)
+    assert smallest.workspace_bytes == least
+    assert _whole(exp, smallest.peak_envelope_bytes + margin).peak_envelope_bytes == smallest.peak_envelope_bytes
+
+
+def test_a_whole_domain_with_the_fused_kernels_keeps_its_price(fast_numerics):
+    """Up to 107 levels no wave is cut: a card too small is told the one-wave price."""
+    for levels in (49, 100, 107):
+        exp = _deep_shape(levels)
+        wave = pf.estimate_experiment(exp, profile=pf.card_local_memory_profile(None))
+        assert _whole(exp, 1 << 30).peak_envelope_bytes == wave.peak_envelope_bytes
+
+
+@pytest.mark.parametrize("levels", (129, 200, 300))
+def test_the_start_door_admits_a_whole_domain_at_the_narrower_piece(fast_numerics, levels):
+    """The door asked without the card's figure: 200 x 160 x 200 was refused at 13.35 GiB after the check said 9.99."""
+    from gpuwm.core import streaming
+    exp = _deep_shape(levels)
+    profile = pf.card_local_memory_profile(None)
+    wave = pf.estimate_experiment(exp, profile=profile).peak_envelope_bytes
+    least = _whole(exp, 1 << 30).peak_envelope_bytes
+    door = lambda free: streaming.admit_resident_road(
+        exp, None, machine=planner_machine(vram_bytes=int(free), name="test card", device_profile=profile),
+        forcing_intervals=2, pin_width=False)
+    record = door((wave + least) // 2)
+    assert record["fits"] and record["need_bytes"] < wave
+    with pytest.raises(Exception, match="peak envelope"):
+        door(least // 2)
+
+
+def test_the_tree_door_asks_with_the_card_as_the_check_does(fast_numerics, monkeypatch):
+    """`gpuwm run --met-em` with a nest prices the tree by its own function, which has to be given the card's figure.
+
+    Without it the check named the narrower piece and the door the whole wave, and the tree went in tiles.
+    """
+    from dataclasses import replace
+    from gpuwm import prepared_domain_tree_forecast as tree
+    from gpuwm.core import streaming
+    exp = _deep_shape(200)
+    nest = replace(exp.root, grid_id=2, parent_id=1, i_parent_start=40, j_parent_start=30, parent_grid_ratio=3,
+                   run=replace(exp.root.run, nx=120, ny=120, dx=1000.0, dy=1000.0, dt=4.0, grid_id=2))
+    exp = replace(exp, domains=(exp.root, nest))
+    profile = pf.card_local_memory_profile(None)
+    price = lambda **card: tree._door_estimate(exp, profile=profile, forcing_intervals=2, **card).peak_envelope_bytes
+    wave, least = price(), price(card_free_bytes=1 << 30)
+    assert least < wave
+    card = planner_machine(vram_bytes=(wave + least) // 2, name="test card", device_profile=profile)
+    monkeypatch.setattr(streaming, "cold_admission_machine", lambda *args, **kwargs: card)
+
+    def tiles(*args, **kwargs):
+        raise AssertionError("the tree fits whole at the narrower piece")
+    monkeypatch.setattr(tree, "_external_door_streams", tiles)
+    tree.admit_tiles_before_preparing(exp, door="test door", initialization_type=object,
+                                      boundary_interval_seconds=3600.0, forcing_intervals=2)
+
+
+def _with_a_nest(moves, free_bytes, limit=None):
+    """How a main domain with a nest of 300 x 300 is planned in 'auto' on a card with this much free: whole or not."""
+    from dataclasses import replace
+
+    from gpuwm.core import streaming as st
+    from gpuwm.experiment import load_experiment
+    from tilestream.autoplan import Machine
+
+    exp = load_experiment(ROOT / "configs" / "gfs_wrf_hierarchy_proof.toml")
+    root, nest = exp.domains
+    nest = replace(nest, run=replace(nest.run, nx=300, ny=300, mp_physics=root.run.mp_physics,
+                                     ra_lw_physics=4, ra_sw_physics=4))
+    exp = replace(exp, domains=(root, nest), feedback=0,
+                  tiles=st.StreamingOptions(mode="auto", vram_budget_bytes=limit))
+    nodes = st.cold_tree_admission_nodes(exp)
+    if moves:
+        nodes[1]._streamed_reconstruction_required = True
+        nodes[1]._reconstruction_p_top = float(exp.vertical.p_top)
+    profile = pf.DeviceLocalMemoryProfile("RTX 5080", 84, 1536, compile_platform=("120", "13.4.92"))
+    try:
+        tree = st.cold_tree_streaming_decision(exp, nodes, machine=Machine(
+            int(free_bytes), 256 * GIB, device_profile=profile, vram_headroom=0.0))
+    except st.StreamingRefused:
+        return False
+    if limit is not None and free_bytes > 2 * limit:
+        # The card has room for four waves, and the run is told what the limit leaves its pool.
+        room = tree.decided[0][-1].detail["resident_admission"]["pool_room_bytes"]
+        assert 0 < room < limit
+    return not any(decision.stream for *_, decision in tree.decided)
+
+
+@pytest.mark.parametrize("moves", [True, False])
+def test_what_runs_whole_on_a_card_runs_whole_on_every_larger_one(moves):
+    # Before: with a nest that moves whole on 9.5 GB, in windows on 10 and 10.5, whole again on 11.
+    whole = [_with_a_nest(moves, half * 5e8) for half in range(14, 27)]
+    assert whole[-1] and not whole[0]
+    assert whole == sorted(whole)
+
+
+def test_a_limit_means_the_same_on_a_larger_card():
+    # Before: a run that fits whole under a limit of 8.5 GB on a card with 9 went into windows on one with 16.
+    found = {card: _with_a_nest(False, card * 1e9, limit=int(8.5e9)) for card in (9, 10, 12, 16, 24)}
+    assert found == dict.fromkeys(found, True)
+
+
+def test_a_call_widens_only_into_what_a_limit_leaves_the_pool(monkeypatch):
+    cp = pytest.importorskip("cupy")
+    from gpuwm.core import card_room
+    call = object.__new__(legacy.RRTMGLegacyRadiation)
+    call.__dict__.update(column_chunk=None, longwave=True, shortwave=True, o3input=0, aer_opt=0, _C=legacy._lw_coeffs())
+    monkeypatch.setattr(type(call), "_narrow_chunk", lambda *a, **k: None)
+    monkeypatch.setattr(legacy._sw, "sw_batch_free_device_bytes", lambda *a, **k: 40 * GIB)
+    monkeypatch.setattr(cp, "get_default_memory_pool", lambda: SimpleNamespace(used_bytes=lambda: 2 * GIB))
+    monkeypatch.setattr(card_room, "_LIMIT", None)
+    ask = lambda: legacy.RRTMGLegacyRadiation._wide_chunk(call, 90_000, 49, 5000.0, 90_000)
+    widest = ask()
+    card_room.keep_within(3 * GIB)
+    assert widest and ask() is None                 # 1 GiB is left: one wave
+    card_room.keep_within(40 * GIB)
+    assert ask() == widest
+
+
+def test_a_history_frame_takes_only_what_a_limit_leaves_the_pool(monkeypatch):
+    cp = pytest.importorskip("cupy")
+    from gpuwm.core import card_room
+    from gpuwm.io import wrfout
+    monkeypatch.setattr(cp.cuda.runtime, "memGetInfo", lambda: (10 * GIB, 16 * GIB))
+    monkeypatch.setattr(cp, "get_default_memory_pool", lambda: SimpleNamespace(total_bytes=lambda: 4 * GIB))
+    monkeypatch.setattr(card_room, "_LIMIT", None)
+    assert wrfout._history_snapshot_budget() == 9 * GIB
+    for limit, frame in ((4.5, 0.5), (4, 0), (3, 0), (40, 9)):
+        card_room.keep_within(int(limit * GIB))
+        assert wrfout._history_snapshot_budget() == int(frame * GIB)
+
+
+@pytest.mark.parametrize("nz", [49, 200])
+def test_an_estimate_is_within_a_budget_where_the_one_of_a_card_that_small_is(nz):
+    from dataclasses import replace
+
+    exp = _okc_shape()
+    exp = replace(exp, domains=tuple(replace(dc, run=replace(dc.run, nz=nz)) for dc in exp.domains)) if nz != 49 else exp
+    profile = pf.card_local_memory_profile(None)
+
+    def on(free):
+        return pf.estimate_experiment(exp, profile=profile, card_free_bytes=int(free))
+    large, fits = on(80 * GIB), []
+    for half in range(4, 60):
+        budget = half * GIB // 2 - pf.EXTERNAL_MARGIN_BYTES
+        within = pf.estimate_within(large, budget).peak_envelope_bytes
+        fits.append(within <= budget)
+        assert fits[-1] == (on(half * GIB // 2).peak_envelope_bytes <= budget)
+        if within > budget:
+            assert within < large.peak_envelope_bytes           # the narrowest there is
+    assert fits == sorted(fits) and fits[-1] and not fits[0]

@@ -17,12 +17,13 @@ from typing import Any
 
 from . import downscale, runs
 from .files import read_json
+from gpuwm.config_authority import read_config_tables
 
 #: The states a run can be continued from: it is over, and not because it was whole.
 STATES = ("stopped", "failed", "stale")
 #: What a continued run keeps of the plan it continues.  The rest chose a download, a preparation or a restart.
-KEPT_OPTIONS = ("render_products", "render_section", "keep_checkpoints", "devices", "forecast_tiles", "grib2",
-                "verify_visuals", "hydro", "publish_cmd")
+KEPT_OPTIONS = ("render_products", "render_section", "keep_checkpoints", "devices", "forecast_tiles",
+                "forecast_tiles_vram_gib", "grib2", "verify_visuals", "hydro", "publish_cmd")
 
 
 class CannotContinue(Exception):
@@ -115,10 +116,8 @@ def plan(rundir: Path, output: Path) -> tuple[dict[str, Any], Path]:
             if getattr(bindings, key) is not None:
                 options[key] = str(Path(getattr(bindings, key)).resolve())
     else:
-        import tomllib
-
         route, config = "experiment", Path(source)
-        if "case_data" not in tomllib.loads(config.read_text(encoding="utf-8")):
+        if "case_data" not in read_config_tables(config):
             raise CannotContinue("The prepared inputs this forecast ran on are gone from its folder, and a "
                                  "checkpoint continues only on the inputs it was made from.",
                                  "Start it again as a new forecast.")

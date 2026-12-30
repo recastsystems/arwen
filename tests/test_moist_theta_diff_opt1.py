@@ -141,8 +141,8 @@ def _mapped_driver(monkeypatch):
     convert = rk_increments.mixing_temperature
     launches = []
 
-    def record_bounded(device):
-        kernel = bounded(device)
+    def record_bounded(device, unit="diff_opt1"):
+        kernel = bounded(device, unit)
 
         def run(grid, block, args):
             launches.append("bounded")

@@ -578,6 +578,22 @@ def card_class(total_mib: int | None) -> str | None:
     return card_of(total_mib / 1024) if total_mib else None
 
 
+def cuda_major_to_install(served: int | None, devices: list[dict[str, Any]]) -> int | None:
+    """The CUDA major of the CuPy a machine gets, from what its driver serves and its cards' families.
+
+    THE BREAKAGE: a V100, P100 or GTX 10 machine with driver 580 serves CUDA 13 and was sent ``gpu-cu13``, whose
+    compiler builds nothing for a card older than Turing.  The rule is gpuwm doctor's; a machine whose cards do not
+    all say their family keeps the driver's answer.
+    """
+
+    from gpuwm.doctor import _CUDA13_OLDEST_CARD
+
+    families = [int(str(d["compute_cap"]).replace(".", "")) for d in devices if d.get("compute_cap")]
+    if served and served > 12 and families and len(families) == len(devices) and max(families) < _CUDA13_OLDEST_CARD:
+        return 12
+    return served
+
+
 def check(machine: Machine) -> dict[str, Any]:
     """Reachable, cards and VRAM, gpuwm version against this one, free disk, OWNER, state."""
 
@@ -607,7 +623,7 @@ def check(machine: Machine) -> dict[str, Any]:
         adopt = install["python"]
     from gpuwm.doctor import _GPU_EXTRA_BY_MAJOR
 
-    cuda_major = (probe.get("cards") or {}).get("cuda_major")
+    cuda_major = cuda_major_to_install((probe.get("cards") or {}).get("cuda_major"), devices)
     total = max((d.get("memory_total_mib") or 0 for d in devices), default=0)
     base.update({
         "reachable": True,

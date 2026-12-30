@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from gpuwm.netcdf_bridge import Dataset
+from gpuwm.ingest.field_formula import count, flags
 from gpuwm.ingest.grib import Era5DecodeResult, Era5Snapshot
 from gpuwm.zarr_bridge import regular_netcdf_record
 from gpuwm.ingest.lake_temperature import LAKE_FIELD_UNITS, source_lake_fields
@@ -130,9 +131,9 @@ def decode_regular_netcdf_files(paths, *, valid_times=None,
                             # Raw views of native-decoded buffers: no Python
                             # physical conversions or mask reconstruction.
                             native_mask = array(mask)
-                            if not np.isin(native_mask, (0.0, 1.0)).all():
+                            if count("(mask != 0.0) & (mask != 1.0)", mask=native_mask):
                                 raise ValueError(f"{path} field {name} has invalid mask values")
-                            missing[(valid_time, name)] = native_mask.astype(bool)
+                            missing[(valid_time, name)] = flags(native_mask)
                             values = array(variable)
                             sources[(valid_time, name)] = (path,)
                             yield name, values

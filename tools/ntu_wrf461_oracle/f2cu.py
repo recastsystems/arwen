@@ -410,6 +410,9 @@ INTRINSICS = {
     "MIN", "MAX", "ABS", "SQRT", "EXP", "LOG", "LOG10", "ERF", "DERF",
     "NINT", "INT", "REAL", "DBLE", "SNGL", "AINT", "DEXP", "DLOG", "DSQRT",
     "DABS", "DACOS", "DMAX1", "COS", "SIN", "TANH", "ACOS",
+    # WRF v4.8.1: LOG_GAMMA in place of the module's own GAMLN, ATAN and
+    # PRESENT in its radar reflectivity.
+    "LOG_GAMMA", "ATAN", "PRESENT",
 }
 
 TYPEMAP = {"REAL": "f", "INTEGER": "i", "LOGICAL": "b",
@@ -1001,6 +1004,9 @@ class Emitter:
 
     def emit_intrinsic(self, e, dry):
         n = e.name
+        if n == "PRESENT":
+            # The device form is always handed the two radar switches.
+            return "true", "b"
         args = [self.emit(a, dry) for a in e.args]
         if n in ("MIN", "MAX", "DMAX1"):
             t = args[0][1]
@@ -1042,6 +1048,12 @@ class Emitter:
             return f"NTU_SINF({x})", "f"
         if n == "TANH":
             return f"NTU_TANHF({x})", "f"
+        if n == "LOG_GAMMA":
+            assert t == "f"
+            return f"NTU_LGAMMAF({x})", "f"
+        if n == "ATAN":
+            assert t == "f"
+            return f"NTU_ATANF({x})", "f"
         if n == "NINT":
             assert t == "f"
             return f"ntu_nint({x})", "i"

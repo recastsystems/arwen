@@ -88,6 +88,9 @@ def main():
  # Calls of built-in arithmetic now bind to WOOF routines.
  for name in ['exp','sqrt','log','log10','sin','cos','asin','acos','tan','atan']:
   alltext=re.sub(r'\b'+name+r'\s*\(', 'gd_'+name+'(',alltext)
+ # The loops stay loops: unrolled, the unit compiles for minutes and the card gains nothing. Those of lwr88_ are left to
+ # the compiler: kept as well, they cost the strict kernel 2 to 3 % under NVRTC 13.4.92, and unrolled 7 s of compiling.
+ alltext=''.join(x if re.match(r' ?GD_DEVICE int lwr88_\(',x) else re.sub(r'(?m)^([ \t]*)for \(',r'#pragma unroll 1\n\1for (',x) for x in re.split(r'(?m)^(?= ?GD_DEVICE )',alltext))
  header='''// Clean WRF 4.6.1 column transcription. No third-party runtime is linked.
 #ifndef GD_DEVICE
 #define GD_DEVICE __device__

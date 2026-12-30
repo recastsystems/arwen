@@ -51,3 +51,20 @@ def test_noah_prescribed_solver_keeps_lake_ice(monkeypatch):
     physics.PhysicsDriver._run_noah_seaice(driver, None, False, xice_threshold=.5)
     np.testing.assert_array_equal(observed['xice'], [[0.,np.float32(.7)]])
     np.testing.assert_array_equal(fields['xice'], [[np.float32(.8),np.float32(.7)]])
+
+
+def test_noah_sea_ice_follows_the_adaptive_step(monkeypatch):
+    """WRF hands seaice_noah the present DT. The step the driver was built with stayed for the whole run, so on the
+    adaptive clock the ice and the snow on it warmed and cooled for another time than the air above."""
+    from fractions import Fraction
+    import gpuwm.core.noah as noah
+    import gpuwm.core.physics as physics
+    from gpuwm.core.adaptive_clock import _refresh_physics_cadence
+    seen = []
+    monkeypatch.setattr(noah, "launch_noah_seaice", lambda fields, dt, **k: seen.append(dt))
+    driver = SimpleNamespace(fields={}, noah_seaice_dt=60., noah_seaice_albedo_default=.65, bldt_seconds=60., stepbl=1)
+    for dt in (60., 48., 75.):
+        cfg = SimpleNamespace(dt=dt, bldt=0.)
+        _refresh_physics_cadence(SimpleNamespace(state=SimpleNamespace(physics=driver), cfg=SimpleNamespace(run=cfg)), Fraction(dt))
+        physics.PhysicsDriver._run_noah_seaice(driver, cfg, False, xice_threshold=.5)
+        assert driver.bldt_seconds == seen[-1] == dt

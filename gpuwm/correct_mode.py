@@ -69,8 +69,8 @@ ML1  MYNN's BouLac downward length (boulac_length, used by mym_length
      too and are listed as uncorrected (:data:`KEY_UNREAD`).  WRF's own
      BouLac (8) and k-epsilon (17) PBL schemes carry the same loop with the
      same sign (module_bl_boulac.F:606, module_bl_keps.F boulac_length;
-     fixed by WRF in wrf-model/WRF PR 2431, release-v4.8.1, not yet
-     released); ML1's second key, ``pbl_boulac_down_sign``, compiles the
+     fixed by WRF in v4.8.1, wrf-model/WRF PR 2431, which also mends
+     SMS-3DTKE's copy, ``km5_version``); ML1's second key, ``pbl_boulac_down_sign``, compiles the
      same sign into both kernels (kernels/boulac.cu, kernels/keps.cu,
      BOULAC_DOWN_SIGN).
 
@@ -90,7 +90,10 @@ HN1  A hydrometeor mass handed from one model to another (prep from a
      ISHMAEL are also handed mass alone every step by any convection scheme
      and size it at their largest particle (P3: 48.8 mg); correct mode
      numbers it ahead of the scheme (gpuwm/core/fed_numbers.py), as
-     Morrison and NSSL do for themselves.
+     Morrison and NSSL do for themselves.  NSSL (mp 18) sizes its own start
+     too; its ring takes the same rule (gpuwm/ingest/edge_numbers.py), and
+     Milbrandt-Yau's (9) the rule of its entry block, NTU's (56) its
+     relations of temperature.
 
 MY1  WRF 4.6.1's MYNN (and every MYNN-EDMF before NCAR/MYNN-EDMF f3c9d9e,
      4 Nov 2026) limits a negative surface vapour flux with
@@ -380,7 +383,10 @@ CORRECTIONS: tuple[Correction, ...] = (
         # graupel-hail (38) and TEMPO (900): the prep, downscale and ring
         # closure; P3 (50 to 53) and ISHMAEL (55):
         # those, and the number of the mass a convection scheme feeds them
-        # (gpuwm/core/fed_numbers.py).
+        # (gpuwm/core/fed_numbers.py).  The schemes whose ring alone it
+        # reaches (gpuwm/ingest/edge_numbers.py) are not listed: the sealed
+        # boundary's own inventory says it, and a checkpoint or a prepared
+        # run of theirs from before it goes on as it was.
         carriers=(("mp_physics", (8, 10, 11, 28, 38, 40, 50, 51, 52, 53, 55,
                                   900)),),
     ),

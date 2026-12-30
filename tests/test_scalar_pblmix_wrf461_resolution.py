@@ -36,7 +36,7 @@ def test_mp28_with_aerosol_icbc_runs_wrfs_scalar_pblmix(tmp_path):
     assert value == 1
     rows = [row for row in report.defaults_applied
             if row.key == "scalar_pblmix"]
-    assert rows and "module_check_a_mundo.F:2477-2495" in rows[0].reason
+    assert rows and "module_check_a_mundo.F:2491-2510" in rows[0].reason
 
 
 def test_without_aerosol_icbc_the_stated_value_stands(tmp_path):

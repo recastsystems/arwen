@@ -14,7 +14,7 @@ def module_source(kernel_dir=None):
 def _module(device):
     from gpuwm.core.sfire_core import _cupy
     cp = _cupy()
-    from cupy.cuda import compiler
+    from gpuwm import nvrtc_ptx_cache as compiler
     from gpuwm.certify.kernel_manifest import record_module
     from gpuwm.kernel_compile_notice import observe_module_compile
     key = "gpuwm.core.sfire_ideal_atmos:sfire_ideal_atmos"

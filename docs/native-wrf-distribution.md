@@ -131,8 +131,10 @@ shipped examples use the accepted 49-mass-level hybrid coordinate with a
 100-hPa model top, but the initializer and exporter are not hard-coded to that
 grid.  A case may supply any finite, strictly decreasing explicit eta grid
 from exactly 1.0 to 0.0 when `nz`, WRF `e_vert`, the static receipt, and every
-serialized coordinate shape agree.  `hybrid_opt=2` remains required, and the
-requested model top may not extend above the source product's atmosphere.
+serialized coordinate shape agree.  Preparation takes `hybrid_opt` 0, 1 and 2;
+the unchanged-WRF `wrfinput`/`wrfbdy` files are written for `hybrid_opt=2` only,
+and with 0 or 1 that export is refused by name.  The requested model top may not
+extend above the source product's atmosphere.
 Unsupported physics or vertical substitutions are not performed silently.
 
 ### HRRR
@@ -213,7 +215,8 @@ divide it (54 s steps with hourly boundaries run; strict numerics still asks for
 a step that divides it, because WRF's own boundaries run ahead without one).
 Five-minute series are supported by this structural route. A
 delayed child `start_*` column is preserved in its prepared artifact and
-`wrfinput_dNN`; it must land on both a parent-step boundary and a forcing seam.
+`wrfinput_dNN`; it must land on a forcing seam. One that falls inside a parent
+step opens on the next parent step, as in WRF, and the run says so.
 The machine-readable namelist support report exposes these checks and their
 exact ratios.
 

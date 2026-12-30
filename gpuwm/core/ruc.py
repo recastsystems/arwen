@@ -3859,6 +3859,11 @@ class RucSnowPreparation:
     iland: np.ndarray
 
 
+def _has_hail(values, column):
+    tag = values.get("_hail_columns")
+    return tag is not None and tag.flat[column] > 0.
+
+
 def ruc_snow_preparation(
     values: Mapping[str, object],
     *,
@@ -3927,8 +3932,9 @@ def ruc_snow_preparation(
         raise ValueError("RUC snow preparation c1sn/c2sn must be finite")
     if isncovr_opt not in (1, 2, 3):
         raise ValueError("RUC isncovr_opt must be 1, 2, or 3")
-    from gpuwm.core.ruc_tier import ruc_snow_form
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active, ruc_snow_form
     v461 = ruc_snow_form(snow) == "wrf_461"
+    hail_melt = ruc_hail_melt_active()
     if type(isice) is not int:
         raise TypeError("RUC snow preparation isice must be an int")
     missing = [
@@ -4211,6 +4217,11 @@ def ruc_snow_preparation(
             )
             rhosn = min(max(np.float32(58.8), xsn), np.float32(500.0))
 
+        # A dense pack uses one heat budget and its fractional optics.
+        # Keep the frozen increment out of the liquid canopy store.
+        dense = (hail_melt and _has_hail(values, column) and seaice < np.float32(0.5)
+                 and (rhonewsn >= np.float32(450.) if newsn > zero else
+                      rhosn >= np.float32(350.) or (soilt >= 283. and tabs >= 283.)))
         # :1542-1551
         if prcpms != zero:
             rainf = one
@@ -4239,6 +4250,8 @@ def ruc_snow_preparation(
                 * vegfrac
             )
             infwater = np.float32(prcpms - np.float32(interw / timestep))
+            if dense:
+                intersn = zero
             intercepted = np.float32(interw + intersn)
             if intercepted > zero:
                 intwratio = np.float32(interw / intercepted)
@@ -4266,6 +4279,9 @@ def ruc_snow_preparation(
             if snowfrac < np.float32(0.75):
                 snow_mosaic = one
 
+        if dense and (newsn > zero or snhei > zero) and drip > zero:
+            infwater = np.float32(infwater + np.float32(drip / timestep))
+            drip = zero
         # :1580-1598 fresh snow onto the ground.
         if newsn > zero:
             snwe = max(zero, np.float32(np.float32(snwe + newsn) - intersn))
@@ -4281,6 +4297,18 @@ def ruc_snow_preparation(
                     snwe = np.float32(snwe + drip)
             snhei = np.float32(np.float32(snwe * rhowater) / rhosn)
             newsn = np.float32(np.float32(newsn * rhowater) / rhonewsn)
+
+        # The depth contribution to thin-ice cover gives a lower bound
+        # on contact heat. Pay a complete melt in the bare skin solve.
+        if (dense and zero < snhei < snhei_crit and isncovr_opt <= 2
+                and min(soilt, profile_flat[0, column]) > freeze and tabs >= freeze):
+            capacity = np.float32(2090.) * rhosn
+            k = _ruc_snow_thermal_diffusivity(rhosn, capacity, rhonewsn, newsn, snhei, v461) * capacity
+            contact = k * (min(soilt, profile_flat[0, column]) - freeze) / (np.float32(4.) * snhei_crit)
+            if np.float32(3.35e8) * snwe <= contact * timestep:
+                smelt = np.float32(snwe / timestep)
+                infwater = np.float32(infwater + smelt)
+                snwe = snhei = snowfrac = snow_mosaic = zero
 
         # WRF leaves both undefined when the snhei>0. branch does not run.
         keep_snow_albedo = zero
@@ -4396,6 +4424,9 @@ def ruc_snow_preparation(
 
             if seaice < np.float32(0.5):
                 # :1682-1737 snow on soil.
+                if dense:
+                    snow_mosaic = zero
+                    iland_column = ivgtyp_column
                 if snow_mosaic == one:
                     albsn = alb_snow
                     # :1690-1696 is unreachable: :1662 clears snow_mosaic
@@ -5866,6 +5897,134 @@ def _ruc_snow_thermal_diffusivity(
     return np.float32(np.float32(keff / rhocsn) * fact)
 
 
+def _ruc_hail_evaporation(soil, column):
+    """Bare-soil humidity fraction and resistance factor, as in soiltemp."""
+    if soil is None:
+        return 1., 1.
+    top, qmin, reference, air, qvg = (v.flat[column] for v in soil)
+    h = max(1.e-5, min(1., float(top / (reference - qmin))))
+    fc = max(qmin, np.float32(.5) * reference)
+    if top + qmin > fc or air > qvg:
+        return h, 1.
+    f = min(1., max(.01, float((top + qmin) / fc)))
+    r = 1. - float(_f32_cos(np.float32(np.pi * f)))
+    return h, .25 * r * r
+
+
+def _ruc_hail_fluxes(xp, dense, columns, snow, final, latent, avail):
+    """Combine the ice vapour with RUC's canopy, root and bare-soil flux."""
+    air = columns["qvatm"]
+    h = xp.where(snow["qsg"] > air, avail, xp.float32(1.))
+    ice_gradient = snow["qvg"] - (air + h * (snow["qsg"] - air))
+    ice = columns["rho"] * columns["qkms"] * ice_gradient
+    heat = (latent - xp.float32(335000.)) * final["eeta"] + latent * ice
+    final["fltot"] = xp.where(dense, final["fltot"] + (final["qfx"] - heat), final["fltot"])
+    final["qfx"] = xp.where(dense, heat, final["qfx"])
+    final["eeta"] = xp.where(dense, final["eeta"] + ice, final["eeta"])
+    final["sublim"] = xp.where(dense, xp.maximum(xp.float32(0.), ice), final["sublim"])
+    snow["qsg"] = xp.where(dense, snow["qsg"] + ice_gradient, snow["qsg"])
+
+
+def _ruc_hail_temperature(tso, cap, diffusivity, z, table, *, dt, depth, swe, density,
+                          fresh, conductivity, cover, skin, qold, rain, air, humidity,
+                          pressure, rho, gas_depth, sensible, exchange, vegetation,
+                          leaves, radiation, latent, emiss, ice_skin, evaporation):
+    """Dense ice on land. Fluxes are grid means in W/m2, temperatures relative to Tf.
+
+    Use the snow closure's finite-volume soil elimination. The top soil
+    node is the exposed ground temperature. Ice and bare ground exchange
+    with the air in parallel. SOILT is their area-weighted temperature.
+    """
+    tf, fusion, ci = float(np.float32(273.15)), 335000., 2090.
+    # Eliminate all but the top node. The last soil temperature is prescribed.
+    old = tso.astype(float) - tf
+    dz = np.diff(z.astype(float))
+    capacity = cap[:-1].astype(float) * dz / (2 * dt)
+    k = cap[:-1].astype(float) * diffusivity[:-1] / dz
+    p, b = np.zeros(len(z)), old.copy()
+    for j in range(len(z) - 2, 0, -1):
+        c = capacity[j-1] + capacity[j]
+        d = c + k[j-1] + k[j] * (1 - p[j+1])
+        p[j] = k[j-1] / d
+        b[j] = (c * old[j] + k[j] * b[j+1]) / d
+
+    # One bare surface tied to the top soil node, plus ice at or below
+    # freezing. The flux layer stores the area-mean heat and humidity.
+    gas = 0.5 * gas_depth * rho / dt
+    mass = 1000. * swe / dt
+    new = min(mass, fresh / dt)
+    cold = ci * ((mass - new) * min(0., skin - tf) + new * min(0., air - tf))
+    contact = conductivity / depth
+    liquid = latent - fusion
+    avail, soilres = evaporation
+    old_cover = min(1., max(0., (old[0] - (skin - tf)) / old[0])) if old[0] > 0. else 0.
+
+    def saturation(t):
+        index = (t + 100.) * 20.
+        i = min(4999, int(index))
+        return (float(table[i]) + (index-i) * (float(table[i+1])-float(table[i]))) / (1000. * pressure)
+
+    qf = saturation(0.)
+    emitted = ((1.-old_cover) * (old[0]+tf)**4 + old_cover * tf**4
+               if ice_skin == tf and old_cover > 0. else skin**4)
+    ice_rnet = radiation + emiss * 5.67051e-8 * (emitted - tf**4)
+    lo, hi = -100., 150.
+    t = 0.
+    for _ in range(44):
+        ti = min(0., t)
+        qb = saturation(t)
+        qi = qf if t > 0. else qb
+        ice_flux = exchange * rho * (qi - humidity)
+        # At the melting point all net heat arriving at the ice goes
+        # into fusion. The newly covered skin also releases stored heat.
+        h = avail if qb > humidity else 1.
+        exposed = humidity + h * (qb-humidity)
+        gain = max(0., cover-old_cover) * gas * (1004.5 * (t-ti) + latent * (exposed-qi))
+        offer = max(0., gain + cover * (ice_rnet + sensible * (air-tf) - latent * ice_flux
+                                       + rain * max(0., air-tf) + contact * t)) if t >= 0. else 0.
+        # If the ice disappears during a step, integrate its fluxes
+        # only for the part of the step for which it was present.
+        used = cover * ice_flux + offer / fusion
+        f = cover * mass / used if used > mass else cover
+        mean = t - f * (t-ti)
+        vapor = min(mass, f * ice_flux)
+        supply = mass - vapor
+        # QSG carries the bare contribution to the canopy/root routine.
+        # QVG is the mixed humidity, with limited evaporation from soil.
+        bare_q = humidity + (1.-f) * (qb-humidity)
+        q = humidity + h * (bare_q-humidity) + f * (qi-humidity)
+        potential = exchange * rho * (bare_q - humidity)
+        beta = avail * soilres if potential > 0. else 1.
+        water = potential * (1. if potential < 0. else (1.-vegetation)*beta+leaves)
+        ground = capacity[0] * (t - old[0]) + k[0] * (t - (p[1] * t + b[1]))
+        storage = (gas * (1004.5 * (mean - (skin - tf)) + latent * (q - qold))
+                   + ci * supply * ti - cold - rain * (max(0., air-tf) - mean))
+        heat = (radiation + sensible * (air-tf-mean) - latent * vapor
+                - liquid * water - storage - ground)
+        melt = min(fusion * supply, offer)
+        if t == 0.:
+            melt = min(melt, max(0., heat))
+        residual = heat - melt
+        if abs(residual) < 1.e-6:
+            break
+        if residual > 0:
+            lo = t
+        else:
+            hi = t
+        t = 0.5 * (lo + hi)
+    tso[0] = tf + t
+    node = t
+    for j in range(1, len(z)):
+        node = p[j] * node + b[j]
+        tso[j] = tf + node
+    left = 0. if melt >= fusion * supply else max(0., supply - melt / fusion) * dt
+    return dict(soilt=tf+mean, soilt1=tf+ti, tsnav=ti if left else mean,
+                qvg=q, qsg=bare_q, qcg=0., dew=max(0., -potential / rho),
+                snwe=left/1000., snhei=left/density, rhosn=density, beta=beta,
+                smelt=melt/(1000.*fusion), snoh=melt, snflx=ground, s=ground, rsm=0.,
+                snweprint=left/1000., snheiprint=left/density, storage=storage)
+
+
 def ruc_snow_temperature_step(
     values: Mapping[str, object],
     *,
@@ -6035,6 +6194,8 @@ def ruc_snow_temperature_step(
     cp_air = np.float32(1004.5)
     stbolt = np.float32(5.67051e-8)
     freeze = np.float32(273.15)
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    hail_melt = ruc_hail_melt_active()
     # :5045 latent heat of fusion.
     xlmelt = np.float32(3.35e5)
     thousand = np.float32(1.0e3)
@@ -6101,6 +6262,27 @@ def ruc_snow_temperature_step(
         cotsn = zero
         rhtsn = zero
         tsnav = zero
+
+        if (hail_melt and _has_hail(values, column) and snhei > zero
+                and (rhonewsn >= np.float32(450.) if newsnow > zero else
+                     rhosn >= np.float32(350.) or (soilt >= 283. and tabs >= 283.))):
+            result = _ruc_hail_temperature(
+                tso, cap, thdif, zsmain, table, dt=float(timestep), depth=float(snhei),
+                swe=float(snwepr), density=float(rhosn), fresh=float(newsnow * rhonewsn),
+                conductivity=float(thdifsn * rhocsn), cover=float(snowfrac),
+                skin=float(soilt), qold=float(qvg), rain=float(rainf * water_heat_capacity * prcpms),
+                air=float(tabs), humidity=float(qvatm), pressure=float(patm),
+                rho=float(rho), gas_depth=float(flux_depth[column]),
+                sensible=float(tkms * cp_air * rho), exchange=float(qkms),
+                vegetation=float(vegfrac),
+                leaves=float(vegfrac * (wetcan + drycan * transum / zshalf[root_count])),
+                radiation=float(rnet), latent=float(latent_heat), emiss=float(emiss),
+                ice_skin=float(soilt1),
+                evaporation=_ruc_hail_evaporation(values.get("_hail_soil"), column))
+            for name, value in result.items():
+                output_flat[name][column] = value
+            layer_out_flat[column] = 1
+            continue
 
         # :5103-5115 upward tridiagonal sweep through the soil.
         cotso = np.zeros(nzs, dtype=np.float32)
@@ -6619,8 +6801,12 @@ def ruc_snow_temperature_step(
                         rhosn < np.float32(350.0)
                         or (newsnow > zero and rhonewsn < np.float32(450.0))
                     ) and soilt < np.float32(283.0):
-                        limit = np.float32(timestep / np.float32(60.0))
-                        limit = np.float32(limit * np.float32(5.6e-8))
+                        if hail_melt and _has_hail(values, column):
+                            # m/s/K. The mass update below integrates the rate once.
+                            limit = np.float32(5.6e-8)
+                        else:
+                            limit = np.float32(timestep / np.float32(60.0))
+                            limit = np.float32(limit * np.float32(5.6e-8))
                         limit = np.float32(limit * meltfactor)
                         limit = np.float32(
                             limit * max(one, np.float32(soilt - freeze))
@@ -7178,6 +7364,9 @@ def ruc_snow_soil_step(
     # overwrites both before it reads them.
     snow_result = ruc_snow_temperature_step(
         {
+            "_hail_columns": values.get("_hail_columns"),
+            "_hail_soil": (soilmois[0], columns["qmin"], columns["ref"],
+                           columns["qvatm"], columns["qvg"]),
             "cap": properties.cap,
             "thdif": properties.thdif,
             "tranf": transpiration.tranf,
@@ -7220,6 +7409,21 @@ def ruc_snow_soil_step(
         cvw=float(cvw),
         snow=snow,
     )
+    # The dense solve already separates vapour over exposed soil and ice.
+    # Supply the bare flux explicitly below and skip the soil parametrization.
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active
+    moisture_cover = columns["snowfrac"]
+    soil_flux = np.ones(horizontal_shape, dtype=np.float32)
+    if ruc_hail_melt_active():
+        dense = np.where(columns["newsnow"] > zero, columns["rhonewsn"] >= 450.,
+                         (columns["rhosn"] >= 350.) |
+                         ((columns["soilt"] >= 283.) & (columns["tabs"] >= 283.)))
+        tag = values.get("_hail_columns")
+        dense &= False if tag is None else tag.reshape(horizontal_shape) > 0.
+        avail = np.clip(soilmois[0] / (columns["ref"] - columns["qmin"]), np.float32(1.e-5), one)
+        # The explicit soil flux must not saturate MAVAIL at trace cover.
+        soil_flux[dense] = zero
+        moisture_cover = np.where(dense & (snow_result.snhei == zero), zero, moisture_cover)
     # snowtemp returns tso rather than updating it in place.
     tso = snow_result.tso
     tso_flat = tso.reshape(nzs, ncolumn)
@@ -7285,6 +7489,10 @@ def ruc_snow_soil_step(
         precipitation_flat[column] = np.float32(
             -column_flat["infwater"][column]
         )
+    if ruc_hail_melt_active():
+        bare = ((one - columns["vegfrac"]) * columns["qkms"] * ras
+                * (snow["qsg"] - columns["qvatm"]))
+        precipitation = np.where(dense, precipitation + bare * snow_result.beta, precipitation)
     zeros = np.zeros(horizontal_shape, dtype=np.float32)
     moisture = ruc_soil_moisture_step(
         {
@@ -7305,8 +7513,8 @@ def ruc_snow_soil_step(
             "dew": zeros,
             "smelt": snow["smelt"],
             "vegfrac": columns["vegfrac"],
-            "snowfrac": columns["snowfrac"],
-            "soilres": np.ones(horizontal_shape, dtype=np.float32),
+            "snowfrac": moisture_cover,
+            "soilres": soil_flux,
             "dqm": columns["dqm"],
             "qmin": columns["qmin"],
             "ref": columns["ref"],
@@ -7428,6 +7636,9 @@ def ruc_snow_soil_step(
         balance = np.float32(balance - snow_flat["snoh"][column])
         balance = np.float32(balance - snow_flat["x"][column])
         output_flat["fltot"][column] = balance
+
+    if ruc_hail_melt_active():
+        _ruc_hail_fluxes(np, dense, columns, snow, output, xlvm, avail)
 
     result = RucSnowSoilStep(
         soilmois=soilmois,
@@ -7974,8 +8185,10 @@ def ruc_surface_temperature_step(
         nroot, horizontal_shape, arrays=arrays,
         nzs=nzs).reshape(ncolumn)
 
+    tag = values.get("_hail_columns")
     prep = stage["snow_prep"](
         {
+            **({} if tag is None else {"_hail_columns": tag}),
             "ts1d": profiles["ts1d"],
             **{name: columns[name] for name in RUC_SNOW_PREP_COLUMN_INPUTS},
         },
@@ -8260,6 +8473,9 @@ def ruc_surface_temperature_step(
         ):
             state[name][:, mask] = value
 
+    from gpuwm.core.ruc_tier import ruc_hail_melt_active, heat_books
+    hail_mask = None if tag is None else tag.reshape(-1) > zero
+    hail_tiles = hail_mask is not None and ruc_hail_melt_active() and "_swe" not in values and not heat_books()
     # :1892-1898 -- absorbed solar and net radiation for the snow albedo.
     snow_rnet = np.zeros(ncolumn, dtype=np.float32)
     mask = _selected(snow_column, np, runs_snow_column)
@@ -8274,6 +8490,17 @@ def ruc_surface_temperature_step(
             gswnew,
             arrays=arrays,
         )
+        if hail_tiles:
+            # RUC uses the incoming state for the explicit emission term.
+            tf = np.float32(273.15)
+            bare, skin = state["ts1d"][0, mask], flat["soilt"][mask]
+            f = flat["snowfrac"][mask]
+            tiles = (hail_mask[mask] & (flat["seaice"][mask] < .5) & (f > zero) & (f < one)
+                     & (flat["soilt1"][mask] == tf) & (bare > tf)
+                     & (np.abs(skin - (bare - f * (bare - tf))) <= np.float32(9.1552734375e-5)))
+            fourth = (one - f) * (bare * bare)**2 + f * (tf * tf)**2
+            mixed = gswnew + state["emiss"][mask] * (flat["glw"][mask] - np.float32(5.67051e-8) * fourth)
+            rnet = np.where(tiles, mixed, rnet)
         snow_rnet[mask] = rnet
 
     # :1905-1933 -- the snow column on land.
@@ -8287,6 +8514,7 @@ def ruc_surface_temperature_step(
         work = values["_swe"][mask] if "_swe" in values else None
         packed = leaf["snow_soil"](
             {
+                **({} if tag is None else {"_hail_columns": tag.reshape(-1)[mask]}),
                 **({} if work is None else {
                     "_swe": work, "tsnav": state["tsnav"][mask]}),
                 "soilmois": state["soilm1d"][:, mask],
@@ -8614,7 +8842,16 @@ def ruc_surface_temperature_step(
         land_category[melted] = vegetation_category[melted]
 
         # wrf_45 keeps the preparation block's cover: no rebuild, no cap.
-        remaining = _selected(snow_column & ~melted_here & snow_v461, np)
+        rebuild = snow_column & ~melted_here & snow_v461
+        if hail_tiles:
+            # Keep the fraction used by the fluxes. Preparation updates it
+            # from the remaining ice before the next solve.
+            dense = snow_land & hail_mask & np.where(
+                local["newsn"] > zero, state["rhonewsn"] >= 450.,
+                (state["rhosn"] >= 350.) | ((flat["soilt"] >= 283.) & (flat["tabs"] >= 283.)))
+            state["snowfrac"][melted_here & dense] = zero
+            rebuild &= ~dense
+        remaining = _selected(rebuild, np)
         if remaining.size:
             snhei = state["snhei"][remaining]
             depth_fraction = np.minimum(
@@ -8696,7 +8933,11 @@ def ruc_surface_temperature_step(
     if mask.size:
         state["snheiprint"][mask] = zero
         state["snweprint"][mask] = zero
-        state["smelt"][mask] = zero
+        from gpuwm.core.ruc_tier import ruc_hail_melt_active
+        if hail_mask is None or not ruc_hail_melt_active():
+            state["smelt"][mask] = zero
+        else:
+            state["smelt"][mask[~hail_mask[mask]]] = zero
         # :2125-2128.  ``gswnew`` is still the :1460 value, the raw absorbed
         # solar flux, because the mosaic block is inside the snhei>0 branch.
         bare_rnet, bare_xinet = _ruc_surface_net_radiation(
@@ -8706,6 +8947,14 @@ def ruc_surface_temperature_step(
             flat["gsw"][mask],
             arrays=arrays,
         )
+        if hail_mask is not None and ruc_hail_melt_active():
+            # The preparation stage has already added meltwater to infiltration.
+            trace = mask[state["smelt"][mask] > zero]
+            state["snoh"][trace] = np.float32(3.35e8) * state["smelt"][trace]
+            state["snom"][trace] += state["smelt"][trace] * timestep * np.float32(1000.)
+            fallen = trace[snow_v461[trace]]
+            state["snowfallac"][fallen] += local["newsn"][fallen] * np.float32(1000.)
+            bare_rnet -= np.float32(3.35e8) * state["smelt"][mask]
         rnet_free[mask] = bare_rnet
         xinet_free[mask] = bare_xinet
 
@@ -9921,6 +10170,8 @@ def ruc_land_surface_step(
             "spp_lsm": 1, "pattern_spp_lsm": spp_pattern[:, take],
             "field_sf": None if spp_diagnostic is None else spp_diagnostic[:, take].copy()}
         arg = _sfctmp_values(take)
+        if "_hail_columns" in values:
+            arg["_hail_columns"] = values["_hail_columns"].reshape(-1)[take]
         if "_swe" in values:
             arg["_swe"] = (values["_swe"][take]
                            + newsnms[take].astype("float64")

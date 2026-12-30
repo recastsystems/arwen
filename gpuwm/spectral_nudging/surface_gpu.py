@@ -60,6 +60,23 @@ def _module(strict):
     return module
 
 
+def _launch_density(module, coefficients, old, new, raw, density):
+    ny,nx = old.shape
+    grid,block = ((nx*ny+127)//128,),(128,)
+    module.get_function("sfc_density")(grid,block,(old,new,raw,np.int32(nx),np.int32(ny),
+        np.float32(coefficients.dx),np.float32(coefficients.rinblw)))
+    module.get_function("sfc_smooth")(grid,block,(raw,density,np.int32(nx),np.int32(ny)))
+
+
+def observation_density(coefficients, old, new):
+    """The weight of the observations at both ends of a record, from their distances on the whole common grid."""
+    import cupy as cp
+    raw = cp.empty((2,*old.shape),cp.float32)
+    density = cp.empty_like(raw)
+    _launch_density(_module(_strict(None)),coefficients,old,new,raw,density)
+    return density
+
+
 class SurfaceOperator:
     """Own only scratch storage; model/forcing/control buffers stay live.
 
@@ -113,8 +130,7 @@ class SurfaceOperator:
         self.coefficients = coefficients
         self.fasdas = fasdas
         self.module = _module(strict)
-        self._density,self._smooth,self._tendencies = (self.module.get_function(name)
-            for name in ("sfc_density","sfc_smooth","sfc_tendencies"))
+        self._tendencies = self.module.get_function("sfc_tendencies")
         self.raw_density = cp.empty((2,*surface),dtype=cp.float32)
         self.density = cp.empty_like(self.raw_density)
         self.grid,self.block = ((self.nx*self.ny+127)//128,),(128,)
@@ -125,10 +141,8 @@ class SurfaceOperator:
 
     def prepare_density(self):
         """Record/launch the two endpoint preprocessing kernels on this stream."""
-        f,c = self.fields,self.coefficients
-        self._density(self.grid,self.block,(f["odis_old"],f["odis_new"],self.raw_density,
-            *self._ints[:2],np.float32(c.dx),np.float32(c.rinblw)))
-        self._smooth(self.grid,self.block,(self.raw_density,self.density,*self._ints[:2]))
+        f = self.fields
+        _launch_density(self.module,self.coefficients,f["odis_old"],f["odis_new"],self.raw_density,self.density)
         self._density_ready = True
 
     def record(self):

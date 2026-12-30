@@ -495,8 +495,8 @@ def test_the_root_host_store_loads_the_head_and_takes_later_tables_at_seams(
     def no_seal_reader(*_args, **_kwargs):
         pytest.fail("the root store opened its sealed cache before the seal")
 
-    def slab(cfg_slab, coord, base_slab, static_slab, cache_rows, names):
-        assert names == ["u"]
+    def slab(cfg_slab, coord, base_slab, static_slab, cache_rows, names, *, staged=()):
+        assert names == ["u"] and set(staged) <= set(names)
         return SimpleNamespace(u=np.array(cache_rows("u"), copy=True))
 
     monkeypatch.setattr(prepared_cache, "PreparedCacheReader", no_seal_reader)
@@ -514,15 +514,20 @@ def test_the_root_host_store_loads_the_head_and_takes_later_tables_at_seams(
                         lambda shape, dtype: np.empty(shape, dtype))
     monkeypatch.setattr(cp, "get_default_memory_pool", lambda: SimpleNamespace(
         free_all_blocks=lambda: None))
+    monkeypatch.setattr(cp.cuda, "get_current_stream", lambda: SimpleNamespace(
+        synchronize=lambda: None))
     store = prepared_store.store_from_prepared_cache(
         reader.path, expected_identity={"source": "tree-consumer-test"},
         cfg=cfg, static={}, landuse_attrs={},
         grid=SimpleNamespace(ref_lat=0.0), valid_time=times[0],
-        rows_per_slab=4, reader=reader, boundary_source=source,
+        rows_per_slab=5, reader=reader, boundary_source=source,
         inventory_fn=lambda state, _: {"state/u": state.u},
         physics_initializer=lambda *_a, **_k: None, log=lambda *_: None)
     assert store.store["state/u"].tobytes() == initial.state.u.tobytes()
     assert store.receipt["slabs"] == 4
+    # The template stays on the card through the whole run: one row of it, not the last three this partition leaves.
+    assert store.receipt["template_rows"] == 1
+    assert store.template.u.shape == (cfg.nz, 1, cfg.nx + 1)
     assert store.receipt["content_sha256"] is None
     assert store.boundaries is source
     assert source.intervals._loaded == {}

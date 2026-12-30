@@ -39,6 +39,7 @@ _ENCODING = "utf-8"
 # This table must stay a literal name -> filenames mapping.  Do not give it
 # filesystem probing, globbing, or any implicit fallback.
 _EXTRA_HEADERS: dict[str, tuple[str, ...]] = {
+    "fast_sbm_radar": ("fast_sbm_radar.cuh",),
     "morrison_aero": ("noahmp_leaves.cu",),
     "morrison_aero_refl": ("noahmp_leaves.cu", "refl.cu"),
     "udm": ("glibc_flt32.cuh", "glibc_flt64.cuh", "thompson_aerosol_libm.cuh", "thompson_column_support.cuh", "thompson_column_radar.cuh", "udm_math.cuh", "udm_generated.cuh"),
@@ -388,6 +389,8 @@ _EXTRA_HEADERS: dict[str, tuple[str, ...]] = {
                 "../../data/gfs_pbl/gfs_pbl_constants.cuh"),
     # REAL's float64 thermodynamics use the CPU portable library's bits.
     "real_init_math": ("real_init_common.cuh", "portable_libm64.cuh"),
+    # The base state of a nest born or moved, in the host route's words.
+    "nest_base": ("real_init_common.cuh", "portable_libm64.cuh"),
     # Kain-Fritsch (cu_physics=1): EXP, ALOG and REAL**REAL in
     # module_cu_kfeta.F are glibc's expf/logf/powf in its WRF 4.6.1 column
     # oracle (tools/kf_wrf461_oracle), graded at 0 ULP by
@@ -1069,6 +1072,12 @@ def module_source(name: str, *, kernel_dir: Path = _KDIR, fast_libm: bool | None
         # unit with binary32 tables, rates and literals; "thompson" is unchanged.
         from gpuwm.core.thompson_f32 import rewrite_source
         return rewrite_source(module_source("thompson", kernel_dir=kernel_dir))
+    if name == "real_rh_balance":
+        # A separate preparation unit keeps the shipped REAL thermodynamics
+        # image intact. Reproduce the exact previously checked CUDA source,
+        # including its normal headers and the order of the definitions.
+        return (module_source("real_init_math", kernel_dir=kernel_dir, fast_libm=fast_libm)
+                + (Path(kernel_dir) / "real_rh_balance.cuh").read_text(encoding=_ENCODING))
     if name == "smag2d_wfaces":
         # GPUWM_SMAG_W_STRESS_CACHE's unit (opt-in): smag2d's whole module
         # source, then the face-deformation W route, so the route reuses
@@ -1200,6 +1209,8 @@ _PORT_IEEE_DIVISION_MODULES = _GFDLETA_MODULES | frozenset({
 
 def module_options(name: str) -> tuple[str, ...]:
     """Compile options shared by runtime, oracle and division census."""
+    if name == "real_rh_balance":
+        return module_options("real_init_math")
     if name == "deng":
         from gpuwm.numerics import is_strict
         return (("-std=c++17", "--fmad=false", "--ftz=false") if is_strict()
@@ -1655,8 +1666,66 @@ def _strict_words(name: str, src: str) -> str:
     return src
 
 
+#: Units whose entries each hold a whole scheme by inlining, with the entries built alone.  NVRTC builds every entry of a
+#: text, and a run starts one or two of them: the six of ``noah`` took 43 to 110 s of one core on a first start without a
+#: ready image (sm_120), a land column alone takes 10 to 24 s and the sea ice 1 s.  The other three units are that text
+#: again with one entry more, and only that entry is started.
+ENTRY_UNITS = {"noah": ("noah_column", "noah_column_urban", "noah_seaice_column", "noah_column_fasdas",
+                        "noah_column_urban_fasdas", "noah_column_irrigation"),
+               "noah_init": ("noah_initialize_sh2o",), "pxlsm_init": ("pxlsm_initialize_sh2o",),
+               "noah_seaice_options": ("noah_seaice_options_column",)}
+
+#: Entries that are other code alone than in their unit, with the chips whose cards ran both and gave the same words.  The
+#: compiler lays a function the land entries share (``noah_glacial_column``) out by its callers, so a land entry alone has
+#: another PTX than in the text of all six.  On every chip not named here the whole unit is built.  An entry of
+#: :data:`ENTRY_UNITS` that is not listed has the same PTX either way, on sm_75 to sm_121.
+ENTRY_CHIPS = {"noah_column": ("89", "120"), "noah_column_urban": (), "noah_column_fasdas": (),
+               "noah_column_urban_fasdas": (), "noah_column_irrigation": ()}
+
+
+def entry_source(name: str, func: str) -> str:
+    """The text of unit ``name`` with ``func`` as its only entry: the others are cut out, every other byte stays.
+
+    Cut from the text the whole unit is compiled as: the binary32 form goes by the kernels a text names
+    (gpuwm.fp32.named), and ``noah_seaice_column`` alone is none of them, so its own text would run other words."""
+    import re
+    from gpuwm.fp32 import source_for
+    if func not in ENTRY_UNITS[name]:
+        raise ValueError(f"{func!r} is no entry of the {name} unit")
+    source = source_for(_strict_words(name, module_source(name)), module_options(name))
+    kept, end = [], 0
+    for head in re.finditer(r'(?m)^extern "C" __global__[^{]*\{', source):
+        if re.search(rf"\bvoid {func}\b", head[0]) is None:
+            kept.append(source[end:head.start()])
+            end = source.index("\n}\n", head.end()) + 3
+    return "".join(kept) + source[end:]
+
+
+def _chip() -> str:
+    """The number of the chip NVRTC compiles for in this process, ``"120"`` for sm_120; empty without a card, where only
+    the list of a run's kernels is made (gpuwm.kernel_prewarm.static_jobs) and the whole unit is named."""
+    from cupy.cuda import compiler, runtime
+    try:
+        return str(compiler._get_arch()).removeprefix("sm_")
+    except runtime.CUDARuntimeError:
+        return ""
+
+
+def started_alone(name: str, func: str) -> bool:
+    """Whether ``func`` is built alone: it is one of :data:`ENTRY_UNITS`, this chip gives the whole unit's words for it
+    (:data:`ENTRY_CHIPS`), and no shipped image holds the whole unit."""
+    if func not in ENTRY_UNITS.get(name, ()):
+        return False
+    chips = ENTRY_CHIPS.get(func)
+    if chips is not None and (not chips or _chip() not in chips):
+        return False
+    from gpuwm.kernel_aot import unit_ready
+    return not unit_ready(_strict_words(name, module_source(name)), module_options(name))
+
+
 @cuda_cache(maxsize=None)
-def load_module(name: str):
+def load_module(name: str, entry: str | None = None):
+    """Unit ``name``; ``entry``: with this entry alone (:data:`ENTRY_UNITS`)."""
     import cupy as cp
     if name in _DIFFUSION_MODULES:
         return _load_diffusion_module(name)
@@ -1691,7 +1760,7 @@ def load_module(name: str):
         # nothing for the module the preflight table prices.
         from gpuwm.core.fast_sbm_cuda import module as _fast_sbm_module
         return _fast_sbm_module(cp.cuda.Device().id)
-    src = _strict_words(name, module_source(name))
+    src = _strict_words(name, module_source(name)) if entry is None else entry_source(name, entry)
     if name in _PORT_IEEE_DIVISION_MODULES:
         return compile_noftz_module(name, src, f"{MODULE_KEY_ROOT}:{name}")
 
@@ -1971,19 +2040,26 @@ def module_source_int_defines(
         from gpuwm.core import column_workspace
         given = dict(defines)
         if given.get(column_workspace.WORKSPACE_DEFINE):
-            # Above 256 levels (3.0.18): the column arrays move to a device
+            # Above 64 levels: the column arrays move to a device
             # workspace; with no such define the string is the shipped one.
             text = column_workspace.to_workspace(
                 text, name, int(given[column_workspace.UNITS[name]]))[0]
         return _preamble(kernel_dir) + prefix + "\n" + text
     if name in _HEADERS_NEED_INT_DEFINES:
-        return (_preamble(kernel_dir) + prefix + "\n"
-                + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
-                + _unit_text(name, kernel_dir, fast_libm=use_fast_libm))
+        source = (_preamble(kernel_dir) + prefix + "\n"
+                  + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
+                  + _unit_text(name, kernel_dir, fast_libm=use_fast_libm))
+        from gpuwm.core import column_lanes
+        depth = column_lanes.composed_depth(name, defines)
+        return column_lanes.to_lanes(source, name, depth)[0] if depth else source
     source = (_preamble(kernel_dir)
               + _extra_header_text(name, kernel_dir, fast_libm=use_fast_libm)
               + prefix + "\n" + vinterp_ground_floor_text(name, time_reversed_upwind(name, lift_in_file_limits(
                   _unit_text(name, kernel_dir, fast_libm=use_fast_libm), defines), defines), defines))
+    from gpuwm.core import column_lanes
+    depth = column_lanes.composed_depth(name, defines)
+    if depth:  # deeper than the unit's own arrays: they move to a workspace
+        source = column_lanes.to_lanes(source, name, depth)[0]
     from gpuwm.core.kernel_shape import specialize_source
     return specialize_source(name, source, tuple(defines))
 
@@ -2071,11 +2147,15 @@ def time_reversed_upwind(name: str, text: str, defines) -> str:
 #: value stands.  With no such define the source is byte-identical, so every
 #: run admitted before compiles exactly what it compiled (refusal audit,
 #: 3 Dec 2026).
-LIFTABLE_LIMIT_DEFINES = frozenset(("YSU_KMAX", "MSKF_KMAX",
+LIFTABLE_LIMIT_DEFINES = frozenset(("YSU_KMAX", "MSKF_KMAX", "SHINHONG_KMAX",
                                     # Thompson fallout capacities above 256
                                     # levels (gpuwm.core.thompson_deep, 3.0.18).
                                     "THOMPSON_KMAX_GENERIC",
-                                    "THOMPSON_AA_KMAX_GENERIC"))
+                                    "THOMPSON_AA_KMAX_GENERIC",
+                                    # NSSL fallout above 256 levels.
+                                    "NSSL2_KMAX_GENERIC",
+                                    # Kessler, Milbrandt-Yau and Morrison above 256 levels.
+                                    "KESS_KMAX", "MY2_KMAX_GENERIC", "MORR_KMAX_GENERIC"))
 
 
 def lift_in_file_limits(text: str, defines) -> str:
@@ -2173,7 +2253,8 @@ def get_kernel(name: str, func: str, shape: tuple[int, int, int] = ()):
             return get_kernel_int_defines(name, func, defines)
     if diffusion_kernel(name, func) and func in _DIFFUSION_FUNCTIONS.get(name, ()):
         return _load_diffusion_module(name).get_function(func)
-    return _watch(load_module(name).get_function(func), name, func)
+    module = load_module(name, func) if started_alone(name, func) else load_module(name)
+    return _watch(module.get_function(func), name, func)
 
 
 @cuda_cache(maxsize=None)
@@ -2184,6 +2265,9 @@ def get_kernel_int_defines(
     if shape:
         from gpuwm.core.kernel_shape import shape_defines
         defines = defines + shape_defines(name, func, shape)
+        if name in ("mynn_pbl", "mynn_pbl_v61"):
+            from gpuwm.core.kernel_shape import mynn_tier
+            defines = mynn_tier(name, defines)
     if diffusion_kernel(name, func) and func in _DIFFUSION_FUNCTIONS.get(name, ()):
         # Validate through the same public loader before selecting a tier.
         # The tier loader's validation remains the sole definition contract.
@@ -2311,9 +2395,16 @@ def _mode_split_cache(cached, *, observe: bool = False):
                 return launch_observer.observed_module(result, obs_key)
         return result
 
+    from gpuwm.core import settled
+    if not observe:
+        # A step asks for some eighty handles and gets those of the step before (gpuwm.core.settled).  The loaders are
+        # left out: while a launch is observed each of their answers is a new wrapper.
+        wrapper = settled.by_card(rests_on=lambda: (_CAPTURED_FAST_LIBM.get(),))(wrapper)
+
     def _clear():
         cached.cache_clear()
         _fast_cached.cache_clear()
+        settled.forget()
 
     def _info():
         a = cached.cache_info()

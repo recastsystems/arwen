@@ -66,7 +66,7 @@ def test_point_child_numerics_guards(monkeypatch, setting):
 
 
 @pytest.mark.parametrize("change", [
-    dict(mp_physics=8), dict(use_theta_m=1), dict(diff_opt=1), dict(km_opt=1),
+    dict(mp_physics=8), dict(use_theta_m=1, obs_nudge_opt=1), dict(diff_opt=1), dict(km_opt=1),
     dict(h_mom_adv_order=3), dict(h_sca_adv_order=3), dict(v_mom_adv_order=3),
     dict(mix_full_fields=True), dict(v_sca_adv_order=3), dict(zadvect_implicit=0), dict(diff_6th_opt=0),
     dict(diff_6th_slopeopt=0), dict(diff_6th_form="wrf"), dict(moist_adv_opt=3),
@@ -123,3 +123,23 @@ def test_missing_row_part_is_absent_from_execution_and_inventory(monkeypatch, cu
             assert ("arwen_plus_phiw" in slots) == (cut != "ARWEN_PLUS_MIXING")
             assert ("arwen_plus_scalar_frame" in slots) == (cut != "ARWEN_PLUS_SCALARS")
     assert ap._CHILD_PARTS is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(bl_mynn_mixscalars=1), dict(bl_mynn_tkeadvect=True), dict(damp_opt=0),
+])
+def test_unchecked_point_physics_retains_ordinary_path(change):
+    with ap.offline_child_scope():
+        cfg = point(**change)
+        ap.settle_child(cfg)
+        ordinary(cfg)
+
+
+def test_point_reports_ordinary_mynn_for_the_child():
+    with ap.offline_child_scope():
+        cfg = point()
+        ap.settle_child(cfg)
+        assert not ap.on("ARWEN_PLUS_MYNN")
+        assert not ap.on("ARWEN_PLUS_ADVECTION")
+        assert not ap.on("ARWEN_PLUS_RK3_SLOW")
+        assert "another domain" not in ap.domain_line(cfg)

@@ -19,19 +19,29 @@ from typing import Iterable
 from gpuwm.namelist_import import (
     MIX_FULL_FIELDS_SUBSTITUTION,
     THETA_M_ADMITTED,
+    WRF_DEFAULT_ONLY,
+    WRF_SET_TABLE_SIZES,
     WRF_VERSION_DEFAULT,
+    only_default_imports,
     omitted_use_theta_m,
     WPS_AUXILIARY_SECTIONS,
     _apply_namelist_defaults,
+    _expand_physics_suite,
     _run_length_seconds,
     _WPS_DATE_TEMPLATE,
     active_nudging_selectors,
+    child_spacing_agrees,
     fine_input_stream_decision,
     ignored_time_control_reason,
+    nests_ending_early,
+    off_wrf_default,
     read_namelist_role,
     theta_m_decision,
+    wps_prepares_start,
+    wps_share_dates,
 )
 from gpuwm.vertical_contract import validate_explicit_eta_grid
+from gpuwm.wrf_namelist_registry import domain_column_keys
 from gpuwm.wrf_physics_inventory import stock_wrf_physics_inventory
 
 
@@ -69,6 +79,9 @@ SEVERITY_ADVISORY = "advisory"
 _PREPROCESSING_KEYS = {
     "share": {
         "wrf_core", "max_dom", "start_date", "end_date", "interval_seconds",
+        "start_year", "start_month", "start_day", "start_hour",
+        "start_minute", "start_second", "end_year", "end_month", "end_day",
+        "end_hour", "end_minute", "end_second",
     },
     "geogrid": {
         "parent_id", "parent_grid_ratio", "i_parent_start", "j_parent_start",
@@ -118,6 +131,7 @@ _PREPROCESSING_KEYS = {
 
 _PHYSICS_STATE_KEYS = {
     "physics": {
+        "physics_suite",
         "mp_physics", "ra_lw_physics", "ra_sw_physics", "sf_sfclay_physics",
         "sf_surface_physics", "bl_pbl_physics", "cu_physics",
         "num_soil_layers", "sf_urban_physics", "use_wudapt_lcz", "num_urban_hi",
@@ -169,7 +183,7 @@ _RUNTIME_OUTPUT_KEYS = {
         "override_restart_timers",
     },
     "physics": {
-        "radt", "bldt", "cudt", "isfflx", "ifsnow", "do_radar_ref",
+        "radt", "bldt", "cudt", "isfflx", "ifsnow", "do_radar_ref", "sbm_diagnostics",
         "swrad_scat",
     },
     "dynamics": {
@@ -350,29 +364,6 @@ def _datetime_columns(
     ]
 
 
-def _wps_datetime_columns(values: list[object], count: int, location: str,
-                          concrete_dates: list[datetime] | None = None
-                          ) -> list[datetime]:
-    expanded = list(values[:count])
-    if not expanded:
-        raise ValueError(f"{location} has no active-domain dates")
-    expanded += [expanded[-1]] * (count - len(expanded))
-    result = []
-    for index, value in enumerate(expanded):
-        if not isinstance(value, str):
-            raise ValueError(f"{location} must contain WRF date strings")
-        if (concrete_dates is not None and "@" in value
-                and _WPS_DATE_TEMPLATE.fullmatch(value)):
-            result.append(concrete_dates[index])
-            continue
-        try:
-            result.append(datetime.strptime(value, "%Y-%m-%d_%H:%M:%S"))
-        except ValueError as error:
-            raise ValueError(
-                f"{location} contains invalid WRF date {value!r}") from error
-    return result
-
-
 def _quoted_list(names: Iterable[str]) -> str:
     """``'a', 'b', or 'c'`` -- one rendering of one declared set."""
 
@@ -482,6 +473,10 @@ def analyze_namelists(
         "legacy_stage_only": [],
     }
 
+    # A per-domain key counts up to max_dom, as in the import and wrf.exe.
+    columns = domain_column_keys()
+    running = _value(inp.get("domains", {}), "max_dom", 1)
+    running = running if type(running) is int and running > 0 else None
     for source, parsed in (("namelist.wps", wps), ("namelist.input", inp)):
         for section, entries in parsed.items():
             for key, values in entries.items():
@@ -499,8 +494,20 @@ def analyze_namelists(
                     target = "runtime_output_only"
                 elif (key in _RUNTIME_OUTPUT_KEYS.get(section, set())
                       or section == "time_control"
-                      and ignored_time_control_reason(key) is not None):
+                      and ignored_time_control_reason(key) is not None
+                      or section == "physics" and key in WRF_SET_TABLE_SIZES):
                     target = "runtime_output_only"
+                elif (section, key) in WRF_DEFAULT_ONLY:
+                    # The importer's table: at WRF's default the line changes
+                    # nothing, and no other value imports.
+                    default, why = WRF_DEFAULT_ONLY[section, key]
+                    target = "runtime_output_only"
+                    read = (values[:running] if (section, key) in columns
+                            else values)
+                    if off_wrf_default(section, key, read) is not None:
+                        issues.append(_issue(
+                            "WRF_DEFAULT_ONLY", f"&{section}/{key}", why,
+                            only_default_imports(default)))
                 if target is None:
                     issues.append(_issue(
                         "UNCLASSIFIED_NAMELIST_SETTING",
@@ -577,11 +584,20 @@ def analyze_namelists(
         ))
     wps_max_dom = _value(share, "max_dom", max_dom)
     if wps_max_dom != max_dom:
+        spare = (isinstance(wps_max_dom, int) and not isinstance(wps_max_dom, bool)
+                 and wps_max_dom > max_dom >= 1)
         issues.append(_issue(
             "MAX_DOM_MISMATCH", "&share/max_dom + &domains/max_dom",
             f"namelist.wps declares {wps_max_dom!r}, namelist.input declares "
             f"{max_dom!r}.",
-            "Make both namelists describe the same ordered hierarchy.",
+            # The WRF export compares the two grid for grid
+            # (gpuwm.native_wrf_contract.validate_wps_geometry).
+            (f"Set max_dom = {max_dom} in &share of a copy of namelist.wps: "
+             "rw-wps wants the same grids in both.  gpuwm import-namelist "
+             "takes the pair as it is and runs "
+             f"{'d01 only' if max_dom == 1 else f'd01 to d{max_dom:02d}'}."
+             if spare else
+             "Make both namelists describe the same ordered hierarchy."),
         ))
 
     if 1 <= max_dom <= MAX_DOMAINS:
@@ -604,6 +620,22 @@ def analyze_namelists(
                  "undergoes the geometry and clock cross-checks."),
                 severity=SEVERITY_ADVISORY,
             ))
+        # The suite's schemes, filled in where the importer fills them (after
+        # the defaults).  Read as written, a 'conus' namelist was reported as
+        # mp_physics=-1, although the import runs it.
+        try:
+            for entry in _expand_physics_suite(inp, lambda *_: None):
+                issues.append(_issue(
+                    "PHYSICS_SUITE_APPLIED", f"&{entry.section}/{entry.key}",
+                    entry.reason + ".",
+                    "Nothing to change: wrf.exe and the import take the same "
+                    "scheme.",
+                    severity=SEVERITY_ADVISORY,
+                ))
+        except ValueError as error:
+            issues.append(_issue(
+                "INVALID_PHYSICS_SUITE", "&physics/physics_suite", str(error),
+                "Name a suite WRF knows, or write the schemes out."))
         for key in ("s_we", "s_sn", "s_vert"):
             if any(isinstance(value, bool) or not isinstance(value, int)
                    or value != 1 for value in domains.get(key, [])[:max_dom]):
@@ -928,8 +960,10 @@ def analyze_namelists(
             inp_j = _integers(col(domains, "j_parent_start"), "&domains/j_parent_start")
             inp_we = _integers(col(domains, "e_we"), "&domains/e_we")
             inp_sn = _integers(col(domains, "e_sn"), "&domains/e_sn")
-            inp_dx = _finite_floats(col(domains, "dx"), "&domains/dx")
-            inp_dy = _finite_floats(col(domains, "dy"), "&domains/dy")
+            # WRF derives a nest's spacing from its parent's, so a namelist
+            # may name the root's alone: only what it names is compared.
+            inp_dx = _finite_floats(domains["dx"][:max_dom], "&domains/dx")
+            inp_dy = _finite_floats(domains["dy"][:max_dom], "&domains/dy")
             wps_parent = _integers(col(geogrid, "parent_id"), "&geogrid/parent_id")
             wps_ratio = _integers(
                 col(geogrid, "parent_grid_ratio"), "&geogrid/parent_grid_ratio"
@@ -1030,7 +1064,9 @@ def analyze_namelists(
             if latlon_grid:
                 # Degrees on the WPS side (see latlon_grid above); the
                 # input's metres are reported as declared, not compared.
-                dx_values, dy_values = list(inp_dx), list(inp_dy)
+                dx_values, dy_values = (
+                    [*values, *[values[-1]] * (max_dom - len(values))]
+                    for values in (inp_dx, inp_dy))
             else:
                 dx_root, dy_root = _finite_floats(
                     (_value(geogrid, "dx"), _value(geogrid, "dy")),
@@ -1045,19 +1081,18 @@ def analyze_namelists(
                         dx_values[parent_index] / inp_ratio[index])
                     dy_values.append(
                         dy_values[parent_index] / inp_ratio[index])
-            for index, (declared_dx, declared_dy, expected_dx, expected_dy) in enumerate(
-                zip(inp_dx, inp_dy, dx_values, dy_values, strict=True), start=1
-            ):
-                if not math.isclose(
-                    declared_dx, expected_dx, rel_tol=1.0e-9, abs_tol=1.0e-6
-                ) or not math.isclose(
-                    declared_dy, expected_dy, rel_tol=1.0e-9, abs_tol=1.0e-6
-                ):
-                    raise ValueError(
-                        f"d{index:02d} declared dx/dy="
-                        f"{declared_dx}/{declared_dy} m, expected "
-                        f"{expected_dx}/{expected_dy} m from its parent ratio"
-                    )
+            for key, declared, expected in (("dx", inp_dx, dx_values),
+                                            ("dy", inp_dy, dy_values)):
+                for index, (value, wanted) in enumerate(
+                        zip(declared, expected), start=1):
+                    if not (child_spacing_agrees(value, wanted) if index > 1
+                            else math.isclose(value, wanted, rel_tol=1.0e-9,
+                                              abs_tol=1.0e-6)):
+                        raise ValueError(
+                            f"d{index:02d} declared {key}={value} m, expected "
+                            f"{wanted} m from "
+                            + ("its parent ratio" if index > 1
+                               else f"&geogrid/{key}"))
             for index in range(max_dom):
                 domain_rows.append({
                     "grid_id": grid_ids[index],
@@ -1238,13 +1273,13 @@ def analyze_namelists(
             nested = _column(bdy, "nested", max_dom, default=False)
             if any(not isinstance(value, bool) for value in (*specified, *nested)):
                 raise ValueError("specified/nested arrays must contain logicals")
-            expected_specified = [True] + [False] * (max_dom - 1)
-            expected_nested = [False] + [True] * (max_dom - 1)
-            if specified != expected_specified or nested != expected_nested:
+            # wrf.exe sets nested itself (.false. on d01, .true. on every
+            # nest) and clears a nest's specified
+            # (share/module_check_a_mundo.F, "LBC: Always the case").
+            if not specified[0]:
                 raise ValueError(
-                    "static one-way export requires specified=.true. only on "
-                    "d01 and nested=.true. only on d02..dNN; got "
-                    f"specified={specified}, nested={nested}"
+                    "the export requires specified=.true. on d01; got "
+                    f"specified={specified}"
                 )
         except (KeyError, TypeError, ValueError) as error:
             issues.append(_issue(
@@ -1290,11 +1325,23 @@ def analyze_namelists(
                 source_top_pressure_pa=source_top_pressure_pa,
                 context="RW-WPS namelist support",
             )
-            if hybrid_opt != 2:
+            if hybrid_opt not in (0, 1, 2):
                 raise ValueError(
-                    f"hybrid_opt={hybrid_opt}; only WRF hybrid coordinate 2 is "
-                    "implemented"
+                    f"hybrid_opt={hybrid_opt}; WRF hybrid coordinates 0, 1 "
+                    "and 2 are implemented"
                 )
+            if hybrid_opt != 2:
+                # Export-only: the import, the preparation and the forecast
+                # take the sigma coordinate.
+                issues.append(_issue(
+                    "STOCK_WRF_EXPORT_HYBRID_OPT", "&dynamics/hybrid_opt",
+                    f"hybrid_opt={hybrid_opt}: the stock-WRF wrfinput export "
+                    "writes hybrid_opt=2 only. This says nothing about "
+                    "running it in ArWen, which prepares and runs 0, 1 and 2.",
+                    "To run it in ArWen, take it through `gpuwm "
+                    "import-namelist` and `gpuwm run` as it is. Set "
+                    "hybrid_opt=2 only to export for an unchanged WRF.",
+                ))
             vertical = {
                 "e_vert": shared_e_vert,
                 "mass_levels": shared_e_vert - 1,
@@ -1318,7 +1365,7 @@ def analyze_namelists(
                 str(error),
                 "Provide one shared strictly decreasing eta grid with "
                 "e_vert=len(eta_levels), or leave eta_levels out and WRF's "
-                "own generator fills it; a valid p_top, and hybrid_opt=2. "
+                "own generator fills it; a valid p_top, and hybrid_opt 0, 1 or 2. "
                 "The level count is arbitrary within source coverage.",
             ))
 
@@ -1540,10 +1587,30 @@ def analyze_namelists(
         try:
             time_control = inp["time_control"]
             starts = _datetime_columns(time_control, "start", max_dom)
+            for key in ("run_days", "run_hours", "run_minutes", "run_seconds"):
+                value = _value(time_control, key, 0)
+                if isinstance(value, float) and not value.is_integer():
+                    raise ValueError(
+                        f"&time_control/{key} = {value}: WRF reads a whole "
+                        "number here; write the rest in the smaller units")
             run_seconds = _run_length_seconds(time_control)
             if run_seconds > 0:
                 ends = [starts[0] + timedelta(seconds=run_seconds)] * max_dom
-                if any(key.startswith("end_") for key in time_control):
+                early = nests_ending_early(time_control, max_dom, ends[0])
+                if early:
+                    issues.append(_issue(
+                        "NEST_ENDS_EARLY", "&time_control/end_*",
+                        "; ".join(f"d{gid:02d} ends at {end.isoformat()}"
+                                  for gid, end in early)
+                        + f", before the run's end {ends[0].isoformat()}: "
+                        "run_* is d01's length only, and the nest stops at "
+                        "its own end_*, as in wrf.exe.",
+                        "Give the nest the end of the run if it is to run "
+                        "as long as d01.",
+                        severity=SEVERITY_ADVISORY,
+                    ))
+                    ends = [dict(early).get(gid, end) for gid, end in enumerate(ends, 1)]
+                elif any(key.startswith("end_") for key in time_control):
                     issues.append(_issue(
                         "END_COLUMNS_IGNORED", "&time_control/end_*",
                         "WRF takes the end from the root start plus positive "
@@ -1553,12 +1620,12 @@ def analyze_namelists(
                     ))
             else:
                 ends = _datetime_columns(time_control, "end", max_dom)
-            wps_starts = _wps_datetime_columns(
-                share["start_date"], max_dom, "&share/start_date", starts)
-            wps_ends = _wps_datetime_columns(
-                share["end_date"], max_dom, "&share/end_date", ends)
-            for key in ("start_date", "end_date"):
-                values = share[key]
+            wps_starts = wps_share_dates(share, "start", max_dom, starts)
+            wps_ends = wps_share_dates(share, "end", max_dom, ends)
+            for key, dates in (("start_date", wps_starts), ("end_date", wps_ends)):
+                if dates is None:
+                    raise ValueError(f"&share/{key} is missing")
+                values = share.get(key, ())
                 if len(values) > max_dom:
                     issues.append(_issue(
                         "WPS_INACTIVE_DATES_IGNORED", f"&share/{key}",
@@ -1578,16 +1645,19 @@ def analyze_namelists(
                         "cross-check against namelist.input.",
                         severity=SEVERITY_ADVISORY,
                     ))
-            if starts != wps_starts:
+            if not all(map(wps_prepares_start, starts, wps_starts, wps_ends,
+                           [_value(share, "interval_seconds")] * max_dom)):
                 raise ValueError(
                     "ordered namelist.input start columns differ from "
                     f"namelist.wps start_date: "
                     f"{[value.isoformat() for value in starts]} != "
                     f"{[value.isoformat() for value in wps_starts]}")
-            if ends != wps_ends:
+            # WPS end_date says how much forcing is prepared: d01's must
+            # reach the end of the run, a nest needs its start time only.
+            if wps_ends[0] < ends[0]:
                 raise ValueError(
-                    "ordered namelist.input end columns differ from "
-                    "namelist.wps end_date")
+                    f"namelist.wps end_date of d01 is {wps_ends[0].isoformat()}, "
+                    f"before the forecast's end {ends[0].isoformat()}")
             input_interval = _value(time_control, "interval_seconds")
             wps_interval = _value(share, "interval_seconds")
             if input_interval is not None and input_interval != wps_interval:
@@ -1608,6 +1678,11 @@ def analyze_namelists(
                     or not math.isfinite(float(time_step))):
                 raise ValueError(
                     f"&domains/time_step must be finite, got {time_step!r}")
+            if float(time_step) != int(time_step):
+                raise ValueError(
+                    f"&domains/time_step = {time_step}: WRF reads a whole "
+                    "number here; time_step_fract_num and time_step_fract_den "
+                    "carry the fraction")
             root_dt = Fraction(str(time_step))
             fract_num = _value(domains, "time_step_fract_num", 0)
             fract_den = _value(domains, "time_step_fract_den", 1)
@@ -1645,11 +1720,8 @@ def analyze_namelists(
             root_start = starts[0]
             if ends[0] <= root_start:
                 raise ValueError("d01 end time must be later than its start")
-            if any(value != ends[0] for value in ends[1:]):
-                timing_reasons.append(
-                    "gpuwm runtime requires one shared experiment end time; "
-                    f"end columns resolve to "
-                    f"{[value.isoformat() for value in ends]}.")
+            # The run ends with d01; a nest whose end_* is later stops there too.
+            ends = [min(value, ends[0]) for value in ends]
             rows = []
             for index, start in enumerate(starts):
                 grid_id = index + 1
@@ -1665,20 +1737,12 @@ def analyze_namelists(
                         int((start - parent_start).total_seconds()))
                     parent_steps = parent_delta / dt_by_id[parent_id]
                     parent_alignment = (
-                        "PASS" if parent_steps.denominator == 1 else "FAIL")
+                        "PASS" if parent_steps.denominator == 1 else "NEXT_STEP")
                     if parent_delta < 0:
                         timing_reasons.append(
                             f"d{grid_id:02d} start {start.isoformat()} "
                             f"precedes parent d{parent_id:02d} start "
                             f"{parent_start.isoformat()}.")
-                    elif parent_steps.denominator != 1:
-                        timing_reasons.append(
-                            f"delayed start for d{grid_id:02d} "
-                            f"({start.isoformat()}) is not aligned to its "
-                            f"parent step boundary: d{parent_id:02d} dt = "
-                            f"{dt_by_id[parent_id]} s exactly, "
-                            "(child-parent start offset)/dt = "
-                            f"{parent_steps}.")
                     forcing_seams = Fraction(offset, interval)
                     if forcing_seams.denominator != 1:
                         timing_reasons.append(
@@ -1705,8 +1769,8 @@ def analyze_namelists(
                 "root_cadence_steps_exact": str(root_steps),
                 "constraint": (
                     "positive uniform whole-second forcing cadence; exact "
-                    "integer root steps in strict numerics; each delayed child start is an "
-                    "exact parent-step boundary and forcing seam"),
+                    "integer root steps in strict numerics; each delayed child start is a "
+                    "forcing seam and opens the child on the first parent step at or after it"),
                 "domains": rows,
                 "gpuwm_runtime_verdict": (
                     "PASS" if not timing_reasons else "FAIL"),

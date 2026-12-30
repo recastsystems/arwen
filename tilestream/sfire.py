@@ -43,8 +43,11 @@ def tile_static(owner, cfg):
 
 
 def configure_tile(state, spec):
-    """Locate physical fire boundaries inside an atmospheric compute window."""
-    fire = getattr(getattr(state, "physics", None), "fire", None)
+    """Tell a window's physics where it lies in the domain, and its fire where the physical boundaries are."""
+    physics = getattr(state, "physics", None)
+    if physics is not None:
+        physics.window_spec = spec
+    fire = getattr(physics, "fire", None)
     if fire is None:
         return
     rx, ry = fire.sr_x, fire.sr_y

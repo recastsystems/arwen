@@ -290,22 +290,17 @@ def test_the_three_timing_keys_are_refused_the_same_way(tmp_path):
             build_experiment(mutated, source="admission-test")
 
 
-def test_an_adaptive_clock_admits_off_grid_history_and_refuses_the_rest(
+def test_an_adaptive_clock_admits_off_grid_history_and_checkpoints_not_the_run_length(
         tmp_path):
-    """The adaptive driver shortens a step to land on every history
-    alarm, so development branch (e292dbcf5) resolves an
-    adaptive history cadence to exact ticks instead of step multiples
-    and admits one off the nominal step grid
-    (tests/test_adaptive_history_timing.py runs it).  That lane relaxed
-    history and the physics calendars only: admission still holds the
-    run length and the restart cadence to the nominal step grid on
-    either clock, so those two are refused by name, as on the fixed
-    clock."""
+    """The adaptive driver shortens a step to land on every history and
+    checkpoint alarm, so both cadences resolve to exact ticks and may lie off
+    the nominal step grid (tests/test_adaptive_history_timing.py runs them).
+    Admission still holds the run length to that grid on either clock."""
 
     raw = _single_domain_raw(tmp_path)
     for key, table in _TIMING_KEYS:
         mutated = _off_grid(raw, key, table, adaptive=True)
-        if key == "history_interval_s":
+        if key != "run_seconds":
             build_experiment(mutated, source="admission-test")
             continue
         with pytest.raises(ValueError, match=f"{key}.*whole number"):
@@ -625,7 +620,10 @@ def test_the_permitted_keys_are_the_ones_the_help_text_publishes():
     output_only = ("output", "full_history_interval_s", "quicklook_output")
     assert NON_TRAJECTORY_IDENTITY_FIELDS == frozenset(
         f"run.{name}" for name in set(CONFIG_RUN_LENGTH_FIELDS) - DFI_KEYS
-    ) | {"history_interval_s", "tiles", *window, *output_only}
+    ) | {"history_interval_s", "tiles", *window, *output_only,
+         # When a nest stops is no property of its prepared start; a restart
+         # still binds it (gpuwm.core.model).
+         "end_time"}
 
     # THE TEXT ITSELF: every tolerated domain field is named by both
     # published --restart contracts, so a key tolerated in code and

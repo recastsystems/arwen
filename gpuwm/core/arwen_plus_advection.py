@@ -473,6 +473,11 @@ def launch_moist(state, cfg, theta, ru, rv, ww, vsca, vmom, weno):
     if (weno or not state.has_msf or vsca != 3 or vmom != 3 or cfg.dt < 0
             or min(nx, ny) < FIFTH_ORDER_STENCIL_AXIS or advection.integrating_backward()
             or (nz + 1) * (ny + 1) * (nx + 1) >= 2**30 or not dycore_fast.advection_enabled()):
+        from gpuwm.core.regional_speed import note_slow_path
+        note_slow_path(PART, "moist theta with " + (
+            "WENO advection" if weno else
+            f"v_sca_adv_order = {vsca} and v_mom_adv_order = {vmom} (it takes 3)" if (vsca, vmom) != (3, 3) else
+            "a domain without map factors, below seven cells or above 2**30, a negative step or GPUWM_DYCORE_FAST_ADVECTION=0"))
         return False
     advection.launch_flux_div_scalar(theta, ru, rv, ww, state.rth_t, state, cfg.dx, cfg.dy,
                                      open_x=True, open_y=True, msf=state.msft, has_msf=True, spec=True)

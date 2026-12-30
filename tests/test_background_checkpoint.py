@@ -24,6 +24,7 @@ from io import StringIO
 import numpy as np
 import pytest
 
+from gpuwm import stability_retry
 from tests.test_restart import (_LIFECYCLE_FREE_CHILD_DIGEST,
                                 _LIFECYCLE_FREE_ROOT_DIGEST,
                                 _PINNED_UNDER_MEASURED_CLOCK,
@@ -112,7 +113,8 @@ def test_single_checkpoint_releases_borrowed_store_before_publication_failure(
                 for child in ast.walk(node)))
     env = dict(
         checkpoint_publisher=publisher, writers=writers,
-        exp=SimpleNamespace(start_time=datetime(2026, 10, 18),
+        stability_retry=stability_retry,
+        exp=SimpleNamespace(start_time=datetime(2026, 10, 18), run_seconds=3600.0,
                             root=SimpleNamespace(grid_id=1), auto_epssm=()),
         timedelta=timedelta, time=time, observer=None, outdir=tmp_path,
         runtime=SimpleNamespace(
@@ -130,6 +132,52 @@ def test_single_checkpoint_releases_borrowed_store_before_publication_failure(
         assert model._last_checkpoint is None
     finally:
         pending.abandon()
+        publisher.wait()
+
+
+def test_a_configured_tree_steps_on_while_its_checkpoint_is_written(monkeypatch, tmp_path):
+    """``gpuwm run`` of several grids: the handler returns with the file still being written.
+
+    Breakage: this route wrote, synced and read back every restart file
+    between two steps, with the card idle for all of it, after the prepared
+    routes had stopped doing so.
+    """
+    import ast
+    import contextlib
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from gpuwm import runtime
+    from gpuwm.io.restart import write_tree_restart
+    from gpuwm.prepared_single_domain_forecast import _CheckpointPublisher
+    from gpuwm.resume import discover_checkpoint_sets
+
+    source, start = _sealed_tree_fixture(
+        monkeypatch, forcing_count=2, run_seconds=3 * 3600.0, payload_seed=31,
+        run_overrides=_PINNED_UNDER_MEASURED_CLOCK)
+    history, publisher, written = threading.Event(), _CheckpointPublisher(), []
+    source_path = Path(runtime.__file__)
+    hook = next(
+        node for node in ast.walk(ast.parse(source_path.read_text()))
+        if isinstance(node, ast.FunctionDef) and node.name == "restart_handler"
+        and any(isinstance(child, ast.Name) and child.id == "write_tree_restart" for child in ast.walk(node)))
+    env = dict(
+        checkpoints=publisher, writers=SimpleNamespace(durability_barrier=lambda: history.wait, drain=lambda: None),
+        stability_retry=stability_retry, write_tree_restart=write_tree_restart, step_log=None,
+        exp=SimpleNamespace(start_time=start, root=SimpleNamespace(grid_id=1), run_seconds=3 * 3600.0),
+        timedelta=timedelta, time=time, progress_callback=None, outdir=tmp_path,
+        _writing_progress=lambda *a, **k: contextlib.nullcontext(), _checkpoint_work_bytes=lambda tree: 1,
+        _restart_written=lambda log, **facts: written.append(facts["path"]))
+    exec(compile(ast.Module(body=[hook], type_ignores=[]), str(source_path), "exec"), env)
+    try:
+        env["restart_handler"](source, 3600)
+        assert not written and not discover_checkpoint_sets(tmp_path)      # it waits behind the hour's frame, not the model
+        history.set()
+        publisher.wait()
+        assert len(written) == 1 and source._last_checkpoint == written[0]
+        assert len(discover_checkpoint_sets(tmp_path)) == 1
+    finally:
+        history.set()
         publisher.wait()
 
 
@@ -179,7 +227,8 @@ def test_the_writer_never_retires_the_set_the_heartbeat_is_reading(
     env = dict(
         checkpoint_publisher=publisher,
         writers=SimpleNamespace(durability_barrier=barrier, drain=lambda: None),
-        exp=SimpleNamespace(start_time=start, root=SimpleNamespace(grid_id=1),
+        stability_retry=stability_retry,
+        exp=SimpleNamespace(start_time=start, root=SimpleNamespace(grid_id=1), run_seconds=3 * 3600.0,
                             auto_epssm=()),
         timedelta=timedelta, time=time, observer=None, outdir=tmp_path,
         runtime=SimpleNamespace(
@@ -486,6 +535,32 @@ def test_the_writer_reads_its_own_file_back_and_the_heartbeat_does_not(
     assert heartbeat.last_checkpoint == str(source._last_checkpoint.resolve())
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_the_tree_writer_keeps_its_set_beside_an_earlier_runs_from_a_fast_clock(
+        monkeypatch, tmp_path, deferred):
+    """An earlier run's later set carries a file time ahead of this machine's clock."""
+    import json
+    import os
+
+    from gpuwm.io.restart import write_tree_restart
+    from gpuwm.resume import KEEP_CHECKPOINTS_ENV
+
+    monkeypatch.setenv(KEEP_CHECKPOINTS_ENV, "1")
+    source, start = _sealed_tree_fixture(
+        monkeypatch, forcing_count=2, run_seconds=3 * 3600.0, payload_seed=31,
+        run_overrides=_PINNED_UNDER_MEASURED_CLOCK)
+    earlier = tmp_path / f"gpuwmrst_d01_{start + timedelta(hours=12):%Y-%m-%d_%H_%M_%S}.npz"
+    with earlier.open("wb") as stream:
+        np.savez(stream, __gpuwm_restart_header__=np.frombuffer(
+            json.dumps({"grid_id": 1}).encode("utf-8"), dtype=np.uint8))
+    ahead = time.time() + 7200.0
+    os.utime(earlier, (ahead, ahead))
+    written = write_tree_restart(tmp_path, source, start, defer_publish=deferred)
+    if deferred:
+        written = written.publish()
+    assert written.exists() and earlier.exists()
+
+
 def test_an_offline_child_writes_its_checkpoints_beside_the_steps(
         monkeypatch, tmp_path):
     """``gpuwm downscale`` keeps stepping while a set is written, and a set is
@@ -494,7 +569,8 @@ def test_an_offline_child_writes_its_checkpoints_beside_the_steps(
 
     gate, landed = threading.Event(), []
 
-    def retire(outdir, keep):
+    def retire(outdir, keep, *, written):
+        assert written == sets.written[-1]
         gone = sets.written[:-keep]
         for path in gone:
             path.unlink(missing_ok=True)
@@ -528,7 +604,7 @@ def test_a_run_that_fails_keeps_the_checkpoint_it_was_writing():
     done = []
 
     @runtime._with_background_checkpoints
-    def integrate(*, checkpoints):
+    def integrate(*, checkpoints, closing):
         def write():
             time.sleep(0.2)
             done.append(True)
@@ -648,8 +724,60 @@ def test_one_domain_and_a_nest_wait_inside_their_history_writers():
              if isinstance(n, ast.With) and ast.unparse(n.items[0].context_expr) == "writers"]
     assert waits == [["writers", "checkpoint_publisher.landed_on_failure()"]]
     leg = next(n for n in body(tree) if isinstance(n, ast.FunctionDef) and n.name == "execute_leg")
-    last = [n for n in ast.walk(leg) if isinstance(n, ast.Try)][0].finalbody
-    assert [ast.unparse(n) for n in last] == ["checkpoint_publisher.wait()"]
+    stop = [n for n in ast.walk(leg) if isinstance(n, ast.Try)][0].handlers[0].body
+    # A Ctrl-C first hastens the history files the checkpoint waits for.
+    assert [ast.unparse(n) for n in stop] == [
+        "if isinstance(error, KeyboardInterrupt) and writers is not None:\n    writers.stop_history()",
+        "_settle_checkpoint(checkpoint_publisher, holds=Exception)", "raise"]
     inside = next(n for n in body(tree) if isinstance(n, ast.With)
                   and ast.unparse(n.items[0].context_expr) == "writers")
     assert "recovery.run(execute_leg)" in ast.unparse(inside)
+
+
+@pytest.mark.parametrize("stop", [FloatingPointError("bad step"), KeyboardInterrupt()])
+def test_a_nested_leg_stops_with_its_own_error_when_the_checkpoint_failed_too(stop, capsys):
+    """The nested run's own ``execute_leg``: a full disk did not hide a bad step or a Ctrl-C.
+
+    Breakage: "the checkpoint writer failed" took the place of the model's
+    error, so the step was not retried and the stop read as a failure.
+    """
+    import ast
+    import builtins
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from gpuwm import prepared_domain_tree_forecast as tree
+    from gpuwm.prepared_single_domain_forecast import _CheckpointPublisher
+
+    publisher = _CheckpointPublisher()
+
+    def step(*_args, **_kwargs):
+        def write():
+            raise OSError("No space left on device")
+        publisher.submit(write)
+        raise stop
+
+    class Names(dict):
+        """The run's own names; the leg only hands most of them on."""
+
+        def __missing__(self, name):
+            return getattr(tree, name) if hasattr(tree, name) else MagicMock()
+
+    source = ast.parse(Path(tree.__file__).read_text(encoding="utf-8"))
+    leg = next(n for n in ast.walk(source)
+               if isinstance(n, ast.FunctionDef) and n.name == "execute_leg")
+    names = Names(vars(builtins), checkpoint_publisher=publisher, spawn_runner=None,
+                  schedule_dispatch=None, execute_experiment=step, exp=MagicMock(feedback=0))
+    exec(compile(ast.Module([leg], []), tree.__file__, "exec"), names)
+    with pytest.raises(type(stop)):
+        names["execute_leg"](None)
+    assert "No space left on device" in capsys.readouterr().err
+
+    # A Ctrl-C while the bad step waits for its checkpoint ends the run.
+    def interrupted():
+        raise KeyboardInterrupt
+    publisher.wait()
+    names["execute_experiment"] = MagicMock(side_effect=stop)
+    publisher.wait = interrupted
+    with pytest.raises(KeyboardInterrupt):
+        names["execute_leg"](None)

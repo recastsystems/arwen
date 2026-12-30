@@ -16,6 +16,7 @@ import argparse
 import contextlib
 import copy
 from datetime import datetime, timedelta, timezone
+import glob
 import hashlib
 import json
 import math
@@ -26,6 +27,7 @@ import shutil
 import sys
 import tempfile
 import tomllib
+from gpuwm.config_authority import config_tables
 
 SETUP_SCHEMA = "arwen.saved-setup.v1"
 RESULT_SCHEMA = "arwen.companion-setup-result.v1"
@@ -204,6 +206,9 @@ def _resolve_declared_paths(raw, *, base_dir, source):
                                     base_dir=base_dir)
         if config is not None and "highres" in raw["static"]:
             raw["static"]["highres"]["cache_root"] = str(config.cache_root.resolve())
+    # tslist, wif_climatology_path and the like, as the loader finds them.
+    from gpuwm.config import anchor_experiment_file_paths
+    anchor_experiment_file_paths(raw, Path(base_dir) / "experiment.toml")
     return raw
 
 
@@ -223,6 +228,18 @@ def _cadence_hours(raw_fetch, source):
     if not math.isfinite(cadence) or cadence <= 0:
         raise ValueError(refusal)
     return int(cadence) if cadence == int(cadence) else cadence
+
+
+def _published_cadence(fetch_table, source):
+    """This [fetch] table's spacing, coarsened where its window is published coarser."""
+    from gpuwm.initial_source import boundary_fetch_request
+    from gpuwm.source_adapters import cadence_over_window
+    # A start under another source's edges downloads the boundary run's cycle.
+    boundary = boundary_fetch_request(fetch_table)
+    return cadence_over_window(
+        source, _cadence_hours(fetch_table, source), hours=boundary.get("hours"),
+        start_hour=boundary.get("forecast_start_hour", 0), cycle=boundary.get("cycle"),
+        product=boundary.get("era5_product"), transport=boundary.get("transport"))
 
 
 def _carry_case_data_files(retimed, *, setup_dir, out, exists_refusal):
@@ -274,7 +291,7 @@ def _companion_files(source_path: Path):
     suffix = source_path.suffix
     stem = source_path.name[:-len(suffix)] if suffix else source_path.name
     found = {}
-    for entry in sorted(source_path.parent.glob(stem + ".*")):
+    for entry in sorted(source_path.parent.glob(glob.escape(stem) + ".*")):
         if not entry.is_file() or entry == source_path:
             continue
         rest = entry.name[len(stem):]
@@ -305,7 +322,7 @@ def save_setup(*, config_path, library, name):
     authority = _read_authority(
         config_path,
         lambda sentence: sentence + " Open the forecast again, then save it.")
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     exp = _build(original, authority.source)
 
     resolved_case_data = None
@@ -390,8 +407,9 @@ def save_setup(*, config_path, library, name):
         raise ValueError(_collision_refusal(folder)) from None
     except OSError as error:
         raise ValueError(_library_refusal(library, error)) from error
-    files = [(folder / SETUP_WPS, wps_source.read_text(encoding="utf-8-sig"))]
-    files += [(folder / (SETUP_STEM + rest), path.read_text(encoding="utf-8-sig"))
+    from gpuwm.fortran_namelist import read_namelist_text
+    files = [(folder / SETUP_WPS, read_namelist_text(wps_source))]
+    files += [(folder / (SETUP_STEM + rest), read_namelist_text(path))
               for rest, path in sorted(companions.items())]
     files += [(folder / filename, path.read_text(encoding="utf-8-sig"))
               for filename, path in sorted(extra_files.items())]
@@ -484,7 +502,7 @@ def start_setup(*, setup_path, cycle, hours, forecast_start_hour, name, out):
     if out == authority.source or any(os.path.lexists(path) for path in
                                       (out, wps_output, receipt_output)):
         raise ValueError(exists_refusal)
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     source = original.get("fetch", {}).get("source")
     if not source:
         raise ValueError(
@@ -512,7 +530,7 @@ def start_setup(*, setup_path, cycle, hours, forecast_start_hour, name, out):
     # A nest that starts later keeps its offset into the run: left at the
     # saved date it fell outside the new window and the start was refused
     # ("must lie in the experiment window").
-    delayed = _move_delayed_nests(
+    moved = _move_delayed_nests(
         retimed, start_time - original["experiment"]["start_time"])
     retimed["experiment"]["run_seconds"] = hours * 3600
     retimed["fetch"]["cycle"] = resolved_cycle.strftime("%Y-%m-%dT%H")
@@ -521,6 +539,12 @@ def start_setup(*, setup_path, cycle, hours, forecast_start_hour, name, out):
         retimed["fetch"]["forecast_start_hour"] = lead
     else:
         retimed["fetch"].pop("forecast_start_hour", None)
+    published = _published_cadence(retimed["fetch"], source)
+    if published != cadence:
+        cadence = published
+        fetch_hours = max(cadence, math.ceil(hours / cadence) * cadence)
+        retimed["fetch"].update(cadence=cadence, hours=fetch_hours)
+        moved.add("fetch.cadence")
     # The wizard's own data layout: a folder named for this forecast,
     # beside the configuration it belongs to.
     retimed["fetch"]["out"] = str(out.parent / "data" / name)
@@ -528,7 +552,7 @@ def start_setup(*, setup_path, cycle, hours, forecast_start_hour, name, out):
         retimed["case_data"]["wps_namelist"] = str(wps_output)
     carried = _carry_case_data_files(retimed, setup_dir=authority.source.parent,
                                      out=out, exists_refusal=exists_refusal)
-    _guard(original, retimed, START_TIMED_CHANGES | delayed,
+    _guard(original, retimed, START_TIMED_CHANGES | moved,
            "Starting changed a setting it must keep: {field}. Nothing was written.")
     timed = [{"field": field, "before": before, "after": after}
              for field, before, after in changes(original, retimed)]
@@ -741,7 +765,7 @@ def retime_to_cycle(config_path, cycle: datetime, out) -> dict:
     from gpuwm.toml_document import emit_experiment_toml
 
     authority = _read_authority(config_path, lambda sentence: sentence)
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     fetch_table = original.get("fetch")
     if not isinstance(fetch_table, dict) or not {"source", "cycle"} <= fetch_table.keys():
         raise ValueError(
@@ -766,6 +790,14 @@ def retime_to_cycle(config_path, cycle: datetime, out) -> dict:
     retimed["experiment"]["start_time"] = new_start
     retimed["fetch"]["cycle"] = cycle.strftime("%Y-%m-%dT%H")
     moved = {"experiment.start_time", *_move_delayed_nests(retimed, shift)}
+    if fetch_table.get("cadence") is not None:
+        cadence = _published_cadence(retimed["fetch"], source)
+        if cadence != fetch_table["cadence"]:
+            retimed["fetch"]["cadence"] = cadence
+            moved.add("fetch.cadence")
+            if "hours" in fetch_table:
+                retimed["fetch"]["hours"] = math.ceil(fetch_table["hours"] / cadence) * cadence
+                moved.add("fetch.hours")
     stranded = sorted(set(_datetime_fields(original)) - moved)
     if stranded:
         raise ValueError(
@@ -850,7 +882,7 @@ def run_longer(config_path, hours: float, out) -> dict:
     from gpuwm.toml_document import emit_experiment_toml
 
     authority = _read_authority(config_path, lambda sentence: sentence)
-    original = tomllib.loads(authority.payload.decode("utf-8-sig"))
+    original = config_tables(authority.payload)
     longer = copy.deepcopy(original)
     seconds = float(hours) * 3600.0
     longer["experiment"]["run_seconds"] = seconds

@@ -135,7 +135,7 @@ def eta(driver, columns, surface, state, outputs, cfg, itimestep):
     def call(sf,st,out):
         launch_myj_sfclay(columns,sf,st,out,itimestep=itimestep,
                           sf_sfclay_physics=int(cfg.sf_sfclay_physics),
-                          ocean_z0=driver.ocean.z0 if getattr(driver,'ocean',None) is not None else None)
+                          ocean_z0=driver.ocean.feedback_z0 if getattr(driver,'ocean',None) is not None else None)
     call(surface,state,outputs)
     # WRF restores ZNT_HOLD after assigning its temporary 0.0001 value.
     f['qsfc_sea'][...] = cp.where(mask,qsat(f['tsk_sea']),f['qsfc_sea'])

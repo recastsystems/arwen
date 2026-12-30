@@ -482,33 +482,36 @@ class DevicesRefused(ValueError):
     """An execution request that this route cannot safely honor."""
 
 
-def whole_domain_physics(cfg) -> str | None:
-    """Physics whose answer is a mean, a count or a clock of the whole domain.
+def whole_domain_physics(cfg, *, windows=False) -> str | None:
+    """Physics whose answer is a mean, a count or a sum over the whole domain.
 
     A slab or a tile would take it over its own window and give every window
-    another answer than the one-card run's.
+    another answer than the one-card run's.  The small arrays of the domain, a
+    clock, a series or an error mark, go with every part (tilestream.domain_words).
+    ``windows``: the domain runs in tiles on one card, whose sweep puts some of
+    these together over all its windows (:mod:`tilestream.whole_values`); those
+    are no reason there.
     """
-    from gpuwm.config import SASE_PBL_SCHEME
-    if int(getattr(cfg, "bl_pbl_physics", 0) or 0) == SASE_PBL_SCHEME:
-        return (f"sets bl_pbl_physics = {SASE_PBL_SCHEME} (SASE), whose closure "
-                "constants and boundary-layer depth are means over the whole domain")
+    from tilestream.whole_values import wanted
+    together = wanted(cfg) if windows else ()
+    # bl_pbl_physics = 900 (SASE): its windows and its ranks put the closure's sums over the domain together
+    # (tilestream.closure_sums).
     option = int(getattr(cfg, "lightning_option", 0) or 0)
+    if option in (1, 2) and "lightning" in together:
+        option = 0
     if option in (1, 2):
         return (f"sets lightning_option = {option}, whose flash rate counts the "
                 "storm cells and takes the strongest updraft of the whole domain")
-    if option:
-        return (f"sets lightning_option = {option}, whose activation clock no "
-                "part of a cut domain carries")
-    if int(getattr(cfg, "sf_surface_physics", 0) or 0) == 8:
-        return ("sets sf_surface_physics = 8 (SSiB), whose fatal-error word is one "
-                "for the whole domain and is read from it, not from a part")
-    from gpuwm.core.physics_inventory import CUMULUS_STATE_LAYOUTS, cumulus_state_layout
-    if (int(getattr(cfg, "cu_physics", 0) or 0) in CUMULUS_STATE_LAYOUTS
-            and "g3_diag_clock" in cumulus_state_layout(cfg)):
-        return (f"sets cu_physics = {int(cfg.cu_physics)} with convective averages "
-                "(cu_diag or cu_rad_feedback), whose averaging clock is one for the "
-                "whole domain and would tick once for every part")
-    return None
+    farm = str(getattr(cfg, "wind_farm_scheme", "off") or "off")
+    if farm != "off" and "wind_farm" not in together:
+        from gpuwm.wind_table import automatic_farm_stays_off
+        if farm != "auto" or automatic_farm_stays_off(cfg) is None:
+            # Built on a window, the farm looked its turbines up in the window's
+            # own placeholder map and kept them at one place in every window.
+            return (f"sets wind_farm_scheme = {farm!r}, whose turbines stand at cells "
+                    "of the whole domain and whose power is one sum over it")
+    from gpuwm.fddaobs.config import whole_row_reason
+    return whole_row_reason(cfg)
 
 
 def validate_ranked_physics(cfg):
@@ -534,21 +537,20 @@ def validate_ranked_physics(cfg):
     # pbl3d_opt runs split: its terms reach one column either way, QKE and the
     # wind are seam carriers (tilestream.seam_carriers), and the halo is many
     # columns wide, so a slab's own columns see what the whole domain's do.
-    for key, reads in (
-            ("cloud_shadow_3d", "the ray to the sun crosses up to a hundred "
-             "kilometres of neighbouring columns at a low sun"),):
-        if int(getattr(cfg, key, 0) or 0) == 1:
-            raise DevicesRefused(
-                f"[devices] grid_id = {grid} sets {key} = 1: {reads}, and a "
-                "slab holds only its own columns and a narrow halo. Run this "
-                "grid resident (leave it out of [devices] domains), or set "
-                f"{key} = 0.")
+    # cloud_shadow_3d = 1 runs: its ray to a low sun crosses more columns
+    # than a halo holds, so the ranks put the whole domain's optical depth
+    # together at each radiation call (tilestream.cloud_shadow_gather); a
+    # split whose ranks cannot meet is refused when the ranks are built
+    # (cloud_shadow_gather.refuse_unmet).
     reason = whole_domain_physics(cfg)
     if reason:
+        from tilestream.cards import cards_that_share
+        shared = (" A run of one domain takes the cards with [tiles] mode = \"on\": they share its tiles."
+                  if whole_domain_physics(cfg, windows=True) is None and len(cards_that_share(cfg, (0, 1))) == 2 else "")
         raise DevicesRefused(
             f"[devices] grid_id = {grid} {reason}, and a slab holds only its own "
             "columns and a narrow halo. Run this grid resident (leave it out of "
-            "[devices] domains).")
+            f"[devices] domains).{shared}")
     # sf_surface_mosaic = 1 is accepted: the rank factory
     # (gpuwm.core.streaming.prepared_tile_state_factory) builds each slab's
     # land-use tiles with the initialization door's builder, and the slab
@@ -653,11 +655,17 @@ def tiles_as_written(exp):
 
     Beside a split the experiment's own table reads OFF; a launcher that
     forwarded only an enabled table dropped the user's, and the forecast
-    could not stream over the cards.
+    could not stream over the cards. The ``tiles = {...}`` of a run's only
+    ``[[domain]]`` is that table before the tree's. The breakage: a file that
+    said so there was priced in tiles and ran whole on the card, without a word.
     """
-    if exp.tiles.enabled:
-        return exp.tiles
-    return tiles_set_aside(exp.tiles, getattr(exp, "domains", ()))
+    domains = tuple(getattr(exp, "domains", None) or ())
+    own = getattr(domains[0], "tiles", None) if len(domains) == 1 else None
+    if own is None:
+        return exp.tiles if exp.tiles.enabled else tiles_set_aside(exp.tiles, domains)
+    from gpuwm.core.streaming import options_for_domain
+    table = options_for_domain(domains[0], exp.tiles)
+    return table if table.enabled else tiles_set_aside(None, domains)
 
 
 def validate_device_road(options, tiles=None, domains=(), *,
@@ -700,6 +708,26 @@ def validate_device_road(options, tiles=None, domains=(), *,
                 validate_ranked_physics(getattr(dc, "run", dc))
 
 
+def _split_beside_storm_nests(domains):
+    """What a tree with a nest born on its storm can do over several cards, as the end of its refusal.
+
+    Such a nest runs whole, and a whole nest needs whole grids above it.  Before, ``--devices 2`` on a run with
+    storm nests asked to name the nest in ``domains``, and with the nest named it was refused again.
+    """
+    whole = set()
+    for dc in domains:
+        if getattr(dc, "spawn", None) is None and getattr(dc, "retire", None) is None:
+            continue
+        grid = dc
+        while grid is not None:
+            whole.add(int(grid.grid_id))
+            grid = next((above for above in domains if int(above.grid_id) == int(grid.parent_id)), None)
+    free = [int(dc.grid_id) for dc in domains if int(dc.grid_id) not in whole]
+    one = "run on one card (--devices 1, or no [devices] table)"
+    return (": a nest born on its storm, or retired, runs whole, and so do the grids above it. "
+            + (f"Split the others alone ([devices] domains = {free}), or {one}" if free else one.capitalize()))
+
+
 def validate_tree_devices(exp):
     """The grids a split TREE runs split, after its by-name refusals.
 
@@ -736,11 +764,12 @@ def validate_tree_devices(exp):
         prefix = f"[devices] experimental spawn for d{gid:02d}"
         parent = next(candidate for candidate in domains
                       if int(candidate.grid_id) == int(dc.parent_id))
+        if dc.spawn.trigger != "time" or getattr(dc, "retire", None) is not None:
+            raise DevicesRefused(f"{prefix} supports a single time-triggered birth"
+                                 + _split_beside_storm_nests(domains))
         if options.domains is None or gid not in options.domains:
             raise DevicesRefused(
                 f"{prefix} requires explicit selection in [devices] domains")
-        if dc.spawn.trigger != "time" or getattr(dc, "retire", None) is not None:
-            raise DevicesRefused(f"{prefix} supports a single time-triggered birth")
         if dc.parent_id in split or getattr(parent, "spawn", None) is not None:
             raise DevicesRefused(
                 f"{prefix} needs an established resident parent d{dc.parent_id:02d} "
@@ -766,38 +795,51 @@ def validate_tree_devices(exp):
             f"[devices] splits the parent of resident grid(s) {resident_under_split}: "
             "the nest coupler serves a resident nest from its parent's resident "
             "device arrays, and a split parent has only host store arrays, so the "
-            "first FORCE would stop; split the nest too (add it to domains) or "
-            "leave the parent whole")
+            "first FORCE would stop; "
+            # A nest born mid-run needs its parent whole, split or not.
+            + ("" if any(getattr(dc, "spawn", None) is not None for dc in domains
+                         if int(dc.grid_id) in resident_under_split)
+               else "split the nest too (add it to domains) or ")
+            + "leave the parent whole")
     return split
 
 
-#: Milliseconds of one step from timed runs on RTX PRO 6000 cards at 49 levels: what a step costs whatever its size,
-#: on one card and split over two, what each card after the second adds, and per thousand columns a card steps.  Single
-#: domains of 300 x 300 cells on one, two and four cards and of 1000 x 900 on one and two, and 3-1 km nests of 252 x
-#: 202 with 378 x 300 and 500 x 450 with 900 x 840 on one and two (docs/arwen-plus.md).  The fixed part is the host
-#: issuing the step and the exchange, so a slower card gains more from a split than this says.
-_STEP_MS_ONE_CARD, _STEP_MS_SPLIT, _STEP_MS_PER_CARD, _STEP_MS_PER_1000_COLUMNS = 12.0, 30.0, 9.5, 0.50
+#: Milliseconds of one step, from single domains timed on RTX 5080 cards at 50 levels (NSSL, MYNN, RUC, RTE+RRTMGP; 29
+#: Dec 2026, tests/test_split_card_choice.py holds the readings): what each card adds for the host, which issues the step
+#: of every card from one process, and what a thousand columns of the widest slab take, its halo included.
+_STEP_MS_PER_CARD, _STEP_MS_PER_1000_COLUMNS = 13.8, 0.882
 #: What forcing one split nest adds to each step of its parent.
 _NEST_FORCE_MS_SPLIT = 40.0
+
+
+def _widest_slab_columns(run, cards):
+    """Columns the busiest of ``cards`` steps, the halo it repeats included."""
+    if cards > 1:
+        try:
+            from gpuwm.core.streaming import ranked_halo, ranked_specs
+            return max(int(spec.cnx) * int(spec.cny)
+                       for spec in ranked_specs(run, DeviceOptions(count=cards), halo=ranked_halo(run)))
+        except (ValueError, RuntimeError):        # a cut the split refuses by name where it is asked for
+            pass
+    return int(run.nx) * int(run.ny) / cards
 
 
 def step_estimates(exp, count=None):
     """``{cards: milliseconds}``: one step of the outer grid on 1 to ``count`` cards, every grid split.
 
-    Each grid counts by its columns per card and by its steps in one step of the outer grid (the product of the time
-    step ratios).
+    Each grid counts by the columns its widest slab steps and by its steps in one step of the outer grid (the product of
+    the time step ratios).  The halo is a large part of a narrow slab: without it eight cards looked far faster than four.
     """
     count = int(getattr(exp, "devices", DEVICES_OFF).count if count is None else count)
     out = {}
     for cards in range(1, count + 1):
-        fixed = _STEP_MS_ONE_CARD if cards == 1 else _STEP_MS_SPLIT + _STEP_MS_PER_CARD * (cards - 2)
         steps, total = {}, 0.0
         for dc in exp.domains:
             parent = int(getattr(dc, "parent_id", 0) or 0)
             steps[int(dc.grid_id)] = n = (1 if parent not in steps else
                                           steps[parent] * int(getattr(dc, "parent_time_step_ratio", 1) or 1))
-            columns = _STEP_MS_PER_1000_COLUMNS * int(dc.run.nx) * int(dc.run.ny) * int(dc.run.nz) / 49e3
-            total += n * (fixed + columns / cards)
+            columns = _widest_slab_columns(dc.run, cards) * int(dc.run.nz) / 50e3
+            total += n * (_STEP_MS_PER_CARD * cards + _STEP_MS_PER_1000_COLUMNS * columns)
             if cards > 1 and parent in steps:
                 total += steps[parent] * _NEST_FORCE_MS_SPLIT
         out[cards] = total
@@ -805,13 +847,14 @@ def step_estimates(exp, count=None):
 
 
 def choose_cards(exp, *, fits=None, log=print):
-    """The experiment with the cards it runs on: as given, or on fewer when that is faster and the choice is the run's.
+    """The experiment with the cards it runs on: as many as given, on fewer only where it cannot run on all of them.
 
-    The host's share of a split step and the exchange grow with the cards and not with the grid, so a small grid is
-    slower on many cards than on few.  ``count`` alone leaves the choice to the run: the fastest number of cards up
-    to it (:func:`step_estimates`), passing over the ones the run does not fit on.  Naming ``ids``, ``grid``,
-    ``shares`` or ``domains`` does not, and then one line says when fewer cards would be faster.
-    ``fits(experiment)`` (:func:`fits_cards`) is asked only about fewer cards than given.
+    ``count`` alone means that count.  The run goes on fewer cards when its slabs do not fit the ones given (a card too
+    small, too busy, a slab narrower than its halo) or when something of it reads a grid whole, and one line says which.
+    It never goes on fewer because they would be faster; the line then names the faster number.  A run that fits no
+    number of cards is returned as given, and the admission refuses it, or divides it into tiles over the cards where
+    ``[tiles]`` allows that.  Naming ``ids``, ``grid``, ``shares`` or ``domains`` keeps the cards as they are named.
+    ``fits(experiment)`` is :func:`fits_cards`.
     """
     from dataclasses import replace
     options = getattr(exp, "devices", DEVICES_OFF)
@@ -822,56 +865,118 @@ def choose_cards(exp, *, fits=None, log=print):
         import cupy as cp
         validate_device_count(options, cp.cuda.runtime.getDeviceCount())
         fits = fits_cards
-    times, small, chosen = step_estimates(exp, count), [], exp
-    for cards in sorted(times, key=lambda n: (times[n], n)):
-        if cards == count:
-            break
-        fewer = replace(exp, devices=DEVICES_OFF if cards == 1 else DeviceOptions(
-            count=cards, ids=None if options.ids is None else tuple(options.ids[:cards]), transport=options.transport))
-        if fits(fewer):
-            chosen = fewer
-            break
-        small.append(cards)
-    given, taken = f"all {count} cards" if count > 2 else "both cards", int(chosen.devices.count)
+    times = step_estimates(exp, count)
+    best = min(times, key=lambda n: (times[n], n))
+    some = lambda n: "one card" if n == 1 else f"{n} cards"
     per = "a step" if len(exp.domains) == 1 else "a step of the outer grid"
-    estimates = (f"about {', '.join(f'{times[n]:.0f}' for n in range(1, count))} and {times[count]:.0f} ms {per} on "
-                 f"{', '.join(str(n) for n in range(1, count))} and {count} cards")
-    if small:
-        estimates += f" (it does not fit on {' or '.join(str(n) for n in sorted(small))})"
-    some = "one card" if taken == 1 else f"{taken} cards"
+    speed = f"about {times[count]:.0f} ms {per}, going by runs on RTX 5080 cards"
+    if best < count:
+        speed += f"; {some(best)} would be faster at this size, about {times[best]:.0f} ms"
+    given = f"all {count} cards" if count > 2 else "both cards"
     if any(value is not None for value in (options.ids, options.grid, options.shares, options.domains)):
-        if taken < count:
-            log(f"[devices] this run is small enough that {some} would be faster: {estimates}. It runs on {given}, as "
-                "[devices] names them.")
+        if best < count:
+            log(f"[devices] this run goes over {given}, as [devices] names them: {speed}.")
         return exp
-    if taken == count:
-        log(f"[devices] this run takes {given}, the fastest at its size: {estimates}.")
+    table = tiles_set_aside(getattr(exp, "tiles", None), exp.domains) if len(exp.domains) == 1 else None
+    tiles = getattr(table, "mode", "off")
+    if tiles == "on":
+        log(f"[devices] this run goes in tiles over {given}, kept in the computer's memory, because [tiles] mode is \"on\". "
+            "One part of the domain on each card is faster: mode \"auto\" takes that where the parts fit.")
         return exp
-    log(f"[devices] this run goes on {some}, which is faster at its size: {estimates}. Name the cards ([devices] "
-        f"ids = {list(options.device_ids())}) to use {given}.")
-    return chosen
+    from gpuwm.core.resident_admission import memory_gate_overridden
+    try:
+        refuse_split_readers(exp, chosen=True)
+        whole = False
+    except DevicesRefused:
+        whole = True
+    if not whole and (memory_gate_overridden() or fits(exp)):
+        log(f"[devices] this run goes over {given}, one part of the domain on each: {speed}.")
+        return exp
+    if whole and not may_run_on_one_card(exp, options):
+        return exp                                # refused by name (refuse_split_readers)
+    why = ("its nudging keeps the analyses of a grid on one machine" if whole
+           else f"its parts do not fit on {given}")
+    for cards in [1] if whole else sorted(range(1, count), key=lambda n: (times[n], n)):
+        fewer = replace(exp, devices=DEVICES_OFF if cards == 1 else DeviceOptions(
+            count=cards, transport=options.transport))
+        if fits(fewer):
+            log(f"[devices] this run goes on {some(cards)} and not on {given}, because {why}: about {times[cards]:.0f} ms "
+                f"{per}, going by runs on RTX 5080 cards.")
+            return fewer
+    if not whole:
+        log(f"[devices] the parts of this run do not fit on {given}, nor on fewer" + (
+            ": [tiles] divides the domain into tiles over the cards, kept in the computer's memory, which is slower."
+            if tiles == "auto" else "."))
+    return exp
 
 
-def fits_cards(exp, *, room=0.9):
-    """Whether every card of the experiment's split, or the first card without one, has ``room`` for its share."""
-    import cupy as cp
+def fits_cards(exp, *, room=0.9, free=None):
+    """Whether every card of the experiment's split holds its part, or the first card without one has ``room`` for all.
+
+    A split is judged as its admission judges it (:func:`gpuwm.core.devices_memory.devices_gate`): by what a card must
+    hold, not by what optional frame copies and a wider boundary layer walk would like beside it.  ``free`` gives each
+    card's free bytes where they are read already or declared; else the cards are asked.
+    """
     from gpuwm.core.preflight import estimate_experiment
     cards = exp.devices.device_ids() if exp.devices.enabled else (0,)
-    budgets = {}
-    for card in cards:
-        with cp.cuda.Device(card):
-            budgets[card] = int(room * int(cp.cuda.runtime.memGetInfo()[0]))
+    if free is None:
+        import cupy as cp
+        free = {}
+        for card in cards:
+            with cp.cuda.Device(card):
+                free[card] = int(cp.cuda.runtime.memGetInfo()[0])
     if not exp.devices.enabled:
-        return int(estimate_experiment(exp).peak_envelope_bytes) <= budgets[0]
+        return int(estimate_experiment(exp).peak_envelope_bytes) <= int(room * int(free[0]))
     from gpuwm.core.devices_memory import estimate_devices, estimate_devices_tree, fit_tree_cut
     try:
         if len(exp.domains) > 1:
-            _, price = fit_tree_cut(exp, estimate_devices_tree(exp), budgets)
+            _, price = fit_tree_cut(exp, estimate_devices_tree(exp), free)
         else:
-            price = estimate_devices(exp, budgets=budgets)
+            price = estimate_devices(exp)
     except DevicesRefused:                        # slabs too narrow, or a split this run does not take
         return False
-    return all(row["total_bytes"] <= budgets[row["card"]] for row in price["cards"])
+    return all(int(row.get("minimum_bytes", row["total_bytes"])) <= int(free[row["card"]]) for row in price["cards"])
+
+
+def may_run_on_one_card(exp, options):
+    """Whether :func:`choose_cards` may put this run on one card: the table
+    gives only a count, and one card is the fastest at the run's size."""
+    if any(getattr(options, key) is not None
+           for key in ("ids", "grid", "shares", "domains", "hosts")):
+        return False
+    times = step_estimates(exp, options.count)
+    return min(times, key=times.get) == 1
+
+
+def refuse_split_readers(exp, options=None, *, chosen=False):
+    """Refuse a split grid that something of the run reads whole, before anything is fetched.
+
+    Nudging keeps its analyses in the memory of one machine.  The nudged forecast
+    refused the pair only after the download and the preparation; the plan and the
+    check had admitted it.  Station time series (tslist) are no such reader: each
+    card samples the stations of its own part.  ``chosen``: the run has taken its cards
+    (:func:`choose_cards`); before that, a run that may go on one card is
+    left to that choice.
+    """
+    options = getattr(exp, "devices", DEVICES_OFF) if options is None else options
+    if not options.enabled:
+        return
+    from tilestream.nudging_windows import nudged
+    nudging = getattr(exp, "nudging", None)
+    split = options.split_grid_ids(dc.grid_id for dc in exp.domains)
+    for dc in exp.domains:
+        run, gid = dc.run, int(dc.grid_id)
+        if gid not in split:
+            continue
+        controls = None if nudging is None else nudging.for_domain(gid)
+        if not (options.hosts and nudged(run, controls)):
+            continue
+        if not chosen and may_run_on_one_card(exp, options):
+            return
+        raise DevicesRefused(
+            f"[devices] hosts splits d{gid:02d} over several machines, and nudging keeps the analyses of that grid in "
+            "the memory of one. Run it over the cards of one machine (leave hosts out and give count), or leave the "
+            "nudging out.")
 
 
 def describe_split(exp, options=None, *, halo=None):
@@ -883,6 +988,7 @@ def describe_split(exp, options=None, *, halo=None):
     which grids stay resident on the first card.
     """
     options = getattr(exp, "devices", DEVICES_OFF) if options is None else options
+    refuse_split_readers(exp, options)
     head = f"[devices] {options.count} slabs on cards {list(options.device_ids())}"
     domains = tuple(exp.domains)
     if len(domains) == 1:
@@ -921,7 +1027,11 @@ def validate_device_count(options, visible_count):
     if options.enabled and any(dev >= visible_count for dev in ids):
         raise DevicesRefused(
             f"[devices] ids = {list(ids)} but visible card count = {visible_count}; "
-            "refused before allocation on a nonexistent card")
+            "refused before allocation on a nonexistent card"
+            # A stopped run goes on over the cards it had, which its configuration may not name.
+            + ("" if visible_count < 1 or any(getattr(options, key) is not None for key in
+                                              ("ids", "grid", "shares", "domains", "hosts")) else
+               f". --devices {int(visible_count)} runs it on what is here"))
 
 
 def override_hosts(options, hosts, *, log=print):
@@ -996,6 +1106,7 @@ def probe_devices():
 
 __all__ += ["fit_split_cut"]
 __all__ += ["DevicesRefused", "tiles_beside_split", "tiles_set_aside", "tiles_as_written",
-            "validate_device_road", "refuse_unrouted_devices",
+            "validate_device_road", "refuse_unrouted_devices", "refuse_split_readers",
+            "may_run_on_one_card",
             "validate_device_count", "override_device_count", "override_hosts", "probe_devices",
             "validate_tree_devices"]

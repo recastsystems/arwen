@@ -104,6 +104,18 @@ def test_the_opt_out_keeps_the_baseline_on_a_sub_km_domain(tmp_path):
     assert not any(tmp_path.iterdir())
 
 
+def test_the_two_words_the_plan_line_names_are_enough_to_opt_out():
+    raw = _raw({"grid_id": 1, "parent_id": 0, "dx": 500.0})
+    raw["static"] = {"highres": {"enabled": False}}
+    config = resolve_static_highres(raw, source="case.toml", base_dir=".")
+    assert not config.enabled
+    assert config.cache_root == production.default_highres_cache_root()
+    # A block that fetches still names its folder.
+    raw["static"] = {"highres": {"enabled": True}}
+    with pytest.raises(ValueError, match="cache_root"):
+        resolve_static_highres(raw, source="case.toml", base_dir=".")
+
+
 def test_a_declared_block_is_taken_as_written_on_every_domain(tmp_path):
     raw = _raw({"grid_id": 1, "parent_id": 0, "dx": 3000.0})
     raw["static"] = {"highres": {"enabled": True,

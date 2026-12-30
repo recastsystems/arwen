@@ -81,6 +81,34 @@ def test_config_and_cli_precedence(tmp_path):
     assert formats.options(args)[1] == '/local'
 
 
+def test_a_child_config_asks_for_its_store_as_any_configuration_does(tmp_path):
+    """``gpuwm downscale --child-config`` read no ``[output] formats``: the child ran and no store was written."""
+    from gpuwm.cli import build_parser
+    config = tmp_path/'child.toml'
+    config.write_text('[output]\nformats = ["netcdf", "icechunk"]\nicechunk_store = "/stores"\n')
+    args = build_parser().parse_args(['downscale', 'run/wrfout', '--parent-restart', 'r.npz',
+                                      '--child-config', str(config), '--out', str(tmp_path/'child')])
+    rows, store = formats.options(args)
+    assert [row['id'] for row in rows] == ['netcdf', 'icechunk'] and store == '/stores'
+
+
+@pytest.mark.parametrize('text, says', [
+    (None, 'no such file'), ('[output]\nformat = ["icechunk"]\n', 'neither formats nor icechunk_store'),
+    ('formats = ["icechunk"]\n', 'neither formats nor icechunk_store'), ('[output\n', 'is not a TOML file')])
+def test_an_output_config_that_says_nothing_is_refused(tmp_path, capsys, text, says):
+    """A mistyped path or key ran the whole forecast and wrote no store, without a word."""
+    from gpuwm import cli
+    config = tmp_path/'forecast.toml'
+    config.write_text('[experiment]\nname = "x"\n')
+    path = tmp_path/'outputs.toml'
+    if text is not None:
+        path.write_text(text)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(['go', str(config), '--output-config', str(path), '--dry-run'])
+    assert stopped.value.code == 2
+    assert says in capsys.readouterr().err
+
+
 def test_publication_scan_ignores_retired_column_spool(tmp_path):
     retained = tmp_path/'members/member-0000/wrfout'
     retired = tmp_path/'columns/.frames/member-0000'

@@ -38,6 +38,7 @@ from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
+from gpuwm.config_authority import read_config_tables
 
 CONTRACT = "gpuwm-ensemble-wofs-ladder.v1"
 DEFAULT_MEMBERS = 36
@@ -678,12 +679,11 @@ def expand_config(config, options, *, into=None):
     """
     from pathlib import Path
     import shutil
-    import tomllib
 
     from gpuwm.toml_document import emit_experiment_toml
 
     config = Path(config)
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     ladder = ladder_for_payload(raw, options)
     changed = dict(raw)
     changed["ensemble"] = ladder.ensemble_table(raw.get("ensemble"))
@@ -801,12 +801,14 @@ def _family_namespace(args, source):
     return context
 
 
-#: The flags that shape a ladder and mean nothing to one forecast, with the
+#: The flags that only :func:`prepare_launch`'s own ladder reads, with the
 #: default each reads as when absent.
-_LADDER_FLAGS = (("members", None), ("trajectories", None), ("family_weights", None),
-                 ("wind_amplitude", DEFAULT_WIND_AMPLITUDE), ("physics_arms", DEFAULT_PHYSICS),
-                 ("no_surface_fill", False), ("max_lag_hours", DEFAULT_MAX_LAG_HOURS),
-                 ("ensemble_seed", DEFAULT_SEED))
+LADDER_ONLY_FLAGS = (("wind_amplitude", DEFAULT_WIND_AMPLITUDE), ("physics_arms", DEFAULT_PHYSICS),
+                     ("no_surface_fill", False), ("max_lag_hours", DEFAULT_MAX_LAG_HOURS),
+                     ("ensemble_seed", DEFAULT_SEED))
+
+#: The flags that shape a ladder and mean nothing to one forecast.
+_LADDER_FLAGS = (("members", None), ("trajectories", None), ("family_weights", None), *LADDER_ONLY_FLAGS)
 
 
 def one_forecast_request(args) -> bool:
@@ -941,12 +943,11 @@ def _config_at_source(args, config):
     command led on from ``gpuwm import-namelist``.
     """
     import sys
-    import tomllib
 
     from gpuwm import config_source
 
     if config.is_file():
-        payload = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+        payload = read_config_tables(config)
         only_source = not any(getattr(args, key, None) for key in ("init", "center"))
         specs = parse_source_spec(args.source) if only_source else ()
         plain = len(specs) == 1 and ":" not in str(args.source)
@@ -955,7 +956,7 @@ def _config_at_source(args, config):
                 config = config_source.go_config_with_source(args, config)
             except config_source.SourceRefusal as refusal:
                 raise LadderRefusal(f"--source {args.source}: {refusal}") from None
-            fetch = tomllib.loads(config.read_text(encoding="utf-8"))["fetch"]
+            fetch = read_config_tables(config)["fetch"]
             print(f"go: {args.source} drives this configuration from its {fetch['cycle']} run, "
                   f"written as {config}",
                   file=sys.stderr if getattr(args, "readiness", False) else sys.stdout, flush=True)
@@ -985,7 +986,6 @@ def prepare_launch(args):
     from pathlib import Path
     import argparse
     import sys
-    import tomllib
     import uuid
 
     from gpuwm.source_adapters import get_source_adapter
@@ -1043,7 +1043,7 @@ def prepare_launch(args):
         if code:
             raise LadderRefusal(f"domain creation stopped with exit {code}")
         from gpuwm.toml_document import emit_experiment_toml
-        created = tomllib.loads(config.read_text(encoding="utf-8"))
+        created = read_config_tables(config)
         if not named and len(specs) == 1 and _as_storm_scale(args, created, config, args.members):
             return
         created["ensemble"] = {"recipe": "wofs", "members": args.members, "sources": list(specs)}
@@ -1054,7 +1054,7 @@ def prepare_launch(args):
     if not config.is_file():
         args.config = config
         return
-    raw = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+    raw = read_config_tables(config)
     table = raw.get("ensemble") or {}
     selected = selected or isinstance(table, dict) and (table.get("recipe") == "wofs" or bool(table.get("sources")))
     fetch = raw.get("fetch")
@@ -1093,6 +1093,7 @@ def prepare_launch(args):
             if provider is None and token == fetch["source"]:
                 provider = selection.provider_of(fetch)
             family_providers[token] = provider
+    args._ladder_planned = True
     options = WofsOptions(
         members=count, family_providers=family_providers,
         family_weights=getattr(args, "family_weights", None),

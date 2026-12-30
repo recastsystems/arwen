@@ -57,6 +57,25 @@ def test_a_child_too_big_for_the_card_runs_in_tiles_and_says_so(need_gib):
         child.decision.tile_nx, child.decision.tile_ny)
 
 
+def test_a_child_that_misses_a_few_mib_names_them(need_gib):
+    """THE BREAKAGE (28 Dec 2026): a restart that fits its 16 GB card went in windows because another program held some
+    of the card, and its line gave two figures in GiB that looked the same."""
+    def child(free_gib, total_gib):
+        machine = replace(_fake_machine(free_gib), vram_total_bytes=int(total_gib * GIB))
+        return downscale_pricing.price_child(_refused_child_cfg(), streaming.OFF, machine=machine,
+                                             basis=downscale_pricing.MEASURED_BASIS, choose_road=True)
+
+    near = child(need_gib - 11.5 / 1024, need_gib + 0.5)
+    assert near.decision.stream and near.room_note.startswith("12 MiB of free card memory are missing")
+    assert "other programs give that much back" in near.room_note and "in one piece" in near.room_note
+    assert near.room_note in near.road_note and near.plan_entry()["whole_note"] == near.room_note
+    # A card too small for the child, or one whose whole memory nobody read: the figure alone, nothing is promised.
+    for small in (child(need_gib - 0.6, need_gib + 0.1), _price(need_gib - 0.6, choose_road=True)):
+        assert "MiB of free card memory are missing" in small.room_note and "other programs" not in small.room_note
+    whole = _price(need_gib + 0.01, choose_road=True)
+    assert whole.room_note is None and "whole_note" not in whole.plan_entry()
+
+
 @pytest.mark.parametrize("why", ("tiles off", "split over cards", "no memory gate"))
 def test_a_child_that_was_told_how_to_run_is_left_alone(need_gib, monkeypatch, why):
     from gpuwm.core.resident_admission import MEMORY_GATE_OVERRIDE_ENV
@@ -106,6 +125,7 @@ def test_off_keeps_the_refusal_on_the_run_door(monkeypatch):
     said = []
     assert ask(silent, machine=small, log=said.append).tiles.mode == "auto"
     assert "GiB whole" in said[0] and "GiB free" in said[0] and len(said) == 1
+    assert said[0].endswith("MiB of free card memory are missing")
     off = streaming.with_tiles_mode(silent, "off")
     assert ask(off, machine=small, log=said.append) is off and len(said) == 1
 
@@ -116,10 +136,12 @@ def test_off_keeps_the_refusal_on_the_prepared_route():
 
     refusal = ResidentMemoryRefused("too big", need_bytes=9 * GIB, free_bytes=4 * GIB,
                                     terms={"model state": GIB}, what="this forecast")
-    quiet = dict(say=lambda *_, **__: None, store_direct=True)
+    told = []
+    quiet = dict(say=lambda line, **_: told.append(line), store_direct=True)
     silent = _experiment()
     tiled = _external_door_streams(silent, SimpleNamespace(), refusal, **quiet)
     assert tiled is not None and tiled.tiles.mode == "auto"
+    assert "4.00 GiB free; 5,120 MiB of free card memory are missing)" in told[0]
     off = streaming.with_tiles_mode(silent, "off")
     assert _external_door_streams(off, SimpleNamespace(), refusal, **quiet) is None
 
@@ -155,15 +177,17 @@ def test_one_plain_line_says_that_a_run_goes_in_tiles():
     line of JSON, in the planner's words."""
     words = streaming.tiles_in_plain_words
     child = words({2: _decision(store="device", need=34.57)})
-    assert child.startswith("d02 runs in 9 tiles, one after another, because it needs 34.57 GiB in one piece and the "
+    assert child.startswith("d02 runs in 9 tiles of 250 x 220 cells, one after another, because it needs 34.57 GiB in one piece and the "
                             "card has 14.71 GiB for it.")
     assert "Same forecast, slower steps." in child and "stay on the card" in child
     assert "computer's memory" not in child and "\n" not in child
     assert "kept in the computer's memory" in words({2: _decision(need=34.57)})
     # Tiles that were asked for: no figure is made up for them.
-    assert words({1: _decision()}).startswith("d01 runs in 9 tiles, one after another. Same forecast")
+    assert words({1: _decision()}).startswith(
+        "d01 runs in 9 tiles of 250 x 220 cells, one after another. Same forecast")
     tree = words({1: _decision(need=40, ntiles=4), 2: _decision(stream=False), 3: _decision(store="device")})
-    assert tree.startswith("d01 runs in 4 tiles, d03 runs in 9 tiles, one after another, because the run needs")
+    assert tree.startswith("d01 runs in 4 tiles of 250 x 220 cells, d03 runs in 9 tiles of 250 x 220 cells, one after "
+                           "another, because the run needs")
     assert "The fields of d03 stay on the card" in tree
     assert words({1: _decision(stream=False)}) is None and words({}) is None and words(None) is None
 

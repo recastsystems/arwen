@@ -7,6 +7,8 @@ or nested lateral boundaries, full physics tendencies, and ``use_theta_m = 1``.
 Design invariants:
 - OFF by default; when unset, :func:`enabled` returns ``False`` without reading
   :func:`gpuwm.numerics.mode`, leaving default and strict runs byte-identical.
+- A domain with boundary data takes the ordinary step unless ``mu_relax_version = "wrf_480"``: the recorded kernels pull
+  the column mass toward the boundary data in the first stage alone, WRF 4.8.1 in all three.
 - Refused by name under ``--numerics strict``, ``GPUWM_WRF_EXACT=1``, and the
   regional adjoint tape.
 - Replays the package's own RK3 kernels (with ``dt_ptr`` variants that read
@@ -502,6 +504,10 @@ def _rk3_graph_eligible(state, cfg, acoustic: bool, mass_flux_observer, mass_flu
     if mass_flux_observer is not None or mass_flux_accumulator is not None:
         return False
     if cfg.obs_nudge_opt or cfg.m_opt:
+        return False
+    from gpuwm.core.wrf_later import mu_relaxation_held
+    if mu_relaxation_held(cfg):
+        # The graph's nodes hold the kept acoustic text and relax the column mass in the first stage only.
         return False
     if cfg.km_opt in (2, 3, 5) or getattr(cfg, "tke_budget", False) or getattr(cfg, "ieva_opt", 0):
         return False

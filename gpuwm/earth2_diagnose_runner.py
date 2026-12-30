@@ -132,5 +132,20 @@ def main() -> int:
     return 0
 
 
+def _ask_no_other_computer() -> None:
+    """``GPUWM_OFFLINE`` holds here too: gpuwm's own module, loaded by its path, for this interpreter has no gpuwm."""
+    import importlib.util
+    import os
+
+    if os.environ.get("GPUWM_OFFLINE"):
+        place = importlib.util.spec_from_file_location("gpuwm_offline", os.path.join(os.path.dirname(os.path.abspath(__file__)), "offline.py"))
+        offline = importlib.util.module_from_spec(place)
+        place.loader.exec_module(offline)
+        if offline.on():
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")       # weights that are here are taken without a question
+            offline.install()
+
+
 if __name__ == "__main__":
+    _ask_no_other_computer()
     raise SystemExit(main())

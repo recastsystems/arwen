@@ -374,7 +374,9 @@ extern "C" __global__ void boulac_column(
             bu = -FDIV(FMUL(FMUL(cdm_b, FSUB(dtmdz, gammam)), g), BL_TH0);
         }
         const real te1 = bl_max(te[m], BL_TEMIN);
-        const real dl1 = bl_max(dls[m], BL_EXCH_MIN);
+        // module_bl_boulac.F:606 can give a parcel a length below zero (BOULAC_DOWN_SIGN above); DLS, a square root,
+        // is then not a number, and the reference build's max gives the floor, so the column keeps its energy.
+        const real dl1 = dls[m] > BL_EXCH_MIN ? dls[m] : BL_EXCH_MIN;
         const real td = -FDIV(FMUL(BL_CEPS_B, FSQRT(te1)), dl1);
         const real sfm = flag_bep ? BL_AT(sf_bep, m) : 1.0f;
         sh = FMUL(sh, sfm);

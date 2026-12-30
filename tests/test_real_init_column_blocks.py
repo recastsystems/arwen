@@ -100,7 +100,7 @@ def _terrain():
     return (300.0 + 120.0 * np.sin(0.9 * rows) * np.cos(0.6 * cols)).astype(np.float64)
 
 
-def _initialize(case, block_rows, *, boundary_only=False, velocity=None, tracers=False):
+def _initialize(case, block_rows, *, boundary_only=False, velocity=None, tracers=False, scheme=None):
     terrain = _terrain()
     eta = np.linspace(1.0, 0.0, NZ + 1)
     levels = np.array([100.0, 200.0, 300.0, 400.0, 500.0, 600.0, 700.0, 850.0, 925.0, 1000.0])
@@ -121,6 +121,7 @@ def _initialize(case, block_rows, *, boundary_only=False, velocity=None, tracers
         fields = _column_varying(levels, specific=False, hydrometeors=False, seed=5)
         fields["SOURCE_OROGRAPHY"] = terrain.astype(np.float32)
         mp, use_sh_qv, sfcp = 6, False, False
+    mp = scheme or mp
     if velocity:
         fields[velocity] = _field(levels, 16.0, -8.0, seed=91)
     boundary_tracers = ({"smoke": _field(levels, 50.0, 0.0, seed=92)}
@@ -194,6 +195,19 @@ def test_every_block_count_gives_the_whole_domain_bytes(native_bridge, case, bou
         _assert_same(whole, blocked)
         # One total per stage, the same stages either way.
         assert set(timing) == set(whole_timing) | {"domain_state_allocation"}
+
+
+@pytest.mark.parametrize("scheme", (10, 11, 40))
+@pytest.mark.parametrize("boundary_only", (False, True))
+def test_blocks_give_morrison_the_whole_domains_numbers(native_bridge, scheme, boundary_only):
+    """THE BREAKAGE: Morrison's rain and ice numbers are sized by temperature, which a start built in blocks (a CPU
+    preparation of more than 262,144 columns) did not keep: every one was sized at 0 K."""
+    options = dict(boundary_only=boundary_only, scheme=scheme)
+    whole, _ = _initialize("use_sh_qv_dry_slot", NY, **options)
+    assert np.count_nonzero(whole.state.nr) and np.count_nonzero(whole.state.ni)
+    for rows in (1, 4):
+        blocked, _ = _initialize("use_sh_qv_dry_slot", rows, **options)
+        _assert_same(whole, blocked)
 
 
 def test_the_dry_slot_case_really_exercises_the_merged_floor(native_bridge):

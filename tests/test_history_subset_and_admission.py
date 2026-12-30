@@ -33,6 +33,44 @@ def test_full_frames_at_the_interval_and_the_subset_between():
     assert selection.select(produced) == tuple(produced)  # whole hours stay the default history
 
 
+@pytest.mark.parametrize("preset", ["minimal", "severe"])
+def test_a_light_file_holds_every_maximum_it_starts_again(monkeypatch, preset):
+    """[output] full_history_interval_s = 3600 between files every 15 minutes.
+
+    Each file starts the maxima again. The light ones left all but UP_HELI_MAX out, so the hourly
+    file's gust, hail and lightning maxima were those of its last 15 minutes and the other 45 were lost.
+    """
+    from test_restart import _cfg, _shim_state
+    from gpuwm.core.output_diagnostics import HISTORY
+    from gpuwm.core import hail
+    from gpuwm.runtime import reset_history_windows_after_frame
+
+    selection = HistorySelection.from_mapping(
+        {"full_history_interval_s": 3600.0, "between_preset": preset}, source="test")
+    state = _shim_state(_cfg(mp_physics=8, moist=True, nwp_diagnostics=1, uh_layers=1,
+                             enable_severe_diagnostics=True), monkeypatch)
+    names = {slot: row[0] for slot, row in (HISTORY | hail.HISTORY).items()
+             if state.existing_scratch(slot) is not None and slot not in hail.EMBRYOS}
+    for slot in names:
+        state.existing_scratch(slot)[...] = 7.0
+    node = SimpleNamespace(state=state, cfg=SimpleNamespace())
+    reset_history_windows_after_frame(node, 900)
+    closed = {name for slot, name in names.items() if not state.existing_scratch(slot).any()}
+    assert {"MAX_GUST10", "LTG_MAX", "HAIL_DIAM_MAX", "UH25_MIN", "UP_HELI_MAX03"} <= closed
+    # nwp_diagnostics = 1 starts its own again on the next step.
+    closed |= {"UP_HELI_MAX", "WSPD10MAX", "W_UP_MAX", "HAIL_MAX2D"}
+    light = selection.for_lead(900.0)
+    # The mean fluxes start again at every file too (do_avgflx_em), and AFWA's own maxima at its window.
+    closed |= {"AVGFLX_RUM", "AVGFLX_RVM", "AVGFLX_WWM", "TCOLI_MAX", "AFWA_TORNADO"}
+    assert closed <= set(light.select(sorted(closed)))
+    assert "W" not in light.select(["W"]) or preset == "severe"
+    # What the whole files leave out by request stays out of the light ones.
+    dropped = HistorySelection.from_mapping(
+        {"full_history_interval_s": 3600.0, "between_preset": preset, "history_drop": ["MAX_GUST10"]}, source="test")
+    assert "HAIL_MAX2D" in dropped.for_lead(900.0).select(["HAIL_MAX2D"])
+    assert ("MAX_GUST10" in dropped.for_lead(900.0).select(["MAX_GUST10"])) == (preset == "severe")
+
+
 def test_no_interval_keeps_every_frame_as_before():
     assert FULL.for_lead(900.0) is FULL
     assert HistorySelection.from_mapping(None) is STANDARD

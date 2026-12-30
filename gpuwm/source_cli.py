@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from gpuwm.config_authority import config_tables
 from gpuwm.physics_registry import canonical_template_id
 
 import argparse
@@ -588,8 +589,8 @@ def _parser(*, prog: str = "gpuwm-wrf-init", add_help: bool = True,
         help="also seal child-resolution statics over the ground each "
              "child can reach (the moving-nest corridor); bare flag covers "
              "every child domain, or pass comma-separated child grid ids "
-             "(e.g. 2,3).  Required before the prepared tree runner will "
-             "honor a [relocation] follow source",
+             "(e.g. 2,3).  Added by itself where the experiment moves a "
+             "nest or starts one during the run",
     )
     parser.add_argument(
         "--dry-run",
@@ -1059,13 +1060,9 @@ def _config_declares_geog_root(experiment_config) -> bool:
     if experiment_config is None:
         return False
     try:
-        import io
-        import tomllib
-
         from gpuwm.config_authority import read_config_authority
 
-        raw = tomllib.load(
-            io.BytesIO(read_config_authority(experiment_config).payload))
+        raw = config_tables(read_config_authority(experiment_config).payload)
     except Exception:
         return False
     table = raw.get("case_data")
@@ -1107,13 +1104,12 @@ def _experiment_acknowledgements(
     # It did not load.  Decide WHY in the one vocabulary this door is
     # entitled to have an opinion about, through the same authority-bound
     # reader every other config read on this route uses.
-    import io
     import tomllib
 
     from gpuwm.config_authority import read_config_authority
 
     try:
-        tomllib.load(io.BytesIO(read_config_authority(path).payload))
+        config_tables(read_config_authority(path).payload)
     except tomllib.TOMLDecodeError as error:
         # Caught before ValueError below, which it subclasses.
         return (), (
@@ -1463,6 +1459,10 @@ def _required_twentycr_args(args: argparse.Namespace) -> list[str]:
         "--source-orography-variable": args.source_orography_variable,
         "--domain-source-orography": args.domain_source_orography,
         "--no-stock-wrf-export": args.no_stock_wrf_export or None,
+        # The member runner takes no separate start and no anomaly, and
+        # dropped each without a word.  main() refuses --stock-wrf-export.
+        "--initial-inputs": getattr(args, "initial_inputs", None),
+        "--member-anomaly": getattr(args, "member_anomaly", None),
     }
     errors.extend(
         f"{flag} is not used by --source 20crv3"
@@ -2552,28 +2552,6 @@ def _quote_command(command: list[str]) -> str:
     return shlex.join(value.replace("\\", "/") for value in command)
 
 
-def _apply_configuration_preprocess_default(args: argparse.Namespace) -> None:
-    """Use the same tiled-GFS preparation road that admission prices."""
-    if getattr(args, "preprocess_backend", None) is not None:
-        return
-    if getattr(args, "source", None) != "gfs":
-        return
-    path = getattr(args, "experiment_config", None)
-    if path is None:
-        return
-    import tomllib
-    from gpuwm.config_authority import read_config_authority
-    from gpuwm.preprocess_policy import preprocess_backend_choice
-
-    tables = tomllib.loads(read_config_authority(path).payload.decode("utf-8-sig"))
-    selected, reason = preprocess_backend_choice(source="gfs", tables=tables)
-    if selected == "cpu":
-        args.preprocess_backend = selected
-        args.preprocess_backend_reason = reason
-        print(f"prep: CPU preprocessing for the tiled GFS configuration: "
-              f"{reason}.", file=sys.stderr)
-
-
 def _apply_configuration_statics_default(args: argparse.Namespace) -> None:
     """Seal the statics that moving and dormant nests require."""
     if getattr(args, "statics_corridor", None) is not None:
@@ -2592,6 +2570,25 @@ def _apply_configuration_statics_default(args: argparse.Namespace) -> None:
     if args.statics_corridor is not None:
         print(f"prep: sealing nest statics corridors for "
               f"--statics-corridor {args.statics_corridor}.", file=sys.stderr)
+
+
+def _ask_for_the_start_files(args: argparse.Namespace) -> None:
+    """The observed files this start reads beside its forcing (soil, snow, ice), asked for while the forcing is decoded
+    (:mod:`gpuwm.start_beside`).  A stage of `gpuwm go`, which asked with the forcing, asks for nothing here."""
+
+    path = getattr(args, "experiment_config", None)
+    if (path is None or getattr(args, "dry_run", False) or getattr(args, "author_only", False)
+            or getattr(args, "root_preparation", None) is not None):
+        return
+    from gpuwm import start_beside
+    from gpuwm.experiment import load_experiment
+
+    try:
+        experiment = load_experiment(path)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return    # the preparation says what is wrong with it
+    folder = getattr(args, "source_root", None)
+    start_beside.begin(experiment, source=args.source, forcing=() if folder is None else (Path(folder),))
 
 
 def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
@@ -2622,15 +2619,13 @@ def _stage_configuration_wif(args: argparse.Namespace) -> str | None:
     source = getattr(args, "source", None)
     if path is None or source is None:
         return None
-    import tomllib
     from gpuwm.config_authority import read_config_authority
     from gpuwm.experiment import load_experiment
     from gpuwm.preparation_assets import wif_fetch_domains, wif_pending_note
 
     try:
         experiment = load_experiment(path)
-        tables = tomllib.loads(
-            read_config_authority(path).payload.decode("utf-8-sig"))
+        tables = config_tables(read_config_authority(path).payload)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         return None
     hints = {**(tables.get("fetch") or {}), "source": source}
@@ -2673,6 +2668,23 @@ def _analyzed_aerosol_refusal(args: argparse.Namespace) -> str | None:
     return experiment_aerosol_refusal(experiment, source)
 
 
+def _start_map_lines(args: argparse.Namespace) -> list[str]:
+    """The land options no source has maps for.  Told and not refused: the files also start an unchanged WRF."""
+    path = getattr(args, "experiment_config", None)
+    if path is None:
+        return []
+    from gpuwm.experiment import load_experiment
+    from gpuwm.ingest.start_maps import source_idle_lines, source_maps_refusal
+
+    try:
+        experiment = load_experiment(path)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return []   # the route's own loader names what is wrong with it
+    refusal = source_maps_refusal(experiment)
+    return ([f"gpuwm's forecast will not start from this preparation. {refusal}"] if refusal else
+            source_idle_lines(experiment))
+
+
 def _experiment_coverage_refusal(args: argparse.Namespace,
                                  adapter) -> str | None:
     """Why ``--source`` cannot force the ``--experiment-config`` root.
@@ -2710,6 +2722,10 @@ def main(argv: list[str] | None = None) -> int:
     line_buffer_stdout()
     from gpuwm.earth2_licensing import check_argv, licence_scope, _values
     tokens = list(sys.argv[1:] if argv is None else argv)
+    if tokens[:1] == ["wrflowinp"]:
+        from gpuwm.surface_analysis import wrflowinp_main
+
+        return wrflowinp_main(tokens[1:])
     import tomllib
     try:
         check_argv(["prep", *tokens])
@@ -2854,7 +2870,9 @@ def as_posted_refusal(source: str) -> str | None:
     as it posts), one with no posting row at all, a runner that reads a
     whole fetched window, or a packaged profile that normalizes every
     input file before its decode (the GDT-101 meshes are re-gridded whole,
-    so a lead not posted yet has nothing to normalize).
+    so a lead not posted yet has nothing to normalize), or a mapping that
+    derives a field from the window's first valid time (ECMWF ENS members
+    carry no orography).
     """
 
     from gpuwm.source_adapters import get_source_adapter
@@ -2885,15 +2903,30 @@ def as_posted_refusal(source: str) -> str | None:
         from gpuwm.source_authorities import packaged_profile
 
         try:
-            normalizer = packaged_profile(adapter.packaged_profile).get(
-                "input_normalizer")
+            profile = packaged_profile(adapter.packaged_profile)
         except (KeyError, ValueError):
-            normalizer = None
+            profile = {}
+        normalizer = profile.get("input_normalizer")
         if normalizer:
             return (f"--source {source} normalizes every input file of the "
                     f"window ({normalizer}) before its decode, so a lead not "
                     "posted yet has nothing to normalize")
+        # Breakage it prevents: an ensemble member's as-posted preparation,
+        # which a plain `gpuwm go` starts beside the fetch, stopped after its
+        # first decode with this same reason.
+        if profile and _derives_from_first_time(profile):
+            return (f"--source {source} derives its terrain from the window's "
+                    "first valid time, so a later lead would derive its own")
     return None
+
+
+def _derives_from_first_time(profile) -> bool:
+    """Whether a packaged profile's mapping derives a field its files may lack
+    from the window's first valid time (``when_absent``)."""
+
+    mapping = (Path(__file__).resolve().parent / "authorities"
+               / str(profile["files"]["mapping"]))
+    return '"when_absent"' in mapping.read_text(encoding="utf-8")
 
 
 #: Whole-cycle profiles whose preparation was shown, at working size, to give
@@ -2932,9 +2965,7 @@ def _prepares_as_leads_land(adapter, row) -> bool:
         profile = packaged_profile(adapter.packaged_profile)
         if profile.get("contributing_mappings"):
             return False
-        mapping = (Path(__file__).resolve().parent / "authorities"
-                   / str(profile["files"]["mapping"]))
-        return '"when_absent"' not in mapping.read_text(encoding="utf-8")
+        return not _derives_from_first_time(profile)
     except (KeyError, OSError, ValueError):
         return False
 
@@ -3754,7 +3785,6 @@ def _dispatch(args: argparse.Namespace, *,
               f"pins an existing one instead", file=sys.stderr)
 
     try:
-        _apply_configuration_preprocess_default(args)
         _apply_configuration_statics_default(args)
         aerosol_refusal = _stage_configuration_wif(args)
     except (OSError, ValueError, RuntimeError) as error:
@@ -3765,10 +3795,13 @@ def _dispatch(args: argparse.Namespace, *,
         print(f"prep: {aerosol_refusal}", file=sys.stderr)
         return EXIT_CONFIG
 
+    for line in _start_map_lines(args):
+        print(f"prep: note: {line}", file=sys.stderr)
     uncovered = _analyzed_aerosol_refusal(args) or _experiment_coverage_refusal(args, adapter)
     if uncovered is not None:
         print(f"REFUSED: {uncovered}", file=sys.stderr)
         return EXIT_CONFIG
+    _ask_for_the_start_files(args)
 
     if authoring_twentycr:
         try:
@@ -3979,17 +4012,14 @@ def _run_adapter_command(command):
     # relaunched preparation through its environment (its argv is its
     # stage binding and stays as it was); none bound, nothing is added.
     from gpuwm.ensemble.shared_horizontal import child_environment
-    shared = child_environment()
+    from gpuwm.runtime_manifest import child_module_env
+    environment = None
     if "--preprocess-workers" in command:
         from gpuwm.ingest.preparation_workers import worker_environment
         requested = int(command[command.index("--preprocess-workers") + 1])
         environment = worker_environment(requested)
-        return command_output.run_adapter_command(
-            command, env=environment if not shared else {
-                **(os.environ if environment is None else environment), **shared})
-    if shared:
-        return command_output.run_adapter_command(command, env={**os.environ, **shared})
-    return command_output.run_adapter_command(command)
+    return command_output.run_adapter_command(
+        command, env={**child_module_env(environment), **child_environment()})
 
 
 def _run_native_adapter(command: list[str]) -> int:

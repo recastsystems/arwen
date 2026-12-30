@@ -178,6 +178,34 @@ def test_gfs_vtable_fixture_authors_runnable_uncertified_bundle(
     ).hexdigest()
 
 
+def test_levels_beside_the_declared_ladder_are_left_out_as_the_decoder_leaves_them(
+    tmp_path, monkeypatch, capsys,
+):
+    """A file with more pressure levels than the descriptor reads is no fault."""
+
+    mapping = _mapping()
+    rows = _complete_gfs_inventory(mapping)
+    wind = mapping["fields"]["eastward_wind"]["selectors"][0]
+    # A surface of the publisher's own, on two of the fields and twice on one.
+    extra = [_row(len(rows) + index, selector, level_value=101320.0)
+             for index, selector in enumerate(
+                 (wind, wind, mapping["fields"]["air_temperature"]["selectors"][0]))]
+    monkeypatch.setattr(adapt, "_grib2_inventory", lambda *_args: rows + extra)
+    receipt, _snapshots = verify_grib2_inputs(
+        mapping, (ACTUAL_GRIB,), inventory_executable=tmp_path / "unused")
+    assert receipt["selected_record_count"] == len(rows)
+    assert "101320.0" in capsys.readouterr().err
+
+    declared = wind | {"level_value": mapping["coordinates"]["vertical"]["levels"][0]}
+    monkeypatch.setattr(
+        adapt, "_grib2_inventory",
+        lambda *_args: extra + [
+            row for row in rows if not adapt._selector_matches(declared, row)])
+    with pytest.raises(ValueError, match="eastward_wind.*vertical coverage mismatch"):
+        verify_grib2_inputs(
+            mapping, (ACTUAL_GRIB,), inventory_executable=tmp_path / "unused")
+
+
 def test_adapt_refuses_one_exact_missing_field(tmp_path, monkeypatch):
     mapping = _mapping()
     rows = _complete_gfs_inventory(mapping)
@@ -647,3 +675,137 @@ def test_the_trust_page_carries_both_literal_columns():
     for dimension in ("units", "registration", "sufficiency",
                       "land mask", "source cycle", "depth labels"):
         assert dimension in lowered, dimension
+
+
+def _documented_descriptor(tmp_path) -> Path:
+    """The worked example with the keys docs/intermediate-format.md 2.5 and 2.6 add."""
+
+    document = json.loads(DESCRIPTOR.read_text(encoding="utf-8"))
+    fields = document["fields"]
+    fields["terrain_height"].update(
+        time_binding="cycle_invariant",
+        when_absent={
+            "operation": "height_at_surface_pressure",
+            "geopotential_height": "geopotential_height",
+            "temperature": "air_temperature",
+            # A decoded humidity-like record: this file publishes only RH.
+            "specific_humidity": "cloud_water_mixing_ratio",
+            "surface_pressure": "surface_pressure",
+            "surface_temperature": "air_temperature_2m",
+            "surface_dewpoint": "skin_temperature",
+        })
+    fields["land_fraction"]["time_binding"] = "cycle_invariant"
+    # Geopotential stands in where the file has no geopotential height.
+    fields["geopotential_height"]["vtable_selectors"].append({
+        "metgrid_name": "GEOPT", "grib2_level_type": 100,
+        "selector": {"scale": 1.0 / 9.80665}})
+    fields["surface_pressure"]["vtable_selectors"][0]["selector"]["pdt"] = 0
+    levels = document["coordinates"]["vertical"]["levels"]
+    fields["cloud_water_mixing_ratio"] = {
+        **fields["air_temperature"],
+        "vtable_selectors": [{"metgrid_name": "QC", "grib2_level_type": 100}],
+        "units": {"source": "kg kg-1", "target": "kg kg-1"},
+        "published_levels": {"levels": levels[1:], "absent": "zero"},
+    }
+    document["record_aliases"] = [{
+        "record": {"discipline": 2, "category": 0, "parameter": 201, "level_type": 1},
+        "reads_as": {"discipline": 2, "category": 0, "parameter": 0,
+                     "level_type": 1, "level_value": 0},
+    }]
+    vtable = tmp_path / "Vtable.MINE"
+    lines = VTABLE.read_text(encoding="utf-8").rstrip("\n").split("\n")
+    closing = max(i for i, line in enumerate(lines) if "|" in line)
+    lines[closing + 1:closing + 1] = [
+        "   7 | 100  |   *  |      | GEOPT    | m2 s-2   | geopotential | 0 | 3 | 4 | 100 |",
+        " 153 | 100  |   *  |      | QC       | kg kg-1  | cloud water  | 0 | 1 | 22 | 100 |",
+    ]
+    vtable.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path = tmp_path / "mine.descriptor.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_a_descriptor_takes_the_keys_the_format_page_documents(tmp_path):
+    descriptor = _documented_descriptor(tmp_path)
+    mapping, _receipt = compile_mapping_descriptor(
+        descriptor, vtable_path=tmp_path / "Vtable.MINE")
+    fields = mapping["fields"]
+    assert mapping["record_aliases"][0]["record"]["parameter"] == 201
+    assert fields["cloud_water_mixing_ratio"]["published_levels"]["absent"] == "zero"
+    assert fields["terrain_height"]["when_absent"]["operation"] \
+        == "height_at_surface_pressure"
+    assert fields["geopotential_height"]["selectors"][1]["scale"] == 1.0 / 9.80665
+    assert fields["surface_pressure"]["selectors"][0]["pdt"] == 0
+    composition = build_composition(mapping, json.loads(
+        descriptor.read_text(encoding="utf-8"))["adapt"])
+    assert composition["supplements"]["terrain_height"]["time_alignment"] \
+        == "cycle_invariant_broadcast"
+
+
+def test_the_battery_reads_the_documented_keys_as_the_decoder_does(tmp_path, monkeypatch):
+    descriptor = _documented_descriptor(tmp_path)
+    mapping, _receipt = compile_mapping_descriptor(
+        descriptor, vtable_path=tmp_path / "Vtable.MINE")
+    fields = mapping["fields"]
+    levels = mapping["coordinates"]["vertical"]["levels"]
+
+    def matches(name, row, index=0):
+        return adapt._selector_matches(fields[name]["selectors"][index], row)
+
+    first = _complete_gfs_inventory(mapping)
+    # Cloud water is not published on the first level; geopotential height is
+    # missing on one level, where geopotential has it, and doubled on another.
+    first = [row for row in first
+             if not (matches("cloud_water_mixing_ratio", row)
+                     and float(row["level_value"]) == levels[0])
+             and not (matches("geopotential_height", row)
+                      and float(row["level_value"]) == levels[2])]
+    second = fields["geopotential_height"]["selectors"][1]
+    first += [_row(900, second, level_value=levels[2]),
+              _row(901, second, level_value=levels[3])]
+    # The land mask as the earlier publication spells it.
+    for row in first:
+        if matches("land_fraction", row):
+            row["parameter"] = "201"
+    # Terrain and land come once per cycle.
+    later = [{**row, "forecast_time": "3"} for row in first
+             if row["parameter"] != "201" and not matches("terrain_height", row)]
+    monkeypatch.setattr(adapt, "_grib2_inventory", lambda *_args: first + later)
+    receipt, _snapshots = verify_grib2_inputs(
+        mapping, (ACTUAL_GRIB,), inventory_executable=tmp_path / "unused")
+    assert receipt["valid_time_count"] == 2
+    assert receipt["cadence_seconds"] == 10800
+
+    monkeypatch.setattr(
+        adapt, "_grib2_inventory",
+        lambda *_args: [row for row in first + later if row["parameter"] != "201"])
+    with pytest.raises(ValueError, match="cycle-invariant.*land_fraction"):
+        verify_grib2_inputs(
+            mapping, (ACTUAL_GRIB,), inventory_executable=tmp_path / "unused")
+
+
+@pytest.mark.parametrize("binding", ("cycle_invariant", None))
+def test_terrain_the_files_lack_is_not_owed_and_is_carried(tmp_path, monkeypatch, binding):
+    """when_absent derives terrain once, so the composition broadcasts it."""
+
+    descriptor = _documented_descriptor(tmp_path)
+    document = json.loads(descriptor.read_text(encoding="utf-8"))
+    if binding is None:
+        del document["fields"]["terrain_height"]["time_binding"]
+        descriptor.write_text(json.dumps(document), encoding="utf-8")
+    mapping, _receipt = compile_mapping_descriptor(
+        descriptor, vtable_path=tmp_path / "Vtable.MINE")
+    composition = build_composition(mapping, document["adapt"])
+    assert composition["supplements"]["terrain_height"]["time_alignment"] \
+        == "cycle_invariant_broadcast"
+
+    terrain = mapping["fields"]["terrain_height"]["selectors"][0]
+    second = mapping["fields"]["geopotential_height"]["selectors"][1]
+    rows = [row for row in _complete_gfs_inventory(mapping)
+            if not adapt._selector_matches(terrain, row)
+            and not adapt._selector_matches(second, row)]
+    later = [{**row, "forecast_time": "3"} for row in rows]
+    monkeypatch.setattr(adapt, "_grib2_inventory", lambda *_args: rows + later)
+    receipt, _snapshots = verify_grib2_inputs(
+        mapping, (ACTUAL_GRIB,), inventory_executable=tmp_path / "unused")
+    assert receipt["valid_time_count"] == 2

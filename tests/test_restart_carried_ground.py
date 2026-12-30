@@ -64,6 +64,23 @@ def test_a_nest_two_levels_below_the_mover_keeps_its_ring_rain(
         parent_by_grid={1: 2, 2: 3, 3: 0}))
 
 
+def test_a_nest_born_during_the_run_keeps_the_rain_its_parent_gave_its_edge(monkeypatch, tmp_path):
+    """Carried on after its birth, the outermost cells of such a nest had no rain."""
+    cfg = _cfg(nx=8, ny=7, moist=True, mp_physics=10, nested=True)
+    state = _ring_seeded_state(monkeypatch, cfg, seed=711)
+    written = restart.write_restart(tmp_path / "original.npz", state, cfg)
+    for start, kept in ((12000, True), (0, False)):
+        path = _rewrite_restart_archive(written, tmp_path / f"late-{start}.npz", lambda payload, header: header.update(
+            grid_id=2, parent_id=1, domain_start_ticks=start))
+        fresh = _shim_state(cfg, monkeypatch)
+        _fill_setup(fresh)
+        restart._apply_validated_restart(restart._validate_restart(path, fresh, cfg), fresh, cfg)
+        if kept:
+            _assert_ring_rain_kept(cfg, state, fresh)
+        else:
+            assert all((fresh._scratch[slot][_ring_mask_2d(cfg)] == 0.0).all() for slot in _RING_CARRIED_SLOTS)
+
+
 def test_a_grid_off_the_movers_branch_keeps_the_migration():
     cfg = SimpleNamespace(grid_id=4)
     topology = {1: 0, 2: 1, 3: 2, 4: 1}

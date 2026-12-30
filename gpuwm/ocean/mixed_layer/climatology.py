@@ -141,7 +141,8 @@ def acquire(month, *, cache=None, source_dir=None, backoff=RETRY_BACKOFF_S, slee
     nothing delivers, :class:`OceanClimatologyUnavailable` names
     ``gpuwm fetch-tables --ocean``; the ocean is never switched off here.
     """
-    from gpuwm.fetch_guard import OutputLock, atomic_write_text
+    from gpuwm import offline
+    from gpuwm.fetch_guard import OutputLock, atomic_write_text, whole
     from gpuwm.nomads_governor import paced_urlopen
     from gpuwm.netcdf_bridge import NetcdfFileError
     from http.client import HTTPException
@@ -175,6 +176,8 @@ def acquire(month, *, cache=None, source_dir=None, backoff=RETRY_BACKOFF_S, slee
                 title=_validate(temporary, month)
                 url=found.resolve().as_uri()
             else:
+                if offline.on():
+                    backoff=backoff[:1]   # another round would not be asked either
                 urls=source_urls(month)
                 dead=set()
                 url=title=None
@@ -187,6 +190,7 @@ def acquire(month, *, cache=None, source_dir=None, backoff=RETRY_BACKOFF_S, slee
                         try:
                             with paced_urlopen(candidate,timeout=REQUEST_TIMEOUT_S) as response,temporary.open('wb') as stream:
                                 shutil.copyfileobj(response,stream,1024*1024)
+                                whole(response)
                             title=_validate(temporary, month)
                             url=candidate
                             break

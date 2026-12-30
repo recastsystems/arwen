@@ -114,11 +114,18 @@ def test_a_plans_hold_folder_reaches_the_render_line():
                               "run": Path("case")},
                              [Path("case/wrfout/wrfout_d03_2026-01-31_18:00:00")])
     assert f"--scale-hold={Path('case/png/colour-scales')}" in command
+    # A forecast's own render leaves each var: field the bar of its frame.
+    assert "--scale-hold-products-only" in command
     import gpuwm.cli as cli
 
     args = cli.build_parser().parse_args(
         ["render", "x.nc", f"--scale-hold={Path('case/png/colour-scales')}"])
     assert args.scale_hold == str(Path("case/png/colour-scales"))
+    assert not args.scale_hold_products_only
+
+
+def test_a_field_at_a_level_takes_a_scale():
+    assert colour_scales.parse_scale("var:WSPD@50m=0:70:5") == "var:WSPD@50m=0:70:5"
 
 
 def test_frames_drawn_as_they_land_hold_their_scales_in_the_run_not_the_scratch(tmp_path):
@@ -192,6 +199,27 @@ def test_a_downscaled_child_takes_its_parent_runs_small_grid_scales(tmp_path, la
     assert (child_hold / shared.name).read_bytes() == shared.read_bytes()
     # A large grid's own scale is the parent's grid's, not the child's.
     assert sorted(p.name for p in child_hold.iterdir()) == [shared.name]
+
+
+def test_a_drive_without_hard_links_still_passes_the_scales_on(tmp_path, monkeypatch):
+    """exFAT and FAT32 drives hold no hard links; the child and the resumed run started on their own scales there."""
+    import errno
+    import os
+
+    def no_links(source, target, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    frames = tmp_path / "parent" / "chain" / "run" / "wrfout"
+    frames.mkdir(parents=True)
+    frame = frames / "wrfout_d03"
+    frame.write_bytes(b"")
+    shared = _held(tmp_path / "parent" / "chain" / "png" / colour_scales.HOLD_FOLDER,
+                   "2m_temperature.small-grids.json", 20.0)
+    child_render = tmp_path / "child" / "png"
+    written = colour_scales.seed_from_parent(frame, child_render)
+    assert [path.read_bytes() for path in written] == [shared.read_bytes()]
+    assert list((child_render / colour_scales.HOLD_FOLDER).iterdir()) == written
 
 
 def test_a_scale_the_child_already_holds_is_kept_and_no_parent_hold_is_no_seed(tmp_path):

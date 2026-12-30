@@ -30,7 +30,7 @@ def run_stub(monkeypatch, *, failing=False):
             current[0] = self.previous
     class Stream:
         def __init__(self, name):
-            self.name = name
+            self.name, self.ptr = name, id(self)      # the address under which the modules keep a stream's tables
         def synchronize(self):
             assert current[0] == 1, "stream synchronization used the caller's card"
             log.append(self.name)
@@ -42,6 +42,8 @@ def run_stub(monkeypatch, *, failing=False):
     monkeypatch.setitem(sys.modules, "cupy", SimpleNamespace(cuda=SimpleNamespace(
         Device=Device, runtime=SimpleNamespace(
             deviceSynchronize=synchronize_device, getDevice=lambda: current[0]))))
+    # Modules that another test of this process loaded hold the real CuPy; what they keep is no part of this order.
+    monkeypatch.setattr("gpuwm.core.kept_on_card.RELEASERS", ())
     run._device_id = 1
     run._pending = True
     run._closed = False
@@ -130,7 +132,7 @@ def test_sweep_uses_owner_card_and_restores_caller(monkeypatch):
     run._sweep = sweep
     monkeypatch.setattr(dycore, "finish_wrf_cfl_domain_step", lambda *a, **kw: None)
     run.sweep()
-    assert log == ["sweep"]
+    assert log == ["device", "sweep"]     # the wait before a run's first window
     assert sys.modules["cupy"].cuda.runtime.getDevice() == 0
 
 

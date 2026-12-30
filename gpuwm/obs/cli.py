@@ -266,18 +266,10 @@ def _radar_grid(args) -> int:
     # dealias and cleared installs that could not.  The shared resolver is
     # the only thing that answers that question now, and every other radar
     # door asks it too.
-    #
-    # This door has no off switch of its own yet: its --dealias flag is
-    # rendered into a generated document that is out of this lane's bounds,
-    # so renaming it to --no-dealias is deferred with that page.  Until
-    # then dealiasing is on here whether or not the flag is passed, which
-    # is a wart and is recorded as one.
     params = SuperobParams(
         max_range_km=args.max_range_km,
         max_elevation_deg=args.max_elevation_deg,
-        dealias=dealias_params_from_args(
-            argparse.Namespace(dealias=True, dealias_engine=None,
-                               dealias_refinement=None))).validate()
+        dealias=dealias_params_from_args(args)).validate()
 
     grid = TargetGrid.from_wrfout(args.grid_wrfout)
     volume = read_sweep_pack(args.pack)
@@ -497,10 +489,19 @@ def _register_radar(sub) -> None:
                            "or v3); a v1 pack is a hard error rather than a "
                            "silent fallback. Range-folded and ambiguous "
                            "gates stay excluded either way")
-    grid.add_argument("--dealias", action="store_true",
-                      help="unfold radial velocity per sweep before gridding "
-                           "instead of masking every gate that might be "
-                           "folded. Requires scipy")
+    from gpuwm.obs.dealias import ENGINES
+    grid.add_argument("--dealias", action=argparse.BooleanOptionalAction, default=True,
+                      help="unfold radial velocity per sweep before gridding (on by "
+                           "default); --no-dealias masks every gate that might be "
+                           "folded instead")
+    grid.add_argument("--dealias-engine", choices=ENGINES, default=None,
+                      help="what unfolds a sweep: region-global (default) unfolds the "
+                           "region network of a sweep jointly; vad-region holds each "
+                           "region to a wind profile fitted from the volume and drops "
+                           "every gate it cannot justify (needs scipy)")
+    grid.add_argument("--dealias-refinement", action=argparse.BooleanOptionalAction, default=None,
+                      help="the second pass of region-global for regions that hold two "
+                           "Nyquist branches; on with that engine, and refused with the other")
     grid.add_argument("--overwrite", action="store_true",
                       help="replace an existing --out")
     grid.set_defaults(func=_radar_grid)
@@ -569,9 +570,9 @@ def _obs_estate(args) -> int:
 def _instrument_main(args) -> int:
     """Resolve one instrument's binary and hand it ``ARGS`` unchanged."""
 
-    import subprocess
     import sys
 
+    from gpuwm import offline
     from gpuwm.obs.frontdoor import FRONT_DOORS
 
     instrument = args.obs_command
@@ -589,7 +590,10 @@ def _instrument_main(args) -> int:
         # empty argv, which is the right answer to "what can this do".
         forwarded = ["--help"]
     try:
-        completed = subprocess.run([str(binary), *forwarded], check=False)
+        completed = offline.run([str(binary), *forwarded], program=door.name, check=False)
+    except offline.NotAsked as error:
+        print(f"gpuwm obs {instrument}: {error}", file=sys.stderr)
+        return 2
     except OSError as error:
         print(f"gpuwm obs {instrument}: {binary} failed to launch: "
               f"{error}", file=sys.stderr)
@@ -677,9 +681,9 @@ def _glm_main(args) -> int:
     so it resolves and verifies exactly as ``gpuwm obs goes`` does.
     """
 
-    import subprocess
     import sys
 
+    from gpuwm import offline
     from gpuwm.obs.frontdoor import GOES
 
     try:
@@ -689,9 +693,13 @@ def _glm_main(args) -> int:
         return 2
     forwarded = list(getattr(args, "argv", None) or [])
     if not forwarded or forwarded[0] in ("-h", "--help", "help"):
-        completed = subprocess.run([str(binary), "--help"], check=False)
+        completed = offline.run([str(binary), "--help"], program=GOES.name, check=False)
         return int(completed.returncode)
-    completed = subprocess.run([str(binary), "glm", *forwarded], check=False)
+    try:
+        completed = offline.run([str(binary), "glm", *forwarded], program=GOES.name, check=False)
+    except offline.NotAsked as error:
+        print(f"gpuwm obs glm: {error}", file=sys.stderr)
+        return 2
     return int(completed.returncode)
 
 

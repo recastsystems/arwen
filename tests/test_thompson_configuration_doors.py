@@ -110,6 +110,12 @@ def test_non_fork_import_is_byte_identical_to_the_previous_importer(tmp_path):
     gases = [line for line in new_lines if line.startswith("  ghg_input = 0: ")]
     assert len(gases) == 1
     new_lines.remove(gases[0])
+    # Where the static datasets a namelist names can be kept is said since 29 Dec 2026.
+    static = [[i for i, line in enumerate(lines) if line.startswith("  &geogrid geog_data_res")]
+              for lines in (new_lines, old_lines)]
+    assert [len(rows) for rows in static] == [1, 1]
+    assert "gpuwm import-namelist --output writes one" in new_lines.pop(static[0][0])
+    old_lines.pop(static[1][0])
     # The soil layer count the pair leaves out is now said, in its section.
     soil = [line for line in new_lines
             if "num_soil_layers" in line and "land scheme" in line]
@@ -121,6 +127,14 @@ def test_non_fork_import_is_byte_identical_to_the_previous_importer(tmp_path):
                   "the supported positive-definite path")
     scalar_old = ("  &dynamics scalar_adv_opt = 1, 1 [fixed: 1]: validated equal to "
                   "the supported moist_adv_opt=1 path")
+    # What an end_* staging value means for the run is said in fewer words (29 Dec 2026).
+    end_new = ": the forecast ends after run_*, as d01 does in wrf.exe; end_* is not read"
+    end_old = (": WRF derives the forecast end from positive run_*; this end_* staging value is not read for the "
+               "integration clock")
+    for lines, words in ((new_lines, end_new), (old_lines, end_old)):
+        assert [line.split(" = ")[0] for line in lines if line.endswith(words)] == [
+            "  &time_control end_" + part for part in ("year", "month", "day", "hour")]
+    new_lines = [line.replace(end_new, end_old) for line in new_lines]
     assert new_lines.count(scalar_new) == 1 and old_lines.count(scalar_old) == 1
     new_lines[new_lines.index(scalar_new)] = scalar_old
     # 08240824a6 (3.0.20): the sea-ice line the import now states is

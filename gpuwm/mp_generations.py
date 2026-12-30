@@ -1,7 +1,8 @@
-"""WRF source generations of the NTU (mp_physics=56) and UDM (27) schemes.
+"""WRF source generations of the NTU (mp_physics=56), UDM (27) and WDM7 (26) schemes.
 
 THIRD-PARTY NOTICE: the statements below follow WRF v4.8.0
-phys/module_mp_ntu.F and phys/module_mp_udm.F (public domain; see
+phys/module_mp_ntu.F and phys/module_mp_udm.F, and v4.8.1
+phys/module_mp_wdm7.F (public domain; see
 licenses/LICENSE-WRF-public-domain.txt and the root NOTICE).
 
 WRF v4.8.0 (06d4240a) changes three statements in these two schemes against
@@ -25,23 +26,52 @@ sets ``xam_h``/``xbm_h`` > 0 before ``radar_init`` (module_mp_udm.F
 :3479-3483), so the guard passes and the values are those already in
 udm_generated.cuh.
 
-``wrf_480`` is the default (a fix ships default-on).  ``wrf_471`` compiles
-today's frozen sources unchanged.  The v4.8.0 kernels are those frozen
+``wrf_471`` compiles today's frozen sources unchanged.  The v4.8.0 kernels are those frozen
 sources with the edits below applied at composition; each edit must match
 exactly once, so a moved anchor refuses to compile rather than run the old
 arithmetic under the new name.
+
+WRF v4.8.1 (e209f84a) changes both again:
+
+* NTU: LOG_GAMMA of the compiler takes the place of the module's own GAMLN,
+  a series; LARGE_DT hands the melted fractions
+  of snow, graupel and hail on; and NTU_MICRO ends with effective radii of
+  cloud, ice and snow and, on an output step, REFL_10CM.  The new statements
+  are kernels/ntu_wrf481.cuh, written by tools/ntu_wrf471_oracle/blocks_481.py.
+
+* UDM: rain at or under 1e-15 kg/kg falls with the rest, and what the fall
+  leaves in a layer stays there; v4.8.0 set both to zero (v4.8.1 :2536,
+  :2552-2553).
+
+* WDM7, whose code had not changed since v4.6.1: graupel and hail that rime
+  slower than the wet-growth limit take up no cloud ice, snow or (hail)
+  graupel (v4.8.1 :1640-1695; the limit was worked out before and never read),
+  and what rain gives and takes in a fall step is bounded by what the two
+  layers hold (:823-833).  WRF works the limit's factors out only where graupel
+  and hail stand together, and elsewhere takes those of the cell its loop did
+  last; the kernel works them out in every cell that has either.  A forecast
+  keeps ArWen's own bound on the falling rain, which loses no water
+  (WDM7_POSITIVE_RAIN_TRANSPORT); the column replay runs WRF's.
+
+``wrf_481`` is the default (a fix ships default-on).
 """
 from __future__ import annotations
 
-DEFAULT_GENERATION = "wrf_480"
+from pathlib import Path
+
+DEFAULT_GENERATION = "wrf_481"
 #: What a run that names no generation ran before this selector existed.
 PREVIOUS_GENERATION = "wrf_471"
 
 #: Selector -> the mp_physics option it belongs to.
-MP_GENERATION_SELECTORS = {"ntu_version": 56, "udm_version": 27}
+MP_GENERATION_SELECTORS = {"ntu_version": 56, "udm_version": 27, "wdm7_version": 26}
+#: What a header or document without the key ran, where that is not
+#: PREVIOUS_GENERATION: WDM7 is the same code from WRF 4.6.1 to 4.8.0.
+_PREVIOUS = {"wdm7_version": "wrf_480"}
 
 _WRF_471 = "f52c197ed39d12e087d02c50f412d90d418f6186"
 _WRF_480 = "06d4240ae989cc3e50af412bb472df3d9048783c"
+_WRF_481 = "e209f84a1a811424990a8f2f373a0b77c0d35f0d"
 
 GENERATIONS = {
     "ntu_version": {
@@ -57,6 +87,12 @@ GENERATIONS = {
             "restart_algorithm_identity":
                 "ntu-native-wrf-v4.8.0-v1-log10-native-aero-moments-set-rain-graupel-ratio",
         },
+        "wrf_481": {
+            "source_commit": _WRF_481,
+            "source_sha256": "34d0833287403aa03e7da4d5d5714e9f9ed7ea2ec8c27642538d6f39c04bab82",
+            "restart_algorithm_identity":
+                "ntu-native-wrf-v4.8.1-v1-log-gamma-own-reflectivity-melted-fractions",
+        },
     },
     "udm_version": {
         "wrf_471": {
@@ -70,6 +106,26 @@ GENERATIONS = {
             "restart_algorithm_identity":
                 "udm-wrf480-v1-native-kinds-frozen-tables-native-radius-flags-zero-"
                 "hail-deposition-supice-zeroed-fall-densities",
+        },
+        "wrf_481": {
+            "source_commit": _WRF_481,
+            "source_sha256": "287c62dd42c3180c44719ca1ae38c110e34b3a627ef67091582dc7dff641c5b0",
+            "restart_algorithm_identity":
+                "udm-wrf481-v1-native-kinds-frozen-tables-native-radius-flags-zero-"
+                "hail-deposition-supice-zeroed-fall-densities-rain-keeps-its-trace",
+        },
+    },
+    "wdm7_version": {
+        "wrf_480": {
+            "source_commit": _WRF_480,
+            "source_sha256": "37f6245126d0c3f37aeea1d949185ea9efa935ff5b73155030221643da96b5ac",
+            "restart_algorithm_identity": None,
+        },
+        "wrf_481": {
+            "source_commit": _WRF_481,
+            "source_sha256": "816c2325d7055fb6197da35758d11d02d8aee88d9bad1e86ddfe9009e732b5be",
+            "restart_algorithm_identity":
+                "wdm7-wrf481-v1-dry-growth-takes-no-ice-bounded-rain-fall",
         },
     },
 }
@@ -105,8 +161,8 @@ def drop_inactive(values: dict) -> None:
     """
     scheme = int(values.get("mp_physics", 0) or 0)
     for selector, mp_physics in MP_GENERATION_SELECTORS.items():
-        if (scheme != mp_physics
-                or values.get(selector, PREVIOUS_GENERATION) == PREVIOUS_GENERATION):
+        previous = _PREVIOUS.get(selector, PREVIOUS_GENERATION)
+        if scheme != mp_physics or values.get(selector, previous) == previous:
             values.pop(selector, None)
 
 
@@ -123,8 +179,8 @@ def microphysics_algorithm_identity(cfg, table_identity: str) -> str:
 def _once(source: str, old: str, new: str, label: str) -> str:
     if source.count(old) != 1:
         raise RuntimeError(
-            f"WRF v4.8.0 source anchor {label} moved; refusing to compile the "
-            "v4.7.1 arithmetic under the v4.8.0 selection")
+            f"WRF source anchor {label} moved; refusing to compile the "
+            "earlier arithmetic under the later selection")
     return source.replace(old, new, 1)
 
 
@@ -135,7 +191,7 @@ _NTU_DNGRM = "            DNGRM = ntu_fmin(ntu_fmax(DNGRM, NTU_RHOIMIN), NTU_RHO
 _NTU_RIMING = "            if (((MVDG >= 2.0E-4f) && (MVDG >= MVDR))) {\n"
 
 
-def ntu_source(source: str, version: str) -> str:
+def ntu_source(source: str, version: str, kernel_dir=None) -> str:
     """NTU's composed CUDA source for ``ntu_version``.
 
     The result's transcription block is f2cu.py's v4.8.0 transcription byte
@@ -147,9 +203,128 @@ def ntu_source(source: str, version: str) -> str:
     # module_mp_ntu.F v4.8.0:5694-5707: RATIO after the riming density.
     source = _once(source, _NTU_RHOGW + _NTU_RATIO, _NTU_RHOGW,
                    "NTU rain-graupel RATIO")
-    return _once(source, _NTU_DNGRM + _NTU_RIMING,
-                 _NTU_DNGRM + _NTU_RATIO + _NTU_RIMING,
-                 "NTU rain-graupel riming density")
+    source = _once(source, _NTU_DNGRM + _NTU_RIMING,
+                   _NTU_DNGRM + _NTU_RATIO + _NTU_RIMING,
+                   "NTU rain-graupel riming density")
+    return source if version == "wrf_480" else _ntu_481(source, _ntu_blocks(kernel_dir))
+
+
+_AT = "[(K) - (KTS)]"
+_MELTED = ("SMLF", "GMLF", "HMLF")
+
+
+def _ntu_blocks(kernel_dir=None) -> dict[str, str]:
+    """kernels/ntu_wrf481.cuh by block name."""
+    directory = Path(kernel_dir) if kernel_dir is not None else Path(__file__).parent / "core" / "kernels"
+    _, *parts = (directory / "ntu_wrf481.cuh").read_text(encoding="utf-8").split("//@ ")
+    return dict(part.split("\n", 1) for part in parts)
+
+
+def _ntu_micro_481(body: str, blocks: dict[str, str], label: str, *, final: bool = True, large: bool = True) -> str:
+    """v4.8.1's additions to NTU_MICRO, in one form of it (the column or one of the level stages)."""
+    kmax = "1" if "    float MDG[1] = {};\n" in body else "NTU_KMAX"
+    fit = lambda text: text.replace("NTU_KMAX", kmax)
+    after = lambda text, line, new, what: _once(text, line, line + new, f"NTU {label} {what}")
+    before = lambda text, line, new, what: _once(text, line, new + line, f"NTU {label} {what}")
+    body = after(body, fit("    float MDG[NTU_KMAX] = {};\n"), fit(blocks["arrays"]), "work arrays")
+    body = after(body, fit("    float ZCCNS[3 * NTU_KMAX * 2] = {};\n"), blocks["mixture"], "melting mixture constants")
+    if large:
+        body = _ntu_large_call(body, label)
+    if not final:
+        return body
+    body = after(body, f"        TK3D{_AT} = TAIR{_AT};\n        QV3D{_AT} = QVAP{_AT};\n", blocks["clear"], "reflectivity start")
+    for name, letter in (("cloud", "C"), ("rain", "R"), ("ice", "I"), ("snow", "S"), ("graupel", "G"), ("hail", "H")):
+        solve = body.index(f"            ntu_solve_afa{letter.lower()}(", body.index(blocks["clear"]))
+        at = body.index(f"        }} else {{\n            Q{letter}3D{_AT} = 0.0f;\n", solve)
+        body = body[:at] + blocks[name] + body[at:]
+        if letter in "CIS":
+            end = body.index("        }\n", at + len(blocks[name]) + 10)
+            body = body[:end] + f"            EFR{letter}3D{_AT} = 0.0f;\n" + body[end:]
+    return before(body, f"        if (((QC3D{_AT} + QR3D{_AT}) < NTU_QSMALL)) {{\n", blocks["sum"], "reflectivity sum")
+
+
+def _ntu_large_call(body: str, label: str) -> str:
+    """LARGE_DT's call hands out the melted fractions."""
+    start = body.find("ntu_large_dt(AC, DTL,")
+    end = body.find(");\n", start)
+    if start < 0 or body.count("ntu_large_dt(AC, DTL,") != 1:
+        raise RuntimeError(f"WRF source anchor NTU {label} LARGE_DT call moved")
+    return body[:end] + "".join(f", {name}{_AT}" for name in _MELTED) + body[end:]
+
+
+def _ntu_481(source: str, blocks: dict[str, str]) -> str:
+    """ntu.cu at v4.8.0 -> v4.8.1."""
+    source = _once(source, "#define NTU_TANHF(x)  tanhf(x)\n", "#define NTU_TANHF(x)  tanhf(x)\n" + blocks["runtime"], "NTU maths")
+    # GAMLN is gone and LOG_GAMMA stands in its place.
+    source = _once(source, "NTU_DEV float ntu_gamln(float XX);\n\n", "", "NTU GAMLN declaration")
+    start = source.index("// WRF FUNCTION GAMLN ")
+    source = source[:start] + source[source.index("// WRF ", start + 1):]
+    source = source.replace("ntu_gamln(", "NTU_LGAMMAF(")
+    melting, *echo = blocks["params"].splitlines(True)
+    for line, new in (("#define NTU_CMW ntu_bits_f(0x3C939431u) /* 1.8015E-2 */\n", melting),
+                      ("#define NTU_MLIMIT ntu_bits_f(0x3C23D70Au) /* 1.E-2 */\n", "".join(echo))):
+        source = _once(source, line, line + new, "NTU parameters")
+    source = source.replace("NTU_DEV void ntu_solve_afar(", "NTU_DEV_BIG void ntu_solve_afar(")
+    # LARGE_DT: the melted fractions were its own, now they are arguments.
+    outputs = "".join(f", float& {name}" for name in _MELTED)
+    for end in (");\n", ") {\n"):
+        source = _once(source, ", float& SASPR, float& GQCTR" + end, ", float& SASPR, float& GQCTR" + outputs + end, "NTU LARGE_DT arguments")
+        source = _once(source, ", float* QNIN3D, int KTS, int KTE" + end,
+                       ", float* QNIN3D, float* EFRC3D, float* EFRI3D, float* EFRS3D, float* DBZM3D, bool DIAGFLAG, "
+                       "int DO_RADAR_REF, int KTS, int KTE" + end, "NTU_MICRO arguments")
+    source = _once(source, ", SMLF = 0.0f, GMLF = 0.0f, HMLF = 0.0f", "", "NTU LARGE_DT melted fractions")
+    start = source.index("// WRF SUBROUTINE NTU_MICRO")
+    end = source.index("// ---- END transcription ----", start)
+    source = source[:start] + _ntu_micro_481(source[start:end], blocks, "column form") + source[end:]
+    # The audit-only column driver has no use for the new outputs.
+    source = _once(source, "    ntu_ntu_micro(AC, TK1D,", "    float EFR1D[3][NTU_KMAX], DBZM1D[NTU_KMAX];\n    ntu_ntu_micro(AC, TK1D,", "NTU column driver")
+    return _once(source, "QTCN1D, QCCN1D, QRCN1D, QNIN1D, KTS, KTE);\n",
+                 "QTCN1D, QCCN1D, QRCN1D, QNIN1D, EFR1D[0], EFR1D[1], EFR1D[2], DBZM1D, false, 0, KTS, KTE);\n", "NTU column driver")
+
+
+_POST = 'extern "C" __global__ void ntu_level_post_kernel(NtuAeroConst* AC, float* const* f3, float* work, size_t ncol, int nz, float dt) {\n'
+_POST_481 = """// refl, re_cloud, re_ice and re_snow may be null; look != 0 works on the state as it stands and changes nothing in it.
+extern "C" __global__ void ntu_level_post_kernel(NtuAeroConst* AC, float* const* f3, float* work, size_t ncol, int nz, float dt,
+                                                 float* refl, float* re_cloud, float* re_ice, float* re_snow, int look) {
+"""
+_POST_START = """    float EFRC3D[1] = {2.49E-6f}, EFRI3D[1] = {4.99E-6f}, EFRS3D[1] = {9.99E-6f}, DBZM3D[1] = {-60.0f};
+    const bool DIAGFLAG = refl != nullptr;
+    const int DO_RADAR_REF = 1;
+"""
+_POST_END = """    // MP_NTU: the driver's bounds (module_mp_ntu.F v4.8.1:1668-1679).
+    if (refl) refl[at] = ntu_fmax(-60.0f, DBZM3D[0]);
+    if (re_cloud) re_cloud[at] = ntu_fmax(2.49E-6f, ntu_fmin(EFRC3D[0], 50.0E-6f));
+    if (re_ice) re_ice[at] = ntu_fmax(4.99E-6f, ntu_fmin(EFRI3D[0], 125.0E-6f));
+    if (re_snow) re_snow[at] = ntu_fmax(9.99E-6f, ntu_fmin(EFRS3D[0], 999.0E-6f));
+    if (look) return;
+"""
+
+
+def ntu_parallel_source(source: str, version: str, kernel_dir=None) -> str:
+    """ntu_parallel.cuh, the staged form a forecast runs, for ``ntu_version``."""
+    generation("ntu_version", version)
+    if version != "wrf_481":
+        return source
+    blocks = _ntu_blocks(kernel_dir)
+    a, b = source.index('extern "C" __global__ void ntu_level_pre_kernel('), source.index('extern "C" __global__ void ntu_column_flux_kernel(')
+    c = source.index('extern "C" __global__ void ntu_level_post_kernel(')
+    pre = _ntu_micro_481(source[a:b], blocks, "level stage before the fall", final=False)
+    # The melted fractions go from the first stage to the last with the temperature and the fall speeds.
+    volumes = "#define NTU_WORK_VOLUMES 28\n"
+    last = "    work[27*count+at] = VTMEAN[2];\n"
+    pre = _once(pre, last, last + "".join(f"    work[{28 + i}*count+at] = {name}[0];\n" for i, name in enumerate(_MELTED)), "NTU stage volumes")
+    post = _ntu_micro_481(source[c:], blocks, "level stage after the fall", large=False)
+    post = _once(post, _POST, _POST_481, "NTU last stage")
+    warm = "look ? f3[NTU_F_TH][at]*f3[NTU_F_PII][at] : work[at]"
+    post = _once(post, "    float TK3D[1] = {work[at]};\n", f"    float TK3D[1] = {{{warm}}};\n", "NTU last stage temperature")
+    post = _once(post, "    TAIR[0] = work[0*count+at];\n", _POST_START + "    TAIR[0] = TK3D[0];\n", "NTU last stage temperature")
+    post = _once(post, "    PRES[0] = work[1*count+at];\n", "    PRES[0] = look ? P3D[0] : work[1*count+at];\n", "NTU last stage pressure")
+    post = _once(post, "    RHO[0] = work[2*count+at];\n",
+                 "    RHO[0] = look ? ((PRES[0] / (TAIR[0] * (1.0f + (0.61f * QV3D[0])))) / NTU_R) : work[2*count+at];\n"
+                 + "".join(f"    {name}[0] = look ? 0.0f : work[{28 + i}*count+at];\n" for i, name in enumerate(_MELTED)), "NTU last stage density")
+    store = "    f3[NTU_F_TH][at] = TK3D[0]/f3[NTU_F_PII][at];\n"
+    post = _once(post, store, _POST_END + store, "NTU last stage result")
+    return _once(source[:a], volumes, "#define NTU_WORK_VOLUMES 31\n", "NTU stage volumes") + pre + source[b:c] + post
 
 
 def _udm_index(name: str) -> str:
@@ -188,9 +363,90 @@ def udm_header(header: str, version: str) -> str:
                    "UDM fall-density initialisation")
     # module_mp_udm.F v4.8.0:1959.
     supice = _udm_index("supice")
-    return _once(
+    header = _once(
         header,
         f"// source:1958\n{supice} = {_udm_difference(_UDM_SUPICE)};\n",
         f"// source:1958 (v4.8.0:1959)\n{supice} = "
         f"{_udm_difference(_UDM_SUPICE + ('phdep',))};\n",
         "UDM ice-nucleation supersaturation budget")
+    return header if version == "wrf_480" else _udm_481(header)
+
+
+def _udm_481(header: str) -> str:
+    """udm_generated.cuh at v4.8.0 -> v4.8.1: the fall of rain."""
+    rain = "qrs[0+(k-(kts))*(1)+(i-(its))*(1*((kte)-(kts)+1))+(1-(1))*(1*((kte)-(kts)+1)*((ite)-(its)+1))]"
+    drops = "ncr[0+(k-(kts))*(1)+(i-(its))*(1*((kte)-(kts)+1))+(3-(1))*(1*((kte)-(kts)+1)*((ite)-(its)+1))]"
+    header = _once(header, f"// source:2535\nif(({rain}>qrmin)) {{\n",
+                   f"// source:2535 (v4.8.1:2536)\nif(({rain}>0.f)) {{\n", "UDM rain that falls")
+    header = _once(header, "// source:2551\nif((denqr[0+(k-(kts))*(1)]>qrmin)) {\n", "", "UDM rain after the fall")
+    return _once(header, f"// source:2554\n}} else {{\n// source:2555\n{rain} = 0.0f;\n// source:2556\n{drops} = 0.0f;\n// source:2557\n}}\n",
+                 "", "UDM rain after the fall")
+
+
+_WDM7_FALL = """                    qr[k] = fmaxf(qr[k] - (mass - above_mass * delz[k+1]
+                               / delz[k]) * dtcld / den[k], 0.0f);
+                    nr[k] = fmaxf(nr[k] - (number - above_number * delz[k+1]
+                               / delz[k]) * dtcld, 0.0f);
+"""
+_WDM7_FALL_481 = f"""#ifdef WDM7_POSITIVE_RAIN_TRANSPORT
+{_WDM7_FALL}#else
+                    // v4.8.1:823-833: each side by what its own layer holds.
+                    float out_mass = fminf(mass * dtcld / den[k], qr[k]);
+                    float in_mass = fminf(above_mass * delz[k+1] / delz[k]
+                                          * dtcld / den[k], qr[k+1]);
+                    float out_number = fminf(number * dtcld, nr[k]);
+                    float in_number = fminf(above_number * delz[k+1] / delz[k]
+                                            * dtcld, nr[k+1]);
+                    qr[k] = fmaxf(qr[k] - out_mass + in_mass, 0.0f);
+                    nr[k] = fmaxf(nr[k] - out_number + in_number, 0.0f);
+#endif
+"""
+_WDM7_LAST_COLLECTION = """                phacg = fminf(phacg, qg[k] / dtcld);
+            }
+"""
+#: precg3 = 2 pi n0g 0.31 g6pbgh sqrt(sqrt(4 deng / 3 / cd)) and prech3 with
+#: n0h and denh, as wdm7init leaves them (0x4C89F0AD, 0x494D30B9).
+_WDM7_WET_GROWTH = """            // Wet growth of graupel and hail (v4.8.1:1640-1695): what rimes
+            // slower than this limit stays dry and ice does not stick to it.
+            if (qg[k] > 1.0e-9f || qh[k] > 1.0e-9f) {
+                float rs0 = wdm6_qsat(273.15f, p[id], false);
+                float ghw1 = den[k] * 2.5e6f * wdm6_diffus(t[k], p[id])
+                                 * (rs0 - qv[k])
+                           - wdm6_xka(t[k], den[k]) * (-supcol);
+                float ghw2 = den[k] * (3.5e5f + 4190.0f * (-supcol));
+                float ghw3 = vf * sqrtf(sqrtf(9.81f * den[k] / 1.28f));
+                float ghw4 = den[k] * (3.5e5f - 4190.0f * supcol
+                                       + 2106.0f * supcol);
+                float hail_fall = gfk_pow(hh.r, 2.75f);
+                if (qg[k] > 1.0e-9f) {
+                    float bare = pgaci > 0.0f
+                               ? pgaci / gfk_exp(0.07f * (-supcol)) : 0.0f;
+                    float pgwet = ghw1 / ghw2
+                        * (gcn.precg1 * gg.r2 + 72320360.0f * ghw3 * hail_fall
+                           + ghw4 * (bare + pgacs));
+                    if (pgacw + pgacr < 0.95f * fmaxf(pgwet, 0.0f)) {
+                        pgaci = 0.0f; pgacs = 0.0f;
+                    }
+                }
+                if (qh[k] > 1.0e-9f) {
+                    float bare = phaci > 0.0f
+                               ? phaci / gfk_exp(0.07f * (-supcol)) : 0.0f;
+                    float phwet = ghw1 / ghw2
+                        * (WDM7_PRECH1 * hh.r2 + 840459.5625f * ghw3 * hail_fall
+                           + ghw4 * (bare + phacs));
+                    if (phacw + phacr < 0.95f * fmaxf(phwet, 0.0f)) {
+                        phaci = 0.0f; phacs = 0.0f; phacg = 0.0f;
+                    }
+                }
+            }
+"""
+
+
+def wdm7_source(source: str, version: str) -> str:
+    """WDM7's composed CUDA source for ``wdm7_version``."""
+    generation("wdm7_version", version)
+    if version == "wrf_480":
+        return source
+    source = _once(source, _WDM7_FALL, _WDM7_FALL_481, "WDM7 rain fall")
+    return _once(source, _WDM7_LAST_COLLECTION,
+                 _WDM7_LAST_COLLECTION + _WDM7_WET_GROWTH, "WDM7 hail collecting graupel")

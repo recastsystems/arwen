@@ -141,7 +141,7 @@ def test_bare_wizard_measures_the_local_card_when_it_can(
     Reprice the emitted file through the Run gate under the same probe.
     """
 
-    probe = {"free_bytes": 12 * GIB, "total_bytes": 16 * GIB, "profile": None}
+    probe = {"free_bytes": 8 * GIB, "total_bytes": 12 * GIB, "profile": None}
     monkeypatch.setattr(
         domain_wizard, "device_memory_probe_subprocess",
         lambda **_kwargs: probe)
@@ -149,13 +149,13 @@ def test_bare_wizard_measures_the_local_card_when_it_can(
     assert cli_main(["domain", *_WIZARD, "--out", str(measured)]) == 0
     stdout = capsys.readouterr().out
     assert "measured" in stdout
-    assert "16" in stdout
-    assert "12.00 GiB available" in stdout
+    assert "12" in stdout
+    assert "8.00 GiB available" in stdout
     assert "estimate for a declared" not in stdout
 
     declared = tmp_path / "declared.toml"
     assert cli_main(
-        ["domain", *_WIZARD, "--vram-gib", "16", "--out", str(declared)]) == 0
+        ["domain", *_WIZARD, "--vram-gib", "12", "--out", str(declared)]) == 0
     actual = tomllib.loads(measured.read_text(encoding="utf-8"))
     nominal = tomllib.loads(declared.read_text(encoding="utf-8"))
     assert actual["domain"][0]["nx"] < nominal["domain"][0]["nx"]

@@ -1,5 +1,6 @@
 """A storm-scale roster process started again from its sealed restart (the worker's run_groups, restart check), and
 the two-member processes' own ensemble maps switched off (GPUWM_ENSEMBLE_MAPS=none). No card."""
+import dataclasses
 import json
 from argparse import Namespace
 from types import SimpleNamespace
@@ -85,3 +86,38 @@ def test_gpuwm_resume_goes_on_with_members_that_carry_stochastic_physics(monkeyp
     other = [stored[0], _sealed({**_row(1), "cycle": "2026-11-18T06"})]
     with pytest.raises(ValueError, match="different declared recipe request"):
         restart_roster.resume_recipe_request(_Request(other), identities)
+
+
+def test_the_commands_for_lost_members_work_as_typed(tmp_path, monkeypatch):
+    """A case in a folder with a space in its name: the printed resume line was cut in two at the space."""
+    import shlex
+
+    root = tmp_path / "my cases"
+    run = root / "members" / "run"
+    run.mkdir(parents=True)
+    row = {"config": str(root / "storm.toml"), "rows": ["m01"], "group": "g"}
+    monkeypatch.setattr(roster_door, "_of_this_launch", lambda row, name: [run / name])
+    monkeypatch.setattr(roster_door, "_filed", lambda row: {})
+    resume, draw = roster_door._again(root / "roster.json", [row], root, {"m01": "lost"})
+    assert shlex.split(resume) == ["gpuwm", "resume", (root / "storm.toml").as_posix(), "--outdir", run.as_posix()]
+    assert shlex.split(draw)[-1] == (root / "pooled-again").as_posix()
+
+
+def test_the_tiles_flag_goes_before_the_configuration_of_a_resumed_ensemble(tmp_path, monkeypatch):
+    """`gpuwm resume --tiles on` of an ensemble was taken and read by nothing."""
+    from gpuwm.core.streaming import OFF
+
+    config = tmp_path / "storm.toml"
+    config.write_text("", encoding="utf-8")
+    monkeypatch.setattr("gpuwm.experiment.load_experiment",
+                        lambda path: _Experiment(OFF))
+    bundle = {"layout": "single"}
+    assert restart_roster._configured_tiles(SimpleNamespace(config=config), bundle) is None
+    for mode in ("on", "off"):
+        assert restart_roster._configured_tiles(SimpleNamespace(config=config, tiles=mode), bundle).mode == mode
+
+
+@dataclasses.dataclass(frozen=True)
+class _Experiment:
+    tiles: object
+    domains: tuple = ()

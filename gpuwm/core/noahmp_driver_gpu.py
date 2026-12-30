@@ -168,12 +168,17 @@ def driver_module(options: tuple[str, ...] = DEFAULT_OPTIONS,
     return _module(_current_device(), tuple(options), source, fast_libm)
 
 
+def _table(value, dtype):
+    """A (column, field) table where it is, on the card or the host, in the kernel's type."""
+    return value.astype(dtype, copy=False) if hasattr(value, "get") else np.asarray(value, dtype=dtype)
+
+
 def _launch(name, host_x, host_ix, out_stride, module):
     import cupy as cp
 
     ncase = host_x.shape[0]
-    device_x = cp.asarray(np.ascontiguousarray(host_x, dtype=np.float32))
-    device_ix = cp.asarray(np.ascontiguousarray(host_ix, dtype=np.int32))
+    device_x = cp.ascontiguousarray(cp.asarray(host_x, dtype=cp.float32))
+    device_ix = cp.ascontiguousarray(cp.asarray(host_ix, dtype=cp.int32))
     device_y = cp.zeros((ncase, out_stride), dtype=cp.float32)
     kernel = (module or driver_module()).get_function(name)
     blocks = (ncase + _THREADS - 1) // _THREADS
@@ -206,8 +211,7 @@ def run_noahmp_init(x, ix, module=None):
     ``x`` is ``(ncase, NI_IN_STRIDE)`` FP32 and ``ix`` is
     ``(ncase, NI_IX_STRIDE)`` int32.  Returns ``(ncase, NI_OUT_STRIDE)`` FP32.
     """
-    host_x = np.asarray(x, dtype=np.float32)
-    host_ix = np.asarray(ix, dtype=np.int32)
+    host_x, host_ix = _table(x, np.float32), _table(ix, np.int32)
     if host_x.ndim != 2 or host_x.shape[1] != NI_IN_STRIDE:
         raise ValueError(f"x must be (ncase, {NI_IN_STRIDE}), got "
                          f"{host_x.shape}")

@@ -347,7 +347,7 @@ def localise(ref: dict, got: dict, specs, halo: int, nx: int, ny: int
         not a transport one.
     """
     da, db = digest_arrays(ref), digest_arrays(got)
-    differing = sorted(n for n in da if da.get(n) != db.get(n))
+    differing = sorted(n for n in da.keys() | db.keys() if da.get(n) != db.get(n))     # a name of one side only counts
     out: dict = {"bitexact": not differing, "ndiff": len(differing),
                  "ntotal": len(da), "differing": differing[:10]}
     nonfinite = sum(int(np.count_nonzero(~np.isfinite(_as_numpy(v))))
@@ -358,7 +358,7 @@ def localise(ref: dict, got: dict, specs, halo: int, nx: int, ny: int
 
     seam_x, seam_y = seam_columns(specs, nx, ny)
     worst, worst_abs, worst_mask = None, -1.0, None
-    for name in differing:
+    for name in da.keys() & db.keys() & set(differing):
         a = _as_numpy(ref[name]).astype(np.float64)
         b = _as_numpy(got[name]).astype(np.float64)
         if a.shape != b.shape or a.dtype.kind != "f":

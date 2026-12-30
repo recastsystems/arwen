@@ -21,6 +21,7 @@ from gpuwm import bridge_assets, bridges, data_assets, native_package, rustwx
 
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAM = bridges.executable_name("grib2_dump")
+_REQUIRED_VERSION = data_assets._required_version
 
 
 def _source_tree() -> None:
@@ -125,6 +126,27 @@ def test_a_program_lost_from_the_package_is_put_back(site):
     assert _command(said) == "pip install --force-reinstall --no-deps gpuwm-native==9.9.9"
 
 
+@pytest.mark.parametrize("found, line", [
+    (None, "pip install gpuwm-native==9.9.9"), ("9.9.8", "pip install gpuwm-native==9.9.9"),
+    ("9.9.9", "pip install --force-reinstall --no-deps gpuwm-native==9.9.9")])
+def test_a_renderer_that_does_not_answer_is_sent_to_the_package_this_gpuwm_asks_for(site, found, line):
+    """THE BREAKAGE: the renderer of an older package lacked an option of this version, and the refusal said ``gpuwm setup``,
+    which leaves the package as it is."""
+    from gpuwm import offline_child_run
+
+    if found:
+        name = bridge_assets.artifact_filename(
+            next(row for row in bridge_assets.wheel_artifacts() if row.name == "rw_wrfbatch"), bridge_assets.host_platform())
+        (_install(site, found) / name).write_bytes(b"an older renderer")
+        native_package.installed.cache_clear()
+    assert native_package.program_command("rw_wrfbatch") == line
+    said = offline_child_run.renderer_missing_remedy()
+    assert f"Next: {line}, then repeat this command." in said and "gpuwm setup" not in said
+    hint = bridges.replace_program_hint("rw_wrfbatch", "GPUWM_RW_WRFBATCH")
+    assert line in hint and "cargo" not in hint, "a pip install has no tools/rustwx to build in"
+    assert native_package.program_command("rw_hail") == "gpuwm fetch-bridges"
+
+
 @pytest.mark.parametrize("version", [None, "9.9.8"])
 def test_every_refusal_names_the_package_and_its_pip_line(site, version):
     """The render, reader and writer refusals, not only the decoders'."""
@@ -158,10 +180,84 @@ def test_every_refusal_names_the_package_and_its_pip_line(site, version):
                                              subject="it", artifact="grib2_dump"),
                      action="gpuwm fetch-bridges"),
         doctor.Check("a tool it leaves out", "missing", "gone",
-                     "gpuwm fetch-bridges --partial --artifact rw_soundings",
-                     action="gpuwm fetch-bridges --partial --artifact rw_soundings")])
+                     "gpuwm fetch-bridges --partial --artifact rw_hail",
+                     action="gpuwm fetch-bridges --partial --artifact rw_hail")])
     assert [row.action for row in rows] == [
-        line, line, "gpuwm fetch-bridges --partial --artifact rw_soundings"]
+        line, line, "gpuwm fetch-bridges --partial --artifact rw_hail"]
+
+
+def _old_reader(directory: Path) -> Path:
+    """A reader that starts, answers ``--abi`` and has no ``dump_window_layer_v1``, as the one of 3.1.2."""
+    from gpuwm import netcdf_bridge
+
+    words = f"{netcdf_bridge.INVENTORY_SCHEMA} {netcdf_bridge.DUMP_SCHEMA} {bridges.BRIDGE_ABI_MARKERS['rw_netcdf'].decode()} " \
+            "stored_words_record_v1 stored_words_v1 dump_window_v1 dump_sample_window_v1 dump_sample_window_masked_v1"
+    reader = directory / bridges.executable_name("rw_netcdf")
+    reader.write_text(f"#!/bin/sh\necho '{words}'\n", encoding="utf-8")
+    reader.chmod(0o755)
+    return reader
+
+
+def _published(reader: Path) -> None:
+    (reader.parent / "BUNDLE.json").write_text(json.dumps({
+        "schema": "gpuwm-wheel-bridge-bundle-v1", "platform": bridge_assets.host_platform(), "artifacts": [
+            {"artifact": "rw_netcdf", "filename": reader.name, "kind": "executable", "bytes": reader.stat().st_size,
+             "sha256": bridge_assets.sha256_file(reader)}]}), encoding="utf-8")
+
+
+def _said_by_every_door(monkeypatch) -> list[str]:
+    """What the check before every command says, and what the reader's own door says."""
+    from gpuwm import netcdf_bridge
+
+    monkeypatch.setattr(netcdf_bridge, "_crate_dir", lambda: Path("no-sources"))
+    monkeypatch.setattr(bridge_assets, "BUNDLED_ARTIFACTS",
+                        [row for row in bridge_assets.BUNDLED_ARTIFACTS if row.name == "rw_netcdf"])
+    said = []
+    for door in (bridges.check_startup_bridges, netcdf_bridge.resolve_netcdf_bin):
+        try:
+            door()
+        except (OSError, RuntimeError, ValueError) as refused:
+            said.append(str(refused))
+    return said
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the reader of the test is a shell script")
+@pytest.mark.parametrize("pin", ["9.9.9", "9.10.0"])
+@pytest.mark.parametrize("found", ["9.9.8", "pin"])
+def test_an_old_reader_is_sent_to_the_version_the_pin_names(site, monkeypatch, pin, found):
+    """Two pins, so that a fixed word in the sentence fails; the engine's own version is a third number."""
+
+    import gpuwm
+
+    monkeypatch.setattr(data_assets, "_required_version", _REQUIRED_VERSION)
+    monkeypatch.setattr(data_assets, "_pinned_version", lambda name: pin)
+    monkeypatch.setattr(gpuwm, "__version__", "8.8.8")
+    reader = _old_reader(_install(site, pin if found == "pin" else found))
+    native_package.installed.cache_clear()
+    said = _said_by_every_door(monkeypatch)
+    # A package of another version is not looked at before the start: the reader's own door is the one that stops.
+    assert len(said) == (2 if found == "pin" else 1), said
+    for text in said:
+        assert re.findall(r"gpuwm-native==([0-9.]+[0-9])", text) == [pin], text
+        assert "fetch-bridges" not in text.split("gpuwm-native==")[0], text
+    assert ("lacks reader capability dump_window_layer_v1" in said[-1]) == (found == "pin"), said
+    if found != "pin":
+        return
+    # The pinned package was published with this very file: the same line would bring it back.
+    _published(reader)
+    for text in _said_by_every_door(monkeypatch):
+        assert "gpuwm-native==" not in text and "pip install -U gpuwm)" in text, text
+        assert f"gpuwm-native {pin}, which was published with this file" in text, text
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the reader of the test is a shell script")
+def test_an_old_reader_named_by_its_variable_is_not_sent_to_pip(site, tmp_path, monkeypatch):
+    from gpuwm import netcdf_bridge
+
+    _install(site, "9.9.9")
+    monkeypatch.setenv(netcdf_bridge.NETCDF_ENV, str(_old_reader(tmp_path)))
+    for text in _said_by_every_door(monkeypatch):
+        assert f"Unset {netcdf_bridge.NETCDF_ENV}" in text and "pip install" not in text, text
 
 
 def test_a_data_folder_in_the_wheel_is_not_taken_for_the_sources(site):
@@ -179,8 +275,8 @@ def test_a_data_folder_in_the_wheel_is_not_taken_for_the_sources(site):
 
 
 def test_a_tool_the_package_leaves_out_keeps_its_own_command(site):
-    assert native_package.stage_command("rw_soundings") == "gpuwm fetch-bridges"
-    assert native_package.stage_cause("rw_soundings") == ""
+    assert native_package.stage_command("rw_hail") == "gpuwm fetch-bridges"
+    assert native_package.stage_cause("rw_hail") == ""
 
 
 def test_the_files_an_older_gpuwm_wheel_left_are_not_looked_at(site):

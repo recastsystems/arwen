@@ -2003,6 +2003,18 @@ def test_snow_temperature_step_executes_every_reachable_branch():
                     _snowtemp_run(fields, case, snow=snow)
                 finally:
                     sys.settrace(previous)
+        # Both added arms have independent energy and rate assertions.
+        # Keep the original lineages above and the exact unreachable set.
+        from gpuwm.core.ruc import ruc_snow_temperature_step
+        from gpuwm.core.ruc_tier import ruc_hail_melt_scope
+        from test_ruc_hail_melt import _column
+        with ruc_hail_melt_scope(True):
+            for values in (_column(), _column(290., 8., 500., .25)):
+                sys.settrace(tracer)
+                try:
+                    ruc_snow_temperature_step(values, delt=5., conflx=20.)
+                finally:
+                    sys.settrace(previous)
     finally:
         sys.settrace(previous)
 

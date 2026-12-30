@@ -27,7 +27,7 @@ from tools import download_hrrr_native_subset as transport
 
 
 def _record(sequence: int, variable: str, level: str, size: int) -> tuple[bytes, str]:
-    body = b"GRIB" + bytes([sequence]) * (size - 8) + b"7777"
+    body = b"GRIB\0\0\0\2" + size.to_bytes(8, "big") + bytes([sequence]) * (size - 20) + b"7777"
     return body, f"{sequence}:{{offset}}:d=2026112512:{variable}:{level}:anl:"
 
 
@@ -127,6 +127,8 @@ class _Bucket:
 def bucket(monkeypatch):
     for name in ("http_proxy", "HTTP_PROXY", "no_proxy", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
+    # urlopen keeps the opener of the process's first request, and with it the proxy that was named then.
+    monkeypatch.setattr("urllib.request._opener", None)
     probe_connections.close_idle()
     waits: list[float] = []
     # The retry waits (2, 4, ... s) are recorded, not slept.

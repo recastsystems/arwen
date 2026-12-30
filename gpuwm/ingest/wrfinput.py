@@ -903,6 +903,21 @@ def check_supported_schemes(attributes: Mapping[str, object], *,
     if problems:
         raise ConfigurationRefused("\n".join(problems))
     return resolved
+
+
+def rows_held(restored, value):
+    """``value``, a mass field read from ``restored.path``, on the rows ``restored`` holds.
+
+    A reader that opens the file again for a record ``raw`` does not carry
+    gets the whole domain; a slab of a streamed start owns some of its rows.
+    """
+    held = getattr(restored, "file_rows", None)
+    if held is None or value is None:
+        return value
+    first, rows = held
+    return value[..., int(first):int(first) + int(rows), :]
+
+
 @dataclass(frozen=True)
 class RestoredDomain:
     path: Path
@@ -923,6 +938,10 @@ class RestoredDomain:
     #: shared restore functions read it to take WRF's restart branch: the
     #: file's own base state and vertical velocity, no cold-start rebuild.
     warm_start: object | None = None
+    #: ``(first, rows)`` of the file's rows ``raw`` holds, for one slab of a
+    #: domain read into host memory a few rows at a time
+    #: (:func:`restored_rows`); ``None`` is all of them.
+    file_rows: tuple[int, int] | None = None
 
     def wrf_frame(self) -> dict[str, np.ndarray]:
         """CPU inverse of the restored atmospheric mapping."""
@@ -1145,8 +1164,11 @@ def active_moisture_inventory(cfg) -> tuple[frozenset[str], frozenset[str]]:
         by_state = {state: wrf for wrf, state in MOISTURE_MAP.items()}
         species = (named.ice_mass_species + named.moment_species
                    + named.aerosol_species)
+        from gpuwm.core.tempo_profile import absent_species
+        absent = absent_species(cfg) if named.name == "tempo" else ()
         required = frozenset(BASE_MOISTURE_WRFINPUT + tuple(
-            by_state[name] for name in species if name in by_state))
+            by_state[name] for name in species
+            if name in by_state and name not in absent))
         return required, required
     from gpuwm.physics_registry import consumer_row_for_selector
     column = consumer_row_for_selector("microphysics", "column_kernel", mp_physics)
@@ -1818,6 +1840,65 @@ def wrf_coordinate_and_base(restored, hypsometric_opt=None, *, cold_start=None):
     return coord, base
 
 
+def wrf_base_at(restored, hypsometric_opt: int):
+    """``place(terrain, grid, window) -> (coordinate, base)``: the base of a nest of this file where it moves to.
+
+    ``start_em.F:554`` asks for a run that is not a restart and for nothing else, so WRF builds the base of a nest
+    again from its new ground after every move, by the formula and the constants of its file: the words the nest
+    started on wherever its ground is the same.  Named breakage: a move built the base by the engine's own formula in
+    float64, 434502 of 750200 words of PB differed on ground both places share, and the run stopped at its first move.
+
+    A restarted run keeps the words of its restart file, which another compiler's WRF may have written: they stay
+    wherever the nest stands on the file's own ground (same cell, same terrain).  ``terrain`` is that of the rows
+    and columns ``window`` of ``grid``.
+    """
+    from types import SimpleNamespace
+
+    # The profiles and constants alone; the fields of the file are not held for the length of the run.
+    raw = {name: np.array(value) for name, value in restored.raw.items() if np.size(value) <= 4096 and np.ndim(value) <= 2}
+    attributes = dict(restored.global_attributes)
+    kept = None
+    if getattr(restored, "warm_start", None) is not None:
+        kept = {name: np.array(restored.raw[name], np.float32)
+                for name in ("MUB", "PB", "T_INIT", "ALB", "PHB", "HGT", "XLAT", "XLONG")}
+
+    def place(terrain, grid=None, window=None):
+        words = {**raw, "HGT": np.asarray(terrain, np.float32)}
+        start = wrf_start_base_state(words, int(hypsometric_opt))
+        if kept is not None:
+            here, there = _shared_cells(kept, grid, window, np.shape(terrain))
+            if here is not None:
+                same = words["HGT"][here].view(np.uint32) == kept["HGT"][there].view(np.uint32)
+                for name in ("MUB", "PB", "T_INIT", "ALB", "PHB"):
+                    new = start[name][(..., *here)]
+                    new[...] = np.where(same, kept[name][(..., *there)], new)
+        return wrf_coordinate_and_base(SimpleNamespace(raw=words, global_attributes=attributes, warm_start=None),
+                                       int(hypsometric_opt), cold_start=start)
+
+    return place
+
+
+def _shared_cells(kept, grid, window, shape):
+    """The windows ``(rows, columns)`` of a place and of a restart file that cover the same cells, or ``(None, None)``."""
+    lat, lon = kept["XLAT"].astype(np.float64), kept["XLONG"].astype(np.float64)
+    cell = abs(lat[1, 0] - lat[0, 0]) + abs((lon[1, 0] - lon[0, 0] + 180.0) % 360.0 - 180.0)
+    j0, i0 = (0, 0) if window is None else (window[0].start, window[1].start)
+    ny, nx = shape
+    # Of two windows that share cells and are cut from the same rows of cells, the file holds a corner of the place.
+    for j, i in ((0, 0), (0, nx - 1), (ny - 1, 0), (ny - 1, nx - 1)):
+        here_lat, here_lon = (float(v) for v in grid.ij_to_latlon(i0 + i + 1.0, j0 + j + 1.0))
+        away = np.abs(lat - here_lat) + np.abs((lon - here_lon + 180.0) % 360.0 - 180.0)
+        jj, ii = np.unravel_index(int(np.argmin(away)), away.shape)
+        if away[jj, ii] > 0.3 * cell:
+            continue
+        dj, di = int(jj) - j, int(ii) - i      # file cell = place cell + (dj, di)
+        rows = slice(max(0, -dj), min(ny, lat.shape[0] - dj))
+        columns = slice(max(0, -di), min(nx, lat.shape[1] - di))
+        return ((rows, columns), (slice(rows.start + dj, rows.stop + dj),
+                                  slice(columns.start + di, columns.stop + di)))
+    return None, None
+
+
 def _glibc_expf_array(x):
     """glibc 2.39 ``expf`` over a float32 array, the same bits.
 
@@ -1975,8 +2056,11 @@ def oml_cold_start_fields(cfg) -> frozenset:
 def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
                          dycore_state_workspace=None, radiation=None,
                          radiation_start_time=None, radiation_latitude=None,
-                         radiation_longitude=None):
-    """Upload one CPU-restored domain into a production ``DomainState``."""
+                         radiation_longitude=None, starts_the_run=True):
+    """Upload one CPU-restored domain into a production ``DomainState``.
+
+    ``starts_the_run=False`` is a nest that starts later than the run: it keeps its file's W.
+    """
     import cupy as cp
     from gpuwm.core.state import DomainState
 
@@ -2149,7 +2233,9 @@ def restore_domain_state(restored: RestoredDomain, cfg, *, scratch_arena=None,
     # namelist key has no translation in this door.
     # A WRF restart carries the producing run's own W (W_2), which wrf.exe
     # reads and integrates on; only a real.exe cold start diagnoses it.
-    if not warm:
+    # So does a nest that starts later than the run (start_of_simulation
+    # in start_em.F:1475): its file's W stands as it is, zero or not.
+    if not warm and starts_the_run:
         from gpuwm.ingest.wrfinput_startup import initialize_wrfinput_vertical_velocity
         initialize_wrfinput_vertical_velocity(
             state, restored, cfg,
@@ -2242,6 +2328,7 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
     # told how many lake cells the file holds so its line can say why it
     # binds none of them when the land use names none.
     from gpuwm.ingest.lake_state import knowing_input_lake_cells
+    from gpuwm.core.noahmp_runtime import start_leaf_area
     driver = knowing_input_lake_cells(raw.get("LAKEMASK"), initialize_physics)(
         state, cfg, landmask=raw["LANDMASK"], tsk=raw["TSK"],
         irrigation=raw.get("IRRIGATION"), irr_ph_field=raw.get("IRR_PH_FIELD"),
@@ -2271,6 +2358,7 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
         **wrfinput_ruc_mosaic_inputs(restored, cfg),
         **px_inputs(raw, cfg),
         **wrfinput_lake_physics_inputs(restored, cfg),
+        **start_leaf_area(cfg, lai),
         **ocean_input_fields(cfg, raw),
         **({"fire_static_data": fire_static_fields(restored, cfg)}
            if int(getattr(cfg, "ifire", 0)) == 2 else {}),
@@ -2307,6 +2395,7 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
     # after this initialization, every one with its shape and name rules
     # (gpuwm.ingest.wrfrst.apply_warm_start_physics); the cold-start alias
     # pass would read a restart's staggered PBL carriers as surface inputs.
+    from gpuwm.core.landuse import lcz_as_urban
     warm = getattr(restored, "warm_start", None) is not None
     oml_initialized = oml_cold_start_fields(cfg)
     for field in (() if warm else driver.fields):
@@ -2348,6 +2437,9 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
                 # Registry TKE_PBL is staggered; KEPS writes the mass
                 # levels and never consumes the extra allocated top word.
                 value = value[:-1]
+            if field == "ivgtyp" and int(getattr(cfg, "sf_urban_physics", 0)) == 0:
+                # The file's LCZ classes run as ISURBAN, as landuse.ivgtyp has them.
+                value = lcz_as_urban(value, restored.global_attributes.get("MMINLU"))
             if value.shape != driver.fields[field].shape:
                 raise ValueError(
                     f"WRF physics field {aliases[0]} shape {value.shape} != "
@@ -2399,7 +2491,9 @@ def initialize_wrfinput_physics(state, restored, cfg, *, radiation=None,
             from gpuwm.static.rust_bridge import wrf_noah_snow_albedo
             driver.fields["snoalb"][...] = cp.asarray(wrf_noah_snow_albedo(
                 init_params.veg[:, VEG_COLS.index("maxalb")],
-                raw.get("IVGTYP", raw["LU_INDEX"])), dtype=cp.float32)
+                # With an urban model too: the table has no row for LCZ 51-61.
+                lcz_as_urban(raw.get("IVGTYP", raw["LU_INDEX"]), restored.global_attributes["MMINLU"])),
+                dtype=cp.float32)
         from gpuwm.core.noah import initialize_noah_liquid_water
         from gpuwm.core.physics import NOAH_LAYER_THICKNESS_M
         if int(cfg.sf_surface_physics) == 7:
@@ -3283,8 +3377,9 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
                 required_records.append(
                     (gpu_name, wrf_name, side_name, value_name, tendency_name))
         origin = times[0]
-        if origin.strftime("%Y-%m-%d_%H:%M:%S") != str(restored.global_attributes.get("START_DATE")):
-            raise ValueError("wrfbdy first Times record differs from wrfinput START_DATE")
+        if origin.strftime("%Y-%m-%d_%H:%M:%S") != file_simulation_start(restored.global_attributes):
+            raise ValueError("wrfbdy first Times record differs from the simulation start of "
+                             "the initial file")
         starts = [(time - origin).total_seconds() for time in times]
         forcing_intervals = [
             later - earlier for earlier, later in zip(starts, starts[1:])]
@@ -3420,6 +3515,28 @@ def read_wrfbdy(path: str | Path, *, run_seconds: float,
 # ==========================================================================
 
 
+def restored_rows(restored, first: int, rows: int):
+    """``restored`` reduced to ``rows`` of its rows, from ``first``.
+
+    A field is windowed by the file's own shape: its second-to-last extent
+    is the domain's rows, or one more on the y faces.  Coordinates, profiles
+    and constants pass whole.
+    """
+    from dataclasses import replace
+
+    ny, nx = np.asarray(restored.raw["MU"]).shape
+    raw = {}
+    for name, value in restored.raw.items():
+        shape = np.shape(value)
+        if len(shape) >= 2 and shape[-1] in (nx, nx + 1) and shape[-2] in (ny, ny + 1):
+            stop = int(first) + int(rows) + (shape[-2] - ny)
+            value = value[..., int(first):stop, :]
+        raw[name] = value
+    held = getattr(restored, 'file_rows', None)
+    return replace(restored, raw=MappingProxyType(raw),
+                   file_rows=(int(first) + (0 if held is None else held[0]), int(rows)))
+
+
 @dataclass(frozen=True)
 class WrfinputMetadata:
     """Everything a door needs from a wrfinput without decoding a field.
@@ -3475,6 +3592,23 @@ class WrfinputMetadata:
             for name in sorted(_WRFINPUT_GEOMETRY_DIMENSIONS)})
 
 
+def file_simulation_start(attributes: Mapping[str, object]) -> str:
+    """The start of the simulation a WRF file belongs to, as WRF stamps it.
+
+    real.exe's files carry it as ``START_DATE``.  In a restart file that
+    attribute is the start of the RUN that wrote it (share/output_wrf.F:343-359
+    reads the namelist's ``start_*``), so a file written by a run that was
+    itself restarted names the earlier restart instant there, and
+    ``SIMULATION_START_DATE`` (:361-376) is the simulation's.  Named breakage:
+    ``run --restart-from`` of the second restart in a chain was refused as
+    files "written for" another start.
+    """
+    names = ["START_DATE"]
+    if int(float(attributes.get("FLAG_RESTART", 0) or 0)) == 1:
+        names.insert(0, "SIMULATION_START_DATE")
+    return str(next((attributes[name] for name in names if name in attributes), ""))
+
+
 def read_wrfinput_metadata(path: str | Path) -> WrfinputMetadata:
     """Read one wrfinput's geometry and physics identity, no fields."""
     path = Path(path)
@@ -3505,7 +3639,7 @@ def read_wrfinput_metadata(path: str | Path) -> WrfinputMetadata:
             {name: int(value) for name, value in dimensions.items()}),
         mp_physics=resolved["MP_PHYSICS"],
         sf_surface_physics=resolved["SF_SURFACE_PHYSICS"],
-        start_date=str(attrs.get("START_DATE", "")),
+        start_date=file_simulation_start(attrs),
         global_attributes=MappingProxyType(attrs), has_qv=has_qv,
         has_radar_tendency=has_radar_tendency)
 

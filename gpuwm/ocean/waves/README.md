@@ -115,6 +115,21 @@ measured host CPU usage was close to one core during the shared-card run. The
 asynchronous shared ocean ABI avoids those per-step host reads. Neither shared
 card utilization nor cumulative process CPU establishes a GPU-idle interval.
 
+Files the forecast door fetches with `--waves on`: the sea floor (NOAA ETOPO 2022,
+491 MB, checked against its checksum) and NDBC's station table, both once and
+kept under `~/.gpuwm/cache/waves/inputs` (`GPUWM_WAVES_CACHE` names another
+cache), and the GFS wave and wind forecast of the start. At most four
+connections go to one of the servers of the kept files, and the start of the
+forecast shows which file comes and how far it is. A server that sends nothing
+for 30 s is given up. The sea floor then comes from NOAA's OceanWatch server as
+the box around the grid. Its field is the same, except in the boxes around the
+ice of Greenland and Antarctica listed in `coupled_sources.v1.json`: there it
+holds the ice surface and is not used. Where no server helps, the forecast stops
+with one sentence that names the file and the addresses.
+`GPUWM_WAVES_BATHYMETRY=FILE` and `GPUWM_WAVES_STATIONS=FILE` name copies of your
+own; they may also be laid in that folder, as `bathymetry/etopo2022-bed-60s.nc`
+and `stations/stations.txt`.
+
 Lakes (new in 3.0.1, opt-in with `--waves on`; checked on one case, a Lake
 Superior gale on 5 November 2026 at 12 km for 9 hours against three NDBC
 buoys; lake ice by a unit test only; not validated against a season of buoys): the forecast door passes the

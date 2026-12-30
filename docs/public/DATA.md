@@ -953,10 +953,10 @@ gpuwm fetch-geog
   else.
 - **Size:** ~2.2 GB download, ~32 GB unpacked for the default set.
   `--datasets wrf` stages what a regional forecast reads (~1.3 GB
-  download, ~17 GB unpacked) and leaves out the other six default
-  datasets (~4 GB unpacked): the two land-use archives only `gpuwm mesh`
-  reads, and the lake-depth and orographic-drag sets that a
-  namelist option selects; `--datasets mesh` narrows the other way. Both
+  download, ~19 GB unpacked) and leaves out the other four default
+  datasets (~2 GB unpacked): the two land-use archives only `gpuwm mesh`
+  reads, and the two orographic sets (`orogwd_10m`, `varsso_10m`) that
+  `gwd_opt = 1` and `topo_wind = 1` select; `--datasets mesh` narrows the other way. Both
   read the `soilgrids` archive (864 MB, ~13 GB unpacked), which holds the
   default soil categories: `--datasets mesh` stages all seven of its
   folders, and `--datasets wrf` only the two it reads, `texture_top` and
@@ -967,6 +967,14 @@ gpuwm fetch-geog
 - **Resumable and idempotent:** an interrupted download resumes from
   its byte offset; a staged, valid dataset is never re-downloaded;
   re-running the command is always safe.
+- **Your own WPS_GEOG folders stay as they are:** a dataset folder that
+  `gpuwm` did not download is never moved, renamed or replaced. When tiles
+  are missing in one, the command names them and stops before any download.
+  `gpuwm fetch-geog --config FILE --tiles` then fetches the tiles one run
+  needs into `regional` beside it, and `--root NEW_FOLDER` loads whole
+  datasets into another folder. The terrain repair east of 180 degrees
+  is not written into such a folder either. A folder `gpuwm` downloaded itself is
+  loaded again when files are missing in it.
 - **Verified:** every archive must match its packaged size + SHA-256
   pin before extraction, every extracted dataset must carry a parsing
   WPS `index` file (the same bar `gpuwm doctor` applies), and a local
@@ -1141,12 +1149,12 @@ does not cover keep the 30-arc-second baseline.
 
 | field | source | resolution | published over | terms |
 |---|---|---|---|---|
-| land use (default) | CGLC-MODIS-LCZ (Demuzere, He, Martilli, Zonato 2023, doi:10.5281/zenodo.7670653), one 2.28 GB GeoTIFF fetched once and checked against its published size and MD5 | 100 m, 2018 | 60 S to 78 N, all longitudes | CC BY 4.0, attribution required |
-| land use (`landcover_source = "annual-nlcd"`) | Annual NLCD Collection 1 (MRLC), the year nearest the case | 30 m | conterminous United States | public domain |
+| land use (default) | CGLC-MODIS-LCZ (Demuzere, He, Martilli, Zonato 2023, doi:10.5281/zenodo.7670653), one 2.28 GB GeoTIFF of which a domain loads the blocks it covers, each checked against sums taken from the pinned file | 100 m, 2018 | 60 S to 78 N, all longitudes | CC BY 4.0, attribution required |
+| land use (`landcover_source = "annual-nlcd"`) | Annual NLCD Collection 1 (MRLC), the year nearest the case (1985 to 2025), by window from MRLC's map service | 30 m | conterminous United States | public domain |
 | terrain (default abroad) | Copernicus DEM GLO-30 | ~30 m | 90 S to 84 N | Copernicus DEM licence, attribution required |
 | terrain (default in the US) | USGS 3DEP 1/3 arc-second | ~10 m | conterminous United States | public domain |
 | terrain (on request) | SRTM 1 arc-second v3 (OpenTopography mirror) | ~30 m | 56 S to 60 N | public domain |
-| soil texture | SoilGrids v2 (ISRIC WCS) | 250 m | global | CC BY 4.0, attribution required |
+| soil texture | SoilGrids v2 (ISRIC WCS, then ISRIC's file server) | 250 m | global | CC BY 4.0, attribution required |
 
 CGLC-MODIS-LCZ is built from the Copernicus Global Land Service LC100 v3
 (Buchhorn et al. 2020) and the global Local Climate Zone map (Demuzere et
@@ -1240,13 +1248,27 @@ bridges, the case data and the card locks can be shared.
   requests and another's is not enforced, and one account's lock cannot
   stop another account's fetch.
 
+## A computer without a connection
+
+1. While there is a connection, `gpuwm fetch --prefetch CONFIG` brings the
+   geography, the lookup tables of that configuration's physics and the
+   observed soil, snow and ice files its start reads; the forcing comes with
+   `gpuwm fetch` as usual.
+2. Then set `GPUWM_OFFLINE=1`. gpuwm opens no connection to another computer.
+   A command that lacks a file stops at once and names the command that brings
+   it. An observed start file that is missing is left out, as when its server
+   does not answer, and the log says so.
+3. Lookup tables can also come from a folder of a computer that has them, for
+   example `gpuwm fetch-tables --schemes tempo --from DIR`.
+
 ## Disk budget summary
 
 | item | size | when |
 |---|---|---|
 | Geography of one forecast's domains (`gpuwm go`) | 73 MB download, 241 MB on disk for 720 km across Missouri | once per area |
-| WPS_GEOG static tree of the whole world (`gpuwm fetch-geog`) | ~2.2 GB download, ~32 GB unpacked; `--datasets wrf` stages ~1.3 GB download, ~17 GB unpacked and leaves out the other six default datasets (~4 GB unpacked) | once |
-| CGLC-MODIS-LCZ land cover (`[static.highres]`, default) | 2.28 GB | once per `cache_root` |
+| WPS_GEOG static tree of the whole world (`gpuwm fetch-geog`) | ~2.2 GB download, ~32 GB unpacked; `--datasets wrf` stages ~1.3 GB download, ~19 GB unpacked and leaves out the other four default datasets (~2 GB unpacked) | once |
+| CGLC-MODIS-LCZ land cover (`[static.highres]`, default) | 0.24 MB for a 45 km nest, 2.1 MB for 207 x 270 km; 2.28 GB with `gpuwm fetch --prefetch CONFIG` or `GPUWM_LANDCOVER_WHOLE=1` | once per area; the whole file once per `cache_root` |
+| Annual NLCD land cover (`landcover_source = "annual-nlcd"`) | 15 MB for a 100 km nest, 320 MB for 540 x 540 km; at most the whole map, about 1.4 GB and 2.8 GB on disk | once per area and year; the whole map once per year of the map |
 | GFS subsets | ~3.3 KB/deg2/h (e.g. ~3 MB/h at 30x30 deg) | per case |
 | HRRR, `--mode full-file` (the default on a cycle NOMADS serves) | ~1.2 GB/h (~22 GB for f00..f18) -- `wrfnat` up to 807 MB + `wrfprs` up to 456 MB, measured | per case |
 | HRRR, the default record subset (the AWS archive) | ~0.64 GB/h (~12 GB for f00..f18), measured; 0.57 GB/h without the analysed aerosol. HRRR's own vertical velocity and cloud, ice and rain numbers are 8 to 10 % of an analysis hour and about 16 % of a forecast hour; `--native-extras none` leaves them out, and a start from that has no vertical motion and no numbers | per case |

@@ -43,6 +43,34 @@ def test_streamed_checkpoint_classifies_extra_output_without_dropping_state(monk
     assert not (tmp_path / "restart.npz").exists()
 
 
+@pytest.mark.parametrize("lifecycle, kept", [("NOT_STARTED", False), ("STARTED", True), (None, True)])
+def test_a_nest_that_waits_for_its_start_leaves_its_reflectivity_out(monkeypatch, tmp_path, lifecycle, kept):
+    """A whole run has none for it; in tiles the store's zeros were written into the file."""
+    value = np.zeros((2, 2), dtype=np.float32)
+    store = {"state/thp": value, "scratch/refl_10cm": value.copy()}
+    monkeypatch.setattr(physics_inventory, "carrier_manifest", lambda state: {"state/thp": value})
+
+    def inspect_header(setup, template, stored, elapsed):
+        assert ("scratch/refl_10cm" in stored) is kept and "state/thp" in stored
+        raise ReachedValidatedHeader
+
+    monkeypatch.setattr(restart_stream, "domain_header_view", inspect_header)
+    with pytest.raises(ReachedValidatedHeader):
+        restart_stream.write_streamed_restart(
+            tmp_path / "restart.npz", store, object(), setup=object(), template_state=object(),
+            scalars={"elapsed_seconds": 0.0}, check_pinned=False,
+            tree_header=None if lifecycle is None else {"domain_lifecycle": lifecycle})
+    assert "scratch/refl_10cm" in store          # the run's own store keeps its slot
+
+
+@pytest.mark.parametrize("started, slots", [(True, ("refl_10cm", "uh_follow_window")), (False, ("uh_follow_window",))])
+def test_beside_storm_nests_a_waiting_nest_names_no_reflectivity(started, slots):
+    from types import SimpleNamespace as NS
+    plane = np.zeros((2, 2), dtype=np.float32)
+    state = NS(_scratch={"refl_10cm": plane, "uh_follow_window": plane})
+    assert restart._lifecycle_checkpoint_slots(NS(state=state, _started=started)) == slots
+
+
 def test_streamed_checkpoint_uses_domain_lightning_ratio(monkeypatch, tmp_path):
     from gpuwm.core.gsd_diagnostics import domain_lightning_threat_host
 

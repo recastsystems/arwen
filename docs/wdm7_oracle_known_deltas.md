@@ -4,6 +4,8 @@ The source is WRF v4.6.1 at `d66e442fccc04111067e29274c9f9eaccc3cef28`,
 `phys/module_mp_wdm7.F`, distributed under WRF's public-domain statement.
 `module_mp_radar.F`, `module_model_constants.F` and `libmassv.F` have the same provenance.
 No external WDM tables are required.
+That is `wdm7_version = "wrf_480"`, the code of WRF 4.6.1 to 4.8.0. The default
+is `wrf_481`, WRF 4.8.1's.
 
 The CUDA unit retains stock WRF rain transport, condensation limits, PLM index
 updates, melting and number arithmetic. The prior modified reference arms are

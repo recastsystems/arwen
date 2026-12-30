@@ -119,3 +119,14 @@ def mass_loading_species(mp) -> tuple[str, ...] | None:
 
 # WRF Registry.EM_COMMON package rows carrying a qs mass species.
 PORTED_WRF_SNOW_SELECTORS = (7, 95)
+
+
+def short_step_note(cfg):
+    """What a run says at its start when its steps are far shorter than its microphysics is made for, or None.
+
+    CAM 5.1 writes the rain and snow of the air anew in every call, as if what forms in the step fell steadily: the shorter the
+    step, the more of it the air holds.  WRF's own compiled module does the same."""
+    if int(getattr(cfg, "mp_physics", 0) or 0) != 11 or float(getattr(cfg, "dt", 0.0) or 0.0) >= 60.0:
+        return None
+    return ("CAM 5.1 microphysics (mp_physics = 11) is made for steps of many minutes. With the short steps of a fine grid its "
+            "rain and snow amounts come out far too large, in WRF as well. mp_physics 8, 10 or 28 suit this grid.")

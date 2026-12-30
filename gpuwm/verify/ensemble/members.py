@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 from gpuwm.ensemble.gust import INPUTS as GUST_INPUTS, OPTIONAL as GUST_OPTIONAL, host_gust
+from gpuwm.filesystem_paths import matching_paths
 from gpuwm.io import npfiles
 
 RCP = 287.04 / 1004.5
@@ -90,7 +91,7 @@ class WrfoutMember(Member):
     def __init__(self, row):
         super().__init__(row)
         path = Path(row["path"])
-        files = sorted(glob.glob(str(path / "wrfout_d0*"))) if path.is_dir() else sorted(glob.glob(str(path)))
+        files = matching_paths(path / "wrfout_d0*" if path.is_dir() else path)
         if not files:
             raise FileNotFoundError(f"member {self.id}: no wrfout files at {path}")
         self.files = {parse_time(os.path.basename(f)): f for f in files}
@@ -104,6 +105,12 @@ class WrfoutMember(Member):
         try:
             g = lambda n: np.asarray(d.variables[n][0], np.float32)  # noqa: E731
             land = g("LANDMASK") if "LANDMASK" in d.variables else None
+            if land is not None and "LU_INDEX" in d.variables and hasattr(d, "ISICE"):
+                # A cell that started under sea ice is land in LANDMASK, in WRF's files as in ours.
+                from gpuwm.ingest.ice_snow import UNDER_ICE_FIELDS, ground_under_ice
+                told = {n: g(n) for n in ("LU_INDEX", *UNDER_ICE_FIELDS) if n in d.variables}
+                land = np.asarray(ground_under_ice({"LANDMASK": land, **told}, {
+                    n: int(getattr(d, n, -1)) for n in ("ISICE", "ISWATER", "ISLAKE")})[0], np.float32)
             if land is not None and "LAKEMASK" in d.variables:
                 land = np.where(g("LAKEMASK") > 0.5, 0.0, land).astype(np.float32)
             self.dx_km = float(getattr(d, "DX", 3000.0)) / 1000.0
@@ -129,7 +136,8 @@ class WrfoutMember(Member):
             out = {"t2": g("T2"), "td2": td_from_q(g("Q2"), g("PSFC"), g("T2")), "psfc": g("PSFC")}
             u, w = g("U10"), g("V10")
             if "COSALPHA" in v:
-                ca, sa = g("COSALPHA"), g("SINALPHA")
+                from gpuwm.static.projection import dataset_sinalpha
+                ca, sa = g("COSALPHA"), np.asarray(dataset_sinalpha(d), np.float32)
                 u, w = u * ca - w * sa, w * ca + u * sa
             out.update(u10=u, v10=w, ws10=np.hypot(u, w))
             if "REFL_10CM" in v:
@@ -177,7 +185,8 @@ class WrfoutMember(Member):
             w = 0.5 * (vv[:, js, is_] + vv[:, js + 1, is_]).T
             if "COSALPHA" in v:
                 ca = np.asarray(v["COSALPHA"][0], np.float64)[js, is_][:, None]
-                sa = np.asarray(v["SINALPHA"][0], np.float64)[js, is_][:, None]
+                from gpuwm.static.projection import dataset_sinalpha
+                sa = np.asarray(dataset_sinalpha(d), np.float64)[js, is_][:, None]
                 u, w = u * ca - w * sa, w * ca + u * sa
             return {"t": (p, t), "u": (p, u), "v": (p, w)}
         finally:
@@ -217,7 +226,7 @@ class PoolMember(Member):
                 self.files[parse_time(str(r["valid_time"]))] = str(root / r["path"])
             self._cache = (None, None)
             return
-        files = sorted(glob.glob(str(root / "*.nc"))) + sorted(glob.glob(str(root / "*.npz")))
+        files = matching_paths(root / "*.nc") + matching_paths(root / "*.npz")
         if self.coordinates is not None:
             files = [f for f in files if Path(f) != self.coordinates]
         if not files:
@@ -361,7 +370,7 @@ KINDS = {"wrfout": WrfoutMember, "pool": PoolMember, "npz-extract": NpzExtractMe
 def expand(entry: dict) -> list[dict]:
     """Rows for every member of a ``gpuwm go --members N --keep-member-files`` run folder."""
     root = Path(entry["path"])
-    dirs = sorted(glob.glob(str(root / "**" / "members" / "member-*" / "wrfout"), recursive=True))
+    dirs = sorted(glob.glob(os.path.join(glob.escape(str(root)), "**", "members", "member-*", "wrfout"), recursive=True))
     dirs = [d for d in dirs if ".ensemble-resume" not in d]
     rows = []
     for d in dirs:

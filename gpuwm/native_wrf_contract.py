@@ -260,9 +260,20 @@ def write_native_static_cache(
     its statics cannot publish a cache its own forecast refuses to load.
     """
 
+    path = Path(path)
+    names = _write_native_static_arrays(path, fields)
+    return {
+        "path": path.name,
+        "bytes": path.stat().st_size,
+        "sha256": _sha256(path),
+        "fields": names,
+    }
+
+
+def _write_native_static_arrays(path: Path, fields: Mapping[str, object], *, workers=None) -> list[str]:
+    """Write the arrays before a standalone or combined geometry receipt."""
     if "HGT_M" in fields and "LANDMASK" in fields:
         require_land_terrain(fields["HGT_M"], fields["LANDMASK"])
-    path = Path(path)
     if path.exists():
         raise FileExistsError(f"refusing to overwrite native static cache {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -278,17 +289,15 @@ def write_native_static_cache(
     if not arrays:
         raise ValueError("native static cache cannot be empty")
     try:
-        npfiles.savez(temporary, **arrays)
+        if workers is None:
+            npfiles.savez(temporary, **arrays)
+        else:
+            npfiles.write_archive(temporary, arrays, workers=workers)
         os.replace(temporary, path)
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    return {
-        "path": path.name,
-        "bytes": path.stat().st_size,
-        "sha256": _sha256(path),
-        "fields": list(arrays),
-    }
+    return list(arrays)
 
 
 def write_native_geometry_receipt(
@@ -565,14 +574,11 @@ def load_native_static_cache(
 
 
 def verify_native_static_receipt(
-    receipt_path: Path, static_input: Path, grid, cfg, *, relocating: bool = False,
+    receipt_path: Path, static_input: Path, grid, cfg,
 ) -> dict[str, object]:
     """Require a geometry and SHA-bound native static cache receipt."""
 
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-    if relocating:
-        from gpuwm.static.sampling_contract import require_relocation_sampling_contract
-        require_relocation_sampling_contract(receipt.get("static_sampling_contract"))
     if (receipt.get("schema") != "gpuwm-native-static-direct-v1"
             or receipt.get("status") != "PASS"):
         raise ValueError("unrecognized or non-PASS native static receipt")
@@ -635,10 +641,11 @@ def validate_wps_geometry(exp, wps_namelist: Path, *, source_name: str):
         raise ValueError(
             f"{label} experiment geometry resolved to {len(expected_grids)} "
             f"grids for {len(exp.domains)} domains")
+    from gpuwm.fortran_namelist import read_namelist_text
     from gpuwm.wps_domain_ids import domain_ids_from_wps_text, validated_domain_order
     expected_ids = validated_domain_order(exp.domains)
     wps_ids = domain_ids_from_wps_text(
-        Path(wps_namelist).read_text(encoding="utf-8-sig"), len(wps_grids))
+        read_namelist_text(wps_namelist), len(wps_grids))
     if wps_ids != expected_ids:
         raise ValueError(f"WPS/experiment domain identity mismatch: WPS {wps_ids}, experiment {expected_ids}")
     slots = {grid_id: slot for slot, grid_id in enumerate(expected_ids, start=1)}
@@ -694,9 +701,6 @@ def validate_native_lambert_contracts(
                                            source_name=source_name)
     label = source_name.upper()
     vertical = exp.vertical
-    if vertical.hybrid_opt != 2:
-        raise ValueError(
-            f"{label} direct export currently requires WRF hybrid_opt=2")
     # The vertical ladder refusals below speak in the mapped door's
     # voice (UX finding R2, walk C step 5): an import-namelist config
     # declares a level count and no explicit ladder -- the shape every

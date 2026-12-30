@@ -269,7 +269,7 @@ def cohorts_for_run(fallback, members, *, member_order, hydro_settings, cards, p
     """
     from gpuwm.core.mynn_pbl_scratch import (
         mynn_pricing_memory, mynn_pricing_resident_chunk, mynn_rank_chunk_candidates, resolve_mynn_column_chunk)
-    from gpuwm.core.preflight import estimate_experiment
+    from gpuwm.core.resident_main import ordinary_storage_estimate
     from gpuwm.core.streaming import options_for_domain
     from gpuwm.ensemble.optional_routing import member_settings_scope
     cards = tuple(cards)
@@ -302,7 +302,7 @@ def cohorts_for_run(fallback, members, *, member_order, hydro_settings, cards, p
                     with member_settings_scope(prepared, inherited_settings=hydro_settings[member]):
                         # One wave of radiation columns: a member of a cohort widens only into its own share
                         # (gpuwm.core.resident_admission.SharedCard).
-                        known[key] = member_price(estimate_experiment(prepared.experiment,
+                        known[key] = member_price(ordinary_storage_estimate(prepared.experiment,
                             forcing_interval_seconds=interval, profile=profiles.get(device),
                             vram_gib=card.total_bytes / (1024 ** 3)))
                 rows.append(known[key])

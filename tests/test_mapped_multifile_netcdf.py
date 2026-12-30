@@ -17,6 +17,7 @@ shapes are exact and the failures are legible.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import netCDF4
@@ -406,6 +407,21 @@ def test_a_layer_value_the_file_does_not_have_is_refused(tmp_path):
     path = _write(tmp_path / "layer.json", mapping)
     with pytest.raises(ValueError, match="layer_value=55.0 matches 0 entries"):
         decode_mapped_source(path, files)
+
+
+def test_a_depth_unit_written_out_in_full_is_the_same_unit(tmp_path, monkeypatch):
+    """``centimeters`` in the file, ``cm`` in the mapping, which takes no longer spelling."""
+
+    monkeypatch.setenv("GPUWM_MAPPED_ENGINE", os.environ.get("GPUWM_MAPPED_ENGINE", "python"))
+    files = _corpus(tmp_path / "corpus")
+    path = _write(tmp_path / "mapping.json", _mapping())
+    expected = decode_mapped_source(path, files)[0].fields["soil_temperature"].values
+    for source in files:
+        with netCDF4.Dataset(source, "a") as dataset:
+            if "tsoil" in dataset.variables:
+                dataset.variables["level"].units = "centimeters"
+    soil = decode_mapped_source(path, files)[0].fields["soil_temperature"].values
+    np.testing.assert_array_equal(soil, expected)
 
 
 def test_the_layer_slice_keys_are_atomic(tmp_path):

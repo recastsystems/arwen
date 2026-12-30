@@ -45,6 +45,29 @@ def feedback_fields(opt_run=3,opt_soil=1,dveg=4,soiltstep=0.0,opt_tdrn=0,noahmp_
         "tsk", "snowc", "acsnow", "acsnom") if not (int(opt_soil)==4 and name.endswith("_3d")) and name not in ("taussxy", "rs", "smcwtdxy", "rechxy", "smoiseq") and name not in groundwater_no_feedback)
 
 
+def fields_fed_back(cfg):
+    """:func:`feedback_fields` of one domain's Noah-MP options."""
+    from gpuwm.core.noahmp_runoff_split import carrier_of
+    return feedback_fields(carrier_of(cfg), getattr(cfg, "opt_soil", 1), getattr(cfg, "dveg", 4), getattr(cfg, "soiltstep", 0.0),
+                           getattr(cfg, "opt_tdrn", 0), getattr(cfg, "noahmp_output", 1), getattr(cfg, "opt_irr", 0), getattr(cfg, "opt_crop", 0))
+
+
+def default_feedback_operators(node):
+    """``{field: operator}`` of Noah-MP's own Registry ``u`` rows, for a nest and its parent at the default options.
+
+    Any other option takes :func:`feedback_selected_noahmp`, which writes the same rows.
+
+    BREAKAGE IT PREVENTS: at the default options a two-way nest fed back SNOW, SNOWH and CANWAT, but not the snow
+    layers (ISNOW, SNICE, SNLIQ, TSNO, ZSNSO) nor the canopy water they are the sum of.  The parent's snow then
+    differed from the water in its own layers, and its next step stopped with "Water budget problem in NOAHMP LSM" as
+    soon as the difference passed 0.1 mm; below that it went on with a snow cover that did not belong together.
+    """
+    pair = [getattr(getattr(domain, "cfg", None), "run", None) for domain in (node.parent, node)]
+    if any(int(getattr(cfg, "sf_surface_physics", 0)) != 4 or selected_noahmp(cfg) for cfg in pair):
+        return {}
+    return {name: "ipick" if name == "isnowxy" else "pick" for name in fields_fed_back(pair[0])}
+
+
 def feedback_selected_noahmp(node, reg, *, spec_zone, chunk_shape):
     """Commit bounded words into the canonical parent, including host stores.
 
@@ -70,8 +93,7 @@ def feedback_selected_noahmp(node, reg, *, spec_zone, chunk_shape):
     snow_modes = tuple(int(getattr(cfg, "opt_alb", 2)) == 3 for cfg in (pcfg, ccfg))
     if any(snow_modes) and not all(snow_modes):
         raise ValueError("snow from papers requires opt_alb=3 on both feedback domains")
-    from gpuwm.core.noahmp_runoff_split import carrier_of
-    names = feedback_fields(carrier_of(pcfg),getattr(pcfg,"opt_soil",1),getattr(pcfg,"dveg",4),getattr(pcfg,"soiltstep",0.0),getattr(pcfg,"opt_tdrn",0),getattr(pcfg,"noahmp_output",1),getattr(pcfg,"opt_irr",0),getattr(pcfg,"opt_crop",0))
+    names = fields_fed_back(pcfg)
     if all(snow_modes):
         names += ("taussxy", "snicar_statexy")  # effective radius is physical state for this option
         laps = tuple(int(getattr(cfg, "snicar_lap_opt", 0) or 0) > 0 for cfg in (pcfg, ccfg))

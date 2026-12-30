@@ -63,7 +63,7 @@ def synthetic_preparation(run=None, *, specific=True):
     # the default, keeps 33 x 32), and the source's span grows with it.
     nx = max(33, 2 * int(getattr(template, "spec_bdy_width", 5) or 5) + 4)
     span = 3.0 * nx / 33
-    cfg = replace(template, nx=nx, ny=nx - 1, nz=7, dx=12000.0,
+    cfg = replace(template, nx=nx, ny=nx - 1, whole_nest=None, nz=7, dx=12000.0,
                   dy=12000.0, moist=True, terrain_opt=1,
                   mp28_aerosol_source="analysis" if aerosol_aware else "synthetic",
                   wif_climatology_path="", use_rap_aero_icbc=False, chem_sources="")

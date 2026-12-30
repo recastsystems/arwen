@@ -50,6 +50,23 @@ def test_modis_fpar_is_exactly_the_default_selection(tmp_path):
     assert fpar == replace(default, resolution_tokens=("modis_fpar",))
 
 
+@pytest.mark.parametrize("token", [
+    "gmted2010_30s", "modis_30s_lake", "albedo_modis", "maxsnowalb_modis"])
+def test_a_wps_name_of_a_default_dataset_is_the_default_selection(tmp_path, token):
+    """`modis_30s_lake+default` named the land use `default` already reads
+    and was refused as a dataset gpuwm does not build."""
+    default = GeogSelection.from_tokens(tmp_path, "default")
+    assert GeogSelection.from_tokens(tmp_path, f"{token}+default") == replace(
+        default, resolution_tokens=(token, "default"))
+    assert geog_landuse_category_count(token) == 21
+
+
+def test_lowres_is_the_low_resolution_inventory(tmp_path):
+    five = GeogSelection.from_tokens(tmp_path, "5m")
+    assert GeogSelection.from_tokens(tmp_path, "lowres") == replace(
+        five, resolution_tokens=("lowres",))
+
+
 def test_every_selectable_land_use_has_its_geogrid_category_count():
     landuse = {table["landuse"] for table in _GEOG_TOKEN_DIRECTORIES.values()
                if "landuse" in table} | {_DEFAULT_GEOG_DIRS["landuse"]}

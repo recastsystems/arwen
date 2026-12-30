@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 
+from gpuwm.config_authority import config_tables
 from gpuwm.remote_artifact_cache import _hash as _file_sha
 
 SCHEMA = "gpuwm.remote-artifacts.v1"
@@ -98,6 +99,23 @@ def _raw(path, maximum):
 def _stamp(path):
     value = path.stat()
     return value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns
+
+
+def _held(path, stamp, sha256):
+    """The stamp of ``path`` where it still has the bytes ``sha256`` it had at ``stamp``, else None.
+
+    A hard link, a chmod or a backup renews the status time and writes nothing: the file is then read once more
+    (gpuwm.held_file has the rule), and once only for as long as nobody touches it again, in later processes too.
+    """
+    from gpuwm.held_file import still_held
+    from gpuwm.kept_digests import sha256_file
+    return still_held(tuple(stamp), lambda: _stamp(path), lambda found: sha256_file(path) == sha256)
+
+
+def _committed_bytes(event, sha256):
+    """Refuse other bytes than the ones that the writer of a file named when it committed it.  Older jobs name none."""
+    if event.get("sha256") not in (None, sha256):
+        raise ValueError("Committed WRF bytes are not the ones its writer published")
 
 
 def _authority(path, payload, *, sequence=None):
@@ -424,9 +442,13 @@ def _exited(pid):
 def _completion_evidence(record, state, bound, directory, *, commits=None):
     """Re-read the entire completion proof, including on terminal settlement.
 
-    Only small authorities are hashed. Committed WRF files retain the native
-    reader's device/inode/size/mtime/ctime identity; they are never decoded or
-    rehashed by this metadata watcher. All scans retain the existing bounds.
+    Only small authorities are hashed. Committed WRF files are never decoded
+    or rehashed by this metadata watcher. Where the commit event names the
+    writer's checksum they retain device/inode/size/mtime here, and every
+    reader holds the bytes against that checksum (_committed_bytes); the event
+    of an older job names none, and its files retain the native reader's
+    device/inode/size/mtime/ctime identity. All scans retain the existing
+    bounds.
     """
     from gpuwm import remote_worker as rw
     _completion_platform()
@@ -436,19 +458,18 @@ def _completion_evidence(record, state, bound, directory, *, commits=None):
         raise ValueError("Producer completion job directory changed")
     tracked, evidence = [], []
 
-    def track(path, root):
+    def track(path, root, parts=5):
         path = _inside(str(path), root)
-        stamp = _stamp(path)
+        stamp = _stamp(path)[:parts]
         if path.stat().st_uid != os.getuid():
             raise ValueError("Producer completion authority is not owned by this account")
-        tracked.append((path, root, stamp))
-        evidence.append((str(path), stamp))
-        return path, stamp
+        tracked.append([path, root, stamp, None])
+        return tracked[-1]
 
     def metadata(path, root, maximum=rw.MAX_BYTES):
-        path, _ = track(path, root)
-        payload = rw._read(path, maximum)
-        evidence.append(_sha(payload))
+        row = track(path, root)
+        payload = rw._read(row[0], maximum)
+        row[3] = _sha(payload)
         return payload
 
     job_bytes = metadata(directory / "job.json", directory)
@@ -534,8 +555,9 @@ def _completion_evidence(record, state, bound, directory, *, commits=None):
         if (metadata(path, root, 48 * 1024) != payload
                 or started + CLOCK_CORRECTION_MS < _timestamp(owner["started_at"])):
             raise ValueError("Producer completion manifest identity changed")
-        events, stamp = track(manifest["events_path"], root)
-        if stamp[2] > MAX_EVENTS:
+        committed = track(manifest["events_path"], root)
+        events = committed[0]
+        if committed[2][2] > MAX_EVENTS:
             raise ValueError("Producer completion events exceed their metadata bound")
         previous, scanned, resolved, last = 0, 0, False, None
         stream_hash, observed = hashlib.sha256(), []
@@ -561,7 +583,7 @@ def _completion_evidence(record, state, bound, directory, *, commits=None):
                     resolved = True
                 if event.get("event") == "output_committed":
                     _domain(event.get("domain")); _timestamp(event.get("valid_time"))
-                    _source, source_stamp = track(event.get("path"), root)
+                    source_stamp = track(event.get("path"), root, 5 if event.get("sha256") is None else 4)[2]
                     if not 0 < source_stamp[2] <= 16 * 1024**3 or event.get("size_bytes", source_stamp[2]) != source_stamp[2]:
                         raise ValueError("Producer completion committed artifact size changed")
                     observed.append((event, _authority(events, line, sequence=previous)))
@@ -569,8 +591,10 @@ def _completion_evidence(record, state, bound, directory, *, commits=None):
                 or last.get("dry_run") is not False or last.get("run_dir") != str(root)
                 or not isinstance(last.get("summary"), dict)):
             raise ValueError("Producer has no bound executed completion event")
-        track(last.get("receipt_path"), root)
-        evidence.append(stream_hash.hexdigest())
+        run_receipt = track(last.get("receipt_path"), root)
+        if run_receipt[2][2] <= rw.MAX_BYTES:
+            run_receipt[3] = _file_sha(run_receipt[0])
+        committed[3] = stream_hash.hexdigest()
         if root == bound[0] and commits is not None and observed != commits:
             raise ValueError("Producer completion commits changed during preparation")
     # Result publication is the only allowed change, and failure is never a
@@ -580,9 +604,11 @@ def _completion_evidence(record, state, bound, directory, *, commits=None):
         raise ValueError("Producer completion terminal result changed")
     if result is not None and _timestamp(result["ended_at"]) + CLOCK_CORRECTION_MS < latest:
         raise ValueError("Producer completion artifacts postdate the wrapper result")
-    for path, root, stamp in tracked:
-        if _inside(str(path), root) != path or _stamp(path) != stamp:
+    for path, root, stamp, digest in tracked:
+        if _inside(str(path), root) != path or (
+                _stamp(path)[:len(stamp)] != stamp if digest is None else _held(path, stamp, digest) is None):
             raise ValueError("Producer completion evidence changed during validation")
+        evidence.append((str(path), stamp if digest is None else (*stamp[:4], digest)))
     return _sha(_encoded(evidence))
 
 
@@ -745,8 +771,9 @@ def catalog(request, workspace, *, sequence=None, metadata_only=False):
     if selected.get("size_bytes") is not None and selected["size_bytes"] != before[2]:
         raise ValueError("Committed remote WRF byte length changed after publication")
     digest = _file_sha(path)
-    if _stamp(path) != before:
+    if _held(path, before, digest) is None:
         raise ValueError("Committed remote WRF file changed while hashing; refresh its commit")
+    _committed_bytes(selected, digest)
     frame = {"remote_path": str(path), "sha256": digest, "size_bytes": before[2],
              "domain": domain, "valid_time": selected["valid_time"],
              "commit": {"remote_path": str(events_path), "sequence": selected["sequence"],
@@ -764,7 +791,6 @@ def _finite_seconds(value, *, positive=False):
 
 def _progress_schedule(record):
     """Only the immutable, hash-bound TOML supplies the planned save cadence."""
-    import tomllib
     if not record.get("snapshot_config"):
         return None
     path = _inside(record["snapshot_config"], Path(record["snapshot_config"]).parent)
@@ -774,7 +800,7 @@ def _progress_schedule(record):
     # digest binds it. The source file's digest describes a different file.
     if len(raw) > 128 * 1024 or _sha(raw) != record.get("snapshot_sha256"):
         raise ValueError("Progress schedule does not match the saved configuration")
-    config = tomllib.loads(raw.decode("utf-8"))
+    config = config_tables(raw)
     experiment = config.get("experiment", {})
     total = _finite_seconds(experiment.get("run_seconds"), positive=True)
     restart = _finite_seconds(experiment.get("restart_interval_s"))
@@ -967,7 +993,7 @@ def native_progress(record, state):
         if (progress.get("schema") == HEARTBEAT_SCHEMA and progress.get("run_id") == manifest["run_id"]
                 and progress.get("pid") == manifest["pid"] and progress.get("config_digest") == record.get("snapshot_sha256")
                 and _timestamp(progress.get("started_at_utc")) == started
-                and _timestamp(progress.get("updated_at_utc")) >= started):
+                and _timestamp(progress.get("updated_at_utc")) is not None):    # may be earlier: a clock is set back
             heartbeat = progress
             elapsed = progress.get("model_elapsed_seconds")
             if type(elapsed) in (int, float) and math.isfinite(elapsed) and elapsed >= 0:
@@ -1092,7 +1118,7 @@ def stream(request, workspace, output):
             digest.update(block)
             output.write(block)
     output.flush()
-    if copied != frame["size_bytes"] or digest.hexdigest() != frame["sha256"] or _stamp(path) != before:
+    if copied != frame["size_bytes"] or digest.hexdigest() != frame["sha256"] or _held(path, before, frame["sha256"]) is None:
         raise ValueError("Committed frame changed during transfer; incomplete local bytes must be discarded")
 
 

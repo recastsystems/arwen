@@ -36,6 +36,8 @@ def _check(monkeypatch, payload, *, box_major=13):
     monkeypatch.delenv("GPUWM_NO_LOCAL_GPU", raising=False)
     monkeypatch.setattr(doctor, "_nvrtc_header_probe", lambda: payload)
     monkeypatch.setattr(doctor, "_driver_cuda_major", lambda: box_major)
+    monkeypatch.setattr(doctor, "_installed_cupy_wheels",
+                        lambda: [(f"cupy-cuda{box_major}x", box_major)] if box_major else [])
     return doctor._cuda_headers_check()
 
 
@@ -463,6 +465,8 @@ def _cupy_check_with(monkeypatch, evidence, *, box_major=13):
     monkeypatch.setattr(doctor, "_import_probe",
                         lambda module, distribution=None: (False, evidence))
     monkeypatch.setattr(doctor, "_driver_cuda_major", lambda: box_major)
+    monkeypatch.setattr(doctor, "_installed_cupy_wheels",
+                        lambda: [(f"cupy-cuda{box_major}x", box_major)] if box_major else [])
     return doctor._cupy_check()
 
 
@@ -526,15 +530,29 @@ def test_the_driver_only_box_is_not_told_to_reinstall_the_wheel_it_has(
 
 
 def test_a_real_wrong_wheel_still_gets_the_wheel_remedy(monkeypatch):
-    """The majors-disagree branch is untouched: that one IS the wheel."""
+    """A CUDA 12 wheel whose cuBLAS is gone moves to the box's major, the old wheel removed first."""
     check = _paired(
         monkeypatch, [("cupy-cuda12x", 12)],
         {"wheel_runtime": 12090, "driver": 13020, "devices": 1,
          "cublas": "ImportError: libcublas.so.12: cannot open shared "
                    "object file: No such file or directory"},
         box_major=13)
-    assert check.action == "pip install 'gpuwm[gpu-cu13]'"
+    assert check.action == "pip uninstall -y cupy-cuda12x  # then: pip install 'gpuwm[gpu-cu13]'"
     assert "pip uninstall -y cupy-cuda12x" in check.remedy
+
+
+def test_the_toolkit_named_is_the_installed_wheels_not_the_drivers(monkeypatch):
+    """3.1.3 told a cupy-cuda12x on a CUDA 13 driver to install cupy-cuda13x[ctk]: two CuPys over one set of files."""
+    twelve = [("cupy-cuda12x", 12)]
+    line = _paired(monkeypatch, twelve, {"wheel_runtime": 12090, "driver": 13000, "devices": 1,
+                                         "cublas": _CUPY14_HEADERS_MESSAGE})
+    assert line.action == "pip install 'cupy-cuda12x[ctk]'" and "uninstall" not in line.remedy
+    monkeypatch.setattr(doctor, "_nvrtc_header_probe", lambda: _HEADERS_MISSING)
+    headers = doctor._cuda_headers_check()
+    assert headers.action == "pip install 'cupy-cuda12x[ctk]'"
+    assert "pip install 'cupy-cuda13x" not in headers.remedy
+    monkeypatch.setattr(doctor, "_eigensolver_probe", lambda: {"jacobi": "ok", "library": "ImportError: libcusolver"})
+    assert doctor._matrix_eigensolver_check().action == 'pip install "cuda-toolkit[cusolver]==12.*"'
 
 
 def test_a_missing_shared_library_still_gets_the_wheel_remedy(monkeypatch):
@@ -670,3 +688,16 @@ def test_a_full_card_is_not_judged_as_missing_headers(monkeypatch):
     assert check.status == "info"
     assert not check.blocking
     assert "not judged" in check.detail
+
+
+@pytest.mark.parametrize("box_major", [12, 13])
+def test_headers_of_another_cuda_get_one_sentence_and_the_command(monkeypatch, box_major):
+    said = ("the CUDA compiler is version 12.9, but the CUDA headers CuPy found are of version 13 "
+            '(/usr/local/cuda/include). Install the headers of CUDA 12: pip install "cupy-cuda12x[ctk]"')
+    broken = {"self_contained": "ok", "other_headers": said, "cuda_path": "",
+              "toolkit_headers": "CompileException: /usr/local/cuda/include/cuda_fp8.hpp(2063): error"}
+    check = _check(monkeypatch, broken, box_major=box_major)
+    assert check.blocking and check.status == "missing" and said in check.detail
+    assert check.action == 'pip install "cupy-cuda12x[ctk]"' == check.remedy
+    # the other way round every kernel compiles, and nothing is refused
+    assert _check(monkeypatch, {**broken, "toolkit_headers": "ok"}).status == "verified"

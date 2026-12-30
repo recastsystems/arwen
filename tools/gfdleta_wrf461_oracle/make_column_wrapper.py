@@ -50,23 +50,24 @@ lw=next(x for x in fields if x['name']=='gfdl_lw');sw=next(x for x in fields if 
 body=f'''GD_DEVICE void gd_column_one(GDTable *table,float *f,int *ints,GDScratch *work,int longwave=1,int shortwave=1) {{
  GDClock clock={{0.0f,0.0f,0.0f,0.0f}};
  ints[{lw['offset']}]=longwave;ints[{sw['offset']}]=longwave?0:shortwave;
+ // Longwave, then shortwave, through one call: written twice, the whole scheme is compiled twice.
+ for(int pass=0;;pass++){{
  {calls}
- if(!(longwave&&shortwave))return;
- ints[{sw['offset']}]=1;
- {calls}
+  if(pass||!(longwave&&shortwave))return;
+  ints[{sw['offset']}]=1;
+ }}
 }}
 #ifndef GD_HOST_DIAGNOSTIC
-extern "C" __global__ void gd_radiation_columns(GDTable *table,float *floats,int *integers,GDScratch *work,int ncol) {{
- int c=blockIdx.x*blockDim.x+threadIdx.x;
- if(c<ncol)gd_column_one(table,floats+c*{offsets['real']},integers+c*{offsets['integer']},work+c);
-}}
-
 extern "C" __global__ void gd_radiation_columns_pooled(GDTable *table,float *floats,int *integers,GDScratch *work,int ncol,int slots,int longwave,int shortwave) {{
  int slot=blockIdx.x*blockDim.x+threadIdx.x;
  if(slot>=slots)return;
  for(int c=slot;c<ncol;c+=slots)
   gd_column_one(table,floats+c*{offsets['real']},integers+c*{offsets['integer']},work+slot,longwave,shortwave);
 }}
+#endif
+'''
+# The replay's entry is appended by replay_real.py, never compiled for a forecast.
+call=f'''// One ETARA call with the caller's clock, for replay_real.py: appended to the text of gfdleta_column, never part of a forecast's unit.
 extern "C" __global__ void gd_radiation_call(GDTable *table,float *floats,int *integers,GDScratch *scratch,GDClock *clocks,int ncol) {{
  int c=blockIdx.x*blockDim.x+threadIdx.x;
  if(c>=ncol)return;
@@ -74,7 +75,7 @@ extern "C" __global__ void gd_radiation_call(GDTable *table,float *floats,int *i
  GDScratch *work=scratch+c;GDClock &clock=clocks[c];
  {calls}
 }}
-#endif
 '''
 (options.output_root/'gpuwm/core/kernels/gfdleta_column.cu').write_text(body)
+(options.output_root/'tools/gfdleta_wrf461_oracle/column_call.cu').write_text(call)
 print(schema['float_count'],schema['int_count'],[x['name'] for x in fields])

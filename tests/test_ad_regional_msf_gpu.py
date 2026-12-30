@@ -31,13 +31,15 @@ TOOL = ROOT / "tools" / "ad" / "regional" / "msf_kernel_check.py"
 
 
 @requires_gpu
-def test_map_factor_acoustic_handlers_tests_1_to_4(tmp_path):
+@pytest.mark.parametrize("case, unit", [("storm32-msf", "acoustic_wrf481"), ("storm32-relax480", "acoustic")])
+def test_map_factor_acoustic_handlers_tests_1_to_4(tmp_path, case, unit):
     import cupy  # noqa: F401  (device-bound: conftest's detector reads this import)
     out = tmp_path / "msf.json"
-    proc = subprocess.run([sys.executable, str(TOOL), "storm32-msf", str(out)], capture_output=True, text=True,
+    proc = subprocess.run([sys.executable, str(TOOL), case, str(out)], capture_output=True, text=True,
                           timeout=3600)
     assert proc.returncode == 0, proc.stdout[-4000:] + proc.stderr[-4000:]
     r = json.loads(out.read_text(encoding="utf-8"))
+    assert r["kernels"]["advance_mu_th_msf"]["unit"] == unit      # WRF 4.8.1's column mass relaxation, and the earlier one
     for name in ("advance_mu_th_msf", "advance_w_phi_msf"):
         k = r["kernels"][name]
         assert k["map_factors"]["msft"]["fraction_not_1"] == 1.0, k["map_factors"]

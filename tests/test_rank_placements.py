@@ -129,4 +129,5 @@ def test_a_replaced_exchange_keeps_the_whole_exchange_after_the_step():
     import inspect
     source = inspect.getsource(ranks.RankedRun.sweep)
     assert '"exchange_events" in vars(self)' in source
-    assert "schedule = None if timing or replaced else self.exchange_schedule()" in source
+    assert "kwargs, step_function, whole=timing or replaced, sample=sample)" in source
+    assert "if whole" in inspect.getsource(ranks.RankedRun._prepare_exchange)

@@ -168,6 +168,8 @@ def instrument(src):
             add(semis[0] + 1, semis[1], "for", m.start())
     for m in re.finditer(r"\?", t):
         q = m.start(); a = ternary_start(t, q)
+        if t[:a].rstrip().endswith("[") and re.fullmatch(r"\s*[A-Z]+\s*", t[a:q]):
+            continue                                # the size of an array by a template's constant: no branch, and no call may stand there
         if t[a:q].strip():
             add(a, q, "?:", q)
     # function entries
@@ -247,7 +249,16 @@ _NSSL_UNITS = (
 )
 
 
+_SHIN_FILE = "core/kernels/fast/shinhong_480.cu.diff"
+_SHIN_TAG = "[shinhong_480:storm] "
+
+
 def nssl_tag(text):
+    # Do not combine identically named ordinary and resident functions.
+    if "void sh8_sweep(" in text and "shinhong480_column" in text:
+        return _SHIN_TAG
+    if "void nssl2_nucond_storm(" in text:
+        return "[nssl2_storm:1] "
     if "nssl2_" in text:
         for unit, width, marker in _NSSL_UNITS:
             if marker in text:
@@ -255,12 +266,22 @@ def nssl_tag(text):
     return ""
 
 
+def own_store(root):
+    """Stop unless this process keeps its kernels beside ``root``: a counted one is stored under the untouched one's name."""
+    beside = os.path.dirname(os.path.realpath(root))
+    for name in ("CUPY_CACHE_DIR", "XDG_CACHE_HOME", "CUDA_CACHE_PATH"):
+        if not os.environ.get(name) or os.path.dirname(os.path.realpath(os.environ[name])) != beside:
+            raise SystemExit(f"counted kernels need a store of their own: set {name} to a new folder in {beside}")
+
+
 def install(root):
     """Instrument every unit compiled in this process; ``root`` keeps the site lists by image hash."""
+    own_store(root)
     import hashlib
     import cupy
     from cupy.cuda import compiler, function
     os.makedirs(root, exist_ok=True)
+    os.environ["GPUWM_AOT"] = "off"             # a ready-made image of the release's packs has no counter
     raw = compiler._compile_using_nvrtc_no_warning
     real = function.Module
     sha = lambda image: hashlib.sha256(image.encode() if isinstance(image, str) else bytes(image)).hexdigest()
@@ -398,10 +419,15 @@ def _nssl_sites(src):
 
 def _nssl_open_sides(counted):
     """Count new guards in their own image, never in the plain image of the same name."""
+    return _generated_open_sides(counted, _nssl_sources())
+
+
+def _generated_open_sides(counted, sources):
+    """Check entry into each changed function and each new guard in its own compiled image."""
     from difflib import SequenceMatcher
 
     total, missing = 0, set()
-    for tag, old, new in _nssl_sources():
+    for tag, old, new in sources:
         images = [row for label, row in counted.items() if label.startswith(tag)]
         if not images:
             raise ValueError(f"missing counters for {tag}")
@@ -433,6 +459,14 @@ def _nssl_open_sides(counted):
     return total, sorted(missing)
 
 
+def _shin_sources():
+    # Two files supply the workspace, fills and solver. The production
+    # launcher applies the resident diff to the assembled module, never
+    # to shinhong_480.cu alone. Keep it out of FAST_DIFF_UNITS.
+    from gpuwm.core import kernels, shinhong_storm
+    return [(_SHIN_TAG, kernels.module_source("shinhong_480"), shinhong_storm.source())]
+
+
 def texts(name):
     """The kernel text ``name`` (a file from gpuwm/) adds, and the functions of it that are the form's own."""
     import ast
@@ -444,6 +478,13 @@ def texts(name):
         return source, {fn for _, _, fn in functions(blank(source))}
     if path.suffix != ".diff":
         return source, {fn for _, _, fn in functions(blank(source))}
+    if name == _SHIN_FILE:
+        _, base, laid = _shin_sources()[0]
+        def bodies(text):
+            t = blank(text)
+            return {fn: " ".join(t[a:b].split()) for a, b, fn in functions(t)}
+        old = bodies(base)
+        return laid, {fn for fn, body in bodies(laid).items() if old.get(fn) != body}
     from gpuwm.core.regional_speed import apply_fast_diff
     base = (PACKAGE / "core/kernels" / path.name[:-len(".diff")]).read_text(encoding="utf-8")
     laid = apply_fast_diff(path.name[:-len(".diff")], base)
@@ -459,6 +500,11 @@ def digest(name):
     if name == _NSSL_FILE:
         return _nssl_digest()
     source, own = texts(name)
+    if name == _SHIN_FILE:
+        # Pin every changed body including removed fills and repeated guards.
+        t = blank(source)
+        bodies = [(fn, " ".join(t[a:b].split())) for a, b, fn in functions(t) if fn in own]
+        return hashlib.sha256(repr(bodies).encode()).hexdigest()[:16]
     if name.endswith(".diff"):
         from gpuwm.core.regional_speed import apply_fast_diff
         unit = Path(name).name[:-len(".diff")]
@@ -471,6 +517,8 @@ def open_sides(name, counted):
     """``(number of condition sides, those no column took)`` of the form in the file ``name``."""
     if name == _NSSL_FILE:
         return _nssl_open_sides(counted)
+    if name == _SHIN_FILE:
+        return _generated_open_sides(counted, _shin_sources())
     own, sides = texts(name)[1], {}
     for unit, outcomes in counted.items():
         if unit == "errors":
@@ -531,12 +579,22 @@ WHY = [
      "boundary_x is fixed to 1 and the mapped U rotation only enters for 0 < i < nx, excluding periodic wrap"),
     (r"core/rk_stage_fused[.]py$", r"stage_b", r"^j == (0|ny)#1: never true$",
      "boundary_y is fixed to 1 and the mapped V rotation only enters for 0 < j < ny, excluding periodic wrap"),
+    (r"core/rk_stage_fused_dry[.]py$", r"dry_stage_(uv|thw)", r"^has_msf#\d+: never false$",
+     "refuses turns away a domain without map factors; the flag is no constant because the compiler contracts across a branch "
+     "that it can fold away"),
+    (r"core/rk_stage_fused_dry[.]py$", r"dry_stage_thw", r"^has_hdiab#1: never false$",
+     "refuses asks for a cloud scheme with ice, so there is always a latent heating rate"),
     (r"", r".*", r"(i|j|k|idx|id|col|tid)(\[\w+\])? >= n\w*( \|\| (i|j|k|idx|id|col|tid) >= n\w*)*#\d+: never true$",
      "the launch grid ends with the array here, so no thread falls outside it"),
     (r"arwen_plus_mixing", r"arwen_plus_diff6_mass_batch4|ap_d6_\w+", r"", "no code calls apply_diff6_rows_batched"),
-    (r"ruc_fused_sfctmp", r"ruc_heat_ice_step", r"never called",
-     "sea ice's heat, which the fused form alone has: test_ruc_heat_books.py::test_sea_ice_gains_what_enters_it runs it on the processor"),
-    (r"ruc_fused_sfctmp", r"ruc_heat_soil_step", r"!ruc_heat_bare\(", "a solve that does not settle: the run stops on it"),
+    (r"/rrtmgp_mcica[.]cu[.]diff$", r"rrtmgp_mcica_maxran_bits", r"^g < ngpt#1: never false$",
+     "the block is launched with one thread for each g-point"),
+    (r"/rrtmgp_mcica[.]cu[.]diff$", r"rrtmgp_mcica_maxran_bits", r"^[(]r3 > 1u [|][|] s3 == 0u[)].*#1: never false$",
+     "a residue of 0 or 1 comes once in several hundred million draws; the walk behind it steps the same two states one by one"),
+    (r"ruc_fused_sfctmp", r"RucHeatOwn|give|row|ruc_heat_\w+", r"^never called$",
+     "compiled only when GPUWM_RUC_HEAT_BOOKS=1 asks for it: test_ruc_heat_books.py runs it on the processor"),
+    (r"ruc_fused_sfctmp", r"ruc_hydraulic_spp", r"^never called$",
+     "compiled only for an ensemble member with a soil pattern: test_ruc_spp_gpu.py holds it against the array step"),
 ]
 
 
@@ -591,8 +649,8 @@ def main(argv):
         with tempfile.TemporaryDirectory() as folder:       # its caches too: a kernel compiled without the counter has none
             out = Path(folder, "outcomes.json")
             env = {**os.environ, "GPUWM_BRANCHES_ROOT": folder + "/sites", "GPUWM_BRANCHES_OUT": str(out),
-                   "CUPY_CACHE_DIR": folder + "/cupy", "XDG_CACHE_HOME": folder + "/cache", "GPUWM_KERNEL_IMAGES_FETCH": "0",
-                   "PYTHONPATH": f"{TESTS}{os.pathsep}{TESTS.parent}"}
+                   "CUPY_CACHE_DIR": folder + "/cupy", "XDG_CACHE_HOME": folder + "/cache", "CUDA_CACHE_PATH": folder + "/driver",
+                   "GPUWM_KERNEL_IMAGES_FETCH": "0", "PYTHONPATH": f"{TESTS}{os.pathsep}{TESTS.parent}"}
             for file in files:
                 print(file, flush=True)
                 subprocess.run([sys.executable, "-m", "pytest", "-q", "--tb=line", "-p", "fast_form_branches", str(TESTS / file)],

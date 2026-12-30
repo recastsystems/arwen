@@ -282,9 +282,9 @@ def digest_arrays(arrays) -> dict[str, str]:
 def compare(ref: dict, got: dict) -> dict:
     """Carrier-by-carrier, plus the worst absolute difference over all."""
     da, db = digest_arrays(ref), digest_arrays(got)
-    differing = sorted(n for n in da if da.get(n) != db.get(n))
+    differing = sorted(n for n in da.keys() | db.keys() if da.get(n) != db.get(n))     # a name of one side only counts
     worst = 0.0
-    for name in differing:
+    for name in da.keys() & db.keys() & set(differing):
         a, b = _as_numpy(ref[name]), _as_numpy(got[name])
         if a.dtype.kind == "f" and a.shape == b.shape:
             worst = max(worst, float(np.nanmax(np.abs(

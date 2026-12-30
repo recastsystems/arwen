@@ -72,14 +72,14 @@ def refill_file(path, name, amount, record=0):
     with open_dataset(path) as dataset:
         return refill_dataset(dataset, name, amount, record)
 
-def nest_size(run):
-    """The bucket size nest exchange works in, or None: no buckets, or strict numerics.
+def nest_size(run, key='bucket_mm'):
+    """The bucket size nest exchange works in, ``bucket_mm`` or the radiation totals' ``bucket_j``; None without buckets or in strict numerics.
 
     WRF hands an emptied amount and its counter between grids separately (the mean of the amounts, the middle cell's
     counter), which is off by whole buckets wherever neighbouring cells were emptied a different number of times.
     Default numerics exchange the rain that fell and split it again; strict keeps WRF's.
     """
-    mm = getattr(run, 'bucket_mm', -1.)
+    mm = getattr(run, key, -1.)
     if not mm > 0:
         return None
     from gpuwm.numerics import is_strict

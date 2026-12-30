@@ -73,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -330,6 +331,7 @@ def _diff_fields(a, b, key) -> list:
 
 
 def main(argv=None) -> int:
+    os.environ.setdefault("GPUWM_TILES_KEPT", "stop")
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=DEFAULT_STEPS)
     ap.add_argument("--tile", type=int, default=None)

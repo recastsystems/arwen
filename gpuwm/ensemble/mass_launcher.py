@@ -19,6 +19,7 @@ import os
 import time
 import traceback
 
+from gpuwm.config_authority import read_config_tables
 from gpuwm.ensemble.placement import CardPlacement, CardQueue
 
 SCHEMA = 'gpuwm-checkpoint-ensemble.v1'
@@ -240,14 +241,22 @@ class BranchInitialization:
                     and node.cfg.grid_id == self.capture.cyclone_request.get('grid_id', 2)):
                 # Native resume suppresses the parent's already committed
                 # history instant. This new branch owns a new analysis frame.
+                from gpuwm.ingest.ice_snow import with_start_ice
                 from gpuwm.io.history_layout import metadata_history_fields
                 from gpuwm.core.refl import FORECAST_FRAME, compute_refl_10cm
                 case = model._prepared_by_grid_id[node.cfg.grid_id]
                 self.capture(state=node.state, streamed=None,
-                    metadata=metadata_history_fields(node.grid, case.static_fields),
+                    metadata=with_start_ice(metadata_history_fields(node.grid, case.static_fields), node.state, case),
                     refl_field=compute_refl_10cm(node.state, node.cfg.run, frame=FORECAST_FRAME),
                     valid_time=kwargs['start_time']+timedelta(seconds=float(node.state.elapsed_seconds)),
                     grid_id=node.cfg.grid_id, episode=0, member_id=self.member['member_id'])
+
+
+def own_nest_grids(experiment):
+    """Grids that a member may hold at its own place and hours, or not at all: nests that wait for a storm or end with it."""
+    return frozenset(int(domain.grid_id) for domain in getattr(experiment, 'domains', ())
+                     if getattr(getattr(domain, 'spawn', None), 'trigger', 'time') != 'time'
+                     or getattr(domain, 'retire', None) is not None)
 
 
 class ThinCapture:
@@ -263,6 +272,8 @@ class ThinCapture:
         #: The instant each grid's rain is counted from: the branch, one history interval before this member's first
         #: frame (a resume does not write its parent's instant again). Every frame's row carries it, for its maps' titles.
         self.rain_since = {}
+        #: The life (episode) each grid's baseline belongs to, and the grids own_nest_grids names.
+        self.rain_episode, self.own_nests = {}, frozenset()
         self.common = None
         self.cyclone_request = cyclone_request
         if cyclone_request is not None:
@@ -333,8 +344,12 @@ class ThinCapture:
                            member_id=member_id, refl=refl)
         rain = self.rain(state)
         key = grid_id
-        if key not in self.initial_rain:
-            raise ValueError('rain product missing its restored-parent baseline')
+        newborn = key not in self.initial_rain or self.rain_episode.setdefault(key, episode) != episode
+        if newborn:
+            # A nest born after the branch has no restored rain: its rain counts from its first frame.
+            # THE BREAKAGE THIS PREVENTS (29 Dec 2026): a waiting nest of the parent run stopped every branch whose
+            # storm came ("rain product missing its restored-parent baseline"), and the set with it.
+            self.initial_rain[key], self.rain_since[key], self.rain_episode[key] = rain.copy(), valid_time, episode
         rain -= self.initial_rain[key]
         arrays = {'refl': cp.asnumpy(refl), 'wind10': cp.asnumpy(wind),
                   'rain_total': cp.asnumpy(rain), 'temperature2': cp.asnumpy(fields['t2'])}
@@ -353,10 +368,12 @@ class ThinCapture:
                   (('latitude', 'XLAT'), ('longitude', 'XLONG'))}
         row = {'grid_id': grid_id, 'episode': episode, 'valid_time': valid_time.isoformat(),
                'path': str(path), 'track': None, 'totals_since': self.rain_since[key].isoformat()}
+        if grid_id in self.own_nests:
+            row['own_nest'] = True
         # When the running maxima began: the member's frame before this one, or the branch.
         from gpuwm.ensemble.maxima_periods import windows
-        previous = max((datetime.fromisoformat(frame['valid_time']) for frame in self.frames
-                        if frame['grid_id'] == grid_id), default=self.rain_since[key])
+        previous = None if newborn else max((datetime.fromisoformat(frame['valid_time']) for frame in self.frames
+                        if (frame['grid_id'], frame['episode']) == (grid_id, episode)), default=self.rain_since[key])
         maxima = windows(arrays, valid_time, previous=previous, clock=maxima_clock,
             start_time=valid_time - timedelta(seconds=float(getattr(state, 'elapsed_seconds', 0.))))
         if maxima:
@@ -529,6 +546,7 @@ def _card_worker(connection, card, parents, root, hours, amplitude, keep_member_
                         cached_index = member['parent_index']
                         row['parent_preparation_seconds'] = time.perf_counter() - before
                     inputs, original, payload = cached_inputs
+                    capture.own_nests = own_nest_grids(getattr(inputs, 'experiment', None))
                     expected = parents[member['parent_index']].get('checkpoint_sha256')
                     if expected is not None and expected != payload.sha256:
                         raise ValueError('parent checkpoint changed since its ancestry manifest was sealed')
@@ -728,9 +746,8 @@ def run(args):
                 cyclone_request[key] = str((request_path.parent/Path(cyclone_request[key])).resolve())
     count = args.members
     if count is None:
-        import tomllib
         config = getattr(args, 'config', None)
-        count = (tomllib.loads(Path(config).read_text()).get('ensemble', {}).get('members')
+        count = (read_config_tables(config).get('ensemble', {}).get('members')
                  if config is not None and Path(config).is_file() else None)
     amplitude = getattr(args, 'wind_amplitude', 0.5)
     if amplitude is None:

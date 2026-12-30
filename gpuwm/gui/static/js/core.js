@@ -176,6 +176,8 @@ export function prepLine(st, words) {
     } else if (step && step.phase_number && step.phases) out.push(fill(words.numbered, { step: name, n: step.phase_number, count: step.phases }));
     else if (name) out.push(name);
     else if (p.phase && words.phases[p.phase]) out.push(words.phases[p.phase]);
+    // A file on its way inside a stage, in the engine's own words ("fetching-the-sea-floor-from-...-76-of-491-MB").
+    else if (p.phase && p.phase.startsWith("fetching-")) out.push("F" + p.phase.slice(1).replaceAll("-", " "));
     // A step's own time right after the step, before "compiling GPU kernels", which it does not time.
     if (step && known(p.step_seconds)) out.push(fill(words.for, { time: sinceWords(p.step_seconds) }));
     if (p.compiling) out.push(words.compiling);

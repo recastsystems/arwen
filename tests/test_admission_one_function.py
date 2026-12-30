@@ -747,7 +747,7 @@ def test_the_declared_planning_machine_is_built_once(monkeypatch):
     built = ap.Machine(4 * GIB, 64 * GIB, name="fixture card",
                        host_source="probe", device_profile="the profile")
 
-    def spy(*, vram_bytes, name, device_profile=None):
+    def spy(*, vram_bytes, name, device_profile=None, measured=False):
         seen.update(vram_bytes=vram_bytes, name=name,
                     device_profile=device_profile)
         return built

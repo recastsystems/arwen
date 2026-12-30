@@ -152,7 +152,7 @@ class _Cut:
 
 
 def _issue(specs, plan, sched, nbuffers: int, sweeps: int, *,
-           defer_seam: bool, cut: _Cut):
+           defer_seam: bool, cut: _Cut, late_scatter=False):
     """Every task of ``sweeps`` sweeps, in the driver's own issue order.
 
     Streams are ``("cin", b)``, ``("comp", b)``, ``("cout", b)`` -- the
@@ -260,12 +260,15 @@ def _issue(specs, plan, sched, nbuffers: int, sweeps: int, *,
         ev[("ready", itile)] = p
         occupant[b] = itile
 
-    def issue_compute_scatter(itile, tspec, sweep):
+    def issue_compute(itile, sweep):
         b = itile % nbuffers
         explicit = ([] if cut.structural
                     else [ev.get(("ready", itile)), ev.get(("save", itile))])
         c = emit(("comp", b), "C", itile, sweep, explicit, compute_action(b))
         ev[("stepped", itile)] = c
+
+    def issue_scatter(itile, tspec, sweep):
+        b = itile % nbuffers
         explicit = []
         if not cut.structural:
             explicit.append(ev.get(("stepped", itile)))
@@ -281,11 +284,17 @@ def _issue(specs, plan, sched, nbuffers: int, sweeps: int, *,
         for itile, tspec in enumerate(specs):
             if depth:
                 nxt = itile + depth
-                if nxt < ntiles:
+                if nxt < ntiles and (not late_scatter or not itile):
                     issue_gather(nxt, specs[nxt], sweep)
             else:
                 issue_gather(itile, tspec, sweep)
-            issue_compute_scatter(itile, tspec, sweep)
+            issue_compute(itile, sweep)
+            if late_scatter and itile:
+                issue_scatter(itile - 1, specs[itile - 1], sweep)
+                if nxt < ntiles:
+                    issue_gather(nxt, specs[nxt], sweep)
+            if not late_scatter or itile + 1 == ntiles:
+                issue_scatter(itile, tspec, sweep)
         if not defer_seam:
             # The per-sweep barrier: everything after depends on everything
             # before, which is what the driver's stream syncs +
@@ -390,7 +399,7 @@ def _store0(ny: int, nx: int) -> np.ndarray:
 
 
 def _run_case(specs, nbuffers: int, *, defer_seam: bool, cut: _Cut,
-              strategies) -> list[str]:
+              strategies, late_scatter=False) -> list[str]:
     """Strategy names whose result DIFFERS from the monolithic reference."""
     plan = _rings.build_ring_plan(specs, ("mass",))
     sched = _overlap.OverlapSchedule.from_plan(plan)
@@ -400,7 +409,7 @@ def _run_case(specs, nbuffers: int, *, defer_seam: bool, cut: _Cut,
     moved = []
     for name, key in strategies:
         tasks, state = _issue(specs, plan, sched, nbuffers, SWEEPS,
-                              defer_seam=defer_seam, cut=cut)
+                              defer_seam=defer_seam, cut=cut, late_scatter=late_scatter)
         got = _execute(tasks, state, store0, key)
         if not np.array_equal(got, want):
             moved.append(name)
@@ -427,6 +436,15 @@ def test_full_chain_is_exact_under_every_adversary():
                     f"{label} nbuffers={nbuffers} defer={defer}: the FULL "
                     f"chain diverged under {moved}; the schedule is missing "
                     "an ordering")
+
+
+def test_shin_two_buffer_scatter_after_next_compute_submission():
+    """Neither a delayed scatter nor its successor may read a reused window."""
+    for label, specs in _plans():
+        for defer in (False, True):
+            moved = _run_case(specs, 2, defer_seam=defer, cut=_Cut(None),
+                              strategies=_all_strategies(), late_scatter=True)
+            assert not moved, (label, defer, moved)
 
 
 def test_schedule_passes_its_own_checker():

@@ -357,7 +357,8 @@ def test_the_data_a_shipped_tilestream_module_opens_is_declared():
             wanted = node.args[0].value
             if wanted.endswith(".py"):
                 continue
-            if wanted not in declared:
+            # A folder of such files is declared by the pattern of its files.
+            if wanted not in declared and not any(row.startswith(wanted + "/") for row in declared):
                 problems.append(
                     f"{path.relative_to(REPO_ROOT).as_posix()} opens "
                     f"{wanted!r} beside itself, which "

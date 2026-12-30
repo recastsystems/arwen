@@ -31,10 +31,10 @@ from __future__ import annotations
 
 from gpuwm.backend import compilation_target as _compilation_target
 
-import hashlib
 import os
 import re
 import sys
+import threading
 from typing import Any, Mapping
 
 #: Status of an item this process measured.
@@ -93,6 +93,35 @@ def nvrtc_build_id(banner: str | None = None) -> str:
     return match.group("id") if match else UNRESOLVED
 
 
+# The banner, the certification fingerprint and the memory planner can all
+# ask for the same loaded compiler. Share only the digest of an unchanged
+# open file. Recheck the loaded path, access and device on every probe.
+_library_lock = threading.Lock()
+_last_library: tuple[tuple, str] | None = None
+
+
+def _file_version(handle, path):
+    stat = os.fstat(handle.fileno())
+    return (os.getpid(), path, stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+def _library_digest(handle, path):
+    global _last_library
+    with _library_lock:
+        key = _file_version(handle, path)
+        if _last_library is not None and key == _last_library[0]:
+            return _last_library[1]
+        # 100 MB: read once for as long as the file is untouched, in this run and later ones.
+        from gpuwm import kept_digests
+        digest = kept_digests.sha256_file(path)
+        # Not the change time by path: Windows gives the creation time there, and the change time by handle.
+        if _file_version(handle, path) != key or (kept_digests.path_state(path) or [])[:4] != list(key[2:6]):
+            raise OSError("NVRTC library changed during fingerprinting")
+        _last_library = (key, digest)
+        return digest
+
+
 def nvrtc_library() -> dict[str, str]:
     """Path and SHA-256 of the NVRTC shared library this process loaded.
 
@@ -108,7 +137,7 @@ def nvrtc_library() -> dict[str, str]:
                 "path": UNRESOLVED, "sha256": UNRESOLVED}
     try:
         with open(path, "rb") as handle:
-            digest = hashlib.sha256(handle.read()).hexdigest()
+            digest = _library_digest(handle, path)
     except OSError as error:
         return {"status": STATUS_UNAVAILABLE,
                 "reason": f"{type(error).__name__}: {error}",
@@ -197,16 +226,28 @@ def compile_platform_fingerprint() -> dict[str, str]:
     return fingerprint
 
 
+_cupy_known: tuple | None = None
+
+
 def _cupy_version() -> str:
     """Reuse the pin table's resolver rather than re-deriving it.
 
     CuPy ships one wheel name per CUDA major, and a second enumeration of
     those names is how two receipts end up disagreeing about the same box.
-    :mod:`gpuwm.certify.pins` already owns that enumeration.
+    :mod:`gpuwm.certify.pins` already owns that enumeration.  It is asked
+    once for the CuPy this process has loaded, which stays the one it runs.
     """
+    global _cupy_known
+    import sys
     try:
         from gpuwm.certify.pins import _installed_cupy_version
-        return _installed_cupy_version()
+        asked = sys.modules.get("cupy"), _installed_cupy_version
+        if asked[0] is None:
+            return _installed_cupy_version()
+        known = _cupy_known
+        if known is None or known[0] is not asked[0] or known[1] is not asked[1]:
+            known = _cupy_known = (*asked, _installed_cupy_version())
+        return known[2]
     except Exception:
         return UNRESOLVED
 

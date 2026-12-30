@@ -160,19 +160,21 @@ def _runner_kwargs(parent_plane):
                 provider=lambda *a, **k: None)
 
 
-def test_a_cadence_off_the_cycle_boundary_refuses_in_the_runner():
-    """The config gate catches this first; the runner keeps its own,
-    because a mismatch between the two is a DEFECT and says so."""
+def test_a_cadence_off_the_cycle_boundary_acts_on_the_next_one():
+    """90 s at a 60 s step: 120, 180, 300 and 360 s."""
     from gpuwm.experiment import RelocationConfig
     parent_plane, _p, _c = _cpu_tree()
     cfg = RelocationConfig(enabled=True, grid_id=2, cadence_seconds=90.0,
                            follow=SimpleNamespace(refine_grid_id=None))
-    with pytest.raises(RelocationRefusal, match="which is a defect"):
-        RelocationRunner(config=cfg, schedule=_schedule(),
-                         **_runner_kwargs(parent_plane))
+    runner = RelocationRunner(config=cfg, schedule=_schedule(),
+                              **_runner_kwargs(parent_plane))
+    model = SimpleNamespace(schedule=_schedule(), root=SimpleNamespace(
+        cfg=SimpleNamespace(grid_id=1)))
+    assert [t for t in range(0, 421, 60)
+            if runner.is_due(model, {1: SimpleNamespace(ticks=t)})] == [120, 180, 300, 360]
 
 
-def test_a_cadence_shorter_than_one_cycle_refuses():
+def test_a_cadence_of_no_length_refuses():
     """Reachable only from a HAND-BUILT config: the loader refuses a
     non-positive cadence_seconds, so this branch guards the runner
     against an experiment object assembled in code.  Worth keeping and
@@ -184,7 +186,7 @@ def test_a_cadence_shorter_than_one_cycle_refuses():
                           follow=SimpleNamespace(refine_grid_id=None),
                           max_move_parent_cells=4)
     with pytest.raises(RelocationRefusal,
-                       match="shorter than one complete cycle"):
+                       match="cadence_seconds = 0.0 is no interval"):
         RelocationRunner(config=cfg, schedule=_schedule(),
                          **_runner_kwargs(parent_plane))
 

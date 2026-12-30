@@ -33,7 +33,9 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,17 +51,35 @@ def _listed(list_path: Path) -> list[str]:
     return entries
 
 
-def _collect(entries: list[str], markexpr: str, environment: dict) -> dict:
+def _collect(entries: list[str], markexpr: str, environment: dict,
+             jobs: int = 1) -> dict:
+    """Tests each listed file contributes, collected in ``jobs`` processes."""
+    parts = [part for part in (entries[i::jobs] for i in range(jobs)) if part]
+    with ThreadPoolExecutor(len(parts) or 1) as pool:
+        counted = list(pool.map(
+            lambda part: _collect_part(part, markexpr, environment), parts))
+    merged = {entry: n for part in counted for entry, n in part.items()}
+    return OrderedDict((entry, merged[entry]) for entry in entries)
+
+
+def _collect_part(entries: list[str], markexpr: str, environment: dict) -> dict:
     env = dict(os.environ)
     env.update({k: str(v) for k, v in environment.items()})
     # This child measures the new floor. The old floor cannot veto its own
     # replacement. The guard accepts this only with --collect-only and still
     # rejects zero collection; pytest import/collection errors remain fatal.
     env["GPUWM_RECORD_CENSUS"] = "1"
-    cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-           "--collect-only", "-m", markexpr, *entries]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True,
-                          text=True, encoding="utf-8", errors="replace")
+    # The folders are walked once and filtered by the list; the files as
+    # arguments cost one walk of their folder each (only_listed.py).
+    with tempfile.TemporaryDirectory() as scratch:
+        listed = Path(scratch) / "listed.txt"
+        listed.write_text("\n".join(entries), encoding="utf-8")
+        env["GPUWM_ONLY_LISTED"] = str(listed)
+        cmd = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+               "-p", "tools.battery.only_listed", "--collect-only",
+               "-m", markexpr, *sorted({e.split("/", 1)[0] for e in entries})]
+        proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace")
     counts: dict = OrderedDict((e, 0) for e in entries)
     for line in proc.stdout.splitlines():
         if "::" not in line:
@@ -76,7 +96,7 @@ def _collect(entries: list[str], markexpr: str, environment: dict) -> dict:
     return counts
 
 
-def _record() -> dict:
+def _record(jobs: int = 1) -> dict:
     census = json.loads(CENSUS_PATH.read_text(encoding="utf-8"))
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT,
                           capture_output=True, text=True).stdout.strip()
@@ -95,7 +115,8 @@ def _record() -> dict:
     legs = OrderedDict()
     for leg, body in census["legs"].items():
         entries = _listed(REPO_ROOT / body["list"])
-        counts = _collect(entries, body["markexpr"], body.get("environment", {}))
+        counts = _collect(entries, body["markexpr"], body.get("environment", {}),
+                          jobs)
         zero = [e for e, n in counts.items() if n == 0]
         if zero:
             raise SystemExit(
@@ -117,8 +138,10 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--check", action="store_true",
                         help="collect and compare; exit 1 on drift, write nothing")
+    parser.add_argument("--jobs", type=int, default=8,
+                        help="processes that collect side by side (8)")
     args = parser.parse_args(argv)
-    new = _record()
+    new = _record(args.jobs)
     old = json.loads(CENSUS_PATH.read_text(encoding="utf-8"))
     drift = []
     for leg, body in new["legs"].items():

@@ -34,6 +34,7 @@ from gpuwm.mapped_authoring import (
 from gpuwm.mapped_composition import COMPOSITION_SCHEMA, load_composition
 from gpuwm.mapped_source import (
     _build_grib2_tools,
+    _completed_fields,
     _decode_grib,
     _decode_netcdf,
     _grib2_inventory,
@@ -48,6 +49,8 @@ from gpuwm.mapped_source import (
     _snapshot_authority,
     load_mapping,
 )
+from gpuwm.source_authorities import boundary_interval_refusal
+from gpuwm.vertical_contract import pressure_unit_in_pa
 
 
 ADAPT_PROVENANCE_SCHEMA = "gpuwm-adapt-provenance-v1"
@@ -75,6 +78,7 @@ _SELECTOR_INTEGER_KEYS = (
     "master_table_version",
     "local_table_version",
     "level_type",
+    "pdt",
 )
 
 
@@ -489,6 +493,7 @@ def build_composition(
             f"{len(target_layers)} differs from target.soil_layer_count "
             f"{mapping['target'].get('soil_layer_count')!r}"
         )
+    terrain = mapping["fields"].get("terrain_height", {})
     return {
         "schema": COMPOSITION_SCHEMA,
         "name": f"{mapping['name']}-adapt-composition",
@@ -522,7 +527,16 @@ def build_composition(
                 "field": "terrain_height",
                 "selector_authority": "mapping_field_exact",
                 "grid_alignment": "exact_coordinate_subset",
-                "time_alignment": "valid_time_exact",
+                # Terrain declared once per cycle, or derived where the
+                # files carry none (once, from the first valid time), is
+                # carried to every valid time of the cycle.
+                # A NetCDF series without a lead axis states no cycle.
+                "time_alignment": (
+                    "valid_time_exact"
+                    if not _cycle_invariant(terrain) and not terrain.get("when_absent")
+                    else "static_broadcast" if mapping["format"] == "netcdf"
+                    and mapping["coordinates"]["time"].get("lead") is None
+                    else "cycle_invariant_broadcast"),
                 "require_invariant_across_time": True,
             },
         },
@@ -558,6 +572,64 @@ def _selector_matches(
             abs_tol=1e-9,
         )
     )
+
+
+def _read_as(
+    row: Mapping[str, str], aliases: Sequence[Mapping[str, object]],
+) -> dict[str, str]:
+    """The inventory row under the spelling the selectors read.
+
+    ``record_aliases`` as the decoder applies them
+    (``gpuwm.mapped_source._alias_record``): an alias names a row by the
+    keys it declares, and a ``reads_as`` without a second surface reads as
+    a record that has none.
+    """
+
+    read = dict(row)
+    for alias in aliases:
+        if not all(
+            math.isclose(float(row[key]), float(value), abs_tol=1e-9)
+            for key, value in alias["record"].items()
+        ):
+            continue
+        read.update({"second_level_type": "255", "second_level_value": "0"})
+        read.update({key: str(value) for key, value in alias["reads_as"].items()})
+        break
+    return read
+
+
+def _first_published(
+    rows: Sequence[Mapping[str, str]],
+    selectors: Sequence[Mapping[str, object]],
+) -> list[Mapping[str, str]]:
+    """The rows of the first selector that matches any: a field prefers in order."""
+
+    for selector in selectors:
+        matched = [row for row in rows if _selector_matches(selector, row)]
+        if matched:
+            return matched
+    return []
+
+
+def _on_a_declared_level(
+    field: Mapping[str, object],
+    row: Mapping[str, str],
+    levels: Sequence[float],
+) -> bool:
+    """Whether the decoder stacks this record of a field, by its level.
+
+    A file may publish levels beside the declared ladder; the decoder
+    leaves them out (``gpuwm.mapped_source._declared_vertical_admits``),
+    so they are neither owed nor in the way here.
+    """
+
+    return "vertical" not in tuple(field["source_axes"]) or any(
+        math.isclose(float(row["level_value"]), level, rel_tol=0.0, abs_tol=1e-6)
+        for level in levels)
+
+
+def _cycle_invariant(field: Mapping[str, object]) -> bool:
+    return field.get("time_binding") == "cycle_invariant"
 
 
 def _valid_time(row: Mapping[str, str]) -> datetime:
@@ -616,12 +688,14 @@ def _validate_static_bindings(
     # carries whatever unit the file declares, and comparing hPa against a
     # model top in Pa silently passes a source that does not reach it.
     units = str(vertical["units"])
-    scale = {"Pa": 1.0, "hPa": 100.0, "millibar": 100.0, "mb": 100.0}.get(units)
+    # The unit is the file's own attribute: the older Copernicus NetCDF files
+    # spell it "millibars".
+    scale = pressure_unit_in_pa(units)
     if scale is None:
         raise ValueError(
             "vertical-coverage check failed: cannot compare a model top in Pa "
-            f"against a vertical coordinate in {units!r}; declare the "
-            "vertical coordinate in 'Pa' or 'hPa'"
+            f"against a vertical coordinate in {units!r}; adapt takes a "
+            "vertical coordinate in Pa, hPa or millibars"
         )
     source_top = min(float(level) for level in levels) * scale
     model_top = _positive_number(
@@ -677,16 +751,38 @@ def _check_group_inventory(
         float(value)
         for value in mapping["coordinates"]["vertical"]["levels"]
     )
+    # A level of these the file leaves out is derived in the frame.
+    completed = {
+        name for name in _completed_fields(mapping)
+        if name in mapping["fields"]
+        and mapping["fields"][name]["missing"]["kind"] == "reject"
+    }
     for field_name, field in mapping["fields"].items():
         if field.get("derivation") is not None:
             continue
         selectors = field.get("selectors", [])
-        matched = [
-            row
-            for row in rows
-            if any(_selector_matches(selector, row) for selector in selectors)
-        ]
         axes = tuple(field["source_axes"])
+        if "vertical" in axes:
+            by_level: dict[float, list[Mapping[str, str]]] = {}
+            for row in rows:
+                if _on_a_declared_level(field, row, vertical_levels):
+                    by_level.setdefault(float(row["level_value"]), []).append(row)
+            matched = [
+                row
+                for level_rows in by_level.values()
+                for row in _first_published(level_rows, selectors)
+            ]
+        else:
+            matched = _first_published(rows, selectors)
+        if not matched and (
+            field.get("optional", False)
+            or _cycle_invariant(field)
+            or field.get("when_absent") is not None
+        ):
+            # Not owed at this valid time: the decoder leaves it out,
+            # carries the cycle's one record here, or derives it.
+            continue
+        repeats = field.get("repeated_record") == "last"
         if "vertical" in axes:
             observed = [float(row["level_value"]) for row in matched]
             # A field declared on part of the ladder (published_levels,
@@ -697,7 +793,7 @@ def _check_group_inventory(
                 level for level in vertical_levels
                 if any(math.isclose(level, float(value), abs_tol=1e-9)
                        for value in published["levels"]))
-            missing = [
+            missing = [] if field_name in completed else [
                 level
                 for level in required_levels
                 if not any(
@@ -705,22 +801,14 @@ def _check_group_inventory(
                     for value in observed
                 )
             ]
-            extra = [
-                value
-                for value in observed
-                if not any(
-                    math.isclose(value, level, abs_tol=1e-9)
-                    for level in vertical_levels
-                )
-            ]
-            duplicates = sorted(
+            duplicates = [] if repeats else sorted(
                 {value for value in observed if observed.count(value) > 1}
             )
-            if missing or extra or duplicates:
+            if missing or duplicates:
                 raise ValueError(
                     f"record-inventory check failed at {label}: field "
                     f"{field_name!r} vertical coverage mismatch; "
-                    f"missing={missing}, extra={extra}, "
+                    f"missing={missing}, "
                     f"duplicates={duplicates}"
                 )
         elif "soil" in axes:
@@ -745,7 +833,7 @@ def _check_group_inventory(
                     f"{field_name!r} missing selectors={missing}, "
                     f"duplicate selectors={duplicates}"
                 )
-        elif len(matched) != 1:
+        elif len(matched) != 1 and not (matched and repeats):
             if not matched:
                 detail = "missing selector " + " OR ".join(
                     _selector_label(selector) for selector in selectors
@@ -776,19 +864,24 @@ def verify_grib2_inputs(
     for path in paths:
         rows = _grib2_inventory(path, Path(inventory_executable))
         for row in rows:
-            copied = dict(row)
+            copied = _read_as(row, mapping.get("record_aliases") or ())
             copied["_source"] = str(path)
             all_rows.append(copied)
 
-    selected = [
-        row
-        for row in all_rows
-        if any(
-            _selector_matches(selector, row)
-            for field in mapping["fields"].values()
-            for selector in field.get("selectors", [])
-        )
-    ]
+    levels = tuple(
+        float(value) for value in mapping["coordinates"]["vertical"]["levels"])
+    selected = []
+    undeclared: set[float] = set()
+    for row in all_rows:
+        answered = [
+            field for field in mapping["fields"].values()
+            if any(_selector_matches(selector, row)
+                   for selector in field.get("selectors", []))
+        ]
+        if any(_on_a_declared_level(field, row, levels) for field in answered):
+            selected.append(row)
+        elif answered:
+            undeclared.add(float(row["level_value"]))
     if not selected:
         raise ValueError(
             "record-inventory check failed: no GRIB2 records match the "
@@ -810,6 +903,9 @@ def verify_grib2_inputs(
                 f"{row['scan_mode']}; generic adapt requires GDT 0 scan mode "
                 "0x40. Use the named-adapter path for normalization."
             )
+    if undeclared:
+        warn(f"the files carry {len(undeclared)} level(s) the descriptor does "
+             f"not declare, which are not read: {sorted(undeclared)}")
     fingerprints = {
         tuple(row[key] for key in _GRID_KEYS) for row in selected
     }
@@ -822,6 +918,31 @@ def verify_grib2_inputs(
     by_time: dict[datetime, list[dict[str, str]]] = {}
     for row in selected:
         by_time.setdefault(_valid_time(row), []).append(row)
+    # A field published once per cycle is owed once, and makes no valid
+    # time of its own (gpuwm.mapped_source._broadcast_invariant_fields).
+    invariant = {
+        name: field.get("selectors", [])
+        for name, field in mapping["fields"].items() if _cycle_invariant(field)
+    }
+    absent = sorted(
+        name for name, selectors in invariant.items()
+        if not mapping["fields"][name].get("optional", False)
+        and mapping["fields"][name].get("when_absent") is None
+        and not _first_published(selected, selectors))
+    if absent:
+        raise ValueError(
+            f"record-inventory check failed: cycle-invariant field(s) {absent} "
+            "have no record in any input file")
+    if invariant:
+        by_time = {
+            valid_time: rows for valid_time, rows in by_time.items()
+            if any(
+                _selector_matches(selector, row)
+                for name, field in mapping["fields"].items()
+                if name not in invariant
+                for selector in field.get("selectors", [])
+                for row in rows)
+        }
     for valid_time, rows in by_time.items():
         members = {row["member"] for row in rows}
         if len(members) != 1:
@@ -850,14 +971,6 @@ def verify_grib2_inputs(
                 f"uniform; intervals={sorted(intervals)}"
             )
         cadence_seconds = next(iter(intervals))
-        expected = mapping["target"].get("boundary_interval_seconds")
-        if cadence_seconds != expected:
-            # The observed uniform cadence is the authority; the
-            # descriptor's declared number is stale metadata.  The
-            # returned receipt carries the observed value either way.
-            warn(f"GRIB2 inventory cadence is {cadence_seconds} s where "
-                 f"the descriptor declares boundary_interval_seconds="
-                 f"{expected}; the observed cadence is what runs")
     for snapshot in snapshots:
         _require_authority_snapshot(snapshot)
     return {
@@ -994,6 +1107,72 @@ def verify_netcdf_inputs(
     return receipt, snapshots
 
 
+def _fields_the_target_reads(mapping: Mapping[str, object]) -> set[str]:
+    """The direct fields every frame needs: the required ones and what they derive from."""
+
+    fields = mapping["fields"]
+    derivations = {row["name"]: row for row in mapping.get("derivations", [])}
+    completed = set(_completed_fields(mapping))
+    pending = [str(row["name"]) for row in mapping["target"]["required_fields"]]
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen or name not in fields:
+            continue
+        seen.add(name)
+        operation = derivations.get(fields[name].get("derivation"), {})
+        pending.extend(
+            value for key, value in operation.items()
+            if key not in {"name", "operation"} and isinstance(value, str))
+    return {
+        name for name in seen
+        if fields[name].get("derivation") is None and name not in completed
+        and not fields[name].get("optional", False)
+    }
+
+
+def _check_netcdf_series(mapping: Mapping[str, object], decoded) -> dict[str, object]:
+    """Every valid time of the decoded files is whole, and they are evenly spaced.
+
+    The GRIB2 inventory answers this record by record
+    (``verify_grib2_inputs``).  A NetCDF series with a field left out of one
+    time decoded without a word here and stopped the preparation later,
+    after the adapter had been published as runnable.
+    """
+
+    keys = sorted(decoded.source_cycles, key=lambda item: (item[0], str(item[1])))
+    needed = sorted(_fields_the_target_reads(mapping))
+    missing = [
+        f"{name} at " + ", ".join(time.isoformat() for time in times)
+        for name in needed
+        if (times := [
+            time for time, member in keys
+            if (time, member, name) not in decoded.direct])
+    ]
+    if missing:
+        raise ValueError(
+            "record-inventory check failed: these files hold no value of "
+            + "; ".join(missing)
+            + ".  A NetCDF field is needed at every valid time of the series; "
+            "a constant one (terrain, land mask) that comes once declares "
+            '"time_binding": "cycle_invariant"')
+    times = sorted({time for time, _member in keys})
+    intervals = {
+        int((right - left).total_seconds())
+        for left, right in zip(times, times[1:])
+    }
+    if len(intervals) > 1:
+        raise ValueError(
+            "record-inventory check failed: valid-time cadence is not "
+            f"uniform; intervals={sorted(intervals)} s")
+    return {
+        "valid_time_count": len(times),
+        "first_valid_time": times[0].isoformat(),
+        "last_valid_time": times[-1].isoformat(),
+        "cadence_seconds": next(iter(intervals), None),
+    }
+
+
 def _validate_candidate_contracts(
     mapping: Mapping[str, object],
     composition: Mapping[str, object],
@@ -1042,6 +1221,30 @@ def _require_compilation_snapshot(
             f"{label} changed between adapt policy/Vtable inspection and "
             "mapping compilation"
         )
+
+
+def _at_the_files_cadence(
+    mapping: dict[str, object], cadence_seconds: int | None,
+) -> dict[str, object]:
+    """The mapping with the spacing its files have.
+
+    The files' uniform spacing is the authority and the descriptor's
+    number is what somebody wrote for another series.  It is written into
+    the mapping, because the preparation refuses a series whose spacing
+    differs from the mapping's.
+    """
+
+    if cadence_seconds is None:
+        return mapping
+    target = mapping["target"]
+    if boundary_interval_refusal(target, cadence_seconds) is None:
+        return mapping
+    warn(f"the files are {cadence_seconds} s apart where the descriptor "
+         f"declares boundary_interval_seconds="
+         f"{target.get('boundary_interval_seconds')}; the adapter is written "
+         "for the files' spacing")
+    return {**mapping, "target": {
+        **target, "boundary_interval_seconds": cadence_seconds}}
 
 
 def author_adapter(
@@ -1111,7 +1314,8 @@ def author_adapter(
         # Inventory proves selector completeness cheaply; executing the
         # existing decoder proves those exact variables can actually be read,
         # georeferenced, unit-transformed, axis-bound, and assembled.
-        _decode_netcdf(mapping, paths)
+        inventory_check = {**inventory_check, **_check_netcdf_series(
+            mapping, _decode_netcdf(mapping, paths))}
     else:
         if (grib2_inventory is None) != (grib2_dump is None):
             raise ValueError(
@@ -1162,6 +1366,7 @@ def author_adapter(
             grib2_inventory=inventory_path,
             grib2_dump=dump_path,
         )
+    mapping = _at_the_files_cadence(mapping, inventory_check["cadence_seconds"])
     for snapshot in input_snapshots:
         _require_authority_snapshot(snapshot)
     for snapshot in decoder_snapshots:

@@ -47,3 +47,15 @@ def test_cam_uses_shared_no_ftz_options():
     assert module_options("cammgmp") == expected
     assert module_options("morrison") == ("-std=c++17",)
     assert module_options("lake") == ("-std=c++17", "--fmad=false")
+
+
+def test_a_run_of_short_steps_says_at_its_start_what_the_scheme_is_made_for():
+    from types import SimpleNamespace
+
+    from gpuwm.microphysics_schemes import short_step_note
+
+    said = short_step_note(SimpleNamespace(mp_physics=11, dt=15.0))
+    assert said.startswith("CAM 5.1 microphysics (mp_physics = 11) is made for steps of many minutes.")
+    assert "mp_physics 8, 10 or 28" in said and "\n" not in said
+    assert short_step_note(SimpleNamespace(mp_physics=11, dt=60.0)) is None
+    assert short_step_note(SimpleNamespace(mp_physics=8, dt=3.0)) is None

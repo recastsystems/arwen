@@ -65,7 +65,7 @@ def export(*, request_path, composition_path, valid_time, output, workers, surfa
     argv=[str(require_engine()),'wps','--frameset',str(after),'--composition',str(composition_path),
           '--contract',str(contract),'--valid-time',valid_time,'--out',str(pending),
           '--longitude-origin','zero']
-    completed=subprocess.run(argv,capture_output=True,text=True,env=worker_environment(workers))
+    completed=subprocess.run(argv,capture_output=True,text=True, encoding="utf-8", errors="replace",env=worker_environment(workers))
     if completed.returncode:
         raise RuntimeError('Rust TC WPS export failed: '+completed.stderr[-4000:])
     native=json.loads(completed.stdout.splitlines()[-1])

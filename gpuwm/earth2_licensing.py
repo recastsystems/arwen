@@ -11,6 +11,7 @@ from contextvars import ContextVar
 import json
 from pathlib import Path
 import shlex
+from gpuwm.config_authority import read_config_tables
 
 TABLE = Path(__file__).with_name("authorities") / "earth2-models.v1.json"
 _accepted = ContextVar("earth2_accepted_licences", default=())
@@ -149,8 +150,8 @@ def check_argv(tokens):
         if path.is_file():
             import tomllib
             try:
-                document = tomllib.loads(path.read_text(encoding="utf-8"))
-            except tomllib.TOMLDecodeError:
+                document = read_config_tables(path)
+            except (UnicodeDecodeError, tomllib.TOMLDecodeError):
                 # The owning command reports malformed configuration in its
                 # own vocabulary. An undecodable file cannot launch a model.
                 continue

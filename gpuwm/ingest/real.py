@@ -39,6 +39,7 @@ from gpuwm.core.grid import (BaseState, VerticalCoord,
 from gpuwm.core.noahmp_libm import log1pf_array
 from gpuwm.core.state import DomainState
 from gpuwm.ingest import host_arrays
+from gpuwm.io import npfiles
 from gpuwm.ingest.horiz import (
     HorizontalSnapshot,
     source_orography_from_catalog as _source_orography_from_catalog,
@@ -540,7 +541,11 @@ def source_column_assembly(pressure, cfg, *, source_levels=None,
         spread = 0.0
         for level in range(shape[0]):
             plane = pressure[level]
-            spread = max(spread, float(plane.max()) - float(plane.min()))
+            if isinstance(plane, np.ndarray):
+                from gpuwm.ingest.field_formula import greatest, smallest
+                spread = max(spread, greatest("plane", plane=plane) - smallest("plane", plane=plane))
+            else:
+                spread = max(spread, float(plane.max()) - float(plane.min()))
     if source_levels is None:
         model_levels = (spread is not None
                         and spread > COLUMN_ASSEMBLY_ISOBARIC_TOLERANCE_PA)
@@ -690,6 +695,25 @@ def ground_values_under_mixed_air(two_metre, two_metre_qv, surface, temperature,
             xp.where(unstable, two_metre_qv - gone * moist, two_metre_qv))
 
 
+def _saturation_shape(temperature, xp):
+    return xp.exp(c.SVP2 * (temperature - c.SVPT0) / (temperature - c.SVP3))
+
+
+def _humidity_of_changed_ground(humidity, two_metre_qv, ground_qv, two_metre, ground_temperature, xp=np):
+    """The 2 m humidity where ``ground_values_under_mixed_air`` changed the ground's temperature and vapour."""
+    vapour = lambda qv: qv / (qv + 0.622)
+    return xp.where(
+        (ground_temperature != two_metre) & (two_metre_qv > 0.0) & (ground_qv > 0.0),
+        humidity * (vapour(ground_qv) / vapour(xp.maximum(two_metre_qv, 1.0e-12)))
+        * (_saturation_shape(two_metre, xp) / _saturation_shape(ground_temperature, xp)), humidity)
+
+
+def _humidity_with_the_same_vapour(line, temperature, humidity, xp=np):
+    """``humidity`` where ``temperature`` left ``line``, changed so that the vapour stays."""
+    return xp.where(temperature != line, xp.clip(humidity, 0.0, 100.0)
+                    * (_saturation_shape(line, xp) / _saturation_shape(temperature, xp)), humidity)
+
+
 #: Height above the ground, m, of the air where the pressure has fallen by a factor e, near the ground.
 NEAR_GROUND_SCALE_HEIGHT = 8430.0
 
@@ -825,6 +849,20 @@ class _AssembledVerticalPlan:
         if name in ("plan", "options"):
             raise AttributeError(name)
         return getattr(self.plan, name)
+
+
+def _interpolate_once(plan, field, surface, **options):
+    """Use the checked single-pass CPU entry when no replay needs a plan.
+
+    A staggered wind field is alone on its grid. Constructing its complete
+    native stencil, retaining three snapshots and checking their bytes
+    again at apply time buys no reuse. Keep every assembly option, and
+    leave CUDA and other backends on their original apply.
+    """
+    if isinstance(plan, _AssembledVerticalPlan):
+        options = {**plan.options, **options}
+        plan = plan.plan
+    return getattr(plan, "apply_once", plan.apply)(field, surface, **options)
 
 
 def _assembled_plan(plan, assembly):
@@ -2044,7 +2082,7 @@ def _receipt_host_float32(value):
                 column_support = cp.any(nonzero, axis=0).get()
             packed = cp.packbits(nonzero.ravel(), bitorder="little")
             reductions = {
-                "nonzero_mask_sha256": hashlib.sha256(packed.get().tobytes()).hexdigest(),
+                "nonzero_mask_sha256": npfiles.sha256(packed.get()),
                 "nonzero_count": int(cp.count_nonzero(nonzero)),
                 "minimum": float(value.min()),
                 "maximum": float(value.max()),
@@ -2102,6 +2140,9 @@ def _receipt_nonnegative_finite(value):
     valid = getattr(value, "receipt_valid", None)
     if valid is not None:
         return bool(valid)
+    if isinstance(value, np.ndarray) and value.dtype == np.float32:
+        # The receipt needs a refusal, not extrema and their locations.
+        return not host_arrays.outside(value, 0.0, float(np.finfo(np.float32).max))
     found = host_arrays.scan(value)
     return found.non_finite == 0 and found.negative == 0
 
@@ -2411,9 +2452,8 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         "shape": list(first_shape),
         "encoding": _HRRR_PRODUCTION_SUPPORT_ENCODING,
         "mask_base64": base64.b64encode(zlib.compress(
-            packed_production_support.tobytes(), level=9)).decode("ascii"),
-        "mask_sha256": hashlib.sha256(
-            packed_production_support.tobytes()).hexdigest(),
+            packed_production_support, level=9)).decode("ascii"),
+        "mask_sha256": npfiles.sha256(packed_production_support),
         "support_count": host_arrays.flagged(raw_production_support),
         "level_replays": level_replays,
     }
@@ -2439,7 +2479,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
         # exclusion, or one of the three no-stencil reasons.
         labels, raw_labels = host_arrays.hydrometeor_labels(
             raw, order, production_support, geometry)
-        encoded = zlib.compress(raw_labels.tobytes(order="C"), level=9)
+        encoded = zlib.compress(raw_labels, level=9)
         counts = {}
         mask_hashes = {}
         examples = {}
@@ -2542,8 +2582,7 @@ def _build_hrrr_hydrometeor_vertical_disposition(
             "shape": list(first_shape),
             "encoding": _HRRR_DISPOSITION_ENCODING,
             "labels_base64": base64.b64encode(encoded).decode("ascii"),
-            "labels_sha256": hashlib.sha256(
-                raw_labels.tobytes(order="C")).hexdigest(),
+            "labels_sha256": npfiles.sha256(raw_labels),
             "decoded_source_fingerprint_sha256": (
                 _canonical_receipt_sha256(source_fingerprint)),
             "initialized_state_fingerprint_sha256": (
@@ -2871,8 +2910,7 @@ def validate_hrrr_hydrometeor_vertical_disposition(
         labels = _decode_hrrr_disposition_labels(
             item.get("labels_base64"), expected_bytes=expected_bytes)
         labels = labels.reshape(shape)
-        if (item.get("labels_sha256") != hashlib.sha256(
-                labels.tobytes(order="C")).hexdigest()
+        if (item.get("labels_sha256") != npfiles.sha256(labels)
                 or item.get("decoded_source_fingerprint_sha256")
                 != _canonical_receipt_sha256(source)
                 or item.get("initialized_state_fingerprint_sha256")
@@ -4142,17 +4180,26 @@ def _make_real_base(coord: VerticalCoord, terrain: np.ndarray, p_top: float,
                 coord, terrain, p_top, base_temp, hypsometric_opt,
                 column_workers=column_workers)
         if key not in owner.base:
-            owner.base.clear()
+            # A boundary frame visits two thin grids in alternation. Retain
+            # both when small, without doubling the whole-domain allowance.
+            # One base holds four f64 volumes plus three planes.
+            needed = terrain.size * (4 * coord.dnw.size + 3) * 8
+            oldest = next(iter(owner.base.values()), None)
+            if (oldest is not None and
+                    (len(owner.base) >= 2 or
+                     needed + sum(a.nbytes for a in vars(oldest).values()
+                                  if isinstance(a, np.ndarray)) > 128 * 1024**2)):
+                owner.base.clear()
             owner.base[key] = _make_real_base_uncached(
                 coord, terrain, p_top, base_temp, hypsometric_opt,
                 column_workers=column_workers)
         cached = owner.base[key]
-        # Result callers keep independently writable arrays, as before.
-        # Only the private analytic state is reused between forcing times.
-        return BaseState(**{
-            name: np.array(value, copy=True, order="K")
-            if isinstance(value, np.ndarray) else value
-            for name, value in vars(cached).items()})
+    # Keep public results independently writable. A local reference keeps
+    # this immutable entry alive even if another grid evicts it mid-copy.
+    return BaseState(**{
+        name: np.array(value, copy=True, order="K")
+        if isinstance(value, np.ndarray) else value
+        for name, value in vars(cached).items()})
 
 
 def _make_real_base_uncached(coord: VerticalCoord, terrain: np.ndarray, p_top: float,
@@ -4498,6 +4545,9 @@ class RealInitResult:
     prognostic_moisture_floor: dict[str, object] = field(default_factory=dict)
     #: Row-unit unstaggered eta fields for IC and boundary table callers.
     boundary_tracers: dict[str, object] = field(default_factory=dict)
+    #: Where this start was made: ``prepared_on`` (card or processor), ``in_batches`` (arrays in main memory, transforms
+    #: on the card piece by piece) and ``state_in`` (card or main memory).  A run's report.json carries it per domain.
+    preparation: dict[str, object] = field(default_factory=dict)
     #: One receipt per chem boundary source that filled this frame's chem
     #: rows (:func:`gpuwm.chem_source_init.fill_boundary_sources`): the
     #: frames, weights, files and operators.  Empty on a chem-off run.
@@ -4537,13 +4587,18 @@ def _wif_grid_latlon_from(grid, state):
         longitude = getattr(candidate, "longitude_deg", None)
         if latitude is not None and longitude is not None:
             return (latitude, longitude)
+        # The pair goes before the mapping: ``in`` on a pair of arrays
+        # compares each array with the name.
+        if isinstance(candidate, (tuple, list)):
+            if len(candidate) == 2:
+                return (candidate[0], candidate[1])
+            continue
         try:
-            names = ("XLAT_M", "XLONG_M") if "XLAT_M" in candidate                 else ("XLAT", "XLONG")
+            names = ("XLAT_M", "XLONG_M") if "XLAT_M" in candidate \
+                else ("XLAT", "XLONG")
             return (candidate[names[0]], candidate[names[1]])
         except (TypeError, KeyError, IndexError):
             pass
-        if isinstance(candidate, (tuple, list)) and len(candidate) == 2:
-            return (candidate[0], candidate[1])
     return None
 
 
@@ -4685,6 +4740,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     boundary_species=(),
                     column_block_rows=None,
                     receipt_joins=None,
+                    start_classes=None,
                     experimental_dry=False,
                     flag_soilhgt=True) -> RealInitResult:
     """Construct a discretely hydrostatic :class:`DomainState`.
@@ -4767,7 +4823,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     may use CPU transforms and still receive the historical device state.
     Native export callers select ``state_backend='preprocess'``: CPU
     preprocessing then retains the completed setup/export state in NumPy
-    host memory, while CUDA preprocessing keeps it on device.
+    host memory, while CUDA preprocessing keeps it on device.  A domain in
+    tiles takes ``state_backend='store'``: host memory too, with the numbers
+    the analysis lacks made by the run's card, as a whole domain's are.
     ``initial_perturbation`` is an optional
     :class:`gpuwm.ingest.init_perturbation.InitialStatePerturbation`:
     when present its theta bubbles are applied once to the final
@@ -4822,9 +4880,21 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                   else getattr(preprocess_backend, "name", None))
     bounded_cuda = bool(getattr(preprocess_backend, "bounded_cuda", False))
     state_route = state_backend.strip().lower() if isinstance(state_backend, str) else None
+    # The pressure-level route used to transfer full volumes to the host
+    # for the FP64 setup either side of FP32 device interpolation. The
+    # exact assembly has device twins throughout (including both RH2 and
+    # D2). The optional near-ground correction uses different host math.
+    from gpuwm import numerics
+    from gpuwm.ingest.preprocess_backend import device_rh_enabled
+    selection = getattr(preprocess_backend, "selection", None) or {}
+    device_rh = (route_name == "cuda" and not bounded_cuda and not experimental_dry
+                 and selection.get("device_fit", {}).get("pressure_level_real", False)
+                 and device_rh_enabled()
+                 and "RH" in snapshot.fields and "PRES" not in snapshot.fields
+                 and (_physics_mode_of(cfg) == "exact" or numerics.is_strict()))
     device_route = (
         route_name == "cuda" and state_route in ("cuda", "preprocess")
-        and {"PRES", "SPFH", "Q2"}.issubset(snapshot.fields)
+        and (device_rh or {"PRES", "SPFH", "Q2"}.issubset(snapshot.fields))
         and initial_perturbation is None and cfg.mp_physics not in THOMPSON_AEROSOL_FAMILY
         and bool(sfcp_to_sfcp))
     release_completed_host = bounded_cuda or route_name == "cpu"
@@ -5139,14 +5209,23 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
     # and every receipt is taken on the assembled whole arrays.
     block_rows = _initialization_block_rows(
         cfg, column_block_rows, eligible=(
-            route_name == "cpu" and not bounded_cuda and not device_route
+            ((route_name == "cpu" and not device_route)
+             or (bounded_cuda and state_route == "preprocess"))
             and state_route in ("cpu", "preprocess")
             and initial_perturbation is None and scratch_arena is None
             and dycore_state_workspace is None), workers=column_workers,
         source_levels=snapshot.levels_hpa.size,
         available=(None if column_block_rows is not None or route_name != "cpu"
                    else _initialization_host_available()))
-    blocked = block_rows < cfg.ny
+    # In card batches the block is as many rows as the admitted budget holds, all their arrays on the card at once.
+    rows_on_card = None
+    if (bounded_cuda and device_route and state_route == "preprocess" and scratch_arena is None
+            and dycore_state_workspace is None):
+        from gpuwm.ingest.bounded_cuda import RowsOnCard
+        rows_on_card = RowsOnCard.for_domain(preprocess_backend, cfg.ny)
+        if rows_on_card is not None:
+            block_rows = min(block_rows, rows_on_card.rows)
+    blocked = block_rows < cfg.ny or rows_on_card is not None
     fields = {
         name: (_setup(snapshot.fields[name])
                if name in host_required
@@ -5235,19 +5314,36 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         preprocess_backend, workers=preprocess_workers,
         cpu_bridge=cpu_bridge)
     backend_xp = preprocess.array_module
+
+    def near_ground(formula, on, *arrays, card=device_route):
+        """A formula with a logarithm, a power or an exponential, where the whole preparation runs it.
+
+        In bounded batches the arrays lie in main memory (``on`` is NumPy), and the processor rounds the last digit
+        of these functions otherwise than the card, so they go to the card in batches of rows."""
+        if bounded_cuda and card:
+            return preprocess.real_ops.on_card(formula, *arrays)
+        return formula(*arrays, xp=on)
+
     if not isinstance(state_backend, str):
-        raise TypeError("state_backend must be 'cuda', 'cpu', or 'preprocess'")
+        raise TypeError("state_backend must be 'cuda', 'cpu', 'store', or 'preprocess'")
     normalized_state_backend = state_backend.strip().lower()
     if normalized_state_backend == "preprocess":
         state_xp = backend_xp
-    elif normalized_state_backend == "cpu":
+    elif normalized_state_backend in ("cpu", "store"):
         state_xp = np
     elif normalized_state_backend == "cuda":
         import cupy as cp
         state_xp = cp
     else:
         raise ValueError(
-            "state_backend must be 'cuda', 'cpu', or 'preprocess'")
+            "state_backend must be 'cuda', 'cpu', 'store', or 'preprocess'")
+    # THE BREAKAGE THIS PREVENTS (3.1.2): a default run's card makes the first ice, rain and droplet numbers in binary32,
+    # the processors in binary64.  A domain in tiles took them from the processors, so half its ice cells started up to
+    # 8e-6 of their number away from the same domain whole, and after half an hour the two were two forecasts.
+    numbers_on_card = False
+    if normalized_state_backend == "store":
+        from gpuwm.ingest.closure_device import card_of_this_run
+        numbers_on_card = card_of_this_run()
     plan_float32 = _ops.float32 if device_route else preprocess.float32
 
     def every_block_valid(value, check):
@@ -5290,6 +5386,25 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             from gpuwm.core.nest_fields import nest_field_kinds
             if "qh" in nest_field_kinds(cfg):
                 retained_names += ("QH",)
+    # A nest of another scheme than its parent's takes the classes it lacks into
+    # those it has, as its edge does (gpuwm.ingest.start_classes).
+    class_joins = {} if start_classes is None else start_classes["joined"]
+    joined_into = {name: target for target, names in class_joins.items()
+                   for name in names if name in decoded_species}
+    masses_as_analyzed = {}
+    if joined_into:
+        from gpuwm.ingest.start_classes import join_classes
+        masses_as_analyzed = {name: fields[name] for name in decoded_species}
+        fields.update(join_classes(masses_as_analyzed, class_joins))
+        retained_names += tuple(target for target in class_joins
+                                if target in fields and target not in retained_names)
+        if supplied_mass_surfaces:
+            fields.update({name+"_SFC": value for name, value in join_classes(
+                {name: fields[name+"_SFC"] for name in supplied_mass_surfaces},
+                class_joins).items()})
+            supplied_mass_surfaces += tuple(
+                target for target in class_joins if target not in supplied_mass_surfaces
+                and target+"_SFC" in fields)
     required_donor = ()
     if decoded_numbers and donor_numbers:
         # Aerosols retain their donor's own dry-pressure coordinate.
@@ -5376,13 +5491,23 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             hypsometric_opt=cfg.hypsometric_opt,
             column_workers=column_workers)
 
+    cloud_of_the_column = () if dry else tuple(column_cloud_names(fields))
+
     def all_positive(value):
         if isinstance(value, host_numpy.ndarray):
             return _host_arrays.finite_and_positive(value, workers=column_workers)
         return bool(np.isfinite(value).all()) and not bool(np.any(value <= 0.0))
 
-    def initialize_columns(start, stop, owned_start=0, owned_stop=None):
+    from functools import partial
+
+    def initialize_columns(start, stop, owned_start=0, owned_stop=None, *, np=np, backend_xp=backend_xp, _ops=_ops,
+                           _setup=_setup, preprocess=preprocess, plan_float32=plan_float32,
+                           bounded_cuda=bounded_cuda, near_ground=near_ground,
+                           undershoot_stats=_sh_vertical_undershoot_stats):
         """Every column-local field of rows ``start:stop`` (all rows, whole).
+
+        The names after the star are the operations; a block held on the card brings its own
+        (:class:`gpuwm.ingest.bounded_cuda.RowsOnCard`).
 
         Unblocked, this is the initialization's own column phase on the
         whole domain.  Blocked, the block owns rows ``owned_start:stop`` and
@@ -5397,11 +5522,16 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         fields_b = {}
         for name, value in fields.items():
             part = rows(value, staggered_v=name in ("VV", "V10"))
-            if blocked and name in host_required and np.ndim(value) == 3:
+            if blocked and name in host_required and (np.ndim(value) == 3 or rows_on_card is not None):
                 part = _setup(part)
+            elif rows_on_card is not None and name in cloud_of_the_column:
+                part = backend_xp.asarray(part)
             fields_b[name] = part
         terrain_b = rows(terrain)
         orography_b = rows(source_orography)
+        if rows_on_card is not None:
+            terrain_b = _setup(terrain_b)
+            orography_b = None if orography_b is None else _setup(orography_b)
         block_shape = (stop - start, cfg.nx) if blocked else (cfg.ny, cfg.nx)
         offsets = {"level_order": level_order, "row_offset": start} if blocked else {}
         out = {}
@@ -5420,7 +5550,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             pressure = fields_b["PRES"]
             if not blocked and not all_positive(pressure):
                 raise ValueError("PRES must be finite and positive")
-            surface_specific = (rows(surface_specific_whole) if blocked else
+            surface_specific = (_setup(rows(surface_specific_whole)) if rows_on_card is not None else
+                                rows(surface_specific_whole) if blocked else
                                 _ops._wrf_flag_sh_surface_specific_humidity(
                                     fields_b["Q2"], fields_b["SPFH"], pressure,
                                     force_fallback=flag_sh_surface_fallback))
@@ -5515,9 +5646,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         if precipitation_reaches_ground(column_assembly) and not dry and not boundary_only:
             on = backend_xp if device_route else np
             wide = lambda value: on.asarray(value, dtype=on.float64)
-            out["surface_temperature"] = two_metre_temperature_on_our_ground(
-                wide(fields_b["T2"]), wide(source_temperature), wide(pressure), wide(fields_b["PSFC"]),
-                wide(surface_pressure), xp=on)
+            out["surface_temperature"] = near_ground(
+                two_metre_temperature_on_our_ground, on, wide(fields_b["T2"]), wide(source_temperature),
+                wide(pressure), wide(fields_b["PSFC"]), wide(surface_pressure))
         source_qv = _ops._ordered_levels(source_qv, order)
         if dry or use_sh_qv:
             source_rh = None
@@ -5561,22 +5692,20 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             above = wide(surface_pd) - float(column_assembly["zap_close_levels_pa"])
             first = lambda value: lowest_level_above_ground(wide(value), wide(source_pd), above, xp=on)
             t2, ps = wide(fields_b["T2"]), wide(fields_b["PSFC"])
-            inversion = inversion_above_the_ground(t2, first(source_temperature), ps, first(pressure), xp=on)
+            inversion = near_ground(
+                inversion_above_the_ground, on, t2, first(source_temperature), ps, first(pressure))
             if not dry:
                 q2 = wide(surface_qv)
-                ground_temperature, ground_qv = ground_values_under_mixed_air(
-                    t2, q2, ps, first(source_temperature), first(source_qv), first(pressure), xp=on)
-            saturation = lambda t: on.exp(c.SVP2 * (t - c.SVPT0) / (t - c.SVP3))
-            if surface_rh is not None and not dry and on is host_numpy:
+                ground_temperature, ground_qv = near_ground(
+                    ground_values_under_mixed_air, on, t2, q2, ps, first(source_temperature), first(source_qv),
+                    first(pressure))
+            if surface_rh is not None and not dry and on is host_numpy and not device_route:
                 surface_rh = _host_arrays.near_ground(
                     "ground_humidity", (surface_rh, q2, ground_qv, t2, ground_temperature),
                     constants=(*_NEAR_GROUND_CONSTANTS, c.SVP2, c.SVP3, c.SVPT0))
             elif surface_rh is not None and not dry:
-                vapour = lambda qv: qv / (qv + 0.622)
-                surface_rh = on.where(
-                    (ground_temperature != t2) & (q2 > 0.0) & (ground_qv > 0.0),
-                    wide(surface_rh) * (vapour(ground_qv) / vapour(on.maximum(q2, 1.0e-12)))
-                    * (saturation(t2) / saturation(ground_temperature)), wide(surface_rh))
+                surface_rh = near_ground(
+                    _humidity_of_changed_ground, on, wide(surface_rh), q2, ground_qv, t2, ground_temperature)
         dry_mass = (surface_pressure - intq - float(p_top) if device_route else
                     _host_arrays.convert("dry_mass", (surface_pressure, intq), (float(p_top),),
                                          workers=column_workers))
@@ -5635,7 +5764,14 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 interp_in_logp=True, extrap="constant")
             qv = None
         # With no water loading the dry pressure is also the total pressure.
-        total_pressure = dry_pressure if dry else mass_vertical_plan.apply(
+        # Total pressure is the sole linear-in-p field on a simple RH
+        # analysis. Replaying hydrometeors or vertical velocity still
+        # warrants retaining the native pressure geometry.
+        single_pressure = not (has_specific_humidity or decoded_species
+                               or decoded_numbers or vertical_velocity_source)
+        apply_pressure = (partial(_interpolate_once, mass_vertical_plan)
+                          if single_pressure else mass_vertical_plan.apply)
+        total_pressure = dry_pressure if dry else apply_pressure(
             plan_float32(pressure),
             plan_float32(fields_b["PSFC"]),
             interp_in_logp=False, extrap="temperature")
@@ -5688,14 +5824,13 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 "forcing column, not a value to be clamped away")
         if precipitation_reaches_ground(column_assembly) and not dry and "SKINTEMP" in fields_b:
             line = temperature_h
-            temperature_h = temperature_under_an_inversion(
-                line, t2, wide(fields_b["SKINTEMP"]), first(source_temperature), first(pressure), ps, total_pressure_h,
-                inversion, xp=on)
-            if rh_h is not None and on is host_numpy:
+            temperature_h = near_ground(
+                temperature_under_an_inversion, on, line, t2, wide(fields_b["SKINTEMP"]), first(source_temperature),
+                first(pressure), ps, total_pressure_h, inversion)
+            if rh_h is not None and on is host_numpy and not device_route:
                 rh_h = _host_arrays.keep_vapour(line, temperature_h, rh_h, (c.SVP2, c.SVP3, c.SVPT0))
             elif rh_h is not None:      # the vapour stays what it was
-                rh_h = on.where(temperature_h != line, on.clip(rh_h, 0.0, 100.0)
-                                * (saturation(line) / saturation(temperature_h)), rh_h)
+                rh_h = near_ground(_humidity_with_the_same_vapour, on, line, temperature_h, rh_h)
             del line
         theta_h = _ops._potential_temperature_from_temperature(
             temperature_h, total_pressure_h,
@@ -5710,7 +5845,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 # Floored here on the block's every row; counted only on the
                 # rows the block owns, and receipted once for the domain.
                 owned = slice(owned_start - start, stop - start)
-                out["prognostic_qv_floor_stats"] = _sh_vertical_undershoot_stats(
+                out["prognostic_qv_floor_stats"] = undershoot_stats(
                     qv_h[:, owned], total_pressure_h[:, owned],
                     row_offset=owned_start)
                 qv_h = np.where(qv_h < 0.0, _WRF_QV_MIN_VALUE, qv_h)
@@ -5776,8 +5911,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         # layers (gpuwm.ingest.source_cloud): the start and every edge frame.
         column_cloud = None if dry or not retained_names else place_column_cloud(
             fields_b, temperature=temperature_h, pressure=total_pressure_h,
-            qv=qv_h, dry_mass=dry_mass, coord=coord, xp=backend_xp,
-            halo=owned_start - start if blocked else 0)
+            qv=qv_h, dry_mass=dry_mass, coord=coord, halo=owned_start - start if blocked else 0,
+            **(preprocess.real_ops.on_card_by_itself() if bounded_cuda else {"xp": backend_xp}))
         if column_cloud is not None:
             if rh_h is not None:
                 rh_h = rh_h * (column_cloud[1] / np.maximum(qv_h, 1.0e-12))
@@ -5790,7 +5925,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             # ground down to it (precipitation_reaches_ground).
             # vboundb above the target keeps the shared kernel linear throughout.
             zero_surface = backend_xp.zeros(block_shape, dtype=backend_xp.float32)
-            for name in retained_names:
+            def on_model_levels(name, parts):
                 ordered_mass = backend_ordered_levels(fields_b[name])
                 value = mass_vertical_plan.apply(
                     ordered_mass,
@@ -5805,10 +5940,19 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 if not _finite_amounts(value, backend_xp):
                     raise ValueError(
                         f"interpolated hydrometeor {name} is non-finite or negative")
-                if column_cloud is not None and name in column_cloud[0]:
-                    value = value + backend_xp.asarray(column_cloud[0][name])
-                hydrometeors[name] = value
-                del ordered_mass
+                for part in parts:
+                    if column_cloud is not None and part in column_cloud[0]:
+                        value = value + backend_xp.asarray(column_cloud[0][part])
+                return value
+
+            for name in retained_names:
+                hydrometeors[name] = on_model_levels(name, (name, *class_joins.get(name, ())))
+            if start_classes is not None and "rime" in start_classes:
+                from gpuwm.ingest.start_classes import rime_of_start
+                out["start_rime"] = rime_of_start(
+                    start_classes, hydrometeors,
+                    {name: on_model_levels(name, (name,)) for name in joined_into},
+                    lambda: temperature_h, backend_xp)
             if not blocked:
                 out["hydrometeor_initialization"] = hydrometeor_receipts(
                     order, mass_source_pd_f32, mass_surface_pd_f32,
@@ -5832,6 +5976,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     name: _setup(rows(aerosol_snapshot.fields[name]))
                     for name in required_donor}
                 donor_surface_specific = (
+                    _setup(rows(donor_surface_specific_whole)) if rows_on_card is not None else
                     rows(donor_surface_specific_whole) if blocked else
                     _ops._wrf_flag_sh_surface_specific_humidity(
                         donor_fields["Q2"], donor_fields["SPFH"], donor_fields["PRES"]))
@@ -5922,6 +6067,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             total_pressure_h = _ops._rebalance_moist_pressure(
                 total_pressure_h, moist_total(qv_h), dry_mass, base, coord,
                 column_workers=column_workers)
+        elif device_route and device_rh:
+            total_pressure_h, qv_h = _ops.balance_relative_humidity(
+                theta_h, rh_h, qv_h, condensate_h, dry_mass, base, coord)
         elif not dry:
             # WRF diagnoses qv from interpolated RH, then recomputes a
             # hydrostatic pressure and diagnoses qv once more from that pressure.
@@ -5977,7 +6125,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             plan_float32(target_pd_v)), column_assembly)
         def wind(plan, name, axis, source_pd_at, surface_pd_at, target_pd_at):
             ordered, ten_metre = backend_ordered_levels(fields_b[name]), plan_float32(fields_b[name[0] + "10"])
-            column = plan.apply(ordered, ten_metre, interp_in_logp=True, extrap="constant")
+            column = _interpolate_once(
+                plan, ordered, ten_metre, interp_in_logp=True, extrap="constant")
             if not precipitation_reaches_ground(column_assembly):
                 return column
             # On the card route ``np`` is CuPy here: only NumPy itself says that the column lies in main memory.
@@ -5986,9 +6135,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     if on is host_numpy else on.asarray)
             above = here(surface_pd_at) - float(column_assembly["zap_close_levels_pa"])
             first = lambda value: lowest_level_above_ground(here(value), here(source_pd_at), above, xp=on)
-            return wind_above_ten_metres(column, here(ten_metre), first(ordered), first(source_pd_at),
-                                         here(surface_pd_at), here(target_pd_at),
-                                         here(stagger_pressure(inversion[None], axis)[0]), xp=on)
+            return near_ground(wind_above_ten_metres, on, column, here(ten_metre), first(ordered),
+                               first(source_pd_at), here(surface_pd_at), here(target_pd_at),
+                               here(stagger_pressure(inversion[None], axis)[0]), card=True)
 
         u = wind(u_plan, "UU", 2, source_pd_u, surface_pd_u, target_pd_u)
         v = wind(v_plan, "VV", 1, source_pd_v, surface_pd_v, target_pd_v)
@@ -6077,7 +6226,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 vboundb=_vboundb, values_are_finite=True)
 
         source_fingerprints = receipt_fingerprints(
-            decoded_species, lambda name: plan_float32(fields[name]))
+            decoded_species, lambda name: plan_float32(
+                masses_as_analyzed.get(name, fields[name])))
         # Everything decoded and not retained is discarded BY THE PACKAGE,
         # and is named as such with that package's own Registry line.  The
         # partition is derived from one source (retained + discarded is the
@@ -6089,7 +6239,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 "registry_citation": moist_package["registry_citation"],
             }
             for name in decoded_species
-            if name not in retained_names
+            if name not in retained_names and name not in joined_into
         }
         # The disposition receipt describes the state; it does not decide
         # it.  It runs beside the rest of the initialization and is joined
@@ -6135,6 +6285,11 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             "vertical_disposition": vertical_disposition,
             "vertical_velocity": vertical_velocity_initialization,
         }
+        if joined_into:
+            receipt["joined_source_species"] = {
+                name: {"source": source_fingerprints[name], "into": target,
+                       "parent_mp_physics": start_classes["parent_mp_physics"]}
+                for name, target in joined_into.items()}
         if grounded_species:
             # The disposition above replays the operator over a zero ground.
             receipt["ground_value"] = {
@@ -6205,6 +6360,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         w_mass_h = columns.pop("w_mass_h")
         surface_temperature = columns.pop("surface_temperature", None)
         boundary_tracers = columns.pop("boundary_tracers")
+        start_rime = columns.pop("start_rime", {})
         del columns
 
         state = DomainState(cfg, array_module=state_xp, **state_kwargs)
@@ -6217,12 +6373,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         mark_timing("base_state_upload")
         if not (state_xp is host_numpy and _host_arrays.difference_float32(
                 state.mup, dry_mass, base.mub, workers=column_workers)):
-            state.mup[...] = (plan_float32(dry_mass - base.mub) if device_route else
-                              state_xp.asarray(dry_mass - base.mub, dtype=state_xp.float32))
+            state.mup[...] = (plan_float32(_host_arrays.minus(dry_mass, base.mub)) if device_route else
+                              state_xp.asarray(_host_arrays.minus(dry_mass, base.mub), dtype=state_xp.float32))
         if not (state_xp is host_numpy and _host_arrays.difference_float32(
                 state.thp, theta_h, base.thb, workers=column_workers)):
-            state.thp[...] = (plan_float32(theta_h - base.thb) if device_route else
-                              state_xp.asarray(theta_h - base.thb, dtype=state_xp.float32))
+            state.thp[...] = (plan_float32(_host_arrays.minus(theta_h, base.thb)) if device_route else
+                              state_xp.asarray(_host_arrays.minus(theta_h, base.thb), dtype=state_xp.float32))
         mark_timing("mass_theta_upload")
         state.php[...] = state_xp.asarray(
             _ops._fp32_geopotential_split(base, coord, dry_mass, alpha,
@@ -6235,7 +6391,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             state.qv[...] = (plan_float32(qv_h) if device_route else
                              state_xp.asarray(qv_h, dtype=state_xp.float32))
         if hydrometeors:
-            for source_name, value in hydrometeors.items():
+            for source_name, value in (*hydrometeors.items(), *start_rime.items()):
                 target = getattr(state, source_name.lower())
                 if not (state_xp is host_numpy and _host_arrays.copy_float32(target, value, workers=column_workers)):
                     target[...] = state_xp.asarray(
@@ -6246,7 +6402,12 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         state = DomainState(cfg, array_module=state_xp, **state_kwargs)
         mark_timing("domain_state_allocation")
         host_base = base = host_base_whole
-        keep_theta = bool(retained_names) and bool(closure_pairs)
+        # Thompson's closure and Morrison's both size rain and ice by the
+        # temperature.  THE BREAKAGE: Morrison's (10, 11, 40) has no row in
+        # ``closure_pairs``, so in a start built in blocks the potential
+        # temperature was dropped and its rain and ice were sized at 0 K.
+        keep_theta = bool(retained_names) and (
+            bool(closure_pairs) or int(cfg.mp_physics) in MORRISON_FAMILY_NUMBERS)
         keep_source_pd = bool(decoded_species) and not boundary_only and bool(
             retained_names or supplied_mass_surfaces)
         whole: dict[str, np.ndarray] = {}
@@ -6267,7 +6428,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         try:
             for owned_start, owned_stop in block_chunks:
                 start = max(0, owned_start - 1)
-                columns = initialize_columns(start, owned_stop, owned_start)
+                columns = initialize_columns(start, owned_stop, owned_start,
+                                             **({} if rows_on_card is None else rows_on_card.names()))
                 owned = slice(owned_start - start, owned_stop - start)
                 last = owned_stop == cfg.ny
 
@@ -6276,7 +6438,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     if target is None:
                         shape = value.shape[:-2] + (cfg.ny, value.shape[-1])
                         target = whole[name] = np.empty(shape, dtype=dtype or value.dtype)
-                    target[..., owned_start:owned_stop, :] = value[..., owned, :]
+                    target[..., owned_start:owned_stop, :] = _host(value[..., owned, :])
 
                 for name in ("surface_qv", "surface_pressure", "intq", "dry_mass",
                              "dry_pressure", "total_pressure_h", "alpha"):
@@ -6290,7 +6452,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     if part is None:
                         part = boundary_tracers[name] = np.empty(
                             value.shape[:-2] + (cfg.ny, cfg.nx), dtype=value.dtype)
-                    part[..., owned_start:owned_stop, :] = value[..., owned, :]
+                    part[..., owned_start:owned_stop, :] = _host(value[..., owned, :])
                 if keep_theta:
                     keep("theta_h", columns["theta_h"])
                 if keep_source_pd:
@@ -6300,34 +6462,43 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                     if part is None:
                         part = number_moments[name] = np.empty(
                             value.shape[:-2] + (cfg.ny, cfg.nx), dtype=value.dtype)
-                    part[..., owned_start:owned_stop, :] = value[..., owned, :]
+                    part[..., owned_start:owned_stop, :] = _host(value[..., owned, :])
                 floor_parts.append(columns.get("prognostic_qv_floor_stats"))
                 column_cloud_parts.append(columns.get("column_cloud"))
-                # The whole-domain build's own float32 kernels, on the
-                # block's contiguous arrays; only the owned rows are kept.
-                block_base = _slice_base_rows(host_base_whole, start, owned_stop)
-                state.mup[owned_start:owned_stop] = block_float32_difference(
-                    columns["dry_mass"], block_base.mub)[owned]
-                state.thp[:, owned_start:owned_stop] = block_float32_difference(
-                    columns["theta_h"], block_base.thb)[:, owned]
-                mark_timing("mass_theta_upload")
-                # On the block's contiguous arrays (halo row included), as
-                # the whole-domain build does; only the owned rows are kept.
-                state.php[:, owned_start:owned_stop] = np.asarray(
-                    _ops._fp32_geopotential_split(
-                        _slice_base_rows(host_base_whole, start, owned_stop), coord,
-                        columns["dry_mass"], columns["alpha"],
-                        hypsometric_opt=cfg.hypsometric_opt,
-                        column_workers=column_workers)[:, owned],
-                    dtype=np.float32)
-                mark_timing("fp32_geopotential_split_and_upload")
-                if not dry:
-                    qv_b = np.empty(columns["qv_h"].shape, dtype=np.float32)
-                    if not _host_arrays.copy_float32(qv_b, columns["qv_h"], workers=column_workers):
-                        qv_b[...] = np.asarray(columns["qv_h"], dtype=np.float32)
-                    state.qv[:, owned_start:owned_stop] = qv_b[:, owned]
-                    del qv_b
-                for source_name, value in columns["hydrometeors"].items():
+                if rows_on_card is not None:
+                    for name, value in rows_on_card.state_fields(
+                            columns, coord, hypsometric_opt=cfg.hypsometric_opt, column_workers=column_workers,
+                            dry=dry).items():
+                        getattr(state, name)[..., owned_start:owned_stop, :] = _host(value[..., owned, :])
+                    del value
+                    mark_timing("fp32_geopotential_split_and_upload")
+                else:
+                    # The whole-domain build's own float32 kernels, on the
+                    # block's contiguous arrays; only the owned rows are kept.
+                    block_base = _slice_base_rows(host_base_whole, start, owned_stop)
+                    state.mup[owned_start:owned_stop] = block_float32_difference(
+                        columns["dry_mass"], block_base.mub)[owned]
+                    state.thp[:, owned_start:owned_stop] = block_float32_difference(
+                        columns["theta_h"], block_base.thb)[:, owned]
+                    mark_timing("mass_theta_upload")
+                    # On the block's contiguous arrays (halo row included), as
+                    # the whole-domain build does; only the owned rows are kept.
+                    state.php[:, owned_start:owned_stop] = np.asarray(
+                        _ops._fp32_geopotential_split(
+                            _slice_base_rows(host_base_whole, start, owned_stop), coord,
+                            columns["dry_mass"], columns["alpha"],
+                            hypsometric_opt=cfg.hypsometric_opt,
+                            column_workers=column_workers)[:, owned],
+                        dtype=np.float32)
+                    mark_timing("fp32_geopotential_split_and_upload")
+                    if not dry:
+                        qv_b = np.empty(columns["qv_h"].shape, dtype=np.float32)
+                        if not _host_arrays.copy_float32(qv_b, columns["qv_h"], workers=column_workers):
+                            qv_b[...] = np.asarray(columns["qv_h"], dtype=np.float32)
+                        state.qv[:, owned_start:owned_stop] = qv_b[:, owned]
+                        del qv_b
+                for source_name, value in (*columns["hydrometeors"].items(),
+                                           *columns.get("start_rime", {}).items()):
                     getattr(state, source_name.lower())[:, owned_start:owned_stop] = (
                         _host_float32(value[:, owned]))
                 state.u[:, owned_start:owned_stop] = _host_float32(columns["u"][:, owned])
@@ -6338,6 +6509,8 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 _return_freed_host_memory()
         finally:
             _POOL_TRIM.reset(pool_trim)
+            if rows_on_card is not None:
+                rows_on_card.give_back()
         (surface_qv, surface_pressure, intq, dry_mass, dry_pressure,
          total_pressure_h, alpha) = (whole.pop(name) for name in (
              "surface_qv", "surface_pressure", "intq", "dry_mass",
@@ -6759,12 +6932,13 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                 _host_float32(dry_pressure), _host_float32(base.phb))
             for name in ("nwfa", "nifa", "nwfa2d", "nifa2d"):
                 target_field = getattr(state, name)
-                target_field[...] = state_xp.asarray(
-                    wif_fields[name], dtype=state_xp.float32)
+                target_field[...] = (_host_float32(wif_fields[name]) if state_xp is host_numpy else
+                                     host_arrays.on_card(wif_fields[name]))
         else:
             for name in ("nwfa", "nifa", "nwfa2d", "nifa2d"):
                 value = getattr(state, name)
-                if bool((value != 0).any()):
+                if (host_arrays.scan(value).zero < value.size if isinstance(value, np.ndarray) else
+                        bool((value != 0).any())):
                     raise ValueError(
                         f"mp_physics=28 real initialization left "
                         f"state.{name} "
@@ -6931,6 +7105,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             boundary_species=boundary_masses)
         hydrometeor_initialization["lateral_boundary_species"] = list(
             boundary_hydrometeor_fields(cfg, boundary_masses))
+    # What the ring's numbers are made by where the scheme sizes its own start (NSSL).
+    from gpuwm.ingest.edge_numbers import edge_rule
+    state._edge_number_rule = edge_rule(cfg)
     # CHEM BOUNDARY SOURCES (gpuwm/chem_source_init.py).  Rows whose first
     # enabled boundary source is a data-store composition source take their
     # field for THIS frame on its final total hydrostatic pressure (WRF's
@@ -6983,8 +7160,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         closure_aerosol = (
             getattr(state, "nwfa", None) if ("qc", "nc") in closure_pairs
             else None)
-        if state_xp is not host_numpy or getattr(preprocess, "bounded_cuda", False):
-            # The state is on the card: the closure runs there, gathering
+        if state_xp is not host_numpy or getattr(preprocess, "bounded_cuda", False) or numbers_on_card:
+            # The state is on the card, or in the store of a domain in tiles,
+            # which goes up in pieces: the closure runs there, gathering
             # only the seeded cells (gpuwm/ingest/closure_device.py), with
             # the seed temperature from the libm crate's device twin.
             from gpuwm.ingest.closure_device import (
@@ -7016,7 +7194,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
             # Graupel number and volume, for TEMPO and graupel-hail, where the
             # analysis has none (gpuwm.ingest.handover_numbers.graupel_moments).
             from gpuwm.ingest import handover_numbers as _handover
-            graupel = _handover.close_numbers(
+            graupel = (_handover.close_numbers_on_card if numbers_on_card else _handover.close_numbers)(
                 int(cfg.mp_physics), {"qg": state.qg},
                 {name: getattr(state, name) for name in graupel_names},
                 air=_handover.CellAir(inverse=alpha))
@@ -7047,7 +7225,7 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                           if getattr(state, m, None) is not None}
                 numbers = {n: getattr(state, n) for _, n in family
                            if getattr(state, n, None) is not None}
-                closure_receipt = _handover.close_numbers(
+                closure_receipt = (_handover.close_numbers_on_card if numbers_on_card else _handover.close_numbers)(
                     int(cfg.mp_physics), masses, numbers,
                     air=_handover.CellAir(inverse=alpha, theta=theta_h, pressure=total_pressure_h),
                     rimed=int(getattr(cfg, "morr_rimed_ice", 1)))
@@ -7056,6 +7234,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
                         "NDCNST/rho everywhere" if nc_everywhere else
                         "NDCNST/rho where cloud water has no number")
                     hydrometeor_initialization["cold_start_moment_closure"] = closure_receipt
+    if numbers_on_card:
+        from gpuwm.ingest.closure_device import give_back
+        give_back()
     mark_timing("cold_start_moment_closure")
     # CUDA transforms may feed a host setup state. Transfer their FP32
     # wind arrays explicitly; NumPy cannot implicitly consume a CuPy array.
@@ -7082,9 +7263,9 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         state.w[...] = state_xp.asarray(w_interfaces, dtype=state_xp.float32)
         del w_interfaces, w_mass_h
     mark_timing("vertical_velocity_upload")
-    total_phi = None if boundary_only else (
+    total_phi = None if boundary_only else _setup(
         _host_arrays.plus(state.phb, state.php) if isinstance(state.phb, host_numpy.ndarray)
-        else _setup(state.phb + state.php))
+        else state.phb + state.php)
     mark_timing("remaining_state_upload_and_geopotential_readback")
     # The ONE place a surface mixing ratio is published rather than
     # consumed: everything above has had WRF's raw value, and this is what
@@ -7138,7 +7319,10 @@ def initialize_real(snapshot: HorizontalSnapshot, cfg: RunConfig,
         initial_perturbation=perturbation_receipt,
         prognostic_moisture_floor=prognostic_qv_floor,
         chem_initialization=chem_initialization,
-        vertical_column_assembly=column_assembly)
+        vertical_column_assembly=column_assembly,
+        preparation={"prepared_on": "processor" if preprocess.name == "cpu" else "card",
+                     "in_batches": bool(getattr(preprocess, "bounded_cuda", False)),
+                     "state_in": "main memory" if state_xp is np else "card"})
     if device_route and not boundary_only:
         result = _ops.export_result(result, base=host_base)
     return result

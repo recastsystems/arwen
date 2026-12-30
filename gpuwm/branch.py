@@ -55,6 +55,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from gpuwm.config_authority import read_config_tables, read_config_text
 from gpuwm.checkpoint_identity import CONFIG_DIAGNOSTIC_FIELDS
 from gpuwm.core.model import (ADAPTIVE_POLICY_RUN_FIELDS,
                               RESTART_STEP_DOMAIN_FIELDS,
@@ -638,7 +639,7 @@ def _prepared_parent(config: Path, checkpoint: Path) -> PreparedParent:
 
     found = argparse.Namespace(restart=checkpoint, prepared_root=None,
                                wps_namelist=None, bound_config=None)
-    run_config = (_checkpoint_run_bindings(found, config)
+    run_config = (_checkpoint_run_bindings(found, config, finished_ok=True)
                   or _checkpoint_go_run_bindings(found, config, finished_ok=True))
     if run_config is None or found.prepared_root is None:
         raise ValueError(
@@ -825,7 +826,7 @@ def prepare_branch(*, config: str | Path, outdir: str | Path,
     outdir = Path(outdir).resolve()
     _check_target(outdir, parent_run)
     launched = config
-    if "case_data" not in tomllib.loads(config.read_text(encoding="utf-8")):
+    if "case_data" not in read_config_tables(config):
         # A `gpuwm go` run: its checkpoints sit below the folder its user
         # names, and it read a prepared bundle rather than declared inputs.
         parent_run = _checkpoint_folder(parent_run)
@@ -834,12 +835,12 @@ def prepare_branch(*, config: str | Path, outdir: str | Path,
                                            config=config)
     checkpoint = Path(resolution.checkpoint).resolve()
     prepared = None
-    if "case_data" not in tomllib.loads(config.read_text(encoding="utf-8")):
+    if "case_data" not in read_config_tables(config):
         prepared = _prepared_parent(config, checkpoint)
         # The settings the run integrated, which is what the checkpoint holds.
         config = prepared.run_config
 
-    source_text = config.read_text(encoding="utf-8")
+    source_text = read_config_text(config)
     raw = tomllib.loads(source_text)
     overrides = [parse_setting(text, raw) for text in settings]
 
@@ -848,7 +849,7 @@ def prepare_branch(*, config: str | Path, outdir: str | Path,
         # The copy a preparation publishes can lack the launch's execution
         # and output tables (the HRRR preparer writes none of them); the run
         # took them from the launched config, so the branch does too.
-        launched_raw = tomllib.loads(launched.read_text(encoding="utf-8"))
+        launched_raw = read_config_tables(launched)
         for table in ("tiles", "devices", "output", "simulated_radar"):
             if table in launched_raw and table not in branched_raw:
                 branched_raw[table] = launched_raw[table]
@@ -1037,8 +1038,7 @@ def _refuse_run_only_flags(args: argparse.Namespace) -> None:
              if getattr(args, name, absent) not in (absent, None)]
     if not given:
         return
-    if "case_data" in tomllib.loads(
-            Path(args.config).read_text(encoding="utf-8")):
+    if "case_data" in read_config_tables(args.config):
         return
     raise ValueError(
         f"{', '.join(given)} set(s) how gpuwm run supervises a [case_data] "

@@ -36,7 +36,7 @@ def _advised(message: str) -> list[str]:
 # even at the minimum layout, and several lighter suites price below it,
 # some of them still over the budget.
 _SMALL_CARD_REQUEST = ["domain", "--point", "35.5,-97.5", "--root-dx", "3",
-                       "--card", "5gb", "--hours", "1", "--source", "hrrr",
+                       "--vram-gib", "3", "--hours", "1", "--source", "hrrr",
                        "--cycle", "2026-09-27T19"]
 
 
@@ -129,7 +129,10 @@ def test_a_named_shallower_ladder_is_the_deepest_one_that_fits(
     # deep ladder fits from 5.1 GiB; read at 0.1 GiB steps from 4.0 to 5.3,
     # these three reach the minimum layout and name 12, 12-3 and 12-3-1
     # (3.0.8's price: 4.6 named 12, 5 and 5.1 named 12-3-1).
-    for vram in ("4.5", "4.6", "5"):
+    # 3.1, 3.4 and 3.6 since a size is priced on the largest card of it: the
+    # deep ladder fits from 3.7 GiB; read from 3.0 to 4.5, these three reach
+    # the minimum layout and name 12, 12-3 and 12-3-1.
+    for vram in ("3.1", "3.4", "3.6"):
         rc, message = _run("12-3-1-0.5", vram, tmp_path / f"deep-{vram}.toml")
         # Watched firing: the minimum-layout memory refusal on every card.
         assert rc == 2, message
