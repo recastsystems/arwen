@@ -532,6 +532,85 @@ pub fn densify_discrete_scale(
     }
 }
 
+/// [`LeveledColormap::map`] for a whole picture: the colour of each interval laid out by its number, and the number
+/// found from the value's place between the first and the last level instead of by halving the list. The place only says
+/// where to start; the neighbouring levels are read, so the colour is the one the search finds, whatever the spacing.
+pub(crate) struct ColorLookup<'a> {
+    cmap: &'a LeveledColormap,
+    /// Whether the levels rise through finite numbers. Any others are left to the search.
+    direct: bool,
+    /// The colour of a value with so many levels at or below it.
+    colors: Vec<[u8; 4]>,
+    /// For each of the even steps from the first level to the last, how many levels lie at or below its start.
+    starts: Vec<u32>,
+    first: f64,
+    steps_per_unit: f64,
+    mask_below: f64,
+}
+
+impl<'a> ColorLookup<'a> {
+    pub(crate) fn new(cmap: &'a LeveledColormap) -> Self {
+        let levels = &cmap.levels;
+        let bytes = |color: Rgba| color.to_image_rgba().0;
+        let count = levels.len();
+        let span = if count > 1 { levels[count - 1] - levels[0] } else { 0.0 };
+        let direct = !cmap.colors.is_empty()
+            && span > 0.0
+            && span.is_finite()
+            && levels.iter().all(|level| level.is_finite())
+            && levels.windows(2).all(|pair| pair[0] <= pair[1])
+            && cmap.mask_below.is_none_or(|mask| !mask.is_nan());
+        if !direct {
+            return Self { cmap, direct, colors: Vec::new(), starts: Vec::new(), first: 0.0, steps_per_unit: 0.0, mask_below: 0.0 };
+        }
+        let last = cmap.colors.len() - 1;
+        let colors = (0..=count)
+            .map(|below| match below {
+                0 => bytes(cmap.under_color.unwrap_or(Rgba::TRANSPARENT)),
+                _ if below < count => bytes(cmap.colors[(below - 1).min(last)]),
+                _ => bytes(cmap.over_color.unwrap_or(cmap.colors[last])),
+            })
+            .collect();
+        let steps = (count * 4).clamp(64, 8192);
+        let starts = (0..steps)
+            .map(|k| {
+                let from = levels[0] + span * k as f64 / steps as f64;
+                levels.partition_point(|level| *level <= from) as u32
+            })
+            .collect();
+        Self {
+            cmap,
+            direct,
+            colors,
+            starts,
+            first: levels[0],
+            steps_per_unit: steps as f64 / span,
+            mask_below: cmap.mask_below.unwrap_or(f64::NEG_INFINITY),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn map(&self, value: f64) -> [u8; 4] {
+        if !self.direct {
+            return self.cmap.map(value).to_image_rgba().0;
+        }
+        if value.is_nan() || value < self.mask_below {
+            return [0; 4];
+        }
+        let levels = &self.cmap.levels[..];
+        // Out of range either way lands on the first or the last step.
+        let step = (((value - self.first) * self.steps_per_unit) as usize).min(self.starts.len() - 1);
+        let mut below = self.starts[step] as usize;
+        while below < levels.len() && levels[below] <= value {
+            below += 1;
+        }
+        while below > 0 && levels[below - 1] > value {
+            below -= 1;
+        }
+        self.colors[below]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -703,5 +782,50 @@ mod tests {
         let stepped = LeveledColormap::from_palette(&palette, &levels, super::Extend::Max, None);
         assert!(!stepped.equal_bands);
         assert!((stepped.legend_fraction(30.05).unwrap() - 0.5).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    #[test]
+    fn the_direct_lookup_gives_the_searched_colour() {
+        let rgba = |k: usize| Rgba::with_alpha((k * 7) as u8, (k * 3) as u8, 9, if k % 5 == 4 { 0 } else { 255 });
+        let ladders: Vec<Vec<f64>> = vec![
+            (0..=75).map(|k| f64::from(k) * 0.1).collect(),
+            vec![0.01, 0.1, 0.25, 0.5, 1.0, 2.0, 2.0, 5.0, 30.0, 1000.0],
+            (0..700).map(|k| (f64::from(k) / 90.0).exp()).collect(),
+            vec![3.0, 1.0, 2.0],
+            vec![5.0],
+            vec![],
+            vec![1.0, 1.0, 1.0],
+            vec![-1e300, 0.0, 1e300],
+            vec![0.0, 1.0, f64::INFINITY],
+        ];
+        for levels in ladders {
+            for (under, over, mask_below, short) in [
+                (None, None, None, 0),
+                (Some(rgba(1)), Some(rgba(2)), Some(0.3), 0),
+                (Some(rgba(1)), None, Some(f64::NAN), 2),
+            ] {
+                let cmap = LeveledColormap {
+                    colors: (0..levels.len().saturating_sub(1 + short)).map(rgba).collect(),
+                    levels: levels.clone(),
+                    legend_levels: vec![], legend_colors: vec![], under_color: under, over_color: over, mask_below,
+                    categories: false, equal_bands: false, band_names: Vec::new(), pointed: [false; 2],
+                };
+                let lookup = ColorLookup::new(&cmap);
+                let (lo, hi) = (levels.first().copied().unwrap_or(0.0), levels.last().copied().unwrap_or(1.0));
+                let mut values = vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.0, 0.3, 1e308, -1e308];
+                for &level in &levels {
+                    values.extend([level, level.next_up(), level.next_down()]);
+                }
+                values.extend((0..5000).map(|k| lo + (hi - lo) * (f64::from(k) / 4500.0 - 0.05)));
+                for value in values {
+                    assert_eq!(lookup.map(value), cmap.map(value).to_image_rgba().0, "{value} on {levels:?}");
+                }
+            }
+        }
     }
 }

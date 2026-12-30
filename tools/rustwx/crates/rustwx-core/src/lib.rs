@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod timings;
+
 const AIFS_MAX_FORECAST_HOUR: u16 = 43_848;
 
 /// Largest horizontal grid accepted by the shared desktop data model. One

@@ -505,6 +505,11 @@ pub fn downdraft_cape(p_prof: &[f64], t_prof: &[f64], td_prof: &[f64]) -> f64 {
     wx_math::thermo::downdraft_cape(p_prof, t_prof, td_prof)
 }
 
+/// [`downdraft_cape`] of many columns (pressure, temperature, dewpoint) at once, the same numbers in less time.
+pub fn downdraft_capes(columns: &[(&[f64], &[f64], &[f64])]) -> Vec<f64> {
+    wx_math::thermo::downdraft_capes(columns)
+}
+
 /// Brunt-Vaisala frequency at each level.
 ///
 /// Computes `N = sqrt(g/theta * d_theta/dz)` using height and potential temperature

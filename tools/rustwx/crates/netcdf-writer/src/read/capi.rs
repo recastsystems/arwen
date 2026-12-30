@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::os::raw::c_char;
 
 /// Bump when a signature changes shape or a new entry is one the Python side needs.
-pub const NCREAD_ABI_VERSION: u32 = 2;
+pub const NCREAD_ABI_VERSION: u32 = 3;
 
 thread_local! {
     static LAST: RefCell<(i32, String)> = const { RefCell::new((0, String::new())) };
@@ -243,6 +243,30 @@ pub unsafe extern "C" fn gpuwm_ncread_free(block: *mut u8, len: usize) {
     if !block.is_null() {
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(block, len)) });
     }
+}
+
+/// `target[...] = source` for two arrays in memory of one type and shape; steps are in bytes, one an axis.
+///
+/// # Safety
+/// `shape` and both lists of steps hold `axes` numbers, and both arrays every cell these reach; they do not overlap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_ncread_lay(
+    from: *const u8,
+    from_steps: *const i64,
+    to: *mut u8,
+    to_steps: *const i64,
+    shape: *const usize,
+    axes: usize,
+    width: usize,
+) -> i32 {
+    guarded(|| {
+        if axes > 0 && (from_steps.is_null() || to_steps.is_null() || shape.is_null()) || from.is_null() || to.is_null() {
+            return usage("an array to copy has no address");
+        }
+        let (shape, a, b) = unsafe { (slice(shape, axes), slice(from_steps, axes), slice(to_steps, axes)) };
+        unsafe { super::lay::lay(from, a, to, b, shape, width) };
+        0
+    })
 }
 
 /// Mark missing values. `mask` has one byte per element and is zero on entry; `found[k]` says whether the k-th of the

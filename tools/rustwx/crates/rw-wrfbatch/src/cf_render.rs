@@ -2,6 +2,7 @@
 use crate::{
     cf_grid::{CfGrid, ProductRow, moment, product_rows, window},
     panel::{PanelRequest, canvas_size, layout_path, render_panel_bounds},
+    scale_rows::{LadderRows, RangeRows, rows_from_the_environment, scale_override_entry, with_scale_overrides},
 };
 use chrono::{DateTime, Utc};
 use rayon::prelude::*;
@@ -17,7 +18,7 @@ use std::{
     time::Instant,
 };
 
-pub const HELP: &str = "rw_wrfbatch CF physical-scale-v1 --cf FILE.nc --variable NAME --out-dir DIR [--valid YYYY-MM-DDTHH:MM:SSZ] [--bounds W,E,S,N] [--cf-table FILE.json] [--contours NAME[,NAME]] [--contour-file FILE.nc] [--observation FILE.nc|FILE.grib2.gz --observation-variable NAME] [--overlays FILE.json] [--width N --height N] [--receipt FILE.json]";
+pub const HELP: &str = "rw_wrfbatch CF physical-scale-v1 --cf FILE.nc --variable NAME --out-dir DIR [--valid YYYY-MM-DDTHH:MM:SSZ] [--bounds W,E,S,N] [--cf-table FILE.json] [--contours NAME[,NAME]] [--contour-file FILE.nc] [--observation FILE.nc|FILE.grib2.gz --observation-variable NAME] [--overlays FILE.json] [--range PRODUCT=LOW:HIGH[:STEP]]... [--ladder PRODUCT=NAME|FILE]... [--width N --height N] [--receipt FILE.json]";
 
 #[derive(Default)]
 struct Args {
@@ -36,6 +37,33 @@ struct Args {
     width: u32,
     height: u32,
     receipt: Option<PathBuf>,
+    /// The user's bars, by the product's name or the variable's name in the file.
+    ranges: RangeRows,
+    ladders: LadderRows,
+}
+/// The user's `--range` and `--ladder` rows, those of the environment first, laid over the theme of this process. A row
+/// may name the product or the file's own `variable`. No rows: nothing is touched, and the map is what it was.
+///
+/// THE BREAKAGE THIS PREVENTS: this door refused `--range` and passed over the environment's rows without a word, so a
+/// range asked of `gpuwm render --cf` changed nothing.
+fn lay_the_users_bars(variable: &str, row: &ProductRow, ranges: RangeRows, ladders: LadderRows) -> Result<(), String> {
+    if ranges.is_empty() && ladders.is_empty() {
+        return Ok(());
+    }
+    let theme = std::env::var(rustwx_render::THEME_ENV)
+        .ok()
+        .filter(|spec| !spec.trim().is_empty())
+        .map(|spec| rustwx_render::RenderTheme::resolve(&spec))
+        .transpose()?;
+    let Some(mut theme) = with_scale_overrides(theme, ranges, ladders) else { return Ok(()) };
+    theme.alias_scale_overrides(variable, &row.product);
+    rustwx_render::install_theme(theme)
+}
+/// The user's `--scale` range for this map, by the product's name or the file's own `variable`, laid on `scale`.
+fn on_the_users_scale(variable: &str, row: &ProductRow, scale: &rustwx_render::ColorScale) -> Option<rustwx_render::ColorScale> {
+    [row.product.as_str(), variable]
+        .into_iter()
+        .find_map(|name| rustwx_products::plot_design::on_the_users_range(name, scale))
 }
 fn parse(raw: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args::default();
@@ -81,6 +109,7 @@ fn parse(raw: impl Iterator<Item = String>) -> Result<Args, String> {
             "--width" => width = Some(value.parse().map_err(|e| format!("width: {e}"))?),
             "--height" => height = Some(value.parse().map_err(|e| format!("height: {e}"))?),
             "--receipt" => args.receipt = Some(value.into()),
+            "--range" | "--ladder" => scale_override_entry(&key, &value, &mut args.ranges, &mut args.ladders)?,
             _ => return Err(format!("unknown CF option {key}")),
         }
     }
@@ -426,10 +455,12 @@ fn render(
     }
     let subtitle = &row.class_standard.as_ref()
         .map_or_else(|| subtitle.to_owned(), |standard| format!("{subtitle} | {standard}"));
+    let users_bar = rustwx_render::active_theme().fixes_the_bar_of(&row.product)
+        || on_the_users_scale(&args.variable, row, &scale).is_some();
     let (legend_mode, cbar_tick_step) = if row.is_diverging() {
         let discrete = scale.resolved_discrete();
         let step = discrete.levels.last().copied().filter(|v| v.is_finite() && *v > 0.0).map(|h| h / 5.0);
-        (LegendMode::Stepped, step)
+        (LegendMode::Stepped, step.filter(|_| !users_bar))
     } else if row.names_its_classes() {
         (LegendMode::Thresholds, None)
     } else {
@@ -469,12 +500,19 @@ fn render(
 }
 fn run(mut args: Args) -> Result<(), String> {
     let whole = Instant::now();
+    let (mut ranges, mut ladders) = rows_from_the_environment()?;
+    ranges.append(&mut args.ranges);
+    ladders.append(&mut args.ladders);
+    if let Some(error) = rustwx_products::plot_design::user_scales_error() {
+        return Err(error);
+    }
     let rows = product_rows(args.table.as_deref())?;
     let mut grid = CfGrid::open(&args.cf, args.valid)?;
     if let Some((w,e,_,_)) = args.bounds {
         if w < -180. || e > 180. { grid.recenter((w+e)*0.5); }
     }
     let (mut values, row) = grid.field(&args.variable, &rows)?;
+    lay_the_users_bars(&args.variable, &row, ranges, ladders)?;
     let blanked = grid.blank_water(&row, &mut values)?;
     let finite = values.par_iter().filter(|v| v.is_finite()).count();
     let range = values
@@ -566,7 +604,12 @@ fn run(mut args: Args) -> Result<(), String> {
         &day,
         &format!("cf_{}_{}", args.variable, stamp),
     );
-    let mut scale = row.scale_for_values(&plane.values)?;
+    let units = rustwx_products::plot_design::map_units(&row.product, &row.display_units);
+    let asked = rustwx_render::active_theme().range_on_map(&row.product, units);
+    let mut scale = row.scale_on_range(&plane.values, asked)?;
+    if let Some(users) = on_the_users_scale(&args.variable, &row, &scale) {
+        scale = users;
+    }
     if blanked && let rustwx_render::ColorScale::Discrete(classes) = &mut scale {
         // A scale that blanks some values keeps the basemap there. Without this the renderer takes the water for the
         // edge of the data: it cleared the coastline and drew a heavy staircase round the blank cells.

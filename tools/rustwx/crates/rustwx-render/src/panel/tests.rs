@@ -38,8 +38,8 @@ fn sample_request(product: &str, width: u32, height: u32) -> MapRenderRequest {
 fn sample_projected_request(product: &str, width: u32, height: u32) -> MapRenderRequest {
     let mut request = sample_request(product, width, height);
     request.projected_domain = Some(ProjectedDomain {
-        x: vec![0.0, 1.0, 2.0, 0.0, 1.0, 2.0],
-        y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        x: vec![0.0, 1.0, 2.0, 0.0, 1.0, 2.0].into(),
+        y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0].into(),
         extent: ProjectedExtent {
             x_min: 0.0,
             x_max: 2.0,
@@ -52,7 +52,7 @@ fn sample_projected_request(product: &str, width: u32, height: u32) -> MapRender
         color: Color::BLACK,
         width: 2,
         role: crate::presentation::LineworkRole::Generic,
-    }];
+    }].into();
     request
 }
 

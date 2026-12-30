@@ -356,6 +356,9 @@ pub fn cape_cin_core(
 /// 5 hPa LFC and EL searches. With `top_m` the CAPE is the positive area from the LCL to `top_m` (the soundings'
 /// 0-3 km CAPE when `top_m` is 3000) and the CIN all the negative area under it.
 ///
+/// Without `top_m` the work is done by [`super::ascent`]; the same bits as [`reference_cape_cin_lfc_el`], which lifts
+/// the columns that are not plain ones and stands for the definition in the tests.
+///
 /// THE DEFECT THIS FIXES (gpuwm-hex 0.7.0; ArWen 20 Dec 2026): the maps integrated `Rd * (Tv_parcel - Tv_env) * dln p` in
 /// 10 hPa steps with the parcel and the environment taken at each step's middle, the point soundings and meteograms
 /// (rw_hex_points, wx-math) lifted a MetPy moist adiabat, and the click soundings (rw_soundings) lifted SHARPpy's
@@ -375,10 +378,143 @@ pub fn cape_cin_lfc_el_core(
     mu_depth: f64,
     top_m: Option<f64>,
 ) -> (f64, f64, f64, f64, f64) {
-    let Some(prof) = parcel_column(p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) else {
+    if top_m.is_some() {
+        return reference_cape_cin_lfc_el(
+            p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m, parcel_type, ml_depth, mu_depth, top_m,
+        );
+    }
+    ASCENT.with_borrow_mut(|ascent| {
+        if !parcel_column(ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
+            return (0.0, 0.0, f64::NAN, f64::NAN, f64::NAN);
+        }
+        if !ascent.prepare(0.0, 0.0) {
+            return lift_from(&reference_column(ascent), parcel_type, ml_depth, mu_depth, None);
+        }
+        lift_prepared(ascent, parcel_type, ml_depth, mu_depth).0
+    })
+}
+
+/// [`cape_cin_lfc_el_core`] as it is defined: every step of every parcel worked out, whether or not it can matter.
+#[allow(clippy::too_many_arguments)]
+pub fn reference_cape_cin_lfc_el(
+    p_prof: &[f64],
+    t_prof: &[f64],
+    td_prof: &[f64],
+    height_agl: &[f64],
+    psfc: f64,
+    t2m: f64,
+    td2m: f64,
+    parcel_type: &str,
+    ml_depth: f64,
+    mu_depth: f64,
+    top_m: Option<f64>,
+) -> (f64, f64, f64, f64, f64) {
+    let mut ascent = super::ascent::Ascent::default();
+    if !parcel_column(&mut ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
         return (0.0, 0.0, f64::NAN, f64::NAN, f64::NAN);
+    }
+    lift_from(&reference_column(&ascent), parcel_type, ml_depth, mu_depth, top_m)
+}
+
+/// The CAPE alone of [`cape_cin_lfc_el_core`] with `top_m`: the parcel's positive area from its LCL to `top_m`.
+#[allow(clippy::too_many_arguments)]
+pub fn cape_under(
+    p_prof: &[f64],
+    t_prof: &[f64],
+    td_prof: &[f64],
+    height_agl: &[f64],
+    psfc: f64,
+    t2m: f64,
+    td2m: f64,
+    parcel_type: &str,
+    ml_depth: f64,
+    mu_depth: f64,
+    top_m: f64,
+) -> f64 {
+    ASCENT.with_borrow_mut(|ascent| {
+        if !parcel_column(ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
+            return 0.0;
+        }
+        if !ascent.prepare(0.0, 0.0) {
+            return lift_from(&reference_column(ascent), parcel_type, ml_depth, mu_depth, Some(top_m)).0;
+        }
+        let parcel = parcel_of(ascent, parcel_type, ml_depth, mu_depth);
+        if let Some((p, t, td)) = parcel {
+            return ascent.cape_under(p, t, td.min(t), top_m);
+        }
+        0.0
+    })
+}
+
+/// [`cape_under`] of a surface or mixed-layer parcel of a prepared column.
+pub(crate) fn lift_under(ascent: &mut super::ascent::Ascent, parcel: Option<(f64, f64, f64)>, top_m: f64) -> f64 {
+    ascent.restart();
+    parcel.map_or(0.0, |(p, t, td)| ascent.cape_under(p, t, td.min(t), top_m))
+}
+
+/// [`most_unstable_cape_and_mixing_ratio`] of a prepared column.
+pub(crate) fn lift_most_unstable(ascent: &mut super::ascent::Ascent) -> ((f64, f64, f64, f64, f64), f64) {
+    let (lift, parcel) = lift_prepared(ascent, "mu", 100.0, 300.0);
+    (lift, parcel.map_or(f64::NAN, |(p, ..)| sharppy::mixratio(p, ascent.unstable_dewpoint)))
+}
+
+/// [`cape_cin_lfc_el_core`] of the 300 hPa most unstable parcel, and that parcel's mixing ratio
+/// ([`most_unstable_mixing_ratio`]), from one search of the column.
+pub fn most_unstable_cape_and_mixing_ratio(
+    p_prof: &[f64],
+    t_prof: &[f64],
+    td_prof: &[f64],
+    height_agl: &[f64],
+    psfc: f64,
+    t2m: f64,
+    td2m: f64,
+) -> ((f64, f64, f64, f64, f64), f64) {
+    ASCENT.with_borrow_mut(|ascent| {
+        if !parcel_column(ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
+            return ((0.0, 0.0, f64::NAN, f64::NAN, f64::NAN), f64::NAN);
+        }
+        if !ascent.prepare(0.0, 0.0) {
+            let prof = reference_column(ascent);
+            return (lift_from(&prof, "mu", 100.0, 300.0, None), mixing_ratio_most_unstable(&prof, 300.0));
+        }
+        lift_most_unstable(ascent)
+    })
+}
+
+thread_local! {
+    /// The column and working space of the parcels this thread lifts.
+    static ASCENT: std::cell::RefCell<super::ascent::Ascent> = std::cell::RefCell::default();
+}
+
+/// The parcel of `parcel_type` from the prepared column: (pressure, temperature, dewpoint), None when it has none.
+pub(crate) fn parcel_of(ascent: &mut super::ascent::Ascent, parcel_type: &str, ml_depth: f64, mu_depth: f64) -> Option<(f64, f64, f64)> {
+    ascent.restart();
+    let (p, t, td) = match parcel_type {
+        "ml" => get_mixed_layer_parcel(&ascent.pres, &ascent.tmpc, &ascent.dwpc, ml_depth),
+        "mu" => ascent.most_unstable(mu_depth),
+        _ => (ascent.pres[0], ascent.tmpc[0], ascent.dwpc[0]),
     };
-    lift_from(&prof, parcel_type, ml_depth, mu_depth, top_m)
+    (p.is_finite() && t.is_finite() && td.is_finite()).then_some((p, t, td))
+}
+
+/// [`lift_from`] on a prepared column, and the parcel.
+#[allow(clippy::type_complexity)]
+pub(crate) fn lift_prepared(
+    ascent: &mut super::ascent::Ascent,
+    parcel_type: &str,
+    ml_depth: f64,
+    mu_depth: f64,
+) -> ((f64, f64, f64, f64, f64), Option<(f64, f64, f64)>) {
+    let parcel = parcel_of(ascent, parcel_type, ml_depth, mu_depth);
+    let Some((p, t, td)) = parcel else {
+        return ((0.0, 0.0, f64::NAN, f64::NAN, f64::NAN), None);
+    };
+    let lift = ascent.lift_parcel(p, t, td.min(t));
+    ((lift.cape, lift.cin, lift.lcl, lift.lfc, lift.el), parcel)
+}
+
+fn reference_column(ascent: &super::ascent::Ascent) -> sharppy::Column {
+    sharppy::Column::new(ascent.pres.clone(), ascent.hght.clone(), ascent.tmpc.clone(), ascent.dwpc.clone())
 }
 
 /// (CAPE, CIN, LFC height) of the surface, the 100 hPa mixed-layer and the 300 hPa most unstable parcels of one column:
@@ -392,12 +528,18 @@ pub fn surface_mixed_unstable(
     t2m: f64,
     td2m: f64,
 ) -> [(f64, f64, f64); 3] {
-    let Some(prof) = parcel_column(p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) else {
-        return [(0.0, 0.0, f64::NAN); 3];
-    };
-    ["sb", "ml", "mu"].map(|kind| {
-        let (cape, cin, _, lfc, _) = lift_from(&prof, kind, 100.0, 300.0, None);
-        (cape, cin, lfc)
+    ASCENT.with_borrow_mut(|ascent| {
+        if !parcel_column(ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
+            return [(0.0, 0.0, f64::NAN); 3];
+        }
+        let reference = if ascent.prepare(0.0, 0.0) { None } else { Some(reference_column(ascent)) };
+        ["sb", "ml", "mu"].map(|kind| {
+            let (cape, cin, _, lfc, _) = match &reference {
+                Some(prof) => lift_from(prof, kind, 100.0, 300.0, None),
+                None => lift_prepared(ascent, kind, 100.0, 300.0).0,
+            };
+            (cape, cin, lfc)
+        })
     })
 }
 
@@ -414,16 +556,22 @@ pub fn most_unstable_mixing_ratio(
     td2m: f64,
     mu_depth: f64,
 ) -> f64 {
-    let Some(prof) = parcel_column(p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) else {
+    let mut ascent = super::ascent::Ascent::default();
+    if !parcel_column(&mut ascent, p_prof, t_prof, td_prof, height_agl, psfc, t2m, td2m) {
         return f64::NAN;
-    };
+    }
+    mixing_ratio_most_unstable(&reference_column(&ascent), mu_depth)
+}
+
+fn mixing_ratio_most_unstable(prof: &sharppy::Column, mu_depth: f64) -> f64 {
     let p = prof.most_unstable_level(prof.pres[0], prof.pres[0] - mu_depth);
     sharppy::mixratio(p, prof.interp(p, &prof.dwpc).min(prof.interp(p, &prof.tmpc)))
 }
 
-/// The column every parcel is lifted through, or None when it holds no parcel.
+/// The column every parcel is lifted through, put into `column`; false when it holds no parcel.
 #[allow(clippy::too_many_arguments)]
 fn parcel_column(
+    column: &mut super::ascent::Ascent,
     p_prof: &[f64],
     t_prof: &[f64],
     td_prof: &[f64],
@@ -431,7 +579,7 @@ fn parcel_column(
     psfc: f64,
     t2m: f64,
     td2m: f64,
-) -> Option<sharppy::Column> {
+) -> bool {
     let pressure_in_pa = psfc > 2000.0;
     let temperature_in_k = t2m > 150.0;
     let psfc_val = if pressure_in_pa { psfc / 100.0 } else { psfc };
@@ -441,17 +589,16 @@ fn parcel_column(
         td2m_val = t2m_val;
     }
     if !(psfc_val.is_finite() && t2m_val.is_finite() && td2m_val.is_finite()) {
-        return None;
+        return false;
     }
 
     // --- 1. The column: the surface, then every level above it (as the soundings take it, rw-soundings
     // `to_column`): a level within 0.1 hPa of the surface pressure or 1 m of its height is the surface itself (a
     // caller that starts the column at its parcel's level gives the surface that level's height), and a level that
     // is not above the one under it is left out.
-    let mut pres = vec![psfc_val];
-    let mut tmpc = vec![t2m_val];
-    let mut dwpc = vec![td2m_val];
-    let mut hght = vec![0.0];
+    column.clear();
+    column.push(psfc_val, 0.0, t2m_val, td2m_val);
+    let (mut lowest_h, mut last_p, mut last_h, mut levels) = (0.0, psfc_val, 0.0, 1);
     for i in 0..p_prof.len().min(t_prof.len()).min(td_prof.len()).min(height_agl.len()) {
         let p = if pressure_in_pa { p_prof[i] / 100.0 } else { p_prof[i] };
         let t = if temperature_in_k { t_prof[i] - ZEROCNK } else { t_prof[i] };
@@ -460,25 +607,22 @@ fn parcel_column(
         if !(p.is_finite() && t.is_finite() && td.is_finite() && h.is_finite()) {
             continue;
         }
-        if pres.len() == 1 && (p - psfc_val).abs() <= 0.1 {
-            hght[0] = h;
+        if levels == 1 && (p - psfc_val).abs() <= 0.1 {
+            column.hght[0] = h;
+            (lowest_h, last_h) = (h, h);
             continue;
         }
-        if p >= psfc_val - 0.1 || h <= hght[0] + 1.0 {
+        if p >= psfc_val - 0.1 || h <= lowest_h + 1.0 {
             continue;
         }
-        if p >= pres[pres.len() - 1] || h <= hght[hght.len() - 1] {
+        if p >= last_p || h <= last_h {
             continue;
         }
-        pres.push(p);
-        tmpc.push(t);
-        dwpc.push(td.min(t));
-        hght.push(h);
+        column.push(p, h, t, td.min(t));
+        (last_p, last_h) = (p, h);
+        levels += 1;
     }
-    if pres.len() < 2 {
-        return None;
-    }
-    Some(sharppy::Column::new(pres, hght, tmpc, dwpc))
+    levels >= 2
 }
 
 /// One parcel of the column, chosen and lifted: (CAPE, CIN, LCL, LFC, EL).
@@ -499,19 +643,19 @@ fn lift_from(prof: &sharppy::Column, parcel_type: &str, ml_depth: f64, mu_depth:
 
 /// The sounding parcel's arithmetic (sharprs `params::cape`, SHARPpy's `parcelx`), operation for operation, so a map
 /// and the sounding of the same column give the same CAPE and CIN.
-mod sharppy {
+pub(super) mod sharppy {
     use super::{G, ROCP, ZEROCNK};
     use std::cell::Cell;
 
-    const EPSILON: f64 = 0.62197;
+    pub(in crate::met) const EPSILON: f64 = 0.62197;
 
     #[inline]
-    fn ctok(tc: f64) -> f64 {
+    pub(in crate::met) fn ctok(tc: f64) -> f64 {
         tc + ZEROCNK
     }
 
     #[inline]
-    fn theta(p: f64, t: f64, p2: f64) -> f64 {
+    pub(in crate::met) fn theta(p: f64, t: f64, p2: f64) -> f64 {
         (t + ZEROCNK) * (p2 / p).powf(ROCP) - ZEROCNK
     }
 
@@ -526,14 +670,14 @@ mod sharppy {
     }
 
     #[inline]
-    pub(super) fn mixratio(p: f64, t: f64) -> f64 {
+    pub(in crate::met) fn mixratio(p: f64, t: f64) -> f64 {
         let x = 0.02 * (t - 12.5 + 7500.0 / p);
         let wfw = 1.0 + 0.0000045 * p + 0.0014 * x * x;
         let fwesw = wfw * vappres(t);
         621.97 * (fwesw / (p - fwesw))
     }
 
-    fn temp_at_mixrat(w: f64, p: f64) -> f64 {
+    pub(in crate::met) fn temp_at_mixrat(w: f64, p: f64) -> f64 {
         const C1: f64 = 0.0498646455;
         const C2: f64 = 2.4082965;
         const C3: f64 = 7.07475;
@@ -545,7 +689,7 @@ mod sharppy {
     }
 
     #[inline]
-    fn virtemp(p: f64, t: f64, td: f64) -> f64 {
+    pub(in crate::met) fn virtemp(p: f64, t: f64, td: f64) -> f64 {
         let tk = t + ZEROCNK;
         let w = 0.001 * mixratio(p, td);
         if w < 0.0 || !w.is_finite() {
@@ -554,7 +698,7 @@ mod sharppy {
         (tk * (1.0 + w / EPSILON) / (1.0 + w)) - ZEROCNK
     }
 
-    fn wobf(t: f64) -> f64 {
+    pub(in crate::met) fn wobf(t: f64) -> f64 {
         let t = t - 20.0;
         if t <= 0.0 {
             let npol = 1.0
@@ -572,7 +716,7 @@ mod sharppy {
         }
     }
 
-    fn satlift(p: f64, thetam: f64, conv: f64) -> f64 {
+    pub(in crate::met) fn satlift(p: f64, thetam: f64, conv: f64) -> f64 {
         if (p - 1000.0).abs() <= 0.001 {
             return thetam;
         }
@@ -604,7 +748,7 @@ mod sharppy {
         satlift(p2, thetam, 0.1)
     }
 
-    fn lcltemp(t: f64, td: f64) -> f64 {
+    pub(in crate::met) fn lcltemp(t: f64, td: f64) -> f64 {
         let s = t - td;
         let dlt = s * (1.2185 + 0.001278 * t + s * (-0.00219 + 1.173e-5 * s - 0.0000052 * t));
         t - dlt
@@ -616,7 +760,7 @@ mod sharppy {
         1000.0 / (th_k / t_k).powf(1.0 / ROCP)
     }
 
-    pub(super) fn drylift(p: f64, t: f64, td: f64) -> (f64, f64) {
+    pub(in crate::met) fn drylift(p: f64, t: f64, td: f64) -> (f64, f64) {
         let t2 = lcltemp(t, td);
         let p2 = thalvl(theta(p, t, 1000.0), t2);
         (p2, t2)

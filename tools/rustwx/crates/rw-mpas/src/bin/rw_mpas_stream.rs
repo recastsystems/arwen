@@ -1276,7 +1276,7 @@ mod tests {
                  "input_dimensions":["nCells","TWO"],"shape":[nc,2],"filename":edges},
                 {"name":"isice_lu","dtype":"i4","dimensions":[],"input_dimensions":[],"shape":[],"filename":scalar}]}))?) };
         let direct_request=request(&root.join("direct.nc"))?;
-        let level=Compression{level:4,threads:0,codec:None,direct:false};
+        let level=Compression{level:4,threads:0,codec:None,direct:false,model:None};
         let a=write_compressed(&direct_request,&level,CompressedWords::Direct)?;
         let spooled_request=request(&root.join("spooled.nc"))?;
         let prepared=prepare_stream(&spooled_request,1<<20)?;          // many batches: the spool

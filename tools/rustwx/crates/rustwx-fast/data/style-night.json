@@ -1,0 +1,4 @@
+{"paper":"#10151c","ink":"#eef2f6","soft":"#a5b1bd","land":"#1c232c","water":"#0e141b","void":"#00000080",
+ "coast":"#c7d0d9","shore":"#7f93a6","country":"#d7dee5","state":"#aeb8c2cc","county":"#8c98a466",
+ "widths":[1.3,0.9,1.6,1.2,0.7],"county_km":2.6,
+ "title":31,"subtitle":20,"label":20,"bar":20,"opacity":1.0,"names":true}

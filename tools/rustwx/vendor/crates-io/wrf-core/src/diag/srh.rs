@@ -4,61 +4,130 @@
 //! broken 0.75*(3-10km mean wind) rotated 30 degrees.
 
 use crate::compute::{ComputeOpts, StormMotionMethod};
-use crate::diag::cape::{build_surface_augmented_thermo_column, effective_inflow_layer_grid};
+use crate::diag::cape::{effective_inflow_layer_grid, effective_layer_cache_key, EffectiveLayerGrid};
 use crate::error::WrfResult;
-use crate::file::WrfFile;
+use crate::file::{SharedField, WrfFile};
 use rayon::prelude::*;
 
 const SURFACE_LAYER_HEIGHT_M: f64 = 0.0;
-const BUNKERS_STACK_FIELDS: usize = 6;
+/// The planes of the storm stack: the right mover's, the left mover's and the mean wind's (u, v), then the helicity
+/// about the right mover to [`STACK_SRH_DEPTHS_M`].
+const STORM_STACK_FIELDS: usize = 8;
+const STACK_SRH_DEPTHS_M: [f64; 2] = [1000.0, 3000.0];
 
 fn resolved_storm_motion_method(opts: &ComputeOpts) -> StormMotionMethod {
     opts.storm_motion_method
         .unwrap_or(StormMotionMethod::NonPressureWeighted)
 }
 
-fn bunkers_cache_key(method: StormMotionMethod) -> &'static str {
+fn storm_stack_key(method: StormMotionMethod, t: usize) -> String {
     match method {
-        StormMotionMethod::PressureWeighted => "bunkers_stack_pw",
-        StormMotionMethod::NonPressureWeighted => "bunkers_stack_npw",
+        StormMotionMethod::PressureWeighted => format!("storm_stack_pw_{t}"),
+        StormMotionMethod::NonPressureWeighted => format!("storm_stack_npw_{t}"),
     }
 }
 
-fn pack_bunkers_stack(
-    rm_u: &[f64],
-    rm_v: &[f64],
-    lm_u: &[f64],
-    lm_v: &[f64],
-    mn_u: &[f64],
-    mn_v: &[f64],
-) -> Vec<f64> {
-    let nxy = rm_u.len();
-    let mut stacked = Vec::with_capacity(BUNKERS_STACK_FIELDS * nxy);
-    stacked.extend_from_slice(rm_u);
-    stacked.extend_from_slice(rm_v);
-    stacked.extend_from_slice(lm_u);
-    stacked.extend_from_slice(lm_v);
-    stacked.extend_from_slice(mn_u);
-    stacked.extend_from_slice(mn_v);
-    stacked
-}
-
-fn unpack_bunkers_stack(
-    stacked: &[f64],
+/// The columns' winds over the earth with the 10 m wind as their surface layer, which every helicity and storm motion
+/// starts from.
+struct WindColumns {
+    /// `[east..., north...]` ([`WrfFile::earth_wind`]).
+    wind: SharedField,
+    wind_10m: Vec<f64>,
+    height_agl: SharedField,
+    nz: usize,
     nxy: usize,
-) -> Option<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
-    if stacked.len() != BUNKERS_STACK_FIELDS * nxy {
-        return None;
+}
+
+impl WindColumns {
+    fn read(f: &WrfFile, t: usize) -> WrfResult<Self> {
+        let nxy = f.nx * f.ny;
+        let wind = f.earth_wind(t)?;
+        let wind_10m = crate::diag::wind::rotate_to_earth(&*f.u10(t)?, &*f.v10(t)?, &*f.sinalpha(t)?, &*f.cosalpha(t)?, nxy);
+        Ok(WindColumns { wind, wind_10m, height_agl: f.height_agl(t)?, nz: f.nz, nxy })
     }
 
-    Some((
-        stacked[0..nxy].to_vec(),
-        stacked[nxy..2 * nxy].to_vec(),
-        stacked[2 * nxy..3 * nxy].to_vec(),
-        stacked[3 * nxy..4 * nxy].to_vec(),
-        stacked[4 * nxy..5 * nxy].to_vec(),
-        stacked[5 * nxy..6 * nxy].to_vec(),
-    ))
+    /// The heights (m above ground, 0 the surface) of column `ij`.
+    fn heights(&self, ij: usize, h: &mut Vec<f64>) {
+        h.clear();
+        h.push(SURFACE_LAYER_HEIGHT_M);
+        h.extend((0..self.nz).map(|k| self.height_agl[k * self.nxy + ij]));
+    }
+
+    /// The first `levels` winds of column `ij`, the surface's first.
+    fn winds(&self, ij: usize, levels: usize, u: &mut Vec<f64>, v: &mut Vec<f64>) {
+        let (east, north) = self.wind.split_at(self.nz * self.nxy);
+        u.clear();
+        v.clear();
+        u.push(self.wind_10m[ij]);
+        v.push(self.wind_10m[self.nxy + ij]);
+        u.extend((0..levels - 1).map(|k| east[k * self.nxy + ij]));
+        v.extend((0..levels - 1).map(|k| north[k * self.nxy + ij]));
+    }
+}
+
+/// The storm stack, made once a frame: Bunkers' storm motions and the helicity to 1 and 3 km about the right mover, of
+/// every column, in one pass.  Default storm motion alone; a caller's own motion goes its own way.
+fn storm_stack(f: &WrfFile, t: usize, method: StormMotionMethod) -> WrfResult<SharedField> {
+    let weighted = method == StormMotionMethod::PressureWeighted;
+    let inputs = || {
+        let pressure = if weighted { Some((f.pressure_hpa(t)?, f.psfc(t)?)) } else { None };
+        Ok((WindColumns::read(f, t)?, pressure))
+    };
+    f.stack(&storm_stack_key(method, t), inputs, |(columns, pressure)| {
+        let (nz, nxy) = (columns.nz, columns.nxy);
+        let mut stack = vec![0.0f64; STORM_STACK_FIELDS * nxy];
+        const CELLS: usize = 256;
+        let mut blocks: Vec<Vec<&mut [f64]>> = (0..nxy.div_ceil(CELLS)).map(|_| Vec::with_capacity(STORM_STACK_FIELDS)).collect();
+        for plane in stack.chunks_mut(nxy.max(1)) {
+            for (block, part) in blocks.iter_mut().zip(plane.chunks_mut(CELLS)) {
+                block.push(part);
+            }
+        }
+        blocks.into_par_iter().enumerate().for_each_init(
+            || (Vec::with_capacity(nz + 1), Vec::with_capacity(nz + 1), Vec::with_capacity(nz + 1), Vec::with_capacity(nz + 1)),
+            |(h, u, v, p), (block, mut out)| {
+                for cell in 0..out[0].len() {
+                    let ij = block * CELLS + cell;
+                    columns.heights(ij, h);
+                    // Neither the motion nor the helicity looks above the first level over 6 km; one more keeps that
+                    // level from being the profile's end, which is taken as it is. Only a column that rises throughout.
+                    let rises = h.windows(2).all(|pair| pair[0] <= pair[1]);
+                    let levels = match h.iter().position(|&z| z >= 6000.0) {
+                        Some(k) if rises && !weighted => (k + 2).min(nz + 1),
+                        _ => nz + 1,
+                    };
+                    columns.winds(ij, levels, u, v);
+                    let motion = if let Some((pressure, psfc)) = &pressure {
+                        p.clear();
+                        p.push(psfc[ij] / 100.0);
+                        p.extend((0..nz).map(|k| pressure[k * nxy + ij]));
+                        crate::met::composite::pressure_weighted_bunkers_storm_motion(h, u, v, p)
+                    } else {
+                        crate::met::wind::bunkers_storm_motion(&u[..levels], &v[..levels], &h[..levels])
+                    };
+                    let ((ru, rv), (lu, lv), (mu, mv)) = motion;
+                    for (plane, value) in out.iter_mut().zip([ru, rv, lu, lv, mu, mv]) {
+                        plane[cell] = value;
+                    }
+                    // A column whose top lies under its ground is taken upside down, its motion found again.
+                    let upside_down = h[0] > h[nz];
+                    let (mut su, mut sv) = (ru, rv);
+                    if upside_down {
+                        (h.reverse(), u.reverse(), v.reverse(), p.reverse());
+                        ((su, sv), _, _) = if weighted {
+                            crate::met::composite::pressure_weighted_bunkers_storm_motion(h, u, v, p)
+                        } else {
+                            crate::met::wind::bunkers_storm_motion(u, v, h)
+                        };
+                    }
+                    for (n, depth) in STACK_SRH_DEPTHS_M.iter().enumerate() {
+                        out[6 + n][cell] = crate::met::composite::srh_about(&h[..levels], &u[..levels], &v[..levels], *depth, su, sv);
+                    }
+                }
+            },
+        );
+        Ok(stack)
+    })
 }
 
 /// Canonical SRH entry point for all grid-based SRH computations.
@@ -75,6 +144,12 @@ pub fn compute_srh_field(
     storm_motion: Option<&crate::compute::StormMotion>,
     storm_motion_method: Option<StormMotionMethod>,
 ) -> WrfResult<Vec<f64>> {
+    let method = storm_motion_method.unwrap_or(StormMotionMethod::NonPressureWeighted);
+    if let (None, Some(n)) = (storm_motion, STACK_SRH_DEPTHS_M.iter().position(|&depth| depth == depth_m)) {
+        let stack = storm_stack(f, t, method)?;
+        let nxy = f.nx * f.ny;
+        return Ok(stack[(6 + n) * nxy..(7 + n) * nxy].to_vec());
+    }
     // Use earth-rotated winds for SRH (matches SHARPpy/MetPy convention)
     let u_grid = f.u_destag(t)?;
     let v_grid = f.v_destag(t)?;
@@ -95,7 +170,7 @@ pub fn compute_srh_field(
     if let Some(storm_motion) = storm_motion {
         // Custom storm motion: compute column-by-column
         let mut srh = vec![0.0f64; nxy];
-        srh.iter_mut().enumerate().for_each(|(ij, srh_val)| {
+        srh.par_iter_mut().enumerate().for_each(|(ij, srh_val)| {
             // Prepend 10m wind as the surface layer.
             let mut u_prof = Vec::with_capacity(nz + 1);
             let mut v_prof = Vec::with_capacity(nz + 1);
@@ -204,93 +279,11 @@ fn compute_shear_field(f: &WrfFile, t: usize, bottom_m: f64, top_m: f64) -> WrfR
         .collect())
 }
 
-/// Helper: compute Bunkers storm motion for each column.
-/// Returns (rm_u, rm_v, lm_u, lm_v, mean_u, mean_v) as 6 interleaved nxy fields.
-///
-/// Uses earth-rotated winds with 10m prepend, matching compute_srh_field.
-fn compute_bunkers_columns(
-    f: &WrfFile,
-    t: usize,
-    opts: &ComputeOpts,
-) -> WrfResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
-    let storm_motion_method = resolved_storm_motion_method(opts);
+/// Two planes of the storm stack from `first` on, `[u..., v...]`.
+fn storm_motion_planes(f: &WrfFile, t: usize, opts: &ComputeOpts, first: usize) -> WrfResult<Vec<f64>> {
     let nxy = f.nx * f.ny;
-    let cache_key = bunkers_cache_key(storm_motion_method);
-    if let Some(stacked) = f.cached_field(cache_key) {
-        if let Some(fields) = unpack_bunkers_stack(&stacked, nxy) {
-            return Ok(fields);
-        }
-    }
-
-    let u_grid = f.u_destag(t)?;
-    let v_grid = f.v_destag(t)?;
-    let sina = f.sinalpha(t)?;
-    let cosa = f.cosalpha(t)?;
-    let h_agl = f.height_agl(t)?;
-    let pres_hpa = f.pressure_hpa(t)?;
-    let psfc_hpa: Vec<f64> = f.psfc(t)?.iter().map(|p| p / 100.0).collect();
-    let u10_grid = f.u10(t)?;
-    let v10_grid = f.v10(t)?;
-
-    let nx = f.nx;
-    let ny = f.ny;
-    let nz = f.nz;
-    let nxy = nx * ny;
-
-    let mut rm_u = vec![0.0f64; nxy];
-    let mut rm_v = vec![0.0f64; nxy];
-    let mut lm_u = vec![0.0f64; nxy];
-    let mut lm_v = vec![0.0f64; nxy];
-    let mut mn_u = vec![0.0f64; nxy];
-    let mut mn_v = vec![0.0f64; nxy];
-
-    let results: Vec<_> = (0..nxy)
-        .into_par_iter()
-        .map(|ij| {
-            // Prepend 10m wind as the surface layer.
-            let mut u_prof = Vec::with_capacity(nz + 1);
-            let mut v_prof = Vec::with_capacity(nz + 1);
-            let mut h_prof = Vec::with_capacity(nz + 1);
-            let mut p_prof = Vec::with_capacity(nz + 1);
-            u_prof.push(u10_grid[ij] * cosa[ij] - v10_grid[ij] * sina[ij]);
-            v_prof.push(u10_grid[ij] * sina[ij] + v10_grid[ij] * cosa[ij]);
-            h_prof.push(SURFACE_LAYER_HEIGHT_M);
-            p_prof.push(psfc_hpa[ij]);
-
-            for k in 0..nz {
-                let idx = k * nxy + ij;
-                u_prof.push(u_grid[idx] * cosa[ij] - v_grid[idx] * sina[ij]);
-                v_prof.push(u_grid[idx] * sina[ij] + v_grid[idx] * cosa[ij]);
-                h_prof.push(h_agl[idx]);
-                p_prof.push(pres_hpa[idx]);
-            }
-
-            let ((ru, rv), (lu, lv), (mu, mv)) = match storm_motion_method {
-                StormMotionMethod::PressureWeighted => {
-                    crate::met::composite::pressure_weighted_bunkers_storm_motion(
-                        &h_prof, &u_prof, &v_prof, &p_prof,
-                    )
-                }
-                StormMotionMethod::NonPressureWeighted => {
-                    crate::met::wind::bunkers_storm_motion(&u_prof, &v_prof, &h_prof)
-                }
-            };
-            (ij, ru, rv, lu, lv, mu, mv)
-        })
-        .collect();
-
-    for (ij, ru, rv, lu, lv, mu, mv) in results {
-        rm_u[ij] = ru;
-        rm_v[ij] = rv;
-        lm_u[ij] = lu;
-        lm_v[ij] = lv;
-        mn_u[ij] = mu;
-        mn_v[ij] = mv;
-    }
-
-    let stacked = pack_bunkers_stack(&rm_u, &rm_v, &lm_u, &lm_v, &mn_u, &mn_v);
-    f.store_cached_field(cache_key.to_string(), stacked);
-    Ok((rm_u, rm_v, lm_u, lm_v, mn_u, mn_v))
+    let stack = storm_stack(f, t, resolved_storm_motion_method(opts))?;
+    Ok(stack[first * nxy..(first + 2) * nxy].to_vec())
 }
 
 // ── Public compute functions ──
@@ -341,26 +334,17 @@ pub fn compute_shear_0_6km(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfRes
 
 /// Bunkers right-mover storm motion (m/s). Returns `[u, v]` interleaved (2 * nxy).
 pub fn compute_bunkers_rm(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let (rm_u, rm_v, _, _, _, _) = compute_bunkers_columns(f, t, opts)?;
-    let mut out = rm_u;
-    out.extend(rm_v);
-    Ok(out)
+    storm_motion_planes(f, t, opts, 0)
 }
 
 /// Bunkers left-mover storm motion (m/s). Returns `[u, v]` interleaved (2 * nxy).
 pub fn compute_bunkers_lm(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let (_, _, lm_u, lm_v, _, _) = compute_bunkers_columns(f, t, opts)?;
-    let mut out = lm_u;
-    out.extend(lm_v);
-    Ok(out)
+    storm_motion_planes(f, t, opts, 2)
 }
 
 /// 0-6 km mean wind (m/s). Returns `[u, v]` interleaved (2 * nxy).
 pub fn compute_mean_wind_0_6km(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let (_, _, _, _, mn_u, mn_v) = compute_bunkers_columns(f, t, opts)?;
-    let mut out = mn_u;
-    out.extend(mn_v);
-    Ok(out)
+    storm_motion_planes(f, t, opts, 4)
 }
 
 /// Effective inflow layer SRH (m^2/s^2). `[ny, nx]`
@@ -370,82 +354,61 @@ pub fn compute_mean_wind_0_6km(f: &WrfFile, t: usize, opts: &ComputeOpts) -> Wrf
 /// (or custom motion if `opts.storm_motion` is set).
 ///
 /// Uses earth-rotated winds with 10m prepend, matching compute_srh_field.
+///
+/// Kept for the frame, unless the storm motion is the caller's own: the composites read it too.
 pub fn compute_effective_srh(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    // Earth-rotated 3D winds
-    let u_grid = f.u_destag(t)?;
-    let v_grid = f.v_destag(t)?;
-    let sina = f.sinalpha(t)?;
-    let cosa = f.cosalpha(t)?;
-    let h_agl = f.height_agl(t)?;
-    let pres_hpa = f.pressure_hpa(t)?;
-    let tc = f.temperature_c(t)?;
-    let qv = f.qvapor(t)?;
-    let psfc = f.psfc(t)?;
-    let t2 = f.t2_for_opts(t, opts)?;
-    let q2 = f.q2_for_opts(t, opts)?;
-    let u10_grid = f.u10(t)?;
-    let v10_grid = f.v10(t)?;
-
-    let nx = f.nx;
-    let ny = f.ny;
-    let nz = f.nz;
-    let nxy = nx * ny;
-    let effective_layers = effective_inflow_layer_grid(f, t, opts)?;
-
-    let custom_sm = opts.storm_motion.as_ref();
-    let storm_motion_method = resolved_storm_motion_method(opts);
-    Ok((0..nxy)
-        .into_par_iter()
-        .map(|ij| {
-            let (p_prof, _, _, h_prof) = build_surface_augmented_thermo_column(
-                &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
-            );
-            let layer = match effective_layers.layer(ij) {
-                Some(layer) => layer,
-                None => return 0.0,
-            };
-
-            if layer.top_h <= layer.base_h {
-                return 0.0;
-            }
-
-            let mut u_prof = Vec::with_capacity(nz + 1);
-            let mut v_prof = Vec::with_capacity(nz + 1);
-            u_prof.push(u10_grid[ij] * cosa[ij] - v10_grid[ij] * sina[ij]);
-            v_prof.push(u10_grid[ij] * sina[ij] + v10_grid[ij] * cosa[ij]);
-            for k in 0..nz {
-                let idx = k * nxy + ij;
-                u_prof.push(u_grid[idx] * cosa[ij] - v_grid[idx] * sina[ij]);
-                v_prof.push(u_grid[idx] * sina[ij] + v_grid[idx] * cosa[ij]);
-            }
-
-            let (sm_u, sm_v) = if let Some(sm) = custom_sm {
-                sm.at(ij)
-            } else {
-                let ((ru, rv), _, _) = match storm_motion_method {
-                    StormMotionMethod::PressureWeighted => {
-                        crate::met::composite::pressure_weighted_bunkers_storm_motion(
-                            &h_prof, &u_prof, &v_prof, &p_prof,
-                        )
-                    }
-                    StormMotionMethod::NonPressureWeighted => {
-                        crate::met::wind::bunkers_storm_motion(&u_prof, &v_prof, &h_prof)
-                    }
-                };
-                (ru, rv)
-            };
-
-            let (_, _, total) = crate::met::wind::storm_relative_helicity(
-                &u_prof[layer.base_idx..],
-                &v_prof[layer.base_idx..],
-                &h_prof[layer.base_idx..],
-                layer.top_h,
-                sm_u,
-                sm_v,
-            );
-            total
+    let method = resolved_storm_motion_method(opts);
+    let inputs = || {
+        let motion = match &opts.storm_motion {
+            Some(_) => None,
+            None => Some(storm_stack(f, t, method)?),
+        };
+        Ok((WindColumns::read(f, t)?, effective_inflow_layer_grid(f, t, opts)?, motion))
+    };
+    let make = |(columns, effective_layers, motion): (WindColumns, _, Option<SharedField>)| {
+        effective_srh(&columns, &effective_layers, |ij| match (&opts.storm_motion, &motion) {
+            (Some(sm), _) => sm.at(ij),
+            (None, Some(stack)) => (stack[ij], stack[columns.nxy + ij]),
+            (None, None) => unreachable!("no motion of the caller's, so the stack was made"),
         })
-        .collect())
+    };
+    if opts.storm_motion.is_some() {
+        return Ok(make(inputs()?));
+    }
+    let key = effective_layer_cache_key(t, opts.lake_interp)
+        .replace("layer_stack", &format!("srh_{}", storm_stack_key(method, t)));
+    Ok(f.stack(&key, inputs, |inputs| Ok(make(inputs)))?.to_vec())
+}
+
+fn effective_srh(
+    columns: &WindColumns,
+    effective_layers: &EffectiveLayerGrid,
+    motion: impl Fn(usize) -> (f64, f64) + Sync,
+) -> Vec<f64> {
+    (0..columns.nxy)
+        .into_par_iter()
+        .map_init(
+            || (Vec::new(), Vec::new(), Vec::new()),
+            |(h, u, v), ij| {
+                let layer = match effective_layers.layer(ij) {
+                    Some(layer) if layer.top_h > layer.base_h => layer,
+                    Some(_) | None => return 0.0,
+                };
+                columns.heights(ij, h);
+                columns.winds(ij, columns.nz + 1, u, v);
+                let (sm_u, sm_v) = motion(ij);
+                let (_, _, total) = crate::met::wind::storm_relative_helicity(
+                    &u[layer.base_idx..],
+                    &v[layer.base_idx..],
+                    &h[layer.base_idx..],
+                    layer.top_h,
+                    sm_u,
+                    sm_v,
+                );
+                total
+            },
+        )
+        .collect()
 }
 
 /// Configurable bulk wind shear magnitude (m/s). `[ny, nx]`
@@ -525,10 +488,7 @@ pub fn compute_mean_wind(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        bunkers_cache_key, pack_bunkers_stack, unpack_bunkers_stack, StormMotionMethod,
-        SURFACE_LAYER_HEIGHT_M,
-    };
+    use super::{storm_stack_key, StormMotionMethod, SURFACE_LAYER_HEIGHT_M};
 
     #[test]
     fn surface_augmentation_anchors_10m_winds_at_zero_agl() {
@@ -536,33 +496,8 @@ mod tests {
     }
 
     #[test]
-    fn bunkers_stack_round_trip_preserves_field_order() {
-        let stacked = pack_bunkers_stack(
-            &[1.0, 2.0],
-            &[3.0, 4.0],
-            &[5.0, 6.0],
-            &[7.0, 8.0],
-            &[9.0, 10.0],
-            &[11.0, 12.0],
-        );
-        let unpacked = unpack_bunkers_stack(&stacked, 2).unwrap();
-        assert_eq!(unpacked.0, vec![1.0, 2.0]);
-        assert_eq!(unpacked.1, vec![3.0, 4.0]);
-        assert_eq!(unpacked.2, vec![5.0, 6.0]);
-        assert_eq!(unpacked.3, vec![7.0, 8.0]);
-        assert_eq!(unpacked.4, vec![9.0, 10.0]);
-        assert_eq!(unpacked.5, vec![11.0, 12.0]);
-    }
-
-    #[test]
-    fn bunkers_cache_key_tracks_method() {
-        assert_eq!(
-            bunkers_cache_key(StormMotionMethod::PressureWeighted),
-            "bunkers_stack_pw"
-        );
-        assert_eq!(
-            bunkers_cache_key(StormMotionMethod::NonPressureWeighted),
-            "bunkers_stack_npw"
-        );
+    fn each_method_keeps_its_own_storm_stack() {
+        assert_eq!(storm_stack_key(StormMotionMethod::PressureWeighted, 0), "storm_stack_pw_0");
+        assert_eq!(storm_stack_key(StormMotionMethod::NonPressureWeighted, 2), "storm_stack_npw_2");
     }
 }

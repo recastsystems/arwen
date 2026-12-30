@@ -163,12 +163,13 @@ fn write_wrfout_metadata(
         ("TITLE", AttrValue::Text(format!("{prefix} model history"))),
         (source_attr.as_str(), AttrValue::Text("ERA5".into())),
         (cycle_attr.as_str(), AttrValue::Text("2026-09-29T00:00:00Z".into())),
+        ("ISICE", AttrValue::Ints(vec![15])),
     ] {
         s.put_global_attr(name, value).unwrap();
     }
     let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
     ids.insert("Times", s.def_var("Times", NcType::Char, &[time, strlen]).unwrap());
-    for name in ["XLAT", "XLONG", "PSFC", "T2", "U10", "V10", "HGT", "LANDMASK", "SINALPHA", "COSALPHA", "RAINNC", "RAINC"] {
+    for name in ["XLAT", "XLONG", "PSFC", "T2", "U10", "V10", "HGT", "LANDMASK", "LU_INDEX", "SEAICE", "SINALPHA", "COSALPHA", "RAINNC", "RAINC"] {
         ids.insert(name, s.def_var(name, NcType::Float, &[time, sn, we]).unwrap());
     }
     let mut mass = vec!["P", "PB", "T"];
@@ -213,7 +214,10 @@ fn write_wrfout_metadata(
         w.write_record(rec, ids["U10"], VarData::F32(&plane(&|_, _| 5.0))).unwrap();
         w.write_record(rec, ids["V10"], VarData::F32(&plane(&|_, _| 2.0))).unwrap();
         w.write_record(rec, ids["HGT"], VarData::F32(&plane(&|i, _| terrain(i)))).unwrap();
-        w.write_record(rec, ids["LANDMASK"], VarData::F32(&plane(&|i, _| if i > 12 { 1.0 } else { 0.0 }))).unwrap();
+        // The sea of the first three columns started under ice, which a WRF file calls land of the ice category.
+        w.write_record(rec, ids["LANDMASK"], VarData::F32(&plane(&|i, _| if i > 12 || i < 3 { 1.0 } else { 0.0 }))).unwrap();
+        w.write_record(rec, ids["LU_INDEX"], VarData::F32(&plane(&|i, _| if i < 3 { 15.0 } else if i > 12 { 7.0 } else { 17.0 }))).unwrap();
+        w.write_record(rec, ids["SEAICE"], VarData::F32(&plane(&|i, _| if i < 3 { 0.8 } else { 0.0 }))).unwrap();
         w.write_record(rec, ids["SINALPHA"], VarData::F32(&plane(&|i, _| angle(i).sin()))).unwrap();
         w.write_record(rec, ids["COSALPHA"], VarData::F32(&plane(&|i, _| angle(i).cos()))).unwrap();
         w.write_record(rec, ids["RAINNC"], VarData::F32(&plane(&|i, j| if missing && i == 0 && j == 0 { f64::NAN } else { 2.0 * hour as f64 }))).unwrap();
@@ -1059,6 +1063,8 @@ fn tiled_chunks_hold_the_whole_plane_values_and_append_matches_run() {
         let a = untile(&whole.join(store), "land_sea_mask", None, d.ny, d.nx);
         let b = untile(&tiled.join(store), "land_sea_mask", None, d.ny, d.nx);
         assert_eq!(a, b);
+        // As ERA5's lsm: the ice is no land.
+        assert!(a.iter().enumerate().all(|(cell, land)| *land == if cell % d.nx > 12 { 1.0 } else { 0.0 }), "{store}");
     }
     // Frame-at-a-time with tiles writes the same bytes as one tiled run.
     let many = dir.join("many");

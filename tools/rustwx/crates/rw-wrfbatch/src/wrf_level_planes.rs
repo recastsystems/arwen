@@ -27,6 +27,7 @@
 //! Only planes a render asks for are computed: a whole-plan import (no
 //! product list) computes none, so every existing import is unchanged.
 
+use rustwx_products::fast_sbm_radar;
 use wrf_core::WrfFile;
 
 /// One plane, ready for the store.
@@ -105,6 +106,9 @@ fn parse_parts(variable: &str, spec: &str) -> Result<(String, Level), String> {
 /// field does not have and a `--range` or `--ladder` in the field's own
 /// unit drew one flat colour.
 fn units_for(variable: &str) -> &'static str {
+    if let Some(row) = fast_sbm_radar::row(variable) {
+        return row.units;
+    }
     match variable {
         "W" | "U" | "V" => "m s-1",
         "REFL_10CM" | "DBZ" => "dBZ",
@@ -146,7 +150,13 @@ fn mass_volume(file: &WrfFile, variable: &str, t: usize) -> Result<Vec<f64>, Str
     let cells = nx * ny;
     let mut out = vec![0.0; nz * cells];
     match dims.as_slice() {
-        [z, y, x] if (*z, *y, *x) == (nz, ny, nx) => return Ok(raw),
+        [z, y, x] if (*z, *y, *x) == (nz, ny, nx) => {
+            let mut raw = raw;
+            if let Some(row) = fast_sbm_radar::row(variable) {
+                raw.iter_mut().filter(|value| !row.holds(**value)).for_each(|value| *value = f64::NAN);
+            }
+            return Ok(raw);
+        }
         [z, y, x] if (*z, *y, *x) == (nz + 1, ny, nx) => {
             for k in 0..nz {
                 for c in 0..cells {

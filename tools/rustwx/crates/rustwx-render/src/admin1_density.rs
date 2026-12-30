@@ -129,7 +129,7 @@ mod tests {
     };
 
     fn line(role: LineworkRole, points: Vec<(f64, f64)>) -> ProjectedPolyline {
-        ProjectedPolyline { points, color: Rgba { r: 0, g: 0, b: 0, a: 255 }, width: 1, role }
+        ProjectedPolyline { points, color: Rgba { r: 0, g: 0, b: 0, a: 255 }.into(), width: 1, role }
     }
 
     // Projected units equal pixels on an 800 x 800 map (y up: projected y 800 is the top row).

@@ -3,11 +3,10 @@
 //!
 //! Floats in the JSON are written by the Python side as `repr(float)`
 //! STRINGS and parsed here with Rust's correctly rounded `str::parse`.
-//! A JSON number would go through serde_json's default float parser,
-//! which is approximate for 17-digit mantissas -- one last bit off in a
-//! threshold is a different set of gates -- and switching on its
-//! `float_roundtrip` feature would change float parsing for every other
-//! crate built in this workspace at the same time.
+//! One last bit off in a threshold is a different set of gates; when this
+//! was written the workspace's serde_json read a 17-digit number
+//! approximately. It reads it exactly now (`float_roundtrip`), and the
+//! strings stay the form of the request.
 
 use std::ffi::c_void;
 

@@ -123,14 +123,21 @@ impl Op {
 
 /// Read a raw field for one time, naming the history file on failure.
 pub fn read(file: &WrfFile, t: usize, name: &str) -> Result<Vec<f64>> {
-    file.read_var(name, t)
-        .map_err(|e| fail(format!("reading {name}: {e}")))
+    let mut values = file
+        .read_var(name, t)
+        .map_err(|e| fail(format!("reading {name}: {e}")))?;
+    if name == "LANDMASK" {
+        // ERA5's lsm has no ice in it; a WRF file calls a cell that started frozen land.
+        let isice = file.global_attr_i32("ISICE").ok().map(f64::from);
+        crate::ice_land::without_ice(&mut values, isice, |name| file.read_var(name, t).ok());
+    }
+    Ok(values)
 }
 
 fn shared(
     result: wrf_core::WrfResult<wrf_core::file::SharedField>,
     what: &str,
-) -> Result<std::sync::Arc<[f64]>> {
+) -> Result<wrf_core::file::SharedField> {
     result.map_err(|e| fail(format!("computing {what}: {e}")))
 }
 
@@ -163,10 +170,10 @@ pub fn moist_denominator(file: &WrfFile, t: usize) -> Result<Vec<f64>> {
     let mut denominator: Vec<f64> = qv.par_iter().map(|&q| 1.0 + nonnegative(q)).collect();
     for name in CONDENSATES {
         if file.has_var(name) {
-            let q = read(file, t, name)?;
+            let q = shared(file.raw(name, t), name)?;
             denominator
                 .par_iter_mut()
-                .zip(&q)
+                .zip(q.par_iter())
                 .for_each(|(d, q)| *d += nonnegative(*q));
         }
     }

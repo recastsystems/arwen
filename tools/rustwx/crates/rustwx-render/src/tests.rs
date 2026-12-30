@@ -115,13 +115,14 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         render_density: RenderDensity::default(),
         legend: LegendControls::default(),
         chrome_scale: ChromeScale::default(),
+        drawn_as: None,
         supersample_factor: 1,
         supersample_sharpen: true,
         visual_mode: ProductVisualMode::FilledMeteorology,
         raster_sample_mode: RasterSampleMode::default(),
         domain_frame: None,
         projected_domain: None,
-        projected_polygons: Vec::new(),
+        projected_polygons: Default::default(),
         projected_data_polygons: Vec::new(),
         mesh_cells: None,
         inverse_raster_projection: None,
@@ -129,7 +130,7 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         geographic_bounds: None,
         projected_place_labels: Vec::new(),
         projected_points: Vec::new(),
-        projected_lines: Vec::new(),
+        projected_lines: Default::default(),
         contour_fills: Vec::new(),
         contours: Vec::new(),
         wind_barbs: Vec::new(),
@@ -141,6 +142,7 @@ fn sample_canvas_request(product: &str, title: &str, colorbar: bool) -> MapRende
         fill_title: None,
         difference_field: None,
         units: None,
+        range_colours: Default::default(),
     }
 }
 
@@ -239,8 +241,8 @@ fn a_contour_fill_shades_only_where_its_field_reaches_the_first_band() {
 fn with_render_state_carries_projected_place_labels_into_render_opts() {
     let mut request = MapRenderRequest::contour_only(sample_field("overlay"));
     request.projected_domain = Some(ProjectedDomain {
-        x: vec![0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0],
-        y: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
+        x: vec![0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0, 0.0, 1.0, 2.0, 3.0].into(),
+        y: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0].into(),
         extent: ProjectedExtent {
             x_min: 0.0,
             x_max: 3.0,
@@ -893,8 +895,8 @@ fn contour_only_map_with_height_contours_and_barbs_renders_visible_overlays() {
 /// A westerly over a 9 x 9 map whose rows are 5 degrees apart, the first one at `south`.
 fn westerly_map(south: f32) -> MapRenderRequest {
     let shape = GridShape::new(9, 9).unwrap();
-    let lat = (0..81).map(|k| south + 5.0 * (k / 9) as f32).collect();
-    let lon = (0..81).map(|k| 10.0 + 5.0 * (k % 9) as f32).collect();
+    let lat = (0..81).map(|k| south + 5.0 * (k / 9) as f32).collect::<Vec<_>>();
+    let lon = (0..81).map(|k| 10.0 + 5.0 * (k % 9) as f32).collect::<Vec<_>>();
     let grid = LatLonGrid::new(shape, lat, lon).unwrap();
     let field = |value: f32| Field2D::new(ProductKey::named("wind"), "kt", grid.clone(), vec![value; 81]).unwrap();
     let style = WindBarbStyle { stride_x: 2, stride_y: 2, ..Default::default() };

@@ -19,10 +19,14 @@ members = [
     "crates/rustwx-contour",
     "crates/rustwx-core",
     "crates/rustwx-cross-section",
+    "crates/rustwx-atlas",
     "crates/rustwx-ensemble",
+    "crates/rustwx-fast",
+    "crates/rustwx-fields",
     "crates/rustwx-io",
     "crates/rustwx-models",
     "crates/rustwx-products",
+    "crates/rustwx-radarscreen",
     "crates/rustwx-render",
     "crates/rusty-weather",
     "crates/rw-atms",
@@ -113,7 +117,10 @@ rayon = "1"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
 rustls-rustcrypto = "0.0.2-alpha"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `float_roundtrip`: a number is read with every bit. Without it the last bit can be off, and whether a crate had it
+# depended on what was built beside it: the static library, built alone, read a grid's ref_lon one bit off and moved a
+# third of the longitudes. Every crate here takes this line, so one source gives one result.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 

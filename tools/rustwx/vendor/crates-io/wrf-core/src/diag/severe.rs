@@ -2,9 +2,9 @@
 //! stp, scp, ehi, ecape_scp, ecape_ehi, critical_angle, ship, bri
 
 use crate::compute::{ComputeOpts, StormMotionMethod};
-use crate::diag::cape::effective_inflow_layer_grid;
+use crate::diag::cape::{effective_inflow_layer_grid, EffectiveLayerGrid};
 use crate::error::WrfResult;
-use crate::file::WrfFile;
+use crate::file::{SharedField, WrfFile};
 use rayon::prelude::*;
 
 const SURFACE_LAYER_HEIGHT_M: f64 = 0.0;
@@ -121,22 +121,30 @@ fn interp_scalar_at_height(values: &[f64], h_prof: &[f64], target_h: f64) -> f64
     }
 }
 
+/// Effective bulk wind difference (m/s): the wind at half the height between the effective layer's base and the most
+/// unstable parcel's EL less the wind at the base. Kept for the frame: three composites read it.
 pub fn compute_effective_bulk_wind_difference(
     f: &WrfFile,
     t: usize,
     opts: &ComputeOpts,
 ) -> WrfResult<Vec<f64>> {
-    let effective_layers = effective_inflow_layer_grid(f, t, opts)?;
-    let h_agl = f.height_agl(t)?;
-    let u = f.u_destag(t)?;
-    let v = f.v_destag(t)?;
-    let u10 = f.u10(t)?;
-    let v10 = f.v10(t)?;
+    let key = crate::diag::cape::effective_layer_cache_key(t, opts.lake_interp).replace("layer_stack", "bulk_wind");
+    let inputs = || {
+        Ok((
+            effective_inflow_layer_grid(f, t, opts)?,
+            [f.height_agl(t)?, f.u_destag(t)?, f.v_destag(t)?, f.u10(t)?, f.v10(t)?],
+        ))
+    };
+    Ok(f.stack(&key, inputs, |(layers, fields)| Ok(effective_bulk_wind_difference(&layers, fields, f.nz, f.nxy())))?.to_vec())
+}
 
-    let nz = f.nz;
-    let nxy = f.nx * f.ny;
-
-    Ok((0..nxy)
+fn effective_bulk_wind_difference(
+    effective_layers: &EffectiveLayerGrid,
+    [h_agl, u, v, u10, v10]: [SharedField; 5],
+    nz: usize,
+    nxy: usize,
+) -> Vec<f64> {
+    (0..nxy)
         .into_par_iter()
         .map(|ij| {
             let layer = match effective_layers.layer(ij) {
@@ -161,7 +169,7 @@ pub fn compute_effective_bulk_wind_difference(
             let dv = v_top - v_bot;
             (du * du + dv * dv).sqrt()
         })
-        .collect())
+        .collect()
 }
 
 /// Significant Tornado Parameter -- fixed layer (dimensionless). `[ny, nx]`
@@ -431,9 +439,7 @@ fn compute_tornadic_low_level_components(
     let mlcin = crate::diag::cape::compute_mlcin_for_composites(f, t, &ml_opts)?;
     let mllcl = crate::diag::cape::compute_lcl(f, t, &ml_opts)?;
 
-    let mut ml3cape_opts = ml_opts.clone();
-    ml3cape_opts.top_m = Some(3000.0);
-    let ml3cape = crate::diag::cape::compute_mlcape(f, t, &ml3cape_opts)?;
+    let ml3cape = crate::diag::cape::mixed_layer_cape_under_3km(f, t, opts.lake_interp)?.to_vec();
 
     let sbcin = crate::diag::cape::compute_sbcin_for_composites(f, t, opts)?;
     let srh1 = crate::diag::srh::compute_srh_field(
@@ -633,9 +639,7 @@ pub fn compute_vtp_mod(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<V
     let mlcin = crate::diag::cape::compute_mlcin_for_composites(f, t, &ml_opts)?;
     let mllcl = crate::diag::cape::compute_lcl(f, t, &ml_opts)?;
 
-    let mut ml3cape_opts = ml_opts.clone();
-    ml3cape_opts.top_m = Some(3000.0);
-    let ml3cape = crate::diag::cape::compute_mlcape(f, t, &ml3cape_opts)?;
+    let ml3cape = crate::diag::cape::mixed_layer_cape_under_3km(f, t, opts.lake_interp)?.to_vec();
 
     let esrh = crate::diag::srh::compute_effective_srh(f, t, opts)?;
     let ebwd = compute_effective_bulk_wind_difference(f, t, opts)?;
@@ -664,7 +668,7 @@ pub fn compute_critical_angle(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfR
     let nxy = nx * ny;
 
     let mut result = vec![0.0f64; nxy];
-    result.iter_mut().enumerate().for_each(|(ij, val)| {
+    result.par_iter_mut().enumerate().for_each(|(ij, val)| {
         let mut u_prof = Vec::with_capacity(nz);
         let mut v_prof = Vec::with_capacity(nz);
         let mut h_prof = Vec::with_capacity(nz);
@@ -714,13 +718,14 @@ pub fn compute_ship(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
 
     let (mucape, _, _, _) =
         crate::diag::cape::compute_cape_fields(f, t, "mu", None, opts.lake_interp)?;
+    let mixing_ratio = crate::diag::cape::most_unstable_mixing_ratio(f, t, opts.lake_interp)?;
     let shear6 = crate::diag::srh::compute_shear_0_6km(f, t, opts)?;
     let lr_700_500 = crate::diag::extra::compute_lapse_rate_700_500(f, t, opts)?;
 
     Ok((0..nxy)
         .into_par_iter()
         .map(|ij| {
-            let (p, temperature, dewpoint, h) = crate::diag::cape::build_surface_augmented_thermo_column(
+            let (p, temperature, _, h) = crate::diag::cape::build_surface_augmented_thermo_column(
                 &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
             );
             let Some(k) = (1..=nz).find(|&k| p[k] <= 500.0 && p[k - 1] > 500.0) else {
@@ -731,9 +736,6 @@ pub fn compute_ship(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
             }
             let frac = (p[k - 1] / 500.0).ln() / (p[k - 1] / p[k]).ln();
             let t500 = temperature[k - 1] + frac * (temperature[k] - temperature[k - 1]);
-            let mixing_ratio = crate::met::thermo::most_unstable_mixing_ratio(
-                &p[1..], &temperature[1..], &dewpoint[1..], &h[1..], p[0], temperature[0], dewpoint[0], 300.0,
-            );
             // The lowest place the air falls to freezing; the ground itself where it is already colder.
             let freezing_level = if temperature[0] <= 0.0 {
                 0.0
@@ -745,7 +747,7 @@ pub fn compute_ship(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
                     None => f64::INFINITY,
                 }
             };
-            ship_value(mucape[ij], mixing_ratio, lr_700_500[ij], t500, shear6[ij], freezing_level)
+            ship_value(mucape[ij], mixing_ratio[ij], lr_700_500[ij], t500, shear6[ij], freezing_level)
         })
         .collect())
 }

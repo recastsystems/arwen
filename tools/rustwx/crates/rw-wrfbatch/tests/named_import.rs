@@ -106,9 +106,9 @@ fn named_import_avoids_unused_diagnostics_and_preserves_every_named_picture() {
         Scratch(std::env::temp_dir().join(format!("named-render-{}-{nonce}", std::process::id())));
     std::fs::create_dir_all(&scratch.0).unwrap();
     let input = stored_plane_fixture::write(&scratch.0);
-    // A generic variable explicitly requests the complete diagnostic import.
+    // A listing of group keywords alone makes the complete diagnostic import, and so does a render with `variables`.
     // Discover the reference set before running the filtered named import.
-    let catalog = render_inputs(&scratch.0, "catalog", "var:wrf_t2", &[input.clone()], true);
+    let catalog = render_inputs(&scratch.0, "catalog", "all", &[input.clone()], true);
     let mut expected_slugs: BTreeSet<String> = catalog
         .lines()
         .filter_map(|line| line.strip_prefix("PRODUCT\t"))
@@ -129,9 +129,7 @@ fn named_import_avoids_unused_diagnostics_and_preserves_every_named_picture() {
         expected_slugs.len() > 20,
         "the fixture must exercise a complete named gallery"
     );
-    let mut products: Vec<_> = expected_slugs.iter().cloned().collect();
-    products.push("var:wrf_t2".into());
-    let full = render(&scratch.0, "full", &products.join(","), &input);
+    let full = render(&scratch.0, "full", "all,variables", &input);
     // Named beside `all`, the heat stress and wind chill maps are drawn whatever they show; `all` leaves out an empty one.
     let named = render(&scratch.0, "named", "all,heat_index_2m,wbgt_2m,wind_chill_2m", &input);
     assert!(full.contains(": stp_effective"));
@@ -143,23 +141,25 @@ fn named_import_avoids_unused_diagnostics_and_preserves_every_named_picture() {
         named.contains(": cloudfrac"),
         "canonical cloud charts need the split diagnostic"
     );
-    let mut expected = pictures(&full);
-    assert!(expected.remove("var:wrf_t2").is_some());
-    assert_eq!(
-        expected.keys().cloned().collect::<BTreeSet<_>>(),
-        expected_slugs
-    );
     let actual = pictures(&named);
     assert_eq!(
         actual.keys().cloned().collect::<BTreeSet<_>>(),
         expected_slugs
     );
-    assert_eq!(actual, expected);
+    let mut expected = pictures(&full);
+    assert!(expected.contains_key("var:wrf_t2"));
+    expected.retain(|slug, _| expected_slugs.contains(slug));
+    for (slug, picture) in &actual {
+        match expected.get(slug) {
+            Some(reference) => assert!(picture == reference, "{slug} differs from the complete import's"),
+            None => assert!(["heat_index_2m", "wbgt_2m", "wind_chill_2m"].contains(&slug.as_str()), "{slug}"),
+        }
+    }
 }
 
 /// The renderable named products of one frame, read off a full listing.
 fn renderable_named(root: &Path, input: &Path) -> Vec<String> {
-    render_inputs(root, "reference", "var:wrf_t2", &[input.to_path_buf()], true)
+    render_inputs(root, "reference", "all", &[input.to_path_buf()], true)
         .lines()
         .filter_map(|line| line.strip_prefix("PRODUCT\t"))
         .filter_map(|line| {

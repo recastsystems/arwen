@@ -230,10 +230,19 @@ fn read_var(path: &Path, name: &str) -> Option<Vec<f32>> {
         _ => file.read_array_f64(name).ok()?.values().iter().map(|&x| x as f32).collect(),
     };
     let fill = var.attribute("_FillValue").and_then(|a| a.as_f64());
-    Some(match fill {
+    let mut v: Vec<f32> = match fill {
         Some(f) => v.into_iter().map(|x| if f64::from(x) == f { f32::NAN } else { x }).collect(),
         None => v,
-    })
+    };
+    if name == "LANDMASK" {
+        // Land without the ice, as these rows had it from our files: a WRF file calls a cell that started frozen land.
+        let isice = file.attribute("ISICE").and_then(|a| a.as_f64());
+        rw_mlexport::ice_land::without_ice(&mut v, isice, |name| {
+            file.variable(name)?;
+            file.read_f64_first_record_or_all(name).ok()
+        });
+    }
+    Some(v)
 }
 
 /// Every carrier the profile can use, read in parallel (one handle per thread).
@@ -266,6 +275,21 @@ const NAM_H_CARRIERS: &[&str] = &["F_RIMEF", "RLWTOA", "NAM_Q2_SPECIFIC", "PSHLT
 
 // ---------------------------------------------------------------- geometry
 
+/// The angle of [`lambert_rotation`] at one longitude. The cone constant `n` is negative on a southern grid, whose
+/// meridians close toward the south, so it carries the hemisphere by itself.
+/// Breakage it prevents: with the hemisphere multiplied in once more, a frame with earth-relative winds on a
+/// southern grid was written with them turned the wrong way, twice the map angle off.
+fn lambert_angle(n: f64, lon: f64, stand_lon: f64) -> f64 {
+    let mut d = lon - stand_lon;
+    while d > 180.0 {
+        d -= 360.0;
+    }
+    while d < -180.0 {
+        d += 360.0;
+    }
+    n * d.to_radians()
+}
+
 /// Earth-to-grid rotation of the output grid (Lambert conformal): alpha =
 /// n (lon - stand_lon), n the cone constant (Snyder, Map Projections - A
 /// Working Manual, USGS PP 1395 (1987) eq. 15-3, tangent and secant cases).
@@ -286,14 +310,7 @@ fn lambert_rotation(meta: &export::FrameMeta) -> Option<(Vec<f32>, Vec<f32>, f64
         .lon
         .par_iter()
         .map(|&lon| {
-            let mut d = lon - p.stand_lon;
-            while d > 180.0 {
-                d -= 360.0;
-            }
-            while d < -180.0 {
-                d += 360.0;
-            }
-            let a = n * d.to_radians() * p.truelat1.signum();
+            let a = lambert_angle(n, lon, p.stand_lon);
             (a.sin() as f32, a.cos() as f32)
         })
         .unzip();
@@ -1706,5 +1723,35 @@ mod profile_identity_tests {
         let v = no_echo_floor(vec![-35.0, -20.5, -20.0, -3.25, 47.5, f32::NAN]);
         assert_eq!(&v[..5], &[-20.0, -20.0, -20.0, -3.25, 47.5]);
         assert!(v[5].is_nan(), "missing stays missing");
+    }
+}
+
+#[cfg(test)]
+mod southern_wind_tests {
+    use super::lambert_angle;
+
+    /// Snyder 1987 eqs. 14-1, 14-2, 15-1 and 15-3 on the unit sphere: the grid position of a point and the cone.
+    fn place(t1: f64, t2: f64, stand: f64, lat: f64, lon: f64) -> (f64, f64, f64) {
+        let q = std::f64::consts::FRAC_PI_4;
+        let (a, b) = (t1.to_radians(), t2.to_radians());
+        let n = (a.cos() / b.cos()).ln() / ((q + b / 2.0).tan() / (q + a / 2.0).tan()).ln();
+        let rho = a.cos() * (q + a / 2.0).tan().powf(n) / n / (q + lat.to_radians() / 2.0).tan().powf(n);
+        let theta = n * (lon - stand).to_radians();
+        (rho * theta.sin(), -rho * theta.cos(), n)
+    }
+
+    #[test]
+    fn a_wind_toward_true_north_follows_the_meridian_on_both_hemispheres() {
+        for (t1, t2, stand, lat, lon) in [
+            (30.0, 60.0, -97.5, 35.0, -90.0), (30.0, 60.0, -97.5, 40.0, -110.0),
+            (-30.0, -60.0, -60.0, -35.0, -52.5), (-30.0, -60.0, 28.0, -34.0, 18.0), (-20.0, -40.0, 135.0, -30.0, 150.0),
+        ] {
+            let ((x0, y0, n), (x1, y1, _)) = (place(t1, t2, stand, lat, lon), place(t1, t2, stand, lat + 1.0e-4, lon));
+            let length = (x1 - x0).hypot(y1 - y0);
+            // u_grid = u cos - v sin, v_grid = v cos + u sin, for u = 0 and v = 1
+            let a = lambert_angle(n, lon, stand);
+            assert!((-a.sin() - (x1 - x0) / length).abs() < 1.0e-5, "u at {lat} {lon}: {} against {}", -a.sin(), (x1 - x0) / length);
+            assert!((a.cos() - (y1 - y0) / length).abs() < 1.0e-5, "v at {lat} {lon}");
+        }
     }
 }

@@ -5,6 +5,13 @@
 //! and at the BYTE for the sealed NPZ. The WPS float32 sampling twins use
 //! the separately pinned portable libm authority, because platform NumPy
 //! libm rounding cannot identify a moving nest across machines (cross-machine moving nests).
+//!
+//! The f64 grid mathematics take sine, logarithm and power from the system's own C library, as NumPy does, and two C
+//! libraries round the last bit differently (at most 6e-14 degrees on these grids). So the tree holds one reference for
+//! each system the program runs on: `goldens/lane1` (Windows) and `goldens/lane1-linux` (x86-64, glibc 2.41 and newer;
+//! it holds the files that differ from the Windows ones). On a C library that is neither, the values are held to one
+//! part in 1e12 instead, and `tools/battery/run_static_qualification.py` makes that machine its own reference and compares
+//! at the bit.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,6 +33,8 @@ use static_fields::types::{Field, FieldSet, Grid2, Stack3, Stagger};
 
 pub(crate) struct Goldens {
     root: PathBuf,
+    /// Where a payload lies that `root` does not hold because it is the same as the Windows reference's.
+    shared_root: Option<PathBuf>,
     manifest: Value,
     native_authority: bool,
     portable_root: PathBuf,
@@ -43,7 +52,14 @@ impl Goldens {
     }
 
     pub(crate) fn load_reference() -> Self {
-        Self::load_reference_from(std::env::var_os("GPUWM_STATIC_LANE1_GOLDENS"))
+        let native = std::env::var_os("GPUWM_STATIC_LANE1_GOLDENS");
+        if native.is_none() && cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            let lane1 = Self::load_reference_from(None).root;
+            let mut linux = Self::load_reference_from(Some(lane1.with_file_name("lane1-linux").into()));
+            linux.shared_root = Some(lane1);
+            return linux;
+        }
+        Self::load_reference_from(native)
     }
 
     fn load_reference_from(native: Option<std::ffi::OsString>) -> Self {
@@ -78,7 +94,7 @@ impl Goldens {
             assert!(cfg!(target_endian = "little"),
                     "lane1 has not qualified a big-endian Rust target");
         }
-        Goldens { root, manifest, native_authority: native.is_some(),
+        Goldens { root, shared_root: None, manifest, native_authority: native.is_some(),
             portable_root: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests/goldens/wps32"), portable: Value::Null }
     }
@@ -106,6 +122,14 @@ impl Goldens {
         entry
     }
 
+    fn payload(&self, file: &str) -> PathBuf {
+        let own = self.root.join(file);
+        match &self.shared_root {
+            Some(shared) if !own.exists() => shared.join(file),
+            _ => own,
+        }
+    }
+
     fn raw(&self, case: &str, key: &str) -> (Vec<usize>, Vec<u8>) {
         let entry = self.entry(case, key);
         let shape: Vec<usize> = entry["shape"]
@@ -114,13 +138,11 @@ impl Goldens {
             .iter()
             .map(|v| v.as_u64().unwrap() as usize)
             .collect();
-        let root = if self.portable["cases"][case]["arrays"][key].is_null() {
-            &self.root
-        } else { &self.portable_root };
-        let bytes = std::fs::read(
-            root.join(entry["file"].as_str().unwrap()),
-        )
-        .unwrap();
+        let file = entry["file"].as_str().unwrap();
+        let path = if self.portable["cases"][case]["arrays"][key].is_null() {
+            self.payload(file)
+        } else { self.portable_root.join(file) };
+        let bytes = std::fs::read(path).unwrap();
         let expected_hash = entry["sha256"].as_str();
         assert!(!self.native_authority || expected_hash.is_some(),
                 "native golden payload {case}.{key} must have a Python SHA-256 digest");
@@ -186,11 +208,48 @@ fn turns_from_the_south(spec: &GridSpec) -> bool {
         && matches!(spec.kind, ProjectionKind::Lambert | ProjectionKind::Polar)
 }
 
+/// Whether the reference in use was made with the rounding of this machine's C library: one made on this machine, or
+/// the tree's own on the systems it was made for.
+fn rounds_as_the_reference() -> bool {
+    static SAME: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SAME.get_or_init(|| {
+        let same = std::env::var_os("GPUWM_STATIC_LANE1_GOLDENS").is_some()
+            || cfg!(all(target_os = "windows", target_arch = "x86_64"))
+            || glibc_version().is_some_and(|version| version >= (2, 41));
+        if !same {
+            eprintln!("this C library is not one a stored reference was made with: f64 values are held to one part in 1e12, not to \
+                       the bit; tools/battery/run_static_qualification.py compares at the bit");
+        }
+        same
+    })
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+fn glibc_version() -> Option<(u32, u32)> {
+    unsafe extern "C" {
+        fn gnu_get_libc_version() -> *const std::ffi::c_char;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(gnu_get_libc_version()) }.to_str().ok()?;
+    let mut parts = text.split('.').map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??))
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64")))]
+fn glibc_version() -> Option<(u32, u32)> {
+    None
+}
+
+/// Equal at the bit or, on a C library that rounds unlike the reference's ([`rounds_as_the_reference`]), within one part in 1e12.
+fn same_f64(observed: f64, expected: f64) -> bool {
+    observed.to_bits() == expected.to_bits()
+        || (!rounds_as_the_reference() && (observed - expected).abs() <= 1e-12 * expected.abs().max(1.0))
+}
+
 fn assert_f64_bits(observed: &[f64], expected: &[f64], what: &str) {
     assert_eq!(observed.len(), expected.len(), "{what}: length");
     for (i, (o, e)) in observed.iter().zip(expected).enumerate() {
         assert!(
-            o.to_bits() == e.to_bits(),
+            same_f64(*o, *e),
             "{what}[{i}]: {o:?} ({:#018x}) != {e:?} ({:#018x})",
             o.to_bits(),
             e.to_bits()
@@ -213,7 +272,7 @@ fn assert_f32_bits(observed: &[f32], expected: &[f32], what: &str) {
 fn assert_scalar_bits(g: &Goldens, case: &str, key: &str, observed: f64) {
     let expected = g.scalar_f64(case, key);
     assert!(
-        observed.to_bits() == expected.to_bits(),
+        same_f64(observed, expected),
         "{case}.{key}: {observed:?} != {expected:?}"
     );
 }
@@ -543,7 +602,7 @@ fn npz_seal_bytes_equal_python() {
         );
     }
     let golden_file = g.case("npz")["file"].as_str().unwrap();
-    let expected = std::fs::read(g.root.join(golden_file)).unwrap();
+    let expected = std::fs::read(g.payload(golden_file)).unwrap();
 
     let out = std::env::temp_dir().join(format!(
         "static-fields-npz-parity-{}.npz",

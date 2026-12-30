@@ -1,0 +1,281 @@
+# Names of variables, a tab, and the unit. The tests ask that each has a row.
+bolt_efield_kv	kV m-1
+efield_max	kV m-1
+bolt_efield_kv_3d	kV m-1
+bolt_ez_kv	kV m-1
+bolt_ez_sfc_kv	kV m-1
+bolt_fed	flashes min-1
+bolt_ic	flashes min-1
+bolt_cg	flashes min-1
+bolt_cg_neg	flashes min-1
+bolt_cg_pos	flashes min-1
+bolt_fed_count	flashes
+bolt_ic_count	flashes
+bolt_cg_count	flashes
+bolt_cg_neg_count	flashes
+bolt_cg_pos_count	flashes
+bolt_jump_sigma	1
+ltg_jump_sigma	1
+bolt_jump_flag	1
+bolt_dry_frp	MW
+bolt_dry_prob	1
+gust10_conv_mph	mi h-1
+gust10_oro_mph	mi h-1
+gust10_max_mph	mi h-1
+tke_3d_max	m2 s-2
+f_sgs	1
+dcape	J kg-1
+w_down_max	m s-1
+z_i	m
+tw_k	K
+zh_dbz	dBZ
+zdr_db	dB
+kdp_degkm	deg km-1
+cc_rhohv	1
+dT_melt	K
+refl_max_dbz	dBZ
+bb_height_m	m
+bb_strength_db	dB
+fzra_rate_in_hr	in h-1
+ice_accret_in_hr	in h-1
+cum_ice_in	in
+sleet_rate_mm_hr	mm h-1
+refreeze_depth_m	m
+slr	1
+slr_snow	1
+snow_rate_in_hr	in h-1
+rain_rate_mm_hr	mm h-1
+ptype_code	code
+mesh_mm	mm
+dmax_mm	mm
+shi	J m-1 s-1
+posh_pct	%
+cryo_snow_depth_in	in
+cryo_swe_total_mm	mm
+cryo_ros_melt_mmhr	mm h-1
+cryo_ros_runoff_ms	m s-1
+cryo_drift_flux	kg m-1 s-1
+cryo_blizzard_vis_mi	mi
+cryo_albedo_snow	1
+cryo_cold_content_mj	MJ m-2
+cryo_sublim_t_tend	K s-1
+cryo_sublim_qv_tend	kg kg-1 s-1
+cryo_peak_snow_depth_in	in
+cryo_peak_ros_melt_mmhr	mm h-1
+cryo_peak_drift_flux	kg m-1 s-1
+cryo_min_blizzard_vis_mi	mi
+sst_3d	K
+dsst_wake	K
+ohc_kjcm2	kJ cm-2
+u_sfc	m s-1
+v_sfc	m s-1
+mld_m	m
+eta_setup_m	m
+max_eta_setup_m	m
+eta_surge_base_m	m
+eta_total_m	m
+F_rad_mag	m s-2
+pm10_sfc	ug m-3
+spray_enthalpy_wm2	W m-2
+dlh_spray_wm2	W m-2
+dhfx_spray_wm2	W m-2
+cd_spray	1
+vis_mi	mi
+ceiling_m	m
+flight_cat	code
+fog_type	code
+uhi_dt_k	K
+q_anthro_wm2	W m-2
+h_pond_max_m	m
+eta_m	m
+eta	m
+inundation_m	m
+inund	m
+max_surge_m	m
+max_surge	m
+max_inund_m	m
+max_inund	m
+wave_hs_m	m
+wave_hs	m
+u_surge	m s-1
+v_surge	m s-1
+h_flood	m
+flood_depth_m	m
+max_flood	m
+max_flood_m	m
+h_chan	m
+h_chan_m	m
+Q_chan	m3 s-1
+Q_chan_m3s	m3 s-1
+max_Q_chan	m3 s-1
+max_Q_chan_m3s	m3 s-1
+vel_chan	m s-1
+compound_water	m
+compound_water_m	m
+rain_accum	m
+rain_accum_m	m
+runoff_sfc_accum	m
+runoff_sfc_accum_m	m
+infil_accum	m
+infil_accum_m	m
+F_infil	m
+S_interflow	m
+S_interflow_m	m
+outflow_vol_cell	m3
+outflow_vol_m3	m3
+q_edge	m2 s-1
+smoke_aod550	1
+pm25_sfc	ug m-3
+epa_aqi	1
+rad_cool_f	degF
+hs	m
+hs_max	m
+tp	s
+dir_deg	degree
+hs_sea	m
+hs_swell	m
+power_kwm	kW m-1
+runup_r2_m	m
+theta	K
+inc_theta	K
+an_theta	K
+first_theta	K
+theta_m	K
+inc_theta_m	K
+an_theta_m	K
+first_theta_m	K
+qv	kg kg-1
+inc_qv	kg kg-1
+an_qv	kg kg-1
+first_qv	kg kg-1
+qc	kg kg-1
+inc_qc	kg kg-1
+an_qc	kg kg-1
+first_qc	kg kg-1
+qr	kg kg-1
+inc_qr	kg kg-1
+an_qr	kg kg-1
+first_qr	kg kg-1
+qi	kg kg-1
+inc_qi	kg kg-1
+an_qi	kg kg-1
+first_qi	kg kg-1
+qs	kg kg-1
+inc_qs	kg kg-1
+an_qs	kg kg-1
+first_qs	kg kg-1
+qg	kg kg-1
+inc_qg	kg kg-1
+an_qg	kg kg-1
+first_qg	kg kg-1
+nr	kg-1
+inc_nr	kg-1
+an_nr	kg-1
+first_nr	kg-1
+ng	kg-1
+inc_ng	kg-1
+an_ng	kg-1
+first_ng	kg-1
+volg	m3 kg-1
+inc_volg	m3 kg-1
+an_volg	m3 kg-1
+first_volg	m3 kg-1
+rho	kg m-3
+inc_rho	kg m-3
+an_rho	kg m-3
+first_rho	kg m-3
+rho_zz	kg m-3
+inc_rho_zz	kg m-3
+an_rho_zz	kg m-3
+first_rho_zz	kg m-3
+uReconstructZonal	m s-1
+inc_uReconstructZonal	m s-1
+an_uReconstructZonal	m s-1
+first_uReconstructZonal	m s-1
+uReconstructMeridional	m s-1
+inc_uReconstructMeridional	m s-1
+an_uReconstructMeridional	m s-1
+first_uReconstructMeridional	m s-1
+u	m s-1
+inc_u	m s-1
+an_u	m s-1
+first_u	m s-1
+w	m s-1
+inc_w	m s-1
+an_w	m s-1
+first_w	m s-1
+pressure	Pa
+inc_pressure	Pa
+an_pressure	Pa
+first_pressure	Pa
+pressure_p	Pa
+inc_pressure_p	Pa
+an_pressure_p	Pa
+first_pressure_p	Pa
+surface_pressure	Pa
+inc_surface_pressure	Pa
+an_surface_pressure	Pa
+first_surface_pressure	Pa
+skintemp	K
+inc_skintemp	K
+an_skintemp	K
+first_skintemp	K
+smois	m3 m-3
+inc_smois	m3 m-3
+an_smois	m3 m-3
+first_smois	m3 m-3
+sh2o	m3 m-3
+inc_sh2o	m3 m-3
+an_sh2o	m3 m-3
+first_sh2o	m3 m-3
+tslb	K
+inc_tslb	K
+an_tslb	K
+first_tslb	K
+t2m	K
+inc_t2m	K
+an_t2m	K
+first_t2m	K
+q2	kg kg-1
+inc_q2	kg kg-1
+an_q2	kg kg-1
+first_q2	kg kg-1
+u10	m s-1
+inc_u10	m s-1
+an_u10	m s-1
+first_u10	m s-1
+v10	m s-1
+inc_v10	m s-1
+an_v10	m s-1
+first_v10	m s-1
+sst	K
+inc_sst	K
+an_sst	K
+first_sst	K
+eta_surge	m
+inc_eta_surge	m
+an_eta_surge	m
+first_eta_surge	m
+inc_Q_chan	m3 s-1
+an_Q_chan	m3 s-1
+first_Q_chan	m3 s-1
+inc_h_chan	m
+an_h_chan	m
+first_h_chan	m
+frp_mw	MW
+inc_frp_mw	MW
+an_frp_mw	MW
+first_frp_mw	MW
+z_plume_top	m
+inc_z_plume_top	m
+an_z_plume_top	m
+first_z_plume_top	m
+inc_smoke_aod550	1
+an_smoke_aod550	1
+first_smoke_aod550	1
+ocean3d_sst	
+ocean3d_dsst	
+ocean3d_ohc	
+ocean3d_mld_m	
+ocean3d_u_sfc	
+ocean3d_v_sfc	

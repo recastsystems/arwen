@@ -8,11 +8,14 @@ use rayon::prelude::*;
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::{SharedField, WrfFile};
+use crate::met::ascent::Threshold;
+use crate::diag::parcels::{work_out, Parcels, UNDER_M};
+use crate::met::effective_scan::Scan;
 
-const CAPE_STACK_FIELDS: usize = 5;
-const EFFECTIVE_LAYER_STACK_FIELDS: usize = 6;
+pub(crate) const CAPE_STACK_FIELDS: usize = 5;
+pub(crate) const EFFECTIVE_LAYER_STACK_FIELDS: usize = 6;
 
-fn cape_cache_key(parcel_type: &str, top_m: Option<f64>, lake_interp: Option<f64>) -> String {
+pub(crate) fn cape_cache_key(parcel_type: &str, top_m: Option<f64>, lake_interp: Option<f64>) -> String {
     let parcel_type = parcel_type.trim().to_ascii_lowercase();
     let top_m = top_m
         .map(|v| format!("{:016x}", v.to_bits()))
@@ -22,6 +25,16 @@ fn cape_cache_key(parcel_type: &str, top_m: Option<f64>, lake_interp: Option<f64
         _ => "none".to_string(),
     };
     format!("cape_stack_{parcel_type}_{top_m}_{lake_interp}")
+}
+
+/// The CAPE alone, under a cap.
+pub(crate) fn cape_under_cache_key(parcel_type: &str, top_m: f64, lake_interp: Option<f64>) -> String {
+    cape_cache_key(parcel_type, Some(top_m), lake_interp).replace("cape_stack", "cape_under")
+}
+
+/// The most unstable parcel's mixing ratio.
+pub(crate) fn mixing_ratio_cache_key(lake_interp: Option<f64>) -> String {
+    cape_cache_key("mu", None, lake_interp).replace("cape_stack", "mixing_ratio")
 }
 
 type CapeFields = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
@@ -75,29 +88,56 @@ pub(crate) fn compute_cape_fields_el(
 ) -> WrfResult<CapeFields> {
     let nxy = f.nx * f.ny;
     let cache_key = cape_cache_key(parcel_type, top_m, lake_interp);
+    let name = || format!("parcel_{parcel_type}{}", top_m.map_or(String::new(), |top| format!("_to_{top}m")));
     if let Some(stacked) = f.cached_field(&cache_key) {
         if let Some(fields) = unpack_cape_stack(&stacked, nxy) {
+            drop(crate::timings::on().then(|| crate::timings::span("uses", &name())));
             return Ok(fields);
         }
     }
 
-    let pres = f.full_pressure(t)?;
-    let tc = f.temperature_c(t)?;
-    let qv = f.qvapor(t)?;
-    let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
-    let t2 = match lake_interp {
-        Some(a) if a > 0.0 => f.t2_lake_corrected(t, a)?,
-        _ => f.t2(t)?.to_vec(),
+    let want = match parcel_type {
+        _ if top_m.is_some() => None,
+        "sb" => Some(Parcels { surface: true, ..Parcels::default() }),
+        "ml" => Some(Parcels { mixed: true, ..Parcels::default() }),
+        "mu" => Some(Parcels { unstable: true, ..Parcels::default() }),
+        _ => None,
     };
-    let q2 = match lake_interp {
-        Some(a) if a > 0.0 => f.q2_lake_corrected(t, a)?,
-        _ => f.q2(t)?.to_vec(),
-    };
+    if let Some(want) = want {
+        work_out(f, t, lake_interp, want)?;
+        if let Some(fields) = f.cached_field(&cache_key).and_then(|stacked| unpack_cape_stack(&stacked, nxy)) {
+            return Ok(fields);
+        }
+    }
 
-    let nx = f.nx;
-    let ny = f.ny;
-    let nz = f.nz;
+    let _timed = crate::timings::on().then(|| crate::timings::span("calc", &name()));
+    let inputs = || {
+        let t2 = match lake_interp {
+            Some(a) if a > 0.0 => f.t2_lake_corrected(t, a)?,
+            _ => f.t2(t)?.to_vec(),
+        };
+        let q2 = match lake_interp {
+            Some(a) if a > 0.0 => f.q2_lake_corrected(t, a)?,
+            _ => f.q2(t)?.to_vec(),
+        };
+        Ok(([f.full_pressure(t)?, f.temperature_c(t)?, f.qvapor(t)?, f.height_agl(t)?, f.psfc(t)?], t2, q2))
+    };
+    let make = |(fields, t2, q2): ([SharedField; 5], Vec<f64>, Vec<f64>)| {
+        Ok(lift_parcel(fields, &t2, &q2, (f.nx, f.ny, f.nz), parcel_type, top_m))
+    };
+    let stacked = f.stack(&cache_key, inputs, make)?;
+    Ok(unpack_cape_stack(&stacked, nxy).expect("the stack has just been made"))
+}
+
+/// One parcel of every column, its CAPE cut at `top_m` where one is given: the five planes one after another.
+fn lift_parcel(
+    [pres, tc, qv, h_agl, psfc]: [SharedField; 5],
+    t2: &[f64],
+    q2: &[f64],
+    (nx, ny, nz): (usize, usize, usize),
+    parcel_type: &str,
+    top_m: Option<f64>,
+) -> Vec<f64> {
     let nxy = nx * ny;
 
     // compute_cape_cin expects Pa pressure and K temperature -- it converts
@@ -110,16 +150,14 @@ pub(crate) fn compute_cape_fields_el(
             &qv,
             &h_agl,
             &psfc,
-            &t2,
-            &q2,
+            t2,
+            q2,
             nx,
             ny,
             nz,
             parcel_type,
         );
-        let stacked = pack_cape_stack(&cape, &cin, &lcl, &lfc, &el);
-        f.store_cached_field(cache_key, stacked);
-        return Ok((cape, cin, lcl, lfc, el));
+        return pack_cape_stack(&cape, &cin, &lcl, &lfc, &el);
     }
 
     // With top_m: use column-by-column cape_cin_core.
@@ -181,9 +219,7 @@ pub(crate) fn compute_cape_fields_el(
             *el_v = e;
         });
 
-    let stacked = pack_cape_stack(&cape, &cin, &lcl, &lfc, &el);
-    f.store_cached_field(cache_key, stacked);
-    Ok((cape, cin, lcl, lfc, el))
+    pack_cape_stack(&cape, &cin, &lcl, &lfc, &el)
 }
 
 fn resolve_parcel_type(opts: &ComputeOpts, default: &str) -> String {
@@ -241,7 +277,7 @@ impl EffectiveLayerGrid {
     }
 }
 
-fn effective_layer_cache_key(t: usize, lake_interp: Option<f64>) -> String {
+pub(crate) fn effective_layer_cache_key(t: usize, lake_interp: Option<f64>) -> String {
     let lake_interp = match lake_interp {
         Some(value) if value > 0.0 => format!("{:016x}", value.to_bits()),
         _ => "none".to_string(),
@@ -283,7 +319,39 @@ pub(crate) fn build_surface_augmented_thermo_column(
     (p_prof, t_prof, td_prof, h_prof)
 }
 
+/// The effective layer's thresholds: CAPE of at least 100 J/kg and CIN of at least -250 J/kg.
+pub(crate) const EFFECTIVE_LAYER: Threshold = Threshold { cape: 100.0, cin: -250.0, above: false };
+
+/// The effective layer of one column (surface first): [`reference_effective_inflow_layer`]'s, found with bounds
+/// ([`crate::met::effective_scan`]). A column that is not a plain one goes to the reference.
 pub(crate) fn find_effective_inflow_layer(
+    scan: &mut Scan,
+    p_prof: &[f64],
+    t_prof: &[f64],
+    td_prof: &[f64],
+    h_prof: &[f64],
+) -> Option<EffectiveLayerColumn> {
+    scan.ascent.clear();
+    for (((&p, &t), &td), &h) in p_prof.iter().zip(t_prof).zip(td_prof).zip(h_prof) {
+        scan.ascent.push(p, h, t, if td > t { t } else { td }); // a missing dewpoint stays missing
+    }
+    // The reference starts a column anew at every level and leaves out what lies within 0.1 hPa or 1 m of it.
+    if !scan.ascent.prepare(0.1, 1.0) {
+        return reference_effective_inflow_layer(p_prof, t_prof, td_prof, h_prof);
+    }
+    let run = scan.run(EFFECTIVE_LAYER, p_prof.len() - 1)?;
+    Some(EffectiveLayerColumn {
+        base_idx: run.base,
+        base_h: h_prof[run.base],
+        top_h: h_prof[run.top],
+        mu_cape: run.mu_cape,
+        mu_el_h: run.mu_el.is_finite().then_some(run.mu_el),
+    })
+}
+
+/// The effective layer as it is defined: every level's parcel lifted to the top of the column, up to the first level
+/// that fails above one that qualified.
+pub(crate) fn reference_effective_inflow_layer(
     p_prof: &[f64],
     t_prof: &[f64],
     td_prof: &[f64],
@@ -300,7 +368,7 @@ pub(crate) fn find_effective_inflow_layer(
             break;
         }
 
-        let (cape_k, cin_k, _, _, el_k) = crate::met::thermo::cape_cin_lfc_el_core(
+        let (cape_k, cin_k, _, _, el_k) = crate::met::thermo::reference_cape_cin_lfc_el(
             &p_prof[k..],
             &t_prof[k..],
             &td_prof[k..],
@@ -353,44 +421,27 @@ pub(crate) fn effective_inflow_layer_grid(
     let cache_key = effective_layer_cache_key(t, opts.lake_interp);
     if let Some(stacked) = f.cached_field(&cache_key) {
         if let Some(grid) = EffectiveLayerGrid::from_stacked(stacked, nxy) {
+            drop(crate::timings::span("uses", "effective_layer"));
             return Ok(grid);
         }
     }
 
-    let pres_hpa = f.pressure_hpa(t)?;
-    let tc = f.temperature_c(t)?;
-    let qv = f.qvapor(t)?;
-    let h_agl = f.height_agl(t)?;
-    let psfc = f.psfc(t)?;
-    let t2 = f.t2_for_opts(t, opts)?;
-    let q2 = f.q2_for_opts(t, opts)?;
-    let nz = f.nz;
-
-    let mut stacked = vec![f64::NAN; EFFECTIVE_LAYER_STACK_FIELDS * nxy];
-    stacked
-        .par_chunks_mut(EFFECTIVE_LAYER_STACK_FIELDS)
-        .enumerate()
-        .for_each(|(ij, values)| {
-            let (p_prof, t_prof, td_prof, h_prof) = build_surface_augmented_thermo_column(
-                &pres_hpa, &tc, &qv, &h_agl, psfc[ij], t2[ij], q2[ij], nz, nxy, ij,
-            );
-            if let Some(layer) = find_effective_inflow_layer(&p_prof, &t_prof, &td_prof, &h_prof) {
-                values[0] = layer.base_idx as f64;
-                values[1] = layer.base_h;
-                values[2] = layer.top_h;
-                values[3] = layer.mu_cape;
-                if let Some(mu_el_h) = layer.mu_el_h {
-                    values[4] = 1.0;
-                    values[5] = mu_el_h;
-                } else {
-                    values[4] = 0.0;
-                }
-            }
-        });
-
-    let stacked = f.store_cached_field(cache_key, stacked);
+    work_out(f, t, opts.lake_interp, Parcels { effective: true, ..Parcels::default() })?;
+    let stacked = f.cached_field(&cache_key).expect("the effective layer has just been stored");
     Ok(EffectiveLayerGrid::from_stacked(stacked, nxy)
         .expect("effective-layer cache has the expected shape"))
+}
+
+/// The mixed-layer parcel's CAPE under 3 km (J/kg).
+pub(crate) fn mixed_layer_cape_under_3km(f: &WrfFile, t: usize, lake_interp: Option<f64>) -> WrfResult<SharedField> {
+    work_out(f, t, lake_interp, Parcels { mixed_under_3km: true, ..Parcels::default() })?;
+    Ok(f.cached_field(&cape_under_cache_key("ml", UNDER_M, lake_interp)).expect("has just been stored"))
+}
+
+/// The most unstable parcel's mixing ratio (g/kg, `met::thermo::most_unstable_mixing_ratio`).
+pub(crate) fn most_unstable_mixing_ratio(f: &WrfFile, t: usize, lake_interp: Option<f64>) -> WrfResult<SharedField> {
+    work_out(f, t, lake_interp, Parcels { unstable: true, ..Parcels::default() })?;
+    Ok(f.cached_field(&mixing_ratio_cache_key(lake_interp)).expect("has just been stored"))
 }
 
 // ── Public compute functions ──
@@ -835,7 +886,7 @@ mod tests {
             7800.0, 9600.0,
         ];
 
-        let layer = find_effective_inflow_layer(&p_prof, &t_prof, &td_prof, &h_prof)
+        let layer = find_effective_inflow_layer(&mut Scan::default(), &p_prof, &t_prof, &td_prof, &h_prof)
             .expect("effective layer");
 
         let mut expected_top_idx = None;
@@ -892,7 +943,7 @@ mod tests {
 
     #[test]
     fn effective_layer_grid_round_trip_preserves_columns() {
-        let stacked = std::sync::Arc::<[f64]>::from(vec![
+        let stacked = std::sync::Arc::new(vec![
             2.0,
             400.0,
             1_200.0,

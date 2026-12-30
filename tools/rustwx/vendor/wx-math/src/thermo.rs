@@ -1265,6 +1265,117 @@ pub fn moist_lapse(p: &[f64], t_start_c: f64) -> Vec<f64> {
     result
 }
 
+/// Lanes of [`moist_lapses`].
+const LANES: usize = 8;
+
+/// [`moist_lapse_rate`] of every lane: the same operations in the same order.
+#[inline(always)]
+fn moist_lapse_rates(p_hpa: &[f64; LANES], t_c: &[f64; LANES]) -> [f64; LANES] {
+    let heat_power = (CP_L - CP_V) / RV_METPY;
+    let (mut t_k, mut ratio, mut exp_term) = ([0.0; LANES], [0.0; LANES], [0.0; LANES]);
+    for l in 0..LANES {
+        t_k[l] = t_c[l] + ZEROCNK;
+        let latent_heat = LV_0 - (CP_L - CP_V) * (t_k[l] - T0);
+        exp_term[l] = (LV_0 / T0 - latent_heat / t_k[l]) / RV_METPY;
+        ratio[l] = T0 / t_k[l];
+    }
+    let power = ratio.map(|ratio| ratio.powf(heat_power));
+    let exp = exp_term.map(f64::exp);
+    let mut rate = [0.0; LANES];
+    for l in 0..LANES {
+        let es = SAT_PRESSURE_0C * power[l] * exp[l] / 100.0;
+        let rs = EPS * es / (p_hpa[l] - es);
+        let numerator = (RD * t_k[l] + LV * rs) / p_hpa[l];
+        let denominator = CP + (LV * LV * rs * EPS) / (RD * t_k[l] * t_k[l]);
+        rate[l] = numerator / denominator;
+    }
+    rate
+}
+
+/// [`moist_lapse`] along many paths, each from its own start temperature, the same numbers: [`LANES`] paths go step by
+/// step beside each other, so the processor works on their independent steps at once instead of waiting for one path's
+/// last step before its next.
+pub fn moist_lapses(paths: &[Vec<f64>], starts_c: &[f64]) -> Vec<Vec<f64>> {
+    let mut results: Vec<Vec<f64>> =
+        paths.iter().zip(starts_c).map(|(path, _)| Vec::with_capacity(path.len())).collect();
+    /// Which path a lane follows, the level it is on the way to, and the steps left to it.
+    #[derive(Clone, Copy)]
+    struct Lane {
+        path: usize,
+        to: usize,
+        steps: usize,
+    }
+    let mut lanes = [Lane { path: usize::MAX, to: 0, steps: 0 }; LANES];
+    // A lane without a path steps nowhere.
+    let (mut p_c, mut t, mut h) = ([1000.0; LANES], [0.0; LANES], [0.0; LANES]);
+    let mut waiting = 0..results.len();
+    let mut busy = 0;
+    // Put lane `l` on its next stretch, of the path it follows or of the next path that waits; false when none is left.
+    let mut set_out = |lane: &mut Lane, p_c: &mut f64, t: &mut f64, h: &mut f64, results: &mut [Vec<f64>]| {
+        loop {
+            if lane.path != usize::MAX {
+                let path = &paths[lane.path];
+                while lane.to < path.len() {
+                    let dp = path[lane.to] - path[lane.to - 1];
+                    if dp.abs() < 1e-10 {
+                        results[lane.path].push(*t);
+                        lane.to += 1;
+                        continue;
+                    }
+                    lane.steps = ((dp.abs() / 5.0) as usize).max(4);
+                    *h = dp / lane.steps as f64;
+                    *p_c = path[lane.to - 1];
+                    return true;
+                }
+            }
+            match waiting.find(|&path| !paths[path].is_empty()) {
+                Some(path) => {
+                    *lane = Lane { path, to: 1, steps: 0 };
+                    *t = starts_c[path];
+                    results[path].push(*t);
+                }
+                None => {
+                    *lane = Lane { path: usize::MAX, to: 0, steps: 0 };
+                    (*p_c, *t, *h) = (1000.0, 0.0, 0.0);
+                    return false;
+                }
+            }
+        }
+    };
+    for l in 0..LANES {
+        busy += usize::from(set_out(&mut lanes[l], &mut p_c[l], &mut t[l], &mut h[l], &mut results));
+    }
+    while busy > 0 {
+        let at = |dp: f64, k: &[f64; LANES], share: f64| -> ([f64; LANES], [f64; LANES]) {
+            (std::array::from_fn(|l| p_c[l] + h[l] / dp), std::array::from_fn(|l| t[l] + k[l] / share))
+        };
+        let scaled = |rate: [f64; LANES]| -> [f64; LANES] { std::array::from_fn(|l| h[l] * rate[l]) };
+        let k1 = scaled(moist_lapse_rates(&p_c, &t));
+        let (p2, t2) = at(2.0, &k1, 2.0);
+        let k2 = scaled(moist_lapse_rates(&p2, &t2));
+        let (p3, t3) = at(2.0, &k2, 2.0);
+        let k3 = scaled(moist_lapse_rates(&p3, &t3));
+        let (p4, t4) = at(1.0, &k3, 1.0);
+        let k4 = scaled(moist_lapse_rates(&p4, &t4));
+        for l in 0..LANES {
+            t[l] += (k1[l] + 2.0 * k2[l] + 2.0 * k3[l] + k4[l]) / 6.0;
+            p_c[l] += h[l];
+        }
+        for l in 0..LANES {
+            if lanes[l].path == usize::MAX {
+                continue;
+            }
+            lanes[l].steps -= 1;
+            if lanes[l].steps == 0 {
+                results[lanes[l].path].push(t[l]);
+                lanes[l].to += 1;
+                busy -= usize::from(!set_out(&mut lanes[l], &mut p_c[l], &mut t[l], &mut h[l], &mut results));
+            }
+        }
+    }
+    results
+}
+
 /// Dry static energy: DSE = Cp*T + g*z (J/kg).
 /// height_m: height in meters, t_k: temperature in Kelvin.
 pub fn dry_static_energy(height_m: f64, t_k: f64) -> f64 {
@@ -1779,51 +1890,56 @@ pub fn reduce_point_density(lats: &[f64], lons: &[f64], radius_deg: f64) -> Vec<
 /// 600 hPa minimum at 2 C / -16 C) that read 661 J/kg where the wet-bulb descent gives 1485, and the click sounding
 /// of the same column started from the wet bulb, so the map read under half the sounding.
 pub fn downdraft_cape(p: &[f64], t: &[f64], td: &[f64]) -> f64 {
-    if p.len() < 3 {
-        return 0.0;
-    }
+    downdraft_capes(&[(p, t, td)])[0]
+}
 
-    // Find level of minimum theta-e (in lowest 400 hPa)
-    let sfc_p = p[0];
-    let limit_p = sfc_p - 400.0;
-    let mut min_te = f64::INFINITY;
-    let mut min_idx = 0;
-
-    for i in 0..p.len() {
-        if p[i] < limit_p {
-            break;
+/// [`downdraft_cape`] of many columns (pressure, temperature, dewpoint), their descents beside each other
+/// ([`moist_lapses`]).
+pub fn downdraft_capes(columns: &[(&[f64], &[f64], &[f64])]) -> Vec<f64> {
+    let mut dcape = vec![0.0; columns.len()];
+    // The columns whose driest level is above the ground: place, start level; and their ways down: from the start
+    // level's LCL back to it (its wet-bulb temperature), then level by level to the surface.
+    let (mut starts, mut paths, mut lcl_temps) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, (p, t, td)) in columns.iter().enumerate() {
+        if p.len() < 3 {
+            continue;
         }
-        let te = thetae(p[i], t[i], td[i]);
-        if te < min_te {
-            min_te = te;
-            min_idx = i;
+        // Find level of minimum theta-e (in lowest 400 hPa)
+        let limit_p = p[0] - 400.0;
+        let mut min_te = f64::INFINITY;
+        let mut min_idx = 0;
+        for i in 0..p.len() {
+            if p[i] < limit_p {
+                break;
+            }
+            let te = thetae(p[i], t[i], td[i]);
+            if te < min_te {
+                min_te = te;
+                min_idx = i;
+            }
+        }
+        if min_idx == 0 {
+            continue;
+        }
+        let (p_lcl, t_lcl) = drylift(p[min_idx], t[min_idx], td[min_idx]);
+        starts.push((n, min_idx));
+        paths.push(std::iter::once(p_lcl).chain((0..=min_idx).rev().map(|i| p[i])).collect::<Vec<f64>>());
+        lcl_temps.push(t_lcl);
+    }
+    let descents = moist_lapses(&paths, &lcl_temps);
+    for ((n, min_idx), descent) in starts.into_iter().zip(descents) {
+        let (p, t, td) = columns[n];
+        // Rd * integral of (Tv_env - Tv_parcel) dln p, the trapezoid rule on the levels.
+        let mut upper: Option<(f64, f64)> = None;
+        for (step, i) in (0..=min_idx).rev().enumerate() {
+            let t_parcel = descent[step + 1];
+            let deficit = virtual_temp(t[i], p[i], td[i]) - virtual_temp(t_parcel, p[i], t_parcel);
+            if let Some((p_upper, deficit_upper)) = upper {
+                dcape[n] += RD * 0.5 * (deficit + deficit_upper) * (p[i] / p_upper).ln();
+            }
+            upper = Some((p[i], deficit));
         }
     }
-
-    if min_idx == 0 {
-        return 0.0;
-    }
-
-    // The wet-bulb temperature of the start level: its LCL, brought back down the moist adiabat.
-    let (p_lcl, t_lcl) = drylift(p[min_idx], t[min_idx], td[min_idx]);
-    let t_start = moist_lapse(&[p_lcl, p[min_idx]], t_lcl)[1];
-
-    // Descend moist adiabatically from the start level to the surface.
-    let desc_p: Vec<f64> = (0..=min_idx).rev().map(|i| p[i]).collect();
-    let moist_temps = moist_lapse(&desc_p, t_start);
-
-    // Rd * integral of (Tv_env - Tv_parcel) dln p, the trapezoid rule on the levels.
-    let mut dcape = 0.0;
-    let mut upper: Option<(f64, f64)> = None;
-    for (step, i) in (0..=min_idx).rev().enumerate() {
-        let t_parcel = moist_temps[step];
-        let deficit = virtual_temp(t[i], p[i], td[i]) - virtual_temp(t_parcel, p[i], t_parcel);
-        if let Some((p_upper, deficit_upper)) = upper {
-            dcape += RD * 0.5 * (deficit + deficit_upper) * (p[i] / p_upper).ln();
-        }
-        upper = Some((p[i], deficit));
-    }
-
     dcape
 }
 

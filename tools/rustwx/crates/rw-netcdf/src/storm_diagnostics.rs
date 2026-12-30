@@ -132,7 +132,8 @@ fn frame(path: &Path, out: &Path, heights: &[f64], gravity: f64) -> Result<Value
         let a = shaped(&f, "U", &[1, nz, ny, nx + 1])?;
         let b = shaped(&f, "V", &[1, nz, ny + 1, nx])?;
         let co = shaped(&f, "COSALPHA", &[1, ny, nx])?;
-        let si = shaped(&f, "SINALPHA", &[1, ny, nx])?;
+        let mut si = shaped(&f, "SINALPHA", &[1, ny, nx])?;
+        f.earth_sines(&mut si, lon.iter().copied());
         let mut u = vec![0.; nz * n];
         let mut v = u.clone();
         for k in 0..nz {

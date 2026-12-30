@@ -60,7 +60,10 @@ fn minimum(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() { f32::NAN } else { a.min(b) }
 }
 
+/// Thompson's rain number of a mass per volume.  A volume of zero has the number zero, as `make_rain_number` gives it:
+/// a trace of 1.4e-45 kg/kg in thin air is zero per volume, and the quotient below has no number for it.
 pub(crate) fn rain_seed(v: f32, t: f32, c: &[f64]) -> f32 {
+    if v == 0.0 { return v; }
     let n0 = if t <= 271.15_f32 { 8.0e8_f32 as f64 }
         else if t < 273.15_f32 { (8.0_f32 * powf(10.0, 279.15_f32 - t)) as f64 }
         else { 8.0e6_f32 as f64 };

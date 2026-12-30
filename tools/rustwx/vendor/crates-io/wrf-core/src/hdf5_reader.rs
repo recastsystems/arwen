@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use flate2::read::ZlibDecoder;
 use rayon::prelude::*;
@@ -32,7 +33,6 @@ const TREE_SIGNATURE: [u8; 4] = *b"TREE";
 const SNOD_SIGNATURE: [u8; 4] = *b"SNOD";
 const HEAP_SIGNATURE: [u8; 4] = *b"HEAP";
 const UNDEF_ADDR: u64 = 0xFFFF_FFFF_FFFF_FFFF;
-const MAX_PARALLEL_CHUNK_DECODES: usize = 2;
 
 // HDF5 message types
 const MSG_DATASPACE: u8 = 0x01;
@@ -77,6 +77,24 @@ fn read_bytes(r: &Mutex<BufReader<std::fs::File>>, off: u64, n: usize) -> WrfRes
     let mut buf = vec![0u8; n];
     f.read_exact(&mut buf).map_err(io_err)?;
     Ok(buf)
+}
+
+/// [`read_bytes`] without the reader's lock where the system reads at an offset, so chunks are read side by side.
+fn read_bytes_beside(
+    beside: Option<&std::fs::File>,
+    r: &Mutex<BufReader<std::fs::File>>,
+    off: u64,
+    n: usize,
+) -> WrfResult<Vec<u8>> {
+    #[cfg(unix)]
+    if let Some(file) = beside {
+        use std::os::unix::fs::FileExt;
+        let mut buf = vec![0u8; n];
+        file.read_exact_at(&mut buf, off).map_err(io_err)?;
+        return Ok(buf);
+    }
+    let _ = beside;
+    read_bytes(r, off, n)
 }
 
 fn read_u16(r: &Mutex<BufReader<std::fs::File>>, off: u64) -> WrfResult<u16> {
@@ -174,6 +192,8 @@ pub(crate) struct HdfAttributeValue {
 /// without requiring any C libraries.
 pub struct PureRustFile {
     reader: Mutex<BufReader<std::fs::File>>,
+    /// The same file, read at offsets without the reader's lock.
+    beside: Option<std::fs::File>,
     #[allow(dead_code)]
     root_ohdr_addr: u64,
     /// dataset name -> object header address
@@ -182,12 +202,39 @@ pub struct PureRustFile {
     ds_cache: Mutex<HashMap<String, DatasetInfo>>,
     /// global attributes (read once)
     global_attrs: HashMap<String, HdfAttributeValue>,
+    /// The chunks of each chunked dataset, by the address of its index: walked once, not on every read.
+    chunk_lists: Mutex<HashMap<u64, Arc<Vec<ChunkEntry>>>>,
+    /// Decoded chunks held for the bands of one frame ([`PureRustFile::share_chunks`]).
+    shared_chunks: Mutex<Option<SharedChunks>>,
+}
+
+/// One chunk of a dataset: its offsets, address, stored size and filter mask.
+type ChunkEntry = (Vec<u64>, u64, u32, u32);
+type DecodedChunk = Result<Arc<Vec<u8>>, String>;
+
+/// Decoded chunks several bands of rows of one frame read. A chunk is 128 rows of a volume or a whole plane, so bands
+/// of a few dozen rows would each decode it again; here the first reader decodes it, the others wait for that one, and
+/// it is let go when the last band that touches its rows is done.
+struct SharedChunks {
+    /// The rows of the bands not yet done, one entry for each.
+    waiting: Vec<Range<usize>>,
+    kept: HashMap<u64, KeptChunk>,
+    bytes: usize,
+    /// Above this many bytes a chunk is decoded for its reader alone.
+    most_bytes: usize,
+}
+
+struct KeptChunk {
+    rows: Range<usize>,
+    bytes: usize,
+    cell: Arc<OnceLock<DecodedChunk>>,
 }
 
 impl PureRustFile {
     /// Open an HDF5/netCDF4 file and parse the root group.
     pub fn open<P: AsRef<Path>>(path: P) -> WrfResult<Self> {
         let file = std::fs::File::open(path.as_ref()).map_err(io_err)?;
+        let beside = file.try_clone().ok();
         let reader = Mutex::new(BufReader::new(file));
 
         // Verify HDF5 signature
@@ -220,10 +267,13 @@ impl PureRustFile {
 
             Ok(PureRustFile {
                 reader,
+                beside,
                 root_ohdr_addr,
                 datasets,
                 ds_cache: Mutex::new(HashMap::new()),
                 global_attrs,
+                chunk_lists: Mutex::default(),
+                shared_chunks: Mutex::default(),
             })
         } else if version <= 1 {
             // --- Superblock v0 / v1 ---
@@ -298,10 +348,13 @@ impl PureRustFile {
 
             Ok(PureRustFile {
                 reader,
+                beside,
                 root_ohdr_addr,
                 datasets,
                 ds_cache: Mutex::new(HashMap::new()),
                 global_attrs,
+                chunk_lists: Mutex::default(),
+                shared_chunks: Mutex::default(),
             })
         } else {
             Err(hdf5_err(format!(
@@ -550,6 +603,11 @@ impl PureRustFile {
         self.datasets.contains_key(name)
     }
 
+    /// The names of this file's variables, in no promised order.
+    pub fn dataset_names(&self) -> Vec<String> {
+        self.datasets.keys().cloned().collect()
+    }
+
     /// Return the shape (dimensions) of a dataset.
     pub fn dataset_shape(&self, name: &str) -> WrfResult<Vec<usize>> {
         let info = self.get_dataset_info(name)?;
@@ -600,8 +658,46 @@ impl PureRustFile {
             )));
         }
 
+        if let Layout::Chunked { addr, .. } = &info.layout {
+            if *addr != UNDEF_ADDR {
+                if info.dtype.size() > 1 && matches!(info.dtype, DType::FixedString(_)) {
+                    let all = self.read_f64(name)?;
+                    let record = all.len() / info.shape[0];
+                    return Ok(all[time_index * record..(time_index + 1) * record].to_vec());
+                }
+                return self.read_chunked_window(&info, time_index, None);
+            }
+        }
         let raw = self.read_raw_data_slice(&info, time_index)?;
         Ok(raw_to_f64(&raw, &info.dtype))
+    }
+
+    /// Hold each decoded chunk until the bands of rows that read it are done ([`PureRustFile::band_done`]), up to
+    /// `most_bytes` at once.
+    pub fn share_chunks(&self, bands: &[Range<usize>], most_bytes: usize) {
+        *self.shared_chunks.lock().unwrap() =
+            Some(SharedChunks { waiting: bands.to_vec(), kept: HashMap::new(), bytes: 0, most_bytes });
+    }
+
+    /// One band of `rows` is done: chunks no other band waits for are let go, and all of them after the last band.
+    pub fn band_done(&self, rows: &Range<usize>) {
+        let mut slot = self.shared_chunks.lock().unwrap();
+        let Some(shared) = slot.as_mut() else { return };
+        if let Some(at) = shared.waiting.iter().position(|band| band == rows) {
+            shared.waiting.swap_remove(at);
+        }
+        if shared.waiting.is_empty() {
+            *slot = None;
+            return;
+        }
+        let SharedChunks { waiting, kept, bytes, .. } = shared;
+        kept.retain(|_, chunk| {
+            let wanted = waiting.iter().any(|band| touches(band, &chunk.rows));
+            if !wanted {
+                *bytes -= chunk.bytes;
+            }
+            wanted
+        });
     }
 
     /// The rows `rows` of dimension `axis` of one record, every other dimension whole: a chunked dataset decodes the
@@ -630,16 +726,9 @@ impl PureRustFile {
                 }
                 raw
             }
-            Layout::Chunked { addr, chunk_dims, ndims } if *addr != UNDEF_ADDR => self.read_chunked_data_window(
-                *addr,
-                &info.shape,
-                chunk_dims,
-                *ndims,
-                &info.dtype,
-                &info.filters,
-                time_index,
-                Some((axis, rows)),
-            )?,
+            Layout::Chunked { addr, .. } if *addr != UNDEF_ADDR => {
+                return self.read_chunked_window(&info, time_index, Some((axis, rows))).map(Some);
+            }
             _ => return Ok(None),
         };
         Ok(Some(raw_to_f64(&raw, &info.dtype)))
@@ -1003,127 +1092,127 @@ impl PureRustFile {
                 let offset = *addr + (time_index * slice_bytes) as u64;
                 read_bytes(&self.reader, offset, slice_bytes)
             }
-            Layout::Chunked {
-                addr,
-                chunk_dims,
-                ndims,
-            } => {
-                if *addr == UNDEF_ADDR {
-                    return Ok(Vec::new());
-                }
-                self.read_chunked_data_slice(
-                    *addr,
-                    &info.shape,
-                    chunk_dims,
-                    *ndims,
-                    &info.dtype,
-                    &info.filters,
-                    time_index,
-                )
-            }
+            // A chunked record is read by `read_chunked_window`; here only one that was never written comes.
+            Layout::Chunked { .. } => Ok(Vec::new()),
         }
     }
 
-    /// Read chunked data for a single time-slice only.
-    fn read_chunked_data_slice(
+    /// One record of a chunked dataset, or of it only the rows `window.1` of dimension `window.0`, as f64. The chunks
+    /// it needs are inflated at once on every free thread, then each run of values is widened straight to its place.
+    fn read_chunked_window(
         &self,
-        btree_addr: u64,
-        shape: &[usize],
-        chunk_dims: &[u32],
-        ndims: u8,
-        dtype: &DType,
-        filters: &[Filter],
+        info: &DatasetInfo,
         time_index: usize,
-    ) -> WrfResult<Vec<u8>> {
-        self.read_chunked_data_window(btree_addr, shape, chunk_dims, ndims, dtype, filters, time_index, None)
-    }
-
-    /// [`Self::read_chunked_data_slice`], or of it only the rows `window.1` of dimension `window.0`.
-    #[allow(clippy::too_many_arguments)]
-    fn read_chunked_data_window(
-        &self,
-        btree_addr: u64,
-        shape: &[usize],
-        chunk_dims: &[u32],
-        ndims: u8,
-        dtype: &DType,
-        filters: &[Filter],
-        time_index: usize,
-        window: Option<(usize, std::ops::Range<usize>)>,
-    ) -> WrfResult<Vec<u8>> {
-        let elem_size = dtype.size();
+        window: Option<(usize, Range<usize>)>,
+    ) -> WrfResult<Vec<f64>> {
+        let Layout::Chunked { addr, chunk_dims, ndims } = &info.layout else {
+            return Err(hdf5_err("not a chunked dataset"));
+        };
+        let shape = &info.shape;
+        let ndim = shape.len();
         let mut slice_shape: Vec<usize> = shape[1..].to_vec();
         if let Some((axis, rows)) = &window {
             slice_shape[axis - 1] = rows.len();
         }
-        let slice_elems: usize = slice_shape.iter().product();
-        let slice_bytes = slice_elems * elem_size;
-        let mut output = vec![0u8; slice_bytes];
-
         let chunk_shape: Vec<usize> = chunk_dims.iter().map(|&d| d as usize).collect();
-        let chunk_elems: usize = chunk_shape.iter().product();
-        let chunk_bytes = chunk_elems * elem_size;
-        let chunk_time_size = chunk_shape[0];
-
-        let mut chunks: Vec<(Vec<u64>, u64, u32, u32)> = Vec::new();
-        self.collect_btree_v1_chunks(btree_addr, ndims, &mut chunks)?;
-
-        let ndim = shape.len();
-        let batch_size = rayon::current_num_threads()
-            .min(MAX_PARALLEL_CHUNK_DECODES)
-            .max(1);
-        for chunk_batch in chunks.chunks(batch_size) {
-            let decoded_chunks: WrfResult<Vec<Option<(Vec<usize>, Vec<u8>)>>> = chunk_batch
-                .par_iter()
-                .map(|(offsets, chunk_addr, compressed_size, filter_mask)| {
-                    if *chunk_addr == UNDEF_ADDR {
-                        return Ok(None);
-                    }
-
-                    let chunk_time_start = offsets[0] as usize;
-                    if time_index < chunk_time_start
-                        || time_index >= chunk_time_start + chunk_time_size
-                    {
-                        return Ok(None);
-                    }
-                    if let Some((axis, rows)) = &window {
+        // The dimension the frame's rows are on, for a shared chunk's rows.
+        let row_axis = window.as_ref().map(|(axis, _)| *axis);
+        let chunks = self.chunk_list(*addr, *ndims)?;
+        let needed: Vec<&ChunkEntry> = chunks
+            .iter()
+            .filter(|(offsets, chunk_addr, ..)| {
+                let first = offsets[0] as usize;
+                *chunk_addr != UNDEF_ADDR
+                    && (first..first + chunk_shape[0]).contains(&time_index)
+                    && window.as_ref().is_none_or(|(axis, rows)| {
                         let first = offsets[*axis] as usize;
-                        if first >= rows.end || first + chunk_shape[*axis] <= rows.start {
-                            return Ok(None);
-                        }
-                    }
+                        touches(&(first..first + chunk_shape[*axis]), rows)
+                    })
+            })
+            .collect();
+        let decoded: Vec<Arc<Vec<u8>>> = needed
+            .par_iter()
+            .map(|entry| self.decoded_chunk(info, entry, &chunk_shape, row_axis))
+            .collect::<WrfResult<_>>()?;
 
-                    let compressed =
-                        read_bytes(&self.reader, *chunk_addr, *compressed_size as usize)?;
-                    let decompressed = if *filter_mask == 0 && !filters.is_empty() {
-                        decompress_chunk(&compressed, filters, chunk_bytes)?
-                    } else {
-                        compressed
-                    };
-                    let chunk_offsets = offsets
-                        .iter()
-                        .take(ndim)
-                        .map(|&offset| offset as usize)
-                        .collect();
-                    Ok(Some((chunk_offsets, decompressed)))
-                })
-                .collect();
-
-            for (chunk_offsets, decompressed) in decoded_chunks?.into_iter().flatten() {
-                copy_chunk_to_output_slice(
-                    &decompressed,
-                    &mut output,
-                    shape,
-                    &chunk_shape,
-                    &chunk_offsets,
-                    elem_size,
-                    time_index,
-                    window.as_ref(),
-                );
-            }
+        let mut output = vec![0.0f64; slice_shape.iter().product()];
+        if output.is_empty() {
+            return Ok(output);
         }
-
+        // Split over the first dimension after time (levels of a volume, rows of a plane): each part is filled from
+        // every chunk that reaches it.
+        let block: usize = slice_shape[1..].iter().product();
+        let first_held = window.as_ref().filter(|(axis, _)| *axis == 1).map_or(0, |(_, rows)| rows.start);
+        let fill = |(at, out): (usize, &mut [f64])| {
+            for ((offsets, ..), data) in needed.iter().zip(&decoded) {
+                copy_block(data, out, info, &chunk_shape, offsets, time_index, first_held + at, window.as_ref());
+            }
+        };
+        if output.len() >= 1 << 16 && block > 0 {
+            let per = (1usize << 14).div_ceil(block).max(1);
+            output.par_chunks_mut(per * block).enumerate().for_each(|(part, outs)| {
+                for (k, out) in outs.chunks_mut(block).enumerate() {
+                    fill((part * per + k, out));
+                }
+            });
+        } else {
+            debug_assert!(ndim >= 2);
+            output.chunks_mut(block.max(1)).enumerate().for_each(fill);
+        }
         Ok(output)
+    }
+
+    /// Every chunk of a dataset, walked once from its index.
+    fn chunk_list(&self, addr: u64, ndims: u8) -> WrfResult<Arc<Vec<ChunkEntry>>> {
+        if let Some(list) = self.chunk_lists.lock().unwrap().get(&addr) {
+            return Ok(Arc::clone(list));
+        }
+        let mut chunks = Vec::new();
+        self.collect_btree_v1_chunks(addr, ndims, &mut chunks)?;
+        let list = Arc::new(chunks);
+        self.chunk_lists.lock().unwrap().insert(addr, Arc::clone(&list));
+        Ok(list)
+    }
+
+    /// A chunk's bytes, inflated and unshuffled: from the ones held for the frame's bands where it is one of them.
+    fn decoded_chunk(
+        &self,
+        info: &DatasetInfo,
+        entry: &ChunkEntry,
+        chunk_shape: &[usize],
+        row_axis: Option<usize>,
+    ) -> WrfResult<Arc<Vec<u8>>> {
+        let (offsets, addr, stored_bytes, filter_mask) = entry;
+        let bytes = chunk_shape.iter().product::<usize>() * info.dtype.size();
+        let decode = || -> WrfResult<Arc<Vec<u8>>> {
+            let stored = read_bytes_beside(self.beside.as_ref(), &self.reader, *addr, *stored_bytes as usize)?;
+            Ok(Arc::new(if *filter_mask == 0 && !info.filters.is_empty() {
+                decompress_chunk(stored, &info.filters, bytes)?
+            } else {
+                stored
+            }))
+        };
+        let cell = row_axis.and_then(|axis| {
+            let first = offsets[axis] as usize;
+            let rows = first..first + chunk_shape[axis];
+            let mut slot = self.shared_chunks.lock().unwrap();
+            let shared = slot.as_mut()?;
+            if let Some(kept) = shared.kept.get(addr) {
+                return Some(Arc::clone(&kept.cell));
+            }
+            if shared.bytes + bytes > shared.most_bytes || !shared.waiting.iter().any(|band| touches(band, &rows)) {
+                return None;
+            }
+            shared.bytes += bytes;
+            let cell = Arc::new(OnceLock::new());
+            shared.kept.insert(*addr, KeptChunk { rows, bytes, cell: Arc::clone(&cell) });
+            Some(cell)
+        });
+        // The decoding starts no work of its own on other threads, so waiting for another reader's always ends.
+        match cell {
+            Some(cell) => cell.get_or_init(|| decode().map_err(|e| e.to_string())).clone().map_err(hdf5_err),
+            None => decode(),
+        }
     }
 
     fn read_chunked_data(
@@ -1158,7 +1247,7 @@ impl PureRustFile {
 
             // Decompress
             let decompressed = if *filter_mask == 0 && !filters.is_empty() {
-                decompress_chunk(&compressed, filters, chunk_bytes)?
+                decompress_chunk(compressed, filters, chunk_bytes)?
             } else {
                 // No filters or filter_mask says skip all
                 compressed
@@ -2608,15 +2697,15 @@ fn enumerate_btree_v2_node(
 // Decompression
 // ---------------------------------------------------------------------------
 
-fn decompress_chunk(data: &[u8], filters: &[Filter], expected_size: usize) -> WrfResult<Vec<u8>> {
-    let mut buf = data.to_vec();
+fn decompress_chunk(data: Vec<u8>, filters: &[Filter], expected_size: usize) -> WrfResult<Vec<u8>> {
+    let mut buf = data;
 
     // Apply filters in reverse pipeline order
     for filter in filters.iter().rev() {
         match filter {
             Filter::Deflate { .. } => {
                 let mut decoder = ZlibDecoder::new(&buf[..]);
-                let mut decompressed = Vec::with_capacity(expected_size);
+                let mut decompressed = Vec::with_capacity(expected_size + 64);
                 decoder.read_to_end(&mut decompressed).map_err(io_err)?;
                 buf = decompressed;
             }
@@ -2635,6 +2724,16 @@ fn unshuffle(data: &[u8], element_size: usize) -> Vec<u8> {
     }
     let n = data.len();
     let num_elements = n / element_size;
+    if element_size == 4 {
+        let mut output = Vec::with_capacity(n);
+        let (b0, rest) = data.split_at(num_elements);
+        let (b1, rest) = rest.split_at(num_elements);
+        let (b2, rest) = rest.split_at(num_elements);
+        let (b3, tail) = rest.split_at(num_elements);
+        output.extend(b0.iter().zip(b1).zip(b2.iter().zip(b3)).flat_map(|((a, b), (c, d))| [*a, *b, *c, *d]));
+        output.extend_from_slice(tail);
+        return output;
+    }
     let mut output = vec![0u8; n];
 
     for i in 0..num_elements {
@@ -2716,22 +2815,28 @@ fn copy_chunk_to_output(
     }
 }
 
-/// Copy a single time-slice from a decompressed chunk into the output buffer.
-///
-/// `shape` is the full dataset shape `[T, nz, ny, nx]`.
-/// `output` has the spatial shape `shape[1..]` (time dimension removed).
-fn copy_chunk_to_output_slice(
-    chunk_data: &[u8],
-    output: &mut [u8],
-    shape: &[usize],
+fn touches(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+/// What a chunk holds of one index (`first`, of the first dimension after time) of a record, widened into `out`: that
+/// index's values of the record, or of its rows `window`.
+#[allow(clippy::too_many_arguments)]
+fn copy_block(
+    chunk: &[u8],
+    out: &mut [f64],
+    info: &DatasetInfo,
     chunk_shape: &[usize],
-    chunk_offsets: &[usize],
-    elem_size: usize,
+    offsets: &[u64],
     time_index: usize,
-    window: Option<&(usize, std::ops::Range<usize>)>,
+    first: usize,
+    window: Option<&(usize, Range<usize>)>,
 ) {
+    let shape = &info.shape;
     let ndim = shape.len();
-    if ndim < 2 {
+    let element = info.dtype.size();
+    let offset = |d: usize| offsets[d] as usize;
+    if !(offset(1)..offset(1) + chunk_shape[1]).contains(&first) {
         return;
     }
     // Which indices of each dimension the output holds: all of them, but for the window's rows.
@@ -2739,37 +2844,39 @@ fn copy_chunk_to_output_slice(
         Some((axis, rows)) if *axis == d => rows.clone(),
         _ => 0..shape[d],
     };
-    let mut out_strides = vec![elem_size; ndim];
-    let mut chunk_strides = vec![elem_size; ndim];
+    let mut chunk_strides = vec![element; ndim];
+    let mut out_strides = vec![1usize; ndim];
     for d in (0..ndim - 1).rev() {
-        out_strides[d] = out_strides[d + 1] * held(d + 1).len();
         chunk_strides[d] = chunk_strides[d + 1] * chunk_shape[d + 1];
+        out_strides[d] = out_strides[d + 1] * held(d + 1).len();
     }
-    // The part of the chunk the output holds, in each dimension after time.
-    let part: Vec<std::ops::Range<usize>> = (0..ndim)
-        .map(|d| {
-            let (first, held) = (chunk_offsets[d], held(d));
-            first.max(held.start)..(first + chunk_shape[d]).min(held.end)
-        })
+    let base = (time_index - offset(0)) * chunk_strides[0] + (first - offset(1)) * chunk_strides[1];
+    if ndim == 2 {
+        if let Some(bytes) = chunk.get(base..base + element) {
+            widen(bytes, &info.dtype, &mut out[..1]);
+        }
+        return;
+    }
+    let part: Vec<Range<usize>> = (0..ndim)
+        .map(|d| offset(d).max(held(d).start)..(offset(d) + chunk_shape[d]).min(held(d).end))
         .collect();
-    if part[1..].iter().any(|range| range.is_empty()) {
+    if part[2..].iter().any(|range| range.is_empty()) {
         return;
     }
     let last = ndim - 1;
-    let run = part[last].len() * elem_size;
+    let run = part[last].len();
     let mut index: Vec<usize> = part.iter().map(|range| range.start).collect();
-    index[0] = time_index;
     loop {
-        let from: usize = (0..ndim).map(|d| (index[d] - chunk_offsets[d]) * chunk_strides[d]).sum();
-        let to: usize = (1..ndim).map(|d| (index[d] - held(d).start) * out_strides[d]).sum();
-        if from + run <= chunk_data.len() && to + run <= output.len() {
-            output[to..to + run].copy_from_slice(&chunk_data[from..from + run]);
+        let from: usize = base + (2..ndim).map(|d| (index[d] - offset(d)) * chunk_strides[d]).sum::<usize>();
+        let to: usize = (2..ndim).map(|d| (index[d] - held(d).start) * out_strides[d]).sum();
+        if let (Some(bytes), Some(out)) = (chunk.get(from..from + run * element), out.get_mut(to..to + run)) {
+            widen(bytes, &info.dtype, out);
         }
-        // The next run: the dimensions between time and the last one count up, the innermost first.
+        // The next run: the dimensions between the first and the last one count up, the innermost first.
         let mut d = last;
         loop {
             d -= 1;
-            if d == 0 {
+            if d < 2 {
                 return;
             }
             index[d] += 1;
@@ -2777,6 +2884,32 @@ fn copy_chunk_to_output_slice(
                 break;
             }
             index[d] = part[d].start;
+        }
+    }
+}
+
+/// Little-endian words widened to f64 ([`raw_to_f64`] into a place that is already there).
+fn widen(bytes: &[u8], dtype: &DType, out: &mut [f64]) {
+    match dtype {
+        DType::F32 => {
+            for (out, word) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *out = f32::from_le_bytes([word[0], word[1], word[2], word[3]]) as f64;
+            }
+        }
+        DType::F64 => {
+            for (out, word) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+                *out = f64::from_le_bytes(word.try_into().unwrap());
+            }
+        }
+        DType::I32 => {
+            for (out, word) in out.iter_mut().zip(bytes.chunks_exact(4)) {
+                *out = i32::from_le_bytes([word[0], word[1], word[2], word[3]]) as f64;
+            }
+        }
+        DType::U8 | DType::FixedString(_) => {
+            for (out, &byte) in out.iter_mut().zip(bytes) {
+                *out = byte as f64;
+            }
         }
     }
 }
@@ -2829,9 +2962,15 @@ mod tests {
     fn a_window_of_rows_is_the_whole_records_rows() {
         let (shape, chunk) = ([2usize, 3, 10, 7], [1usize, 2, 4, 5]);
         let value = |t: usize, k: usize, y: usize, x: usize| (1000 * t + 100 * k + 10 * y + x) as f32;
+        let info = DatasetInfo {
+            shape: shape.to_vec(),
+            dtype: DType::F32,
+            layout: Layout::Contiguous { addr: 0, size: 0 },
+            filters: Vec::new(),
+        };
         let read = |window: Option<&(usize, std::ops::Range<usize>)>| {
             let rows = window.map_or(shape[2], |(_, rows)| rows.len());
-            let mut out = vec![0u8; shape[1] * rows * shape[3] * 4];
+            let mut out = vec![0.0f64; shape[1] * rows * shape[3]];
             for k0 in (0..shape[1]).step_by(chunk[1]) {
                 for y0 in (0..shape[2]).step_by(chunk[2]) {
                     for x0 in (0..shape[3]).step_by(chunk[3]) {
@@ -2841,11 +2980,14 @@ mod tests {
                                 value(1, k0 + k, y0 + y, x0 + x).to_le_bytes()
                             })
                             .collect();
-                        copy_chunk_to_output_slice(&data, &mut out, &shape, &chunk, &[1, k0, y0, x0], 4, 1, window);
+                        let at = [1, k0 as u64, y0 as u64, x0 as u64];
+                        for (k, level) in out.chunks_mut(rows * shape[3]).enumerate() {
+                            copy_block(&data, level, &info, &chunk, &at, 1, k, window);
+                        }
                     }
                 }
             }
-            raw_to_f64(&out, &DType::F32)
+            out
         };
         let whole = read(None);
         let expected: Vec<f64> = (0..shape[1] * shape[2] * shape[3])

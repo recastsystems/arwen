@@ -233,7 +233,7 @@ pub(super) fn render(
     rustwx_render::save_rgba_png_profile_with_options(
         &drawn.image,
         &path,
-        &PngWriteOptions { compression: PngCompressionMode::default() },
+        &PngWriteOptions { compression: PngCompressionMode::Fast },
     )
     .map_err(|error| format!("write {}: {error}", path.display()))?;
     if let Some(flat) = &args.flat_dir {

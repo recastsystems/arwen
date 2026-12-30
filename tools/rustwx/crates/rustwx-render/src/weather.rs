@@ -892,6 +892,11 @@ pub fn temperature_palette_cropped_f(crop_f: Option<(f64, f64)>, n_segments: usi
         .collect()
 }
 
+/// The 2 m dewpoint table, one colour for each degree F from -40 to 89 ([`crate::colormaps::surface_dewpoint`]).
+pub fn surface_dewpoint_palette() -> Vec<Color> {
+    crate::colormaps::surface_dewpoint().into_iter().map(Into::into).collect()
+}
+
 pub fn dewpoint_palette_params(dry_points: usize, moist_points_total: usize) -> Vec<Color> {
     crate::colormaps::dewpoint(dry_points, moist_points_total)
         .into_iter()

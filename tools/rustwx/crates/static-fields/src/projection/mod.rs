@@ -382,6 +382,47 @@ impl ProjectedGrid {
         }).collect()
     }
 
+    /// Several derived fields, each `(stagger, kind, place)`, in one pass over
+    /// the rows of every stagger: one coordinate transform a point, however
+    /// many fields read it.  The scalar expressions are those of
+    /// [`Self::derived_arrays`].
+    ///
+    /// # Safety
+    /// Every place holds the stagger's `ny * nx` values and overlaps no other.
+    pub unsafe fn fill_arrays(&self, wanted: &[(Stagger, u32, *mut f64)]) {
+        #[derive(Clone, Copy)]
+        struct Place(*mut f64);
+        unsafe impl Send for Place {}
+        unsafe impl Sync for Place {}
+        let mut rows = Vec::new();
+        for stagger in [Stagger::Mass, Stagger::U, Stagger::V, Stagger::Corner] {
+            let kinds: Vec<(u32, Place)> = wanted.iter()
+                .filter(|row| row.0 as u32 == stagger as u32).map(|row| (row.1, Place(row.2))).collect();
+            if !kinds.is_empty() {
+                let layout = self.stagger_layout(stagger);
+                rows.extend((0..layout.0).map(|j| (j, layout, kinds.clone())));
+            }
+        }
+        rows.par_iter().for_each(|(j, (_, nx, xoff, yoff), kinds)| {
+            let y = (j + 1) as f64 + yoff;
+            for i in 0..*nx {
+                let (lat, lon) = self.ij_to_latlon((i + 1) as f64 + xoff, y);
+                for &(kind, place) in kinds {
+                    let value = match kind {
+                        0 => lat,
+                        1 => lon,
+                        2 => self.map_factor(lat),
+                        3 => 2.0 * OMEGA_E * (lat * RAD_PER_DEG).sin(),
+                        4 => 2.0 * OMEGA_E * (lat * RAD_PER_DEG).cos(),
+                        5 => self.rotation(lon).0,
+                        _ => self.rotation(lon).1,
+                    };
+                    unsafe { *place.0.add(j * nx + i) = value };
+                }
+            }
+        });
+    }
+
     /// WPS parent_start/ratio nest arithmetic (`ProjectedGrid.nest`):
     /// nest mass coordinate x sits at parent mass coordinate
     /// `(i_parent_start - 0.5) + (x - 0.5)/ratio`; the child is a full

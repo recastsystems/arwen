@@ -1,6 +1,8 @@
 mod climatology;
 mod compare;
 mod forcing;
+#[path = "../../rw-mlexport/src/ice_land.rs"]
+mod ice_land;
 mod land;
 mod nfdrs_verify;
 mod station;

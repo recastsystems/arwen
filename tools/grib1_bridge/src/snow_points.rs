@@ -37,6 +37,35 @@ pub unsafe extern "C" fn gpuwm_cell_spacing(latitude: *const f64, longitude: *co
     })
 }
 
+/// The size class of every cell, the nearest power of `ratio` to its spacing (metres, at least one), and for each class
+/// met, in rising order, its number and the median spacing of its cells.  `classes` counts them all, `least_of` and
+/// `middle_of` hold the first `room`.
+///
+/// # Safety
+/// `spacing` and `class` hold `cells` values, `least_of` and `middle_of` `room`, `classes` one.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_size_classes(spacing: *const f64, cells: usize, ratio: f64, class: *mut i64, room: usize,
+                                            least_of: *mut i64, middle_of: *mut f64, classes: *mut u64, workers: usize) -> i32 {
+    guarded(|| {
+        if classes.is_null() { return ERR_NULL; }
+        *classes = 0;
+        if cells == 0 { return OK; }
+        if spacing.is_null() || class.is_null() || least_of.is_null() || middle_of.is_null() { return ERR_NULL; }
+        let (step, given, place) = (ratio.ln(), Shared::of(spacing), Shared(class));
+        run_ranges(cells, share(cells, workers), |start, stop| {
+            for at in start..stop { place.put(at, (most(given.at(at), 1.0).ln() / step).round_ties_even() as i64); }
+        });
+        let mut held = std::collections::BTreeMap::<i64, Vec<f64>>::new();
+        for at in 0..cells { held.entry(*class.add(at)).or_default().push(*spacing.add(at)); }
+        for (at, (one, values)) in held.iter_mut().enumerate().take(room) {
+            *least_of.add(at) = *one;
+            *middle_of.add(at) = crate::surface_rules::median(values);
+        }
+        *classes = held.len() as u64;
+        OK
+    })
+}
+
 /// The pixel of a regular latitude-longitude raster nearest each target cell, and how many pixels the cell reaches to
 /// each side along a row.  `raster` is its first longitude and latitude and its steps.
 ///

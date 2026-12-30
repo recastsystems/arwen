@@ -92,6 +92,18 @@ impl SpillFile {
     }
 }
 
+fn surface_meta(id: u16, name: &str, units: &str, selector: serde_json::Value) -> RwsVariableMeta {
+    RwsVariableMeta {
+        id,
+        name: name.to_string(),
+        units: units.to_string(),
+        kind: "surface2d".to_string(),
+        codec: CODEC_2D.to_string(),
+        levels_hpa: Vec::new(),
+        selector,
+    }
+}
+
 impl Drop for SpillFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
@@ -115,6 +127,8 @@ pub struct HourWriter {
     chunks: Vec<StagedChunk>,
     spill_dir: Option<PathBuf>,
     spill: Option<SpillFile>,
+    /// The 2-D planes of an hour held in memory ([`crate::memory`]), which its file then does not hold.
+    held: Option<std::collections::HashMap<String, std::sync::Arc<[f32]>>>,
 }
 
 impl HourWriter {
@@ -187,7 +201,16 @@ impl HourWriter {
             chunks: Vec::new(),
             spill_dir: None,
             spill: None,
+            held: None,
         }
+    }
+
+    /// Hold this hour's 2-D planes in memory instead of its file, where `planes` of them fit ([`crate::memory::hold`]).
+    pub fn held_if_it_fits(mut self, planes: usize) -> Self {
+        if planes > 0 && crate::memory::reserve(planes, self.nx * self.ny) {
+            self.held = Some(std::collections::HashMap::with_capacity(planes));
+        }
+        self
     }
 
     /// Spill staged compressed chunk bytes to a temp file under `dir`
@@ -239,6 +262,11 @@ impl HourWriter {
             )));
         }
         let var_id = self.next_var_id(name)?;
+        if let Some(held) = &mut self.held {
+            held.insert(name.to_string(), crate::memory::as_read(values, self.nx, self.ny));
+            self.variables.push(surface_meta(var_id, name, units, selector));
+            return Ok(var_id);
+        }
 
         let tiles_y = self.ny.div_ceil(TILE_Y);
         let tiles_x = self.nx.div_ceil(TILE_X);
@@ -291,15 +319,7 @@ impl HourWriter {
             .collect::<RwResult<Vec<StagedChunk>>>()?;
 
         self.stage_chunks(encoded)?;
-        self.variables.push(RwsVariableMeta {
-            id: var_id,
-            name: name.to_string(),
-            units: units.to_string(),
-            kind: "surface2d".to_string(),
-            codec: CODEC_2D.to_string(),
-            levels_hpa: Vec::new(),
-            selector,
-        });
+        self.variables.push(surface_meta(var_id, name, units, selector));
         Ok(var_id)
     }
 
@@ -632,6 +652,9 @@ impl HourWriter {
         // spill file whether the write succeeded or failed.
         drop(spill);
         result?;
+        if let Some(held) = self.held {
+            crate::memory::keep(&meta, held);
+        }
         Ok(meta)
     }
 }

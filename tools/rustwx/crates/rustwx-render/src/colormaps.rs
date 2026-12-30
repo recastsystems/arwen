@@ -68,6 +68,9 @@ const DEWPOINT_MOIST: &[(&[&str], usize)] = &[
     (&["#714270", "#a27382"], 10),
 ];
 
+/// The 2 m dewpoint's colours under 0 F: pale violet at -40 F to slate blue at 0 F.
+const DEWPOINT_COLD: &[&str] = &["#f4eefa", "#cdbee4", "#a08ec9", "#706aa3", "#465276"];
+
 const RH_SEG1: &[&str] = &["#a5734d", "#382f28", "#6e6559", "#a59b8e", "#ddd1c3"];
 const RH_SEG2: &[&str] = &["#c8d7c0", "#004a2f"];
 const RH_SEG3: &[&str] = &["#004123", "#28588c"];
@@ -222,12 +225,36 @@ pub fn dewpoint(dry: usize, moist_points_total: usize) -> Vec<Rgba> {
     c
 }
 
+/// The hues of the dewpoint tables, coldest first: the cold ramp of the 2 m table (40 colours), the dry ramp (80) and
+/// the five moist hues (10 each). Within a hue the shades run on; from one to the next the colour changes at once
+/// ([`crate::hue_edges`]).
+pub fn dewpoint_hues() -> Vec<Vec<Rgba>> {
+    let table = dewpoint(80, 50);
+    let mut hues = vec![lerp_hex(DEWPOINT_COLD, 40), table[..80].to_vec()];
+    hues.extend(table[80..].chunks(10).map(<[Rgba]>::to_vec));
+    hues
+}
+
+/// The 2 m dewpoint table: 130 colours, one for each degree F from -40 to 89.
+///
+/// Below 0 F (render-anywhere item 26, 22 Nov 2026).  THE BREAKAGE THIS PREVENTS: the dry ramp ran brown to dark brown
+/// from -40 to 0 F, so the Arctic view's 2 m dewpoint (about -30 to 0 F over the ice) was one brown wash and the
+/// moisture a forecaster reads for snow could not be seen.  The 40 one-degree bands under 0 F take a cold ramp of their
+/// own; every band from 0 F up keeps the table's colour for its degree.
+pub fn surface_dewpoint() -> Vec<Rgba> {
+    let mut colors = lerp_hex(DEWPOINT_COLD, 40);
+    colors.extend(dewpoint(80, 50).drain(40..));
+    colors
+}
+
 /// Relative humidity palette (40 + 50 + 10 = 100 segments).
 pub fn rh() -> Vec<Rgba> {
-    let mut c = lerp_hex(RH_SEG1, 40);
-    c.extend(lerp_hex(RH_SEG2, 50));
-    c.extend(lerp_hex(RH_SEG3, 10));
-    c
+    rh_hues().concat()
+}
+
+/// The hues of the relative humidity palette: brown under 40 %, green from 40, blue from 90 %.
+pub fn rh_hues() -> Vec<Vec<Rgba>> {
+    vec![lerp_hex(RH_SEG1, 40), lerp_hex(RH_SEG2, 50), lerp_hex(RH_SEG3, 10)]
 }
 
 /// Relative vorticity palette (21 anchors → n segments).
@@ -237,13 +264,19 @@ pub fn relvort(n: usize) -> Vec<Rgba> {
 
 /// Simulated IR palette keyed to -90..50 C one-degree bins.
 pub fn sim_ir() -> Vec<Rgba> {
-    let mut c = lerp_hex(SIM_IR_COOL, 10); // -90..-80
-    c.extend(lerp_hex(SIM_IR_HIGH_CLOUD, 10)); // -80..-70
-    c.extend(lerp_hex(SIM_IR_ENHANCED, 50)); // -70..-20
-    c.extend(lerp_hex(SIM_IR_MID_CLOUD, 20)); // -20..0
-    c.extend(lerp_hex(SIM_IR_GROUND, 40)); // 0..40
-    c.extend(lerp_hex(SIM_IR_WARMEST, 10)); // 40..50
-    c
+    sim_ir_hues().concat()
+}
+
+/// The hues of the simulated IR palette, coldest first.
+pub fn sim_ir_hues() -> Vec<Vec<Rgba>> {
+    vec![
+        lerp_hex(SIM_IR_COOL, 10),       // -90..-80
+        lerp_hex(SIM_IR_HIGH_CLOUD, 10), // -80..-70
+        lerp_hex(SIM_IR_ENHANCED, 50),   // -70..-20
+        lerp_hex(SIM_IR_MID_CLOUD, 20),  // -20..0
+        lerp_hex(SIM_IR_GROUND, 40),     // 0..40
+        lerp_hex(SIM_IR_WARMEST, 10),    // 40..50
+    ]
 }
 
 /// CAPE composite palette.
@@ -434,7 +467,7 @@ mod tests {
     ///
     /// The rule below is a rule about PRODUCT PALETTES, not about one
     /// file, so this reaches the eleven tables defined in `weather.rs`
-    /// as well as the twelve here.  A guard that reads one file and
+    /// as well as the thirteen here.  A guard that reads one file and
     /// reports the rule is a guard claiming coverage it does not have,
     /// which is how the hot end of the temperature ramp survived a
     /// palette test that passed.
@@ -453,6 +486,7 @@ mod tests {
         let mut tables = vec![
             ("temperature", TEMPERATURE.to_vec()),
             ("dewpoint", dewpoint),
+            ("dewpoint under 0 F", DEWPOINT_COLD.to_vec()),
             ("winds", WINDS.to_vec()),
             ("relative humidity", chain(&[RH_SEG1, RH_SEG2, RH_SEG3])),
             (

@@ -27,7 +27,7 @@ netcrust = { path = "../../vendor/netcrust" }
 rayon = "1"
 rustwx-calc = { path = "../rustwx-calc" }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
 wx-core = { path = "../../vendor/wx-core", version = "0.3.10", default-features = false }
 
 [dev-dependencies]

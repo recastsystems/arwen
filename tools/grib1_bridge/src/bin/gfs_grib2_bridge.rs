@@ -901,6 +901,80 @@ fn northern_latitude(grid: &GridDefinition) -> f64 {
     }
 }
 
+/// Names the latitudes and longitudes a caller interpolates pressure-level
+/// fields to, `SOUTH,NORTH,WEST,EAST` in degrees with west at most east.
+/// The pressure-level arrays are then written over the rows and columns
+/// around them alone, and the gate says which (`pressure_window`).
+///
+/// Named breakage: every whole-globe lead wrote and hashed 0.5 GB of
+/// pressure-level values, and the preparation read, hashed and widened all
+/// of them again to 1 GB, for a domain that reads about one column in fifty.
+const WINDOW_ENV: &str = "GPUWM_GFS_BRIDGE_PRESSURE_WINDOW";
+
+/// Cells kept on every side beyond the named box.  The 16-point stencil
+/// reads one cell before and two after a target's own.
+const WINDOW_MARGIN: f64 = 4.0;
+
+/// Rows (south to north) and columns of the emitted pressure-level arrays,
+/// each `start..stop` on the full normalized grid.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PressureWindow {
+    rows: std::ops::Range<usize>,
+    columns: std::ops::Range<usize>,
+}
+
+impl PressureWindow {
+    /// The window of a named box on `grid`, or `None` where the whole grid
+    /// is written: a box that reaches past the stored columns (a source ring
+    /// is re-cut whole), lies off the grid, or needs all of it anyway.
+    fn around(grid: &GridDefinition, text: &str) -> Result<Option<Self>, Box<dyn Error>> {
+        let values = text
+            .split(',')
+            .map(|value| value.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("{WINDOW_ENV}={text:?}: {error}"))?;
+        let [south, north, west, east] = values[..] else {
+            return Err(format!("{WINDOW_ENV}={text:?} must be SOUTH,NORTH,WEST,EAST").into());
+        };
+        if values.iter().any(|value| !value.is_finite()) || south > north || west > east {
+            return Err(format!("{WINDOW_ENV}={text:?} is not a box in degrees").into());
+        }
+        let (nx, ny) = (grid.nx as usize, grid.ny as usize);
+        let range = |low: f64, high: f64, size: usize| {
+            let first = low.floor() - WINDOW_MARGIN;
+            let last = high.ceil() + WINDOW_MARGIN;
+            (last >= 0.0 && first < size as f64)
+                .then(|| (first.max(0.0) as usize)..((last as usize + 1).min(size)))
+        };
+        let first_row = southern_latitude(grid);
+        let rows = range((south - first_row) / grid.dy, (north - first_row) / grid.dy, ny);
+        let first_column = (west - grid.lon1).rem_euclid(360.0) / grid.dx;
+        let last_column = first_column + (east - west) / grid.dx;
+        if first_column - WINDOW_MARGIN < 0.0 || last_column.ceil() + WINDOW_MARGIN >= nx as f64 {
+            return Ok(None);
+        }
+        let columns = range(first_column, last_column, nx);
+        Ok(match (rows, columns) {
+            (Some(rows), Some(columns)) if rows.len() * columns.len() < nx * ny => {
+                Some(Self { rows, columns })
+            }
+            _ => None,
+        })
+    }
+
+    fn cells(&self) -> usize {
+        self.rows.len() * self.columns.len()
+    }
+
+    /// The window's part of one level's little-endian FP32 values.
+    fn write<W: Write>(&self, level: &[u8], nx: usize, writer: &mut W) -> std::io::Result<()> {
+        for row in self.rows.clone() {
+            writer.write_all(&level[(row * nx + self.columns.start) * 4..(row * nx + self.columns.end) * 4])?;
+        }
+        Ok(())
+    }
+}
+
 /// Reverse the row order of a boolean mask, matching [`flip_rows`].
 fn flip_mask_rows(mask: &mut [bool], nx: usize, ny: usize) {
     if nx == 0 || ny < 2 || mask.len() != nx * ny {
@@ -1487,9 +1561,9 @@ fn out_of_range(spec: FieldSpec, value: f64, excursion: f64, tolerance: f64) -> 
     .into()
 }
 
-fn write_field(
+fn write_field<W: Write>(
     message: &Grib2Message,
-    writer: &mut BufWriter<File>,
+    writer: &mut W,
     spec: FieldSpec,
     all_water_source: bool,
     snow_convention: SnowConvention,
@@ -1889,6 +1963,11 @@ struct HourOutput {
 }
 
 /// Decode and write one forecast hour's directory under `partial`.
+///
+/// With a `window` a pressure-level array holds that part of each level.
+/// Every value of the record is still decoded, checked and counted, so the
+/// inventory and the clamp census are the whole record's either way.
+#[allow(clippy::too_many_arguments)]
 fn write_hour(
     partial: &Path,
     input: &SeriesInput,
@@ -1897,6 +1976,7 @@ fn write_hour(
     pressure_levels_pa: &[f64],
     all_water_source: bool,
     snow_convention: SnowConvention,
+    window: Option<&PressureWindow>,
 ) -> Result<HourOutput, Box<dyn Error>> {
     use std::fmt::Write as _;
     let time_dir = partial.join(format!("f{:03}", input.hour));
@@ -1920,7 +2000,10 @@ fn write_hour(
         let mut writer = BufWriter::new(File::create(&path)?);
         // A hydrometeor array covers the whole ladder: zero on a level the product writes no record on.
         let hydrometeor = HYDROMETEOR_SPECS.iter().any(|spec| spec.name == name);
-        let zeros = vec![0u8; if hydrometeor { inv.grid.nx as usize * inv.grid.ny as usize * 4 } else { 0 }];
+        let window = window.filter(|_| hydrometeor || PRESSURE_SPECS.iter().any(|spec| spec.name == name));
+        let level_cells = window.map_or(inv.grid.nx as usize * inv.grid.ny as usize, PressureWindow::cells);
+        let zeros = vec![0u8; if hydrometeor { level_cells * 4 } else { 0 }];
+        let mut whole_level = Vec::new();
         let mut ladder = pressure_levels_pa.iter();
         for selected in inv.selected.iter().filter(|field| field.name == name) {
             if hydrometeor {
@@ -1931,7 +2014,16 @@ fn write_hour(
             let message = &file.messages[selected.index];
             // A crop with no ice or no land in it may hold none of these at all, as an ocean crop may hold no soil.
             let may_be_empty = all_water_source || is_lead_field(name);
-            let summary = write_field(message, &mut writer, selected.spec, may_be_empty, snow_convention)?;
+            let summary = match window {
+                None => write_field(message, &mut writer, selected.spec, may_be_empty, snow_convention)?,
+                Some(window) => {
+                    whole_level.clear();
+                    let summary =
+                        write_field(message, &mut whole_level, selected.spec, may_be_empty, snow_convention)?;
+                    window.write(&whole_level, inv.grid.nx as usize, &mut writer)?;
+                    summary
+                }
+            };
             output
                 .clamp_census
                 .entry(name)
@@ -2387,6 +2479,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // LANDSEA is already proven byte-for-byte invariant across the series.
     // Only an entirely water crop may have no finite soil/snow support.
     let all_water_source = source_is_all_water(&loaded[0].0, &inventories[0])?;
+    let window = match env::var(WINDOW_ENV) {
+        Ok(text) => PressureWindow::around(
+            &loaded[0].0.messages[inventories[0].selected[0].index].grid, &text)?,
+        Err(_) => None,
+    };
 
     let parent = output.parent().unwrap_or_else(|| Path::new("."));
     let stem = output
@@ -2481,6 +2578,13 @@ fn main() -> Result<(), Box<dyn Error>> {
             inventories[0].land_mask_parameter
         )?;
         writeln!(gate, "snow_convention\t{}", snow_convention.name())?;
+        if let Some(window) = &window {
+            writeln!(
+                gate,
+                "pressure_window\t{},{},{},{}",
+                window.rows.start, window.rows.end, window.columns.start, window.columns.end
+            )?;
+        }
         if read_hydrometeors {
             writeln!(gate, "hydrometeors\t{}", hydrometeor_gate_value(&inventories[0]))?;
         }
@@ -2518,7 +2622,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // every document below is the serial bridge's byte for byte.
         let hours = in_index_order(inputs.len(), |index| {
             write_hour(&partial, &inputs[index], &inventories[index], &loaded[index].0,
-                       &pressure_levels_pa, all_water_source, snow_convention)
+                       &pressure_levels_pa, all_water_source, snow_convention, window.as_ref())
         })?;
         for hour in hours {
             manifest.write_all(hour.manifest_rows.as_bytes())?;
@@ -2858,6 +2962,43 @@ mod tests {
         let window = grib_core::grib2::unpack_message_scan_normalized_row_window(&message, 2, 4).unwrap();
         assert_eq!(window.len(), 2 * message.grid.nx as usize);
         assert!(window.iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn a_pressure_window_is_the_named_box_and_its_margin() {
+        let mut grid = valid_message(0).grid;
+        (grid.nx, grid.ny, grid.dx, grid.dy) = (1440, 721, 0.25, 0.25);
+        (grid.lat1, grid.lat2, grid.lon1, grid.lon2) = (-90.0, 90.0, 0.0, 359.75);
+        grid.scan_mode = SOUTH_TO_NORTH_SCAN;
+        let around = |grid: &GridDefinition, text: &str| PressureWindow::around(grid, text).unwrap();
+        // 30.1 N is 480.4 rows from the south, 100 W is column 1040.
+        let window = around(&grid, "30.1,40,-100,-90.1").unwrap();
+        assert_eq!(window, PressureWindow { rows: 476..525, columns: 1036..1085 });
+        assert_eq!(around(&grid, "30.1,40,260,269.9"), Some(window.clone()));
+        // A field stored north to south is flipped before it is cut.
+        let mut flipped = grid.clone();
+        (flipped.lat1, flipped.lat2, flipped.scan_mode) = (90.0, -90.0, NORTH_TO_SOUTH_SCAN);
+        assert_eq!(around(&flipped, "30.1,40,-100,-90.1"), Some(window));
+        assert_eq!(around(&grid, "-90,-89,10,11").unwrap().rows, 0..9);
+        // Over or beside the stored cut the source ring stays whole.
+        for text in ["30,40,-5,5", "30,40,0.5,5", "30,40,350,359.5", "-90,90,0.5,359"] {
+            assert_eq!(around(&grid, text), None, "{text}");
+        }
+        for text in ["", "1,2,3", "1,2,3,x", "2,1,3,4", "1,2,4,3", "1,2,3,NaN"] {
+            assert!(PressureWindow::around(&grid, text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pressure_window_writes_its_rows_of_a_level() {
+        let level: Vec<u8> = (0..12).flat_map(|value| (value as f32).to_le_bytes()).collect();
+        let window = PressureWindow { rows: 1..3, columns: 1..3 };
+        let mut written = Vec::new();
+        window.write(&level, 4, &mut written).unwrap();
+        let values: Vec<f32> =
+            written.chunks(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect();
+        assert_eq!(values, [5.0, 6.0, 9.0, 10.0]);
+        assert_eq!(window.cells(), 4);
     }
 
     #[test]

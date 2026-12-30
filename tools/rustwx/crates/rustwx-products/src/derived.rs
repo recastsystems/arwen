@@ -3217,9 +3217,16 @@ fn surface_temperature_request(
     let metric = crate::plot_design::active_unit_system() == crate::plot_design::UnitSystem::Metric;
     let values: Vec<f64> = if metric { values_c.to_vec() } else { values_c.iter().map(|c| c * 1.8 + 32.0).collect() };
     let field: Vec<f32> = values.iter().map(|v| *v as f32).collect();
-    let scale = crate::plot_design::fit_ladder_to_field(surface_temperature_scale()?.resolved_discrete(), &field);
+    let fixed = surface_temperature_scale()?.resolved_discrete();
+    // A bar the user set is laid on the fixed ladder, not on the one fitted to this field.
+    let scale = if crate::plot_design::user_scale_for(recipe.slug()).is_some() {
+        fixed.clone()
+    } else {
+        crate::plot_design::fit_ladder_to_field(fixed.clone(), &field)
+    };
     let (units, step) = if metric { ("degC", 5.0) } else { ("degF", 10.0) };
     let (field, mut request) = scale_request(recipe, grid, units, values, ColorScale::Discrete(scale), Some(step))?;
+    request.range_colours = crate::plot_design::whole_ladder(fixed);
     if recipe == DerivedRecipe::WindChill2m {
         request.empty_note = DerivedProductStyle::WindChill.empty_note();
     }
@@ -3569,8 +3576,8 @@ pub(crate) fn derived_store_variable_style(
             y_min: 35.0,
             y_max: 36.0,
         },
-        lines: Vec::new(),
-        polygons: Vec::new(),
+        lines: Default::default(),
+        polygons: Default::default(),
         inverse_raster_projection: None,
         labels: Vec::new(),
     };

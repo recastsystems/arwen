@@ -1,0 +1,19 @@
+[package]
+name = "rustwx-radarscreen"
+version = "0.1.0"
+edition.workspace = true
+license = "Apache-2.0"
+publish.workspace = true
+description = "Storm maps drawn as on a radar screen: true gates and cells, US roads, counties and towns by zoom"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon.workspace = true
+rusttype = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+netcrust = { path = "../../vendor/netcrust" }
+
+[[bin]]
+name = "rw_radarscreen"
+path = "src/bin.rs"

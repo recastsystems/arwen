@@ -259,48 +259,29 @@ pub fn reflectivity_scale() -> ColorScale {
     )
 }
 
+/// A dual-polarization moment on the scale every product draws it with.
+fn moment_scale(table: RadarTable) -> ColorScale {
+    ColorScale::Discrete(table.moment_scale().expect("a dual-polarization moment has a scale").0)
+}
+
 /// Differential reflectivity (ZDR), dB, -4..8 in 0.1 dB bins.
 pub fn differential_reflectivity_scale() -> ColorScale {
-    ColorScale::Discrete(RadarTable::DifferentialReflectivity.scale(
-        -4.0,
-        8.0,
-        0.1,
-        ExtendMode::Both,
-        None,
-    ))
+    moment_scale(RadarTable::DifferentialReflectivity)
 }
 
 /// Correlation coefficient (CC, rhoHV), unitless, 0.2..1.05 in 0.005 bins.
 pub fn correlation_coefficient_scale() -> ColorScale {
-    ColorScale::Discrete(RadarTable::CorrelationCoefficient.scale(
-        0.2,
-        1.05,
-        0.005,
-        ExtendMode::Both,
-        None,
-    ))
+    moment_scale(RadarTable::CorrelationCoefficient)
 }
 
 /// Specific differential phase (KDP), deg/km, -1..7 in 0.05 bins.
 pub fn specific_differential_phase_scale() -> ColorScale {
-    ColorScale::Discrete(RadarTable::SpecificDifferentialPhase.scale(
-        -1.0,
-        7.0,
-        0.05,
-        ExtendMode::Both,
-        None,
-    ))
+    moment_scale(RadarTable::SpecificDifferentialPhase)
 }
 
 /// Differential phase (PHIDP), degrees, 0..360 in 1 degree bins.
 pub fn differential_phase_scale() -> ColorScale {
-    ColorScale::Discrete(RadarTable::DifferentialPhase.scale(
-        0.0,
-        360.0,
-        1.0,
-        ExtendMode::Max,
-        None,
-    ))
+    moment_scale(RadarTable::DifferentialPhase)
 }
 
 /// Every radar moment scale by name. `reflectivity` and `velocity` are the

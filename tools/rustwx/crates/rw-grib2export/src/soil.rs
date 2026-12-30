@@ -61,7 +61,12 @@ pub fn compute(path: &Path, n: usize) -> Result<Output> {
     };
     let (zs, dzs) = (read("ZS")?, read("DZS")?);
     let scheme = file.attribute("SF_SURFACE_PHYSICS").and_then(|a| a.as_f64()).unwrap_or(0.0) as i64;
-    let land = read("LANDMASK")?.filter(|m| m.len() == n);
+    // Ice has a column in TSLB and SMOIS and is no soil: LANDMASK calls it land.
+    let mut land = read("LANDMASK")?.filter(|m| m.len() == n);
+    if let Some(land) = &mut land {
+        let isice = file.attribute("ISICE").and_then(|a| a.as_f64());
+        rw_mlexport::ice_land::without_ice(land, isice, |name| read(name).ok().flatten());
+    }
     let mut out = Output::default();
     for (carrier, row) in SOIL_ROWS.iter() {
         let Some(values) = read(carrier)? else {

@@ -47,6 +47,11 @@ fn frame(root: &Path, hour: i64) -> PathBuf {
 }
 /// [`frame`] as a run with `bucket_mm` writes it: the counters say how often each bucket was emptied.
 fn frame_bucketed(root: &Path, hour: i64, bucket: Option<f64>) -> PathBuf {
+    frame_of(root, hour, bucket, false)
+}
+/// [`frame_bucketed`], and with `frozen` its sea under ice as WRF writes that: LANDMASK 1 and the ice category, which the
+/// glacier in the land's first cell has as well.
+fn frame_of(root: &Path, hour: i64, bucket: Option<f64>, frozen: bool) -> PathBuf {
     let rolls = |total: f64| bucket.map_or(0., |mm| (total / mm).floor());
     let left = |total: f64| total - rolls(total) * bucket.unwrap_or(0.);
     let (cumulus, grid_scale) = (0.25 * hour as f64, 0.75 * hour as f64);
@@ -76,14 +81,16 @@ fn frame_bucketed(root: &Path, hour: i64, bucket: Option<f64>) -> PathBuf {
         })
         .collect();
     let (sin, cos) = (0.6, 0.8);
-    let fields = [
+    let mut kinds = cells(|_, lon| if lon < -105. { 10. } else { 15. });
+    kinds[0] = 15.;
+    let mut fields = vec![
         ("XLAT", cells(|lat, _| lat)),
         ("XLONG", cells(|_, lon| lon)),
         ("COSALPHA", cells(|_, _| cos)),
         ("SINALPHA", cells(|_, _| sin)),
         (
             "LANDMASK",
-            cells(|_, lon| if lon < -105. { 1. } else { 0. }),
+            cells(|_, lon| if lon < -105. || frozen { 1. } else { 0. }),
         ),
         ("T2", cells(|lat, lon| temperature(lat, lon, hour))),
         ("Q2", cells(|_, _| 0.006)),
@@ -94,6 +101,20 @@ fn frame_bucketed(root: &Path, hour: i64, bucket: Option<f64>) -> PathBuf {
         ("RAINNC", cells(|_, _| left(grid_scale))),
         ("SWDOWN", cells(|_, _| 100. * (hour % 5) as f64)),
     ];
+    if frozen {
+        s.put_global_attr("ISICE", AttrValue::Ints(vec![15]))
+            .unwrap();
+        fields.push(("LU_INDEX", kinds));
+        // East of 104.6 W the water was frozen for its temperature alone: no ice fraction, and real.exe's 271.4 K.
+        fields.push((
+            "SEAICE",
+            cells(|_, lon| f64::from((-105. ..-104.6).contains(&lon))),
+        ));
+        fields.push((
+            "TMN",
+            cells(|_, lon| if lon < -104.6 { 262. } else { 271.4 }),
+        ));
+    }
     let ids: Vec<_> = fields
         .iter()
         .map(|(name, _)| s.def_var(name, NcType::Float, &[t, y, x]).unwrap())
@@ -174,6 +195,27 @@ fn rain_emptied_into_buckets_is_the_same_hourly_rain() {
     let whole = hourly("whole", None);
     assert!(whole.iter().any(|v| *v > 0.0009));
     assert_eq!(hourly("emptied", Some(3.)), whole);
+}
+
+/// Sea ice is land in a WRF file's LANDMASK. No fire index belongs on it, and none is lost on a glacier's ground.
+#[test]
+fn the_frozen_sea_is_water_to_the_fire_maps() {
+    let s = Scratch::new("ice");
+    let land = |name: &str, frozen: bool| {
+        let root = s.0.join(name);
+        fs::create_dir_all(&root).unwrap();
+        let frames: Vec<_> = (0..=9)
+            .map(|h| frame_of(&root, h, None, frozen))
+            .collect();
+        forcing(&s.0, name, &frames, json!({})).unwrap();
+        netcrust::open(s.0.join(format!("{name}.nc")))
+            .unwrap()
+            .read_f64("land_sea_mask")
+            .unwrap()
+    };
+    let open = land("open", false);
+    assert!(open.contains(&0.) && open.contains(&1.));
+    assert_eq!(land("frozen", true), open);
 }
 
 #[test]

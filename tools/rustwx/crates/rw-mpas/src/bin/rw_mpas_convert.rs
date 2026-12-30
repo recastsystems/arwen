@@ -118,7 +118,7 @@ no '|').
 
 Every single-source frame also carries GPUWM_GRID_LABEL, the grid a plot's
 headline names: the model label (or 'mesh') and the spacing the mesh is
-known by, read from the mesh itself -- 'hex 15 km', 'hex 60-3 km' -- in
+known by, read from the mesh itself -- 'hex 15 km', 'hex 3-60 km' -- in
 place of WRF's 'd01' nest token and the resample grid's spacing.
 
 --grid-label TEXT (single-source only) names the picture instead: TEXT is

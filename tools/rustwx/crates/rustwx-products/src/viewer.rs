@@ -257,6 +257,28 @@ pub fn generic_style_for_store_variable(
     stored_units: &str,
     finite_range: Option<(f32, f32)>,
 ) -> StoreVariableStyle {
+    generic_style(var_name, stored_units, finite_range, false)
+}
+
+/// [`generic_style_for_store_variable`] for a map whose bar the user gave numbers of their own: no decade is taken, so
+/// the numbers are in the plane's plain units on every map.
+///
+/// THE BREAKAGE THIS PREVENTS: `--range var:QCLOUD@1500m=0:3` was read in g/kg on a map with 2 g/kg on it and in
+/// thousandths of that on one whose largest value was 0.8 g/kg, and the second map was one flat colour.
+pub fn generic_style_in_plain_units(
+    var_name: &str,
+    stored_units: &str,
+    finite_range: Option<(f32, f32)>,
+) -> StoreVariableStyle {
+    generic_style(var_name, stored_units, finite_range, true)
+}
+
+fn generic_style(
+    var_name: &str,
+    stored_units: &str,
+    finite_range: Option<(f32, f32)>,
+    plain_units: bool,
+) -> StoreVariableStyle {
     if let Some(style) = category_style_for_store_variable(var_name, stored_units, finite_range) {
         return style;
     }
@@ -272,7 +294,7 @@ pub fn generic_style_for_store_variable(
     // The decade the legend will speak in, taken from the data's own range
     // before the levels are cut, so every level and the convert that rides
     // with them agree by construction.
-    let exponent = display_exponent(range.0.abs().max(range.1.abs()));
+    let exponent = if plain_units { 0 } else { display_exponent(range.0.abs().max(range.1.abs())) };
     let factor = 10f64.powi(-exponent);
     let display_units = scaled_units(base_units, exponent);
     let mut style = generic_style_on_a_settled_range(
@@ -753,6 +775,34 @@ pub fn curated_style_for_store_variable(
         )),
         (level, "dBZ") if level.starts_with("REFL_10CM@") || level.starts_with("obs_radar_") => {
             canonical(FieldSelector::height_agl(CanonicalField::RadarReflectivity, 1000))
+        }
+        // The radar rows of the fast spectral bin scheme (`var:Total_zdr@1km`), on the tables of the observed moments.
+        (level, _) if level.contains('@') => {
+            let (field, at) = level.split_once('@')?;
+            let row = crate::fast_sbm_radar::row(field)?;
+            let mut style = match row.table? {
+                rustwx_render::RadarTable::Reflectivity => {
+                    canonical(FieldSelector::height_agl(CanonicalField::RadarReflectivity, 1000))?
+                }
+                table => {
+                    let (scale, tick) = table.moment_scale()?;
+                    let mut request =
+                        MapRenderRequest::from_core_field(probe_core_field(), ColorScale::Discrete(scale));
+                    apply_probe_static_design(&mut request);
+                    StoreVariableStyle {
+                        title: String::new(),
+                        display_units: stored_units.to_string(),
+                        convert: UnitConvert::None,
+                        scale: request.scale,
+                        colormap_options: filtered_options(request.render_density, request.legend),
+                        cbar_tick_step: Some(tick),
+                        legend_mode: request.legend.mode,
+                        empty_note: None,
+                    }
+                }
+            };
+            style.title = format!("{} at {at}, {}", row.quantity, row.particles);
+            return Some(style);
         }
         _ => None,
     };

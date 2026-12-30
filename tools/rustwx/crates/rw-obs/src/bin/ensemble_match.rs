@@ -20,6 +20,8 @@ mod diagnostics;
 mod reflectivity;
 #[path = "ensemble_match/visibility.rs"]
 mod visibility;
+#[path = "../../../rw-mlexport/src/ice_land.rs"]
+mod ice_land;
 
 const QUANTITIES: &[(&str, &str, &str)] = &[
     ("temperature_2m", "K", "t2"),
@@ -299,7 +301,10 @@ fn prepare(request: &Prepare) -> Result<Plan> {
         return Err(err("grid spacing must be finite and positive"));
     }
     let terrain = field(&file, "HGT")?;
-    let land = field(&file, "LANDMASK")?;
+    // A station beside frozen water is matched to land, not to the ice, which LANDMASK calls land.
+    let mut land = field(&file, "LANDMASK")?;
+    let isice = file.global_attr_i32("ISICE").ok().map(f64::from);
+    ice_land::without_ice(&mut land, isice, |name| file.read_var(name, 0).ok());
     if land.iter().any(|value| *value != 0.0 && *value != 1.0) {
         return Err(err("LANDMASK must contain only the native 0/1 land flags"));
     }

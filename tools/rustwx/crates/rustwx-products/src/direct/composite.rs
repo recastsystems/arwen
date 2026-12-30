@@ -55,6 +55,17 @@ pub(super) struct CompositeSheet {
 }
 
 impl CompositeSheet {
+    /// The same words for an installed style (`rustwx_render::atlas_hook`).
+    pub(super) fn words(&self, spec: CompositePanelSpec) -> rustwx_render::atlas_hook::SheetWords<'_> {
+        rustwx_render::atlas_hook::SheetWords {
+            title: &self.title,
+            left: &self.subtitle_left,
+            right: &self.subtitle_right,
+            labels: &self.labels,
+            slugs: spec.component_slugs,
+        }
+    }
+
     pub(super) fn header(&self) -> SheetHeader<'_> {
         SheetHeader {
             title: Some(&self.title),

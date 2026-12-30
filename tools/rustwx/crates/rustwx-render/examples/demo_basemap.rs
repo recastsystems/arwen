@@ -167,12 +167,12 @@ fn main() {
         request.cbar_tick_step = Some(500.0);
         request.domain_frame = Some(DomainFrame::model_data_default());
         request.projected_domain = Some(ProjectedDomain {
-            x: proj_x.clone(),
-            y: proj_y.clone(),
+            x: proj_x.clone().into(),
+            y: proj_y.clone().into(),
             extent: extent.clone(),
         });
-        request.projected_polygons = project_polygons(&proj, &extent, style);
-        request.projected_lines = project_lines(&proj, &extent, style);
+        request.projected_polygons = project_polygons(&proj, &extent, style).into();
+        request.projected_lines = project_lines(&proj, &extent, style).into();
         request = request
             .with_contour_field(
                 &height_field,
@@ -425,12 +425,12 @@ fn apply_conus_context(
     request.height = 1000;
     request.domain_frame = Some(DomainFrame::map_viewport_default());
     request.projected_domain = Some(ProjectedDomain {
-        x: proj_x.to_vec(),
-        y: proj_y.to_vec(),
+        x: proj_x.to_vec().into(),
+        y: proj_y.to_vec().into(),
         extent: extent.clone(),
     });
-    request.projected_polygons = project_polygons(proj, extent, style);
-    request.projected_lines = project_lines(proj, extent, style);
+    request.projected_polygons = project_polygons(proj, extent, style).into();
+    request.projected_lines = project_lines(proj, extent, style).into();
 }
 
 fn save_quality_case(

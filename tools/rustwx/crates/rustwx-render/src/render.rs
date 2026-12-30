@@ -4,13 +4,15 @@ use crate::colorbar;
 use crate::layout_plan::{BarSide, CanvasPlan, canvas_plan_for};
 use crate::colormap::LeveledColormap;
 use crate::draw;
+use crate::drawing_context::{GridOnMap, Kept};
+use crate::ink::{Canvas, Ink, InkRecorder};
 use crate::overlay::{
     BarbOverlay, ContourFillOverlay, ContourOverlay, InverseProjectedGrid, MapExtent,
     ProjectedGrid, ProjectedPlaceLabelOverlay, ProjectedPointOverlay, ProjectedPolygon,
     ProjectedPolyline, StreamlineOverlay,
 };
 use crate::presentation::{
-    ColorbarOrientation, ProductVisualMode, RenderPresentation, TitleAnchor,
+    ColorbarOrientation, LineworkRole, LineworkStyle, ProductVisualMode, RenderPresentation, TitleAnchor,
 };
 use crate::rasterize;
 use crate::request::{
@@ -24,16 +26,9 @@ use image::RgbaImage;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::{FilterType, crop_imm, filter3x3, resize};
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque, hash_map::DefaultHasher};
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
-
-#[cfg(test)]
-use std::cell::Cell;
-#[cfg(test)]
-use std::sync::Mutex;
 
 /// Full render configuration.
 #[derive(Clone)]
@@ -67,13 +62,13 @@ pub struct RenderOpts {
     /// Filled polygons (lat/lon-derived). Drawn BEFORE the data raster so the
     /// data overlays on top; ordering within the list is bottom-to-top.
     /// Typical stack: ocean → land → lakes.
-    pub projected_polygons: Vec<ProjectedPolygon>,
+    pub projected_polygons: crate::SharedVec<ProjectedPolygon>,
     pub projected_data_polygons: Vec<ProjectedPolygon>,
     /// An unstructured mesh drawn cell by cell in the variable-data pass.
     pub mesh_cells: Option<MeshCellsOverlay>,
     pub projected_place_labels: Vec<ProjectedPlaceLabelOverlay>,
     pub projected_points: Vec<ProjectedPointOverlay>,
-    pub projected_lines: Vec<ProjectedPolyline>,
+    pub projected_lines: crate::SharedVec<ProjectedPolyline>,
     /// Translucent banded fills drawn over the data raster and under the
     /// linework and contour lines; empty draws nothing.
     pub contour_fills: Vec<ContourFillOverlay>,
@@ -286,12 +281,12 @@ impl Default for RenderOpts {
             projected_grid: None,
             inverse_projected_grid: None,
             rgba_grid: None,
-            projected_polygons: vec![],
+            projected_polygons: Default::default(),
             projected_data_polygons: vec![],
             mesh_cells: None,
             projected_place_labels: vec![],
             projected_points: vec![],
-            projected_lines: vec![],
+            projected_lines: Default::default(),
             contour_fills: vec![],
             contours: vec![],
             barbs: vec![],
@@ -382,49 +377,59 @@ impl LocalRect {
     }
 }
 
-#[derive(Clone)]
-struct CachedProjectedPixels {
-    grid_hash: u64,
-    nx: usize,
-    ny: usize,
-    map_w: u32,
-    map_h: u32,
-    extent_bits: [u64; 4],
-    pixels: Arc<[Option<(f32, f32)>]>,
+/// The picture before any weather is on it: the paper, the map's ground and, where the field leaves places clear, the
+/// land and water under it.
+struct StaticBase {
+    size: (u32, u32),
+    map: [u32; 4],
+    colors: [Rgba; 2],
+    /// The rectangle alone is given the map's ground when everything outside it is cleared.
+    framed: Option<LocalRect>,
+    extent: Option<[u64; 4]>,
+    clip: (i32, i32, i32, i32),
+    polygons: crate::SharedVec<ProjectedPolygon>,
+    fills: Vec<(bool, Rgba)>,
+    image: OnceLock<RgbaImage>,
 }
 
-impl CachedProjectedPixels {
-    fn new(
-        grid: &ProjectedGrid,
-        extent: &MapExtent,
-        layout: &Layout,
-        pixels: Arc<[Option<(f32, f32)>]>,
-    ) -> Self {
-        Self {
-            grid_hash: hash_projected_grid(grid),
-            nx: grid.nx,
-            ny: grid.ny,
-            map_w: layout.map_w,
-            map_h: layout.map_h,
-            extent_bits: extent_bits(extent),
-            pixels,
-        }
-    }
+static STATIC_BASES: Kept<StaticBase> = Kept::new(12, 160 << 20);
 
-    fn matches(&self, grid: &ProjectedGrid, extent: &MapExtent, layout: &Layout) -> bool {
-        self.nx == grid.nx
-            && self.ny == grid.ny
-            && self.map_w == layout.map_w
-            && self.map_h == layout.map_h
-            && self.extent_bits == extent_bits(extent)
-            && self.grid_hash == hash_projected_grid(grid)
-    }
+/// The base map's strokes on one canvas.
+struct BaseMapInk {
+    size: (u32, u32),
+    map: [u32; 4],
+    extent: [u64; 4],
+    clip: Option<LocalRect>,
+    supersampled_by: u32,
+    lines: crate::SharedVec<ProjectedPolyline>,
+    styles: Vec<LineworkStyle>,
+    ink: OnceLock<Ink>,
 }
 
-#[derive(Clone)]
-struct CachedStaticBase {
-    key: u64,
-    image: RgbaImage,
+static BASE_MAP_INK: Kept<BaseMapInk> = Kept::new(12, 128 << 20);
+
+/// The clip mask of a plain rectangle.
+struct RectMask {
+    size: (u32, u32),
+    rect: LocalRect,
+    mask: OnceLock<RgbaImage>,
+}
+
+static RECT_MASKS: Kept<RectMask> = Kept::new(8, 64 << 20);
+
+fn rect_clip_mask(map_w: u32, map_h: u32, rect: LocalRect) -> Arc<RectMask> {
+    let same = |kept: &RectMask| kept.size == (map_w, map_h) && kept.rect == rect;
+    RECT_MASKS.get_or(same, same, map_w as usize * map_h as usize * 4, || RectMask {
+        size: (map_w, map_h),
+        rect,
+        mask: OnceLock::new(),
+    })
+}
+
+impl RectMask {
+    fn image(&self) -> &RgbaImage {
+        self.mask.get_or_init(|| build_rect_clip_mask(self.size.0, self.size.1, self.rect))
+    }
 }
 
 struct VariableLayerTiming {
@@ -456,18 +461,6 @@ impl ContourDrawTiming {
         self.segment_count = self.segment_count.saturating_add(other.segment_count);
     }
 }
-
-thread_local! {
-    static PROJECTED_PIXEL_CACHE: RefCell<Option<CachedProjectedPixels>> = const { RefCell::new(None) };
-    static STATIC_BASE_CACHE: RefCell<Option<CachedStaticBase>> = const { RefCell::new(None) };
-}
-
-#[cfg(test)]
-thread_local! {
-    static PROJECTED_PIXEL_CACHE_MISSES: Cell<usize> = const { Cell::new(0) };
-}
-#[cfg(test)]
-static PROJECTED_PIXEL_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn compute_layout(
     total_w: u32,
@@ -1275,7 +1268,7 @@ fn draw_projected_polygons(
         if poly.rings.is_empty() {
             continue;
         }
-        let style = presentation.polygon_style(poly.role, poly.color);
+        let style = presentation.polygon_style(poly.role, poly.color.into());
         if !style.visible {
             continue;
         }
@@ -1347,8 +1340,8 @@ fn clip_segment_to_rect(
 /// margin below the frame. The clip mask then decides, per clipped segment,
 /// whether the segment is drawn at all: one that touches the mask is drawn up
 /// to the rectangle, and the pass that clears outside the mask trims the rest.
-fn draw_projected_lines(
-    img: &mut RgbaImage,
+fn draw_projected_lines<C: Canvas>(
+    img: &mut C,
     layout: &Layout,
     extent: &MapExtent,
     lines: &[ProjectedPolyline],
@@ -1393,7 +1386,7 @@ fn draw_projected_lines(
             }
         };
     for line in lines {
-        let style = presentation.linework_style(line.role, line.color, line.width);
+        let style = presentation.linework_style(line.role, line.color.into(), line.width);
         if !style.visible {
             continue;
         }
@@ -1831,110 +1824,8 @@ fn draw_projected_place_labels(
     }
 }
 
-fn projected_grid_to_pixels(
-    grid: &ProjectedGrid,
-    extent: &MapExtent,
-    layout: &Layout,
-) -> Vec<Option<(f32, f32)>> {
-    grid.x
-        .iter()
-        .zip(grid.y.iter())
-        .map(|(&x, &y)| {
-            extent
-                .to_pixel(x, y, layout.map_w, layout.map_h)
-                .filter(|(px, py)| px.is_finite() && py.is_finite())
-                .map(|(px, py)| (px as f32, py as f32))
-        })
-        .collect()
-}
-
-fn projected_grid_to_pixels_cached(
-    grid: &ProjectedGrid,
-    extent: &MapExtent,
-    layout: &Layout,
-) -> Arc<[Option<(f32, f32)>]> {
-    if let Some(pixels) = PROJECTED_PIXEL_CACHE.with(|slot| {
-        slot.borrow().as_ref().filter(|cached| cached.matches(grid, extent, layout))
-            .map(|cached| Arc::clone(&cached.pixels))
-    }) {
-        return pixels;
-    }
-    let pixels: Arc<[Option<(f32, f32)>]> =
-        projected_grid_to_pixels(grid, extent, layout).into();
-    PROJECTED_PIXEL_CACHE.with(|slot| {
-        slot.replace(Some(CachedProjectedPixels::new(
-            grid, extent, layout, Arc::clone(&pixels),
-        )));
-    });
-    #[cfg(test)]
-    PROJECTED_PIXEL_CACHE_MISSES.with(|count| count.set(count.get() + 1));
-    pixels
-}
-
-fn hash_rgba(hasher: &mut impl Hasher, color: Rgba) {
-    color.r.hash(hasher);
-    color.g.hash(hasher);
-    color.b.hash(hasher);
-    color.a.hash(hasher);
-}
-
-fn hash_extent(hasher: &mut impl Hasher, extent: &MapExtent) {
-    extent.x_min.to_bits().hash(hasher);
-    extent.x_max.to_bits().hash(hasher);
-    extent.y_min.to_bits().hash(hasher);
-    extent.y_max.to_bits().hash(hasher);
-}
-
-fn hash_projected_polygons(hasher: &mut impl Hasher, polygons: &[ProjectedPolygon]) {
-    polygons.len().hash(hasher);
-    for polygon in polygons {
-        hash_rgba(hasher, polygon.color);
-        std::mem::discriminant(&polygon.role).hash(hasher);
-        polygon.rings.len().hash(hasher);
-        for ring in &polygon.rings {
-            ring.len().hash(hasher);
-            for &(x, y) in ring {
-                x.to_bits().hash(hasher);
-                y.to_bits().hash(hasher);
-            }
-        }
-    }
-}
-
-fn static_base_cache_key(
-    opts: &RenderOpts,
-    layout: &Layout,
-    extent: Option<&MapExtent>,
-    domain_frame_rect: Option<LocalRect>,
-    canvas_background: Rgba,
-    map_background: Rgba,
-    draw_static_polygons: bool,
-) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    opts.width.hash(&mut hasher);
-    opts.height.hash(&mut hasher);
-    std::mem::discriminant(&opts.presentation.mode).hash(&mut hasher);
-    std::mem::discriminant(&opts.presentation.plot_style).hash(&mut hasher);
-    layout.map_x.hash(&mut hasher);
-    layout.map_y.hash(&mut hasher);
-    layout.map_w.hash(&mut hasher);
-    layout.map_h.hash(&mut hasher);
-    hash_rgba(&mut hasher, canvas_background);
-    hash_rgba(&mut hasher, map_background);
-    draw_static_polygons.hash(&mut hasher);
-    opts.domain_frame.is_some().hash(&mut hasher);
-    if let Some(frame) = opts.domain_frame {
-        frame.clear_outside.hash(&mut hasher);
-    }
-    domain_frame_rect
-        .map(|rect| (rect.min_x, rect.max_x, rect.min_y, rect.max_y).hash(&mut hasher));
-    if let Some(extent) = extent {
-        hash_extent(&mut hasher, extent);
-    } else {
-        0u8.hash(&mut hasher);
-    }
-    hash_projected_polygons(&mut hasher, &opts.projected_polygons);
-    hasher.finish()
+fn map_place(layout: &Layout) -> [u32; 4] {
+    [layout.map_x, layout.map_y, layout.map_w, layout.map_h]
 }
 
 fn build_static_base_image(
@@ -2000,33 +1891,103 @@ fn cached_static_base_image(
     polygon_clip_rect: (i32, i32, i32, i32),
     draw_static_polygons: bool,
 ) -> (RgbaImage, u128, u128) {
-    let static_base_key = static_base_cache_key(
-        opts,
-        layout,
-        extent,
-        domain_frame_rect,
-        canvas_background,
-        map_background,
-        draw_static_polygons,
+    let polygons = if draw_static_polygons && extent.is_some() { opts.projected_polygons.clone() } else { Default::default() };
+    let fills: Vec<(bool, Rgba)> = polygons
+        .iter()
+        .map(|polygon| {
+            let style = opts.presentation.polygon_style(polygon.role, polygon.color.into());
+            (style.visible, style.color)
+        })
+        .collect();
+    let framed = domain_frame_rect.filter(|_| matches!(opts.domain_frame, Some(frame) if frame.clear_outside));
+    let extent_bits = extent.map(crate::drawing_context::extent_bits);
+    let place = |kept: &StaticBase| {
+        kept.size == (opts.width, opts.height)
+            && kept.map == map_place(layout)
+            && kept.colors == [canvas_background, map_background]
+            && kept.framed == framed
+            && kept.extent == extent_bits
+            && kept.clip == polygon_clip_rect
+            && kept.fills == fills
+    };
+    let base = STATIC_BASES.get_or(
+        |kept| place(kept) && kept.polygons.is_same(&polygons),
+        |kept| place(kept) && kept.polygons == polygons,
+        opts.width as usize * opts.height as usize * 4,
+        || StaticBase {
+            size: (opts.width, opts.height),
+            map: map_place(layout),
+            colors: [canvas_background, map_background],
+            framed,
+            extent: extent_bits,
+            clip: polygon_clip_rect,
+            polygons: polygons.clone(),
+            fills: fills.clone(),
+            image: OnceLock::new(),
+        },
     );
-    if let Some(image) = STATIC_BASE_CACHE.with(|slot| {
-        slot.borrow().as_ref().filter(|cached| cached.key == static_base_key)
-            .map(|cached| cached.image.clone())
-    }) {
-        return (image, 0, 0);
-    }
-    // Keep TLS borrows out of drawing, which may yield to another product.
-    let (image, background_ms, polygon_fill_ms) = build_static_base_image(
-        opts, layout, extent, domain_frame_rect, canvas_background,
-        map_background, polygon_clip_rect, draw_static_polygons,
-    );
-    STATIC_BASE_CACHE.with(|slot| {
-        slot.replace(Some(CachedStaticBase {
-            key: static_base_key,
-            image: image.clone(),
-        }));
+    let mut times = (0, 0);
+    let image = base.image.get_or_init(|| {
+        let (image, background_ms, polygon_fill_ms) = build_static_base_image(
+            opts, layout, extent, domain_frame_rect, canvas_background,
+            map_background, polygon_clip_rect, draw_static_polygons,
+        );
+        times = (background_ms, polygon_fill_ms);
+        image
     });
-    (image, background_ms, polygon_fill_ms)
+    (image.clone(), times.0, times.1)
+}
+
+/// The base map's lines, drawn on this canvas once and laid over every map on it. `clip` is the drawn rectangle, `None`
+/// the whole map.
+fn draw_base_map_lines(img: &mut RgbaImage, layout: &Layout, extent: &MapExtent, opts: &RenderOpts, clip: Option<&RectMask>) {
+    if opts.projected_lines.is_empty() {
+        return;
+    }
+    let style_of = |line: &ProjectedPolyline| opts.presentation.linework_style(line.role, line.color.into(), line.width);
+    // One style for each kind of line, in the order the kinds come up.
+    let mut kinds: Vec<(LineworkRole, crate::Color, u32)> = Vec::new();
+    let mut styles: Vec<LineworkStyle> = Vec::new();
+    for line in &opts.projected_lines {
+        let kind = (line.role, line.color, line.width);
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+            styles.push(style_of(line));
+        }
+    }
+    let place = |kept: &BaseMapInk| {
+        kept.size == (img.width(), img.height())
+            && kept.map == map_place(layout)
+            && kept.extent == crate::drawing_context::extent_bits(extent)
+            && kept.clip == clip.map(|clip| clip.rect)
+            && kept.supersampled_by == opts.supersampled_by
+            && kept.styles == styles
+    };
+    let kept = BASE_MAP_INK.get_or(
+        |kept| place(kept) && kept.lines.is_same(&opts.projected_lines),
+        |kept| place(kept) && kept.lines == opts.projected_lines,
+        // Not known before it is drawn: a few touches a pixel along the lines, a tenth of the map at the most.
+        img.width() as usize * img.height() as usize,
+        || BaseMapInk {
+            size: (img.width(), img.height()),
+            map: map_place(layout),
+            extent: crate::drawing_context::extent_bits(extent),
+            clip: clip.map(|clip| clip.rect),
+            supersampled_by: opts.supersampled_by,
+            lines: opts.projected_lines.clone(),
+            styles: styles.clone(),
+            ink: OnceLock::new(),
+        },
+    );
+    let ink = kept.ink.get_or_init(|| {
+        let mut recorder = InkRecorder::new(img.width(), img.height());
+        let lines = crate::admin1_density::thin_dense_admin1(
+            &opts.projected_lines, extent, layout.map_w, layout.map_h, opts.supersampled_by,
+        );
+        draw_projected_lines(&mut recorder, layout, extent, &lines, opts.presentation, clip.map(RectMask::image));
+        recorder.finish()
+    });
+    ink.lay_on(img);
 }
 
 fn field_and_colormap_are_opaque(data: &[f64], opts: &RenderOpts) -> bool {
@@ -2380,19 +2341,14 @@ fn covering_rect_from_coverage(mask: &RgbaImage, inset: u32) -> Option<LocalRect
 /// its cone's centre all but a strip.
 fn compute_projected_domain_frame_rect(
     frame: DomainFrame,
-    grid: &ProjectedGrid,
-    pixel_points: &[Option<(f32, f32)>],
-    map_w: u32,
-    map_h: u32,
+    mask: &RgbaImage,
     _overlay_padding_px: u32,
     inscribe_in_coverage: bool,
 ) -> Option<LocalRect> {
-    let mask =
-        rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, pixel_points, map_w, map_h);
-    let inscribed = if inscribe_in_coverage { inner_rect_from_coverage(&mask, frame.inset_px) } else { None };
+    let inscribed = if inscribe_in_coverage { inner_rect_from_coverage(mask, frame.inset_px) } else { None };
     inscribed
-        .filter(|rect| holds_the_coverage(&mask, rect))
-        .or_else(|| covering_rect_from_coverage(&mask, frame.inset_px))
+        .filter(|rect| holds_the_coverage(mask, rect))
+        .or_else(|| covering_rect_from_coverage(mask, frame.inset_px))
 }
 
 /// Whether `rect` holds at least nine tenths of the covered pixels.
@@ -3265,30 +3221,6 @@ fn colorbar_anchor_rect(
     (cbar_x, cbar_y, cbar_w)
 }
 
-fn extent_bits(extent: &MapExtent) -> [u64; 4] {
-    [
-        extent.x_min.to_bits(),
-        extent.x_max.to_bits(),
-        extent.y_min.to_bits(),
-        extent.y_max.to_bits(),
-    ]
-}
-
-fn hash_projected_grid(grid: &ProjectedGrid) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    grid.nx.hash(&mut hasher);
-    grid.ny.hash(&mut hasher);
-    grid.x.len().hash(&mut hasher);
-    grid.y.len().hash(&mut hasher);
-    for value in &grid.x {
-        value.to_bits().hash(&mut hasher);
-    }
-    for value in &grid.y {
-        value.to_bits().hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 /// Where `level` crosses the edge from `a` to `b`, if it does.
 ///
 /// Each corner is classified once, at-or-above the level or below it, and
@@ -3581,33 +3513,30 @@ struct DeferredContourLabel {
 
 #[derive(Debug)]
 struct ContourLevelLabelState {
-    enabled: bool,
     max_labels: usize,
     min_spacing_sq: f64,
     centers: Vec<(f64, f64)>,
-    /// Longest projected side, in pixels, of the grid cell whose segments
-    /// are being offered.  Set by the contour walk before each cell.
-    cell_extent_px: f64,
 }
 
 impl ContourLevelLabelState {
-    fn new(enabled: bool, layout: &Layout) -> Self {
+    fn new(layout: &Layout) -> Self {
         let map_area = layout.map_w as u64 * layout.map_h as u64;
         let r = mark_rules();
         let max_labels = ((map_area / r.label_area_per as u64) as usize).clamp(r.label_max_min, r.label_max_max);
         let min_spacing = (layout.map_w.max(layout.map_h) as f64 / r.label_spacing_div).clamp(r.label_spacing_min, r.label_spacing_max);
         Self {
-            enabled,
             max_labels,
             min_spacing_sq: min_spacing * min_spacing,
             centers: Vec::with_capacity(max_labels),
-            cell_extent_px: f64::INFINITY,
         }
     }
 
+    fn is_full(&self) -> bool {
+        self.centers.len() >= self.max_labels
+    }
+
     fn can_try_at(&self, center: (f64, f64)) -> bool {
-        self.enabled
-            && self.centers.len() < self.max_labels
+        !self.is_full()
             && self.centers.iter().all(|existing| {
                 let dx = center.0 - existing.0;
                 let dy = center.1 - existing.1;
@@ -3617,35 +3546,6 @@ impl ContourLevelLabelState {
 
     fn record(&mut self, center: (f64, f64)) {
         self.centers.push(center);
-    }
-}
-
-fn maybe_place_contour_label(
-    layout: &Layout,
-    overlay: &ContourOverlay,
-    level_index: usize,
-    level: f64,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    label_state: &mut ContourLevelLabelState,
-    label_placer: &mut ContourLabelPlacer,
-    clip_mask: Option<&RgbaImage>,
-) {
-    if !contour_level_gets_label(overlay, level_index) {
-        return;
-    }
-    let segment_len = (x1 - x0).hypot(y1 - y0);
-    if segment_len <= contour_label_min_segment_px(label_state.cell_extent_px) {
-        return;
-    }
-    let center = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
-    if !label_state.can_try_at(center) {
-        return;
-    }
-    if place_contour_label_at(layout, overlay.color, &text::format_tick(level), false, center, label_placer, clip_mask) {
-        label_state.record(center);
     }
 }
 
@@ -3819,8 +3719,8 @@ fn map_box(layout: &Layout) -> (i32, i32, i32, i32) {
 /// One contour piece, kept inside `clip` (`map_box`). THE BREAKAGE THIS PREVENTS (19 Dec 2026): on a zoomed map
 /// (`--bounds`) the grid cells at the edge reach past the view, and the isobars of every sea-level pressure and 2 m
 /// temperature map ran up to a cell's width over the frame into the margin and the colour bar.
-fn draw_contour_stroke(
-    img: &mut RgbaImage,
+fn draw_contour_stroke<C: Canvas>(
+    img: &mut C,
     x0: f64,
     y0: f64,
     x1: f64,
@@ -3866,23 +3766,25 @@ fn draw_contour_stroke(
     }
 }
 
-fn draw_contour_segments(
-    img: &mut RgbaImage,
+fn draw_contour_segments<C: Canvas>(
+    img: &mut C,
     layout: &Layout,
     overlay: &ContourOverlay,
     level_index: usize,
-    level: f64,
     pts: &[(f64, f64); 4],
     count: usize,
+    cell_extent_px: f64,
     clip_mask: Option<&RgbaImage>,
-    label_state: &mut ContourLevelLabelState,
-    label_placer: &mut ContourLabelPlacer,
+    labels: &mut ContourLabelPlaces,
 ) {
     let segments: &[(usize, usize)] = if count == 4 {
         &[(0, 1), (2, 3)]
     } else {
         &[(0, 1)]
     };
+    let labelled = overlay.labels && contour_level_gets_label(overlay, level_index);
+    let width = contour_level_width(overlay, level_index);
+    let map = map_box(layout);
 
     for &(a, b) in segments {
         let (x0, y0) = pts[a];
@@ -3897,23 +3799,51 @@ fn draw_contour_segments(
             layout.map_x as f64 + x1,
             layout.map_y as f64 + y1,
             overlay.color,
-            contour_level_width(overlay, level_index),
+            width,
             overlay.pattern,
-            map_box(layout),
+            map,
         );
-        maybe_place_contour_label(
-            layout,
-            overlay,
-            level_index,
-            level,
-            x0,
-            y0,
-            x1,
-            y1,
-            label_state,
-            label_placer,
-            clip_mask,
-        );
+        if labelled && (x1 - x0).hypot(y1 - y0) > contour_label_min_segment_px(cell_extent_px) {
+            labels.places.push((level_index, ((x0 + x1) * 0.5, (y0 + y1) * 0.5)));
+        }
+    }
+}
+
+/// Where the lines of one contour layer can carry a label, in the order the lines are drawn. Which of the places take
+/// one depends on the marks and labels already on the map.
+#[derive(Default)]
+struct ContourLabelPlaces {
+    /// The level and the middle of each piece long enough for a label, of a layer without rules.
+    places: Vec<(usize, (f64, f64))>,
+    ruled: Option<RuledLabelPlaces>,
+}
+
+struct RuledLabelPlaces {
+    levels: Vec<f64>,
+    label_every: usize,
+    rules: crate::request::ContourRules,
+    pieces: Vec<ContourPiece>,
+}
+
+impl ContourLabelPlaces {
+    fn label(&self, layout: &Layout, overlay: &ContourOverlay, placer: &mut ContourLabelPlacer, clip_mask: Option<&RgbaImage>) {
+        for level_places in self.places.chunk_by(|a, b| a.0 == b.0) {
+            let text = text::format_tick(overlay.levels[level_places[0].0]);
+            let mut state = ContourLevelLabelState::new(layout);
+            for &(_, center) in level_places {
+                if state.is_full() {
+                    break;
+                }
+                if state.can_try_at(center) && place_contour_label_at(layout, overlay.color, &text, false, center, placer, clip_mask) {
+                    state.record(center);
+                }
+            }
+        }
+        if let Some(ruled) = &self.ruled {
+            place_ruled_labels(
+                layout, overlay.color, &ruled.levels, ruled.label_every, ruled.rules, &mut ruled.pieces.clone(), placer, clip_mask,
+            );
+        }
     }
 }
 
@@ -3933,7 +3863,7 @@ fn build_contour_buckets_at(
     cell_step: usize,
 ) -> Vec<Vec<u32>> {
     let n_levels = levels.len();
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
+    let buckets: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
     if n_levels == 0 {
         return buckets;
     }
@@ -3945,7 +3875,6 @@ fn build_contour_buckets_at(
         return buckets;
     }
     let nx_end = overlay.nx.saturating_sub(cell_step);
-    let band_rows = (rows.len() / (rayon::current_num_threads() * 2).max(1)).clamp(8, 64);
     let scan_band = |row_slice: &[usize]| -> Vec<Vec<u32>> {
         let mut local: Vec<Vec<u32>> = vec![Vec::new(); n_levels];
         for &j in row_slice {
@@ -3989,13 +3918,13 @@ fn build_contour_buckets_at(
         }
         local
     };
-    if rayon::current_num_threads() <= 1 || rows.len() <= band_rows || nx_end < 64 {
-        return scan_band(&rows);
-    }
-    use rayon::prelude::*;
-    let mut partials: Vec<Vec<Vec<u32>>> = rows.par_chunks(band_rows).map(scan_band).collect();
+    let mut partials: Vec<Vec<Vec<u32>>> =
+        crate::drawing_context::on_own_threads(rows.len(), (1 << 19) / nx_end.max(1), |run| vec![scan_band(&rows[run])]);
     if partials.is_empty() {
         return buckets;
+    }
+    if partials.len() == 1 {
+        return partials.swap_remove(0);
     }
     // Reuse band 0's Vecs directly and merge one level at a time, freeing each
     // band's level buffer immediately so peak live capacity never holds two
@@ -4017,13 +3946,13 @@ fn build_contour_buckets_at(
     merged
 }
 
-fn draw_contours_bucketed(
-    img: &mut RgbaImage,
+fn stroke_contours_bucketed<C: Canvas>(
+    img: &mut C,
     layout: &Layout,
     overlay: &ContourOverlay,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
-    label_placer: &mut ContourLabelPlacer,
+    labels: &mut ContourLabelPlaces,
     cell_step: usize,
 ) -> ContourDrawTiming {
     let mut timing = ContourDrawTiming::default();
@@ -4032,7 +3961,6 @@ fn draw_contours_bucketed(
     timing.bucket_ms = bucket_start.elapsed().as_millis();
 
     for (level_index, &level) in overlay.levels.iter().enumerate() {
-        let mut label_state = ContourLevelLabelState::new(overlay.labels, layout);
         for &base in &buckets[level_index] {
             let Some((pts, count, cell_extent)) = contour_cell_intersections(
                 layout,
@@ -4044,7 +3972,6 @@ fn draw_contours_bucketed(
             ) else {
                 continue;
             };
-            label_state.cell_extent_px = cell_extent;
             timing.segment_count =
                 timing
                     .segment_count
@@ -4054,31 +3981,29 @@ fn draw_contours_bucketed(
                 layout,
                 overlay,
                 level_index,
-                level,
                 &pts,
                 count,
+                cell_extent,
                 clip_mask,
-                &mut label_state,
-                label_placer,
+                labels,
             );
         }
     }
     timing
 }
 
-fn draw_contours_legacy(
-    img: &mut RgbaImage,
+fn stroke_contours_legacy<C: Canvas>(
+    img: &mut C,
     layout: &Layout,
     overlay: &ContourOverlay,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
-    label_placer: &mut ContourLabelPlacer,
+    labels: &mut ContourLabelPlaces,
     cell_step: usize,
 ) -> ContourDrawTiming {
     let mut timing = ContourDrawTiming::default();
     let cell_step = cell_step.max(1);
     for (level_index, &level) in overlay.levels.iter().enumerate() {
-        let mut label_state = ContourLevelLabelState::new(overlay.labels, layout);
         for j in (0..overlay.ny.saturating_sub(cell_step)).step_by(cell_step) {
             let row_base = j * overlay.nx;
             for i in (0..overlay.nx.saturating_sub(cell_step)).step_by(cell_step) {
@@ -4093,7 +4018,6 @@ fn draw_contours_legacy(
                 ) else {
                     continue;
                 };
-                label_state.cell_extent_px = cell_extent;
                 timing.segment_count =
                     timing
                         .segment_count
@@ -4104,12 +4028,11 @@ fn draw_contours_legacy(
                     layout,
                     overlay,
                     level_index,
-                    level,
                     &pts,
                     count,
+                    cell_extent,
                     clip_mask,
-                    &mut label_state,
-                    label_placer,
+                    labels,
                 );
             }
         }
@@ -4125,6 +4048,104 @@ fn draw_contours(
     clip_mask: Option<&RgbaImage>,
     label_placer: &mut ContourLabelPlacer,
 ) -> ContourDrawTiming {
+    let mut labels = ContourLabelPlaces::default();
+    let timing = stroke_contours(img, layout, overlay, pixel_points, clip_mask, &mut labels);
+    labels.label(layout, overlay, label_placer, clip_mask);
+    timing
+}
+
+/// The lines of one contour layer on one map, and where they can carry a label: the same heights or isobars in the
+/// same style lie over many products.
+struct ContourLines {
+    field: Arc<ContouredField>,
+    grid: Arc<GridOnMap>,
+    size: (u32, u32),
+    map: [u32; 4],
+    clip: Option<LocalRect>,
+    halo: Rgba,
+    levels: Vec<f64>,
+    color: Rgba,
+    width: u32,
+    labels: bool,
+    pattern: crate::request::ContourLinePattern,
+    major: (Option<usize>, Option<u32>),
+    rules: Option<crate::request::ContourRules>,
+    spans_km: Vec<(usize, usize, f64)>,
+    drawn: OnceLock<(Ink, ContourLabelPlaces, ContourDrawTiming)>,
+}
+
+static CONTOUR_LINES: Kept<ContourLines> = Kept::new(24, 192 << 20);
+
+/// [`draw_contours`] on a map whose clip is a plain rectangle, or none: the strokes come from the one drawing all maps
+/// with these lines share.
+fn draw_shared_contours(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    grid: &Arc<GridOnMap>,
+    clip: Option<&RectMask>,
+    label_placer: &mut ContourLabelPlacer,
+) -> ContourDrawTiming {
+    let field = contoured_field(&overlay.data, overlay.nx, overlay.ny);
+    let levels: Vec<u64> = overlay.levels.iter().map(|level| level.to_bits()).collect();
+    let same = |kept: &ContourLines| {
+        Arc::ptr_eq(&kept.field, &field)
+            && Arc::ptr_eq(&kept.grid, grid)
+            && kept.size == (img.width(), img.height())
+            && kept.map == map_place(layout)
+            && kept.clip == clip.map(|clip| clip.rect)
+            && (kept.halo, kept.color, kept.width, kept.labels) == (layout.halo, overlay.color, overlay.width, overlay.labels)
+            && kept.pattern == overlay.pattern
+            && kept.major == (overlay.major_every, overlay.major_width)
+            && kept.rules == overlay.rules
+            && kept.spans_km == overlay.spans_km
+            && kept.levels.iter().map(|level| level.to_bits()).eq(levels.iter().copied())
+    };
+    let lines = CONTOUR_LINES.get_or(
+        same,
+        |_| false,
+        // Not known before they are drawn: the lines of a busy map touch a pixel in three.
+        img.width() as usize * img.height() as usize * 8 / 3,
+        || ContourLines {
+            field: Arc::clone(&field),
+            grid: Arc::clone(grid),
+            size: (img.width(), img.height()),
+            map: map_place(layout),
+            clip: clip.map(|clip| clip.rect),
+            halo: layout.halo,
+            levels: overlay.levels.clone(),
+            color: overlay.color,
+            width: overlay.width,
+            labels: overlay.labels,
+            pattern: overlay.pattern,
+            major: (overlay.major_every, overlay.major_width),
+            rules: overlay.rules,
+            spans_km: overlay.spans_km.clone(),
+            drawn: OnceLock::new(),
+        },
+    );
+    let clip_mask = clip.map(RectMask::image);
+    let mut first = None;
+    let (ink, labels, _) = lines.drawn.get_or_init(|| {
+        let mut recorder = InkRecorder::new(img.width(), img.height());
+        let mut labels = ContourLabelPlaces::default();
+        let timing = stroke_contours(&mut recorder, layout, overlay, Some(grid.pixels()), clip_mask, &mut labels);
+        first = Some(timing);
+        (recorder.finish(), labels, timing)
+    });
+    ink.lay_on(img);
+    labels.label(layout, overlay, label_placer, clip_mask);
+    first.unwrap_or_default()
+}
+
+fn stroke_contours<C: Canvas>(
+    img: &mut C,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    labels: &mut ContourLabelPlaces,
+) -> ContourDrawTiming {
     if overlay.nx < 2 || overlay.ny < 2 {
         return ContourDrawTiming::default();
     }
@@ -4132,27 +4153,11 @@ fn draw_contours(
     let cell_step = contour_render_cell_step(overlay, layout);
     if levels_are_sorted_finite(&overlay.levels) && overlay.data.len() <= u32::MAX as usize {
         if let Some(rules) = overlay.rules {
-            return draw_ruled_contours(img, layout, overlay, rules, pixel_points, clip_mask, label_placer, cell_step);
+            return draw_ruled_contours(img, layout, overlay, rules, pixel_points, clip_mask, labels, cell_step);
         }
-        draw_contours_bucketed(
-            img,
-            layout,
-            overlay,
-            pixel_points,
-            clip_mask,
-            label_placer,
-            cell_step,
-        )
+        stroke_contours_bucketed(img, layout, overlay, pixel_points, clip_mask, labels, cell_step)
     } else {
-        draw_contours_legacy(
-            img,
-            layout,
-            overlay,
-            pixel_points,
-            clip_mask,
-            label_placer,
-            cell_step,
-        )
+        stroke_contours_legacy(img, layout, overlay, pixel_points, clip_mask, labels, cell_step)
     }
 }
 
@@ -4161,6 +4166,7 @@ fn draw_contours(
 const CONTOUR_IN_VIEW_SHARE: f64 = 0.1;
 
 /// One piece of a contour line in view, its ends in map pixels.
+#[derive(Clone)]
 struct ContourPiece {
     level_index: usize,
     a: (f64, f64),
@@ -4441,14 +4447,14 @@ fn contour_lines_in_view(layout: &Layout, levels: usize, pieces: &[ContourPiece]
 /// interval the view gives, every line's casing under every line, and the
 /// labels.
 #[allow(clippy::too_many_arguments)]
-fn draw_ruled_contours(
-    img: &mut RgbaImage,
+fn draw_ruled_contours<C: Canvas>(
+    img: &mut C,
     layout: &Layout,
     overlay: &ContourOverlay,
     rules: crate::request::ContourRules,
     pixel_points: Option<&[Option<(f32, f32)>]>,
     clip_mask: Option<&RgbaImage>,
-    label_placer: &mut ContourLabelPlacer,
+    labels: &mut ContourLabelPlaces,
     cell_step: usize,
 ) -> ContourDrawTiming {
     let start = Instant::now();
@@ -4497,7 +4503,7 @@ fn draw_ruled_contours(
 
     if overlay.labels {
         let label_every = if lines <= rules.label_all_up_to { 1 } else { major_every.unwrap_or(1).max(1) };
-        place_ruled_labels(layout, overlay.color, &levels, label_every, rules, &mut pieces, label_placer, clip_mask);
+        labels.ruled = Some(RuledLabelPlaces { levels, label_every, rules, pieces });
     }
     timing
 }
@@ -4549,7 +4555,7 @@ fn place_ruled_labels(
         let axis: fn((f64, f64)) -> f64 = if span(|p| p.0) >= span(|p| p.1) { |p| p.0 } else { |p| p.1 };
         level_pieces.sort_by(|a, b| axis(a.center()).total_cmp(&axis(b.center())));
         let count = level_pieces.len();
-        let mut state = ContourLevelLabelState::new(true, layout);
+        let mut state = ContourLevelLabelState::new(layout);
         for along in ALONG {
             let from = ((count as f64 * along) as usize).min(count - 1);
             // Outward from that place, a sixth of the line each way.
@@ -4689,122 +4695,62 @@ fn finite_box_blur(src: &[f64], nx: usize, ny: usize, radius: usize) -> Vec<f64>
         }
     }
 
-    let mut blurred = vec![f64::NAN; src.len()];
-    for i in 0..nx {
-        let mut sum = 0.0;
-        let mut count = 0usize;
-        for j in 0..ny {
-            if j == 0 {
-                let bottom = radius.min(ny.saturating_sub(1));
-                for jj in 0..=bottom {
-                    let value = horizontal[jj * nx + i];
-                    if value.is_finite() {
-                        sum += value;
-                        count += 1;
-                    }
-                }
-            } else {
-                if j > radius {
-                    let value = horizontal[(j - radius - 1) * nx + i];
-                    if value.is_finite() {
-                        sum -= value;
-                        count = count.saturating_sub(1);
-                    }
-                }
-                let add = j + radius;
-                if add < ny {
-                    let value = horizontal[add * nx + i];
-                    if value.is_finite() {
-                        sum += value;
-                        count += 1;
-                    }
-                }
-            }
-            if count > 0 {
-                blurred[j * nx + i] = sum / count as f64;
+    // Down the columns, a whole row at a time: each column adds and takes away its values in the order of its rows.
+    let mut sum = vec![0.0f64; nx];
+    let mut count = vec![0u32; nx];
+    let add = |sum: &mut [f64], count: &mut [u32], row: &[f64]| {
+        for ((sum, count), &value) in sum.iter_mut().zip(count).zip(row) {
+            if value.is_finite() {
+                *sum += value;
+                *count += 1;
             }
         }
+    };
+    let take = |sum: &mut [f64], count: &mut [u32], row: &[f64]| {
+        for ((sum, count), &value) in sum.iter_mut().zip(count).zip(row) {
+            if value.is_finite() {
+                *sum -= value;
+                *count = count.saturating_sub(1);
+            }
+        }
+    };
+    let row_of = |j: usize| &horizontal[j * nx..(j + 1) * nx];
+    let mut blurred = Vec::with_capacity(src.len());
+    for j in 0..ny {
+        if j == 0 {
+            for jj in 0..=radius.min(ny - 1) {
+                add(&mut sum, &mut count, row_of(jj));
+            }
+        } else {
+            if j > radius {
+                take(&mut sum, &mut count, row_of(j - radius - 1));
+            }
+            if j + radius < ny {
+                add(&mut sum, &mut count, row_of(j + radius));
+            }
+        }
+        blurred.extend(sum.iter().zip(&count).map(|(&sum, &count)| if count > 0 { sum / count as f64 } else { f64::NAN }));
     }
 
     blurred
 }
 
-fn sliding_extrema_line(input: &[f64], radius: usize, output: &mut [f64], want_max: bool) {
-    debug_assert_eq!(input.len(), output.len());
-    if input.is_empty() {
-        return;
+/// Whether no value within `radius` rows and columns of (`j`, `i`) lies beyond the one there. Asked only of the few
+/// points above the field's 90th or under its 20th percentile, most of which their neighbours refuse at once.
+fn leads_its_window(values: &[f64], nx: usize, ny: usize, j: usize, i: usize, radius: usize, high: bool) -> bool {
+    let here = values[j * nx + i];
+    let beyond = |j: usize, from: usize, to: usize| {
+        values[j * nx + from..=j * nx + to].iter().any(|&v| v.is_finite() && if high { v > here } else { v < here })
+    };
+    let columns = |reach: usize| (i.saturating_sub(reach), (i + reach).min(nx - 1));
+    let near = columns(1);
+    if (j.saturating_sub(1)..=(j + 1).min(ny - 1)).any(|j| beyond(j, near.0, near.1)) {
+        return false;
     }
-
-    let mut deque: VecDeque<usize> = VecDeque::new();
-    let mut next_right = 0usize;
-    for center in 0..input.len() {
-        let right = center.saturating_add(radius).min(input.len() - 1);
-        while next_right <= right {
-            let value = input[next_right];
-            if value.is_finite() {
-                while let Some(&back) = deque.back() {
-                    let back_value = input[back];
-                    let discard_back = if want_max {
-                        back_value <= value
-                    } else {
-                        back_value >= value
-                    };
-                    if discard_back {
-                        deque.pop_back();
-                    } else {
-                        break;
-                    }
-                }
-                deque.push_back(next_right);
-            }
-            next_right += 1;
-        }
-
-        let left = center.saturating_sub(radius);
-        while deque.front().is_some_and(|&front| front < left) {
-            deque.pop_front();
-        }
-
-        output[center] = deque.front().map(|&front| input[front]).unwrap_or(f64::NAN);
-    }
-}
-
-fn sliding_window_extrema(
-    src: &[f64],
-    nx: usize,
-    ny: usize,
-    radius: usize,
-    want_max: bool,
-) -> Vec<f64> {
-    if radius == 0 || src.len() != nx.saturating_mul(ny) {
-        return src.to_vec();
-    }
-
-    let mut horizontal = vec![f64::NAN; src.len()];
-    for j in 0..ny {
-        let row = j * nx;
-        sliding_extrema_line(
-            &src[row..row + nx],
-            radius,
-            &mut horizontal[row..row + nx],
-            want_max,
-        );
-    }
-
-    let mut output = vec![f64::NAN; src.len()];
-    let mut column = vec![f64::NAN; ny];
-    let mut filtered = vec![f64::NAN; ny];
-    for i in 0..nx {
-        for j in 0..ny {
-            column[j] = horizontal[j * nx + i];
-        }
-        sliding_extrema_line(&column, radius, &mut filtered, want_max);
-        for j in 0..ny {
-            output[j * nx + i] = filtered[j];
-        }
-    }
-
-    output
+    let wide = columns(radius);
+    !(0..=radius).any(|step| {
+        (j >= step && beyond(j - step, wide.0, wide.1)) || (step > 0 && j + step < ny && beyond(j + step, wide.0, wide.1))
+    })
 }
 
 fn percentile_pair(values: &[f64], low_percent: usize, high_percent: usize) -> Option<(f64, f64)> {
@@ -4823,6 +4769,35 @@ fn percentile_pair(values: &[f64], low_percent: usize, high_percent: usize) -> O
     Some((low, high))
 }
 
+type HighsAndLows = (Vec<(usize, usize, f64, f64)>, Vec<(usize, usize, f64, f64)>);
+
+/// One field that lies over maps as contours, and its highs and lows, found once: the same heights and pressures lie
+/// over many products.
+struct ContouredField {
+    data: Vec<f64>,
+    nx: usize,
+    ny: usize,
+    marks: OnceLock<Option<HighsAndLows>>,
+}
+
+static CONTOURED_FIELDS: Kept<ContouredField> = Kept::new(16, 192 << 20);
+
+fn contoured_field(data: &[f64], nx: usize, ny: usize) -> Arc<ContouredField> {
+    CONTOURED_FIELDS.get_or(
+        |_| false,
+        |kept| (kept.nx, kept.ny) == (nx, ny) && crate::shared::same_bits(&kept.data, data),
+        size_of_val(data),
+        || ContouredField { data: data.to_vec(), nx, ny, marks: OnceLock::new() },
+    )
+}
+
+fn shared_extrema_candidates(data: &[f64], nx: usize, ny: usize, stride: usize) -> Option<HighsAndLows> {
+    if stride != 1 {
+        return extrema_candidates_strided(data, nx, ny, stride);
+    }
+    contoured_field(data, nx, ny).marks.get_or_init(|| extrema_candidates_strided(data, nx, ny, 1)).clone()
+}
+
 /// The H and L marks a contour layer shows on this picture, chosen before any contour label is placed, so that the
 /// labels keep clear of them.
 fn extrema_marks(
@@ -4839,7 +4814,7 @@ fn extrema_marks(
     let wide = wide_extrema(layout, overlay, pixel_points);
     let candidates = match &wide {
         Some(marks) if analysis_stride == 1 => Some(marks.clone()),
-        _ => extrema_candidates_strided(source_data, source_nx, source_ny, analysis_stride),
+        _ => shared_extrema_candidates(source_data, source_nx, source_ny, analysis_stride),
     };
     let Some((highs, lows)) = candidates else {
         return Vec::new();
@@ -5190,8 +5165,6 @@ fn extrema_candidates_strided(
     if nx <= edge.saturating_mul(2) || ny <= edge.saturating_mul(2) {
         return None;
     }
-    let local_max = sliding_window_extrema(&smoothed, nx, ny, window, true);
-    let local_min = sliding_window_extrema(&smoothed, nx, ny, window, false);
     let Some((p20, p90)) = percentile_pair(data, 20, 90) else {
         return None;
     };
@@ -5206,10 +5179,10 @@ fn extrema_candidates_strided(
                 continue;
             }
             let raw_value = data[idx];
-            if raw_value > p90 && val == local_max[idx] {
+            if raw_value > p90 && leads_its_window(&smoothed, nx, ny, j, i, window, true) {
                 highs.push((j, i, raw_value, val));
             }
-            if raw_value < p20 && val == local_min[idx] {
+            if raw_value < p20 && leads_its_window(&smoothed, nx, ny, j, i, window, false) {
                 lows.push((j, i, raw_value, val));
             }
         }
@@ -5404,13 +5377,13 @@ fn wind_along_grid(
         let length = a.hypot(b);
         (length > 0.0 && length.is_finite()).then(|| (a / length, b / length))
     };
-    let Some(projection) = projection.filter(|p| p.lat_lon.len() >= nx * ny) else {
+    let Some(projection) = projection.filter(|p| p.points() >= nx * ny) else {
         return unit(u, v);
     };
     let (ci, cj) = ((i.round().max(0.0) as usize).min(nx - 1), (j.round().max(0.0) as usize).min(ny - 1));
     let flat = projection.projection.is_cartesian();
     let at = |i: usize, j: usize| {
-        let (lat, lon) = projection.lat_lon[j * nx + i];
+        let (lat, lon) = projection.at(j * nx + i).unwrap_or((f32::NAN, f32::NAN));
         (lat as f64, lon as f64)
     };
     let east_scale = if flat { 1.0 } else { at(ci, cj).0.to_radians().cos() };
@@ -5764,7 +5737,7 @@ fn projected_transport_direction(
     u: f64, v: f64, width: u32, height: u32,
 ) -> Option<(f64, f64)> {
     let Some(projection) = projection else { return Some((u, v)); };
-    let &(lat, lon) = projection.lat_lon.get(idx)?;
+    let (lat, lon) = projection.at(idx)?;
     let (lat, lon) = (lat as f64, lon as f64);
     // A flat model plane: kilometres, not degrees, with east right and north up.
     if projection.projection.is_cartesian() { return Some((u, v)); }
@@ -5789,7 +5762,7 @@ fn barb_on_map_north(
     const POLE_ROW_DEG: f64 = 89.99;
     let turned = || {
         let projection = projection.filter(|p| !p.projection.is_cartesian())?;
-        let &(lat, lon) = projection.lat_lon.get(idx)?;
+        let (lat, lon) = projection.at(idx)?;
         let lat = (lat as f64).clamp(-POLE_ROW_DEG, POLE_ROW_DEG);
         let (east, north) = map_east_north(projection, lat, lon as f64, width, height)?;
         let (le, ln) = (east.0.hypot(east.1), north.0.hypot(north.1));
@@ -6043,6 +6016,50 @@ fn draw_contour_fill(
     }
 }
 
+/// Put the field's picture on the canvas. `rect` is the drawn rectangle where the clip is a plain one (`Some(None)`:
+/// the whole map); any other clip is asked pixel by pixel.
+fn blit_raster(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    raster: &RgbaImage,
+    clip_mask: Option<&RgbaImage>,
+    rect: Option<Option<LocalRect>>,
+) {
+    let (map_w, map_h) = (layout.map_w.min(raster.width()) as usize, layout.map_h.min(raster.height()) as usize);
+    let canvas_w = img.width() as usize;
+    let canvas_h = img.height() as usize;
+    let (map_x, map_y) = (layout.map_x as usize, layout.map_y as usize);
+    if map_w == 0 || map_h == 0 || map_x >= canvas_w || map_y >= canvas_h {
+        return;
+    }
+    let (columns, rows, mask) = match rect {
+        Some(None) => (0..map_w, 0..map_h, None),
+        Some(Some(rect)) => (
+            (rect.min_x as usize).min(map_w)..(rect.max_x as usize + 1).min(map_w),
+            (rect.min_y as usize).min(map_h)..(rect.max_y as usize + 1).min(map_h),
+            None,
+        ),
+        None => (0..map_w, 0..map_h, clip_mask),
+    };
+    let columns = columns.start..columns.end.min(canvas_w - map_x).max(columns.start);
+    let source_w = raster.width() as usize;
+    let source = raster.as_raw();
+    let target: &mut [u8] = img.as_mut();
+    for py in rows.start..rows.end.min(canvas_h - map_y) {
+        let from = &source[(py * source_w + columns.start) * 4..(py * source_w + columns.end) * 4];
+        let to_start = ((map_y + py) * canvas_w + map_x + columns.start) * 4;
+        let to = &mut target[to_start..to_start + from.len()];
+        let (from, _) = from.as_chunks::<4>();
+        let (to, _) = to.as_chunks_mut::<4>();
+        for (k, (from, to)) in from.iter().zip(to).enumerate() {
+            if mask.is_some_and(|mask| mask.get_pixel((columns.start + k) as u32, py as u32).0[3] == 0) {
+                continue;
+            }
+            draw::blend_rgba(to, *from);
+        }
+    }
+}
+
 fn draw_variable_layers(
     img: &mut RgbaImage,
     data: &[f64],
@@ -6050,12 +6067,13 @@ fn draw_variable_layers(
     nx: usize,
     opts: &RenderOpts,
     layout: &Layout,
-    projected_pixels: Option<&[Option<(f32, f32)>]>,
+    grid_on_map: Option<&Arc<GridOnMap>>,
     domain_frame_rect: Option<LocalRect>,
     overlay_padding_px: u32,
     polygon_clip_rect: (i32, i32, i32, i32),
     canvas_background: Rgba,
 ) -> VariableLayerTiming {
+    let projected_pixels = grid_on_map.map(|grid| &grid.pixels()[..]);
     if let Some(ref extent) = opts.map_extent {
         draw_projected_polygons(
             img,
@@ -6101,6 +6119,7 @@ fn draw_variable_layers(
             ny,
             nx,
             pixel_points,
+            opts.raster_sample_mode,
             layout.map_w,
             layout.map_h,
         ),
@@ -6121,11 +6140,11 @@ fn draw_variable_layers(
             layout.map_w,
             layout.map_h,
         ),
-        (None, Some(pixel_points), _, _) => rasterize::rasterize_projected_grid(
+        (None, Some(_), _, _) => rasterize::rasterize_shared_grid(
             data,
             ny,
             nx,
-            pixel_points,
+            grid_on_map.expect("projected pixels come from it"),
             &opts.cmap,
             opts.raster_sample_mode,
             layout.map_w,
@@ -6176,19 +6195,13 @@ fn draw_variable_layers(
         )),
         _ => None,
     };
-    let raster_frame_clip_mask = if matches!(
+    let raster_frame_clip_mask: Option<Arc<RgbaImage>> = if matches!(
         opts.domain_frame,
         Some(frame) if frame.clear_outside && matches!(frame.source, DomainFrameSource::RasterAlpha)
     ) {
-        match (opts.projected_grid.as_ref(), projected_pixels) {
-            (Some(grid), Some(pixel_points)) => Some(rasterize::rasterize_projected_coverage_mask(
-                grid.ny,
-                grid.nx,
-                pixel_points,
-                layout.map_w,
-                layout.map_h,
-            )),
-            _ => build_alpha_clip_mask(&map_img),
+        match grid_on_map {
+            Some(grid) => Some(Arc::clone(grid.coverage())),
+            _ => build_alpha_clip_mask(&map_img).map(Arc::new),
         }
     } else {
         None
@@ -6196,7 +6209,7 @@ fn draw_variable_layers(
     let effective_domain_frame_rect = effective_domain_frame_rect(
         opts,
         &map_img,
-        raster_frame_clip_mask.as_ref(),
+        raster_frame_clip_mask.as_deref(),
         domain_frame_rect,
         overlay_padding_px,
     );
@@ -6225,11 +6238,12 @@ fn draw_variable_layers(
                     .and_then(|bounds| inset_rect(bounds, inset))
             })
     });
-    let rect_domain_clip_mask =
-        domain_clip_rect.map(|rect| build_rect_clip_mask(layout.map_w, layout.map_h, rect));
+    let rect_domain_clip_mask = domain_clip_rect.map(|rect| rect_clip_mask(layout.map_w, layout.map_h, rect));
+    // The clip is a plain rectangle, or there is none: every map of this canvas then shows the same base map strokes.
+    let plain_clip = raster_frame_clip_mask.is_none() && projection_clip_mask.is_none();
     let domain_clip_mask = raster_frame_clip_mask
-        .as_ref()
-        .or(rect_domain_clip_mask.as_ref());
+        .as_deref()
+        .or(rect_domain_clip_mask.as_deref().map(RectMask::image));
     let combined_clip_mask = match (domain_clip_mask, projection_clip_mask.as_ref()) {
         (Some(domain), Some(projection)) => Some(intersect_alpha_clip_masks(domain, projection)),
         _ => None,
@@ -6240,35 +6254,7 @@ fn draw_variable_layers(
         .or(projection_clip_mask.as_ref());
 
     let raster_blit_start = Instant::now();
-    for py in 0..layout.map_h {
-        for px in 0..layout.map_w {
-            if let Some(mask) = draw_clip_mask {
-                if mask.get_pixel(px, py).0[3] == 0 {
-                    continue;
-                }
-            }
-            let src = map_img.get_pixel(px, py);
-            let a = src.0[3];
-            if a == 0 {
-                continue;
-            }
-            if a == 255 {
-                img.put_pixel(layout.map_x + px, layout.map_y + py, *src);
-            } else {
-                draw::blend_pixel(
-                    img,
-                    (layout.map_x + px) as i32,
-                    (layout.map_y + py) as i32,
-                    Rgba {
-                        r: src.0[0],
-                        g: src.0[1],
-                        b: src.0[2],
-                        a,
-                    },
-                );
-            }
-        }
-    }
+    blit_raster(img, layout, &map_img, draw_clip_mask, plain_clip.then_some(domain_clip_rect));
     for fill in &opts.contour_fills {
         draw_contour_fill(img, fill, opts, layout, projected_pixels, draw_clip_mask);
     }
@@ -6276,14 +6262,14 @@ fn draw_variable_layers(
 
     let linework_start = Instant::now();
     if let Some(ref extent) = opts.map_extent {
-        let lines = crate::admin1_density::thin_dense_admin1(
-            &opts.projected_lines,
-            extent,
-            layout.map_w,
-            layout.map_h,
-            opts.supersampled_by,
-        );
-        draw_projected_lines(img, layout, extent, &lines, opts.presentation, draw_clip_mask);
+        if plain_clip {
+            draw_base_map_lines(img, layout, extent, opts, rect_domain_clip_mask.as_deref());
+        } else {
+            let lines = crate::admin1_density::thin_dense_admin1(
+                &opts.projected_lines, extent, layout.map_w, layout.map_h, opts.supersampled_by,
+            );
+            draw_projected_lines(img, layout, extent, &lines, opts.presentation, draw_clip_mask);
+        }
     }
     let linework_ms = linework_start.elapsed().as_millis();
 
@@ -6318,14 +6304,12 @@ fn draw_variable_layers(
     }
     contour_profile.extrema_ms = contour_profile.extrema_ms.saturating_add(extrema_start.elapsed().as_millis());
     for contour in &opts.contours {
-        contour_profile.add(draw_contours(
-            img,
-            layout,
-            contour,
-            projected_pixels,
-            draw_clip_mask,
-            &mut contour_label_placer,
-        ));
+        contour_profile.add(match grid_on_map.filter(|_| plain_clip) {
+            Some(grid) => {
+                draw_shared_contours(img, layout, contour, grid, rect_domain_clip_mask.as_deref(), &mut contour_label_placer)
+            }
+            None => draw_contours(img, layout, contour, projected_pixels, draw_clip_mask, &mut contour_label_placer),
+        });
     }
     let contour_line_ms = contour_start.elapsed().as_millis();
 
@@ -6333,26 +6317,13 @@ fn draw_variable_layers(
     // The projected grid's own footprint: every barb glyph lies wholly inside it.  A frame with no
     // domain frame (a whole-globe Robinson view) has no other edge, and an anchor on the outermost
     // row (the poles' flat edges, the limbs) drew its shaft and feathers past the globe's edge.
-    let barb_footprint_mask = if opts.barbs.is_empty() {
-        None
-    } else {
-        match (opts.projected_grid.as_ref(), projected_pixels) {
-            (Some(grid), Some(pixel_points)) => Some(rasterize::rasterize_projected_coverage_mask(
-                grid.ny,
-                grid.nx,
-                pixel_points,
-                layout.map_w,
-                layout.map_h,
-            )),
-            _ => None,
-        }
-    };
+    let barb_footprint_mask = grid_on_map.filter(|_| !opts.barbs.is_empty()).map(|grid| grid.coverage().as_ref());
     let mut quiver_keys = Vec::new();
     for barb in &opts.barbs {
         // A layer with points that hold no wind (off a limited-area mesh) keeps its glyphs inside
         // its own data; a layer valid everywhere draws exactly as before.
         let data_mask = barb_data_mask(layout, barb, projected_pixels);
-        let footprint = data_mask.as_ref().or(barb_footprint_mask.as_ref());
+        let footprint = data_mask.as_ref().or(barb_footprint_mask);
         if barb.quiver.is_some() {
             quiver_keys.extend(quiver::draw_quivers(
                 img,
@@ -7210,6 +7181,7 @@ fn render_to_image_profile_inner(
     nx: usize,
     opts: &RenderOpts,
 ) -> (RgbaImage, RenderImageTiming) {
+    let _timed = rustwx_core::timings::span("draw", "image");
     let total_start = Instant::now();
     let layout_start = Instant::now();
     let has_title = opts.title.is_some()
@@ -7247,12 +7219,13 @@ fn render_to_image_profile_inner(
     let layout_ms = layout_start.elapsed().as_millis();
 
     let projected_pixel_start = Instant::now();
-    let projected_pixels = match (&opts.projected_grid, &opts.map_extent) {
+    let grid_on_map = match (&opts.projected_grid, &opts.map_extent) {
         (Some(grid), Some(extent)) if grid.nx == nx && grid.ny == ny => {
-            Some(projected_grid_to_pixels_cached(grid, extent, &layout))
+            Some(crate::drawing_context::grid_on_map(grid, extent, layout.map_w, layout.map_h))
         }
         _ => None,
     };
+    let projected_pixels = grid_on_map.as_ref().map(|grid| &grid.pixels()[..]);
     let projected_pixel_ms = projected_pixel_start.elapsed().as_millis();
     let overlay_padding_px = overlay_frame_padding_px(opts, &layout);
     let planned_full_frame = layout
@@ -7261,7 +7234,7 @@ fn render_to_image_profile_inner(
     let domain_frame_rect = match (
         opts.domain_frame,
         opts.projected_grid.as_ref(),
-        projected_pixels.as_deref(),
+        grid_on_map.as_ref(),
     ) {
         // A planned map is the grid's own box, edge to edge: the frame is
         // the whole map rectangle, with no coverage scan that could leave
@@ -7271,15 +7244,12 @@ fn render_to_image_profile_inner(
             layout.map_w,
             layout.map_h,
         ),
-        (Some(frame), Some(grid), Some(pixel_points))
+        (Some(frame), Some(_), Some(grid))
             if matches!(frame.source, DomainFrameSource::ProjectedGrid) =>
         {
             compute_projected_domain_frame_rect(
                 frame,
-                grid,
-                pixel_points,
-                layout.map_w,
-                layout.map_h,
+                grid.coverage(),
                 overlay_padding_px,
                 // An inverse-raster render is, by construction, a regular
                 // lat/lon field resampled into a different presentation
@@ -7341,7 +7311,7 @@ fn render_to_image_profile_inner(
         nx,
         opts,
         &layout,
-        projected_pixels.as_deref(),
+        grid_on_map.as_ref(),
         domain_frame_rect,
         overlay_padding_px,
         polygon_clip_rect,
@@ -7355,7 +7325,7 @@ fn render_to_image_profile_inner(
         &mut img,
         &layout,
         opts,
-        projected_pixels.as_deref(),
+        projected_pixels,
         effective_domain_frame_rect,
         variable_timing.domain_clip_rect,
         variable_timing.projection_clip_mask_present,
@@ -7684,24 +7654,14 @@ pub(crate) fn crop_canvas_whitespace(
         return (img.clone(), (0, 0));
     }
 
-    let mut min_x = img.width();
-    let mut max_x = 0;
-    let mut min_y = img.height();
-    let mut max_y = 0;
-    for y in 0..img.height() {
-        for x in 0..img.width() {
-            if !pixel_matches_background(*img.get_pixel(x, y), background) {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
-    }
-
-    if min_x > max_x || min_y > max_y {
+    let inked = |y: &u32| pixel_row(img, *y).iter().any(|px| !pixel_matches_background(image::Rgba(*px), background));
+    let (Some((min_x, max_x)), Some(min_y), Some(max_y)) = (
+        inked_columns(img, background, None),
+        (0..img.height()).find(inked),
+        (0..img.height()).rev().find(inked),
+    ) else {
         return (img.clone(), (0, 0));
-    }
+    };
 
     let crop_x = min_x.saturating_sub(pad);
     let crop_y = min_y.saturating_sub(pad);
@@ -7721,6 +7681,12 @@ pub(crate) fn crop_canvas_whitespace(
     )
 }
 
+fn pixel_row(img: &RgbaImage, y: u32) -> &[[u8; 4]] {
+    let bytes = img.width() as usize * 4;
+    img.as_raw()[y as usize * bytes..(y as usize + 1) * bytes].as_chunks().0
+}
+
+#[inline]
 fn pixel_matches_background(px: image::Rgba<u8>, background: Rgba) -> bool {
     if px.0[3] <= 6 {
         return true;
@@ -7762,17 +7728,19 @@ fn centring_right(layout: &Layout, opts: &RenderOpts, frame_rect: Option<LocalRe
 /// The inked columns of `rows` (all rows when None), or None when nothing there is inked.
 fn inked_columns(img: &RgbaImage, background: Rgba, rows: Option<(u32, u32)>) -> Option<(u32, u32)> {
     let (top, bottom) = rows.unwrap_or((0, img.height()));
-    let mut min_x = img.width();
-    let mut max_x = 0;
+    let ink = |px: &[u8; 4]| !pixel_matches_background(image::Rgba(*px), background);
+    let (mut min_x, mut end_x) = (img.width() as usize, 0usize);
+    // Each row is read from both sides, only as far as it can widen what the rows above gave.
     for y in top.min(img.height())..bottom.min(img.height()) {
-        for x in 0..img.width() {
-            if !pixel_matches_background(*img.get_pixel(x, y), background) {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-            }
+        let row = pixel_row(img, y);
+        if let Some(x) = row[..min_x].iter().position(ink) {
+            min_x = x;
+        }
+        if let Some(x) = row[end_x..].iter().rposition(ink) {
+            end_x += x + 1;
         }
     }
-    (min_x <= max_x).then_some((min_x, max_x))
+    (min_x < end_x).then(|| (min_x as u32, end_x as u32 - 1))
 }
 
 /// gpuwm addition (VENDOR.md): centre on the inked columns of `rows` only -- the plot rows, map and colour bar, which
@@ -7809,16 +7777,17 @@ pub(crate) fn center_horizontal_canvas_content_on_rows(
     }
 
     let mut centered = RgbaImage::from_pixel(img.width(), img.height(), background.to_image_rgba());
+    let width = img.width() as usize;
+    let by = shift.unsigned_abs() as usize;
+    let plain = background.to_image_rgba().0;
     for y in 0..img.height() {
-        for x in 0..img.width() {
-            let pixel = *img.get_pixel(x, y);
-            if pixel_matches_background(pixel, background) {
-                continue;
-            }
-
-            let dest_x = x as i64 + shift;
-            if (0..img.width() as i64).contains(&dest_x) {
-                centered.put_pixel(dest_x as u32, y, pixel);
+        let from = pixel_row(img, y);
+        let row = y as usize * width * 4;
+        let to = centered.as_flat_samples_mut().samples[row..row + width * 4].as_chunks_mut::<4>().0;
+        let (from, to) = if shift > 0 { (&from[..width - by], &mut to[by..]) } else { (&from[by..], &mut to[..width - by]) };
+        for (from, to) in from.iter().zip(to) {
+            if *from != plain && !pixel_matches_background(image::Rgba(*from), background) {
+                *to = *from;
             }
         }
     }
@@ -7830,6 +7799,7 @@ pub fn encode_rgba_png_profile_with_options(
     image: &RgbaImage,
     options: &PngWriteOptions,
 ) -> (Vec<u8>, u128) {
+    let _timed = rustwx_core::timings::span("draw", "png");
     let encode_start = Instant::now();
     // Filter selection note: `Adaptive` tries all 5 filter types per
     // scanline and picks the best — that's expensive (~30-40% of encode
@@ -7888,18 +7858,6 @@ pub fn render_to_png(data: &[f64], ny: usize, nx: usize, opts: &RenderOpts) -> V
     render_to_png_profile(data, ny, nx, opts).0
 }
 
-#[cfg(test)]
-fn reset_projected_pixel_cache_for_tests() {
-    PROJECTED_PIXEL_CACHE.with(|cache_cell| {
-        *cache_cell.borrow_mut() = None;
-    });
-    PROJECTED_PIXEL_CACHE_MISSES.with(|count| count.set(0));
-}
-
-#[cfg(test)]
-fn projected_pixel_cache_miss_count_for_tests() -> usize {
-    PROJECTED_PIXEL_CACHE_MISSES.with(Cell::get)
-}
 
 mod quiver;
 

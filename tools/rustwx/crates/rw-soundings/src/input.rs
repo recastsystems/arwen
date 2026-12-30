@@ -214,9 +214,9 @@ pub fn read(source: &Source, points: &[Point]) -> Res<Vec<Frame>> {
 const P0: f64 = 100_000.0; // Pa
 const KAPPA: f64 = 0.2857142857; // Rd / Cp
 const G: f64 = 9.80665;
-const PROFILE_VARS: [&str; 17] = [
+const PROFILE_VARS: [&str; 18] = [
     "P", "PB", "T", "QVAPOR", "PH", "PHB", "W", "U", "V", "PSFC", "HGT", "T2", "Q2", "U10", "V10",
-    "COSALPHA", "SINALPHA",
+    "COSALPHA", "SINALPHA", "XLONG",
 ];
 
 /// One variable over a box of (level, row, column), row-major like the file.
@@ -358,7 +358,11 @@ fn column(f: &WrfFile, s: &Stencil, read: &Reader) -> Res<RawColumn> {
     let w_mass = |k, j, i| 0.5 * (v("W", k, j, i) + v("W", k + 1, j, i));
     // Rotation must precede horizontal interpolation. WRF stores grid-relative winds.
     let ca = |j, i| v("COSALPHA", 0, j, i);
-    let sa = |j, i| v("SINALPHA", 0, j, i);
+    let south = f.southern_stand_lon();
+    let sa = |j, i| match south {
+        Some(stand_lon) => wrf_core::file::earth_sine(v("SINALPHA", 0, j, i), v("XLONG", 0, j, i), stand_lon),
+        None => v("SINALPHA", 0, j, i),
+    };
     let earth_u = |u: f64, vv: f64, j, i| u * ca(j, i) - vv * sa(j, i);
     let earth_v = |u: f64, vv: f64, j, i| vv * ca(j, i) + u * sa(j, i);
     // Hydrostatic conversion of WRF vertical velocity to pressure velocity (Pa/s).
@@ -662,7 +666,9 @@ pub fn wrf_grid(f: &WrfFile, path: &std::path::Path, ti: usize) -> Res<WrfGrid> 
         .map(|&name| Ok((name, raw.window(name, (0, 1), (0, ny), cols)?)))
         .collect::<Res<_>>()?;
     let mut take = |name: &str| planes.remove(name).ok_or_else(|| format!("{name} was not read"));
-    let (ca, sa) = (take("COSALPHA")?, take("SINALPHA")?);
+    let (ca, mut sa) = (take("COSALPHA")?, take("SINALPHA")?);
+    f.earth_sines(&mut sa, ti).map_err(err)?;
+    let sa = sa;
     // Rotation must precede horizontal interpolation. WRF stores grid-relative winds.
     let earth = |us: &[f64], vs: &[f64], out_u: &mut [f64], out_v: &mut [f64], at: usize| {
         for (r, ((u, v), (eu, ev))) in us.iter().zip(vs).zip(out_u.iter_mut().zip(out_v.iter_mut())).enumerate() {

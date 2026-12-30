@@ -52,8 +52,8 @@ fn sample_place_label_request() -> MapRenderRequest {
     .unwrap();
     let mut request = MapRenderRequest::contour_only(field);
     request.projected_domain = Some(rustwx_render::ProjectedDomain {
-        x: vec![0.0, 1.0, 0.0, 1.0],
-        y: vec![0.0, 0.0, 1.0, 1.0],
+        x: vec![0.0, 1.0, 0.0, 1.0].into(),
+        y: vec![0.0, 0.0, 1.0, 1.0].into(),
         extent: rustwx_render::ProjectedExtent {
             x_min: 0.0,
             x_max: 1.0,
@@ -612,8 +612,8 @@ fn place_labels_use_the_panel_frame_not_the_native_latlon_one() {
     .unwrap();
     let mut request = MapRenderRequest::contour_only(field);
     request.projected_domain = Some(rustwx_render::ProjectedDomain {
-        x: vec![-753_981.0, 753_981.0, -753_981.0, 753_981.0],
-        y: vec![-1_038_328.0, -1_038_328.0, 287_071.0, 287_071.0],
+        x: vec![-753_981.0, 753_981.0, -753_981.0, 753_981.0].into(),
+        y: vec![-1_038_328.0, -1_038_328.0, 287_071.0, 287_071.0].into(),
         extent: rustwx_render::ProjectedExtent {
             x_min: -753_981.0,
             x_max: 753_981.0,

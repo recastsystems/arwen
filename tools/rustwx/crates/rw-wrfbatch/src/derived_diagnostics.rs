@@ -1,7 +1,6 @@
 //! WRF native-field binding for named derived heat, fire and lightning products.
 use super::{
-    OwnedDerivedField, WrfHourFields, WrfProcessOptions, WrfProductGroup, compute_var,
-    push_canonical_values,
+    OwnedDerivedField, WrfHourFields, WrfProcessOptions, WrfProductGroup, push_canonical_values, shared_var,
 };
 use rayon::prelude::*;
 use rustwx_calc::derived_heat::{self, ThermoColumns};
@@ -9,6 +8,7 @@ use rustwx_calc::lightning_threat;
 use rustwx_calc::{SurfaceInputs, compute_surface_thermo};
 use rustwx_core::{CanonicalField, FieldSelector, GridProjection, LatLonGrid};
 use wrf_core::WrfFile;
+use wrf_core::file::SharedField;
 
 pub(super) const PRODUCTS: &[(&str, CanonicalField)] = &[
     ("wbgt_2m", CanonicalField::Wbgt),
@@ -68,24 +68,18 @@ fn read(
     ti: usize,
     name: &str,
     shape: &[usize],
-    units: Option<&str>,
-) -> Result<Vec<f64>, String> {
-    let v = compute_var(f, name, ti, units)?;
-    if v.shape != shape || v.data.len() != shape.iter().product::<usize>() {
-        return Err(format!("{name}: expected {shape:?}, got {:?}", v.shape));
+) -> Result<SharedField, String> {
+    let v = shared_var(f, name, ti)?;
+    if v.len() != shape.iter().product::<usize>() {
+        return Err(format!("{name}: expected {shape:?}, got {} values", v.len()));
     }
     // WRF fill values can be finite. Never turn a fill value into an extreme
-    // heat or flash prediction.
-    Ok(v.data
-        .into_par_iter()
-        .map(|x| {
-            if x.is_finite() && x.abs() < 1e30 {
-                x
-            } else {
-                f64::NAN
-            }
-        })
-        .collect())
+    // heat or flash prediction. A field without any is read as it is, not copied.
+    let holds = |x: &f64| x.is_finite() && x.abs() < 1e30;
+    if v.par_iter().with_min_len(4096).all(holds) {
+        return Ok(v);
+    }
+    Ok(std::sync::Arc::new(v.par_iter().map(|x| if holds(x) { *x } else { f64::NAN }).collect()))
 }
 fn push(
     out: &mut WrfHourFields,
@@ -99,6 +93,7 @@ fn push(
     if !selected(o, name) {
         return;
     }
+    let _timed = rustwx_core::timings::span("place", name);
     let v = v.into_par_iter().map(|x| x as f32).collect();
     if let Some((_, field)) = PRODUCTS.iter().find(|r| r.0 == name) {
         push_canonical_values(out, g, proj, name, FieldSelector::surface(*field), units, v);
@@ -175,15 +170,16 @@ fn surface_group(
     proj: Option<GridProjection>,
     o: &WrfProcessOptions,
 ) {
+    let _timed = rustwx_core::timings::span("calc", "surface_heat_fire");
     let plane = [f.ny, f.nx];
     // This separate surface group does not require microphysics or radiation.
     if SURFACE.iter().any(|name| *name != "vpd_2m" && selected(o, name)) {
         let surface = (|| -> Result<Vec<(&str, &str, Vec<f64>)>, String> {
-            let ps = read(f, ti, "PSFC", &plane, None)?;
-            let t = read(f, ti, "T2", &plane, None)?;
-            let q = read(f, ti, "Q2", &plane, None)?;
-            let u = read(f, ti, "U10", &plane, None)?;
-            let v = read(f, ti, "V10", &plane, None)?;
+            let ps = read(f, ti, "PSFC", &plane)?;
+            let t = read(f, ti, "T2", &plane)?;
+            let q = read(f, ti, "Q2", &plane)?;
+            let u = read(f, ti, "U10", &plane)?;
+            let v = read(f, ti, "V10", &plane)?;
             let s = compute_surface_thermo(
                 g.shape,
                 SurfaceInputs {
@@ -222,11 +218,11 @@ fn surface_group(
     // it. Only T2/Q2/PSFC are needed; absent winds cannot block VPD.
     if selected(o, "vpd_2m") {
         let result = (|| -> Result<Vec<f64>, String> {
-            let ps = read(f, ti, "PSFC", &plane, None)?;
-            let t = read(f, ti, "T2", &plane, None)?;
-            let q = read(f, ti, "Q2", &plane, None)?;
-            let pressure_hpa: Vec<_> = ps.into_iter().map(|p| p / 100.0).collect();
-            let temperature_c: Vec<_> = t.into_iter().map(|t| t - 273.15).collect();
+            let ps = read(f, ti, "PSFC", &plane)?;
+            let t = read(f, ti, "T2", &plane)?;
+            let q = read(f, ti, "Q2", &plane)?;
+            let pressure_hpa: Vec<_> = ps.iter().map(|p| p / 100.0).collect();
+            let temperature_c: Vec<_> = t.iter().map(|t| t - 273.15).collect();
             rustwx_calc::compute_vpd_from_pressure_temperature_and_mixing_ratio(
                 &pressure_hpa, &temperature_c, &q,
             ).map_err(|e| e.to_string())
@@ -249,7 +245,7 @@ fn surface_group(
 fn downward_shortwave_from_net(f: &WrfFile, ti: usize, plane: &[usize]) -> Result<(Vec<f64>, String), String> {
     let mut tried = Vec::new();
     for (gsw, albedo) in [("GSW", "ALBEDO"), ("MPAS_GSW", "MPAS_SFC_ALBEDO")] {
-        match (read(f, ti, gsw, plane, None), read(f, ti, albedo, plane, None)) {
+        match (read(f, ti, gsw, plane), read(f, ti, albedo, plane)) {
             (Ok(net), Ok(albedo_values)) => {
                 return Ok((swdown_from_net(&net, &albedo_values), format!("from {gsw} / (1 - {albedo})")));
             }
@@ -276,25 +272,26 @@ fn wbgt_group(
     proj: Option<GridProjection>,
     o: &WrfProcessOptions,
 ) {
+    let _timed = rustwx_core::timings::span("calc", "wbgt");
     let cells = f.nx * f.ny;
     let plane = [f.ny, f.nx];
     let volume = [f.nz, f.ny, f.nx];
     if selected(o, "wbgt_2m") {
         let result = (|| -> Result<Vec<f64>, String> {
-            let ps = read(f, ti, "PSFC", &plane, None)?;
-            let t = read(f, ti, "T2", &plane, None)?;
-            let q = read(f, ti, "Q2", &plane, None)?;
-            let u = read(f, ti, "U10", &plane, None)?;
-            let v = read(f, ti, "V10", &plane, None)?;
-            let flux = read(f, ti, "HFX", &plane, None).ok();
-            let depth = read(f, ti, "PBLH", &plane, None).ok();
-            let sw = match read(f, ti, "SWDOWN", &plane, None) {
+            let ps = read(f, ti, "PSFC", &plane)?;
+            let t = read(f, ti, "T2", &plane)?;
+            let q = read(f, ti, "Q2", &plane)?;
+            let u = read(f, ti, "U10", &plane)?;
+            let v = read(f, ti, "V10", &plane)?;
+            let flux = read(f, ti, "HFX", &plane).ok();
+            let depth = read(f, ti, "PBLH", &plane).ok();
+            let sw = match read(f, ti, "SWDOWN", &plane) {
                 Ok(sw) => sw,
                 Err(missing) => {
                     let (sw, from) = downward_shortwave_from_net(f, ti, &plane)
                         .map_err(|why| format!("{missing}; {why}"))?;
                     out.notes.push(format!("wbgt_2m: downward shortwave {from}"));
-                    sw
+                    std::sync::Arc::new(sw)
                 }
             };
             let times = f.times().map_err(|e| e.to_string())?;
@@ -306,8 +303,8 @@ fn wbgt_group(
             // SRDT stability uses the native 2-10 m temperature difference.
             // Linear interpolation in AGL height, with T2 as the 2 m endpoint.
             let (temp, height) = rayon::join(
-                || read(f, ti, "temp", &volume, Some("K")),
-                || read(f, ti, "height_agl", &volume, Some("m")),
+                || read(f, ti, "temp", &volume),
+                || read(f, ti, "height_agl", &volume),
             );
             let (temp, height) = (temp?, height?);
             Ok((0..cells)
@@ -365,31 +362,31 @@ fn column_group(
     proj: Option<GridProjection>,
     o: &WrfProcessOptions,
 ) {
+    let _timed = rustwx_core::timings::span("calc", "fire_lightning_columns");
     let cells = f.nx * f.ny;
     let plane = [f.ny, f.nx];
     let volume = [f.nz, f.ny, f.nx];
     let result = (|| -> Result<(), String> {
         let staggered = [f.nz + 1, f.ny, f.nx];
-        let (((t, p), (q, h)), ((ph, phb), terrain)) = rayon::join(
+        let (((t, p), (q, h)), (geopotential, terrain)) = rayon::join(
             || {
                 rayon::join(
-                    || rayon::join(|| read(f, ti, "temp", &volume, Some("K")), || read(f, ti, "pres", &volume, Some("Pa"))),
-                    || rayon::join(|| read(f, ti, "QVAPOR", &volume, None), || read(f, ti, "height_agl", &volume, Some("m"))),
+                    || rayon::join(|| read(f, ti, "temp", &volume), || read(f, ti, "pres", &volume)),
+                    || rayon::join(|| read(f, ti, "QVAPOR", &volume), || read(f, ti, "height_agl", &volume)),
                 )
             },
             || {
                 rayon::join(
-                    || rayon::join(|| read(f, ti, "PH", &staggered, None), || read(f, ti, "PHB", &staggered, None)),
-                    || read(f, ti, "HGT", &plane, None),
+                    || read(f, ti, "geopotential_stag", &staggered),
+                    || read(f, ti, "HGT", &plane),
                 )
             },
         );
-        let (t, p, q, h, ph, phb, terrain) = (t?, p?, q?, h?, ph?, phb?, terrain?);
-        let interfaces: Vec<f64> = ph
+        let (t, p, q, h, geopotential, terrain) = (t?, p?, q?, h?, geopotential?, terrain?);
+        let interfaces: Vec<f64> = geopotential
             .par_iter()
-            .zip(&phb)
             .enumerate()
-            .map(|(j, (a, b))| (a + b) / 9.80665 - terrain[j % cells])
+            .map(|(j, phi)| phi / 9.80665 - terrain[j % cells])
             .collect();
         let c = ThermoColumns {
             cells,
@@ -419,14 +416,14 @@ fn column_group(
         }
         if selected(o, "hot_dry_windy") {
             let hdw = (|| {
-                let ps = read(f, ti, "PSFC", &plane, None)?;
-                let ts = read(f, ti, "T2", &plane, None)?;
-                let qs = read(f, ti, "Q2", &plane, None)?;
-                let us = read(f, ti, "U10", &plane, None)?;
-                let vs = read(f, ti, "V10", &plane, None)?;
+                let ps = read(f, ti, "PSFC", &plane)?;
+                let ts = read(f, ti, "T2", &plane)?;
+                let qs = read(f, ti, "Q2", &plane)?;
+                let us = read(f, ti, "U10", &plane)?;
+                let vs = read(f, ti, "V10", &plane)?;
                 let (u, v) = rayon::join(
-                    || read(f, ti, "ua", &volume, Some("m s-1")),
-                    || read(f, ti, "va", &volume, Some("m s-1")),
+                    || read(f, ti, "ua", &volume),
+                    || read(f, ti, "va", &volume),
                 );
                 let (u, v) = (u?, v?);
                 derived_heat::hot_dry_windy(c, &ps, &ts, &qs, &us, &vs, &u, &v)
@@ -446,8 +443,8 @@ fn column_group(
         {
             let ltg = (|| {
                 let ((w, qg), (qs, qi)) = rayon::join(
-                    || rayon::join(|| read(f, ti, "wa", &volume, Some("m s-1")), || read(f, ti, "QGRAUP", &volume, None)),
-                    || rayon::join(|| read(f, ti, "QSNOW", &volume, None), || read(f, ti, "QICE", &volume, None)),
+                    || rayon::join(|| read(f, ti, "wa", &volume), || read(f, ti, "QGRAUP", &volume)),
+                    || rayon::join(|| read(f, ti, "QSNOW", &volume), || read(f, ti, "QICE", &volume)),
                 );
                 let (w, qg, qs, qi) = (w?, qg?, qs?, qi?);
                 lightning_threat::mc_caul(c, &w, &qg, &qs, &qi)
@@ -491,6 +488,7 @@ fn pr92_group(
     proj: Option<GridProjection>,
     o: &WrfProcessOptions,
 ) -> Option<lightning_threat::Pr92Columns> {
+    let _timed = rustwx_core::timings::span("calc", "pr92_flash_rate");
     let cells = f.nx * f.ny;
     let volume = [f.nz, f.ny, f.nx];
     if !selected(o, PR92) {
@@ -498,8 +496,8 @@ fn pr92_group(
     }
     let columns = (|| {
         let (w, r) = rayon::join(
-            || read(f, ti, "wa", &volume, Some("m s-1")),
-            || read(f, ti, "dbz", &volume, Some("dBZ")),
+            || read(f, ti, "wa", &volume),
+            || read(f, ti, "dbz", &volume),
         );
         let (w, r) = (w?, r?);
         lightning_threat::Pr92Columns::of(&w, &r, f.nz, cells, 20.0)

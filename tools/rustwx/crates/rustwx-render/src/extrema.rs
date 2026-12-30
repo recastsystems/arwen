@@ -17,8 +17,8 @@
 /// The coordinates a contour field's marks and its whole-globe rules need.
 #[derive(Debug, Clone)]
 pub struct GridPlaces {
-    pub lat_deg: Vec<f32>,
-    pub lon_deg: Vec<f32>,
+    pub lat_deg: crate::SharedVec<f32>,
+    pub lon_deg: crate::SharedVec<f32>,
     pub nx: usize,
     pub ny: usize,
     /// The first and last columns are neighbours on the ground.
@@ -52,7 +52,7 @@ fn ground_km(a: (f32, f32), b: (f32, f32)) -> f64 {
 }
 
 impl GridPlaces {
-    pub fn new(lat_deg: &[f32], lon_deg: &[f32], nx: usize, ny: usize) -> Option<Self> {
+    pub fn new(lat_deg: &crate::SharedVec<f32>, lon_deg: &crate::SharedVec<f32>, nx: usize, ny: usize) -> Option<Self> {
         if nx < 8 || ny < 8 || lat_deg.len() != nx * ny || lon_deg.len() != nx * ny {
             return None;
         }
@@ -69,7 +69,7 @@ impl GridPlaces {
         let j = (0..ny).max_by(|a, b| row_km[*a].total_cmp(&row_km[*b]))?;
         let round = std::f64::consts::TAU * 6371.0 * f64::from(at(j, 0).0).to_radians().cos();
         let wraps = ground_km(at(j, 0), at(j, nx - 1)) < 1.6 * row_km[j] && row_km[j] * nx as f64 > 0.6 * round;
-        Some(Self { lat_deg: lat_deg.to_vec(), lon_deg: lon_deg.to_vec(), nx, ny, wraps, row_km, column_km })
+        Some(Self { lat_deg: lat_deg.clone(), lon_deg: lon_deg.clone(), nx, ny, wraps, row_km, column_km })
     }
 
     fn at(&self, k: usize) -> (f32, f32) {
@@ -353,7 +353,7 @@ mod tests {
             (15.0, 135.0, 30.0, 220.0),
         ];
         let data = field(&lat, &lon, &lows);
-        let places = GridPlaces::new(&lat, &lon, nx, ny).unwrap();
+        let places = GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).unwrap();
         assert!(places.wraps);
         let marks = wide_marks(&data, &places, false, 220.0, 2.0, |_| false);
         for (la, lo, ..) in lows {
@@ -377,7 +377,7 @@ mod tests {
         let (lat, lon, nx, ny) = globe(1.0);
         // two deep lows and, between them, pressure a little above its surroundings along one line only
         let data = field(&lat, &lon, &[(50.0, -170.0, 50.0, 700.0), (50.0, -140.0, 50.0, 700.0)]);
-        let places = GridPlaces::new(&lat, &lon, nx, ny).unwrap();
+        let places = GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).unwrap();
         let highs = wide_marks(&data, &places, true, 220.0, 3.0, |_| false);
         assert!(
             highs.iter().all(|m| ground_km((lat[m.j * nx + m.i], lon[m.j * nx + m.i]), (50.0, -155.0)) > 1_000.0),
@@ -390,7 +390,7 @@ mod tests {
         let (lat, lon, nx, ny) = globe(2.0);
         // both on a grid point, so that the grid holds their full depth
         let data = field(&lat, &lon, &[(46.0, 180.0, 40.0, 500.0), (46.0, 0.0, 20.0, 500.0)]);
-        let places = GridPlaces::new(&lat, &lon, nx, ny).unwrap();
+        let places = GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).unwrap();
         let depth = depth_of_lows(&data, &places);
         let at = |la: f32, lo: f32| (0..nx * ny).filter(|k| ground_km((lat[*k], lon[*k]), (la, lo)) < 300.0).map(|k| depth[k]).fold(0.0, f64::max);
         assert_eq!(at(46.0, 180.0), f64::INFINITY);
@@ -401,7 +401,7 @@ mod tests {
     fn a_low_astride_the_seam_is_one_low() {
         let (lat, lon, nx, ny) = globe(1.0);
         let data = field(&lat, &lon, &[(50.0, 180.0, 40.0, 500.0)]);
-        let places = GridPlaces::new(&lat, &lon, nx, ny).unwrap();
+        let places = GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).unwrap();
         let marks = wide_marks(&data, &places, false, 220.0, 2.0, |_| false);
         assert_eq!(marks.iter().filter(|m| m.value < 980.0).count(), 1, "{marks:?}");
     }

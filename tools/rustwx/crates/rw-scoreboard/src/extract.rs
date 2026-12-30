@@ -134,7 +134,8 @@ fn wrf(path: &str, request: &Value) -> Result<Native> {
         let v = fields.remove("v_wind_10m").unwrap();
         if f.variable("COSALPHA").is_some() && f.variable("SINALPHA").is_some() {
             let (_, _, c) = plane(&f, "COSALPHA")?;
-            let (_, _, s) = plane(&f, "SINALPHA")?;
+            let (_, _, mut s) = plane(&f, "SINALPHA")?;
+            f.earth_sines(&mut s, lon.iter().copied());
             if c.len() != u.len() || s.len() != u.len() {
                 return Err(fail("wind rotation coefficients differ from mass grid"));
             }

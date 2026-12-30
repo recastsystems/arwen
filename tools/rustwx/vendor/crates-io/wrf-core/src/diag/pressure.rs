@@ -4,6 +4,7 @@
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::WrfFile;
+use rayon::prelude::*;
 
 const G: f64 = 9.80665;
 const RD: f64 = 287.058;
@@ -39,7 +40,7 @@ pub fn compute_height_agl(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResu
 /// Height on staggered Z levels (m). `[nz_stag, ny, nx]`
 pub fn compute_zstag(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
     let geopt_stag = f.geopotential_stag(t)?;
-    Ok(geopt_stag.iter().map(|v| v / G).collect())
+    Ok(geopt_stag.par_iter().with_min_len(4096).map(|v| v / G).collect())
 }
 
 /// Full geopotential (m^2/s^2), destaggered. `[nz, ny, nx]`
@@ -77,7 +78,7 @@ pub fn compute_slp(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<
 
     let mut slp = vec![0.0f64; nxy];
 
-    slp.iter_mut().enumerate().for_each(|(ij, slp_val)| {
+    slp.par_iter_mut().enumerate().for_each(|(ij, slp_val)| {
         let p_sfc = pres[ij]; // k=0 surface pressure
 
         // Step 1: Find the level ~PCONST above the surface.
@@ -155,10 +156,10 @@ pub fn compute_omega(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Ve
     let tk = f.temperature(t)?;
     let qv = f.qvapor(t)?;
 
-    Ok(w.iter()
-        .zip(pres.iter())
-        .zip(tk.iter())
-        .zip(qv.iter())
+    Ok(w.par_iter().with_min_len(4096)
+        .zip(pres.par_iter().with_min_len(4096))
+        .zip(tk.par_iter().with_min_len(4096))
+        .zip(qv.par_iter().with_min_len(4096))
         .map(|(((w, p), t_k), q)| {
             let tv = t_k * (1.0 + 0.61 * q.max(0.0));
             let rho = p / (RD * tv);

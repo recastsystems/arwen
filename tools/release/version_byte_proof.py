@@ -157,6 +157,14 @@ def _hdf_expected(base, version, stamp='GPUWM_VERSION'):
                     for p in range(val+4,finish,16):
                         _put(blob,p-addr,8,_get(base,p,8)+heap_delta)
                         edits.append(dict(kind='moved dimension heap address',base_start=p,base_end=p+8))
+                elif name == 'REFERENCE_LIST':
+                    if (finish-val) % 16:
+                        raise ValueError('invalid reference-list entries')
+                    for p in range(val,finish,16):
+                        if _get(base,p,8) not in addresses:
+                            raise ValueError('a reference-list entry names no object of the file')
+                        _put(blob,p-addr,8,_get(base,p,8)+delta)
+                        edits.append(dict(kind='moved variable address',base_start=p,base_end=p+8))
         expected.extend(seal(blob))
         edits.append(dict(kind='object checksum',base_start=stop-4,base_end=stop))
     expected.extend(bytes(new_heap-len(expected)))

@@ -51,6 +51,11 @@ fn chrome_font(kind: FontKind) -> Option<&'static Font<'static>> {
     .or_else(|| get_font(kind))
 }
 
+/// The planned chrome's face for a style that sets its own letters (`crate::relief`).
+pub(crate) fn chrome_face(bold: bool) -> Option<&'static Font<'static>> {
+    chrome_font(if bold { FontKind::Bold } else { FontKind::Regular })
+}
+
 /// Font files a theme installed before the first glyph was drawn.  Read
 /// ahead of the environment override and the embedded faces; a path that
 /// does not load is reported once and that weight keeps the embedded face.
@@ -692,7 +697,7 @@ fn font_candidates(bold: bool) -> Vec<PathBuf> {
 /// time or a valid time that changes from frame to frame does not move
 /// the text after it: `F009` to `F010` stays put in a loop.  Every other
 /// glyph keeps its own advance and kerning.
-pub(crate) fn draw_text_px(
+pub fn draw_text_px(
     img: &mut RgbaImage,
     text: &str,
     x: i32,
@@ -725,7 +730,7 @@ pub(crate) fn draw_text_px(
 
 /// Width `draw_text_px` gives `text`: the advance of the last glyph,
 /// so right alignment lands on the same pixel frame after frame.
-pub(crate) fn text_width_px(text: &str, size_px: f32, bold: bool) -> u32 {
+pub fn text_width_px(text: &str, size_px: f32, bold: bool) -> u32 {
     let kind = if bold { FontKind::Bold } else { FontKind::Regular };
     let Some(font) = chrome_font(kind) else {
         return text.chars().count() as u32 * 8 * ((size_px / 12.0).round() as u32).max(1);
@@ -745,7 +750,7 @@ pub(crate) fn ascent_px(size_px: f32, bold: bool) -> f32 {
     }
 }
 
-pub(crate) fn line_height_px(size_px: f32, bold: bool) -> u32 {
+pub fn line_height_px(size_px: f32, bold: bool) -> u32 {
     let kind = if bold { FontKind::Bold } else { FontKind::Regular };
     match chrome_font(kind) {
         Some(font) => {

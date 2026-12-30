@@ -1,6 +1,7 @@
 //! Upward-positive geometric W on fixed AGL surfaces. This reads only W
 //! and geometry, so a named LES map never needs parcel or pressure volumes.
 
+use rayon::prelude::*;
 use rustwx_core::{FieldSelector, GridProjection, LatLonGrid};
 use wrf_core::WrfFile;
 
@@ -35,7 +36,7 @@ fn interpolate(
         ));
     }
     let mut out = vec![f32::NAN; cells];
-    for (cell, value) in out.iter_mut().enumerate() {
+    out.par_iter_mut().enumerate().for_each(|(cell, value)| {
         for k in 0..nz {
             let i = k * cells + cell;
             if z[i] == target && valid(w[i]) {
@@ -44,7 +45,7 @@ fn interpolate(
             }
         }
         if value.is_finite() {
-            continue;
+            return;
         }
         for k in 0..nz.saturating_sub(1) {
             let lo = k * cells + cell;
@@ -61,7 +62,7 @@ fn interpolate(
                 break;
             }
         }
-    }
+    });
     Ok(out)
 }
 
@@ -73,6 +74,7 @@ pub(crate) fn push(
     projection: Option<GridProjection>,
     options: &WrfProcessOptions,
 ) {
+    let _timed = rustwx_core::timings::span("calc", "vertical_velocity");
     let wanted: Vec<_> = PLANES
         .iter()
         .filter(|(name, _)| options.should_process("wa", Some(name), WrfProductGroup::Core))

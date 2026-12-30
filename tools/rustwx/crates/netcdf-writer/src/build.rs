@@ -887,11 +887,10 @@ impl Build<'_> {
                 objects.push(Object { name: dim.name.clone(), var: None, dims: vec![d], scale: Some(d), attrs: &[] });
             }
         }
-        let mut references = Vec::new();
-        for _ in &self.dims {
-            references.push(heap.objects.len());
-            heap.objects.push(vec![0; 8]);
-        }
+        let references: Vec<_> = objects
+            .iter()
+            .map(|o| crate::netcdf4::axis_entries(&mut heap, if o.scale.is_some() { 0 } else { o.dims.len() }))
+            .collect();
         let mut words_of = |attrs: &[BuildAttr]| -> Vec<Vec<Option<usize>>> {
             attrs
                 .iter()
@@ -933,7 +932,7 @@ impl Build<'_> {
             }
             Ok(out)
         };
-        let header = |k: usize, refs: &[(u64, u32)]| -> Result<Vec<u8>> {
+        let header = |k: usize, addresses: &[u64], refs: &[(u64, u32)]| -> Result<Vec<u8>> {
             let o = &objects[k];
             let shape: Vec<usize> = o.dims.iter().map(|&d| self.dims[d].len as usize).collect();
             let unlimited: Vec<bool> = o.dims.iter().map(|&d| self.dims[d].unlimited).collect();
@@ -1032,10 +1031,19 @@ impl Build<'_> {
                 };
                 m.push((12, cstring_attr("NAME", &label)?));
                 m.push((12, scalar_int_attr("_Netcdf4Dimid", d as i32)?));
+                let users: Vec<_> = objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, o)| o.scale.is_none())
+                    .flat_map(|(j, o)| o.dims.iter().enumerate().map(move |(axis, &on)| (j, axis, on)))
+                    .filter(|&(_, _, on)| on == d)
+                    .map(|(j, axis, _)| (addresses[j], axis as u32))
+                    .collect();
+                m.extend(crate::netcdf4::reference_list(&users)?.map(|b| (12, b)));
             } else if !o.dims.is_empty() {
                 let mut b = Vec::new();
-                for &d in &o.dims {
-                    b.extend(descriptor(1, references[d], refs)?);
+                for &id in &references[k] {
+                    b.extend(descriptor(1, id, refs)?);
                 }
                 m.push((12, attr("DIMENSION_LIST", crate::netcdf4::vlen_type(false), &[o.dims.len()], &b)?));
             }
@@ -1067,13 +1075,15 @@ impl Build<'_> {
         let mut addresses = vec![0u64; objects.len()];
         let empty = vec![(0u64, 1u32); heap.objects.len()];
         let mut at = start + root(&addresses, &empty)?.len() as u64;
-        for (k, address) in addresses.iter_mut().enumerate() {
-            *address = at;
-            at += header(k, &empty)?.len() as u64;
+        for k in 0..objects.len() {
+            addresses[k] = at;
+            at += header(k, &addresses, &empty)?.len() as u64;
         }
         at = (at + 7) & !7;
-        for (d, &id) in references.iter().enumerate() {
-            heap.objects[id] = addresses[scales[d]].to_le_bytes().to_vec();
+        for (o, ids) in objects.iter().zip(&references) {
+            for (&d, &id) in o.dims.iter().zip(ids) {
+                heap.objects[id] = addresses[scales[d]].to_le_bytes().to_vec();
+            }
         }
         let (refs, blocks, eof) = heap.layout(at);
         for (i, words) in texts.iter().enumerate() {
@@ -1086,7 +1096,7 @@ impl Build<'_> {
         }
         tail.extend(root(&addresses, &refs)?);
         for k in 0..objects.len() {
-            tail.extend(header(k, &refs)?);
+            tail.extend(header(k, &addresses, &refs)?);
         }
         tail.resize((at - tail_at) as usize, 0);
         for (_, b) in blocks {

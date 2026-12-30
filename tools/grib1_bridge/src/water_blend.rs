@@ -35,6 +35,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use crate::soil_fields::Shared;
 use crate::{ERR_DIMENSION, ERR_NONFINITE, ERR_NULL, ERR_PANIC, OK};
 
 /// A lake target's search found no water in the whole source window.
@@ -403,6 +404,37 @@ pub unsafe extern "C" fn gpuwm_component_fill_f64(
         OK
     }))
     .unwrap_or(ERR_PANIC)
+}
+
+/// Where points lie on a rising axis: the cell below each (0 to count - 2) and how far into it, as
+/// `numpy.interp(point, axis, arange(count))`, its floor and the rest give them.  A lost point stands in cell 0, its part
+/// lost.
+///
+/// # Safety
+/// `axis` holds `count` values, the others `points`.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_axis_places(axis: *const f64, count: usize, point: *const f64, points: usize, cell: *mut i64,
+                                           part: *mut f64, workers: usize) -> i32 {
+    crate::soil_fields::guarded(|| {
+        if points == 0 { return OK; }
+        if axis.is_null() || point.is_null() || cell.is_null() || part.is_null() { return ERR_NULL; }
+        if count < 2 { return ERR_DIMENSION; }
+        let axis = std::slice::from_raw_parts(axis, count);
+        let (point, cell, part) = (Shared::of(point), Shared(cell), Shared(part));
+        crate::parallel::run_ranges(points, crate::snow_points::share(points, workers), |start, stop| for at in start..stop {
+            let x = point.at(at);
+            if x.is_nan() { cell.put(at, 0); part.put(at, x); continue; }
+            let below = axis.partition_point(|&value| value <= x);
+            let place = if below == 0 { 0.0 } else if below == count { (count - 1) as f64 } else {
+                let j = below - 1;
+                if axis[j] == x { j as f64 } else { 1.0 / (axis[below] - axis[j]) * (x - axis[j]) + j as f64 }
+            };
+            let floor = (place.floor() as i64).clamp(0, count as i64 - 2);
+            cell.put(at, floor);
+            part.put(at, (place - floor as f64).clamp(0.0, 1.0));
+        });
+        OK
+    })
 }
 
 /// The corner blend of `masked_bilinear_sample`: per target, the corners

@@ -3801,6 +3801,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rustwx-atlas"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "rayon",
+ "rustwx-fast",
+ "rustwx-fields",
+ "rustwx-radarscreen",
+ "rustwx-render",
+ "serde_json",
+]
+
+[[package]]
 name = "rustwx-calc"
 version = "0.1.0"
 dependencies = [
@@ -3841,6 +3854,29 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.19",
+]
+
+[[package]]
+name = "rustwx-fast"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "memmap2",
+ "netcrust",
+ "rayon",
+ "rusttype",
+ "serde",
+ "serde_json",
+ "shapefile",
+]
+
+[[package]]
+name = "rustwx-fields"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3892,7 +3928,20 @@ dependencies = [
  "rustwx-render",
  "serde",
  "serde_json",
+ "sha2",
  "shapefile",
+]
+
+[[package]]
+name = "rustwx-radarscreen"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "image",
+ "netcrust",
+ "rayon",
+ "rusttype",
 ]
 
 [[package]]
@@ -3900,6 +3949,7 @@ name = "rustwx-render"
 version = "0.1.0"
 dependencies = [
  "cudarc",
+ "flate2",
  "font8x8",
  "image",
  "rayon",
@@ -4476,13 +4526,17 @@ dependencies = [
  "netcdf-writer",
  "netcrust",
  "rayon",
+ "rustwx-atlas",
  "rustwx-calc",
  "rustwx-core",
  "rustwx-cross-section",
  "rustwx-ensemble",
+ "rustwx-fast",
+ "rustwx-fields",
  "rustwx-io",
  "rustwx-models",
  "rustwx-products",
+ "rustwx-radarscreen",
  "rustwx-render",
  "rusty-weather",
  "rw-http",
@@ -4496,6 +4550,7 @@ dependencies = [
  "rw-scoreboard",
  "rw-store",
  "rw-wxtiles",
+ "rw-zstd",
  "serde",
  "serde_json",
  "sha2",

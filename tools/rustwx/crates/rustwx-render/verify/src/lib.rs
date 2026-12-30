@@ -73,8 +73,8 @@ pub fn synthetic_slanted_projected_domain(shape: GridShape) -> ProjectedDomain {
     }
 
     ProjectedDomain {
-        x,
-        y,
+        x: x.into(),
+        y: y.into(),
         extent: ProjectedExtent {
             x_min,
             x_max,

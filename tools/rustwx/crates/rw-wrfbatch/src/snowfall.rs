@@ -222,13 +222,17 @@ pub(crate) fn history_paths(path: &Path) -> Result<Vec<PathBuf>, String> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     if name.starts_with("wrfout_d") && name.as_bytes().get(10) == Some(&b'_') {
         let prefix = &name[..11];
-        let folder = path.parent().unwrap_or(Path::new("."));
-        for entry in std::fs::read_dir(folder).map_err(|e| e.to_string())? {
+        // A file named without a folder is in the current one; its neighbours are named the same way, so that the
+        // file itself is not read twice. Breakage: `gpuwm render wrfout_d01_... --products var:T2` in the run's own
+        // folder ended with "No such file or directory".
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let read = if folder.as_os_str().is_empty() { Path::new(".") } else { folder };
+        for entry in std::fs::read_dir(read).map_err(|e| format!("{}: {e}", read.display()))? {
             let entry = entry.map_err(|e| e.to_string())?;
             let n = entry.file_name();
             let n = n.to_string_lossy();
             if n.starts_with(prefix) && n.len() == prefix.len() + 19 {
-                paths.push(entry.path());
+                paths.push(folder.join(entry.file_name()));
             }
         }
         // A file of this folder is read once, under the name read above.
@@ -312,6 +316,63 @@ fn valid_label(unix: i64) -> String {
     chrono::DateTime::from_timestamp(unix, 0)
         .map(|time| time.format("%Y-%m-%d_%H:%M:%S").to_string())
         .unwrap_or_else(|| unix.to_string())
+}
+
+/// Whether this import only says which maps a run can draw (`rw_wrfbatch --list-products`, a column sample of the
+/// listed frames): whether a total can be made is asked, and nobody looks at the total.
+pub(crate) fn only_listing() -> bool {
+    wrf_core::file::column_sample_points().is_some()
+}
+
+/// The records a listing folds in place of the whole history `records` (in time order, the listed frame last): that
+/// frame itself for every earlier one with the same header, and one frame of each other header
+/// ([`WrfFile::header_kind`]).  The first record keeps its time, which every total begins at.  A history whose frames
+/// are alike is so answered from their headers, and one whose frames differ (a start frame without a counter, say) is
+/// refused where the whole fold refuses it, by the same code.
+///
+/// THE BREAKAGE THIS PREVENTS (a 450 x 369 x 49 run with a frame every 3 minutes, 28 Dec 2026): to list the maps of its
+/// last frame, each total since the start read the volumes of all 20 frames before it again, seven totals in turn:
+/// 54 GB and 2 minutes at the end of `gpuwm go`, whatever map was asked.
+pub(crate) fn records_a_listing_folds(
+    records: &[(i64, PathBuf, usize)],
+) -> Result<Vec<(i64, PathBuf, usize)>, String> {
+    let Some((listed, earlier)) = records.split_last() else {
+        return Ok(Vec::new());
+    };
+    let own = header_kind(&listed.1)?;
+    let mut seen = Vec::new();
+    let mut folded = Vec::new();
+    for (index, record) in earlier.iter().enumerate() {
+        let kind = header_kind(&record.1)?;
+        if kind == own {
+            if index == 0 {
+                folded.push((record.0, listed.1.clone(), listed.2));
+            }
+        } else if !seen.contains(&kind) {
+            folded.push(record.clone());
+            seen.push(kind);
+        }
+    }
+    folded.push(listed.clone());
+    Ok(folded)
+}
+
+type HeaderKind = std::sync::Arc<Vec<(String, Vec<usize>)>>;
+
+/// [`WrfFile::header_kind`] of the file at `path`, read once while its length and time of change stay as they are.
+fn header_kind(path: &Path) -> Result<HeaderKind, String> {
+    type Known = std::collections::HashMap<(PathBuf, u64, Option<std::time::SystemTime>), HeaderKind>;
+    static KNOWN: std::sync::LazyLock<std::sync::Mutex<Known>> = std::sync::LazyLock::new(Default::default);
+    let unreadable = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let about = std::fs::metadata(path).map_err(|e| unreadable(&e))?;
+    let key = (path.to_path_buf(), about.len(), about.modified().ok());
+    let known = || KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(kind) = known().get(&key) {
+        return Ok(kind.clone());
+    }
+    let kind = HeaderKind::new(WrfFile::open(path).map_err(|e| unreadable(&e))?.header_kind());
+    known().insert(key, kind.clone());
+    Ok(kind)
 }
 
 /// Integrate all records in (since,current], including records in a
@@ -423,6 +484,11 @@ fn window_cached(
     if records.windows(2).any(|r| r[0].0 == r[1].0) {
         return Err("duplicate snowfall valid time; refusing double counting".into());
     }
+    // The ends of the saved intervals: each needs a ratio where the ratio is NBM's.
+    let ends: Vec<i64> = records.iter().skip(1).map(|r| r.0).collect();
+    if only_listing() {
+        records = records_a_listing_folds(&records)?;
+    }
     let cells = file.ny * file.nx;
     let directory = path.parent().unwrap_or(Path::new(".")).to_path_buf();
     let name = path.file_name().and_then(|v| v.to_str()).unwrap_or("");
@@ -449,12 +515,12 @@ fn window_cached(
     // same cycle (crate::nbm_slr keeps the choice beside the history); the
     // choice is part of the memo's identity, so a total folded with one
     // cycle's ratios is never resumed with another's.
-    let nbm = match (ratio_grid, records.get(1)) {
+    let nbm = match (ratio_grid, ends.first()) {
         (Some(grid), Some(first)) => {
             let reference = axis
                 .reference_unix
                 .ok_or("NBM-ratio snowfall needs the run's initialization time")?;
-            Some(crate::nbm_slr::NbmRun::open(&directory, reference, first.0, &crate::nbm_slr::RunGrid::of(grid))?)
+            Some(crate::nbm_slr::NbmRun::open(&directory, reference, *first, &crate::nbm_slr::RunGrid::of(grid))?)
         }
         _ => None,
     };
@@ -495,6 +561,11 @@ fn window_cached(
             .map_err(|e| format!("{}: {e}", records[0].1.display()))?;
         (typed_counter(&records[0].1, records[0].2, method)?, vec![0.0; cells], start)
     };
+    if let (true, Some(run), Some(grid)) = (only_listing(), &nbm, ratio_grid) {
+        for end in ends.iter().filter(|end| **end > until) {
+            run.ratio(*end, &crate::nbm_slr::RunGrid::of(grid))?;
+        }
+    }
     // Kuchera across a frame this run wrote and someone removed would take
     // one end temperature for every interval the hole spans: refused by
     // name.  Intervals already folded into a memo were folded whole.
@@ -616,15 +687,7 @@ const TMAX_PLANE: &str = "column-tmax-500hpa-v1";
 /// The 500 hPa column temperature maximum of record `ti` of `f` (the file
 /// at `p`), from its memo when this unchanged file's own render saved it.
 fn column_tmax_remembered(f: &WrfFile, p: &Path, ti: usize, cells: usize) -> Result<Vec<f32>, String> {
-    if let Some(plane) = crate::source_memo::recall_frame_plane(p, ti, TMAX_PLANE, cells) {
-        return Ok(plane);
-    }
-    let stamp = crate::source_memo::file_stamp(p);
-    let plane = column_tmax_500(f, ti, cells)?;
-    if let Some(stamp) = &stamp {
-        crate::source_memo::remember_frame_plane(p, ti, TMAX_PLANE, stamp, &plane);
-    }
-    Ok(plane)
+    crate::source_memo::frame_plane(p, ti, TMAX_PLANE, cells, || column_tmax_500(f, ti, cells))
 }
 
 /// One replayed interval's inputs: the frozen accumulator of `records[index]`
@@ -740,6 +803,7 @@ pub(crate) fn push(
     projection: Option<GridProjection>,
     cache: &mut WindowCache,
 ) {
+    let _timed = rustwx_core::timings::span("calc", "snowfall");
     for &(slug, field) in PRODUCTS {
         if !options.should_process(
             &FieldSelector::surface(field).key(),
@@ -962,6 +1026,12 @@ fn model_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A frame named without its folder is in the current one: the lookup of its neighbours reads that folder, not "".
+    #[test]
+    fn a_frame_named_without_a_folder_has_a_history() {
+        let bare = Path::new("wrfout_d97_2026-01-01_00_00_00");
+        assert_eq!(history_paths(bare).unwrap(), [bare.to_path_buf()]);
+    }
     #[test]
     fn hand_computed_columns_and_ratio_branches() {
         let p = [90000., 80000., 50000., 49999.];

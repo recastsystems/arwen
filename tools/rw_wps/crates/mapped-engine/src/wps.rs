@@ -793,6 +793,15 @@ fn read_field(stream: &Path, f: &Field) -> Result<Vec<f64>> {
     Ok(values)
 }
 
+/// The Pa in one unit of a frame's pressure ladder, whose unit is the source
+/// mapping's word for it: 20CRv3's NetCDF files say `millibar`.
+fn pa_per_level_unit(units: &str) -> Option<f64> {
+    if units == "Pa" {
+        return Some(1.);
+    }
+    crate::ncdf::same_units(Some(units), "hPa").then_some(100.)
+}
+
 /// `wps --frameset DIR --composition JSON --contract JSON --valid-time ISO --out MET
 /// [--target-latlon SOUTH,WEST,DLAT,DLON,NX,NY]`.
 ///
@@ -919,7 +928,7 @@ pub fn run(arguments: &[String]) -> Result<Value> {
     if (target.is_none() && f.header["grid"]["projection"] != "regular_latitude_longitude")
         || f.header["grid"]["wind_basis"] != "earth_relative"
         || f.vertical_kind != "pressure"
-        || !["hPa", "Pa"].contains(&f.vertical_units.as_str())
+        || pa_per_level_unit(&f.vertical_units).is_none()
     {
         return Err(frame_invalid(
             "wps requires regular lat-lon (or --target-latlon), earth-relative winds and pressure levels",
@@ -1046,7 +1055,7 @@ pub fn run(arguments: &[String]) -> Result<Value> {
     let levels: Vec<f32> = f
         .vertical_values
         .iter()
-        .map(|v| (*v * if f.vertical_units == "hPa" { 100. } else { 1. }) as f32)
+        .map(|v| (*v * pa_per_level_unit(&f.vertical_units).unwrap_or(1.)) as f32)
         .collect();
     if levels.is_empty()
         || levels
@@ -1461,6 +1470,13 @@ mod land_sea_ice_code_tests {
 
     fn words(land: &[f64]) -> Result<Vec<f32>> {
         land.iter().map(|v| binary_land_word(*v)).collect()
+    }
+
+    #[test]
+    fn a_ladder_in_millibars_is_a_pressure_ladder() {
+        for (units, scale) in [("Pa", Some(1.)), ("hPa", Some(100.)), ("millibar", Some(100.)), ("m", None)] {
+            assert_eq!(pa_per_level_unit(units), scale, "{units}");
+        }
     }
 
     #[test]

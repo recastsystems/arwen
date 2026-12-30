@@ -53,6 +53,8 @@ pub fn join_all<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> Vec<T>
 
 pub fn run_ranges(length: usize, workers: usize, body: impl Fn(usize, usize) + Sync) {
     if length == 0 { return; }
+    // One worker asks for no count of cores and memory: that costs more than a small field.
+    if workers <= 1 || length == 1 { body(0, length); return; }
     let workers = workers.max(1).min(resources::available_workers()).min(length);
     if workers == 1 { body(0, length); return; }
     let ranges = crate::worker_ranges(length, workers);

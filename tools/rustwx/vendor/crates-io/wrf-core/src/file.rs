@@ -307,6 +307,26 @@ impl ColumnSample {
 
 /// A handle to a WRF output file with dimension caching and memoized fields.
 ///
+/// SINALPHA of one cell as the sine that turns this grid's winds to east and north
+/// (`u_east = u COSALPHA - v SINALPHA`), on a southern Lambert or polar grid.
+///
+/// WPS geogrid writes `sin(cone (STAND_LON - lon))` with no term for the hemisphere
+/// (WPS 4.7.0 `process_tile_module.F` `get_rotang`; `lc_cone` takes the absolute true latitudes), and WRF and
+/// gpuwm's strict numerics carry that word into wrfout. South of the equator the meridians close the other
+/// way, so the angle has the other sign there; metgrid multiplies by `hemi` for that reason.
+/// THE BREAKAGE THIS PREVENTS (25 Dec 2026): 10 m wind, soundings and `export-grib2 --winds earth` of such a
+/// file were turned by twice the map angle the wrong way, 9.6 degrees at 35 S on a 1,500 km domain.
+/// A file that carries the true sign (gpuwm's default) and one with no rotation (0) come back as they are.
+pub fn earth_sine(sin: f64, lon: f64, stand_lon: f64) -> f64 {
+    if northern_sign(sin, lon, stand_lon) { -sin } else { sin }
+}
+
+/// Whether a southern grid's SINALPHA has the sign of the northern formula: that of `STAND_LON - lon`.
+fn northern_sign(sin: f64, lon: f64, stand_lon: f64) -> bool {
+    let west = (stand_lon - lon + 180.0).rem_euclid(360.0) - 180.0;
+    sin * west > 0.0
+}
+
 /// When compiled with the `netcdf-backend` feature the file is read through
 /// the `netcdf` crate. When compiled with `pure-rust-reader`, classic NetCDF
 /// and NetCDF4/HDF5 files are read through Rust-only parsers.
@@ -317,10 +337,10 @@ pub struct WrfFile {
     #[cfg(feature = "netcdf-backend")]
     nc: netcdf::File,
     #[cfg(feature = "pure-rust-reader")]
-    hdf5: crate::pure_reader::PureRustFile,
+    hdf5: Arc<crate::pure_reader::PureRustFile>,
     /// The frame this file takes its static fields from (gpuwm quick-look frames, GPUWM_STATIC_FRAME).
     #[cfg(feature = "pure-rust-reader")]
-    static_frame: Option<crate::pure_reader::PureRustFile>,
+    static_frame: Option<Arc<crate::pure_reader::PureRustFile>>,
 
     /// Unstaggered grid dimensions.
     pub nx: usize,
@@ -335,7 +355,7 @@ pub struct WrfFile {
     pub dx: f64,
     pub dy: f64,
     /// Memoization cache keyed by `"{field}_{timeidx}"`.
-    cache: Mutex<HashMap<String, SharedField>>,
+    cache: SharedFields,
     cache_timeidx: Mutex<Option<usize>>,
     /// The column sample this file reads ([`set_column_sample`]); `None`
     /// reads the whole grid.  When set, `nx`/`ny`/`nx_stag`/`ny_stag` above
@@ -347,13 +367,18 @@ pub struct WrfFile {
     sampled_reads: Mutex<HashMap<(String, usize), SharedField>>,
     /// Whether `sample` is a band of rows ([`WrfFile::open_band`]).
     banded: bool,
+    /// The rows of a band that [`WrfFile::share_chunks`] was told of.
+    shared_rows: Option<std::ops::Range<usize>>,
     /// Answers about the whole frame ([`WrfFile::frame_holds_nonzero`]), shared by a file and its bands.
     frame_facts: FrameFacts,
+    /// One pass over the columns' parcels at a time ([`WrfFile::parcel_turn`]).
+    parcel_turn: Mutex<()>,
 }
 
-type FrameFacts = Arc<Mutex<HashMap<(String, usize), bool>>>;
+type FrameFacts = Arc<Mutex<HashMap<(String, usize), Arc<std::sync::OnceLock<bool>>>>>;
 
-pub type SharedField = Arc<[f64]>;
+pub use crate::shared_fields::SharedField;
+use crate::shared_fields::{on_makers, SharedFields};
 
 // ── netcdf-backend open / read_var / attribute helpers ──
 
@@ -388,13 +413,15 @@ impl WrfFile {
             nz_stag,
             dx,
             dy,
-            cache: Mutex::new(HashMap::new()),
+            cache: SharedFields::default(),
             cache_timeidx: Mutex::new(None),
             // The column sample is read by the pure-Rust reader only.
             sample: None,
             sampled_reads: Mutex::new(HashMap::new()),
             banded: false,
+            shared_rows: None,
             frame_facts: FrameFacts::default(),
+            parcel_turn: Mutex::new(()),
         })
     }
 
@@ -476,9 +503,26 @@ impl WrfFile {
     /// read holds the band's rows alone.  A frame of 74 million points is imported band by band this way, holding one
     /// band's 3-D fields at a time.
     pub fn open_band(&self, rows: std::ops::Range<usize>) -> WrfResult<Self> {
-        let mut band = Self::open_with(&self.path, Some(rows))?;
+        // The band reads through the frame's own reader: its headers are parsed and its chunks inflated once.
+        let mut band = Self::over(&self.path, Arc::clone(&self.hdf5), self.static_frame.clone(), Some(rows))?;
         band.frame_facts = Arc::clone(&self.frame_facts);
         Ok(band)
+    }
+
+    /// [`Self::open_band`] of one of the bands [`Self::share_chunks`] was told of.
+    pub fn open_shared_band(&self, rows: std::ops::Range<usize>) -> WrfResult<Self> {
+        let mut band = self.open_band(rows.clone())?;
+        band.shared_rows = Some(rows);
+        Ok(band)
+    }
+
+    /// The bands this frame will be read in, before the first one is opened: a chunk several of them read is inflated
+    /// once and held, `most_bytes` of them at most, until the last of those bands is dropped.
+    pub fn share_chunks(&self, bands: &[std::ops::Range<usize>], most_bytes: usize) {
+        self.hdf5.share_chunks(bands, most_bytes);
+        if let Some(frame) = &self.static_frame {
+            frame.share_chunks(bands, most_bytes / 4);
+        }
     }
 
     /// Whether this file is a band of rows of its frame ([`Self::open_band`]).
@@ -494,8 +538,9 @@ impl WrfFile {
         if nonzero(values) || !self.banded || !self.has_var(name) {
             return nonzero(values);
         }
-        let mut facts = self.frame_facts.lock().unwrap();
-        *facts.entry((name.to_string(), t)).or_insert_with(|| {
+        let fact = Arc::clone(self.frame_facts.lock().unwrap().entry((name.to_string(), t)).or_default());
+        // Read on the makers' threads: the bands that ask for it stand still, and none can be on the stack of the reading.
+        let read = || {
             let (Some(sample), Ok(shape)) = (&self.sample, self.hdf5.dataset_shape(name)) else {
                 return false;
             };
@@ -509,13 +554,29 @@ impl WrfFile {
                     _ => self.hdf5.read_f64_slice(name, t).is_ok_and(|values| nonzero(&values)),
                 }
             })
-        })
+        };
+        *fact.get_or_init(|| on_makers(read).unwrap_or(false))
+    }
+
+    /// The turn to lift parcels ([`crate::diag::parcels`]).
+    pub(crate) fn parcel_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.parcel_turn.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn open_with(path: &Path, rows: Option<std::ops::Range<usize>>) -> WrfResult<Self> {
+        let hdf5 = Arc::new(crate::pure_reader::PureRustFile::open(path)?);
+        let static_frame = Self::open_static_frame(path, &hdf5).map(Arc::new);
+        Self::over(path, hdf5, static_frame, rows)
+    }
+
+    /// A file, or the band `rows` of it, over readers already open.
+    fn over(
+        path: &Path,
+        hdf5: Arc<crate::pure_reader::PureRustFile>,
+        static_frame: Option<Arc<crate::pure_reader::PureRustFile>>,
+        rows: Option<std::ops::Range<usize>>,
+    ) -> WrfResult<Self> {
         let path = path.to_path_buf();
-        let hdf5 = crate::pure_reader::PureRustFile::open(&path)?;
-        let static_frame = Self::open_static_frame(&path, &hdf5);
 
         // Derive dimensions from the shape of known variables.
         // netCDF4/WRF stores dimension information as attributes of _nc4_non_coord variables
@@ -574,12 +635,14 @@ impl WrfFile {
             nz_stag,
             dx,
             dy,
-            cache: Mutex::new(HashMap::new()),
+            cache: SharedFields::default(),
             cache_timeidx: Mutex::new(None),
             sample,
             sampled_reads: Mutex::new(HashMap::new()),
             banded,
+            shared_rows: None,
             frame_facts: FrameFacts::default(),
+            parcel_turn: Mutex::new(()),
         })
     }
 
@@ -651,9 +714,10 @@ impl WrfFile {
     /// Returns data with the Time dimension removed.
     /// Only reads the bytes for the requested timestep (not the whole variable).
     pub fn read_var(&self, name: &str, t: usize) -> WrfResult<Vec<f64>> {
+        let _timed = crate::timings::span("read", name);
         let (reader, record) = match self.static_frame_for(name) {
             Some(frame) => (frame, 0),
-            None => (&self.hdf5, t),
+            None => (&*self.hdf5, t),
         };
         let Some(sample) = &self.sample else {
             return reader.read_f64_slice(name, record);
@@ -677,7 +741,7 @@ impl WrfFile {
         self.sampled_reads
             .lock()
             .unwrap()
-            .insert(key, Arc::<[f64]>::from(values.as_slice()));
+            .insert(key, Arc::new(values.clone()));
         Ok(values)
     }
 
@@ -691,7 +755,7 @@ impl WrfFile {
         if self.hdf5.has_dataset(name) || !Self::STATIC_FRAME_FIELDS.contains(&name) {
             return None;
         }
-        self.static_frame.as_ref().filter(|frame| frame.has_dataset(name))
+        self.static_frame.as_deref().filter(|frame| frame.has_dataset(name))
     }
 
     /// Read a global attribute as f64.
@@ -737,6 +801,30 @@ impl WrfFile {
         }
     }
 
+    /// What this file's header says a record of it carries: every variable with its size (the count of records left
+    /// out), by name, and the static fields it takes from its static frame.  No value is read.  Which fields can be
+    /// made from a frame is decided by this and by the code, so two frames of one run with the same header kind can
+    /// make the same ones.
+    pub fn header_kind(&self) -> Vec<(String, Vec<usize>)> {
+        let mut kind: Vec<(String, Vec<usize>)> = self
+            .hdf5
+            .dataset_names()
+            .into_iter()
+            .map(|name| {
+                let shape = self.hdf5.dataset_shape(&name).unwrap_or_default();
+                (name, shape.get(1..).unwrap_or_default().to_vec())
+            })
+            .collect();
+        kind.extend(
+            Self::STATIC_FRAME_FIELDS
+                .iter()
+                .filter(|name| self.static_frame_for(name).is_some())
+                .map(|name| (format!("{name} of the static frame"), Vec::new())),
+        );
+        kind.sort();
+        kind
+    }
+
     /// Expose the pure-Rust file handle for advanced use.
     pub fn hdf5(&self) -> &crate::pure_reader::PureRustFile {
         &self.hdf5
@@ -763,7 +851,7 @@ impl WrfFile {
     pub fn prepare_cache_for_time(&self, t: usize) {
         let mut cached_timeidx = self.cache_timeidx.lock().unwrap();
         if *cached_timeidx != Some(t) {
-            self.cache.lock().unwrap().clear();
+            self.cache.clear();
             *cached_timeidx = Some(t);
         }
     }
@@ -774,7 +862,7 @@ impl WrfFile {
     /// intermediates (full_pressure, temperature, etc.) do not persist
     /// beyond the computation that needed them.
     pub fn clear_cache(&self) {
-        self.cache.lock().unwrap().clear();
+        self.cache.clear();
         *self.cache_timeidx.lock().unwrap() = None;
     }
 
@@ -783,36 +871,50 @@ impl WrfFile {
     fn cached_or_compute(
         &self,
         key: &str,
-        f: impl FnOnce() -> WrfResult<Vec<f64>>,
+        f: impl FnOnce() -> WrfResult<Vec<f64>> + Send,
     ) -> WrfResult<SharedField> {
-        {
-            let cache = self.cache.lock().unwrap();
-            if let Some(v) = cache.get(key) {
-                return Ok(Arc::clone(v));
-            }
-        }
-        let result = Arc::<[f64]>::from(f()?);
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(key.to_string(), Arc::clone(&result));
-        Ok(result)
+        self.cache.get_or_make(key, || Ok(()), |()| f())
+    }
+
+    /// A stack of planes one family of diagnostics shares (the parcels, the storm motion and helicity), by `key`: made
+    /// once, by whoever asks first.
+    pub fn stack<I: Send>(
+        &self,
+        key: &str,
+        inputs: impl FnOnce() -> WrfResult<I>,
+        make: impl FnOnce(I) -> WrfResult<Vec<f64>> + Send,
+    ) -> WrfResult<SharedField> {
+        self.cache.get_or_make(key, inputs, make)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fields_made(&self) -> Vec<String> {
+        self.cache.made.lock().unwrap().clone()
     }
 
     /// Return a cached field by key, if present.
     pub fn cached_field(&self, key: &str) -> Option<SharedField> {
-        self.cache.lock().unwrap().get(key).map(Arc::clone)
+        self.cache.get(key)
     }
 
     /// Insert a precomputed field into the memoization cache.
     pub fn store_cached_field(&self, key: String, data: Vec<f64>) -> SharedField {
-        let result = Arc::<[f64]>::from(data);
-        let mut cache = self.cache.lock().unwrap();
-        if let Some(existing) = cache.get(&key) {
-            return Arc::clone(existing);
+        self.cache.put(key, data)
+    }
+
+    /// The file's own variable `name` at time `t` ([`Self::read_var`]), decoded once for all the products that read it.
+    pub fn raw(&self, name: &str, t: usize) -> WrfResult<SharedField> {
+        match name {
+            "QVAPOR" => return self.qvapor(t),
+            "PSFC" => return self.psfc(t),
+            "T2" => return self.t2(t),
+            "Q2" => return self.q2(t),
+            "U10" => return self.u10(t),
+            "V10" => return self.v10(t),
+            "HGT" => return self.terrain(t),
+            _ => {}
         }
-        cache.insert(key, Arc::clone(&result));
-        result
+        self.cached_or_compute(&format!("raw_{name}_{t}"), || self.read_var(name, t))
     }
 
     /// Full pressure = P + PB (Pa). Shape: `[nz, ny, nx]`.
@@ -838,10 +940,7 @@ impl WrfFile {
     /// Shape: `[nz, ny, nx]`.
     pub fn full_geopotential(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("geopt_{t}");
-        self.cached_or_compute(&key, || {
-            let ph = self.read_var("PH", t)?;
-            let phb = self.read_var("PHB", t)?;
-            let stag: Vec<f64> = ph.par_iter().with_min_len(4096).zip(phb.par_iter().with_min_len(4096)).map(|(a, b)| a + b).collect();
+        self.stack(&key, || self.geopotential_stag(t), |stag| {
             Ok(grid::destagger_z(&stag, self.nz_stag, self.ny, self.nx))
         })
     }
@@ -860,9 +959,7 @@ impl WrfFile {
     /// Temperature = theta * (p / p0)^kappa (K). Shape: `[nz, ny, nx]`.
     pub fn temperature(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("temp_{t}");
-        self.cached_or_compute(&key, || {
-            let theta = self.full_theta(t)?;
-            let pres = self.full_pressure(t)?;
+        self.stack(&key, || Ok((self.full_theta(t)?, self.full_pressure(t)?)), |(theta, pres)| {
             Ok(theta
                 .par_iter().with_min_len(4096)
                 .zip(pres.par_iter().with_min_len(4096))
@@ -874,8 +971,7 @@ impl WrfFile {
     /// Height MSL = geopotential / g (m). Shape: `[nz, ny, nx]`.
     pub fn height_msl(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("height_msl_{t}");
-        self.cached_or_compute(&key, || {
-            let geopt = self.full_geopotential(t)?;
+        self.stack(&key, || self.full_geopotential(t), |geopt| {
             Ok(geopt.par_iter().with_min_len(4096).map(|g| g / G).collect())
         })
     }
@@ -889,9 +985,7 @@ impl WrfFile {
     /// Height AGL = height_msl - terrain (m). Shape: `[nz, ny, nx]`.
     pub fn height_agl(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("height_agl_{t}");
-        self.cached_or_compute(&key, || {
-            let h = self.height_msl(t)?;
-            let ter = self.terrain(t)?;
+        self.stack(&key, || Ok((self.height_msl(t)?, self.terrain(t)?)), |(h, ter)| {
             let nxy = self.nxy();
             Ok(h.par_iter().with_min_len(4096)
                 .enumerate()
@@ -969,10 +1063,7 @@ impl WrfFile {
     /// Connected components smaller than the area threshold are marked as lakes.
     fn lake_mask(&self, t: usize, area_km2: f64) -> WrfResult<Vec<bool>> {
         let key = format!("lake_mask_{t}_{area_km2}");
-        let cached = {
-            let cache = self.cache.lock().unwrap();
-            cache.get(&key).map(Arc::clone)
-        };
+        let cached = self.cached_field(&key);
         if let Some(mask_f64) = cached {
             return Ok(mask_f64.iter().map(|v| *v > 0.5).collect());
         }
@@ -1047,16 +1138,7 @@ impl WrfFile {
             .collect();
 
         // Cache as f64
-        let mask_f64: SharedField = Arc::<[f64]>::from(
-            is_lake
-                .iter()
-                .map(|&b| if b { 1.0 } else { 0.0 })
-                .collect::<Vec<_>>(),
-        );
-        self.cache
-            .lock()
-            .unwrap()
-            .insert(key, Arc::clone(&mask_f64));
+        self.store_cached_field(key, is_lake.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect());
 
         Ok(is_lake)
     }
@@ -1100,6 +1182,17 @@ impl WrfFile {
         })
     }
 
+    /// The mass points' wind turned to east and north (m/s), `[east..., north...]`, each `[nz, ny, nx]`: the one rotation
+    /// every product that needs the wind over the earth reads.
+    pub fn earth_wind(&self, t: usize) -> WrfResult<SharedField> {
+        let key = format!("earth_wind_{t}");
+        self.stack(
+            &key,
+            || Ok((self.u_destag(t)?, self.v_destag(t)?, self.sinalpha(t)?, self.cosalpha(t)?)),
+            |(u, v, sin, cos)| Ok(crate::diag::wind::rotate_to_earth(&u, &v, &sin, &cos, self.nxy())),
+        )
+    }
+
     /// Latitude (degrees). Shape: `[ny, nx]`.
     pub fn xlat(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("xlat_{t}");
@@ -1115,7 +1208,35 @@ impl WrfFile {
     /// Sin of map-rotation angle. Shape: `[ny, nx]`.
     pub fn sinalpha(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("sinalpha_{t}");
-        self.cached_or_compute(&key, || self.map_rotation("SINALPHA", t, 0.0))
+        let inputs = || self.southern_stand_lon().map(|stand_lon| Ok((stand_lon, self.xlong(t)?))).transpose();
+        self.stack(&key, inputs, |southern| {
+            let mut sin = self.map_rotation("SINALPHA", t, 0.0)?;
+            if let Some((stand_lon, xlong)) = southern {
+                for (s, lon) in sin.iter_mut().zip(xlong.iter()) {
+                    *s = earth_sine(*s, *lon, stand_lon);
+                }
+            }
+            Ok(sin)
+        })
+    }
+
+    /// STAND_LON of a southern Lambert or polar grid, where the file's SINALPHA may carry WPS's northern
+    /// sign ([`earth_sine`]); None on every other grid.
+    pub fn southern_stand_lon(&self) -> Option<f64> {
+        let projected = matches!(self.global_attr_i32("MAP_PROJ"), Ok(1 | 2));
+        let southern = projected && self.global_attr_f64("TRUELAT1").is_ok_and(|v| v < 0.0);
+        if southern { self.global_attr_f64("STAND_LON").ok() } else { None }
+    }
+
+    /// A SINALPHA plane read from this file at time `t`, as the sine that turns its winds to east and north
+    /// ([`earth_sine`]).
+    pub fn earth_sines(&self, sin: &mut [f64], t: usize) -> WrfResult<()> {
+        if let Some(stand_lon) = self.southern_stand_lon() {
+            for (s, lon) in sin.iter_mut().zip(self.xlong(t)?.iter()) {
+                *s = earth_sine(*s, *lon, stand_lon);
+            }
+        }
+        Ok(())
     }
 
     /// Cos of map-rotation angle. Shape: `[ny, nx]`.
@@ -1145,8 +1266,7 @@ impl WrfFile {
     /// Pressure in hPa. Shape: `[nz, ny, nx]`.
     pub fn pressure_hpa(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("pressure_hpa_{t}");
-        self.cached_or_compute(&key, || {
-            let p = self.full_pressure(t)?;
+        self.stack(&key, || self.full_pressure(t), |p| {
             Ok(p.par_iter().with_min_len(4096).map(|v| v / 100.0).collect())
         })
     }
@@ -1154,8 +1274,7 @@ impl WrfFile {
     /// Temperature in Celsius. Shape: `[nz, ny, nx]`.
     pub fn temperature_c(&self, t: usize) -> WrfResult<SharedField> {
         let key = format!("temp_c_{t}");
-        self.cached_or_compute(&key, || {
-            let tk = self.temperature(t)?;
+        self.stack(&key, || self.temperature(t), |tk| {
             Ok(tk.par_iter().with_min_len(4096).map(|v| v - 273.15).collect())
         })
     }
@@ -1291,4 +1410,17 @@ fn interpolate_masked_2d(data: &[f64], mask: &[bool], ny: usize, nx: usize) -> V
         result[idx] = val;
     }
     result
+}
+
+/// A band dropped has read all it will: what the frame's reader holds for it alone is let go.
+#[cfg(feature = "pure-rust-reader")]
+impl Drop for WrfFile {
+    fn drop(&mut self) {
+        if let Some(rows) = &self.shared_rows {
+            self.hdf5.band_done(rows);
+            if let Some(frame) = &self.static_frame {
+                frame.band_done(rows);
+            }
+        }
+    }
 }

@@ -2,7 +2,7 @@
 use std::path::{Path,PathBuf};
 use netcrust::File;
 use rustwx_render::{Color,ColorScale,ContourLayer,DiscreteColorScale,ExtendMode};
-use crate::panel::{PanelRequest,render_panel_with_rgba};
+use crate::panel::{PanelRequest,render_panel_cells_with_rgba,render_panel_with_rgba};
 
 pub const PRODUCTS:[(&str,&str,&str,&str);5]=[
     ("fire_perimeter","FIRE_AREA","Fire perimeter", "1"),
@@ -290,14 +290,17 @@ pub fn render(products:&[String],config:&RenderConfig<'_>) -> Result<(usize,usiz
                 contours.push(ContourLayer {data:lfn,levels:vec![0.0],color:Color::rgba(88,12,25,255),
                     width:3,labels:false,show_extrema:false,pattern:Default::default(),major_every:None,major_width:None, rules: None});
                 let grid_label=match (attr("DX"),attr("SR_X")) { (Some(dx),Some(sr)) if sr>0.=>format!("{} m fire grid",(dx as f32)/(sr as f32)),_=>format!("{} x {} fire grid",shape[1],shape[0])};
-                render_panel_with_rgba(PanelRequest {lat_deg:&lat,lon_deg:&lon,projection:projection.as_ref(),ny:shape[0],nx:shape[1],values,
+                let panel=PanelRequest {lat_deg:&lat,lon_deg:&lon,projection:projection.as_ref(),ny:shape[0],nx:shape[1],values,
                     product_slug:slug.clone(),title:if *units=="1" {(*title).into()} else {format!("{title} ({units})")},
                     display_units:(*units).into(),scale:colors,cbar_tick_step:None,legend,
                     render_density:Default::default(),subtitle_left:config.source_label.into(),
                     subtitle_center:Some(format!("{domain} | {grid_label}{overlay_label}")),subtitle_right:format!("{time} UTC"),
                     width:config.width,height:config.height,contours,colorbar:*units!="1",
                     overlays:Some(&overlays),annotations:config.annotations,
-                    out_path:map_path(config.out_dir,&folder,slug,&time)},Some(pixels))
+                    out_path:map_path(config.out_dir,&folder,slug,&time)};
+                // Fuel models are kinds: a colour between two of them is a third model's, or none's.
+                if slug=="fire_fuel" {render_panel_cells_with_rgba(panel,pixels)}
+                else {render_panel_with_rgba(panel,Some(pixels))}
             })();
             match result {
                 Ok((output,reference))=>{
@@ -407,6 +410,58 @@ mod tests {
         // `d01-1km`, the folder the same run's smoke and weather maps take.
         assert!(folder.join("d01-1km").join("fire_ros").join("20250107").join("fire_ros_20250107T180000.png").is_file());
         assert!(!folder.join("d01").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    /// Fuel models are kinds: the map shows the listed colours alone, each cell whole. Fails before: the colours of
+    /// neighbouring cells were blended, so most of a mixed area was in colours the legend does not have.
+    #[test]
+    fn the_fuel_map_shows_listed_colours_only() {
+        use netcdf_writer::{AttrValue,NcFormat,NcType,NcWriter,Schema,VarData};
+        let folder=std::env::temp_dir().join(format!("sfire-fuel-{}",std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path=folder.join("wrfout_d01_2025-01-07_18_00_00");
+        let n=30usize;
+        let mut schema=Schema::new(NcFormat::Offset64);
+        let record=schema.def_dim("Time",0,true).unwrap();
+        let chars=schema.def_dim("DateStrLen",19,false).unwrap();
+        let rows=schema.def_dim("south_north_subgrid",n,false).unwrap();
+        let cols=schema.def_dim("west_east_subgrid",n,false).unwrap();
+        let mass_rows=schema.def_dim("south_north",2,false).unwrap();
+        let mass_cols=schema.def_dim("west_east",2,false).unwrap();
+        for (name,value) in [("IFIRE",2),("GRID_ID",1),("SR_X",10),("SR_Y",10)] {
+            schema.put_global_attr(name,AttrValue::Ints(vec![value])).unwrap();
+        }
+        for name in ["DX","DY"] {schema.put_global_attr(name,AttrValue::Floats(vec![1000.0])).unwrap();}
+        schema.put_global_attr("FIRE_COORDINATE_MODE",AttrValue::Text("geographic".into())).unwrap();
+        let times=schema.def_var("Times",NcType::Char,&[record,chars]).unwrap();
+        let mass:Vec<_>=["XLAT","XLONG"].iter()
+            .map(|name|schema.def_var(name,NcType::Float,&[record,mass_rows,mass_cols]).unwrap()).collect();
+        let planes:Vec<_>=["FXLAT","FXLONG","ZSF","LFN","NFUEL_CAT"].iter()
+            .map(|name|schema.def_var(name,NcType::Float,&[record,rows,cols]).unwrap()).collect();
+        let mut writer=NcWriter::create(&path,schema).unwrap();
+        writer.write_record(0,times,VarData::Char(b"2025-01-07_18:00:00")).unwrap();
+        writer.write_record(0,mass[0],VarData::F32(&[34.05,34.05,34.08,34.08])).unwrap();
+        writer.write_record(0,mass[1],VarData::F32(&[-118.55,-118.52,-118.55,-118.52])).unwrap();
+        let at=|k:usize|((k/n) as f32,(k%n) as f32);
+        let lat=(0..n*n).map(|k|34.05+0.0009*at(k).0+0.0001*at(k).1).collect::<Vec<f32>>();
+        let lon=(0..n*n).map(|k|-118.55+0.0011*at(k).1-0.0001*at(k).0).collect::<Vec<f32>>();
+        let fuel=(0..n*n).map(|k|[1.0,4.0,10.0,98.0][(k*7+k/n*3)%4]).collect::<Vec<f32>>();
+        let listed=scale_values("fire_fuel",&fuel).resolved_discrete().colors;
+        for (var,values) in planes.iter().zip([lat,lon,vec![100.0;n*n],vec![1.0;n*n],fuel]) {
+            writer.write_record(0,*var,VarData::F32(&values)).unwrap();
+        }
+        writer.finish().unwrap();
+        let inputs=vec![path.clone()];
+        let (rendered,_,failed,written)=render(&vec!["fire_fuel".into()],&RenderConfig {
+            inputs:&inputs,out_dir:&folder,frame:None,width:700,height:600,
+            source_label:"control",overlays:None,annotations:None}).unwrap();
+        assert_eq!((rendered,failed),(1,0));
+        let image=image::open(&written[0].0).unwrap().to_rgba8();let (w,h)=image.dimensions();
+        let middle=image.enumerate_pixels().filter(|(x,y,_)|(w*2/5..w*3/5).contains(x) && (h*2/5..h*3/5).contains(y))
+            .map(|(_,_,pixel)|pixel.0).collect::<Vec<_>>();
+        let hits=middle.iter().filter(|pixel|listed.iter().any(|c|[c.r,c.g,c.b]==pixel[..3])).count();
+        // The rest is the thin grid lines of latitude and longitude.
+        assert!(hits*100>middle.len()*90,"{hits} of {} pixels in a listed colour",middle.len());
         std::fs::remove_dir_all(folder).unwrap();
     }
     /// A fire map's path holds no character Windows refuses in a file name,

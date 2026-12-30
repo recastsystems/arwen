@@ -2,7 +2,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ureq::http::header::{CONTENT_LENGTH, CONTENT_RANGE, LOCATION};
@@ -552,6 +552,67 @@ fn now_millis() -> u128 {
         .as_millis()
 }
 
+/// The two clocks a wait is told with.  The date is all another process leaves in the state file, and it can be set
+/// while a program runs, forward and back.  `steady` counts seconds, only goes forward, and is what a wait is counted in.
+trait PaceClock {
+    fn date_ms(&self) -> u128;
+    fn steady(&self) -> Duration;
+    fn sleep(&self, wait: Duration);
+}
+
+struct ThisComputer;
+
+impl PaceClock for ThisComputer {
+    fn date_ms(&self) -> u128 {
+        now_millis()
+    }
+    fn steady(&self) -> Duration {
+        static BEGAN: OnceLock<Instant> = OnceLock::new();
+        BEGAN.get_or_init(Instant::now).elapsed()
+    }
+    fn sleep(&self, wait: Duration) {
+        std::thread::sleep(wait);
+    }
+}
+
+/// What this process itself sent and was told, in steady time: a date set forward makes the stamps in the state file
+/// look old, and must not let this process ask again before its time.
+#[derive(Default)]
+struct OwnPace {
+    state: PathBuf,
+    sent: Option<Duration>,
+    hold_until: Option<Duration>,
+}
+
+impl OwnPace {
+    /// The record for `state`; one kept for another state file says nothing about it.
+    fn of(&mut self, state: &Path) -> &mut Self {
+        if self.state != state {
+            *self = OwnPace { state: state.to_path_buf(), ..OwnPace::default() };
+        }
+        self
+    }
+    fn left(&self, steady: Duration, gap: Duration) -> Duration {
+        let next = self.sent.map_or(Duration::ZERO, |sent| sent + gap);
+        next.max(self.hold_until.unwrap_or_default()).saturating_sub(steady)
+    }
+}
+
+fn own_pace() -> &'static Mutex<OwnPace> {
+    static OWN: OnceLock<Mutex<OwnPace>> = OnceLock::new();
+    OWN.get_or_init(Default::default)
+}
+
+/// The stamps of the state file on the date as it is now.  A last request in the future was written before this
+/// computer's clock was set back: it counts as sent now, and of a cooldown is left what was left when it was written.
+///
+/// THE BREAKAGE (30 Dec 2026): taken as they stood, every NOMADS request waited until the old date came round again, an
+/// hour where the clock had been an hour ahead.  `gpuwm/nomads_governor.py` reads the same file by the same rule.
+fn stamps_on(now: u128, last_request_ms: u128, cooldown_until_ms: u128) -> (u128, u128) {
+    let ahead = last_request_ms.saturating_sub(now);
+    (last_request_ms - ahead, cooldown_until_ms.saturating_sub(ahead))
+}
+
 /// Read the shared pacing state: `(last_request_ms, cooldown_until_ms, sound)`.
 ///
 /// `sound` is false when the file EXISTS but carries no usable
@@ -651,12 +712,19 @@ fn acquire_nomads_rate_lock(state_path: &Path) -> Result<NomadsRateLock, String>
 }
 
 fn acquire_nomads_rate_lock_within(state_path: &Path, limit: Duration) -> Result<NomadsRateLock, String> {
+    take_nomads_rate_lock(state_path, limit, NOMADS_LOCK_STALE_AFTER)
+}
+
+fn take_nomads_rate_lock(state_path: &Path, limit: Duration, stale_after: Duration) -> Result<NomadsRateLock, String> {
     let lock_path = state_path.with_extension("lock");
     if let Some(parent) = lock_path.parent() {
         make_state_folder(parent);
     }
     let remedy = "remove it, or set RUSTWX_NOMADS_RATE_STATE to a file this account can write";
     let started = Instant::now();
+    // What the sentinel says, and since when this call has seen it say so: after a clock set back, the file's own date
+    // lies ahead and a sentinel nobody holds any more would never look old.
+    let mut seen: Option<(Option<String>, Instant)> = None;
     loop {
         match OpenOptions::new()
             .write(true)
@@ -668,7 +736,12 @@ fn acquire_nomads_rate_lock_within(state_path: &Path, limit: Duration) -> Result
                 return Ok(NomadsRateLock { path: lock_path });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if nomads_lock_is_stale(&lock_path) {
+                let says = fs::read_to_string(&lock_path).ok();
+                if seen.as_ref().is_none_or(|(text, _)| *text != says) {
+                    seen = Some((says, Instant::now()));
+                }
+                let unchanged = seen.as_ref().map_or(Duration::ZERO, |(_, since)| since.elapsed());
+                if unchanged > stale_after || nomads_lock_is_stale(&lock_path) {
                     match fs::remove_file(&lock_path) {
                         Ok(()) => continue,
                         Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => continue,
@@ -728,25 +801,27 @@ fn mark_nomads_rate_limited(url: &str, reason: &str) {
         return;
     }
     let cooldown = env_duration_ms("RUSTWX_NOMADS_COOLDOWN_MS", NOMADS_DEFAULT_COOLDOWN);
-    let state_path = nomads_state_path();
-    let _lock = match acquire_nomads_rate_lock(&state_path) {
-        Ok(lock) => lock,
-        Err(why) => {
-            // The cooldown cannot be recorded; the request that met the
-            // limit has already failed and is retried with its own backoff.
-            log_nomads_event(url, "cooldown_unrecorded", &why, None);
-            return;
-        }
-    };
-    let (last_request_ms, existing_cooldown_until_ms, _sound) = read_nomads_state(&state_path);
-    let now = now_millis();
-    if existing_cooldown_until_ms > now {
-        log_nomads_event(url, "cooldown_existing", reason, None);
-        return;
+    match hold_at(&ThisComputer, own_pace(), &nomads_state_path(), cooldown) {
+        Ok(true) => log_nomads_event(url, "cooldown", reason, None),
+        Ok(false) => log_nomads_event(url, "cooldown_existing", reason, None),
+        // The cooldown cannot be recorded; the request that met the
+        // limit has already failed and is retried with its own backoff.
+        Err(why) => log_nomads_event(url, "cooldown_unrecorded", &why, None),
     }
-    let cooldown_until_ms = now.saturating_add(cooldown.as_millis());
-    write_nomads_state(&state_path, last_request_ms, cooldown_until_ms);
-    log_nomads_event(url, "cooldown", reason, None);
+}
+
+/// Record a cooldown from now on; false when one is running already.
+fn hold_at(clock: &dyn PaceClock, own: &Mutex<OwnPace>, state_path: &Path, cooldown: Duration) -> Result<bool, String> {
+    let _lock = acquire_nomads_rate_lock(state_path)?;
+    let (last_request_ms, cooldown_until_ms, _sound) = read_nomads_state(state_path);
+    let now = clock.date_ms();
+    if stamps_on(now, last_request_ms, cooldown_until_ms).1 > now {
+        return Ok(false);
+    }
+    own.lock().unwrap_or_else(PoisonError::into_inner).of(state_path).hold_until = Some(clock.steady() + cooldown);
+    // Both stamps by one look at the clock, so the end of the hold is never further from the last request than it is long.
+    write_nomads_state(state_path, now, now.saturating_add(cooldown.as_millis()));
+    Ok(true)
 }
 
 fn pace_request(url: &str) -> crate::error::Result<()> {
@@ -758,41 +833,56 @@ fn pace_request(url: &str) -> crate::error::Result<()> {
         "RUSTWX_NOMADS_MIN_INTERVAL_MS",
         NOMADS_DEFAULT_MIN_REQUEST_GAP,
     );
-    let state_path = nomads_state_path();
+    pace_at(&ThisComputer, own_pace(), &nomads_state_path(), min_gap)
+        .map_err(|why| crate::RustmetError::Io(std::io::Error::other(why)))
+}
+
+/// Wait until the gap after the last request and any cooldown are over, then record a request as sent now.
+fn pace_at(clock: &dyn PaceClock, own: &Mutex<OwnPace>, state_path: &Path, min_gap: Duration) -> Result<(), String> {
     // An unusable state buys exactly one full gap, then this process
     // republishes a sound one. Charging it every round would spin forever
     // against a file nobody can parse: refusing to send is not the same as
     // refusing to finish.
     let mut corruption_paid = false;
+    // The stamps this call has waited out. While the file still holds them nobody has sent since, and the date is not
+    // asked again: set back during the wait, it would begin the wait anew.
+    let mut waited_out = None;
     loop {
-        let _lock = acquire_nomads_rate_lock(&state_path)
-            .map_err(|why| crate::RustmetError::Io(std::io::Error::other(why)))?;
+        let _lock = acquire_nomads_rate_lock(state_path)?;
 
-        let (mut last_request_ms, cooldown_until_ms, sound) = read_nomads_state(&state_path);
+        let (mut last_request_ms, cooldown_until_ms, sound) = read_nomads_state(state_path);
         if !sound {
             if !corruption_paid {
                 drop(_lock);
-                std::thread::sleep(min_gap);
+                clock.sleep(min_gap);
                 corruption_paid = true;
                 continue;
             }
             last_request_ms = 0; // the gap has been served in full
         }
-        let now = now_millis();
-        let sleep_until =
-            cooldown_until_ms.max(last_request_ms.saturating_add(min_gap.as_millis()));
-        if sleep_until > now {
+        let stamps = Some((last_request_ms, cooldown_until_ms));
+        let now = clock.date_ms();
+        let (last_request_ms, cooldown_until_ms) = stamps_on(now, last_request_ms, cooldown_until_ms);
+        let by_date = if stamps == waited_out {
+            0
+        } else {
+            cooldown_until_ms.max(last_request_ms.saturating_add(min_gap.as_millis())).saturating_sub(now)
+        };
+        let steady = clock.steady();
+        let of_own = own.lock().unwrap_or_else(PoisonError::into_inner).of(state_path).left(steady, min_gap);
+        let wait = Duration::from_millis(by_date.min(u64::MAX as u128) as u64).max(of_own);
+        if !wait.is_zero() {
             drop(_lock);
-            std::thread::sleep(Duration::from_millis(
-                (sleep_until - now).min(u64::MAX as u128) as u64,
-            ));
+            clock.sleep(wait);
+            waited_out = stamps;
             continue;
         }
-        if !write_nomads_state(&state_path, now, cooldown_until_ms) {
+        own.lock().unwrap_or_else(PoisonError::into_inner).of(state_path).sent = Some(steady);
+        if !write_nomads_state(state_path, now, cooldown_until_ms.min(now)) {
             // The record did not land, so the next process will not see this
             // request. Absorb the gap here instead of letting it send now.
             drop(_lock);
-            std::thread::sleep(min_gap);
+            clock.sleep(min_gap);
         }
         return Ok(());
     }
@@ -931,10 +1021,10 @@ impl DownloadClient {
         if let Some(range_header) = range_header {
             request = request.header("Range", range_header);
         }
-        let started = now_millis();
+        let started = Instant::now();
         let result = request.call();
         if is_nomads_url(url) {
-            let elapsed = now_millis().saturating_sub(started);
+            let elapsed = started.elapsed().as_millis();
             match &result {
                 Ok(response) => log_nomads_event(
                     url,
@@ -1729,6 +1819,7 @@ mod tests {
         read_nomads_state, write_nomads_state, DownloadClient, DownloadConfig, HeadOutcome,
         StallLimit, TransferProgress,
         acquire_nomads_rate_lock, acquire_nomads_rate_lock_within, default_nomads_state_path,
+        hold_at, pace_at, take_nomads_rate_lock, OwnPace, PaceClock,
     };
     use std::fs;
     use std::io::{Read, Write};
@@ -2429,6 +2520,144 @@ mod tests {
         let _ = fs::create_dir_all(&path);
         assert!(!write_nomads_state(&path, 1, 2));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A computer whose date can be set, `(once, by)`, also in the middle of the next wait.
+    struct SetClock {
+        date_ms: std::cell::Cell<i128>,
+        steady: std::cell::Cell<Duration>,
+        slept: std::cell::Cell<Duration>,
+        set_in_sleep: std::cell::Cell<i128>,
+    }
+
+    impl SetClock {
+        fn new() -> Self {
+            SetClock {
+                date_ms: std::cell::Cell::new(1_798_000_000_000),
+                steady: std::cell::Cell::new(Duration::from_secs(1)),
+                slept: Default::default(),
+                set_in_sleep: Default::default(),
+            }
+        }
+        fn set(&self, by_ms: i128) {
+            self.date_ms.set(self.date_ms.get() + by_ms);
+        }
+        /// How long `work` waits.
+        fn waits(&self, work: impl FnOnce(&Self)) -> Duration {
+            self.slept.set(Duration::ZERO);
+            work(self);
+            self.slept.get()
+        }
+    }
+
+    impl PaceClock for SetClock {
+        fn date_ms(&self) -> u128 {
+            self.date_ms.get() as u128
+        }
+        fn steady(&self) -> Duration {
+            self.steady.get()
+        }
+        fn sleep(&self, wait: Duration) {
+            self.steady.set(self.steady.get() + wait);
+            self.slept.set(self.slept.get() + wait);
+            self.date_ms.set(self.date_ms.get() + wait.as_millis() as i128 + self.set_in_sleep.take());
+        }
+    }
+
+    const SECOND: i128 = 1000;
+    const HOUR: i128 = 3600 * SECOND;
+    const DAY: i128 = 24 * HOUR;
+    const SET_BY: [i128; 6] = [-SECOND, -HOUR, -400 * DAY, SECOND, HOUR, 400 * DAY];
+    const GAP: Duration = Duration::from_millis(2500);
+    const HOLD: Duration = Duration::from_secs(900);
+
+    /// THE BREAKAGE: a clock set back left stamps in the future, and every request waited until that date came round.
+    /// The wait after another process's request is never longer than the gap, and the one after it is the gap again.
+    #[test]
+    fn a_clock_that_is_set_never_makes_the_gap_longer() {
+        let state = lock_scratch("clock_gap").join("nomads.state");
+        for by in SET_BY {
+            let clock = SetClock::new();
+            pace_at(&clock, &Mutex::new(OwnPace::default()), &state, GAP).unwrap(); // another process's request
+            clock.set(by);
+            let own = Mutex::new(OwnPace::default());
+            let first = clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap());
+            if by < 0 {
+                assert_eq!(first, GAP, "clock set by {by} ms");
+            } else {
+                assert!(first <= GAP, "clock set by {by} ms: waited {first:?}");
+            }
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), GAP, "clock set by {by} ms");
+            fs::remove_file(&state).unwrap();
+        }
+    }
+
+    /// The same for the pause after an over-rate-limit answer, whichever process was told; after it only the gap is left.
+    #[test]
+    fn a_clock_that_is_set_never_makes_a_cooldown_longer() {
+        let state = lock_scratch("clock_hold").join("nomads.state");
+        for by in SET_BY {
+            let clock = SetClock::new();
+            let other = Mutex::new(OwnPace::default());
+            pace_at(&clock, &other, &state, GAP).unwrap();
+            clock.set(by); // between a request and its answer
+            assert_eq!(hold_at(&clock, &other, &state, HOLD), Ok(true));
+            assert_eq!(hold_at(&clock, &other, &state, HOLD), Ok(false), "one is running");
+            clock.set(-by);
+            let own = Mutex::new(OwnPace::default());
+            let first = clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap());
+            if by > 0 {
+                assert_eq!(first, HOLD, "clock set by {by} ms and back");
+            } else {
+                assert!(first <= HOLD, "clock set by {by} ms and back: waited {first:?}");
+            }
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), GAP);
+            fs::remove_file(&state).unwrap();
+        }
+    }
+
+    /// What this process sent or was told itself it counts without the date: set forward, it does not ask too early.
+    #[test]
+    fn a_process_keeps_its_own_spacing_whatever_the_date_says() {
+        let state = lock_scratch("clock_own").join("nomads.state");
+        for by in SET_BY {
+            let (clock, own) = (SetClock::new(), Mutex::new(OwnPace::default()));
+            pace_at(&clock, &own, &state, GAP).unwrap();
+            clock.set(by);
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), GAP, "clock set by {by} ms");
+            assert_eq!(hold_at(&clock, &own, &state, HOLD), Ok(true));
+            clock.set(by);
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), HOLD, "clock set by {by} ms");
+            fs::remove_file(&state).unwrap();
+        }
+    }
+
+    /// A clock set during the wait neither begins it anew nor makes it longer.
+    #[test]
+    fn a_clock_set_during_the_wait_does_not_begin_it_anew() {
+        let state = lock_scratch("clock_during").join("nomads.state");
+        for by in SET_BY {
+            let clock = SetClock::new();
+            pace_at(&clock, &Mutex::new(OwnPace::default()), &state, GAP).unwrap();
+            clock.set_in_sleep.set(by);
+            let own = Mutex::new(OwnPace::default());
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), GAP, "clock set by {by} ms");
+            assert_eq!(clock.waits(|c| pace_at(c, &own, &state, GAP).unwrap()), GAP, "clock set by {by} ms");
+            fs::remove_file(&state).unwrap();
+        }
+    }
+
+    /// A sentinel left behind by a process of this number, dated ahead by a clock since set back, is taken over once it
+    /// has said the same for the stale time; its date alone would have kept it for ever.
+    #[test]
+    fn a_lock_dated_in_the_future_goes_stale_all_the_same() {
+        let state = lock_scratch("clock_lock").join("nomads.state");
+        let lock = state.with_extension("lock");
+        fs::write(&lock, format!("{} 0\n", std::process::id())).unwrap();
+        let ahead = std::time::SystemTime::now() + Duration::from_secs(400 * 24 * 3600);
+        fs::File::options().write(true).open(&lock).unwrap().set_modified(ahead).unwrap();
+        let taken = take_nomads_rate_lock(&state, Duration::from_secs(60), Duration::from_millis(200));
+        assert!(taken.is_ok(), "{:?}", taken.err());
     }
 
     fn lock_scratch(name: &str) -> PathBuf {

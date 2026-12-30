@@ -1055,13 +1055,7 @@ impl<'a> DecodeStream<'a> {
             let collection = decode_collection(mapping, files, progress)?;
             return Ok(Self::whole(mapping, collection));
         }
-        let mut invariant_fields: std::collections::BTreeSet<String> =
-            std::collections::BTreeSet::new();
-        for field in mapping.fields()? {
-            if field.time_binding() == Some("cycle_invariant") {
-                invariant_fields.insert(field.name.clone());
-            }
-        }
+        let invariant_fields = mapping.broadcast_fields()?;
         let declaration = mapping.grid_declaration()?;
         // Inventoried under a STAGED-BYTE BUDGET, not one object at a
         // time and not all of them at once.  The identity pass parses the

@@ -32,6 +32,7 @@ pub mod verification_io;
 pub mod verification_render;
 pub mod station_overlay;
 pub mod panel;
+pub mod quick;
 pub mod nextgen_products;
 pub mod ocean_products;
 pub mod ensemble_look;
@@ -49,6 +50,7 @@ pub mod nbm_slr;
 pub mod ptype_series;
 mod visibility;
 mod source_memo;
+pub mod frame_box;
 pub mod domain_naming;
 
 #[path = "grib_import.rs"]
@@ -69,6 +71,7 @@ pub mod keep_profile;
 
 pub mod obs_grid;
 pub mod scales;
+pub mod scale_rows;
 pub mod section;
 pub mod process_request;
 pub mod viewer_profile;
@@ -77,6 +80,9 @@ mod wrf_chart_planes;
 mod wrf_column_planes;
 mod ivt;
 
+pub mod atlas;
+/// Any variable of a file with the row of the field table that draws it.
+pub mod fields;
 pub mod cf_grid;
 pub mod gridded_verification;
 pub mod cf_render;

@@ -1,6 +1,6 @@
 //! Shared public preparation for structured and point grids.
 //! Extends the sibling coupled preparation using the same metadata and native stages.
-use crate::{Result,text,stage,grid,arrays,prepare};
+use crate::{Result,text,stage,grid,arrays,prepare,region,download::{host,say}};
 use chrono::{DateTime,Utc,Duration,Timelike};
 use rayon::prelude::*;
 use serde_json::{Value,json};
@@ -41,14 +41,26 @@ fn coarsen(g:&grid::Grid,f:usize,path:&Path)->Result<Value>{
     Ok(grid)
 }
 
-fn static_input(r:&Value,catalog:&Value,role:&str,start:&str,inputs:&Path)->Result<PathBuf>{
+/// The sea floor or the station table: the file named by hand, the one an earlier run kept, or the one fetched now.
+fn static_input(r:&Value,catalog:&Value,role:&str,start:&str,inputs:&Path,grid:&grid::Grid)->Result<PathBuf>{
     if let Some(path)=r["shared_inputs"][role].as_str(){
         let path=PathBuf::from(path);if !path.is_file(){return Err(format!("shared {role} input is missing: {}",path.display()).into());}return Ok(path);
     }
-    let row=&catalog[role];let folder=inputs.join(role);fs::create_dir_all(&folder)?;
+    let row=&catalog[role];let folder=inputs.join(role);fs::create_dir_all(&folder)?;let file=folder.join(text(row,"path")?);
+    let second=&row["region"];let name=row["name"].as_str().unwrap_or(role);
+    if !file.exists()&&second.is_object(){if let Some(kept)=region::kept(second,grid,&folder){return Ok(kept);}}
     let receipt=stage::run(&json!({"start":start,"end":start,"stations":[],"sources":[row]}),&folder)?;
-    if receipt["status"]!="complete"{return Err(format!("{role} acquisition incomplete").into());}
-    Ok(folder.join(text(row,"path")?))
+    if receipt["status"]=="complete"{return Ok(file);}
+    let url=text(row,"url")?;let mut why=receipt["files"][0]["error"].as_str().unwrap_or("no reason given").to_string();
+    // A wrong file in the cache is for the user to settle; a server that fails is not.
+    if second.is_object()&&!file.exists(){
+        let other=host(text(second,"url")?);
+        say(&format!("{} {}; trying {other}",host(url),why.split_once(' ').map_or("did not give the file",|(_,reason)|reason)));
+        match region::fetch(second,grid,&folder,name,row["expected_bytes"].as_u64()){Ok(path)=>return Ok(path),Err(e)=>why+=&format!("; {other} {e}")}
+    }
+    let by_hand=|role:&str|catalog[role]["by_hand"].as_str().unwrap_or("shared_inputs").to_string();
+    Err(format!("{name} (file {}) could not be fetched: {why}. Try again later, or name a copy of your own: {}=FILE for the sea floor, {}=FILE for the station table",
+        url.rsplit('/').next().unwrap_or(url),by_hand("bathymetry"),by_hand("stations")).into())
 }
 
 fn station_rows(path:&Path,catalog:&Value,selection:&Value,g:&grid::Grid,depth:&[f32])->Result<Vec<Value>>{
@@ -60,9 +72,7 @@ fn station_rows(path:&Path,catalog:&Value,selection:&Value,g:&grid::Grid,depth:&
     let wanted=selection.as_array();
     let limit=catalog["station_max_distance_km"].as_f64().ok_or("station distance limit missing")?;
     let lat_min=g.lat.par_iter().copied().reduce(||f32::INFINITY,f32::min);let lat_max=g.lat.par_iter().copied().reduce(||f32::NEG_INFINITY,f32::max);
-    let mut longitudes:Vec<f32>=g.lon.par_iter().map(|v|v.rem_euclid(360.)).collect();longitudes.par_sort_unstable_by(f32::total_cmp);
-    let n=longitudes.len();let gap=(0..n).max_by(|&a,&b|{let da=(if a+1<n{longitudes[a+1]}else{longitudes[0]+360.})-longitudes[a];let db=(if b+1<n{longitudes[b+1]}else{longitudes[0]+360.})-longitudes[b];da.total_cmp(&db)}).ok_or("empty grid")?;
-    let west=longitudes[(gap+1)%n];let span=(longitudes[gap]-west).rem_euclid(360.);
+    let(west,span)=grid::arc(&g.lon).ok_or("empty grid")?;
     let rows:Vec<Value>=raw.par_lines().filter_map(|line|{
         let cols:Vec<_>=line.split(delimiter).collect();let id=cols.get(id_col)?.trim();
         if id.is_empty()||id.starts_with('#')||wanted.is_some_and(|w|!w.iter().any(|v|v==id)){return None;}
@@ -96,14 +106,17 @@ pub fn run(r:&Value)->Result<Value>{
     let coarse=if factor==1{r["grid"].clone()}else{if source_grid.kind!="curvilinear"{return Err("coarsening applies to atmospheric curvilinear grids only".into());}coarsen(&source_grid,factor,&out.join("wave-grid.nc"))?};
     let default_inputs=out.join("inputs");let inputs=r["input_cache"].as_str().map(Path::new).unwrap_or(&default_inputs);fs::create_dir_all(inputs)?;
     let acquisition_start=Instant::now();
-    let bathy=if let Some(p)=r["bathymetry"]["path"].as_str(){PathBuf::from(p)}else{static_input(r,&catalog,"bathymetry",&start.to_rfc3339(),inputs)?};
-    let stations=static_input(r,&catalog,"stations",&start.to_rfc3339(),inputs)?;
+    let bathy=if let Some(p)=r["bathymetry"]["path"].as_str(){PathBuf::from(p)}else{static_input(r,&catalog,"bathymetry",&start.to_rfc3339(),inputs,&source_grid)?};
+    let stations=static_input(r,&catalog,"stations",&start.to_rfc3339(),inputs,&source_grid)?;
     let roles=catalog["forecast"].as_object().ok_or("forecast role table missing")?;
     if !roles.contains_key("wave")||!roles.contains_key("wind"){return Err("forecast table requires wave and wind roles".into());}
-    let acquisition_request=json!({"start":start.to_rfc3339(),"end":finish.to_rfc3339(),"forecast_cycle":cycle.to_rfc3339(),"stations":[],"sources":roles.values().collect::<Vec<_>>()});
+    let acquisition_request=json!({"start":start.to_rfc3339(),"end":finish.to_rfc3339(),"forecast_cycle":cycle.to_rfc3339(),"stations":[],"what":"the wave and wind forecast","sources":roles.values().collect::<Vec<_>>()});
     let acquired=stage::run(&acquisition_request,&inputs.join("forecast"))?;
     fs::write(out.join("acquisition.json"),serde_json::to_vec_pretty(&acquired)?)?;
-    if acquired["status"]!="complete"{return Err("wave forecast input acquisition incomplete".into());}
+    if acquired["status"]!="complete"{
+        let why=acquired["files"].as_array().into_iter().flatten().filter(|f|f["optional"]!=true).find_map(|f|f["error"].as_str()).unwrap_or("no reason given");
+        return Err(format!("{} of the files of the wave and wind forecast could not be fetched, the first: {why}",acquired["required_failures"]).into());
+    }
     let mut frames=Vec::new();let mut valid=start;
     while valid<=finish{let lead=u32::try_from((valid-cycle).num_hours())?;let mut row=json!({"valid":valid.to_rfc3339()});
         for (role,source) in roles{row[role]=inputs.join("forecast").join(stage::replace(text(source,"path")?,cycle,"",lead)).to_string_lossy().as_ref().into();}

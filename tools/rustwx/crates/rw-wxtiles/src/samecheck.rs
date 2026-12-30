@@ -1,9 +1,14 @@
 //! The same-samples check (SPEC 4.2): the tile writer's own sampling, run at the PNG's own pixels, must give the
 //! band the PNG lane gave every pixel. It reads the fill-only PNG the sink drew of the same request, puts each pixel's
 //! place on the grid (the PNG's georeference, then the grid's own points), and samples the request's values there by
-//! each rule a PNG lane uses: bilinear between the four points around it, linear on the two triangles of a cell split
-//! along its (i, j)-(i+1, j+1) diagonal (the PNG lane's projected-grid path), and the nearest point. A rule that is the
-//! PNG's gives 100 % on every pixel the PNG draws in a table colour.
+//! each rule a PNG lane uses: bilinear between the four points around it, the nearest point, and linear on the two
+//! triangles of a cell split along its (i, j)-(i+1, j+1) diagonal. A rule that is the PNG's gives 100 % on every pixel
+//! the PNG draws in a table colour.
+//!
+//! Which rule that is: a map of kinds is nearest, every other map bilinear, as the tiles are. A grid that lies straight
+//! on the picture is sampled at a pixel's index (`atIndex`), one that lies bent at the pixel's centre (`atCentre`). The
+//! triangles are left for a cell that is folded or bent inwards; every cell of a bent grid was drawn by them once, so
+//! their share tells an older picture from a new one.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -174,4 +179,54 @@ pub fn check(png: &Path, georef: &PanelGeoReference, nx: usize, ny: usize, lat: 
         "atCentre": {"bilinear": share(Rule::Bilinear, 1), "triangles": share(Rule::Triangles, 1), "nearest": share(Rule::Nearest, 1)},
         "sampleShift": shift,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustwx_products::direct::{build_requested_projected_map_with_projection, direct_map_frame_aspect_ratio, requested_panel_resolved_projection};
+    use rustwx_render::{Color, ColorScale, DiscreteColorScale, ExtendMode, Field2D, GridShape, LatLonGrid as Grid, MapRenderRequest, ProductKey, ProductVisualMode, ProjectedDomain};
+
+    /// The check on a picture of a grid that lies turned on the map, narrow ridges down both diagonals: the PNG is the
+    /// tile writer's bilinear value at every pixel centre. Fails before: the PNG split every cell into two triangles,
+    /// so the triangles' share was the whole one and the bilinear share fell short of it.
+    #[test]
+    fn a_bent_grids_picture_is_bilinear_like_the_tiles() {
+        let (ny, nx) = (40usize, 46usize);
+        // Open ocean: no coast or border over the fill.
+        let lat: Vec<f32> = (0..ny * nx).map(|k| -40.0 + 0.05 * (k / nx) as f32 + 0.012 * (k % nx) as f32).collect();
+        let lon: Vec<f32> = (0..ny * nx).map(|k| -120.0 + 0.06 * (k % nx) as f32 - 0.012 * (k / nx) as f32).collect();
+        let values: Vec<f32> = (0..ny * nx)
+            .map(|k| {
+                let (j, i) = ((k / nx) as f32, (k % nx) as f32);
+                20.0 * (1.1 * (i + j)).sin() + 18.0 * (0.9 * (i - j)).cos() + 45.0
+            })
+            .collect();
+        let grid = Grid::new(GridShape::new(nx, ny).unwrap(), lat.clone(), lon.clone()).unwrap();
+        let field = Field2D::new(ProductKey::named("ridges"), "", grid, values.clone()).unwrap();
+        let scale = ColorScale::Discrete(DiscreteColorScale {
+            levels: (0..=18).map(|step| f64::from(step) * 5.0).collect(),
+            colors: (0..18u8).map(|step| Color::rgba(10 + step * 13, 240 - step * 12, 60 + step * 5, 255)).collect(),
+            extend: ExtendMode::Both,
+            mask_below: None,
+        });
+        let mut request = MapRenderRequest::new(field, scale);
+        (request.width, request.height, request.colorbar) = (900, 700, false);
+        let bounds = (-119.2, -118.0, -38.9, -38.2);
+        let ratio = direct_map_frame_aspect_ratio(ProductVisualMode::FilledMeteorology, request.width, request.height, None);
+        request.resolved_projection = Some(requested_panel_resolved_projection(&lat, &lon, None, bounds, ratio).unwrap());
+        let map = build_requested_projected_map_with_projection(&lat, &lon, None, bounds, ratio).unwrap();
+        request.projected_domain = Some(ProjectedDomain { x: map.projected_x, y: map.projected_y, extent: map.extent });
+        request.inverse_raster_projection = map.inverse_raster_projection;
+        request.geographic_bounds = Some(bounds);
+        let png = std::env::temp_dir().join(format!("samecheck-bent-{}.png", std::process::id()));
+        let timing = rustwx_render::save_png_profile(&request, &png).unwrap();
+        let cmap = rustwx_render::sink::colormap_for(&request, rustwx_render::StaticPlotStyle::from_env());
+        let shares = check(&png, &timing.georeference.expect("georeference"), nx, ny, &lat, &lon, &values, &cmap);
+        std::fs::remove_file(&png).unwrap();
+        assert!(shares["compared"].as_u64().unwrap() > 50_000, "{shares}");
+        let share = |rule: &str| shares["atCentre"][rule].as_f64().unwrap();
+        assert!(share("bilinear") > 0.99, "{shares}");
+        assert!(share("triangles") < share("bilinear") - 0.02, "{shares}");
+    }
 }

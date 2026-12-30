@@ -317,6 +317,19 @@ impl RadarTable {
         Color::rgba(r, g, b, a)
     }
 
+    /// The scale a dual-polarization moment is drawn on: its table over the range it takes in weather, with the step
+    /// between the colour bar's labels. `None` for reflectivity and velocity, whose products settle their own.
+    pub fn moment_scale(self) -> Option<(DiscreteColorScale, f64)> {
+        let (low, high, bin, extend, tick) = match self {
+            Self::DifferentialReflectivity => (-4.0, 8.0, 0.1, ExtendMode::Both, 1.0),
+            Self::CorrelationCoefficient => (0.2, 1.05, 0.005, ExtendMode::Both, 0.1),
+            Self::SpecificDifferentialPhase => (-1.0, 7.0, 0.05, ExtendMode::Both, 1.0),
+            Self::DifferentialPhase => (0.0, 360.0, 1.0, ExtendMode::Max, 45.0),
+            Self::Reflectivity | Self::RadialVelocity => return None,
+        };
+        Some((self.scale(low, high, bin, extend, None), tick))
+    }
+
     /// A discrete scale over `[low, high]` in bins of `step`, each bin the
     /// table's colour at its centre.
     pub fn scale(

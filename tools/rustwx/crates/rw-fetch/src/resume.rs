@@ -118,8 +118,45 @@ fn idle_budget() -> Duration {
     Duration::from_secs_f64(named.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(1800.0))
 }
 
+/// Who writes the partial of `path`: `<output>.rwpart.who`, for the caller that waits behind it.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Holder { process: u32, since_unix: f64 }
+
+fn holder_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!("{}.rwpart.who", path.file_name().unwrap().to_string_lossy()))
+}
+
+/// The holder's record goes with the call that wrote it, before the lock does, whatever the call comes to: a folder
+/// with a kept partial names no writer once there is none.
+struct Held<'a>(&'a Path);
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(holder_path(self.0));
+    }
+}
+
+/// The bytes of `path`'s partial that are written and recorded, for any pin of `bytes` length.
+fn written(path: &Path, bytes: u64) -> u64 {
+    let state = fs::read_to_string(state_path(path)).ok().and_then(|text| serde_json::from_str::<State>(&text).ok());
+    state.filter(|s| s.bytes == bytes && s.chunk_bytes > 0).map_or(0, |s| s.done.iter()
+        .map(|i| ((i + 1) * s.chunk_bytes).min(bytes).saturating_sub(i * s.chunk_bytes)).sum())
+}
+
+/// The line of a caller that finds the file held: which file, by which process, how much is there.
+fn waiting_line(path: &Path, bytes: u64) -> String {
+    let holder = fs::read_to_string(holder_path(path)).ok().and_then(|text| serde_json::from_str::<Holder>(&text).ok());
+    let who = holder.map_or_else(|| "another rw_fetch".to_string(), |h| {
+        let ago = crate::stream::unix_now().max(h.since_unix) as u64 - h.since_unix as u64;
+        format!("another rw_fetch (process {}, since {} min {} s)", h.process, ago / 60, ago % 60)
+    });
+    format!("\nrw_fetch-waiting {who} is downloading {}: {:.1} of {:.1} MB are here; waiting for it\n",
+        path.display(), written(path, bytes) as f64 / 1e6, bytes as f64 / 1e6)
+}
+
 /// The partial of `path`, locked by this call; or None when the caller waited for published `path`.
-fn own_partial(path: &Path, idle: Duration) -> Result<Option<File>, TransferFault> {
+/// `there` hears how many bytes the holder it waits for has written.
+fn own_partial(path: &Path, idle: Duration, bytes: u64, there: &dyn Fn(u64)) -> Result<Option<File>, TransferFault> {
     let partial = partial_path(path);
     let refused = |what: &str, e: std::io::Error| TransferFault::Refused(format!("could not {what} {}: {e}", partial.display()));
     let mark = || [&partial, &state_path(path)].map(|p| fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok())));
@@ -131,23 +168,28 @@ fn own_partial(path: &Path, idle: Duration) -> Result<Option<File>, TransferFaul
             Ok(()) if path.exists() => {                    // the holder published it just before it let go
                 drop(file);
                 let _ = fs::remove_file(&partial);
+                let _ = fs::remove_file(holder_path(path));
                 return Ok(None);
             }
             // The holder unlinks its partial before it lets go: a lock on that lost file guards nothing.
             Ok(()) if !names(&partial, &file) => continue,
-            Ok(()) => return Ok(Some(file)),
+            Ok(()) => {
+                let me = Holder { process: std::process::id(), since_unix: crate::stream::unix_now() };
+                let _ = fs::write(holder_path(path), serde_json::to_string(&me).unwrap_or_default());
+                return Ok(Some(file));
+            }
             Err(fs::TryLockError::Error(e)) => return Err(refused("lock", e)),
             Err(fs::TryLockError::WouldBlock) => {}
         }
         drop(file);
         let now = mark();
-        if now != last { (last, since) = (now, Instant::now()); }
+        if now != last || !waited { (last, since) = (now, Instant::now()); there(written(path, bytes)); }
         if since.elapsed() >= idle {
             return Err(TransferFault::Refused(format!(
                 "another fetch holds {} and has written nothing for {} s; let it finish or stop it, then ask again",
                 partial.display(), idle.as_secs())));
         }
-        if !waited { eprintln!("another fetch is writing {}; waiting for it", partial.display()); waited = true; }
+        if !waited { eprint!("{}", waiting_line(path, bytes)); waited = true; }
         std::thread::sleep(Duration::from_millis(200).min(idle));
     }
 }
@@ -171,15 +213,17 @@ pub struct Outcome {
 
 /// Fetch `url` into `path`, held to `bytes` and `sha256`, resuming the
 /// chunks an earlier call left in `<path>.rwpart`.
-pub fn fetch(client: &DownloadClient, url: &str, path: &Path, bytes: u64, sha256: &str,
-    on_chunk: &(dyn Fn(u64) + Sync)) -> Result<Outcome, TransferFault> {
-    fetch_part(client, url, path, None, bytes, sha256, on_chunk)
+#[cfg(test)]
+fn fetch(client: &DownloadClient, url: &str, path: &Path, bytes: u64, sha256: &str,
+    there: &dyn Fn(u64)) -> Result<Outcome, TransferFault> {
+    fetch_part(client, url, path, None, bytes, sha256, there)
 }
 
 /// [`fetch`], or with `offset` only the `bytes` that start there in a longer
-/// object; the pin is then those bytes' own.
+/// object; the pin is then those bytes' own.  `there` hears how much lies on
+/// disk before this call moves a byte, and while it waits for another one.
 pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Option<u64>,
-    bytes: u64, sha256: &str, on_chunk: &(dyn Fn(u64) + Sync)) -> Result<Outcome, TransferFault> {
+    bytes: u64, sha256: &str, there: &dyn Fn(u64)) -> Result<Outcome, TransferFault> {
     if path.exists() {
         return Err(TransferFault::Refused(format!("refusing to replace an existing file: {}", path.display())));
     }
@@ -195,7 +239,7 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
             "{url}: pin refused: object has {length} bytes, expected {bytes}; appended or truncated static bytes must not be published")));
     }
     let partial = partial_path(path);
-    let Some(mut file) = own_partial(path, idle_budget())? else {
+    let Some(mut file) = own_partial(path, idle_budget(), bytes, there)? else {
         let (held, digest) = crate::assets::hash(path).map_err(TransferFault::Refused)?;
         if held != bytes || digest != sha256 {
             return Err(TransferFault::Refused(format!(
@@ -208,6 +252,7 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
             resumed_bytes: bytes, fetched_bytes: 0, streams: 1,
         });
     };
+    let _held = Held(path);          // dropped before `file`, whose lock it belongs to
     let partial_len = file.metadata().map_err(|e| TransferFault::Refused(e.to_string()))?.len();
     let done = read_state(path, bytes, sha256, partial_len);
     if done.is_empty() {
@@ -217,6 +262,7 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
     let chunks = bytes.div_ceil(CHUNK_BYTES);
     let span = |index: u64| (index * CHUNK_BYTES, ((index + 1) * CHUNK_BYTES).min(bytes) - 1);
     let resumed_bytes: u64 = done.iter().map(|&i| { let (s, e) = span(i); e - s + 1 }).sum();
+    there(resumed_bytes);
     let pending: Vec<u64> = (0..chunks).filter(|i| !done.contains(i)).collect();
     let width = client.streams_for(url).max(1).min(pending.len().max(1));
     let done = Mutex::new(done);
@@ -241,7 +287,6 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
                     match result {
                         Ok(n) => {
                             fetched.fetch_add(n as u64, Ordering::Relaxed);
-                            on_chunk(n as u64);
                             let mut held = done.lock().unwrap();
                             held.insert(index);
                             // The chunk is recorded only after its bytes are
@@ -268,7 +313,6 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
     file.sync_all().map_err(|e| TransferFault::Refused(e.to_string()))?;
     let digest = hash_file(&mut file).map_err(TransferFault::Refused)?;
     if digest != sha256 {
-        drop(file);
         let _ = fs::remove_file(&partial);
         let _ = fs::remove_file(state_path(path));
         return Err(TransferFault::Refused(format!(
@@ -279,7 +323,6 @@ pub fn fetch_part(client: &DownloadClient, url: &str, path: &Path, offset: Optio
         "could not publish {} without replacing existing bytes: {e}", path.display())))?;
     let _ = fs::remove_file(state_path(path));
     let _ = fs::remove_file(&partial);
-    drop(file);
     let publication = crate::stream::publication(path).map_err(TransferFault::Refused)?;
     Ok(Outcome {
         receipt: Receipt { bytes, sha256: digest, grib2_messages: 0,
@@ -462,7 +505,7 @@ mod tests {
         let holder = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(partial_path(&out)).unwrap();
         holder.lock().unwrap();
-        let error = own_partial(&out, Duration::from_millis(300)).err().unwrap();
+        let error = own_partial(&out, Duration::from_millis(300), 1000, &|_| {}).err().unwrap();
         assert!(matches!(error, TransferFault::Refused(ref t) if t.contains("has written nothing")), "{error:?}");
         drop(holder);
         let fetcher = crate::net::Fetcher::for_test();

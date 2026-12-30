@@ -190,46 +190,30 @@ pub fn mean_wind(
     assert_eq!(n, height_prof.len());
     assert!(n >= 2, "need at least 2 levels");
 
-    // Build sub-profile over the layer, interpolating endpoints.
-    let mut heights = Vec::new();
-    let mut us = Vec::new();
-    let mut vs = Vec::new();
-
-    // Interpolate at bottom
+    // The layer's own points, its ends interpolated and the levels strictly inside as they come, summed by the trapezoid
+    // rule from each to the next.
     let u_bot = interp_at_height(u_prof, height_prof, bottom_m).unwrap();
     let v_bot = interp_at_height(v_prof, height_prof, bottom_m).unwrap();
-    heights.push(bottom_m);
-    us.push(u_bot);
-    vs.push(v_bot);
-
-    // Add interior points within the layer
-    for i in 0..n {
-        if height_prof[i] > bottom_m && height_prof[i] < top_m {
-            heights.push(height_prof[i]);
-            us.push(u_prof[i]);
-            vs.push(v_prof[i]);
-        }
-    }
-
-    // Interpolate at top
     let u_top = interp_at_height(u_prof, height_prof, top_m).unwrap();
     let v_top = interp_at_height(v_prof, height_prof, top_m).unwrap();
-    heights.push(top_m);
-    us.push(u_top);
-    vs.push(v_top);
 
-    // Trapezoidal integration
-    let m = heights.len();
     let mut sum_u = 0.0;
     let mut sum_v = 0.0;
     let mut total_dz = 0.0;
-
-    for i in 0..(m - 1) {
-        let dz = heights[i + 1] - heights[i];
-        sum_u += 0.5 * (us[i] + us[i + 1]) * dz;
-        sum_v += 0.5 * (vs[i] + vs[i + 1]) * dz;
+    let mut below = (bottom_m, u_bot, v_bot);
+    let mut to = |h: f64, u: f64, v: f64| {
+        let dz = h - below.0;
+        sum_u += 0.5 * (below.1 + u) * dz;
+        sum_v += 0.5 * (below.2 + v) * dz;
         total_dz += dz;
+        below = (h, u, v);
+    };
+    for i in 0..n {
+        if height_prof[i] > bottom_m && height_prof[i] < top_m {
+            to(height_prof[i], u_prof[i], v_prof[i]);
+        }
     }
+    to(top_m, u_top, v_top);
 
     if total_dz.abs() < 1e-10 {
         return (u_bot, v_bot);

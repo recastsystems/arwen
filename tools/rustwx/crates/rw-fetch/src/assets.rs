@@ -77,7 +77,10 @@ pub fn command(kind: &str, args: &[String]) -> Result<String, Failure> {
                 let offset = opt.get("--offset").map(|text| text.parse::<u64>())
                     .transpose().map_err(|_| Failure::Usage("invalid --offset".into()))?;
                 fetcher.progress().set_total(bytes);
-                let outcome = crate::resume::fetch_part(fetcher.client(), url, path, offset, bytes, sha, &|_| {})?;
+                // What lies there already, by this call or by the one it waits for.
+                let progress = fetcher.progress();
+                let there = |have: u64| { progress.reset(); progress.set_total(bytes); progress.add(have); };
+                let outcome = crate::resume::fetch_part(fetcher.client(), url, path, offset, bytes, sha, &there)?;
                 let mut doc = serde_json::to_value(&outcome.receipt).map_err(|e| Failure::Refused(e.to_string()))?;
                 doc["resumed_bytes"] = outcome.resumed_bytes.into();
                 doc["fetched_bytes"] = outcome.fetched_bytes.into();

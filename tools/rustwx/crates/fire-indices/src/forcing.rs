@@ -97,10 +97,15 @@ fn grid(path: &Path) -> Result<Grid> {
         .attribute("DX")
         .and_then(|a| a.value().as_f64())
         .ok_or("a wrfout frame needs DX")?;
+    let mut sina = flat("SINALPHA", 0.)?;
+    n.earth_sines(&mut sina, lon.iter().copied());
+    // Frozen sea is no ground that burns, whatever its LANDMASK says.
+    let mut land = flat("LANDMASK", 1.)?;
+    crate::land::thaw(&n, &mut land);
     Ok(Grid {
         cosa: flat("COSALPHA", 1.)?,
-        sina: flat("SINALPHA", 0.)?,
-        land: flat("LANDMASK", 1.)?,
+        sina,
+        land,
         nx,
         ny,
         lat,

@@ -47,6 +47,14 @@ impl PureRustFile {
         }
     }
 
+    /// The names of this file's variables, in no promised order.
+    pub fn dataset_names(&self) -> Vec<String> {
+        match self {
+            Self::Classic(reader) => reader.dataset_names(),
+            Self::Hdf5(reader) => reader.dataset_names(),
+        }
+    }
+
     pub fn dataset_shape(&self, name: &str) -> WrfResult<Vec<usize>> {
         match self {
             Self::Classic(reader) => reader.dataset_shape(name),
@@ -73,6 +81,21 @@ impl PureRustFile {
         match self {
             Self::Classic(reader) => reader.read_f64_rows(name, time_index, axis, rows),
             Self::Hdf5(reader) => reader.read_f64_rows(name, time_index, axis, rows),
+        }
+    }
+
+    /// Hold decoded chunks for the bands of rows a frame is read in, up to `most_bytes` (an HDF5 file; a classic file
+    /// has none).
+    pub fn share_chunks(&self, bands: &[std::ops::Range<usize>], most_bytes: usize) {
+        if let Self::Hdf5(reader) = self {
+            reader.share_chunks(bands, most_bytes);
+        }
+    }
+
+    /// One band of `rows` has read all it needs.
+    pub fn band_done(&self, rows: &std::ops::Range<usize>) {
+        if let Self::Hdf5(reader) = self {
+            reader.band_done(rows);
         }
     }
 

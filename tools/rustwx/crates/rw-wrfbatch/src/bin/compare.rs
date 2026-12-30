@@ -3144,7 +3144,7 @@ fn write_sheet(
         &sheet,
         &out_path,
         &PngWriteOptions {
-            compression: PngCompressionMode::default(),
+            compression: PngCompressionMode::Fast,
         },
     )
     .map_err(|error| format!("write {}: {error}", out_path.display()))?;
@@ -3814,7 +3814,7 @@ fn render_reference_sheet(
         &sheet,
         &path,
         &PngWriteOptions {
-            compression: PngCompressionMode::default(),
+            compression: PngCompressionMode::Fast,
         },
     )
     .map_err(|error| format!("write {}: {error}", path.display()))?;

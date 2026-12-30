@@ -937,7 +937,7 @@ fn render_accumulator(path: &Path) -> Result<(), String> {
         ("max-wind", "time_max_wind10", "Every-step maximum 10 m wind", "m s-1", scales::spread_scale(80.)),
         ("gust", "time_max_gust", "Every-step maximum diagnostic gust (surface-layer similarity)", "m s-1", scales::spread_scale(80.)),
         ("min-pressure", "time_min_mslp", "Every-step minimum sea-level pressure", "hPa", scales::radial_velocity_scale(1050.)),
-        ("rain", "nest_sampled_rain", "Nest-integrated rain during sampled exposure (see exposure map)", "mm", scales::spread_scale(rain_display_limit(&a.request)?)),
+        ("rain", "nest_sampled_rain", "Rain total where the nest has been (see exposure map)", "mm", scales::spread_scale(rain_display_limit(&a.request)?)),
         ("rain", "nest_rain_exposure_hours", "Nest rain sampling exposure", "hours", scales::spread_scale(48.)),
     ] {
         if !products.iter().any(|p| p.as_str() == Some(product)) { continue; }

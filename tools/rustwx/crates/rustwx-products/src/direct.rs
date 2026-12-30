@@ -1313,14 +1313,39 @@ fn render_direct_composite_panel(
     rustwx_render::sink::offer_members(&panel_requests, spec.component_slugs, output_path);
 
     let render_start = Instant::now();
-    let canvas =
-        rustwx_render::render_planned_sheet(&sheet.plan, &panel_requests, &sheet.labels, sheet.header())?;
+    // An installed style draws the sheet its own way, or leaves it to the sheet of member maps.
+    let styled = match rustwx_render::atlas_hook::painter() {
+        Some(painter) => {
+            for (member, slug) in panel_requests.iter_mut().zip(spec.component_slugs) {
+                let field = plot_recipe(slug).and_then(|r| r.filled.selector).and_then(|s| extracted.get(&s));
+                let field = field.ok_or_else(|| format!("missing component '{slug}'"))?;
+                member.resolved_projection = Some(panel_resolved_projection(
+                    &field.grid.lat_deg,
+                    &field.grid.lon_deg,
+                    field.projection.as_ref(),
+                    request.domain.bounds,
+                    panel_width as f64 / panel_height as f64,
+                )?);
+                member.geographic_bounds = Some(request.domain.bounds);
+            }
+            painter.sheet(recipe.slug, &panel_requests, sheet.words(spec))?
+        }
+        None => None,
+    };
+    let word = styled.as_ref().and_then(|_| rustwx_render::atlas_hook::painter()?.word(recipe.slug));
+    let (canvas, place) = match styled {
+        Some((canvas, place)) => (canvas, place),
+        None => (
+            rustwx_render::render_planned_sheet(&sheet.plan, &panel_requests, &sheet.labels, sheet.header())?,
+            None,
+        ),
+    };
     let render_ms = render_start.elapsed().as_millis();
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
     let save_timing =
-        save_rgba_png_profile_with_options(&canvas, output_path, &request.png_write_options())?;
+        rustwx_render::save_look_png_profile_with_options(&canvas, output_path, &request.png_write_options(), word)?;
     Ok((
         project_ms,
         build_timing.field_prepare_ms,
@@ -1338,12 +1363,13 @@ fn render_direct_composite_panel(
         // A composite panel composes SEVERAL member maps into one PNG; no
         // single plot rectangle or projection describes the file, so no
         // georeference exists to publish (gpuwm addition, VENDOR.md).
-        None,
-        Some(
+        // A style that draws the product as one map says where it lies.
+        place.clone(),
+        place.is_none().then(|| {
             "composite panel: one PNG composes multiple member maps; no single plot \
              rectangle or projection describes the file"
-                .to_string(),
-        ),
+                .to_string()
+        }),
     ))
 }
 

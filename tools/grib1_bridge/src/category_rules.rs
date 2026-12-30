@@ -341,3 +341,37 @@ pub unsafe extern "C" fn gpuwm_land_heights(
         OK
     })
 }
+
+/// Category fractions of the tiles a Noah mosaic keeps: each tile's weight added to its category (1-based), a level a
+/// category.  REFUSED where a tile's category is not one of them.
+///
+/// # Safety
+/// `weights` and `index` hold tiles * cells values, `fractions` categories * cells.
+#[no_mangle]
+pub unsafe extern "C" fn gpuwm_tiles_to_categories(
+    weights: *const f32, index: *const i64, tiles: usize, cells: usize, fractions: *mut f32, categories: usize,
+    workers: usize) -> i32 {
+    guarded(|| {
+        if weights.is_null() || index.is_null() || fractions.is_null() { return ERR_NULL; }
+        if tiles == 0 || categories == 0 { return ERR_DIMENSION; }
+        let (weights, index, fractions) = (Shared::of(weights), Shared::of(index), Shared(fractions));
+        let outside = AtomicU64::new(0);
+        run_ranges(cells, share((tiles + categories) * cells, workers), |start, stop| {
+            for k in 0..categories {
+                for at in start..stop { fractions.put(k * cells + at, 0.0); }
+            }
+            for tile in 0..tiles {
+                for at in start..stop {
+                    let category = index.at(tile * cells + at);
+                    if category < 1 || category as u64 > categories as u64 {
+                        outside.store(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let to = (category as usize - 1) * cells + at;
+                    fractions.put(to, fractions.at(to) + weights.at(tile * cells + at));
+                }
+            }
+        });
+        if outside.load(Ordering::Relaxed) == 0 { OK } else { REFUSED }
+    })
+}

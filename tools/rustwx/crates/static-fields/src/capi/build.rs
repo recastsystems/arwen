@@ -17,6 +17,10 @@ use crate::HALO;
 #[unsafe(no_mangle)]
 pub extern "C" fn gpuwm_static_extra_continuous_v1() -> u32 { 1 }
 
+/// ExtraFieldSpec knows `fill_outside_extent` (a set that covers part of the globe).
+#[unsafe(no_mangle)]
+pub extern "C" fn gpuwm_static_extra_outside_fill_v1() -> u32 { 1 }
+
 /// Build a JSON list of ExtraFieldSpec rows into the existing field-set ABI.
 /// # Safety
 /// specs_json/specs_len must be readable UTF-8; out_handle writable.

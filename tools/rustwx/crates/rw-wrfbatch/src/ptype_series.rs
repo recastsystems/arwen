@@ -116,6 +116,60 @@ pub fn frozen_that_lands(frozen: f64, t2_k: f64) -> f64 {
     if frozen.is_finite() && t2_k >= rustwx_calc::ptype::NO_ICE_AT_K { 0.0 } else { frozen }
 }
 
+/// One cell's interval of a typed history: [rain, freezing rain, sleet, snow] of its precipitation `dp` by the type at its
+/// end. `types` are the planes of [`type_planes`]; `dfz` is the rise of the frozen counters, or `share` the frozen part of
+/// the fall where the history has no such counters.
+fn typed_interval(types: &[f32], share: Option<&[f32]>, keep_ice: bool, t2: Option<&[f64]>, i: usize, dp: f64, dfz: f64) -> [f64; 4] {
+    let cells = types.len() / 5;
+    let cold = t2.is_some_and(|c| c[i].is_finite() && c[i] <= 273.15);
+    let fz = match share {
+        Some(q) => if dp >= 0.0 { dp * q[i] as f64 } else { f64::NAN },
+        None => if dfz >= 0.0 { dfz } else { f64::NAN },
+    };
+    let fz = frozen_that_lands(fz, t2.map_or(f64::NAN, |c| c[i]));
+    let flags = [types[i], types[cells + i], types[2 * cells + i], types[3 * cells + i]];
+    if keep_ice { typed_split_keeping_ice(dp, fz, flags, cold) } else { typed_split(dp, fz, flags, cold) }
+}
+
+/// The land model's snowfall depth of an interval (`ds`, the rise of SNOWFALLAC) in the share of its frozen water `dfz`
+/// that the type calls snow (`typed`); an untypeable history (`None`) keeps the land model's own.
+fn model_snow(ds: f64, dfz: f64, typed: Option<f64>) -> f64 {
+    if !(ds >= 0.0) || !(dfz >= 0.0) { return f64::NAN }
+    match typed {
+        None => ds,
+        Some(sn) if dfz > 0.0 => ds * (sn / dfz).clamp(0.0, 1.0),
+        Some(_) => 0.0,
+    }
+}
+
+/// The land model's snowfall (mm of snow) between two records of a run, as the ordinary snowfall map adds it up: the rise of
+/// SNOWFALLAC in the share of the frozen water that is typed as snow. A light history that cannot be typed keeps the rise
+/// where its frozen counters rose and the 2 m air lets ice land (under 3 C).
+/// THE BREAKAGE THIS PREVENTS (29 Dec 2026): the quick maps took SNOWFALLAC as it stands, and hail at 67 F was 0.27 in of snow.
+pub(crate) fn model_snow_step(now: (&WrfFile, &Path, usize), before: (&WrfFile, usize)) -> Result<Vec<f32>, String> {
+    let (f, path, ti) = now;
+    let frozen = |f: &WrfFile, ti: usize| -> Result<Vec<f64>, String> {
+        let snow = plane(f, "SNOWNC", ti)?;
+        if !f.has_var("GRAUPELNC") { return Ok(snow) }
+        Ok(snow.iter().zip(plane(f, "GRAUPELNC", ti)?).map(|(a, b)| a + b).collect())
+    };
+    let (snow, p_snow) = (plane(f, "SNOWFALLAC", ti)?, plane(before.0, "SNOWFALLAC", before.1)?);
+    let (ice, p_ice) = (frozen(f, ti)?, frozen(before.0, before.1)?);
+    let t2 = if f.has_var("T2") { Some(plane(f, "T2", ti)?) } else { None };
+    let typed = if can_type(f) { Some((type_planes(f, path, ti)?, precipitation(f, ti)?, precipitation(before.0, before.1)?)) } else { None };
+    if p_snow.len() != snow.len() { return Err("the time before has another grid".into()) }
+    let keep_ice = !has_route_type(f);
+    Ok((0..snow.len()).map(|i| {
+        let (ds, dfz) = (counter_step(snow[i], p_snow[i]), counter_step(ice[i], p_ice[i]));
+        let sn = match &typed {
+            Some((types, rain, p_rain)) => Some(typed_interval(types, None, keep_ice, t2.as_deref(), i, counter_step(rain[i], p_rain[i]), dfz)[3]),
+            // all of the ice is snow, or none of it
+            None => Some(frozen_that_lands(dfz, t2.as_ref().map_or(f64::NAN, |t| t[i]))),
+        };
+        model_snow(ds, dfz, sn) as f32
+    }).collect())
+}
+
 /// Where the NBM snow-to-liquid ratio planes are read: the folder the NBM step (rw_nbm_slr) fills, with
 /// `snowlr_index.json` naming each NBM step's period and plane (little-endian float32 on the run's grid, NaN outside
 /// NBM) for one grid key; the same contract as the ArWen collector (gpuwm ensemble/precip_type.py).
@@ -203,20 +257,14 @@ pub fn flux_frozen_fraction(qr: &[f64], qs: &[f64], qg: Option<&[f64]>, t2: &[f6
 
 fn frozen_share(file: &WrfFile, path: &Path, ti: usize) -> Result<Vec<f32>, String> {
     let cells = file.ny * file.nx;
-    if let Some(plane) = crate::source_memo::recall_frame_plane(path, ti, FROZEN_SHARE_PLANE, cells) {
-        return Ok(plane);
-    }
-    let stamp = crate::source_memo::file_stamp(path);
-    let out = crate::row_bands::planes(file, |file| {
-        let (qr, qs) = (lowest(file, "QRAIN", ti)?, lowest(file, "QSNOW", ti)?);
-        let qg = if file.has_var("QGRAUP") { Some(lowest(file, "QGRAUP", ti)?) } else { None };
-        let t2 = plane(file, "T2", ti)?;
-        Ok(flux_frozen_fraction(&qr, &qs, qg.as_deref(), &t2))
-    })?;
-    if let Some(stamp) = stamp {
-        crate::source_memo::remember_frame_plane(path, ti, FROZEN_SHARE_PLANE, &stamp, &out);
-    }
-    Ok(out)
+    crate::source_memo::frame_plane(path, ti, FROZEN_SHARE_PLANE, cells, || {
+        crate::row_bands::planes(file, |file| {
+            let (qr, qs) = (lowest(file, "QRAIN", ti)?, lowest(file, "QSNOW", ti)?);
+            let qg = if file.has_var("QGRAUP") { Some(lowest(file, "QGRAUP", ti)?) } else { None };
+            let t2 = plane(file, "T2", ti)?;
+            Ok(flux_frozen_fraction(&qr, &qs, qg.as_deref(), &t2))
+        })
+    })
 }
 
 /// The route's own categorical precipitation type, one 0/1 plane per type in the flag order [rain, freezing rain, ice
@@ -266,25 +314,16 @@ fn type_planes(file: &WrfFile, path: &Path, ti: usize) -> Result<Vec<f32>, Strin
     let cells = file.ny * file.nx;
     let route = has_route_type(file);
     let key = if route { ROUTE_TYPE_PLANE } else { TYPE_PLANE };
-    if let Some(plane) = crate::source_memo::recall_frame_plane(path, ti, key, 5 * cells) {
-        return Ok(plane);
-    }
-    let stamp = crate::source_memo::file_stamp(path);
-    if route {
+    crate::source_memo::frame_plane(path, ti, key, 5 * cells, || {
+        if !route {
+            return crate::row_bands::planes(file, |part| typed_columns(part, ti));
+        }
         let (flags, share) = route_type_cells(file, ti)?;
         let mut out = Vec::with_capacity(5 * cells);
         for f in flags.iter() { out.extend_from_slice(f); }
         out.extend_from_slice(&share);
-        if let Some(stamp) = stamp {
-            crate::source_memo::remember_frame_plane(path, ti, key, &stamp, &out);
-        }
-        return Ok(out);
-    }
-    let out = crate::row_bands::planes(file, |part| typed_columns(part, ti))?;
-    if let Some(stamp) = stamp {
-        crate::source_memo::remember_frame_plane(path, ti, TYPE_PLANE, &stamp, &out);
-    }
-    Ok(out)
+        Ok(out)
+    })
 }
 
 /// The five planes of [`type_planes`] from the lowest level's fall flux, on the columns of `file`.
@@ -318,15 +357,7 @@ fn typed_columns(file: &WrfFile, ti: usize) -> Result<Vec<f32>, String> {
 
 fn column_tmax(file: &WrfFile, path: &Path, ti: usize) -> Result<Vec<f32>, String> {
     let cells = file.ny * file.nx;
-    if let Some(plane) = crate::source_memo::recall_frame_plane(path, ti, TMAX_PLANE, cells) {
-        return Ok(plane);
-    }
-    let stamp = crate::source_memo::file_stamp(path);
-    let plane = crate::snowfall::column_tmax_500(file, ti, cells)?;
-    if let Some(stamp) = stamp {
-        crate::source_memo::remember_frame_plane(path, ti, TMAX_PLANE, &stamp, &plane);
-    }
-    Ok(plane)
+    crate::source_memo::frame_plane(path, ti, TMAX_PLANE, cells, || crate::snowfall::column_tmax_500(file, ti, cells))
 }
 
 /// rw_nbm_slr's grid key: SHA-256 of ny and nx (u64 little-endian) and the f32 latitudes then longitudes.
@@ -543,6 +574,12 @@ pub fn member_field_at(frame: &Path, until: Option<usize>, field: &str) -> Resul
             if let Some(why) = absent_inputs(&last, field) {
                 return Err(why);
             }
+            // (an NBM total also asks a ratio of every interval, so its history stays whole)
+            let records = if crate::snowfall::only_listing() && field != "snow_nbm_total" {
+                crate::snowfall::records_a_listing_folds(&records)?
+            } else {
+                records
+            };
             // The running total is float32, each interval added in double (the GPU collector's arithmetic,
             // gpuwm core/kernels/precip_type.cu), so a total resumed from its memo is the one made from scratch.
             let key = series_memo_key(&records, reference, field);
@@ -604,16 +641,7 @@ pub fn member_field_at(frame: &Path, until: Option<usize>, field: &str) -> Resul
                         let dp = counter_step(rain[i], p_rain[i]);
                         // [rain, freezing rain, sleet, snow] of this interval; an untypeable history: its counters
                         let [ra, zr, ip, sn] = match &types {
-                            Some(t) => {
-                                let cold = t2.as_ref().is_some_and(|c| c[i].is_finite() && c[i] <= 273.15);
-                                let fz = match &share {
-                                    Some(q) => if dp >= 0.0 { dp * q[i] as f64 } else { f64::NAN },
-                                    None => if dfz >= 0.0 { dfz } else { f64::NAN },
-                                };
-                                let fz = frozen_that_lands(fz, t2.as_ref().map_or(f64::NAN, |c| c[i]));
-                                let flags = [t[i], t[cells + i], t[2 * cells + i], t[3 * cells + i]];
-                                if keep_ice { typed_split_keeping_ice(dp, fz, flags, cold) } else { typed_split(dp, fz, flags, cold) }
-                            }
+                            Some(t) => typed_interval(t, share.as_deref(), keep_ice, t2.as_deref(), i, dp, dfz),
                             None => [f64::NAN, f64::NAN, if dfz >= 0.0 && ds >= 0.0 { dfz - ds } else { f64::NAN },
                                      if ds >= 0.0 { ds } else { f64::NAN }],
                         };
@@ -631,13 +659,7 @@ pub fn member_field_at(frame: &Path, until: Option<usize>, field: &str) -> Resul
                                 if q.is_finite() && q >= 0.0 { sn * q } else { f64::NAN }
                             }
                             // the land model's snowfall depth, in the share of its frozen water the type calls snow
-                            "snow_model_total" => {
-                                let fz = dfz;
-                                if !(ds >= 0.0) || !(fz >= 0.0) { f64::NAN }
-                                else if types.is_none() { ds }
-                                else if fz > 0.0 { ds * (sn / fz).clamp(0.0, 1.0) }
-                                else { 0.0 }
-                            }
+                            "snow_model_total" => model_snow(ds, dfz, types.is_some().then_some(sn)),
                             _ => f64::NAN,
                         };
                         // NaN stays NaN: a reset or a missing input is never a zero

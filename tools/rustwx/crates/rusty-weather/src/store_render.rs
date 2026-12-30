@@ -36,11 +36,11 @@ use rustwx_products::direct::{
 };
 use rustwx_products::plot_design::StaticPlotDesign;
 use rustwx_products::viewer::{
-    curated_style_for_store_variable, generic_style_for_store_variable,
-    operational_style_for_store_variable,
+    curated_style_for_store_variable, generic_style_for_store_variable, generic_style_in_plain_units,
+    is_category_code_plane, operational_style_for_store_variable,
 };
 use rustwx_render::{
-    MapRenderRequest, PngWriteOptions, ProductVisualMode, ProjectedDomain,
+    Color, ColorScale, DiscreteColorScale, ExtendMode, MapRenderRequest, PngWriteOptions, ProductVisualMode, ProjectedDomain,
     save_png_profile_with_options,
 };
 use rw_store::RwsExactTime;
@@ -202,7 +202,18 @@ impl StoreFieldSource {
             let whole = NestWindow::whole(source.grid.nx, source.grid.ny);
             source.cut_to(whole.inside(source.boundary_rows));
         }
+        source.tell_terrain();
         Ok(source)
+    }
+
+    /// gpuwm addition (VENDOR.md): the look chosen by name lights its ground with the run's own terrain. Without one this
+    /// is a single atomic load.
+    fn tell_terrain(&self) {
+        let Some(painter) = rustwx_render::atlas_hook::painter().filter(|p| p.wants_terrain()) else { return };
+        if self.surface_variable("orography").is_none() { return }
+        if let Ok(f) = self.generic_grid("orography") {
+            painter.terrain(f.grid.shape.nx, f.grid.shape.ny, &f.grid.lat_deg, &f.grid.lon_deg, f.values);
+        }
     }
 
     /// Serve only `window` of the stored grid; the whole grid is not cut.
@@ -671,6 +682,26 @@ pub struct GenericRenderedVariable {
     pub georeference_absent_reason: Option<String>,
 }
 
+/// The range a stored field's own bar is laid over when the run holds the bars of its fields
+/// (`rustwx_products::plot_design::holds_the_bars_of_fields`): the lowest and highest value of the first frame drawn. A
+/// frame with one value everywhere sets nothing. `None`: this frame's own.
+fn held_range(slug: &str, grid: &rustwx_core::LatLonGrid, own: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    use rustwx_products::plot_design::{ScaleHold, grid_longer_side_km, hold_key};
+    let (lat, lon, nx, ny) = (&grid.lat_deg, &grid.lon_deg, grid.shape.nx, grid.shape.ny);
+    let key = hold_key(slug, lat, lon, nx, ny, grid_longer_side_km(lat, lon, nx, ny));
+    let hold = ScaleHold::for_the_run();
+    let held = match own {
+        Some((low, high)) if low < high => hold.hold(&key, || DiscreteColorScale {
+            levels: vec![f64::from(low), f64::from(high)],
+            colors: vec![Color::BLACK],
+            extend: ExtendMode::Both,
+            mask_below: None,
+        }),
+        _ => hold.get(&key)?,
+    };
+    Some((*held.levels.first()? as f32, *held.levels.last()? as f32))
+}
+
 /// Render an arbitrary `surface2d` variable through the same native map,
 /// basemap, static design, and PNG writer used by production recipes.
 /// Operationally recognized selector metadata retains its production style;
@@ -708,6 +739,14 @@ pub fn render_generic_store_variable(
     );
     // Style resolution ladder: the variable's own production style, then
     // the curated same-quantity mapping, then the generic full-range ramp.
+    let slug = generic_variable_output_slug(variable);
+    let bar_is_set = rustwx_render::active_theme().fixes_the_bar_of(&slug)
+        || matches!(
+            rustwx_products::plot_design::user_scale_for(&format!("var:{variable}")),
+            Some(rustwx_products::plot_design::UserScale::Range { .. })
+        );
+    // Laid over this field's own values, so a user's range spreads its colours anew (RangeColours::Ramp).
+    let mut ramp = false;
     let style =
         operational_style_for_store_variable(variable, &meta.selector, &meta.units, config.model)
             .or_else(|| {
@@ -727,7 +766,21 @@ pub fn render_generic_store_variable(
                     "GENERIC_STYLE\t{variable}\tno operational or curated colortable \
                      resolved; using the full-finite-range generic fill"
                 ));
-                generic_style_for_store_variable(variable, &meta.units, finite_range)
+                ramp = !is_category_code_plane(variable);
+                if bar_is_set {
+                    return generic_style_in_plain_units(variable, &meta.units, finite_range);
+                }
+                let held = if ramp && rustwx_products::plot_design::holds_the_bars_of_fields() {
+                    held_range(&slug, &stored.grid, finite_range)
+                } else {
+                    None
+                };
+                let mut style = generic_style_for_store_variable(variable, &meta.units, held.or(finite_range));
+                if let (Some(_), ColorScale::Discrete(scale)) = (held, &mut style.scale) {
+                    // A later frame may pass the held ends: arrows, and the end colours.
+                    scale.extend = ExtendMode::Both;
+                }
+                style
             });
     let bar_names = rustwx_products::viewer::curated_bar_names(variable, &style);
     if !style.convert.is_none() {
@@ -764,7 +817,7 @@ pub fn render_generic_store_variable(
         target_ratio,
     )?;
     let field = Field2D::new(
-        ProductKey::named(generic_variable_output_slug(variable)),
+        ProductKey::named(slug.clone()),
         style.display_units.clone(),
         stored.grid,
         stored.values,
@@ -777,6 +830,9 @@ pub fn render_generic_store_variable(
         rustwx_products::viewer::store_variable_unit_pair(variable, &meta.selector, &meta.units, config.model),
     );
     let mut request = MapRenderRequest::from_core_field(field, style.scale);
+    if ramp {
+        request.range_colours = rustwx_render::ladder::RangeColours::Ramp;
+    }
     StaticPlotDesign::new(config.domain.bounds, ProductVisualMode::FilledMeteorology)
         .apply_to_request(&mut request);
     request.width = config.output_width;

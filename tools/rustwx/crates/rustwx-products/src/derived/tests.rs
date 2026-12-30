@@ -52,16 +52,16 @@ fn sample_native_contour_grid() -> rustwx_core::LatLonGrid {
 
 fn sample_projected_map() -> ProjectedMap {
     ProjectedMap {
-        projected_x: vec![-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0],
-        projected_y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+        projected_x: vec![-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0].into(),
+        projected_y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0].into(),
         extent: ProjectedExtent {
             x_min: -1.0,
             x_max: 1.0,
             y_min: 0.0,
             y_max: 2.0,
         },
-        lines: Vec::new(),
-        polygons: Vec::new(),
+        lines: Default::default(),
+        polygons: Default::default(),
         inverse_raster_projection: None,
         labels: Vec::new(),
     }

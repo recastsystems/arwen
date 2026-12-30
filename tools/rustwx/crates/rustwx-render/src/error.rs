@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum RustwxRenderError {
+    /// A style chosen by name could not draw the map.
+    #[error("{0}")]
+    Style(String),
     #[error("invalid grid shape: nx={nx}, ny={ny}")]
     InvalidGridShape { nx: usize, ny: usize },
     #[error(

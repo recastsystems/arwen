@@ -33,13 +33,14 @@
 //! archive windows that are asked for more than once (two arms of an A/B
 //! scoring the same frame, a rerun of a scorer).
 
-use std::collections::hash_map::RandomState;
+use std::collections::hash_map::{HashMap, RandomState};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod names;
 
@@ -192,7 +193,7 @@ pub fn send_with(
                     .headers()
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| parse_retry_after(v, SystemTime::now()));
+                    .and_then(|v| parse_retry_after(v, answered_at(&response)));
                 if let Some(asked) = retry_after {
                     if asked > policy.max_retry_after {
                         eprintln!(
@@ -226,13 +227,12 @@ pub fn send_with(
                         .unwrap_or_default()
                 );
                 // 429 and 503 are the host saying "slow down": every process
-                // on this machine hears it, not only this one.
-                if matches!(status, 429 | 503) {
-                    if let Some(host) = host.as_deref() {
-                        cool_down(host, wait);
-                    }
+                // on this machine hears it, not only this one. The next
+                // attempt's `pace` waits it out.
+                match host.as_deref() {
+                    Some(host) if matches!(status, 429 | 503) => cool_down(host, wait),
+                    _ => std::thread::sleep(wait),
                 }
-                std::thread::sleep(wait);
             }
             Err(error) => {
                 if !retryable_transport(&error) || attempt >= policy.max_transport_attempts {
@@ -261,6 +261,15 @@ fn retryable_transport(error: &ureq::Error) -> bool {
         error,
         ureq::Error::Timeout(_) | ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::BodyStalled
     )
+}
+
+/// When the host answered, on the host's own clock (its `Date` header): a `Retry-After` date counts from that, whatever
+/// this computer's date is.
+fn answered_at(response: &Response<Body>) -> SystemTime {
+    let said = response.headers().get("date").and_then(|v| v.to_str().ok());
+    said.and_then(|v| chrono::DateTime::parse_from_rfc2822(v.trim()).ok())
+        .and_then(|when| u64::try_from(when.timestamp_millis()).ok())
+        .map_or_else(SystemTime::now, |ms| UNIX_EPOCH + Duration::from_millis(ms))
 }
 
 /// A `Retry-After` value as a wait from `now`: delta-seconds or an HTTP date.
@@ -324,16 +333,50 @@ fn state_dir() -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("rw-http-pace"))
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+/// The two clocks a wait is told with: the date, which is all another process leaves in the state file and which can be
+/// set while a program runs, and seconds that only go forward.
+trait PaceClock {
+    fn date_ms(&self) -> u64;
+    fn steady(&self) -> Duration;
+    fn sleep(&self, wait: Duration);
 }
 
-/// Open and exclusively lock `host`'s state file, run `update` on the
-/// stored next-free instant (unix ms), store what it returns.
+struct ThisComputer;
+
+impl PaceClock for ThisComputer {
+    fn date_ms(&self) -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    }
+    fn steady(&self) -> Duration {
+        static BEGAN: OnceLock<Instant> = OnceLock::new();
+        BEGAN.get_or_init(Instant::now).elapsed()
+    }
+    fn sleep(&self, wait: Duration) {
+        std::thread::sleep(wait);
+    }
+}
+
+/// Per host, when this process may ask again, in steady seconds, and the instant it last wrote for that into the file.
+/// While the file still says so, the steady count alone holds; a date set forward does not let it ask too early.
+type Own = Mutex<HashMap<String, (Duration, u64)>>;
+
+fn own() -> &'static Own {
+    static OWN: OnceLock<Own> = OnceLock::new();
+    OWN.get_or_init(Default::default)
+}
+
+/// Open and exclusively lock `host`'s state file, run `update` on the date
+/// now and the stored next-free instant (both unix ms; 0 where the file still
+/// says `mine`, which the caller counts itself), store what it returns.
 ///
-/// Pacing is best effort: if the state file cannot be used (read-only temp
-/// dir, odd filesystem) the request goes ahead unpaced rather than failing.
-fn with_host_state(host: &str, update: impl FnOnce(u64) -> u64) -> Option<u64> {
+/// The file's own time says when that instant was written. Written in the
+/// future means this computer's clock was set back since: then as much of the
+/// wait is left as there was then. THE BREAKAGE (30 Dec 2026): taken as it
+/// stood, every request to the host waited until the old date came round.
+///
+/// The file is best effort: if it cannot be used (read-only temp dir, odd
+/// filesystem) the request is paced against this process's own alone.
+fn with_host_state(clock: &dyn PaceClock, host: &str, mine: u64, update: impl FnOnce(u64, u64) -> u64) -> Option<u64> {
     let dir = state_dir();
     fs::create_dir_all(&dir).ok()?;
     let name: String = host
@@ -346,11 +389,16 @@ fn with_host_state(host: &str, update: impl FnOnce(u64) -> u64) -> Option<u64> {
     let mut text = String::new();
     let _ = file.read_to_string(&mut text);
     let stored = text.trim().parse::<u64>().unwrap_or(0);
-    let next = update(stored);
+    let written = file.metadata().and_then(|m| m.modified()).ok();
+    let written = written.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64);
+    let now = clock.date_ms();
+    let next_free = if stored == mine { 0 } else { stored.saturating_sub(written.saturating_sub(now)) };
+    let next = update(now, next_free);
     if next != stored {
         let _ = file.seek(SeekFrom::Start(0));
         let _ = file.set_len(0);
         let _ = file.write_all(next.to_string().as_bytes());
+        let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(now));
     }
     let _ = file.unlock();
     Some(next)
@@ -358,21 +406,40 @@ fn with_host_state(host: &str, update: impl FnOnce(u64) -> u64) -> Option<u64> {
 
 /// Wait for this process's slot on `host`, reserving the next one `gap` on.
 fn pace(host: &str, gap: Duration) {
-    let now = now_ms();
-    let mut slot = now;
-    with_host_state(host, |next_free| {
-        slot = next_free.max(now);
-        if gap.is_zero() { next_free } else { slot + gap.as_millis() as u64 }
+    pace_at(&ThisComputer, own(), host, gap);
+}
+
+fn pace_at(clock: &dyn PaceClock, own: &Own, host: &str, gap: Duration) {
+    let mut own = own.lock().unwrap_or_else(PoisonError::into_inner);
+    let steady = clock.steady();
+    let (next, mine) = own.get(host).copied().unwrap_or_default();
+    let mut wait = next.saturating_sub(steady);
+    let wrote = with_host_state(clock, host, mine, |now, next_free| {
+        wait = wait.max(Duration::from_millis(next_free.saturating_sub(now)));
+        now + (wait + gap).as_millis() as u64
     });
-    if slot > now {
-        std::thread::sleep(Duration::from_millis(slot - now));
+    own.insert(host.to_string(), (steady + wait + gap, wrote.unwrap_or(0)));
+    drop(own);
+    if !wait.is_zero() {
+        clock.sleep(wait);
     }
 }
 
 /// Push `host`'s next-free instant at least `wait` into the future.
 fn cool_down(host: &str, wait: Duration) {
-    let until = now_ms() + wait.as_millis() as u64;
-    with_host_state(host, |next_free| next_free.max(until));
+    cool_down_at(&ThisComputer, own(), host, wait);
+}
+
+fn cool_down_at(clock: &dyn PaceClock, own: &Own, host: &str, wait: Duration) {
+    let mut own = own.lock().unwrap_or_else(PoisonError::into_inner);
+    let steady = clock.steady();
+    let (next, mine) = own.get(host).copied().unwrap_or_default();
+    let mut left = next.saturating_sub(steady).max(wait);
+    let wrote = with_host_state(clock, host, mine, |now, next_free| {
+        left = left.max(Duration::from_millis(next_free.saturating_sub(now)));
+        now + left.as_millis() as u64
+    });
+    own.insert(host.to_string(), (steady + left, wrote.unwrap_or(0)));
 }
 
 // ---------------------------------------------------------------- cache
@@ -648,6 +715,89 @@ mod tests {
         pace(&host, gap);
         // Three starts at a 150 ms gap: the third cannot begin before 300 ms.
         assert!(started.elapsed() >= Duration::from_millis(290), "{:?}", started.elapsed());
+    }
+
+    /// A computer whose date can be set.
+    struct SetClock {
+        date_ms: std::cell::Cell<i64>,
+        steady: std::cell::Cell<Duration>,
+        slept: std::cell::Cell<Duration>,
+    }
+
+    impl SetClock {
+        fn new() -> Self {
+            SetClock {
+                date_ms: std::cell::Cell::new(1_798_000_000_000),
+                steady: std::cell::Cell::new(Duration::from_secs(1)),
+                slept: Default::default(),
+            }
+        }
+        fn waits(&self, own: &Own, host: &str, gap: Duration) -> Duration {
+            self.slept.set(Duration::ZERO);
+            pace_at(self, own, host, gap);
+            self.slept.get()
+        }
+    }
+
+    impl PaceClock for SetClock {
+        fn date_ms(&self) -> u64 {
+            self.date_ms.get() as u64
+        }
+        fn steady(&self) -> Duration {
+            self.steady.get()
+        }
+        fn sleep(&self, wait: Duration) {
+            self.steady.set(self.steady.get() + wait);
+            self.slept.set(self.slept.get() + wait);
+            self.date_ms.set(self.date_ms.get() + wait.as_millis() as i64);
+        }
+    }
+
+    /// THE BREAKAGE: a clock set back left the next free instant in the future, and every process waited for that date.
+    /// No wait is longer than the gap or the cooldown itself, and a process keeps its own spacing whatever the date says.
+    #[test]
+    fn a_clock_that_is_set_never_makes_a_wait_longer() {
+        isolated_state();
+        let (gap, hold) = (Duration::from_millis(2500), Duration::from_secs(60));
+        const HOUR: i64 = 3_600_000;
+        for (n, by) in [-1000, -HOUR, -400 * 24 * HOUR, 1000, HOUR, 400 * 24 * HOUR].into_iter().enumerate() {
+            let set = |clock: &SetClock| clock.date_ms.set(clock.date_ms.get() + by);
+            let host = format!("set-clock-{n}-{}.example", std::process::id());
+            let (clock, first, second) = (SetClock::new(), Own::default(), Own::default());
+            pace_at(&clock, &first, &host, gap);
+            set(&clock);
+            let waited = clock.waits(&second, &host, gap); // another process
+            assert!(if by < 0 { waited == gap } else { waited <= gap }, "set by {by} ms: {waited:?}");
+            assert_eq!(clock.waits(&second, &host, gap), gap, "set by {by} ms");
+            set(&clock);
+            assert_eq!(clock.waits(&second, &host, gap), gap, "set by {by} ms, the same process");
+
+            // A cooldown at a host without a gap: waited out once, then nothing is left of it.
+            let host = format!("set-clock-hold-{n}-{}.example", std::process::id());
+            let none = Duration::ZERO;
+            cool_down_at(&clock, &first, &host, hold);
+            set(&clock);
+            let waited = clock.waits(&second, &host, none);
+            assert!(if by < 0 { waited == hold } else { waited <= hold }, "set by {by} ms: {waited:?}");
+            assert_eq!(clock.waits(&second, &host, none), none, "set by {by} ms");
+            assert_eq!(clock.waits(&Own::default(), &host, none), none, "set by {by} ms, a third process");
+        }
+    }
+
+    /// A Retry-After date counts from the host's own date, so a wrong clock here does not turn a minute into "too long".
+    #[test]
+    fn a_retry_after_date_counts_from_the_hosts_own_date() {
+        isolated_state();
+        let headers = "Date: Tue, 29 Dec 2020 00:00:00 GMT\r\nRetry-After: Tue, 29 Dec 2020 00:00:01 GMT\r\n";
+        let ahead = "Date: Fri, 29 Dec 2090 00:00:00 GMT\r\nRetry-After: Fri, 29 Dec 2090 00:00:01 GMT\r\n";
+        for said in [headers, ahead] {
+            let (base, count) = serve(vec![reply("429 Too Many Requests", said, ""), reply("200 OK", "", "x")]);
+            let agent: Agent = Agent::config_builder().build().into();
+            let started = Instant::now();
+            assert!(send_with(&agent, Method::Get, &format!("{base}/x"), &[], &fast()).is_ok());
+            assert!(started.elapsed() >= Duration::from_millis(990), "{:?}", started.elapsed());
+            assert_eq!(count.load(Ordering::SeqCst), 2);
+        }
     }
 
     #[test]

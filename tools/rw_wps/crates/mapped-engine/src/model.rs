@@ -251,6 +251,23 @@ impl Mapping {
             .collect()
     }
 
+    /// The `cycle_invariant` fields this decode carries to its other fields'
+    /// valid times.  Empty for a composition's terrain-only decode: nothing
+    /// in it says which valid times there are, and the composition's own
+    /// `time_alignment` carries the terrain to them
+    /// (`mapped_source._broadcast_invariant_fields`).
+    pub fn broadcast_fields(&self) -> Result<std::collections::BTreeSet<String>> {
+        if self.field_names()? == ["terrain_height"] {
+            return Ok(Default::default());
+        }
+        Ok(self
+            .fields()?
+            .iter()
+            .filter(|field| field.time_binding() == Some("cycle_invariant"))
+            .map(|field| field.name.clone())
+            .collect())
+    }
+
     pub fn derivation(&self, name: &str) -> Option<&Node> {
         self.doc
             .field("derivations")?

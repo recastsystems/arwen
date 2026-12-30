@@ -55,7 +55,8 @@ pub const BINDING_RECEIPT_SCHEMA: &str = "gpuwm-cross-source-binding-v1";
 
 /// The two DECLARED shapes a terrain supplement's clock can take
 /// (`mapped_composition._TERRAIN_TIME_ALIGNMENTS`).
-pub const TERRAIN_TIME_ALIGNMENTS: [&str; 2] = ["valid_time_exact", "cycle_invariant_broadcast"];
+pub const TERRAIN_TIME_ALIGNMENTS: [&str; 3] =
+    ["valid_time_exact", "cycle_invariant_broadcast", "static_broadcast"];
 
 /// The DECLARED clocks a cross-source binding can run on
 /// (`mapped_composition._BOUND_TIME_ALIGNMENTS`).
@@ -632,7 +633,9 @@ pub fn plan_terrain(
             time_key_list_repr(&missing_times)
         )));
     }
-    if time_alignment != "valid_time_exact" {
+    // `static_broadcast` is the same carry for a series that states no cycle
+    // (a NetCDF analysis series with terrain at one time only).
+    if time_alignment == "cycle_invariant_broadcast" {
         // The producer publishes terrain at the analysis step only; the
         // supplement's one proven-invariant record answers every primary
         // valid time of the one source cycle.  One broadcast belongs to

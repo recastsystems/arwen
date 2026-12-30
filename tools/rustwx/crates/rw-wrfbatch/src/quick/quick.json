@@ -1,0 +1,56 @@
+{
+  "about": "The quick set: the maps drawn for every five-minute time, and where each one comes from. A field takes the first line of `from` whose input the file has. A quantity is a step of the way that several fields share.",
+  "nets": [
+    { "name": "", "ending": "", "lat": 28.0, "lon": -138.0, "step": 0.025, "map": "mercator", "clock": "pacific" },
+    { "name": "pacific", "ending": "_w", "lat": 15.0, "lon": 150.0, "step": 0.1, "map": "mercator", "clock": "pacific" }
+  ],
+  "snow_by_warmth": [[-12.5, 14.0], [-8.5, 12.0], [-6.5, 11.0], [-4.5, 10.0], [-2.5, 8.8], [-1.5, 7.7], [-0.5, 6.3], [0.5, 5.0], [2.5, 2.2], [4.0, 0.0]],
+  "quantities": {
+    "water_total": [{ "calc": "rain_total", "with": ["RAINNC"], "unit": "mm" }],
+    "water_step": [{ "take": ["rain5m"], "unit": "mm" }, { "rise_of": "water_total" }],
+    "snow_water": [{ "take": ["SNOWNC"], "unit": "mm" }],
+    "snow_water_step": [{ "rise_of": "snow_water" }],
+    "warmth": [{ "take": ["t2", "T2"], "unit": "K" }],
+    "snow_step": [
+      { "calc": "snow_by_share", "with": ["rain5m", "snow5m", "ptype", "t2"], "unit": "mm" },
+      { "calc": "snow_by_kind", "with": ["rain5m", "ptype", "t2"], "unit": "mm" },
+      { "calc": "snow_model_step", "with": ["SNOWFALLAC", "SNOWNC"], "of": ["snow_water_step"], "unit": "mm" },
+      { "calc": "snow_by_water", "of": ["snow_water_step", "warmth"], "unit": "mm" }
+    ]
+  },
+  "fields": [
+    { "name": "radar", "title": "Radar", "unit": "dBZ", "look": "radar_echo", "style": "reflectivity",
+      "from": [{ "take": ["refc", "REFC"], "unit": "dBZ" }, { "column_most": "REFL_10CM", "unit": "dBZ" }, { "take": ["REFD_MAX"], "unit": "dBZ", "title": "Radar, Strongest Since the Last Map" }] },
+    { "name": "rain_rate", "title": "Rain Rate", "unit": "in/h", "note": "snow counted as water", "look": "rain_rate",
+      "levels": [0.01, 0.1, 0.25, 0.5, 1, 2, 3, 4, 6, 10], "colors": ["#d9f0d3", "#8fd08a", "#2f9b50", "#0b6b3a", "#fff06a", "#ff9d1f", "#e02a1c", "#8d0d2b", "#a01fb0"], "clear": 0.01,
+      "none": "No rain at this time", "from": [{ "per_hour_of": "water_step" }] },
+    { "name": "rain_total", "title": "Rain So Far", "unit": "in", "note": "snow counted as water", "look": "rain_total", "style": "rain_total",
+      "none": "No rain so far", "from": [{ "is": "water_total" }, { "sum_of": "water_step" }] },
+    { "name": "gust", "title": "Wind Gust", "unit": "mph", "look": "wind_gust", "style": "wind",
+      "from": [{ "take": ["gust", "MAX_GUST10"], "unit": "m/s", "note": "strongest since the last map" }, { "take": ["GUST10"], "unit": "m/s" }, { "calc": "gust", "with": ["U", "V", "T", "PH", "QVAPOR", "PSFC", "U10", "V10"], "unit": "m/s" }, { "take": ["WSPD10MAX"], "unit": "m/s", "title": "Strongest Wind Since the Last Map" }] },
+    { "name": "wind", "title": "Wind", "unit": "mph", "look": "wind10", "style": "wind", "arrows": ["u10", "U10", "v10", "V10"],
+      "from": [{ "speed": ["u10", "v10"], "unit": "m/s" }, { "speed": ["U10", "V10"], "unit": "m/s" }] },
+    { "name": "temperature", "title": "Temperature", "unit": "°F", "look": "temperature_2m", "style": "temperature",
+      "from": [{ "is": "warmth" }] },
+    { "name": "dew_point", "title": "Dew Point", "unit": "°F", "look": "dewpoint_2m", "style": "dew_point",
+      "from": [{ "take": ["td2", "TD2"], "unit": "K" }, { "calc": "dew_point", "with": ["Q2", "PSFC", "T2"], "unit": "K" }] },
+    { "name": "snow_rate", "title": "Snow Rate", "unit": "in/h", "look": "snow_rate",
+      "levels": [0.05, 0.25, 0.5, 1, 1.5, 2, 3, 4, 6], "colors": ["#cfe8fa", "#a9d3f3", "#5f9fe3", "#2f5fc4", "#5a34a6", "#9a2fae", "#d84ba4", "#f79aa8"], "clear": 0.05,
+      "none": "No snow at this time", "from": [{ "per_hour_of": "snow_step" }] },
+    { "name": "snow_total", "title": "Snow So Far", "unit": "in", "look": "snowfall", "style": "snow_total",
+      "none": "No snow so far", "from": [{ "take": ["snow_kuchera_in"], "unit": "in" }, { "sum_of": "snow_step" }, { "calc": "snow_model_total", "with": ["SNOWFALLAC", "SNOWNC"], "unit": "mm", "note": "from the run's own total" }] },
+    { "name": "precipitation_type", "title": "Precipitation Type", "unit": "", "look": "var_wrf_precip_type_rate", "style": "precipitation_type", "cells": true,
+      "none": "Nothing falling at this time",
+      "from": [{ "calc": "type_by_code", "with": ["ptype", "rain5m"], "unit": "" }, { "calc": "type", "with": ["QRAIN", "QSNOW", "T2", "PSFC", "T", "PH"], "unit": "" }, { "calc": "type_by_share", "with": ["SR", "T2"], "of": ["water_step"], "unit": "" }] },
+    { "name": "visibility", "title": "Visibility", "unit": "mi", "look": "visibility",
+      "levels": [0, 0.25, 0.5, 1, 2, 3, 5, 10, 15], "colors": ["#4a0d5c", "#8a1668", "#d42a34", "#f28a2e", "#f7c548", "#f3e7a0", "#cfe0e6", "#f4f6f7"],
+      "from": [{ "take": ["vis", "VIS"], "unit": "m" }, { "calc": "visibility", "with": ["QVAPOR", "QCLOUD", "QRAIN", "QSNOW"], "unit": "m" }] },
+    { "name": "lightning", "title": "Lightning, Flashes in 5 Minutes on 10 by 10 Miles", "unit": "", "look": "lightning_5min_10mi",
+      "levels": [0.1, 0.5, 1, 2, 5, 10, 25, 50, 100, 250], "colors": ["#4a5a86", "#4f86d8", "#36c2d8", "#5fd86a", "#ffe64a", "#ff9a2a", "#f03a2a", "#e03ab0", "#c08cf0"], "clear": 0.1,
+      "none": "No lightning at this time",
+      "from": [{ "take": ["ltg5m"], "unit": "", "times": 258.9988 }, { "take": ["LTG_RATE"], "unit": "", "times": 1294.994 }, { "take": ["LTG_MAX"], "unit": "", "times": 1294.994, "note": "at the strongest minute since the last map" }] }
+  ],
+  "styles": {
+    "wind": { "levels": [0, 5, 10, 15, 20, 25, 30, 35, 39, 45, 50, 58, 74, 96, 111, 130, 157], "colors": ["#f7f9fb", "#e4edf5", "#b9d6ea", "#94c3e0", "#6fb1d6", "#5caba2", "#4aa66e", "#8abf58", "#ffe44d", "#fec840", "#fdae33", "#e6331f", "#e0218a", "#a0157a", "#6a1590", "#3c0f6e"] }
+  }
+}

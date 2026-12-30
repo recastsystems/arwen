@@ -91,6 +91,9 @@ impl OwnedCarriers {
         for (name, v) in present.iter().zip(present.par_iter().map(|n| read_own(n)).collect::<Vec<_>>()) {
             vars.insert(*name, v?);
         }
+        if let (Some(sin), Some(_)) = (vars.get_mut("SINALPHA"), f.southern_stand_lon()) {
+            f.earth_sines(sin, read("XLONG")?.into_iter().map(f64::from));
+        }
         let has = |name: &str| f.variable(name).is_some();
         let (tke, tke_source) = turbulence(has("QKE"), has("TKE_PBL"), nx * ny, nz, read)?;
         if let Some(tke) = tke {

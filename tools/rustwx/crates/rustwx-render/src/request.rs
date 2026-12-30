@@ -28,8 +28,8 @@ impl GridShape {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LatLonGrid {
     pub shape: GridShape,
-    pub lat_deg: Vec<f32>,
-    pub lon_deg: Vec<f32>,
+    pub lat_deg: crate::SharedVec<f32>,
+    pub lon_deg: crate::SharedVec<f32>,
 }
 
 impl LatLonGrid {
@@ -46,8 +46,8 @@ impl LatLonGrid {
         }
         Ok(Self {
             shape,
-            lat_deg,
-            lon_deg,
+            lat_deg: lat_deg.into(),
+            lon_deg: lon_deg.into(),
         })
     }
 }
@@ -369,8 +369,8 @@ pub struct ProjectedExtent {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectedDomain {
-    pub x: Vec<f64>,
-    pub y: Vec<f64>,
+    pub x: crate::SharedVec<f64>,
+    pub y: crate::SharedVec<f64>,
     pub extent: ProjectedExtent,
 }
 
@@ -969,6 +969,10 @@ pub struct MapRenderRequest {
     pub legend: LegendControls,
     #[serde(default)]
     pub chrome_scale: ChromeScale,
+    /// The name of the map in the product list (`700mb_u_wind`), for a style of `atlas_hook`; the ordinary drawing
+    /// does not read it. `field.product` names the stored field, which several maps can share.
+    #[serde(skip)]
+    pub drawn_as: Option<String>,
     #[serde(default = "default_supersample_factor")]
     pub supersample_factor: u32,
     #[serde(default = "default_supersample_sharpen")]
@@ -983,7 +987,7 @@ pub struct MapRenderRequest {
     /// Filled polygon basemap layers (ocean/land/lakes). Drawn BEFORE the
     /// data raster; ordering within the list is bottom-to-top.
     #[serde(default)]
-    pub projected_polygons: Vec<ProjectedPolygonFill>,
+    pub projected_polygons: crate::SharedVec<ProjectedPolygonFill>,
     /// Dynamic projected fill polygons drawn during the variable-data pass.
     #[serde(default)]
     pub projected_data_polygons: Vec<ProjectedPolygonFill>,
@@ -1022,7 +1026,7 @@ pub struct MapRenderRequest {
     pub projected_place_labels: Vec<ProjectedPlaceLabel>,
     #[serde(default)]
     pub projected_points: Vec<ProjectedPointOverlay>,
-    pub projected_lines: Vec<ProjectedLineOverlay>,
+    pub projected_lines: crate::SharedVec<ProjectedLineOverlay>,
     /// Translucent fills under the contour lines; empty draws nothing and
     /// serialises nothing, so every request without one is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1063,6 +1067,10 @@ pub struct MapRenderRequest {
     /// steps (`crate::map_units`). `None` for a product with one unit everywhere. Never drawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<crate::map_units::MapUnits>,
+    /// What a user's range for this product takes its colours from (`crate::ladder::RangeColours`): set by whoever fits
+    /// `scale` to the field drawn. Nothing without a range reads it.
+    #[serde(default, skip_serializing_if = "crate::ladder::RangeColours::is_of_the_bar")]
+    pub range_colours: crate::ladder::RangeColours,
 }
 
 /// One label of a map's line key and the colour of its line, a short piece of which is drawn before the label.
@@ -1101,13 +1109,14 @@ impl MapRenderRequest {
             render_density: RenderDensity::default(),
             legend: LegendControls::default(),
             chrome_scale: ChromeScale::default(),
+            drawn_as: None,
             supersample_factor: default_supersample_factor(),
             supersample_sharpen: default_supersample_sharpen(),
             visual_mode: ProductVisualMode::FilledMeteorology,
             raster_sample_mode: RasterSampleMode::default(),
             domain_frame: None,
             projected_domain: None,
-            projected_polygons: Vec::new(),
+            projected_polygons: Default::default(),
             projected_data_polygons: Vec::new(),
             mesh_cells: None,
             inverse_raster_projection: None,
@@ -1115,7 +1124,7 @@ impl MapRenderRequest {
             geographic_bounds: None,
             projected_place_labels: Vec::new(),
             projected_points: Vec::new(),
-            projected_lines: Vec::new(),
+            projected_lines: Default::default(),
             contour_fills: Vec::new(),
             contours: Vec::new(),
             wind_barbs: Vec::new(),
@@ -1127,6 +1136,7 @@ impl MapRenderRequest {
             fill_title: None,
             difference_field: None,
             units: None,
+            range_colours: Default::default(),
         }
     }
 
@@ -1384,8 +1394,8 @@ impl From<core::LatLonGrid> for LatLonGrid {
     fn from(value: core::LatLonGrid) -> Self {
         Self {
             shape: value.shape.into(),
-            lat_deg: std::sync::Arc::unwrap_or_clone(value.lat_deg),
-            lon_deg: std::sync::Arc::unwrap_or_clone(value.lon_deg),
+            lat_deg: value.lat_deg.into(),
+            lon_deg: value.lon_deg.into(),
         }
     }
 }
@@ -1644,8 +1654,8 @@ mod tests {
     #[test]
     fn projected_map_helpers_apply_domain_and_basemap_together() {
         let projected = ProjectedMap {
-            projected_x: vec![0.0, 1.0, 2.0],
-            projected_y: vec![0.0, 1.0, 2.0],
+            projected_x: vec![0.0, 1.0, 2.0].into(),
+            projected_y: vec![0.0, 1.0, 2.0].into(),
             extent: ProjectedExtent {
                 x_min: 0.0,
                 x_max: 2.0,
@@ -1657,12 +1667,12 @@ mod tests {
                 color: Color::BLACK,
                 width: 2,
                 role: LineworkRole::Generic,
-            }],
+            }].into(),
             polygons: vec![ProjectedPolygonFill {
                 rings: vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]],
                 color: Color::WHITE,
                 role: PolygonRole::Generic,
-            }],
+            }].into(),
             inverse_raster_projection: None,
             labels: Vec::new(),
         };
@@ -1673,7 +1683,7 @@ mod tests {
             request
                 .projected_domain
                 .as_ref()
-                .map(|domain| domain.x.clone()),
+                .map(|domain| domain.x.to_vec()),
             Some(vec![0.0, 1.0, 2.0])
         );
         assert_eq!(request.projected_lines.len(), 1);

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use hdf5_reader::messages::datatype::Datatype as H5Datatype;
 use hdf5_reader::{Hdf5File, SliceInfo as H5SliceInfo, SliceInfoElem as H5SliceInfoElem};
 use ndarray::ArrayD;
+pub use netcdf_reader::classic::frame_box;
 pub use netcdf_reader::NcReadable;
 pub use netcdf_reader::{NcFormat, NcMetadataMode, NcOpenOptions, NcSliceInfo, NcSliceInfoElem};
 
@@ -320,6 +321,26 @@ impl File {
             .global_attribute(name)
             .ok()
             .map(Attribute::from_reader)
+    }
+
+    /// STAND_LON of a southern Lambert or polar WRF grid, where SINALPHA may carry WPS's northern sign
+    /// ([`earth_sine`]); None on every other grid.
+    pub fn southern_stand_lon(&self) -> Option<f64> {
+        let number = |name: &str| self.attribute(name).and_then(|a| a.as_f64());
+        let projected = matches!(number("MAP_PROJ"), Some(p) if p == 1.0 || p == 2.0);
+        if projected && number("TRUELAT1")? < 0.0 { number("STAND_LON") } else { None }
+    }
+
+    /// SINALPHA planes read from this file, as the sine that turns its winds to east and north ([`earth_sine`]).
+    /// `lon` is XLONG of the same cells.
+    pub fn earth_sines<T: Copy + Into<f64> + std::ops::Neg<Output = T>>(&self, sin: &mut [T], lon: impl IntoIterator<Item = f64>) {
+        if let Some(stand_lon) = self.southern_stand_lon() {
+            for (s, lon) in sin.iter_mut().zip(lon) {
+                if northern_sign((*s).into(), lon, stand_lon) {
+                    *s = -*s;
+                }
+            }
+        }
     }
 
     /// Root-group/global attributes.
@@ -1511,6 +1532,26 @@ fn infer_dimension_overrides(file: &NcFile, hdf5: Option<&Hdf5File>) -> HashMap<
     }
 
     overrides
+}
+
+/// SINALPHA of one cell as the sine that turns this grid's winds to east and north
+/// (`u_east = u COSALPHA - v SINALPHA`), on a southern Lambert or polar grid.
+///
+/// WPS geogrid writes `sin(cone (STAND_LON - lon))` with no term for the hemisphere
+/// (WPS 4.7.0 `process_tile_module.F` `get_rotang`; `lc_cone` takes the absolute true latitudes), and WRF and
+/// gpuwm's strict numerics carry that word into wrfout. South of the equator the meridians close the other
+/// way, so the angle has the other sign there; metgrid multiplies by `hemi` for that reason.
+/// THE BREAKAGE THIS PREVENTS (25 Dec 2026): 10 m wind, soundings and `export-grib2 --winds earth` of such a
+/// file were turned by twice the map angle the wrong way, 9.6 degrees at 35 S on a 1,500 km domain.
+/// A file that carries the true sign (gpuwm's default) and one with no rotation (0) come back as they are.
+pub fn earth_sine(sin: f64, lon: f64, stand_lon: f64) -> f64 {
+    if northern_sign(sin, lon, stand_lon) { -sin } else { sin }
+}
+
+/// Whether a southern grid's SINALPHA has the sign of the northern formula: that of `STAND_LON - lon`.
+fn northern_sign(sin: f64, lon: f64, stand_lon: f64) -> bool {
+    let west = (stand_lon - lon + 180.0).rem_euclid(360.0) - 180.0;
+    sin * west > 0.0
 }
 
 #[cfg(test)]

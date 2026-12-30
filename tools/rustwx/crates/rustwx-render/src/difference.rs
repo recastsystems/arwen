@@ -908,6 +908,8 @@ pub fn difference_request(
     request.field.product = ProductKey::Named(format!("{product_name}_difference"));
     request.field.values = values;
     request.scale = ColorScale::Discrete(scale);
+    // The bar reaches as far as the two runs differ, so a user's range for it takes its colours from zero outwards.
+    request.range_colours = crate::ladder::RangeColours::RampAboutZero;
     request.colorbar = true;
     request.cbar_tick_step = Some(step);
     request.legend = Default::default();

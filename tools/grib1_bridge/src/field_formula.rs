@@ -78,6 +78,7 @@ const TAKE: i64 = 61;
 
 fn unary(step: Step, a: &Held, out: &mut Held, n: usize) -> Option<()> {
     macro_rules! float { ($t:ty) => { match step.code {
+        19 => each(a, out, n, |x: $t| x.ln()),
         20 => each(a, out, n, |x: $t| -x),
         21 => each(a, out, n, |x: $t| x.abs()),
         22 => each(a, out, n, |x: $t| x.sqrt()),
@@ -85,6 +86,12 @@ fn unary(step: Step, a: &Held, out: &mut Held, n: usize) -> Option<()> {
         24 => each(a, out, n, |x: $t| if x.is_nan() { 0.0 } else { x.clamp(<$t>::MIN, <$t>::MAX) }),
         25 => each(a, out, n, |x: $t| x.to_radians().cos()),
         26 => each(a, out, n, |x: $t| x.cbrt()),
+        27 => each(a, out, n, |x: $t| x.round_ties_even()),
+        28 => each(a, out, n, |x: $t| x.sin()),
+        29 => each(a, out, n, |x: $t| x.cos()),
+        // numpy.spacing: to the next value away from zero; a zero's is the least number there is.
+        36 => each(a, out, n, |x: $t| if x.is_infinite() { <$t>::NAN } else if x.is_nan() { x }
+            else if x == 0.0 { <$t>::from_bits(1) } else { <$t>::from_bits(x.to_bits() + 1) - x }),
         50 => each(a, out, n, |x: $t| u8::from(x.is_finite())),
         51 => each(a, out, n, |x: $t| u8::from(x.is_nan())),
         _ => return None,
@@ -130,6 +137,7 @@ fn binary(step: Step, a: &Held, b: &Held, out: &mut Held, n: usize) -> Option<()
         12 => pairs(a, b, out, n, |x: $t, y: $t| x * y),
         13 => pairs(a, b, out, n, |x: $t, y: $t| x / y),
         14 => pairs(a, b, out, n, $remainder),
+        44 => pairs(a, b, out, n, |x: $t, y: $t| x.powf(y)),
         // numpy.clip against two numbers: a value equal to a bound stays as it is, a zero's sign with it.
         17 => pairs(a, b, out, n, |x: $t, y: $t| if x < y { y } else { x }),
         18 => pairs(a, b, out, n, |x: $t, y: $t| if x > y { y } else { x }),
@@ -268,7 +276,7 @@ unsafe fn run(
                     take(operands.get(usize::try_from(step.names).ok()?)?, &places, &mut out, n)?;
                     spare.push(places);
                 }
-                CAST | 20..=26 | 43 | 50 | 51 => {
+                CAST | 19..=29 | 36 | 43 | 50 | 51 => {
                     let a = stack.pop()?;
                     unary(step, &a, &mut out, n)?;
                     spare.push(a);

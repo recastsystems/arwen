@@ -12,16 +12,28 @@ use crate::error::{WrfError, WrfResult};
 
 pub struct ClassicNetcdfFile {
     nc: NcFile,
+    /// Set when the file is a frame box ([`crate::frame_box`]), whose left-out fields are refused by name.
+    frame_box: Option<crate::frame_box::FrameBox>,
 }
 
 impl ClassicNetcdfFile {
     pub fn open<P: AsRef<Path>>(path: P) -> WrfResult<Self> {
         let nc = NcFile::open(path).map_err(nc_err)?;
-        Ok(Self { nc })
+        let frame_box = crate::frame_box::FrameBox::of(&nc);
+        Ok(Self { nc, frame_box })
+    }
+
+    fn reading(&self, name: &str) -> WrfResult<()> {
+        self.frame_box.as_ref().map_or(Ok(()), |frame_box| frame_box.reading(name))
     }
 
     pub fn has_dataset(&self, name: &str) -> bool {
         self.nc.variable(name).is_ok()
+    }
+
+    /// The names of this file's variables, in no promised order.
+    pub fn dataset_names(&self) -> Vec<String> {
+        self.nc.variables().map_or_else(|_| Vec::new(), |all| all.iter().map(|var| var.name.clone()).collect())
     }
 
     pub fn dataset_shape(&self, name: &str) -> WrfResult<Vec<usize>> {
@@ -33,6 +45,7 @@ impl ClassicNetcdfFile {
     }
 
     pub fn read_f64_slice(&self, name: &str, time_index: usize) -> WrfResult<Vec<f64>> {
+        self.reading(name)?;
         let var = self.nc.variable(name).map_err(nc_err)?;
         let shape = var.shape();
         let has_time_dim = var
@@ -72,6 +85,7 @@ impl ClassicNetcdfFile {
         axis: usize,
         rows: std::ops::Range<usize>,
     ) -> WrfResult<Option<Vec<f64>>> {
+        self.reading(name)?;
         let var = self.nc.variable(name).map_err(nc_err)?;
         let shape = var.shape();
         let has_time_dim = var
@@ -94,6 +108,7 @@ impl ClassicNetcdfFile {
     }
 
     pub fn read_u8(&self, name: &str) -> WrfResult<Vec<u8>> {
+        self.reading(name)?;
         let var = self.nc.variable(name).map_err(nc_err)?;
         if *var.dtype() == NcType::Char {
             return self.read_char_as_padded_bytes(name, var.shape());

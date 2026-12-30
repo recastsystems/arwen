@@ -802,6 +802,106 @@ impl Nc4Writer {
         Ok(plan)
     }
 
+    /// Mark one slab as written, once.
+    fn claim(&mut self, varid: usize, recno: Option<u64>) -> Result<()> {
+        let index = recno.unwrap_or(0) as usize;
+        let plan = &mut self.plans[varid];
+        if plan.written.len() <= index {
+            plan.written.resize(index + 1, false);
+        }
+        if plan.written[index] {
+            return Err(NcWriteError::Usage(format!(
+                "variable '{}' slab {index} was already written",
+                plan.name
+            )));
+        }
+        plan.written[index] = true;
+        if let Some(r) = recno {
+            self.numrecs = self.numrecs.max(r + 1);
+        }
+        Ok(())
+    }
+
+    /// Write one slab whose chunks are filtered already: `chunks[i]` is the
+    /// zlib stream of chunk `i` of the chunk grid (row-major), of its
+    /// byte-shuffled bytes with the part past the edge zero. For producers
+    /// that compress before their data reach the host. `recno` is `None`
+    /// for a variable without the record dimension. The bytes are in the
+    /// file on return, nothing is copied or kept.
+    pub fn write_stored(&mut self, varid: usize, recno: Option<u64>, nc_type: NcType, chunks: &[&[u8]]) -> Result<()> {
+        if self.finished {
+            return Err(NcWriteError::Usage("writer already finished".into()));
+        }
+        let plan = self.plan(varid, nc_type)?;
+        let refuse = |what: String| Err(NcWriteError::Usage(format!("variable '{}' {what}", plan.name)));
+        if plan.record != recno.is_some() {
+            return refuse("was given a record number and has no record dimension, or the reverse".into());
+        }
+        if !plan.filtered || !self.options.shuffle || self.options.deflate.is_none() {
+            return refuse("is not stored shuffled and deflated".into());
+        }
+        let counts: Vec<u64> = plan.inner.iter().zip(&plan.chunk).map(|(d, c)| d.div_ceil(*c)).collect();
+        if chunks.len() as u64 != counts.iter().product::<u64>() {
+            return refuse(format!("has {counts:?} chunks, got {}", chunks.len()));
+        }
+        // The two header bytes of a zlib stream (RFC 1950) and a size the index can hold.
+        if let Some(i) = chunks.iter().position(|c| {
+            c.len() < 8 || u32::try_from(c.len()).is_err() || c[0] & 15 != 8 || (c[0] as u32 * 256 + c[1] as u32) % 31 != 0
+        }) {
+            return refuse(format!("chunk {i} is no zlib stream"));
+        }
+        let raw_len = plan.chunk.iter().product::<u64>() * plan.elem as u64;
+        let extents = plan.chunk.clone();
+        self.claim(varid, recno)?;
+        // Chunks lie in the file in the order they were handed over.
+        self.wait_idle()?;
+        let mut state = self.shared.lock();
+        let mut address = state.end;
+        let mut sink = state.sink.take().expect("no drainer runs once the writer is idle");
+        let mut rest = chunks;
+        let mut result = Ok(());
+        while !rest.is_empty() && result.is_ok() {
+            // Neighbours in memory go out in one call.
+            let mut run = 1;
+            while run < rest.len() && rest[run - 1].as_ptr_range().end == rest[run].as_ptr() {
+                run += 1;
+            }
+            let bytes: usize = rest[..run].iter().map(|c| c.len()).sum();
+            // SAFETY: `run` slices without a gap between them, all borrowed for this call.
+            let whole = unsafe { std::slice::from_raw_parts(rest[0].as_ptr(), bytes) };
+            result = sink.append(whole);
+            rest = &rest[run..];
+        }
+        state.sink = Some(sink);
+        result?;
+        let mut grid = vec![0u64; counts.len()];
+        for chunk in chunks {
+            let mut offsets: Vec<u64> = recno.into_iter().collect();
+            offsets.extend(grid.iter().zip(&extents).map(|(g, c)| g * c));
+            state.stored[varid].push(Stored { offsets, address, size: chunk.len() as u32, mask: 0 });
+            address += chunk.len() as u64;
+            state.raw_bytes += raw_len;
+            state.stored_bytes += chunk.len() as u64;
+            for axis in (0..grid.len()).rev() {
+                grid[axis] += 1;
+                if grid[axis] < counts[axis] {
+                    break;
+                }
+                grid[axis] = 0;
+            }
+        }
+        state.end = address;
+        Ok(())
+    }
+
+    /// The chunk extents of a variable without the record axis; empty when
+    /// it is stored without filters.
+    pub fn stored_extents(&self, varid: usize) -> Result<&[u64]> {
+        let plan = self.plans.get(varid).ok_or_else(|| NcWriteError::Usage(format!("varid {varid} is not defined")))?;
+        let on = plan.filtered && self.options.shuffle && self.options.deflate.is_some();
+        Ok(if on { &plan.chunk } else { &[] })
+    }
+
     fn submit(&mut self, varid: usize, recno: Option<u64>, raw: Payload<'_>) -> Result<()> {
         if self.finished {
             return Err(NcWriteError::Usage("writer already finished".into()));
@@ -818,22 +918,7 @@ impl Nc4Writer {
                 raw.len()
             )));
         }
-        let index = recno.unwrap_or(0) as usize;
-        {
-            let plan = &mut self.plans[varid];
-            if plan.written.len() <= index {
-                plan.written.resize(index + 1, false);
-            }
-            if plan.written[index] {
-                return Err(NcWriteError::Usage(format!(
-                    "variable '{name}' slab {index} was already written"
-                )));
-            }
-            plan.written[index] = true;
-        }
-        if let Some(r) = recno {
-            self.numrecs = self.numrecs.max(r + 1);
-        }
+        self.claim(varid, recno)?;
         if elems == 0 {
             return Ok(());
         }
@@ -1138,14 +1223,13 @@ impl Nc4Writer {
         }
 
         let mut heap = Heap::default();
-        let mut dimrefs = Vec::with_capacity(dims.len());
-        for _ in dims {
-            let id = heap.objects.len();
-            heap.objects.push(vec![0; 8]);
-            dimrefs.push(id);
-        }
+        let dimrefs: Vec<_> = objects
+            .iter()
+            .enumerate()
+            .map(|(k, o)| crate::netcdf4::axis_entries(&mut heap, if scales.contains(&k) { 0 } else { o.dimids.len() }))
+            .collect();
 
-        let header_for = |k: usize, refs: &[(u64, u32)]| -> Result<Vec<u8>> {
+        let header_for = |k: usize, addresses: &[u64], refs: &[(u64, u32)]| -> Result<Vec<u8>> {
             let o = &objects[k];
             let shape: Vec<usize> = o.dimids.iter().map(|&d| dim_len(d) as usize).collect();
             let unlimited: Vec<bool> = o.dimids.iter().map(|&d| Some(d) == schema.record_dim).collect();
@@ -1252,10 +1336,19 @@ impl Nc4Writer {
                 };
                 m.push((12, cstring_attr("NAME", &label)?));
                 m.push((12, scalar_int_attr("_Netcdf4Dimid", d as i32)?));
+                let users: Vec<_> = objects
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| !scales.contains(j))
+                    .flat_map(|(j, o)| o.dimids.iter().enumerate().map(move |(axis, &on)| (j, axis, on)))
+                    .filter(|&(_, _, on)| on == d)
+                    .map(|(j, axis, _)| (addresses[j], axis as u32))
+                    .collect();
+                m.extend(crate::netcdf4::reference_list(&users)?.map(|b| (12, b)));
             } else if !o.dimids.is_empty() {
                 let mut b = vec![];
-                for &d in &o.dimids {
-                    b.extend(descriptor(1, dimrefs[d], refs)?);
+                for &id in &dimrefs[k] {
+                    b.extend(descriptor(1, id, refs)?);
                 }
                 m.push((
                     12,
@@ -1300,20 +1393,22 @@ impl Nc4Writer {
         let mut refs = vec![(0u64, 1u32); heap.objects.len()];
         let root_len = root_for(&addresses)?.len() as u64;
         let mut offset = start + root_len;
-        for (k, address) in addresses.iter_mut().enumerate() {
-            *address = offset;
-            offset += header_for(k, &refs)?.len() as u64;
+        for k in 0..objects.len() {
+            addresses[k] = offset;
+            offset += header_for(k, &addresses, &refs)?.len() as u64;
         }
         offset = (offset + 7) & !7;
-        for (i, &id) in dimrefs.iter().enumerate() {
-            heap.objects[id] = addresses[scales[i]].to_le_bytes().to_vec();
+        for (o, ids) in objects.iter().zip(&dimrefs) {
+            for (&d, &id) in o.dimids.iter().zip(ids) {
+                heap.objects[id] = addresses[scales[d]].to_le_bytes().to_vec();
+            }
         }
         let (resolved, blocks, end) = heap.layout(offset);
         refs = resolved;
         let mut out = Vec::with_capacity((end - start) as usize);
         out.extend(root_for(&addresses)?);
         for k in 0..objects.len() {
-            out.extend(header_for(k, &refs)?);
+            out.extend(header_for(k, &addresses, &refs)?);
         }
         out.resize((offset - start) as usize, 0);
         for (_, b) in blocks {
@@ -1728,6 +1823,54 @@ mod tests {
 
     /// A slab handed over (`write_record_owned`, `write_var_owned`) is the file
     /// the copied payload gives, byte for byte.
+    #[test]
+    fn stored_chunks_give_the_same_file() {
+        // The same streams, once compressed by the pool and once handed over.
+        let build = |path: &Path, stored: bool| {
+            let mut schema = Schema::new(NcFormat::Cdf5);
+            let time = schema.def_dim("Time", 0, true).unwrap();
+            let z = schema.def_dim("z", 3, false).unwrap();
+            let y = schema.def_dim("y", 700, false).unwrap();
+            let x = schema.def_dim("x", 1100, false).unwrap();
+            let v = schema.def_var("T", NcType::Float, &[time, z, y, x]).unwrap();
+            let s = schema.def_var("S", NcType::Float, &[time, y, x]).unwrap();
+            let mut writer = Nc4Writer::create(path, schema, Nc4Options { deflate: Some(1), threads: 2, ..Nc4Options::default() }).unwrap();
+            for (var, inner) in [(v, vec![3u64, 700, 1100]), (s, vec![700, 1100])] {
+                let raw: Vec<u8> = (0..inner.iter().product::<u64>()).flat_map(|i| ((i / 7) as f32 * 0.5).to_le_bytes()).collect();
+                if !stored {
+                    writer.write_record(0, var, NcType::Float, &raw).unwrap();
+                    continue;
+                }
+                let chunk = writer.stored_extents(var).unwrap().to_vec();
+                let counts: Vec<u64> = inner.iter().zip(&chunk).map(|(d, c)| d.div_ceil(*c)).collect();
+                let mut all = Vec::new();
+                let mut ends = vec![0];
+                for i in 0..counts.iter().product::<u64>() {
+                    let mut left = i;
+                    let mut origin = vec![0; inner.len()];
+                    for axis in (0..inner.len()).rev() {
+                        origin[axis] = left % counts[axis] * chunk[axis];
+                        left /= counts[axis];
+                    }
+                    all.extend(deflate(&shuffle(&gather(&raw, &inner, &chunk, &origin, 4), 4), 1, Nc4Codec::Zlib, 4).unwrap());
+                    ends.push(all.len());
+                }
+                let parts: Vec<&[u8]> = ends.windows(2).map(|w| &all[w[0]..w[1]]).collect();
+                assert!(writer.write_stored(var, None, NcType::Float, &parts).is_err());
+                assert!(writer.write_stored(var, Some(0), NcType::Float, &parts[1..]).is_err());
+                writer.write_stored(var, Some(0), NcType::Float, &parts).unwrap();
+                assert!(writer.write_stored(var, Some(0), NcType::Float, &parts).is_err());
+            }
+            writer.finish().unwrap();
+            std::fs::read(path).unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("nc4-stored-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (build(&dir.join("a.nc"), false), build(&dir.join("b.nc"), true));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(a == b);
+    }
+
     #[test]
     fn a_slab_handed_over_is_the_same_bytes() {
         let write = |owned: bool| -> Vec<u8> {

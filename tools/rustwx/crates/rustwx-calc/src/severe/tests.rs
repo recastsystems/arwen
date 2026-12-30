@@ -827,7 +827,7 @@ fn effective_layer_for_column_known_answers() {
 
     let n = p.len();
     let u_line: Vec<f64> = (0..n).map(|k| [2.0, 6.0, 9.0, 12.0, 14.0, 16.0, 18.0].get(k).copied().unwrap_or(2.0 * k as f64 + 6.0)).collect();
-    let line = effective_layer_for_column(&effective_inflow_layer_column(&u_line, &vec![0.0; n]), Some(35.0));
+    let line = effective_layer_for_column(&effective_inflow_layer_column(&u_line, &vec![0.0; n]), Some(35.0), &mut LevelBounds::default());
     assert_eq!(line.effective_inflow_bottom_m, bottom);
     assert_eq!(line.effective_inflow_top_m, top);
     assert!((line.effective_srh_m2s2 - 7.5 * (18.0 - 6.0)).abs() < 1.0e-9, "{}", line.effective_srh_m2s2);
@@ -836,29 +836,86 @@ fn effective_layer_for_column_known_answers() {
     let u_veer: Vec<f64> = (0..n).map(|k| [2.0, 4.0, 8.0, 12.0, 15.0, 17.0, 19.0].get(k).copied().unwrap_or(2.0 * k as f64 + 7.0)).collect();
     let v_veer: Vec<f64> = (0..n).map(|k| [6.0, 11.0, 14.0, 15.0, 13.0, 9.0, 5.0].get(k).copied().unwrap_or(3.0 - 0.5 * k as f64)).collect();
     let veer = effective_inflow_layer_column(&u_veer, &v_veer);
-    let north = effective_layer_for_column(&veer, Some(35.0));
+    let north = effective_layer_for_column(&veer, Some(35.0), &mut LevelBounds::default());
     assert_eq!((north.effective_inflow_bottom_m, north.effective_inflow_top_m), (bottom, top));
     assert!((north.effective_bulk_wind_difference_ms - 261.0_f64.sqrt()).abs() < 1.0e-12, "{}", north.effective_bulk_wind_difference_ms);
     assert!(north.effective_srh_m2s2 > 50.0, "{}", north.effective_srh_m2s2);
     let v_mirror: Vec<f64> = v_veer.iter().map(|v| -v).collect();
-    let south = effective_layer_for_column(&effective_inflow_layer_column(&u_veer, &v_mirror), Some(-35.0));
+    let south = effective_layer_for_column(&effective_inflow_layer_column(&u_veer, &v_mirror), Some(-35.0), &mut LevelBounds::default());
     assert!((south.effective_srh_m2s2 - north.effective_srh_m2s2).abs() < 1.0e-9, "{} vs {}", south.effective_srh_m2s2, north.effective_srh_m2s2);
     assert_eq!(south.effective_bulk_wind_difference_ms, north.effective_bulk_wind_difference_ms);
     for lat in [None, Some(0.0), Some(f64::NAN)] {
-        assert_eq!(effective_layer_for_column(&veer, lat).effective_srh_m2s2, north.effective_srh_m2s2, "{lat:?}");
+        assert_eq!(effective_layer_for_column(&veer, lat, &mut LevelBounds::default()).effective_srh_m2s2, north.effective_srh_m2s2, "{lat:?}");
     }
-    let same_south = effective_layer_for_column(&veer, Some(-35.0)).effective_srh_m2s2;
+    let same_south = effective_layer_for_column(&veer, Some(-35.0), &mut LevelBounds::default()).effective_srh_m2s2;
     assert!((same_south - north.effective_srh_m2s2).abs() > 20.0, "{same_south} vs {}", north.effective_srh_m2s2);
 
     // A layer whose top stands no higher than its bottom (850 hPa given 965 hPa's height) has no depth and no values.
     let mut flat = veer.clone();
     flat.height_agl_m[6] = flat.height_agl_m[1];
-    let none = effective_layer_for_column(&flat, Some(35.0));
+    let none = effective_layer_for_column(&flat, Some(35.0), &mut LevelBounds::default());
     assert!(none.effective_srh_m2s2.is_nan() && none.effective_bulk_wind_difference_ms.is_nan(), "{none:?}");
     // A column of two levels has no layer.
     let mut short = veer.clone();
     for field in [&mut short.pressure_hpa, &mut short.temperature_c, &mut short.dewpoint_c, &mut short.height_agl_m, &mut short.u_ms, &mut short.v_ms] {
         field.truncate(2);
     }
-    assert!(effective_layer_for_column(&short, Some(35.0)).effective_inflow_bottom_m.is_nan());
+    assert!(effective_layer_for_column(&short, Some(35.0), &mut LevelBounds::default()).effective_inflow_bottom_m.is_nan());
+}
+
+/// The bounds on the ascent leave the layer where lifting every level's parcel puts it: columns between the night
+/// column and drier, colder and more capped ones, some with a missing value or levels out of order (no bounds there).
+#[test]
+fn effective_layer_by_bounds_is_the_layer_of_every_parcel() {
+    let (p, t, td) = effective_inflow_column();
+    let n = p.len();
+    let u: Vec<f64> = (0..n).map(|k| 3.0 + 2.0 * k as f64).collect();
+    let v: Vec<f64> = (0..n).map(|k| 12.0 - 0.7 * k as f64).collect();
+    let mut bounds = LevelBounds::default();
+    let (mut layers, mut none, mut decided) = (0, 0, 0);
+    for case in 0..1500_usize {
+        // Repeatable numbers in 0..1 from the case and the level.
+        let roll = |k: usize| ((case * 7919 + k * 104_729 + 13) as f64 * 0.618_033_988_749_895).fract();
+        let dry = 40.0 * roll(100);
+        let cap = 8.0 * roll(101);
+        let t: Vec<f64> = (0..n).map(|k| t[k] + 2.0 * roll(k) - 1.0 + if (7..10).contains(&k) { cap } else { 0.0 }).collect();
+        let td: Vec<f64> = (0..n).map(|k| td[k] - dry * (0.5 + 0.5 * roll(k + 40))).collect();
+        let height_agl_m = independent_parcel::heights(&p, &t, &td);
+        let mut column = EffectiveLayerColumn {
+            pressure_hpa: p.clone(), temperature_c: t, dewpoint_c: td, height_agl_m, u_ms: u.clone(), v_ms: v.clone(),
+        };
+        match case % 25 {
+            3 => column.dewpoint_c[4] = f64::NAN,
+            7 => column.height_agl_m[5] = column.height_agl_m[4],
+            _ => {}
+        }
+        let by_bounds = effective_layer_for_column(&column, Some(35.0), &mut bounds);
+        let (mut bottom, mut top) = (None, None);
+        for idx in 0..n {
+            let Some((cape, cin)) = parcel_cape_cin_from_level(&column, idx) else { continue };
+            if cape >= 100.0 && cin > -250.0 {
+                bottom = bottom.or(Some(idx));
+                top = Some(idx);
+            } else if bottom.is_some() {
+                break;
+            }
+        }
+        let heights = match (bottom, top) {
+            (Some(bottom), Some(top)) if column.height_agl_m[top] > column.height_agl_m[bottom] => {
+                layers += 1;
+                (column.height_agl_m[bottom], column.height_agl_m[top])
+            }
+            _ => {
+                none += 1;
+                (f64::NAN, f64::NAN)
+            }
+        };
+        assert_eq!(by_bounds.effective_inflow_bottom_m.to_bits(), heights.0.to_bits(), "case {case}");
+        assert_eq!(by_bounds.effective_inflow_top_m.to_bits(), heights.1.to_bits(), "case {case}");
+        if bounds.load(&column.pressure_hpa, &column.temperature_c, &column.dewpoint_c, &column.height_agl_m) {
+            decided += (0..n - 2).filter(|&idx| bounds.passes(idx, 100.0, -250.0).is_some()).count();
+        }
+    }
+    println!("{layers} layers, {none} columns without, {decided} levels decided by bounds");
+    assert!(layers > 100 && none > 20 && decided > 1500 * (n - 2) / 2);
 }

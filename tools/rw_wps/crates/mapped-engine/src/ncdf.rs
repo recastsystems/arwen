@@ -489,11 +489,33 @@ fn read_values_masked(variable: &NcVariable) -> Result<(Vec<usize>, Vec<f64>, Ve
     Ok((shape, values, mask))
 }
 
+/// Whether a file's unit is the mapping's, spelled the same or another way
+/// (`mapped_source._same_nc_units`).  Only spellings of one unit at one scale:
+/// Copernicus writes the land mask's `(0 - 1)` with and without blanks, and
+/// hPa as millibars; a depth is `m` in one file and `meters` in the next.
+pub(crate) fn same_units(observed: Option<&str>, declared: &str) -> bool {
+    fn canonical(units: &str) -> String {
+        let unit = match units.trim().to_ascii_lowercase().as_str() {
+            "hpa" | "mb" | "mbar" | "millibar" | "millibars" => "hPa",
+            "m" | "meter" | "meters" | "metre" | "metres" => "m",
+            "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => "cm",
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => "mm",
+            _ => "",
+        };
+        if !unit.is_empty() {
+            return unit.to_owned();
+        }
+        let compact: String = units.split_whitespace().collect();
+        if compact == "(0-1)" { compact } else { units.to_owned() }
+    }
+    observed.is_some_and(|units| canonical(units) == canonical(declared))
+}
+
 /// `mapped_source._nc_coordinate_values`.
 fn coordinate_values(variable: &NcVariable, expected_units: Option<&str>, label: &str) -> Result<Vec<f64>> {
     if let Some(expected) = expected_units {
         let observed = attribute_string(variable, "units");
-        if observed.as_deref() != Some(expected) {
+        if !same_units(observed.as_deref(), expected) {
             return Err(mapping_invalid(format!(
                 "{label} units {} differ from mapping {}",
                 optional_repr(observed.as_deref()),
@@ -513,6 +535,15 @@ fn coordinate_values(variable: &NcVariable, expected_units: Option<&str>, label:
         )));
     }
     Ok(values)
+}
+
+/// Whether a longitude axis beyond +/-360 degrees is a region over the meridian
+/// the file counts from (359, 360, 361): still degrees, still in order, and every
+/// reader of the axis counts whole turns.  Anything wider is no longitude.
+fn continues_past_a_turn(values: &[f64]) -> bool {
+    let least = values.iter().copied().fold(f64::INFINITY, f64::min);
+    let most = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    least >= -720.0 && most <= 720.0 && most - least <= 360.0
 }
 
 /// `mapped_source._require_geographic_coordinate` + `_require_geographic_range`.
@@ -562,7 +593,7 @@ fn require_geographic(variable: &NcVariable, values: &[f64], axis: &str) -> Resu
     }
     let limit = if axis == "latitude" { 90.0 } else { 360.0 };
     let extreme = values.iter().fold(0.0f64, |acc, value| acc.max(value.abs()));
-    if extreme > limit {
+    if extreme > limit && !(axis == "longitude" && continues_past_a_turn(values)) {
         return Err(frame_invalid(format!(
             "{axis} coordinate reaches {}, outside the valid geographic \
              {axis} range +/-{} degrees; the source grid is not a regular \
@@ -1434,17 +1465,14 @@ fn apply_producer_attributes(
     Ok(())
 }
 
-/// The seconds in one unit of a lead-time axis.
-fn lead_unit_seconds(units: &str) -> Result<i64> {
+/// The seconds in one unit of a lead-time axis, or `None` for no such unit.
+fn lead_unit_seconds(units: &str) -> Option<i64> {
     match units.trim().to_ascii_lowercase().as_str() {
-        "days" | "day" | "d" => Ok(86_400),
-        "hours" | "hour" | "h" => Ok(3_600),
-        "minutes" | "minute" | "min" => Ok(60),
-        "seconds" | "second" | "s" => Ok(1),
-        other => Err(mapping_invalid(format!(
-            "coordinates.time.lead.units '{other}' is not days, hours, minutes \
-             or seconds"
-        ))),
+        "days" | "day" | "d" => Some(86_400),
+        "hours" | "hour" | "h" => Some(3_600),
+        "minutes" | "minute" | "min" => Some(60),
+        "seconds" | "second" | "s" => Some(1),
+        _ => None,
     }
 }
 
@@ -1567,9 +1595,23 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
             .get("units")
             .and_then(Node::as_str)
             .ok_or_else(|| mapping_invalid("coordinates.time.units is required"))?;
-        if attribute_string(time_variable, "units").as_deref() != Some(declared_time_units) {
-            return Err(mapping_invalid("NetCDF time units differ from mapping"));
-        }
+        // The instants are decoded from the file's OWN unit and epoch, so any
+        // CF reference time does: Copernicus now writes seconds since 1970
+        // where it wrote hours since 1900.
+        let observed_time_units = attribute_string(time_variable, "units");
+        let time_units = match observed_time_units.as_deref() {
+            Some(units)
+                if units == declared_time_units
+                    || (parse_cf_units(units)?.is_some()
+                        && parse_cf_units(declared_time_units)?.is_some()) => units,
+            observed => {
+                return Err(mapping_invalid(format!(
+                    "NetCDF time units {} differ from mapping {}",
+                    optional_repr(observed),
+                    crate::refusal::python_repr(declared_time_units)
+                )));
+            }
+        };
         let calendar = time_contract
             .field("calendar")
             .and_then(Node::as_str)
@@ -1587,9 +1629,9 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
         // A malformed UTC-offset designator propagates its own refusal
         // out of the parse; `None` is the units not being a reference
         // time at all.
-        let reference = parse_cf_units(declared_time_units)?.ok_or_else(|| {
+        let reference = parse_cf_units(time_units)?.ok_or_else(|| {
             mapping_invalid(format!(
-                "time units '{declared_time_units}' are not a CF reference time"
+                "time units '{time_units}' are not a CF reference time"
             ))
         })?;
         let (_shape, raw_times) = read_values(time_variable)?;
@@ -1612,19 +1654,30 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
                 let lead_selector = lead.get("selector").ok_or_else(|| {
                     mapping_invalid("coordinates.time.lead.selector is required")
                 })?;
-                let lead_units = lead.get("units").and_then(Node::as_str).ok_or_else(|| {
+                let declared_lead_units = lead.get("units").and_then(Node::as_str).ok_or_else(|| {
                     mapping_invalid("coordinates.time.lead.units is required")
                 })?;
-                let seconds = lead_unit_seconds(lead_units)?;
+                if lead_unit_seconds(declared_lead_units).is_none() {
+                    return Err(mapping_invalid(format!(
+                        "coordinates.time.lead.units '{declared_lead_units}' is not days, \
+                         hours, minutes or seconds"
+                    )));
+                }
                 let lead_variable = resolve_variable(&variables, lead_selector, "lead time")?;
+                // Counted in the file's OWN unit, as the time coordinate is:
+                // one writer spells a 24-hourly axis in days and a 6-hourly
+                // one in hours.
                 let observed = attribute_string(lead_variable, "units");
-                if observed.as_deref() != Some(lead_units) {
+                let Some((lead_units, seconds)) = observed
+                    .as_deref()
+                    .and_then(|units| Some((units, lead_unit_seconds(units)?)))
+                else {
                     return Err(mapping_invalid(format!(
                         "NetCDF lead time units {} differ from mapping {}",
                         optional_repr(observed.as_deref()),
-                        crate::refusal::python_repr(lead_units)
+                        crate::refusal::python_repr(declared_lead_units)
                     )));
-                }
+                };
                 lead_dimension = Some(coordinate_dimension(lead_variable, "lead time")?);
                 if times.len() != 1 {
                     return Err(frame_invalid(format!(
@@ -1856,7 +1909,7 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
                     use rayon::prelude::*;
                     batch.par_iter().map(|(variable, selector)| {
                         let observed_units = attribute_string(variable, "units");
-                        if observed_units.as_deref() != Some(declared_source_units) {
+                        if !same_units(observed_units.as_deref(), declared_source_units) {
                             return Err(mapping_invalid(format!(
                                 "{name} source units {} differ from mapping {}",
                                 optional_repr(observed_units.as_deref()),
@@ -1945,10 +1998,12 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
                                 "{name} declares a lead axis and coordinates.time declares no lead"
                             )));
                         }
-                        if !has_time && lead_dimension.is_none() && times.len() != 1 {
+                        if !has_time && lead_dimension.is_none() && times.len() != 1
+                            && field.time_binding() != Some("cycle_invariant") {
                             return Err(frame_invalid(format!(
                                 "static field {name} is ambiguous across a multi-time \
-                                 NetCDF file"
+                                 NetCDF file; declare its time_binding \
+                                 'cycle_invariant' if it does not change"
                             )));
                         }
                         let values = ArrayD::from_shape_vec(IxDyn(&shape), values)
@@ -2136,6 +2191,8 @@ pub fn decode_netcdf(mapping: &Mapping, files: &[String]) -> Result<DecodedColle
         crate::digest::bytes_sha256(format!("{grid_fingerprint}:{}",
             mapping.doc.get("grid").unwrap().to_value()).as_bytes())
     } else { grid_fingerprint };
+    let (direct, cycles) = crate::assemble::broadcast_invariant_fields(
+        mapping, direct, cycles, time_contract.get("lead").is_some())?;
     // The missing policy belongs to the mapping, not to the byte format:
     // a NetCDF producer that writes soil over water (ERA5 does) declares
     // landmask_water exactly as a GRIB one does, and gets the same mask,
@@ -2212,6 +2269,28 @@ fn take_layer(shape: &[usize], values: &[f64], axis: usize, index: usize) -> (Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Current and older Copernicus spellings of the shipped ERA5 mapping's units.
+    #[test]
+    fn one_unit_spelled_two_ways_is_the_same_unit() {
+        assert!(same_units(Some("(0 - 1)"), "(0-1)"));
+        assert!(same_units(Some("millibars"), "hPa"));
+        assert!(same_units(Some("meters"), "m"));
+        assert!(same_units(Some("centimetres"), "cm"));
+        for (observed, declared) in [("Pa", "hPa"), ("%", "(0-1)"), ("K", "Pa"), ("meters", "cm"),
+                                     ("millibars", "mm")] {
+            assert!(!same_units(Some(observed), declared));
+        }
+        assert!(!same_units(None, "(0-1)"));
+    }
+
+    #[test]
+    fn longitudes_may_run_past_a_full_turn_and_no_further() {
+        assert!(continues_past_a_turn(&[359.0, 360.0, 361.0]));
+        assert!(continues_past_a_turn(&[-361.0, -360.0, -359.0]));
+        assert!(!continues_past_a_turn(&[0.0, 200.0, 400.0]));
+        assert!(!continues_past_a_turn(&[719.0, 720.0, 721.0]));
+    }
 
     fn projected_fixture_mapping(cf_axes: bool) -> Mapping {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/projected.mapping.json");

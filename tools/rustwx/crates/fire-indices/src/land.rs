@@ -28,6 +28,14 @@ pub fn say_none() {
         "fire indices: no land mask in the inputs or the state, so maps colour open water too; --land-mask FILE.nc gives one"
     );
 }
+/// Takes the ice on water out of a WRF file's LANDMASK, which calls it land.
+pub fn thaw<T: From<u8>>(n: &netcrust::File, land: &mut [T]) {
+    let ice_category = n.attribute("ISICE").and_then(|a| a.as_f64());
+    crate::ice_land::without_ice(land, ice_category, |name| {
+        n.variable(name)?;
+        n.read_f64_first_record_or_all(name).ok()
+    });
+}
 /// The file's own land mask at its first time, or None when it has none.
 fn read(n: &netcrust::File, ny: usize, nx: usize) -> Result<Option<Vec<f32>>> {
     let vars = n.variables()?;
@@ -77,7 +85,7 @@ fn read(n: &netcrust::File, ny: usize, nx: usize) -> Result<Option<Vec<f32>>> {
             },
         )?
         .into_values();
-    values
+    let mut land: Option<Vec<f32>> = values
         .into_iter()
         .map(|raw| {
             let land = raw * scale + offset;
@@ -88,7 +96,11 @@ fn read(n: &netcrust::File, ny: usize, nx: usize) -> Result<Option<Vec<f32>>> {
                 Err(format!("{} holds {land}, not a land fraction from 0 to 1", v.name()).into())
             }
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    if let Some(land) = land.as_mut().filter(|_| v.name() == "LANDMASK") {
+        thaw(n, land);
+    }
+    Ok(land)
 }
 /// The mask named on the command line, or else the first one among the forcing files. One that was named must fit; a
 /// forcing file's own that does not is left out, and said.

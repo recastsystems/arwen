@@ -5,11 +5,12 @@
 //! Height is read between layer interfaces exactly as the sounding volume's
 //! is ([`FrameHeights`]), with the same named mass-level fallback.
 use rustwx_core::{CanonicalField as F, FieldSelector, VerticalSelector};
+use rayon::prelude::*;
 use wrf_core::{ComputeOpts, WrfFile, getvar};
 
 use crate::wrf_volumes::{
-    FrameHeights, IsoVolume, chart_level_vorticity, check_native_3d_output, heights_at_levels,
-    interpolate_field_at_levels, preflight_iso_volume_shape, validate_earth_relative_uvmet,
+    FrameHeights, IsoVolume, chart_level_vorticity, check_native_3d_output, earth_wind, heights_at_levels,
+    interpolate_field_at_levels, preflight_iso_volume_shape,
 };
 
 fn levels(selectors: &[FieldSelector], field: F) -> Vec<u16> {
@@ -54,8 +55,16 @@ pub(crate) fn build_chart_planes(
             .map_err(|error| format!("read WRF {name} for chart planes: {error}"))
     };
     progress("Reading pressure for selected 2-D chart planes".into());
-    let pressure = read("pressure")?;
-    let expected = check_native_3d_output(&pressure, "pressure", nz, ny, nx)?;
+    file.prepare_cache_for_time(timeidx);
+    let expected = nz * cells;
+    let shared = |name: &str, field: wrf_core::WrfResult<wrf_core::file::SharedField>| {
+        let field = field.map_err(|error| format!("read WRF {name} for chart planes: {error}"))?;
+        if field.len() != expected {
+            return Err(format!("WRF {name} has {} values, expected {expected}", field.len()));
+        }
+        Ok(field)
+    };
+    let pressure = shared("pressure", file.pressure_hpa(timeidx))?;
     let mut result = Vec::new();
     let mut height_note = None;
     for (field, variable, name, units) in [
@@ -79,16 +88,17 @@ pub(crate) fn build_chart_planes(
                     progress(note.clone());
                 }
                 height_note = note;
-                heights_at_levels(&pressure.data, &heights.view(), nz, cells, &requested)?
+                heights_at_levels(&pressure, &heights.view(), nz, cells, &requested)?
+            } else if field == F::Temperature {
+                let temperature = shared(variable, file.temperature(timeidx))?;
+                interpolate_field_at_levels(&pressure, &temperature, nz, cells, &requested)?
             } else {
                 let mut output = read(variable)?;
                 check_native_3d_output(&output, variable, nz, ny, nx)?;
                 if field == F::Dewpoint {
-                    for value in &mut output.data {
-                        *value += 273.15;
-                    }
+                    output.data.par_iter_mut().for_each(|value| *value += 273.15);
                 }
-                interpolate_field_at_levels(&pressure.data, &output.data, nz, cells, &requested)?
+                interpolate_field_at_levels(&pressure, &output.data, nz, cells, &requested)?
             };
             Ok::<_, String>(IsoVolume {
                 name: name.into(),
@@ -106,14 +116,11 @@ pub(crate) fn build_chart_planes(
     let vorticity_levels = levels(selectors, F::AbsoluteVorticity);
     if !u_levels.is_empty() || !v_levels.is_empty() || !vorticity_levels.is_empty() {
         progress("Computing earth-relative winds for selected chart levels".into());
-        let wind_result = (|| {
-            let output = read("uvmet")?;
-            validate_earth_relative_uvmet(output, nz, ny, nx, expected)
-        })();
+        let wind_result = earth_wind(file, timeidx, expected).map_err(|error| format!("read WRF {error} for chart planes"));
         match wind_result {
             Ok(wind) => {
                 if !vorticity_levels.is_empty() {
-                    match chart_level_vorticity(file, timeidx, &pressure.data, wind.split_at(expected), &vorticity_levels) {
+                    match chart_level_vorticity(file, timeidx, &pressure, wind.split_at(expected), &vorticity_levels) {
                         Ok(planes) => result.push(IsoVolume {
                             name: "avo_chart_levels".into(),
                             units: "s-1".into(),
@@ -131,7 +138,7 @@ pub(crate) fn build_chart_planes(
                             name: name.into(),
                             units: "m/s".into(),
                             levels: interpolate_field_at_levels(
-                                &pressure.data,
+                                &pressure,
                                 data,
                                 nz,
                                 cells,

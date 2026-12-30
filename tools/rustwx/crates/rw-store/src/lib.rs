@@ -18,6 +18,7 @@ pub mod header;
 pub mod index;
 pub mod ingest;
 pub mod lock;
+pub mod memory;
 pub mod netcdf_classic;
 pub mod reader;
 pub mod run;

@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize, ser::{SerializeMap, Serializer}};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[path = "../../rw-mlexport/src/ice_land.rs"]
+mod ice_land;
+
 type Result<T> = std::result::Result<T, String>;
 const FORMAT: &str = "woof-globe/1";
 pub static GPUWM_BRIDGE_SOURCE_REV_STAMP: &str =
@@ -69,6 +72,13 @@ impl Tape {
                 .map_err(|e| format!("{}: {e}", self.path.display()))?;
         }
         Ok(a)
+    }
+    /// The land under the ice: LANDMASK calls a cell that started frozen land.
+    fn land(&self, size: usize) -> Result<Vec<f64>> {
+        let mut land = self.plane("LANDMASK", size)?;
+        let isice = self.file.attribute("ISICE").and_then(|a| a.as_f64());
+        ice_land::without_ice(&mut land, isice, |name| self.plane(name, size).ok());
+        Ok(land)
     }
     fn plane(&self, name: &str, size: usize) -> Result<Vec<f64>> {
         let a = self.get(name)?;
@@ -348,7 +358,7 @@ fn pack(req: &Request) -> Result<Value> {
     let hgt = tape.plane("HGT",size)?;
     if req.action == "static" {
         let max = hgt.iter().copied().fold(f64::NEG_INFINITY,f64::max);
-        let arrays = vec![(STATIC[0].clone(),hgt),(STATIC[1].clone(),tape.plane("LANDMASK",size)?)];
+        let arrays = vec![(STATIC[0].clone(),hgt),(STATIC[1].clone(),tape.land(size)?)];
         let (raw,layout) = assemble(&g,&arrays);
         let meta=StaticMeta {format:FORMAT,id:&req.id,grid:&g.meta,layout:&layout,hgt_max:rounded(max,1)};
         let bytes = write_js(&req.out.join("static.js"),"WG_STATIC",&req.id,meta,&raw)?;

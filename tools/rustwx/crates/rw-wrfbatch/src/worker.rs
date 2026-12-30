@@ -301,6 +301,9 @@ fn run() -> Result<(), String> {
 }
 
 pub(super) fn main() -> ExitCode {
+    if std::env::args().nth(2).as_deref() == Some("--commands") {
+        return super::worker_commands::main();
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

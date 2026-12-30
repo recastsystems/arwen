@@ -3,6 +3,7 @@
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::WrfFile;
+use rayon::prelude::*;
 
 const OMEGA: f64 = 7.2921159e-5; // Earth's angular velocity (rad/s)
 const EARTH_RADIUS_M: f64 = 6_370_000.0; // WRF's sphere
@@ -41,7 +42,7 @@ pub fn compute_avo(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<
             Ok(cor) if cor.len() == f.nxy() => cor,
             _ => lat.iter().map(|lat| 2.0 * OMEGA * lat.to_radians().sin()).collect(),
         };
-        let winds = crate::diag::wind::compute_uvmet(f, t, _opts)?;
+        let winds = f.earth_wind(t)?;
         let (u, v) = winds.split_at(winds.len() / 2);
         return absolute_vorticity_on_sphere(u, v, &lat, &lon, &cor, f.nx, f.ny, f.nz);
     }
@@ -92,7 +93,7 @@ pub fn absolute_vorticity_staggered(
         )));
     }
     let mut av = vec![0.0f64; nz * nxy];
-    for k in 0..nz {
+    av.par_chunks_mut(nxy).enumerate().for_each(|(k, av)| {
         let uk = &u[k * ny * nxu..(k + 1) * ny * nxu];
         let vk = &v[k * (ny + 1) * nx..(k + 1) * (ny + 1) * nx];
         for j in 0..ny {
@@ -108,10 +109,10 @@ pub fn absolute_vorticity_staggered(
                 let vv = |jj: usize, ii: usize| vk[jj * nx + ii] / msfv[jj * nx + ii];
                 let dudy = 0.5 * (uu(jp1, i) + uu(jp1, i + 1) - uu(jm1, i) - uu(jm1, i + 1)) / dsy * mm;
                 let dvdx = 0.5 * (vv(j, ip1) + vv(j + 1, ip1) - vv(j, im1) - vv(j + 1, im1)) / dsx * mm;
-                av[k * nxy + j * nx + i] = dvdx - dudy + cor[j * nx + i];
+                av[j * nx + i] = dvdx - dudy + cor[j * nx + i];
             }
         }
-    }
+    });
     Ok(av)
 }
 
@@ -189,7 +190,7 @@ pub fn absolute_vorticity_on_sphere(
     }
     let on_a_pole = |j: usize| (0..nx).all(|i| lat[j * nx + i].abs() > 89.999);
     let mut av = vec![0.0f64; nz * nxy];
-    for (level, out) in av.chunks_mut(nxy).enumerate() {
+    av.par_chunks_mut(nxy).enumerate().for_each(|(level, out)| {
         let (u, v) = (&u[level * nxy..(level + 1) * nxy], &v[level * nxy..(level + 1) * nxy]);
         let along_row: Vec<f64> = (0..nxy).map(|k| u[k] * row[k].0 + v[k] * row[k].1).collect();
         let along_column: Vec<f64> = (0..nxy).map(|k| u[k] * column[k].0 + v[k] * column[k].1).collect();
@@ -212,7 +213,7 @@ pub fn absolute_vorticity_on_sphere(
                 }
             }
         }
-    }
+    });
     Ok(av)
 }
 
@@ -237,7 +238,7 @@ pub fn compute_pvo(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<
 
     let mut pvo = vec![0.0f64; nz * nxy];
 
-    pvo.chunks_mut(nxy).enumerate().for_each(|(k, plane)| {
+    pvo.par_chunks_mut(nxy).enumerate().for_each(|(k, plane)| {
         let u_plane = &u[k * nxy..(k + 1) * nxy];
         let v_plane = &v[k * nxy..(k + 1) * nxy];
 

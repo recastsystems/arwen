@@ -4,6 +4,7 @@ pub mod ecape;
 pub mod extra;
 pub mod helicity;
 pub mod moisture;
+pub mod parcels;
 pub mod pressure;
 pub mod radar;
 pub mod severe;

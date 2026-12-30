@@ -20,6 +20,11 @@ const NZ: usize = 30;
 /// A frame no two rows of which are alike: a mountain, storms in the middle rows, snow in the northern rows alone, the
 /// strongest updraft in one row of the south.
 fn frame(dir: &Path) -> PathBuf {
+    frame_with(dir, false)
+}
+
+/// [`frame`], with a coupled fire on a grid twice as fine where `fire` says so.
+fn frame_with(dir: &Path, fire: bool) -> PathBuf {
     let path = dir.join("wrfout_d01_2026-05-20_21_00_00");
     let mut schema = Schema::new(NcFormat::Offset64);
     let time = schema.def_dim("Time", 0, true).unwrap();
@@ -41,6 +46,13 @@ fn frame(dir: &Path) -> PathBuf {
                           ("CEN_LAT", 38.3), ("CEN_LON", -99.7), ("POLE_LAT", 90.0), ("POLE_LON", 0.0)] {
         schema.put_global_attr(name, AttrValue::Floats(vec![value])).unwrap();
     }
+    let fine = fire.then(|| {
+        for (name, value) in [("IFIRE", 2i32), ("SR_X", 2), ("SR_Y", 2)] {
+            schema.put_global_attr(name, AttrValue::Ints(vec![value])).unwrap();
+        }
+        schema.put_global_attr("FIRE_COORDINATE_MODE", AttrValue::Text("geographic".into())).unwrap();
+        [schema.def_dim("south_north_subgrid", 2 * NY, false).unwrap(), schema.def_dim("west_east_subgrid", 2 * NX, false).unwrap()]
+    });
     let times = schema.def_var("Times", NcType::Char, &[time, strlen]).unwrap();
     let mut rows: Vec<(usize, Vec<f32>)> = Vec::new();
     let mut put = |name: &str, dims: &[usize], units: &str, values: Vec<f64>| {
@@ -125,6 +137,16 @@ fn frame(dir: &Path) -> PathBuf {
     }));
     put("PHB", &[time, bts, sn, we], "m2 s-2", field(NZ + 1, NY, NX, &|k, y, x| 9.81 * (terrain(y, x) + agl(k))));
     put("PH", &[time, bts, sn, we], "m2 s-2", field(NZ + 1, NY, NX, &|_, _, _| 0.0));
+    if let Some([sn, we]) = fine {
+        let mut fire_plane = |name: &str, units: &str, f: &dyn Fn(f64, f64) -> f64| {
+            put(name, &[time, sn, we], units, field(1, 2 * NY, 2 * NX, &|_, y, x| f(0.5 * y, 0.5 * x)));
+        };
+        fire_plane("FXLAT", "degree_north", &|y, _| 38.0 + 0.03 * y);
+        fire_plane("FXLONG", "degree_east", &|_, x| -100.0 + 0.03 * x);
+        fire_plane("ZSF", "m", &terrain);
+        fire_plane("LFN", "1", &|y, x| ((y - 12.0).powi(2) + (x - 7.0).powi(2)).sqrt() - 4.0);
+        fire_plane("ROS_FRONT", "m s-1", &|y, x| 1.2 * storm(y, x));
+    }
     let eta: Vec<f64> = (0..=NZ).map(|k| (pressure(agl(k as f64)) - 8000.0) / (pressure(0.0) - 8000.0)).collect();
     put("ZNU", &[time, bt], "1", eta.windows(2).map(|pair| 0.5 * (pair[0] + pair[1])).collect());
     put("ZNW", &[time, bts], "1", eta);
@@ -193,5 +215,107 @@ fn a_frame_imported_in_bands_of_rows_is_the_whole_import() {
             .map(|variable| variable.name.as_str())
             .collect();
         assert!(differ.is_empty(), "bands of {rows} rows changed {differ:?}");
+    }
+}
+
+/// The pictures of a launch, by name, and what it printed.
+fn draw(root: &Path, frame: &Path, name: &str, products: &str, more: &[&str]) -> (std::collections::BTreeMap<String, Vec<u8>>, String) {
+    let pictures = root.join(name);
+    let output = Command::new(env!("CARGO_BIN_EXE_rw_wrfbatch"))
+        .args(["--products", products])
+        .args(more)
+        .arg("--store-root")
+        .arg(root.join(format!("{name}-store")))
+        .arg("--out-dir")
+        .arg(&pictures)
+        .arg(frame)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("RUSTWX_RASTER_DEVICE", "cpu")
+        .env("RW_SOURCE_CACHE_DIR", "off")
+        .env("RUSTWX_IMPORT_BAND_ROWS", "9")
+        .output()
+        .unwrap();
+    let (out, err) = (String::from_utf8(output.stdout).unwrap(), String::from_utf8(output.stderr).unwrap());
+    assert!(output.status.success(), "{err}");
+    let mut folders = vec![pictures];
+    let mut found = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()) {
+            if path.is_dir() { folders.push(path) } else { found.push(path) }
+        }
+    }
+    let drawn = found
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "png"))
+        .map(|path| (path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap()))
+        .collect();
+    (drawn, out)
+}
+
+/// One launch with a scratch store draws, from memory, the pictures a kept store gives, and leaves out what the frame
+/// cannot draw by name instead of failing. A product named alone imports what it reads alone, to the same picture.
+#[test]
+fn a_scratch_store_draws_the_kept_stores_pictures_in_one_launch() {
+    let scratch = Scratch::new("row-bands", "scratch-store");
+    let frame = frame(scratch.path());
+    let root = scratch.path();
+    let one_launch = ["--scratch-store", "--leave-out-unavailable"];
+    let named = "2m_temperature,dcape,var:temperature_2m";
+    let (kept, said) = draw(root, &frame, "kept", &format!("all,{named}"), &[]);
+    assert!(!said.contains("UNAVAILABLE"), "{said}");
+    let (held, said) = draw(root, &frame, "held", &format!("all,{named},qpf_1h,var:no_such_plane"), &one_launch);
+    let left_out: Vec<&str> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix("UNAVAILABLE\t"))
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(left_out, ["qpf_1h", "var:no_such_plane"], "{said}");
+    assert!(kept.len() > 40 && kept == held, "{} pictures against {}", kept.len(), held.len());
+    let (alone, _) = draw(root, &frame, "alone", named, &one_launch);
+    assert_eq!(alone.len(), 3);
+    for (name, bytes) in &alone {
+        assert!(kept[name] == *bytes, "{name} drawn alone is another picture");
+    }
+}
+
+/// A cross-section asked beside maps of the store none of which is drawn is still drawn, and the launch succeeds: the
+/// maps the frame cannot draw are named, and a wind chill map that would show nothing is left out as ever.
+///
+/// WHAT BREAKAGE THIS PREVENTS (29 Dec 2026): `xsec:tc,qpf_1h` drew no picture at all and failed, because the batch
+/// render was called with an empty product list before the section's turn came.
+#[test]
+fn a_section_beside_maps_the_frame_cannot_draw_is_drawn() {
+    let scratch = Scratch::new("row-bands", "section-alone");
+    let frame = frame(scratch.path());
+    let root = scratch.path();
+    let line = ["--section", "38.2,-99.9,38.5,-99.5"];
+    let launch = |name: &str, products: &str, more: &[&str]| {
+        let (drawn, said) = draw(root, &frame, name, products, &[&line[..], more].concat());
+        assert_eq!(said.lines().filter(|line| line.starts_with("FINISHED ")).count(), 1, "{said}");
+        (drawn, said)
+    };
+    let (alone, _) = launch("section", "xsec:tc", &[]);
+    assert_eq!(alone.len(), 1);
+    let one_launch = ["--scratch-store", "--leave-out-unavailable"];
+    let (beside, said) = launch("beside", "xsec:tc,qpf_1h", &one_launch);
+    assert!(beside == alone, "{said}");
+    assert_eq!(said.lines().filter(|line| line.starts_with("UNAVAILABLE\tqpf_1h\t")).count(), 1, "{said}");
+    assert!(said.contains("FINISHED rendered=1 skipped=0 failed=0"), "{said}");
+    // The frame is a warm May evening: nothing on its wind chill map.
+    let (beside, said) = launch("not-due", "xsec:tc,wind_chill_2m", &["--when-shown", "wind_chill_2m"]);
+    assert!(beside == alone, "{said}");
+    assert!(said.contains("SKIPPED wind_chill_2m") && said.contains("FINISHED rendered=1 skipped=1 failed=0"), "{said}");
+    // A fire map stands beside such a product in the same way, and its place on the map is still written.
+    std::fs::create_dir(root.join("fire")).unwrap();
+    let burning = frame_with(&root.join("fire"), true);
+    let georeference = |name: &str| std::fs::read_to_string(root.join(name).join("render-georef.json")).unwrap();
+    for (name, products, more, pictures) in [
+        ("fire-beside", "fire_ros,qpf_1h", &one_launch[..], 1),
+        ("fire-and-section", "fire_ros,xsec:tc,qpf_1h", &[&one_launch[..], &line[..]].concat()[..], 2),
+    ] {
+        let (drawn, said) = draw(root, &burning, name, products, more);
+        assert_eq!(drawn.len(), pictures, "{said}");
+        assert!(said.contains(&format!("FINISHED rendered={pictures} skipped=0 failed=0")), "{said}");
+        assert!(georeference(name).contains("fire_ros"), "{said}");
     }
 }

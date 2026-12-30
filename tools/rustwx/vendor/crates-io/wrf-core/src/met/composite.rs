@@ -388,7 +388,15 @@ fn compute_srh_column(
             crate::met::wind::bunkers_storm_motion(u_prof, v_prof, heights);
         (storm_u, storm_v)
     };
+    srh_about(heights, u_prof, v_prof, top_m, storm_u, storm_v)
+}
 
+/// The helicity of a column from its first level to `top_m` about the storm motion (`storm_u`, `storm_v`).
+pub(crate) fn srh_about(heights: &[f64], u_prof: &[f64], v_prof: &[f64], top_m: f64, storm_u: f64, storm_v: f64) -> f64 {
+    let nz = heights.len();
+    if nz < 2 {
+        return 0.0;
+    }
     let mut srh = 0.0;
 
     for k in 0..nz - 1 {

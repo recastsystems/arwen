@@ -41,7 +41,7 @@ pub fn compute_freezing_level(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> Wrf
     let nz = f.nz;
 
     let mut fzlev = vec![0.0f64; nxy];
-    fzlev.iter_mut().enumerate().for_each(|(ij, fz_val)| {
+    fzlev.par_iter_mut().enumerate().for_each(|(ij, fz_val)| {
         for k in 0..nz - 1 {
             let idx0 = k * nxy + ij;
             let idx1 = (k + 1) * nxy + ij;
@@ -63,16 +63,15 @@ pub fn compute_freezing_level(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> Wrf
 
 /// Wet-bulb zero height AGL (m). `[ny, nx]`
 pub fn compute_wet_bulb_0(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let p_hpa = f.pressure_hpa(t)?;
-    let tc = f.temperature_c(t)?;
-    let qv = f.qvapor(t)?;
-    let h_agl = f.height_agl(t)?;
+    // Kept for the frame: the snow level is this height too.
+    let inputs = || Ok([f.pressure_hpa(t)?, f.temperature_c(t)?, f.qvapor(t)?, f.height_agl(t)?]);
+    f.stack(&format!("wet_bulb_0_{t}"), inputs, |fields| Ok(wet_bulb_0(fields, f.nz, f.nxy()))).map(|heights| heights.to_vec())
+}
 
-    let nxy = f.nxy();
-    let nz = f.nz;
+fn wet_bulb_0([p_hpa, tc, qv, h_agl]: [crate::file::SharedField; 4], nz: usize, nxy: usize) -> Vec<f64> {
 
     let mut wb0 = vec![0.0f64; nxy];
-    wb0.iter_mut().enumerate().for_each(|(ij, wb0_val)| {
+    wb0.par_iter_mut().enumerate().for_each(|(ij, wb0_val)| {
         // Compute wet-bulb at each level, find first crossing below 0°C
         let mut prev_twb = f64::NAN;
         let mut prev_h = 0.0;
@@ -96,7 +95,7 @@ pub fn compute_wet_bulb_0(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResu
         }
     });
 
-    Ok(wb0)
+    wb0
 }
 
 /// Wet-bulb potential temperature (K). `[nz, ny, nx]`
@@ -106,9 +105,9 @@ pub fn compute_theta_w(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<
     let qv = f.qvapor(t)?;
 
     Ok(p_hpa
-        .iter()
-        .zip(tc.iter())
-        .zip(qv.iter())
+        .par_iter().with_min_len(4096)
+        .zip(tc.par_iter().with_min_len(4096))
+        .zip(qv.par_iter().with_min_len(4096))
         .map(|((p, t_c), q)| {
             let q = q.max(1e-10);
             let e = q * p / (0.622 + q);
@@ -158,7 +157,7 @@ pub fn compute_haines(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<V
     let nz = f.nz;
 
     let mut haines = vec![0.0f64; nxy];
-    haines.iter_mut().enumerate().for_each(|(ij, h_val)| {
+    haines.par_iter_mut().enumerate().for_each(|(ij, h_val)| {
         // Find T and Td at 950, 850 hPa
         let mut t950 = 0.0f64;
         let mut t850 = 0.0f64;
@@ -297,7 +296,7 @@ pub fn compute_lapse_rate(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResul
     let nxy = nx * ny;
 
     let mut lr = vec![0.0f64; nxy];
-    lr.iter_mut().enumerate().for_each(|(ij, lr_val)| {
+    lr.par_iter_mut().enumerate().for_each(|(ij, lr_val)| {
         // Helper: temperature (or virtual temperature) at a 3-D index
         let temp_at = |idx: usize| -> f64 {
             let t_c = tc[idx];

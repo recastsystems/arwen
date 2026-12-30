@@ -308,6 +308,12 @@ pub(crate) fn draw_pointed_end(
 pub fn legend_color_at_rel(cmap: &LeveledColormap, mode: LegendMode, rel: f64) -> Rgba {
     let legend_levels = cmap.legend_levels_for_display();
     let legend_colors = cmap.legend_colors_for_display();
+    if matches!(mode, LegendMode::SmoothRamp | LegendMode::Stepped) && has_uneven_bands(cmap) {
+        return cmap
+            .legend_value_at(rel)
+            .map(|value| cmap.map(value))
+            .unwrap_or(Rgba::TRANSPARENT);
+    }
     match mode {
         LegendMode::Stepped if cmap.levels.len() > legend_levels.len() && !cmap.colors.is_empty() => {
             smooth_color_at_rel(&cmap.levels, &cmap.colors, rel)
@@ -344,6 +350,29 @@ fn level_range(levels: &[f64]) -> Option<(f64, f64)> {
 fn value_at_rel(levels: &[f64], rel: f64) -> Option<f64> {
     let (lo, hi) = level_range(levels)?;
     Some(lo + rel.clamp(0.0, 1.0) * (hi - lo))
+}
+
+/// Whether the bar spaces its numbers evenly over steps that are not even: an
+/// equal-band bar ([`LeveledColormap::equal_bands`], a product with a ladder
+/// of its own) whose ladder has uneven steps. A ladder even to a fiftieth of
+/// a band (0.33, 0.67, 1) counts as even and keeps its smooth ramp.
+///
+/// WHAT BREAKAGE THIS PREVENTS (gate law): numbers beside the wrong colours.
+/// The ramp is linear in value, the numbers of these bars are not: on a
+/// ladder of -0.4 ... -0.05, 0.05 ... 2 the white of -0.05 to 0.05 stood
+/// between the numbers -0.2 and -0.1 and 0.1 wore the colour of 0.8. Such a
+/// bar shows at every place the colour the map gives the value there.
+fn has_uneven_bands(cmap: &LeveledColormap) -> bool {
+    let levels = cmap.legend_levels_for_display();
+    let Some((lo, hi)) = level_range(levels) else {
+        return false;
+    };
+    let bands = (levels.len() - 1) as f64;
+    cmap.equal_bands
+        && levels
+            .iter()
+            .enumerate()
+            .any(|(index, level)| ((level - lo) / (hi - lo) * bands - index as f64).abs() > 0.02)
 }
 
 fn stepped_color_at_value(levels: &[f64], colors: &[Rgba], value: f64) -> Rgba {
@@ -675,5 +704,130 @@ mod tests {
         // One pixel inside the frame at the high end of each bar.
         assert_eq!(horizontal.get_pixel(998, 5).0, top);
         assert_eq!(vertical.get_pixel(5, 1).0, top);
+    }
+
+    /// A product with a ladder of its own: one colour a band, the numbers
+    /// evenly spaced (`LegendMode::Thresholds`).
+    fn own_ladder(rows: &[(f64, u32)], top: f64) -> LeveledColormap {
+        use crate::colormap::{ColormapBuildOptions, LegendControls};
+        let palette: Vec<Rgba> = rows
+            .iter()
+            .map(|(_, c)| color((c >> 16) as u8, (c >> 8) as u8, *c as u8))
+            .collect();
+        let mut levels: Vec<f64> = rows.iter().map(|(level, _)| *level).collect();
+        levels.push(top);
+        LeveledColormap::from_palette_with_options(
+            &palette,
+            &levels,
+            Extend::Neither,
+            None,
+            ColormapBuildOptions {
+                legend: LegendControls { mode: LegendMode::Thresholds, ..LegendControls::default() },
+                ..ColormapBuildOptions::default()
+            },
+        )
+    }
+
+    fn even_ladder(from: f64, step: f64, bands: u32) -> LeveledColormap {
+        let rows: Vec<(f64, u32)> = (0..bands)
+            .map(|band| (from + step * f64::from(band), 0x10_20_30 + band * 0x04_05_04))
+            .collect();
+        own_ladder(&rows, from + step * f64::from(bands))
+    }
+
+    fn white_in_the_middle() -> LeveledColormap {
+        own_ladder(
+            &[
+                (-0.4, 0x2166ac), (-0.2, 0x67a9cf), (-0.1, 0xd1e5f0), (-0.05, 0xf7f7f7), (0.05, 0xfee8c8),
+                (0.1, 0xfdbb84), (0.2, 0xfc8d59), (0.4, 0xd7301f), (0.8, 0x7f0000),
+            ],
+            2.0,
+        )
+    }
+
+    fn uneven_ladders() -> [(&'static str, LeveledColormap); 3] {
+        [
+            (
+                "uneven",
+                own_ladder(
+                    &[(-10.0, 0x2166ac), (-5.0, 0xf7f7f7), (5.0, 0xfee8c8), (10.0, 0xfdbb84), (20.0, 0xd7301f)],
+                    40.0,
+                ),
+            ),
+            ("white in the middle", white_in_the_middle()),
+            (
+                "rain, inches",
+                own_ladder(
+                    &[
+                        (0.01, 0xc7e9c0), (0.05, 0xa1d99b), (0.1, 0x41ab5d), (0.25, 0x006d2c), (0.5, 0x6baed6),
+                        (1.0, 0x08519c), (2.0, 0xfdae61), (5.0, 0xd7191c),
+                    ],
+                    10.0,
+                ),
+            ),
+        ]
+    }
+
+    /// Both bars drawn at 100 pixels a band, lowest value first.
+    fn drawn(cmap: &LeveledColormap, mode: LegendMode) -> [Vec<Rgba>; 2] {
+        let long = 100 * (cmap.legend_levels_for_display().len() as u32 - 1);
+        let mut along = RgbaImage::new(long, 4);
+        draw_colorbar(&mut along, cmap, 0, 0, long, 4, mode, test_presentation());
+        let mut up = RgbaImage::new(4, long);
+        draw_vertical_colorbar(&mut up, cmap, 0, 0, 4, long, mode, test_presentation());
+        let read = |p: &image::Rgba<u8>| Rgba { r: p.0[0], g: p.0[1], b: p.0[2], a: p.0[3] };
+        [
+            (0..long).map(|x| read(along.get_pixel(x, 2))).collect(),
+            (0..long).map(|y| read(up.get_pixel(2, long - 1 - y))).collect(),
+        ]
+    }
+
+    #[test]
+    fn an_uneven_ladder_wears_at_each_number_the_colour_of_a_cell_with_that_value() {
+        for (name, cmap) in uneven_ladders() {
+            let bands = cmap.levels.len() - 1;
+            for mode in [LegendMode::SmoothRamp, LegendMode::Stepped, LegendMode::Thresholds] {
+                for bar in drawn(&cmap, mode) {
+                    for band in 0..bands {
+                        let (from, to) = (cmap.levels[band], cmap.levels[band + 1]);
+                        let place = legend_tick_rel(&cmap, from).unwrap();
+                        assert!((place - band as f64 / bands as f64).abs() < 1e-12, "{name}: {from} stands at {place}");
+                        // Just above the number, in the middle of the band
+                        // and just under the next number (clear of the frame).
+                        for pixel in [2, 50, 97] {
+                            let value = from + (pixel as f64 + 0.5) / 100.0 * (to - from);
+                            assert_eq!(bar[100 * band + pixel], cmap.map(value), "{name}, {mode:?}: at {value}");
+                        }
+                        assert_eq!(bar[100 * band + 2], cmap.map(from), "{name}, {mode:?}: at the number {from}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_white_middle_of_a_ladder_is_white_between_its_two_numbers() {
+        for bar in drawn(&white_in_the_middle(), LegendMode::SmoothRamp) {
+            assert!(bar[300..400].iter().all(|&c| c == color(0xf7, 0xf7, 0xf7)));
+            assert_eq!(bar.iter().filter(|&&c| c == color(0xf7, 0xf7, 0xf7)).count(), 100);
+        }
+    }
+
+    #[test]
+    fn an_even_ladder_keeps_every_pixel_of_its_smooth_bar() {
+        let thirds = own_ladder(&[(0.0, 0x2166ac), (0.33, 0xf7f7f7), (0.67, 0xd7301f)], 1.0);
+        for cmap in [even_ladder(0.0, 5.0, 15), even_ladder(-3600.0, 200.0, 22), even_ladder(-0.4, 0.05, 48), thirds] {
+            for height in [97_u32, 700, 774, 1201] {
+                for row in 0..height {
+                    let rel = (f64::from(row) + 0.5) / f64::from(height);
+                    assert_eq!(
+                        legend_color_at_rel(&cmap, LegendMode::SmoothRamp, rel),
+                        smooth_color_at_rel(&cmap.levels, &cmap.colors, rel),
+                        "{} bands, row {row} of {height}",
+                        cmap.levels.len() - 1
+                    );
+                }
+            }
+        }
     }
 }

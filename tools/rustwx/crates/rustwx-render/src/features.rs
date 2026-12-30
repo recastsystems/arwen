@@ -66,7 +66,14 @@ pub fn checked_in_natural_earth_110m_root() -> Option<PathBuf> {
 /// over the 110m set for CONUS-scale maps because coastlines stay crisp when
 /// the frame covers only the Lower 48.
 pub fn checked_in_natural_earth_10m_root() -> Option<PathBuf> {
-    workspace_basemap_subdir("natural_earth_10m")
+    let fine = workspace_basemap_subdir("natural_earth_10m")?;
+    if missing_set_files(&fine, "natural_earth_10m").is_empty() {
+        return Some(fine);
+    }
+    // Half a fine set draws no state lines; the whole coarse one draws them all.
+    let coarse = workspace_basemap_subdir("natural_earth_110m")
+        .is_some_and(|path| missing_set_files(&path, "natural_earth_110m").is_empty());
+    (!coarse).then_some(fine)
 }
 
 /// Checked-in US Census Cartographic Boundary counties at 1:5,000,000 — the
@@ -76,12 +83,53 @@ pub fn checked_in_us_counties_5m_root() -> Option<PathBuf> {
     workspace_basemap_subdir("us_counties_5m")
 }
 
-fn workspace_basemap_subdir(name: &str) -> Option<PathBuf> {
-    let found = basemap_root_candidates()
-        .into_iter()
+/// A folder that ships beside the base map, wherever this program finds that.
+pub fn basemap_folder(name: &str) -> Option<PathBuf> { basemap_root_candidates().into_iter().map(|root| root.join(name)).find(|p| p.is_dir()) }
+
+/// The three sets of border data and the files a map is drawn from (`BASEMAP_FILES` of `gpuwm/rustwx.py` is the same list).
+const BASEMAP_SETS: [(&str, &[&str]); 3] = [
+    ("natural_earth_10m", &[
+        "ne_10m_coastline.shp",
+        "ne_10m_admin_0_boundary_lines_land.shp",
+        "ne_10m_admin_1_states_provinces_lines.shp",
+        "ne_10m_lakes.shp",
+        "ne_10m_land.shp",
+        "ne_10m_ocean.shp",
+    ]),
+    ("natural_earth_110m", &[
+        "ne_110m_coastline.shp",
+        "ne_110m_admin_0_boundary_lines_land.shp",
+        "ne_110m_admin_1_states_provinces_lines.shp",
+        "ne_110m_admin_0_countries.shp",
+    ]),
+    ("us_counties_5m", &["cb_2023_us_county_5m.shp"]),
+];
+
+/// The files of set `name` that `folder` lacks. A file no longer than a shapefile's header (100 bytes) holds no line.
+fn missing_set_files(folder: &Path, name: &str) -> Vec<&'static str> {
+    BASEMAP_SETS
+        .iter()
+        .filter(|(set, _)| *set == name)
+        .flat_map(|(_, files)| files.iter().copied())
+        .filter(|file| !std::fs::metadata(folder.join(file)).is_ok_and(|data| data.is_file() && data.len() > 100))
+        .collect()
+}
+
+/// Set `name` under the first of `roots` that holds all its files, else the one that lacks the fewest.
+/// THE BREAKAGE THIS PREVENTS (29 Dec 2026): a copy of the source tree without its largest files kept the folder, the
+/// first folder that existed was taken, and every map came without state lines, county lines and coasts.
+fn find_set(roots: &[PathBuf], name: &str) -> Option<PathBuf> {
+    roots
+        .iter()
         .map(|root| root.join(name))
-        .find(|path| path.exists());
-    if found.is_none() && name.starts_with("natural_earth") {
+        .filter(|path| path.is_dir())
+        .min_by_key(|path| missing_set_files(path, name).len())
+}
+
+fn workspace_basemap_subdir(name: &str) -> Option<PathBuf> {
+    let found = find_set(&basemap_root_candidates(), name);
+    let whole = found.as_ref().is_some_and(|path| missing_set_files(path, name).is_empty());
+    if !whole {
         say_once_when_no_basemap();
     }
     found
@@ -113,16 +161,27 @@ fn basemap_places() -> String {
 /// THE BREAKAGE THIS PREVENTS (maps-fields, 21 Dec 2026): the renderer run on its own from a build folder outside the
 /// source tree, with RUSTWX_BASEMAP_DIR unset, drew every map of a 3 km frame without a coastline, border or county
 /// line and said nothing. A folder without the coastline files in it (a copy that left the .shp files out, 23 Dec 2026)
-/// did the same.
+/// did the same, and so did one that kept only the small world files (29 Dec 2026): what a set lacks is named now.
 pub fn no_basemap_line(candidates: &[PathBuf], places: &str) -> Option<String> {
-    let found = candidates
-        .iter()
-        .any(|root| ["natural_earth_10m/ne_10m_coastline.shp", "natural_earth_110m/ne_110m_coastline.shp"]
-            .iter().any(|file| root.join(file).is_file()));
-    (!found).then(|| {
+    const REMEDY: &str =
+        "set RUSTWX_BASEMAP_DIR to the basemap folder (assets/basemap of the source tree or the gpuwm-data companion)";
+    let mut lacks = Vec::new();
+    let mut held = 0;
+    for (name, files) in BASEMAP_SETS {
+        let folder = find_set(candidates, name);
+        let missing = folder.as_ref().map_or_else(|| files.to_vec(), |path| missing_set_files(path, name));
+        held += files.len() - missing.len();
+        lacks.extend(missing);
+    }
+    if lacks.is_empty() {
+        return None;
+    }
+    Some(if held == 0 {
+        format!("BASEMAP none found under {places}: maps are drawn without coastlines, borders or county lines; {REMEDY}")
+    } else {
         format!(
-            "BASEMAP none found under {places}: maps are drawn without coastlines, borders or county lines; set \
-             RUSTWX_BASEMAP_DIR to the basemap folder (assets/basemap of the source tree or the gpuwm-data companion)"
+            "BASEMAP incomplete under {places}: {} not found, so maps are drawn without the lines in them; {REMEDY}",
+            lacks.join(", ")
         )
     })
 }
@@ -905,6 +964,31 @@ mod no_basemap_tests {
         assert!(line.contains("above the renderer") && line.contains("above the working folder"), "{line}");
         std::fs::create_dir_all(empty.join("natural_earth_10m")).unwrap();
         assert!(no_basemap_line(std::slice::from_ref(&empty), places).is_some(), "a folder without its files draws no borders");
+        // The small world files alone, as a copy without its largest files had them.
+        let stage = |root: &Path, name: &str, bytes: usize| {
+            let files = BASEMAP_SETS.iter().find(|(set, _)| *set == name).unwrap().1;
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            for file in files {
+                std::fs::write(root.join(name).join(file), vec![0u8; bytes]).unwrap();
+            }
+        };
+        stage(&empty, "natural_earth_110m", 200);
+        let line = no_basemap_line(std::slice::from_ref(&empty), places).expect("a half folder: the line");
+        assert!(line.starts_with("BASEMAP incomplete under"), "{line}");
+        assert!(line.contains("ne_10m_admin_1_states_provinces_lines.shp") && line.contains("cb_2023_us_county_5m.shp"), "{line}");
+        assert!(!line.contains("ne_110m_coastline.shp"), "{line}");
+        // A full folder behind it is taken, a folder of bare headers is not.
+        let (bare, full) = (empty.join("bare"), empty.join("full"));
+        for (name, _) in BASEMAP_SETS {
+            stage(&bare, name, 100);
+            stage(&full, name, 200);
+        }
+        let roots = [empty.clone(), bare, full.clone()];
+        assert_eq!(find_set(&roots, "natural_earth_10m"), Some(full.join("natural_earth_10m")));
+        assert_eq!(find_set(&roots, "us_counties_5m"), Some(full.join("us_counties_5m")));
+        assert_eq!(find_set(&roots, "natural_earth_110m"), Some(empty.join("natural_earth_110m")));
+        assert_eq!(no_basemap_line(&roots, places), None);
+        assert_eq!(find_set(&roots[..1], "us_counties_5m"), None);
         let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/basemap");
         assert!(bundled.join("natural_earth_10m").is_dir(), "{}", bundled.display());
         assert_eq!(no_basemap_line(&[empty.clone(), bundled], places), None);

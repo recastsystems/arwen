@@ -1834,6 +1834,19 @@ fn source_file_fingerprint(path: &Path) -> Result<([u8; 32], SourceFileRevision)
         .file_name()
         .and_then(|value| value.to_str())
         .ok_or_else(|| format!("source path '{}' has no UTF-8 filename", path.display()))?;
+    // A frame of a running forecast in shared memory names itself; no byte of it is hashed.
+    if let Some(digest) = rw_wrfbatch::frame_box::fingerprint(&before.canonical_path, name, length) {
+        return Ok((digest, before));
+    }
+
+    // A scratch store is gone with its launch: its run's name need only tell this launch's files apart, so their
+    // bytes are not read once more for it. The files are still held to these revisions to the end of the import.
+    if rw_store::memory::holding() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"rw-scratch-source-v1\0");
+        hasher.update(format!("{name}\0{length}\0{:?}", before.modified).as_bytes());
+        return Ok((hasher.finalize().into(), before));
+    }
 
     // The same unchanged file hashed by an earlier render (the frame's own
     // live render, every later frame's snowfall dependencies, the windowed
@@ -3951,6 +3964,12 @@ fn read_wrf_wind_rotation(
         (None, None) | (Some(_), None) | (None, Some(_)) => return Ok(None),
         (Some(sin), Some(cos)) => (sin, cos),
     };
+    let mut sin = sin;
+    if src.nc.southern_stand_lon().is_some() {
+        if let Some(lon) = read_first_2d(src, "XLONG")? {
+            src.nc.earth_sines(&mut sin.values, lon.values.iter().map(|v| f64::from(*v)));
+        }
+    }
     if sin.nx != cos.nx
         || sin.ny != cos.ny
         || sin.values.len() != cells
@@ -5632,6 +5651,7 @@ pub(crate) fn wrf_heavy_compute_inputs(
     ),
     String,
 > {
+    let _timed = rustwx_core::timings::span("lane", "inputs");
     let cells = grid.shape.len();
     if cells == 0 {
         return Err("the heavy recipe inputs need a non-empty grid".to_string());

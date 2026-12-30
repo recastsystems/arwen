@@ -800,6 +800,71 @@ impl GeogDataset {
         Ok(Some(Arc::new(self.shape_tile(raw, nz, include_border))))
     }
 
+    /// Whether one plane of a tile is over the decoded-tile bound. The 30
+    /// arc-second irrigation map is one tile of 43200 x 18000 cells: 6 GB
+    /// decoded, and twice that while its rows are turned.
+    fn oversized_plane(&self) -> bool {
+        let b = self.index.tile_bdr;
+        ((self.index.tile_y + 2 * b) * (self.index.tile_x + 2 * b)) as usize
+            * std::mem::size_of::<i64>() > self.cache_limit_bytes
+    }
+
+    /// Cells `(x0, x1, y0, y1)`, in 1-based source indexes inside the tile
+    /// and its border, of plane `z` of tile `(xs, ys)`: the words
+    /// `read_tile` holds there, without decoding the others.
+    fn read_tile_cells(
+        &self, xs: i64, ys: i64, z: usize, (x0, x1, y0, y1): (i64, i64, i64, i64),
+    ) -> Result<Option<Tile>> {
+        let Some(file) = self.tiles.get(&(xs, ys)) else { return Ok(None); };
+        let idx = &self.index;
+        let b = idx.tile_bdr;
+        let (ny, nx) = ((idx.tile_y + 2 * b) as usize, (idx.tile_x + 2 * b) as usize);
+        let ws = idx.wordsize as usize;
+        let (rows, cols) = ((y1 - y0 + 1) as usize, (x1 - x0 + 1) as usize);
+        let (first_row, first_col) = ((y0 - ys + b) as usize, (x0 - xs + b) as usize);
+        let mut data = Vec::with_capacity(rows * cols);
+        if std::fs::metadata(file)?.len() as usize / ws != idx.nz() as usize * ny * nx {
+            // The full read owns the trailing-plane refusal and truncation.
+            let Some(tile) = self.read_tile(xs, ys, true)? else { return Ok(None); };
+            for j in 0..rows {
+                let at = (z * ny + first_row + j) * nx + first_col;
+                data.extend_from_slice(&tile.data[at..at + cols]);
+            }
+        } else {
+            use std::io::{Read, Seek, SeekFrom};
+            let stored = if idx.row_order_top_bottom { ny - first_row - rows } else { first_row };
+            let mut bytes = vec![0u8; rows * nx * ws];
+            let mut handle = std::fs::File::open(file)?;
+            handle.seek(SeekFrom::Start(((z * ny + stored) * nx * ws) as u64))?;
+            handle.read_exact(&mut bytes)?;
+            for j in 0..rows {
+                let row = if idx.row_order_top_bottom { rows - 1 - j } else { j };
+                let at = (row * nx + first_col) * ws;
+                data.extend(self.decode_words(&bytes[at..at + cols * ws]));
+            }
+        }
+        Ok(Some(Tile { nz: 1, ny: rows, nx: cols, data }))
+    }
+
+    /// `read_tile_window` for a reader that needs plane `z` on `cells`
+    /// alone: of an oversized tile only those are decoded.
+    pub(crate) fn read_tile_window_around(
+        &self, xs: i64, ys: i64, z: usize, (x0, x1, y0, y1): (i64, i64, i64, i64),
+    ) -> Result<Option<GeogWindow>> {
+        if !self.oversized_plane() {
+            return self.read_tile_window(xs, ys);
+        }
+        let b = self.index.tile_bdr;
+        let (left, right) = (xs - b, xs + self.index.tile_x - 1 + b);
+        let (low, high) = (ys - b, ys + self.index.tile_y - 1 + b);
+        let (x0, y0) = (x0.clamp(left, right), y0.clamp(low, high));
+        let (x1, y1) = (x1.clamp(x0, right), y1.clamp(y0, high));
+        Ok(self.read_tile_cells(xs, ys, z, (x0, x1, y0, y1))?.map(|tile| GeogWindow {
+            index: self.index.clone(), x0, y0, first_plane: z, nz: 1,
+            ny: tile.ny, nx: tile.nx, raw: tile.data, coverage: None,
+        }))
+    }
+
     /// One source plane of a native tile with its interpolation border
     /// retained (`read_tile_window` restricted to plane `z`).
     pub fn read_tile_window_plane(
@@ -1109,12 +1174,21 @@ impl GeogDataset {
         let tile_bytes = (nz * ty as usize * tx as usize * std::mem::size_of::<i64>()).max(1);
         let chunk = ((1usize << 30) / tile_bytes).max(1);
         for group in visits.chunks(chunk) {
-            let tiles: Vec<Result<Option<Arc<Tile>>>> = group
+            // Each tile with the source index of its first cell.
+            let tiles: Vec<Result<Option<(Arc<Tile>, i64, i64)>>> = group
                 .par_iter()
-                .map(|&(ys, _, _, _, xs)| self.read_tile_planes(xs, ys, false, first_plane, nz))
+                .map(|&(ys, _, wx0, wx1, xs)| {
+                    if nz == 1 && self.oversized_plane() {
+                        let (ox0, oy0) = (wx0.max(xs), yy0.max(ys));
+                        let cells = (ox0, wx1.min(xs + tx - 1), oy0, yy1.min(ys + ty - 1));
+                        return Ok(self.read_tile_cells(xs, ys, first_plane, cells)?
+                            .map(|tile| (Arc::new(tile), ox0, oy0)));
+                    }
+                    Ok(self.read_tile_planes(xs, ys, false, first_plane, nz)?.map(|tile| (tile, xs, ys)))
+                })
                 .collect();
             for (&(ys, abs_x0, wx0, wx1, xs), tile) in group.iter().zip(tiles) {
-                if let Some(tile) = tile? {
+                if let Some((tile, first_x, first_y)) = tile? {
                     // overlap in wrapped source coordinates
                     let ox0 = wx0.max(xs);
                     let ox1 = wx1.min(xs + tx - 1);
@@ -1128,8 +1202,8 @@ impl GeogDataset {
                         for z in 0..nz {
                             for r in 0..rows {
                                 let src = z * tile.ny * tile.nx
-                                    + ((oy0 - ys) as usize + r) * tile.nx
-                                    + (ox0 - xs) as usize;
+                                    + ((oy0 - first_y) as usize + r) * tile.nx
+                                    + (ox0 - first_x) as usize;
                                 let dst = z * nyw * nxw
                                     + (dj + r) * nxw
                                     + di;
@@ -1386,7 +1460,24 @@ mod tests {
             let ds = GeogDataset::open(&root.join("synthetic").join(name), None).unwrap();
             let (x0, x1, y0, y1) = args4(&entry["window"]["args"]);
             let full = ds.read_window(x0, x1, y0, y1).unwrap();
+            // Every tile over the bound: only the asked cells are decoded.
+            let mut bounded = GeogDataset::open(&root.join("synthetic").join(name), None).unwrap();
+            bounded.cache_limit_bytes = 1;
+            for (&(xs, ys), z) in ds.tiles.keys().zip((0..full.nz).cycle()) {
+                let whole = ds.read_tile_window(xs, ys).unwrap().unwrap();
+                let (right, high) = (whole.x1(), whole.y1());
+                for cells in [(xs + 1, xs + 2, ys + 1, ys + 3), (xs - 99, right + 99, ys + 2, ys + 2), (right, right, high - 1, high + 9)] {
+                    let part = bounded.read_tile_window_around(xs, ys, z, cells).unwrap().unwrap();
+                    assert_eq!((part.first_plane, part.nz, part.raw.len()), (z, 1, part.ny * part.nx));
+                    for (k, &raw) in part.raw.iter().enumerate() {
+                        let at = (part.x0 + (k % part.nx) as i64 - whole.x0, part.y0 + (k / part.nx) as i64 - whole.y0);
+                        assert_eq!(raw, whole.raw[(z * whole.ny + at.1 as usize) * whole.nx + at.0 as usize], "{name}/{z}: tile cells");
+                    }
+                }
+            }
             for z in 0..full.nz {
+                assert_eq!(bounded.read_window_plane(x0, x1, y0, y1, z).unwrap().raw,
+                           full.raw[z * full.ny * full.nx..(z + 1) * full.ny * full.nx], "{name}/{z}: oversized");
                 let single = ds.read_window_plane(x0, x1, y0, y1, z).unwrap();
                 assert_eq!(single.first_plane, z);
                 assert_eq!(single.nz, 1);

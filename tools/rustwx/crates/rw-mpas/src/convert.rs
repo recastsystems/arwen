@@ -188,8 +188,9 @@ fn km_token(metres: f64) -> String {
 }
 
 /// The spacing a mesh is known by, from its own per-cell spacing:
-/// `15 km` for a uniform mesh (its median), `96-3 km` for a graded one
-/// (background to refined region).  Uniform is the refined-region rule's
+/// `15 km` for a uniform mesh (its median), `3-96 km` for a graded one
+/// (refined region to background: finest first, as a menu reads a range and
+/// as [`window_spacing_label`] and the hex doors write it).  Uniform is the refined-region rule's
 /// own test -- coarsest within [`crate::window::MESH_FOCUS_REFINEMENT_FACTOR`]
 /// of the finest -- so a mesh this calls uniform is one `--window mesh`
 /// refuses as having no refined region, and the two never disagree.
@@ -219,7 +220,11 @@ pub fn mesh_spacing_label(cell_spacing_m: &[f64]) -> Option<String> {
     } else {
         let fine: Vec<f64> = finite.iter().copied().filter(|s| *s <= factor * min).collect();
         let coarse: Vec<f64> = finite.into_iter().filter(|s| *s * factor >= max).collect();
-        Some(format!("{}-{} km", km_token(median(coarse)), km_token(median(fine))))
+        // THE BREAKAGE THIS PREVENTS (20 Dec 2026 list, row 854): a graded mesh's own headline read its range
+        // coarsest first (`hex 6.8-3 km`, `hex 96-3 km`) beside view labels and menus that read it finest first
+        // (`3-96 km`), so one run named its spacing two ways.  A file name keeps the coarse-first token
+        // (rw_wrfbatch's grid_label_slug, hexcore.render_door.grid_token).
+        Some(format!("{}-{} km", km_token(median(fine)), km_token(median(coarse))))
     }
 }
 
@@ -1521,7 +1526,7 @@ pub(crate) mod tests {
         let uniform = [29_000.0, 30_000.0, 31_500.0];
         assert_eq!(grid_label(Some("hex"), &uniform).as_deref(), Some("hex 30 km"));
         let variable = [3_000.0, 12_000.0, 52_000.0];
-        assert_eq!(grid_label(Some("hex"), &variable).as_deref(), Some("hex 52-3 km"));
+        assert_eq!(grid_label(Some("hex"), &variable).as_deref(), Some("hex 3-52 km"));
         assert_eq!(grid_label(None, &[937.5, 940.0]).as_deref(), Some("mesh 0.9 km"));
         assert_eq!(grid_label(Some("hex"), &[]), None);
     }
@@ -1652,14 +1657,14 @@ pub(crate) mod tests {
         assert_eq!(mesh_spacing_label(&[29_870.0; 5]).as_deref(), Some("30 km"));
         assert_eq!(mesh_spacing_label(&[59_800.0, 61_000.0, 58_500.0]).as_deref(), Some("60 km"));
         assert_eq!(mesh_spacing_label(&[4_500.0; 3]).as_deref(), Some("4.5 km"));
-        assert_eq!(mesh_spacing_label(&[3_000.0, 12_000.0, 60_000.0]).as_deref(), Some("60-3 km"));
+        assert_eq!(mesh_spacing_label(&[3_000.0, 12_000.0, 60_000.0]).as_deref(), Some("3-60 km"));
         // A 96-to-3 km zoom globe: a few distorted cells at either end
         // (2.51 km, 100.45 km) must not name the mesh; its regions do.
         let mut zoom: Vec<f64> = vec![2_513.5, 100_451.8];
         zoom.extend((0..400).map(|i| 2_950.0 + 0.5 * i as f64)); // refined region, median ~3.05 km
         zoom.extend((0..60).map(|i| 6_000.0 + 700.0 * i as f64)); // transition 6-47 km
         zoom.extend((0..200).map(|i| 94_000.0 + 20.0 * i as f64)); // background, median ~96 km
-        assert_eq!(mesh_spacing_label(&zoom).as_deref(), Some("96-3 km"));
+        assert_eq!(mesh_spacing_label(&zoom).as_deref(), Some("3-96 km"));
         assert_eq!(mesh_spacing_label(&[]), None);
         assert_eq!(mesh_spacing_label(&[15_000.0, f64::NAN]), None);
         assert_eq!(grid_label(Some("hex"), &uniform15).as_deref(), Some("hex 15 km"));

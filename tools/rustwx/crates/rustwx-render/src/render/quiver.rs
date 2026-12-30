@@ -233,13 +233,10 @@ impl<'a> Flow<'a> {
         // A flat model plane's "degrees" are kilometres: every point has an
         // east, and a kilometre east is a kilometre.
         let flat = projection.is_some_and(|projection| projection.projection.is_cartesian());
-        let Some(lat_lon) = projection
-            .map(|projection| projection.lat_lon.as_slice())
-            .filter(|lat_lon| lat_lon.len() > idx)
-        else {
+        let Some(lat_lon) = projection.filter(|projection| projection.points() > idx) else {
             return Some((u, -v));
         };
-        let (lat, _) = lat_lon[idx];
+        let (lat, _) = lat_lon.at(idx)?;
         let lat = lat as f64;
         if !lat.is_finite() || (!flat && lat.abs() > 89.9) {
             return None;
@@ -265,17 +262,17 @@ impl<'a> Flow<'a> {
     fn axis_rates(
         &self,
         idx: usize,
-        lat_lon: &[(f32, f32)],
+        lat_lon: &crate::overlay::DirectionProjection,
         along_i: bool,
     ) -> Option<((f64, f64), (f64, f64))> {
         let (nx, ny) = (self.nx(), self.ny());
         let (i, j) = (idx % nx, idx / nx);
         let (stride, at, count) = if along_i { (1, i, nx) } else { (nx, j, ny) };
         let here_p = self.point_pixel(idx)?;
-        let here_l = lat_lon[idx];
+        let here_l = lat_lon.at(idx)?;
         let step = |other: usize, sign: f64| -> Option<((f64, f64), (f64, f64))> {
             let p = self.point_pixel(other)?;
-            let l = *lat_lon.get(other)?;
+            let l = lat_lon.at(other)?;
             let dlon = ((l.1 as f64 - here_l.1 as f64 + 540.0).rem_euclid(360.0)) - 180.0;
             let dlat = l.0 as f64 - here_l.0 as f64;
             if !(dlon.is_finite() && dlat.is_finite()) {
@@ -982,7 +979,8 @@ mod tests {
         overlay.direction_projection = Some(std::sync::Arc::new(DirectionProjection {
             projection,
             extent: crate::overlay::MapExtent { x_min, x_max, y_min, y_max },
-            lat_lon: lat_lon.clone(),
+            lat_deg: lat_lon.iter().map(|p| p.0).collect(),
+            lon_deg: lat_lon.iter().map(|p| p.1).collect(),
         }));
         let mut flow = Flow::new(&overlay, &layout, Some(&points), 0.0).unwrap();
         let distance = |lat: f64, lon: f64| {
@@ -1189,7 +1187,8 @@ mod tests {
         let projection_arc = std::sync::Arc::new(DirectionProjection {
             projection,
             extent: crate::overlay::MapExtent { x_min, x_max, y_min, y_max },
-            lat_lon,
+            lat_deg: lat_lon.iter().map(|p| p.0).collect(),
+            lon_deg: lat_lon.iter().map(|p| p.1).collect(),
         });
         let layer = |quiver: Option<bool>| {
             let mut layer = overlay(nx, ny, wind, quiver.unwrap_or(false));

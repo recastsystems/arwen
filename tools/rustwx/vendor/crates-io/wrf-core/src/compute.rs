@@ -135,6 +135,7 @@ pub fn getvar(
     }
 
     file.prepare_cache_for_time(t);
+    let _timed = crate::timings::span("getvar", name);
 
     // Look up in computed variable registry first
     let vardef = match get_var_def(name) {

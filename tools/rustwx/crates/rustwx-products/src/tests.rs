@@ -20,6 +20,7 @@ const PRODUCT_MODULE_SURFACE: &[(&str, ProductModuleSurfaceKind)] = &[
     ("derived", StablePublic),
     ("direct", StablePublic),
     ("ecape", OperationalPublic),
+    ("fast_sbm_radar", InternalCandidatePublic),
     // gpuwm addition (VENDOR.md): the geographic overlay/annotation
     // schema is a PUBLIC contract -- `rw_wrfbatch --overlays FILE.json`
     // deserialises straight into it and two sibling binaries apply it --
@@ -93,8 +94,8 @@ fn sample_place_label_request() -> rustwx_render::MapRenderRequest {
     .unwrap();
     let mut request = rustwx_render::MapRenderRequest::contour_only(field);
     request.projected_domain = Some(rustwx_render::ProjectedDomain {
-        x: vec![0.0, 1.0, 0.0, 1.0],
-        y: vec![0.0, 0.0, 1.0, 1.0],
+        x: vec![0.0, 1.0, 0.0, 1.0].into(),
+        y: vec![0.0, 0.0, 1.0, 1.0].into(),
         extent: rustwx_render::ProjectedExtent {
             x_min: 0.0,
             x_max: 1.0,

@@ -32,6 +32,12 @@ pub struct ExtraFieldSpec {
     pub z_dim_name: Option<String>,
     #[serde(default)]
     pub water_mask: Option<WaterMask>,
+    /// A set that covers part of the globe (North America, the United States)
+    /// under a grid that reaches past its edge: `true` gives the cells beyond
+    /// the edge the row's fill_missing, as geogrid does. Tiles missing inside
+    /// the set's own extent are refused all the same.
+    #[serde(default)]
+    pub fill_outside_extent: bool,
 }
 
 fn interpolation(names: &[String]) -> Result<Vec<InterpOp>> {
@@ -88,7 +94,14 @@ pub fn build_extra_fields(grid: &ProjectedGrid, specs: &[ExtraFieldSpec], halo: 
         } else { None };
         let mut stack = Stack3::filled(spec.planes, dom.ny, dom.nx, spec.fill_missing);
         for z in 0..spec.planes {
-            let win = dom.window_plane(&ds, 3, z)?;
+            if spec.fill_outside_extent && spec.average_gcell.is_none() && !seq.contains(&InterpOp::NearestNeighbor) {
+                // The plain sampler reads its donors through the window alone.
+                return Err(StaticError::Invalid(format!(
+                    "{}: fill_outside_extent needs average_gcell or nearest_neighbor", spec.output_name)));
+            }
+            let win = if spec.fill_outside_extent {
+                dom.window_plane_inside(&ds, 3, z)?
+            } else { dom.window_plane(&ds, 3, z)? };
             if z == 0 {
                 let receipt = dom.require_source_coverage(&ds, &win, &spec.output_name)?;
                 set.coverage_reports.insert(spec.output_name.clone(), receipt);
@@ -162,6 +175,7 @@ mod tests {
             output_name: "UNRELATED".into(), dataset_path: dsdir,
             average_gcell: None, interp_options: vec!["four_pt".into()], fill_missing: 0.75,
             planes: 3, z_dim_name: Some("arbitrary_axis".into()), water_mask: None,
+            fill_outside_extent: false,
         };
         let grid = grid();
         let set = build_extra_fields(&grid, &[row.clone()], 1).unwrap();
@@ -191,7 +205,34 @@ mod tests {
         assert!(build_extra_fields(&grid, &[row.clone()], 1).unwrap_err().to_string().contains("unsupported GEOGRID"));
         row.interp_options = vec!["four_pt".into()];
         row.planes = 2;
-        assert!(build_extra_fields(&grid, &[row], 1).is_err());
+        assert!(build_extra_fields(&grid, &[row.clone()], 1).is_err());
+        // A set of 21 x 21 cells of one degree around 0 N 0 E, under grids at its edge and beyond it.
+        row.planes = 3;
+        row.interp_options = vec!["nearest_neighbor".into()];
+        let moved = |lon: f64| {
+            let mut spec = grid.spec.clone();
+            spec.ref_lon = lon;
+            spec.e_we = 41;
+            spec.known_x = 20.5;
+            ProjectedGrid::new(spec).unwrap()
+        };
+        let (inside, edge, beyond) = (moved(0.0), moved(10.0), moved(60.0));
+        for far in [&edge, &beyond] {
+            assert!(build_extra_fields(far, &[row.clone()], 1).unwrap_err().to_string().contains("coverage"));
+        }
+        let plain = build_extra_fields(&inside, &[row.clone()], 1).unwrap();
+        row.fill_outside_extent = true;
+        let same = build_extra_fields(&inside, &[row.clone()], 1).unwrap();
+        assert_eq!(same.get("UNRELATED").unwrap().data(), plain.get("UNRELATED").unwrap().data());
+        let half = build_extra_fields(&edge, &[row.clone()], 1).unwrap();
+        let first = &half.get("UNRELATED").unwrap().data()[..40];
+        assert!(first[0] != 0.75 && first[39] == 0.75, "{first:?}");
+        let turn = first.iter().position(|&v| v == 0.75).unwrap();
+        assert!(first[..turn].iter().all(|&v| v != 0.75) && first[turn..].iter().all(|&v| v == 0.75));
+        let none = build_extra_fields(&beyond, &[row.clone()], 1).unwrap();
+        assert!(none.get("UNRELATED").unwrap().data().iter().all(|&v| v == 0.75));
+        row.interp_options = vec!["four_pt".into()];
+        assert!(build_extra_fields(&edge, &[row], 1).is_err());
         assert!(build_extra_fields(&grid, &[], 1).unwrap().fields.is_empty());
         for directory in std::fs::read_dir(&root).unwrap() {
             for entry in std::fs::read_dir(directory.unwrap().path()).unwrap() {

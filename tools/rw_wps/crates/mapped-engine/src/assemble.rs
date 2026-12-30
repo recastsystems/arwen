@@ -549,7 +549,7 @@ pub fn assemble_grib_within(
         direct.insert((*key).clone(), value);
     }
 
-    let (direct, cycles) = broadcast_invariant_fields(mapping, direct, cycles)?;
+    let (direct, cycles) = broadcast_invariant_fields(mapping, direct, cycles, true)?;
     let direct = apply_landmask_water_missing(mapping, direct)?;
     let declaration = mapping.grid_declaration()?;
     let direct = if declaration.rotates_winds() {
@@ -1066,18 +1066,16 @@ fn assemble_one_field(
     }
 }
 
-/// `mapped_source._broadcast_invariant_fields`.
+/// `mapped_source._broadcast_invariant_fields`.  `one_cycle` is false for a
+/// NetCDF series without a lead axis: it says only valid times, so there is
+/// no cycle to hold the broadcast to.
 pub fn broadcast_invariant_fields(
     mapping: &Mapping,
     direct: BTreeMap<DirectKey, DirectValue>,
     cycles: BTreeMap<TimeKey, NaiveDateTime>,
+    one_cycle: bool,
 ) -> Result<(BTreeMap<DirectKey, DirectValue>, BTreeMap<TimeKey, NaiveDateTime>)> {
-    let mut invariant: BTreeSet<String> = BTreeSet::new();
-    for field in mapping.fields()? {
-        if field.time_binding() == Some("cycle_invariant") {
-            invariant.insert(field.name.clone());
-        }
-    }
+    let invariant = mapping.broadcast_fields()?;
     if invariant.is_empty() {
         return Ok((direct, cycles));
     }
@@ -1096,7 +1094,7 @@ pub fn broadcast_invariant_fields(
         .iter()
         .filter_map(|key| cycles.get(key).copied())
         .collect();
-    if dependent_cycles.len() > 1 {
+    if one_cycle && dependent_cycles.len() > 1 {
         return Err(frame_invalid(format!(
             "cycle-invariant fields cannot broadcast across mixed source \
              cycles {dependent_cycles:?}; one broadcast belongs to one cycle"

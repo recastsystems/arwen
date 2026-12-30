@@ -333,6 +333,73 @@ pub(crate) fn remember_frame_plane(path: &Path, timeidx: usize, kind: &str, stam
     write_atomically(&memo, &bytes);
 }
 
+/// Plane `kind` of record `timeidx` of `path` (`cells` values): from its memo on disk, else as this process holds it,
+/// else made by `make` and kept, on disk where a memo can be and in the process where none is written (a listing's
+/// column sample, a host without file stamps, `RW_SOURCE_CACHE_DIR=off`).
+///
+/// THE BREAKAGE THIS PREVENTS: without a memo on disk each of a frame's totals since the start (the snowfalls, sleet,
+/// freezing rain, rain) read the volumes of every earlier frame again, and a snowfall window once more for each frame
+/// after it.
+pub(crate) fn frame_plane(
+    path: &Path,
+    timeidx: usize,
+    kind: &str,
+    cells: usize,
+    make: impl FnOnce() -> Result<Vec<f32>, String>,
+) -> Result<Vec<f32>, String> {
+    if let Some(plane) = recall_frame_plane(path, timeidx, kind, cells) {
+        return Ok(plane);
+    }
+    let held = held_key(path, timeidx, kind, cells);
+    if let Some(plane) = held.as_ref().and_then(|key| held_planes().planes.get(key).cloned()) {
+        return Ok(plane.to_vec());
+    }
+    let stamp = if computed_values_sampled() || cache_root().is_none() { None } else { file_stamp(path) };
+    let plane = make()?;
+    match (&stamp, held) {
+        (Some(stamp), _) => remember_frame_plane(path, timeidx, kind, stamp, &plane),
+        // Read again since: the file may have been written while the plane was made.
+        (None, Some(key)) if held_key(path, timeidx, kind, cells).as_ref() == Some(&key) => hold_plane(key, &plane),
+        _ => {}
+    }
+    Ok(plane)
+}
+
+#[derive(Default)]
+struct HeldPlanes {
+    planes: std::collections::HashMap<String, std::sync::Arc<[f32]>>,
+    bytes: u64,
+}
+
+fn held_planes() -> std::sync::MutexGuard<'static, HeldPlanes> {
+    static HELD: std::sync::LazyLock<std::sync::Mutex<HeldPlanes>> = std::sync::LazyLock::new(Default::default);
+    HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Holds `plane` for this process, while the held ones stay within an eighth of the free memory; past that a plane is
+/// made again when it is asked again.
+fn hold_plane(key: String, plane: &[f32]) {
+    let bytes = 4 * plane.len() as u64;
+    let room = rusty_weather::host_memory::available_bytes().unwrap_or(4 << 30) / 8;
+    let mut held = held_planes();
+    if held.bytes + bytes <= room && held.planes.insert(key, plane.into()).is_none() {
+        held.bytes += bytes;
+    }
+}
+
+/// What a held plane is known by: the file as it is now (its path, length and time of change), the record, the plane
+/// and the columns it is on.  `None` for a file that cannot be inspected or was changed within [`SETTLE`].
+fn held_key(path: &Path, timeidx: usize, kind: &str, cells: usize) -> Option<String> {
+    let about = std::fs::metadata(path).ok()?;
+    let changed = about.modified().ok()?;
+    if SystemTime::now().duration_since(changed).map_or(true, |age| age < SETTLE) {
+        return None;
+    }
+    let since = changed.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+    let sample = wrf_core::file::column_sample_points().unwrap_or(0);
+    Some(format!("{}\u{0}{} {since}\u{0}{timeidx}\u{0}{kind}\u{0}{cells} {sample}", path.display(), about.len()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,9 +417,42 @@ mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
+    /// The two tests that set `RW_SOURCE_CACHE_DIR` take turns.
+    static ENVIRONMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn a_frame_without_a_memo_on_disk_is_read_once_until_it_changes() {
+        let _turn = ENVIRONMENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // SAFETY: the tests that read or set the variable hold the lock above.
+        unsafe { std::env::set_var("RW_SOURCE_CACHE_DIR", "off") };
+        let file = std::env::temp_dir().join(format!("rw-held-plane-{}", std::process::id()));
+        let written = |text: &[u8], seconds_ago: u64| {
+            std::fs::write(&file, text).unwrap();
+            let when = SystemTime::now() - Duration::from_secs(seconds_ago);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        };
+        let reads = std::cell::Cell::new(0);
+        let plane = |kind: &str| {
+            frame_plane(&file, 0, kind, 2, || {
+                reads.set(reads.get() + 1);
+                Ok(vec![reads.get() as f32, f32::NAN])
+            })
+            .unwrap()[0]
+        };
+        written(b"frame", 60);
+        assert_eq!((plane("types"), plane("types"), plane("maximum"), plane("types")), (1.0, 1.0, 2.0, 1.0));
+        written(b"frame", 30);
+        assert_eq!((plane("types"), plane("types")), (3.0, 3.0));
+        // Changed this moment: it may still be written, so nothing is held of it.
+        written(b"frame", 0);
+        assert_eq!((plane("types"), plane("types")), (4.0, 5.0));
+        let _ = std::fs::remove_file(&file);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_fingerprint_memo_is_recalled_only_for_the_unchanged_file() {
+        let _turn = ENVIRONMENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = std::env::temp_dir().join(format!("rw-memo-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -411,7 +511,14 @@ pub(crate) struct SeriesMemo {
 /// WHAT BREAKAGE THIS PREVENTS: a single run draws its amounts by type at every frame, and each frame's total re-read
 /// every earlier frame's counters (and recalled every earlier frame's type planes): a 48 h run of 15-minute frames
 /// read about 18,000 frame planes per amount.  With the memo a frame folds the intervals since the last one drawn.
+///
+/// A listing's totals are of a column sample ([`computed_values_sampled`]): neither saved nor answered from a memo.
+/// THE BREAKAGE THIS PREVENTS: the listing at the end of a run saved its sampled totals over those the run's own maps
+/// had saved, so the next map of a total read the history from its start again.
 pub(crate) fn recall_series(series: &str, cells: usize) -> Option<SeriesMemo> {
+    if computed_values_sampled() {
+        return None;
+    }
     let bytes = std::fs::read(key_path("ptype-series", series, ".bin")?).ok()?;
     let length = u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) as usize;
     let header: serde_json::Value = serde_json::from_slice(bytes.get(8..8 + length)?).ok()?;
@@ -453,6 +560,9 @@ pub(crate) fn recall_series(series: &str, cells: usize) -> Option<SeriesMemo> {
 
 /// Save the total named `series`.
 pub(crate) fn remember_series(series: &str, memo: &SeriesMemo) {
+    if computed_values_sampled() {
+        return;
+    }
     let Some(path) = key_path("ptype-series", series, ".bin") else { return };
     let cells = memo.accumulated.len();
     if memo.previous.iter().any(|plane| plane.len() != cells) {

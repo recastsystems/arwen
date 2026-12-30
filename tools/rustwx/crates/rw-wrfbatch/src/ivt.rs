@@ -11,7 +11,7 @@
 //! (66,870 of 1,472,532 at the first hour, every one negative only in its top
 //! levels), drawn as jagged black holes across the globe.
 use rayon::prelude::*;
-use wrf_core::{WrfFile, ComputeOpts, getvar};
+use wrf_core::WrfFile;
 const G: f64 = 9.80665;
 
 pub(crate) fn integrate(p: &[f64], r: &[f64], u: &[f64], v: &[f64], ps: &[f64], nz: usize, cells: usize)
@@ -43,14 +43,14 @@ pub(crate) fn integrate(p: &[f64], r: &[f64], u: &[f64], v: &[f64], ps: &[f64], 
 }
 
 pub(crate) fn read(file: &WrfFile, timeidx: usize) -> Result<[Vec<f32>;3], String> {
+    let _timed = rustwx_core::timings::span("calc", "vapour_transport (ivt)");
     let cells = file.nx*file.ny;
     let nz = file.nz;
     let p = file.full_pressure(timeidx).map_err(|e| format!("IVT pressure: {e}"))?;
-    let r = file.read_var("QVAPOR",timeidx).map_err(|e| format!("IVT QVAPOR: {e}"))?;
-    let ps = file.read_var("PSFC",timeidx).map_err(|e| format!("IVT PSFC: {e}"))?;
-    let wind = getvar(file,"uvmet",Some(timeidx),&ComputeOpts::default()).map_err(|e| format!("IVT uvmet: {e}"))?;
+    let r = file.qvapor(timeidx).map_err(|e| format!("IVT QVAPOR: {e}"))?;
+    let ps = file.psfc(timeidx).map_err(|e| format!("IVT PSFC: {e}"))?;
     let n = nz*cells;
-    let wind = crate::wrf_volumes::validate_earth_relative_uvmet(wind,nz,file.ny,file.nx,n)?;
+    let wind = crate::wrf_volumes::earth_wind(file,timeidx,n).map_err(|e| format!("IVT {e}"))?;
     integrate(&p,&r,&wind[..n],&wind[n..],&ps,nz,cells)
 }
 

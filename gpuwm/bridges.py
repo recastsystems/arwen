@@ -120,8 +120,18 @@ BRIDGE_OPTIONAL_ABI_MARKERS = {
                       "snow_lap": b"gpuwm_snow_lap_optics_load_v1"},
 }
 
+#: Programs that take the ground of a history file from LANDMASK, and the word only a build that knows its sea ice holds.
+#: From 3.1.4 on a cell that starts under ice is written as WRF writes it: LANDMASK 1, LU_INDEX the ice category (ISICE).
+#: THE BREAKAGE THIS PREVENTS: an older program took the frozen sea for land and said nothing (570 water cells of one winter
+#: frame in ``gpuwm ml-export``). Its contract below is still today's, so the marker cannot tell the two apart.
+BRIDGE_ICE_WORDS = dict.fromkeys(("rw_mlexport", "rw_fire_indices", "rw_globe_pack", "rw_grib2export"), b"ISICE")
+
 BRIDGE_ABI_MARKERS = {
     "gpuwm_tslist": b"gpuwm_tslist_validate",
+    # The newest function the tree calls: a library built before it is named instead of failing at the call.
+    "arwen_dfi": b"aw_dfi_lifecycle",
+    "rw_cu99_launch": b"gpuwm_card_rows_issue",
+    "tc_frames_io": b"tc_frames_overlay",
     "rw_history_grib2": (b"table=woof.grib2-parameters/v1 receipt=woof.history-grib2.receipt/v1 "
                          b"packing=ieee32,exact-integer verify=every-message grids=3.30,3.20,3.10,3.0"),
     "rw_icechunk": (b"rw_icechunk --request REQUEST.json schema=icechunk-output.request/v1 "
@@ -567,6 +577,20 @@ def rustwx_build_hint() -> str:
     """
 
     return cargo_build_one_liner(RUSTWX_CRATE_RELATIVE)
+
+
+def replace_program_hint(artifact: str, env_var: str | None = None) -> str:
+    """What to do about a program of ``tools/rustwx`` that starts and speaks another contract.
+
+    THE BREAKAGE: a pip install with the ``gpuwm-native`` of another version was told to ``cd tools/rustwx``, a folder it does
+    not have.  There the line names the package this ``gpuwm`` asks for; a checkout is told to build.
+    """
+    if not sources_present(RUSTWX_CRATE_RELATIVE):
+        from gpuwm.native_package import program_command
+
+        return f"install the programs this gpuwm asks for: {program_command(artifact)}"
+    keep = f", do not re-point {env_var} at another copy" if env_var else ""
+    return f"REBUILD it{keep}: {rustwx_build_hint()}"
 
 
 #: ``CARGO_BUILD_HINT`` is the one-liner that builds every bridge, run
@@ -2447,6 +2471,9 @@ def bridge_abi_matches(name: str, path: Path) -> tuple[bool, str]:
         payload = Path(path).read_bytes()
     except OSError as error:
         return False, f"cannot read it to check its contract: {error}"
+    if marker in payload and BRIDGE_ICE_WORDS.get(name, b"") not in payload:
+        return False, ("was built before 3.1.4 and would take the frozen sea in this release's history files for land; "
+                       "rebuild it from a matching checkout")
     if marker in payload:
         return True, "speaks this release's contract"
     return False, (
@@ -2475,20 +2502,49 @@ _REQUIRED_EXPORTS = {
                       "gpuwm_ncedit_slabs"),
     "arwen_dfi": ("aw_dfi_submit_compiled_pass", "aw_dfi_weights", "aw_dfi_lifecycle"),
     "rw_nextgen_output": ("rw_nextgen_output_call", "rw_nextgen_output_free"),
-    "rw_cu99_launch": ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step"),
+    "rw_cu99_launch": ("gpuwm_cu99_launch_tiles", "gpuwm_cu99_plan_step", "gpuwm_card_rows_issue"),
     "rw_p3": ("gpuwm_p3_init_2mom", "gpuwm_p3_init_table2", "gpuwm_p3_last_error"),
     "tc_frames_io": ("tc_frames_read", "tc_frames_publish", "tc_frames_overlay"),
 }
 
 
-def _bridge_refusal(name: str, path: Path, reason: str) -> StaleBridgeError:
+def _published_file(path: Path) -> bool:
+    """Is ``path`` byte for byte what the installed ``gpuwm-native`` was published with?"""
+    import json
+    from gpuwm import bridge_assets
+
+    manifest = packaged_bridge_dir() / "BUNDLE.json"
+    try:
+        rows = json.loads(manifest.read_bytes())["artifacts"]
+        return (path.resolve().parent == manifest.parent.resolve()
+                and bridge_assets.sha256_file(path) in {row["sha256"] for row in rows if row["filename"] == path.name})
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
+def replace_file_remedy(name: str, path: Path, reason: str) -> str:
+    """The sentence after a native file stands in its place and ``reason`` says why it cannot serve.
+
+    The version comes from the pin in the metadata of the installed ``gpuwm``.  THE BREAKAGE (3.1.4 before its release, over
+    a public 3.1.2): the pin still said ``gpuwm-native==3.1.2``, whose reader lacks an option of this version, and the
+    sentence asked for that same package again.  A file the pinned package was published with comes back unchanged.
+    """
+    from gpuwm import __version__, native_package
+
     override = _artifact_env_var(name)
-    from gpuwm import native_package
-    remedy = (f"Reinstall it ({native_package.install_command(reinstall=True)}) "
-              "or replace this file with the matching build.")
     if override and os.environ.get(override):
-        remedy = f"Unset {override} or point it at the matching build."
-    return StaleBridgeError(f"Native bridge {name} at {path} {reason}. {remedy}")
+        return f"Unset {override} or point it at the matching build."
+    state = native_package.installed()
+    if state.problem is None and reason.startswith(("lacks", "has ABI")) and _published_file(path):
+        return (f"gpuwm {__version__} asks for {native_package.NATIVE_DISTRIBUTION} {state.required}, which was published "
+                "with this file, so installing it again changes nothing. A newer gpuwm brings a pair that fits "
+                "(pip install -U gpuwm).")
+    return (f"Reinstall it ({native_package.install_command(reinstall=True)}) "
+            "or replace this file with the matching build.")
+
+
+def _bridge_refusal(name: str, path: Path, reason: str) -> StaleBridgeError:
+    return StaleBridgeError(f"Native bridge {name} at {path} {reason}. {replace_file_remedy(name, path, reason)}")
 
 
 def checked_library(name: str, path: Path):

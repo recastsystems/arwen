@@ -356,7 +356,9 @@ fn write_hour_from_grid_with_derived_time(
                 shape.nx, shape.ny
             )));
         }
-        let coords_match = field.grid.lat_deg.len() == cells
+        let the_same = std::ptr::eq(field.grid.lat_deg.as_ptr(), reference.lat_deg.as_ptr())
+            && std::ptr::eq(field.grid.lon_deg.as_ptr(), reference.lon_deg.as_ptr());
+        let coords_match = the_same || field.grid.lat_deg.len() == cells
             && field.grid.lon_deg.len() == cells
             && field
                 .grid
@@ -402,6 +404,9 @@ fn write_hour_from_grid_with_derived_time(
         projection,
         writer_build,
     )?;
+    if volumes.is_empty() {
+        writer.writer = writer.writer.held_if_it_fits(fields_2d.len() + derived_2d.len());
+    }
     for (name, field) in fields_2d {
         let selector = serde_json::to_value(field.selector).map_err(|err| {
             RwStoreError::Meta(format!("2D field '{name}': selector JSON: {err}"))

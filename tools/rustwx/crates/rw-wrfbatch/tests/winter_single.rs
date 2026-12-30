@@ -100,6 +100,8 @@ fn frame_bucketed(dir: &Path, hour: u32, nx: usize, regime: Regime, counters: Co
     };
     let cells = NY * nx;
     let column = |v: &[f32]| -> Vec<f32> { (0..NY).flat_map(|_| v.iter().copied()).collect() };
+    add("XLAT", &[t, y, x], (0..NY).flat_map(|j| vec![LAT0 + j as f32 * STEP; nx]).collect(), "degree_north");
+    add("XLONG", &[t, y, x], (0..NY).flat_map(|_| (0..nx).map(|i| LON0 + i as f32 * STEP)).collect(), "degree_east");
     for (name, value, units) in [("HGT", 1000., "m"), ("PBLH", 500., "m"), ("T2", regime.t2, "K"),
         ("TSK", regime.t2, "K"), ("PSFC", 90000., "Pa"), ("U10", 5., "m/s"), ("V10", 0., "m/s")] {
         add(name, &[t, y, x], vec![value; cells], units);
@@ -118,8 +120,6 @@ fn frame_bucketed(dir: &Path, hour: u32, nx: usize, regime: Regime, counters: Co
             add(name, &[t, y, x], column(&flags), "1");
         }
     }
-    add("XLAT", &[t, y, x], (0..NY).flat_map(|j| vec![LAT0 + j as f32 * STEP; nx]).collect(), "degree_north");
-    add("XLONG", &[t, y, x], (0..NY).flat_map(|_| (0..nx).map(|i| LON0 + i as f32 * STEP)).collect(), "degree_east");
     let pressure = [88000.0f64, 84000., 79000., 50000.];
     add("T", &[t, z, y, x], (0..NZ).flat_map(|k| vec![(regime.temps[k] / (pressure[k] / 100000.).powf(0.2857142857) - 300.) as f32; cells]).collect(), "K");
     add("P", &[t, z, y, x], vec![0.; cells * NZ], "Pa");
@@ -907,6 +907,101 @@ fn hail_under_a_warm_storm_is_rain() {
     }
 }
 
+/// The quick set on a history: every asked field as inches or degrees in the numbers it writes, and its list.
+fn quick(input: &Path, out: &Path, fields: &str, more: &[&str]) -> (bool, String, serde_json::Value) {
+    let output = Command::new(env!("CARGO_BIN_EXE_rw_quick")).arg(input)
+        .args(["--out", &out.display().to_string(), "--numbers", &out.join("numbers").display().to_string(), "--fields", fields, "--threads", "2", "--width", "400"])
+        .args(more).env("RW_SOURCE_CACHE_DIR", "off").output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    println!("{said}");
+    let list = std::fs::read(out.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    (output.status.success(), said, list)
+}
+fn quick_numbers(out: &Path, field: &str, minute: u32) -> Vec<f32> {
+    std::fs::read(out.join(format!("numbers/{field}/{minute:05}.f32"))).unwrap().chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect()
+}
+
+/// THE BREAKAGE (29 Dec 2026, a storm on a 300 m nest): the quick set took the land model's SNOWFALLAC as it stands, and
+/// hail at 67 F was 0.27 in of snow so far, where the ordinary map says there was none.
+#[test]
+fn the_quick_snow_is_the_ordinary_one() {
+    let nx = 6;
+    let warm = Regime { t2: 292.6, qrain: 2e-3, qsnow: 0.0, qgraup: 1e-3, temps: [290.0, 285.0, 280.0, 262.0] };
+    // [regime, SNOWNC and GRAUPELNC mm an hour, SNOWFALLAC mm an hour, the snow in inches an hour]
+    for (name, regime, snow, graupel, model, want) in [
+        ("hail in warm air, no snow counter", warm, 0.0f32, 0.0f32, 6.0f32, 0.0f32),
+        ("graupel in warm air", warm, 0.0, 2.0, 6.0, 0.0),
+        ("snow", SNOW, 2.0, 0.0, 20.0, 20.0 / 25.4),
+        ("freezing rain with some ice", FREEZING_RAIN, 1.0, 0.0, 10.0, 0.0),
+    ] {
+        let s = Scratch::new("winter-quick", &name.replace([' ', ','], "-"));
+        let frames: Vec<PathBuf> = [0u32, 1, 2].iter().map(|&h| {
+            let v = |per: f32| vec![per * h as f32; nx];
+            frame(&s.0, h, nx, regime, Counters { rain: &v(4.0), snow: &v(snow), graupel: &v(graupel), model_snow: Some(&v(model)) }, true)
+        }).collect();
+        let out = s.0.join("quick");
+        let (good, said, _) = quick(&s.0, &out, "snow_rate,snow_total", &[]);
+        assert!(good, "{name}: {said}");
+        let ordinary: Vec<f32> = rw_wrfbatch::ptype_series::member_field(frames.last().unwrap(), "snow_model_total").unwrap().values.iter().map(|v| v / 25.4).collect();
+        let total = quick_numbers(&out, "snow_total", 120);
+        assert!(total.iter().zip(&ordinary).all(|(a, b)| (a - b).abs() < 1e-5), "{name}: {} against the ordinary {}", total[0], ordinary[0]);
+        assert!(total.iter().all(|v| (v - 2.0 * want).abs() < 1e-5), "{name}: {}", total[0]);
+        assert!(quick_numbers(&out, "snow_rate", 120).iter().all(|v| (v - want).abs() < 1e-5), "{name}");
+        // the last time alone, without those before it: the run's own total, hail and graupel left out
+        let alone = s.0.join("alone");
+        std::fs::create_dir_all(&alone).unwrap();
+        std::fs::copy(&frames[2], alone.join(frames[2].file_name().unwrap())).unwrap();
+        let (good, said, _) = quick(&alone, &out.join("one"), "snow_total", &[]);
+        assert!(good, "{name}: {said}");
+        if snow == 0.0 { assert!(quick_numbers(&out.join("one"), "snow_total", 120).iter().all(|v| *v == 0.0), "{name}, alone") }
+    }
+}
+
+/// THE BREAKAGES (29 Dec 2026): a time that was in the list counted as done though fields were missing from it, a run made
+/// again kept its old maps and sums, a disk without room ended without an error, and one of two times in a minute was lost.
+#[test]
+fn the_quick_list_tells_what_is_done() {
+    let s = Scratch::new("winter-quick", "list");
+    let nx = 6;
+    let run = s.0.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let write = |t2: f32, model: f32| for h in [0u32, 1, 2] {
+        let v = |per: f32| vec![per * h as f32; nx];
+        frame(&run, h, nx, Regime { t2, ..SNOW }, Counters { rain: &v(2.0), snow: &v(2.0), graupel: &v(0.0), model_snow: Some(&v(model)) }, true);
+    };
+    write(265.0, 20.0);
+    let out = s.0.join("quick");
+    let maps = |l: &serde_json::Value, k: usize| l["times"][k]["maps"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let (good, _, l) = quick(&run, &out, "temperature", &[]);
+    assert!(good && maps(&l, 2) == ["temperature"]);
+    // more fields than the first time: only what is absent is drawn
+    let (good, said, l) = quick(&run, &out, "temperature,wind,snow_total", &[]);
+    assert!(good && said.matches("\t2 maps\t").count() == 3, "{said}");
+    assert_eq!(maps(&l, 2), ["snow_total", "temperature", "wind"]);
+    assert_eq!(l["fields"].as_array().unwrap().len(), 3);
+    let (good, said, _) = quick(&run, &out, "temperature,wind,snow_total", &[]);
+    assert!(good && said.contains("nothing new"), "{said}");
+    // the run made again under the same names, warmer and with twice the snow: other maps, and sums from the new files
+    let old = quick_numbers(&out, "temperature", 120)[0];
+    write(266.0, 40.0);
+    let (good, said, _) = quick(&run, &out, "temperature,wind,snow_total", &[]);
+    assert!(good, "{said}");
+    assert!((quick_numbers(&out, "temperature", 120)[0] - old - 1.8).abs() < 1e-3);
+    assert!((quick_numbers(&out, "snow_total", 120)[0] - 80.0 / 25.4).abs() < 1e-5);
+    // another label is another picture
+    let (good, said, l) = quick(&run, &out, "wind", &["--label", "MYMODEL"]);
+    assert!(good && !said.contains("nothing new") && l["label"] == "MYMODEL", "{said}");
+    // a map that cannot be put in its place: named, an error at the end, and drawn by the next call
+    std::fs::remove_dir_all(out.join("temperature")).unwrap();
+    std::fs::write(out.join("temperature"), b"in the way").unwrap();
+    let (good, said, l) = quick(&run, &out, "wind,temperature", &["--label", "MYMODEL"]);
+    assert!(!good && said.contains("FAILED\t3 maps"), "{said}");
+    assert_eq!(maps(&l, 2), ["snow_total", "wind"]);
+    std::fs::remove_file(out.join("temperature")).unwrap();
+    let (good, said, l) = quick(&run, &out, "wind,temperature", &["--label", "MYMODEL"]);
+    assert!(good && maps(&l, 2) == ["snow_total", "temperature", "wind"], "{said}");
+}
+
 #[test]
 fn an_ensemble_member_has_the_single_runs_24_h_snowfalls_and_depth_change() {
     // winter products check r3 defect 6: a 24 h window is the change of its total since the start over the 24 h before.
@@ -1007,4 +1102,95 @@ fn a_counter_that_steps_down_by_rounding_leaves_no_hole_and_a_reset_still_does()
         let holes = values.iter().enumerate().filter(|(i, v)| (i % nx) / STRIPE != 3 && !v.is_finite()).count();
         assert_eq!(holes, 0, "{slug}: {holes} cells without a value where the counter only stepped down by rounding");
     }
+}
+
+/// The rows of `rw_wrfbatch --list-products` on `frame`, from a column sample of it or (`whole`) from the whole grid and
+/// the whole history; `cache` is the folder of the memos.
+fn listed(frame: &Path, root: &Path, cache: &Path, whole: bool) -> Vec<String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_rw_wrfbatch"));
+    command.arg("--store-root").arg(root.join("store")).arg("--out-dir").arg(root.join("png")).arg("--list-products")
+        .arg(frame)
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .env("RW_SOURCE_CACHE_DIR", cache)
+        .env("RUSTWX_LIST_SAMPLE_POINTS", "8")
+        .env_remove("RUSTWX_LIST_FULL_IMPORT")
+        .env_remove("RUSTWX_INCREMENTAL_IMPORT");
+    if whole {
+        command.env("RUSTWX_LIST_FULL_IMPORT", "1");
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let said = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(said.contains("LIST_SAMPLE importing"), !whole, "{said}");
+    said.lines().filter(|line| line.starts_with("PRODUCT\t") || line.starts_with("CATALOG ")).map(str::to_string).collect()
+}
+
+fn renderable(rows: &[String], slug: &str) -> bool {
+    rows.iter().any(|row| row.starts_with(&format!("PRODUCT\t{slug}\t")) && row.contains("\trenderable\t"))
+}
+
+/// Cuts a frame behind its coordinates: its header still names every field, and none of them can be read.
+fn cut_behind_coordinates(frame: &Path, nx: usize) {
+    let row: Vec<u8> = (0..nx).flat_map(|i| (LON0 + i as f32 * STEP).to_be_bytes()).collect();
+    let bytes = std::fs::read(frame).unwrap();
+    let last = (0..=bytes.len() - row.len()).rev().find(|&at| bytes[at..at + row.len()] == row[..]).unwrap();
+    std::fs::write(frame, &bytes[..last + row.len()]).unwrap();
+}
+
+const EACH_TOTAL: [&str; 6] = ["snow_10to1_window", "snow_kuchera_window", "snow_liquid_accumulation",
+    "ice_pellets_accumulation", "freezing_rain_accumulation", "rain_accumulation"];
+
+/// THE BREAKAGE THIS PREVENTS (28 Dec 2026): a listing read the volumes of every earlier frame about seven times to say
+/// which maps the last one can draw (54 GB and 2 minutes on 21 frames of 450 x 369 x 49).
+#[test]
+fn a_listing_reads_the_headers_of_the_earlier_frames_and_no_field_of_them() {
+    let scratch = Scratch::new("winter-single", "list-headers");
+    let nx = 4 * STRIPE;
+    let frames = history(&scratch.0, SNOW, &vec![1.0; nx], &[0, 1, 2, 3], true, true);
+    let whole = listed(&frames[3], &scratch.0, Path::new("off"), true);
+    for slug in EACH_TOTAL {
+        assert!(renderable(&whole, slug), "{slug} is not drawn from this history:\n{}", whole.join("\n"));
+    }
+    for frame in &frames[..3] {
+        cut_behind_coordinates(frame, nx);
+    }
+    assert_eq!(listed(&frames[3], &scratch.0, Path::new("off"), false), whole);
+}
+
+/// A history whose frames differ is refused by a listing where the render refuses it.
+#[test]
+fn a_listing_refuses_a_total_where_the_history_changes_as_the_whole_grid_does() {
+    let scratch = Scratch::new("winter-single", "list-changed");
+    let nx = 4 * STRIPE;
+    let per_hour = vec![1.0; nx];
+    history(&scratch.0, SNOW, &per_hour, &[0, 1], false, true);
+    let last = history(&scratch.0, SNOW, &per_hour, &[2, 3], true, true).pop().unwrap();
+    let whole = listed(&last, &scratch.0, Path::new("off"), true);
+    assert!(!renderable(&whole, "snow_10to1_window") && renderable(&whole, "rain_accumulation"), "{}", whole.join("\n"));
+    assert_eq!(listed(&last, &scratch.0, Path::new("off"), false), whole);
+}
+
+/// THE BREAKAGE THIS PREVENTS: the listing saved the totals of its column sample over the ones the run's maps had saved,
+/// and the next map of a total read the history from its start again.
+#[cfg(unix)]
+#[test]
+fn a_listing_leaves_the_saved_totals_of_the_maps() {
+    let scratch = Scratch::new("winter-single", "list-memo");
+    let frames = history(&scratch.0, SNOW, &vec![1.0; 4 * STRIPE], &[0, 1, 2], true, true);
+    for frame in &frames {
+        let before = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(frame).unwrap().set_modified(before).unwrap();
+    }
+    let cache = scratch.0.join("cache");
+    let saved = || -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all: Vec<_> = std::fs::read_dir(cache.join("ptype-series")).unwrap()
+            .map(|entry| entry.unwrap().path()).map(|path| (path.clone(), std::fs::read(path).unwrap())).collect();
+        all.sort();
+        all
+    };
+    listed(&frames[2], &scratch.0, &cache, true);
+    let of_the_maps = saved();
+    assert!(!of_the_maps.is_empty());
+    listed(&frames[2], &scratch.0, &cache, false);
+    assert!(saved() == of_the_maps, "the listing changed a saved total");
 }

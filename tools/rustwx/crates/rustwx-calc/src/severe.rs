@@ -1,6 +1,7 @@
 use rayon::prelude::*;
 use rustwx_core::GridShape;
 use sharprs::params::composites::stp_fixed;
+use wrf_core::met::effective_scan::LevelBounds;
 
 use crate::ecape::{
     EcapeVolumeInputs, SurfaceInputs, VolumeShape, validate_len, validate_len_or_absent,
@@ -367,7 +368,7 @@ pub fn compute_effective_layer_diagnostics(
 
     let results = (0..n2d)
         .into_par_iter()
-        .map(|ij| {
+        .map_init(LevelBounds::default, |bounds, ij| {
             let column = build_effective_layer_column(
                 volume,
                 surface,
@@ -375,7 +376,7 @@ pub fn compute_effective_layer_diagnostics(
                 ij,
                 pressure_levels_hpa.as_deref(),
             );
-            effective_layer_for_column(&column, lat_deg.map(|lat| lat[ij]))
+            effective_layer_for_column(&column, lat_deg.map(|lat| lat[ij]), bounds)
         })
         .collect::<Vec<_>>();
 
@@ -1078,6 +1079,7 @@ fn build_effective_layer_column(
 fn effective_layer_for_column(
     column: &EffectiveLayerColumn,
     lat_deg: Option<f64>,
+    bounds: &mut LevelBounds,
 ) -> EffectiveLayerColumnResult {
     const ECAPE_THRESHOLD: f64 = 100.0;
     const ECIN_THRESHOLD: f64 = -250.0;
@@ -1095,11 +1097,28 @@ fn effective_layer_for_column(
 
     let mut bottom_idx = None;
     let mut top_idx = None;
+    // Bounds on the ascent answer most levels; a parcel is lifted where they leave the question open.
+    let bounded = bounds.load(
+        &column.pressure_hpa,
+        &column.temperature_c,
+        &column.dewpoint_c,
+        &column.height_agl_m,
+    );
     for idx in 0..n {
-        let Some((cape, cin)) = parcel_cape_cin_from_level(column, idx) else {
-            continue;
+        let known = if bounded && idx + 2 < n {
+            bounds.passes(idx, ECAPE_THRESHOLD, ECIN_THRESHOLD)
+        } else {
+            None
         };
-        let effective = cape >= ECAPE_THRESHOLD && cin > ECIN_THRESHOLD;
+        let effective = match known {
+            Some(passes) => passes,
+            None => {
+                let Some((cape, cin)) = parcel_cape_cin_from_level(column, idx) else {
+                    continue;
+                };
+                cape >= ECAPE_THRESHOLD && cin > ECIN_THRESHOLD
+            }
+        };
         if effective {
             if bottom_idx.is_none() {
                 bottom_idx = Some(idx);

@@ -2519,6 +2519,23 @@ mod tests {
         assert_eq!(reduced.sha256, mapping.sha256);
     }
 
+    /// Terrain written once per cycle is decoded alone: nothing there says
+    /// which valid times there are, and the join carries it to the primary's.
+    #[test]
+    fn a_terrain_partition_leaves_the_carrying_to_the_composition() {
+        let mut mapping = Mapping::load(&write(
+            "m10.json",
+            &mapping_document(r#", "skin_temperature": {"selectors": [{"name": "skt"}]}"#),
+        ))
+        .unwrap();
+        let mut document = mapping.doc.to_value();
+        document["fields"][EXTERNAL_FIELD]["time_binding"] = json!("cycle_invariant");
+        mapping.doc = Node::parse(&serde_json::to_vec(&document).unwrap()).unwrap();
+        assert_eq!(mapping.broadcast_fields().unwrap(), BTreeSet::from([EXTERNAL_FIELD.to_owned()]));
+        let partition = partition_mapping(&mapping, true).unwrap();
+        assert!(partition.broadcast_fields().unwrap().is_empty());
+    }
+
     #[test]
     fn a_partition_keeps_the_sealed_identity_of_the_mapping_it_came_from() {
         // The frameset states the mapping the caller sealed.  A partition

@@ -356,7 +356,14 @@ impl Frame {
             options,
             solar,
             coefficients,
-            sinalpha: read_record_f32(&file, "SINALPHA", t)?,
+            sinalpha: match (read_record_f32(&file, "SINALPHA", t)?, file.southern_stand_lon()) {
+                (Some(mut sin), Some(_)) => {
+                    let lon = read_record_f32(&file, "XLONG", t)?.unwrap_or_default();
+                    file.earth_sines(&mut sin, lon.into_iter().map(f64::from));
+                    Some(sin)
+                }
+                (sin, _) => sin,
+            },
             cosalpha: read_record_f32(&file, "COSALPHA", t)?,
             land_use_table,
             sf_surface_physics,

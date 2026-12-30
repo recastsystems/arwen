@@ -51,6 +51,7 @@ const ABI: &str = concat!(
     "\tgpuwm-rw-netcdf-dump-v1\tvariables\tfilename\tshape\ttimes",
     "\tdtype\t<f8\t|S1\twater_layer_conversion\tsource_soil_recovery",
     "\tdump_window_v1",
+    "\tdump_window_layer_v1",
     "\tdump_sample_window_v1",
     "\tdump_sample_window_masked_v1",
     "\tbind_published_invariants_v1",
@@ -79,7 +80,7 @@ const USAGE: &str = "\
 usage: rw_netcdf inventory FILE
        rw_netcdf stored-words FILE OUTPUT_DIR VARIABLE [VARIABLE...]
        rw_netcdf stored-words-record RECORD FILE OUTPUT_DIR VARIABLE [VARIABLE...]
-       rw_netcdf dump [--raw|--no-mask] [--unit-scale=N] [--unit-offset=N] [--water-layer-thickness=VARIABLE] [--window=I0:NI,J0:NJ] [--sample-window=X0:NI,Y0:NJ --sample-method=nearest|bilinear|bilinear-masked [--sample-mask=VARIABLE]] FILE OUTPUT_DIR VARIABLE [VARIABLE...]
+       rw_netcdf dump [--raw|--no-mask] [--unit-scale=N] [--unit-offset=N] [--water-layer-thickness=VARIABLE] [--window=I0:NI,J0:NJ[,K]] [--sample-window=X0:NI,Y0:NJ --sample-method=nearest|bilinear|bilinear-masked [--sample-mask=VARIABLE]] FILE OUTPUT_DIR VARIABLE [VARIABLE...]
        rw_netcdf recover-wrf-soil WRFINPUT MET_EM AUTHORITY_JSON OUTPUT_DIR
        rw_netcdf bind-invariants HEIGHT_FILE HEIGHT_VAR LAND_FILE LAND_VAR OUTPUT_FILE TIME_FILE [TIME_FILE...]
        rw_netcdf storm-diagnostics OUTPUT_DIR HEIGHTS_CSV GRAVITY JOBS FILE...
@@ -95,7 +96,7 @@ usage: rw_netcdf inventory FILE
              files plus metadata.json
   --unit-scale=N / --unit-offset=N  explicit quantity conversion after CF unpacking
   --water-layer-thickness=VARIABLE  convert declared layer water mass/depth to volume fraction
-  --window=I0:NI,J0:NJ  keep NI columns from I0 and NJ rows from J0 of the
+  --window=I0:NI,J0:NJ[,K]  keep NI columns from I0 and NJ rows from J0 of the
              last two dimensions (x last, 0-based), after CF decoding; a
              window that leaves the variable, or a variable with fewer
              than two dimensions, is refused
@@ -201,7 +202,7 @@ struct DumpRecord {
     /// `[i0, ni, j0, nj]` when `--window` cut the last two dimensions,
     /// so a caller can prove the reader applied the window it asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
-    window: Option<[usize; 4]>,
+    window: Option<Vec<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sample_window: Option<SampleWindow>,
     /// The class field a `bilinear-masked` sample was restricted by.
@@ -395,19 +396,26 @@ impl SampleWindow {
 
 /// A rectangle of the last two dimensions of a variable: `ni` columns
 /// from `i0` along the last (x) dimension and `nj` rows from `j0` along
-/// the one before it, both 0-based.
+/// the one before it, both 0-based; with `layer`, that one index of the
+/// dimension before those two (geogrid's URB_PARAM has 132 layers, and a
+/// caller that needs one read them all).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Window {
     i0: usize,
     ni: usize,
     j0: usize,
     nj: usize,
+    layer: Option<usize>,
 }
 
 impl Window {
     fn parse(text: &str) -> Result<Self, String> {
-        let bad = || format!("--window must be I0:NI,J0:NJ with whole numbers, got {text:?}");
-        let (x, y) = text.split_once(',').ok_or_else(bad)?;
+        let bad = || format!("--window must be I0:NI,J0:NJ or I0:NI,J0:NJ,K with whole numbers, got {text:?}");
+        let (x, rest) = text.split_once(',').ok_or_else(bad)?;
+        let (y, layer) = match rest.split_once(',') {
+            Some((y, layer)) => (y, Some(layer.trim().parse().map_err(|_| bad())?)),
+            None => (rest, None),
+        };
         let pair = |part: &str| -> Result<(usize, usize), String> {
             let (start, count) = part.split_once(':').ok_or_else(bad)?;
             Ok((start.trim().parse().map_err(|_| bad())?,
@@ -418,7 +426,12 @@ impl Window {
         if ni == 0 || nj == 0 {
             return Err(format!("--window {text:?} selects no cells"));
         }
-        Ok(Window { i0, ni, j0, nj })
+        Ok(Window { i0, ni, j0, nj, layer })
+    }
+
+    /// The numbers that name this window, as the record repeats them.
+    fn named(&self) -> Vec<usize> {
+        [self.i0, self.ni, self.j0, self.nj].into_iter().chain(self.layer).collect()
     }
 
     /// The window of `values` (row-major, `shape`), and its shape.
@@ -433,14 +446,18 @@ impl Window {
         let nx = shape[shape.len() - 1];
         let ny = shape[shape.len() - 2];
         let lead: usize = shape[..shape.len() - 2].iter().product();
-        let mut out = Vec::with_capacity(lead * self.ni * self.nj);
-        for plane in 0..lead {
+        let layers = if self.layer.is_some() { shape[shape.len() - 3] } else { 1 };
+        let mut out = Vec::with_capacity(lead / layers * self.ni * self.nj);
+        for plane in (self.layer.unwrap_or(0)..lead).step_by(layers) {
             for row in 0..self.nj {
                 let start = plane * ny * nx + (self.j0 + row) * nx + self.i0;
                 out.extend_from_slice(&values[start..start + self.ni]);
             }
         }
         let mut cut = shape[..shape.len() - 2].to_vec();
+        if self.layer.is_some() {
+            cut[shape.len() - 3] = 1;
+        }
         cut.push(self.nj);
         cut.push(self.ni);
         Ok((out, cut))
@@ -454,6 +471,10 @@ impl Window {
             .iter()
             .map(|&n| netcrust::NcSliceInfoElem::Slice { start: 0, end: n as u64, step: 1 })
             .collect();
+        if let Some(layer) = self.layer {
+            selections[shape.len() - 3] = netcrust::NcSliceInfoElem::Slice {
+                start: layer as u64, end: layer as u64 + 1, step: 1 };
+        }
         selections.push(netcrust::NcSliceInfoElem::Slice {
             start: self.j0 as u64, end: (self.j0 + self.nj) as u64, step: 1 });
         selections.push(netcrust::NcSliceInfoElem::Slice {
@@ -465,6 +486,10 @@ impl Window {
     fn check(&self, name: &str, shape: &[usize]) -> Result<(), String> {
         if shape.len() < 2 {
             return Err(format!("{name}: --window needs at least two dimensions, got shape {shape:?}"));
+        }
+        if self.layer.is_some_and(|layer| shape.len() < 3 || layer >= shape[shape.len() - 3]) {
+            return Err(format!("{name}: --window names layer {} and the variable of shape {shape:?} has none",
+                               self.layer.unwrap_or(0)));
         }
         let nx = shape[shape.len() - 1];
         let ny = shape[shape.len() - 2];
@@ -1413,12 +1438,12 @@ fn dump_one(path: &Path, file: &netcrust::File, out_dir: &Path, index: usize, na
     // `missing_count` counts the elements read: the window's when only
     // the window was read, the whole variable's otherwise.
     let applied_window = match window {
-        Some(window) if window_read.is_some() => Some([window.i0, window.ni, window.j0, window.nj]),
+        Some(window) if window_read.is_some() => Some(window.named()),
         Some(window) => {
             let (cut, cut_shape) = window.apply(name, &values, &shape)?;
             values = cut;
             shape = cut_shape;
-            Some([window.i0, window.ni, window.j0, window.nj])
+            Some(window.named())
         }
         None => None,
     };
@@ -2549,6 +2574,21 @@ mod tests {
                 .expect_err("an overflowing window is refused before slicing");
             assert!(error.contains("overflows the index range"), "{error}");
         }
+        // One layer of the dimension before the last two, by both roads: read as a slab, and cut from the values.
+        let layer = Window::parse("1:2,1:2,1").expect("parse");
+        dump_windowed(&source, &out, &["FIELD".into()], true, true, [1.0, 0.0], None, Some(layer)).unwrap();
+        let metadata = read_metadata(&out);
+        let rec = record(&metadata, "FIELD");
+        assert_eq!(rec["shape"], serde_json::json!([1, 1, 2, 2]));
+        assert_eq!(rec["window"], serde_json::json!([1, 2, 1, 2, 1]));
+        assert_eq!(read_f64_plane(&out.join("0000.f64")), vec![111.0, 112.0, 121.0, 122.0]);
+        let all: Vec<f64> = values.iter().map(|&v| v as f64).chain(values.iter().map(|&v| v as f64 + 1000.0)).collect();
+        assert_eq!(layer.apply("FIELD", &all, &[2, 2, 3, 4]).unwrap(),
+                   (vec![111.0, 112.0, 121.0, 122.0, 1111.0, 1112.0, 1121.0, 1122.0], vec![2, 1, 2, 2]));
+        let none = dump_windowed(&source, &out, &["FIELD".into()], true, true, [1.0, 0.0], None,
+                                 Some(Window::parse("0:1,0:1,2").unwrap())).expect_err("no such layer");
+        assert!(none.contains("names layer 2"), "{none}");
+        assert!(Window::parse("0:1,0:1,").is_err() && Window::parse("0:1,0:1,1,1").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

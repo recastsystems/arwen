@@ -9,7 +9,7 @@ use rustwx_render::{
     Color, ColorScale, ContourLayer, DiscreteColorScale, EmptyNote, ExtendMode, LegendMode, LevelDensity,
     MapRenderRequest, ProductVisualMode, ProjectedContourLineStyle, ProjectedDomain, ProjectedMap,
     RasterSampleMode, WindBarbLayer, WindStreamlineLayer, build_projected_contour_geometry_profile,
-    densify_discrete_scale,
+    densify_discrete_scale, ladder::RangeColours,
 };
 
 use crate::derived::NativeContourRenderMode;
@@ -218,18 +218,21 @@ pub(super) fn build_render_request(
             filled.grid.shape.ny,
             grid_km,
         );
-        MapRenderRequest::new(
+        let hemisphere = if fixed || cyclonic { Hemisphere::Northern } else { Hemisphere::for_bounds(bounds) };
+        let mut request = MapRenderRequest::new(
             filled_field.clone().into(),
             scale_for_filled_selector_on_fitted(
                 recipe,
                 filled.selector,
                 &filled_field.values,
-                if fixed || cyclonic { Hemisphere::Northern } else { Hemisphere::for_bounds(bounds) },
+                hemisphere,
                 grid_km,
                 !fixed,
                 Some((crate::plot_design::ScaleHold::for_the_run(), hold_key.as_str())),
             ),
-        )
+        );
+        request.range_colours = range_colours_of_fill(recipe, filled.selector, hemisphere);
+        request
     };
     // Keep a fixed hurricane-range ceiling across member/frame sheets.
     // An unset override preserves the operational standalone wind scale.
@@ -1102,6 +1105,24 @@ pub(super) fn scale_for_filled_selector_on_fitted(
     }
 }
 
+/// What a user's range on this fill takes its colours from: where [`scale_for_filled_selector_on_fitted`] fits the bar to
+/// the field, the table or the row of colours it is fitted from.
+pub(super) fn range_colours_of_fill(
+    recipe: &PlotRecipe,
+    filled_selector: FieldSelector,
+    hemisphere: Hemisphere,
+) -> RangeColours {
+    if selector_is_spread_product(filled_selector) {
+        return RangeColours::Ramp;
+    }
+    let fitted = matches!(recipe.style, RenderStyle::WeatherTemperature | RenderStyle::WeatherDewpoint)
+        && crate::plot_design::smooth_fill_row(recipe.slug).is_none()
+        && crate::plot_design::fitted_scale_row(filled_selector).is_some();
+    match scale_for_recipe_in(recipe, filled_selector, hemisphere) {
+        ColorScale::Discrete(fixed) if fitted => crate::plot_design::whole_ladder(fixed),
+        _ => RangeColours::OfTheBar,
+    }
+}
 
 fn ensemble_spread_scale(values: &[f32]) -> ColorScale {
     let mut finite = values

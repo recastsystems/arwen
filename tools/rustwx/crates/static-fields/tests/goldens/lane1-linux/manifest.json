@@ -1,0 +1,3240 @@
+{
+ "arithmetic_backend": "python-numpy",
+ "cases": {
+  "corridor": {
+   "arrays": {
+    "crop_PLANE_A": {
+     "dtype": "f64",
+     "file": "corridor.crop_PLANE_A.f64",
+     "sha256": "59db02819a1d622f97a44b1316284fdf391de2ccf767f849b4ffd57aa378f3d7",
+     "shape": [
+      10,
+      12
+     ]
+    },
+    "crop_PLANE_B": {
+     "dtype": "f64",
+     "file": "corridor.crop_PLANE_B.f64",
+     "sha256": "ccef9d321846b020d39ee48636cd4ebb42018b801e33eee004978c83f9fde792",
+     "shape": [
+      10,
+      12
+     ]
+    },
+    "crop_STACK_C": {
+     "dtype": "f64",
+     "file": "corridor.crop_STACK_C.f64",
+     "sha256": "9d808ab5168ab7811da8a798495bb9108b92edcc89c4fd0104f7968a7d96671c",
+     "shape": [
+      5,
+      10,
+      12
+     ]
+    },
+    "full_PLANE_A": {
+     "dtype": "f64",
+     "file": "corridor.full_PLANE_A.f64",
+     "sha256": "c502a5fd32facbe0e8d21e6cf06f5bf863266f6e615576a99964d2de76ca37d8",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "full_PLANE_B": {
+     "dtype": "f64",
+     "file": "corridor.full_PLANE_B.f64",
+     "sha256": "97bc4f8a8fb06b3b36c39b2fe634bde90850ba2e062411aca458b82bc41f6e71",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "full_STACK_C": {
+     "dtype": "f64",
+     "file": "corridor.full_STACK_C.f64",
+     "sha256": "d93dfab02d504eadd4618b82273f83bf2015358e23cf6605b806b9c4770a4e1d",
+     "shape": [
+      5,
+      24,
+      27
+     ]
+    }
+   },
+   "cost": {
+    "bytes_per_cell": 776,
+    "cells": 20196,
+    "corridor_nx": 153,
+    "corridor_ny": 132,
+    "grid_id": 2,
+    "host_bytes": 15672096,
+    "parent_id": 1,
+    "planes_per_cell": 97
+   },
+   "crop_geometry": {
+    "child_nx": 12,
+    "child_ny": 10,
+    "corridor_nx": 27,
+    "corridor_ny": 24,
+    "frame_grid_id": 1,
+    "grid_id": 2,
+    "origin_translation_child_cells": [
+     -9,
+     -6
+    ],
+    "parent_grid_ratio": 3,
+    "parent_id": 1,
+    "parent_nx": 9,
+    "parent_ny": 8,
+    "ratio_to_frame": 3,
+    "reference_i_parent_start": 4,
+    "reference_j_parent_start": 3,
+    "reference_origin_child_cells": [
+     9,
+     6
+    ]
+   },
+   "crop_placement": [
+    5,
+    4
+   ],
+   "geometry": {
+    "child_nx": 45,
+    "child_ny": 39,
+    "corridor_nx": 153,
+    "corridor_ny": 132,
+    "frame_grid_id": 1,
+    "grid_id": 2,
+    "origin_translation_child_cells": [
+     -51,
+     -42
+    ],
+    "parent_grid_ratio": 3,
+    "parent_id": 1,
+    "parent_nx": 51,
+    "parent_ny": 44,
+    "ratio_to_frame": 3,
+    "reference_i_parent_start": 18,
+    "reference_j_parent_start": 15,
+    "reference_origin_child_cells": [
+     51,
+     42
+    ]
+   },
+   "probe_order": [
+    "sw",
+    "se",
+    "nw",
+    "ne",
+    "center"
+   ],
+   "scalars": {
+    "probe_center_lat": {
+     "f64_bits": "4043c00000000003"
+    },
+    "probe_center_lon": {
+     "f64_bits": "c055000000000000"
+    },
+    "probe_ne_lat": {
+     "f64_bits": "40449e4cf24ad279"
+    },
+    "probe_ne_lon": {
+     "f64_bits": "c054517545c4c18c"
+    },
+    "probe_nw_lat": {
+     "f64_bits": "40449e4cf24ad279"
+    },
+    "probe_nw_lon": {
+     "f64_bits": "c055ae8aba3b3e78"
+    },
+    "probe_se_lat": {
+     "f64_bits": "4042d9f2dc98f10f"
+    },
+    "probe_se_lon": {
+     "f64_bits": "c0545a1d1dd93f1c"
+    },
+    "probe_sw_lat": {
+     "f64_bits": "4042d9f2dc98f10f"
+    },
+    "probe_sw_lon": {
+     "f64_bits": "c055a5e2e226c0e8"
+    }
+   }
+  },
+  "lam_d02": {
+   "arrays": {
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "lam_d02.lat_mass.f64",
+     "sha256": "2d01475356cb856f54dbfb7266283c674e835525c5c820bee54042d84a29e11a",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "lam_d02.lat_u.f64",
+     "sha256": "5c66f9702701f7c0dc83b6e71c589b57d75cb02bc3c819015d30e32c3ecf6086",
+     "shape": [
+      39,
+      46
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "lam_d02.llij_x.f64",
+     "sha256": "d50c145e64247f4bbaa7a40f56731566cfd0ea9aa745a71749b8d738852308e5",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "lam_d02.llij_y.f64",
+     "sha256": "f23876ea86b14750da4efd7ade36e55454b8a13c82bd9656fa97b571d2697fbd",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "lam_d02.lon_mass.f64",
+     "sha256": "1634a3b97ee0a5a622ba63c4d85577c9265b957e0eb27d93d9b42c7275c8f84d",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "lam_d02.lon_u.f64",
+     "sha256": "745704f7d3cb17adfe97bf810468b71ebfe722593277ea6d21939d83cfa50461",
+     "shape": [
+      39,
+      46
+     ]
+    }
+   },
+   "nest": {
+    "e_sn": 40,
+    "e_we": 46,
+    "i_parent_start": 18,
+    "j_parent_start": 15,
+    "parent": "lam_parent",
+    "parent_grid_ratio": 3
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4043b072291b05ea"
+    },
+    "cen_lon": {
+     "f64_bits": "c05506b471df027c"
+    },
+    "cone": {
+     "f64_bits": "3fe45b592677a2fa"
+    },
+    "dx": {
+     "f64_bits": "40a7700000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_y": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "polei": {
+     "f64_bits": "403a0000000000a0"
+    },
+    "polej": {
+     "f64_bits": "40a44e43c84ba4de"
+    },
+    "rebydx": {
+     "f64_bits": "40a096aaaaaaaaab"
+    },
+    "ref_lat": {
+     "f64_bits": "40436e640c08e487"
+    },
+    "ref_lon": {
+     "f64_bits": "c0553776ac376b60"
+    },
+    "rsw": {
+     "f64_bits": "40a44c815d19dec4"
+    }
+   }
+  },
+  "lam_d03": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "lam_d03.coriolis_e.f64",
+     "sha256": "a3fb8f4abaad467b48bf3b8f81031c7ddae8db2127db611f95101436486d3446",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "lam_d03.coriolis_f.f64",
+     "sha256": "0078b7ff353cc5904e14dabb9713a342d6d875f86e97d237f5a1fd51997ae596",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "lam_d03.cosalpha_m.f64",
+     "sha256": "298edddef65ca1bb9b5fc60a92fc83562f46c70dc3bc2ed2ac8a98ab1818e3a7",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "lam_d03.cosalpha_u.f64",
+     "sha256": "7d7b89f87dc7b5175bc8ad440c2edf5570fdfd9729862c922dc1b4617491a53c",
+     "shape": [
+      22,
+      26
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "lam_d03.cosalpha_v.f64",
+     "sha256": "2b5c97e9816c4ce7ae905f2cb60c4310d40649789db340a31abc6b6488a300c0",
+     "shape": [
+      23,
+      25
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "lam_d03.lat_mass.f64",
+     "sha256": "01d7f39167a4762f5088c889a48878007fabc6af8373c979e8c4a4aa07467e84",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "lam_d03.lat_u.f64",
+     "sha256": "e627983558cc7513c1d1714a3fc0152262d233b3431b352d7d35e0d4aebde04b",
+     "shape": [
+      22,
+      26
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "lam_d03.llij_x.f64",
+     "sha256": "c561ef8fe3fe90b0f0835321dee1c27674a0b1e0efc3b7bfb0e217d64d513ce8",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "lam_d03.llij_y.f64",
+     "sha256": "5904cfb6884dbafbeaaad6340c8a38619903695616324d7522019cb5ec453e4d",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "lam_d03.lon_mass.f64",
+     "sha256": "1c3df42593b9da2ae55f29881f8dc56c7c6c244594ac0e95bdc804d34cc6deb6",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "lam_d03.lon_u.f64",
+     "sha256": "743fc2b69a5cdb7b2030b585a0b5d29ebcaa18efec42a6980e47ccaf1fe38a07",
+     "shape": [
+      22,
+      26
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "lam_d03.mapfac_m.f64",
+     "sha256": "62cb13619b95a509597525a1b6a390844f63c4959f3fb466d73b2a24d7853db5",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "lam_d03.mapfac_u.f64",
+     "sha256": "411f0625ae640993a4f51d64dbc7569d0af41add77c699e6fe436500e30d86fb",
+     "shape": [
+      22,
+      26
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "lam_d03.mapfac_v.f64",
+     "sha256": "4ca2071d6edf8d2f4559a569b8e30443ec9d087e56fd14105c3dba91fde61e09",
+     "shape": [
+      23,
+      25
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "lam_d03.sinalpha_m.f64",
+     "sha256": "a8832ce7dda178f28ffc778a56dba3446adf9145f5c4a0e5a635cf877c7ececf",
+     "shape": [
+      22,
+      25
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "lam_d03.sinalpha_u.f64",
+     "sha256": "cc5eeca54f06dbd0e58b3e283a115f116a532595315c4855b224029a4032abe0",
+     "shape": [
+      22,
+      26
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "lam_d03.sinalpha_v.f64",
+     "sha256": "ee56313c91772b9e1c9d43a445287d8d1da29de56ea53b6aac8518def914d56f",
+     "shape": [
+      23,
+      25
+     ]
+    },
+    "surface_lat_c": {
+     "dtype": "f32",
+     "file": "lam_d03.surface_lat_c.f32",
+     "sha256": "2ca4ae33a791075e26deab434159383ce249f192c5deed15a7831088bc860e1b",
+     "shape": [
+      29,
+      32
+     ]
+    },
+    "surface_lat_e": {
+     "dtype": "f32",
+     "file": "lam_d03.surface_lat_e.f32",
+     "sha256": "de2906326434404832eecc1fa0ff47d82bb2c0e16fc43151b205e32d39f04717",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "surface_lat_integer_band": {
+     "dtype": "u8",
+     "file": "lam_d03.surface_lat_integer_band.u8",
+     "sha256": "60b2789a68bdcbb6bbda951c3a24854e64d8f51ccdaad0d7db302b5123af1cbb",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "surface_lat_lower_e": {
+     "dtype": "f32",
+     "file": "lam_d03.surface_lat_lower_e.f32",
+     "sha256": "9d9a7a1b805f07a3b5380e91826da509918b56f5f1e09105bba06fd122ec621a",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "surface_lon_boundary_band": {
+     "dtype": "u8",
+     "file": "lam_d03.surface_lon_boundary_band.u8",
+     "sha256": "700951c86880e1e39b06d34b35dcfd1de58c4fa0bc132ade777b2d679350ca0a",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "surface_lon_c": {
+     "dtype": "f64",
+     "file": "lam_d03.surface_lon_c.f64",
+     "sha256": "4f7025b1566ce7115af30d3efef8eef2b7497fca5eedd3b626fb2d83e657a8f1",
+     "shape": [
+      29,
+      32
+     ]
+    },
+    "surface_lon_e": {
+     "dtype": "f32",
+     "file": "lam_d03.surface_lon_e.f32",
+     "sha256": "0a534fd8048eae5a276d9af69ddb003ef8a56e84a9e5c15e3c99424eed4887f1",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "lam_d03.twin_lat.f32",
+     "sha256": "2017f9301d38e0a14069ae0222bbece7cac68fe5d40ca32146640552da47cae6",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "lam_d03.twin_llij_x.f32",
+     "sha256": "29877b84c72780c2f9bbbf987e229ecd0f24ac59d48ee9b717a213bc0ec3cf22",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "lam_d03.twin_llij_y.f32",
+     "sha256": "3f4e23ab7540c6e31b886757135fee7e2c2a2ebb47928a723995eb41f24779f2",
+     "shape": [
+      28,
+      31
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "lam_d03.twin_lon.f32",
+     "sha256": "4fc98f68bd3d2da3c2c3c86616b62f74727806b7d19d74df32e8a501c42e9341",
+     "shape": [
+      28,
+      31
+     ]
+    }
+   },
+   "nest": {
+    "e_sn": 23,
+    "e_we": 26,
+    "i_parent_start": 10,
+    "j_parent_start": 8,
+    "parent": "lam_d02",
+    "parent_grid_ratio": 5
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "40438cbbdf7ee050"
+    },
+    "cen_lon": {
+     "f64_bits": "c0551f2a23d15f20"
+    },
+    "cone": {
+     "f64_bits": "3fe45b592677a2fa"
+    },
+    "dx": {
+     "f64_bits": "4082c00000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_y": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "polei": {
+     "f64_bits": "4054c0000000013b"
+    },
+    "polej": {
+     "f64_bits": "40c94f54ba5e8e13"
+    },
+    "rebydx": {
+     "f64_bits": "40c4bc5555555555"
+    },
+    "ref_lat": {
+     "f64_bits": "4043856e07b0d9c8"
+    },
+    "ref_lon": {
+     "f64_bits": "c055247a36d35ad0"
+    },
+    "rsw": {
+     "f64_bits": "40c94ef5f0484142"
+    }
+   },
+   "surface_lon_e_dtype": "float32",
+   "twin_state": {
+    "cone": "3f22dabf",
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "42a6002a",
+    "polej": "464a7ab3",
+    "rad": "3c8efa35",
+    "rebydx": "4625e2ab",
+    "rsw": "464a77bd",
+    "stand_lon": "c2a80000",
+    "tl1": "42180000",
+    "tl2": "42240000"
+   },
+   "twin_state_adopted": {
+    "cone": "3f22dabf",
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "42a60000",
+    "polej": "464a7aa6",
+    "rad": "3c8efa35",
+    "rebydx": "4625e2ab",
+    "rsw": "464a77bd",
+    "stand_lon": "c2a80000",
+    "tl1": "42180000",
+    "tl2": "42240000"
+   }
+  },
+  "lam_parent": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "lam_parent.coriolis_e.f64",
+     "sha256": "caae5fd6246c4f4701f2f74f0253d38870e2cf9843302f75d9b2d08f45531fc2",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "lam_parent.coriolis_f.f64",
+     "sha256": "efaeeebdfe11f5983d786f30d683c018f42124834ec08d407393362ef7009083",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "lam_parent.cosalpha_m.f64",
+     "sha256": "8dd0374f6dac9beaedd02eb88c9cfb9f139a7bec22115cbd730c6b26871c2cdb",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "lam_parent.cosalpha_u.f64",
+     "sha256": "9b2ca247dc053affc70153d3b0b3cd2f8899a2979e76c323fb7277a0f5aea244",
+     "shape": [
+      44,
+      52
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "lam_parent.cosalpha_v.f64",
+     "sha256": "287ce47ea8f87fa52debffd1351fc3487f17ff5fb8db1a0e3cb0dd329c89c31b",
+     "shape": [
+      45,
+      51
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "lam_parent.lat_c.f64",
+     "sha256": "310e2eb558bd71f0e9d8f6aa9756ee62730b68707e9fd6ef6ad5293de158c091",
+     "shape": [
+      45,
+      52
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "lam_parent.lat_mass.f64",
+     "sha256": "8cef814e3bb209d65aa15a1bb3e26a2b7a258a9bc096a55ead9e06a5e3f36571",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "lam_parent.lat_u.f64",
+     "sha256": "51c53e9e948d739332ca20d435ce6ed6ad8faeb28c8569c2f148fdda67df927f",
+     "shape": [
+      44,
+      52
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "lam_parent.lat_v.f64",
+     "sha256": "1a06d710e5e363d559e298914b29689fccab1291c1fcae1028c2d82943152429",
+     "shape": [
+      45,
+      51
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "lam_parent.llij_x.f64",
+     "sha256": "945eaab752d9b7457e476b8f42bf9476fce9bdd4d676cd29c9b6d1bd815b4955",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "lam_parent.llij_y.f64",
+     "sha256": "84d1033a334078e17c9de956fe479e7da5b8a55878a7dbdea3d7b4e22b6be366",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "lam_parent.lon_c.f64",
+     "sha256": "8fc7d22cdcef4d04c9d5b94412107d5c2177313cba849979b5a7e5cdafecae0c",
+     "shape": [
+      45,
+      52
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "lam_parent.lon_mass.f64",
+     "sha256": "2c459b1965d5102cfeee8d94e8b4fa344ecd423faf4a7133341a0cfa5d68e7c8",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "lam_parent.lon_u.f64",
+     "sha256": "82f9ba5505ed4c9121270c7618f9f8619e8359f7a10b63c20b4c3f14ab4044f1",
+     "shape": [
+      44,
+      52
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "lam_parent.lon_v.f64",
+     "sha256": "cd56457b39c18ce478c82ffd7485e08ec193301a5e899fa70ec02c63787376d8",
+     "shape": [
+      45,
+      51
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "lam_parent.mapfac_m.f64",
+     "sha256": "24d772a6e5f7fd5304710fbba73e23a44980433c815d15d37ff2dd0a188a80f7",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "lam_parent.mapfac_u.f64",
+     "sha256": "6da207933c8484cf01983ba02fd0878ad7d442fa35fae33aecb90a5653f7428c",
+     "shape": [
+      44,
+      52
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "lam_parent.mapfac_v.f64",
+     "sha256": "5466e74389c723ee4a9a250d75a4f3a6064cee12096d853e493d115e4438e364",
+     "shape": [
+      45,
+      51
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "lam_parent.sinalpha_m.f64",
+     "sha256": "5a88818b9ab8acdf6e99a77585578f07efb1606423ec54d32b129d43125549a3",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "lam_parent.sinalpha_u.f64",
+     "sha256": "35c5ba8530edf8f2f5158ac32709e4359623cde079e59766ba011419e139f302",
+     "shape": [
+      44,
+      52
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "lam_parent.sinalpha_v.f64",
+     "sha256": "aabdc1f349d5a0d260a89776734166323e4ae2730a77aa65b3ebaa13296127b1",
+     "shape": [
+      45,
+      51
+     ]
+    },
+    "surface_lat_c": {
+     "dtype": "f32",
+     "file": "lam_parent.surface_lat_c.f32",
+     "sha256": "be5917d63be4f6086c0913d92d46c24d186bc3e11c250030ae0cf8800fa72c6e",
+     "shape": [
+      51,
+      58
+     ]
+    },
+    "surface_lat_e": {
+     "dtype": "f32",
+     "file": "lam_parent.surface_lat_e.f32",
+     "sha256": "1ddba5c0aa5fb0cad727124d19fef75631dd6acde504dd28a41eea45fa96cc26",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "surface_lat_integer_band": {
+     "dtype": "u8",
+     "file": "lam_parent.surface_lat_integer_band.u8",
+     "sha256": "12d7defbd58807134cb2e31923b59e598ed8ea7db415cd21e8a9d17c3faa9bff",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "surface_lat_lower_e": {
+     "dtype": "f32",
+     "file": "lam_parent.surface_lat_lower_e.f32",
+     "sha256": "8b6b6180b882f63e2554a32665549033636acd5deb70956f168da86ac40fb9a9",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "surface_lon_boundary_band": {
+     "dtype": "u8",
+     "file": "lam_parent.surface_lon_boundary_band.u8",
+     "sha256": "b9323f3ff43526b7ee3361d124bf910856f8aa958c4eae38cbc399dd0978b5ff",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "surface_lon_c": {
+     "dtype": "f64",
+     "file": "lam_parent.surface_lon_c.f64",
+     "sha256": "0028010db817928e330dcb0c851407bb00d23ba8f517007376a3715486e74dbb",
+     "shape": [
+      51,
+      58
+     ]
+    },
+    "surface_lon_e": {
+     "dtype": "f64",
+     "file": "lam_parent.surface_lon_e.f64",
+     "sha256": "98aad5348d78cbae2eb050f3274c3e23f169d11a80426a99ff0ae400f29a2f9c",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "lam_parent.twin_lat.f32",
+     "sha256": "1ddba5c0aa5fb0cad727124d19fef75631dd6acde504dd28a41eea45fa96cc26",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "lam_parent.twin_llij_x.f32",
+     "sha256": "66c155f212fe907ea7cb907eed60d6668feef7f0d7708f1b322fb09acb4a5f5d",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "lam_parent.twin_llij_y.f32",
+     "sha256": "e7e720e493ab8e897bccfda19eea3aaf7a61dd8f14df0dd3a2d597240a362aef",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "lam_parent.twin_lon.f32",
+     "sha256": "4810ebac8ccfd8a123c1ba571512aca3ff1c4219535c709f8b52ad517dc896d1",
+     "shape": [
+      50,
+      57
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4043c00000000003"
+    },
+    "cen_lon": {
+     "f64_bits": "c055000000000000"
+    },
+    "cone": {
+     "f64_bits": "3fe45b592677a2fa"
+    },
+    "dx": {
+     "f64_bits": "40c1940000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "403a000000000000"
+    },
+    "known_y": {
+     "f64_bits": "4036800000000000"
+    },
+    "polei": {
+     "f64_bits": "403a000000000000"
+    },
+    "polej": {
+     "f64_bits": "408b85afb5ba3128"
+    },
+    "rebydx": {
+     "f64_bits": "40861e38e38e38e4"
+    },
+    "ref_lat": {
+     "f64_bits": "4043c00000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "c055000000000000"
+    },
+    "rsw": {
+     "f64_bits": "408ad1afb5ba3128"
+    }
+   },
+   "spec": {
+    "dx": 9000.0,
+    "dy": 9000.0,
+    "e_sn": 45,
+    "e_we": 52,
+    "kind": "lambert",
+    "known_x": 26.0,
+    "known_y": 22.5,
+    "moad_cen_lat": 39.5,
+    "moad_cen_lon": -84.0,
+    "ref_lat": 39.5,
+    "ref_lon": -84.0,
+    "stand_lon": -84.0,
+    "truelat1": 38.0,
+    "truelat2": 41.0
+   },
+   "surface_lon_e_dtype": "float64",
+   "twin_state": {
+    "cone": "3f22dabf",
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "41d00000",
+    "polej": "445c2d8c",
+    "rad": "3c8efa35",
+    "rebydx": "4430f1c7",
+    "rsw": "44568d8c",
+    "stand_lon": "c2a80000",
+    "tl1": "42180000",
+    "tl2": "42240000"
+   }
+  },
+  "lam_sh": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "lam_sh.coriolis_e.f64",
+     "sha256": "7bf2f0753a9c854c6b8e49ca143e3d04ce06bb9e971bc39a33f0bc5b86d03cc6",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "lam_sh.coriolis_f.f64",
+     "sha256": "8b1de59bfdb2b9ddf7ba9bc003c77e89caa48cc2da23a1ffbca6cdd76fc282e4",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "lam_sh.cosalpha_m.f64",
+     "sha256": "962a18d3db63c8e5d188aab7af2c94a363908fbfdf4f53e57c053c040f37b946",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "lam_sh.cosalpha_u.f64",
+     "sha256": "3f974816b8f2a2f6ce1837277c3f5181fb69f223d3a3eaa2faf40ab759db3a65",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "lam_sh.cosalpha_v.f64",
+     "sha256": "490abd27b5d7025c30fdd748ded793b7934125afaca68c18d38257a724eda867",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "lam_sh.lat_c.f64",
+     "sha256": "bd2da5d34495fcc119c23340fa8f61d21ae0a017a2b9c45e66347af5ccf9b8b2",
+     "shape": [
+      34,
+      40
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "lam_sh.lat_mass.f64",
+     "sha256": "6f7d31bf1c82eaa69e0276cd1f6d4f0d5eb21309bb6a934851dafd610f413cce",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "lam_sh.lat_u.f64",
+     "sha256": "a5f0ae3ebbc18e10942134c9ed57edcb42d3d1598e5afd31dabf0a946cee4ba0",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "lam_sh.lat_v.f64",
+     "sha256": "29059a4d450b33a22fb41ad63e61df1c881549c341ed2afd92a833389364c3cb",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "lam_sh.llij_x.f64",
+     "sha256": "cfbd16d3ebc73ff9c0fa1e7804aa9cfa39add232b764fabbf2c967debd8c49f4",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "lam_sh.llij_y.f64",
+     "sha256": "0e8ee49a753a4265bba9ceabff2a8be7ead05faaead5e492ac07d23942d9e154",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "lam_sh.lon_c.f64",
+     "sha256": "5a22494a68cbfe8dd1fb70006f68cf8f063afa2986dcb698dd45725cb02f1850",
+     "shape": [
+      34,
+      40
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "lam_sh.lon_mass.f64",
+     "sha256": "36993b09f308d84deb96ebdd933a94fcb9598df5538c68ed90057e785fe9306b",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "lam_sh.lon_u.f64",
+     "sha256": "bce37f3069865719ef5feb68fe3e86f80608bd547c0a2c5f19eff5f6f9180023",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "lam_sh.lon_v.f64",
+     "sha256": "d4d34c22f08f2e236c87508222b79784cc186afd2b93ecf9065083adb0227063",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "lam_sh.mapfac_m.f64",
+     "sha256": "b39fed81e38d399935c4dcdc3165ae06fb0f4103fc970b429eb1edd1db2999e9",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "lam_sh.mapfac_u.f64",
+     "sha256": "ef4d4d9850519af957ffe55d048917a427a8f92deaac108639bdac8a60b317ce",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "lam_sh.mapfac_v.f64",
+     "sha256": "acf341d544abdd5617ad0b738728038e94eedc13764a8c81034b4fb4c47fe72b",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "lam_sh.sinalpha_m.f64",
+     "sha256": "8bff0e5677f1b1f1e2a4d771b67b3d07efb9b3a1d8cd6af4ea227b72dc53670d",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "lam_sh.sinalpha_u.f64",
+     "sha256": "9da19496cd257bfafb1e33722e94317937de9db25b9b950aad0fce5ac1910cac",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "lam_sh.sinalpha_v.f64",
+     "sha256": "cdaf7327fc4af31687c58679669d36563e1ff7344792853b2a058ff9a96552d3",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "lam_sh.twin_lat.f32",
+     "sha256": "d524fb8f5e389e66a9a6b6b151a0d4eb676396bfad933e34b6a47f440efdd16e",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "lam_sh.twin_llij_x.f32",
+     "sha256": "e4e608f50d3675a21ae405263248f8280496c83f72e5e7738181c5ff0cac785b",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "lam_sh.twin_llij_y.f32",
+     "sha256": "5a16dd8bb884dfbb8ddb840ba5b9c752ede7b33dcc07a1b575decefad6e80097",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "lam_sh.twin_lon.f32",
+     "sha256": "ec4ff6d9d7a71d7415a0a99e49c5c986b192a2bfe4348e1aebfa51dd2e85ebbe",
+     "shape": [
+      39,
+      45
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "c042400000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "4062200000000000"
+    },
+    "cone": {
+     "f64_bits": "3fe2d01d81c57bea"
+    },
+    "dx": {
+     "f64_bits": "40c7700000000000"
+    },
+    "hemi": {
+     "f64_bits": "bff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "4034000000000000"
+    },
+    "known_y": {
+     "f64_bits": "4031000000000000"
+    },
+    "polei": {
+     "f64_bits": "c034000000000000"
+    },
+    "polej": {
+     "f64_bits": "40862340257e93b3"
+    },
+    "rebydx": {
+     "f64_bits": "408096aaaaaaaaab"
+    },
+    "ref_lat": {
+     "f64_bits": "c042400000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "4062200000000000"
+    },
+    "rsw": {
+     "f64_bits": "4086ab40257e93b3"
+    }
+   },
+   "spec": {
+    "dx": 12000.0,
+    "dy": 12000.0,
+    "e_sn": 34,
+    "e_we": 40,
+    "kind": "lambert",
+    "known_x": 20.0,
+    "known_y": 17.0,
+    "moad_cen_lat": -36.5,
+    "moad_cen_lon": 145.0,
+    "ref_lat": -36.5,
+    "ref_lon": 145.0,
+    "stand_lon": 145.0,
+    "truelat1": -34.0,
+    "truelat2": -38.0
+   },
+   "twin_state": {
+    "cone": "3f1680f2",
+    "deg": "42652ee1",
+    "hemi": "bf800000",
+    "polei": "c1a00000",
+    "polej": "443119f9",
+    "rad": "3c8efa35",
+    "rebydx": "4404b555",
+    "rsw": "443559f9",
+    "stand_lon": "43110000",
+    "tl1": "c2080000",
+    "tl2": "c2180000"
+   }
+  },
+  "merc": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "merc.coriolis_e.f64",
+     "sha256": "1de38cf7f04ac1a5dca93bb8e1497ed01d6d3fc01d06055c769e3ea35e62ebc0",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "merc.coriolis_f.f64",
+     "sha256": "c748c9c1e43da9a54552d9768b51dac979d3291c3b7cd23b98c3cc5770375c36",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "merc.cosalpha_m.f64",
+     "sha256": "99d965695631444fed1450784aa1cdab542ffa0d76d005eaf64f9ba4114bd91f",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "merc.cosalpha_u.f64",
+     "sha256": "bfc59d06c01f0939eaa43ccbca1e07d65aeddecb83d235d396b0d1196eaec29a",
+     "shape": [
+      35,
+      42
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "merc.cosalpha_v.f64",
+     "sha256": "3d6d7c7ab7324f2c1f90b38acd07503aef878a40b355b25f39539aef806f68c7",
+     "shape": [
+      36,
+      41
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "merc.lat_c.f64",
+     "sha256": "7d1a2b2f45e208babd7e92e262e425405900be8ce5d771ed8453ab32d2a6b0dd",
+     "shape": [
+      36,
+      42
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "merc.lat_mass.f64",
+     "sha256": "7ae16a244b3cdf6620feae3c5dcf591c79d014ee1cb024e6590816b934f2cd43",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "merc.lat_u.f64",
+     "sha256": "234ad5784ae92a444ee33c098a6417150daa0b8286ad7ae43d1266340b38bad4",
+     "shape": [
+      35,
+      42
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "merc.lat_v.f64",
+     "sha256": "60b777e7fd3fdec5b3caa2ac9214e61cc3e4e9f3ea8b1d9a19fa869ed93f14f5",
+     "shape": [
+      36,
+      41
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "merc.llij_x.f64",
+     "sha256": "30f2f6116a2ef79089d28f8fafaf40260bf982beb22a2f8d3cc3b9fe847948e3",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "merc.llij_y.f64",
+     "sha256": "9d8ea037f780afefee89f7abdfcee4f80ac993b07062710153c34a5b565b412a",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "merc.lon_c.f64",
+     "sha256": "1d2f5b0f308ac2350ea39dfa5882d6e2b164972111a10e242b14272510868141",
+     "shape": [
+      36,
+      42
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "merc.lon_mass.f64",
+     "sha256": "bcb9a0bb0f695d52f6b9a9a09d7cdcacff37f7207a14bcef4ae088dca0956274",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "merc.lon_u.f64",
+     "sha256": "7a070bd8b0058a130214258fb3b89310bd1df4702e0039e4122507f2fd97da14",
+     "shape": [
+      35,
+      42
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "merc.lon_v.f64",
+     "sha256": "867c18074aac81f31f0ab644b7737196a761ba6c0542859292426b3082b60650",
+     "shape": [
+      36,
+      41
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "merc.mapfac_m.f64",
+     "sha256": "87975201a8307ba325325d7b54e301f3494f93bd0c06c0ecf63f1bf2b0c774f9",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "merc.mapfac_u.f64",
+     "sha256": "fe31a78d5a0e19757bc58dde80719f049fc339fa16859856b15d74beb3b98862",
+     "shape": [
+      35,
+      42
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "merc.mapfac_v.f64",
+     "sha256": "adaf340206a5e2f6db6e0b100709e2a4cfb9e0a32e59caa80f66644f888acb21",
+     "shape": [
+      36,
+      41
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "merc.sinalpha_m.f64",
+     "sha256": "803fe665d0b1cdbd654dcabe5989548b2c5cea6d5d1d8950e30650dccf21d6c0",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "merc.sinalpha_u.f64",
+     "sha256": "e9e907f66e3c2775d799c1a259e359d946ec75caf2971efde050f727856b9f1f",
+     "shape": [
+      35,
+      42
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "merc.sinalpha_v.f64",
+     "sha256": "8d64839fb5adeda9d1b8272548a264ebe4e60299f9831abb7227e9a157cda545",
+     "shape": [
+      36,
+      41
+     ]
+    },
+    "surface_lat_c": {
+     "dtype": "f32",
+     "file": "merc.surface_lat_c.f32",
+     "sha256": "88061241a74c6d3dd46a400920f447d73f8608db0216ff4ab8903c84c57ed01d",
+     "shape": [
+      42,
+      48
+     ]
+    },
+    "surface_lat_e": {
+     "dtype": "f32",
+     "file": "merc.surface_lat_e.f32",
+     "sha256": "7f686b366b630a14e2fa5233b3149150ed659dc9050305a2787e57305b380b12",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "surface_lat_integer_band": {
+     "dtype": "u8",
+     "file": "merc.surface_lat_integer_band.u8",
+     "sha256": "7d5bf8e0b4b08e430a68005918fa0553b579ad53bdd61398d81eebbcbbaca2a2",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "surface_lat_lower_e": {
+     "dtype": "f32",
+     "file": "merc.surface_lat_lower_e.f32",
+     "sha256": "9df79aa5e2ab09370ca7fbfc5ae1ec0cab8eab65fede0eb541fc39cbc3280143",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "surface_lon_boundary_band": {
+     "dtype": "u8",
+     "file": "merc.surface_lon_boundary_band.u8",
+     "sha256": "7d5bf8e0b4b08e430a68005918fa0553b579ad53bdd61398d81eebbcbbaca2a2",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "surface_lon_c": {
+     "dtype": "f64",
+     "file": "merc.surface_lon_c.f64",
+     "sha256": "fa45c56e0efb89ddfa14a539c64dee3ac379b22143d97c47fff7e696e0fc485e",
+     "shape": [
+      42,
+      48
+     ]
+    },
+    "surface_lon_e": {
+     "dtype": "f64",
+     "file": "merc.surface_lon_e.f64",
+     "sha256": "f35cc1a41d2b38f79eb105a8a954e1e64de27dd00065989ecc493cd946f61d81",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "merc.twin_lat.f32",
+     "sha256": "7f686b366b630a14e2fa5233b3149150ed659dc9050305a2787e57305b380b12",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "merc.twin_llij_x.f32",
+     "sha256": "964f3fe244f3e9333f2012dd7bdf2d8e8e04e22dc2b48f9eb61d441b72c896c3",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "merc.twin_llij_y.f32",
+     "sha256": "72ad8a4b0f36f758b8b15585a69356ce93cb5c07fe64377ff63717825ce18fc3",
+     "shape": [
+      41,
+      47
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "merc.twin_lon.f32",
+     "sha256": "1888636be4613ed7d82e16a7147a309f607885d0ef609c9273fda895ea3bce90",
+     "shape": [
+      41,
+      47
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4035800000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "405e400000000000"
+    },
+    "dlon": {
+     "f64_bits": "3f606c397d9561c4"
+    },
+    "dx": {
+     "f64_bits": "40c7700000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "4035000000000000"
+    },
+    "known_y": {
+     "f64_bits": "4032000000000000"
+    },
+    "ref_lat": {
+     "f64_bits": "4035800000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "405e400000000000"
+    },
+    "rsw": {
+     "f64_bits": "4067f77ea7b2b956"
+    }
+   },
+   "spec": {
+    "dx": 12000.0,
+    "dy": 12000.0,
+    "e_sn": 36,
+    "e_we": 42,
+    "kind": "mercator",
+    "known_x": 21.0,
+    "known_y": 18.0,
+    "moad_cen_lat": 21.5,
+    "moad_cen_lon": 121.0,
+    "ref_lat": 21.5,
+    "ref_lon": 121.0,
+    "stand_lon": 121.0,
+    "truelat1": 20.0,
+    "truelat2": 20.0
+   },
+   "surface_lon_e_dtype": "float64",
+   "twin_state": {
+    "deg": "42652ee1",
+    "dlon": "3b0361cc",
+    "knowni": "41a80000",
+    "knownj": "41900000",
+    "lat1": "41ac0000",
+    "lon1": "42f20000",
+    "rad": "3c8efa35",
+    "rsw": "433fbbf2"
+   }
+  },
+  "merc_subkm": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "merc_subkm.coriolis_e.f64",
+     "sha256": "424dcb8c87d405e60291b63057afcce4a201ffcd1b4962d649838e728cc8538c",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "merc_subkm.coriolis_f.f64",
+     "sha256": "6e95a4e65fff9836186ebbdc8d723e3fa71c5a7ca4c9e18f91ea06f0256f041d",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "merc_subkm.cosalpha_m.f64",
+     "sha256": "1c4d17bf387bca0e84ff5cea5042a010fcb452dd59fd0ba36a98db31fd795e0b",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "merc_subkm.cosalpha_u.f64",
+     "sha256": "053ca39800dc5770c82e9aae06ab466d30b42da6c5d75777c8f359f73114acfb",
+     "shape": [
+      25,
+      30
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "merc_subkm.cosalpha_v.f64",
+     "sha256": "c1723d3b0cbeb51c92891b649707bf34b961124a29d3359888688d6458fb2aa0",
+     "shape": [
+      26,
+      29
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "merc_subkm.lat_c.f64",
+     "sha256": "97646451fb9e7d495d53f225040c7542b6d78b6a5b62ff14c093ce206c63e88b",
+     "shape": [
+      26,
+      30
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "merc_subkm.lat_mass.f64",
+     "sha256": "8ce36b3282f7431cb6a0e76fe9e53d2ac2767ddc856a2f4fddf45b2221057be2",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "merc_subkm.lat_u.f64",
+     "sha256": "8ede93ec3b331c5a260410ed419e08dcb411875611085169afe6dd5a54f3fd93",
+     "shape": [
+      25,
+      30
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "merc_subkm.lat_v.f64",
+     "sha256": "1d67e2b511ba93765309f82df4e680398265355e46623e87e333cac8bcb4e2b0",
+     "shape": [
+      26,
+      29
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "merc_subkm.llij_x.f64",
+     "sha256": "8598c2da774ba7fcd3054c805ce967b08a845ef41325f5d018e26f2120cc684b",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "merc_subkm.llij_y.f64",
+     "sha256": "8e3283e0759c9e1b3882f40a1bb038ceca8d8373e7c103b1be55e3f40f027585",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "merc_subkm.lon_c.f64",
+     "sha256": "dfa03bf245b9465748b0ed4974fdb088869fefbfb40963c130a386b524a9f18a",
+     "shape": [
+      26,
+      30
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "merc_subkm.lon_mass.f64",
+     "sha256": "b30d6a6604496f1620b0a6564e12fb5b04048713d6524a5910c77d25b1e2859e",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "merc_subkm.lon_u.f64",
+     "sha256": "385a6bbc1bf030b0c24db7ed5d504a3933e9c573fc41d03d5fdf88680ec257f1",
+     "shape": [
+      25,
+      30
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "merc_subkm.lon_v.f64",
+     "sha256": "2864476d946d3b3fbd107cd7c420f071403406d51bbb9f6f6d0977dec5078eb5",
+     "shape": [
+      26,
+      29
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "merc_subkm.mapfac_m.f64",
+     "sha256": "753da90ebe739da4c89effbdfa0dd71ed9b8be51c29df0dc99c280fc68069ba0",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "merc_subkm.mapfac_u.f64",
+     "sha256": "6527b9a3492018aab0dbbadfe3073209f3dddc48da00264af71e0cb4f871c798",
+     "shape": [
+      25,
+      30
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "merc_subkm.mapfac_v.f64",
+     "sha256": "6b09633ebcf307582dc98aa61d1a0169457e45b7c1fc8ab1caaad6f996a5be8d",
+     "shape": [
+      26,
+      29
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "merc_subkm.sinalpha_m.f64",
+     "sha256": "59f3dea33be39a9668c7419d8f1d0f0745bb9946978d0d90270c00fc57adbc3e",
+     "shape": [
+      25,
+      29
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "merc_subkm.sinalpha_u.f64",
+     "sha256": "a6bedce1e512d6531cd02fe7a0b72bb64f229cdb254ec48d63308877004e620a",
+     "shape": [
+      25,
+      30
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "merc_subkm.sinalpha_v.f64",
+     "sha256": "c13dce11b2fd969ef7945862c68860c142aa1a099a833c93c1cc577533f44bdc",
+     "shape": [
+      26,
+      29
+     ]
+    },
+    "surface_lat_c": {
+     "dtype": "f32",
+     "file": "merc_subkm.surface_lat_c.f32",
+     "sha256": "b27549f909d0368235db910230b6fa68ca0d79fc96dc541b1e033e0043de6679",
+     "shape": [
+      32,
+      36
+     ]
+    },
+    "surface_lat_e": {
+     "dtype": "f32",
+     "file": "merc_subkm.surface_lat_e.f32",
+     "sha256": "a9d05f55846097fa9ccab2b9958460cd0dd6f7803e95cde4ecf7a006a1f9f138",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "surface_lat_integer_band": {
+     "dtype": "u8",
+     "file": "merc_subkm.surface_lat_integer_band.u8",
+     "sha256": "59412bf48b467bd9272cad51bf93f31d86762d7196da63ee3cec78aed31bfae0",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "surface_lat_lower_e": {
+     "dtype": "f32",
+     "file": "merc_subkm.surface_lat_lower_e.f32",
+     "sha256": "a36f29392a43a172ef1323a45b9ee7acdef7894a8fadd1788de9374b3146d2c6",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "surface_lon_boundary_band": {
+     "dtype": "u8",
+     "file": "merc_subkm.surface_lon_boundary_band.u8",
+     "sha256": "59412bf48b467bd9272cad51bf93f31d86762d7196da63ee3cec78aed31bfae0",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "surface_lon_c": {
+     "dtype": "f64",
+     "file": "merc_subkm.surface_lon_c.f64",
+     "sha256": "2460f76b696a689457b584102fe1432f783052fd801477bb27cfce75e6fce214",
+     "shape": [
+      32,
+      36
+     ]
+    },
+    "surface_lon_e": {
+     "dtype": "f64",
+     "file": "merc_subkm.surface_lon_e.f64",
+     "sha256": "7cc7766dddca5c383b11a39e40b531568a98f3824419b70b23a4fabeffdc5f4f",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "merc_subkm.twin_lat.f32",
+     "sha256": "a9d05f55846097fa9ccab2b9958460cd0dd6f7803e95cde4ecf7a006a1f9f138",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "merc_subkm.twin_llij_x.f32",
+     "sha256": "7ca304b70cd67083c7df947a5208bfba857e032fd5183a7d0fe000cbd2a06247",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "merc_subkm.twin_llij_y.f32",
+     "sha256": "4fa3ca391d06e55e01d854695ba645a62cb3c252eb884df15f32b416024ffa69",
+     "shape": [
+      31,
+      35
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "merc_subkm.twin_lon.f32",
+     "sha256": "c70ab618760249a005b72f943c9df395fdec1d65c147f6db4d4d880fc81c86b9",
+     "shape": [
+      31,
+      35
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4035800000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "405e400000000000"
+    },
+    "dlon": {
+     "f64_bits": "3f2184819705bd9e"
+    },
+    "dx": {
+     "f64_bits": "4089000000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "402e000000000000"
+    },
+    "known_y": {
+     "f64_bits": "402a000000000000"
+    },
+    "ref_lat": {
+     "f64_bits": "4035800000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "405e400000000000"
+    },
+    "rsw": {
+     "f64_bits": "40a67806bd378dc0"
+    }
+   },
+   "spec": {
+    "dx": 800.0,
+    "dy": 800.0,
+    "e_sn": 26,
+    "e_we": 30,
+    "kind": "mercator",
+    "known_x": 15.0,
+    "known_y": 13.0,
+    "moad_cen_lat": 21.5,
+    "moad_cen_lon": 121.0,
+    "ref_lat": 21.5,
+    "ref_lon": 121.0,
+    "stand_lon": 121.0,
+    "truelat1": 20.0,
+    "truelat2": 20.0
+   },
+   "surface_lon_e_dtype": "float64",
+   "twin_state": {
+    "deg": "42652ee1",
+    "dlon": "390c240d",
+    "knowni": "41700000",
+    "knownj": "41500000",
+    "lat1": "41ac0000",
+    "lon1": "42f20000",
+    "rad": "3c8efa35",
+    "rsw": "4533c033"
+   },
+   "twin_state_adopted": {
+    "deg": "42652ee1",
+    "dlon": "390c240d",
+    "knowni": "41700000",
+    "knownj": "41500000",
+    "lat1": "41ac0000",
+    "lon1": "42f20000",
+    "rad": "3c8efa35",
+    "rsw": "4533c036"
+   }
+  },
+  "npmath": {
+   "arrays": {
+    "cos_out": {
+     "dtype": "f32",
+     "file": "npmath.cos_out.f32",
+     "sha256": "281b3105ab2900c947c6ac3dcdfa461e090f1039785979bae50940e662eca6bd",
+     "shape": [
+      4012
+     ]
+    },
+    "exp_in": {
+     "dtype": "f32",
+     "file": "npmath.exp_in.f32",
+     "sha256": "dcd0eb5a8e934f0f4ce0a24becdb5dad41059f5cc2bc1b0850f7cd3765143a2c",
+     "shape": [
+      3509
+     ]
+    },
+    "exp_out": {
+     "dtype": "f32",
+     "file": "npmath.exp_out.f32",
+     "sha256": "34dd889bd9056631bbacee70cafbcabe1096ed3172be6d1b655d0eb5a075e7c7",
+     "shape": [
+      3509
+     ]
+    },
+    "log_in": {
+     "dtype": "f32",
+     "file": "npmath.log_in.f32",
+     "sha256": "3e795c2b06abbd345aece2f41b5cce1b3c5d09fe3c892072b782153b9ffc5765",
+     "shape": [
+      3506
+     ]
+    },
+    "log_out": {
+     "dtype": "f32",
+     "file": "npmath.log_out.f32",
+     "sha256": "c5a34b1a095f1ae59fff85cf227ebec67244ad61014aefb9d7561ed9c354083d",
+     "shape": [
+      3506
+     ]
+    },
+    "sin_out": {
+     "dtype": "f32",
+     "file": "npmath.sin_out.f32",
+     "sha256": "de3a0453ca74f70ebb8a5a7e899f8d8596db597e372d0c3ed31c9bea62242290",
+     "shape": [
+      4012
+     ]
+    },
+    "trig_in": {
+     "dtype": "f32",
+     "file": "npmath.trig_in.f32",
+     "sha256": "6cced1273428b36a287ec579a07871fbd2ca69d7ebc7d4d30c0e967f361a762f",
+     "shape": [
+      4012
+     ]
+    }
+   },
+   "scalars": {}
+  },
+  "npz": {
+   "arrays": {
+    "field_ALPHA": {
+     "dtype": "f64",
+     "file": "npz.field_ALPHA.f64",
+     "sha256": "f3148eac6d10521d1059a390bbc09d7276ccf2276d0aa6817f52e505315bf4a9",
+     "shape": [
+      2,
+      5
+     ]
+    },
+    "field_BETA": {
+     "dtype": "f64",
+     "file": "npz.field_BETA.f64",
+     "sha256": "efa3064a5db20329cbc3f7eb176a7f15ec35681448d3c155dcf8dc4ca6eaf3b5",
+     "shape": [
+      2,
+      3,
+      4
+     ]
+    },
+    "field_GAMMA": {
+     "dtype": "f64",
+     "file": "npz.field_GAMMA.f64",
+     "sha256": "8a9b00f0b890858cc2e8507dddad74ec832f184efc8d7ea2ef228399053cfe51",
+     "shape": [
+      2,
+      2
+     ]
+    }
+   },
+   "bytes": 990,
+   "fields": {
+    "ALPHA": [
+     2,
+     5
+    ],
+    "BETA": [
+     2,
+     3,
+     4
+    ],
+    "GAMMA": [
+     2,
+     2
+    ]
+   },
+   "file": "npz_seal.golden.npz",
+   "scalars": {},
+   "sha256": "42c948ab5d2f6a81b220d4a76252c9f2ab24a3b973f619c0f38be4cdffa8eb03"
+  },
+  "polar": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "polar.coriolis_e.f64",
+     "sha256": "be6c1f9550dec6be83d8465aa17995f0c38edde81801729d00c34bea382424fc",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "polar.coriolis_f.f64",
+     "sha256": "b31e19a55d50ba2722bbc4f72f6c23f887d6a90d898437d3d220824a075f56f9",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "polar.cosalpha_m.f64",
+     "sha256": "2f70836fb10352e41fcd0586d68b5ebec040e0c9f7c19690fac0b324ad1a66ac",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "polar.cosalpha_u.f64",
+     "sha256": "9ccbb7c69dee2d3592c009a62adafb5d82fb474d2667586a940da15a9f4994f8",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "polar.cosalpha_v.f64",
+     "sha256": "85bae5b185ece1d78147c9c368cc4dfd825d363fec214e11716661228a117740",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "polar.lat_c.f64",
+     "sha256": "36e842ec942ed80fe9378e3b35b54676f5a058eb0fb28b445c0d3764e1881c37",
+     "shape": [
+      34,
+      40
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "polar.lat_mass.f64",
+     "sha256": "85fc41b744b9584ffc9297aa4c038f2ded36b9dce343dbe1c0eaee5ae44ca290",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "polar.lat_u.f64",
+     "sha256": "278e2af1b6c1346df5dfd27de071b12e065e262d344545e2e48ff5594789f40c",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "polar.lat_v.f64",
+     "sha256": "d3416a59316e5df3188d392f32034080fd85382892b52b6ed2a00a71d87b7715",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "polar.llij_x.f64",
+     "sha256": "01e3cca340a9031e7006de39709a67e59708710c3c0d8e40361fdf1bb9eb7261",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "polar.llij_y.f64",
+     "sha256": "193dbb1ae965f1c21fcb68c2b16f6c239e90dcea647d8641c1caec83c31023bd",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "polar.lon_c.f64",
+     "sha256": "3fed677684c7b891e556d7ea126923db8fb2e0f21316cae957d850856d34a587",
+     "shape": [
+      34,
+      40
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "polar.lon_mass.f64",
+     "sha256": "b00322fd6c7d7293f614c5a875de5aba244de0c34083707e8f1521b9319056dd",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "polar.lon_u.f64",
+     "sha256": "b29f2771d851d360f82a6aa6d934510b6c031475672a17d155078ab143b69830",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "polar.lon_v.f64",
+     "sha256": "334568fa0c0af9ec40a40bbb78f8a9aefc76104d435b53d3039ab741a0c0cc5a",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "polar.mapfac_m.f64",
+     "sha256": "03ebcaa1f4210ce9ead0f8891226b2bec49cd0d5aaf0b6f0b879e947d48b9717",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "polar.mapfac_u.f64",
+     "sha256": "3e554ae29a5cc0caddfceeedf73bb8698160e6d78793281e4e3e0b8a0bf35ab3",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "polar.mapfac_v.f64",
+     "sha256": "1e4a69eab38dcea307397603a7ff42eab765bbe4a5a77b0404a3574249700955",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "polar.sinalpha_m.f64",
+     "sha256": "c9ebe9e3234823e1b5c7507991b03a8c8928b73e1114da237053174e57b1ad92",
+     "shape": [
+      33,
+      39
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "polar.sinalpha_u.f64",
+     "sha256": "4346e3c5e053174670554f33d5f4e68d6fe0a074287823a7cf348596aa28ff21",
+     "shape": [
+      33,
+      40
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "polar.sinalpha_v.f64",
+     "sha256": "cfab639f1b944a1393a7399a06af6cc8794ded5ec1b4fbea523f7571204a6a51",
+     "shape": [
+      34,
+      39
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "polar.twin_lat.f32",
+     "sha256": "57b6b146050b3ce5e9edace63d0e11c7094d662fce740dfe06fed7e4463e9885",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "polar.twin_llij_x.f32",
+     "sha256": "5b7e8169fc457603009058aeb6b86b25877c5d62400645887c7fc64b734218d5",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "polar.twin_llij_y.f32",
+     "sha256": "4c5e726d161bb5917703e37e44118e4c4c04523ab6d4baeaadcba926db07b914",
+     "shape": [
+      39,
+      45
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "polar.twin_lon.f32",
+     "sha256": "70e349167ae78e7e856e92d952e42a8162d76e5b34eb1ba372ee4be274e07f85",
+     "shape": [
+      39,
+      45
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4050000000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "c063000000000000"
+    },
+    "dx": {
+     "f64_bits": "40cd4c0000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "4034000000000000"
+    },
+    "known_y": {
+     "f64_bits": "4031000000000000"
+    },
+    "polei": {
+     "f64_bits": "403aa8255c6292f8"
+    },
+    "polej": {
+     "f64_bits": "4069f40b5a7c6319"
+    },
+    "rebydx": {
+     "f64_bits": "407a8aaaaaaaaaab"
+    },
+    "ref_lat": {
+     "f64_bits": "4050000000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "c063000000000000"
+    },
+    "rsw": {
+     "f64_bits": "4067d7c33989bd12"
+    }
+   },
+   "spec": {
+    "dx": 15000.0,
+    "dy": 15000.0,
+    "e_sn": 34,
+    "e_we": 40,
+    "kind": "polar",
+    "known_x": 20.0,
+    "known_y": 17.0,
+    "moad_cen_lat": 64.0,
+    "moad_cen_lon": -152.0,
+    "ref_lat": 64.0,
+    "ref_lon": -152.0,
+    "stand_lon": -150.0,
+    "truelat1": 71.0,
+    "truelat2": 71.0
+   },
+   "twin_state": {
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "41d54128",
+    "polej": "434fa05b",
+    "rad": "3c8efa35",
+    "rebydx": "43d45555",
+    "rsw": "433ebe1a",
+    "scale_top": "3ff906c0",
+    "stand_lon": "c3160000",
+    "tl1": "428e0000"
+   }
+  },
+  "polar_sh": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "polar_sh.coriolis_e.f64",
+     "sha256": "e768f783ff6de69f529e6e995ec303e3c77117828c9122551efda96409f641e8",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "polar_sh.coriolis_f.f64",
+     "sha256": "e0a48edb2b75238bd6b9c659f3e8427ae46f26c86a84ff7e72c1e690b9884f1e",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "polar_sh.cosalpha_m.f64",
+     "sha256": "6de04a42c368648bd958a55c33e1b58274591916c77bae2db134debe907399bf",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "polar_sh.cosalpha_u.f64",
+     "sha256": "006584d334d2e4b603a3382fdf615b75b63dc04fa194d4886ad0b92cdc0129dc",
+     "shape": [
+      29,
+      36
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "polar_sh.cosalpha_v.f64",
+     "sha256": "9cfca23211657fc42a574fdbce9e51caf9f61cf66223fafacdfe4c095a78d409",
+     "shape": [
+      30,
+      35
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "polar_sh.lat_c.f64",
+     "sha256": "e1af85e01962d94c2eacc51edb854e071a08dc2b56147569c60349a9f18e3913",
+     "shape": [
+      30,
+      36
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "polar_sh.lat_mass.f64",
+     "sha256": "0e9c8d47c01e034bf13d763a3a0b91856d99b9c7bc9204ed1d6e5b5cbe469d08",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "polar_sh.lat_u.f64",
+     "sha256": "edca062d28ec558c8eb8fb35ea9e255a43b97289a6907931c568b8c5d5299aad",
+     "shape": [
+      29,
+      36
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "polar_sh.lat_v.f64",
+     "sha256": "e6daedb48b4892828f250f5e25b202371ac4494d421025bfbeaf11a67b77b289",
+     "shape": [
+      30,
+      35
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "polar_sh.llij_x.f64",
+     "sha256": "e06a27c05e7a5b31b4deecbf32146884082dfba8aedc9be9bb6558917a2ee8dd",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "polar_sh.llij_y.f64",
+     "sha256": "a92cca8e092d0bc5b57e1b67dcdd38f3ae848cdcfb17fa46886d3eba432413c1",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "polar_sh.lon_c.f64",
+     "sha256": "78af188ce98e0fcb1edbe40a9b3edb0aef22bb4f892d78533601b5a827c28029",
+     "shape": [
+      30,
+      36
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "polar_sh.lon_mass.f64",
+     "sha256": "0528911149771006a283fafd54c9dcaef8b04d7a9dff940b935a8f80bcfc3668",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "polar_sh.lon_u.f64",
+     "sha256": "1870712a29a8abac423144dc164fc564364cb41e34a12931feb7c7526196f219",
+     "shape": [
+      29,
+      36
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "polar_sh.lon_v.f64",
+     "sha256": "c30d9320c322caef2c10a194c3cd0c308e1f7a54f3e9dc6013b53d8e8a27f6f6",
+     "shape": [
+      30,
+      35
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "polar_sh.mapfac_m.f64",
+     "sha256": "b3bf544fee57bcc46a63c4d33cd2e43bcae42cd3dffa83a233c7adf5a94d5747",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "polar_sh.mapfac_u.f64",
+     "sha256": "ae29f0bd463453da2cefcdd4785918cf6625c987a958002d525ae9f16fbe90c9",
+     "shape": [
+      29,
+      36
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "polar_sh.mapfac_v.f64",
+     "sha256": "e3e8c9dd1cc64e1184b4a0b6023fac6cd20907de45894dcede36e2a36e307a03",
+     "shape": [
+      30,
+      35
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "polar_sh.sinalpha_m.f64",
+     "sha256": "66662d86ebec113a17b3f16474e6084092c7e9ddb8273843229ef08307a9a90d",
+     "shape": [
+      29,
+      35
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "polar_sh.sinalpha_u.f64",
+     "sha256": "973456fbe766d7c07266a25498da015b145d8ae356bcdc94416d842a8f90f508",
+     "shape": [
+      29,
+      36
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "polar_sh.sinalpha_v.f64",
+     "sha256": "1d35e35985e54b922c90f4c60275d14612fee994e3ef946562421db5883a0c27",
+     "shape": [
+      30,
+      35
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "polar_sh.twin_lat.f32",
+     "sha256": "c31fc24be11b0beca9a941facb3523dcd967e926c990ab25c02ade2c4e8aa70d",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "polar_sh.twin_llij_x.f32",
+     "sha256": "fdba32ce8c9f3f08811a6867e0d7c898676bfc8b2fc08bb16373515b21d13a8d",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "polar_sh.twin_llij_y.f32",
+     "sha256": "06bb65229aafe9b0fe5423af925757da039ec38c1599d4daf5bb2b3a3e85c10a",
+     "shape": [
+      35,
+      41
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "polar_sh.twin_lon.f32",
+     "sha256": "1b128759eba67399597d6449b414bc529d49869bcca475f16a56d2040d8dbc14",
+     "shape": [
+      35,
+      41
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "c050000000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "4064000000000000"
+    },
+    "dx": {
+     "f64_bits": "40cd4c0000000000"
+    },
+    "hemi": {
+     "f64_bits": "bff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "4032000000000000"
+    },
+    "known_y": {
+     "f64_bits": "402e000000000000"
+    },
+    "polei": {
+     "f64_bits": "40414fe96f0beec7"
+    },
+    "polej": {
+     "f64_bits": "c065e089332f12ce"
+    },
+    "rebydx": {
+     "f64_bits": "407a8aaaaaaaaaab"
+    },
+    "ref_lat": {
+     "f64_bits": "c050000000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "4064000000000000"
+    },
+    "rsw": {
+     "f64_bits": "4067d7c33989bd12"
+    }
+   },
+   "spec": {
+    "dx": 15000.0,
+    "dy": 15000.0,
+    "e_sn": 30,
+    "e_we": 36,
+    "kind": "polar",
+    "known_x": 18.0,
+    "known_y": 15.0,
+    "moad_cen_lat": -64.0,
+    "moad_cen_lon": 160.0,
+    "ref_lat": -64.0,
+    "ref_lon": 160.0,
+    "stand_lon": 165.0,
+    "truelat1": -71.0,
+    "truelat2": -71.0
+   },
+   "twin_state": {
+    "deg": "42652ee1",
+    "hemi": "bf800000",
+    "polei": "420a7f4c",
+    "polej": "c32f044a",
+    "rad": "3c8efa35",
+    "rebydx": "43d45555",
+    "rsw": "433ebe1a",
+    "scale_top": "3ff906c0",
+    "stand_lon": "43250000",
+    "tl1": "c28e0000"
+   }
+  },
+  "polar_subkm": {
+   "arrays": {
+    "coriolis_e": {
+     "dtype": "f64",
+     "file": "polar_subkm.coriolis_e.f64",
+     "sha256": "1a8ec35b7993e3188d1aa681b506d1aae478a8f8c606d1ae2e6308eb6c48fed1",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "coriolis_f": {
+     "dtype": "f64",
+     "file": "polar_subkm.coriolis_f.f64",
+     "sha256": "60155af5c2edfba981dcfb2f973eaddd1439596fc922a76ce895622359fa2d4a",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "cosalpha_m": {
+     "dtype": "f64",
+     "file": "polar_subkm.cosalpha_m.f64",
+     "sha256": "85e2420a82c76d9f1c7811f4f9437190ca8cee670e2a8c53d9d8a661d5f4751c",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "cosalpha_u": {
+     "dtype": "f64",
+     "file": "polar_subkm.cosalpha_u.f64",
+     "sha256": "85330790911966738252d7e0c35a00a4a25eb6ac0ffab54132f7fd9d5fe34f84",
+     "shape": [
+      23,
+      28
+     ]
+    },
+    "cosalpha_v": {
+     "dtype": "f64",
+     "file": "polar_subkm.cosalpha_v.f64",
+     "sha256": "dc6aa3d89ddf7a1ffa9d17d47f9ca0108659b94782c2ee8434c4b0002b32738c",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "lat_c": {
+     "dtype": "f64",
+     "file": "polar_subkm.lat_c.f64",
+     "sha256": "66f6e3e01d9744407fbd18641a7ba0332352c5acfbbb4609416c6ed301d857ba",
+     "shape": [
+      24,
+      28
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "polar_subkm.lat_mass.f64",
+     "sha256": "896c24b6edbe8300fd1542c22a4f919a85c6994e3e7ff6ea0e4912656c711356",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "lat_u": {
+     "dtype": "f64",
+     "file": "polar_subkm.lat_u.f64",
+     "sha256": "e311f8e43f1ccdf17e0c1104e39b3ac798f16e0b0d47e7fd31bac2e5d18f6d8f",
+     "shape": [
+      23,
+      28
+     ]
+    },
+    "lat_v": {
+     "dtype": "f64",
+     "file": "polar_subkm.lat_v.f64",
+     "sha256": "12ad926fcb643197d5ffcad2a84c4e7e7c76a4e442053740723016ff74a29850",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "polar_subkm.llij_x.f64",
+     "sha256": "98fd835cbcc499e15087bf93e043d0c23726f6693cf45169ce128a8fb62272ab",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "polar_subkm.llij_y.f64",
+     "sha256": "68e372c6b2c8cb8aadae8021dd9bb5f47394016b22376c117ca667db68e7e317",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "lon_c": {
+     "dtype": "f64",
+     "file": "polar_subkm.lon_c.f64",
+     "sha256": "c8e15829b98c55b76362e3c347e721605bdbaa92dff341054468116978214716",
+     "shape": [
+      24,
+      28
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "polar_subkm.lon_mass.f64",
+     "sha256": "505bed1a2d42b8c6746a1405a7d16ec185f3a083dbf3ba64269791cd2f97e876",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "lon_u": {
+     "dtype": "f64",
+     "file": "polar_subkm.lon_u.f64",
+     "sha256": "693824c49776b0913f9e511ebe743407db81d1e0f733b513fef66fb0062dce1f",
+     "shape": [
+      23,
+      28
+     ]
+    },
+    "lon_v": {
+     "dtype": "f64",
+     "file": "polar_subkm.lon_v.f64",
+     "sha256": "d38421ae5408ac84498dbe39c9a8ccf8a5980438645efec35520e1fa343216fb",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "mapfac_m": {
+     "dtype": "f64",
+     "file": "polar_subkm.mapfac_m.f64",
+     "sha256": "5979fb42c82eead44a9f21273776df458c475e726750f825a12ea0a96b6f9720",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "mapfac_u": {
+     "dtype": "f64",
+     "file": "polar_subkm.mapfac_u.f64",
+     "sha256": "0896e6c808af6aa49f61834d595f40c4e4c9bb9f0faee9e2a5ee8d33189052af",
+     "shape": [
+      23,
+      28
+     ]
+    },
+    "mapfac_v": {
+     "dtype": "f64",
+     "file": "polar_subkm.mapfac_v.f64",
+     "sha256": "650ea970e240553e128f0f6b72b41194fe9a229f88a17dd2a8c6e0da8a4d8170",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "sinalpha_m": {
+     "dtype": "f64",
+     "file": "polar_subkm.sinalpha_m.f64",
+     "sha256": "159beb7a939e76b42ce07f26be2b9d7802b5f3516b041729c934d11a682121f5",
+     "shape": [
+      23,
+      27
+     ]
+    },
+    "sinalpha_u": {
+     "dtype": "f64",
+     "file": "polar_subkm.sinalpha_u.f64",
+     "sha256": "60e53400c1d514a0b26ef7a5a5d013bd6817ce7407e0400d3bc8bf861f97ac94",
+     "shape": [
+      23,
+      28
+     ]
+    },
+    "sinalpha_v": {
+     "dtype": "f64",
+     "file": "polar_subkm.sinalpha_v.f64",
+     "sha256": "98f90a4d8f9da367b94a9005540d7e33e8e10270b62ab3879de58cd142ba0a4d",
+     "shape": [
+      24,
+      27
+     ]
+    },
+    "surface_lat_c": {
+     "dtype": "f32",
+     "file": "polar_subkm.surface_lat_c.f32",
+     "sha256": "c1a233305ee9c3b0981d2cdfd0e9f4cde4c9cc0b6d080e1034b86618e3001bee",
+     "shape": [
+      30,
+      34
+     ]
+    },
+    "surface_lat_e": {
+     "dtype": "f32",
+     "file": "polar_subkm.surface_lat_e.f32",
+     "sha256": "f9558044d24078d55fb5e79c2b4014a4b4382835f4a9831fec0d0e433def76e6",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "surface_lat_integer_band": {
+     "dtype": "u8",
+     "file": "polar_subkm.surface_lat_integer_band.u8",
+     "sha256": "828b083c63798988a52f8c734bf5b5c6163216f88d516084f5ef6cf5524c804f",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "surface_lat_lower_e": {
+     "dtype": "f32",
+     "file": "polar_subkm.surface_lat_lower_e.f32",
+     "sha256": "218568ba092ffe692a459669b431b37b91eef2e4a55ff019c40e2d855dc70524",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "surface_lon_boundary_band": {
+     "dtype": "u8",
+     "file": "polar_subkm.surface_lon_boundary_band.u8",
+     "sha256": "828b083c63798988a52f8c734bf5b5c6163216f88d516084f5ef6cf5524c804f",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "surface_lon_c": {
+     "dtype": "f64",
+     "file": "polar_subkm.surface_lon_c.f64",
+     "sha256": "a255942829d628c09c98d9bfa5e8fa9b618e36a04364ace9913d8cf1fc9fd9cb",
+     "shape": [
+      30,
+      34
+     ]
+    },
+    "surface_lon_e": {
+     "dtype": "f64",
+     "file": "polar_subkm.surface_lon_e.f64",
+     "sha256": "7db6cdfbde07bd6b79c4c5b62700a5535fded3bcc58f27f7b022649bbed9544a",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "polar_subkm.twin_lat.f32",
+     "sha256": "f9558044d24078d55fb5e79c2b4014a4b4382835f4a9831fec0d0e433def76e6",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "polar_subkm.twin_llij_x.f32",
+     "sha256": "39b0e3c6be853d0c81947729ec783f58b098d59e05a11e4a3f224e1c1e3c903f",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "polar_subkm.twin_llij_y.f32",
+     "sha256": "7671b95dc7f905cc2de1ed461ef2c33f4b819547e759238205b0334b7ef01b28",
+     "shape": [
+      29,
+      33
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "polar_subkm.twin_lon.f32",
+     "sha256": "4e11230d4ab458b798c2639e4102b544090d87b2acf267388a4c068acdbcf17c",
+     "shape": [
+      29,
+      33
+     ]
+    }
+   },
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4050000000000000"
+    },
+    "cen_lon": {
+     "f64_bits": "c063000000000000"
+    },
+    "dx": {
+     "f64_bits": "408c200000000000"
+    },
+    "hemi": {
+     "f64_bits": "3ff0000000000000"
+    },
+    "known_x": {
+     "f64_bits": "402c000000000000"
+    },
+    "known_y": {
+     "f64_bits": "4028000000000000"
+    },
+    "polei": {
+     "f64_bits": "405f3c9bab9ab9b2"
+    },
+    "polej": {
+     "f64_bits": "40a8ea367e4191e3"
+    },
+    "rebydx": {
+     "f64_bits": "40bba5c71c71c71c"
+    },
+    "ref_lat": {
+     "f64_bits": "4050000000000000"
+    },
+    "ref_lon": {
+     "f64_bits": "c063000000000000"
+    },
+    "rsw": {
+     "f64_bits": "40a8d616069a24f2"
+    }
+   },
+   "spec": {
+    "dx": 900.0,
+    "dy": 900.0,
+    "e_sn": 24,
+    "e_we": 28,
+    "kind": "polar",
+    "known_x": 14.0,
+    "known_y": 12.0,
+    "moad_cen_lat": 64.0,
+    "moad_cen_lon": -152.0,
+    "ref_lat": 64.0,
+    "ref_lon": -152.0,
+    "stand_lon": -150.0,
+    "truelat1": 71.0,
+    "truelat2": 71.0
+   },
+   "surface_lon_e_dtype": "float64",
+   "twin_state": {
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "42f9e4d0",
+    "polej": "454751b5",
+    "rad": "3c8efa35",
+    "rebydx": "45dd2e39",
+    "rsw": "4546b0b1",
+    "scale_top": "3ff906c0",
+    "stand_lon": "c3160000",
+    "tl1": "428e0000"
+   },
+   "twin_state_adopted": {
+    "deg": "42652ee1",
+    "hemi": "3f800000",
+    "polei": "42f9e4dd",
+    "polej": "454751b4",
+    "rad": "3c8efa35",
+    "rebydx": "45dd2e39",
+    "rsw": "4546b0b1",
+    "scale_top": "3ff906c0",
+    "stand_lon": "c3160000",
+    "tl1": "428e0000"
+   }
+  },
+  "translated": {
+   "arrays": {
+    "compose_lat_mass": {
+     "dtype": "f64",
+     "file": "translated.compose_lat_mass.f64",
+     "sha256": "4cec6618c1a888a8132dc9d47d3bf24b25f6683856a71d337c1579189ef71ef6",
+     "shape": [
+      17,
+      19
+     ]
+    },
+    "compose_lon_mass": {
+     "dtype": "f64",
+     "file": "translated.compose_lon_mass.f64",
+     "sha256": "573958a7643a723aa5e14ed961b9ad86c7507e22408f198041e9ceead5bf0dff",
+     "shape": [
+      17,
+      19
+     ]
+    },
+    "lat_mass": {
+     "dtype": "f64",
+     "file": "translated.lat_mass.f64",
+     "sha256": "b84c14ba446e6985048fe42c24c7f199d71a63f6a61dc7b46c722bed4c0149ab",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "llij_x": {
+     "dtype": "f64",
+     "file": "translated.llij_x.f64",
+     "sha256": "292b827f25e7e0608fbf606f9fa2b70b4469ea5d98dca6b746f13c1269c86f06",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "llij_y": {
+     "dtype": "f64",
+     "file": "translated.llij_y.f64",
+     "sha256": "6a11ee24fc5e6d409f3efe8b32c91b050db8dfd0e39deb369f23debcb2a461a4",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "lon_mass": {
+     "dtype": "f64",
+     "file": "translated.lon_mass.f64",
+     "sha256": "7762ea018b33ea88203a89923e3ed06fe291428b267b0e8c416fe7d46b509492",
+     "shape": [
+      44,
+      51
+     ]
+    },
+    "twin_lat": {
+     "dtype": "f32",
+     "file": "translated.twin_lat.f32",
+     "sha256": "5d23b6c24cdf0e9b9632b6d0ceeccdaba56b798f0d98c637f332111d958f5b88",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_llij_x": {
+     "dtype": "f32",
+     "file": "translated.twin_llij_x.f32",
+     "sha256": "2c18c45095369b9dd2fbcdf9023157b784da50467206bb73c5a9524eb062009c",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_llij_y": {
+     "dtype": "f32",
+     "file": "translated.twin_llij_y.f32",
+     "sha256": "4e6a4defb20deaedce6f5a4df420e8f1e40436b7747a1045897bba8e88d1647c",
+     "shape": [
+      50,
+      57
+     ]
+    },
+    "twin_lon": {
+     "dtype": "f32",
+     "file": "translated.twin_lon.f32",
+     "sha256": "b2ee1ddfc71566b6c7c5b51d626c1da87b1cea7c8bc0d2f879d26da50506d54d",
+     "shape": [
+      50,
+      57
+     ]
+    }
+   },
+   "compose_extent": [
+    20,
+    18
+   ],
+   "compose_offset": [
+    -1,
+    4
+   ],
+   "offset": [
+    3,
+    -2
+   ],
+   "scalars": {
+    "cen_lat": {
+     "f64_bits": "4043ab370f79b53c"
+    },
+    "cen_lon": {
+     "f64_bits": "c054ebe5ad5bc5f4"
+    }
+   }
+  }
+ },
+ "generator": "tools/static_rust_port/extract_lane1_goldens.py",
+ "numpy": "2.2.6",
+ "platform": {
+  "byteorder": "little",
+  "libc": [
+   "glibc",
+   "2.43"
+  ],
+  "machine": "x86_64",
+  "numpy_cpu_features": {
+   "ASIMD": false,
+   "ASIMDDP": false,
+   "ASIMDFHM": false,
+   "ASIMDHP": false,
+   "AVX": true,
+   "AVX2": true,
+   "AVX5124FMAPS": false,
+   "AVX5124VNNIW": false,
+   "AVX512BITALG": false,
+   "AVX512BW": false,
+   "AVX512CD": false,
+   "AVX512DQ": false,
+   "AVX512ER": false,
+   "AVX512F": false,
+   "AVX512FP16": false,
+   "AVX512IFMA": false,
+   "AVX512PF": false,
+   "AVX512VBMI": false,
+   "AVX512VBMI2": false,
+   "AVX512VL": false,
+   "AVX512VNNI": false,
+   "AVX512VPOPCNTDQ": false,
+   "AVX512_CLX": false,
+   "AVX512_CNL": false,
+   "AVX512_ICL": false,
+   "AVX512_KNL": false,
+   "AVX512_KNM": false,
+   "AVX512_SKX": false,
+   "AVX512_SPR": false,
+   "F16C": true,
+   "FMA3": true,
+   "FMA4": false,
+   "FPHP": false,
+   "MMX": true,
+   "NEON": false,
+   "NEON_FP16": false,
+   "NEON_VFPV4": false,
+   "POPCNT": true,
+   "RVV": false,
+   "SSE": true,
+   "SSE2": true,
+   "SSE3": true,
+   "SSE41": true,
+   "SSE42": true,
+   "SSSE3": true,
+   "SVE": false,
+   "VSX": false,
+   "VSX2": false,
+   "VSX3": false,
+   "VSX4": false,
+   "VX": false,
+   "VXE": false,
+   "VXE2": false,
+   "XOP": false
+  },
+  "python": "3.12.14",
+  "python_compiler": "Clang 22.1.3 ",
+  "system": "Linux"
+ },
+ "source_sha256": {
+  "gpuwm/static/build.py": "63bf36e1cd0c59b1ac76e6d02e4b2420f25907a00fab4b26571824fd848a764f",
+  "gpuwm/static/corridor.py": "d685c9c2f18b65bd3850c76ffae605ed4161a9217c541d605de1408802af9e4e",
+  "gpuwm/static/lambert.py": "58e6bc270aae2633271789b8840eb3e715913bfbc0c64b809098bb4eeb977b9a",
+  "gpuwm/static/projection.py": "4fd78b59ed36a797a5186865dfbe1c954976dade945fd6c5fc82b3ffe708ab0a",
+  "tools/static_rust_port/extract_lane1_goldens.py": "add084cf7a072c27ff7634714ca37e03dea7e846fdef3d3566ff8b07d61ad361"
+ }
+}

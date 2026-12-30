@@ -89,6 +89,11 @@ fn set_error(message: impl Into<String>) -> i32 {
     ERR
 }
 
+/// The refusal of an entry point in another module of this crate ([`crate::frame_box`]).
+pub(crate) fn refuse(message: &str) -> i64 {
+    i64::from(set_error(message))
+}
+
 fn clear_error() {
     LAST_ERROR.with(|slot| slot.borrow_mut().clear());
 }
@@ -894,6 +899,94 @@ pub unsafe extern "C" fn gpuwm_ncwrite_nc4_write_record(
         match writer.write_record(recno, varid as usize, ty, raw) {
             Ok(()) => OK,
             Err(err) => fail(err),
+        }
+    })
+}
+
+/// Write one slab of a NetCDF-4 frame whose chunks are filtered already:
+/// chunk `i` of the chunk grid (row-major) is the zlib stream at
+/// `data + offsets[i]`, `sizes[i]` bytes long. `recno` is `u64::MAX` for a
+/// variable without the record dimension. Nothing is kept after return.
+///
+/// # Safety
+/// `writer` live; `offsets` and `sizes` readable for `count` entries, and
+/// every chunk inside the `nbytes` readable bytes at `data` (checked).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_ncwrite_nc4_write_stored(
+    writer: *mut Nc4Writer,
+    recno: u64,
+    varid: u64,
+    nc_type: u32,
+    data: *const u8,
+    nbytes: usize,
+    offsets: *const u64,
+    sizes: *const u64,
+    count: usize,
+) -> i32 {
+    guard(ERR, || {
+        clear_error();
+        let Some(writer) = (unsafe { writer.as_mut() }) else {
+            return set_error("nc4_write_stored called with a null writer");
+        };
+        let Some(raw) = (unsafe { bytes(data, nbytes) }) else {
+            return set_error("nc4_write_stored data is null but nbytes > 0");
+        };
+        if count == 0 || offsets.is_null() || sizes.is_null() {
+            return set_error("nc4_write_stored needs the place and size of every chunk");
+        }
+        let Some(ty) = NcType::from_code(nc_type) else {
+            return set_error(format!("unknown nc_type code {nc_type}"));
+        };
+        let (offsets, sizes) = unsafe { (std::slice::from_raw_parts(offsets, count), std::slice::from_raw_parts(sizes, count)) };
+        let chunks: Option<Vec<&[u8]>> = offsets
+            .iter()
+            .zip(sizes)
+            .map(|(&at, &size)| raw.get(at as usize..(at as usize).checked_add(size as usize)?))
+            .collect();
+        let Some(chunks) = chunks else {
+            return set_error("nc4_write_stored: a chunk lies outside the data");
+        };
+        match writer.write_stored(varid as usize, (recno != u64::MAX).then_some(recno), ty, &chunks) {
+            Ok(()) => OK,
+            Err(err) => fail(err),
+        }
+    })
+}
+
+/// The chunk extents of a variable, record axis left out, as the file will
+/// hold them: returns their number and fills `out` (room for `room`); 0 for
+/// a variable stored without filters, negative on an error.
+///
+/// # Safety
+/// `writer` live; `out` writable for `room` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_ncwrite_nc4_stored_extents(
+    writer: *mut Nc4Writer,
+    varid: u64,
+    out: *mut u64,
+    room: usize,
+) -> i32 {
+    guard(-1, || {
+        clear_error();
+        let Some(writer) = (unsafe { writer.as_ref() }) else {
+            set_error("nc4_stored_extents called with a null writer");
+            return -1;
+        };
+        match writer.stored_extents(varid as usize) {
+            Ok(extents) if extents.len() <= room && (!out.is_null() || extents.is_empty()) => {
+                for (i, &extent) in extents.iter().enumerate() {
+                    unsafe { *out.add(i) = extent };
+                }
+                extents.len() as i32
+            }
+            Ok(_) => {
+                set_error("nc4_stored_extents: no room for the extents");
+                -1
+            }
+            Err(err) => {
+                fail(err);
+                -1
+            }
         }
     })
 }

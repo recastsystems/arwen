@@ -12,6 +12,7 @@
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::WrfFile;
+use rayon::prelude::*;
 
 /// Linearly interpolate value at height `z` between two levels.
 /// `z0`/`z1` are heights at the two levels, `v0`/`v1` are the field values.
@@ -62,7 +63,7 @@ pub fn compute_uhel(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
     let twodx = 2.0 * dx;
     let twody = 2.0 * dy;
     let mut vort_3d = vec![0.0f64; nz * nxy];
-    vort_3d.chunks_mut(nxy).enumerate().for_each(|(k, plane)| {
+    vort_3d.par_chunks_mut(nxy).enumerate().for_each(|(k, plane)| {
         let u_plane = &u[k * nxy..(k + 1) * nxy];
         let v_plane = &v[k * nxy..(k + 1) * nxy];
         for j in 0..ny {
@@ -97,15 +98,12 @@ pub fn compute_uhel(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
         }
     });
 
-    // Pre-multiply: tem1(k) = w_destag(k) * vorticity(k)
-    let mut tem1 = vec![0.0f64; nz * nxy];
-    tem1.iter_mut().enumerate().for_each(|(idx, val)| {
-        *val = w[idx] * vort_3d[idx];
-    });
+    // The integrand tem1(k) = w_destag(k) * vorticity(k) is made where it is read.
+    let tem1 = |idx: usize| w[idx] * vort_3d[idx];
 
     // Integrate per column, checking column-mean w first (Fortran DCALCUH logic).
     let mut uhel = vec![0.0f64; nxy];
-    uhel.iter_mut().enumerate().for_each(|(ij, uh_val)| {
+    uhel.par_iter_mut().enumerate().for_each(|(ij, uh_val)| {
         // --- Step 1: compute column-mean w over [z_bot, z_top] ---
         let mut w_sum = 0.0f64;
         let mut depth = 0.0f64;
@@ -176,8 +174,8 @@ pub fn compute_uhel(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
             }
 
             // Interpolate tem1 to clamped endpoints
-            let t0 = tem1[idx0];
-            let t1 = tem1[idx1];
+            let t0 = tem1(idx0);
+            let t1 = tem1(idx1);
 
             let tem1_lo = if z_lo > h0 {
                 lerp_at(z_lo, h0, h1, t0, t1)

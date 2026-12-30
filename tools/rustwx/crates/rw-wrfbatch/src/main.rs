@@ -57,10 +57,13 @@ use rw_wrfbatch::sfire;
 use rw_wrfbatch::nbm_slr;
 // The single run's amounts by type are the ensemble members' own (one module for the library and this binary).
 use rw_wrfbatch::ptype_series;
+use rw_wrfbatch::scale_rows::{rows_from_the_environment, scale_override_entry, with_scale_overrides};
 mod viewer_profile;
 mod worker;
+mod worker_commands;
 mod keep_profile;
 mod left_out;
+mod unavailable;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -179,7 +182,8 @@ gpuwm-rw-wrfbatch-layout-v1\t--layout\tauto\tfixed\t--size-class\t--scale\t--pai
 gpuwm-rw-wrfbatch-wind-arrows-v1\t--quivers\t--curved-quivers\t--quiver-reference\t\
 gpuwm-rw-wrfbatch-difference-v2\t--diff-against\t--diff-inputs-json\t--diff-label-a\t--diff-label-b\t--diff-labels\t--diff-sheet\tDIFFERENCE\tdiffering_cells\tRUSTWX_DIFFERENCE_TABLE\tdifference-composite-fill\t\
 gpuwm-rw-wrfbatch-scale-override-v1\t--range\t--ladder\t\
-gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\tobs_radar_lowest_tilt\tobs_radar_composite";
+gpuwm-rw-wrfbatch-observed-radar-v1\t--radar-volumes\tobs_radar_lowest_tilt\tobs_radar_composite\t\
+gpuwm-rw-wrfbatch-one-launch-v1\t--scratch-store\t--leave-out-unavailable\tUNAVAILABLE\tslug\tdetail\tcode";
 
 #[derive(Debug, Clone)]
 struct Args {
@@ -281,51 +285,15 @@ struct Args {
     /// `--from-import FILE`: draw from the store run a `--save-import` recorded, without opening the
     /// converted frames again (they may already be deleted); no wrfout input is needed.
     from_import: Option<PathBuf>,
+    /// `--scratch-store`: the store is this launch's own scratch, removed after it, so its planes stay in memory and
+    /// what no picture reads is not written (`rw_store::memory`).
+    scratch_store: bool,
+    /// `--leave-out-unavailable`: draw what the frames can draw of the request; `UNAVAILABLE` names the rest
+    /// (`unavailable.rs`).
+    leave_out_unavailable: bool,
     inputs: Vec<PathBuf>,
 }
 
-/// `--range` rows from the environment, `;`-separated: `1km_reflectivity=5:75;...`.
-const RANGES_ENV: &str = "RUSTWX_RANGES";
-/// `--ladder` rows from the environment, `;`-separated.
-const LADDERS_ENV: &str = "RUSTWX_LADDERS";
-
-/// One `--range PRODUCT=LOW:HIGH[:STEP]` or `--ladder PRODUCT=NAME|FILE`.
-fn scale_override_entry(
-    flag: &str,
-    value: &str,
-    ranges: &mut Vec<(String, rustwx_render::ladder::ValueRange)>,
-    ladders: &mut Vec<(String, rustwx_render::ladder::ColorLadder)>,
-) -> Result<(), String> {
-    let (product, spec) = value
-        .split_once('=')
-        .map(|(product, spec)| (product.trim(), spec.trim()))
-        .filter(|(product, spec)| !product.is_empty() && !spec.is_empty())
-        .ok_or_else(|| {
-            format!(
-                "{flag} {value:?} is not PRODUCT=VALUE (for example                  1km_reflectivity=5:75 or 1km_reflectivity=nws-reflectivity)"
-            )
-        })?;
-    if flag == "--range" {
-        let range = rustwx_render::ladder::ValueRange::parse(spec)
-            .map_err(|error| format!("--range {product}: {error}"))?;
-        ranges.push((product.to_string(), range));
-    } else {
-        let ladder = rustwx_render::ladder::ColorLadder::resolve(spec, None)
-            .map_err(|error| format!("--ladder {product}: {error}"))?;
-        ladders.push((product.to_string(), ladder));
-    }
-    Ok(())
-}
-
-/// The theme with the command line's `--range`/`--ladder` rows laid over it,
-/// and every colour override keyed by a product's slug also keyed by the
-/// field name the renderer draws that product's scale under.
-///
-/// THE BREAKAGE THIS PREVENTS: a theme's `colormaps.levels` named
-/// `1km_reflectivity` changed nothing, because a direct product's scale is
-/// keyed by its field (`radar_reflectivity_1km_agl`), a name a user never
-/// sees.  No overrides and no theme returns `None`: the renderer's own look,
-/// byte for byte.
 /// The arrow request a theme's `wind.arrows` makes; `None` (barbs) for a theme without one, or no theme.
 fn theme_quiver_request(
     theme: Option<&rustwx_render::RenderTheme>,
@@ -334,40 +302,6 @@ fn theme_quiver_request(
         curved: arrows.curved,
         reference_kt: arrows.reference_kt,
     })
-}
-
-fn with_scale_overrides(
-    theme: Option<rustwx_render::RenderTheme>,
-    ranges: Vec<(String, rustwx_render::ladder::ValueRange)>,
-    ladders: Vec<(String, rustwx_render::ladder::ColorLadder)>,
-) -> Option<rustwx_render::RenderTheme> {
-    if theme.is_none() && ranges.is_empty() && ladders.is_empty() {
-        return None;
-    }
-    let mut theme = theme.unwrap_or_else(rustwx_render::RenderTheme::default_theme);
-    for (product, range) in ranges {
-        theme.set_range(&product, range);
-    }
-    for (product, ladder) in ladders {
-        theme.set_ladder(&product, ladder);
-    }
-    for name in theme.scale_override_names() {
-        // A `var:NAME` product's scale is keyed by the generic lane's own
-        // spelling of NAME (`var:W@1500m` is `var_-57-401500m`).
-        if let Some(variable) = name.strip_prefix("var:") {
-            theme.alias_scale_overrides(
-                &name,
-                &rusty_weather::render_all::store_render::generic_variable_output_slug(variable),
-            );
-        }
-        if let Some(recipe) = rustwx_models::plot_recipe(&name) {
-            theme.alias_scale_overrides(&name, recipe.filled.key);
-            if let Some(selector) = recipe.filled.selector {
-                theme.alias_scale_overrides(&name, &selector.key());
-            }
-        }
-    }
-    Some(theme)
 }
 
 fn usage() -> &'static str {
@@ -381,8 +315,8 @@ fn usage() -> &'static str {
 [--footer-title TEXT] [--footer-valid TEXT] [--footer-mesh TEXT] [--footer-leg TEXT] \
 [--footer-note TEXT] [--diff-against WRFOUT]... [--diff-inputs-json FILE] \
 [--diff-labels A,B] [--diff-label-a TEXT] [--diff-label-b TEXT] [--diff-sheet] \
-[--list-products] [--save-import FILE] [--keep-profile globe|all] [--keep-planes NAME,...] [--from-import FILE] [--inputs-json FILE] wrfout...\n       \
-rw_wrfbatch --cf FILE.nc --variable NAME --out-dir DIR [--valid UTC] [--bounds W,E,S,N] [--overlays FILE.json] [--observation FILE]\n       rw_wrfbatch --help | --abi | --worker-abi\n       a stored field is a product named var:FIELD, e.g. var:wrf_precip_type_rate (rain, freezing rain, ice pellets and snow in one map, shaded by rate)\n       rw_wrfbatch --worker --worker-host-mib N [fixed render options]"
+[--list-products] [--save-import FILE] [--keep-profile globe|all] [--keep-planes NAME,...] [--from-import FILE] [--scratch-store] [--leave-out-unavailable] [--inputs-json FILE] wrfout...\n       \
+rw_wrfbatch --cf FILE.nc --variable NAME --out-dir DIR [--valid UTC] [--bounds W,E,S,N] [--range PRODUCT=LOW:HIGH[:STEP]]... [--ladder PRODUCT=NAME|FILE]... [--overlays FILE.json] [--observation FILE]\n       rw_wrfbatch --help | --abi | --worker-abi\n       a stored field is a product named var:FIELD, e.g. var:wrf_precip_type_rate (rain, freezing rain, ice pellets and snow in one map, shaded by rate)\n       rw_wrfbatch --worker --worker-host-mib N [fixed render options]"
 }
 
 /// What went wrong, and therefore what the user should be shown.
@@ -574,10 +508,14 @@ const VARIABLES_KEYWORD: &str = "variables";
 /// Named plots do not consume arbitrary diagnostic browse grids.  A render
 /// of named products, and a listing of them, imports them with the named
 /// profile, so the listing imports what its render will; a listing of group
-/// keywords alone, generic variables and unknown terms still import in full.
+/// keywords alone, the `variables` keyword and unknown terms still import in full.
 fn named_product_request(products: &str) -> bool {
     let known = rusty_weather::render_all::known_product_slugs();
-    let terms: Vec<_> = products.split(',').map(str::trim).collect();
+    // A plane named outright (`var:`) is a closed request too: it imports that plane alone.
+    let terms: Vec<_> = products.split(',').map(str::trim).filter(|term| !term.starts_with("var:")).collect();
+    if terms.is_empty() {
+        return products.split(',').any(|term| term.trim().len() > "var:".len());
+    }
     !terms.is_empty() && terms.iter().all(|term| {
         matches!(*term, "all" | "standard" | "standard_windows" | "direct" | "derived" | "windowed" | "experimental")
             || known.iter().any(|slug| slug == term)
@@ -972,13 +910,15 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     let mut height: Option<u32> = None;
     let mut layout_spec: Option<String> = None;
     let mut size_class = rustwx_render::SizeClass::Standard;
-    let mut layout_scale = 1.0f64;
+    let mut layout_scale: Option<f64> = None;
     let mut heavy = false;
     let mut keep_profile: Option<keep_profile::KeepProfile> = None;
     let mut keep_planes: Vec<String> = Vec::new();
     let mut list_products = false;
     let mut save_import: Option<PathBuf> = None;
     let mut from_import: Option<PathBuf> = None;
+    let mut scratch_store = false;
+    let mut leave_out_unavailable = false;
     let mut streamlines: Option<bool> = None;
     let mut quivers_curved: Option<bool> = None;
     let mut quiver_reference_kt: Option<f64> = None;
@@ -1015,6 +955,8 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
 
     while let Some(arg) = raw.next() {
         match arg.as_str() {
+            "--scratch-store" => scratch_store = true,
+            "--leave-out-unavailable" => leave_out_unavailable = true,
             "--save-import" => {
                 save_import = Some(PathBuf::from(raw.next().ok_or_else(|| {
                     CliError::Usage("--save-import requires a file".to_string())
@@ -1087,13 +1029,14 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
             }
             "--scale" => {
                 let value = raw.next().ok_or("--scale requires a value")?;
-                layout_scale = value
+                let scale = value
                     .parse::<f64>()
                     .ok()
                     .filter(|scale| scale.is_finite() && (0.25..=4.0).contains(scale))
                     .ok_or_else(|| {
                         format!("--scale must be a number from 0.25 to 4, got {value:?}")
                     })?;
+                layout_scale = Some(scale);
             }
             "--source-label" => {
                 let value = raw.next().ok_or("--source-label requires a value")?;
@@ -1411,6 +1354,13 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
             "at least one wrfout input is required".to_string(),
         ));
     }
+    // A store whose planes are in this process's memory cannot serve the later draw a saved import is for.
+    if scratch_store && (from_import.is_some() || save_import.is_some() || !diff_against.is_empty()) {
+        return Err(CliError::Usage(
+            "--scratch-store imports and draws in one launch; drop --save-import, --from-import and --diff-against"
+                .to_string(),
+        ));
+    }
     // A keep profile chooses what an import computes. A draw from a saved import computes nothing, and a request of
     // named products already scopes its import to what they read: the profile would be ignored, so it is refused.
     if let Some(profile) = keep_profile {
@@ -1481,15 +1431,7 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
     // The environment spelling (`gpuwm render --range/--ladder` sets it, so
     // every worker and sibling binary sees the same rows) comes first; a
     // flag for the same product outranks it.
-    let (mut env_ranges, mut env_ladders) = (Vec::new(), Vec::new());
-    for (variable, flag) in [(RANGES_ENV, "--range"), (LADDERS_ENV, "--ladder")] {
-        if let Ok(value) = std::env::var(variable) {
-            for entry in value.split(';').map(str::trim).filter(|entry| !entry.is_empty()) {
-                scale_override_entry(flag, entry, &mut env_ranges, &mut env_ladders)
-                    .map_err(|error| CliError::Usage(format!("{variable}: {error}")))?;
-            }
-        }
-    }
+    let (mut env_ranges, mut env_ladders) = rows_from_the_environment().map_err(CliError::Usage)?;
     env_ranges.extend(range_specs);
     env_ladders.extend(ladder_specs);
     let theme = with_scale_overrides(theme, env_ranges, env_ladders);
@@ -1570,6 +1512,8 @@ fn parse_args_from(raw: impl IntoIterator<Item = String>) -> Result<Invocation, 
         difference,
         save_import,
         from_import,
+        scratch_store,
+        leave_out_unavailable,
         inputs,
     })))
 }
@@ -1628,7 +1572,9 @@ fn door_canvas(layout: rustwx_render::LayoutMode, width: u32, height: u32) -> (u
 ///
 /// No flag: auto, the canvas sized from each domain's own shape.  A pixel
 /// size with no `--layout`: fixed at that size, so a caller that asks for
-/// pixels still gets them.  `--layout auto` WITH a pixel size is refused:
+/// pixels still gets them.  `--layout auto` with a width alone draws the
+/// planned map that wide, so `--scale` beside it is refused: the width
+/// already sets the scale.  With a height it is refused:
 /// the size would be silently dropped, and a caller tiling panels at
 /// fixed pixels would get misaligned tiles with no error.
 fn resolve_layout(
@@ -1636,16 +1582,24 @@ fn resolve_layout(
     width: Option<u32>,
     height: Option<u32>,
     class: rustwx_render::SizeClass,
-    scale: f64,
+    asked_scale: Option<f64>,
 ) -> Result<rustwx_render::LayoutMode, String> {
     let sized = width.is_some() || height.is_some();
+    let scale = asked_scale.unwrap_or(1.0);
     match spec.map(|value| value.trim().to_ascii_lowercase()) {
         None if sized => Ok(rustwx_render::LayoutMode::Fixed),
         None => Ok(rustwx_render::LayoutMode::Auto { class, scale }),
         Some(value) if value == "fixed" => Ok(rustwx_render::LayoutMode::Fixed),
+        Some(value) if value == "auto" && width.is_some() && height.is_none() && asked_scale.is_some() => {
+            Err("--scale and --width both size the canvas of --layout auto; give one of them.".to_string())
+        }
+        // A width alone still leaves the height to each domain's shape.
+        Some(value) if value == "auto" && height.is_none() && width.is_some_and(|w| (256..=8192).contains(&w)) => {
+            Ok(rustwx_render::LayoutMode::Auto { class, scale: f64::from(width.unwrap_or_default()) })
+        }
         Some(value) if value == "auto" && sized => Err(
-            "--layout auto sizes each canvas from its domain; --width/--height would be ignored. \
-             Drop them, or pass --layout fixed to draw at that size."
+            "--layout auto sizes each canvas from its domain: with it give --width alone, from 256 to 8192, \
+             or pass --layout fixed to draw at --width x --height."
                 .to_string(),
         ),
         Some(value) if value == "auto" => Ok(rustwx_render::LayoutMode::Auto { class, scale }),
@@ -1814,7 +1768,7 @@ const GRID_LABEL_ATTRIBUTE: &str = "GPUWM_GRID_LABEL";
 /// nest map was headlined `d01 3 km` while the site files it as d05.  It is
 /// not `GPUWM_GRID_LABEL` because that one also renames the domain folder
 /// (`d01-3km` -> `nest3km`), which the WOOF worker matches a nest's column
-/// stores to, and turns the subtitle's `Δx` into a render grid.
+/// stores to, and takes the `Δx` out of the subtitle.
 const GRID_NAME_ATTRIBUTE: &str = "GPUWM_GRID_NAME";
 
 /// The global attribute a converted mesh frame says what its `REFC` holds
@@ -1849,14 +1803,42 @@ fn checked_grid_label(raw: &str) -> Option<String> {
 
 /// `hex 15 km` -> `hex15km`, `hex 60-3 km` -> `hex60-3km`: the label as a
 /// filename token, lower case, with nothing but letters, digits, `-` and
-/// `.` kept.
+/// `.` kept.  A range is filed coarsest first however the label reads it
+/// (`hex 3-60 km` -> `hex60-3km`).
+///
+/// THE BREAKAGE THIS PREVENTS (20 Dec 2026 list, row 854): a graded mesh's
+/// headline now reads its range finest first (`hex 3-96 km`); filed as
+/// written, every picture of such a mesh would have left the `hex96-3km_...`
+/// names earlier runs and their readers file it under.
 fn grid_label_slug(label: &str) -> Option<String> {
-    let slug: String = label
+    let slug: String = coarse_first_range(label)
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '.')
         .map(|ch| ch.to_ascii_lowercase())
         .collect();
     (!slug.is_empty()).then_some(slug)
+}
+
+/// `hex 3-96 km` -> `hex 96-3 km`: a label ending in a spacing range with its
+/// finer end first, turned coarsest first; any other label as it is.
+fn coarse_first_range(label: &str) -> String {
+    let Some(head) = label.strip_suffix(" km") else {
+        return label.to_string();
+    };
+    let (prefix, range) = match head.rsplit_once(' ') {
+        Some((prefix, range)) => (Some(prefix), range),
+        None => (None, head),
+    };
+    let Some((fine, coarse)) = range.split_once('-') else {
+        return label.to_string();
+    };
+    match (fine.parse::<f64>(), coarse.parse::<f64>()) {
+        (Ok(f), Ok(c)) if f.is_finite() && c.is_finite() && f < c => match prefix {
+            Some(prefix) => format!("{prefix} {coarse}-{fine} km"),
+            None => format!("{coarse}-{fine} km"),
+        },
+        _ => label.to_string(),
+    }
 }
 
 /// One identity for the whole invocation, or nothing.
@@ -1986,25 +1968,25 @@ fn spacing_subtitle(spacing_m: f64) -> Option<String> {
 }
 
 /// The subtitle's spacing token for this run: the model's own `Δx` for a
-/// file that IS the model grid (every WRF file), `render grid 22 km` for a
-/// file a producer resampled from a model mesh it named in
-/// `GPUWM_GRID_LABEL` -- there `DX` is the picture's grid, not the model's.
+/// file that IS the model grid (every WRF file), and none for a file a
+/// producer resampled from a model mesh it named in `GPUWM_GRID_LABEL` or
+/// for a latitude-longitude picture grid -- there `DX` is the picture's grid,
+/// not the model's, and the headline already names the model's spacing.
 ///
 /// THE BREAKAGE THIS PREVENTS, MEASURED (2026-10-28): RRFS-MPAS maps of the
 /// 120 km and 30 km meshes, drawn on the fixed 22 km focus window, printed
 /// `Δx 22 km` beside a headline that said `30 km`, so one picture stated
 /// two model spacings and the subtitle's was the resample grid's.
+///
+/// THE BREAKAGE THIS PREVENTS (20 Dec 2026 list, row 854): a resampled
+/// mesh's maps then said `render grid 2.998 km` under a headline that named
+/// the mesh, and a 120 km globe read `Europe 121 km | render grid 120 km`:
+/// a second spacing, in engineer's words, that no reader asked for.
 fn subtitle_spacing(identity: &GridIdentity) -> Option<String> {
-    if let Some(degrees) = identity.drawn_deg {
-        return Some(format!("render grid {}", degrees_text(degrees)));
+    if identity.drawn_deg.is_some() || identity.label.is_some() {
+        return None;
     }
-    let spacing_m = identity.spacing_m?;
-    if identity.label.is_some() {
-        let (value, unit) = spacing_parts(spacing_m)?;
-        Some(format!("render grid {value} {unit}"))
-    } else {
-        spacing_subtitle(spacing_m)
-    }
+    spacing_subtitle(identity.spacing_m?)
 }
 
 
@@ -2145,7 +2127,7 @@ fn run(mut args: Args) -> Result<(), String> {
     // frame and its grid file; `xsec:` cuts the wrfout files directly.
     // Both are split off here, and when they are all that was asked for the
     // import is skipped entirely.
-    let (non_fire_products,fire_products)=sfire::split_products_for(&args.products,&args.inputs);
+    let (non_fire_products, mut fire_products) = sfire::split_products_for(&args.products, &args.inputs);
     let (non_mesh_products, mesh_products) = mesh::split_product_spec(&non_fire_products)?;
     let (store_products, section_products) = section::split_product_spec(&non_mesh_products)?;
     if !mesh_products.is_empty() && !(store_products.is_empty() && section_products.is_empty() && fire_products.is_empty()) {
@@ -2255,41 +2237,38 @@ fn run(mut args: Args) -> Result<(), String> {
     };
     let section_started = std::time::Instant::now();
     let fire_rows=sfire::catalog(&args.inputs);
+    if args.leave_out_unavailable && !args.list_products {
+        let asked: Vec<&str> = fire_products.iter().map(String::as_str).collect();
+        let (draw, left_out) = unavailable::verdict(&fire_rows, &asked, |_| true);
+        unavailable::say(&left_out);
+        fire_products = draw;
+        if fire_products.is_empty() && store_products.is_empty() && section_products.is_empty() {
+            println!("FINISHED rendered=0 skipped=0 failed=0 elapsed_ms=0");
+            return Ok(());
+        }
+    }
     let (fire_rendered,fire_skipped,fire_failed,fire_georefs)=if args.list_products || fire_products.is_empty() {(0,0,0,Vec::new())} else {
         sfire::render(&fire_products,&sfire::RenderConfig {inputs:&args.inputs,out_dir:&args.out_dir,
             frame:args.frames,width:fire_width,height:fire_height,source_label:&args.source_label,
             overlays:args.overlays.as_ref(),annotations:args.annotations.as_ref()})?
     };
-    if store_products.is_empty() && section_products.is_empty() && !fire_products.is_empty() {
-        if args.list_products {
-            for (slug,kind,status,detail,code) in &fire_rows {println!("PRODUCT\t{slug}\t{kind}\t{status}\t{detail}\t{code}");}
-            println!("CATALOG total={}",fire_rows.len());
-        } else {
-            if !fire_georefs.is_empty() {write_georef_manifest(&args.out_dir,&fire_georefs)?;}
-            println!("FINISHED rendered={fire_rendered} skipped={fire_skipped} failed={fire_failed} elapsed_ms={}",section_started.elapsed().as_millis());
-            if fire_failed>0 || (fire_rendered==0 && !sfire::all_inactive(&args.inputs)) {return Err("Fire render incomplete; see frame-attributed diagnostics".into());}
-        }
+    if args.list_products && store_products.is_empty() && section_products.is_empty() && !fire_products.is_empty() {
+        for (slug,kind,status,detail,code) in &fire_rows {println!("PRODUCT\t{slug}\t{kind}\t{status}\t{detail}\t{code}");}
+        println!("CATALOG total={}",fire_rows.len());
         return Ok(());
     }
-    if store_products.is_empty() && !section_products.is_empty() && !args.list_products {
-        let (rendered, failed) = render_section_products(
-            &section_products,
-            &section_args,
-            &section_inputs,
-            &section_out_dir,
-            section_domain_slug,
-            &section_source_label,
-        )?;
-        println!(
-            "FINISHED rendered={rendered} skipped=0 failed={failed} elapsed_ms={}",
-            section_started.elapsed().as_millis()
-        );
-        if rendered == 0 || failed > 0 {
-            return Err(format!(
-                "section render incomplete: rendered={rendered} failed={failed}"
-            ));
-        }
-        return Ok(());
+    let storeless = StorelessMaps {
+        sections: &section_products,
+        section_args: &section_args,
+        inputs: &section_inputs,
+        out_dir: &section_out_dir,
+        domain_slug: section_domain_slug,
+        source_label: &section_source_label,
+        fire: (fire_rendered, fire_skipped, fire_failed),
+        started: section_started,
+    };
+    if store_products.is_empty() && !args.list_products && (!section_products.is_empty() || !fire_products.is_empty()) {
+        return storeless.finish(&fire_georefs, 0);
     }
     // Read before the import consumes the paths: the domain token and the
     // subtitle spacing come from the inputs' own global attributes, never
@@ -2301,6 +2280,7 @@ fn run(mut args: Args) -> Result<(), String> {
         grid_label: annotated_grid_label(args.annotations.as_ref(), &identity),
     };
     let refc_note = run_refc_note(&args);
+    rw_store::memory::hold(if args.scratch_store && !args.list_products { held_planes_bytes() } else { 0 });
     // Read after the import below has settled any NBM choice; the inputs
     // are cloned here because the request takes `args` apart.
     let nbm_inputs = args.inputs.clone();
@@ -2356,6 +2336,30 @@ fn run(mut args: Args) -> Result<(), String> {
         drop(sample_store);
         return listed;
     }
+
+    let store_products = if args.leave_out_unavailable && names_a_product(&store_products) {
+        let asked: Vec<&str> = store_products.split(',').map(str::trim).collect();
+        let rows = product_rows(
+            &args.store_root, &import_model, &import_run_slug, &stored_slots, args.heavy, Vec::new(), Some(&asked))?;
+        // A plane drawn by a named product has no row of its own: the stored planes themselves are asked.
+        let stores: Vec<_> = stored_slots
+            .iter()
+            .filter_map(|&slot| {
+                rusty_weather::render_all::store_render::StoreFieldSource::open(
+                    &args.store_root, &import_model, &import_run_slug, slot).ok()
+            })
+            .collect();
+        let stored = |name: &str| stores.iter().any(|store| store.surface_variable(name).is_some());
+        let (draw, left_out) = unavailable::verdict(&rows, &asked, stored);
+        drop(stores);
+        unavailable::say(&left_out);
+        if draw.is_empty() {
+            return storeless.finish(&fire_georefs, 0);
+        }
+        draw.join(",")
+    } else {
+        store_products
+    };
 
     // --frames N is an ordinal index into the ascending stored slots (the
     // Nth stored frame), matching `gpuwm render --timeidx`: within one
@@ -2424,10 +2428,9 @@ fn run(mut args: Args) -> Result<(), String> {
     for (slug, reason) in &nothing_shown {
         println!("SKIPPED {slug} {reason}");
     }
-    if product_spec.is_empty() && section_products.is_empty() && fire_rendered + fire_skipped + fire_failed == 0 {
-        // Every map asked for was one of them: nothing was due, and nothing failed.
-        println!("FINISHED rendered=0 skipped={} failed=0 elapsed_ms=0", nothing_shown.len());
-        return Ok(());
+    if product_spec.is_empty() {
+        // Every map asked for of the store was one of them: nothing of it was due, and nothing failed.
+        return storeless.finish(&fire_georefs, nothing_shown.len());
     }
     // A kept store drawn again (a retile): refuse cloud planes an older importer stored as a percentage although
     // they are a yes/no mask (wrf_process::old_store_cloud_mask), rather than draw them as "Cloud Cover (%)".
@@ -2525,7 +2528,7 @@ fn run(mut args: Args) -> Result<(), String> {
             &section_args,
             &section_inputs,
             &section_out_dir,
-            section_domain_slug,
+            storeless.domain_slug,
             &section_source_label,
         )?;
         println!(
@@ -2545,6 +2548,54 @@ fn run(mut args: Args) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// The maps of a launch that need no store: its cross-sections, still to be drawn, and its fire maps, already drawn.
+struct StorelessMaps<'a> {
+    sections: &'a [section::SectionProduct],
+    section_args: &'a SectionArgs,
+    inputs: &'a [PathBuf],
+    out_dir: &'a std::path::Path,
+    domain_slug: Option<String>,
+    source_label: &'a str,
+    /// Fire maps rendered, skipped and failed.
+    fire: (usize, usize, usize),
+    started: std::time::Instant,
+}
+
+impl StorelessMaps<'_> {
+    /// Ends a launch that draws nothing from its store: none was asked, or none asked can be drawn or is due.
+    /// `skipped` counts the maps of the store that were left out as showing nothing.
+    ///
+    /// THE BREAKAGE THIS PREVENTS (29 Dec 2026): `--products xsec:tc,qpf_1h` on one frame went on to the batch render
+    /// with an empty product list, which refuses it, and the section was never drawn.
+    fn finish(self, fire_georefs: &[RenderedPanelGeoref], skipped: usize) -> Result<(), String> {
+        let (fire_rendered, fire_skipped, fire_failed) = self.fire;
+        if !fire_georefs.is_empty() {
+            write_georef_manifest(self.out_dir, fire_georefs)?;
+        }
+        let (rendered, failed) = if self.sections.is_empty() {
+            (0, 0)
+        } else {
+            render_section_products(
+                self.sections, self.section_args, self.inputs, self.out_dir, self.domain_slug, self.source_label)?
+        };
+        println!(
+            "FINISHED rendered={} skipped={} failed={} elapsed_ms={}",
+            rendered + fire_rendered,
+            skipped + fire_skipped,
+            failed + fire_failed,
+            self.started.elapsed().as_millis()
+        );
+        if !self.sections.is_empty() && (rendered == 0 || failed > 0) {
+            return Err(format!("section render incomplete: rendered={rendered} failed={failed}"));
+        }
+        let fire_asked = fire_rendered + fire_skipped + fire_failed > 0;
+        if fire_failed > 0 || (fire_asked && rendered + fire_rendered == 0 && !sfire::all_inactive(self.inputs)) {
+            return Err("Fire render incomplete; see frame-attributed diagnostics".into());
+        }
+        Ok(())
+    }
 }
 
 /// A run's inputs, imported into a store: what the render needs from it.
@@ -2751,6 +2802,18 @@ fn incremental_import_requested() -> bool {
     std::env::var("RUSTWX_INCREMENTAL_IMPORT").as_deref() == Ok("1")
 }
 
+/// Bytes of planes a launch with a scratch store holds in memory until it ends, at most a quarter of what the machine
+/// has free, by table. They are the finished planes of every frame of the launch.
+fn held_planes_bytes() -> u64 {
+    const GIB: u64 = 1 << 30;
+    /// (free memory from, bytes held). An hour of 250 planes on 1.9 million cells is 1.8 GiB; one that does not fit
+    /// is written to the store as ever.
+    const HELD: [(u64, u64); 5] =
+        [(0, GIB / 4), (8 * GIB, GIB / 2), (16 * GIB, GIB), (48 * GIB, 6 * GIB), (96 * GIB, 16 * GIB)];
+    let free = rusty_weather::host_memory::available_bytes().unwrap_or(0);
+    HELD.iter().rev().find(|(from, _)| free >= *from).map_or(0, |(_, held)| *held)
+}
+
 /// Columns per horizontal side a whole-plan listing imports by default.
 const LIST_SAMPLE_POINTS: usize = 64;
 
@@ -2770,7 +2833,7 @@ const LIST_SAMPLE_POINTS: usize = 64;
 /// THE BREAKAGE THIS PREVENTS: the listing imported every plane of the
 /// whole grid.  On a 3 km hex frame of 130,072 cells (560 x 557 x 59 on
 /// the render grid) that was 25 s and 200 CPU-s for one frame and 36-44 s
-/// for two, against 1.8 s to draw the four maps the site's 4D-Var publish
+/// for two, against 1.8 s to draw the four maps the publishing step
 /// then asked for: 61 s of every 6 h run's 108 s of rendering.
 ///
 /// Left whole: a named listing (it imports what its render reads, and the
@@ -3505,6 +3568,32 @@ fn list_products(
     heavy_imported: bool,
     fire_rows:Vec<sfire::CatalogRow>,
 ) -> Result<(), String> {
+    let rows = product_rows(store_root, model_slug, run_slug, stored_slots, heavy_imported, fire_rows, None)?;
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for (slug, kind, status, detail, code) in &rows {
+        *counts.entry(status).or_default() += 1;
+        println!("PRODUCT\t{slug}\t{kind}\t{status}\t{detail}\t{code}");
+    }
+    let summary = counts
+        .iter()
+        .map(|(status, count)| format!("{status}={count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("CATALOG total={} {summary}", rows.len());
+    Ok(())
+}
+
+/// Every product's row for the stored frames, `fire_rows` first. With `asked`, a window's sums are computed only for
+/// the windows among them.
+fn product_rows(
+    store_root: &std::path::Path,
+    model_slug: &str,
+    run_slug: &str,
+    stored_slots: &[u16],
+    heavy_imported: bool,
+    fire_rows: Vec<sfire::CatalogRow>,
+    asked: Option<&[&str]>,
+) -> Result<Vec<sfire::CatalogRow>, String> {
     use rusty_weather::batch_render::BatchProductKind;
     use rusty_weather::render_all::StoreFieldSource;
     use rusty_weather::render_all::windowed_store;
@@ -3534,7 +3623,7 @@ fn list_products(
     // reader sees and is never matched on; `code` is the stable machine
     // spelling a consumer decides with, so a reworded reason cannot
     // silently turn an excluded slug back into a forwarded one.
-    let mut rows: Vec<(String, &str, &str, String, &str)> = fire_rows;
+    let mut rows = fire_rows;
 
     for spec in rustwx_products::spec::direct_product_specs() {
         // The ensemble/probabilistic families stay out of `all` -- that
@@ -3751,8 +3840,10 @@ fn list_products(
         rustwx_products::windowed::HrrrWindowedProduct::supported_products()
             .iter()
             .map(|product| product.slug().to_string())
+            .filter(|slug| asked.is_none_or(|asked| asked.contains(&slug.as_str())))
             .collect();
-    if !windowed_ready {
+    if windowed_slugs.is_empty() {
+    } else if !windowed_ready {
         // The window-axis exclusion is the row a consumer HAS to act on --
         // it must skip those slugs rather than forward them -- so it is
         // the code with the longest reach.  The prose beside it is
@@ -3855,18 +3946,7 @@ fn list_products(
             }
         }
     }
-    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
-    for (slug, kind, status, detail, code) in &rows {
-        *counts.entry(status).or_default() += 1;
-        println!("PRODUCT\t{slug}\t{kind}\t{status}\t{detail}\t{code}");
-    }
-    let summary = counts
-        .iter()
-        .map(|(status, count)| format!("{status}={count}"))
-        .collect::<Vec<_>>()
-        .join(" ");
-    println!("CATALOG total={} {summary}", rows.len());
-    Ok(())
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -3926,6 +4006,34 @@ mod tests {
             parse_args_from(argv(&["--products", "mslp", "--keep-planes", "x", "frame.nc"])),
             Err(CliError::Usage(message)) if message.contains("--keep-planes")
         ));
+    }
+
+    #[test]
+    fn a_width_alone_sizes_the_planned_canvas_and_refuses_a_scale_beside_it() {
+        let run = |options: &[&str]| {
+            let mut words = vec!["--store-root", "s", "--out-dir", "o", "--products", "mslp"];
+            words.extend_from_slice(options);
+            words.push("frame.nc");
+            parse_args_from(words.into_iter().map(str::to_string))
+        };
+        let scale = |options: &[&str]| match run(options) {
+            Ok(Invocation::Batch(args)) => match args.layout {
+                rustwx_render::LayoutMode::Auto { scale, .. } => Some(scale),
+                rustwx_render::LayoutMode::Fixed => None,
+            },
+            _ => panic!("{options:?} is a render"),
+        };
+        assert_eq!(scale(&["--layout", "auto", "--width", "1600"]), Some(1600.0));
+        assert_eq!(scale(&["--layout", "auto", "--scale", "2"]), Some(2.0));
+        assert_eq!(scale(&["--scale", "2"]), Some(2.0));
+        assert_eq!(scale(&[]), Some(1.0));
+        assert_eq!(scale(&["--width", "1600", "--height", "900"]), None);
+        for both in [["--width", "1600", "--scale", "2"], ["--scale", "1", "--width", "1600"]] {
+            let mut options = vec!["--layout", "auto"];
+            options.extend(both);
+            assert!(matches!(run(&options), Err(CliError::Usage(message))
+                if message.contains("--scale") && message.contains("--width")));
+        }
     }
 
     /// The arrows' front door: `--quivers` / `--curved-quivers` and
@@ -4144,6 +4252,8 @@ mod tests {
             difference: None,
             save_import: None,
             from_import: None,
+            scratch_store: false,
+            leave_out_unavailable: false,
             inputs,
         }
     }
@@ -4641,7 +4751,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resampled_mesh_names_its_dx_the_render_grid() {
+    fn a_resampled_mesh_names_no_render_grid() {
         let wrf = GridIdentity { domain: Some("d01".into()), spacing_m: Some(3_000.0), label: None, name: None, drawn_deg: None };
         assert_eq!(subtitle_spacing(&wrf).as_deref(), Some("\u{0394}x 3 km"));
         let hex = GridIdentity {
@@ -4651,7 +4761,7 @@ mod tests {
             name: None,
             drawn_deg: None,
         };
-        assert_eq!(subtitle_spacing(&hex).as_deref(), Some("render grid 22 km"));
+        assert_eq!(subtitle_spacing(&hex), None);
         let none = GridIdentity { domain: None, spacing_m: None, label: checked_grid_label("hex 15 km"), name: None, drawn_deg: None };
         assert_eq!(subtitle_spacing(&none), None);
     }
@@ -4723,6 +4833,14 @@ mod tests {
             ..GridIdentity::default()
         };
         assert_eq!(native_domain_slug(&graded).as_deref(), Some("hex60-3km"));
+        // The converter's headline reads a range finest first; the file keeps the coarse-first token.
+        let finest_first = GridIdentity { label: checked_grid_label("hex 3-60 km"), ..GridIdentity::default() };
+        assert_eq!(native_domain_slug(&finest_first).as_deref(), Some("hex60-3km"));
+        assert_eq!(coarse_first_range("Oklahoma City 3-12 km"), "Oklahoma City 12-3 km");
+        assert_eq!(coarse_first_range("hex 2.9-100 km"), "hex 100-2.9 km");
+        assert_eq!(coarse_first_range("hex 15 km"), "hex 15 km");
+        assert_eq!(coarse_first_range("p655-8c 30 km"), "p655-8c 30 km");
+        assert_eq!(coarse_first_range("3-96 km"), "96-3 km");
         assert_eq!(checked_grid_label("a|b"), None);
         // --annotate grid_label: a label replaces the file's, an empty one drops the parenthetical, absent keeps it.
         let file = GridIdentity { domain: Some("d01".into()), spacing_m: Some(2000.0), label: None, name: None, drawn_deg: None };
@@ -4787,7 +4905,7 @@ mod tests {
             name: None,
             drawn_deg: drawn,
         };
-        assert_eq!(subtitle_spacing(&tape).as_deref(), Some("render grid 0.5\u{00b0}"));
+        assert_eq!(subtitle_spacing(&tape), None);
         assert_eq!(domain_title_label(&tape).as_deref(), Some("0.5\u{00b0} grid"));
         // The output folder is unchanged, so every caller's paths hold.
         assert_eq!(native_domain_slug(&tape).as_deref(), Some("d01-55.589km"));
@@ -4799,7 +4917,7 @@ mod tests {
             drawn_deg: resampled_latlon_degrees(Some(6), Some(4.0 * quarter), true),
             ..GridIdentity::default()
         };
-        assert_eq!(subtitle_spacing(&globe).as_deref(), Some("render grid 1\u{00b0}"));
+        assert_eq!(subtitle_spacing(&globe), None);
         assert_eq!(domain_title_label(&globe).as_deref(), Some("hex 120 km"));
         // A stock WRF global run is its own grid; a projected file is untouched.
         assert_eq!(resampled_latlon_degrees(Some(6), Some(tape_dx), false), None);
@@ -4879,6 +4997,9 @@ fn render_main() -> ExitCode {
     if let Some(problem) = rustwx_products::plot_design::user_scales_error() {
         eprintln!("FAILED\t{problem}");
         return ExitCode::from(2);
+    }
+    if let Some(result) = rw_wrfbatch::quick::try_cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        return match result { Ok(()) => ExitCode::SUCCESS, Err(message) => { eprintln!("FAILED\t{message}"); ExitCode::FAILURE } };
     }
     if let Some(result) = rw_wrfbatch::hubwind_products::cli(&std::env::args().skip(1).collect::<Vec<_>>()) {
         return match result { Ok(()) => ExitCode::SUCCESS, Err(message) => { eprintln!("FAILED\t{message}"); ExitCode::FAILURE } };
@@ -5003,13 +5124,46 @@ fn install_rayon_worker_stack() {
         .build_global();
 }
 
+/// Memory an import frees is kept for its next field, not handed back to the system.
+///
+/// THE BREAKAGE THIS PREVENTS: an import makes and drops hundreds of fields of tens of megabytes, each of which glibc
+/// mapped anew and the kernel cleared page by page: 30 of the 155 processor seconds of a 700 x 630 x 49 frame. Two
+/// arenas instead of eight a core: what one thread frees another finds (peak 3.8 GB against 4.6 GB with eight). A
+/// setting in the environment wins.
+fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // malloc.h: M_TRIM_THRESHOLD -1 (its value -1: never), M_MMAP_THRESHOLD -3, M_ARENA_MAX -8.
+        const SETTINGS: [(&str, i32, i32); 3] = [
+            ("MALLOC_TRIM_THRESHOLD_", -1, -1),
+            ("MALLOC_MMAP_THRESHOLD_", -3, 1 << 30),
+            ("MALLOC_ARENA_MAX", -8, 2),
+        ];
+        unsafe extern "C" {
+            fn mallopt(setting: i32, value: i32) -> i32;
+        }
+        for (name, setting, value) in SETTINGS {
+            if std::env::var_os(name).is_none() {
+                // Called before any other thread starts; a setting this glibc refuses is left as it was.
+                unsafe { mallopt(setting, value) };
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let mut probe_args = std::env::args().skip(1);
     if probe_args.next().as_deref() == Some("--abi-version") && probe_args.next().is_none() {
         println!("{}", cli_contracts::LAUNCHER_ABI_VERSION);
         return ExitCode::SUCCESS;
     }
+    keep_freed_memory();
     install_rayon_worker_stack();
+    if rustwx_core::timings::on() {
+        wrf_core::timings::watch(|kind, name| Box::new(rustwx_core::timings::span(kind, name)));
+    }
+    // A look chosen by name (`atlas.rs`); without one every map is drawn as before.
+    if let Some(code) = rw_wrfbatch::atlas::door() { return code }
     if std::env::args().any(|arg| arg == "--cf") {
         return rw_wrfbatch::cf_render::main();
     }

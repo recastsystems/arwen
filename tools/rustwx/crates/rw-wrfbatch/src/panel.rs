@@ -142,6 +142,13 @@ pub fn render_panel_with_rgba(request:PanelRequest<'_>,rgba:Option<Vec<rustwx_re
     render_panel_with(request, None, rgba)
 }
 
+/// [`render_panel_with_rgba`] for colours that stand for kinds (a fuel model): every cell keeps its own colour to its
+/// edge, and no pixel shows a blend of two kinds, which would be the colour of a third or of none.
+pub fn render_panel_cells_with_rgba(request: PanelRequest<'_>, rgba: Vec<rustwx_render::Color>)
+    -> Result<(PathBuf, Option<rustwx_render::PanelGeoReference>), String> {
+    render_panel_impl(request, None, Some(rgba), true, None, Vec::new())
+}
+
 /// The one panel body behind the three entries above.
 fn render_panel_with(
     request: PanelRequest<'_>,
@@ -183,6 +190,12 @@ pub fn sheet_member(
     request: PanelRequest<'_>, unobserved: Option<&[bool]>, member: rustwx_render::CanvasPlan,
 ) -> Result<MapRenderRequest, String> {
     map_request(request, unobserved, None, false, None, Vec::new(), Some(member)).map(|(request, _)| request)
+}
+
+/// The map of one panel ready for the renderer, for a caller that keeps it: the ground, the lines and the place of every
+/// cell are worked out once, and each further map of the grid only changes the values, the colours and the words.
+pub fn kept_map(request: PanelRequest<'_>, cells: bool) -> Result<MapRenderRequest, String> {
+    map_request(request, None, None, cells, None, Vec::new(), None).map(|(request, _)| request)
 }
 
 /// The projection the grid's own latitudes and longitudes lie straight on, when the caller has none to name.
@@ -267,7 +280,7 @@ fn render_panel_noted(
         &map_request,
         &out_path,
         &PngWriteOptions {
-            compression: PngCompressionMode::default(),
+            compression: PngCompressionMode::Fast,
         },
     )
     .map_err(|err| format!("{slug}: write PNG: {err}"))?;
@@ -577,5 +590,52 @@ mod tests {
             assert!(!component.contains(".."), "{probe} -> {component}");
             assert!(!component.contains(['/', '\\']), "{probe} -> {component}");
         }
+    }
+
+    /// Ready colours that stand for kinds, on both doors that take them (fuel models; wave systems with missing cells):
+    /// inside the map every pixel is one of the two colours. The same colours as amounts pass through others.
+    #[test]
+    fn colours_of_kinds_are_never_blended_on_a_panel() {
+        let folder = std::env::temp_dir().join(format!("panel-kinds-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (ny, nx) = (12usize, 14usize);
+        // Open ocean, on a turned grid: no coast or border in the way.
+        let lat: Vec<f32> = (0..ny * nx).map(|k| -40.0 + 0.05 * (k / nx) as f32 + 0.012 * (k % nx) as f32).collect();
+        let lon: Vec<f32> = (0..ny * nx).map(|k| -120.0 + 0.06 * (k % nx) as f32 - 0.012 * (k / nx) as f32).collect();
+        let values: Vec<f32> = (0..ny * nx).map(|k| ((k / nx + k % nx) % 2) as f32).collect();
+        let kinds = [rustwx_render::Color::rgba(20, 150, 40, 255), rustwx_render::Color::rgba(200, 40, 180, 255)];
+        let panel = |name: &str| PanelRequest {
+            lat_deg: &lat, lon_deg: &lon, projection: None, ny, nx, values: values.clone(),
+            product_slug: name.into(), title: name.into(), display_units: "1".into(),
+            scale: ColorScale::Discrete(rustwx_render::DiscreteColorScale {
+                levels: vec![-0.5, 0.5, 1.5], colors: kinds.to_vec(), extend: rustwx_render::ExtendMode::Neither, mask_below: None,
+            }),
+            cbar_tick_step: None,
+            legend: LegendControls { mode: rustwx_render::LegendMode::Thresholds, ..Default::default() },
+            render_density: Default::default(), subtitle_left: String::new(), subtitle_center: None, subtitle_right: String::new(),
+            width: 700, height: 600, contours: Vec::new(), colorbar: false, overlays: None, annotations: None,
+            out_path: folder.join(format!("{name}.png")),
+        };
+        let pixels: Vec<rustwx_render::Color> = values.iter().map(|value| kinds[*value as usize]).collect();
+        // The share of the middle of the map that shows one of the two colours.
+        let listed = |path: &Path| {
+            let image = image::open(path).unwrap().to_rgba8();
+            let (w, h) = image.dimensions();
+            let middle: Vec<_> = image.enumerate_pixels()
+                .filter(|(x, y, _)| (w * 2 / 5..w * 3 / 5).contains(x) && (h * 2 / 5..h * 3 / 5).contains(y)).collect();
+            let hits = middle.iter().filter(|(_, _, pixel)| kinds.iter().any(|kind| [kind.r, kind.g, kind.b] == pixel.0[..3])).count();
+            hits as f64 / middle.len() as f64
+        };
+        let (fuel, _) = render_panel_cells_with_rgba(panel("fuel"), pixels.clone()).unwrap();
+        let waves = render_panel_cells_with_missing(panel("waves"), &vec![false; ny * nx]).unwrap();
+        assert_eq!((listed(&fuel), listed(&waves)), (1.0, 1.0));
+        let (amounts, _) = render_panel_with_rgba(panel("amounts"), Some(pixels)).unwrap();
+        assert!(listed(&amounts) < 0.2, "{}", listed(&amounts));
+        // A paintball's areas are amounts too, though the bar beside them lists kinds.
+        let listing = LegendControls { mode: rustwx_render::LegendMode::Categories, ..Default::default() };
+        let pixels = values.iter().map(|value| kinds[*value as usize]).collect();
+        let (areas, _) = render_panel_keyed(PanelRequest { legend: listing, ..panel("areas") }, Vec::new(), Some(pixels), None).unwrap();
+        assert!(listed(&areas) < 0.2, "{}", listed(&areas));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

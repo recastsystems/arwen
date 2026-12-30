@@ -7,7 +7,7 @@ use rustwx_render::{
     DomainFrameSource, ExtendMode, LegendControls, LegendMode, LevelDensity, MapRenderRequest,
     ProductVisualMode, RenderDensity, WindStreamlineStyle,
     weather::{
-        WeatherPalette, dewpoint_palette_celsius_for_levels, temperature_palette_cropped_f,
+        WeatherPalette, dewpoint_palette_celsius_for_levels, surface_dewpoint_palette, temperature_palette_cropped_f,
         weather_palette, winds_palette_segments,
     },
 };
@@ -879,7 +879,7 @@ pub fn operational_fill_scale_for_recipe_in(
         },
         RenderStyle::WeatherRh => relative_humidity_scale_for_selector(filled_selector),
         RenderStyle::WeatherProbability => DiscreteColorScale {
-            levels: range_step(0.0, 101.0, 1.0),
+            levels: range_step(0.0, 100.0, 1.0),
             colors: weather_palette(WeatherPalette::Rh),
             extend: ExtendMode::Both,
             mask_below: None,
@@ -1046,12 +1046,7 @@ pub fn operational_fill_scale_for_recipe_in(
             extend: ExtendMode::Max,
             mask_below: None,
         },
-        RenderStyle::WeatherSatellite => DiscreteColorScale {
-            levels: range_step(170.0, 321.0, 2.0),
-            colors: weather_palette(WeatherPalette::SimIr),
-            extend: ExtendMode::Both,
-            mask_below: None,
-        },
+        RenderStyle::WeatherSatellite => simulated_ir_scale(),
         RenderStyle::WeatherOlr => olr_scale(),
         // The model's own CAPE and CIN wear the tables the parcel CAPE and CIN charts wear.
         RenderStyle::WeatherCape => rustwx_render::weather::WeatherPreset::Cape.scale(),
@@ -1750,7 +1745,7 @@ fn dewpoint_scale_for_selector(selector: FieldSelector) -> DiscreteColorScale {
         VerticalSelector::HeightAboveGroundMeters(2) => {
             let levels = range_step(-40.0, 90.0, 1.0);
             DiscreteColorScale {
-                colors: surface_dewpoint_colors(),
+                colors: surface_dewpoint_palette(),
                 levels,
                 extend: ExtendMode::Both,
                 mask_below: None,
@@ -1768,7 +1763,7 @@ fn dewpoint_scale_for_selector(selector: FieldSelector) -> DiscreteColorScale {
         _ => {
             let levels = range_step(-40.0, 90.0, 1.0);
             DiscreteColorScale {
-                colors: surface_dewpoint_colors(),
+                colors: surface_dewpoint_palette(),
                 levels,
                 extend: ExtendMode::Both,
                 mask_below: None,
@@ -1786,45 +1781,12 @@ fn relative_humidity_scale_for_selector(selector: FieldSelector) -> DiscreteColo
             mask_below: None,
         },
         _ => DiscreteColorScale {
-            levels: range_step(0.0, 101.0, 1.0),
+            levels: range_step(0.0, 100.0, 1.0),
             colors: weather_palette(WeatherPalette::Rh),
             extend: ExtendMode::Both,
             mask_below: None,
         },
     }
-}
-
-fn surface_dewpoint_colors() -> Vec<Color> {
-    let mut colors = weather_palette(WeatherPalette::Dewpoint);
-    if colors.len() <= 1 {
-        return colors;
-    }
-
-    colors.remove(0);
-    if let Some(last) = colors.last().copied() {
-        colors.push(last);
-    }
-    // Below 0 F (render-anywhere item 26, 22 Nov 2026).  THE BREAKAGE THIS
-    // PREVENTS: the dry ramp ran brown to dark brown from -40 to 0 F, so the
-    // Arctic view's 2 m dewpoint (about -30 to 0 F over the ice) was one brown
-    // wash and the moisture a forecaster reads for snow could not be seen.
-    // The 40 one-degree bands under 0 F take a cold ramp of their own, pale
-    // violet at -40 F to slate blue at 0 F; every band from 0 F up keeps its
-    // colour, so a map warmer than 0 F is drawn as before.
-    const COLD: [(u8, u8, u8); 5] = [
-        (244, 238, 250),
-        (205, 190, 228),
-        (160, 142, 201),
-        (112, 106, 163),
-        (70, 82, 118),
-    ];
-    let cold: Vec<Color> = COLD.iter().map(|&(r, g, b)| Color::rgba(r, g, b, 255)).collect();
-    for (band, color) in resampled_palette(&cold, 40).into_iter().enumerate() {
-        if band < colors.len() {
-            colors[band] = color;
-        }
-    }
-    colors
 }
 
 fn surface_relative_humidity_colors() -> Vec<Color> {
@@ -2005,7 +1967,7 @@ fn surface_temperature_celsius_scale() -> DiscreteColorScale {
 /// 2 m dewpoint in degrees C (metric maps), -40..32 C in half-degree bands,
 /// each band in the colour the Fahrenheit ladder gives that dewpoint.
 fn surface_dewpoint_celsius_scale() -> DiscreteColorScale {
-    let fahrenheit = surface_dewpoint_colors();
+    let fahrenheit = surface_dewpoint_palette();
     let levels = range_step(-40.0, 32.1, 0.5);
     let colors = levels
         .windows(2)
@@ -2254,6 +2216,12 @@ pub fn widened(scale: DiscreteColorScale, low: f64, high: f64) -> DiscreteColorS
     colors.extend(&scale.colors);
     colors.extend(above);
     DiscreteColorScale { levels, colors, ..scale }
+}
+
+/// What a user's range on a bar fitted to its field takes its colours from: the fixed ladder with every colour it has
+/// past its ends, the same for every field ([`rustwx_render::ladder::RangeColours`]).
+pub fn whole_ladder(fixed: DiscreteColorScale) -> rustwx_render::ladder::RangeColours {
+    rustwx_render::ladder::RangeColours::CutFrom(widened(fixed, -1.0e6, 1.0e6))
 }
 
 /// A fixed temperature or dewpoint ladder on the field it colours: unchanged, byte for byte, when all but the coldest
@@ -2699,7 +2667,7 @@ impl ScaleHold {
 }
 
 /// The file a key is held in: the key with every character outside `[A-Za-z0-9._-]` written as `_`.
-fn held_scale_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
+pub fn held_scale_path(dir: &std::path::Path, key: &str) -> std::path::PathBuf {
     dir.join(format!("{}.json", file_safe(key)))
 }
 
@@ -2715,21 +2683,35 @@ fn read_held_scale(path: &std::path::Path) -> Option<DiscreteColorScale> {
     (file.scale.levels.len() >= 2 && !file.scale.colors.is_empty()).then_some(file.scale)
 }
 
-/// Read the held scale, or set it: written whole to a private file, then linked to its name, which fails if
-/// another process linked first (then that one is read). A reader therefore never sees half a file.
+/// Read the held scale, or set it ([`read_or_publish_held`]).
 fn read_or_publish_held_scale(
     dir: &std::path::Path,
     key: &str,
     first: impl FnOnce() -> DiscreteColorScale,
 ) -> DiscreteColorScale {
+    let text = |scale: &DiscreteColorScale| {
+        serde_json::to_string_pretty(&HeldScaleFile { key: key.to_string(), scale: scale.clone() }).ok()
+    };
+    read_or_publish_held(dir, key, read_held_scale, text, first)
+}
+
+/// Read what is held under `key`, or set it: written whole to a private file, then linked to its name, which fails if
+/// another process linked first (then that one is read). A reader therefore never sees half a file. The scales of
+/// another look (`--look`) are held the same way, beside these.
+pub fn read_or_publish_held<T>(
+    dir: &std::path::Path,
+    key: &str,
+    read: impl Fn(&std::path::Path) -> Option<T>,
+    text: impl Fn(&T) -> Option<String>,
+    first: impl FnOnce() -> T,
+) -> T {
     let path = held_scale_path(dir, key);
-    if let Some(scale) = read_held_scale(&path) {
+    if let Some(scale) = read(&path) {
         return scale;
     }
     let scale = first();
-    let text = match serde_json::to_string_pretty(&HeldScaleFile { key: key.to_string(), scale: scale.clone() }) {
-        Ok(text) => text,
-        Err(_) => return scale,
+    let Some(text) = text(&scale) else {
+        return scale;
     };
     let private = dir.join(format!(
         ".{}.{}-{}.part",
@@ -2747,14 +2729,14 @@ fn read_or_publish_held_scale(
     let _ = std::fs::remove_file(&private);
     match linked {
         Ok(()) => scale,
-        Err(_) => read_held_scale(&path).unwrap_or_else(|| {
+        Err(_) => read(&path).unwrap_or_else(|| {
             // No link on this file system and no file: claim the name by creating it (a reader that meets it
             // half-written fails to parse it and computes its own frame's scale).
             if let Ok(mut file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
                 use std::io::Write;
                 let _ = file.write_all(text.as_bytes());
             }
-            read_held_scale(&path).unwrap_or(scale)
+            read(&path).unwrap_or(scale)
         }),
     }
 }
@@ -2913,7 +2895,7 @@ pub fn parse_user_scales(text: &str) -> Result<Vec<(String, UserScale)>, String>
         };
         let (product, value) = (product.trim(), value.trim());
         if product.is_empty()
-            || !product.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+            || !product.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | '@'))
         {
             return Err(format!("{term:?}: {product:?} is not a product name"));
         }
@@ -3028,13 +3010,29 @@ pub fn qpf_window_legend_mode() -> LegendMode {
 }
 
 /// Apply the user's scale for `slug` to a request about to be drawn (nothing when none is set). Every map door
-/// calls this before it saves, so the option reaches every product.
+/// calls this before it saves, so the option reaches every product; a style of `atlas_hook` learns the map's name here.
 pub fn apply_user_scale(slug: &str, request: &mut MapRenderRequest) {
-    if let Some(UserScale::Range { min, max, step }) = user_scale_for(slug) {
-        let scale = request.scale.resolved_discrete();
-        request.scale = ColorScale::Discrete(user_range_scale(scale, min, max, step));
+    request.drawn_as = Some(slug.replacen("var:", "var_", 1));
+    if let Some(scale) = on_the_users_range(slug, &request.scale) {
+        request.scale = scale;
         request.cbar_tick_step = None;
     }
+}
+
+/// `scale` on the range the user set for `slug` (`--scale`), if one was set.
+pub fn on_the_users_range(slug: &str, scale: &ColorScale) -> Option<ColorScale> {
+    let UserScale::Range { min, max, step } = user_scale_for(slug)? else { return None };
+    Some(ColorScale::Discrete(user_range_scale(scale.resolved_discrete(), min, max, step)))
+}
+
+/// Set to 1, the scales a run holds ([`SCALE_HOLD_ENV`]) are also those of the stored fields drawn on a bar of their own
+/// lowest to highest value (`var:` maps without a table). `gpuwm render --scale-hold DIR` sets it; the forecast doors do
+/// not, because the first frame of a field that starts at zero would set the bar for the whole run.
+pub const SCALE_HOLD_FIELDS_ENV: &str = "RUSTWX_SCALE_HOLD_FIELDS";
+
+/// Whether this process holds the bars of stored fields ([`SCALE_HOLD_FIELDS_ENV`]).
+pub fn holds_the_bars_of_fields() -> bool {
+    std::env::var(SCALE_HOLD_FIELDS_ENV).is_ok_and(|value| value.trim() == "1")
 }
 
 fn resampled_palette(anchors: &[Color], n: usize) -> Vec<Color> {
@@ -3540,11 +3538,6 @@ mod fitted_scale_table_tests {
     }
 }
 
-/// Outgoing longwave radiation, W/m^2, 80 to 340 in 5s, in the simulated IR chart's colours: each band takes the
-/// colour that chart (`RenderStyle::WeatherSatellite`) gives the brightness temperature of a black body emitting the
-/// band's middle flux, T = (OLR / sigma)^(1/4). Deep cold cloud tops (under about 120 W/m^2, colder than 215 K) are
-/// bright, warm clear ground dark, as on the IR chart. Not a palette of its own: the IR chart's, read through the
-/// Stefan-Boltzmann law.
 /// Whether a cloud-cover plane is a yes/no mask, not a fraction: the import stored it in
 /// [`rustwx_models::CLOUD_YES_NO_UNITS`] (a frame with no cloud fraction of its own, rw-wrfbatch
 /// `cloud_cover_units`). Never by its values: a fraction run's analysis hour is 0 everywhere and a small view can be
@@ -3601,20 +3594,40 @@ pub fn present_cloud_yes_no(request: &mut MapRenderRequest, slug: &str) {
     request.title = Some(crate::shared_context::static_title_with_suffix(rustwx_models::cloud_yes_no_title(slug)));
 }
 
+/// The coldest value of the simulated IR table, -90 C, in kelvin.
+const IR_COLDEST_K: f64 = 183.15;
+
+/// The simulated infrared brightness temperature in kelvin: the palette's one colour for each degree C from -90 to
+/// 50 C. The edges are the 32-bit numbers a field holds, so a value of exactly -70 C is in the band above it.
+///
+/// THE BREAKAGE THIS PREVENTS (30 Dec 2026): the palette was laid over 170 to 320 K, so every colour stood for a
+/// temperature 13 (cold end) to 3 degrees (warm end) lower than its own: the white that begins at -80 C began at -92 C,
+/// and the coloured range ended at -28 C in place of -20 C.
+pub(crate) fn simulated_ir_scale() -> DiscreteColorScale {
+    let colors = weather_palette(WeatherPalette::SimIr);
+    DiscreteColorScale {
+        levels: (0..=colors.len()).map(|degree| f64::from((IR_COLDEST_K + degree as f64) as f32)).collect(),
+        colors,
+        extend: ExtendMode::Both,
+        mask_below: None,
+    }
+}
+
+/// Outgoing longwave radiation, W/m^2, 80 to 340 in 5s, in the simulated IR chart's colours: each band takes the
+/// colour that chart (`RenderStyle::WeatherSatellite`) gives the brightness temperature of a black body emitting the
+/// band's middle flux, T = (OLR / sigma)^(1/4). Deep cold cloud tops (under about 120 W/m^2, colder than 215 K) are
+/// bright, warm clear ground dark, as on the IR chart. Not a palette of its own: the IR chart's, read through the
+/// Stefan-Boltzmann law.
 pub(crate) fn olr_scale() -> DiscreteColorScale {
     const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
-    let ir_palette: Vec<rustwx_render::Rgba> =
-        weather_palette(WeatherPalette::SimIr).into_iter().map(rustwx_render::Rgba::from).collect();
-    let ir = rustwx_render::LeveledColormap::from_palette(
-        &ir_palette,
-        &range_step(170.0, 321.0, 2.0),
-        ExtendMode::Both.into(),
-        None,
-    );
+    let ir = weather_palette(WeatherPalette::SimIr);
     let levels = range_step(80.0, 341.0, 5.0);
     let colors = levels
         .windows(2)
-        .map(|band| Color::from(ir.map((0.5 * (band[0] + band[1]) / STEFAN_BOLTZMANN).powf(0.25))))
+        .map(|band| {
+            let kelvin = (0.5 * (band[0] + band[1]) / STEFAN_BOLTZMANN).powf(0.25);
+            ir[((kelvin - IR_COLDEST_K).max(0.0) as usize).min(ir.len() - 1)]
+        })
         .collect();
     DiscreteColorScale { levels, colors, extend: ExtendMode::Both, mask_below: None }
 }
@@ -4340,10 +4353,8 @@ mod olr_scale_tests {
         assert_eq!(scale.levels.last().copied(), Some(340.0));
         assert_eq!(scale.colors.len(), scale.levels.len() - 1);
         let band = |w: f64| scale.levels.windows(2).position(|b| b[0] <= w && w < b[1]).unwrap();
-        let ir_palette: Vec<rustwx_render::Rgba> =
-            weather_palette(WeatherPalette::SimIr).into_iter().map(rustwx_render::Rgba::from).collect();
-        let ir = rustwx_render::LeveledColormap::from_palette(
-            &ir_palette, &range_step(170.0, 321.0, 2.0), ExtendMode::Both.into(), None);
+        let ir = rustwx_render::build_colormap(&ColorScale::Discrete(simulated_ir_scale()), rustwx_render::ColormapBuildOptions {
+            render_density: RenderDensity { fill: LevelDensity::default(), palette_multiplier: 1 }, ..Default::default() });
         let t = |w: f64| (w / 5.670_374_419e-8_f64).powf(0.25);
         assert_eq!(scale.colors[band(102.5)], Color::from(ir.map(t(102.5))));
         assert_eq!(scale.colors[band(302.5)], Color::from(ir.map(t(302.5))));
@@ -4670,6 +4681,8 @@ mod held_scale_tests {
     fn user_scales_parse_and_refuse_by_name() {
         assert_eq!(parse_user_scales("2m_temperature=30:60").unwrap(),
                    vec![("2m_temperature".to_string(), UserScale::Range { min: 30.0, max: 60.0, step: None })]);
+        // A field at a level is named with its level.
+        assert_eq!(parse_user_scales("var:WSPD@50m=0:70:5").unwrap()[0].0, "var:WSPD@50m");
         assert_eq!(parse_user_scales(" 2m_temperature=-10:20:2 ; 2m_dewpoint=standard ;all=standard").unwrap().len(), 3);
         for (bad, says) in [("2m_temperature", "is not product="), ("2m_temperature=30", "is not MIN:MAX"),
                             ("2m_temperature=60:30", "is not above"), ("2m_temperature=a:30", "the minimum \"a\""),
@@ -4753,13 +4766,185 @@ mod render_anywhere_tests {
     fn arctic_surface_dewpoint_is_resolved_below_zero_f_and_unchanged_above() {
         let scale = scale_for("2m_dewpoint_10m_winds", UnitSystem::Us);
         assert!(distinct_bands(&scale, &[-35.0, -25.0, -15.0, -5.0]) == 4);
-        let colors = surface_dewpoint_colors();
-        let mut stock = weather_palette(WeatherPalette::Dewpoint);
-        stock.remove(0);
-        stock.push(*stock.last().unwrap());
-        assert_eq!(colors[40..], stock[40..], "0 F and up keep their colours");
+        let colors = surface_dewpoint_palette();
+        assert_eq!(colors[40..], weather_palette(WeatherPalette::Dewpoint)[40..], "0 F and up keep their colours");
         let luminance = |c: Color| 0.3 * c.r as f64 + 0.59 * c.g as f64 + 0.11 * c.b as f64;
         assert!(luminance(colors[0]) - luminance(colors[39]) > 120.0, "the cold ramp has range");
+    }
+
+    /// The values at which the map of `scale` changes colour at once, drawn with `shades` shades a band: the lower edge
+    /// of each shade that differs from the one below it by more than `least` (red, green and blue added up).
+    fn changes_of_color(scale: &DiscreteColorScale, shades: usize, least: i32) -> Vec<f64> {
+        let fill = LevelDensity { multiplier: shades, min_source_level_count: 2 };
+        let map = rustwx_render::build_colormap(&ColorScale::Discrete(scale.clone()), rustwx_render::ColormapBuildOptions {
+            render_density: RenderDensity { fill, palette_multiplier: shades },
+            legend: LegendControls { density: LevelDensity::default(), mode: LegendMode::Stepped },
+        });
+        let apart = |a: rustwx_render::Rgba, b: rustwx_render::Rgba| {
+            [(a.r, b.r), (a.g, b.g), (a.b, b.b)].iter().map(|(x, y)| (i32::from(*x) - i32::from(*y)).abs()).sum::<i32>()
+        };
+        (1..map.colors.len()).filter(|i| apart(map.colors[*i], map.colors[*i - 1]) > least).map(|i| map.levels[i]).collect()
+    }
+
+    /// The colour of the band that holds `value`.
+    fn color_at(scale: &DiscreteColorScale, value: f64) -> Color {
+        scale.colors[band_of(scale, value).unwrap()]
+    }
+
+    /// The 2 m dewpoint table in degrees F: a new hue on 0, 40, 50, 60, 70 and 80 F and nowhere else, drawn with any
+    /// number of shades. Fails before: every colour lay one degree low (39, 49, 59, 69, 79 F).
+    #[test]
+    fn the_2_m_dewpoint_changes_color_on_0_40_50_60_70_and_80_f() {
+        for slug in ["2m_dewpoint", "2m_dewpoint_10m_winds"] {
+            let scale = scale_for(slug, UnitSystem::Us);
+            assert_eq!((scale.levels[0], *scale.levels.last().unwrap(), scale.colors.len()), (-40.0, 90.0, 130));
+            for shades in [4, 8, 16] {
+                assert_eq!(changes_of_color(&scale, shades, 14), [0.0, 40.0, 50.0, 60.0, 70.0, 80.0], "{slug} {shades}");
+            }
+            // The first colour of each hue, by its name in the table.
+            for (degree, [r, g, b]) in [
+                (40.5, [0xe3, 0xf3, 0xe6]), (50.5, [0x32, 0xae, 0x32]), (60.5, [0x66, 0xa3, 0xad]),
+                (70.5, [0x66, 0x67, 0x9d]), (80.5, [0x71, 0x42, 0x70]), (89.5, [0xa2, 0x73, 0x82]),
+                (39.5, [0xf2, 0xf2, 0xd8]), (-39.5, [0xf4, 0xee, 0xfa]), (-0.5, [0x46, 0x52, 0x76]),
+            ] {
+                assert_eq!(color_at(&scale, degree), Color::rgba(r, g, b, 255), "{slug} {degree}");
+            }
+        }
+    }
+
+    /// The same table in degrees C, in half-degree bands: each band has the colour of the degree F its middle lies in,
+    /// so the hues change on the half degree nearest to 0, 40, 50, 60, 70 and 80 F, and 15.6 C has the colour of 60 F.
+    #[test]
+    fn the_2_m_dewpoint_in_celsius_changes_color_where_the_fahrenheit_one_does() {
+        let (celsius, fahrenheit) = (scale_for("2m_dewpoint", UnitSystem::Metric), scale_for("2m_dewpoint", UnitSystem::Us));
+        for shades in [4, 8, 16] {
+            assert_eq!(changes_of_color(&celsius, shades, 14), [-18.0, 4.5, 10.0, 15.5, 21.0, 26.5], "{shades}");
+        }
+        assert_eq!(color_at(&celsius, 15.6), color_at(&fahrenheit, 60.0));
+        assert_eq!(color_at(&celsius, 15.4), color_at(&fahrenheit, 59.0));
+        for band in celsius.levels.windows(2) {
+            let middle = 0.5 * (band[0] + band[1]);
+            assert_eq!(color_at(&celsius, middle), color_at(&fahrenheit, middle * 1.8 + 32.0), "{middle} C");
+        }
+    }
+
+    /// The dewpoint on a pressure level and the 2 m dewpoint of a window, in whole degrees C: the hues change on the
+    /// degree nearest to 40, 50, 60, 70 and 80 F.
+    #[test]
+    fn the_dewpoint_aloft_and_of_a_window_changes_color_on_4_10_16_21_and_27_c() {
+        let aloft = dewpoint_scale_for_selector(FieldSelector::isobaric(CanonicalField::Dewpoint, 850));
+        for scale in [aloft, crate::windowed_decoder::dewpoint2m_scale()] {
+            for shades in [8, 16] {
+                assert_eq!(changes_of_color(&scale, shades, 14), [4.0, 10.0, 16.0, 21.0, 27.0], "{shades}");
+            }
+        }
+    }
+
+    /// The 2 m temperature table: each colour the palette names for a multiple of 10 F, -60 to 120 F, is the colour of
+    /// the band beside that value, and the metric table's anchors are the colours beside theirs.
+    #[test]
+    fn the_2_m_temperature_wears_its_named_colors_on_the_tens() {
+        let near = |scale: &DiscreteColorScale, value: f64, named: Color| {
+            let step = scale.levels[1] - scale.levels[0];
+            let apart = |c: Color| [(c.r, named.r), (c.g, named.g), (c.b, named.b)].iter()
+                .map(|(x, y)| (i32::from(*x) - i32::from(*y)).abs()).max().unwrap();
+            let bands = scale.levels.windows(2).zip(&scale.colors).filter(|(band, _)| {
+                band[1] > value - step - 1e-9 && band[0] < value + step + 1e-9 });
+            bands.map(|(_, color)| apart(*color)).min().unwrap()
+        };
+        let fahrenheit = scale_for("2m_temperature", UnitSystem::Us);
+        for (index, named) in temperature_palette_cropped_f(None, 19).into_iter().enumerate() {
+            let value = -60.0 + 10.0 * index as f64;
+            assert!(near(&fahrenheit, value, named) <= 6, "{value} F: {}", near(&fahrenheit, value, named));
+        }
+        let celsius = scale_for("2m_temperature", UnitSystem::Metric);
+        for (value, [r, g, b]) in METRIC_WARM_TEMPERATURE {
+            assert!(near(&celsius, *value, Color::rgba(*r, *g, *b, 255)) <= 6, "{value} C");
+        }
+    }
+
+    /// Relative humidity on a pressure level and of a window, and a chance in percent: one colour for each percent, the
+    /// brown ends at 40 and the blue begins at 90 %. Fails before: 100 colours lay over 101 steps, 0.7 (at 40) to 1.7
+    /// percent (at 100) late. The 2 m table has one colour for each ten percent.
+    #[test]
+    fn relative_humidity_aloft_and_chances_change_color_on_40_and_90_percent() {
+        let mut scales = vec![crate::windowed_decoder::rh2m_scale(false), crate::windowed_decoder::rh2m_scale(true)];
+        for slug in ["200mb_rh_height_winds", "700mb_rh_height_winds", "refs_prob_qpf_above_1mm", "nbm_qmd_prob_2m_dewpoint_below_273p15k"] {
+            scales.push(scale_for(slug, UnitSystem::Us));
+        }
+        for scale in &scales {
+            assert_eq!((scale.levels[0], *scale.levels.last().unwrap(), scale.colors.len()), (0.0, 100.0, 100));
+            for shades in [4, 8, 16] {
+                assert_eq!(changes_of_color(scale, shades, 10), [40.0, 90.0], "{shades}");
+            }
+            for (percent, [r, g, b]) in [
+                (0.5, [0xa5, 0x73, 0x4d]), (39.5, [0xdd, 0xd1, 0xc3]), (40.5, [0xc8, 0xd7, 0xc0]),
+                (89.5, [0x00, 0x4a, 0x2f]), (90.5, [0x00, 0x41, 0x23]), (99.5, [0x28, 0x58, 0x8c]),
+            ] {
+                assert_eq!(color_at(scale, percent), Color::rgba(r, g, b, 255), "{percent}");
+            }
+        }
+        let surface = surface_relative_humidity_colors();
+        assert_eq!(surface.len(), 10);
+        assert_eq!(surface.iter().map(|c| (c.r, c.g, c.b)).collect::<std::collections::BTreeSet<_>>().len(), 10);
+    }
+
+    /// The simulated infrared table: violet ends and white begins at -80 C, the colours end and grey begins at -20 C, a
+    /// darker grey from 0 C; black at -70 C, red at -58, yellow at -46, green at -40 and cyan at -21 C. Fails before: the
+    /// table lay over 170 to 320 K, 13 to 3 degrees off.
+    #[test]
+    fn the_infrared_changes_color_on_minus_80_minus_20_and_0_c() {
+        let scale = scale_for("simulated_ir_satellite", UnitSystem::Us);
+        assert_eq!((scale.levels.len(), scale.colors.len()), (141, 140));
+        for shades in [8, 16] {
+            let celsius: Vec<f64> = changes_of_color(&scale, shades, 20).iter().map(|k| ((k - 273.15) * 1e3).round() / 1e3).collect();
+            assert_eq!(celsius, [-80.0, -20.0, 0.0], "{shades}");
+        }
+        for (celsius, [r, g, b]) in [
+            (-89.5, [0x7f, 0x01, 0x7f]), (-80.5, [0xe3, 0x6f, 0xbe]), (-79.5, [0xff, 0xff, 0xff]), (-69.5, [0x00, 0x00, 0x00]),
+            (-20.5, [0x0f, 0xf6, 0xef]), (-19.5, [0xff, 0xff, 0xff]), (-0.5, [0xa4, 0xa4, 0xa4]), (0.5, [0x9a, 0x9a, 0x9a]),
+            (39.5, [0x00, 0x00, 0x00]),
+        ] {
+            assert_eq!(color_at(&scale, celsius + 273.15), Color::rgba(r, g, b, 255), "{celsius} C");
+        }
+        for (celsius, named) in [(-57.5, [0xfd, 0x01, 0x00]), (-45.5, [0xfc, 0xff, 0x05]), (-39.5, [0x03, 0xfd, 0x03])] {
+            let c = color_at(&scale, celsius + 273.15);
+            let apart = c.r.abs_diff(named[0]).max(c.g.abs_diff(named[1])).max(c.b.abs_diff(named[2]));
+            assert!(apart <= 30, "{celsius} C: {c:?}");
+        }
+        // A field holds 32-bit numbers: -80 C itself is white already.
+        let map = rustwx_render::build_colormap(&ColorScale::Discrete(scale), rustwx_render::ColormapBuildOptions::default());
+        assert_eq!(map.map(f64::from(193.15_f32)), rustwx_render::Rgba::WHITE);
+    }
+
+    /// The outgoing longwave table: the infrared colours of each band's black-body temperature, so the colours end at
+    /// 235 W/m^2 (-20 C is 232.9) and the darker grey begins at 315 W/m^2 (0 C is 315.7). Under 110 W/m^2 (-63 C) every
+    /// band is a colour of its own: a band is 2 to 3 degrees there, and white runs to black within ten.
+    #[test]
+    fn the_outgoing_longwave_changes_color_on_235_and_315() {
+        let scale = scale_for("olr", UnitSystem::Us);
+        for shades in [8, 16] {
+            let mut changes = changes_of_color(&scale, shades, 24);
+            changes.retain(|flux| *flux > 110.0);
+            assert_eq!(changes, [235.0, 315.0], "{shades}");
+        }
+        assert_eq!(color_at(&scale, 82.5), color_at(&scale_for("simulated_ir_satellite", UnitSystem::Us), 195.31));
+    }
+
+    /// The gust bar above 60 kt: brown at 60, dark brown at 70, dark green at 75, pale green at 100, grey at 105 and
+    /// near black at 120 kt, each within one shade of its named colour.
+    #[test]
+    fn the_gust_bar_wears_its_named_colors_at_60_70_75_100_105_and_120_kt() {
+        let map = rustwx_render::build_colormap(&ColorScale::Discrete(strong_wind_scale()), rustwx_render::ColormapBuildOptions {
+            render_density: RenderDensity { fill: high_detail_fill_density(), palette_multiplier: 4 }, ..Default::default() });
+        for (speed, [r, g, b]) in [
+            (60.0, [160, 90, 10]), (70.0, [74, 38, 4]), (75.0, [0, 68, 27]), (100.0, [222, 247, 214]),
+            (105.0, [189, 189, 189]), (120.0, [17u8, 17, 17]),
+        ] {
+            let drawn = map.map(speed);
+            let apart = drawn.r.abs_diff(r).max(drawn.g.abs_diff(g)).max(drawn.b.abs_diff(b));
+            assert!(apart <= 14, "{speed} kt: {drawn:?}, {apart} from its colour");
+        }
     }
 
     /// Item 31: terrain above 4,500 m was one white; Everest is 8,849 m.

@@ -75,6 +75,12 @@ impl Grid {
         }).collect()
     }
 }
+/// The shortest arc of longitudes that holds them all: its western end (0 to 360) and its length in degrees.
+pub fn arc(lon:&[f32])->Option<(f32,f32)>{
+    let mut longitudes:Vec<f32>=lon.par_iter().map(|v|v.rem_euclid(360.)).collect();longitudes.par_sort_unstable_by(f32::total_cmp);
+    let n=longitudes.len();let gap=(0..n).max_by(|&a,&b|{let da=(if a+1<n{longitudes[a+1]}else{longitudes[0]+360.})-longitudes[a];let db=(if b+1<n{longitudes[b+1]}else{longitudes[0]+360.})-longitudes[b];da.total_cmp(&db)})?;
+    let west=longitudes[(gap+1)%n];Some((west,(longitudes[gap]-west).rem_euclid(360.)))
+}
 pub fn distance_km(a:f32,b:f32,c:f32,d:f32)->f64{
     let dy=((a-c) as f64).to_radians();let dx=((b-d) as f64).to_radians();let q=(dy/2.).sin().powi(2)+(a as f64).to_radians().cos()*(c as f64).to_radians().cos()*(dx/2.).sin().powi(2);2.*EARTH/1000.*q.clamp(0.,1.).sqrt().asin()
 }

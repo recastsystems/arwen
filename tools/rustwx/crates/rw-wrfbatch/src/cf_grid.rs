@@ -165,6 +165,12 @@ impl ProductRow {
     }
 
     pub fn scale_for_values(&self, values: &[f32]) -> Result<ColorScale, String> {
+        self.scale_on_range(values, None)
+    }
+
+    /// [`Self::scale_for_values`] under a user's `range` for the product: a bar laid evenly about zero reaches as far as
+    /// the range does, not as far as this field's values, so the range has one table on every map.
+    pub fn scale_on_range(&self, values: &[f32], range: Option<(f64, f64)>) -> Result<ColorScale, String> {
         if let Some(scale) = &self.scale { return scale.color_scale(); }
         if !self.levels.is_empty() {
             if self.levels.len() < 2 || self.levels.iter().any(|v| !v.is_finite())
@@ -188,6 +194,10 @@ impl ProductRow {
                                 "CF diverging row {:?} half_range must be positive and finite, got {h}",
                                 self.product
                             ));
+                        }
+                        None if range.is_some() => {
+                            let (low, high) = range.unwrap_or_default();
+                            low.abs().max(high.abs())
                         }
                         None if !values.is_empty() => {
                             crate::scales::diverging_half_range(values, default_hr)
@@ -316,7 +326,7 @@ fn named_duration(name: &str) -> Option<u32> {
     duration
 }
 
-fn cf_times(file: &File, var: &Variable) -> Result<Vec<DateTime<Utc>>, String> {
+pub(crate) fn cf_times(file: &File, var: &Variable) -> Result<Vec<DateTime<Utc>>, String> {
     let calendar = text(var, "calendar");
     if !["", "standard", "gregorian", "proleptic_gregorian"].contains(&calendar.as_str()) {
         return Err(format!(
@@ -668,6 +678,40 @@ impl CfGrid {
         let (land, _) = self.field(&name, &[plain])?;
         values.par_iter_mut().zip(&land).for_each(|(value, land)| if *land < 0.5 { *value = f32::NAN; });
         Ok(land.par_iter().any(|land| *land < 0.5))
+    }
+}
+
+impl CfGrid {
+    /// The dimension of a variable that is neither time nor place, and its length; an empty name and 1 when there is none.
+    pub fn up(&self, name: &str) -> Result<(String, usize), String> {
+        let var = self.file.variable(name).ok_or_else(|| format!("no CF variable {name}"))?;
+        let dims = var.dimensions();
+        let at = dims.len().checked_sub(2).filter(|k| dims[*k].name() == self.spatial_dims[0] && dims[*k + 1].name() == self.spatial_dims[1]).ok_or_else(|| format!("{name} is not on the file's grid"))?;
+        let clock = self.time_var.dimensions()[0].name();
+        let mut up = dims[..at].iter().filter(|d| d.name() != clock && d.len() != 1);
+        let one = up.next().map_or((String::new(), 1), |d| (d.name().to_owned(), d.len()));
+        if up.next().is_some() { return Err(format!("{name} has several dimensions besides time and place; one is read")) }
+        Ok(one)
+    }
+    /// The numbers of a variable at this time as the file means them (fill values blank, unpacked, in the file's unit),
+    /// all levels of a cell together: how many levels, the name of their dimension, and the values.
+    pub fn stack(&self, name: &str) -> Result<(usize, String, Vec<f32>), String> {
+        let (dim, levels) = self.up(name)?;
+        let var = self.file.variable(name).ok_or_else(|| format!("no CF variable {name}"))?;
+        let clock = self.time_var.dimensions()[0].name();
+        let n = var.ndim();
+        let selections = var.dimensions().iter().enumerate().map(|(k, d)| if k + 2 >= n || d.name() == dim { NcSliceInfoElem::Slice { start: 0, end: u64::MAX, step: 1 } } else if d.name() == clock { NcSliceInfoElem::Index(self.time_index as u64) } else { NcSliceInfoElem::Index(0) }).collect();
+        let data = self.file.read_array_f64_slice(name, &NcSliceInfo { selections }).map_err(|e| e.to_string())?;
+        let cells = self.nx * self.ny;
+        if data.len() != cells * levels { return Err(format!("{name}: coordinate and value shapes differ")) }
+        let num = |k: &str| var.attribute(k).and_then(|a| a.as_f64());
+        let (scale, offset) = (num("scale_factor").unwrap_or(1.), num("add_offset").unwrap_or(0.));
+        let missing: Vec<f64> = ["_FillValue", "missing_value"].iter().filter_map(|k| var.attribute(k)).flat_map(|a| a.value().as_f64_vec().unwrap_or_default()).collect();
+        let values = (0..cells * levels).into_par_iter().map(|q| {
+            let v = data.values()[(q % levels) * cells + self.order[q / levels]];
+            if !v.is_finite() || missing.contains(&v) { f32::NAN } else { (v * scale + offset) as f32 }
+        }).collect();
+        Ok((levels, dim, values))
     }
 }
 
@@ -1268,6 +1312,11 @@ mod cf_physical_scale_tests {
             assert_eq!(d.levels[5], 0.0);
             assert!((d.levels[0] + d.levels[10]).abs() < 1e-12);
         }
+        // Under a range, one table whatever the field holds.
+        let row = resolve(&rows, "temperature_difference", "").unwrap();
+        let on = |values: &[f32]| row.scale_on_range(values, Some((-3.0, 6.0))).unwrap().resolved_discrete();
+        assert_eq!(on(&[-0.6, 0.7]), on(&[-20.0, 31.0]));
+        assert_eq!(on(&[-0.6, 0.7]).levels[10], 6.0);
         // Custom table row with explicit half_range pins exact symmetric bounds
         let custom: ProductRow = serde_json::from_str(
             r#"{"names":["f"],"standard_names":[],"product":"dt","title":"dT","recipe":"temperature_difference","default_units":"K","display_units":"K","unit_factors":{"K":1.0},"half_range":1.5}"#

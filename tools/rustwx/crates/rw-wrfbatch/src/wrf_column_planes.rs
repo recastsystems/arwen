@@ -23,6 +23,7 @@
 use rustwx_core::{CanonicalField, FieldSelector, GridProjection, LatLonGrid};
 use rayon::prelude::*;
 use wrf_core::WrfFile;
+use wrf_core::file::SharedField;
 
 use crate::wrf_process::{WrfHourFields, WrfProcessOptions, WrfProductGroup, push_canonical_values};
 
@@ -270,15 +271,14 @@ struct Columns {
     nz: usize,
     cells: usize,
     /// Temperature, K, `[nz, cells]`.
-    temperature_k: Vec<f64>,
+    temperature_k: SharedField,
     /// Height above mean sea level, m, `[nz, cells]`.
-    height_msl_m: Vec<f64>,
-    /// Terrain height, m, `[cells]`.
-    terrain_m: Vec<f64>,
+    height_msl_m: SharedField,
 }
 
 impl Columns {
     fn read(file: &WrfFile, timeidx: usize) -> Result<Self, String> {
+    let _timed = rustwx_core::timings::span("calc", "columns_copy");
         let nz = file.nz;
         let cells = file.ny * file.nx;
         let temperature_k = file
@@ -287,36 +287,21 @@ impl Columns {
         let height_msl_m = file
             .height_msl(timeidx)
             .map_err(|err| format!("read height: {err}"))?;
-        let terrain_m = file
-            .terrain(timeidx)
-            .map_err(|err| format!("read terrain: {err}"))?;
         if temperature_k.len() != nz * cells
             || height_msl_m.len() != nz * cells
-            || terrain_m.len() != cells
         {
             return Err(format!(
-                "column fields are not {nz}x{cells}: temperature {}, height {}, terrain {}",
+                "column fields are not {nz}x{cells}: temperature {}, height {}",
                 temperature_k.len(),
-                height_msl_m.len(),
-                terrain_m.len()
+                height_msl_m.len()
             ));
         }
         Ok(Self {
             nz,
             cells,
-            temperature_k: temperature_k.to_vec(),
-            height_msl_m: height_msl_m.to_vec(),
-            terrain_m: terrain_m.to_vec(),
+            temperature_k,
+            height_msl_m,
         })
-    }
-
-    /// Height above ground, m, `[nz, cells]`.
-    fn height_agl_m(&self) -> Vec<f64> {
-        self.height_msl_m
-            .iter()
-            .enumerate()
-            .map(|(index, height)| height - self.terrain_m[index % self.cells])
-            .collect()
     }
 }
 
@@ -331,6 +316,7 @@ impl Columns {
 /// levels its layer sits between; a file with neither has no layer mass,
 /// and the note names the two variables either of which would give it one.
 fn layer_dry_mass(file: &WrfFile, timeidx: usize, nz: usize, cells: usize) -> Result<Vec<f64>, String> {
+    let _timed = rustwx_core::timings::span("calc", "layer_dry_mass");
     let read = |name: &str| {
         file.read_var(name, timeidx)
             .map_err(|err| format!("read {name}: {err}"))
@@ -388,12 +374,12 @@ pub(crate) fn layer_dry_mass_from(
     cells: usize,
 ) -> Vec<f64> {
     let mut mass = vec![0.0; nz * cells];
-    for k in 0..nz {
-        for cell in 0..cells {
+    mass.par_chunks_mut(cells.max(1)).enumerate().take(nz).for_each(|(k, layer)| {
+        for (cell, mass) in layer.iter_mut().enumerate() {
             let column = mu[cell] + mub[cell];
-            mass[k * cells + cell] = (c1h[k] * column + c2h[k]) * (-dnw[k]) / G;
+            *mass = (c1h[k] * column + c2h[k]) * (-dnw[k]) / G;
         }
-    }
+    });
     mass
 }
 
@@ -659,18 +645,18 @@ pub(crate) fn push_column_planes(
     }
     let (nz, cells) = (columns.nz, columns.cells);
     let mut layer_mass: Option<Vec<f64>> = None;
-    let mut height_agl: Option<Vec<f64>> = None;
-    let mut hydrometeor: std::collections::BTreeMap<&'static str, Option<std::rc::Rc<Vec<f64>>>> =
+    let mut height_agl: Option<SharedField> = None;
+    let mut hydrometeor: std::collections::BTreeMap<&'static str, Option<SharedField>> =
         std::collections::BTreeMap::new();
-    let mut read_volume = |name: &'static str| -> Option<std::rc::Rc<Vec<f64>>> {
+    let mut read_volume = |name: &'static str| -> Option<SharedField> {
         hydrometeor
             .entry(name)
             .or_insert_with(|| {
                 if !file.has_var(name) {
                     return None;
                 }
-                match file.read_var(name, timeidx) {
-                    Ok(values) if values.len() == nz * cells => Some(std::rc::Rc::new(values)),
+                match file.raw(name, timeidx) {
+                    Ok(values) if values.len() == nz * cells => Some(values),
                     _ => None,
                 }
             })
@@ -679,6 +665,7 @@ pub(crate) fn push_column_planes(
     let mut vapour: Option<Result<rustwx_calc::ivt::IvtFields, String>> = None;
     let mut ivt = None;
     for plane in selected {
+        let _timed = rustwx_core::timings::span("calc", plane.store_name);
         let values = match plane.kind {
             ColumnPlaneKind::VapourIntegral { field } => {
                 let result = vapour.get_or_insert_with(|| read_vapour_integrals(file, timeidx));
@@ -743,7 +730,16 @@ pub(crate) fn push_column_planes(
                         }
                     }
                 }
-                let height_agl = height_agl.get_or_insert_with(|| columns.height_agl_m());
+                if height_agl.is_none() {
+                    match file.height_agl(timeidx) {
+                        Ok(height) => height_agl = Some(height),
+                        Err(err) => {
+                            fields.notes.push(format!("{} skipped: height above ground: {err}", plane.store_name));
+                            continue;
+                        }
+                    }
+                }
+                let height_agl = height_agl.as_ref().expect("set above");
                 supercooled_water_path(
                     &cloud_water,
                     &columns.temperature_k,
@@ -1082,14 +1078,14 @@ mod radiation_fraction_tests {
 
 /// Shared by the production publisher and native observation verification.
 pub(crate) fn read_vapour_integrals(file: &WrfFile, timeidx: usize) -> Result<rustwx_calc::ivt::IvtFields,String> {
+    let _timed = rustwx_core::timings::span("calc", "vapour_transport (columns)");
     let pressure=file.full_pressure(timeidx).map_err(|e|e.to_string())?;
-    let ratio=file.read_var("QVAPOR",timeidx).map_err(|e|e.to_string())?;
-    let psfc=file.read_var("PSFC",timeidx).map_err(|e|e.to_string())?;
+    let ratio=file.qvapor(timeidx).map_err(|e|e.to_string())?;
+    let psfc=file.psfc(timeidx).map_err(|e|e.to_string())?;
     let top=file.read_var("P_TOP",timeidx).map_err(|e|format!("P_TOP required to bound native vapour integrals: {e}"))?;
     let model_top_pa=*top.first().ok_or("P_TOP is empty")?;
-    let wind=wrf_core::getvar(file,"uvmet",Some(timeidx),&wrf_core::ComputeOpts::default()).map_err(|e|e.to_string())?;
     let count=file.nz*file.ny*file.nx;
-    let wind=crate::wrf_volumes::validate_earth_relative_uvmet(wind,file.nz,file.ny,file.nx,count)?;
+    let wind=crate::wrf_volumes::earth_wind(file,timeidx,count)?;
     rustwx_calc::ivt::compute_ivt(rustwx_calc::ivt::IvtInputs{cells:file.ny*file.nx,levels:file.nz,
         pressure_pa:&pressure,mixing_ratio:&ratio,eastward_ms:&wind[..count],northward_ms:&wind[count..],
         surface_pressure_pa:&psfc,model_top_pa}).map_err(|e|e.to_string())
@@ -1100,19 +1096,19 @@ pub(crate) fn read_vapour_integrals(file: &WrfFile, timeidx: usize) -> Result<ru
 fn ice_water_path(ice: &[&[f64]], mass: &[f64], nz: usize, cells: usize) -> Vec<f32> {
     assert_eq!(mass.len(), nz*cells);
     assert!(ice.iter().all(|q| q.len() == nz*cells));
-    let mut out = vec![0.0; cells];
-    for k in 0..nz {
-        for (c, value) in out.iter_mut().enumerate() {
+    (0..cells).into_par_iter().map(|c| {
+        let mut path = 0.0;
+        for k in 0..nz {
             let i = k*cells+c;
             let mut frozen = 0.0;
             for q in ice {
                 if !q[i].is_finite() { frozen = f64::NAN; break; }
                 frozen += q[i].max(0.0);
             }
-            *value += frozen * mass[i] * 1000.0;
+            path += frozen * mass[i] * 1000.0;
         }
-    }
-    out.into_iter().map(|v| v as f32).collect()
+        path as f32
+    }).collect()
 }
 
 #[cfg(test)]

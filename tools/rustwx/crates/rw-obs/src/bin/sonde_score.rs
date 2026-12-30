@@ -190,7 +190,8 @@ fn read_frame(path: PathBuf) -> Result<Frame> {
                 return Err(err("U/V are not on the staggered C grid of the mass fields"));
             }
             let (cosa, _) = first_record(&file, "COSALPHA")?;
-            let (sina, _) = first_record(&file, "SINALPHA")?;
+            let (mut sina, _) = first_record(&file, "SINALPHA")?;
+            file.earth_sines(&mut sina, lon.iter().copied());
             let mut ue = vec![0.0; nz * ny * nx];
             let mut ve = vec![0.0; nz * ny * nx];
             for k in 0..nz {

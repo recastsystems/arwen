@@ -293,6 +293,15 @@ impl Heap {
         (refs, blocks, offset)
     }
 }
+/// The heap entries of one variable's `DIMENSION_LIST`, one for each axis, each with room for the address of a scale.
+/// They belong to that variable alone: HDF5 frees them when the variable is detached from its scales, and with one
+/// entry shared by all variables on a dimension the next variable read freed memory and the program renaming
+/// something crashed.
+pub(crate) fn axis_entries(heap: &mut Heap, axes: usize) -> Vec<usize> {
+    let first = heap.objects.len();
+    heap.objects.resize(first + axes, vec![0; 8]);
+    (first..first + axes).collect()
+}
 pub(crate) fn descriptor(count: usize, id: usize, refs: &[(u64, u32)]) -> Result<Vec<u8>> {
     let mut b = vec![];
     u32v(
@@ -302,6 +311,32 @@ pub(crate) fn descriptor(count: usize, id: usize, refs: &[(u64, u32)]) -> Result
     u64v(&mut b, refs[id].0);
     u32v(&mut b, refs[id].1);
     Ok(b)
+}
+/// The most bytes one attribute may hold: an object header message is counted in 16 bits.
+const REFERENCE_LIST_LIMIT: usize = 65000;
+
+/// The `REFERENCE_LIST` of a dimension scale: the address of every variable on the dimension and which of its axes
+/// that is, the other half of the variables' `DIMENSION_LIST`.  HDF5's dimension scale calls refuse to detach a
+/// variable from a scale without it, so netCDF-C could not rename a variable or a dimension of our files
+/// ("NetCDF: Problem with HDF5 dimscales"; ncrename, netCDF4-python's renameVariable).  `None` for a dimension no
+/// variable uses, and for one with more variables than an attribute can hold (over 4000).
+pub(crate) fn reference_list(users: &[(u64, u32)]) -> Result<Option<Vec<u8>>> {
+    if users.is_empty() || users.len() * 16 > REFERENCE_LIST_LIMIT {
+        return Ok(None);
+    }
+    // HDF5's own type: a compound of 16 bytes, version 3, an object reference at 0 and an unsigned int at 8.
+    let mut dt = vec![0x36, 2, 0, 0, 16, 0, 0, 0];
+    dt.extend_from_slice(b"dataset\0\0");
+    dt.extend(reference_type());
+    dt.extend_from_slice(b"dimension\0\x08");
+    dt.extend_from_slice(&[0x10, 0, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0]);
+    let mut b = Vec::with_capacity(users.len() * 16);
+    for &(address, axis) in users {
+        u64v(&mut b, address);
+        u32v(&mut b, axis);
+        u32v(&mut b, 0);
+    }
+    attr("REFERENCE_LIST", dt, &[users.len()], &b).map(Some)
 }
 pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty() && !s.bytes().any(|b| b == 0 || b == b'/')
@@ -386,7 +421,6 @@ pub fn write(
     let mut heap = Heap::default();
     let mut refs = vec![];
     let mut strings = vec![vec![]; vars.len()];
-    let mut dimrefs = vec![];
     for (j, v) in vars.iter().enumerate() {
         if let Values::Strings(values) = &v.values {
             for s in *values {
@@ -394,13 +428,12 @@ pub fn write(
             }
         }
     }
-    // Reserve heap entries for each dimension reference (unique even at placeholder addresses).
-    for _ in dimensions {
-        let id = heap.objects.len();
-        heap.objects.push(vec![0; 8]);
-        dimrefs.push(id);
-    }
-    let header_for = |j: usize, data_addresses: &[u64], refs: &[(u64, u32)]| -> Result<Vec<u8>> {
+    let dimrefs: Vec<_> = vars
+        .iter()
+        .enumerate()
+        .map(|(j, v)| axis_entries(&mut heap, if scales.contains(&j) { 0 } else { v.dimensions.len() }))
+        .collect();
+    let header_for = |j: usize, addresses: &[u64], data_addresses: &[u64], refs: &[(u64, u32)]| -> Result<Vec<u8>> {
         let v = &vars[j];
         let is_hidden = hidden.contains(&j);
         let dt = match &v.values {
@@ -460,10 +493,19 @@ pub fn write(
             };
             m.push((12, cstring_attr("NAME", &label)?));
             m.push((12, scalar_int_attr("_Netcdf4Dimid", d as i32)?));
+            let users: Vec<_> = vars
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| !scales.contains(k))
+                .flat_map(|(k, v)| v.dimensions.iter().enumerate().map(move |(axis, &on)| (k, axis, on)))
+                .filter(|&(_, _, on)| on == d)
+                .map(|(k, axis, _)| (addresses[k], axis as u32))
+                .collect();
+            m.extend(reference_list(&users)?.map(|b| (12, b)));
         } else if !v.dimensions.is_empty() {
             let mut b = vec![];
-            for &d in &v.dimensions {
-                b.extend(descriptor(1, dimrefs[d], refs)?);
+            for &id in &dimrefs[j] {
+                b.extend(descriptor(1, id, refs)?);
             }
             m.push((
                 12,
@@ -499,11 +541,13 @@ pub fn write(
     let mut offset = 96 + root.len() as u64;
     for j in 0..vars.len() {
         addresses[j] = offset;
-        offset += header_for(j, &data_addresses, &refs)?.len() as u64;
+        offset += header_for(j, &addresses, &data_addresses, &refs)?.len() as u64;
     }
     offset = (offset + 7) & !7;
-    for (i, &id) in dimrefs.iter().enumerate() {
-        heap.objects[id] = addresses[scales[i]].to_le_bytes().to_vec();
+    for (v, ids) in vars.iter().zip(&dimrefs) {
+        for (&d, &id) in v.dimensions.iter().zip(ids) {
+            heap.objects[id] = addresses[scales[d]].to_le_bytes().to_vec();
+        }
     }
     let (resolved, blocks, end) = heap.layout(offset);
     refs = resolved;
@@ -537,7 +581,7 @@ pub fn write(
     out.write_all(&root)?;
     let mut written = 96 + root.len() as u64;
     for j in 0..vars.len() {
-        let h = header_for(j, &data_addresses, &refs)?;
+        let h = header_for(j, &addresses, &data_addresses, &refs)?;
         out.write_all(&h)?;
         written += h.len() as u64;
     }

@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -471,10 +470,10 @@ fn append(request: &Request, state: &mut State, progress: Progress<'_>) -> Resul
 /// Everything one frame of one domain needs from its file before any
 /// variable is made.
 struct Base {
-    p: Arc<[f64]>,
+    p: wrf_core::file::SharedField,
     psfc: Vec<f64>,
-    phi_stag: Arc<[f64]>,
-    temperature: Arc<[f64]>,
+    phi_stag: wrf_core::file::SharedField,
+    temperature: wrf_core::file::SharedField,
     p_top: Option<f64>,
     /// Where each layer interface sits between the mass levels, when the
     /// file states its eta levels (ZNW): geopotential is then read between

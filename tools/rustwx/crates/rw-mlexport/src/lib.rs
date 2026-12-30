@@ -15,6 +15,7 @@ pub mod earth2;
 pub mod finalize;
 pub mod frame;
 pub mod grid;
+pub mod ice_land;
 pub mod inputs;
 pub mod ops;
 pub mod regrid;

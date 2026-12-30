@@ -475,7 +475,7 @@ fn destagger_z(values: &[f64], nz_stag: usize, points: usize) -> Vec<f64> {
 
 /// Heights above ground of a file's mass levels, `[nz, ny, nx]`, when the
 /// file carries PH, PHB and HGT.
-fn own_heights(file: &WrfFile) -> Option<Result<Arc<[f64]>, String>> {
+fn own_heights(file: &WrfFile) -> Option<Result<Arc<Vec<f64>>, String>> {
     if !(file.has_var("PH") && file.has_var("PHB") && file.has_var("HGT")) {
         return None;
     }
@@ -550,7 +550,7 @@ pub fn read_plane(
         ));
     }
     let points = ny * nx;
-    let mut heights: Option<Arc<[f64]>> = None;
+    let mut heights: Option<Arc<Vec<f64>>> = None;
     let mut total: Option<Vec<f64>> = None;
     for term in &expr.terms {
         let shape = file
@@ -595,19 +595,19 @@ pub fn read_plane(
                             ));
                         }
                         Level::HeightAgl(metres) => {
-                            let column: Arc<[f64]> = match &heights {
+                            let column: Arc<Vec<f64>> = match &heights {
                                 Some(have) => have.clone(),
                                 None => {
-                                    let found: Arc<[f64]> = match own_heights(&file) {
+                                    let found: Arc<Vec<f64>> = match own_heights(&file) {
                                         Some(result) => result?,
-                                        None => Arc::from(fallback_heights.ok_or_else(|| {
+                                        None => Arc::new(fallback_heights.ok_or_else(|| {
                                             format!(
                                                 "{} carries no PH, PHB and HGT, so the height \
                                                  above ground of its levels is unknown; pass \
                                                  --heights-from WRFOUT",
                                                 path.display()
                                             )
-                                        })?),
+                                        })?.to_vec()),
                                     };
                                     heights = Some(found.clone());
                                     found
@@ -1307,7 +1307,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
         &drawn.image,
         &path,
         &PngWriteOptions {
-            compression: PngCompressionMode::default(),
+            compression: PngCompressionMode::Fast,
         },
     )
     .map_err(|error| format!("write {}: {error}", path.display()))?;

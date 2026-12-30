@@ -476,6 +476,7 @@ pub fn build_iso_volumes(
     cells: usize,
     progress: &mut dyn FnMut(String),
 ) -> Result<IsoVolumeBuild, String> {
+    let _timed = rustwx_core::timings::span("calc", "iso_volumes");
     // This must precede the first getvar: an otherwise valid 2-D grid can be
     // too large for either a 37-level dense store volume or the aggregate
     // native/output working set. In that case callers omit these products
@@ -494,12 +495,19 @@ pub fn build_iso_volumes(
     };
 
     progress("reading WRF pressure (sounding field 1/5)".to_string());
-    let pressure = read("pressure", "sounding field 1/5")?; // hPa, [nz, ny, nx]
-    let expected_3d = check_native_3d_output(&pressure, "pressure", nz, ny, nx)?;
+    let expected_3d = checked_dimension_product("WRF native 3-D field", &[nz, ny, nx])?;
+    file.prepare_cache_for_time(timeidx);
+    let shared = |name: &str, stage: &str, field: wrf_core::WrfResult<SharedField>| -> Result<SharedField, String> {
+        let field = field.map_err(|err| format!("read WRF {name} ({stage}): {err}"))?;
+        if field.len() != expected_3d {
+            return Err(format!("WRF {name} has {} values, expected {expected_3d}", field.len()));
+        }
+        Ok(field)
+    };
+    let pressure = shared("pressure", "sounding field 1/5", file.pressure_hpa(timeidx))?; // hPa, [nz, ny, nx]
 
     progress("reading WRF temperature (sounding field 2/5)".to_string());
-    let temp = read("temp", "sounding field 2/5")?; // K
-    check_native_3d_output(&temp, "temp", nz, ny, nx)?;
+    let temp = shared("temp", "sounding field 2/5", file.temperature(timeidx))?; // K
     progress("reading WRF dewpoint (sounding field 3/5)".to_string());
     let td = read("td", "sounding field 3/5")?; // degC
     check_native_3d_output(&td, "td", nz, ny, nx)?;
@@ -520,8 +528,7 @@ pub fn build_iso_volumes(
     // each, and `to_vec`-ing them while the 800 MB source was still alive
     // measurably spiked the peak working set of the whole import.
     progress("reading WRF winds (sounding field 5/5)".to_string());
-    let uvmet = read("uvmet", "sounding field 5/5")?;
-    let wind_data = validate_earth_relative_uvmet(uvmet, nz, ny, nx, expected_3d)?;
+    let wind_data = earth_wind(file, timeidx, expected_3d).map_err(|err| format!("read WRF {err} (sounding field 5/5)"))?;
 
     // Chart-recipe planes: RH and absolute vorticity at the six production
     // chart levels.  Read while the memoized cache is still warm (their
@@ -539,7 +546,7 @@ pub fn build_iso_volumes(
             Ok(output) => match check_native_3d_output(&output, var, nz, ny, nx) {
                 Ok(_) => {
                     let planes = interpolate_field_at_levels(
-                        &pressure.data,
+                        &pressure,
                         &output.data,
                         nz,
                         cells,
@@ -560,7 +567,7 @@ pub fn build_iso_volumes(
     // Absolute vorticity is the curl of the winds on each pressure surface (crate::isobaric_vorticity), not the
     // model levels' own vorticity read at that pressure.
     progress("computing absolute vorticity on the chart levels".to_string());
-    match chart_level_vorticity(file, timeidx, &pressure.data, wind_data.split_at(expected_3d), &CHART_RECIPE_LEVELS_HPA) {
+    match chart_level_vorticity(file, timeidx, &pressure, wind_data.split_at(expected_3d), &CHART_RECIPE_LEVELS_HPA) {
         Ok(planes) => recipe_volumes.push(IsoVolume {
             name: "avo_chart_levels".to_string(),
             units: "s-1".to_string(),
@@ -586,17 +593,15 @@ pub fn build_iso_volumes(
     // works in Kelvin like every other field. Convert in place — a separate
     // Kelvin copy is another ~400 MB on large grids.
     let mut dewpoint_k = td.data;
-    for value in &mut dewpoint_k {
-        *value += 273.15;
-    }
+    dewpoint_k.par_iter_mut().for_each(|value| *value += 273.15);
     // Borrow the two contiguous components directly. Vec::split_off would
     // allocate a seventh native-sized f64 buffer while retaining the original
     // allocation's two-component capacity. Borrowing keeps raw wrfout at its
     // actual six components and preserves the conservative cap's headroom.
     let (u_wind, v_wind) = wind_data.split_at(expected_3d);
     let (volumes, surface) = try_interpolate_iso_volumes(
-        &pressure.data,
-        &temp.data,
+        &pressure,
+        &temp,
         &dewpoint_k,
         heights.view(),
         u_wind,
@@ -617,6 +622,7 @@ pub(crate) fn chart_level_vorticity(
     (u_earth, v_earth): (&[f64], &[f64]),
     levels: &[u16],
 ) -> Result<Vec<(u16, Vec<f32>)>, String> {
+    let _timed = rustwx_core::timings::span("calc", "chart_level_vorticity");
     let (ny, nx, nz) = (file.ny, file.nx, file.nz);
     let lat = file.xlat(timeidx).map_err(|err| format!("read XLAT: {err}"))?;
     let lon = file.xlong(timeidx).map_err(|err| format!("read XLONG: {err}"))?;
@@ -636,6 +642,7 @@ pub(crate) fn interpolate_field_at_levels(
     cells: usize,
     levels: &[u16],
 ) -> Result<Vec<(u16, Vec<f32>)>, String> {
+    let _timed = rustwx_core::timings::span("calc", "interpolate_chart_levels");
     let expected = checked_dimension_product("chart-level field", &[nz, cells])?;
     if pressure_hpa.len() != expected || data.len() != expected {
         return Err(format!(
@@ -703,6 +710,7 @@ pub(crate) fn try_interpolate_iso_volumes(
     cells: usize,
     progress: &mut dyn FnMut(String),
 ) -> Result<(Vec<IsoVolume>, SurfaceFallback), String> {
+    let _timed = rustwx_core::timings::span("calc", "interpolate_iso_volumes");
     iso_volume_owned_bytes(nz, cells)?;
     validate_interpolation_inputs(
         pressure_hpa,
@@ -926,6 +934,16 @@ pub(crate) fn validate_earth_relative_uvmet(
         ));
     }
     Ok(uvmet.data)
+}
+
+/// The frame's wind over the earth, `[east..., north...]` with `component_values` each, shared with every other product
+/// that reads it.
+pub(crate) fn earth_wind(file: &WrfFile, timeidx: usize, component_values: usize) -> Result<SharedField, String> {
+    let wind = file.earth_wind(timeidx).map_err(|err| format!("uvmet: {err}"))?;
+    if component_values.checked_mul(2) != Some(wind.len()) {
+        return Err(format!("uvmet: {} values, expected two components of {component_values}", wind.len()));
+    }
+    Ok(wind)
 }
 
 /// Multiply dimensions supplied by an untrusted file without relying on

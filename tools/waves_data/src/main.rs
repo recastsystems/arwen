@@ -1,5 +1,7 @@
 // Original Apache-2.0. Public-data transport and numerical work live in Rust.
 mod stage;
+mod download;
+mod region;
 mod automatic;
 mod grid;
 mod prepare;
@@ -19,7 +21,11 @@ pub const REV:&str=env!("GPUWM_WAVES_DATA_REV");
 pub fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key].as_str().ok_or_else(|| format!("missing string {key}").into())
 }
-fn main() -> Result<()> {
+/// A failure is one line on its own, for the caller to show as it is.
+fn main() {
+    if let Err(e) = work() { eprintln!("{e}"); std::process::exit(1); }
+}
+fn work() -> Result<()> {
     let start = Instant::now();
     let started=chrono::Utc::now().to_rfc3339();
     if std::env::args().nth(1).as_deref()==Some("--version"){println!("rw_waves_data gpuwm.waves.prepared/v1 {}", concat!("GPUWM_BRIDGE_SOURCE_REV=", env!("GPUWM_BRIDGE_SOURCE_REV")));return Ok(());}

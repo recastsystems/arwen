@@ -369,7 +369,8 @@ pub fn compute(f: &WrfFile, path: &Path, ti: usize, g: Kept<'_>) -> Res<Surface>
             let one = vec![1.0; n];
             let zero = vec![0.0; n];
             let cos = two.remove("COSALPHA").unwrap_or(one);
-            let sin = two.remove("SINALPHA").unwrap_or(zero);
+            let mut sin = two.remove("SINALPHA").unwrap_or(zero);
+            f.earth_sines(&mut sin, ti).map_err(|e| e.to_string())?;
             match rustwx_calc::hubwind::interpolate(
                 rustwx_calc::hubwind::Columns {
                     cells: n,

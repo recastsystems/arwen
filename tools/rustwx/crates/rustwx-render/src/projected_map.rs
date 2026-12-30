@@ -1,4 +1,3 @@
-use rayon::prelude::*;
 use std::error::Error;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use crate::features::{
     load_styled_basemap_polygons_for_detail,
 };
 use crate::presentation::LineworkRole;
+use crate::shared::{SharedVec, same_bits};
 use crate::projection::{ProjectionProjector, ProjectionSpec};
 use crate::request::{
     Color, InverseRasterProjection, ProjectedDomain, ProjectedExtent, ProjectedLabelPlacement,
@@ -26,11 +26,11 @@ pub const PROJECTED_MAP_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectedMap {
-    pub projected_x: Vec<f64>,
-    pub projected_y: Vec<f64>,
+    pub projected_x: SharedVec<f64>,
+    pub projected_y: SharedVec<f64>,
     pub extent: ProjectedExtent,
-    pub lines: Vec<ProjectedLineOverlay>,
-    pub polygons: Vec<ProjectedPolygonFill>,
+    pub lines: SharedVec<ProjectedLineOverlay>,
+    pub polygons: SharedVec<ProjectedPolygonFill>,
     pub inverse_raster_projection: Option<InverseRasterProjection>,
     /// Text the map itself carries, in projected coordinates: the axis
     /// values of a Cartesian plane ([`ProjectionSpec::Cartesian`]).  Empty
@@ -42,8 +42,8 @@ pub struct ProjectedMap {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectedBasemap {
-    pub lines: Vec<ProjectedLineOverlay>,
-    pub polygons: Vec<ProjectedPolygonFill>,
+    pub lines: SharedVec<ProjectedLineOverlay>,
+    pub polygons: SharedVec<ProjectedPolygonFill>,
 }
 
 impl ProjectedMap {
@@ -428,8 +428,8 @@ pub fn build_projected_domain(
     )?;
 
     Ok(ProjectedDomain {
-        x: projected_x,
-        y: projected_y,
+        x: projected_x.into(),
+        y: projected_y.into(),
         extent,
     })
 }
@@ -445,36 +445,30 @@ pub fn build_projected_map_with_options(
         entries: Vec::new(),
         bytes: 0,
     });
-    let cached = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(lat_deg, lon_deg, options);
-    if let Some(map) = cached {
+    if let Some(map) = ProjectedMapCache::find(&CACHE, lat_deg, lon_deg, options) {
         return Ok((*map).clone());
     }
-    // Neither projection nor the caller's full coordinate copy holds the
-    // cache mutex. Nested Rayon work must never wait for its own parent.
+    // The maps of a set start together and all want this one: the first makes it, the others wait for it here. Nothing
+    // in the making runs on the rayon pool (crate::drawing_context), so a worker that waits cannot be the one needed.
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = ProjectedMapCache::find(&CACHE, lat_deg, lon_deg, options) {
+        return Ok((*map).clone());
+    }
     let map = Arc::new(build_projected_map_uncached(lat_deg, lon_deg, options)?);
-    let map = {
-        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cache.get(lat_deg, lon_deg, options) {
-            cached
-        } else {
-            cache.insert(
-                lat_deg,
-                lon_deg,
-                options,
-                PROJECTED_MAP_CACHE_BYTES as usize,
-                map,
-            )
-        }
-    };
-    Ok(Arc::try_unwrap(map).unwrap_or_else(|map| (*map).clone()))
+    let map = CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(
+        lat_deg,
+        lon_deg,
+        options,
+        PROJECTED_MAP_CACHE_BYTES as usize,
+        map,
+    );
+    Ok((*map).clone())
 }
 
 struct CachedMap {
-    lat: Vec<f32>,
-    lon: Vec<f32>,
+    lat: Arc<[f32]>,
+    lon: Arc<[f32]>,
     options: String,
     map: Arc<ProjectedMap>,
     bytes: usize,
@@ -486,6 +480,31 @@ struct ProjectedMapCache {
 }
 
 impl ProjectedMapCache {
+    /// [`ProjectedMapCache::get`] on a shared cache, the coordinates compared with the lock free: every map of a set
+    /// asks, and the comparison reads the whole grid.
+    fn find(
+        cache: &std::sync::Mutex<Self>,
+        lat: &[f32],
+        lon: &[f32],
+        options: &ProjectedMapBuildOptions,
+    ) -> Option<Arc<ProjectedMap>> {
+        let options = format!("{options:?}");
+        let likely: Vec<_> = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .rev()
+            .filter(|entry| entry.options == options && entry.lat.len() == lat.len())
+            .map(|entry| (Arc::clone(&entry.lat), Arc::clone(&entry.lon), Arc::clone(&entry.map)))
+            .collect();
+        likely
+            .into_iter()
+            .find(|(kept_lat, kept_lon, _)| same_bits(kept_lat, lat) && same_bits(kept_lon, lon))
+            .map(|(_, _, map)| map)
+    }
+
+    #[cfg(test)]
     fn get(
         &mut self,
         lat: &[f32],
@@ -496,9 +515,6 @@ impl ProjectedMapCache {
         // Comparing the entire request avoids reusing geometry across crops,
         // projections, aspect ratios, basemap styles or moving meshes.
         let options = format!("{options:?}");
-        let same_bits = |a: &[f32], b: &[f32]| {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
-        };
         if let Some(index) = self.entries.iter().position(|entry| {
             entry.options == options && same_bits(&entry.lat, lat) && same_bits(&entry.lon, lon)
         }) {
@@ -548,7 +564,7 @@ impl ProjectedMapCache {
                 self.bytes -= self.entries.remove(0).bytes;
             }
             self.entries.push(CachedMap {
-                lat: lat.to_vec(), lon: lon.to_vec(), options, map: map.clone(), bytes,
+                lat: lat.into(), lon: lon.into(), options, map: map.clone(), bytes,
             });
             self.bytes += bytes;
         }
@@ -594,11 +610,11 @@ fn build_projected_map_uncached(
         // basemap is replaced by kilometre axes, whatever was asked for.
         let (lines, labels) = cartesian_plane_axes(&projected_x, &projected_y);
         return Ok(ProjectedMap {
-            projected_x,
-            projected_y,
+            projected_x: projected_x.into(),
+            projected_y: projected_y.into(),
             extent,
-            lines,
-            polygons: Vec::new(),
+            lines: lines.into(),
+            polygons: Default::default(),
             inverse_raster_projection: None,
             labels,
         });
@@ -614,8 +630,8 @@ fn build_projected_map_uncached(
         .unwrap_or_default();
 
     Ok(ProjectedMap {
-        projected_x,
-        projected_y,
+        projected_x: projected_x.into(),
+        projected_y: projected_y.into(),
         extent,
         lines: basemap.lines,
         polygons: basemap.polygons,
@@ -920,10 +936,15 @@ fn project_domain(
     target_aspect_ratio: f64,
     fit_to_target_aspect: bool,
 ) -> Result<(Vec<f64>, Vec<f64>, ProjectedExtent), Box<dyn Error>> {
-    let (projected_x, projected_y): (Vec<_>, Vec<_>) = lat_deg
-        .par_iter()
-        .zip(lon_deg)
-        .map(|(&lat, &lon)| projector.project(lat as f64, lon as f64))
+    let (projected_x, projected_y): (Vec<_>, Vec<_>) =
+        crate::drawing_context::on_own_threads(lat_deg.len(), 1 << 14, |run| {
+            lat_deg[run.clone()]
+                .iter()
+                .zip(&lon_deg[run])
+                .map(|(&lat, &lon)| projector.project(lat as f64, lon as f64))
+                .collect()
+        })
+        .into_iter()
         .unzip();
     let mut full_bounds = ProjectedBounds::default();
     let mut framed_bounds = ProjectedBounds::default();
@@ -1176,7 +1197,7 @@ fn build_projected_basemap(
         }
     }
 
-    Ok(ProjectedBasemap { lines, polygons })
+    Ok(ProjectedBasemap { lines: lines.into(), polygons: polygons.into() })
 }
 
 fn basemap_geographic_clip(frame_source: ProjectedFrameSource) -> Option<GeographicBounds> {
@@ -2302,8 +2323,8 @@ mod tests {
     #[test]
     fn projected_map_rotation_transforms_domain_and_basemap_together() {
         let projected = ProjectedMap {
-            projected_x: vec![0.0, 2.0],
-            projected_y: vec![0.0, 0.0],
+            projected_x: vec![0.0, 2.0].into(),
+            projected_y: vec![0.0, 0.0].into(),
             extent: ProjectedExtent {
                 x_min: 0.0,
                 x_max: 2.0,
@@ -2315,12 +2336,12 @@ mod tests {
                 color: Color::BLACK,
                 width: 1,
                 role: crate::presentation::LineworkRole::Generic,
-            }],
+            }].into(),
             polygons: vec![ProjectedPolygonFill {
                 rings: vec![vec![(1.0, 0.0), (2.0, 1.0)]],
                 color: Color::WHITE,
                 role: crate::presentation::PolygonRole::Generic,
-            }],
+            }].into(),
             inverse_raster_projection: None,
             labels: Vec::new(),
         }
@@ -2447,8 +2468,8 @@ mod tests {
     #[test]
     fn projected_map_split_preserves_domain_and_basemap_layers() {
         let projected = ProjectedMap {
-            projected_x: vec![0.0, 1.0],
-            projected_y: vec![0.0, 1.0],
+            projected_x: vec![0.0, 1.0].into(),
+            projected_y: vec![0.0, 1.0].into(),
             extent: ProjectedExtent {
                 x_min: 0.0,
                 x_max: 1.0,
@@ -2460,12 +2481,12 @@ mod tests {
                 color: Color::BLACK,
                 width: 2,
                 role: crate::presentation::LineworkRole::Generic,
-            }],
+            }].into(),
             polygons: vec![ProjectedPolygonFill {
                 rings: vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]],
                 color: Color::WHITE,
                 role: crate::presentation::PolygonRole::Generic,
-            }],
+            }].into(),
             inverse_raster_projection: None,
             labels: Vec::new(),
         };

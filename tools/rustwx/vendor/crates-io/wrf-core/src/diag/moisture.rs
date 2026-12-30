@@ -4,6 +4,7 @@
 use crate::compute::ComputeOpts;
 use crate::error::WrfResult;
 use crate::file::WrfFile;
+use rayon::prelude::*;
 
 /// Precipitable water (mm). `[ny, nx]`
 pub fn compute_pw(f: &WrfFile, t: usize, _opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
@@ -24,9 +25,9 @@ pub fn compute_rh2m(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
     let psfc = f.psfc(t)?; // Pa
 
     Ok(t2
-        .iter()
-        .zip(q2.iter())
-        .zip(psfc.iter())
+        .par_iter().with_min_len(4096)
+        .zip(q2.par_iter().with_min_len(4096))
+        .zip(psfc.par_iter().with_min_len(4096))
         .map(|((t_k, q), p_pa)| {
             let t_c = t_k - 273.15;
             let p_hpa = p_pa / 100.0;
@@ -44,9 +45,9 @@ pub fn compute_dp2m(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<
     let psfc = f.psfc(t)?;
 
     Ok(q2
-        .iter()
-        .zip(psfc.iter())
-        .zip(t2.iter())
+        .par_iter().with_min_len(4096)
+        .zip(psfc.par_iter().with_min_len(4096))
+        .zip(t2.par_iter().with_min_len(4096))
         .map(|((&q, &p_pa), &t_k)| at_most_temperature(dewpoint_2m_c(q, p_pa), t_k - 273.15))
         .collect())
 }
@@ -95,5 +96,5 @@ pub fn compute_specific_humidity(
     _opts: &ComputeOpts,
 ) -> WrfResult<Vec<f64>> {
     let qv = f.qvapor(t)?;
-    Ok(qv.iter().map(|q| q / (1.0 + q)).collect())
+    Ok(qv.par_iter().with_min_len(4096).map(|q| q / (1.0 + q)).collect())
 }

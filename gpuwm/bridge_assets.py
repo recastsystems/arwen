@@ -242,14 +242,20 @@ class BundledArtifact:
     member alone, verified against the packaged size and SHA-256), and
     ``gpuwm fetch-bridges --partial --artifact NAME`` or a plain
     ``gpuwm fetch-bridges`` stages it ahead of time.  Breakage this
-    prevents: the 2.9.0 Linux wheel was 96,049,884 bytes against PyPI's
-    100,000,000-byte per-file limit, and the six observation-stream doors
-    marked below compress to about 9.7 MB together, so carried in the wheel
-    they would make it unpublishable; left out of every package, as they
-    were in 2.9.0, buoys, radiosondes, motion vectors, occultations, WIS2
-    and prepbufr could not be fetched from an install at all.  Only an
-    artifact no forecast reaches may be marked: a decoder, a writer or the
-    renderer marked here would make a bare install refuse its own forecast.
+    prevents: all programs together compress to about 190 MB, and PyPI takes
+    no file above 104,857,600 bytes.
+
+    Only a program no forecast calls from files at hand may be marked: until
+    3.1.4 a wind farm, observation nudging, a merged storm core, the ocean,
+    the waves or the column store stopped, or never began, on a machine
+    without a network, and some of them on any pip install, because their
+    door never fetches.  What stays marked, and why: rw_simradar and
+    rw_icechunk for their size (19 and 10 MB compressed, each for one opt-in
+    output that is refused before the run where the program is absent); the
+    five programs that prepare a hydro fabric, whose first use downloads
+    4.6 GB of inputs anyway; the programs that fetch observations or score
+    against them; the NCEP suite and probability maps, commands of their own
+    after a run; and the MPAS programs the gpuwm-hex wheel brings itself.
     :func:`wheel_artifacts` is the one place the two sets are told apart.
     """
 
@@ -322,44 +328,20 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
 
     BundledArtifact(
         "rw_fddaobs", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_FDDAOBS", "WRF OBS_DOMAIN observation FDDA ingestion",
-        on_demand=True),
+        "GPUWM_RW_FDDAOBS", "WRF OBS_DOMAIN observation FDDA ingestion"),
     BundledArtifact("aerosol-grid", "executable", "tools/aerosol_grid",
-                    "GPUWM_AEROSOL_GRID", "monthly public aerosol horizontal interpolation",
-        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
-        on_demand=True),
+                    "GPUWM_AEROSOL_GRID", "monthly public aerosol horizontal interpolation"),
     BundledArtifact("public-aerosol-build", "executable", "tools/aerosol_grid",
-                    "GPUWM_PUBLIC_AEROSOL_BUILD", "NASA monthly aerosol climatology preparation",
-        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
-        on_demand=True),
+                    "GPUWM_PUBLIC_AEROSOL_BUILD", "NASA monthly aerosol climatology preparation"),
     BundledArtifact("rw-wind-table", "executable", "tools/wind-table",
-                    "GPUWM_RW_WIND_TABLE", "wind turbine inventories and WRF Fitch tables",
-                    # 2.9.11 (PyPI per-file limit): see rw_simradar. Opt-in
-                    # (--wind-farms); gpuwm.wind_inputs stages it on first use.
-                    on_demand=True),
-    # 2.9.3: the Linux wheel measured 110,716,883 bytes against PyPI's 100,000,000-byte per-file limit
-    # (rw_soundings and the NextGen tools are new), so the five observation front doors served by
-    # gpuwm.obs.frontdoor (rw_mrms, rw_stage4, rw_asos, rw_goes, rw_opera), the sounding window renderer
-    # and the NextGen gauge verifier are on demand: pinned in the bundle, staged on first use.
-    # 2.9.4: the Linux wheel measured 100,878,471 bytes (the cut's wheel-size pre-gate; rw_hail and
-    # rw_fire_indices are new, rw_wrfbatch grew), so five verification and post-run doors no forecast
-    # reaches are on demand too: rw_hail and rw_airnow (gpuwm.obs.frontdoor), rw_scoreboard
-    # (gpuwm scoreboard), rw_tc_fields (gpuwm tc-tracks) and rw_fire_indices (gpuwm.fire_danger_state).
+                    "GPUWM_RW_WIND_TABLE", "wind turbine inventories and WRF Fitch tables"),
     BundledArtifact(
         "nextgen_hydrofabric", "library", "tools/nextgen_hydrofabric",
         "GPUWM_HYDROFABRIC_LIBRARY",
-        "NextGen prepared numeric payload transport into caller-owned memory",
-        # 2.9.11 (PyPI per-file limit): see rw_simradar. Hydro is opt-in
-        # (--hydro on) and its other tools are already on demand;
-        # gpuwm.hydrofabric stages this library on its first load. The
-        # terminal workspace stays in the wheel: the publish workflow's
-        # platform smoke draws `gpuwm tui --snapshot` from the installed
-        # wheel before the release's bundle is public.
-        on_demand=True),
+        "NextGen prepared numeric payload transport into caller-owned memory"),
     BundledArtifact(
         "rw_nextgen_output", "library", "tools/nextgen_output",
-        "GPUWM_NEXTGEN_OUTPUT_LIBRARY", "coupled hydro history and restart publication",
-        on_demand=True),
+        "GPUWM_NEXTGEN_OUTPUT_LIBRARY", "coupled hydro history and restart publication"),
     BundledArtifact(
         "rw_cam_tables", "library", "tools/cam_tables",
         "GPUWM_CAM_TABLES_LIB", "WRF CAM radiation table and gas initialization"),
@@ -398,20 +380,16 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         on_demand=True),
     BundledArtifact(
         "rw_ocean", "executable", "tools/ocean_prepare",
-        "GPUWM_RW_OCEAN", "Ocean bathymetry and atmospheric forcing preparation",
-        on_demand=True),
+        "GPUWM_RW_OCEAN", "Ocean bathymetry and atmospheric forcing preparation"),
     BundledArtifact(
         "rw_waves_data", "executable", "tools/waves_data",
-        "GPUWM_RW_WAVES_DATA", "Spectral wave preparation, verification and products",
-        on_demand=True),
+        "GPUWM_RW_WAVES_DATA", "Spectral wave preparation, verification and products"),
     BundledArtifact(
         "rw_waves_coupled_prepare", "executable", "tools/waves_data",
-        "GPUWM_RW_WAVES_COUPLED_PREPARE", "Automatic wave preparation on the atmosphere grid",
-        on_demand=True),
+        "GPUWM_RW_WAVES_COUPLED_PREPARE", "Automatic wave preparation on the atmosphere grid"),
     BundledArtifact(
         "rw_bathy", "executable", "tools/rw-bathy",
-        "GPUWM_RW_BATHY", "storm-surge bathymetry ingest and products (gpuwm.ocean.surge)",
-        on_demand=True),
+        "GPUWM_RW_BATHY", "storm-surge bathymetry ingest and products (gpuwm.ocean.surge)"),
     BundledArtifact(
         "grib1_bridge", "executable", bridges.CRATE_RELATIVE,
         bridges.BRIDGE_ENV["grib1_bridge"],
@@ -501,8 +479,8 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         # 100,000,000.  Simulated radar is opt-in ([simulated_radar], gpuwm
         # simulated-radar, gpuwm.simulated_radar.simulate); every door
         # reaches it through rustwx.require_simulated_radar_binary, which
-        # stages it from this release's bundle on its first use. With it,
-        # rw_mlexport, rw-wind-table and nextgen_hydrofabric on demand, about 96.1 MB.
+        # stages it from this release's bundle on its first use. 3.1.4: 19.1 MB
+        # compressed, beside 86 MB of the other programs in gpuwm-native.
         on_demand=True),
     BundledArtifact(
         "rw_nexrad", "executable", bridges.RUSTWX_CRATE_RELATIVE,
@@ -795,18 +773,11 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_mpas_init_v831", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_INIT_V831",
-        "RRFS-MPAS initial conditions and boundaries (the fork's init_atmosphere)",
-        # 2.9.10 (PyPI per-file limit): carried in the wheel, it and
-        # rw_mpas_gsl_oro (~3.0 MB compressed together) took the Linux platform
-        # wheel (2.9.9: 98,751,849 bytes) past 100,000,000 bytes. Only the
-        # gpuwm-hex RRFS init door reaches them, and it stages them on first use.
-        on_demand=True),
+        "RRFS-MPAS initial conditions and boundaries (the fork's init_atmosphere)"),
     BundledArtifact(
         "rw_mpas_gsl_oro", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MPAS_GSL_ORO",
-        "GSL orographic drag statistics (ugwp_oro_data.nc) for the RRFS suites",
-        # 2.9.10 (PyPI per-file limit): see rw_mpas_init_v831 above.
-        on_demand=True),
+        "GSL orographic drag statistics (ugwp_oro_data.nc) for the RRFS suites"),
     # 2.9.0.  The gpuwm-hex product door draws soundings and meteograms
     # with this binary and nothing else.  As a source-only cargo bin it
     # reached no pip install: `gpuwm-hex doctor` exited 1 naming it and
@@ -856,9 +827,7 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     # `render --grib2-out`.
     BundledArtifact(
         "rw_history_grib2", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_HISTORY_GRIB2", "lossless table-driven GRIB2 history export",
-        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
-        on_demand=True),
+        "GPUWM_RW_HISTORY_GRIB2", "lossless table-driven GRIB2 history export"),
     BundledArtifact(
         "rw_grib2export", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_GRIB2EXPORT", "native GRIB2 history export (gpuwm export-grib2)"),
@@ -884,33 +853,25 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     BundledArtifact(
         "rw_icechunk", "executable", "tools/rw_icechunk",
         "GPUWM_RW_ICECHUNK", "atomic native history output (Icechunk)",
-        # 2.9.10 (PyPI per-file limit): ~10.8 MB compressed per platform wheel,
-        # for an opt-in output (--output-format icechunk); its first use stages it.
+        # 2.9.10 (PyPI per-file limit): 9.7 MB compressed, for an opt-in output
+        # (--output-format icechunk); its first use stages it, before the run.
         on_demand=True),
     BundledArtifact(
         "rw_mlexport", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_MLEXPORT",
-        "machine-learning dataset export (gpuwm ml-export)",
-        # 2.9.11 (PyPI per-file limit): see rw_simradar. A post-run door no
-        # forecast reaches; gpuwm ml-export stages it on its first use.
-        on_demand=True),
+        "machine-learning dataset export (gpuwm ml-export)"),
     BundledArtifact(
         "rw_tc_fields", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_RW_TC_FIELDS", "completed-output cyclone field mapping (gpuwm tc-tracks)",
-        on_demand=True),
+        "GPUWM_RW_TC_FIELDS", "completed-output cyclone field mapping (gpuwm tc-tracks)"),
     BundledArtifact(
         "tc_frames_io", "library", "tools/tc_frames_io",
         "GPUWM_TC_FRAMES_LIB", "canonical TC initialization and field-derived storm products"),
     BundledArtifact(
         "rw_storm_merge", "executable", "tools/storm_merge",
-        "GPUWM_STORM_MERGE_BIN", "balanced donor storm-core initialization",
-        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
-        on_demand=True),
+        "GPUWM_STORM_MERGE_BIN", "balanced donor storm-core initialization"),
     BundledArtifact(
         "rw_tc_vitals", "executable", "tools/tc_vitals",
-        "GPUWM_RW_TC_VITALS", "tropical cyclone vitals decoding",
-        # 3.0.0 (PyPI per-file limit, SIZE-01): opt-in or gpuwm-hex-side; fetched on first use.
-        on_demand=True),
+        "GPUWM_RW_TC_VITALS", "tropical cyclone vitals decoding"),
     BundledArtifact(
         "rw_tc_rmw_score", "executable", "tools/tc_vitals",
         "GPUWM_RW_TC_RMW_SCORE", "tropical cyclone radius-of-maximum-wind verification",
@@ -923,8 +884,7 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
     # gpuwm.soundings.ENV; the doctor line resolves through that module.
     BundledArtifact(
         "rw_soundings", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_SOUNDINGS", "website-style sounding windows (gpuwm soundings)",
-        on_demand=True),
+        "GPUWM_SOUNDINGS", "website-style sounding windows (gpuwm soundings)"),
     BundledArtifact(
         "rw_scoreboard", "executable", bridges.RUSTWX_CRATE_RELATIVE,
         "GPUWM_RW_SCOREBOARD", "incremental forecast verification (gpuwm scoreboard)",
@@ -993,8 +953,7 @@ BUNDLED_ARTIFACTS: tuple[BundledArtifact, ...] = (
         on_demand=True),
     BundledArtifact(
         "rw_fire_indices", "executable", bridges.RUSTWX_CRATE_RELATIVE,
-        "GPUWM_FIRE_INDICES", "stateful Canadian FWI and KBDI (gpuwm.fire_danger_state)",
-        on_demand=True),
+        "GPUWM_FIRE_INDICES", "stateful Canadian FWI and KBDI (gpuwm.fire_danger_state)"),
 )
 
 
@@ -2113,7 +2072,8 @@ def _partial_note(dest: Path) -> str:
 
 
 def download_bundle(url: str, dest: Path, *, expected_bytes: int,
-                    progress, urlopen_fn=_default_urlopen) -> None:
+                    progress, urlopen_fn=_default_urlopen,
+                    by_hand: str | None = None) -> None:
     """Download ``url`` to ``dest``, resuming or restarting as needed.
 
     An interrupted run leaves a partial file; the next run asks the
@@ -2124,6 +2084,10 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
     naive resume turns into a corrupt archive.  A partial longer than
     the pin is discarded outright: it cannot be a prefix of the file we
     are pinned to.
+
+    ``by_hand`` is the command that takes a copy of this file brought from
+    another computer; a failed connection names it.  A caller without such
+    a command (the kernel images of a run) leaves it out.
     """
 
     offset = dest.stat().st_size if dest.exists() else 0
@@ -2174,7 +2138,10 @@ def download_bundle(url: str, dest: Path, *, expected_bytes: int,
             f"HTTP {error.code} from {url}; {_partial_note(dest)}")
     except (URLError, OSError, TimeoutError) as error:
         raise BridgeAssetError(
-            f"download failed from {url}: {error}; {_partial_note(dest)}")
+            f"download failed from {url}: {error}; {_partial_note(dest)}"
+            + ("" if by_hand is None else
+               f".\n  Without internet here: download that file ({expected_bytes / 1e6:,.0f} MB) on another "
+               f"computer, copy it to this one, and run `{by_hand}`"))
     size = dest.stat().st_size
     if size != expected_bytes:
         dest.unlink(missing_ok=True)
@@ -2602,7 +2569,8 @@ def _fetch_bundle_owned(pins: BridgePins, bundle: BundlePin, dest: Path, *,
         progress(f"gpuwm fetch-bridges: downloading {bundle.filename} "
                  f"({bundle.bytes / (1024 * 1024):.1f} MiB) from {url}")
         download_bundle(url, archive, expected_bytes=bundle.bytes,
-                        progress=progress, urlopen_fn=urlopen_fn)
+                        progress=progress, urlopen_fn=urlopen_fn,
+                        by_hand="gpuwm fetch-bridges --from FILE")
         try:
             verify_pinned_file(archive, expected_bytes=bundle.bytes,
                                expected_sha256=bundle.sha256,

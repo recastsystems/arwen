@@ -1290,7 +1290,7 @@ pub(crate) fn temp2m_range_scale() -> DiscreteColorScale {
 pub(crate) fn rh2m_scale(range: bool) -> DiscreteColorScale {
     palette_scale(
         WeatherPalette::Rh,
-        range_step(0.0, 101.0, 1.0),
+        range_step(0.0, 100.0, 1.0),
         if range {
             ExtendMode::Max
         } else {

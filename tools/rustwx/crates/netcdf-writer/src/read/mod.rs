@@ -15,6 +15,7 @@ pub(crate) mod capi;
 pub(crate) mod classic;
 pub(crate) mod hdf5;
 pub(crate) mod hdf5_index;
+pub(crate) mod lay;
 pub(crate) mod mask;
 pub(crate) mod model;
 mod numbers;

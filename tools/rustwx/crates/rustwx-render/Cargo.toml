@@ -8,6 +8,8 @@ rust-version.workspace = true
 
 [dependencies]
 # jpeg: the experimental thumbnails (src/thumb.rs, RUSTWX_THUMBS); the PNG path does not use it.
+# The packed map lines of the ground pack (src/relief/pack.rs).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 rayon.workspace = true
 serde.workspace = true

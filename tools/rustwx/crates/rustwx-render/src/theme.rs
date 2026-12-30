@@ -1397,6 +1397,18 @@ impl RenderTheme {
         scale: &ColorScale,
         map: Option<MapUnits>,
     ) -> Option<ColorScale> {
+        self.product_scale_override_from(product, scale, &crate::ladder::RangeColours::OfTheBar, map)
+    }
+
+    /// [`Self::product_scale_override`] of a scale fitted to the field it colours: `colours` says what a range takes its
+    /// colours from instead.
+    pub fn product_scale_override_from(
+        &self,
+        product: &ProductKey,
+        scale: &ColorScale,
+        colours: &crate::ladder::RangeColours,
+        map: Option<MapUnits>,
+    ) -> Option<ColorScale> {
         let ProductKey::Named(name) = product;
         // A user's range or ladder outranks the theme's own colours for the
         // same product: it is the more specific ask.
@@ -1413,6 +1425,7 @@ impl RenderTheme {
             }
             return Some(ColorScale::Discrete(crate::ladder::apply_override(
                 &scale.resolved_discrete(),
+                colours,
                 range.map(|range| (range, written(&self.shown_ranges))),
                 ladder.map(|ladder| (ladder, written(&self.shown_ladders))),
                 map,
@@ -1471,6 +1484,20 @@ impl RenderTheme {
         let ProductKey::Named(name) = product;
         self.ladders.contains_key(name)
             || (self.products.contains_key(name) && self.levels.contains_key(name))
+    }
+
+    /// True when the user or the theme laid numbers of their own on `name`'s bar: a range, a ladder or steps. The map
+    /// is then drawn in a unit that is the same for every field, or the numbers would mean something else on the next.
+    pub fn fixes_the_bar_of(&self, name: &str) -> bool {
+        self.ranges.contains_key(name) || self.ladders.contains_key(name) || self.levels.contains_key(name)
+    }
+
+    /// The ends of `name`'s fixed range, in the units of `map`.
+    pub fn range_on_map(&self, name: &str, map: Option<MapUnits>) -> Option<(f64, f64)> {
+        let range = self.ranges.get(name)?;
+        let written = if self.shown_ranges.contains(name) { StepUnits::Shown } else { self.step_units };
+        let ends = steps_on_map(vec![range.low, range.high], written, map);
+        Some((ends[0], ends[1]))
     }
 
     /// Set a fixed bar for `product` in the units its map shows (`rw_wrfbatch --range`).

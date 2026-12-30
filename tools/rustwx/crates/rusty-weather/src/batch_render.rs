@@ -826,6 +826,7 @@ pub fn run_batch_render(
                 // selected accumulator. Calling once per slug would turn a
                 // 40-product export into 40 full passes over the run.
                 let outcomes = protected(|| {
+                    let _timed = rustwx_core::timings::span("windowed-pictures", &format!("{} maps", product_request.windowed.len()));
                     render_windowed_items(
                         &config,
                         &track_config,
@@ -1292,6 +1293,7 @@ fn render_hour_item(
     kind: BatchProductKind,
     slug: &str,
 ) -> Result<ProductOutcome, String> {
+    let _timed = rustwx_core::timings::span("picture", slug);
     if kind == BatchProductKind::Generic {
         let variable = slug.strip_prefix("var:").ok_or_else(|| {
             format!("internal generic product identity {slug:?} is missing the 'var:' prefix")

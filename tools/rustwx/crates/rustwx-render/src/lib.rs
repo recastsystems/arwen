@@ -1,5 +1,6 @@
 mod admin1_density;
 pub mod advisory;
+pub mod atlas_hook;
 pub mod bare_frame;
 pub mod chrome_plan;
 mod color;
@@ -9,10 +10,13 @@ mod colormaps;
 mod contour_fill;
 pub mod difference;
 mod draw;
+mod drawing_context;
 pub mod empty_note;
 mod error;
 mod extrema;
 mod features;
+mod hue_edges;
+mod ink;
 pub mod footer;
 pub mod georeference;
 pub mod ladder;
@@ -32,7 +36,9 @@ mod rasterize;
 mod rasterize_cuda;
 mod render;
 mod request;
+mod shared;
 mod text;
+pub mod relief;
 pub mod sink;
 pub mod theme;
 pub mod threads;
@@ -52,14 +58,16 @@ pub use layout_plan::{
 };
 pub use rasterize::{cuda_rasterize_stats, print_cuda_rasterize_stats_if_enabled};
 
-pub use features::{
+pub use features::{basemap_folder, 
     BasemapDetail, BasemapStyle, StyledLonLatLayer, StyledLonLatPolygonLayer,
-    checked_in_natural_earth_110m_root, load_styled_basemap_features_for,
+    checked_in_natural_earth_10m_root, checked_in_natural_earth_110m_root, checked_in_us_counties_5m_root,
+    load_lines_from_shapefile, load_polygons_from_shapefile, load_styled_basemap_features_for,
     load_styled_basemap_features_for_detail,
     load_styled_basemap_polygons_for, load_styled_conus_features_for,
     load_styled_conus_polygons_for,
 };
 pub use image::RgbaImage;
+pub use shared::SharedVec;
 pub use panel::{PanelGridLayout, PanelPadding, compose_panel_images, render_panel_grid};
 pub use presentation::{
     LineworkRole, PolygonRole, ProductVisualMode, RenderPresentation, StaticPlotStyle,
@@ -143,7 +151,6 @@ pub use crate::colormap::{name_bands,
 use crate::overlay::{
     BarbOverlay, ContourFillOverlay, ContourOverlay, InverseProjectedGrid, MapExtent,
     ProjectedGrid, ProjectedPlaceLabelOverlay, ProjectedPointOverlay as RenderProjectedPointOverlay,
-    ProjectedPolygon, ProjectedPolyline,
 };
 use crate::render::{
     RenderOpts, center_horizontal_canvas_content_on_rows, crop_canvas_whitespace,
@@ -156,6 +163,8 @@ pub use crate::render::{MarkRules, contour_extrema_candidates, mark_rules};
 // with (`rw_compare`): the same font owner and the same pixel sizes the
 // panels' own titles use, so a header band does not bring a second face.
 pub use crate::text::{draw_text, draw_text_bold, text_width, text_width_bold};
+// The same faces at any pixel size, for the storm pictures of `rw-volume`.
+pub use crate::text::{draw_text_px, line_height_px, text_width_px};
 // The stroke, fill and barb primitives a point product (sounding, meteogram)
 // draws with, so its lines and wind barbs are the maps' own.
 pub use crate::draw::{
@@ -302,6 +311,34 @@ pub struct RenderStateTiming {
     pub contour_prep_ms: u128,
     pub barb_prep_ms: u128,
     pub state_prep_ms: u128,
+}
+
+impl RenderSaveTiming {
+    /// The milliseconds of one picture by what was drawn, for the timings file (each cut to whole ones).
+    fn stages(&self) -> serde_json::Value {
+        let (state, png) = (&self.state_timing, &self.png_timing);
+        let image = &png.image_timing;
+        serde_json::json!({
+            "total_ms": self.total_ms,
+            "state_ms": state.state_prep_ms,
+            "projected_grid_ms": state.projected_grid_ms,
+            "projected_lines_ms": state.projected_lines_ms + state.projected_polygons_ms,
+            "contour_prep_ms": state.contour_prep_ms,
+            "barb_prep_ms": state.barb_prep_ms,
+            "layout_ms": image.layout_ms,
+            "background_ms": image.background_ms + image.polygon_fill_ms,
+            "raster_ms": image.projected_pixel_ms + image.rasterize_ms + image.raster_blit_ms,
+            "lines_ms": image.linework_ms,
+            "contours_ms": image.contour_ms,
+            "barbs_ms": image.barb_ms,
+            "text_ms": image.chrome_ms + image.colorbar_ms,
+            "after_ms": image.outside_frame_clear_ms + image.downsample_ms + image.postprocess_ms,
+            "png_ms": png.png_encode_ms,
+            "file_ms": self.file_write_ms,
+            "width": image.image_w,
+            "height": image.image_h,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -506,7 +543,6 @@ pub struct ClippedPlotRect {
 #[derive(Default)]
 struct RenderScratch {
     f64_buffers: Vec<Vec<f64>>,
-    point_buffers: Vec<Vec<(f64, f64)>>,
 }
 
 impl RenderScratch {
@@ -542,52 +578,12 @@ impl RenderScratch {
         self.f64_buffers.push(buffer);
     }
 
-    fn take_point_buffer(&mut self, len: usize) -> Vec<(f64, f64)> {
-        let mut buffer = self.point_buffers.pop().unwrap_or_default();
-        buffer.clear();
-        if buffer.capacity() < len {
-            buffer.reserve(len - buffer.capacity());
-        }
-        buffer
-    }
-
-    fn fill_point_buffer(&mut self, src: &[(f64, f64)]) -> Vec<(f64, f64)> {
-        let mut buffer = self.take_point_buffer(src.len());
-        buffer.extend_from_slice(src);
-        buffer
-    }
-
-    fn reclaim_point_buffer(&mut self, mut buffer: Vec<(f64, f64)>) {
-        buffer.clear();
-        self.point_buffers.push(buffer);
-    }
-
     fn reclaim_render_opts(&mut self, mut opts: RenderOpts, data: Vec<f64>) {
         self.reclaim_f64_buffer(data);
 
-        if let Some(grid) = opts.projected_grid.take() {
-            self.reclaim_f64_buffer(grid.x);
-            self.reclaim_f64_buffer(grid.y);
-        }
         if let Some(grid) = opts.inverse_projected_grid.take() {
             self.reclaim_f64_buffer(grid.lat_deg);
             self.reclaim_f64_buffer(grid.lon_deg);
-        }
-
-        for line in opts.projected_lines.drain(..) {
-            self.reclaim_point_buffer(line.points);
-        }
-
-        for poly in opts.projected_polygons.drain(..) {
-            for ring in poly.rings {
-                self.reclaim_point_buffer(ring);
-            }
-        }
-
-        for poly in opts.projected_data_polygons.drain(..) {
-            for ring in poly.rings {
-                self.reclaim_point_buffer(ring);
-            }
         }
 
         for contour in opts.contours.drain(..) {
@@ -718,6 +714,16 @@ impl RustRenderer {
         png_options: &PngWriteOptions,
         plot_style: StaticPlotStyle,
     ) -> Result<RenderSaveTiming, RustwxRenderError> {
+        // A style chosen by name draws the finished request itself (`atlas_hook.rs`). With none this is one atomic load.
+        if let Some(painter) = atlas_hook::painter() {
+            if let Some((picture, place)) = painter.paint(request).map_err(RustwxRenderError::Style)? {
+                let slug = request.drawn_as.as_deref().or(request.field.product.as_named()).unwrap_or("");
+                let mut saved = save_look_png_profile_with_options(&picture, output_path, png_options, painter.word(slug))?;
+                saved.georeference_absent_reason = place.is_none().then(|| "this style's projection has no name in the georeference record".to_owned());
+                saved.georeference = place;
+                return Ok(saved);
+            }
+        }
         let total_start = Instant::now();
         let (bytes, state_timing, png_timing) =
             with_render_state_profile_with_style(request, plot_style, |data, ny, nx, opts| {
@@ -851,10 +857,13 @@ impl RustRenderer {
             })?;
         let path = output_path;
         let write_start = Instant::now();
-        std::fs::write(path, bytes).map_err(|source| RustwxRenderError::WriteFile {
+        let file_timed = rustwx_core::timings::span("draw", "file");
+        std::fs::write(path, &bytes).map_err(|source| RustwxRenderError::WriteFile {
             path: path.display().to_string(),
             source,
         })?;
+        drop(file_timed);
+        LAST_WRITTEN.with(|last| last.replace(Some((path.to_path_buf(), bytes))));
         let file_write_ms = write_start.elapsed().as_millis();
         let mut png_timing = png_timing;
         png_timing.png_write_ms = file_write_ms;
@@ -876,8 +885,22 @@ impl RustRenderer {
                 "path": path, "timing": &timing, "cuda": cuda_rasterize_stats(),
             }));
         }
+        if rustwx_core::timings::on() {
+            rustwx_core::timings::row("image", &path.display().to_string(), &timing.stages().to_string());
+        }
         Ok(timing)
     }
+}
+
+thread_local! {
+    /// The picture this thread wrote last, until somebody takes it.
+    static LAST_WRITTEN: RefCell<Option<(std::path::PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+/// The bytes of the picture this thread has just written to `path`, handed over once. The publication of a map names
+/// its length and its hash; it read the file back from the disk for them.
+pub fn take_written_png(path: &Path) -> Option<Vec<u8>> {
+    LAST_WRITTEN.with(|last| last.take()).filter(|(written, _)| written == path).map(|(_, bytes)| bytes)
 }
 
 pub fn render_png(request: &MapRenderRequest) -> Result<Vec<u8>, RustwxRenderError> {
@@ -1088,8 +1111,12 @@ pub(crate) fn fill_colormap(
 ) -> LeveledColormap {
     // A theme may name this product's colormap; the scale keeps its own
     // levels, extend mode and mask, only the colours are replaced.
-    let themed_scale =
-        theme::active_theme().product_scale_override(&request.field.product, &request.scale, request.units);
+    let themed_scale = theme::active_theme().product_scale_override_from(
+        &request.field.product,
+        &request.scale,
+        &request.range_colours,
+        request.units,
+    );
     let cmap = if overlay_only {
         blank_fill_colormap()
     } else if difference::drawing_stepped()
@@ -1178,6 +1205,17 @@ pub fn save_rgba_png_profile_with_options<P: AsRef<Path>>(
     output_path: P,
     png_options: &PngWriteOptions,
 ) -> Result<RenderSaveTiming, RustwxRenderError> {
+    save_look_png_profile_with_options(image, output_path, png_options, None)
+}
+
+/// [`save_rgba_png_profile_with_options`] for a picture in another look, whose word goes into the file's head
+/// ([`atlas_hook::signed`]).
+pub fn save_look_png_profile_with_options<P: AsRef<Path>>(
+    image: &RgbaImage,
+    output_path: P,
+    png_options: &PngWriteOptions,
+    look: Option<String>,
+) -> Result<RenderSaveTiming, RustwxRenderError> {
     if let Some(refusal) = difference::refuse_composed(output_path.as_ref()) {
         return Err(refusal);
     }
@@ -1186,6 +1224,7 @@ pub fn save_rgba_png_profile_with_options<P: AsRef<Path>>(
     }
     let total_start = Instant::now();
     let (bytes, png_encode_ms) = encode_rgba_png_profile_with_options(image, png_options);
+    let bytes = match look { Some(word) => atlas_hook::signed(bytes, &word), None => bytes };
     let path = output_path.as_ref();
     // Experimental, off unless RUSTWX_THUMBS is set (thumb.rs).
     thumb::write_beside(image, path);
@@ -1281,8 +1320,8 @@ fn with_render_state_profile_with_style<T>(
 
         let projected_grid_start = Instant::now();
         let projected_grid = projected_domain.map(|domain| ProjectedGrid {
-            x: scratch.fill_f64_from_f64(&domain.x),
-            y: scratch.fill_f64_from_f64(&domain.y),
+            x: domain.x.clone(),
+            y: domain.y.clone(),
             ny: shape.ny,
             nx: shape.nx,
         });
@@ -1324,46 +1363,14 @@ fn with_render_state_profile_with_style<T>(
         });
 
         let projected_lines_start = Instant::now();
-        let mut projected_lines = Vec::with_capacity(request.projected_lines.len());
-        for line in &request.projected_lines {
-            projected_lines.push(ProjectedPolyline {
-                points: scratch.fill_point_buffer(&line.points),
-                color: line.color.into(),
-                width: line.width,
-                role: line.role,
-            });
-        }
+        let projected_lines = request.projected_lines.clone();
         let projected_lines_ms = projected_lines_start.elapsed().as_millis();
 
         let projected_polygons_start = Instant::now();
-        let mut projected_polygons = Vec::with_capacity(request.projected_polygons.len());
-        for poly in &request.projected_polygons {
-            let rings = poly
-                .rings
-                .iter()
-                .map(|ring| scratch.fill_point_buffer(ring))
-                .collect();
-            projected_polygons.push(ProjectedPolygon {
-                rings,
-                color: poly.color.into(),
-                role: poly.role,
-            });
-        }
+        let projected_polygons = request.projected_polygons.clone();
         let projected_polygons_ms = projected_polygons_start.elapsed().as_millis();
 
-        let mut projected_data_polygons = Vec::with_capacity(request.projected_data_polygons.len());
-        for poly in &request.projected_data_polygons {
-            let rings = poly
-                .rings
-                .iter()
-                .map(|ring| scratch.fill_point_buffer(ring))
-                .collect();
-            projected_data_polygons.push(ProjectedPolygon {
-                rings,
-                color: poly.color.into(),
-                role: poly.role,
-            });
-        }
+        let projected_data_polygons = request.projected_data_polygons.clone();
 
         // A size class past standard draws its labels at the class's
         // scale, the way it draws the header and the bar: a large frame
@@ -1473,7 +1480,8 @@ fn with_render_state_profile_with_style<T>(
                 projection,
                 extent: MapExtent { x_min: domain.extent.x_min, x_max: domain.extent.x_max,
                     y_min: domain.extent.y_min, y_max: domain.extent.y_max },
-                lat_lon: request.field.grid.lat_deg.iter().copied().zip(request.field.grid.lon_deg.iter().copied()).collect(),
+                lat_deg: request.field.grid.lat_deg.clone(),
+                lon_deg: request.field.grid.lon_deg.clone(),
             })
         });
         let mut barbs = Vec::with_capacity(request.wind_barbs.len());
@@ -1555,7 +1563,9 @@ fn with_render_state_profile_with_style<T>(
             supersampled_by: 1,
             supersample_sharpen: !category_map
                 && plot_style.supersample_sharpen(request.supersample_sharpen),
-            raster_sample_mode: if category_map || cell_sharp {
+            // Ready colours are not the legend's codes (a paintball's areas are mixed from the colours of the members its
+            // legend lists), so they take the mode their own map asks for.
+            raster_sample_mode: if (category_map || cell_sharp) && request.rgba_grid.is_none() {
                 RasterSampleMode::Nearest
             } else {
                 request.raster_sample_mode
@@ -1642,6 +1652,14 @@ pub fn build_colormap(scale: &ColorScale, options: ColormapBuildOptions) -> Leve
         && neutral_band::has_neutral_band(&discrete.levels, &colors)
     {
         neutral_band::settle(&mut cmap, &colors, options.render_density.palette_multiplier);
+    }
+    // A dewpoint, relative humidity or infrared ladder changes hue on the value, on the map and on the bar.
+    if !cmap.categories
+        && !cmap.equal_bands
+        && options.legend.mode != LegendMode::FlatSteps
+        && let Some(hues) = hue_edges::hues_of(&discrete.levels, &colors)
+    {
+        hue_edges::settle(&mut cmap, &colors, &hues);
     }
     cmap
 }
@@ -1877,8 +1895,8 @@ pub fn draw_right_text_line_with_factor(
 
 /// The grid's latitudes when it reaches south of the equator, for the side its barbs' feathers are on; `None` for a grid
 /// wholly north of it and for a flat model plane (`cartesian`), whose coordinates are kilometres.
-fn southern_latitudes(grid: &crate::request::LatLonGrid, cartesian: bool) -> Option<std::sync::Arc<Vec<f32>>> {
-    (!cartesian && grid.lat_deg.iter().any(|lat| *lat < 0.0)).then(|| std::sync::Arc::new(grid.lat_deg.to_vec()))
+fn southern_latitudes(grid: &crate::request::LatLonGrid, cartesian: bool) -> Option<SharedVec<f32>> {
+    (!cartesian && grid.lat_deg.iter().any(|lat| *lat < 0.0)).then(|| grid.lat_deg.clone())
 }
 
 /// Whether the map draws a pole of a whole-globe grid as a line, as a Robinson or a plate carree map does: its last

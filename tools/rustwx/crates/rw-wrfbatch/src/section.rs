@@ -1120,8 +1120,12 @@ impl Native3D {
                 file.nx
             ));
         };
+        let mut data = out.data;
+        if let Some(row) = rustwx_products::fast_sbm_radar::row(name) {
+            data.iter_mut().filter(|value| !row.holds(**value)).for_each(|value| *value = f64::NAN);
+        }
         Ok(Self {
-            data: out.data,
+            data,
             nz,
             cells,
             units: out.units,
@@ -1263,6 +1267,9 @@ fn sample_columns(
 /// Units and scale for a named field, by `getvar`'s answer first and by
 /// the WRF naming convention when it has none.
 fn units_and_scale(name: &str, reported: &str) -> (String, f64) {
+    if let Some(row) = rustwx_products::fast_sbm_radar::row(name) {
+        return (row.units.to_string(), 1.0);
+    }
     let upper = name.to_ascii_uppercase();
     if upper.starts_with('Q') && !upper.starts_with("QN") {
         return ("g kg-1".to_string(), 1000.0);
@@ -1348,6 +1355,8 @@ pub enum FieldFamily {
     Moisture,
     /// A sum that crosses families, or a hydrometeor total.
     Condensate,
+    /// A radar moment with a table of its own, drawn over the table's range.
+    Radar(rustwx_render::RadarTable),
     Other,
 }
 
@@ -1384,7 +1393,7 @@ impl FieldFamily {
             Self::Tracer => xs::Color::rgba(240, 118, 0, 235),
             Self::Condensate => xs::Color::rgba(112, 56, 200, 235),
             Self::Moisture => xs::Color::rgba(0, 110, 140, 235),
-            Self::Temperature | Self::Other => return None,
+            Self::Temperature | Self::Radar(_) | Self::Other => return None,
         })
     }
 }
@@ -1398,6 +1407,9 @@ const NEUTRAL_OVERLAY_INKS: [xs::Color; 3] = [
 
 /// One field name's family.
 fn name_family(name: &str) -> FieldFamily {
+    if let Some(table) = rustwx_products::fast_sbm_radar::row(name).and_then(|row| row.table) {
+        return FieldFamily::Radar(table);
+    }
     let upper = name.trim().to_ascii_uppercase();
     match upper.as_str() {
         "QICE" | "QI" | "QSNOW" | "QS" | "QGRAUP" | "QGRAUPEL" | "QG" | "QHAIL" | "QH"
@@ -1478,6 +1490,7 @@ pub fn family_palette(family: FieldFamily, bands: usize) -> Vec<xs::Color> {
                 .map(|c| xs::Color::rgba(c.r, c.g, c.b, c.a))
                 .collect();
         }
+        FieldFamily::Radar(table) => return radar_ramp(table, radar_range(table), bands),
         FieldFamily::LiquidWater => xs::CrossSectionPalette::CloudWater,
         FieldFamily::Ice => xs::CrossSectionPalette::CloudIce,
         FieldFamily::VerticalVelocity => xs::CrossSectionPalette::Omega,
@@ -1486,6 +1499,24 @@ pub fn family_palette(family: FieldFamily, bands: usize) -> Vec<xs::Color> {
         FieldFamily::Condensate | FieldFamily::Other => xs::CrossSectionPalette::TotalCondensate,
     };
     named.sampled_colors(bands)
+}
+
+/// The range a radar moment's bar covers when the product names none, so that every cut of a series has one bar.
+fn radar_range(table: rustwx_render::RadarTable) -> (f32, f32) {
+    match table.moment_scale() {
+        Some((scale, _)) => (scale.levels[0] as f32, scale.levels[scale.levels.len() - 1] as f32),
+        None => (0.0, 75.0),
+    }
+}
+
+/// The table's own colours from one value to another.
+fn radar_ramp(table: rustwx_render::RadarTable, (lo, hi): (f32, f32), bands: usize) -> Vec<xs::Color> {
+    (0..bands)
+        .map(|band| {
+            let c = table.sample(f64::from(lo + (hi - lo) * (band as f32 + 0.5) / bands as f32));
+            xs::Color::rgba(c.r, c.g, c.b, c.a)
+        })
+        .collect()
 }
 
 /// Theme-driven request: canvas and inks from the theme, the renderer's
@@ -2108,7 +2139,19 @@ pub fn render_sections(
                         .as_deref()
                         .and_then(|levels| {
                             named_fill_range(levels, family.is_diverging(), product.fill.log)
+                        })
+                        .or(match family {
+                            // What is not measured is missing, so nothing at the bottom of the bar is absence.
+                            FieldFamily::Radar(table) => {
+                                let (lo, hi) = radar_range(table);
+                                Some(DrawnFill { lo, hi, absence: false, rule: FillRangeRule::Named })
+                            }
+                            _ => None,
                         });
+                    let named_range = named_range.map(|drawn| match family {
+                        FieldFamily::Radar(_) => DrawnFill { absence: false, ..drawn },
+                        _ => drawn,
+                    });
                     let drawn_range = match (named_range, fill_has_signal) {
                         (Some(named), _) => Some(named),
                         (None, true) => section.finite_range().map(|(min, max)| {
@@ -2121,7 +2164,10 @@ pub fn render_sections(
                         }),
                         (None, false) => None,
                     };
-                    let ramp = fill_palette(config.theme, product, family, bands);
+                    let ramp = match (family, drawn_range) {
+                        (FieldFamily::Radar(table), Some(drawn)) => radar_ramp(table, (drawn.lo, drawn.hi), bands.max(64)),
+                        _ => fill_palette(config.theme, product, family, bands),
+                    };
                     let ramp = if drawn_range
                         .map_or(!family.is_diverging(), |drawn| drawn.absence)
                     {

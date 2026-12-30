@@ -172,14 +172,14 @@ fn frame(path: &Path, surface_physics: i32) -> Result<Frame> {
             },
         )?
     };
-    let ice = numeric(
-        &f,
-        if f.variable("SEAICE").is_some() {
-            "SEAICE"
-        } else {
-            "XICE"
-        },
-    )?;
+    // Without an ice field (flag_xice and flag_seaice 0) real.exe has none.
+    let ice = if f.variable("SEAICE").is_some() {
+        numeric(&f, "SEAICE")?
+    } else if f.variable("XICE").is_some() {
+        numeric(&f, "XICE")?
+    } else {
+        vec![0.; n]
+    };
     if !have_sst && f.variable("TSK").is_none() && ice.par_iter().any(|ice| *ice > 0.) {
         return Err("SST is absent on iced water: supply initialized TSK; raw SKINTEMP has not undergone WRF's sea-ice surface initialization".into());
     }
@@ -227,9 +227,19 @@ fn frame(path: &Path, surface_physics: i32) -> Result<Frame> {
             2 => (0., 100.),
             _ => (0., 1.),
         };
+        // Metgrid writes SST 0 (METGRID.TBL fill_missing) on water its source
+        // has no sea for: an ERA5 coast, an inland lake. WRF's sst_update
+        // passes that value by (250 < SST < 350, module_surface_driver.F), and
+        // so does the surface stage, so the water keeps the temperature it has.
+        // Not under sea ice: there the ice step mixes SST into the skin.
         if v.par_iter()
             .zip(&land)
-            .any(|(v, l)| (k >= 2 || *l < 0.5) && (!v.is_finite() || *v < lo || *v > hi))
+            .zip(&fields[1])
+            .any(|((v, l), ice)| {
+                (k >= 2 || *l < 0.5)
+                    && !(k == 0 && have_sst && *v == 0. && *ice == 0.)
+                    && (!v.is_finite() || *v < lo || *v > hi)
+            })
         {
             return Err(format!(
                 "{} contains invalid values on its surface ownership; supply initialized surface fields rather than guessing a repair",
@@ -429,6 +439,60 @@ mod tests {
                 want.map(f32::to_bits)
             );
             // Fixtures remain in TMPDIR for the test runner's cleanup.
+        }
+    }
+    #[test]
+    fn water_without_a_source_sea_and_a_source_without_ice() {
+        // An ERA5 met_em on a coast: SST 0 on one water cell and no SEAICE.
+        // sst_update = 1 stopped on either before the forecast began.
+        // SST 0 under sea ice stays refused: the ice step would use it.
+        for (case, sst, ice, taken) in [
+            ("fill", 0.0_f32, None, true),
+            ("celsius", 21.0, None, false),
+            ("open", 0.0, Some(0.0_f32), true),
+            ("iced", 0.0, Some(0.5), false),
+        ] {
+            let p = std::env::temp_dir().join(format!(
+                "wrf-surface-coast-{}-{case}.nc",
+                std::process::id()
+            ));
+            let mut s = Schema::new(NcFormat::Offset64);
+            s.put_global_attr("FLAG_SST", AttrValue::Ints(vec![1]))
+                .unwrap();
+            let t = s.def_dim("Time", 1, false).unwrap();
+            let c = s.def_dim("DateStrLen", 19, false).unwrap();
+            let y = s.def_dim("south_north", 1, false).unwrap();
+            let x = s.def_dim("west_east", 3, false).unwrap();
+            let tv = s.def_var("Times", NcType::Char, &[t, c]).unwrap();
+            let mut values = vec![
+                ("XLAT_M", [30., 30., 30.]),
+                ("XLONG_M", [-80., -79., -78.]),
+                ("LANDMASK", [1., 0., 0.]),
+                ("SST", [0., sst, 296.]),
+                ("SKINTEMP", [300., 299., 298.]),
+                ("VEGFRA", [30., 0., 0.]),
+                ("ALBBCK", [0.2, 0.08, 0.08]),
+            ];
+            if let Some(ice) = ice {
+                values.push(("SEAICE", [0., ice, 0.]));
+            }
+            let ids: Vec<_> = values
+                .iter()
+                .map(|(n, _)| s.def_var(n, NcType::Float, &[t, y, x]).unwrap())
+                .collect();
+            let mut w = NcWriter::create(&p, s).unwrap();
+            w.write_var(tv, VarData::Char(b"2019-09-04_21:00:00"))
+                .unwrap();
+            for (id, (_, v)) in ids.into_iter().zip(&values) {
+                w.write_var(id, VarData::F32(v)).unwrap();
+            }
+            w.finish().unwrap();
+            let got = frame(&p, 2);
+            assert_eq!(got.is_ok(), taken, "{case}: {:?}", got.as_ref().err());
+            if let Ok(got) = got {
+                assert_eq!(got.fields[0], [0., 0., 296.]);
+                assert_eq!(got.fields[1], [0.; 3]);
+            }
         }
     }
     #[test]

@@ -140,7 +140,7 @@ fn seam_free_pieces(field: &Field2D, domain: &ProjectedDomain) -> Vec<(Field2D, 
         let shape = crate::GridShape::new(columns.len(), ny).ok()?;
         let grid = crate::LatLonGrid::new(shape, lat, lon).ok()?;
         let field = Field2D { product: field.product.clone(), units: field.units.clone(), grid, values };
-        Some((field, ProjectedDomain { x, y, extent: domain.extent.clone() }))
+        Some((field, ProjectedDomain { x: x.into(), y: y.into(), extent: domain.extent.clone() }))
     };
     let own = |i: usize| Column { i, inside: i, beside: i, out: 0.0 };
     let round = crate::extrema::GridPlaces::new(&field.grid.lat_deg, &field.grid.lon_deg, nx, ny).is_some_and(|p| p.wraps);
@@ -419,8 +419,8 @@ mod tests {
 
     fn sample_domain() -> ProjectedDomain {
         ProjectedDomain {
-            x: vec![-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0],
-            y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+            x: vec![-1.0, 0.0, 1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0].into(),
+            y: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0].into(),
             extent: ProjectedExtent {
                 x_min: -1.0,
                 x_max: 1.0,
@@ -469,7 +469,7 @@ mod tests {
             let values: Vec<f32> = x.iter().zip(&lat).map(|(x, lat)| if *lat > 50.0 && x.abs() > 160.0 { 1.0 } else { -1.0 }).collect();
             let grid = LatLonGrid::new(GridShape::new(nx, ny).unwrap(), lat, lon).unwrap();
             let field = Field2D::new(ProductKey::named("mask"), "1", grid, values).unwrap();
-            let domain = ProjectedDomain { x, y, extent: ProjectedExtent { x_min: -180.0, x_max: 180.0, y_min: -90.0, y_max: 90.0 } };
+            let domain = ProjectedDomain { x: x.into(), y: y.into(), extent: ProjectedExtent { x_min: -180.0, x_max: 180.0, y_min: -90.0, y_max: 90.0 } };
             let scale = ColorScale::Discrete(DiscreteColorScale {
                 levels: vec![0.0, 2.0],
                 colors: vec![Color::BLACK],

@@ -349,6 +349,7 @@ where
                 return Ok((Some(triplet.sb), Some(triplet.ml), Some(triplet.mu)));
             }
             let sb = if requirements.sb {
+                let _timed = rustwx_core::timings::span("lane", "sb");
                 Some(compute_sbcape_cin(
                     grid,
                     make_volume()?,
@@ -359,6 +360,7 @@ where
                 None
             };
             let ml = if requirements.ml {
+                let _timed = rustwx_core::timings::span("lane", "ml");
                 Some(compute_mlcape_cin(
                     grid,
                     make_volume()?,
@@ -369,6 +371,7 @@ where
                 None
             };
             let mu = if requirements.mu {
+                let _timed = rustwx_core::timings::span("lane", "mu");
                 Some(compute_mucape_cin(
                     grid,
                     make_volume()?,
@@ -383,20 +386,25 @@ where
         || -> Result<IndependentOutputs, TaskError> {
             let mut outputs = IndependentOutputs::default();
             if requirements.dcape {
+                let _timed = rustwx_core::timings::span("lane", "dcape");
                 outputs.dcape_jkg = Some(compute_dcape(grid, make_volume()?, surface_inputs)?);
             }
             if requirements.surface_thermo {
+                let _timed = rustwx_core::timings::span("lane", "surface_thermo");
                 outputs.surface_thermo = Some(compute_surface_thermo(grid, surface_inputs)?);
             }
             if requirements.lifted_index {
+                let _timed = rustwx_core::timings::span("lane", "lifted_index");
                 outputs.lifted_index_c =
                     Some(compute_lifted_index(grid, make_volume()?, surface_inputs)?);
             }
             if requirements.lapse_rate_700_500 {
+                let _timed = rustwx_core::timings::span("lane", "lapse_rate_700_500");
                 outputs.lapse_rate_700_500_cpkm =
                     Some(compute_lapse_rate_700_500(grid, make_volume()?)?);
             }
             if requirements.lapse_rate_0_3km {
+                let _timed = rustwx_core::timings::span("lane", "lapse_rate_0_3km");
                 outputs.lapse_rate_0_3km_cpkm = Some(compute_lapse_rate_0_3km(
                     grid,
                     make_volume()?,
@@ -404,21 +412,26 @@ where
                 )?);
             }
             if requirements.shear_01km {
+                let _timed = rustwx_core::timings::span("lane", "shear_01km");
                 outputs.shear_01km_ms = Some(compute_shear_01km(make_wind()?)?);
             }
             if requirements.shear_06km {
+                let _timed = rustwx_core::timings::span("lane", "shear_06km");
                 outputs.shear_06km_ms = Some(compute_shear_06km(make_wind()?)?);
             }
             if requirements.srh_01km {
+                let _timed = rustwx_core::timings::span("lane", "srh_01km");
                 outputs.srh_01km_m2s2 =
                     Some(compute_srh_01km_hemispheric(make_wind()?, surface.lat())?);
             }
             if requirements.srh_03km {
+                let _timed = rustwx_core::timings::span("lane", "srh_03km");
                 outputs.srh_03km_m2s2 =
                     Some(compute_srh_03km_hemispheric(make_wind()?, surface.lat())?);
             }
             if requirements.needs_grid_spacing() {
                 if requirements.temperature_advection_700mb {
+                    let _timed = rustwx_core::timings::span("lane", "temperature_advection_700mb");
                     outputs.temperature_advection_700mb_cph =
                         Some(compute_temperature_advection_cph(
                             surface,
@@ -430,6 +443,7 @@ where
                         )?);
                 }
                 if requirements.temperature_advection_850mb {
+                    let _timed = rustwx_core::timings::span("lane", "temperature_advection_850mb");
                     outputs.temperature_advection_850mb_cph =
                         Some(compute_temperature_advection_cph(
                             surface,
@@ -471,6 +485,7 @@ fn assemble_derived_outputs<S>(
 where
     S: SurfaceFieldSet,
 {
+    let _timed = rustwx_core::timings::span("lane", "composites");
     let (sb, ml, mu) = parcels;
     let mut computed = DerivedComputedFields::default();
 
@@ -684,21 +699,26 @@ where
     };
     let mut wind_outputs = IndependentOutputs::default();
     if requirements.shear_01km {
+        let _timed = rustwx_core::timings::span("lane", "shear_01km");
         wind_outputs.shear_01km_ms = Some(compute_shear_01km(make_wind()?)?);
     }
     if requirements.shear_06km {
+        let _timed = rustwx_core::timings::span("lane", "shear_06km");
         wind_outputs.shear_06km_ms = Some(compute_shear_06km(make_wind()?)?);
     }
     if requirements.srh_01km {
+        let _timed = rustwx_core::timings::span("lane", "srh_01km");
         wind_outputs.srh_01km_m2s2 =
             Some(compute_srh_01km_hemispheric(make_wind()?, surface.lat())?);
     }
     if requirements.srh_03km {
+        let _timed = rustwx_core::timings::span("lane", "srh_03km");
         wind_outputs.srh_03km_m2s2 =
             Some(compute_srh_03km_hemispheric(make_wind()?, surface.lat())?);
     }
     if requirements.needs_grid_spacing() {
         if requirements.temperature_advection_700mb {
+            let _timed = rustwx_core::timings::span("lane", "temperature_advection_700mb");
             wind_outputs.temperature_advection_700mb_cph = Some(
                 compute_temperature_advection_cph(
                     surface,
@@ -712,6 +732,7 @@ where
             );
         }
         if requirements.temperature_advection_850mb {
+            let _timed = rustwx_core::timings::span("lane", "temperature_advection_850mb");
             wind_outputs.temperature_advection_850mb_cph = Some(
                 compute_temperature_advection_cph(
                     surface,
@@ -763,6 +784,7 @@ where
                 return Ok((Some(triplet.sb), Some(triplet.ml), Some(triplet.mu)));
             }
             let sb = if requirements.sb {
+                let _timed = rustwx_core::timings::span("lane", "sb");
                 Some(compute_sbcape_cin(
                     grid,
                     make_volume()?,
@@ -773,6 +795,7 @@ where
                 None
             };
             let ml = if requirements.ml {
+                let _timed = rustwx_core::timings::span("lane", "ml");
                 Some(compute_mlcape_cin(
                     grid,
                     make_volume()?,
@@ -783,6 +806,7 @@ where
                 None
             };
             let mu = if requirements.mu {
+                let _timed = rustwx_core::timings::span("lane", "mu");
                 Some(compute_mucape_cin(
                     grid,
                     make_volume()?,
@@ -797,20 +821,25 @@ where
         || -> Result<IndependentOutputs, TaskError> {
             let mut outputs = IndependentOutputs::default();
             if requirements.dcape {
+                let _timed = rustwx_core::timings::span("lane", "dcape");
                 outputs.dcape_jkg = Some(compute_dcape(grid, make_volume()?, surface_inputs)?);
             }
             if requirements.surface_thermo {
+                let _timed = rustwx_core::timings::span("lane", "surface_thermo");
                 outputs.surface_thermo = Some(compute_surface_thermo(grid, surface_inputs)?);
             }
             if requirements.lifted_index {
+                let _timed = rustwx_core::timings::span("lane", "lifted_index");
                 outputs.lifted_index_c =
                     Some(compute_lifted_index(grid, make_volume()?, surface_inputs)?);
             }
             if requirements.lapse_rate_700_500 {
+                let _timed = rustwx_core::timings::span("lane", "lapse_rate_700_500");
                 outputs.lapse_rate_700_500_cpkm =
                     Some(compute_lapse_rate_700_500(grid, make_volume()?)?);
             }
             if requirements.lapse_rate_0_3km {
+                let _timed = rustwx_core::timings::span("lane", "lapse_rate_0_3km");
                 outputs.lapse_rate_0_3km_cpkm = Some(compute_lapse_rate_0_3km(
                     grid,
                     make_volume()?,
@@ -986,6 +1015,7 @@ where
     S: SurfaceFieldSet,
     P: PressureFieldSet,
 {
+    let _timed = rustwx_core::timings::span("lane", "height_agl");
     let n2d = grid.len();
     let orog_m = surface.orog_m();
     let mut height_agl_3d = vec![0.0f64; pressure.gh_m_3d().len()];

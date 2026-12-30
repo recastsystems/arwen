@@ -456,7 +456,10 @@ fn planes(
     let (sin, cos) = rayon::join(
         || {
             if file.has_var("SINALPHA") {
-                masked_read(file, &metadata, "SINALPHA", t)
+                masked_read(file, &metadata, "SINALPHA", t).and_then(|mut sin| {
+                    file.earth_sines(&mut sin, t).map_err(err)?;
+                    Ok(sin)
+                })
             } else {
                 file.sinalpha(t).map(|v| v.to_vec()).map_err(err)
             }
@@ -707,7 +710,7 @@ fn draw(
     let out = r
         .out
         .join(&r.domain)
-        .join(&slug)
+        .join(rustwx_render::atlas_hook::filed(&slug))
         .join(&stamp[..8])
         .join(format!("{stamp}.png"));
     std::fs::create_dir_all(out.parent().unwrap()).map_err(err)?;

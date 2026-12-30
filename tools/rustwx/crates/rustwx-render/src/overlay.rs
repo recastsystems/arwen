@@ -1,5 +1,4 @@
 use crate::color::Rgba;
-use crate::presentation::{LineworkRole, PolygonRole};
 use crate::projection::ProjectionProjector;
 use crate::request::{
     GeographicClipBounds, ProjectedLabelPlacement, ProjectedMarkerShape,
@@ -16,8 +15,8 @@ pub struct MapExtent {
 
 #[derive(Clone, Debug)]
 pub struct ProjectedGrid {
-    pub x: Vec<f64>,
-    pub y: Vec<f64>,
+    pub x: crate::SharedVec<f64>,
+    pub y: crate::SharedVec<f64>,
     pub ny: usize,
     pub nx: usize,
 }
@@ -49,13 +48,8 @@ impl MapExtent {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct ProjectedPolyline {
-    pub points: Vec<(f64, f64)>,
-    pub color: Rgba,
-    pub width: u32,
-    pub role: LineworkRole,
-}
+/// The base map's lines and fills are drawn from the request's own list, not from a copy of it.
+pub use crate::request::{ProjectedLineOverlay as ProjectedPolyline, ProjectedPolygonFill as ProjectedPolygon};
 
 #[derive(Clone, Debug)]
 pub struct ProjectedPointOverlay {
@@ -66,16 +60,6 @@ pub struct ProjectedPointOverlay {
     pub width_px: u32,
     pub shape: ProjectedMarkerShape,
     pub fill: Option<Rgba>,
-}
-
-/// A filled polygon in projected map coordinates. The first ring is the outer
-/// boundary; additional rings punch holes (inlets/lakes). Typically sourced
-/// from Natural Earth land/ocean/lake shapefiles.
-#[derive(Clone, Debug)]
-pub struct ProjectedPolygon {
-    pub rings: Vec<Vec<(f64, f64)>>,
-    pub color: Rgba,
-    pub role: PolygonRole,
 }
 
 #[derive(Clone, Debug)]
@@ -142,7 +126,19 @@ pub struct ContourOverlay {
 pub struct DirectionProjection {
     pub projection: crate::georeference::ResolvedProjection,
     pub extent: MapExtent,
-    pub lat_lon: Vec<(f32, f32)>,
+    pub lat_deg: crate::SharedVec<f32>,
+    pub lon_deg: crate::SharedVec<f32>,
+}
+
+impl DirectionProjection {
+    pub fn points(&self) -> usize {
+        self.lat_deg.len().min(self.lon_deg.len())
+    }
+
+    /// The latitude and longitude of a grid point.
+    pub fn at(&self, idx: usize) -> Option<(f32, f32)> {
+        Some((*self.lat_deg.get(idx)?, *self.lon_deg.get(idx)?))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -150,7 +146,7 @@ pub struct BarbOverlay {
     pub direction_projection: Option<std::sync::Arc<DirectionProjection>>,
     /// Each grid point's latitude when the grid reaches south of the equator: a barb there has its feathers on the
     /// southern side (`draw::draw_wind_barb_sided`). None draws every barb the northern way.
-    pub latitude_deg: Option<std::sync::Arc<Vec<f32>>>,
+    pub latitude_deg: Option<crate::SharedVec<f32>>,
     pub direction_arrows: bool,
     /// Speed-scaled arrows in place of barbs (`WindBarbLayer::quiver`).
     pub quiver: Option<crate::request::QuiverStyle>,

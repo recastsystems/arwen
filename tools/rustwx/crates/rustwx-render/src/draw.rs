@@ -1,32 +1,38 @@
 use crate::color::Rgba;
+use crate::ink::Canvas;
 use image::RgbaImage;
 
+/// Lay `color` over an opaque pixel: `color * a + pixel * (1 - a)`, to the nearest whole step, by whole numbers. The
+/// sum over 255 never ends in a half (twice the sum is even, 255 is odd), so this is the rounded real result exactly
+/// (tested for every alpha, colour and pixel).
+#[inline]
+pub(crate) fn blend_rgba(pixel: &mut [u8; 4], color: [u8; 4]) {
+    let alpha = u32::from(color[3]);
+    if alpha == 255 {
+        *pixel = color;
+        return;
+    }
+    if alpha == 0 {
+        return;
+    }
+    for k in 0..3 {
+        pixel[k] = ((u32::from(color[k]) * alpha + u32::from(pixel[k]) * (255 - alpha) + 127) / 255) as u8;
+    }
+    pixel[3] = 255;
+}
+
+#[inline]
 pub fn blend_pixel(img: &mut RgbaImage, x: i32, y: i32, color: Rgba) {
     if x < 0 || y < 0 || (x as u32) >= img.width() || (y as u32) >= img.height() {
         return;
     }
-
-    if color.a == 255 {
-        img.put_pixel(x as u32, y as u32, color.to_image_rgba());
-        return;
-    }
-    if color.a == 0 {
-        return;
-    }
-
-    let dst = img.get_pixel(x as u32, y as u32).0;
-    let alpha = color.a as f64 / 255.0;
-    let inv = 1.0 - alpha;
-    let blended = image::Rgba([
-        (color.r as f64 * alpha + dst[0] as f64 * inv).round() as u8,
-        (color.g as f64 * alpha + dst[1] as f64 * inv).round() as u8,
-        (color.b as f64 * alpha + dst[2] as f64 * inv).round() as u8,
-        255,
-    ]);
-    img.put_pixel(x as u32, y as u32, blended);
+    let at = (y as usize * img.width() as usize + x as usize) * 4;
+    let pixels: &mut [u8] = img.as_mut();
+    let pixel: &mut [u8; 4] = (&mut pixels[at..at + 4]).try_into().expect("four bytes");
+    blend_rgba(pixel, [color.r, color.g, color.b, color.a]);
 }
 
-fn blend_pixel_coverage(img: &mut RgbaImage, x: i32, y: i32, color: Rgba, coverage: f64) {
+fn blend_pixel_coverage<C: Canvas>(img: &mut C, x: i32, y: i32, color: Rgba, coverage: f64) {
     if coverage <= 0.0 || color.a == 0 {
         return;
     }
@@ -34,15 +40,7 @@ fn blend_pixel_coverage(img: &mut RgbaImage, x: i32, y: i32, color: Rgba, covera
     if scaled_alpha == 0 {
         return;
     }
-    blend_pixel(
-        img,
-        x,
-        y,
-        Rgba {
-            a: scaled_alpha,
-            ..color
-        },
-    );
+    img.blend(x, y, Rgba { a: scaled_alpha, ..color });
 }
 
 pub fn draw_circle_fill_aa(img: &mut RgbaImage, cx: f64, cy: f64, radius: f64, color: Rgba) {
@@ -106,66 +104,108 @@ pub fn draw_circle_stroke_aa(
     }
 }
 
-fn distance_to_segment(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64) -> f64 {
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let len_sq = dx * dx + dy * dy;
-    if len_sq <= 1e-12 {
-        let ox = px - x0;
-        let oy = py - y0;
-        return (ox * ox + oy * oy).sqrt();
-    }
-
-    let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj_x = x0 + t * dx;
-    let proj_y = y0 + t * dy;
-    let ox = px - proj_x;
-    let oy = py - proj_y;
-    (ox * ox + oy * oy).sqrt()
+/// Run `body` compiled for the wide registers this processor has. The arithmetic is the same: nothing is fused and
+/// nothing is reordered, only done several pixels at a time.
+macro_rules! on_wide_registers {
+    ($(#[$doc:meta])* fn $name:ident<$C:ident: $bound:ident>($($arg:ident: $ty:ty),* $(,)?) $body:block) => {
+        $(#[$doc])*
+        #[allow(clippy::too_many_arguments)]
+        fn $name<$C: $bound>($($arg: $ty),*) {
+            #[inline(always)]
+            #[allow(clippy::too_many_arguments)]
+            fn plain<$C: $bound>($($arg: $ty),*) $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                #[allow(clippy::too_many_arguments)]
+                unsafe fn wide<$C: $bound>($($arg: $ty),*) {
+                    plain($($arg),*)
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: the processor has AVX2, asked for in the line above.
+                    return unsafe { wide($($arg),*) };
+                }
+            }
+            plain($($arg),*)
+        }
+    };
 }
 
-fn stroke_coverage(distance: f64, width: u32) -> f64 {
-    let half_width = width.max(1) as f64 * 0.5;
-    (half_width + 0.5 - distance).clamp(0.0, 1.0)
-}
+on_wide_registers! {
+    /// The segment's ink on every pixel near it: how far the pixel's centre is from the segment gives how much.
+    fn draw_line_aa_kernel<C: Canvas>(
+        img: &mut C,
+        x0: f64,
+        y0: f64,
+        x1: f64,
+        y1: f64,
+        color: Rgba,
+        width: u32,
+        clip: Option<(i32, i32, i32, i32)>,
+    ) {
+        if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() || color.a == 0 {
+            return;
+        }
 
-fn draw_line_aa_kernel(
-    img: &mut RgbaImage,
-    x0: f64,
-    y0: f64,
-    x1: f64,
-    y1: f64,
-    color: Rgba,
-    width: u32,
-    clip: Option<(i32, i32, i32, i32)>,
-) {
-    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
-        return;
-    }
+        let half_width = width.max(1) as f64 * 0.5;
+        let radius = half_width + 1.0;
+        let mut min_x = (x0.min(x1) - radius).floor() as i32;
+        let mut max_x = (x0.max(x1) + radius).ceil() as i32;
+        let mut min_y = (y0.min(y1) - radius).floor() as i32;
+        let mut max_y = (y0.max(y1) + radius).ceil() as i32;
+        min_x = min_x.max(0);
+        max_x = max_x.min(img.width() as i32 - 1);
+        min_y = min_y.max(0);
+        max_y = max_y.min(img.height() as i32 - 1);
+        if let Some((cx0, cy0, cx1, cy1)) = clip {
+            min_x = min_x.max(cx0);
+            max_x = max_x.min(cx1);
+            min_y = min_y.max(cy0);
+            max_y = max_y.min(cy1);
+        }
 
-    let radius = width.max(1) as f64 * 0.5 + 1.0;
-    let mut min_x = (x0.min(x1) - radius).floor() as i32;
-    let mut max_x = (x0.max(x1) + radius).ceil() as i32;
-    let mut min_y = (y0.min(y1) - radius).floor() as i32;
-    let mut max_y = (y0.max(y1) + radius).ceil() as i32;
-    min_x = min_x.max(0);
-    max_x = max_x.min(img.width() as i32 - 1);
-    min_y = min_y.max(0);
-    max_y = max_y.min(img.height() as i32 - 1);
-    if let Some((cx0, cy0, cx1, cy1)) = clip {
-        min_x = min_x.max(cx0);
-        max_x = max_x.min(cx1);
-        min_y = min_y.max(cy0);
-        max_y = max_y.min(cy1);
-    }
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len_sq = dx * dx + dy * dy;
+        let point = len_sq <= 1e-12;
+        // Where a row can meet the stroke at all: the band about the whole line, a pixel wider than its ink.
+        let band = (!point && dy.abs() > 1e-9).then(|| (dx / dy, (radius + 0.5) * len_sq.sqrt() / dy.abs() + 1.0));
 
-    // Raster work is bounded by visible pixels, even for off-canvas geometry.
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let px = x as f64 + 0.5;
+        const LANES: usize = 8;
+        let mut coverage = [0.0f64; LANES];
+        // Raster work is bounded by visible pixels, even for off-canvas geometry.
+        for y in min_y..=max_y {
             let py = y as f64 + 0.5;
-            let coverage = stroke_coverage(distance_to_segment(px, py, x0, y0, x1, y1), width);
-            blend_pixel_coverage(img, x, y, color, coverage);
+            let (mut from, mut to) = (min_x, max_x);
+            if let Some((run, reach)) = band {
+                let middle = x0 + (py - y0) * run;
+                from = from.max((middle - reach).floor() as i32);
+                to = to.min((middle + reach).ceil() as i32);
+            }
+            let mut x = from;
+            while x <= to {
+                for (lane, coverage) in coverage.iter_mut().enumerate() {
+                    let px = x.wrapping_add(lane as i32) as f64 + 0.5;
+                    let (near_x, near_y) = if point {
+                        (x0, y0)
+                    } else {
+                        let t = ((px - x0) * dx + (py - y0) * dy) / len_sq;
+                        let t = if t < 0.0 { 0.0 } else { t };
+                        let t = if t > 1.0 { 1.0 } else { t };
+                        (x0 + t * dx, y0 + t * dy)
+                    };
+                    let (ox, oy) = (px - near_x, py - near_y);
+                    let left = half_width + 0.5 - (ox * ox + oy * oy).sqrt();
+                    let left = if left < 0.0 { 0.0 } else { left };
+                    *coverage = if left > 1.0 { 1.0 } else { left };
+                }
+                let lanes = ((to - x) as usize + 1).min(LANES);
+                for (lane, &coverage) in coverage[..lanes].iter().enumerate() {
+                    if coverage > 0.0 {
+                        blend_pixel_coverage(img, x + lane as i32, y, color, coverage);
+                    }
+                }
+                x += LANES as i32;
+            }
         }
     }
 }
@@ -183,8 +223,8 @@ pub fn draw_line_aa_width(
 }
 
 /// [`draw_line_aa_width`] kept inside `clip` (left, top, right, bottom; all four drawn).
-pub fn draw_line_aa_width_in(
-    img: &mut RgbaImage,
+pub(crate) fn draw_line_aa_width_in<C: Canvas>(
+    img: &mut C,
     a: (f64, f64),
     b: (f64, f64),
     color: Rgba,
@@ -294,8 +334,8 @@ pub fn draw_polyline_aa(img: &mut RgbaImage, points: &[(f64, f64)], color: Rgba,
 /// rect still needs this: a stroke's width and antialiasing reach up to
 /// `width / 2 + 1` px past its centre line, so a line ending exactly on the
 /// rect's edge would otherwise put ink one or two pixels beyond it.
-pub fn draw_polyline_aa_clipped(
-    img: &mut RgbaImage,
+pub(crate) fn draw_polyline_aa_clipped<C: Canvas>(
+    img: &mut C,
     points: &[(f64, f64)],
     color: Rgba,
     width: u32,
@@ -775,3 +815,77 @@ fn draw_barb_flag(
 
 #[cfg(test)]
 mod polygon_scan_tests;
+
+#[cfg(test)]
+mod stroke_tests {
+    use super::*;
+
+    /// The stroke as it was written first: every pixel of the box, one distance at a time, blended in real numbers.
+    fn plain_stroke(img: &mut RgbaImage, a: (f64, f64), b: (f64, f64), color: Rgba, width: u32) {
+        let half = width.max(1) as f64 * 0.5;
+        let reach = half + 1.0;
+        let distance = |px: f64, py: f64| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len_sq = dx * dx + dy * dy;
+            let t = if len_sq <= 1e-12 { 0.0 } else { (((px - a.0) * dx + (py - a.1) * dy) / len_sq).clamp(0.0, 1.0) };
+            let (ox, oy) = (px - (a.0 + t * dx), py - (a.1 + t * dy));
+            (ox * ox + oy * oy).sqrt()
+        };
+        for y in ((a.1.min(b.1) - reach).floor() as i32).max(0)..=((a.1.max(b.1) + reach).ceil() as i32).min(img.height() as i32 - 1) {
+            for x in ((a.0.min(b.0) - reach).floor() as i32).max(0)..=((a.0.max(b.0) + reach).ceil() as i32).min(img.width() as i32 - 1) {
+                let coverage = (half + 0.5 - distance(x as f64 + 0.5, y as f64 + 0.5)).clamp(0.0, 1.0);
+                let alpha = (color.a as f64 * coverage).round() as u8;
+                let old = img.get_pixel(x as u32, y as u32).0;
+                let over = alpha as f64 / 255.0;
+                let mix = |c: u8, p: u8| (c as f64 * over + p as f64 * (1.0 - over)).round() as u8;
+                let new = match alpha {
+                    0 => old,
+                    255 => [color.r, color.g, color.b, 255],
+                    _ => [mix(color.r, old[0]), mix(color.g, old[1]), mix(color.b, old[2]), 255],
+                };
+                img.put_pixel(x as u32, y as u32, image::Rgba(new));
+            }
+        }
+    }
+
+    #[test]
+    fn whole_number_blend_is_the_rounded_real_one_everywhere() {
+        for alpha in 0..=255u32 {
+            let (over, under) = (alpha as f64 / 255.0, 1.0 - alpha as f64 / 255.0);
+            for color in 0..=255u32 {
+                for pixel in 0..=255u32 {
+                    let real = (color as f64 * over + pixel as f64 * under).round() as u32;
+                    assert_eq!((color * alpha + pixel * (255 - alpha) + 127) / 255, real, "{alpha} {color} {pixel}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stroke_touches_the_pixels_the_plain_one_does() {
+        // A fixed scatter of short and long segments, some off the picture, some points, some level or upright.
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = |span: f64, from: f64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            from + span * (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut plain = RgbaImage::from_fn(160, 120, |x, y| image::Rgba([x as u8, (2 * y) as u8, 90, 255]));
+        let mut quick = plain.clone();
+        for k in 0..4000u32 {
+            let a = (next(200.0, -20.0), next(160.0, -20.0));
+            let length = [0.0, 1.5, 6.0, 300.0][k as usize % 4];
+            let mut b = (a.0 + next(length, -length / 2.0), a.1 + next(length, -length / 2.0));
+            match k % 11 {
+                0 => b.0 = a.0,
+                1 => b.1 = a.1,
+                _ => {}
+            }
+            let color = Rgba::with_alpha(k as u8, (k / 3) as u8, (k / 7) as u8, [90, 160, 255][k as usize % 3]);
+            plain_stroke(&mut plain, a, b, color, 1 + k % 5);
+            draw_line_aa_width(&mut quick, a.0, a.1, b.0, b.1, color, 1 + k % 5);
+            assert!(plain == quick, "segment {k} {a:?} {b:?}");
+        }
+    }
+}

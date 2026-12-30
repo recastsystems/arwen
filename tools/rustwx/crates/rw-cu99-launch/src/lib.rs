@@ -9,6 +9,8 @@ pub extern "C" fn gpuwm_cu99_source_rev() -> *const std::os::raw::c_char {
 
 use std::ffi::c_void;
 
+pub mod card_rows;
+
 type Launch = unsafe extern "system" fn(*mut c_void, u32, u32, u32,
     u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> i32;
 

@@ -53,11 +53,11 @@ struct Done {
     method: u16,
 }
 
-fn io(what: &str, e: std::io::Error) -> ReadError {
+pub(crate) fn io(what: &str, e: std::io::Error) -> ReadError {
     ReadError::Io(format!("{what}: {e}"))
 }
 
-fn slice<'a>(p: *const u8, n: u64) -> &'a [u8] {
+pub(crate) fn slice<'a>(p: *const u8, n: u64) -> &'a [u8] {
     if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n as usize) } }
 }
 
@@ -202,7 +202,7 @@ fn each(n: usize, workers: usize, job: impl Fn(usize) -> Result<()> + Sync) -> R
     }
 }
 
-fn cores(asked: usize) -> usize {
+pub(crate) fn cores(asked: usize) -> usize {
     if asked > 0 { asked } else { std::thread::available_parallelism().map_or(1, |n| n.get()).min(16) }
 }
 
@@ -787,7 +787,7 @@ fn read_members(archive: &Archive, jobs: &[NpzJob], workers: usize) -> Result<()
 
 // ------------------------------------------------------------------ C ABI
 
-fn path_of(raw: &[u8]) -> PathBuf {
+pub(crate) fn path_of(raw: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -1176,6 +1176,110 @@ pub unsafe extern "C" fn gpuwm_file_write(
             }
             Err(e) => fail(&e),
         }
+    })
+}
+
+/// A SHA-256 to be counted on with [`gpuwm_sha256_more`] and ended with [`gpuwm_sha256_end`].
+#[unsafe(no_mangle)]
+pub extern "C" fn gpuwm_sha256_begin() -> *mut sha2::Sha256 {
+    Box::into_raw(Box::default())
+}
+
+/// Count `n` pieces of memory, one after another, into the running SHA-256.
+///
+/// # Safety
+/// `hash` must come from [`gpuwm_sha256_begin`], and `pieces` hold `n` entries whose memory stays as it is.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_sha256_more(hash: *mut sha2::Sha256, pieces: *const FilePiece, n: usize) -> i32 {
+    guarded(|| {
+        let given = if n == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(pieces, n) } };
+        let hash = unsafe { &mut *hash };
+        given.iter().for_each(|piece| sha2::Digest::update(hash, slice(piece.data, piece.len)));
+        0
+    })
+}
+
+/// The 32 bytes of the running SHA-256 as it stands; it can be counted on after.
+///
+/// # Safety
+/// `rows` pieces of `bytes` bytes that begin every `step` bytes from `data`: the rows of a field that is padded.
+///
+/// `hash` must come from [`gpuwm_sha256_begin`], and the rows stay as they are until this returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_sha256_rows(hash: *mut sha2::Sha256, data: *const u8, rows: u64, bytes: u64, step: u64) -> i32 {
+    guarded(|| {
+        let hash = unsafe { &mut *hash };
+        for row in 0..rows {
+            sha2::Digest::update(hash, slice(unsafe { data.add((row * step) as usize) }, bytes));
+        }
+        0
+    })
+}
+
+/// `hash` must come from [`gpuwm_sha256_begin`], and `sum` have room for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_sha256_so_far(hash: *const sha2::Sha256, sum: *mut u8) -> i32 {
+    guarded(|| {
+        let done = sha2::Digest::finalize(unsafe { &*hash }.clone());
+        unsafe { std::ptr::copy_nonoverlapping(done.as_ptr(), sum, 32) };
+        0
+    })
+}
+
+/// Count up to `len` bytes of the open file `file` from `at` on into the running SHA-256, one thread reading ahead of the
+/// one that counts; `got` takes how many there were, fewer than `len` only where the file ends.
+///
+/// # Safety
+/// `hash` must come from [`gpuwm_sha256_begin`], `file` be an open file and `got` hold one number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_sha256_file(hash: *mut sha2::Sha256, file: i64, at: u64, len: u64, got: *mut u64) -> i32 {
+    guarded(|| {
+        let (hash, file) = (unsafe { &mut *hash }, crate::open::borrowed(file));
+        let (full, filled) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(3);
+        let (used, empty) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut counted = 0;
+        let done = std::thread::scope(|scope| {
+            let file = &file;
+            scope.spawn(move || {
+                let mut from = 0;
+                while from < len {
+                    let want = (len - from).min(4 << 20) as usize;
+                    let mut block = empty.try_recv().unwrap_or_default();
+                    block.resize(want, 0);
+                    let read = crate::open::read_at(file, &mut block, at + from);
+                    let held = *read.as_ref().unwrap_or(&0);
+                    block.truncate(held);
+                    from += held as u64;
+                    if full.send(read.map(|_| block)).is_err() || held < want {
+                        return;
+                    }
+                }
+            });
+            for block in filled {
+                let block = block?;
+                sha2::Digest::update(&mut *hash, &block);
+                counted += block.len() as u64;
+                let _ = used.send(block);
+            }
+            Ok(())
+        });
+        unsafe { *got = counted };
+        done.map_or_else(|e| fail(&io("cannot read the open file", e)), |()| 0)
+    })
+}
+
+/// End the running SHA-256 and free it; `sum` takes its 32 bytes (null: they are not wanted).
+///
+/// # Safety
+/// `hash` must come from [`gpuwm_sha256_begin`] and is gone after this; `sum` must have room for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_sha256_end(hash: *mut sha2::Sha256, sum: *mut u8) -> i32 {
+    guarded(|| {
+        let done = sha2::Digest::finalize(*unsafe { Box::from_raw(hash) });
+        if !sum.is_null() {
+            unsafe { std::ptr::copy_nonoverlapping(done.as_ptr(), sum, 32) };
+        }
+        0
     })
 }
 

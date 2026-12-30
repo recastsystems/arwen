@@ -246,6 +246,63 @@ pub unsafe extern "C" fn gpuwm_static_grid_arrays(
     })
 }
 
+/// One array of [`gpuwm_static_grid_set`]: its stagger, its kind (the codes
+/// of [`gpuwm_static_grid_array`]) and the `len` f64 slots it goes to.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WantedArray {
+    stagger: u32,
+    kind: u32,
+    out: *mut f64,
+    len: usize,
+}
+
+/// Fill any set of derived arrays, over several staggers, in one call: a
+/// placement of a nest needs thirteen, and eight calls for them each worked
+/// the coordinates out again.
+///
+/// # Safety
+/// `wanted` holds `n` rows; every `out` has its `len` writable f64 slots and
+/// overlaps no other.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gpuwm_static_grid_set(
+    handle: u64,
+    wanted: *const WantedArray,
+    n: usize,
+) -> i32 {
+    guard(ERR, || {
+        clear_error();
+        if n == 0 {
+            return OK;
+        }
+        if wanted.is_null() {
+            return set_error("the list of wanted arrays is null");
+        }
+        let wanted = unsafe { std::slice::from_raw_parts(wanted, n) };
+        let filled = with_grid(handle, |grid| {
+            let mut places = Vec::with_capacity(n);
+            for row in wanted {
+                let stagger = Stagger::from_code(row.stagger).map_err(|err| err.to_string())?;
+                let (ny, nx, _, _) = grid.stagger_layout(stagger);
+                if row.kind > ARRAY_KIND_MAX || row.out.is_null() || row.len != ny * nx {
+                    return Err(format!(
+                        "array kind {} at stagger {} needs {} f64 slots, got {}",
+                        row.kind, row.stagger, ny * nx, row.len
+                    ));
+                }
+                places.push((stagger, row.kind, row.out));
+            }
+            unsafe { grid.fill_arrays(&places) };
+            Ok(())
+        });
+        match filled {
+            None => set_error(format!("unknown grid handle {handle}")),
+            Some(Err(message)) => set_error(message),
+            Some(Ok(())) => OK,
+        }
+    })
+}
+
 /// Point transforms for many points in place; `direction` 0 =
 /// ij_to_latlon (a = x -> lat, b = y -> lon), 1 = latlon_to_ij
 /// (a = lat -> x, b = lon -> y).

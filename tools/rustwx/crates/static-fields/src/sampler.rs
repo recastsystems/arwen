@@ -396,7 +396,15 @@ impl<'g> DomainSampler<'g> {
             groups.entry((xs,ys)).or_default().push((k,x,y));
         }
         for ((xs,ys),points) in groups {
-            let Some(tile) = ds.read_tile_window(xs,ys)? else { continue; };
+            let tile = if seq.iter().any(|op| matches!(op, InterpOp::Search | InterpOp::SearchDepth(_))) {
+                ds.read_tile_window(xs,ys)?
+            } else {
+                // The other operators read the four cells around a point.
+                let (mut x0,mut x1,mut y0,mut y1)=(f32::MAX,f32::MIN,f32::MAX,f32::MIN);
+                for &(_,x,y) in &points { x0=x0.min(x); x1=x1.max(x); y0=y0.min(y); y1=y1.max(y); }
+                ds.read_tile_window_around(xs,ys,z,(x0.floor() as i64-2,x1.ceil() as i64+2,y0.floor() as i64-2,y1.ceil() as i64+2))?
+            };
+            let Some(tile) = tile else { continue; };
             let values = tile.values_real(z);
             for (k,x,y) in points {
                 for op in seq {
@@ -531,6 +539,20 @@ impl<'g> DomainSampler<'g> {
     pub fn window_plane(&self, ds: &GeogDataset, margin: i64, z: usize) -> Result<GeogWindow> {
         let (x0, x1, y0, y1) = self.window_bounds(ds, margin);
         ds.read_window_plane(x0, x1, y0, y1, z)
+    }
+
+    /// [`Self::window_plane`] cut to the set's own extent, for a set that does
+    /// not go round the globe under a grid that reaches past its edge. A grid
+    /// wholly beyond the edge gets the nearest single source cell, which lies
+    /// in none of its cells.
+    pub fn window_plane_inside(&self, ds: &GeogDataset, margin: i64, z: usize) -> Result<GeogWindow> {
+        let (mut x0, mut x1, y0, y1) = self.window_bounds(ds, margin);
+        if !ds.wraps_x {
+            x0 = x0.clamp(1, ds.nx_global);
+            x1 = x1.clamp(x0, ds.nx_global);
+        }
+        let y0 = y0.clamp(1, ds.ny_global);
+        ds.read_window_plane(x0, x1, y0, y1.clamp(y0, ds.ny_global), z)
     }
 
     fn window_bounds(&self, ds: &GeogDataset, margin: i64) -> (i64, i64, i64, i64) {

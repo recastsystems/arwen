@@ -248,41 +248,52 @@ pub fn compute_dcape(
         }
     };
     let nxy = grid.len();
-    Ok((0..nxy)
-        .into_par_iter()
-        .map(|ij| {
-            let mut p_prof = Vec::with_capacity(volume.nz + 1);
-            let mut t_prof = Vec::with_capacity(volume.nz + 1);
-            let mut td_prof = Vec::with_capacity(volume.nz + 1);
-            p_prof.push(surface.psfc_pa[ij] / 100.0);
-            t_prof.push(surface.t2_k[ij] - 273.15);
-            td_prof.push(dewpoint(surface.psfc_pa[ij] / 100.0, surface.q2_kgkg[ij]));
-            for k in 0..volume.nz {
-                let idx = k * nxy + ij;
-                let p_hpa = pressure_hpa_at(volume, nxy, k, ij);
-                let t_c = volume.temperature_c[idx];
-                let td_c = dewpoint(p_hpa, volume.qvapor_kgkg[idx]);
-                // An isobaric volume interpolated from model levels (the wrfout import) has no value below the
-                // ground or above the model top; the descent uses the levels the column has, as the parcel
-                // columns do, instead of losing the whole column to one missing level.
-                if p_hpa.is_finite() && t_c.is_finite() && td_c.is_finite() {
-                    p_prof.push(p_hpa);
-                    t_prof.push(t_c);
-                    td_prof.push(td_c);
-                }
+    // The column of a cell, or none where it is too short or a surface value is missing.
+    let column = |ij: usize| {
+        let mut p_prof = Vec::with_capacity(volume.nz + 1);
+        let mut t_prof = Vec::with_capacity(volume.nz + 1);
+        let mut td_prof = Vec::with_capacity(volume.nz + 1);
+        p_prof.push(surface.psfc_pa[ij] / 100.0);
+        t_prof.push(surface.t2_k[ij] - 273.15);
+        td_prof.push(dewpoint(surface.psfc_pa[ij] / 100.0, surface.q2_kgkg[ij]));
+        for k in 0..volume.nz {
+            let idx = k * nxy + ij;
+            let p_hpa = pressure_hpa_at(volume, nxy, k, ij);
+            let t_c = volume.temperature_c[idx];
+            let td_c = dewpoint(p_hpa, volume.qvapor_kgkg[idx]);
+            // An isobaric volume interpolated from model levels (the wrfout import) has no value below the
+            // ground or above the model top; the descent uses the levels the column has, as the parcel
+            // columns do, instead of losing the whole column to one missing level.
+            if p_hpa.is_finite() && t_c.is_finite() && td_c.is_finite() {
+                p_prof.push(p_hpa);
+                t_prof.push(t_c);
+                td_prof.push(td_c);
             }
+        }
 
-            if p_prof.len() < 3
-                || p_prof.iter().any(|value| !value.is_finite())
-                || t_prof.iter().any(|value| !value.is_finite())
-                || td_prof.iter().any(|value| !value.is_finite())
-            {
-                return f64::NAN;
+        if p_prof.len() < 3
+            || p_prof.iter().any(|value| !value.is_finite())
+            || t_prof.iter().any(|value| !value.is_finite())
+            || td_prof.iter().any(|value| !value.is_finite())
+        {
+            return None;
+        }
+
+        Some((p_prof, t_prof, td_prof))
+    };
+    const CELLS: usize = 64;
+    let mut dcape = vec![f64::NAN; nxy];
+    dcape.par_chunks_mut(CELLS).enumerate().for_each(|(block, dcape)| {
+        let profiles: Vec<_> = (0..dcape.len()).map(|cell| column(block * CELLS + cell)).collect();
+        let columns: Vec<_> = profiles.iter().flatten().map(|(p, t, td)| (&p[..], &t[..], &td[..])).collect();
+        let mut values = metrust::calc::thermo::downdraft_capes(&columns).into_iter();
+        for (value, profile) in dcape.iter_mut().zip(&profiles) {
+            if profile.is_some() {
+                *value = values.next().unwrap_or(f64::NAN);
             }
-
-            metrust::calc::thermo::downdraft_cape(&p_prof, &t_prof, &td_prof)
-        })
-        .collect())
+        }
+    });
+    Ok(dcape)
 }
 
 pub fn compute_lapse_rate_700_500(
@@ -800,6 +811,31 @@ fn wind_chill(temperature_c: f64, wind_speed_ms: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Columns whose descents run beside each other ([`metrust::calc::thermo::downdraft_capes`]) have the numbers of the
+    /// descent alone, bit for bit: paths of every length, levels of one pressure, columns with none.
+    #[test]
+    fn descents_beside_each_other_are_the_descent_alone() {
+        use metrust::calc::thermo::{downdraft_cape, downdraft_capes};
+        let columns: Vec<(Vec<f64>, Vec<f64>, Vec<f64>)> = (0..61)
+            .map(|n| {
+                let levels = if n % 13 == 0 { 2 } else { 6 + n % 23 };
+                let step = 3.0 + (n % 7) as f64 * 6.5;
+                let p: Vec<f64> =
+                    (0..levels).map(|k| 1000.0 - step * (if n % 5 == 0 && k == 3 { 2 } else { k }) as f64).collect();
+                let t: Vec<f64> = p.iter().map(|p| 30.0 - (n % 9) as f64 - (1000.0 - p) * 0.075).collect();
+                let td: Vec<f64> =
+                    t.iter().enumerate().map(|(k, t)| t - 2.0 - ((k * 7 + n) % 11) as f64 * 1.7).collect();
+                (p, t, td)
+            })
+            .collect();
+        let slices: Vec<_> = columns.iter().map(|(p, t, td)| (&p[..], &t[..], &td[..])).collect();
+        let together = downdraft_capes(&slices);
+        assert!(together.iter().filter(|value| **value != 0.0).count() > 30);
+        for ((p, t, td), value) in columns.iter().zip(together) {
+            assert_eq!(value.to_bits(), downdraft_cape(p, t, td).to_bits());
+        }
+    }
 
     /// One warm-season column (surface 970 hPa, a dry layer aloft, veering wind) on 1000..500 hPa, every 50 hPa.
     /// Returns (pressure Pa per level, T C, q kg/kg, height AGL m, u, v) bottom first, and the surface.

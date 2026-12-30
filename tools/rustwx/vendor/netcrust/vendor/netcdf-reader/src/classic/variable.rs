@@ -267,8 +267,9 @@ impl ClassicFile {
         }
     }
 
-    /// Internal: find a variable by name.
+    /// Internal: find a variable by name, to read it (a frame box refuses one it does not hold).
     fn find_variable(&self, name: &str) -> Result<&NcVariable> {
+        super::frame_box::reading(&self.root_group.attributes, name)?;
         self.root_group
             .variables
             .iter()

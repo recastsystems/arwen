@@ -487,6 +487,9 @@ fn px(value: u32, scale: f64) -> u32 {
     (value as f64 * scale).round() as u32
 }
 
+/// A scale from here on is no factor but the canvas width asked for, in pixels.
+pub const WIDTH_FROM: f64 = 100.0;
+
 impl LayoutTable {
     /// The compiled-in table.  A unit test parses it, so a malformed row
     /// fails the build's tests, never a render.
@@ -555,9 +558,37 @@ impl LayoutTable {
         if content_w as f64 >= needed { 2 } else { 3 }
     }
 
+    /// The factor a caller asks for: `user_scale` itself, or, where that is a
+    /// width in pixels ([`WIDTH_FROM`]), the largest factor whose canvas is
+    /// no wider.  Everything on the map grows with it, as on a map drawn at
+    /// that factor.
+    fn factor(&self, user_scale: f64, width_at: impl Fn(f64) -> u32) -> f64 {
+        if !user_scale.is_finite() || user_scale < WIDTH_FROM {
+            return user_scale;
+        }
+        let (mut fits, mut past) = (0.05, 40.0);
+        for _ in 0..40 {
+            let middle = 0.5 * (fits + past);
+            if f64::from(width_at(middle)) <= user_scale { fits = middle } else { past = middle }
+        }
+        fits
+    }
+
     /// The canvas for one map of a grid whose projected aspect (width over
     /// height) is `grid_aspect`.
     pub fn plan_map(&self, grid_aspect: f64, class: SizeClass, user_scale: f64) -> CanvasPlan {
+        let factor = self.factor(user_scale, |factor| self.plan_map(grid_aspect, class, factor).canvas_w);
+        let mut plan = self.plan_map_by(grid_aspect, class, factor);
+        if user_scale.is_finite() && user_scale >= WIDTH_FROM {
+            // The parts are whole pixels, so their sum can stop a pixel or two short.
+            let short = (user_scale as u32).saturating_sub(plan.canvas_w);
+            plan.canvas_w += short;
+            plan.header.w += short;
+        }
+        plan
+    }
+
+    fn plan_map_by(&self, grid_aspect: f64, class: SizeClass, user_scale: f64) -> CanvasPlan {
         let row = self.size_class(class);
         let scale = row.scale * if user_scale.is_finite() && user_scale > 0.0 { user_scale } else { 1.0 };
         let font = row.font;
@@ -661,6 +692,7 @@ impl LayoutTable {
     /// score: how far the sheet's shape is from the table's target aspect,
     /// plus a weight per empty cell.
     pub fn plan_sheet(&self, n: usize, grid_aspect: f64, class: SizeClass, user_scale: f64) -> SheetPlan {
+        let user_scale = self.factor(user_scale, |factor| self.plan_sheet(n, grid_aspect, class, factor).canvas_w);
         let n = n.max(1) as u32;
         let row = self.size_class(class);
         let scale = row.scale * if user_scale.is_finite() && user_scale > 0.0 { user_scale } else { 1.0 };
@@ -701,6 +733,7 @@ impl LayoutTable {
         class: SizeClass,
         user_scale: f64,
     ) -> StripPlan {
+        let user_scale = self.factor(user_scale, |factor| self.plan_strip(n, grid_aspect, shape, class, factor).sheet.canvas_w);
         self.plan_strip_rows(n, grid_aspect, shape, class, user_scale, 1)
     }
 
@@ -721,6 +754,7 @@ impl LayoutTable {
         class: SizeClass,
         user_scale: f64,
     ) -> StripPlan {
+        let user_scale = self.factor(user_scale, |factor| self.plan_strip(captions.len(), grid_aspect, shape, class, factor).sheet.canvas_w);
         let one = self.plan_strip(captions.len(), grid_aspect, shape, class, user_scale);
         let shape = if one.sheet.rows > 1 { StripShape::Column } else { StripShape::Row };
         let width = one.sheet.member.canvas_w;
@@ -1199,6 +1233,7 @@ impl LayoutTable {
     /// product family carries one header.  The map rectangle is the rest
     /// of the canvas; there is no bar.
     pub fn plan_header(&self, canvas_w: u32, canvas_h: u32, class: SizeClass, user_scale: f64) -> CanvasPlan {
+        let user_scale = self.factor(user_scale, |factor| self.plan_section(class, factor).canvas_w);
         let mut plan = self.plan_map(1.0, class, user_scale);
         let margin = px(self.margin, plan.scale);
         let content_w = canvas_w.saturating_sub(2 * margin);
@@ -1218,6 +1253,7 @@ impl LayoutTable {
     /// aspect and budget, the axis gutters, the map header above and a
     /// bottom bar below.
     pub fn plan_section(&self, class: SizeClass, user_scale: f64) -> SectionPlan {
+        let user_scale = self.factor(user_scale, |factor| self.plan_section(class, factor).canvas_w);
         let row = self.size_class(class);
         let scale = row.scale * if user_scale.is_finite() && user_scale > 0.0 { user_scale } else { 1.0 };
         let font = row.font;
@@ -1254,7 +1290,8 @@ pub enum LayoutMode {
     /// The caller's pixel size, the map fitted inside it: today's look,
     /// kept for callers that tile at fixed pixels.
     Fixed,
-    /// The canvas sized from the grid's shape through the layout table.
+    /// The canvas sized from the grid's shape through the layout table, by a
+    /// factor or, from [`WIDTH_FROM`] on, to a width in pixels.
     Auto { class: SizeClass, scale: f64 },
 }
 
@@ -1331,6 +1368,26 @@ mod tests {
     /// A strip is one row of square, tall and continental maps and one
     /// column of very wide ones; every cell keeps the grid's shape, the
     /// cells and the bar never overlap, and the maps fill most of it.
+    /// `--size 1600`: the standard map drawn larger, exactly as wide as asked, whatever the domain's shape.
+    #[test]
+    fn a_width_asked_for_is_the_width_of_the_canvas_and_scales_the_whole_map() {
+        for class in [SizeClass::Standard, SizeClass::Phone, SizeClass::Large] {
+            for aspect in [0.45, 0.8, 1.0, 1.11, 1.5, 2.4, 4.0] {
+                for width in [640u32, 1200, 1600, 1601, 3840] {
+                    let plan = table().plan_map(aspect, class, f64::from(width));
+                    assert_eq!(plan.canvas_w, width, "aspect {aspect}");
+                    let by_factor = table().plan_map(aspect, class, plan.scale / table().size_class(class).scale);
+                    assert_eq!((plan.map, plan.bar, plan.canvas_h), (by_factor.map, by_factor.bar, by_factor.canvas_h));
+                    assert!(width - by_factor.canvas_w <= 8, "{} for {width}", by_factor.canvas_w);
+                }
+            }
+        }
+        let sheet = table().plan_sheet(4, 1.1, SizeClass::Standard, 1600.0);
+        assert!((1580..=1600).contains(&sheet.canvas_w), "{}", sheet.canvas_w);
+        let section = table().plan_section(SizeClass::Standard, 1600.0);
+        assert!((1590..=1600).contains(&section.canvas_w), "{}", section.canvas_w);
+    }
+
     #[test]
     fn a_strip_fills_its_canvas_at_every_shape() {
         for (name, aspect, columns, least_fill) in [

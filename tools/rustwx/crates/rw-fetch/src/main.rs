@@ -30,6 +30,7 @@ mod zst;
 mod objects;
 mod cyclone;
 mod resume;
+mod bound;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -114,6 +115,7 @@ on stderr about once a second (TOTAL is - until the size is known).
 
 environment
   GPUWM_FETCH_NO_IDLE_CONNECTIONS  close idle sockets under the engine box cap
+  GPUWM_PARENT_DEATH_PID PID      end when this process, the starter, has ended
   RUSTWX_DOWNLOAD_STREAMS N       chunk streams per object (default 16)
   RUSTWX_DOWNLOAD_STALL_SECONDS S a connection that delivers under 64 KiB
                                   in S seconds (default 30) is dropped and
@@ -203,6 +205,7 @@ fn failure_text(failure: &Failure) -> String {
 fn main() -> ExitCode {
     let _ = std::hint::black_box(GPUWM_BRIDGE_SOURCE_REV_STAMP);
     let args: Vec<String> = std::env::args().skip(1).collect();
+    bound::to_starter();
     if args.first().is_some_and(|x| x == "cyclone-score") {
         return match cyclone::score(&args) {
             Ok(()) => ExitCode::SUCCESS,

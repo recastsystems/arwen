@@ -23,14 +23,14 @@ pub struct EncodedChunk {
     pub payload: Vec<u8>,
 }
 
-struct ChunkScan {
-    valid_min: f32,
+pub(crate) struct ChunkScan {
+    pub(crate) valid_min: f32,
     valid_max: f32,
     valid_count: usize,
     has_missing: bool,
 }
 
-fn scan_values(values: &[f32]) -> ChunkScan {
+pub(crate) fn scan_values(values: &[f32]) -> ChunkScan {
     let mut valid_min = f32::INFINITY;
     let mut valid_max = f32::NEG_INFINITY;
     let mut valid_count = 0usize;

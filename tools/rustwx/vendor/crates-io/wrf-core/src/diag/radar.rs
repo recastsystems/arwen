@@ -8,7 +8,7 @@
 
 use crate::compute::ComputeOpts;
 use crate::error::{WrfError, WrfResult};
-use crate::file::WrfFile;
+use crate::file::{SharedField, WrfFile};
 use rayon::prelude::*;
 
 // --- Physical constants (wrf_constants) ---
@@ -75,11 +75,11 @@ fn read_optional_hydrometeor(
     name: &str,
     t: usize,
     field_len: usize,
-) -> WrfResult<Vec<f64>> {
+) -> WrfResult<SharedField> {
     if f.has_var(name) {
-        f.read_var(name, t)
+        f.raw(name, t)
     } else {
-        Ok(vec![0.0; field_len])
+        Ok(std::sync::Arc::new(vec![0.0; field_len]))
     }
 }
 
@@ -208,16 +208,31 @@ fn dbz_at_point(
 /// When QSNOW is missing or entirely zero (sn0=0 behavior), rain mixing
 /// ratio is reassigned to snow below freezing.
 pub fn compute_dbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let tk = f.temperature(t)?;
-    let pres = f.full_pressure(t)?;
-    let qv = f.qvapor(t)?;
-    let n = f.nxyz();
+    dbz(f, t, opts).map(|field| field.to_vec())
+}
 
+/// [`compute_dbz`]'s volume, kept for the frame: the column maximum and the flash rate read it too.
+pub fn dbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<SharedField> {
+    let key = format!("dbz_{}_{}_{t}", opts.use_varint.unwrap_or(false), opts.use_liqskin.unwrap_or(false));
     // QRAIN is required by wrf-python. QSNOW and QGRAUP are optional, but
     // errors while reading an existing field must not be hidden as zeros.
-    let qr = f.read_var("QRAIN", t)?;
-    let qs = read_optional_hydrometeor(f, "QSNOW", t, n)?;
-    let qg = read_optional_hydrometeor(f, "QGRAUP", t, n)?;
+    let inputs = || {
+        let n = f.nxyz();
+        let snow = read_optional_hydrometeor(f, "QSNOW", t, n)?;
+        let graupel = read_optional_hydrometeor(f, "QGRAUP", t, n)?;
+        // Asked of the frame, not of a band of it (WrfFile::frame_holds_nonzero).
+        let sn0 = snow.len() == n && (snow_field_present(&snow) || f.frame_holds_nonzero("QSNOW", t, &snow));
+        Ok(([f.temperature(t)?, f.full_pressure(t)?, f.qvapor(t)?, f.raw("QRAIN", t)?, snow, graupel], sn0))
+    };
+    f.stack(&key, inputs, |(fields, sn0)| hydrometeor_dbz(f.nxyz(), opts, fields, sn0))
+}
+
+fn hydrometeor_dbz(
+    n: usize,
+    opts: &ComputeOpts,
+    [tk, pres, qv, qr, qs, qg]: [SharedField; 6],
+    sn0: bool,
+) -> WrfResult<Vec<f64>> {
 
     for (name, actual) in [
         ("temperature", tk.len()),
@@ -230,8 +245,6 @@ pub fn compute_dbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f
         validate_field_len(name, actual, n)?;
     }
 
-    // Asked of the frame, not of a band of it (WrfFile::frame_holds_nonzero).
-    let sn0 = snow_field_present(&qs) || f.frame_holds_nonzero("QSNOW", t, &qs);
     let factors = ReflectivityFactors::new();
     let options = ReflectivityOptions {
         sn0,
@@ -262,20 +275,21 @@ pub fn compute_dbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f
 
 /// Maximum (composite) reflectivity (dBZ). `[ny, nx]`
 pub fn compute_maxdbz(f: &WrfFile, t: usize, opts: &ComputeOpts) -> WrfResult<Vec<f64>> {
-    let dbz_3d = compute_dbz(f, t, opts)?;
+    let dbz_3d = dbz(f, t, opts)?;
     let nxy = f.nxy();
     let nz = f.nz;
 
     let mut maxdbz = vec![f64::NEG_INFINITY; nxy];
-    for k in 0..nz {
-        let offset = k * nxy;
-        for ij in 0..nxy {
-            let val = dbz_3d[offset + ij];
-            if val > maxdbz[ij] {
-                maxdbz[ij] = val;
+    const CELLS: usize = 4096;
+    maxdbz.par_chunks_mut(CELLS).enumerate().for_each(|(block, most)| {
+        for k in 0..nz {
+            for (most, &val) in most.iter_mut().zip(&dbz_3d[k * nxy + block * CELLS..]) {
+                if val > *most {
+                    *most = val;
+                }
             }
         }
-    }
+    });
     Ok(maxdbz)
 }
 

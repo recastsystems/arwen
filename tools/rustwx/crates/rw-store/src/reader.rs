@@ -249,7 +249,9 @@ fn validate_hour_meta(meta: &RwsHourMeta, header: &RwsHeader) -> RwResult<()> {
             "metadata requires {expected_records} chunk records; limit is {MAX_INDEX_RECORDS}"
         )));
     }
-    if header.index_count != expected_records {
+    // The head of an hour this process holds in memory has no chunk; anywhere else such a file is cut short.
+    let held = header.index_count == 0 && crate::memory::planes_of(meta).is_some();
+    if header.index_count != expected_records && !held {
         return Err(RwStoreError::Format(format!(
             "chunk index count {} does not match metadata geometry ({expected_records})",
             header.index_count
@@ -421,6 +423,8 @@ pub struct HourReader {
     /// Per-variable contiguous slice of `records`, built once at open so
     /// per-tile lookups binary-search only that variable's records.
     var_ranges: BTreeMap<u16, Range<usize>>,
+    /// The hour's 2-D planes, where this process computed them and holds them ([`crate::memory`]).
+    held: Option<std::sync::Arc<std::collections::HashMap<String, std::sync::Arc<[f32]>>>>,
 }
 
 impl std::fmt::Debug for HourReader {
@@ -506,11 +510,14 @@ impl HourReader {
             }
         }
 
+        // A file with chunks of its own is read from: only one without any is the head of an hour held in memory.
+        let held = if records.is_empty() { crate::memory::planes_of(&meta) } else { None };
         Ok(Self {
             bytes,
             meta,
             records,
             var_ranges,
+            held,
         })
     }
 
@@ -585,7 +592,11 @@ impl HourReader {
     /// variable has more than [`PARALLEL_TILE_THRESHOLD`] of them; results
     /// are placed serially so output is deterministic either way.
     pub fn read_full_2d(&self, name: &str) -> RwResult<Vec<f32>> {
+        let _timed = rustwx_core::timings::span("store-read", name);
         let var = self.lookup(name)?;
+        if let Some(plane) = self.held.as_ref().and_then(|held| held.get(name)) {
+            return Ok(plane.to_vec());
+        }
         let (nx, ny) = (self.meta.nx, self.meta.ny);
         let tiles_y = ny.div_ceil(TILE_Y);
         let tiles_x = nx.div_ceil(TILE_X);
@@ -649,6 +660,7 @@ impl HourReader {
         x1: usize,
         y1: usize,
     ) -> RwResult<Window2D> {
+        let _timed = rustwx_core::timings::span("store-read", name);
         let var = self.lookup(name)?;
         let (nx, ny) = (self.meta.nx, self.meta.ny);
         let x1 = x1.min(nx);
@@ -657,6 +669,10 @@ impl HourReader {
             return Err(RwStoreError::Format(format!(
                 "window [{x0},{x1}) x [{y0},{y1}) is empty after clamping to grid {nx} x {ny}"
             )));
+        }
+        if let Some(plane) = self.held.as_ref().and_then(|held| held.get(name)) {
+            let values = (y0..y1).flat_map(|y| plane[y * nx + x0..y * nx + x1].iter().copied()).collect();
+            return Ok(Window2D { x0, y0, nx: x1 - x0, ny: y1 - y0, values });
         }
         let wnx = x1 - x0;
         let wny = y1 - y0;
@@ -781,6 +797,7 @@ impl HourReader {
     /// - [`RwStoreError::Format`] if `name` is not a `pressure3d` variable
     ///   (consistent with [`Self::read_column_3d`]).
     pub fn read_full_3d(&self, name: &str) -> RwResult<Vec<f32>> {
+        let _timed = rustwx_core::timings::span("store-read", name);
         let var = self.lookup_3d(name)?;
         let (nx, ny) = (self.meta.nx, self.meta.ny);
         let levels = var.levels_hpa.len();
@@ -834,6 +851,7 @@ impl HourReader {
     /// value per column is retained, avoiding a `levels * ny * nx` allocation
     /// when a map viewer needs one isobaric surface.
     pub fn read_level_3d(&self, name: &str, level_hpa: u16) -> RwResult<Vec<f32>> {
+        let _timed = rustwx_core::timings::span("store-read", name);
         let var = self.lookup_3d(name)?;
         let level_index = var
             .levels_hpa

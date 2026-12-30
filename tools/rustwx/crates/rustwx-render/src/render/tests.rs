@@ -23,8 +23,8 @@ fn sample_masked_cmap() -> LeveledColormap {
 
 fn sample_projected_grid() -> ProjectedGrid {
     ProjectedGrid {
-        x: vec![0.0, 1.0, 0.0, 1.0],
-        y: vec![0.0, 0.0, 1.0, 1.0],
+        x: vec![0.0, 1.0, 0.0, 1.0].into(),
+        y: vec![0.0, 0.0, 1.0, 1.0].into(),
         ny: 2,
         nx: 2,
     }
@@ -60,12 +60,12 @@ fn sample_projected_opts() -> RenderOpts {
         projected_grid: Some(sample_projected_grid()),
         inverse_projected_grid: None,
         rgba_grid: None,
-        projected_polygons: Vec::new(),
+        projected_polygons: Default::default(),
         projected_data_polygons: Vec::new(),
         mesh_cells: None,
         projected_place_labels: Vec::new(),
         projected_points: Vec::new(),
-        projected_lines: Vec::new(),
+        projected_lines: Default::default(),
         contour_fills: Vec::new(),
         contours: Vec::new(),
         barbs: Vec::new(),
@@ -245,8 +245,8 @@ fn sample_domain_frame(outline_color: crate::request::Color) -> DomainFrame {
 fn projected_pixels_keep_nearby_offscreen_points_for_clipping() {
     let layout = contour_test_layout();
     let grid = ProjectedGrid {
-        x: vec![-0.05, 1.05, -0.05, 1.05],
-        y: vec![0.0, 0.0, 1.0, 1.0],
+        x: vec![-0.05, 1.05, -0.05, 1.05].into(),
+        y: vec![0.0, 0.0, 1.0, 1.0].into(),
         ny: 2,
         nx: 2,
     };
@@ -257,7 +257,7 @@ fn projected_pixels_keep_nearby_offscreen_points_for_clipping() {
         y_max: 1.0,
     };
 
-    let pixels = projected_grid_to_pixels(&grid, &extent, &layout);
+    let pixels = crate::drawing_context::grid_on_map(&grid, &extent, layout.map_w, layout.map_h).pixels().clone();
 
     assert_eq!(pixels.len(), 4);
     assert!(pixels[0].is_some_and(|(x, _)| x < 0.0));
@@ -285,10 +285,10 @@ fn supersample_scaling_expands_overlay_dimensions() {
     let mut opts = sample_projected_opts();
     opts.projected_lines = vec![ProjectedPolyline {
         points: vec![(0.0, 0.0), (1.0, 1.0)],
-        color: Rgba::BLACK,
+        color: Rgba::BLACK.into(),
         width: 2,
         role: crate::presentation::LineworkRole::Generic,
-    }];
+    }].into();
     opts.projected_points = vec![ProjectedPointOverlay {
         x: 0.50,
         y: 0.50,
@@ -569,8 +569,8 @@ fn slanted_projected_fixture() -> (Layout, ProjectedGrid, Arc<[Option<(f64, f64)
     let nx = 14usize;
     let ny = 10usize;
     let grid = ProjectedGrid {
-        x: vec![0.0; nx * ny],
-        y: vec![0.0; nx * ny],
+        x: vec![0.0; nx * ny].into(),
+        y: vec![0.0; nx * ny].into(),
         ny,
         nx,
     };
@@ -707,7 +707,7 @@ fn contour_label_state_allows_repeated_spaced_labels_per_level() {
     let mut layout = contour_test_layout();
     layout.map_w = 1500;
     layout.map_h = 850;
-    let mut state = ContourLevelLabelState::new(true, &layout);
+    let mut state = ContourLevelLabelState::new(&layout);
 
     assert!(state.max_labels > 1);
     assert!(state.can_try_at((100.0, 100.0)));
@@ -1306,78 +1306,30 @@ fn levels_are_sorted_finite_rejects_unsorted_or_nan_levels() {
     assert!(!levels_are_sorted_finite(&[1.0, f64::NAN, 3.0]));
 }
 
+/// Every map of a grid on one canvas is drawn from one set of pixel positions, also when the caller made its own list
+/// of the same places; another view has its own.
 #[test]
-fn render_to_png_reuses_projected_pixel_cache_for_identical_meshes() {
-    let _guard = PROJECTED_PIXEL_CACHE_TEST_LOCK.lock().unwrap();
-    reset_projected_pixel_cache_for_tests();
+fn maps_of_one_view_share_the_grids_pixel_positions() {
+    let opts = sample_projected_opts();
+    let on = |opts: &RenderOpts, width: u32| {
+        crate::drawing_context::grid_on_map(opts.projected_grid.as_ref().unwrap(), opts.map_extent.as_ref().unwrap(), width, 70)
+    };
+    let first = on(&opts, 91);
+    let mut again = opts.clone();
+    assert!(Arc::ptr_eq(&first, &on(&again, 91)));
+    let grid = again.projected_grid.as_mut().unwrap();
+    grid.x = grid.x.to_vec().into();
+    assert!(Arc::ptr_eq(&first, &on(&again, 91)), "a list of its own with the same places");
+    assert!(std::ptr::eq(first.pixels().as_ptr(), on(&again, 91).pixels().as_ptr()));
+    assert!(!Arc::ptr_eq(&first, &on(&opts, 92)));
+    let mut shifted = opts.clone();
+    shifted.map_extent = Some(MapExtent { x_min: -0.25, x_max: 0.75, y_min: 0.0, y_max: 1.0 });
+    let other = on(&shifted, 91);
+    assert!(!Arc::ptr_eq(&first, &other));
+    assert_ne!(first.pixels()[..], other.pixels()[..]);
 
     let data = [0.0, 1.0, 2.0, 3.0];
-    let opts = sample_projected_opts();
-
-    let first = render_to_png(&data, 2, 2, &opts);
-    let second = render_to_png(&data, 2, 2, &opts);
-
-    assert_eq!(first, second);
-    assert_eq!(projected_pixel_cache_miss_count_for_tests(), 1);
-}
-
-#[test]
-fn render_to_png_recomputes_projected_pixels_when_extent_changes() {
-    let _guard = PROJECTED_PIXEL_CACHE_TEST_LOCK.lock().unwrap();
-    reset_projected_pixel_cache_for_tests();
-
-    let data = [0.0, 1.0, 2.0, 3.0];
-    let opts = sample_projected_opts();
-    let mut shifted = sample_projected_opts();
-    shifted.map_extent = Some(MapExtent {
-        x_min: -0.25,
-        x_max: 0.75,
-        y_min: 0.0,
-        y_max: 1.0,
-    });
-
-    render_to_png(&data, 2, 2, &opts);
-    render_to_png(&data, 2, 2, &shifted);
-
-    assert_eq!(projected_pixel_cache_miss_count_for_tests(), 2);
-}
-
-#[test]
-fn static_base_cache_key_changes_with_plot_style() {
-    let opts = sample_projected_opts();
-    let layout = compute_layout(
-        opts.width,
-        opts.height,
-        opts.colorbar,
-        opts.title.is_some(),
-        opts.presentation,
-        opts.chrome_scale,
-    );
-    let baseline_key = static_base_cache_key(
-        &opts,
-        &layout,
-        opts.map_extent.as_ref(),
-        None,
-        opts.presentation.canvas_background,
-        opts.presentation.map_background,
-        true,
-    );
-    let mut clean_opts = opts.clone();
-    clean_opts.presentation = RenderPresentation::for_mode_with_style(
-        ProductVisualMode::FilledMeteorology,
-        crate::presentation::StaticPlotStyle::CleanAtlasFast,
-    );
-    let clean_key = static_base_cache_key(
-        &clean_opts,
-        &layout,
-        clean_opts.map_extent.as_ref(),
-        None,
-        clean_opts.presentation.canvas_background,
-        clean_opts.presentation.map_background,
-        true,
-    );
-
-    assert_ne!(baseline_key, clean_key);
+    assert_eq!(render_to_png(&data, 2, 2, &opts), render_to_png(&data, 2, 2, &again));
 }
 
 #[test]
@@ -1539,7 +1491,7 @@ fn a_globe_marks_each_low_at_its_own_lowest_point_and_labels_keep_clear_of_it() 
     let mut overlay = height_overlay_like(data.clone(), nx, ny);
     overlay.spans_km = (0..ny - 1).step_by(20).map(|j| (j * nx + 5, (j + 1) * nx + 5, 111.2)).collect();
     overlay.show_extrema = true;
-    overlay.places = crate::extrema::GridPlaces::new(&lat, &lon, nx, ny).map(std::sync::Arc::new);
+    overlay.places = crate::extrema::GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).map(std::sync::Arc::new);
     let pixels: Vec<Option<(f32, f32)>> = lat.iter().zip(&lon).map(|(la, lo)| Some(((lo + 180.0) * 4.0, (90.0 - la) * 4.0))).collect();
     let marks = extrema_marks(&layout, &overlay, 0, Some(&pixels), None);
     for (a, o, _) in lows {
@@ -1593,7 +1545,7 @@ fn a_wide_maps_marks_stand_on_their_centres_and_mark_real_systems_only() {
     let mut overlay = height_overlay_like(data.clone(), nx, ny);
     overlay.spans_km = (0..ny - 1).step_by(20).map(|j| (j * nx + 5, (j + 1) * nx + 5, 111.2)).collect();
     overlay.show_extrema = true;
-    overlay.places = crate::extrema::GridPlaces::new(&lat, &lon, nx, ny).map(std::sync::Arc::new);
+    overlay.places = crate::extrema::GridPlaces::new(&lat.clone().into(), &lon.clone().into(), nx, ny).map(std::sync::Arc::new);
     let pixels: Vec<Option<(f32, f32)>> = lat.iter().zip(&lon).map(|(la, lo)| Some(place(*la, *lo))).collect();
     let clip = RgbaImage::from_fn(1440, 720, |x, y| {
         let inside = (x as f32 - 720.0).abs() <= half(90.0 - y as f32 / 4.0);
@@ -1715,7 +1667,6 @@ fn render_to_png_suppresses_barbs_when_overlay_data_is_nan() {
     // Updated expectation: barb overlays are no longer clipped to the fill
     // raster (that broke height-contour / wind-barb renders when the fill
     // used mask_below). Instead, barbs clip themselves via NaN u/v values.
-    let _guard = PROJECTED_PIXEL_CACHE_TEST_LOCK.lock().unwrap();
     let mut opts = sample_projected_opts();
     opts.title = None;
     opts.barbs = vec![BarbOverlay {
@@ -1764,7 +1715,6 @@ fn render_to_png_suppresses_contours_when_overlay_data_is_nan() {
     // Updated expectation: contour overlays self-clip via NaN data, not via
     // the fill raster. Lets height contours render across the whole frame
     // even when the paired CAPE fill uses mask_below.
-    let _guard = PROJECTED_PIXEL_CACHE_TEST_LOCK.lock().unwrap();
     let mut opts = sample_projected_opts();
     opts.title = None;
     opts.contours = vec![ContourOverlay {
@@ -2089,7 +2039,7 @@ fn curved_latlon_footprint(map_w: u32, map_h: u32) -> (ProjectedGrid, Vec<Option
                 .map(|(a, b)| (a as f32, b as f32))
         })
         .collect::<Vec<_>>();
-    (ProjectedGrid { x, y, ny, nx }, pixel_points)
+    (ProjectedGrid { x: x.into(), y: y.into(), ny, nx }, pixel_points)
 }
 
 /// A native projected grid -- a wrfout on its own Lambert -- is an
@@ -2119,7 +2069,7 @@ fn rectangular_footprint(map_w: u32, map_h: u32) -> (ProjectedGrid, Vec<Option<(
                 .map(|(a, b)| (a as f32, b as f32))
         })
         .collect::<Vec<_>>();
-    (ProjectedGrid { x, y, ny, nx }, pixel_points)
+    (ProjectedGrid { x: x.into(), y: y.into(), ny, nx }, pixel_points)
 }
 
 fn covered_pixel_bounds(
@@ -2164,7 +2114,7 @@ fn resampled_lat_lon_domain_frame_holds_every_drawn_row() {
         covered.height()
     );
 
-    let rect = compute_projected_domain_frame_rect(frame, &grid, &pixels, map_w, map_h, 0, false)
+    let rect = compute_projected_domain_frame_rect(frame, &rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, &pixels, map_w, map_h), 0, false)
         .expect("a covered domain has a frame");
 
     assert_eq!(
@@ -2182,7 +2132,7 @@ fn resampled_lat_lon_domain_frame_holds_every_drawn_row() {
     // A grid that is not resampled but is as curved on the map it is drawn
     // on (a Lambert grid in degrees, as `--cf` draws it) has the same frame.
     assert_eq!(
-        compute_projected_domain_frame_rect(frame, &grid, &pixels, map_w, map_h, 0, true),
+        compute_projected_domain_frame_rect(frame, &rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, &pixels, map_w, map_h), 0, true),
         Some(rect)
     );
 }
@@ -2209,10 +2159,10 @@ fn a_slightly_leaning_footprint_keeps_its_inscribed_frame_and_a_turned_one_is_fr
         let pixels: Vec<_> = x.iter().zip(&y)
             .map(|(&px, &py)| extent.to_pixel(px, py, map_w, map_h).map(|(a, b)| (a as f32, b as f32)))
             .collect();
-        let grid = ProjectedGrid { x, y, ny, nx };
+        let grid = ProjectedGrid { x: x.into(), y: y.into(), ny, nx };
         let covered = covered_pixel_bounds(&grid, &pixels, map_w, map_h);
         let mask = crate::rasterize::rasterize_projected_coverage_mask(ny, nx, &pixels, map_w, map_h);
-        let rect = compute_projected_domain_frame_rect(frame, &grid, &pixels, map_w, map_h, 0, true).expect("a frame");
+        let rect = compute_projected_domain_frame_rect(frame, &rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, &pixels, map_w, map_h), 0, true).expect("a frame");
         (rect, inner_rect_from_coverage(&mask, 2), inset_rect(covered, 2).expect("inset fits"))
     };
     let (rect, inner, whole) = framed(1.0);
@@ -2238,10 +2188,10 @@ fn native_projected_domain_frame_still_inscribes_the_rectangle() {
     };
 
     let inscribed =
-        compute_projected_domain_frame_rect(frame, &grid, &pixels, map_w, map_h, 0, true)
+        compute_projected_domain_frame_rect(frame, &rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, &pixels, map_w, map_h), 0, true)
             .expect("frame");
     let bounded =
-        compute_projected_domain_frame_rect(frame, &grid, &pixels, map_w, map_h, 0, false)
+        compute_projected_domain_frame_rect(frame, &rasterize::rasterize_projected_coverage_mask(grid.ny, grid.nx, &pixels, map_w, map_h), 0, false)
             .expect("frame");
 
     assert_eq!(inscribed, bounded);
@@ -2273,7 +2223,7 @@ fn unit_extent() -> MapExtent {
 fn test_polyline(points: Vec<(f64, f64)>, width: u32) -> ProjectedPolyline {
     ProjectedPolyline {
         points,
-        color: Rgba::BLACK,
+        color: Rgba::BLACK.into(),
         width,
         role: crate::presentation::LineworkRole::Generic,
     }
@@ -2560,7 +2510,7 @@ fn a_planned_frame_fills_its_map_and_keeps_its_chrome_inside_the_canvas() {
         opts.subtitle_left = Some("Init 05/26 15Z | F002 | Valid 05/26 17Z | WRF".into());
         opts.subtitle_right = Some("source: ArWen".into());
         opts.map_extent = Some(MapExtent { x_min: 0.0, x_max: aspect, y_min: 0.0, y_max: 1.0 });
-        opts.projected_grid = Some(ProjectedGrid { x, y, nx, ny });
+        opts.projected_grid = Some(ProjectedGrid { x: x.into(), y: y.into(), nx, ny });
         opts.domain_frame = Some(DomainFrame {
             inset_px: 0,
             chrome_follows_frame: false,
@@ -2626,7 +2576,8 @@ fn transport_arrows_follow_projection_aspect_and_seam() {
     let projection = DirectionProjection {
         projection: ResolvedProjection::Geographic { central_meridian_deg: 0.0 },
         extent: MapExtent { x_min: -180.0, x_max: 180.0, y_min: -90.0, y_max: 90.0 },
-        lat_lon: vec![(60.0, 179.99998)],
+        lat_deg: vec![60.0].into(),
+        lon_deg: vec![179.99998].into(),
     };
     let (east, north) = projected_transport_direction(Some(&projection), 0, 1.0, 0.0, 1440, 720).unwrap();
     assert!(east > 0.0 && north.abs() < 1e-10);
@@ -2637,7 +2588,8 @@ fn transport_arrows_follow_projection_aspect_and_seam() {
             standard_parallel_1_deg: 30.0, standard_parallel_2_deg: 60.0,
             central_meridian_deg: -100.0, reference_latitude_deg: 40.0 },
         extent: projection.extent,
-        lat_lon: vec![(40.0, -120.0), (40.0, -80.0)],
+        lat_deg: vec![40.0, 40.0].into(),
+        lon_deg: vec![-120.0, -80.0].into(),
     };
     let west = projected_transport_direction(Some(&projection), 0, 1.0, 0.0, 1000, 1000).unwrap();
     let east = projected_transport_direction(Some(&projection), 1, 1.0, 0.0, 1000, 1000).unwrap();
@@ -3845,8 +3797,8 @@ fn a_mesh_cell_has_the_colour_its_bar_shows_under_every_plot_style() {
         request.legend = LegendControls { mode, ..Default::default() };
         request.domain_frame = None;
         request.projected_domain = Some(ProjectedDomain {
-            x: vec![0.0, 4.0, 0.0, 4.0],
-            y: vec![0.0, 0.0, 3.0, 3.0],
+            x: vec![0.0, 4.0, 0.0, 4.0].into(),
+            y: vec![0.0, 0.0, 3.0, 3.0].into(),
             extent: ProjectedExtent { x_min: 0.0, x_max: 4.0, y_min: 0.0, y_max: 3.0 },
         });
         let ring = vec![(-9.0, -9.0), (9.0, -9.0), (9.0, 9.0), (-9.0, 9.0)];
@@ -3956,4 +3908,100 @@ fn a_mesh_cell_has_the_colour_its_bar_shows_under_every_plot_style() {
             pair(&field, false, LegendMode::SmoothRamp, [false, true], 11.0, style);
         assert!(apart(cell, legend) <= 1, "{style:?}: past the top {cell:?}, the bar {legend:?}");
     }
+}
+
+/// The search reads its columns a row at a time and asks for the window's extremum only where a mark can stand; it
+/// finds the marks the plain passes over every column and window find.
+#[test]
+fn highs_and_lows_are_those_of_the_plain_search() {
+    let (nx, ny) = (173usize, 121usize);
+    let mut seed = 7u64;
+    let mut roll = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 31) as f64
+    };
+    let data: Vec<f64> = (0..nx * ny)
+        .map(|k| {
+            let (i, j) = ((k % nx) as f64, (k / nx) as f64);
+            let value = 5600.0 + 40.0 * (i / 17.0).sin() * (j / 13.0).cos() + 8.0 * (i / 5.0 + j / 7.0).sin() + roll();
+            if roll() < 0.02 || (i > 90.0 && i < 99.0 && j > 40.0 && j < 70.0) { f64::NAN } else { value }
+        })
+        .collect();
+    let blur_plain = |src: &[f64], radius: usize| -> Vec<f64> {
+        let line = |values: Vec<f64>| -> Vec<f64> {
+            let (n, mut sum, mut count) = (values.len(), 0.0, 0usize);
+            (0..n)
+                .map(|k| {
+                    if k == 0 {
+                        values[..=radius.min(n - 1)].iter().filter(|v| v.is_finite()).for_each(|v| { sum += v; count += 1; });
+                    } else {
+                        if k > radius && values[k - radius - 1].is_finite() { sum -= values[k - radius - 1]; count -= 1; }
+                        if k + radius < n && values[k + radius].is_finite() { sum += values[k + radius]; count += 1; }
+                    }
+                    if count > 0 { sum / count as f64 } else { f64::NAN }
+                })
+                .collect()
+        };
+        let rows: Vec<f64> = src.chunks(nx).flat_map(|row| line(row.to_vec())).collect();
+        let columns: Vec<Vec<f64>> = (0..nx).map(|i| line((0..ny).map(|j| rows[j * nx + i]).collect())).collect();
+        (0..nx * ny).map(|k| columns[k % nx][k / nx]).collect()
+    };
+    for radius in [1, 5, 200] {
+        let bits = |v: Vec<f64>| v.into_iter().map(|v| if v.is_nan() { 0 } else { v.to_bits() }).collect::<Vec<_>>();
+        assert_eq!(bits(finite_box_blur(&data, nx, ny, radius)), bits(blur_plain(&data, radius)), "radius {radius}");
+    }
+    for (radius, high) in [(12, true), (12, false), (3, true), (300, false)] {
+        for (j, i) in (0..ny).step_by(3).flat_map(|j| (0..nx).step_by(2).map(move |i| (j, i))) {
+            if !data[j * nx + i].is_finite() {
+                continue;
+            }
+            let window = (j.saturating_sub(radius)..=(j + radius).min(ny - 1))
+                .flat_map(|j| (i.saturating_sub(radius)..=(i + radius).min(nx - 1)).map(move |i| j * nx + i))
+                .map(|k| data[k])
+                .filter(|v| v.is_finite());
+            let edge = if high { window.fold(f64::NEG_INFINITY, f64::max) } else { window.fold(f64::INFINITY, f64::min) };
+            assert_eq!(leads_its_window(&data, nx, ny, j, i, radius, high), data[j * nx + i] == edge);
+        }
+    }
+}
+
+/// One contour layer drawn by either walk over the cells, with its labels.
+fn draw_contours_by(
+    walk: fn(&mut RgbaImage, &Layout, &ContourOverlay, Option<&[Option<(f32, f32)>]>, Option<&RgbaImage>, &mut ContourLabelPlaces, usize) -> ContourDrawTiming,
+    img: &mut RgbaImage,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    placer: &mut ContourLabelPlacer,
+    cell_step: usize,
+) -> ContourDrawTiming {
+    let mut labels = ContourLabelPlaces::default();
+    let timing = walk(img, layout, overlay, pixel_points, clip_mask, &mut labels, cell_step);
+    labels.label(layout, overlay, placer, clip_mask);
+    timing
+}
+
+fn draw_contours_bucketed(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    placer: &mut ContourLabelPlacer,
+    cell_step: usize,
+) -> ContourDrawTiming {
+    draw_contours_by(stroke_contours_bucketed, img, layout, overlay, pixel_points, clip_mask, placer, cell_step)
+}
+
+fn draw_contours_legacy(
+    img: &mut RgbaImage,
+    layout: &Layout,
+    overlay: &ContourOverlay,
+    pixel_points: Option<&[Option<(f32, f32)>]>,
+    clip_mask: Option<&RgbaImage>,
+    placer: &mut ContourLabelPlacer,
+    cell_step: usize,
+) -> ContourDrawTiming {
+    draw_contours_by(stroke_contours_legacy, img, layout, overlay, pixel_points, clip_mask, placer, cell_step)
 }

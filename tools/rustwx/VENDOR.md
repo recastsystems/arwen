@@ -1062,6 +1062,44 @@ Cargo per-file checksums:
   inside a netCDF-4 object header is stepped over, not taken for its end;
   WRF's compressed integer fields carry one before their layout message.
   Test: crates/rustwx-calc/tests/buckets_netcdf4.rs.
+- `wrf-core/src/file.rs` and its readers (2026-12-29): `dataset_names` lists a
+  file's variables and `WrfFile::header_kind` says what a record of it
+  carries, from the header alone; a listing of maps asks earlier frames only
+  that.  Test: crates/rw-wrfbatch/tests/winter_single.rs.
+- `wrf-core/src/met/ascent.rs`, `met/effective_scan.rs` and
+  `diag/parcels.rs` (2026-12-29), with changes in `met/thermo.rs`,
+  `diag/cape.rs`, `diag/srh.rs` and `diag/severe.rs`: the parcels and the
+  effective inflow layer of a frame come from one pass over the columns.
+  Bounds from a table of moist adiabats say which layers can be buoyant and
+  which levels cannot, or surely do, belong to the effective layer; a parcel
+  is lifted exactly only where that decides a number, and every value has the
+  bits of `thermo::reference_cape_cin_lfc_el`, the former code, which columns
+  out of plain order still take.  Tests: in the two `met` files; one of a
+  real file is ignored and named by `WRF_CORE_TEST_WRFOUT`.  The idea of
+  asking only for the threshold is that of wrf-rust 0.2.52 (MIT); the code
+  is written for this parcel.
+- `wrf-core/src/file.rs` and `src/diag/*.rs`, `met/wind.rs`,
+  `met/composite.rs` (2026-12-29): a frame's fields are made once and
+  shared.  `SharedField` is the vector a field was computed into, never
+  copied; `WrfFile::raw`, `stack`, `earth_wind` and the named fields
+  (pressure, height, temperature and the rest) return it (see
+  `shared_fields.rs` below for how they are made).  `diag/srh.rs` makes the Bunkers motions
+  and the helicity to 1 and 3 km in one pass (`storm_stack`), and the loops
+  of wind, thermo, moisture, pressure, cloud, helicity, vorticity, radar,
+  extra and severe run on all threads.  Every number has the bits it had.
+  Tests: in `shared_fields.rs`, `each_method_keeps_its_own_storm_stack`
+  in `diag/srh.rs`.
+- The project's own `vendor/wx-math/src/thermo.rs` and
+  `vendor/metrust/src/calc/thermo.rs` (2026-12-29): `downdraft_capes` takes
+  many columns and walks eight descents beside each other (`moist_lapses`),
+  the same operations in the same order; `downdraft_cape` is that with one
+  column.  Test: `derived::tests` in crates/rustwx-calc/src/derived.rs.
+- `wrf-core/src/shared_fields.rs` (2026-12-29), used by `file.rs` and the
+  `diag` files: a frame's fields are made once and shared without copies, on
+  threads of their own, so that a product that waits for a field can never be
+  on the stack of the one that makes it.  No value changes.  Tests in the file
+  (1 to 40 threads); one of a real file is ignored and named by
+  `WRF_CORE_TEST_WRFOUT`.
 - `wrf-core/src/diag/vorticity.rs` (2026-10-21): `avo` is wrf-python's
   DCOMPUTEABSVORT (staggered winds over their map factors, centred
   differences clamped at the edge, times the mass map factor squared, plus
@@ -1104,6 +1142,14 @@ Cargo per-file checksums:
   every other projection read them as before.  Test:
   crates/rw-wrfbatch/tests/plane_rotation.rs.  Same `cargo clean --release
   -p wrf-core` note as above.
+- `wrf-core/src/file.rs` (2026-12-25): `sinalpha` of a southern Lambert or
+  polar grid is the true angle's sine whichever sign the file has. WPS
+  geogrid writes the northern formula there too, WRF and strict numerics
+  carry it into wrfout, and every earth-relative wind of such a frame was
+  turned by twice the map angle the wrong way. `netcrust/src/lib.rs` has the
+  same rule (`earth_sine`, `File::earth_sines`) for the readers that do not
+  go through wrf-core. Test: crates/rw-wrfbatch/tests/southern_rotation.rs.
+  Same `cargo clean --release -p wrf-core` note as above.
 - `wrf-core/src/file.rs`: the ML-export reader keeps its T-volume dimension
   probe and falls back to other mass volumes, then XLAT for surface-only
   selections. Histories carrying T keep the same dimension path.
@@ -1190,6 +1236,9 @@ Cargo per-file checksums:
   heights give the same bits.  Test:
   crates/rw-wrfbatch/tests/mean_wind_missing_column.rs.  Same `cargo clean
   --release -p wrf-core` note as above.
+- `wrf-core/src/timings.rs` (2026-12-29) and a few lines in `file.rs`, `shared_fields.rs`, `compute.rs`, `diag/cape.rs`,
+  `diag/parcels.rs`: a program may watch the seconds of each reading and each calculation
+  (`rustwx_core::timings`, `RUSTWX_TIMINGS_FILE`). Nothing is watched, and no value changes, unless it asks.
 - `netcdf-reader-0.3.0/src/classic/data.rs` and `variable.rs`: the classic
   single-record-variable stride correction used by the coupled fire tool.
 - `log-0.4.34/src/kv/value.rs`: a test-only IP scrub changes four expected
@@ -2145,3 +2194,24 @@ the window read a capped place higher than the map under it. `rustwx-calc`, `rw-
 products, GRIB2 file) call this one function instead of copies of their own; `src/python.rs` too. SHARPpy's watch rule
 (`src/watch_type.rs`, `vendor/sharppyrs/src/panels/hazard.rs`) has CIN limits of its own and still gets the index
 without the term (`vendor/sharppyrs/src/derived.rs`, `stp_fixed_uncapped`). No third-party source was added.
+
+## The drawing styles: field table, fast raster, atlas pages (2026-12-29)
+
+Four crates of our own, Apache-2.0, no third-party source: `crates/rustwx-fields` (one table of rows, a row a variable:
+names, unit, colours, title; `data/wrf.json` is written by `tools/wrf_rows.py`), `crates/rustwx-fast` (views, cells to
+pixels, letters), `crates/rustwx-atlas` (the pages; `ground_pack` makes the shipped ground) and `crates/rustwx-radarscreen`.
+`crates/rustwx-render` gains `src/relief/` (lit ground, ink, letters, the ground pack), `src/atlas_hook.rs` (one place
+where a finished map may be handed to another style) and `basemap_folder`; `crates/rusty-weather/src/store_render.rs`
+tells an installed style the run's terrain; `crates/rw-wrfbatch` takes `--style`, `--look`, `--fields` and
+`--field-table`. Without a style nothing is installed and every map is drawn by the code that drew it before.
+
+`assets/basemap/ground/`: NOAA ETOPO 2022, US Census lines and roads, USGS and Census names (US Government works) and
+Natural Earth (public domain). Made by `cargo run -p rustwx-atlas --bin ground_pack FROM TO`; see its README.md.
+
+## wx-core download: waits do not follow a clock that is set (2026-12-30)
+
+`vendor/wx-core/src/download/client.rs`: the NOMADS spacing and the pause after an over-rate-limit answer were counted by
+the date. With the clock set back by an hour, every request of every process waited an hour. Within a process they are
+now counted with `Instant`; a stamp in the shared state file that lies in the future counts as now, and no wait is longer
+than the spacing or the pause itself. The state file keeps its format, which `gpuwm/nomads_governor.py` shares. A lock
+file dated in the future goes stale once it has said the same for the stale time. No third-party source was added.

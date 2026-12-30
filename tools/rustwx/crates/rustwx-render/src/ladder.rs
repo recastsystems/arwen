@@ -21,6 +21,10 @@
 //! With a STEP, a band edge sits every STEP; without one, the bar keeps as
 //! many bands as the product's own.  To recolour as well, name a ladder.
 //!
+//! Where the product's own bar follows the field drawn, its colours are taken
+//! from what is the same on every map instead ([`RangeColours`]), so one range
+//! gives one value one colour on every map.
+//!
 //! ## A ladder file
 //!
 //! Plain text, one row per line, `#` starts a comment:
@@ -48,7 +52,66 @@
 use std::path::Path;
 
 use crate::map_units::{MapUnits, StepUnits, steps_on_map};
-use crate::request::{Color, DiscreteColorScale};
+use crate::request::{Color, DiscreteColorScale, ExtendMode};
+
+/// What a range takes its colours from: the part of a product's bar that is the same on every map.
+///
+/// THE BREAKAGE THIS PREVENTS: `--range var:WSPD@50m=0:70:5` drew a bar from 0 to 70 on two maps, but each value's
+/// colour was read off the bar the map would have had without a range, and that bar ended at the largest value of its
+/// own field. Yellow began at 44 m/s on one map and at 54 on the other, under two bars with the same numbers.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RangeColours {
+    /// The bar is the same on every map: each value keeps the colour it gives.
+    #[default]
+    OfTheBar,
+    /// The bar is a row of colours laid from the field's lowest value to its highest: the row is laid over the range.
+    Ramp,
+    /// The bar is a row of colours laid evenly about zero, as far as the field reaches: it is laid as far as the end of
+    /// the range that is further from zero, so zero stays in the middle colour.
+    RampAboutZero,
+    /// The bar is a piece of this one, cut to the field drawn: each value keeps the colour it has here.
+    CutFrom(DiscreteColorScale),
+}
+
+impl RangeColours {
+    /// Whether the bar is the same on every map.
+    pub fn is_of_the_bar(&self) -> bool {
+        *self == Self::OfTheBar
+    }
+
+    /// The bands of a range given without a step: as many as the product's own bar has, or, where that number follows
+    /// the field, bands as wide as those of the bar it is cut from.
+    fn bands(&self, scale: &DiscreteColorScale, low: f64, high: f64) -> usize {
+        match self {
+            Self::CutFrom(bar) if bar.levels.len() > 1 && bar.levels[1] > bar.levels[0] => {
+                (((high - low) / (bar.levels[1] - bar.levels[0])).round() as usize).clamp(10, 200)
+            }
+            _ => scale.colors.len().max(1),
+        }
+    }
+
+    /// One colour for each band of `levels`.
+    fn on(&self, scale: &DiscreteColorScale, levels: &[f64]) -> Vec<Color> {
+        let of_each_band = |colour: &dyn Fn(f64) -> Color| -> Vec<Color> {
+            levels.windows(2).map(|edges| colour(0.5 * (edges[0] + edges[1]))).collect()
+        };
+        match self {
+            Self::OfTheBar => of_each_band(&|value| colour_at(scale, value)),
+            Self::Ramp => spread(&scale.colors, levels.len() - 1),
+            Self::RampAboutZero => {
+                let reach = levels[0].abs().max(levels[levels.len() - 1].abs());
+                let bands = scale.colors.len().max(1);
+                let even = DiscreteColorScale {
+                    levels: (0..=bands).map(|edge| reach * (2.0 * edge as f64 / bands as f64 - 1.0)).collect(),
+                    ..scale.clone()
+                };
+                of_each_band(&|value| colour_at(&even, value))
+            }
+            Self::CutFrom(bar) => of_each_band(&|value| mixed_colour_at(bar, value)),
+        }
+    }
+}
 
 /// The named built-in ladders: `(name, table text)`.
 pub const BUILTIN_LADDERS: &[(&str, &str)] = &[
@@ -267,6 +330,23 @@ fn colour_at(scale: &DiscreteColorScale, value: f64) -> Color {
     scale.colors.get(band).copied().unwrap_or(Color::BLACK)
 }
 
+/// The colour `scale` gives `value`, mixed between the two bands whose middles are on either side of it, as a bar cut
+/// from `scale` in finer bands has it; past the first and last middle, the end colour.
+fn mixed_colour_at(scale: &DiscreteColorScale, value: f64) -> Color {
+    let bands = scale.levels.len().saturating_sub(1).min(scale.colors.len());
+    let middle = |band: usize| 0.5 * (scale.levels[band] + scale.levels[band + 1]);
+    let Some(above) = (0..bands).find(|band| middle(*band) >= value) else {
+        return colour_at(scale, value);
+    };
+    if above == 0 {
+        return scale.colors[0];
+    }
+    let part = (value - middle(above - 1)) / (middle(above) - middle(above - 1));
+    let (a, b) = (scale.colors[above - 1], scale.colors[above]);
+    let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * part).round() as u8;
+    Color::rgba(mix(a.r, b.r), mix(a.g, b.g), mix(a.b, b.b), mix(a.a, b.a))
+}
+
 /// Colours spread through a ladder's colours as anchors.
 fn spread(colors: &[Color], bands: usize) -> Vec<Color> {
     let anchors: Vec<crate::color::Rgba> = colors.iter().map(|c| (*c).into()).collect();
@@ -276,9 +356,11 @@ fn spread(colors: &[Color], bands: usize) -> Vec<Color> {
 /// `scale` with a user range and/or ladder applied (see the module
 /// documentation).  Neither given returns `scale` unchanged.
 ///
-/// `scale` is in the units of `map`; each row says what units it is written in.
+/// `scale` is in the units of `map`; each row says what units it is written in. `colours`: what a range takes its
+/// colours from.
 pub fn apply_override(
     scale: &DiscreteColorScale,
+    colours: &RangeColours,
     range: Option<(&ValueRange, StepUnits)>,
     ladder: Option<(&ColorLadder, StepUnits)>,
     map: Option<MapUnits>,
@@ -296,16 +378,19 @@ pub fn apply_override(
             out.levels = levels;
         }
         (Some((range, written)), None) => {
-            let levels = steps_on_map(range.levels(scale.colors.len().max(1)), written, map);
-            out.colors = levels
-                .windows(2)
-                .map(|edges| colour_at(scale, 0.5 * (edges[0] + edges[1])))
-                .collect();
+            let ends = steps_on_map(vec![range.low, range.high], written, map);
+            let levels = steps_on_map(range.levels(colours.bands(scale, ends[0], ends[1])), written, map);
+            out.colors = colours.on(scale, &levels);
             out.levels = levels;
+            // A bar laid over its own field has nothing past its ends; laid over a range it has.
+            if matches!(colours, RangeColours::Ramp | RangeColours::RampAboutZero) {
+                out.extend = ExtendMode::Both;
+            }
         }
     }
-    // A bar that left low values clear still does, from its new bottom.
-    if out.mask_below.is_some() {
+    // A bar that left low values clear still does, from its new bottom. A floor below every number only keeps cells
+    // without a value blank (open water).
+    if out.mask_below.is_some_and(|floor| floor > -f64::from(f32::MAX)) {
         out.mask_below = out.levels.first().copied();
     }
     out
@@ -376,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_range_keeps_each_values_colour_and_moves_the_clear_floor() {
-        let out = apply_override(&scale(), Some((&ValueRange::parse("5:45:10").unwrap(), StepUnits::Shown)), None, None);
+        let out = apply_override(&scale(), &RangeColours::OfTheBar, Some((&ValueRange::parse("5:45:10").unwrap(), StepUnits::Shown)), None, None);
         assert_eq!(out.levels, vec![5.0, 15.0, 25.0, 35.0, 45.0]);
         // 10 (below the old floor) takes the first colour; 40 (past the old
         // top) takes the last.
@@ -389,16 +474,75 @@ mod tests {
     #[test]
     fn a_ladder_replaces_the_bar_and_a_range_spreads_it() {
         let nws = ColorLadder::builtin("nws-reflectivity").unwrap();
-        let out = apply_override(&scale(), None, Some((&nws, StepUnits::Us)), None);
+        let bar = RangeColours::OfTheBar;
+        let out = apply_override(&scale(), &bar, None, Some((&nws, StepUnits::Us)), None);
         assert_eq!(out.levels, nws.levels);
         assert_eq!(out.colors, nws.colors);
         assert_eq!(out.mask_below, Some(5.0));
-        let spread_out = apply_override(&scale(), Some((&ValueRange::parse("0:70").unwrap(), StepUnits::Shown)), Some((&nws, StepUnits::Us)), None);
+        let spread_out = apply_override(&scale(), &bar, Some((&ValueRange::parse("0:70").unwrap(), StepUnits::Shown)), Some((&nws, StepUnits::Us)), None);
         assert_eq!(spread_out.levels.len(), nws.colors.len() + 1);
         assert_eq!((spread_out.levels[0], *spread_out.levels.last().unwrap()), (0.0, 70.0));
         assert_eq!(spread_out.colors.first(), nws.colors.first());
         assert_eq!(spread_out.colors.last(), nws.colors.last());
         let unmasked = DiscreteColorScale { mask_below: None, ..scale() };
-        assert_eq!(apply_override(&unmasked, None, Some((&nws, StepUnits::Us)), None).mask_below, None);
+        assert_eq!(apply_override(&unmasked, &bar, None, Some((&nws, StepUnits::Us)), None).mask_below, None);
+    }
+
+    fn on(scale: &DiscreteColorScale, colours: &RangeColours, range: &str) -> DiscreteColorScale {
+        apply_override(scale, colours, Some((&ValueRange::parse(range).unwrap(), StepUnits::Shown)), None, None)
+    }
+
+    /// Two maps of one field with other maxima, each with the bar laid over its own values: one range, one table.
+    #[test]
+    fn a_bar_laid_over_its_field_gives_one_table_for_one_range() {
+        let grey = |k: u8| Color::rgba(20 * k, 20 * k, 20 * k, 255);
+        let bar = |low: f64, high: f64| DiscreteColorScale {
+            levels: (0..=9).map(|k| low + (high - low) * f64::from(k) / 9.0).collect(),
+            colors: (1..=9).map(grey).collect(),
+            extend: ExtendMode::Neither,
+            mask_below: None,
+        };
+        for range in ["0:70:5", "0:70"] {
+            let calm = on(&bar(0.4, 44.0), &RangeColours::Ramp, range);
+            let strong = on(&bar(3.0, 61.0), &RangeColours::Ramp, range);
+            assert_eq!(calm, strong, "{range}");
+            assert_eq!((calm.colors[0], *calm.colors.last().unwrap()), (grey(1), grey(9)), "the whole row is used");
+            assert_eq!(calm.extend, ExtendMode::Both, "a value past the range takes an end colour, it is no hole");
+        }
+        // About zero: the middle stays the middle also under a lopsided range.
+        let signed = |reach: f64| DiscreteColorScale {
+            levels: (0..=8).map(|k| reach * (f64::from(k) / 4.0 - 1.0)).collect(),
+            colors: (1..=8).map(grey).collect(),
+            extend: ExtendMode::Both,
+            mask_below: None,
+        };
+        let (small, large) = (on(&signed(2.0), &RangeColours::RampAboutZero, "-4:8:1"), on(&signed(30.0), &RangeColours::RampAboutZero, "-4:8:1"));
+        assert_eq!(small, large);
+        assert_eq!((small.colors[3], small.colors[4]), (grey(4), grey(5)), "-1..0 and 0..1 are the two middle colours");
+    }
+
+    /// A bar cut from a longer one to fit its field: the range reads the longer one, on every map.
+    #[test]
+    fn a_bar_cut_to_its_field_gives_one_table_for_one_range() {
+        let whole = DiscreteColorScale {
+            levels: (0..=20).map(|k| f64::from(k) * 10.0).collect(),
+            colors: (0..20).map(|k| Color::rgba(k * 10, 0, 0, 255)).collect(),
+            extend: ExtendMode::Both,
+            mask_below: None,
+        };
+        let cut = |from: usize, to: usize| DiscreteColorScale {
+            levels: whole.levels[from..=to].to_vec(),
+            colors: whole.colors[from..to].to_vec(),
+            ..whole.clone()
+        };
+        let colours = RangeColours::CutFrom(whole.clone());
+        for range in ["20:180:5", "20:180"] {
+            assert_eq!(on(&cut(2, 6), &colours, range), on(&cut(7, 15), &colours, range), "{range}");
+        }
+        // Each value keeps its colour of the longer bar.
+        let out = on(&cut(2, 6), &colours, "20:180:10");
+        assert_eq!(out.colors, whole.colors[2..18].to_vec());
+        // The bar's own table alone would have ended at the field's end.
+        assert_ne!(on(&cut(2, 6), &RangeColours::OfTheBar, "20:180:10"), out);
     }
 }

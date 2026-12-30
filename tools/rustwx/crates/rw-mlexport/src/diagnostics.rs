@@ -98,7 +98,7 @@ pub fn compute_file(
         let tk = file
             .temperature(timeidx)
             .map_err(|e| fail(format!("T: {e}")))?;
-        let psfc = ops::read(file, timeidx, "PSFC")?;
+        let psfc = file.psfc(timeidx).map_err(|e| fail(format!("PSFC: {e}")))?;
         let phi = file
             .geopotential_stag(timeidx)
             .map_err(|e| fail(format!("PH+PHB: {e}")))?;

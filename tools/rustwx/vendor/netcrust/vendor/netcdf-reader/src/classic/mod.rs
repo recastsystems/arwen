@@ -4,6 +4,7 @@
 //! 64-bit offset, and CDF-5 64-bit data). All multi-byte values are big-endian.
 
 pub mod data;
+pub mod frame_box;
 pub mod header;
 pub mod types;
 pub mod variable;
