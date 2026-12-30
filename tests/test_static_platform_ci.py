@@ -257,3 +257,26 @@ def test_only_the_named_full_build_missing_geography_skip_is_accepted(runner, po
     assert grid != name
     path = _junit(tmp_path, policy, skips={grid: reason})
     assert runner.classify_python(path, 0, policy)["status"] == "operational_failure"
+
+
+def test_the_preprocessing_library_is_built_before_the_reference_that_reads_it(runner, monkeypatch, tmp_path):
+    """The reference step ended with "the CPU preprocessing library is not available" on a fresh checkout."""
+    import numpy
+
+    steps = []
+
+    def run(command, *, cwd, env, **_options):
+        steps.append((command, Path(cwd), env))
+        return runner.subprocess.CompletedProcess(command, int("cargo" not in command), stdout="")
+
+    monkeypatch.setattr(runner.subprocess, "run", run)
+    monkeypatch.setattr(numpy, "__version__", "2.2.6")
+    monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
+    assert runner.main(["--target-dir", str(tmp_path / "target"), "--output", str(tmp_path / "out")]) == 2
+    (build, where, built_with), (reference, _, read_with) = steps
+    assert build[:3] == ["cargo", "build", "--release"] and where == ROOT / "tools/grib1_bridge"
+    assert reference[1].endswith("extract_lane1_goldens.py")
+    library = Path(read_with["GPUWM_CPU_PREPROCESS_BRIDGE"])
+    assert library.parent == Path(built_with["CARGO_TARGET_DIR"]) / "release"
+    from gpuwm.ingest.cpu_backend import _library_names
+    assert library.name == _library_names()[0]

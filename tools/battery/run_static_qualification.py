@@ -138,6 +138,10 @@ def main(argv=None) -> int:
     environment["GPUWM_STATIC_LANE1_GOLDENS"] = str(output / "native-goldens")
     environment["GPUWM_STATIC_BRIDGE"] = str(target / "debug" /
         ("static_fields.dll" if sys.platform == "win32" else "libstatic_fields.so"))
+    # The references cut a corridor window with the preprocessing library (gpuwm.ingest.host_arrays), which a checkout
+    # does not hold until it is built.
+    environment["GPUWM_CPU_PREPROCESS_BRIDGE"] = str(target / "release" /
+        ("gpuwm_preprocess_cpu.dll" if sys.platform == "win32" else "libgpuwm_preprocess_cpu.so"))
 
     def run(label, command, cwd=ROOT):
         result = subprocess.run(command, cwd=cwd, env=environment, text=True,
@@ -158,6 +162,7 @@ def main(argv=None) -> int:
             raise RuntimeError("the declared comparison profile requires NumPy 2.2.6")
         workspace = ROOT / "tools/rustwx"
         prepare = [
+            ("preprocess-build", ["cargo", "build", "--release", "--locked", "--offline", "--lib"], ROOT / "tools/grib1_bridge"),
             ("native-reference", [sys.executable, str(ROOT / "tools/static_rust_port/extract_lane1_goldens.py"),
                                   "--output", str(output / "native-goldens"), "--require-numpy", "2.2.6"], ROOT),
             ("build", ["cargo", "build", "--locked", "--offline", "-p", "static-fields", "--lib"], workspace),
